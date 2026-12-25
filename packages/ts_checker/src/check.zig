@@ -2722,8 +2722,8 @@ pub const TsCodes = struct {
     pub const extends_clause_interface_private_name: u32 = 4022;
     /// Declaration emit (`declaration: true`) symbol-accessibility
     /// family (TS4xxx). Each of these fires when an exported declaration
-    /// references a non-exported module-local type that therefore cannot
-    /// be written into the generated `.d.ts`. Restricted to the
+    /// references a private name (see `referenceHasPrivateName`), which
+    /// cannot be written into the generated `.d.ts`. Restricted to the
     /// clearly-correct same-module bare-name subset, mirroring the
     /// heritage-clause path (TS4019/4020/4022). `{0}` and `{1}` slots
     /// follow upstream `diagnosticMessages` exactly.
@@ -2860,7 +2860,7 @@ pub const TsCodes = struct {
     pub const exported_anonymous_class_private_member: u32 = 4094;
     /// TS4103 — the iterated type parameter of an exported mapped object
     /// type (`export type M = { [K in Priv]: V }`) constrains over a
-    /// non-exported module-local name. `{0}` = `K`, `{1}` = private name.
+    /// private name (see `referenceHasPrivateName`). `{0}` = `K`, `{1}` = private name.
     pub const type_parameter_of_exported_mapped_object_type_private_name: u32 = 4103;
     pub const readonly_type_to_mutable_type: u32 = 4104;
     pub const private_or_protected_member_on_type_parameter: u32 = 4105;
@@ -3808,8 +3808,8 @@ pub const StrictFlags = struct {
     /// symbol-accessibility diagnostics ÃÂ¢ÃÂÃÂ notably the "private name in
     /// heritage clause" family (TS4019/TS4020/TS4022): an exported
     /// class/interface whose `extends`/`implements` clause names a
-    /// non-exported module-local type that cannot appear in the
-    /// emitted `.d.ts`.
+    /// value that cannot appear in the emitted `.d.ts` (see
+    /// `referenceHasPrivateName`).
     declaration: bool = false,
     /// `resolveJsonModule`. When true, `import data from "./x.json"`
     /// resolves and the default import takes the parsed JSON's shape
@@ -11848,7 +11848,6 @@ pub const Checker = struct {
                 }
                 try self.checkNamedExportLocals(node, ex);
                 try self.checkDefaultExportIdentifierUseBeforeDeclaration(node, ex);
-                try self.checkDefaultExportExpressionPrivateName(node, ex);
                 try self.checkIsolatedDeclarationsExport(node, ex);
                 if (ex.decl != hir_mod.none_node_id) {
                     try self.checkStatement(ex.decl);
@@ -44945,6 +44944,71 @@ pub const Checker = struct {
         return found_private;
     }
 
+    /// True when declaration emit cannot name the value `ref` refers to:
+    /// a `typeof x` query or a heritage expression whose `x` is a `var`
+    /// hoisted out of a nested block. A non-exported declaration written
+    /// directly in the module or namespace body is nameable, because
+    /// declaration emit writes that declaration out too. Mirrors
+    /// upstream `hasVisibleDeclarations`.
+    fn referenceHasPrivateName(self: *Checker, ref: NodeId) bool {
+        if (ref == hir_mod.none_node_id) return false;
+        const name = switch (self.hir.kindOf(ref)) {
+            .typeof_type => self.typeofOperandRootName(ref) orelse return false,
+            .identifier => hir_mod.identifierOf(self.hir, ref).name,
+            else => return false,
+        };
+        var cur = self.hir.parentOf(ref);
+        while (cur != hir_mod.none_node_id) : (cur = self.hir.parentOf(cur)) {
+            const stmts = switch (self.hir.kindOf(cur)) {
+                .namespace_decl => hir_mod.namespaceBody(self.hir, cur),
+                .block_stmt => hir_mod.blockStmts(self.hir, cur),
+                // Declaration emit prints the inferred type of an exported
+                // class, function or arrow *expression*, so its
+                // annotations are not quoted.
+                .class_expr => return false,
+                .fn_decl, .fn_expr, .arrow_fn => {
+                    if (self.functionParametersDeclareName(cur, name)) return false;
+                    const parent = self.hir.parentOf(cur);
+                    if (self.hir.kindOf(cur) != .fn_decl and parent != hir_mod.none_node_id and
+                        self.hir.kindOf(parent) == .export_decl) return false;
+                    continue;
+                },
+                .fn_type, .constructor_type => {
+                    const ft = hir_mod.fnTypeOf(self.hir, cur);
+                    for (self.hir.childSlice(ft.params_start, ft.params_len)) |param| {
+                        if (self.parameterBareName(param) == name) return false;
+                    }
+                    continue;
+                },
+                else => continue,
+            };
+            var bound_here = false;
+            for (stmts) |raw| {
+                const decl = self.unwrapExportDecl(raw);
+                if (self.hir.kindOf(decl) != .var_decl and self.bodyHasVarDeclarationNamed(decl, name)) return true;
+                if (self.statementBindsNameLocally(raw, name)) bound_here = true;
+            }
+            if (bound_here) return false;
+        }
+        return false;
+    }
+
+    /// `x` for a `typeof x` or `typeof x.y` type node.
+    fn typeofOperandRootName(self: *Checker, node: NodeId) ?hir_mod.StringId {
+        const operand = hir_mod.typeofTypeOf(self.hir, node).operand;
+        if (operand == hir_mod.none_node_id or self.hir.kindOf(operand) != .identifier) return null;
+        const name = hir_mod.identifierOf(self.hir, operand).name;
+        const raw = self.string_interner.get(name);
+        const dot = std.mem.indexOfScalar(u8, raw, '.') orelse return name;
+        return self.string_interner.lookup(raw[0..dot]);
+    }
+
+    /// Report at the private name itself: the operand of a `typeof` query.
+    fn reportPrivateName(self: *Checker, ref: NodeId, code: u32, msg: []const u8) CheckError!void {
+        const anchor = if (self.hir.kindOf(ref) == .typeof_type) hir_mod.typeofTypeOf(self.hir, ref).operand else ref;
+        try self.report(anchor, code, msg);
+    }
+
     /// Declaration-emit binding-origin classification for a bare type
     /// name referenced from an exported declaration. This is the
     /// additive analysis primitive the `from external module` /
@@ -45075,81 +45139,23 @@ pub const Checker = struct {
         }
     }
 
-    /// Declaration-emit symbol-accessibility check for heritage clauses
-    /// (TS4019 / TS4020 / TS4022). When `declaration` emit is enabled and
-    /// `decl` (an exported class or interface) has an `extends` /
-    /// `implements` clause that names a non-exported module-local type,
-    /// the name cannot appear in the generated `.d.ts`, so we report the
-    /// "has or is using private name" diagnostic anchored at the heritage
-    /// type reference. Restricted to bare (unqualified) heritage names in
-    /// the same module body ÃÂ¢ÃÂÃÂ the clearly-correct subset; qualified
-    /// namespace-member references are intentionally left to the broader
-    /// accessibility analysis.
-    fn checkHeritagePrivateNames(
-        self: *Checker,
-        decl: NodeId,
-        owner_name: ?hir_mod.StringId,
-        is_class: bool,
-    ) CheckError!void {
+    /// TS4020 / TS4021 — an exported class whose `extends` clause names a
+    /// value the generated `.d.ts` cannot name. `implements` clauses and
+    /// interface `extends` clauses name types, which are always nameable.
+    /// `owner_name` is null for a default-exported anonymous class.
+    fn checkHeritagePrivateNames(self: *Checker, decl: NodeId, owner_name: ?hir_mod.StringId) CheckError!void {
         if (!self.strict_flags.declaration) return;
         if (!self.declarationNodeIsExported(decl)) return;
-        // `owner_name` is null for a default-exported anonymous class
-        // (`export default class extends Private {}`). That case is still
-        // diagnosable via the no-owner TS4021 form below; only the
-        // owner-interpolating variants (TS4019/4020/4022) require a name.
-        const stmts = self.enclosingModuleStatements(decl) orelse return;
-
-        const HeritageEntry = struct { ref: NodeId, is_implements: bool };
-        var entries: [16]HeritageEntry = undefined;
-        var n: usize = 0;
-        if (is_class) {
-            const c = hir_mod.classOf(self.hir, decl);
-            if (c.extends != hir_mod.none_node_id and n < entries.len) {
-                entries[n] = .{ .ref = c.extends, .is_implements = false };
-                n += 1;
-            }
-            for (self.hir.childSlice(c.implements_start, c.implements_len)) |impl| {
-                if (n >= entries.len) break;
-                entries[n] = .{ .ref = impl, .is_implements = true };
-                n += 1;
-            }
+        const ref = hir_mod.classOf(self.hir, decl).extends;
+        if (!self.referenceHasPrivateName(ref)) return;
+        const private_str = self.string_interner.get(self.heritageBareName(ref) orelse return);
+        const alloc = self.diag_arena.allocator();
+        if (owner_name) |owner| {
+            const msg = try std.fmt.allocPrint(alloc, "'extends' clause of exported class '{s}' has or is using private name '{s}'.", .{ self.string_interner.get(owner), private_str });
+            try self.report(ref, TsCodes.extends_clause_class_private_name, msg);
         } else {
-            for (hir_mod.interfaceExtends(self.hir, decl)) |ext| {
-                if (n >= entries.len) break;
-                entries[n] = .{ .ref = ext, .is_implements = false };
-                n += 1;
-            }
-        }
-
-        for (entries[0..n]) |entry| {
-            const root = self.heritageBareName(entry.ref) orelse continue;
-            if (!self.nameIsModuleLocalPrivate(stmts, root)) continue;
-            const private_str = self.string_interner.get(root);
-            const alloc = self.diag_arena.allocator();
-            // TS4021 — the only heritage diagnostic with no owner-name
-            // slot: a default-exported anonymous class whose `extends`
-            // clause names a private type. (`implements` on an anonymous
-            // class still uses the owner-interpolating TS4019 upstream, so
-            // it falls through to the named path and is skipped when the
-            // owner is absent.)
-            if (is_class and !entry.is_implements and owner_name == null) {
-                const msg = try std.fmt.allocPrint(alloc, "'extends' clause of exported class has or is using private name '{s}'.", .{private_str});
-                try self.report(entry.ref, TsCodes.extends_clause_class_private_name_no_owner, msg);
-                continue;
-            }
-            const owner = owner_name orelse continue;
-            const owner_str = self.string_interner.get(owner);
-            const args = .{ owner_str, private_str };
-            if (!is_class) {
-                const msg = try std.fmt.allocPrint(alloc, "'extends' clause of exported interface '{s}' has or is using private name '{s}'.", args);
-                try self.report(entry.ref, TsCodes.extends_clause_interface_private_name, msg);
-            } else if (entry.is_implements) {
-                const msg = try std.fmt.allocPrint(alloc, "Implements clause of exported class '{s}' has or is using private name '{s}'.", args);
-                try self.report(entry.ref, TsCodes.implements_clause_private_name, msg);
-            } else {
-                const msg = try std.fmt.allocPrint(alloc, "'extends' clause of exported class '{s}' has or is using private name '{s}'.", args);
-                try self.report(entry.ref, TsCodes.extends_clause_class_private_name, msg);
-            }
+            const msg = try std.fmt.allocPrint(alloc, "'extends' clause of exported class has or is using private name '{s}'.", .{private_str});
+            try self.report(ref, TsCodes.extends_clause_class_private_name_no_owner, msg);
         }
     }
 
@@ -45175,8 +45181,13 @@ pub const Checker = struct {
     /// structural type, or any compound form returns `null` — those are
     /// intentionally left to the broader symbol-accessibility analysis
     /// rather than guessed at here. Mirrors `heritageBareName`.
+    /// A `typeof` query yields its operand only when declaration emit
+    /// cannot name it; every other value reference stays writable.
     fn annotationBareName(self: *Checker, ann: NodeId) ?hir_mod.StringId {
         if (ann == hir_mod.none_node_id) return null;
+        if (self.hir.kindOf(ann) == .typeof_type) {
+            return if (self.referenceHasPrivateName(ann)) self.typeofOperandRootName(ann) else null;
+        }
         return self.heritageBareName(ann);
     }
 
@@ -45193,7 +45204,7 @@ pub const Checker = struct {
 
     /// TS4025 — declaration-emit symbol accessibility for an exported
     /// `var`/`let`/`const` whose explicit type annotation names a
-    /// non-exported module-local type. When `--declaration` emit is on
+    /// private name (see `referenceHasPrivateName`). When `--declaration` emit is on
     /// the annotated type appears in the generated `.d.ts`, so a private
     /// name there cannot be written. Anchored at the annotation.
     /// Restricted to the same-module bare-name subset, mirroring the
@@ -45203,18 +45214,18 @@ pub const Checker = struct {
         if (!self.declarationNodeIsExported(node)) return;
         const v = hir_mod.varDeclOf(self.hir, node);
         const stmts = self.enclosingModuleStatements(node) orelse return;
-        try self.checkInferExtendsPrivateNamesInTypeNode(v.type_annotation, stmts);
+        try self.checkInferExtendsPrivateNamesInTypeNode(v.type_annotation);
         const root = self.annotationBareName(v.type_annotation) orelse return;
         const owner = self.declarationName(node) orelse return;
         const owner_str = self.string_interner.get(owner);
         const private_str = self.string_interner.get(root);
-        if (self.nameIsModuleLocalPrivate(stmts, root)) {
+        if (self.referenceHasPrivateName(v.type_annotation)) {
             const msg = try std.fmt.allocPrint(
                 self.diag_arena.allocator(),
                 "Exported variable '{s}' has or is using private name '{s}'.",
                 .{ owner_str, private_str },
             );
-            try self.report(v.type_annotation, TsCodes.exported_variable_private_name, msg);
+            try self.reportPrivateName(v.type_annotation, TsCodes.exported_variable_private_name, msg);
         } else if (self.crossModulePrivateNameInfo(stmts, root)) |cross| switch (cross) {
             .private_module => |module_name| {
                 const msg = try std.fmt.allocPrint(
@@ -45233,83 +45244,6 @@ pub const Checker = struct {
                 try self.report(v.type_annotation, TsCodes.exported_variable_cannot_be_named, msg);
             },
         };
-    }
-
-    /// TS4082 — declaration-emit symbol accessibility for
-    /// `export default <expr>`. The declaration transformer lowers a
-    /// non-identifier default export expression into a synthetic
-    /// `const _default: T; export default _default;`, so written type
-    /// surfaces inside the expression must be nameable from the emitted
-    /// `.d.ts`. Restricted to the same-module bare-name subset, matching
-    /// the other TS4xxx privacy helpers above.
-    fn checkDefaultExportExpressionPrivateName(self: *Checker, export_node: NodeId, ex: hir_mod.ExportPayload) CheckError!void {
-        if (!self.strict_flags.declaration) return;
-        if (!ex.is_default or ex.decl == hir_mod.none_node_id) return;
-
-        switch (self.hir.kindOf(ex.decl)) {
-            .identifier,
-            .fn_decl,
-            .fn_expr,
-            .class_decl,
-            .class_expr,
-            .interface_decl,
-            .enum_decl,
-            .type_alias_decl,
-            .var_decl,
-            .let_decl,
-            .const_decl,
-            => return,
-            else => {},
-        }
-
-        const stmts = self.enclosingModuleStatements(export_node) orelse return;
-        const hit = self.defaultExportExpressionPrivateName(ex.decl, stmts) orelse return;
-        const private_str = self.string_interner.get(hit.name);
-        const msg = try std.fmt.allocPrint(
-            self.diag_arena.allocator(),
-            "Default export of the module has or is using private name '{s}'.",
-            .{private_str},
-        );
-        try self.report(hit.node, TsCodes.default_export_private_name, msg);
-    }
-
-    const DefaultExportPrivateNameHit = struct {
-        node: NodeId,
-        name: hir_mod.StringId,
-    };
-
-    fn defaultExportExpressionPrivateName(
-        self: *Checker,
-        expr: NodeId,
-        stmts: []const NodeId,
-    ) ?DefaultExportPrivateNameHit {
-        if (expr == hir_mod.none_node_id) return null;
-        switch (self.hir.kindOf(expr)) {
-            .as_expr, .type_assertion, .satisfies_expr => {
-                const a = hir_mod.asExpressionOf(self.hir, expr);
-                if (self.annotationBareName(a.type_node)) |root| {
-                    if (self.nameIsModuleLocalPrivate(stmts, root)) {
-                        return .{ .node = a.type_node, .name = root };
-                    }
-                }
-                return self.defaultExportExpressionPrivateName(a.expr, stmts);
-            },
-            .non_null_expr => {
-                const a = hir_mod.asExpressionOf(self.hir, expr);
-                return self.defaultExportExpressionPrivateName(a.expr, stmts);
-            },
-            .call_expr => {
-                const call = hir_mod.callOf(self.hir, expr);
-                if (call.callee == hir_mod.none_node_id or self.hir.kindOf(call.callee) != .identifier) return null;
-                const callee_name = hir_mod.identifierOf(self.hir, call.callee).name;
-                const fn_node = self.localFunctionDeclarationInStatements(stmts, callee_name) orelse return null;
-                const f = hir_mod.fnDeclOf(self.hir, fn_node);
-                const root = self.annotationBareName(f.return_type) orelse return null;
-                if (!self.nameIsModuleLocalPrivate(stmts, root)) return null;
-                return .{ .node = f.return_type, .name = root };
-            },
-            else => return null,
-        }
     }
 
     /// TS4094 — `export const C = class { private x }` has an inferred
@@ -45466,9 +45400,8 @@ pub const Checker = struct {
 
     /// TS4081 / TS4083 — declaration-emit symbol accessibility for an
     /// exported `type` alias. TS4083 fires when a type-parameter
-    /// constraint / default names a non-exported module-local type;
-    /// TS4081 fires when the aliased type itself is a bare reference to
-    /// such a type. Both leak a private name into the generated `.d.ts`.
+    /// constraint / default is a `typeof` private name (see
+    /// `referenceHasPrivateName`); TS4081 fires when the aliased type is. Both leak a private name into the generated `.d.ts`.
     /// Restricted to the same-module bare-name subset. Mirrors upstream
     /// `privacyTypeParameterOfTypeAlias` / `privacyTypeAlias`.
     fn checkExportedTypeAliasPrivateNames(self: *Checker, node: NodeId) CheckError!void {
@@ -45484,9 +45417,9 @@ pub const Checker = struct {
             if (self.hir.kindOf(tp) != .type_parameter) continue;
             const tpp = hir_mod.typeParameterOf(self.hir, tp);
             inline for (.{ tpp.constraint, tpp.default }) |ann| {
-                try self.checkInferExtendsPrivateNamesInTypeNode(ann, stmts);
+                try self.checkInferExtendsPrivateNamesInTypeNode(ann);
                 if (self.annotationBareName(ann)) |root| {
-                    if (self.nameIsModuleLocalPrivate(stmts, root)) {
+                    if (self.referenceHasPrivateName(ann)) {
                         const tp_str = self.string_interner.get(tpp.name);
                         const private_str = self.string_interner.get(root);
                         const msg = try std.fmt.allocPrint(
@@ -45494,22 +45427,22 @@ pub const Checker = struct {
                             "Type parameter '{s}' of exported type alias has or is using private name '{s}'.",
                             .{ tp_str, private_str },
                         );
-                        try self.report(ann, TsCodes.type_parameter_of_exported_type_alias_private_name, msg);
+                        try self.reportPrivateName(ann, TsCodes.type_parameter_of_exported_type_alias_private_name, msg);
                     }
                 }
             }
         }
 
-        try self.checkInferExtendsPrivateNamesInTypeNode(ta.aliased, stmts);
+        try self.checkInferExtendsPrivateNamesInTypeNode(ta.aliased);
         if (self.annotationBareName(ta.aliased)) |root| {
             const private_str = self.string_interner.get(root);
-            if (self.nameIsModuleLocalPrivate(stmts, root)) {
+            if (self.referenceHasPrivateName(ta.aliased)) {
                 const msg = try std.fmt.allocPrint(
                     alloc,
                     "Exported type alias '{s}' has or is using private name '{s}'.",
                     .{ owner_str, private_str },
                 );
-                try self.report(ta.aliased, TsCodes.exported_type_alias_private_name, msg);
+                try self.reportPrivateName(ta.aliased, TsCodes.exported_type_alias_private_name, msg);
             } else if (self.crossModulePrivateNameInfo(stmts, root)) |cross| switch (cross) {
                 // TS4084 — the aliased type comes from a private module.
                 // The module render name carries its own quotes, so the
@@ -45529,7 +45462,7 @@ pub const Checker = struct {
         }
 
         // TS4103 — `export type M = { [K in Priv]: V }` where the mapped
-        // type's constraint (`Priv`) is a non-exported module-local name.
+        // type's constraint (`Priv`) is a private name (see `referenceHasPrivateName`).
         // The bare-name body check above skips it because a mapped type
         // isn't a plain type reference. Mirrors tsc's
         // `getTypeParameterConstraintVisibilityDiagnosticMessage`
@@ -45537,7 +45470,7 @@ pub const Checker = struct {
         if (self.hir.kindOf(ta.aliased) == .mapped_type) {
             const mt = hir_mod.mappedTypeOf(self.hir, ta.aliased);
             if (self.annotationBareName(mt.constraint)) |root| {
-                if (self.nameIsModuleLocalPrivate(stmts, root)) {
+                if (self.referenceHasPrivateName(mt.constraint)) {
                     const k_name = blk: {
                         if (mt.type_param != hir_mod.none_node_id and
                             self.hir.kindOf(mt.type_param) == .type_parameter)
@@ -45550,7 +45483,7 @@ pub const Checker = struct {
                         "Type parameter '{s}' of exported mapped object type is using private name '{s}'.",
                         .{ k_name, private_str },
                     );
-                    try self.report(mt.constraint, TsCodes.type_parameter_of_exported_mapped_object_type_private_name, msg);
+                    try self.reportPrivateName(mt.constraint, TsCodes.type_parameter_of_exported_mapped_object_type_private_name, msg);
                 }
             }
         }
@@ -45559,8 +45492,8 @@ pub const Checker = struct {
     /// TS4002 / TS4016 / TS4083 — declaration-emit symbol accessibility
     /// for the type parameters of an exported class (`.class`), function
     /// (`.function`) or type alias (`.type_alias`). A type parameter
-    /// whose `extends` constraint or default names a non-exported
-    /// module-local type leaks that private name into the generated
+    /// whose `extends` constraint or default names a `typeof` private
+    /// name (see `referenceHasPrivateName`) leaks it into the generated
     /// `.d.ts` signature. Anchored at the offending constraint / default
     /// reference. Restricted to the same-module bare-name subset.
     const ExportedTypeParamOwner = enum { class, interface, function };
@@ -45574,7 +45507,6 @@ pub const Checker = struct {
         if (!self.strict_flags.declaration) return;
         if (type_params.len == 0) return;
         if (!self.declarationNodeIsExported(decl)) return;
-        const stmts = self.enclosingModuleStatements(decl) orelse return;
         const code = switch (owner) {
             .class => TsCodes.type_parameter_of_exported_class_private_name,
             .interface => TsCodes.type_parameter_of_exported_interface_private_name,
@@ -45589,9 +45521,9 @@ pub const Checker = struct {
             if (self.hir.kindOf(tp) != .type_parameter) continue;
             const tpp = hir_mod.typeParameterOf(self.hir, tp);
             inline for (.{ tpp.constraint, tpp.default }) |ann| {
-                try self.checkInferExtendsPrivateNamesInTypeNode(ann, stmts);
+                try self.checkInferExtendsPrivateNamesInTypeNode(ann);
                 if (self.annotationBareName(ann)) |root| {
-                    if (self.nameIsModuleLocalPrivate(stmts, root)) {
+                    if (self.referenceHasPrivateName(ann)) {
                         const tp_str = self.string_interner.get(tpp.name);
                         const private_str = self.string_interner.get(root);
                         const msg = try std.fmt.allocPrint(
@@ -45599,7 +45531,7 @@ pub const Checker = struct {
                             "Type parameter '{s}' of exported {s} has or is using private name '{s}'.",
                             .{ tp_str, owner_kind, private_str },
                         );
-                        try self.report(ann, code, msg);
+                        try self.reportPrivateName(ann, code, msg);
                     }
                 }
             }
@@ -45608,7 +45540,7 @@ pub const Checker = struct {
 
     /// TS4010 / TS4012 / TS4014 — a type-parameter constraint or default
     /// on a method of an exported class/interface that names a
-    /// non-exported module-local type. Upstream notes type-parameter
+    /// private name (see `referenceHasPrivateName`). Upstream notes type-parameter
     /// constraints are always user-written and therefore nameable, so
     /// only the private-name variant fires here (there is no
     /// "from module" / "cannot be named" cross-module form for these).
@@ -45618,7 +45550,6 @@ pub const Checker = struct {
     fn checkMethodTypeParamPrivateNames(
         self: *Checker,
         type_params: []const NodeId,
-        stmts: []const NodeId,
         code: u32,
         phrase: []const u8,
     ) CheckError!void {
@@ -45626,9 +45557,9 @@ pub const Checker = struct {
             if (self.hir.kindOf(tp) != .type_parameter) continue;
             const tpp = hir_mod.typeParameterOf(self.hir, tp);
             inline for (.{ tpp.constraint, tpp.default }) |ann| {
-                try self.checkInferExtendsPrivateNamesInTypeNode(ann, stmts);
+                try self.checkInferExtendsPrivateNamesInTypeNode(ann);
                 if (self.annotationBareName(ann)) |root| {
-                    if (self.nameIsModuleLocalPrivate(stmts, root)) {
+                    if (self.referenceHasPrivateName(ann)) {
                         const tp_str = self.string_interner.get(tpp.name);
                         const private_str = self.string_interner.get(root);
                         const msg = try std.fmt.allocPrint(
@@ -45636,7 +45567,7 @@ pub const Checker = struct {
                             "Type parameter '{s}' of {s} has or is using private name '{s}'.",
                             .{ tp_str, phrase, private_str },
                         );
-                        try self.report(ann, code, msg);
+                        try self.reportPrivateName(ann, code, msg);
                     }
                 }
             }
@@ -45644,16 +45575,16 @@ pub const Checker = struct {
     }
 
     /// TS4085 — an `infer U extends Private` clause inside an exported
-    /// declaration's written type surface references a non-exported
-    /// module-local type. Mirrors the declaration transform's
+    /// declaration's written type surface references a `typeof` private
+    /// name (see `referenceHasPrivateName`). Mirrors the declaration transform's
     /// `InferType` branch of `getTypeParameterConstraintVisibility...`.
-    fn checkInferExtendsPrivateNamesInTypeNode(self: *Checker, node: NodeId, stmts: []const NodeId) CheckError!void {
+    fn checkInferExtendsPrivateNamesInTypeNode(self: *Checker, node: NodeId) CheckError!void {
         if (node == hir_mod.none_node_id) return;
         switch (self.hir.kindOf(node)) {
             .infer_type => {
                 const ip = hir_mod.inferTypeOf(self.hir, node);
                 if (self.annotationBareName(ip.constraint)) |root| {
-                    if (self.nameIsModuleLocalPrivate(stmts, root)) {
+                    if (self.referenceHasPrivateName(ip.constraint)) {
                         const infer_str = self.string_interner.get(ip.name);
                         const private_str = self.string_interner.get(root);
                         const msg = try std.fmt.allocPrint(
@@ -45661,76 +45592,76 @@ pub const Checker = struct {
                             "Extends clause for inferred type '{s}' has or is using private name '{s}'.",
                             .{ infer_str, private_str },
                         );
-                        try self.report(ip.constraint, TsCodes.infer_extends_clause_private_name, msg);
+                        try self.reportPrivateName(ip.constraint, TsCodes.infer_extends_clause_private_name, msg);
                     }
                 }
-                try self.checkInferExtendsPrivateNamesInTypeNode(ip.constraint, stmts);
+                try self.checkInferExtendsPrivateNamesInTypeNode(ip.constraint);
             },
             .type_ref => for (hir_mod.typeRefArgs(self.hir, node)) |arg| {
-                try self.checkInferExtendsPrivateNamesInTypeNode(arg, stmts);
+                try self.checkInferExtendsPrivateNamesInTypeNode(arg);
             },
-            .array_type => try self.checkInferExtendsPrivateNamesInTypeNode(hir_mod.arrayTypeOf(self.hir, node).element, stmts),
-            .readonly_type => try self.checkInferExtendsPrivateNamesInTypeNode(hir_mod.readonlyTypeOf(self.hir, node).operand, stmts),
-            .optional_type => try self.checkInferExtendsPrivateNamesInTypeNode(hir_mod.optionalTypeOf(self.hir, node).operand, stmts),
+            .array_type => try self.checkInferExtendsPrivateNamesInTypeNode(hir_mod.arrayTypeOf(self.hir, node).element),
+            .readonly_type => try self.checkInferExtendsPrivateNamesInTypeNode(hir_mod.readonlyTypeOf(self.hir, node).operand),
+            .optional_type => try self.checkInferExtendsPrivateNamesInTypeNode(hir_mod.optionalTypeOf(self.hir, node).operand),
             .union_type => for (hir_mod.unionTypeMembers(self.hir, node)) |member| {
-                try self.checkInferExtendsPrivateNamesInTypeNode(member, stmts);
+                try self.checkInferExtendsPrivateNamesInTypeNode(member);
             },
             .intersection_type => for (hir_mod.intersectionTypeMembers(self.hir, node)) |member| {
-                try self.checkInferExtendsPrivateNamesInTypeNode(member, stmts);
+                try self.checkInferExtendsPrivateNamesInTypeNode(member);
             },
             .tuple_type => for (hir_mod.tupleTypeElements(self.hir, node)) |elem| {
-                try self.checkInferExtendsPrivateNamesInTypeNode(elem, stmts);
+                try self.checkInferExtendsPrivateNamesInTypeNode(elem);
             },
-            .rest_type => try self.checkInferExtendsPrivateNamesInTypeNode(hir_mod.restTypeOf(self.hir, node).operand, stmts),
-            .keyof_type => try self.checkInferExtendsPrivateNamesInTypeNode(hir_mod.keyofTypeOf(self.hir, node).operand, stmts),
+            .rest_type => try self.checkInferExtendsPrivateNamesInTypeNode(hir_mod.restTypeOf(self.hir, node).operand),
+            .keyof_type => try self.checkInferExtendsPrivateNamesInTypeNode(hir_mod.keyofTypeOf(self.hir, node).operand),
             .indexed_access_type => {
                 const idx = hir_mod.indexedAccessTypeOf(self.hir, node);
-                try self.checkInferExtendsPrivateNamesInTypeNode(idx.object, stmts);
-                try self.checkInferExtendsPrivateNamesInTypeNode(idx.index, stmts);
+                try self.checkInferExtendsPrivateNamesInTypeNode(idx.object);
+                try self.checkInferExtendsPrivateNamesInTypeNode(idx.index);
             },
             .fn_type, .constructor_type => {
                 const fn_t = hir_mod.fnTypeOf(self.hir, node);
                 for (self.hir.childSlice(fn_t.type_params_start, fn_t.type_params_len)) |tp| {
-                    try self.checkInferExtendsPrivateNamesInTypeNode(tp, stmts);
+                    try self.checkInferExtendsPrivateNamesInTypeNode(tp);
                 }
                 for (self.hir.childSlice(fn_t.params_start, fn_t.params_len)) |param| {
                     if (self.hir.kindOf(param) != .parameter) continue;
-                    try self.checkInferExtendsPrivateNamesInTypeNode(hir_mod.parameterOf(self.hir, param).type_annotation, stmts);
+                    try self.checkInferExtendsPrivateNamesInTypeNode(hir_mod.parameterOf(self.hir, param).type_annotation);
                 }
-                try self.checkInferExtendsPrivateNamesInTypeNode(fn_t.return_type, stmts);
+                try self.checkInferExtendsPrivateNamesInTypeNode(fn_t.return_type);
             },
             .object_type => for (hir_mod.objectTypeMembers(self.hir, node)) |member| {
                 switch (self.hir.kindOf(member)) {
-                    .object_property => try self.checkInferExtendsPrivateNamesInTypeNode(hir_mod.objectPropertyOf(self.hir, member).type_annotation, stmts),
+                    .object_property => try self.checkInferExtendsPrivateNamesInTypeNode(hir_mod.objectPropertyOf(self.hir, member).type_annotation),
                     .index_signature => {
                         const sig = hir_mod.indexSignatureOf(self.hir, member);
-                        try self.checkInferExtendsPrivateNamesInTypeNode(sig.key_type, stmts);
-                        try self.checkInferExtendsPrivateNamesInTypeNode(sig.value_type, stmts);
+                        try self.checkInferExtendsPrivateNamesInTypeNode(sig.key_type);
+                        try self.checkInferExtendsPrivateNamesInTypeNode(sig.value_type);
                     },
                     else => {},
                 }
             },
             .conditional_type => {
                 const c = hir_mod.conditionalTypeOf(self.hir, node);
-                try self.checkInferExtendsPrivateNamesInTypeNode(c.check, stmts);
-                try self.checkInferExtendsPrivateNamesInTypeNode(c.extends, stmts);
-                try self.checkInferExtendsPrivateNamesInTypeNode(c.true_branch, stmts);
-                try self.checkInferExtendsPrivateNamesInTypeNode(c.false_branch, stmts);
+                try self.checkInferExtendsPrivateNamesInTypeNode(c.check);
+                try self.checkInferExtendsPrivateNamesInTypeNode(c.extends);
+                try self.checkInferExtendsPrivateNamesInTypeNode(c.true_branch);
+                try self.checkInferExtendsPrivateNamesInTypeNode(c.false_branch);
             },
-            .type_predicate_type => try self.checkInferExtendsPrivateNamesInTypeNode(hir_mod.typePredicateOf(self.hir, node).target_type, stmts),
+            .type_predicate_type => try self.checkInferExtendsPrivateNamesInTypeNode(hir_mod.typePredicateOf(self.hir, node).target_type),
             .template_literal_type => for (hir_mod.templateLiteralTypeTypes(self.hir, node)) |part| {
-                try self.checkInferExtendsPrivateNamesInTypeNode(part, stmts);
+                try self.checkInferExtendsPrivateNamesInTypeNode(part);
             },
             .mapped_type => {
                 const m = hir_mod.mappedTypeOf(self.hir, node);
-                try self.checkInferExtendsPrivateNamesInTypeNode(m.constraint, stmts);
-                try self.checkInferExtendsPrivateNamesInTypeNode(m.value, stmts);
-                try self.checkInferExtendsPrivateNamesInTypeNode(m.remap, stmts);
+                try self.checkInferExtendsPrivateNamesInTypeNode(m.constraint);
+                try self.checkInferExtendsPrivateNamesInTypeNode(m.value);
+                try self.checkInferExtendsPrivateNamesInTypeNode(m.remap);
             },
             .type_parameter => {
                 const tp = hir_mod.typeParameterOf(self.hir, node);
-                try self.checkInferExtendsPrivateNamesInTypeNode(tp.constraint, stmts);
-                try self.checkInferExtendsPrivateNamesInTypeNode(tp.default, stmts);
+                try self.checkInferExtendsPrivateNamesInTypeNode(tp.constraint);
+                try self.checkInferExtendsPrivateNamesInTypeNode(tp.default);
             },
             else => {},
         }
@@ -45738,8 +45669,8 @@ pub const Checker = struct {
 
     /// TS4060 / TS4078 — declaration-emit symbol accessibility for an
     /// exported function's signature. TS4060 fires when the explicit
-    /// return-type annotation is a bare reference to a non-exported
-    /// module-local type; TS4078 fires for each parameter whose
+    /// return-type annotation is a `typeof` private
+    /// name (see `referenceHasPrivateName`); TS4078 fires for each parameter whose
     /// annotation is. Both leak a private name into the generated
     /// `.d.ts`. Restricted to the same-module bare-name subset. Mirrors
     /// upstream `privacyFunctionReturnTypeDeclFile` /
@@ -45751,16 +45682,16 @@ pub const Checker = struct {
         const f = hir_mod.fnDeclOf(self.hir, node);
         const alloc = self.diag_arena.allocator();
 
-        try self.checkInferExtendsPrivateNamesInTypeNode(f.return_type, stmts);
+        try self.checkInferExtendsPrivateNamesInTypeNode(f.return_type);
         if (self.annotationBareName(f.return_type)) |root| {
             const private_str = self.string_interner.get(root);
-            if (self.nameIsModuleLocalPrivate(stmts, root)) {
+            if (self.referenceHasPrivateName(f.return_type)) {
                 const msg = try std.fmt.allocPrint(
                     alloc,
                     "Return type of exported function has or is using private name '{s}'.",
                     .{private_str},
                 );
-                try self.report(f.return_type, TsCodes.exported_function_return_private_name, msg);
+                try self.reportPrivateName(f.return_type, TsCodes.exported_function_return_private_name, msg);
             } else if (self.crossModulePrivateNameInfo(stmts, root)) |cross| switch (cross) {
                 .private_module => |module_name| {
                     const msg = try std.fmt.allocPrint(
@@ -45784,18 +45715,18 @@ pub const Checker = struct {
         for (hir_mod.fnParams(self.hir, node)) |param| {
             if (self.hir.kindOf(param) != .parameter) continue;
             const p = hir_mod.parameterOf(self.hir, param);
-            try self.checkInferExtendsPrivateNamesInTypeNode(p.type_annotation, stmts);
+            try self.checkInferExtendsPrivateNamesInTypeNode(p.type_annotation);
             const root = self.annotationBareName(p.type_annotation) orelse continue;
             const param_name = self.parameterBareName(param) orelse continue;
             const param_str = self.string_interner.get(param_name);
             const private_str = self.string_interner.get(root);
-            if (self.nameIsModuleLocalPrivate(stmts, root)) {
+            if (self.referenceHasPrivateName(p.type_annotation)) {
                 const msg = try std.fmt.allocPrint(
                     alloc,
                     "Parameter '{s}' of exported function has or is using private name '{s}'.",
                     .{ param_str, private_str },
                 );
-                try self.report(p.type_annotation, TsCodes.exported_function_param_private_name, msg);
+                try self.reportPrivateName(p.type_annotation, TsCodes.exported_function_param_private_name, msg);
             } else if (self.crossModulePrivateNameInfo(stmts, root)) |cross| switch (cross) {
                 .private_module => |module_name| {
                     const msg = try std.fmt.allocPrint(
@@ -45819,7 +45750,7 @@ pub const Checker = struct {
 
     /// TS4031 / TS4028 — declaration-emit symbol accessibility for the
     /// public data fields of an exported class. A public instance field
-    /// whose annotation names a non-exported module-local type emits
+    /// whose annotation names a `typeof` private name (see `referenceHasPrivateName`) emits
     /// TS4031; a public *static* field emits TS4028. Both appear verbatim
     /// in the generated `.d.ts`, so a private name there cannot be
     /// written. `private`/`protected` members are exempt — tsc elides
@@ -45849,25 +45780,7 @@ pub const Checker = struct {
                             const method_name = (try self.classMemberNameFromPropertyKey(op.key, true)) orelse root;
                             const method_str = self.string_interner.get(method_name);
                             const private_str = self.string_interner.get(root);
-                            if (self.nameIsModuleLocalPrivate(stmts, root)) {
-                                const code = if (op.is_static)
-                                    TsCodes.public_static_method_name_private_name
-                                else
-                                    TsCodes.public_method_name_private_name;
-                                const msg = if (op.is_static)
-                                    try std.fmt.allocPrint(
-                                        alloc,
-                                        "Public static method '{s}' of exported class has or is using private name '{s}'.",
-                                        .{ method_str, private_str },
-                                    )
-                                else
-                                    try std.fmt.allocPrint(
-                                        alloc,
-                                        "Public method '{s}' of exported class has or is using private name '{s}'.",
-                                        .{ method_str, private_str },
-                                    );
-                                try self.report(op.key, code, msg);
-                            } else if (self.crossModulePrivateNameInfo(stmts, root)) |cross| {
+                            if (self.crossModulePrivateNameInfo(stmts, root)) |cross| {
                                 switch (cross) {
                                     .private_module => |module_name| {
                                         const code = if (op.is_static)
@@ -45914,9 +45827,9 @@ pub const Checker = struct {
                         continue;
                     }
                     if (op.visibility != .public) continue;
-                    try self.checkInferExtendsPrivateNamesInTypeNode(op.type_annotation, stmts);
+                    try self.checkInferExtendsPrivateNamesInTypeNode(op.type_annotation);
                     const root = self.annotationBareName(op.type_annotation) orelse continue;
-                    const is_local = self.nameIsModuleLocalPrivate(stmts, root);
+                    const is_local = self.referenceHasPrivateName(op.type_annotation);
                     const cross_module: ?CrossModulePrivacy = if (is_local) null else self.crossModulePrivateNameInfo(stmts, root);
                     if (!is_local and cross_module == null) continue;
                     const member_name = (try self.classMemberNameFromPropertyKey(op.key, op.is_computed)) orelse continue;
@@ -45930,14 +45843,14 @@ pub const Checker = struct {
                                 "Public static property '{s}' of exported class has or is using private name '{s}'.",
                                 .{ member_str, private_str },
                             );
-                            try self.report(op.type_annotation, TsCodes.public_static_property_private_name, msg);
+                            try self.reportPrivateName(op.type_annotation, TsCodes.public_static_property_private_name, msg);
                         } else {
                             const msg = try std.fmt.allocPrint(
                                 alloc,
                                 "Public property '{s}' of exported class has or is using private name '{s}'.",
                                 .{ member_str, private_str },
                             );
-                            try self.report(op.type_annotation, TsCodes.public_property_private_name, msg);
+                            try self.reportPrivateName(op.type_annotation, TsCodes.public_property_private_name, msg);
                         }
                     } else if (cross_module) |cross| switch (cross) {
                         .private_module => |module_name| {
@@ -45985,8 +45898,8 @@ pub const Checker = struct {
     /// TS4040/4043/4052/4055/4070/4073/4063/4106/4107/4108 —
     /// declaration-emit symbol accessibility for a method / accessor /
     /// constructor member of an exported class. A return-type or
-    /// parameter annotation that is a bare reference to a non-exported
-    /// module-local type leaks a private name into the generated
+    /// parameter annotation that is a `typeof` private
+    /// name (see `referenceHasPrivateName`) leaks a private name into the generated
     /// `.d.ts`. `private`/`protected` members are exempt (their bodies
     /// are elided). The diagnostic code depends on the member kind
     /// (getter / setter / method / constructor) and static-ness.
@@ -46018,25 +45931,7 @@ pub const Checker = struct {
             const root = hir_mod.identifierOf(self.hir, f.name).name;
             const method_str = if (member_name) |mn| self.string_interner.get(mn) else self.string_interner.get(root);
             const private_str = self.string_interner.get(root);
-            if (self.nameIsModuleLocalPrivate(stmts, root)) {
-                const code = if (is_static)
-                    TsCodes.public_static_method_name_private_name
-                else
-                    TsCodes.public_method_name_private_name;
-                const msg = if (is_static)
-                    try std.fmt.allocPrint(
-                        alloc,
-                        "Public static method '{s}' of exported class has or is using private name '{s}'.",
-                        .{ method_str, private_str },
-                    )
-                else
-                    try std.fmt.allocPrint(
-                        alloc,
-                        "Public method '{s}' of exported class has or is using private name '{s}'.",
-                        .{ method_str, private_str },
-                    );
-                try self.report(f.name, code, msg);
-            } else if (self.crossModulePrivateNameInfo(stmts, root)) |cross| {
+            if (self.crossModulePrivateNameInfo(stmts, root)) |cross| {
                 switch (cross) {
                     .private_module => |module_name| {
                         const code = if (is_static)
@@ -46095,17 +45990,17 @@ pub const Checker = struct {
                     "public static method from exported class"
                 else
                     "public method from exported class";
-                try self.checkMethodTypeParamPrivateNames(tps, stmts, tp_code, phrase);
+                try self.checkMethodTypeParamPrivateNames(tps, tp_code, phrase);
             }
         }
 
         // Return type — getters and plain methods carry one in the
         // emitted `.d.ts`. Constructors and setters have no return type.
         if (!f.flags.is_constructor and !f.flags.is_setter) {
-            try self.checkInferExtendsPrivateNamesInTypeNode(f.return_type, stmts);
+            try self.checkInferExtendsPrivateNamesInTypeNode(f.return_type);
             if (self.annotationBareName(f.return_type)) |root| {
                 const private_str = self.string_interner.get(root);
-                const is_local = self.nameIsModuleLocalPrivate(stmts, root);
+                const is_local = self.referenceHasPrivateName(f.return_type);
                 const cross_module: ?CrossModulePrivacy = if (is_local) null else self.crossModulePrivateNameInfo(stmts, root);
                 if (f.flags.is_getter) {
                     const name_str = if (member_name) |mn| self.string_interner.get(mn) else "";
@@ -46120,7 +46015,7 @@ pub const Checker = struct {
                             "Return type of public {s}getter '{s}' from exported class has or is using private name '{s}'.",
                             .{ kind, name_str, private_str },
                         );
-                        try self.report(f.return_type, code, msg);
+                        try self.reportPrivateName(f.return_type, code, msg);
                     } else if (cross_module) |cross| switch (cross) {
                         .private_module => |module_name| {
                             const code = if (is_static)
@@ -46159,7 +46054,7 @@ pub const Checker = struct {
                             "Return type of public {s}method from exported class has or is using private name '{s}'.",
                             .{ kind, private_str },
                         );
-                        try self.report(f.return_type, code, msg);
+                        try self.reportPrivateName(f.return_type, code, msg);
                     } else if (cross_module) |cross| switch (cross) {
                         .private_module => |module_name| {
                             const code = if (is_static)
@@ -46193,10 +46088,10 @@ pub const Checker = struct {
         for (hir_mod.fnParams(self.hir, member)) |param| {
             if (self.hir.kindOf(param) != .parameter) continue;
             const p = hir_mod.parameterOf(self.hir, param);
-            try self.checkInferExtendsPrivateNamesInTypeNode(p.type_annotation, stmts);
+            try self.checkInferExtendsPrivateNamesInTypeNode(p.type_annotation);
             const root = self.annotationBareName(p.type_annotation) orelse continue;
             const private_str = self.string_interner.get(root);
-            const is_local = self.nameIsModuleLocalPrivate(stmts, root);
+            const is_local = self.referenceHasPrivateName(p.type_annotation);
             const cross_module: ?CrossModulePrivacy = if (is_local) null else self.crossModulePrivateNameInfo(stmts, root);
             if (!is_local and cross_module == null) continue;
             if (f.flags.is_setter) {
@@ -46205,23 +46100,12 @@ pub const Checker = struct {
                 const name_str = if (member_name) |mn| self.string_interner.get(mn) else "";
                 const kind = if (is_static) "static " else "";
                 if (is_local) {
-                    const setter_code = if (is_static)
-                        TsCodes.public_static_setter_param_private_name
-                    else
-                        TsCodes.public_setter_param_private_name;
-                    const setter_msg = try std.fmt.allocPrint(
-                        alloc,
-                        "Parameter type of public {s}setter '{s}' from exported class has or is using private name '{s}'.",
-                        .{ kind, name_str, private_str },
-                    );
-                    try self.report(p.type_annotation, setter_code, setter_msg);
-
                     const msg = try std.fmt.allocPrint(
                         alloc,
                         "Parameter '{s}' of accessor has or is using private name '{s}'.",
                         .{ param_str, private_str },
                     );
-                    try self.report(p.type_annotation, TsCodes.accessor_param_private_name, msg);
+                    try self.reportPrivateName(p.type_annotation, TsCodes.accessor_param_private_name, msg);
                 } else if (cross_module) |cross| switch (cross) {
                     .private_module => |module_name| {
                         const setter_code = if (is_static)
@@ -46272,7 +46156,7 @@ pub const Checker = struct {
                             "Parameter '{s}' of constructor from exported class has or is using private name '{s}'.",
                             .{ param_str, private_str },
                         );
-                        try self.report(p.type_annotation, TsCodes.constructor_param_private_name, msg);
+                        try self.reportPrivateName(p.type_annotation, TsCodes.constructor_param_private_name, msg);
                     } else if (cross_module) |cross| switch (cross) {
                         .private_module => |module_name| {
                             const msg = try std.fmt.allocPrint(
@@ -46303,7 +46187,7 @@ pub const Checker = struct {
                             "Parameter '{s}' of public {s}method from exported class has or is using private name '{s}'.",
                             .{ param_str, kind, private_str },
                         );
-                        try self.report(p.type_annotation, code, msg);
+                        try self.reportPrivateName(p.type_annotation, code, msg);
                     } else if (cross_module) |cross| switch (cross) {
                         .private_module => |module_name| {
                             const code = if (is_static)
@@ -46338,8 +46222,8 @@ pub const Checker = struct {
     /// TS4033 / TS4057 / TS4075 / TS4101 — declaration-emit symbol
     /// accessibility for the members of an exported interface. A
     /// property/method signature whose annotation, return type, or a
-    /// parameter type is a bare reference to a non-exported module-local
-    /// type leaks a private name into the generated `.d.ts`. Restricted
+    /// parameter type is a `typeof` private name (see
+    /// `referenceHasPrivateName`) leaks a private name into the generated `.d.ts`. Restricted
     /// to the same-module bare-name subset. Mirrors upstream
     /// `privacyInterface.ts`.
     fn checkExportedInterfaceMemberPrivateNames(self: *Checker, node: NodeId) CheckError!void {
@@ -46353,12 +46237,12 @@ pub const Checker = struct {
             // exported interface whose `V` or `K` names a private type.
             if (self.hir.kindOf(member) == .index_signature) {
                 const ix = hir_mod.indexSignatureOf(self.hir, member);
-                try self.checkInferExtendsPrivateNamesInTypeNode(ix.value_type, stmts);
+                try self.checkInferExtendsPrivateNamesInTypeNode(ix.value_type);
                 if (self.annotationBareName(ix.value_type)) |root| {
                     const private_str = self.string_interner.get(root);
-                    if (self.nameIsModuleLocalPrivate(stmts, root)) {
+                    if (self.referenceHasPrivateName(ix.value_type)) {
                         const msg = try std.fmt.allocPrint(alloc, "Return type of index signature from exported interface has or is using private name '{s}'.", .{private_str});
-                        try self.report(ix.value_type, TsCodes.index_signature_return_private_name, msg);
+                        try self.reportPrivateName(ix.value_type, TsCodes.index_signature_return_private_name, msg);
                     } else if (self.crossModulePrivateNameInfo(stmts, root)) |cross| switch (cross) {
                         .private_module => |module_name| {
                             const msg = try std.fmt.allocPrint(alloc, "Return type of index signature from exported interface has or is using name '{s}' from private module '{s}'.", .{ private_str, module_name });
@@ -46367,13 +46251,13 @@ pub const Checker = struct {
                         .cannot_be_named => {},
                     };
                 }
-                try self.checkInferExtendsPrivateNamesInTypeNode(ix.key_type, stmts);
+                try self.checkInferExtendsPrivateNamesInTypeNode(ix.key_type);
                 if (self.annotationBareName(ix.key_type)) |root| {
                     const private_str = self.string_interner.get(root);
                     const param_str = if (ix.key_name != 0) self.string_interner.get(ix.key_name) else "x";
-                    if (self.nameIsModuleLocalPrivate(stmts, root)) {
+                    if (self.referenceHasPrivateName(ix.key_type)) {
                         const msg = try std.fmt.allocPrint(alloc, "Parameter '{s}' of index signature from exported interface has or is using private name '{s}'.", .{ param_str, private_str });
-                        try self.report(ix.key_type, TsCodes.index_signature_param_private_name, msg);
+                        try self.reportPrivateName(ix.key_type, TsCodes.index_signature_param_private_name, msg);
                     } else if (self.crossModulePrivateNameInfo(stmts, root)) |cross| switch (cross) {
                         .private_module => |module_name| {
                             const msg = try std.fmt.allocPrint(alloc, "Parameter '{s}' of index signature from exported interface has or is using name '{s}' from private module '{s}'.", .{ param_str, private_str, module_name });
@@ -46392,14 +46276,7 @@ pub const Checker = struct {
                     const root = hir_mod.identifierOf(self.hir, key_expr).name;
                     const method_str = self.string_interner.get(if (im.name != 0) im.name else root);
                     const private_str = self.string_interner.get(root);
-                    if (self.nameIsModuleLocalPrivate(stmts, root)) {
-                        const msg = try std.fmt.allocPrint(
-                            alloc,
-                            "Method '{s}' of exported interface has or is using private name '{s}'.",
-                            .{ method_str, private_str },
-                        );
-                        try self.report(key_expr, TsCodes.interface_method_name_private_name, msg);
-                    } else if (self.crossModulePrivateNameInfo(stmts, root)) |cross| {
+                    if (self.crossModulePrivateNameInfo(stmts, root)) |cross| {
                         switch (cross) {
                             .private_module => |module_name| {
                                 const msg = try std.fmt.allocPrint(
@@ -46465,18 +46342,18 @@ pub const Checker = struct {
                 // `fnTypeParams`, which asserts a fn_decl node.
                 const method_tps = self.hir.childSlice(ft.type_params_start, ft.type_params_len);
                 if (method_tps.len > 0) {
-                    try self.checkMethodTypeParamPrivateNames(method_tps, stmts, codes.tp_priv, codes.phrase);
+                    try self.checkMethodTypeParamPrivateNames(method_tps, codes.tp_priv, codes.phrase);
                 }
-                try self.checkInferExtendsPrivateNamesInTypeNode(ft.return_type, stmts);
+                try self.checkInferExtendsPrivateNamesInTypeNode(ft.return_type);
                 if (self.annotationBareName(ft.return_type)) |root| {
                     const private_str = self.string_interner.get(root);
-                    if (self.nameIsModuleLocalPrivate(stmts, root)) {
+                    if (self.referenceHasPrivateName(ft.return_type)) {
                         const msg = try std.fmt.allocPrint(
                             alloc,
                             "Return type of {s} has or is using private name '{s}'.",
                             .{ codes.phrase, private_str },
                         );
-                        try self.report(ft.return_type, codes.ret_priv, msg);
+                        try self.reportPrivateName(ft.return_type, codes.ret_priv, msg);
                     } else if (self.crossModulePrivateNameInfo(stmts, root)) |cross| switch (cross) {
                         // Interfaces have no `cannot be named` variant
                         // upstream (the member selector uses the
@@ -46495,18 +46372,18 @@ pub const Checker = struct {
                 for (self.hir.childSlice(ft.params_start, ft.params_len)) |param| {
                     if (self.hir.kindOf(param) != .parameter) continue;
                     const p = hir_mod.parameterOf(self.hir, param);
-                    try self.checkInferExtendsPrivateNamesInTypeNode(p.type_annotation, stmts);
+                    try self.checkInferExtendsPrivateNamesInTypeNode(p.type_annotation);
                     const root = self.annotationBareName(p.type_annotation) orelse continue;
                     const param_name = self.parameterBareName(param) orelse continue;
                     const param_str = self.string_interner.get(param_name);
                     const private_str = self.string_interner.get(root);
-                    if (self.nameIsModuleLocalPrivate(stmts, root)) {
+                    if (self.referenceHasPrivateName(p.type_annotation)) {
                         const msg = try std.fmt.allocPrint(
                             alloc,
                             "Parameter '{s}' of {s} has or is using private name '{s}'.",
                             .{ param_str, codes.phrase, private_str },
                         );
-                        try self.report(p.type_annotation, codes.param_priv, msg);
+                        try self.reportPrivateName(p.type_annotation, codes.param_priv, msg);
                     } else if (self.crossModulePrivateNameInfo(stmts, root)) |cross| switch (cross) {
                         .private_module => |module_name| {
                             const msg = try std.fmt.allocPrint(
@@ -46523,16 +46400,16 @@ pub const Checker = struct {
                 if (im.name == 0) continue; // computed — out of scope.
                 if (self.recursiveRequiredMappedPropertyInfo(node, member) != null) continue;
                 const member_str = self.string_interner.get(im.name);
-                try self.checkInferExtendsPrivateNamesInTypeNode(im.type_node, stmts);
+                try self.checkInferExtendsPrivateNamesInTypeNode(im.type_node);
                 const root = self.annotationBareName(im.type_node) orelse continue;
                 const private_str = self.string_interner.get(root);
-                if (self.nameIsModuleLocalPrivate(stmts, root)) {
+                if (self.referenceHasPrivateName(im.type_node)) {
                     const msg = try std.fmt.allocPrint(
                         alloc,
                         "Property '{s}' of exported interface has or is using private name '{s}'.",
                         .{ member_str, private_str },
                     );
-                    try self.report(im.type_node, TsCodes.interface_property_private_name, msg);
+                    try self.reportPrivateName(im.type_node, TsCodes.interface_property_private_name, msg);
                 } else if (self.crossModulePrivateNameInfo(stmts, root)) |cross| switch (cross) {
                     .private_module => |module_name| {
                         const msg = try std.fmt.allocPrint(
@@ -47068,7 +46945,7 @@ pub const Checker = struct {
         try self.detectClassMemberDuplicates(members);
         try self.checkAccessorPairAccessibility(members);
         try self.checkClassNamedObjectInLegacyModule(node);
-        try self.checkHeritagePrivateNames(node, self.declarationName(node), true);
+        try self.checkHeritagePrivateNames(node, self.declarationName(node));
         try self.checkExportedClassMemberPrivateNames(node);
         if (has_jsdoc_in_file) {
             try self.checkJsDocTemplateBracketedName(node);
@@ -72978,7 +72855,6 @@ pub const Checker = struct {
         }
         const members = hir_mod.interfaceMembers(self.hir, node);
         try self.checkTsOnlyDeclInJs(node, "interface", it.name);
-        try self.checkHeritagePrivateNames(node, self.declarationName(node), false);
         try self.checkExportedInterfaceMemberPrivateNames(node);
         try self.reportNonlocalModuleInterfaceAugmentation(node, it.name);
         const type_params = self.hir.childSlice(it.type_params_start, it.type_params_len);
@@ -72987,7 +72863,7 @@ pub const Checker = struct {
             try self.checkUnusedTypeParameters(node, type_params, false);
         }
         // TS4004 — a type parameter constraint/default on an exported
-        // interface that names a non-exported module-local type leaks a
+        // interface that names a hidden local value leaks a
         // private name into the emitted `.d.ts` (the interface analogue of
         // the class's TS4002). Mirrors upstream's
         // `getTypeParameterConstraintVisibilityDiagnosticMessage`
@@ -87500,6 +87376,10 @@ pub const Checker = struct {
                                 if (self.programGlobalThisPropertyType(key)) |t| return t;
                             }
                         }
+                        const key_text = self.string_interner.get(key);
+                        if (self.isLibGlobalThisMember(key) and !std.mem.eql(u8, key_text, "globalThis")) {
+                            return self.libGlobalValueType(hir_mod.typeofTypeOf(self.hir, ia.object).operand, key, key_text);
+                        }
                     }
                 }
                 if (try self.resolveTypeofComputedIndexedMember(ia.index, obj)) |resolved| return resolved;
@@ -92002,7 +91882,7 @@ pub const Checker = struct {
             .type_ref => {
                 const r = hir_mod.typeRefOf(self.hir, node);
                 if (r.qualifier_len == 0) {
-                    if (inferred.contains(r.name) or !self.inferConstraintTypeRefResolvable(r.name)) {
+                    if (inferred.contains(r.name) or !self.inferConstraintTypeRefResolvable(node, r.name)) {
                         try self.reportCannotFindName(node, r.name);
                     }
                 }
@@ -92049,7 +91929,7 @@ pub const Checker = struct {
         }
     }
 
-    fn inferConstraintTypeRefResolvable(self: *Checker, name: hir_mod.StringId) bool {
+    fn inferConstraintTypeRefResolvable(self: *Checker, node: NodeId, name: hir_mod.StringId) bool {
         const raw = self.string_interner.get(name);
         if (std.mem.eql(u8, raw, "any") or
             std.mem.eql(u8, raw, "unknown") or
@@ -92066,8 +91946,27 @@ pub const Checker = struct {
         {
             return true;
         }
-        if (self.generic_aliases.contains(name)) return true;
-        return self.typeRefNameExists(name);
+        return self.typeRefNameExists(name) or
+            self.nameHasEnclosingTypeParameter(name, node) or
+            self.visibleTypeDeclarationExistsAt(node, name) or
+            self.importBindsNameAt(node, name) or
+            self.programHasGlobalTypeName(name) or
+            self.isBuiltinName(name) or
+            self.isLibEs5TypeName(raw) or
+            self.typeRefNameAcceptsTypeArgsAt(node, name, raw);
+    }
+
+    /// True when a file-level `import` visible from `anchor` binds `name`.
+    fn importBindsNameAt(self: *Checker, anchor: NodeId, name: hir_mod.StringId) bool {
+        const root = self.rootBlockFor(anchor);
+        if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return false;
+        const anchor_section = self.virtualSectionStartForNode(anchor);
+        for (self.rootImportDeclsFor(root)) |stmt| {
+            if (self.hir.kindOf(stmt) != .import_decl) continue;
+            if (self.virtualSectionStartForNode(stmt) != anchor_section) continue;
+            if (self.importDeclBindsName(stmt, name, false)) return true;
+        }
+        return false;
     }
 
     fn typeNodeContainsInfer(self: *Checker, node: NodeId) bool {
@@ -157146,6 +157045,12 @@ pub const Checker = struct {
             return types.Primitive.any;
         }
 
+        return self.libGlobalValueType(node, id.name, name_str);
+    }
+
+    /// Value type of the default-lib global `name`. `node` anchors any
+    /// diagnostic for a name the configured lib does not provide.
+    fn libGlobalValueType(self: *Checker, node: NodeId, name: hir_mod.StringId, name_str: []const u8) TypeId {
         // Lib globals ÃÂ¢ÃÂÃÂ `Object` carries the keys/values/entries/
         // assign namespace. `NaN` / `Infinity` are number-typed values.
         // `isNaN` / `isFinite` / `parseFloat` / `parseInt` get loose
@@ -157359,7 +157264,7 @@ pub const Checker = struct {
             } else |_| {}
         }
         if (std.mem.eql(u8, name_str, "Symbol")) {
-            if (self.reportLibGatedTypeOnlyValueIfNeeded(node, id.name) catch false) return types.Primitive.any;
+            if (self.reportLibGatedTypeOnlyValueIfNeeded(node, name) catch false) return types.Primitive.any;
             return self.symbolGlobalType() catch types.Primitive.any;
         }
         // Conservative seeded shapes for common JS/Node/DOM globals.
@@ -157757,7 +157662,7 @@ pub const Checker = struct {
             return self.seedCtor(self.htmlElementType() catch types.Primitive.any) catch types.Primitive.any;
         }
         if (std.mem.eql(u8, name_str, "Promise")) {
-            if (self.reportLibGatedTypeOnlyValueIfNeeded(node, id.name) catch false) return types.Primitive.any;
+            if (self.reportLibGatedTypeOnlyValueIfNeeded(node, name) catch false) return types.Primitive.any;
             return self.promiseGlobalType() catch types.Primitive.any;
         }
         if (std.mem.eql(u8, name_str, "Reflect")) {
@@ -157934,37 +157839,37 @@ pub const Checker = struct {
                 return sig;
             } else |_| {}
         }
-        if (self.module == null and !self.isDeclNameSlot(node) and self.isNodeCommonJsGlobalName(id.name)) {
+        if (self.module == null and !self.isDeclNameSlot(node) and self.isNodeCommonJsGlobalName(name)) {
             // Mirror the bound-module path: `.js` / `.jsx` / `.mjs` /
             // `.cjs` source files don't surface TS2591 for `module` /
             // `require` (implicit CommonJS environment under
             // `--allowJs`).
-            if (self.virtualSectionIsJsLike(node) or self.programHasGlobalVarName(id.name)) return types.Primitive.any;
-            if (!self.identifierNamesEnclosingClassExpression(node, id.name)) {
-                self.reportCannotFindNodeName(node, id.name) catch {};
+            if (self.virtualSectionIsJsLike(node) or self.programHasGlobalVarName(name)) return types.Primitive.any;
+            if (!self.identifierNamesEnclosingClassExpression(node, name)) {
+                self.reportCannotFindNodeName(node, name) catch {};
             }
             return types.Primitive.any;
         }
-        if (self.module == null and !self.isDeclNameSlot(node) and self.isBunRuntimeGlobalName(id.name)) {
+        if (self.module == null and !self.isDeclNameSlot(node) and self.isBunRuntimeGlobalName(name)) {
             if (self.virtualSectionIsJsLike(node)) return types.Primitive.any;
-            if (!self.identifierNamesEnclosingClassExpression(node, id.name)) {
-                self.reportCannotFindBunName(node, id.name) catch {};
+            if (!self.identifierNamesEnclosingClassExpression(node, name)) {
+                self.reportCannotFindBunName(node, name) catch {};
             }
             return types.Primitive.any;
         }
-        if (!self.isDeclNameSlot(node) and self.identifierIsAccessibilityMemberRoot(node, id.name)) {
+        if (!self.isDeclNameSlot(node) and self.identifierIsAccessibilityMemberRoot(node, name)) {
             return types.Primitive.any;
         }
         if (self.module == null and
             !self.isDeclNameSlot(node) and
-            (!self.isBuiltinName(id.name) or self.identifierIsPrivateCommonJsExportsReceiver(node, id.name)))
+            (!self.isBuiltinName(name) or self.identifierIsPrivateCommonJsExportsReceiver(node, name)))
         {
-            if (!self.identifierNamesEnclosingClassExpression(node, id.name)) {
-                if (self.visibleTypeOnlyDeclarationExistsAt(node, id.name)) {
-                    self.reportTypeOnlyUsedAsValueWithMappedTypeHintIfNeeded(node, id.name) catch {};
+            if (!self.identifierNamesEnclosingClassExpression(node, name)) {
+                if (self.visibleTypeOnlyDeclarationExistsAt(node, name)) {
+                    self.reportTypeOnlyUsedAsValueWithMappedTypeHintIfNeeded(node, name) catch {};
                     return types.Primitive.any;
                 }
-                self.reportCannotFindNameOnce(node, id.name) catch {};
+                self.reportCannotFindNameOnce(node, name) catch {};
             }
         }
         return types.Primitive.any;
@@ -172176,14 +172081,8 @@ pub const Checker = struct {
 
     fn globalThisHasProperty(self: *Checker, anchor: NodeId, name: hir_mod.StringId) bool {
         if (self.programGlobalThisPropertyType(name) != null) return true;
+        if (self.isLibGlobalThisMember(name)) return true;
         const raw = self.string_interner.get(name);
-        if (std.mem.eql(u8, raw, "globalThis") or
-            std.mem.eql(u8, raw, "Float64Array") or
-            std.mem.eql(u8, raw, "Infinity") or
-            std.mem.eql(u8, raw, "window"))
-        {
-            return true;
-        }
         if (self.module) |module| {
             const quoted_module_name = raw.len >= 2 and
                 ((raw[0] == '"' and raw[raw.len - 1] == '"') or
@@ -172203,6 +172102,22 @@ pub const Checker = struct {
         if (self.declareGlobalBlockHasValue(name)) return true;
         return self.rootHasVarDeclarationNamed(anchor, name) or
             self.rootHasFunctionDeclarationNamed(anchor, name);
+    }
+
+    /// True for a default-lib `var`, `function` or value namespace. Those
+    /// are properties of `typeof globalThis`; lib types, block-scoped
+    /// globals (`declare const name`) and Node.js globals are not.
+    fn isLibGlobalThisMember(self: *const Checker, name: hir_mod.StringId) bool {
+        const raw = self.string_interner.get(name);
+        const not_members = std.StaticStringMap(void).initComptime(.{
+            .{"this"},                  .{"new.target"},           .{"import"},
+            .{"super"},                 .{"name"},                 .{"ArrayBufferView"},
+            .{"HTMLElementTagNameMap"}, .{"TemplateStringsArray"}, .{"ITextWriter"},
+            .{"process"},               .{"Buffer"},               .{"require"},
+            .{"module"},                .{"exports"},              .{"__dirname"},
+            .{"__filename"},            .{"setImmediate"},         .{"clearImmediate"},
+        });
+        return self.isBuiltinName(name) and !not_members.has(raw);
     }
 
     fn declareGlobalBlockHasValue(self: *Checker, name: hir_mod.StringId) bool {
@@ -243124,6 +243039,24 @@ test "checker: typeof globalThis excludes ambient external modules" {
     try T.expectEqual(@as(usize, 2), checkerCountHomeCode(s, HomeRule.list_unmodeled_any.definition().code));
 }
 
+test "checker: typeof globalThis includes default-lib values but not lib types" {
+    const s = try newSetup(
+        \\export type P = (typeof globalThis)["Array"];
+        \\export type Q = (typeof globalThis)["Math" | "JSON"];
+        \\export const good: P = Array;
+        \\export const bad: P = 1;
+        \\export const member = globalThis.Array;
+        \\export type T1 = (typeof globalThis)["Partial"];
+        \\export type T2 = (typeof globalThis)["TemplateStringsArray"];
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 2), checkerCountCode(s, TsCodes.property_does_not_exist));
+    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.type_not_assignable));
+    try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.global_this_no_index_signature));
+}
+
 test "checker: checked JS global property assignments require declared members" {
     const s = try newSetup(
         \\// @allowJs: true
@@ -258583,6 +258516,21 @@ test "checker: infer constraint reports unresolved type references" {
         if (d.code == TsCodes.cannot_find_name) found = true;
     }
     try T.expect(found);
+}
+
+test "checker: infer constraint resolves imported and lib types" {
+    const s = try newSetup(
+        \\import { A4, I4 as J4 } from "./dep";
+        \\import type D from "./other";
+        \\export type U3<T> = T extends (infer X extends A4)[] ? X : never;
+        \\export type U4<T, C> = T extends [infer X extends J4, infer Y extends D, infer Z extends C] ? [X, Y, Z] : never;
+        \\export type U5<T> = T extends (infer X extends Date | Record<string, A4>)[] ? X : never;
+        \\export type Bad<T> = T extends (infer X extends Missing)[] ? X : never;
+    );
+    defer destroySetup(s);
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.cannot_find_name));
+    try T.expect(hasDiagnosticCodeMessage(s, TsCodes.cannot_find_name, "Cannot find name 'Missing'."));
 }
 
 test "checker: duplicate infer names require identical constraints" {
@@ -297603,12 +297551,11 @@ fn checkerHasCode(b: *BoundTestSetup, code: u32) bool {
     return false;
 }
 
-test "checker: TS4020 fires for exported class extending a non-exported local class under declaration emit" {
-    // Positive (TS4020). Mirrors privacyClassExtendsClauseDeclFile.ts:
-    // an EXPORTED class whose `extends` clause names a module-local class
-    // that is NOT exported leaks a private name into the emitted `.d.ts`.
+test "checker: TS4020 fires for exported class extending a hidden local class under declaration emit" {
+    // Positive (TS4020). A `var` hoisted out of a nested block has no
+    // statement the emitted `.d.ts` could carry, so it cannot be named.
     const b = try newBoundSetup(
-        \\class PrivateBase {}
+        \\{ var PrivateBase = class {}; }
         \\export class Derived extends PrivateBase {}
     );
     defer destroyBoundSetup(b);
@@ -297619,13 +297566,13 @@ test "checker: TS4020 fires for exported class extending a non-exported local cl
     try T.expect(!checkerHasCode(b, TsCodes.extends_clause_class_private_name_no_owner));
 }
 
-test "checker: TS4021 fires for default-exported anonymous class extending a non-exported local class" {
+test "checker: TS4021 fires for default-exported anonymous class extending a hidden local class" {
     // Positive (TS4021). A default-exported ANONYMOUS class has no name to
     // interpolate, so the `extends`-clause privacy leak uses the no-owner
     // message form. Mirrors upstream's `node.Parent.Parent.Name() == nil`
     // branch in the declaration transformer.
     const b = try newBoundSetup(
-        \\class PrivateBase {}
+        \\{ var PrivateBase = class {}; }
         \\export default class extends PrivateBase {}
     );
     defer destroyBoundSetup(b);
@@ -297636,41 +297583,11 @@ test "checker: TS4021 fires for default-exported anonymous class extending a non
     try T.expect(!checkerHasCode(b, TsCodes.extends_clause_class_private_name));
 }
 
-test "checker: TS4022 fires for exported interface extending a non-exported local interface under declaration emit" {
-    // Positive (TS4022). Mirrors privacyInterfaceExtendsClauseDeclFile.ts:
-    // an EXPORTED interface whose `extends` clause names a module-local
-    // interface that is NOT exported.
-    const b = try newBoundSetup(
-        \\interface PrivateBase {}
-        \\export interface Derived extends PrivateBase {}
-    );
-    defer destroyBoundSetup(b);
-    b.base.checker.setStrictFlags(.{ .declaration = true });
-    try b.base.checker.checkSourceFile(b.base.root);
-    try T.expect(checkerHasCode(b, TsCodes.extends_clause_interface_private_name));
-}
-
-test "checker: TS4019 fires for exported class implementing a non-exported local interface under declaration emit" {
-    // Positive (TS4019). Mirrors privacyClassImplementsClauseDeclFile.ts:
-    // an EXPORTED class whose `implements` clause names a module-local
-    // interface that is NOT exported.
-    const b = try newBoundSetup(
-        \\interface PrivateShape {}
-        \\export class C implements PrivateShape {}
-    );
-    defer destroyBoundSetup(b);
-    b.base.checker.setStrictFlags(.{ .declaration = true });
-    try b.base.checker.checkSourceFile(b.base.root);
-    try T.expect(checkerHasCode(b, TsCodes.implements_clause_private_name));
-}
-
-test "checker: TS4020 fires inside a namespace for an exported class extending a non-exported sibling" {
-    // Positive. The locality check resolves siblings within the enclosing
-    // namespace body, matching the per-module behavior in
-    // privacyClassExtendsClauseDeclFile.ts's `publicModule`.
+test "checker: TS4020 fires inside a namespace for an exported class extending a hidden sibling value" {
+    // Positive. The lookup starts at the enclosing namespace body.
     const b = try newBoundSetup(
         \\export namespace M {
-        \\  class PrivateBase {}
+        \\  { var PrivateBase = class {}; }
         \\  export class Derived extends PrivateBase {}
         \\}
     );
@@ -297708,12 +297625,10 @@ test "checker: no TS4020 when the exported class extends a global/lib type" {
 test "checker: no heritage private-name diagnostics when declaration emit is off" {
     // Negative. With `declaration: false`, no `.d.ts` is emitted, so the
     // symbol-accessibility family must stay silent even though the base
-    // is a non-exported module-local class.
+    // is a hidden local class.
     const b = try newBoundSetup(
-        \\class PrivateBase {}
+        \\{ var PrivateBase = class {}; }
         \\export class Derived extends PrivateBase {}
-        \\interface PrivateShape {}
-        \\export class C implements PrivateShape {}
     );
     defer destroyBoundSetup(b);
     // Default strict flags leave `declaration` off.
@@ -297747,14 +297662,78 @@ fn checkerHasCodeWithMessage(b: *BoundTestSetup, code: u32, message: []const u8)
 // ---------------------------------------------------------------------------
 // Declaration-emit symbol-accessibility family (TS4002/4016/4025/4028/4031/
 // 4033/4035/4037/4040/4043/4052/4055/4057/4060/4063/4070/4073/4075/4078/
-// 4081/4082/4083). Each fires only under `declaration: true` and only when an
-// exported declaration references a non-exported module-local type.
+// 4081/4083). Each fires only under `declaration: true` and only when an
+// exported declaration references a `var` hoisted out of a nested block. A
+// non-exported sibling declaration is written to the `.d.ts` instead.
 // ---------------------------------------------------------------------------
 
-test "checker: TS4025 fires for an exported variable typed as a non-exported local type" {
+test "checker: no TS4081 family for non-exported sibling declarations" {
     const b = try newBoundSetup(
-        \\class PrivateThing {}
-        \\export const widget: PrivateThing = new PrivateThing();
+        \\type Local<T> = T extends string ? { [K in T]: 1 } : never;
+        \\export type U9 = Local<"q">;
+        \\class Base { x = 1; }
+        \\interface Shape { a: 1 }
+        \\type Key = "k";
+        \\export type Alias = Base;
+        \\export declare const widget: Shape;
+        \\export declare class Box<T extends Shape> extends Base implements Shape {
+        \\  a: 1; contents: Shape; static shared: Shape;
+        \\  constructor(q: Shape);
+        \\  m<U extends Shape>(p: Shape): Shape;
+        \\  get g(): Shape; set g(v: Shape);
+        \\}
+        \\export interface View<T extends Shape> extends Shape {
+        \\  p: Shape; m(q: Shape): Shape; (c: Shape): Shape; new (c: Shape): Shape;
+        \\}
+        \\export declare function f<T extends Shape>(thing: Shape): Shape;
+        \\export type M = { [K in Key]: 1 };
+        \\export type C<T extends Shape = Shape> = T extends infer U extends Shape ? U : never;
+        \\export namespace N { interface Q { z: 1 } export type R = Q; }
+        \\export default null as unknown as Shape;
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .declaration = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expectEqual(@as(usize, 0), b.base.checker.diagnostics.items.len);
+}
+
+test "checker: TS4025 anchors at the hidden name and honors shadowing parameters" {
+    const source =
+        \\{ var hidden = 1; }
+        \\export let v: typeof hidden;
+        \\export declare function f(hidden: string): typeof hidden;
+        \\export interface I { m(hidden: string): typeof hidden }
+    ;
+    const b = try newBoundSetup(source);
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .declaration = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expectEqual(@as(usize, 1), b.base.checker.diagnostics.items.len);
+    const d = b.base.checker.diagnostics.items[0];
+    try T.expectEqual(TsCodes.exported_variable_private_name, d.code);
+    try T.expectEqual(std.mem.indexOf(u8, source, "hidden;\n").?, b.base.hir.spanOf(d.node).start);
+}
+
+test "checker: no TS4078 family for default-exported expressions" {
+    for ([_]struct { []const u8, u32 }{
+        .{ "{ var hidden = 1; }\nexport default <T extends typeof hidden>(a: typeof hidden): typeof hidden => 1;", 0 },
+        .{ "{ var hidden = 1; }\nexport default (function (a: typeof hidden): typeof hidden { return 1; });", 0 },
+        .{ "{ var hidden = 1; }\nexport default (class { m(a: typeof hidden): typeof hidden { return 1; } });", 0 },
+        .{ "{ var hidden = 1; }\nexport default function (a: typeof hidden): typeof hidden { return 1; }", 2 },
+        .{ "{ var hidden = 1; }\nexport default class { m(a: typeof hidden): typeof hidden { return 1; } }", 2 },
+    }) |case| {
+        const b = try newBoundSetup(case[0]);
+        defer destroyBoundSetup(b);
+        b.base.checker.setStrictFlags(.{ .declaration = true });
+        try b.base.checker.checkSourceFile(b.base.root);
+        try T.expectEqual(@as(usize, case[1]), b.base.checker.diagnostics.items.len);
+    }
+}
+
+test "checker: TS4025 fires for an exported variable typed as a hidden local value" {
+    const b = try newBoundSetup(
+        \\{ var PrivateThing = "a"; }
+        \\export const widget: typeof PrivateThing = null as any;
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .declaration = true });
@@ -297775,80 +297754,23 @@ test "checker: no TS4025 when the exported variable is typed as an EXPORTED loca
 
 test "checker: no TS4025 when declaration emit is off" {
     const b = try newBoundSetup(
-        \\class PrivateThing {}
-        \\export const widget: PrivateThing = new PrivateThing();
+        \\{ var PrivateThing = "a"; }
+        \\export const widget: typeof PrivateThing = null as any;
     );
     defer destroyBoundSetup(b);
     try b.base.checker.checkSourceFile(b.base.root);
     try T.expect(!checkerHasCode(b, TsCodes.exported_variable_private_name));
 }
 
-test "checker: no TS4025 for a NON-exported variable typed as a non-exported local type" {
+test "checker: no TS4025 for a NON-exported variable typed as a hidden local value" {
     const b = try newBoundSetup(
-        \\class PrivateThing {}
-        \\const widget: PrivateThing = new PrivateThing();
+        \\{ var PrivateThing = "a"; }
+        \\const widget: typeof PrivateThing = null as any;
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .declaration = true });
     try b.base.checker.checkSourceFile(b.base.root);
     try T.expect(!checkerHasCode(b, TsCodes.exported_variable_private_name));
-}
-
-test "checker: TS4082 fires for a default export expression asserted as a non-exported local type" {
-    const b = try newBoundSetup(
-        \\class PrivateThing {}
-        \\export default null as PrivateThing;
-    );
-    defer destroyBoundSetup(b);
-    b.base.checker.setStrictFlags(.{ .declaration = true });
-    try b.base.checker.checkSourceFile(b.base.root);
-    try T.expect(checkerHasCodeWithMessage(b, TsCodes.default_export_private_name, "Default export of the module has or is using private name 'PrivateThing'."));
-}
-
-test "checker: TS4082 fires for a default export call returning a non-exported local type" {
-    const b = try newBoundSetup(
-        \\class PrivateThing {}
-        \\function make(): PrivateThing { return new PrivateThing(); }
-        \\export default make();
-    );
-    defer destroyBoundSetup(b);
-    b.base.checker.setStrictFlags(.{ .declaration = true });
-    try b.base.checker.checkSourceFile(b.base.root);
-    try T.expect(checkerHasCodeWithMessage(b, TsCodes.default_export_private_name, "Default export of the module has or is using private name 'PrivateThing'."));
-}
-
-test "checker: no TS4082 for identifier default export or exported assertion type" {
-    {
-        const b = try newBoundSetup(
-            \\class PrivateThing {}
-            \\const value: PrivateThing = new PrivateThing();
-            \\export default value;
-        );
-        defer destroyBoundSetup(b);
-        b.base.checker.setStrictFlags(.{ .declaration = true });
-        try b.base.checker.checkSourceFile(b.base.root);
-        try T.expect(!checkerHasCode(b, TsCodes.default_export_private_name));
-    }
-    {
-        const b = try newBoundSetup(
-            \\export class PublicThing {}
-            \\export default null as PublicThing;
-        );
-        defer destroyBoundSetup(b);
-        b.base.checker.setStrictFlags(.{ .declaration = true });
-        try b.base.checker.checkSourceFile(b.base.root);
-        try T.expect(!checkerHasCode(b, TsCodes.default_export_private_name));
-    }
-}
-
-test "checker: no TS4082 when declaration emit is off" {
-    const b = try newBoundSetup(
-        \\class PrivateThing {}
-        \\export default null as PrivateThing;
-    );
-    defer destroyBoundSetup(b);
-    try b.base.checker.checkSourceFile(b.base.root);
-    try T.expect(!checkerHasCode(b, TsCodes.default_export_private_name));
 }
 
 test "checker: TS4094 fires for private and protected members of exported class expressions" {
@@ -297901,11 +297823,11 @@ test "checker: no TS4094 when declaration emit is off" {
     try T.expect(!checkerHasCode(b, TsCodes.exported_anonymous_class_private_member));
 }
 
-test "checker: TS4031 fires for a public instance field typed as a non-exported local type" {
+test "checker: TS4031 fires for a public instance field typed as a hidden local value" {
     const b = try newBoundSetup(
-        \\class PrivateThing {}
+        \\{ var PrivateThing = "a"; }
         \\export class Box {
-        \\  contents: PrivateThing;
+        \\  contents: typeof PrivateThing;
         \\}
     );
     defer destroyBoundSetup(b);
@@ -297915,11 +297837,11 @@ test "checker: TS4031 fires for a public instance field typed as a non-exported 
     try T.expect(!checkerHasCode(b, TsCodes.public_static_property_private_name));
 }
 
-test "checker: TS4028 fires for a public static field typed as a non-exported local type" {
+test "checker: TS4028 fires for a public static field typed as a hidden local value" {
     const b = try newBoundSetup(
-        \\class PrivateThing {}
+        \\{ var PrivateThing = "a"; }
         \\export class Box {
-        \\  static shared: PrivateThing;
+        \\  static shared: typeof PrivateThing;
         \\}
     );
     defer destroyBoundSetup(b);
@@ -297942,13 +297864,13 @@ test "checker: no TS4028 when the public static field is typed as an EXPORTED lo
     try T.expect(!checkerHasCode(b, TsCodes.public_static_property_private_name));
 }
 
-test "checker: no TS4031/TS4028 for private/protected fields typed as a non-exported local type" {
+test "checker: no TS4031/TS4028 for private/protected fields typed as a hidden local value" {
     const b = try newBoundSetup(
-        \\class PrivateThing {}
+        \\{ var PrivateThing = "a"; }
         \\export class Box {
-        \\  private secret: PrivateThing;
-        \\  protected guarded: PrivateThing;
-        \\  private static hidden: PrivateThing;
+        \\  private secret: typeof PrivateThing;
+        \\  protected guarded: typeof PrivateThing;
+        \\  private static hidden: typeof PrivateThing;
         \\}
     );
     defer destroyBoundSetup(b);
@@ -297960,9 +297882,9 @@ test "checker: no TS4031/TS4028 for private/protected fields typed as a non-expo
 
 test "checker: no TS4031 for a public field of a NON-exported class" {
     const b = try newBoundSetup(
-        \\class PrivateThing {}
+        \\{ var PrivateThing = "a"; }
         \\class Box {
-        \\  contents: PrivateThing;
+        \\  contents: typeof PrivateThing;
         \\}
     );
     defer destroyBoundSetup(b);
@@ -297971,10 +297893,10 @@ test "checker: no TS4031 for a public field of a NON-exported class" {
     try T.expect(!checkerHasCode(b, TsCodes.public_property_private_name));
 }
 
-test "checker: TS4002 fires for an exported class type-param constrained by a non-exported local type" {
+test "checker: TS4002 fires for an exported class type-param constrained by a hidden local value" {
     const b = try newBoundSetup(
-        \\class PrivateBound {}
-        \\export class Container<T extends PrivateBound> {}
+        \\{ var PrivateBound = "a"; }
+        \\export class Container<T extends typeof PrivateBound> {}
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .declaration = true });
@@ -297982,10 +297904,10 @@ test "checker: TS4002 fires for an exported class type-param constrained by a no
     try T.expect(checkerHasCodeWithMessage(b, TsCodes.type_parameter_of_exported_class_private_name, "Type parameter 'T' of exported class has or is using private name 'PrivateBound'."));
 }
 
-test "checker: TS4004 fires for an exported interface type-param constrained by a non-exported local type" {
+test "checker: TS4004 fires for an exported interface type-param constrained by a hidden local value" {
     const b = try newBoundSetup(
-        \\interface PrivateBound {}
-        \\export interface Container<T extends PrivateBound> {}
+        \\{ var PrivateBound = "a"; }
+        \\export interface Container<T extends typeof PrivateBound> {}
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .declaration = true });
@@ -298006,10 +297928,10 @@ test "checker: no TS4004 when the interface type-param constraint is an EXPORTED
     try T.expect(!checkerHasCode(b, TsCodes.type_parameter_of_exported_interface_private_name));
 }
 
-test "checker: TS4012 fires for a public method type-param using a private name" {
+test "checker: TS4012 fires for a public method type-param using a hidden local value" {
     const b = try newBoundSetup(
-        \\class PrivateBound {}
-        \\export class C { m<T extends PrivateBound>(): void {} }
+        \\{ var PrivateBound = "a"; }
+        \\export class C { m<T extends typeof PrivateBound>(): void {} }
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .declaration = true });
@@ -298017,10 +297939,10 @@ test "checker: TS4012 fires for a public method type-param using a private name"
     try T.expect(checkerHasCodeWithMessage(b, TsCodes.type_parameter_of_public_method_private_name, "Type parameter 'T' of public method from exported class has or is using private name 'PrivateBound'."));
 }
 
-test "checker: TS4010 fires for a public static method type-param using a private name" {
+test "checker: TS4010 fires for a public static method type-param using a hidden local value" {
     const b = try newBoundSetup(
-        \\class PrivateBound {}
-        \\export class C { static m<T extends PrivateBound>(): void {} }
+        \\{ var PrivateBound = "a"; }
+        \\export class C { static m<T extends typeof PrivateBound>(): void {} }
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .declaration = true });
@@ -298028,10 +297950,10 @@ test "checker: TS4010 fires for a public static method type-param using a privat
     try T.expect(checkerHasCodeWithMessage(b, TsCodes.type_parameter_of_public_static_method_private_name, "Type parameter 'T' of public static method from exported class has or is using private name 'PrivateBound'."));
 }
 
-test "checker: TS4014 fires for an interface method type-param using a private name" {
+test "checker: TS4014 fires for an interface method type-param using a hidden local value" {
     const b = try newBoundSetup(
-        \\interface PrivateBound {}
-        \\export interface I { m<T extends PrivateBound>(): void; }
+        \\{ var PrivateBound = "a"; }
+        \\export interface I { m<T extends typeof PrivateBound>(): void; }
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .declaration = true });
@@ -298050,10 +297972,10 @@ test "checker: no method type-param privacy diagnostic when the bound is exporte
     try T.expect(!checkerHasCode(b, TsCodes.type_parameter_of_public_method_private_name));
 }
 
-test "checker: TS4002 fires for an exported class type-param default of a non-exported local type" {
+test "checker: TS4002 fires for an exported class type-param default of a hidden local value" {
     const b = try newBoundSetup(
-        \\class PrivateDefault {}
-        \\export class Container<T = PrivateDefault> {}
+        \\{ var PrivateDefault = "a"; }
+        \\export class Container<T = typeof PrivateDefault> {}
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .declaration = true });
@@ -298072,10 +297994,10 @@ test "checker: no TS4002 when the class type-param constraint is an EXPORTED loc
     try T.expect(!checkerHasCode(b, TsCodes.type_parameter_of_exported_class_private_name));
 }
 
-test "checker: TS4016 fires for an exported function type-param constrained by a non-exported local type" {
+test "checker: TS4016 fires for an exported function type-param constrained by a hidden local value" {
     const b = try newBoundSetup(
-        \\class PrivateBound {}
-        \\export function f<T extends PrivateBound>(): void {}
+        \\{ var PrivateBound = "a"; }
+        \\export function f<T extends typeof PrivateBound>(): void {}
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .declaration = true });
@@ -298083,10 +298005,10 @@ test "checker: TS4016 fires for an exported function type-param constrained by a
     try T.expect(checkerHasCodeWithMessage(b, TsCodes.type_parameter_of_exported_function_private_name, "Type parameter 'T' of exported function has or is using private name 'PrivateBound'."));
 }
 
-test "checker: TS4060 fires for an exported function returning a non-exported local type" {
+test "checker: TS4060 fires for an exported function returning a hidden local value" {
     const b = try newBoundSetup(
-        \\class PrivateThing {}
-        \\export function make(): PrivateThing { return new PrivateThing(); }
+        \\{ var PrivateThing = "a"; }
+        \\export function make(): typeof PrivateThing { return null as any; }
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .declaration = true });
@@ -298094,10 +298016,10 @@ test "checker: TS4060 fires for an exported function returning a non-exported lo
     try T.expect(checkerHasCodeWithMessage(b, TsCodes.exported_function_return_private_name, "Return type of exported function has or is using private name 'PrivateThing'."));
 }
 
-test "checker: TS4078 fires for an exported function parameter typed as a non-exported local type" {
+test "checker: TS4078 fires for an exported function parameter typed as a hidden local value" {
     const b = try newBoundSetup(
-        \\class PrivateThing {}
-        \\export function use(thing: PrivateThing): void {}
+        \\{ var PrivateThing = "a"; }
+        \\export function use(thing: typeof PrivateThing): void {}
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .declaration = true });
@@ -298107,8 +298029,8 @@ test "checker: TS4078 fires for an exported function parameter typed as a non-ex
 
 test "checker: no TS4060/TS4078 for a NON-exported function" {
     const b = try newBoundSetup(
-        \\class PrivateThing {}
-        \\function use(thing: PrivateThing): PrivateThing { return thing; }
+        \\{ var PrivateThing = "a"; }
+        \\function use(thing: typeof PrivateThing): typeof PrivateThing { return thing; }
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .declaration = true });
@@ -298119,9 +298041,9 @@ test "checker: no TS4060/TS4078 for a NON-exported function" {
 
 test "checker: TS4055/TS4073 fire for public instance method return/param of exported class" {
     const b = try newBoundSetup(
-        \\class PrivateThing {}
+        \\{ var PrivateThing = "a"; }
         \\export class Box {
-        \\  make(thing: PrivateThing): PrivateThing { return thing; }
+        \\  make(thing: typeof PrivateThing): typeof PrivateThing { return thing; }
         \\}
     );
     defer destroyBoundSetup(b);
@@ -298133,9 +298055,9 @@ test "checker: TS4055/TS4073 fire for public instance method return/param of exp
 
 test "checker: TS4052/TS4070 fire for public static method return/param of exported class" {
     const b = try newBoundSetup(
-        \\class PrivateThing {}
+        \\{ var PrivateThing = "a"; }
         \\export class Box {
-        \\  static make(thing: PrivateThing): PrivateThing { return thing; }
+        \\  static make(thing: typeof PrivateThing): typeof PrivateThing { return thing; }
         \\}
     );
     defer destroyBoundSetup(b);
@@ -298147,9 +298069,9 @@ test "checker: TS4052/TS4070 fire for public static method return/param of expor
 
 test "checker: no TS4055/TS4073 for a private method of an exported class" {
     const b = try newBoundSetup(
-        \\class PrivateThing {}
+        \\{ var PrivateThing = "a"; }
         \\export class Box {
-        \\  private make(thing: PrivateThing): PrivateThing { return thing; }
+        \\  private make(thing: typeof PrivateThing): typeof PrivateThing { return thing; }
         \\}
     );
     defer destroyBoundSetup(b);
@@ -298159,11 +298081,11 @@ test "checker: no TS4055/TS4073 for a private method of an exported class" {
     try T.expect(!checkerHasCode(b, TsCodes.public_method_param_private_name));
 }
 
-test "checker: TS4063 fires for a constructor parameter typed as a non-exported local type" {
+test "checker: TS4063 fires for a constructor parameter typed as a hidden local value" {
     const b = try newBoundSetup(
-        \\class PrivateThing {}
+        \\{ var PrivateThing = "a"; }
         \\export class Box {
-        \\  constructor(thing: PrivateThing) {}
+        \\  constructor(thing: typeof PrivateThing) {}
         \\}
     );
     defer destroyBoundSetup(b);
@@ -298174,41 +298096,39 @@ test "checker: TS4063 fires for a constructor parameter typed as a non-exported 
 
 test "checker: TS4043/TS4106 fire for public getter return / setter param of exported class" {
     const b = try newBoundSetup(
-        \\class PrivateThing {}
+        \\{ var PrivateThing = "a"; }
         \\export class Box {
-        \\  get value(): PrivateThing { return new PrivateThing(); }
-        \\  set value(v: PrivateThing) {}
+        \\  get value(): typeof PrivateThing { return null as any; }
+        \\  set value(v: typeof PrivateThing) {}
         \\}
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .declaration = true });
     try b.base.checker.checkSourceFile(b.base.root);
     try T.expect(checkerHasCodeWithMessage(b, TsCodes.public_getter_return_private_name, "Return type of public getter 'value' from exported class has or is using private name 'PrivateThing'."));
-    try T.expect(checkerHasCodeWithMessage(b, TsCodes.public_setter_param_private_name, "Parameter type of public setter 'value' from exported class has or is using private name 'PrivateThing'."));
     try T.expect(checkerHasCodeWithMessage(b, TsCodes.accessor_param_private_name, "Parameter 'v' of accessor has or is using private name 'PrivateThing'."));
 }
 
 test "checker: TS4040/TS4106 fire for public static getter return / setter param of exported class" {
     const b = try newBoundSetup(
-        \\class PrivateThing {}
+        \\{ var PrivateThing = "a"; }
         \\export class Box {
-        \\  static get value(): PrivateThing { return new PrivateThing(); }
-        \\  static set value(v: PrivateThing) {}
+        \\  static get value(): typeof PrivateThing { return null as any; }
+        \\  static set value(v: typeof PrivateThing) {}
         \\}
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .declaration = true });
     try b.base.checker.checkSourceFile(b.base.root);
     try T.expect(checkerHasCodeWithMessage(b, TsCodes.public_static_getter_return_private_name, "Return type of public static getter 'value' from exported class has or is using private name 'PrivateThing'."));
-    try T.expect(checkerHasCodeWithMessage(b, TsCodes.public_static_setter_param_private_name, "Parameter type of public static setter 'value' from exported class has or is using private name 'PrivateThing'."));
     try T.expect(checkerHasCodeWithMessage(b, TsCodes.accessor_param_private_name, "Parameter 'v' of accessor has or is using private name 'PrivateThing'."));
 }
 
-test "checker: TS4033 fires for a property of an exported interface typed as a non-exported local type" {
+test "checker: TS4033 fires for a property of an exported interface typed as a hidden local value" {
     const b = try newBoundSetup(
-        \\class PrivateThing {}
+        \\{ var PrivateThing = "a"; }
         \\export interface Shape {
-        \\  contents: PrivateThing;
+        \\  contents: typeof PrivateThing;
         \\}
     );
     defer destroyBoundSetup(b);
@@ -298219,9 +298139,9 @@ test "checker: TS4033 fires for a property of an exported interface typed as a n
 
 test "checker: TS4057/TS4075 fire for a method of an exported interface" {
     const b = try newBoundSetup(
-        \\class PrivateThing {}
+        \\{ var PrivateThing = "a"; }
         \\export interface Shape {
-        \\  make(thing: PrivateThing): PrivateThing;
+        \\  make(thing: typeof PrivateThing): typeof PrivateThing;
         \\}
     );
     defer destroyBoundSetup(b);
@@ -298231,39 +298151,11 @@ test "checker: TS4057/TS4075 fire for a method of an exported interface" {
     try T.expect(checkerHasCodeWithMessage(b, TsCodes.interface_method_param_private_name, "Parameter 'thing' of method from exported interface has or is using private name 'PrivateThing'."));
 }
 
-test "checker: TS4100/TS4097 fire for computed public method names using private local names" {
-    const b = try newBoundSetup(
-        \\class PrivateThing {}
-        \\export class Box {
-        \\  [PrivateThing](): void {}
-        \\  static [PrivateThing](): void {}
-        \\}
-    );
-    defer destroyBoundSetup(b);
-    b.base.checker.setStrictFlags(.{ .declaration = true });
-    try b.base.checker.checkSourceFile(b.base.root);
-    try T.expect(checkerHasCodeWithMessage(b, TsCodes.public_method_name_private_name, "Public method 'PrivateThing' of exported class has or is using private name 'PrivateThing'."));
-    try T.expect(checkerHasCodeWithMessage(b, TsCodes.public_static_method_name_private_name, "Public static method 'PrivateThing' of exported class has or is using private name 'PrivateThing'."));
-}
-
-test "checker: TS4102 fires for computed exported interface method names using private local names" {
-    const b = try newBoundSetup(
-        \\class PrivateThing {}
-        \\export interface Shape {
-        \\  [PrivateThing](): void;
-        \\}
-    );
-    defer destroyBoundSetup(b);
-    b.base.checker.setStrictFlags(.{ .declaration = true });
-    try b.base.checker.checkSourceFile(b.base.root);
-    try T.expect(checkerHasCodeWithMessage(b, TsCodes.interface_method_name_private_name, "Method 'PrivateThing' of exported interface has or is using private name 'PrivateThing'."));
-}
-
 test "checker: TS4047/TS4067/TS4008 fire for a call signature of an exported interface" {
     const b = try newBoundSetup(
-        \\class PrivateThing {}
+        \\{ var PrivateThing = "a"; }
         \\export interface Callable {
-        \\  <T extends PrivateThing>(thing: PrivateThing): PrivateThing;
+        \\  <T extends typeof PrivateThing>(thing: typeof PrivateThing): typeof PrivateThing;
         \\}
     );
     defer destroyBoundSetup(b);
@@ -298278,9 +298170,9 @@ test "checker: TS4047/TS4067/TS4008 fire for a call signature of an exported int
 
 test "checker: TS4045/TS4065/TS4006 fire for a construct signature of an exported interface" {
     const b = try newBoundSetup(
-        \\class PrivateThing {}
+        \\{ var PrivateThing = "a"; }
         \\export interface Ctor {
-        \\  new <T extends PrivateThing>(thing: PrivateThing): PrivateThing;
+        \\  new <T extends typeof PrivateThing>(thing: typeof PrivateThing): typeof PrivateThing;
         \\}
     );
     defer destroyBoundSetup(b);
@@ -298293,9 +298185,9 @@ test "checker: TS4045/TS4065/TS4006 fire for a construct signature of an exporte
 
 test "checker: TS4049/TS4092 fire for an index signature of an exported interface" {
     const b = try newBoundSetup(
-        \\class PrivateThing {}
+        \\{ var PrivateThing = "a"; }
         \\export interface Bag {
-        \\  [k: PrivateThing]: PrivateThing;
+        \\  [k: typeof PrivateThing]: typeof PrivateThing;
         \\}
     );
     defer destroyBoundSetup(b);
@@ -298638,10 +298530,10 @@ test "checker: mapped type with no template stays clean without noImplicitAny" {
     try T.expect(!checkerHasCode(b, TsCodes.mapped_type_implicit_any_template));
 }
 
-test "checker: mapped type over a private constraint reports TS4103" {
+test "checker: mapped type over a hidden local value reports TS4103" {
     const b = try newBoundSetup(
-        \\type Priv = "a" | "b";
-        \\export type M = { [K in Priv]: number };
+        \\{ var Priv = "a"; }
+        \\export type M = { [K in typeof Priv]: number };
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .declaration = true });
@@ -298840,8 +298732,8 @@ test "checker: mapped type over an exported constraint stays clean (no TS4103)" 
 
 test "checker: named interface method still routes to TS4057 (not a signature code)" {
     const b = try newBoundSetup(
-        \\class PrivateThing {}
-        \\export interface Shape { make(): PrivateThing; }
+        \\{ var PrivateThing = "a"; }
+        \\export interface Shape { make(): typeof PrivateThing; }
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .declaration = true });
@@ -298853,9 +298745,9 @@ test "checker: named interface method still routes to TS4057 (not a signature co
 
 test "checker: no TS4033 for a property of a NON-exported interface" {
     const b = try newBoundSetup(
-        \\class PrivateThing {}
+        \\{ var PrivateThing = "a"; }
         \\interface Shape {
-        \\  contents: PrivateThing;
+        \\  contents: typeof PrivateThing;
         \\}
     );
     defer destroyBoundSetup(b);
@@ -298864,10 +298756,10 @@ test "checker: no TS4033 for a property of a NON-exported interface" {
     try T.expect(!checkerHasCode(b, TsCodes.interface_property_private_name));
 }
 
-test "checker: TS4081 fires for an exported type alias aliasing a non-exported local type" {
+test "checker: TS4081 fires for an exported type alias aliasing a hidden local value" {
     const b = try newBoundSetup(
-        \\class PrivateThing {}
-        \\export type Alias = PrivateThing;
+        \\{ var PrivateThing = "a"; }
+        \\export type Alias = typeof PrivateThing;
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .declaration = true });
@@ -298875,10 +298767,10 @@ test "checker: TS4081 fires for an exported type alias aliasing a non-exported l
     try T.expect(checkerHasCodeWithMessage(b, TsCodes.exported_type_alias_private_name, "Exported type alias 'Alias' has or is using private name 'PrivateThing'."));
 }
 
-test "checker: TS4085 fires for infer extends clause using a non-exported local type" {
+test "checker: TS4085 fires for infer extends clause using a hidden local value" {
     const b = try newBoundSetup(
-        \\class PrivateBound {}
-        \\export type Alias<T> = T extends infer U extends PrivateBound ? U : never;
+        \\{ var PrivateBound = "a"; }
+        \\export type Alias<T> = T extends infer U extends typeof PrivateBound ? U : never;
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .declaration = true });
@@ -298899,8 +298791,8 @@ test "checker: no TS4085 for exported infer extends clause using an exported loc
 
 test "checker: no TS4085 for non-exported infer extends clause or declaration emit off" {
     const local = try newBoundSetup(
-        \\class PrivateBound {}
-        \\type Alias<T> = T extends infer U extends PrivateBound ? U : never;
+        \\{ var PrivateBound = "a"; }
+        \\type Alias<T> = T extends infer U extends typeof PrivateBound ? U : never;
     );
     defer destroyBoundSetup(local);
     local.base.checker.setStrictFlags(.{ .declaration = true });
@@ -298908,18 +298800,18 @@ test "checker: no TS4085 for non-exported infer extends clause or declaration em
     try T.expect(!checkerHasCode(local, TsCodes.infer_extends_clause_private_name));
 
     const no_decl = try newBoundSetup(
-        \\class PrivateBound {}
-        \\export type Alias<T> = T extends infer U extends PrivateBound ? U : never;
+        \\{ var PrivateBound = "a"; }
+        \\export type Alias<T> = T extends infer U extends typeof PrivateBound ? U : never;
     );
     defer destroyBoundSetup(no_decl);
     try no_decl.base.checker.checkSourceFile(no_decl.base.root);
     try T.expect(!checkerHasCode(no_decl, TsCodes.infer_extends_clause_private_name));
 }
 
-test "checker: TS4083 fires for an exported type alias type-param constrained by a non-exported local type" {
+test "checker: TS4083 fires for an exported type alias type-param constrained by a hidden local value" {
     const b = try newBoundSetup(
-        \\class PrivateBound {}
-        \\export type Alias<T extends PrivateBound> = T;
+        \\{ var PrivateBound = "a"; }
+        \\export type Alias<T extends typeof PrivateBound> = T;
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .declaration = true });
@@ -298940,13 +298832,13 @@ test "checker: no TS4081 when the exported type alias names an EXPORTED local ty
 
 test "checker: no declaration-emit privacy family fires when declaration emit is off" {
     const b = try newBoundSetup(
-        \\class PrivateThing {}
+        \\{ var PrivateThing = "a"; }
         \\export class Box {
-        \\  contents: PrivateThing;
-        \\  make(thing: PrivateThing): PrivateThing { return thing; }
+        \\  contents: typeof PrivateThing;
+        \\  make(thing: typeof PrivateThing): typeof PrivateThing { return thing; }
         \\}
-        \\export function f(thing: PrivateThing): PrivateThing { return thing; }
-        \\export type Alias = PrivateThing;
+        \\export function f(thing: typeof PrivateThing): typeof PrivateThing { return thing; }
+        \\export type Alias = typeof PrivateThing;
     );
     defer destroyBoundSetup(b);
     try b.base.checker.checkSourceFile(b.base.root);
