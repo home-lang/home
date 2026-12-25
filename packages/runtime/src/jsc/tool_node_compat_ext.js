@@ -12418,6 +12418,338 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         setDeserializeMainFunction() {},
       };
     }
+
+    // V8 Serializer / Deserializer / DefaultSerializer / DefaultDeserializer (wire format 15)
+    if (typeof v8_29.Serializer !== 'function') {
+      const kSerChunks = Symbol('kSerChunks');
+      const kSerHasHeader = Symbol('kSerHasHeader');
+      const kDeserBuf = Symbol('kDeserBuf');
+      const kDeserPos = Symbol('kDeserPos');
+      const kDeserVer = Symbol('kDeserVer');
+
+      function encodeVarintBig(val) {
+        const bytes = [];
+        let v = val;
+        do {
+          let b = Number(v & 0x7fn);
+          v >>= 7n;
+          if (v > 0n) b |= 0x80;
+          bytes.push(b);
+        } while (v > 0n);
+        return Buffer.from(bytes);
+      }
+
+      function decodeVarintBig(buf, state) {
+        let result = 0n;
+        let shift = 0n;
+        while (state.pos < buf.length) {
+          const b = buf[state.pos++];
+          result |= BigInt(b & 0x7f) << shift;
+          if ((b & 0x80) === 0) return result;
+          shift += 7n;
+        }
+        throw new Error('Unexpected end of V8 serialized buffer');
+      }
+
+      class Serializer {
+        constructor() {
+          this[kSerChunks] = [];
+          this[kSerHasHeader] = false;
+        }
+        writeHeader() {
+          this[kSerChunks].push(Buffer.from([0xff, 0x0f]));
+          this[kSerHasHeader] = true;
+        }
+        writeValue(val) {
+          const encoded = v8_29.serialize(val);
+          const buf = Buffer.isBuffer(encoded) ? encoded : Buffer.from(encoded);
+          if (this[kSerHasHeader] && buf.length >= 2 && buf[0] === 0xff) {
+            this[kSerChunks].push(buf.subarray(2));
+          } else {
+            this[kSerChunks].push(buf);
+          }
+          return true;
+        }
+        releaseBuffer() {
+          const out = this[kSerChunks].length === 0 ? Buffer.alloc(0) : Buffer.concat(this[kSerChunks]);
+          this[kSerChunks] = [];
+          this[kSerHasHeader] = false;
+          return out;
+        }
+        transferArrayBuffer(_id, _arrayBuffer) {}
+        writeUint32(value) {
+          if (typeof value !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "value" argument must be of type number.', TypeError);
+          this[kSerChunks].push(encodeVarintBig(BigInt(value >>> 0)));
+        }
+        writeUint64(hi, lo) {
+          if (typeof hi !== 'number' || typeof lo !== 'number') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "hi" and "lo" arguments must be of type number.', TypeError);
+          }
+          const combined = (BigInt(hi >>> 0) << 32n) | BigInt(lo >>> 0);
+          this[kSerChunks].push(encodeVarintBig(combined));
+        }
+        writeDouble(value) {
+          if (typeof value !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "value" argument must be of type number.', TypeError);
+          const b = Buffer.allocUnsafe(8);
+          b.writeDoubleLE(value, 0);
+          this[kSerChunks].push(b);
+        }
+        writeRawBytes(buffer) {
+          if (!ArrayBuffer.isView(buffer)) {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "buffer" argument must be an instance of Buffer, TypedArray, or DataView.', TypeError);
+          }
+          this[kSerChunks].push(Buffer.from(buffer.buffer, buffer.byteOffset, buffer.byteLength));
+        }
+        _getDataCloneError(message) {
+          return new Error(message);
+        }
+      }
+
+      class Deserializer {
+        constructor(buffer) {
+          if (!ArrayBuffer.isView(buffer)) {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "buffer" argument must be an instance of Buffer, TypedArray, or DataView.', TypeError);
+          }
+          this[kDeserBuf] = Buffer.from(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+          this[kDeserPos] = { pos: 0 };
+          this[kDeserVer] = 0;
+        }
+        readHeader() {
+          const buf = this[kDeserBuf];
+          const st = this[kDeserPos];
+          if (st.pos + 2 > buf.length || buf[st.pos] !== 0xff) {
+            throw new Error('Unable to deserialize cloned data due to invalid or unsupported version.');
+          }
+          this[kDeserVer] = buf[st.pos + 1];
+          st.pos += 2;
+          return true;
+        }
+        readValue() {
+          const buf = this[kDeserBuf];
+          const st = this[kDeserPos];
+          const slice = buf.subarray(st.pos);
+          const withHeader = (slice.length >= 2 && slice[0] === 0xff)
+            ? slice
+            : Buffer.concat([Buffer.from([0xff, this[kDeserVer] || 0x0f]), slice]);
+          const value = v8_29.deserialize(withHeader);
+          st.pos = buf.length;
+          return value;
+        }
+        transferArrayBuffer(_id, _arrayBuffer) {}
+        getWireFormatVersion() { return this[kDeserVer]; }
+        readUint32() {
+          return Number(decodeVarintBig(this[kDeserBuf], this[kDeserPos]) & 0xffffffffn) >>> 0;
+        }
+        readUint64() {
+          const v = decodeVarintBig(this[kDeserBuf], this[kDeserPos]);
+          const hi = Number((v >> 32n) & 0xffffffffn) >>> 0;
+          const lo = Number(v & 0xffffffffn) >>> 0;
+          return [hi, lo];
+        }
+        readDouble() {
+          const buf = this[kDeserBuf];
+          const st = this[kDeserPos];
+          if (st.pos + 8 > buf.length) throw new Error('Unexpected end of V8 serialized buffer');
+          const v = buf.readDoubleLE(st.pos);
+          st.pos += 8;
+          return v;
+        }
+        readRawBytes(length) {
+          if (typeof length !== 'number' || !Number.isInteger(length) || length < 0) {
+            throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "length" is out of range.', RangeError);
+          }
+          const buf = this[kDeserBuf];
+          const st = this[kDeserPos];
+          if (st.pos + length > buf.length) throw new Error('Unexpected end of V8 serialized buffer');
+          const out = Buffer.from(buf.subarray(st.pos, st.pos + length));
+          st.pos += length;
+          return out;
+        }
+      }
+
+      class DefaultSerializer extends Serializer {}
+      class DefaultDeserializer extends Deserializer {}
+
+      v8_29.Serializer = Serializer;
+      v8_29.Deserializer = Deserializer;
+      v8_29.DefaultSerializer = DefaultSerializer;
+      v8_29.DefaultDeserializer = DefaultDeserializer;
+    }
+
+    if (typeof v8_29.cachedDataVersionTag !== 'function') {
+      v8_29.cachedDataVersionTag = function cachedDataVersionTag() { return 0x484f4d45; };
+    }
+    if (typeof v8_29.getHeapCodeStatistics !== 'function') {
+      v8_29.getHeapCodeStatistics = function getHeapCodeStatistics() {
+        return {
+          code_and_metadata_size: 0,
+          bytecode_and_metadata_size: 0,
+          external_script_source_size: 0,
+          cpu_profiler_metadata_size: 0,
+        };
+      };
+    }
+    if (typeof v8_29.getCppHeapStatistics !== 'function') {
+      v8_29.getCppHeapStatistics = function getCppHeapStatistics(detailLevel = 'detailed') {
+        if (detailLevel !== 'brief' && detailLevel !== 'detailed') {
+          throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'detailLevel' must be 'brief' or 'detailed'. Received '${detailLevel}'`, TypeError);
+        }
+        return {
+          committed_size_bytes: 0,
+          used_size_bytes: 0,
+          resident_size_bytes: 0,
+          detail_level: detailLevel,
+          space_statistics: [],
+        };
+      };
+    }
+    if (typeof v8_29.setFlagsFromString !== 'function') {
+      v8_29.setFlagsFromString = function setFlagsFromString(flags) {
+        if (typeof flags !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "flags" argument must be of type string.', TypeError);
+        }
+      };
+    }
+    if (typeof v8_29.isStringOneByteRepresentation !== 'function') {
+      v8_29.isStringOneByteRepresentation = function isStringOneByteRepresentation(content) {
+        if (typeof content !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "content" argument must be of type string.', TypeError);
+        }
+        for (let i = 0; i < content.length; i++) {
+          if (content.charCodeAt(i) > 0xff) return false;
+        }
+        return true;
+      };
+    }
+    if (builtins['node:v8'] && builtins['node:v8'] !== v8_29) {
+      for (const k of [
+        'Serializer', 'Deserializer', 'DefaultSerializer', 'DefaultDeserializer',
+        'cachedDataVersionTag', 'getHeapCodeStatistics', 'getCppHeapStatistics',
+        'setFlagsFromString', 'isStringOneByteRepresentation',
+      ]) {
+        builtins['node:v8'][k] = v8_29[k];
+      }
+    }
+  }
+
+  // Complete POSIX errno / dlopen / fs / crypto constants on node:constants and os.constants
+  {
+    const isDarwin = globalThis.process && globalThis.process.platform === 'darwin';
+    const posixErrnos = isDarwin ? {
+      E2BIG: 7, EACCES: 13, EADDRINUSE: 48, EADDRNOTAVAIL: 49, EAFNOSUPPORT: 47, EAGAIN: 35,
+      EALREADY: 37, EBADF: 9, EBADMSG: 94, EBUSY: 16, ECANCELED: 89, ECHILD: 10, ECONNABORTED: 53,
+      ECONNREFUSED: 61, ECONNRESET: 54, EDEADLK: 11, EDESTADDRREQ: 39, EDOM: 33, EDQUOT: 69,
+      EEXIST: 17, EFAULT: 14, EFBIG: 27, EHOSTUNREACH: 65, EIDRM: 90, EILSEQ: 92, EINPROGRESS: 36,
+      EINTR: 4, EINVAL: 22, EIO: 5, EISCONN: 56, EISDIR: 21, ELOOP: 62, EMFILE: 24, EMLINK: 31,
+      EMSGSIZE: 40, EMULTIHOP: 95, ENAMETOOLONG: 63, ENETDOWN: 50, ENETRESET: 52, ENETUNREACH: 51,
+      ENFILE: 23, ENOBUFS: 55, ENODATA: 96, ENODEV: 19, ENOENT: 2, ENOEXEC: 8, ENOLCK: 77,
+      ENOLINK: 97, ENOMEM: 12, ENOMSG: 91, ENOPROTOOPT: 42, ENOSPC: 28, ENOSR: 98, ENOSTR: 99,
+      ENOSYS: 78, ENOTCONN: 57, ENOTDIR: 20, ENOTEMPTY: 66, ENOTSOCK: 38, ENOTSUP: 45, ENOTTY: 25,
+      ENXIO: 6, EOPNOTSUPP: 102, EOVERFLOW: 84, EPERM: 1, EPIPE: 32, EPROTO: 100, EPROTONOSUPPORT: 43,
+      EPROTOTYPE: 41, ERANGE: 34, EROFS: 30, ESPIPE: 29, ESRCH: 3, ESTALE: 70, ETIME: 101,
+      ETIMEDOUT: 60, ETXTBSY: 26, EWOULDBLOCK: 35, EXDEV: 18,
+    } : {
+      E2BIG: 7, EACCES: 13, EADDRINUSE: 98, EADDRNOTAVAIL: 99, EAFNOSUPPORT: 97, EAGAIN: 11,
+      EALREADY: 114, EBADF: 9, EBADMSG: 74, EBUSY: 16, ECANCELED: 125, ECHILD: 10, ECONNABORTED: 103,
+      ECONNREFUSED: 111, ECONNRESET: 104, EDEADLK: 35, EDESTADDRREQ: 89, EDOM: 33, EDQUOT: 122,
+      EEXIST: 17, EFAULT: 14, EFBIG: 27, EHOSTUNREACH: 113, EIDRM: 43, EILSEQ: 84, EINPROGRESS: 115,
+      EINTR: 4, EINVAL: 22, EIO: 5, EISCONN: 106, EISDIR: 21, ELOOP: 40, EMFILE: 24, EMLINK: 31,
+      EMSGSIZE: 90, EMULTIHOP: 72, ENAMETOOLONG: 36, ENETDOWN: 100, ENETRESET: 102, ENETUNREACH: 101,
+      ENFILE: 23, ENOBUFS: 105, ENODATA: 61, ENODEV: 19, ENOENT: 2, ENOEXEC: 8, ENOLCK: 37,
+      ENOLINK: 67, ENOMEM: 12, ENOMSG: 42, ENOPROTOOPT: 92, ENOSPC: 28, ENOSR: 63, ENOSTR: 60,
+      ENOSYS: 38, ENOTCONN: 107, ENOTDIR: 20, ENOTEMPTY: 39, ENOTSOCK: 88, ENOTSUP: 95, ENOTTY: 25,
+      ENXIO: 6, EOPNOTSUPP: 95, EOVERFLOW: 75, EPERM: 1, EPIPE: 32, EPROTO: 71, EPROTONOSUPPORT: 93,
+      EPROTOTYPE: 91, ERANGE: 34, EROFS: 30, ESPIPE: 29, ESRCH: 3, ESTALE: 116, ETIME: 62,
+      ETIMEDOUT: 110, ETXTBSY: 26, EWOULDBLOCK: 11, EXDEV: 18,
+    };
+    const dlopenConsts = isDarwin
+      ? { RTLD_LAZY: 1, RTLD_NOW: 2, RTLD_GLOBAL: 8, RTLD_LOCAL: 4 }
+      : { RTLD_LAZY: 1, RTLD_NOW: 2, RTLD_GLOBAL: 256, RTLD_LOCAL: 0, RTLD_DEEPBIND: 8 };
+    const uvDirentConsts = {
+      UV_FS_SYMLINK_DIR: 1, UV_FS_SYMLINK_JUNCTION: 2,
+      UV_DIRENT_UNKNOWN: 0, UV_DIRENT_FILE: 1, UV_DIRENT_DIR: 2, UV_DIRENT_LINK: 3,
+      UV_DIRENT_FIFO: 4, UV_DIRENT_SOCKET: 5, UV_DIRENT_CHAR: 6, UV_DIRENT_BLOCK: 7,
+      UV_FS_O_FILEMAP: 0,
+    };
+    const tlsCryptoConsts = {
+      TLS1_VERSION: 0x0301, TLS1_1_VERSION: 0x0302, TLS1_2_VERSION: 0x0303, TLS1_3_VERSION: 0x0304,
+      POINT_CONVERSION_COMPRESSED: 2, POINT_CONVERSION_UNCOMPRESSED: 4, POINT_CONVERSION_HYBRID: 6,
+      RSA_PKCS1_PADDING: 1, RSA_SSLV23_PADDING: 2, RSA_NO_PADDING: 3, RSA_PKCS1_OAEP_PADDING: 4,
+      RSA_X931_PADDING: 5, RSA_PKCS1_PSS_PADDING: 6,
+      SSL_OP_ALL: 0x80000050, SSL_OP_NO_SSLv2: 0, SSL_OP_NO_SSLv3: 0x02000000,
+      SSL_OP_NO_TLSv1: 0x04000000, SSL_OP_NO_TLSv1_1: 0x10000000, SSL_OP_NO_TLSv1_2: 0x08000000,
+      SSL_OP_NO_TLSv1_3: 0x20000000, SSL_OP_NO_COMPRESSION: 0x00020000, SSL_OP_NO_TICKET: 0x00004000,
+      SSL_OP_CIPHER_SERVER_PREFERENCE: 0x00400000,
+    };
+    if (builtins.os && builtins.os.constants) {
+      const osC = builtins.os.constants;
+      const mergedErrno = Object.freeze(Object.assign({}, posixErrnos, osC.errno || {}));
+      const mergedDlopen = Object.freeze(Object.assign({}, dlopenConsts, osC.dlopen || {}));
+      if (!Object.isFrozen(osC)) {
+        osC.errno = mergedErrno;
+        osC.dlopen = mergedDlopen;
+      } else {
+        const nextOsC = Object.freeze(Object.assign({}, osC, { errno: mergedErrno, dlopen: mergedDlopen }));
+        try { builtins.os.constants = nextOsC; } catch {}
+        if (builtins['node:os']) { try { builtins['node:os'].constants = nextOsC; } catch {} }
+      }
+    }
+    if (builtins.constants) {
+      const merged = Object.freeze(Object.assign({}, posixErrnos, dlopenConsts, uvDirentConsts, tlsCryptoConsts, builtins.constants));
+      builtins.constants = merged;
+      builtins['node:constants'] = merged;
+    }
+  }
+
+  // Additional node:process compatibility properties (getActiveResourcesInfo, openStdin, debugPort, sourceMapsEnabled, allowedNodeEnvironmentFlags)
+  if (typeof globalThis.process === 'object' && globalThis.process) {
+    const proc = globalThis.process;
+    if (typeof proc.getActiveResourcesInfo !== 'function') {
+      proc.getActiveResourcesInfo = function getActiveResourcesInfo() {
+        const out = [];
+        if (proc.stdout && proc.stdout.isTTY) out.push('TTYWrap');
+        if (proc.stderr && proc.stderr.isTTY) out.push('TTYWrap');
+        return out;
+      };
+    }
+    if (typeof proc.openStdin !== 'function') {
+      proc.openStdin = function openStdin() { return proc.stdin; };
+    }
+    if (!('debugPort' in proc)) {
+      proc.debugPort = 9229;
+    }
+    if (!('sourceMapsEnabled' in proc)) {
+      Object.defineProperty(proc, 'sourceMapsEnabled', {
+        get() {
+          return Boolean(builtins.module && typeof builtins.module.getSourceMapsSupport === 'function' && builtins.module.getSourceMapsSupport().enabled);
+        },
+        enumerable: true,
+        configurable: true,
+      });
+    }
+    if (typeof proc.setSourceMapsEnabled !== 'function') {
+      proc.setSourceMapsEnabled = function setSourceMapsEnabled(val) {
+        if (typeof val !== 'boolean') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "val" argument must be of type boolean.', TypeError);
+        }
+        if (builtins.module && typeof builtins.module.setSourceMapsSupport === 'function') {
+          builtins.module.setSourceMapsSupport(val);
+        }
+      };
+    }
+    if (!proc.allowedNodeEnvironmentFlags) {
+      proc.allowedNodeEnvironmentFlags = new Set([
+        '--conditions', '-C', '--enable-source-maps', '--experimental-vm-modules',
+        '--expose-gc', '--icu-data-dir', '--input-type', '--inspect', '--inspect-brk',
+        '--inspect-port', '--max-http-header-size', '--max-old-space-size',
+        '--no-deprecation', '--no-warnings', '--pending-deprecation', '--preserve-symlinks',
+        '--preserve-symlinks-main', '--require', '-r', '--stack-trace-limit',
+        '--throw-deprecation', '--tls-cipher-list', '--tls-max-v1.2', '--tls-max-v1.3',
+        '--tls-min-v1.0', '--tls-min-v1.1', '--tls-min-v1.2', '--tls-min-v1.3',
+        '--trace-deprecation', '--trace-uncaught', '--trace-warnings',
+        '--unhandled-rejections', '--use-openssl-ca', '--use-system-ca',
+      ]);
+    }
   }
 
   // Ensure internal _stream_* / _http_* / _tls_* aliases exist in builtins

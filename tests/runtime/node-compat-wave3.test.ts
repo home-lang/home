@@ -1,16 +1,19 @@
 import { describe, expect, test } from 'bun:test';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import * as bufferMod from 'node:buffer';
+import * as constants from 'node:constants';
 import * as crypto from 'node:crypto';
 import * as dc from 'node:diagnostics_channel';
 import * as events from 'node:events';
 import * as http from 'node:http';
 import * as moduleApi from 'node:module';
 import * as net from 'node:net';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import * as qs from 'node:querystring';
 import * as sqlite from 'node:sqlite';
 import * as util from 'node:util';
+import * as v8 from 'node:v8';
 import * as zlib from 'node:zlib';
 
 describe('Node.js compatibility wave 3', () => {
@@ -298,5 +301,47 @@ describe('Node.js compatibility wave 3', () => {
     const ac = util.transferableAbortController();
     expect(ac instanceof AbortController).toBe(true);
     expect(util.transferableAbortSignal(ac.signal)).toBe(ac.signal);
+  });
+
+  test('node:v8 Serializer/Deserializer, node:constants POSIX tables, and process helpers', () => {
+    const ser = new v8.DefaultSerializer();
+    ser.writeHeader();
+    ser.writeValue({ msg: 'hello', nums: [1, 2, 3] });
+    const wire = ser.releaseBuffer();
+    const deser = new v8.DefaultDeserializer(wire);
+    expect(deser.readHeader()).toBe(true);
+    expect(deser.getWireFormatVersion()).toBe(15);
+    expect(deser.readValue()).toEqual({ msg: 'hello', nums: [1, 2, 3] });
+
+    const s2 = new v8.Serializer();
+    s2.writeUint32(0x12345678);
+    s2.writeUint64(1, 2);
+    s2.writeDouble(3.5);
+    s2.writeRawBytes(Buffer.from('hi'));
+    const d2 = new v8.Deserializer(s2.releaseBuffer());
+    expect(d2.readUint32()).toBe(0x12345678);
+    expect(d2.readUint64()).toEqual([1, 2]);
+    expect(d2.readDouble()).toBe(3.5);
+    expect(d2.readRawBytes(2).toString('utf8')).toBe('hi');
+
+    expect(typeof v8.cachedDataVersionTag()).toBe('number');
+    expect(typeof v8.getHeapCodeStatistics().code_and_metadata_size).toBe('number');
+    expect(v8.isStringOneByteRepresentation('hello')).toBe(true);
+    expect(v8.isStringOneByteRepresentation('hello \u2603')).toBe(false);
+
+    expect(typeof constants.E2BIG).toBe('number');
+    expect(typeof constants.ENOSYS).toBe('number');
+    expect(typeof constants.RTLD_LAZY).toBe('number');
+    expect(constants.TLS1_3_VERSION).toBe(0x0304);
+    expect(typeof os.constants.errno.ENOSYS).toBe('number');
+    expect(typeof os.constants.dlopen.RTLD_NOW).toBe('number');
+
+    expect(Array.isArray(process.getActiveResourcesInfo())).toBe(true);
+    expect(typeof process.debugPort).toBe('number');
+    expect(process.allowedNodeEnvironmentFlags instanceof Set).toBe(true);
+    process.setSourceMapsEnabled(true);
+    expect(process.sourceMapsEnabled).toBe(true);
+    process.setSourceMapsEnabled(false);
+    expect(process.sourceMapsEnabled).toBe(false);
   });
 });
