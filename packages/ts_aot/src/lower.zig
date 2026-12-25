@@ -413,6 +413,7 @@ const FnBuilder = struct {
     local_shapes: std.StringHashMap(sema_mod.ShapeId),
     val_shapes: std.AutoHashMap(ir.ValueId, sema_mod.ShapeId),
     array_elem_types: std.AutoHashMap(ir.ValueId, ir.ValType),
+    map_val_types: std.AutoHashMap(ir.ValueId, ir.ValType),
     local_fn_aliases: std.StringHashMap([]const u8),
     loop_stack: std.ArrayListUnmanaged(LoopTarget) = .empty,
     class_name: ?[]const u8,
@@ -436,6 +437,7 @@ const FnBuilder = struct {
             .local_shapes = std.StringHashMap(sema_mod.ShapeId).init(ctx.allocator),
             .val_shapes = std.AutoHashMap(ir.ValueId, sema_mod.ShapeId).init(ctx.allocator),
             .array_elem_types = std.AutoHashMap(ir.ValueId, ir.ValType).init(ctx.allocator),
+            .map_val_types = std.AutoHashMap(ir.ValueId, ir.ValType).init(ctx.allocator),
             .local_fn_aliases = std.StringHashMap([]const u8).init(ctx.allocator),
             .class_name = class_name,
         };
@@ -447,6 +449,7 @@ const FnBuilder = struct {
         self.local_shapes.deinit();
         self.val_shapes.deinit();
         self.array_elem_types.deinit();
+        self.map_val_types.deinit();
         self.local_fn_aliases.deinit();
         self.loop_stack.deinit(self.allocator);
     }
@@ -661,6 +664,7 @@ const FnBuilder = struct {
 
                 const val_shape = self.val_shapes.get(val);
                 const val_arr_ety = self.array_elem_types.get(val);
+                const val_map_vty = self.map_val_types.get(val);
 
                 if (self.hir.kindOf(id) == .let_decl or self.hir.kindOf(id) == .var_decl) {
                     const slot_ty = self.f.insts.items[val].ty;
@@ -670,6 +674,7 @@ const FnBuilder = struct {
                     _ = self.env.remove(vname);
                     _ = self.local_fn_aliases.remove(vname);
                     if (val_arr_ety) |ety| try self.array_elem_types.put(slot, ety);
+                    if (val_map_vty) |mty| try self.map_val_types.put(slot, mty);
                 } else {
                     try self.env.put(vname, val);
                     _ = self.mutable_locals.remove(vname);
@@ -1197,6 +1202,7 @@ const FnBuilder = struct {
                     const ld = try self.f.emit(self.cur_block, .{ .id = 0, .op = .load_local, .ty = ty, .a = slot });
                     if (self.local_shapes.get(name)) |sid| try self.val_shapes.put(ld, sid);
                     if (self.array_elem_types.get(slot)) |ety| try self.array_elem_types.put(ld, ety);
+                    if (self.map_val_types.get(slot)) |mty| try self.map_val_types.put(ld, mty);
                     return ld;
                 }
                 if (self.env.get(name)) |v| return v;
@@ -1691,6 +1697,17 @@ const FnBuilder = struct {
             .new_expr => {
                 const cp = hir_mod.callOf(self.hir, id);
                 const cname = identText(self.hir, self.sint, cp.callee) orelse "Object";
+                // `new Map()` / `new Set()` -> native open-addressed hash table!
+                if (std.mem.eql(u8, cname, "Map") or std.mem.eql(u8, cname, "Set")) {
+                    const m = try self.f.emit(self.cur_block, .{
+                        .id = 0,
+                        .op = .call_static,
+                        .ty = .raw_ptr_t,
+                        .symbol = try self.f.internSymbol("__home_rt_map_new"),
+                    });
+                    try self.map_val_types.put(m, .i64_t);
+                    return m;
+                }
                 // `new Array(n)` -> pre-sized zero-initialized packed array!
                 if (std.mem.eql(u8, cname, "Array")) {
                     const args_hir = hir_mod.callArgs(self.hir, id);
@@ -1821,6 +1838,17 @@ const FnBuilder = struct {
                 const obj = try self.lowerExpr(mp.object);
                 const obj_ty = self.f.insts.items[obj].ty;
 
+                if (std.mem.eql(u8, fname, "size") and obj_ty == .raw_ptr_t and self.map_val_types.contains(obj)) {
+                    const sp = try self.f.emitCallArgs(&.{obj});
+                    return self.f.emit(self.cur_block, .{
+                        .id = 0,
+                        .op = .call_static,
+                        .ty = .i64_t,
+                        .symbol = try self.f.internSymbol("__home_rt_map_size"),
+                        .args_start = sp.start,
+                        .args_len = sp.len,
+                    });
+                }
                 if (std.mem.eql(u8, fname, "length")) {
                     if (obj_ty == .js_array_t) {
                         return self.f.emit(self.cur_block, .{ .id = 0, .op = .array_len, .ty = .i64_t, .a = obj });
@@ -2150,6 +2178,33 @@ const FnBuilder = struct {
                         if (std.mem.eql(u8, oname, "performance") and std.mem.eql(u8, mname, "now")) {
                             return self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .f64_t, .symbol = try self.f.internSymbol("__home_rt_perf_now") });
                         }
+                        if (std.mem.eql(u8, oname, "JSON") and std.mem.eql(u8, mname, "stringify") and lowered_args.items.len >= 1) {
+                            const av = lowered_args.items[0];
+                            const aty = self.f.insts.items[av].ty;
+                            return switch (aty) {
+                                .i64_t, .i32_t => self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_str, .ty = .js_string_t, .a = av }),
+                                .bool_t => self.f.emit(self.cur_block, .{ .id = 0, .op = .bool_to_str, .ty = .js_string_t, .a = av }),
+                                .f64_t => blk: {
+                                    const sp = try self.f.emitCallArgs(&.{av});
+                                    break :blk self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .js_string_t, .symbol = try self.f.internSymbol("__home_rt_json_stringify_f64"), .args_start = sp.start, .args_len = sp.len });
+                                },
+                                .js_string_t => blk: {
+                                    const sp = try self.f.emitCallArgs(&.{av});
+                                    break :blk self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .js_string_t, .symbol = try self.f.internSymbol("__home_rt_json_stringify_str"), .args_start = sp.start, .args_len = sp.len });
+                                },
+                                .js_array_t => blk: {
+                                    const ety = self.array_elem_types.get(av) orelse .i64_t;
+                                    const kc: i64 = if (ety == .js_string_t) 2 else if (ety == .f64_t) 1 else 0;
+                                    const kv = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = kc });
+                                    const sp = try self.f.emitCallArgs(&.{ av, kv });
+                                    break :blk self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .js_string_t, .symbol = try self.f.internSymbol("__home_rt_json_stringify_arr"), .args_start = sp.start, .args_len = sp.len });
+                                },
+                                else => blk: {
+                                    const sid = try self.ctx.module_ir.addString("null");
+                                    break :blk self.f.emit(self.cur_block, .{ .id = 0, .op = .const_str, .ty = .js_string_t, .imm_i64 = sid });
+                                },
+                            };
+                        }
                         // 2b. `super.method(...)` dispatch to parent class method!
                         if (std.mem.eql(u8, oname, "super")) {
                             if (self.class_name) |cname| {
@@ -2187,9 +2242,57 @@ const FnBuilder = struct {
                         }
                     }
 
-                    // 3. Array & String built-in methods (`.push`, `.pop`, `.charCodeAt`, `.indexOf`, `.includes`, `.slice`, `.startsWith`)
+                    // 3. Map/Set, Array, & String built-in methods
                     const recv = try self.lowerExpr(mp.object);
                     const recv_ty = self.f.insts.items[recv].ty;
+                    if (recv_ty == .raw_ptr_t and self.map_val_types.contains(recv)) {
+                        if (std.mem.eql(u8, mname, "set") and lowered_args.items.len >= 2) {
+                            const k = lowered_args.items[0];
+                            const v = lowered_args.items[1];
+                            const is_str_k = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = if (self.f.insts.items[k].ty == .js_string_t) 1 else 0 });
+                            const vty = self.f.insts.items[v].ty;
+                            if (vty == .js_string_t or vty == .js_array_t or vty == .aot_obj_t) {
+                                try self.map_val_types.put(recv, vty);
+                            }
+                            const sp = try self.f.emitCallArgs(&.{ recv, k, v, is_str_k });
+                            const res = try self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .raw_ptr_t, .symbol = try self.f.internSymbol("__home_rt_map_set"), .args_start = sp.start, .args_len = sp.len });
+                            try self.map_val_types.put(res, self.map_val_types.get(recv) orelse .i64_t);
+                            return res;
+                        }
+                        if (std.mem.eql(u8, mname, "add") and lowered_args.items.len >= 1) {
+                            const k = lowered_args.items[0];
+                            const one = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 1 });
+                            const is_str_k = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = if (self.f.insts.items[k].ty == .js_string_t) 1 else 0 });
+                            const sp = try self.f.emitCallArgs(&.{ recv, k, one, is_str_k });
+                            const res = try self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .raw_ptr_t, .symbol = try self.f.internSymbol("__home_rt_map_set"), .args_start = sp.start, .args_len = sp.len });
+                            try self.map_val_types.put(res, .i64_t);
+                            return res;
+                        }
+                        if (std.mem.eql(u8, mname, "get") and lowered_args.items.len >= 1) {
+                            const k = lowered_args.items[0];
+                            const is_str_k = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = if (self.f.insts.items[k].ty == .js_string_t) 1 else 0 });
+                            const vty = self.map_val_types.get(recv) orelse .i64_t;
+                            const sp = try self.f.emitCallArgs(&.{ recv, k, is_str_k });
+                            return self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = vty, .symbol = try self.f.internSymbol("__home_rt_map_get"), .args_start = sp.start, .args_len = sp.len });
+                        }
+                        if (std.mem.eql(u8, mname, "has") and lowered_args.items.len >= 1) {
+                            const k = lowered_args.items[0];
+                            const is_str_k = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = if (self.f.insts.items[k].ty == .js_string_t) 1 else 0 });
+                            const sp = try self.f.emitCallArgs(&.{ recv, k, is_str_k });
+                            return self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .bool_t, .symbol = try self.f.internSymbol("__home_rt_map_has"), .args_start = sp.start, .args_len = sp.len });
+                        }
+                        if (std.mem.eql(u8, mname, "delete") and lowered_args.items.len >= 1) {
+                            const k = lowered_args.items[0];
+                            const is_str_k = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = if (self.f.insts.items[k].ty == .js_string_t) 1 else 0 });
+                            const sp = try self.f.emitCallArgs(&.{ recv, k, is_str_k });
+                            return self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .bool_t, .symbol = try self.f.internSymbol("__home_rt_map_delete"), .args_start = sp.start, .args_len = sp.len });
+                        }
+                        if (std.mem.eql(u8, mname, "clear")) {
+                            const sp = try self.f.emitCallArgs(&.{recv});
+                            _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .void_t, .symbol = try self.f.internSymbol("__home_rt_map_clear"), .args_start = sp.start, .args_len = sp.len });
+                            return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t });
+                        }
+                    }
                     if (recv_ty == .js_array_t) {
                         if (std.mem.eql(u8, mname, "push") and lowered_args.items.len >= 1) {
                             const ety = self.array_elem_types.get(recv) orelse .i64_t;
@@ -3220,6 +3323,9 @@ const FnBuilder = struct {
     }
 
     fn lowerMathIntrinsic(self: *FnBuilder, mname: []const u8, args: []const ir.ValueId) !?ir.ValueId {
+        if (args.len == 0 and std.mem.eql(u8, mname, "random")) {
+            return try self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .f64_t, .symbol = try self.f.internSymbol("__home_rt_math_random") });
+        }
         if (args.len >= 1) {
             if (std.mem.eql(u8, mname, "sqrt")) {
                 return try self.f.emit(self.cur_block, .{ .id = 0, .op = .math_sqrt, .ty = .f64_t, .a = try self.toF64(args[0]) });

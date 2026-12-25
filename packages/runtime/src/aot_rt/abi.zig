@@ -1601,6 +1601,343 @@ pub export fn __home_rt_perf_now() callconv(.c) f64 {
     return @as(f64, @floatFromInt(ts.sec)) * 1000.0 + @as(f64, @floatFromInt(ts.nsec)) / 1_000_000.0;
 }
 
+var g_rng_state: u64 = 0;
+
+/// Fast xorshift64* PRNG returning uniform IEEE-754 double in `[0.0, 1.0)`.
+pub export fn __home_rt_math_random() callconv(.c) f64 {
+    if (g_rng_state == 0) {
+        var ts: std.c.timespec = undefined;
+        _ = std.c.clock_gettime(.MONOTONIC, &ts);
+        var seed: u64 = (@as(u64, @bitCast(@as(i64, @intCast(ts.sec)))) << 32) ^ @as(u64, @bitCast(@as(i64, @intCast(ts.nsec))));
+        seed ^= @intFromPtr(&g_rng_state);
+        g_rng_state = if (seed == 0) 0x9E3779B97F4A7C15 else seed;
+    }
+    var x = g_rng_state;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    g_rng_state = x;
+    const mixed = x *% 0x2545F4914F6CDD1D;
+    return @as(f64, @floatFromInt(mixed >> 11)) * (1.0 / 9007199254740992.0);
+}
+
+// ============================================================================
+// Native AOT Open-Addressed Hash Map & Set (`new Map()`, `new Set()`)
+// ============================================================================
+
+const SimpleMapEntry = extern struct {
+    state: u8, // 0 = empty, 1 = occupied, 2 = tombstone
+    key: u64,
+    val: u64,
+};
+
+pub const SimpleMap = extern struct {
+    entries: ?[*]SimpleMapEntry,
+    cap: u64,
+    len: u64,
+    used: u64,
+};
+
+fn simpleMapHashKey(key: u64, is_str: bool) u64 {
+    if (is_str) {
+        if (key == 0) return 0x9E3779B97F4A7C15;
+        const s: *const SimpleStr = @ptrFromInt(@as(usize, @intCast(key)));
+        var h: u64 = 0xcbf29ce484222325;
+        for (s.slice()) |b| {
+            h ^= b;
+            h *%= 0x100000001b3;
+        }
+        return h;
+    }
+    var x = key;
+    x = (x ^ (x >> 30)) *% 0xbf58476d1ce4e5b9;
+    x = (x ^ (x >> 27)) *% 0x94d049bb133111eb;
+    return x ^ (x >> 31);
+}
+
+fn simpleMapKeysEq(a: u64, b: u64, is_str: bool) bool {
+    if (a == b) return true;
+    if (!is_str or a == 0 or b == 0) return false;
+    const sa: *const SimpleStr = @ptrFromInt(@as(usize, @intCast(a)));
+    const sb: *const SimpleStr = @ptrFromInt(@as(usize, @intCast(b)));
+    return std.mem.eql(u8, sa.slice(), sb.slice());
+}
+
+fn simpleMapRehash(m: *SimpleMap, new_cap: u64, is_str: bool) void {
+    const raw = std.c.calloc(@intCast(new_cap), @sizeOf(SimpleMapEntry)) orelse return;
+    const next: [*]SimpleMapEntry = @ptrCast(@alignCast(raw));
+    const mask = new_cap - 1;
+    if (m.entries) |old| {
+        const old_cap: usize = @intCast(m.cap);
+        for (0..old_cap) |i| {
+            if (old[i].state == 1) {
+                var idx: usize = @intCast(simpleMapHashKey(old[i].key, is_str) & mask);
+                while (next[idx].state == 1) idx = @intCast((idx + 1) & mask);
+                next[idx] = old[i];
+            }
+        }
+        std.c.free(@ptrCast(old));
+    }
+    m.entries = next;
+    m.cap = new_cap;
+    m.used = m.len;
+}
+
+pub export fn __home_rt_map_new() callconv(.c) ?*SimpleMap {
+    const mem = g_nursery.allocUninit(@sizeOf(SimpleMap)) orelse return null;
+    const m: *SimpleMap = @ptrCast(mem);
+    const init_cap: u64 = 16;
+    const raw = std.c.calloc(@intCast(init_cap), @sizeOf(SimpleMapEntry)) orelse return null;
+    m.* = .{ .entries = @ptrCast(@alignCast(raw)), .cap = init_cap, .len = 0, .used = 0 };
+    return m;
+}
+
+pub export fn __home_rt_map_set(m_opt: ?*SimpleMap, key: u64, val: u64, is_str_i: i64) callconv(.c) ?*SimpleMap {
+    const m = m_opt orelse return null;
+    const is_str = (is_str_i != 0);
+    if ((m.used + 1) * 10 >= m.cap * 7) {
+        const next_cap = if (m.len * 2 >= m.cap) m.cap * 2 else m.cap;
+        simpleMapRehash(m, @max(next_cap, 16), is_str);
+    }
+    const entries = m.entries orelse return m;
+    const mask = m.cap - 1;
+    var idx: usize = @intCast(simpleMapHashKey(key, is_str) & mask);
+    var first_tomb: ?usize = null;
+    while (true) {
+        const st = entries[idx].state;
+        if (st == 0) {
+            const dst = first_tomb orelse idx;
+            if (first_tomb == null) m.used += 1;
+            entries[dst] = .{ .state = 1, .key = key, .val = val };
+            m.len += 1;
+            return m;
+        }
+        if (st == 1 and simpleMapKeysEq(entries[idx].key, key, is_str)) {
+            entries[idx].val = val;
+            return m;
+        }
+        if (st == 2 and first_tomb == null) first_tomb = idx;
+        idx = @intCast((idx + 1) & mask);
+    }
+}
+
+pub export fn __home_rt_map_get(m_opt: ?*const SimpleMap, key: u64, is_str_i: i64) callconv(.c) u64 {
+    const m = m_opt orelse return 0;
+    const entries = m.entries orelse return 0;
+    const is_str = (is_str_i != 0);
+    const mask = m.cap - 1;
+    var idx: usize = @intCast(simpleMapHashKey(key, is_str) & mask);
+    var probed: u64 = 0;
+    while (probed < m.cap) : (probed += 1) {
+        const st = entries[idx].state;
+        if (st == 0) return 0;
+        if (st == 1 and simpleMapKeysEq(entries[idx].key, key, is_str)) return entries[idx].val;
+        idx = @intCast((idx + 1) & mask);
+    }
+    return 0;
+}
+
+pub export fn __home_rt_map_has(m_opt: ?*const SimpleMap, key: u64, is_str_i: i64) callconv(.c) i64 {
+    const m = m_opt orelse return 0;
+    const entries = m.entries orelse return 0;
+    const is_str = (is_str_i != 0);
+    const mask = m.cap - 1;
+    var idx: usize = @intCast(simpleMapHashKey(key, is_str) & mask);
+    var probed: u64 = 0;
+    while (probed < m.cap) : (probed += 1) {
+        const st = entries[idx].state;
+        if (st == 0) return 0;
+        if (st == 1 and simpleMapKeysEq(entries[idx].key, key, is_str)) return 1;
+        idx = @intCast((idx + 1) & mask);
+    }
+    return 0;
+}
+
+pub export fn __home_rt_map_delete(m_opt: ?*SimpleMap, key: u64, is_str_i: i64) callconv(.c) i64 {
+    const m = m_opt orelse return 0;
+    const entries = m.entries orelse return 0;
+    const is_str = (is_str_i != 0);
+    const mask = m.cap - 1;
+    var idx: usize = @intCast(simpleMapHashKey(key, is_str) & mask);
+    var probed: u64 = 0;
+    while (probed < m.cap) : (probed += 1) {
+        const st = entries[idx].state;
+        if (st == 0) return 0;
+        if (st == 1 and simpleMapKeysEq(entries[idx].key, key, is_str)) {
+            entries[idx].state = 2;
+            m.len -= 1;
+            return 1;
+        }
+        idx = @intCast((idx + 1) & mask);
+    }
+    return 0;
+}
+
+pub export fn __home_rt_map_clear(m_opt: ?*SimpleMap) callconv(.c) void {
+    const m = m_opt orelse return;
+    if (m.entries) |entries| {
+        const bytes: [*]u8 = @ptrCast(entries);
+        @memset(bytes[0 .. @as(usize, @intCast(m.cap)) * @sizeOf(SimpleMapEntry)], 0);
+    }
+    m.len = 0;
+    m.used = 0;
+}
+
+pub export fn __home_rt_map_size(m_opt: ?*const SimpleMap) callconv(.c) i64 {
+    const m = m_opt orelse return 0;
+    return @intCast(m.len);
+}
+
+// ============================================================================
+// Native AOT `JSON.stringify` Helpers (RFC 8259 Escaping)
+// ============================================================================
+
+fn jsonEscapedLen(s: []const u8) usize {
+    var len: usize = 2; // quotes
+    for (s) |c| {
+        len += switch (c) {
+            '"', '\\', '\n', '\r', '\t', 0x08, 0x0C => 2,
+            else => if (c < 0x20) @as(usize, 6) else @as(usize, 1),
+        };
+    }
+    return len;
+}
+
+fn writeJsonEscaped(dst: [*]u8, s: []const u8) usize {
+    const hex = "0123456789abcdef";
+    var off: usize = 0;
+    dst[off] = '"';
+    off += 1;
+    for (s) |c| {
+        switch (c) {
+            '"' => {
+                dst[off] = '\\';
+                dst[off + 1] = '"';
+                off += 2;
+            },
+            '\\' => {
+                dst[off] = '\\';
+                dst[off + 1] = '\\';
+                off += 2;
+            },
+            '\n' => {
+                dst[off] = '\\';
+                dst[off + 1] = 'n';
+                off += 2;
+            },
+            '\r' => {
+                dst[off] = '\\';
+                dst[off + 1] = 'r';
+                off += 2;
+            },
+            '\t' => {
+                dst[off] = '\\';
+                dst[off + 1] = 't';
+                off += 2;
+            },
+            0x08 => {
+                dst[off] = '\\';
+                dst[off + 1] = 'b';
+                off += 2;
+            },
+            0x0C => {
+                dst[off] = '\\';
+                dst[off + 1] = 'f';
+                off += 2;
+            },
+            else => if (c < 0x20) {
+                dst[off] = '\\';
+                dst[off + 1] = 'u';
+                dst[off + 2] = '0';
+                dst[off + 3] = '0';
+                dst[off + 4] = hex[c >> 4];
+                dst[off + 5] = hex[c & 0xF];
+                off += 6;
+            } else {
+                dst[off] = c;
+                off += 1;
+            },
+        }
+    }
+    dst[off] = '"';
+    off += 1;
+    return off;
+}
+
+pub export fn __home_rt_json_stringify_str(s_opt: ?*const SimpleStr) callconv(.c) ?*SimpleStr {
+    const s = if (s_opt) |p| p.slice() else "";
+    const total = jsonEscapedLen(s);
+    const mem = g_nursery.allocUninit(@sizeOf(SimpleStr) + total) orelse return null;
+    const out: *SimpleStr = @ptrCast(mem);
+    const dst: [*]u8 = @as([*]u8, @ptrCast(mem)) + @sizeOf(SimpleStr);
+    const written = writeJsonEscaped(dst, s);
+    out.* = .{ .ptr = dst, .len = written };
+    return out;
+}
+
+const JSON_NULL_STR = SimpleStr{ .ptr = "null", .len = 4 };
+
+pub export fn __home_rt_json_stringify_f64(v: f64) callconv(.c) ?*const SimpleStr {
+    if (!std.math.isFinite(v)) return &JSON_NULL_STR;
+    return __home_rt_f64_to_str(v);
+}
+
+pub export fn __home_rt_json_stringify_arr(arr_opt: ?*const PackedArray, elem_kind: i64) callconv(.c) ?*SimpleStr {
+    const arr = arr_opt orelse return __home_rt_str_from_lit("[]", 2);
+    const n: usize = @intCast(arr.len);
+    if (n == 0) return __home_rt_str_from_lit("[]", 2);
+    const ptr = arr.data orelse return __home_rt_str_from_lit("[]", 2);
+
+    var total: usize = 2 + (n - 1); // '[' + ']' + commas
+    var tmp: [64]u8 = undefined;
+    for (0..n) |i| {
+        if (elem_kind == 2) {
+            const s = if (ptr[i] != 0) @as(*const SimpleStr, @ptrFromInt(@as(usize, @intCast(ptr[i])))).slice() else "";
+            total += jsonEscapedLen(s);
+        } else if (elem_kind == 1) {
+            const fv: f64 = @bitCast(ptr[i]);
+            if (!std.math.isFinite(fv)) {
+                total += 4;
+            } else {
+                const piece: []const u8 = formatF64Into(&tmp, fv, false) orelse "0";
+                total += piece.len;
+            }
+        } else {
+            const piece: []const u8 = std.fmt.bufPrint(&tmp, "{d}", .{@as(i64, @bitCast(ptr[i]))}) catch "0";
+            total += piece.len;
+        }
+    }
+    const mem = g_nursery.allocUninit(@sizeOf(SimpleStr) + total) orelse return null;
+    const out: *SimpleStr = @ptrCast(mem);
+    const dst: [*]u8 = @as([*]u8, @ptrCast(mem)) + @sizeOf(SimpleStr);
+    var off: usize = 0;
+    dst[off] = '[';
+    off += 1;
+    for (0..n) |i| {
+        if (i > 0) {
+            dst[off] = ',';
+            off += 1;
+        }
+        if (elem_kind == 2) {
+            const s = if (ptr[i] != 0) @as(*const SimpleStr, @ptrFromInt(@as(usize, @intCast(ptr[i])))).slice() else "";
+            off += writeJsonEscaped(dst + off, s);
+        } else if (elem_kind == 1) {
+            const fv: f64 = @bitCast(ptr[i]);
+            const piece: []const u8 = if (!std.math.isFinite(fv)) "null" else (formatF64Into(&tmp, fv, false) orelse "0");
+            @memcpy(dst[off .. off + piece.len], piece);
+            off += piece.len;
+        } else {
+            const piece = std.fmt.bufPrint(&tmp, "{d}", .{@as(i64, @bitCast(ptr[i]))}) catch "0";
+            @memcpy(dst[off .. off + piece.len], piece);
+            off += piece.len;
+        }
+    }
+    dst[off] = ']';
+    off += 1;
+    out.* = .{ .ptr = dst, .len = off };
+    return out;
+}
+
 /// ECMAScript `Math.round(x)`: ties round toward +Infinity (`floor(x + 0.5)` for non-edge floats).
 pub export fn __home_rt_math_round(x: f64) callconv(.c) f64 {
     if (!std.math.isFinite(x) or x == 0.0) return x;
@@ -1832,4 +2169,16 @@ test "libhome-aot-rt ABI: objects, IC, arrays, strings, operators, exceptions, p
     try testing.expectEqualStrings("b", __home_rt_packed_arr_join(sp_rem, null, 2).?.slice());
     try testing.expectEqualStrings("a,c", __home_rt_packed_arr_join(parts, null, 2).?.slice());
     try testing.expect(__home_rt_date_now() > 1_700_000_000_000);
+    const r = __home_rt_math_random();
+    try testing.expect(r >= 0.0 and r < 1.0);
+    const smap = __home_rt_map_new().?;
+    _ = __home_rt_map_set(smap, @intFromPtr(__home_rt_str_from_lit("alpha", 5)), 100, 1);
+    _ = __home_rt_map_set(smap, @intFromPtr(__home_rt_str_from_lit("beta", 4)), 200, 1);
+    try testing.expectEqual(@as(i64, 2), __home_rt_map_size(smap));
+    try testing.expectEqual(@as(u64, 100), __home_rt_map_get(smap, @intFromPtr(__home_rt_str_from_lit("alpha", 5)), 1));
+    try testing.expectEqual(@as(i64, 1), __home_rt_map_has(smap, @intFromPtr(__home_rt_str_from_lit("beta", 4)), 1));
+    try testing.expectEqual(@as(i64, 1), __home_rt_map_delete(smap, @intFromPtr(__home_rt_str_from_lit("alpha", 5)), 1));
+    try testing.expectEqual(@as(i64, 1), __home_rt_map_size(smap));
+    try testing.expectEqualStrings("\"a\\n\\\"b\\\"\"", __home_rt_json_stringify_str(__home_rt_str_from_lit("a\n\"b\"", 5)).?.slice());
+    try testing.expectEqualStrings("[\"a\",\"c\"]", __home_rt_json_stringify_arr(parts, 2).?.slice());
 }
