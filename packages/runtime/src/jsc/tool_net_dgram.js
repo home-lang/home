@@ -1457,9 +1457,258 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         try { return new SocketAddress({ address, family, port }); }
         catch { return undefined; }
       }
+      static isSocketAddress(value) {
+        return value instanceof SocketAddress;
+      }
     }
     builtins.net.SocketAddress = SocketAddress;
     if (builtins['node:net']) builtins['node:net'].SocketAddress = SocketAddress;
+  }
+
+  // Augment node:net with BlockList (IPv4/IPv6 address, range, and CIDR subnet matching)
+  if (builtins.net && typeof builtins.net.BlockList !== 'function') {
+    const SocketAddressCtor = builtins.net.SocketAddress;
+    const kBlockListRules = Symbol('kBlockListRules');
+
+    function parseIPv4ToBigInt(addr) {
+      const parts = addr.split('.');
+      if (parts.length !== 4) return null;
+      let val = 0n;
+      for (let i = 0; i < 4; i++) {
+        const p = parts[i];
+        if (!/^\d{1,3}$/.test(p) || (p.length > 1 && p[0] === '0')) return null;
+        const n = Number(p);
+        if (n < 0 || n > 255) return null;
+        val = (val << 8n) | BigInt(n);
+      }
+      return val;
+    }
+
+    function formatIPv4FromBigInt(val) {
+      return [
+        Number((val >> 24n) & 0xffn),
+        Number((val >> 16n) & 0xffn),
+        Number((val >> 8n) & 0xffn),
+        Number(val & 0xffn),
+      ].join('.');
+    }
+
+    function parseIPv6ToBigInt(addr) {
+      const pct = addr.indexOf('%');
+      let s = pct !== -1 ? addr.slice(0, pct) : addr;
+      if (s.length === 0) return null;
+      // Handle embedded IPv4 tail (e.g. ::ffff:127.0.0.1)
+      const lastColon = s.lastIndexOf(':');
+      if (lastColon !== -1 && s.indexOf('.', lastColon) !== -1) {
+        const v4 = parseIPv4ToBigInt(s.slice(lastColon + 1));
+        if (v4 === null) return null;
+        const hi = Number((v4 >> 16n) & 0xffffn).toString(16);
+        const lo = Number(v4 & 0xffffn).toString(16);
+        s = s.slice(0, lastColon + 1) + hi + ':' + lo;
+      }
+      const dblIdx = s.indexOf('::');
+      if (dblIdx !== -1 && s.indexOf('::', dblIdx + 2) !== -1) return null;
+      let head = [];
+      let tail = [];
+      if (dblIdx !== -1) {
+        const left = s.slice(0, dblIdx);
+        const right = s.slice(dblIdx + 2);
+        head = left.length ? left.split(':') : [];
+        tail = right.length ? right.split(':') : [];
+        if (head.length + tail.length > 7) return null;
+      } else {
+        head = s.split(':');
+        if (head.length !== 8) return null;
+      }
+      const missing = 8 - head.length - tail.length;
+      const groups = [];
+      for (let i = 0; i < head.length; i++) groups.push(head[i]);
+      for (let i = 0; i < missing; i++) groups.push('0');
+      for (let i = 0; i < tail.length; i++) groups.push(tail[i]);
+      if (groups.length !== 8) return null;
+      let val = 0n;
+      for (let i = 0; i < 8; i++) {
+        const g = groups[i];
+        if (!/^[0-9a-fA-F]{1,4}$/.test(g)) return null;
+        val = (val << 16n) | BigInt(parseInt(g, 16));
+      }
+      return val;
+    }
+
+    function formatIPv6FromBigInt(val) {
+      const groups = new Array(8);
+      for (let i = 7; i >= 0; i--) {
+        groups[i] = Number((val >> BigInt((7 - i) * 16)) & 0xffffn);
+      }
+      // RFC 5952 longest run of >= 2 zero groups
+      let bestStart = -1;
+      let bestLen = 0;
+      let curStart = -1;
+      let curLen = 0;
+      for (let i = 0; i < 8; i++) {
+        if (groups[i] === 0) {
+          if (curStart === -1) curStart = i;
+          curLen++;
+          if (curLen > bestLen) { bestStart = curStart; bestLen = curLen; }
+        } else {
+          curStart = -1;
+          curLen = 0;
+        }
+      }
+      if (bestLen < 2) bestStart = -1;
+      let out = '';
+      for (let i = 0; i < 8; i++) {
+        if (i === bestStart) {
+          out += '::';
+          i += bestLen - 1;
+          continue;
+        }
+        if (out.length > 0 && !out.endsWith(':')) out += ':';
+        out += groups[i].toString(16);
+      }
+      return out;
+    }
+
+    const IPV4_MAPPED_PREFIX = 0xffffn << 32n;
+    const IPV4_MAPPED_MASK = ~0xffffffffn & ((1n << 128n) - 1n);
+
+    function toComparablePair(val, family) {
+      // Returns { v4: BigInt | null, v6: BigInt } so IPv4-mapped IPv6 matches IPv4 rules seamlessly
+      if (family === 'ipv4') {
+        return { v4: val, v6: IPV4_MAPPED_PREFIX | val };
+      }
+      const isMapped = (val & IPV4_MAPPED_MASK) === IPV4_MAPPED_PREFIX;
+      return { v4: isMapped ? (val & 0xffffffffn) : null, v6: val };
+    }
+
+    function resolveBlockListAddr(address, type, argName) {
+      if (SocketAddressCtor && address instanceof SocketAddressCtor) {
+        const fam = address.family;
+        const val = fam === 'ipv4' ? parseIPv4ToBigInt(address.address) : parseIPv6ToBigInt(address.address);
+        if (val === null) throw makeNodeError('ERR_INVALID_ADDRESS', 'Invalid socket address', Error);
+        return { family: fam, value: val, text: fam === 'ipv4' ? formatIPv4FromBigInt(val) : formatIPv6FromBigInt(val) };
+      }
+      if (typeof address !== 'string') {
+        throw makeNodeError('ERR_INVALID_ARG_TYPE', `The "${argName}" argument must be of type string or an instance of SocketAddress.`, TypeError);
+      }
+      const fam = type === undefined ? 'ipv4' : String(type).toLowerCase();
+      if (fam !== 'ipv4' && fam !== 'ipv6') {
+        throw makeNodeError('ERR_INVALID_ARG_VALUE', `The argument 'type' must be 'ipv4' or 'ipv6'. Received '${type}'`, TypeError);
+      }
+      const val = fam === 'ipv4' ? parseIPv4ToBigInt(address) : parseIPv6ToBigInt(address);
+      if (val === null) throw makeNodeError('ERR_INVALID_ADDRESS', 'Invalid socket address', Error);
+      return { family: fam, value: val, text: fam === 'ipv4' ? formatIPv4FromBigInt(val) : formatIPv6FromBigInt(val) };
+    }
+
+    class BlockList {
+      constructor() {
+        this[kBlockListRules] = [];
+      }
+      static isBlockList(value) {
+        return Boolean(value && typeof value === 'object' && Array.isArray(value[kBlockListRules]));
+      }
+      addAddress(address, type = 'ipv4') {
+        const parsed = resolveBlockListAddr(address, SocketAddressCtor && address instanceof SocketAddressCtor ? undefined : type, 'address');
+        this[kBlockListRules].push({
+          kind: 'address',
+          family: parsed.family,
+          value: parsed.value,
+          label: `Address: ${parsed.family === 'ipv4' ? 'IPv4' : 'IPv6'} ${parsed.text}`,
+        });
+      }
+      addRange(start, end, type = 'ipv4') {
+        const isSAStart = Boolean(SocketAddressCtor && start instanceof SocketAddressCtor);
+        const isSAEnd = Boolean(SocketAddressCtor && end instanceof SocketAddressCtor);
+        const pStart = resolveBlockListAddr(start, isSAStart ? undefined : type, 'start');
+        const pEnd = resolveBlockListAddr(end, isSAEnd ? undefined : (isSAStart ? pStart.family : type), 'end');
+        if (pStart.family !== pEnd.family) {
+          throw makeNodeError('ERR_INVALID_ARG_VALUE', 'The start and end addresses must be of the same IP family.', TypeError);
+        }
+        if (pStart.value > pEnd.value) {
+          throw makeNodeError('ERR_INVALID_ARG_VALUE', "The argument 'start' must come before end.", TypeError);
+        }
+        this[kBlockListRules].push({
+          kind: 'range',
+          family: pStart.family,
+          start: pStart.value,
+          end: pEnd.value,
+          label: `Range: ${pStart.family === 'ipv4' ? 'IPv4' : 'IPv6'} ${pStart.text}-${pEnd.text}`,
+        });
+      }
+      addSubnet(netAddr, prefix, type = 'ipv4') {
+        const isSA = Boolean(SocketAddressCtor && netAddr instanceof SocketAddressCtor);
+        const parsed = resolveBlockListAddr(netAddr, isSA ? undefined : type, 'network');
+        if (typeof prefix !== 'number') {
+          throw makeNodeError('ERR_INVALID_ARG_TYPE', 'The "prefix" argument must be of type number.', TypeError);
+        }
+        const maxBits = parsed.family === 'ipv4' ? 32 : 128;
+        if (!Number.isInteger(prefix) || prefix < 0 || prefix > maxBits) {
+          throw makeNodeError('ERR_OUT_OF_RANGE', `The value of "prefix" is out of range. It must be >= 0 && <= ${maxBits}. Received ${prefix}`, RangeError);
+        }
+        const shift = BigInt(maxBits - prefix);
+        const allOnes = (1n << BigInt(maxBits)) - 1n;
+        const mask = prefix === 0 ? 0n : (allOnes << shift) & allOnes;
+        const network = parsed.value & mask;
+        const netText = parsed.family === 'ipv4' ? formatIPv4FromBigInt(network) : formatIPv6FromBigInt(network);
+        this[kBlockListRules].push({
+          kind: 'subnet',
+          family: parsed.family,
+          network,
+          mask,
+          prefix,
+          label: `Subnet: ${parsed.family === 'ipv4' ? 'IPv4' : 'IPv6'} ${netText}/${prefix}`,
+        });
+      }
+      check(address, type = 'ipv4') {
+        const isSA = Boolean(SocketAddressCtor && address instanceof SocketAddressCtor);
+        const parsed = resolveBlockListAddr(address, isSA ? undefined : type, 'address');
+        const pair = toComparablePair(parsed.value, parsed.family);
+        const rules = this[kBlockListRules];
+        for (let i = 0; i < rules.length; i++) {
+          const r = rules[i];
+          const target = r.family === 'ipv4' ? pair.v4 : pair.v6;
+          if (target === null) continue;
+          if (r.kind === 'address') {
+            if (target === r.value) return true;
+          } else if (r.kind === 'range') {
+            if (target >= r.start && target <= r.end) return true;
+          } else if (r.kind === 'subnet') {
+            if ((target & r.mask) === r.network) return true;
+          }
+        }
+        return false;
+      }
+      get rules() {
+        return this[kBlockListRules].map((r) => r.label);
+      }
+      toJSON() {
+        return this.rules;
+      }
+      fromJSON(value) {
+        let list = value;
+        if (typeof list === 'string') {
+          list = JSON.parse(list);
+        }
+        if (!Array.isArray(list)) {
+          throw makeNodeError('ERR_INVALID_ARG_TYPE', 'The "value" argument must be an array of rule strings or a JSON string.', TypeError);
+        }
+        for (let i = 0; i < list.length; i++) {
+          const item = list[i];
+          if (typeof item !== 'string') {
+            throw makeNodeError('ERR_INVALID_ARG_TYPE', 'BlockList rule entries must be strings.', TypeError);
+          }
+          const mAddr = /^Address:\s+(IPv4|IPv6)\s+(.+)$/i.exec(item);
+          if (mAddr) { this.addAddress(mAddr[2].trim(), mAddr[1].toLowerCase()); continue; }
+          const mRange = /^Range:\s+(IPv4|IPv6)\s+([^\s-]+)-([^\s-]+)$/i.exec(item);
+          if (mRange) { this.addRange(mRange[2].trim(), mRange[3].trim(), mRange[1].toLowerCase()); continue; }
+          const mSub = /^Subnet:\s+(IPv4|IPv6)\s+([^\s/]+)\/(\d+)$/i.exec(item);
+          if (mSub) { this.addSubnet(mSub[2].trim(), Number(mSub[3]), mSub[1].toLowerCase()); continue; }
+          throw makeNodeError('ERR_INVALID_ARG_VALUE', `Invalid BlockList rule: ${item}`, TypeError);
+        }
+      }
+    }
+    builtins.net.BlockList = BlockList;
+    if (builtins['node:net']) builtins['node:net'].BlockList = BlockList;
   }
 
   // Augment node:dns with setServers/getServers and constants
