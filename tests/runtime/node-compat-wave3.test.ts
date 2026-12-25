@@ -8,6 +8,8 @@ import * as crypto from 'node:crypto';
 import * as dc from 'node:diagnostics_channel';
 import * as domain from 'node:domain';
 import * as events from 'node:events';
+import * as fs from 'node:fs';
+import * as fsp from 'node:fs/promises';
 import * as http from 'node:http';
 import * as moduleApi from 'node:module';
 import * as net from 'node:net';
@@ -407,5 +409,33 @@ describe('Node.js compatibility wave 3', () => {
     expect(workerThreads.isInternalThread).toBe(false);
     const obj = { secret: 1 };
     expect(() => workerThreads.markAsUncloneable(obj)).not.toThrow();
+  });
+
+  test('fs.cpSync and fs.promises.cp support symlinks, dereference, verbatimSymlinks, and preserveTimestamps', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'home-cp-wave3-'));
+    try {
+      const srcDir = path.join(tmp, 'src');
+      fs.mkdirSync(srcDir);
+      const targetFile = path.join(srcDir, 'hello.txt');
+      fs.writeFileSync(targetFile, 'hello-cp');
+      const oldTime = new Date(1700000000000);
+      fs.utimesSync(targetFile, oldTime, oldTime);
+      fs.symlinkSync('hello.txt', path.join(srcDir, 'link.txt'));
+
+      // Copy preserving symlink verbatim
+      const dstVerbatim = path.join(tmp, 'dst-verbatim');
+      fs.cpSync(srcDir, dstVerbatim, { recursive: true, verbatimSymlinks: true, preserveTimestamps: true });
+      expect(fs.lstatSync(path.join(dstVerbatim, 'link.txt')).isSymbolicLink()).toBe(true);
+      expect(fs.readlinkSync(path.join(dstVerbatim, 'link.txt'))).toBe('hello.txt');
+      expect(Math.abs(fs.statSync(path.join(dstVerbatim, 'hello.txt')).mtimeMs - oldTime.getTime())).toBeLessThan(2000);
+
+      // Copy with dereference: true materializes symlink as regular file
+      const dstDeref = path.join(tmp, 'dst-deref');
+      await fsp.cp(srcDir, dstDeref, { recursive: true, dereference: true });
+      expect(fs.lstatSync(path.join(dstDeref, 'link.txt')).isSymbolicLink()).toBe(false);
+      expect(fs.readFileSync(path.join(dstDeref, 'link.txt'), 'utf8')).toBe('hello-cp');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });

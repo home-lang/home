@@ -3629,31 +3629,224 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       };
     }
 
-    if (typeof fs.cpSync !== 'function') {
-      fs.cpSync = function cpSync(src, dest, opts = {}) {
-        const s = String(src), d = String(dest);
-        const st = opts.dereference ? fs.statSync(s) : fs.lstatSync(s);
-        if (st.isDirectory()) {
-          if (!opts.recursive) throw nodeErr('ERR_FS_EISDIR', `Path is a directory: ${s}`);
-          fs.mkdirSync(d, { recursive: true });
-          for (const entry of fs.readdirSync(s)) {
-            const sp = builtins.path.join(s, entry);
-            const dp = builtins.path.join(d, entry);
-            if (typeof opts.filter === 'function' && !opts.filter(sp, dp)) continue;
-            fs.cpSync(sp, dp, opts);
+    // Full Node.js fs.cpSync / fs.cp / fs.promises.cp (symlinks, dereference, verbatimSymlinks, preserveTimestamps, async filter)
+    {
+      const pathMod = builtins.path;
+      const toCpPath = (p, argName) => {
+        if (typeof p === 'string') return p;
+        if (Buffer.isBuffer(p) || p instanceof Uint8Array) return Buffer.from(p).toString('utf8');
+        if (p && typeof p === 'object' && p.protocol === 'file:' && builtins.url && typeof builtins.url.fileURLToPath === 'function') {
+          return builtins.url.fileURLToPath(p);
+        }
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "${argName}" argument must be of type string or an instance of Buffer or URL.`, TypeError);
+      };
+      const makeCpErr = (code, src, dest, msg) => {
+        const e = nodeErr(code, msg);
+        e.path = src;
+        e.dest = dest;
+        return e;
+      };
+      const parseCpOpts = (opts) => {
+        if (opts === undefined || opts === null) opts = {};
+        if (typeof opts !== 'object') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+        }
+        const boolOpt = (k, def) => {
+          if (opts[k] === undefined) return def;
+          if (typeof opts[k] !== 'boolean') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.${k}" property must be of type boolean.`, TypeError);
+          return opts[k];
+        };
+        if (opts.filter !== undefined && typeof opts.filter !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.filter" property must be of type function.', TypeError);
+        }
+        if (opts.mode !== undefined && (typeof opts.mode !== 'number' || !Number.isInteger(opts.mode))) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.mode" property must be of type integer.', TypeError);
+        }
+        return {
+          dereference: boolOpt('dereference', false),
+          errorOnExist: boolOpt('errorOnExist', false),
+          filter: opts.filter,
+          force: boolOpt('force', true),
+          mode: opts.mode || 0,
+          preserveTimestamps: boolOpt('preserveTimestamps', false),
+          recursive: boolOpt('recursive', false),
+          verbatimSymlinks: boolOpt('verbatimSymlinks', false),
+        };
+      };
+      const statMaybe = (p, deref) => {
+        try { return deref ? fs.statSync(p) : fs.lstatSync(p); }
+        catch (e) { if (e && e.code === 'ENOENT') return null; throw e; }
+      };
+      const isSameNode = (a, b) => Boolean(a && b && a.dev !== undefined && b.dev !== undefined && a.ino !== undefined && b.ino !== undefined && a.dev === b.dev && a.ino === b.ino && a.ino !== 0);
+      const resolvePhysicalDest = (destPath) => {
+        let cur = pathMod.resolve(destPath);
+        const tail = [];
+        for (;;) {
+          try { return pathMod.resolve(fs.realpathSync(cur), ...tail.reverse()); }
+          catch (e) {
+            if (!e || e.code !== 'ENOENT') return pathMod.resolve(destPath);
+            const parent = pathMod.dirname(cur);
+            if (parent === cur) return pathMod.resolve(destPath);
+            tail.push(pathMod.basename(cur));
+            cur = parent;
           }
-        } else {
-          if (opts.errorOnExist && fs.existsSync(d)) throw nodeErr('ERR_FS_CP_EEXIST', `${d} already exists`);
-          if (opts.force === false && fs.existsSync(d)) return;
-          fs.copyFileSync(s, d);
         }
       };
+      const isSrcSubdir = (src, dest) => {
+        const normSrc = src.endsWith(pathMod.sep) ? src : src + pathMod.sep;
+        return dest === src || dest.startsWith(normSrc);
+      };
+      const checkSpecialKinds = (st, src, dest) => {
+        if (typeof st.isFIFO === 'function' && st.isFIFO()) throw makeCpErr('ERR_FS_CP_FIFO_PIPE', src, dest, `Cannot copy a FIFO pipe: ${src}`);
+        if (typeof st.isSocket === 'function' && st.isSocket()) throw makeCpErr('ERR_FS_CP_SOCKET', src, dest, `Cannot copy a socket file: ${src}`);
+      };
+      const copyFileLeaf = (src, dest, srcStat, destStat, o) => {
+        if (destStat) {
+          if (destStat.isDirectory()) throw makeCpErr('ERR_FS_CP_NON_DIR_TO_DIR', src, dest, `Cannot overwrite directory ${dest} with non-directory ${src}`);
+          if (!o.force) {
+            if (o.errorOnExist) throw makeCpErr('ERR_FS_CP_EEXIST', src, dest, `${dest} already exists`);
+            return;
+          }
+          if (typeof destStat.isSymbolicLink === 'function' && destStat.isSymbolicLink()) {
+            try { fs.unlinkSync(dest); } catch {}
+          }
+        }
+        fs.mkdirSync(pathMod.dirname(dest), { recursive: true });
+        fs.copyFileSync(src, dest, o.mode);
+        try { if (typeof srcStat.mode === 'number') fs.chmodSync(dest, srcStat.mode & 0o7777); } catch {}
+        if (o.preserveTimestamps && typeof fs.utimesSync === 'function') {
+          try { fs.utimesSync(dest, srcStat.atime || new Date(), srcStat.mtime || new Date()); } catch {}
+        }
+      };
+      const copySymlinkLeaf = (src, dest, destStat, o) => {
+        let linkTarget = fs.readlinkSync(src);
+        if (!o.verbatimSymlinks && !pathMod.isAbsolute(linkTarget)) {
+          linkTarget = pathMod.resolve(pathMod.dirname(src), linkTarget);
+        }
+        if (destStat) {
+          if (destStat.isDirectory()) throw makeCpErr('ERR_FS_CP_NON_DIR_TO_DIR', src, dest, `Cannot overwrite directory ${dest} with symlink ${src}`);
+          if (!o.force) {
+            if (o.errorOnExist) throw makeCpErr('ERR_FS_CP_EEXIST', src, dest, `${dest} already exists`);
+            return;
+          }
+          fs.unlinkSync(dest);
+        }
+        // Reject symlink pointing to a subdirectory of dest
+        const resolvedDest = resolvePhysicalDest(dest);
+        const resolvedTarget = pathMod.isAbsolute(linkTarget) ? linkTarget : pathMod.resolve(pathMod.dirname(src), linkTarget);
+        if (isSrcSubdir(resolvedTarget, resolvedDest)) {
+          throw makeCpErr('ERR_FS_CP_SYMLINK_TO_SUBDIRECTORY', src, dest, `Cannot overwrite ${linkTarget} with ${dest}`);
+        }
+        fs.mkdirSync(pathMod.dirname(dest), { recursive: true });
+        fs.symlinkSync(linkTarget, dest);
+      };
+      const validatePair = (src, dest, o) => {
+        const srcStat = o.dereference ? fs.statSync(src) : fs.lstatSync(src);
+        checkSpecialKinds(srcStat, src, dest);
+        const destStat = statMaybe(dest, o.dereference);
+        if (isSameNode(srcStat, destStat)) {
+          throw makeCpErr('ERR_FS_CP_EINVAL', src, dest, `src and dest cannot be the same: ${src}`);
+        }
+        if (srcStat.isDirectory()) {
+          if (destStat && !destStat.isDirectory()) {
+            throw makeCpErr('ERR_FS_CP_DIR_TO_NON_DIR', src, dest, `Cannot overwrite non-directory ${dest} with directory ${src}`);
+          }
+          if (!o.recursive) {
+            throw makeCpErr('ERR_FS_EISDIR', src, dest, `Path is a directory: ${src}`);
+          }
+          let canonSrc;
+          try { canonSrc = fs.realpathSync(src); } catch { canonSrc = pathMod.resolve(src); }
+          const canonDest = resolvePhysicalDest(dest);
+          if (isSrcSubdir(canonSrc, canonDest)) {
+            throw makeCpErr('ERR_FS_CP_EINVAL', src, dest, `Cannot copy ${src} to a subdirectory of self ${dest}`);
+          }
+        }
+        return { srcStat, destStat };
+      };
+
+      fs.cpSync = function cpSync(src, dest, opts) {
+        const s0 = toCpPath(src, 'src');
+        const d0 = toCpPath(dest, 'dest');
+        const o = parseCpOpts(opts);
+        const visit = (s, d) => {
+          if (o.filter) {
+            const keep = o.filter(s, d);
+            if (keep && typeof keep.then === 'function') {
+              throw nodeErr('ERR_INVALID_RETURN_VALUE', 'The "filter" callback cannot return a Promise in cpSync.', TypeError);
+            }
+            if (!keep) return;
+          }
+          const { srcStat, destStat } = validatePair(s, d, o);
+          if (srcStat.isSymbolicLink && srcStat.isSymbolicLink()) {
+            copySymlinkLeaf(s, d, destStat, o);
+            return;
+          }
+          if (srcStat.isDirectory()) {
+            const created = !destStat;
+            if (created) fs.mkdirSync(d, { recursive: true });
+            const entries = fs.readdirSync(s);
+            for (let i = 0; i < entries.length; i++) {
+              visit(pathMod.join(s, entries[i]), pathMod.join(d, entries[i]));
+            }
+            if (created && typeof srcStat.mode === 'number') {
+              try { fs.chmodSync(d, srcStat.mode & 0o7777); } catch {}
+            }
+            return;
+          }
+          copyFileLeaf(s, d, srcStat, destStat, o);
+        };
+        visit(s0, d0);
+      };
+
+      async function cpAsync(src, dest, opts) {
+        const s0 = toCpPath(src, 'src');
+        const d0 = toCpPath(dest, 'dest');
+        const o = parseCpOpts(opts);
+        const visit = async (s, d) => {
+          if (o.filter) {
+            const keep = await o.filter(s, d);
+            if (!keep) return;
+          }
+          const { srcStat, destStat } = validatePair(s, d, o);
+          if (srcStat.isSymbolicLink && srcStat.isSymbolicLink()) {
+            copySymlinkLeaf(s, d, destStat, o);
+            return;
+          }
+          if (srcStat.isDirectory()) {
+            const created = !destStat;
+            if (created) fs.mkdirSync(d, { recursive: true });
+            const entries = fs.readdirSync(s);
+            for (let i = 0; i < entries.length; i++) {
+              await visit(pathMod.join(s, entries[i]), pathMod.join(d, entries[i]));
+            }
+            if (created && typeof srcStat.mode === 'number') {
+              try { fs.chmodSync(d, srcStat.mode & 0o7777); } catch {}
+            }
+            return;
+          }
+          copyFileLeaf(s, d, srcStat, destStat, o);
+        };
+        await visit(s0, d0);
+      }
+
       fs.cp = function cp(src, dest, optsOrCb, maybeCb) {
         const cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
-        const opts = typeof optsOrCb === 'function' ? {} : optsOrCb;
-        queueMicrotask(() => { try { fs.cpSync(src, dest, opts); if (cb) cb(null); } catch (e) { if (cb) cb(e); } });
+        const opts = typeof optsOrCb === 'function' ? undefined : optsOrCb;
+        if (typeof cb !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+        }
+        cpAsync(src, dest, opts).then(() => cb(null), (err) => cb(err));
       };
-      if (fs.promises) fs.promises.cp = async (src, dest, opts) => fs.cpSync(src, dest, opts);
+      if (fs.promises) {
+        fs.promises.cp = cpAsync;
+      }
+      if (builtins['node:fs'] && builtins['node:fs'] !== fs) {
+        builtins['node:fs'].cpSync = fs.cpSync;
+        builtins['node:fs'].cp = fs.cp;
+        if (builtins['node:fs'].promises) builtins['node:fs'].promises.cp = cpAsync;
+      }
+      if (builtins['node:fs/promises']) builtins['node:fs/promises'].cp = cpAsync;
+      if (builtins['fs/promises']) builtins['fs/promises'].cp = cpAsync;
     }
 
     if (typeof fs.globSync !== 'function' && globalThis.Bun && typeof globalThis.Bun.Glob === 'function') {
