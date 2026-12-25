@@ -929,6 +929,19 @@ pub const X64SsaBackend = struct {
                         try self.storeRegToVal(plan, inst.id, work);
                         return;
                     }
+                    if ((inst.op == .bit_and or inst.op == .bit_or) and fitsI32(imm)) {
+                        const rex: u8 = if (work.needsRexPrefix()) 0x49 else 0x48;
+                        const modrm: u8 = (if (inst.op == .bit_and) @as(u8, 0xE0) else @as(u8, 0xC8)) | work.encodeModRM();
+                        if (imm >= -128 and imm <= 127) {
+                            try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ rex, 0x83, modrm, @bitCast(@as(i8, @intCast(imm))) });
+                        } else {
+                            var imm_bytes: [4]u8 = undefined;
+                            std.mem.writeInt(i32, &imm_bytes, @intCast(imm), .little);
+                            try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ rex, 0x81, modrm, imm_bytes[0], imm_bytes[1], imm_bytes[2], imm_bytes[3] });
+                        }
+                        try self.storeRegToVal(plan, inst.id, work);
+                        return;
+                    }
                     if (inst.op == .bit_xor and fitsI32(imm)) {
                         try self.asm_buf.xorRegImm32(work, @intCast(imm));
                         try self.storeRegToVal(plan, inst.id, work);

@@ -1698,15 +1698,37 @@ pub const Arm64SsaBackend = struct {
                         try self.storeRegToVal(plan, inst.id, dst);
                         return;
                     }
-                    if (inst.op == .bit_and and imm > 0) {
-                        const u: u64 = @intCast(imm);
-                        if (u < std.math.maxInt(u64) and ((u + 1) & u) == 0) {
-                            const k: u32 = @ctz(u + 1);
-                            if (k >= 1 and k <= 63) {
-                                const ra = try self.loadValToReg(plan, inst.a, .x16);
-                                try self.emitRaw32(0x92400000 | ((k - 1) << 10) | (@as(u32, @intFromEnum(ra)) << 5) | @as(u32, @intFromEnum(dst)));
-                                try self.storeRegToVal(plan, inst.id, dst);
-                                return;
+                    if (inst.op == .bit_and or inst.op == .bit_or or inst.op == .bit_xor) {
+                        if (imm > 0) {
+                            const u: u64 = @intCast(imm);
+                            if (u < std.math.maxInt(u64) and ((u + 1) & u) == 0) {
+                                const k: u32 = @ctz(u + 1);
+                                if (k >= 1 and k <= 63) {
+                                    const ra = try self.loadValToReg(plan, inst.a, .x16);
+                                    const base_bit: u32 = switch (inst.op) {
+                                        .bit_and => 0x92400000,
+                                        .bit_or => 0xB2400000,
+                                        .bit_xor => 0xD2400000,
+                                        else => unreachable,
+                                    };
+                                    try self.emitRaw32(base_bit | ((k - 1) << 10) | (@as(u32, @intFromEnum(ra)) << 5) | @as(u32, @intFromEnum(dst)));
+                                    try self.storeRegToVal(plan, inst.id, dst);
+                                    return;
+                                }
+                            }
+                        } else if (inst.op == .bit_and and imm < -1) {
+                            // Alignment mask `-2^k = ~((1 << k) - 1)` (e.g. `x & -8`, `x & -16`, `x & -4096`) -> 1-insn `AND Xd, Xn, #imm`!
+                            const neg_u: u64 = @bitCast(-%imm);
+                            if ((neg_u & (neg_u - 1)) == 0) {
+                                const k: u32 = @ctz(neg_u);
+                                if (k >= 1 and k <= 63) {
+                                    const ra = try self.loadValToReg(plan, inst.a, .x16);
+                                    const immr: u32 = 64 - k;
+                                    const imms: u32 = 63 - k;
+                                    try self.emitRaw32(0x92400000 | (immr << 16) | (imms << 10) | (@as(u32, @intFromEnum(ra)) << 5) | @as(u32, @intFromEnum(dst)));
+                                    try self.storeRegToVal(plan, inst.id, dst);
+                                    return;
+                                }
                             }
                         }
                     }
