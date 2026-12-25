@@ -1058,6 +1058,9 @@ pub const TypeChecker = struct {
     /// weakening either operation or changing Type's public ABI.
     raw_pointer_types: std.AutoHashMap(*const Type, void),
     trait_declarations: std.StringHashMap(*const ast.TraitDecl),
+    /// Temporary lookup of private types declared inside a module while
+    /// `processImport` resolves exported struct/enum/function signatures.
+    module_local_types: ?*const std.StringHashMap(Type) = null,
 
     pub const TypeErrorInfo = struct {
         message: []const u8,
@@ -2122,6 +2125,43 @@ pub const TypeChecker = struct {
         var namespace_fields = std.ArrayList(Type.StructType.Field).empty;
         defer namespace_fields.deinit(self.allocator);
 
+        // Pre-register the imported module's own structs, enums, and type
+        // aliases in a temporary local table so exported signatures (e.g., an
+        // `export struct` containing a module-private helper struct field)
+        // resolve without leaking private names into the caller's scope.
+        var local_types = std.StringHashMap(Type).init(self.allocator);
+        defer local_types.deinit();
+        for (program.statements) |stmt| {
+            switch (stmt) {
+                .StructDecl => |struct_decl| {
+                    try local_types.put(struct_decl.name, Type{ .Struct = .{
+                        .name = try self.ownString(struct_decl.name),
+                        .fields = &.{},
+                    } });
+                },
+                .EnumDecl => |enum_decl| {
+                    try local_types.put(enum_decl.name, Type{ .Enum = .{
+                        .name = try self.ownString(enum_decl.name),
+                        .variants = &.{},
+                    } });
+                },
+                else => {},
+            }
+        }
+        const prev_local_types = self.module_local_types;
+        self.module_local_types = &local_types;
+        defer self.module_local_types = prev_local_types;
+
+        for (program.statements) |stmt| {
+            if (stmt == .TypeAliasDecl) {
+                const alias_decl = stmt.TypeAliasDecl;
+                const resolved_alias = try self.parseTypeName(alias_decl.target_type);
+                if (resolved_alias != .Unknown) {
+                    try local_types.put(alias_decl.name, resolved_alias);
+                }
+            }
+        }
+
         // Build a typed namespace from public declarations. Selective imports
         // additionally bind their requested names directly in the caller.
         for (program.statements) |stmt| {
@@ -2129,6 +2169,7 @@ pub const TypeChecker = struct {
                 .StructDecl => |struct_decl| {
                     if (!struct_decl.is_public) continue;
                     const exported_type = try self.importedStructType(struct_decl);
+                    try local_types.put(struct_decl.name, exported_type);
                     try namespace_fields.append(self.allocator, .{
                         .name = try self.ownString(struct_decl.name),
                         .type = exported_type,
@@ -2139,12 +2180,24 @@ pub const TypeChecker = struct {
                 .EnumDecl => |enum_decl| {
                     if (!enum_decl.is_public) continue;
                     const exported_type = try self.importedEnumType(enum_decl);
+                    try local_types.put(enum_decl.name, exported_type);
                     try namespace_fields.append(self.allocator, .{
                         .name = try self.ownString(enum_decl.name),
                         .type = exported_type,
                     });
                     if (importRequested(import_decl.imports, enum_decl.name))
                         try self.env.define(enum_decl.name, exported_type);
+                },
+                .TypeAliasDecl => |alias_decl| {
+                    if (!alias_decl.is_public) continue;
+                    const exported_type = try self.parseDeclaredType(alias_decl.target_type, alias_decl.node.loc);
+                    try local_types.put(alias_decl.name, exported_type);
+                    try namespace_fields.append(self.allocator, .{
+                        .name = try self.ownString(alias_decl.name),
+                        .type = exported_type,
+                    });
+                    if (importRequested(import_decl.imports, alias_decl.name))
+                        try self.env.define(alias_decl.name, exported_type);
                 },
                 .FnDecl => |fn_decl| {
                     if (!fn_decl.is_public and !fn_decl.is_exported) continue;
@@ -2753,6 +2806,34 @@ pub const TypeChecker = struct {
                     });
                 }
 
+                // Validate packed struct bitfield widths against explicit
+                // backing integer type (e.g. `packed struct(u64)`).
+                if (struct_decl.layout == .Packed) {
+                    if (struct_decl.backing_type) |backing| {
+                        if (bitWidthForTypeName(backing)) |backing_bits| {
+                            var total_bits: u32 = 0;
+                            var all_known = true;
+                            for (struct_decl.fields) |field| {
+                                if (bitWidthForTypeName(field.type_name)) |field_bits| {
+                                    total_bits += field_bits;
+                                } else {
+                                    all_known = false;
+                                    break;
+                                }
+                            }
+                            if (all_known and total_bits > backing_bits) {
+                                const msg = try std.fmt.allocPrint(
+                                    self.allocator,
+                                    "packed struct '{s}' fields require {d} bits, exceeding backing type '{s}' ({d} bits)",
+                                    .{ struct_decl.name, total_bits, backing, backing_bits },
+                                );
+                                defer self.allocator.free(msg);
+                                try self.addError(msg, struct_decl.node.loc);
+                            }
+                        }
+                    }
+                }
+
                 const fields_slice = try fields.toOwnedSlice(self.allocator);
                 // Track the allocated slice for proper cleanup
                 try self.env.trackAllocation(fields_slice);
@@ -3298,7 +3379,7 @@ pub const TypeChecker = struct {
         // without initializing it, and the dataflow tracker rejects reads
         // until a proven write clears the binding's may-uninit bit.
         if (isUndefinedLiteral(expr)) return;
-        if (isNullLiteral(expr) and expected == .Optional) {
+        if (isNullLiteral(expr) and (expected == .Optional or self.isRawPointerType(expected))) {
             return;
         }
 
@@ -6055,6 +6136,17 @@ pub const TypeChecker = struct {
         return width;
     }
 
+    fn bitWidthForTypeName(name: []const u8) ?u16 {
+        if (std.mem.eql(u8, name, "bool")) return 1;
+        if (std.mem.eql(u8, name, "u8") or std.mem.eql(u8, name, "i8")) return 8;
+        if (std.mem.eql(u8, name, "u16") or std.mem.eql(u8, name, "i16")) return 16;
+        if (std.mem.eql(u8, name, "u32") or std.mem.eql(u8, name, "i32") or std.mem.eql(u8, name, "f32")) return 32;
+        if (std.mem.eql(u8, name, "u64") or std.mem.eql(u8, name, "i64") or std.mem.eql(u8, name, "f64") or
+            std.mem.eql(u8, name, "usize") or std.mem.eql(u8, name, "isize")) return 64;
+        if (std.mem.eql(u8, name, "u128") or std.mem.eql(u8, name, "i128")) return 128;
+        return parseArbitraryIntWidth(name);
+    }
+
     fn parseTypeName(self: *TypeChecker, name: []const u8) !Type {
         // The parser normalizes callback annotations to fn(T, U): R.
         // Split only at the outer level so nested signatures retain commas.
@@ -6119,7 +6211,7 @@ pub const TypeChecker = struct {
         if (std.mem.eql(u8, name, "string")) return Type.String;
         if (std.mem.eql(u8, name, "str")) return Type.String; // Allow both string and str
         if (std.mem.eql(u8, name, "String")) return Type.String; // Allow String (capitalized) as well
-        if (std.mem.eql(u8, name, "void")) return Type.Void;
+        if (std.mem.eql(u8, name, "void") or std.mem.eql(u8, name, "()")) return Type.Void;
         if (std.mem.eql(u8, name, "never")) return Type.Never;
         // Allow capitalized versions for Rust-like style
         if (std.mem.eql(u8, name, "Int")) return Type.Int;
@@ -6472,9 +6564,31 @@ pub const TypeChecker = struct {
             }
         }
 
+        // Handle module.Type paths (e.g., "rsa.RsaPublicKey", "spinlock.Spinlock")
+        if (std.mem.indexOfScalar(u8, name, '.')) |dot_pos| {
+            const mod_name = name[0..dot_pos];
+            const type_name = name[dot_pos + 1 ..];
+            if (self.module_namespaces.get(mod_name)) |mod_type| {
+                if (mod_type == .Struct) {
+                    for (mod_type.Struct.fields) |field| {
+                        if (std.mem.eql(u8, field.name, type_name)) {
+                            return field.type;
+                        }
+                    }
+                }
+            }
+        }
+
         // Try to look up user-defined types from environment (type aliases, structs, enums)
         if (self.env.get(name)) |user_type| {
             return user_type;
+        }
+
+        // Fallback to module-private helper types while resolving an imported module.
+        if (self.module_local_types) |locals| {
+            if (locals.get(name)) |local_type| {
+                return local_type;
+            }
         }
 
         return Type.Unknown;
@@ -6687,10 +6801,58 @@ pub const TypeChecker = struct {
     fn typeToString(self: *TypeChecker, typ: Type) ![]const u8 {
         return switch (typ) {
             .Int => try self.allocator.dupe(u8, "int"),
+            .I8 => try self.allocator.dupe(u8, "i8"),
+            .I16 => try self.allocator.dupe(u8, "i16"),
+            .I32 => try self.allocator.dupe(u8, "i32"),
+            .I64 => try self.allocator.dupe(u8, "i64"),
+            .I128 => try self.allocator.dupe(u8, "i128"),
+            .U8 => try self.allocator.dupe(u8, "u8"),
+            .U16 => try self.allocator.dupe(u8, "u16"),
+            .U32 => try self.allocator.dupe(u8, "u32"),
+            .U64 => try self.allocator.dupe(u8, "u64"),
+            .U128 => try self.allocator.dupe(u8, "u128"),
             .Float => try self.allocator.dupe(u8, "float"),
+            .F32 => try self.allocator.dupe(u8, "f32"),
+            .F64 => try self.allocator.dupe(u8, "f64"),
             .Bool => try self.allocator.dupe(u8, "bool"),
             .String => try self.allocator.dupe(u8, "string"),
             .Void => try self.allocator.dupe(u8, "void"),
+            .Never => try self.allocator.dupe(u8, "never"),
+            .Unknown => try self.allocator.dupe(u8, "unknown"),
+            .Struct => |s| try self.allocator.dupe(u8, s.name),
+            .Enum => |e| try self.allocator.dupe(u8, e.name),
+            .Optional => |inner| {
+                const inner_str = try self.typeToString(inner.*);
+                defer self.allocator.free(inner_str);
+                return try std.fmt.allocPrint(self.allocator, "?{s}", .{inner_str});
+            },
+            .Result => |res| {
+                const ok_str = try self.typeToString(res.ok_type.*);
+                defer self.allocator.free(ok_str);
+                const err_str = try self.typeToString(res.err_type.*);
+                defer self.allocator.free(err_str);
+                return try std.fmt.allocPrint(self.allocator, "Result<{s}, {s}>", .{ ok_str, err_str });
+            },
+            .Map => |m| {
+                const key_str = try self.typeToString(m.key_type.*);
+                defer self.allocator.free(key_str);
+                const val_str = try self.typeToString(m.value_type.*);
+                defer self.allocator.free(val_str);
+                return try std.fmt.allocPrint(self.allocator, "Map<{s}, {s}>", .{ key_str, val_str });
+            },
+            .Tuple => |tup| {
+                var out = std.ArrayList(u8).empty;
+                defer out.deinit(self.allocator);
+                try out.append(self.allocator, '(');
+                for (tup.element_types, 0..) |elem, i| {
+                    if (i > 0) try out.appendSlice(self.allocator, ", ");
+                    const elem_str = try self.typeToString(elem);
+                    defer self.allocator.free(elem_str);
+                    try out.appendSlice(self.allocator, elem_str);
+                }
+                try out.append(self.allocator, ')');
+                return try self.allocator.dupe(u8, out.items);
+            },
             .Array => |arr| {
                 const elem_str = try self.typeToString(arr.element_type.*);
                 defer self.allocator.free(elem_str);
@@ -6724,6 +6886,9 @@ pub const TypeChecker = struct {
             .Reference => |ref| {
                 const inner_str = try self.typeToString(ref.*);
                 defer self.allocator.free(inner_str);
+                if (self.isRawPointerType(typ)) {
+                    return try std.fmt.allocPrint(self.allocator, "*{s}", .{inner_str});
+                }
                 return try std.fmt.allocPrint(self.allocator, "&{s}", .{inner_str});
             },
             .MutableReference => |ref| {
@@ -6995,4 +7160,80 @@ test "type: MoveTracker init/deinit" {
     var tracker = MoveTracker.init(testing.allocator);
     defer tracker.deinit();
     // Just verify no crash - stub implementation
+}
+
+test "type: parseTypeName handles unit (), module.Type, and readable typeToString" {
+    const testing = std.testing;
+
+    var lexer = Lexer.init(testing.allocator, "export struct Key { bits: u32 }\n");
+    var tokens = try lexer.tokenize();
+    defer tokens.deinit(testing.allocator);
+
+    var parser = try Parser.init(testing.allocator, tokens.items);
+    defer parser.deinit();
+    const program = try parser.parse();
+    defer program.deinit(testing.allocator);
+
+    // `export struct` sets is_public so cross-module imports see the type.
+    try testing.expect(program.statements.len == 1);
+    try testing.expect(program.statements[0] == .StructDecl);
+    try testing.expect(program.statements[0].StructDecl.is_public);
+
+    var checker = TypeChecker.init(testing.allocator, program);
+    defer checker.deinit();
+
+    // Unit return type `()` inside function pointer signatures.
+    const cb_type = try checker.parseTypeName("fn(u32, u64): ()");
+    try testing.expect(cb_type == .Function);
+    try testing.expect(cb_type.Function.params.len == 2);
+    try testing.expect(cb_type.Function.return_type.* == .Void);
+
+    // Module-qualified type resolution (`rsa.Key`).
+    const key_fields = try testing.allocator.alloc(Type.StructType.Field, 1);
+    key_fields[0] = .{ .name = "bits", .type = .U32 };
+    try checker.env.trackAllocation(key_fields);
+    const key_struct = Type{ .Struct = .{ .name = "Key", .fields = key_fields } };
+    const mod_fields = try testing.allocator.alloc(Type.StructType.Field, 1);
+    mod_fields[0] = .{ .name = "Key", .type = key_struct };
+    try checker.env.trackAllocation(mod_fields);
+    try checker.module_namespaces.put("rsa", Type{ .Struct = .{ .name = "rsa", .fields = mod_fields } });
+
+    const qualified = try checker.parseTypeName("rsa.Key");
+    try testing.expect(qualified == .Struct);
+    try testing.expectEqualStrings("Key", qualified.Struct.name);
+
+    // Readable typeToString formatting for sized integers and structs.
+    const u8_str = try checker.typeToString(.U8);
+    defer testing.allocator.free(u8_str);
+    try testing.expectEqualStrings("u8", u8_str);
+
+    const key_str = try checker.typeToString(key_struct);
+    defer testing.allocator.free(key_str);
+    try testing.expectEqualStrings("Key", key_str);
+}
+
+test "type: packed struct bitfield width overflow is diagnosed" {
+    const testing = std.testing;
+
+    const src =
+        \\packed struct TooWide: u8 {
+        \\  a: u5,
+        \\  b: u4,
+        \\}
+    ;
+    var lexer = Lexer.init(testing.allocator, src);
+    var tokens = try lexer.tokenize();
+    defer tokens.deinit(testing.allocator);
+
+    var parser = try Parser.init(testing.allocator, tokens.items);
+    defer parser.deinit();
+    const program = try parser.parse();
+    defer program.deinit(testing.allocator);
+
+    var checker = TypeChecker.init(testing.allocator, program);
+    defer checker.deinit();
+    const ok = try checker.check();
+    try testing.expect(!ok);
+    try testing.expect(checker.errors.items.len >= 1);
+    try testing.expect(std.mem.indexOf(u8, checker.errors.items[0].message, "exceeding backing type") != null);
 }

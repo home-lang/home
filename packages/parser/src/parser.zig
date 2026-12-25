@@ -1168,7 +1168,7 @@ pub const Parser = struct {
 
         if (self.match(&.{.Struct})) {
             var stmt = try self.structDeclaration();
-            if (is_pub) stmt.StructDecl.is_public = true;
+            if (is_pub or is_export) stmt.StructDecl.is_public = true;
             if (doc_comment) |doc| stmt.StructDecl.doc_comment = doc;
             stmt.StructDecl.attributes = attributes;
             return stmt;
@@ -1181,7 +1181,7 @@ pub const Parser = struct {
             _ = try self.expect(.Struct, "Expected 'struct' after 'packed'");
             var stmt = try self.structDeclaration();
             stmt.StructDecl.layout = .Packed;
-            if (is_pub) stmt.StructDecl.is_public = true;
+            if (is_pub or is_export) stmt.StructDecl.is_public = true;
             if (doc_comment) |doc| stmt.StructDecl.doc_comment = doc;
             stmt.StructDecl.attributes = attributes;
             return stmt;
@@ -1193,7 +1193,7 @@ pub const Parser = struct {
             _ = self.advance();
             var stmt = try self.structDeclaration();
             stmt.StructDecl.layout = .Extern;
-            if (is_pub) stmt.StructDecl.is_public = true;
+            if (is_pub or is_export) stmt.StructDecl.is_public = true;
             if (doc_comment) |doc| stmt.StructDecl.doc_comment = doc;
             stmt.StructDecl.attributes = attributes;
             return stmt;
@@ -1201,28 +1201,28 @@ pub const Parser = struct {
 
         if (self.match(&.{.Enum})) {
             var stmt = try self.enumDeclaration();
-            if (is_pub) stmt.EnumDecl.is_public = true;
+            if (is_pub or is_export) stmt.EnumDecl.is_public = true;
             stmt.EnumDecl.attributes = attributes;
             return stmt;
         }
 
         if (self.match(&.{.Union})) {
             var stmt = try self.unionDeclaration();
-            if (is_pub) stmt.UnionDecl.is_public = true;
+            if (is_pub or is_export) stmt.UnionDecl.is_public = true;
             stmt.UnionDecl.attributes = attributes;
             return stmt;
         }
 
         if (self.match(&.{.Type})) {
             var stmt = try self.typeAliasDeclaration();
-            if (is_pub) stmt.TypeAliasDecl.is_public = true;
+            if (is_pub or is_export) stmt.TypeAliasDecl.is_public = true;
             stmt.TypeAliasDecl.attributes = attributes;
             return stmt;
         }
 
         if (self.match(&.{.Trait})) {
             var stmt = try self.traitDeclaration();
-            if (is_pub) stmt.TraitDecl.is_public = true;
+            if (is_pub or is_export) stmt.TraitDecl.is_public = true;
             return stmt;
         }
 

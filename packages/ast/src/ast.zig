@@ -2563,6 +2563,7 @@ pub const Program = struct {
                 allocator.destroy(decl);
             },
             .StructDecl => |decl| {
+                if (decl.backing_type) |bt| allocator.free(bt);
                 // Free type_name strings in fields (they are allocated via dupe in parseTypeAnnotation)
                 for (decl.fields) |field| {
                     if (field.type_name.len > 0) {
