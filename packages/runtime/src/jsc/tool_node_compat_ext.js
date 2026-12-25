@@ -12132,12 +12132,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this._lastNs = this._nowNs();
       }
       get count() { return this._samples.length; }
+      get countBigInt() { return BigInt(this._samples.length); }
       get exceeds() { return this._exceeds; }
+      get exceedsBigInt() { return BigInt(this._exceeds); }
       get min() {
         if (this._samples.length === 0) return Number.MAX_SAFE_INTEGER;
         let m = this._samples[0];
         for (let i = 1; i < this._samples.length; i++) if (this._samples[i] < m) m = this._samples[i];
         return m;
+      }
+      get minBigInt() {
+        if (this._samples.length === 0) return 9223372036854775807n;
+        return BigInt(Math.trunc(this.min));
       }
       get max() {
         if (this._samples.length === 0) return 0;
@@ -12145,6 +12151,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         for (let i = 1; i < this._samples.length; i++) if (this._samples[i] > m) m = this._samples[i];
         return m;
       }
+      get maxBigInt() { return BigInt(Math.trunc(this.max)); }
       get mean() {
         if (this._samples.length === 0) return NaN;
         let s = 0;
@@ -12170,6 +12177,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1));
         return sorted[idx];
       }
+      percentileBigInt(p) { return BigInt(Math.trunc(this.percentile(p))); }
       get percentiles() {
         const map = new Map();
         for (const p of [50, 75, 90, 99, 99.9, 100]) {
@@ -12177,6 +12185,85 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         return map;
       }
+      get percentilesBigInt() {
+        const map = new Map();
+        for (const p of [50, 75, 90, 99, 99.9, 100]) {
+          map.set(p, this.percentileBigInt(p));
+        }
+        return map;
+      }
+      ref() {
+        if (this._timer && typeof this._timer.ref === 'function') this._timer.ref();
+        return this;
+      }
+      unref() {
+        if (this._timer && typeof this._timer.unref === 'function') this._timer.unref();
+        return this;
+      }
+    }
+
+    class RecordableHistogram extends IntervalHistogram {
+      constructor(lowest = 1, highest = Number.MAX_SAFE_INTEGER, figures = 3) {
+        super(10);
+        this._lowest = lowest;
+        this._highest = highest;
+        this._figures = figures;
+        this._prevDeltaNs = null;
+      }
+      record(val) {
+        let num;
+        if (typeof val === 'bigint') {
+          if (val < 1n) throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "val" is out of range. It must be >= 1.', RangeError);
+          num = Number(val);
+        } else if (typeof val === 'number') {
+          if (!Number.isInteger(val) || val < 1) throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "val" is out of range. It must be >= 1.', RangeError);
+          num = val;
+        } else {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "val" argument must be of type number or bigint.', TypeError);
+        }
+        if (num > this._highest) {
+          this._exceeds++;
+          return;
+        }
+        this._samples.push(Math.max(this._lowest, num));
+      }
+      recordDelta() {
+        const now = this._nowNs();
+        if (this._prevDeltaNs !== null) {
+          const delta = Math.max(1, now - this._prevDeltaNs);
+          this.record(delta);
+        }
+        this._prevDeltaNs = now;
+      }
+      add(other) {
+        if (!(other instanceof IntervalHistogram)) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "other" argument must be an instance of Histogram.', TypeError);
+        }
+        for (let i = 0; i < other._samples.length; i++) {
+          this._samples.push(other._samples[i]);
+        }
+        this._exceeds += other._exceeds;
+      }
+    }
+
+    function createHistogram(options = {}) {
+      if (options !== undefined && (options === null || typeof options !== 'object')) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+      }
+      const o = options || {};
+      const lowest = o.lowest !== undefined ? Number(o.lowest) : 1;
+      const highest = o.highest !== undefined ? Number(o.highest) : Number.MAX_SAFE_INTEGER;
+      const figures = o.figures !== undefined ? Number(o.figures) : 3;
+      if (!Number.isFinite(lowest) || lowest < 1) {
+        throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "options.lowest" is out of range.', RangeError);
+      }
+      if (!Number.isFinite(highest) || highest < 2 * lowest) {
+        throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "options.highest" is out of range.', RangeError);
+      }
+      if (!Number.isInteger(figures) || figures < 1 || figures > 5) {
+        throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "options.figures" is out of range.', RangeError);
+      }
+      return new RecordableHistogram(lowest, highest, figures);
     }
 
     function monitorEventLoopDelay(options = {}) {
@@ -12202,7 +12289,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       builtins.perf_hooks.PerformanceObserver = PerformanceObserver;
       builtins.perf_hooks.PerformanceObserverEntryList = PerformanceObserverEntryList;
       builtins.perf_hooks.monitorEventLoopDelay = monitorEventLoopDelay;
-      builtins.perf_hooks.createHistogram = function createHistogram() { return new IntervalHistogram(10); };
+      builtins.perf_hooks.createHistogram = createHistogram;
+      builtins.perf_hooks.Histogram = IntervalHistogram;
+      builtins.perf_hooks.IntervalHistogram = IntervalHistogram;
+      builtins.perf_hooks.RecordableHistogram = RecordableHistogram;
       builtins.perf_hooks.constants = Object.freeze({
         NODE_PERFORMANCE_GC_MAJOR: 4,
         NODE_PERFORMANCE_GC_MINOR: 1,
@@ -12216,6 +12306,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         NODE_PERFORMANCE_GC_FLAGS_ALL_EXTERNAL_MEMORY: 32,
         NODE_PERFORMANCE_GC_FLAGS_SCHEDULE_IDLE: 64,
       });
+      if (builtins['node:perf_hooks'] && builtins['node:perf_hooks'] !== builtins.perf_hooks) {
+        Object.assign(builtins['node:perf_hooks'], builtins.perf_hooks);
+      }
     }
   }
   if (builtins['bun:jsc'] && typeof builtins['bun:jsc'].estimateShallowMemoryUsageOf === 'function') {

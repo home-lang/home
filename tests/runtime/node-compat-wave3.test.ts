@@ -15,6 +15,7 @@ import * as moduleApi from 'node:module';
 import * as net from 'node:net';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import * as perfHooks from 'node:perf_hooks';
 import * as qs from 'node:querystring';
 import * as repl from 'node:repl';
 import * as sqlite from 'node:sqlite';
@@ -437,5 +438,33 @@ describe('Node.js compatibility wave 3', () => {
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
+  });
+
+  test('node:perf_hooks createHistogram RecordableHistogram and monitorEventLoopDelay parity', () => {
+    const h = perfHooks.createHistogram({ lowest: 1, highest: 1000, figures: 3 });
+    h.record(10);
+    h.record(20);
+    h.record(30);
+    h.record(2000); // exceeds highest
+    expect(h.count).toBe(3);
+    expect(h.countBigInt).toBe(3n);
+    expect(h.exceeds).toBe(1);
+    expect(h.min).toBe(10);
+    expect(h.max).toBe(30);
+    expect(h.mean).toBe(20);
+    expect(h.percentile(50)).toBe(20);
+    expect(h.percentileBigInt(100)).toBe(30n);
+
+    const h2 = perfHooks.createHistogram({ lowest: 1, highest: 1000 });
+    h2.record(40);
+    h.add(h2);
+    expect(h.count).toBe(4);
+    expect(h.max).toBe(40);
+
+    const eld = perfHooks.monitorEventLoopDelay({ resolution: 10 });
+    expect(typeof eld.enable).toBe('function');
+    expect(typeof eld.disable).toBe('function');
+    eld.enable();
+    eld.disable();
   });
 });
