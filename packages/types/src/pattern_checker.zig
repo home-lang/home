@@ -63,6 +63,7 @@ pub const PatternChecker = struct {
         return switch (match_type) {
             .Enum => |et| try self.checkEnumExhaustiveness(et, patterns, loc),
             .Result => try self.checkResultExhaustiveness(patterns, loc),
+            .Optional => try self.checkOptionalExhaustiveness(patterns, loc),
             .Bool => try self.checkBoolExhaustiveness(patterns, loc),
             // For Int/Float/String the only way to be total is via a wildcard
             // (handled above). Anything else is non-exhaustive.
@@ -162,6 +163,7 @@ pub const PatternChecker = struct {
                             "Field '{s}' not found in struct '{s}'",
                             .{ field_pat.name, struct_type.name },
                         );
+                        errdefer self.allocator.free(msg);
                         try self.errors.append(self.allocator, .{ .message = msg, .loc = loc });
                         break :blk false;
                     }
@@ -170,6 +172,26 @@ pub const PatternChecker = struct {
             },
 
             .EnumVariant => |variant_pat| blk: {
+                if (expected_type == .Optional) {
+                    const is_some = std.mem.eql(u8, variant_pat.variant, "Some");
+                    const is_none = std.mem.eql(u8, variant_pat.variant, "None");
+                    if (!is_some and !is_none) {
+                        try self.addError("Optional patterns must use Some or None", loc);
+                        break :blk false;
+                    }
+                    if (is_none) {
+                        if (variant_pat.payload != null) {
+                            try self.addError("Optional None pattern does not take a payload", loc);
+                            break :blk false;
+                        }
+                        break :blk true;
+                    }
+                    const payload = variant_pat.payload orelse {
+                        try self.addError("Optional Some pattern requires a payload", loc);
+                        break :blk false;
+                    };
+                    break :blk try self.checkPattern(payload, expected_type.Optional.*, loc);
+                }
                 if (expected_type == .Result) {
                     const is_ok = std.mem.eql(u8, variant_pat.variant, "Ok");
                     const is_err = std.mem.eql(u8, variant_pat.variant, "Err");
@@ -213,13 +235,20 @@ pub const PatternChecker = struct {
                         "Variant '{s}' not found in enum '{s}'",
                         .{ variant_pat.variant, enum_type.name },
                     );
+                    errdefer self.allocator.free(msg);
                     try self.errors.append(self.allocator, .{ .message = msg, .loc = loc });
                     break :blk false;
                 }
                 break :blk true;
             },
 
-            .Range => true, // Range patterns are valid for numeric types
+            .Range => blk: {
+                if (isIntType(expected_type) or expected_type == .Float or expected_type == .F32 or expected_type == .F64) {
+                    break :blk true;
+                }
+                try self.addError("Range pattern is only valid for numeric types", loc);
+                break :blk false;
+            },
             .Or => |or_patterns| blk: {
                 // All alternatives must be valid for the type
                 for (or_patterns) |pat| {
@@ -283,12 +312,47 @@ pub const PatternChecker = struct {
                     "Match is not exhaustive: missing variant '{s}'",
                     .{variant.name},
                 );
+                errdefer self.allocator.free(msg);
                 try self.errors.append(self.allocator, .{ .message = msg, .loc = loc });
                 return false;
             }
         }
 
         return true;
+    }
+
+    /// Check if statement patterns cover both Optional constructors (`Some` and `None`).
+    pub fn checkOptionalExhaustiveness(
+        self: *PatternChecker,
+        patterns: []const *ast.Pattern,
+        loc: ast.SourceLocation,
+    ) !bool {
+        var has_some = false;
+        var has_none = false;
+        for (patterns) |raw_pattern| {
+            const pattern = unwrapAs(raw_pattern);
+            switch (pattern.*) {
+                .Wildcard, .Identifier => return true,
+                .EnumVariant => |variant| {
+                    if (std.mem.eql(u8, variant.variant, "Some")) has_some = true;
+                    if (std.mem.eql(u8, variant.variant, "None")) has_none = true;
+                },
+                .Or => |alternatives| for (alternatives) |raw_alt| {
+                    const alternative = unwrapAs(raw_alt);
+                    if (alternative.* == .Wildcard or alternative.* == .Identifier) return true;
+                    if (alternative.* != .EnumVariant) continue;
+                    if (std.mem.eql(u8, alternative.EnumVariant.variant, "Some")) has_some = true;
+                    if (std.mem.eql(u8, alternative.EnumVariant.variant, "None")) has_none = true;
+                },
+                else => {},
+            }
+        }
+        if (has_some and has_none) return true;
+        try self.addError(if (!has_some)
+            "Match is not exhaustive: missing Optional variant 'Some'"
+        else
+            "Match is not exhaustive: missing Optional variant 'None'", loc);
+        return false;
     }
 
     /// Check if patterns are exhaustive for a boolean type
@@ -389,6 +453,8 @@ pub const PatternChecker = struct {
         var has_false = false;
         var has_ok = false;
         var has_err = false;
+        var has_some = false;
+        var has_none = false;
         var covered_variants = std.StringHashMap(void).init(self.allocator);
         defer covered_variants.deinit();
 
@@ -398,6 +464,13 @@ pub const PatternChecker = struct {
             if (pattern.* == .Identifier) {
                 const name = pattern.Identifier.name;
                 if (std.mem.eql(u8, name, "_")) return true;
+                if (match_type == .Optional) {
+                    if (std.mem.eql(u8, name, "None") or std.mem.eql(u8, name, "null")) {
+                        has_none = true;
+                        continue;
+                    }
+                    return true;
+                }
                 if (match_type == .Enum) {
                     for (match_type.Enum.variants) |variant| {
                         if (std.mem.eql(u8, name, variant.name)) {
@@ -417,6 +490,9 @@ pub const PatternChecker = struct {
             if (match_type == .Result) {
                 if (std.mem.eql(u8, variant_name, "Ok")) has_ok = true;
                 if (std.mem.eql(u8, variant_name, "Err")) has_err = true;
+            } else if (match_type == .Optional) {
+                if (std.mem.eql(u8, variant_name, "Some")) has_some = true;
+                if (std.mem.eql(u8, variant_name, "None")) has_none = true;
             } else if (match_type == .Enum) {
                 for (match_type.Enum.variants) |variant| {
                     if (std.mem.eql(u8, variant_name, variant.name)) {
@@ -430,6 +506,7 @@ pub const PatternChecker = struct {
         const exhaustive = switch (match_type) {
             .Bool => has_true and has_false,
             .Result => has_ok and has_err,
+            .Optional => has_some and has_none,
             .Enum => |enum_type| blk: {
                 for (enum_type.variants) |variant| {
                     if (!covered_variants.contains(variant.name)) break :blk false;
@@ -456,30 +533,9 @@ pub const PatternChecker = struct {
         };
     }
 
-    fn buildCoverage(self: *PatternChecker, patterns: []const *ast.Pattern) !std.StringHashMap(void) {
-        const coverage = std.StringHashMap(void).init(self.allocator);
-        _ = patterns;
-        return coverage;
-    }
-
-    fn isCoverageComplete(
-        self: *PatternChecker,
-        match_type: Type,
-        coverage: std.StringHashMap(void),
-        loc: ast.SourceLocation,
-    ) !bool {
-        _ = coverage;
-
-        return switch (match_type) {
-            .Enum => |enum_type| self.checkEnumExhaustiveness(enum_type, &[_]*ast.Pattern{}, loc),
-            .Bool => self.checkBoolExhaustiveness(&[_]*ast.Pattern{}, loc),
-            // Other types require wildcard or are considered exhaustive with any pattern
-            else => true,
-        };
-    }
-
     fn addError(self: *PatternChecker, message: []const u8, loc: ast.SourceLocation) !void {
         const msg = try self.allocator.dupe(u8, message);
+        errdefer self.allocator.free(msg);
         try self.errors.append(self.allocator, .{ .message = msg, .loc = loc });
     }
 
@@ -526,9 +582,23 @@ pub const PatternMatcher = struct {
         const p1 = PatternChecker.unwrapAs(raw_p1);
         const p2 = PatternChecker.unwrapAs(raw_p2);
 
-        // Wildcard overlaps with everything
+        // Wildcard or identifier overlaps with everything
         if (p1.* == .Wildcard or p2.* == .Wildcard) return true;
         if (p1.* == .Identifier or p2.* == .Identifier) return true;
+
+        // Or-patterns overlap if any alternative overlaps
+        if (p1.* == .Or) {
+            for (p1.Or) |alt| {
+                if (patternsOverlap(alt, p2)) return true;
+            }
+            return false;
+        }
+        if (p2.* == .Or) {
+            for (p2.Or) |alt| {
+                if (patternsOverlap(p1, alt)) return true;
+            }
+            return false;
+        }
 
         // Same pattern type: check specifics
         const p1_tag = @as(std.meta.Tag(ast.Pattern), p1.*);
@@ -541,7 +611,22 @@ pub const PatternMatcher = struct {
             .FloatLiteral => |v1| v1 == p2.FloatLiteral,
             .StringLiteral => |s1| std.mem.eql(u8, s1, p2.StringLiteral),
             .BoolLiteral => |b1| b1 == p2.BoolLiteral,
-            .EnumVariant => |v1| std.mem.eql(u8, v1.variant, p2.EnumVariant.variant),
+            .EnumVariant => |v1| blk: {
+                if (!std.mem.eql(u8, v1.variant, p2.EnumVariant.variant)) break :blk false;
+                if (v1.payload) |pay1| {
+                    if (p2.EnumVariant.payload) |pay2| {
+                        break :blk patternsOverlap(pay1, pay2);
+                    }
+                }
+                break :blk true;
+            },
+            .Tuple => |t1| blk: {
+                if (t1.len != p2.Tuple.len) break :blk false;
+                for (t1, p2.Tuple) |e1, e2| {
+                    if (!patternsOverlap(e1, e2)) break :blk false;
+                }
+                break :blk true;
+            },
             else => false,
         };
     }
@@ -688,4 +773,36 @@ test "checkPattern validates Result payload pattern type" {
     var good_payload: ast.Pattern = .{ .IntLiteral = 7 };
     var ok_good: ast.Pattern = .{ .EnumVariant = .{ .variant = "Ok", .payload = &good_payload } };
     try std.testing.expect(try checker.checkPattern(&ok_good, res_t, dummy_loc));
+}
+
+test "Optional exhaustiveness and pattern validation" {
+    var checker = PatternChecker.init(std.testing.allocator);
+    defer checker.deinit();
+
+    const inner_t: Type = .I32;
+    const opt_t: Type = .{ .Optional = &inner_t };
+
+    var p_val: ast.Pattern = .{ .Identifier = "x" };
+    var p_some: ast.Pattern = .{ .EnumVariant = .{ .variant = "Some", .payload = &p_val } };
+    var p_none: ast.Pattern = .{ .EnumVariant = .{ .variant = "None", .payload = null } };
+
+    try std.testing.expect(try checker.checkPattern(&p_some, opt_t, dummy_loc));
+    try std.testing.expect(try checker.checkPattern(&p_none, opt_t, dummy_loc));
+
+    const both = [_]*ast.Pattern{ &p_some, &p_none };
+    try std.testing.expect(try checker.checkExhaustiveness(opt_t, &both, dummy_loc));
+
+    const only_some = [_]*ast.Pattern{&p_some};
+    try std.testing.expect(!try checker.checkExhaustiveness(opt_t, &only_some, dummy_loc));
+}
+
+test "patternsOverlap checks Or, Tuple, and EnumVariant payloads" {
+    var p1: ast.Pattern = .{ .IntLiteral = 1 };
+    var p2: ast.Pattern = .{ .IntLiteral = 2 };
+    var ok1: ast.Pattern = .{ .EnumVariant = .{ .variant = "Ok", .payload = &p1 } };
+    var ok2: ast.Pattern = .{ .EnumVariant = .{ .variant = "Ok", .payload = &p2 } };
+    try std.testing.expect(!PatternMatcher.patternsOverlap(&ok1, &ok2));
+
+    var or_pat: ast.Pattern = .{ .Or = &[_]*ast.Pattern{ &p1, &p2 } };
+    try std.testing.expect(PatternMatcher.patternsOverlap(&or_pat, &p2));
 }

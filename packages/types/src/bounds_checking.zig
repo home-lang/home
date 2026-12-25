@@ -59,6 +59,9 @@ pub const BoundsInfo = struct {
         if (self.known_length) |len| {
             return index.min_index >= 0 and @as(i128, index.max_index) < @as(i128, len);
         }
+        if (self.min_length > 0) {
+            return index.min_index >= 0 and @as(i128, index.max_index) < @as(i128, self.min_length);
+        }
         return false;
     }
 
@@ -66,6 +69,9 @@ pub const BoundsInfo = struct {
     pub fn mightBeOutOfBounds(self: BoundsInfo, index: IndexRange) bool {
         if (self.known_length) |len| {
             return @as(i128, index.max_index) >= @as(i128, len) or index.min_index < 0;
+        }
+        if (self.min_length > 0 and index.min_index >= 0 and @as(i128, index.max_index) < @as(i128, self.min_length)) {
+            return false;
         }
         // Unknown length - might be out of bounds
         return true;
@@ -96,6 +102,9 @@ pub const IndexRange = struct {
         if (bounds.known_length) |len| {
             return self.min_index >= 0 and @as(i128, self.max_index) < @as(i128, len);
         }
+        if (bounds.min_length > 0) {
+            return self.min_index >= 0 and @as(i128, self.max_index) < @as(i128, bounds.min_length);
+        }
         return false;
     }
 
@@ -103,9 +112,12 @@ pub const IndexRange = struct {
         // Definitely invalid if EVERY value in [min_index, max_index] is negative
         if (self.max_index < 0) return true;
 
-        // Definitely invalid if EVERY value in [min_index, max_index] is >= known length
+        // Definitely invalid if EVERY value in [min_index, max_index] is >= known or maximum length
         if (bounds.known_length) |len| {
             return @as(i128, self.min_index) >= @as(i128, len);
+        }
+        if (bounds.max_length) |hi| {
+            return @as(i128, self.min_index) >= @as(i128, hi);
         }
 
         return false;
@@ -323,9 +335,12 @@ pub const BoundsTracker = struct {
         const bounds = self.getBounds(array_name);
 
         // `start` and `end` in a slice may equal `len` (e.g. `arr[0..len]` or empty `arr[len..len]`).
+        // Compare in i128 so `len > maxInt(i64)` never panics in `@intCast`.
         if (bounds.known_length) |len| {
-            const len_i64 = @as(i64, @intCast(len));
-            if (start.max_index < 0 or start.min_index > len_i64 or end.max_index < 0 or end.min_index > len_i64) {
+            const len_i128: i128 = @as(i128, len);
+            if (start.max_index < 0 or @as(i128, start.min_index) > len_i128 or
+                end.max_index < 0 or @as(i128, end.min_index) > len_i128)
+            {
                 try self.addError(.{
                     .kind = .InvalidSlice,
                     .message = try std.fmt.allocPrint(
@@ -368,18 +383,20 @@ pub const BoundsTracker = struct {
         }
 
         // Only report an exact constant known_length when both endpoints are constant.
+        // Use i128 subtraction so wide ranges never overflow i64.
         if (start.min_index == start.max_index and end.min_index == end.max_index and
             start.min_index >= 0 and end.min_index >= start.min_index)
         {
-            return BoundsInfo.constant(@as(usize, @intCast(end.min_index - start.min_index)));
+            const exact: i128 = @as(i128, end.min_index) - @as(i128, start.min_index);
+            return BoundsInfo.constant(@as(usize, @intCast(exact)));
         }
 
         const min_len: usize = if (end.min_index >= start.max_index and start.max_index >= 0)
-            @as(usize, @intCast(end.min_index - start.max_index))
+            @as(usize, @intCast(@as(i128, end.min_index) - @as(i128, start.max_index)))
         else
             0;
         const max_len: ?usize = if (end.max_index >= start.min_index and start.min_index >= 0)
-            @as(usize, @intCast(end.max_index - start.min_index))
+            @as(usize, @intCast(@as(i128, end.max_index) - @as(i128, start.min_index)))
         else
             null;
         return .{
@@ -400,7 +417,11 @@ pub const BoundsTracker = struct {
 
         if (bounds.known_length) |len| {
             if (len == 0) return;
-            try self.setIndexRange(index_var, IndexRange.init(0, @as(i64, @intCast(len - 1))));
+            const upper: i64 = if (len - 1 > @as(usize, std.math.maxInt(i64)))
+                std.math.maxInt(i64)
+            else
+                @as(i64, @intCast(len - 1));
+            try self.setIndexRange(index_var, IndexRange.init(0, upper));
         } else {
             try self.addWarning(.{
                 .message = try std.fmt.allocPrint(
@@ -434,7 +455,21 @@ pub const BoundsTracker = struct {
             ),
             .GreaterEqual => IndexRange.init(@max(current.min_index, value), current.max_index),
             .Equal => IndexRange.constant(value),
-            .NotEqual => current, // Can't refine much
+            .NotEqual => blk: {
+                if (value == current.min_index and current.min_index < current.max_index) {
+                    break :blk IndexRange.init(
+                        std.math.add(i64, current.min_index, 1) catch current.min_index,
+                        current.max_index,
+                    );
+                }
+                if (value == current.max_index and current.min_index < current.max_index) {
+                    break :blk IndexRange.init(
+                        current.min_index,
+                        std.math.sub(i64, current.max_index, 1) catch current.max_index,
+                    );
+                }
+                break :blk current;
+            },
         };
     }
 

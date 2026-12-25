@@ -198,9 +198,15 @@ pub const LifetimeTracker = struct {
         }
 
         // Check for dangling references (remaining borrows outliving this scope)
+        // and mark variables declared in this scope as Dropped so subsequent
+        // uses or borrows after scope exit are caught.
+        var expired_vars = std.ArrayList([]const u8).empty;
+        defer expired_vars.deinit(self.allocator);
+
         var iter = self.var_lifetimes.iterator();
         while (iter.next()) |entry| {
             if (entry.value_ptr.scope_id == scope_id) {
+                try expired_vars.append(self.allocator, entry.key_ptr.*);
                 // Check if this variable is still borrowed by an outer scope
                 var borrow_iter = self.active_borrows.iterator();
                 while (borrow_iter.next()) |borrow| {
@@ -218,6 +224,10 @@ pub const LifetimeTracker = struct {
                     }
                 }
             }
+        }
+
+        for (expired_vars.items) |vname| {
+            try self.var_ownership.put(vname, .Dropped);
         }
 
         if (self.scope_depth > 0) {
@@ -435,12 +445,14 @@ pub const LifetimeTracker = struct {
         };
 
         if (!state.canUse()) {
+            const kind: LifetimeError.ErrorKind = if (state == .Dropped) .UseAfterFree else .UseAfterMove;
+            const verb = if (state == .Dropped) "drop" else "move";
             try self.addError(.{
-                .kind = .UseAfterMove,
+                .kind = kind,
                 .message = try std.fmt.allocPrint(
                     self.allocator,
-                    "Use of variable '{s}' after move",
-                    .{var_name},
+                    "Use of variable '{s}' after {s}",
+                    .{ var_name, verb },
                 ),
                 .location = loc,
                 .variable_name = var_name,
@@ -490,10 +502,12 @@ pub const LifetimeTracker = struct {
     }
 
     fn addError(self: *LifetimeTracker, err: LifetimeError) !void {
+        errdefer self.allocator.free(err.message);
         try self.errors.append(self.allocator, err);
     }
 
     fn addWarning(self: *LifetimeTracker, warning: LifetimeWarning) !void {
+        errdefer self.allocator.free(warning.message);
         try self.warnings.append(self.allocator, warning);
     }
 
@@ -665,4 +679,19 @@ test "cannot move value while borrowed" {
 
     try tracker.moveValue("x", "y", scope1, loc);
     try std.testing.expect(tracker.hasErrors());
+}
+
+test "variable dropped on exitScope cannot be used afterwards" {
+    var tracker = LifetimeTracker.init(std.testing.allocator);
+    defer tracker.deinit();
+
+    const loc = ast.SourceLocation{ .line = 1, .column = 1 };
+    const inner = tracker.enterScope();
+    try tracker.declareOwned("tmp", inner);
+    try tracker.exitScope(inner);
+    try std.testing.expect(!tracker.hasErrors());
+
+    try tracker.checkUse("tmp", loc);
+    try std.testing.expect(tracker.hasErrors());
+    try std.testing.expectEqual(LifetimeError.ErrorKind.UseAfterFree, tracker.errors.items[0].kind);
 }
