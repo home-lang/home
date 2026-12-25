@@ -271,6 +271,18 @@ describe('Node.js compatibility wave 3', () => {
     const s2 = dh2.computeSecret(dh1.getPublicKey());
     expect(s1.equals(s2)).toBe(true);
 
+    const ecdhA = crypto.createECDH('prime256v1');
+    const ecdhB = crypto.createECDH('prime256v1');
+    ecdhA.generateKeys();
+    ecdhB.generateKeys();
+    const ecSecA = ecdhA.computeSecret(ecdhB.getPublicKey());
+    const ecSecB = ecdhB.computeSecret(ecdhA.getPublicKey());
+    expect(ecSecA.length).toBe(32);
+    expect(ecSecA.equals(ecSecB)).toBe(true);
+    const comp = ecdhA.getPublicKey(undefined, 'compressed');
+    expect(comp.length).toBe(33);
+    expect(crypto.ECDH.convertKey(comp, 'prime256v1', undefined, undefined, 'uncompressed').equals(ecdhA.getPublicKey())).toBe(true);
+
     expect(crypto.getFips()).toBe(0);
     expect(typeof crypto.secureHeapUsed().total).toBe('number');
   });

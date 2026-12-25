@@ -5918,6 +5918,196 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     cryptoApi.getDiffieHellman = (name) => new DiffieHellmanGroup(name);
   }
 
+  // ---- crypto.ECDH / createECDH / ECDH.convertKey (prime256v1, secp256k1, secp384r1, secp521r1) ----
+  if (typeof cryptoApi.ECDH !== 'function') {
+    const EC_CURVES = {
+      prime256v1: {
+        byteLen: 32,
+        p: 0xffffffff00000001000000000000000000000000ffffffffffffffffffffffffn,
+        a: 0xffffffff00000001000000000000000000000000fffffffffffffffffffffffcn,
+        b: 0x5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604bn,
+        n: 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551n,
+        gx: 0x6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296n,
+        gy: 0x4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5n,
+      },
+      secp256k1: {
+        byteLen: 32,
+        p: 0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2fn,
+        a: 0n,
+        b: 7n,
+        n: 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n,
+        gx: 0x79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798n,
+        gy: 0x483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8n,
+      },
+      secp384r1: {
+        byteLen: 48,
+        p: 0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffffn,
+        a: 0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000fffffffcn,
+        b: 0xb3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aefn,
+        n: 0xffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973n,
+        gx: 0xaa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7n,
+        gy: 0x3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5fn,
+      },
+      secp521r1: {
+        byteLen: 66,
+        p: 0x01ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffn,
+        a: 0x01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffcn,
+        b: 0x0051953eb9618e1c9a1f929a21a0b68540eea2da725b99b315f3b8b489918ef109e156193951ec7e937b1652c0bd3bb1bf073573df883d2c34f1ef451fd46b503f00n,
+        n: 0x01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386409n,
+        gx: 0x00c6858e06b70404e9cd9e3ecb662395b4429c648139053fb521f828af606b4d3dbaa14b5e77efe75928fe1dc127a2ffa8de3348b3c1856a429bf97e7e31c2e5bd66n,
+        gy: 0x011839296a789a3bc0045c8a5fb42c7d1bd998f54449579b446817afbd17273e662c97ee72995ef42640c550b9013fad0761353c7086a272c24088be94769fd16650n,
+      },
+    };
+    const EC_ALIASES = { 'p-256': 'prime256v1', secp256r1: 'prime256v1', 'p-384': 'secp384r1', 'p-521': 'secp521r1' };
+    function getEcCurve(name) {
+      if (typeof name !== 'string') argError('ERR_INVALID_ARG_TYPE', 'The "curveName" argument must be of type string.');
+      const key = EC_ALIASES[name.toLowerCase()] || name;
+      const c = EC_CURVES[key];
+      if (!c) argError('ERR_CRYPTO_INVALID_CURVE', `Invalid curve name: ${name}`);
+      return c;
+    }
+    function ecMod(x, p) { const r = x % p; return r < 0n ? r + p : r; }
+    function ecModInv(x, p) {
+      let t = 0n, newT = 1n, r = p, newR = ecMod(x, p);
+      while (newR !== 0n) {
+        const q = r / newR;
+        [t, newT] = [newT, t - q * newT];
+        [r, newR] = [newR, r - q * newR];
+      }
+      if (r !== 1n) throw new Error('Modular inverse does not exist');
+      return t < 0n ? t + p : t;
+    }
+    function ecAdd(P, Q, c) {
+      if (!P) return Q;
+      if (!Q) return P;
+      const { p, a } = c;
+      if (P[0] === Q[0]) {
+        if (ecMod(P[1] + Q[1], p) === 0n) return null;
+        const lam = ecMod((3n * P[0] * P[0] + a) * ecModInv(2n * P[1], p), p);
+        const x3 = ecMod(lam * lam - 2n * P[0], p);
+        const y3 = ecMod(lam * (P[0] - x3) - P[1], p);
+        return [x3, y3];
+      }
+      const lam = ecMod((Q[1] - P[1]) * ecModInv(Q[0] - P[0], p), p);
+      const x3 = ecMod(lam * lam - P[0] - Q[0], p);
+      const y3 = ecMod(lam * (P[0] - x3) - P[1], p);
+      return [x3, y3];
+    }
+    function ecMul(k, P, c) {
+      let res = null;
+      let addend = P;
+      let scalar = k;
+      while (scalar > 0n) {
+        if ((scalar & 1n) === 1n) res = ecAdd(res, addend, c);
+        addend = ecAdd(addend, addend, c);
+        scalar >>= 1n;
+      }
+      return res;
+    }
+    function ecDecodePoint(buf, c) {
+      if (buf.length === 0) throw new Error('Invalid EC public key');
+      const prefix = buf[0];
+      const L = c.byteLen;
+      if (prefix === 4 || prefix === 6 || prefix === 7) {
+        if (buf.length !== 1 + 2 * L) throw new Error('Invalid uncompressed EC point length');
+        const x = bytesToBigInt(buf.subarray(1, 1 + L));
+        const y = bytesToBigInt(buf.subarray(1 + L, 1 + 2 * L));
+        return [x, y];
+      }
+      if (prefix === 2 || prefix === 3) {
+        if (buf.length !== 1 + L) throw new Error('Invalid compressed EC point length');
+        const x = bytesToBigInt(buf.subarray(1, 1 + L));
+        const rhs = ecMod(modPowBig(x, 3n, c.p) + c.a * x + c.b, c.p);
+        let y = modPowBig(rhs, (c.p + 1n) >> 2n, c.p);
+        const wantOdd = prefix === 3;
+        if (((y & 1n) === 1n) !== wantOdd) y = c.p - y;
+        return [x, y];
+      }
+      throw new Error('Unsupported EC point format');
+    }
+    function ecEncodePoint(pt, c, format = 'uncompressed') {
+      const L = c.byteLen;
+      const xBuf = bigIntToBuffer(pt[0], L);
+      if (format === 'compressed') {
+        const out = Buffer.allocUnsafe(1 + L);
+        out[0] = (pt[1] & 1n) === 1n ? 3 : 2;
+        xBuf.copy(out, 1);
+        return out;
+      }
+      const yBuf = bigIntToBuffer(pt[1], L);
+      const out = Buffer.allocUnsafe(1 + 2 * L);
+      out[0] = format === 'hybrid' ? ((pt[1] & 1n) === 1n ? 7 : 6) : 4;
+      xBuf.copy(out, 1);
+      yBuf.copy(out, 1 + L);
+      return out;
+    }
+    function toEcBuf(val, enc) {
+      if (Buffer.isBuffer(val)) return val;
+      if (typeof val === 'string') return Buffer.from(val, enc || 'utf8');
+      if (ArrayBuffer.isView(val)) return Buffer.from(val.buffer, val.byteOffset, val.byteLength);
+      if (val instanceof ArrayBuffer) return Buffer.from(val);
+      argError('ERR_INVALID_ARG_TYPE', 'Expected string, Buffer, TypedArray, or DataView.');
+    }
+
+    class ECDH {
+      constructor(curveName) {
+        this._curve = getEcCurve(curveName);
+        this._priv = null;
+        this._pub = null;
+      }
+      generateKeys(encoding, format = 'uncompressed') {
+        const c = this._curve;
+        const privBytes = cryptoApi.randomBytes(c.byteLen);
+        let d = bytesToBigInt(privBytes) % (c.n - 1n);
+        if (d < 1n) d = 1n;
+        this._priv = d;
+        this._pub = ecMul(d, [c.gx, c.gy], c);
+        const out = ecEncodePoint(this._pub, c, format);
+        return encoding ? out.toString(encoding) : out;
+      }
+      computeSecret(otherPublicKey, inputEncoding, outputEncoding) {
+        if (this._priv === null) throw new Error('Private key is not set');
+        const c = this._curve;
+        const pt = ecDecodePoint(toEcBuf(otherPublicKey, inputEncoding), c);
+        const shared = ecMul(this._priv, pt, c);
+        if (!shared) throw new Error('Invalid EC shared secret');
+        const out = bigIntToBuffer(shared[0], c.byteLen);
+        return outputEncoding ? out.toString(outputEncoding) : out;
+      }
+      getPublicKey(encoding, format = 'uncompressed') {
+        if (!this._pub) throw new Error('Failed to get ECDH public key');
+        const out = ecEncodePoint(this._pub, this._curve, format);
+        return encoding ? out.toString(encoding) : out;
+      }
+      getPrivateKey(encoding) {
+        if (this._priv === null) throw new Error('Failed to get ECDH private key');
+        const out = bigIntToBuffer(this._priv, this._curve.byteLen);
+        return encoding ? out.toString(encoding) : out;
+      }
+      setPrivateKey(key, encoding) {
+        const c = this._curve;
+        const d = bytesToBigInt(toEcBuf(key, encoding));
+        if (d <= 0n || d >= c.n) throw new Error('Private key is not valid for specified curve');
+        this._priv = d;
+        this._pub = ecMul(d, [c.gx, c.gy], c);
+        return this;
+      }
+      setPublicKey(key, encoding) {
+        this._pub = ecDecodePoint(toEcBuf(key, encoding), this._curve);
+        return this;
+      }
+      static convertKey(key, curveName, inputEncoding, outputEncoding, format = 'uncompressed') {
+        const c = getEcCurve(curveName);
+        const pt = ecDecodePoint(toEcBuf(key, inputEncoding), c);
+        const out = ecEncodePoint(pt, c, format);
+        return outputEncoding ? out.toString(outputEncoding) : out;
+      }
+    }
+
+    cryptoApi.ECDH = ECDH;
+    cryptoApi.createECDH = (curveName) => new ECDH(curveName);
+  }
+
   if (typeof cryptoApi.getFips !== 'function') {
     cryptoApi.getFips = () => 0;
   }
