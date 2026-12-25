@@ -169,10 +169,22 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
   bunApi.hash = bunHash;
 
   // Bun.CryptoHasher backed by native Zig std.crypto
+  const HASH_BYTE_LENGTHS = {
+    md4: 16, md5: 16, sha1: 20, 'sha-1': 20, sha224: 28, 'sha-224': 28,
+    sha256: 32, 'sha-256': 32, sha384: 48, 'sha-384': 48,
+    sha512: 64, 'sha-512': 64, 'sha512-256': 32, sha512_256: 32,
+    'sha3-256': 32, 'sha3-384': 48, 'sha3-512': 64,
+    blake2b512: 64, blake2s256: 32,
+  };
   bunApi.CryptoHasher = class CryptoHasher {
     constructor(algorithm, hmacKey) {
       this._alg = String(algorithm);
-      this._inner = hmacKey !== undefined ? cryptoApi.createHmac(this._alg, hmacKey) : cryptoApi.createHash(this._alg);
+      this._inner = hmacKey !== undefined && hmacKey !== null
+        ? cryptoApi.createHmac(this._alg, hmacKey)
+        : cryptoApi.createHash(this._alg);
+    }
+    get byteLength() {
+      return HASH_BYTE_LENGTHS[this._alg.toLowerCase()] || 32;
     }
     update(data, encoding) {
       const input = (data instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && data instanceof SharedArrayBuffer))
@@ -201,6 +213,108 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
     }
   };
 
+  // Bun.MD4, MD5, SHA1, SHA224, SHA256, SHA384, SHA512, SHA512_256
+  for (const [clsName, algName, byteLen] of [
+    ['MD4', 'md4', 16],
+    ['MD5', 'md5', 16],
+    ['SHA1', 'sha1', 20],
+    ['SHA224', 'sha224', 28],
+    ['SHA256', 'sha256', 32],
+    ['SHA384', 'sha384', 48],
+    ['SHA512', 'sha512', 64],
+    ['SHA512_256', 'sha512-256', 32],
+  ]) {
+    const HashClass = class {
+      constructor() {
+        this._h = new bunApi.CryptoHasher(algName);
+      }
+      get byteLength() { return byteLen; }
+      update(data, encoding) { this._h.update(data, encoding); return this; }
+      digest(encoding) { return this._h.digest(encoding); }
+      static hash(data, encoding) { return bunApi.CryptoHasher.hash(algName, data, encoding); }
+    };
+    Object.defineProperty(HashClass, 'name', { value: clsName, configurable: true });
+    Object.defineProperty(HashClass, 'byteLength', { value: byteLen, configurable: true });
+    bunApi[clsName] = HashClass;
+  }
+
+  // Bun.JSONC (JSON with // and /* */ comments and trailing commas)
+  bunApi.JSONC = {
+    parse(text) {
+      if (typeof text !== 'string') {
+        throw new TypeError('Bun.JSONC.parse requires a string argument');
+      }
+      const len = text.length;
+      let out = '';
+      let i = 0;
+      let inString = false;
+      while (i < len) {
+        const ch = text[i];
+        if (inString) {
+          out += ch;
+          if (ch === '\\') {
+            if (i + 1 < len) { out += text[i + 1]; i += 2; continue; }
+          } else if (ch === '"') {
+            inString = false;
+          }
+          i++;
+          continue;
+        }
+        if (ch === '"') {
+          inString = true;
+          out += ch;
+          i++;
+          continue;
+        }
+        if (ch === '/' && i + 1 < len) {
+          const next = text[i + 1];
+          if (next === '/') {
+            i += 2;
+            while (i < len && text[i] !== '\n' && text[i] !== '\r') i++;
+            continue;
+          }
+          if (next === '*') {
+            i += 2;
+            let closed = false;
+            while (i + 1 < len) {
+              if (text[i] === '*' && text[i + 1] === '/') {
+                i += 2;
+                closed = true;
+                break;
+              }
+              if (text[i] === '\n' || text[i] === '\r') out += text[i];
+              i++;
+            }
+            if (!closed) throw new SyntaxError('JSONC Parse error: Unterminated block comment');
+            continue;
+          }
+        }
+        out += ch;
+        i++;
+      }
+      // Strip trailing commas before } or ] outside strings
+      let cleaned = '';
+      inString = false;
+      for (let j = 0; j < out.length; j++) {
+        const ch = out[j];
+        if (inString) {
+          cleaned += ch;
+          if (ch === '\\' && j + 1 < out.length) { cleaned += out[j + 1]; j++; continue; }
+          if (ch === '"') inString = false;
+          continue;
+        }
+        if (ch === '"') { inString = true; cleaned += ch; continue; }
+        if (ch === ',') {
+          let k = j + 1;
+          while (k < out.length && (out[k] === ' ' || out[k] === '\t' || out[k] === '\n' || out[k] === '\r')) k++;
+          if (k < out.length && (out[k] === '}' || out[k] === ']')) continue;
+        }
+        cleaned += ch;
+      }
+      return JSON.parse(cleaned);
+    },
+  };
+
   // Compression helpers
   bunApi.gzipSync = function gzipSync(data) {
     return new Uint8Array(zlibApi.gzipSync(data));
@@ -216,6 +330,24 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
   if (zlibApi.inflateRawSync) {
     bunApi.inflateSync = function inflateSync(data) {
       return new Uint8Array(zlibApi.inflateRawSync(data));
+    };
+  }
+  if (typeof zlibApi.zstdCompressSync === 'function') {
+    bunApi.zstdCompressSync = function zstdCompressSync(data, options) {
+      return new Uint8Array(zlibApi.zstdCompressSync(data, options));
+    };
+    bunApi.zstdDecompressSync = function zstdDecompressSync(data) {
+      return new Uint8Array(zlibApi.zstdDecompressSync(data));
+    };
+    bunApi.zstdCompress = function zstdCompress(data, options) {
+      return new Promise((resolve, reject) => {
+        zlibApi.zstdCompress(data, options, (err, buf) => (err ? reject(err) : resolve(new Uint8Array(buf))));
+      });
+    };
+    bunApi.zstdDecompress = function zstdDecompress(data) {
+      return new Promise((resolve, reject) => {
+        zlibApi.zstdDecompress(data, (err, buf) => (err ? reject(err) : resolve(new Uint8Array(buf))));
+      });
     };
   }
 

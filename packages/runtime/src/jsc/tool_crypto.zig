@@ -120,6 +120,81 @@ fn sliceFromUint8Array(ctx: *types.JSContextRef, val: ?*types.JSValue, exception
     return @as([*]const u8, @ptrCast(raw))[offset..][0..length];
 }
 
+fn md4Hash(data: []const u8) [16]u8 {
+    var a0: u32 = 0x67452301;
+    var b0: u32 = 0xefcdab89;
+    var c0: u32 = 0x98badcfe;
+    var d0: u32 = 0x10325476;
+
+    const processBlock = struct {
+        fn run(block: *const [64]u8, s_a: *u32, s_b: *u32, s_c: *u32, s_d: *u32) void {
+            var x: [16]u32 = undefined;
+            for (0..16) |i| {
+                x[i] = std.mem.readInt(u32, block[i * 4 ..][0..4], .little);
+            }
+            var a = s_a.*;
+            var b = s_b.*;
+            var c = s_c.*;
+            var d = s_d.*;
+
+            const r1_s = [4]u5{ 3, 7, 11, 19 };
+            for (0..16) |i| {
+                const f = (b & c) | ((~b) & d);
+                const tmp = std.math.rotl(u32, a +% f +% x[i], r1_s[i & 3]);
+                a = d;
+                d = c;
+                c = b;
+                b = tmp;
+            }
+            const r2_idx = [16]usize{ 0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15 };
+            const r2_s = [4]u5{ 3, 5, 9, 13 };
+            for (0..16) |i| {
+                const g = (b & c) | (b & d) | (c & d);
+                const tmp = std.math.rotl(u32, a +% g +% x[r2_idx[i]] +% 0x5a827999, r2_s[i & 3]);
+                a = d;
+                d = c;
+                c = b;
+                b = tmp;
+            }
+            const r3_idx = [16]usize{ 0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15 };
+            const r3_s = [4]u5{ 3, 9, 11, 15 };
+            for (0..16) |i| {
+                const h = b ^ c ^ d;
+                const tmp = std.math.rotl(u32, a +% h +% x[r3_idx[i]] +% 0x6ed9eba1, r3_s[i & 3]);
+                a = d;
+                d = c;
+                c = b;
+                b = tmp;
+            }
+            s_a.* +%= a;
+            s_b.* +%= b;
+            s_c.* +%= c;
+            s_d.* +%= d;
+        }
+    }.run;
+
+    var pos: usize = 0;
+    while (pos + 64 <= data.len) : (pos += 64) {
+        processBlock(data[pos..][0..64], &a0, &b0, &c0, &d0);
+    }
+    var tail: [128]u8 = @splat(0);
+    const rem = data.len - pos;
+    @memcpy(tail[0..rem], data[pos..]);
+    tail[rem] = 0x80;
+    const total_len: usize = if (rem < 56) 64 else 128;
+    const bit_len: u64 = @as(u64, @intCast(data.len)) *% 8;
+    std.mem.writeInt(u64, tail[total_len - 8 ..][0..8], bit_len, .little);
+    processBlock(tail[0..64], &a0, &b0, &c0, &d0);
+    if (total_len == 128) processBlock(tail[64..128], &a0, &b0, &c0, &d0);
+
+    var out: [16]u8 = undefined;
+    std.mem.writeInt(u32, out[0..4], a0, .little);
+    std.mem.writeInt(u32, out[4..8], b0, .little);
+    std.mem.writeInt(u32, out[8..12], c0, .little);
+    std.mem.writeInt(u32, out[12..16], d0, .little);
+    return out;
+}
+
 fn cryptoHash(
     ctx: ?*types.JSContextRef,
     function: ?*types.JSObject,
@@ -173,6 +248,17 @@ fn cryptoHash(
     } else if (alg_num == 10) {
         var out: [std.crypto.hash.blake2.Blake2s256.digest_length]u8 = undefined;
         std.crypto.hash.blake2.Blake2s256.hash(data, &out, .{});
+        return managedBytes(c, &out, exception);
+    } else if (alg_num == 11) {
+        var out: [std.crypto.hash.sha2.Sha224.digest_length]u8 = undefined;
+        std.crypto.hash.sha2.Sha224.hash(data, &out, .{});
+        return managedBytes(c, &out, exception);
+    } else if (alg_num == 12) {
+        var out: [std.crypto.hash.sha2.Sha512_256.digest_length]u8 = undefined;
+        std.crypto.hash.sha2.Sha512_256.hash(data, &out, .{});
+        return managedBytes(c, &out, exception);
+    } else if (alg_num == 13) {
+        var out = md4Hash(data);
         return managedBytes(c, &out, exception);
     }
     return api.JSValueMakeBoolean(c, false);
@@ -240,6 +326,16 @@ fn cryptoHmac(
         return managedBytes(c, &out, exception);
     } else if (alg_num == 10) {
         const Hmac = std.crypto.auth.hmac.Hmac(std.crypto.hash.blake2.Blake2s256);
+        var out: [Hmac.mac_length]u8 = undefined;
+        Hmac.create(&out, data, key);
+        return managedBytes(c, &out, exception);
+    } else if (alg_num == 11) {
+        const Hmac = std.crypto.auth.hmac.Hmac(std.crypto.hash.sha2.Sha224);
+        var out: [Hmac.mac_length]u8 = undefined;
+        Hmac.create(&out, data, key);
+        return managedBytes(c, &out, exception);
+    } else if (alg_num == 12) {
+        const Hmac = std.crypto.auth.hmac.Hmac(std.crypto.hash.sha2.Sha512_256);
         var out: [Hmac.mac_length]u8 = undefined;
         Hmac.create(&out, data, key);
         return managedBytes(c, &out, exception);

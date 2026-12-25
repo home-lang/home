@@ -280,7 +280,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     isProxy() { return false; },
     isExternal() { return false; },
     isCryptoKey(v) { return Boolean(v && typeof v === 'object' && objToString.call(v) === '[object CryptoKey]'); },
-    isKeyObject(v) { return Boolean(v && typeof v === 'object' && typeof v.asymmetricKeyType !== 'undefined'); },
+    isKeyObject(v) { return Boolean(v && typeof v === 'object' && (v instanceof KeyObject || typeof v.asymmetricKeyType !== 'undefined' || v.type === 'secret' || v.type === 'public' || v.type === 'private')); },
   };
   for (const k of Object.keys(extraUtilTypes)) {
     if (typeof utilTypes[k] !== 'function') utilTypes[k] = extraUtilTypes[k];
@@ -457,7 +457,72 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     'sha3-512': 8, 'sha3_512': 8,
     'blake2b512': 9, 'blake2b-512': 9,
     'blake2s256': 10, 'blake2s-256': 10,
+    'sha224': 11, 'sha-224': 11,
+    'sha512-256': 12, 'sha512_256': 12, 'sha-512-256': 12,
+    'md4': 13,
   };
+
+  class KeyObject {
+    constructor(type) {
+      this.type = type || 'secret';
+    }
+    equals(other) {
+      if (!(other instanceof KeyObject) || this.type !== other.type) return false;
+      if (this.type === 'secret') {
+        const a = this.export();
+        const b = other.export();
+        return a.byteLength === b.byteLength && cryptoApi.timingSafeEqual(a, b);
+      }
+      if (this.asymmetricKeyType !== other.asymmetricKeyType) return false;
+      try {
+        const fmt = this.type === 'public' ? { format: 'der', type: 'spki' } : { format: 'der', type: 'pkcs8' };
+        const a = this.export(fmt);
+        const b = other.export(fmt);
+        return a.byteLength === b.byteLength && cryptoApi.timingSafeEqual(a, b);
+      } catch {
+        return false;
+      }
+    }
+    static from(key) {
+      if (key instanceof KeyObject) return key;
+      if (key && typeof key === 'object' && key._raw && key.type === 'secret') {
+        return cryptoApi.createSecretKey(key._raw);
+      }
+      if (key && typeof key === 'object' && key._keyObject instanceof KeyObject) {
+        return key._keyObject;
+      }
+      argError('ERR_INVALID_ARG_TYPE', 'The "key" argument must be an instance of CryptoKey or KeyObject');
+    }
+  }
+  cryptoApi.KeyObject = KeyObject;
+  cryptoApi.createSecretKey = function createSecretKey(key, encoding) {
+    const raw = typeof key === 'string'
+      ? Buffer.from(key, encoding || 'utf8')
+      : (key instanceof ArrayBuffer
+        ? Buffer.from(new Uint8Array(key))
+        : (ArrayBuffer.isView(key)
+          ? Buffer.from(new Uint8Array(key.buffer, key.byteOffset, key.byteLength))
+          : null));
+    if (!raw) argError('ERR_INVALID_ARG_TYPE', 'The "key" argument must be a string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView');
+    const ko = new KeyObject('secret');
+    const copy = Buffer.from(raw);
+    ko.symmetricKeySize = copy.byteLength;
+    ko.export = function exportSecret(opts) {
+      if (opts && opts.format === 'jwk') {
+        return { kty: 'oct', k: copy.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '') };
+      }
+      return Buffer.from(copy);
+    };
+    return ko;
+  };
+  if (typeof cryptoApi.getRandomValues !== 'function') {
+    cryptoApi.getRandomValues = function getRandomValues(typedArray) {
+      if (globalThis.crypto && typeof globalThis.crypto.getRandomValues === 'function') {
+        return globalThis.crypto.getRandomValues(typedArray);
+      }
+      return cryptoApi.randomFillSync(typedArray);
+    };
+  }
 
   function toBytes(data, encoding) {
     if (typeof data === 'string') return Buffer.from(data, encoding);
@@ -1596,9 +1661,10 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   function makeRsaKeyObject(type, rsa) {
     const modulusLength = rsaModBitLen(rsa);
     const publicExponent = BigInt('0x' + rsa.e);
-    return {
+    return Object.assign(new KeyObject(type), {
       type,
       asymmetricKeyType: 'rsa',
+      asymmetricKeySize: Math.ceil(modulusLength / 8),
       asymmetricKeyDetails: { modulusLength, publicExponent },
       _rsa: rsa,
       export(opts = {}) {
@@ -1629,7 +1695,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         const b64 = der.toString('base64').replace(/.{1,64}/g, '$&\n');
         return `-----BEGIN ${label}-----\n${b64}-----END ${label}-----\n`;
       },
-    };
+    });
   }
   function jwkAlgForRsa(algName, hashName) {
     const h = normHashName(hashName);
@@ -3008,7 +3074,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       const derived = nativeEcdsa(1, curve.id, priv);
       if (derived instanceof Uint8Array) pub = new Uint8Array(derived);
     }
-    return {
+    return Object.assign(new KeyObject(type), {
       type,
       asymmetricKeyType: 'ec',
       asymmetricKeyDetails: { namedCurve: curve.namedCurve },
@@ -3045,7 +3111,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         const b64 = der.toString('base64').replace(/.{1,64}/g, '$&\n');
         return `-----BEGIN ${label}-----\n${b64}-----END ${label}-----\n`;
       },
-    };
+    });
   }
 
   function decodePemOrDer(input) {
@@ -3074,7 +3140,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
 
   function makeEd25519KeyObject(type, raw32) {
     const raw = new Uint8Array(raw32);
-    return {
+    return Object.assign(new KeyObject(type), {
       type,
       asymmetricKeyType: 'ed25519',
       asymmetricKeyDetails: {},
@@ -3105,12 +3171,12 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         const b64 = der.toString('base64').replace(/.{1,64}/g, '$&\n');
         return `-----BEGIN ${label}-----\n${b64}-----END ${label}-----\n`;
       },
-    };
+    });
   }
 
   function makeX25519KeyObject(type, raw32) {
     const raw = new Uint8Array(raw32);
-    return {
+    return Object.assign(new KeyObject(type), {
       type,
       asymmetricKeyType: 'x25519',
       asymmetricKeyDetails: {},
@@ -3141,7 +3207,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         const b64 = der.toString('base64').replace(/.{1,64}/g, '$&\n');
         return `-----BEGIN ${label}-----\n${b64}-----END ${label}-----\n`;
       },
-    };
+    });
   }
 
   cryptoApi.constants = Object.assign({
