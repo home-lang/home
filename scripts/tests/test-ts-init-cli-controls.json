@@ -1,0 +1,976 @@
+{
+  "matrix": {
+    "basic/init-fresh-and-roundtrip#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_has_tsconfig": true,
+      "native_has_tsconfig": true,
+      "classic_compiler_options": {
+        "esModuleInterop": true,
+        "forceConsistentCasingInFileNames": true,
+        "module": "commonjs",
+        "skipLibCheck": true,
+        "strict": true,
+        "target": "es2016"
+      },
+      "native_compiler_options": {
+        "declaration": true,
+        "declarationMap": true,
+        "exactOptionalPropertyTypes": true,
+        "isolatedModules": true,
+        "jsx": "react-jsx",
+        "module": "nodenext",
+        "moduleDetection": "force",
+        "noUncheckedIndexedAccess": true,
+        "noUncheckedSideEffectImports": true,
+        "skipLibCheck": true,
+        "sourceMap": true,
+        "strict": true,
+        "target": "esnext",
+        "types": [],
+        "verbatimModuleSyntax": true
+      },
+      "classic_emitted": [],
+      "native_emitted": [],
+      "classic_node_check": null,
+      "native_node_check": null,
+      "native_stdout": "Created a new tsconfig.json\n\nYou can learn more at https://aka.ms/tsconfig",
+      "sdk_agrees_exit_and_presence": true
+    },
+    "basic/init-fresh-and-roundtrip#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_has_tsconfig": true,
+      "native_has_tsconfig": true,
+      "classic_compiler_options": {
+        "esModuleInterop": true,
+        "forceConsistentCasingInFileNames": true,
+        "module": "commonjs",
+        "skipLibCheck": true,
+        "strict": true,
+        "target": "es2016"
+      },
+      "native_compiler_options": {
+        "declaration": true,
+        "declarationMap": true,
+        "exactOptionalPropertyTypes": true,
+        "isolatedModules": true,
+        "jsx": "react-jsx",
+        "module": "nodenext",
+        "moduleDetection": "force",
+        "noUncheckedIndexedAccess": true,
+        "noUncheckedSideEffectImports": true,
+        "skipLibCheck": true,
+        "sourceMap": true,
+        "strict": true,
+        "target": "esnext",
+        "types": [],
+        "verbatimModuleSyntax": true
+      },
+      "classic_emitted": [
+        "src/index.js"
+      ],
+      "native_emitted": [
+        "src/index.d.ts",
+        "src/index.d.ts.map",
+        "src/index.js",
+        "src/index.js.map"
+      ],
+      "classic_node_check": {
+        "exit": 1,
+        "stdout": "",
+        "stderr": "file:///private/var/folders/sq/p6y46h2x6ddgq6w1yyxhd_9h0000gn/T/g35-classic-init-fresh-and-roundtrip-80yg3sfa/src/index.js:2\nObject.defineProperty(exports, \"__esModule\", { value: true });\n                      ^\n\nReferenceError: exports is not defined in ES module scope\nThis file is being treated as an ES module because it has a '.js' file extension and '/private/var/folders/sq/p6y46h2x6ddgq6w1yyxhd_9h0000gn/T/g35-classic-init-fresh-and-roundtrip-80yg3sfa/package.json' contains \"type\": \"module\". To treat it as a CommonJS script, rename it to use the '.cjs' file extension.\n    at file:///private/var/folders/sq/p6y46h2x6ddgq6w1yyxhd_9h0000gn/T/g35-classic-init-fresh-and-roundtrip-80yg3sfa/src/index.js:2:23\n    at ModuleJob.run (node:internal/modules/esm/module_job:370:25)\n    at async onImport.tracePromise.__proto__ (node:internal/modules/esm/loader:665:26)\n    at async file:///private/var/folders/sq/p6y46h2x6ddgq6w1yyxhd_9h0000gn/T/g35-classic-init-fresh-and-roundtrip-80yg3sfa/[eval1]:1:11\n\nNode.js v24.4.1"
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"sum\":5}",
+        "stderr": ""
+      },
+      "native_stdout": "",
+      "sdk_agrees_exit_and_presence": false
+    },
+    "basic/init-existing-ts5054#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [
+        "error TS5054: A 'tsconfig.json' file is already defined at: '<ROOT>/tsconfig.json'."
+      ],
+      "native_diags": [
+        "error TS5054: A 'tsconfig.json' file is already defined at: '<ROOT>/tsconfig.json'."
+      ],
+      "classic_has_tsconfig": true,
+      "native_has_tsconfig": true,
+      "classic_compiler_options": {
+        "strict": false
+      },
+      "native_compiler_options": {
+        "strict": false
+      },
+      "classic_emitted": [],
+      "native_emitted": [],
+      "classic_node_check": null,
+      "native_node_check": null,
+      "native_stdout": "error TS5054: A 'tsconfig.json' file is already defined at: '<ROOT>/tsconfig.json'.",
+      "sdk_agrees_exit_and_presence": true
+    },
+    "flags/layout-and-module-overrides#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_has_tsconfig": true,
+      "native_has_tsconfig": true,
+      "classic_compiler_options": {
+        "declaration": false,
+        "declarationMap": false,
+        "esModuleInterop": true,
+        "forceConsistentCasingInFileNames": true,
+        "module": "esnext",
+        "moduleResolution": "bundler",
+        "outDir": "dist",
+        "rootDir": "src",
+        "skipLibCheck": true,
+        "sourceMap": true,
+        "strict": true,
+        "target": "es2022"
+      },
+      "native_compiler_options": {
+        "declaration": false,
+        "declarationMap": false,
+        "exactOptionalPropertyTypes": true,
+        "isolatedModules": true,
+        "jsx": "react-jsx",
+        "module": "esnext",
+        "moduleDetection": "force",
+        "moduleResolution": "bundler",
+        "noUncheckedIndexedAccess": true,
+        "noUncheckedSideEffectImports": true,
+        "outDir": "dist",
+        "rootDir": "src",
+        "skipLibCheck": true,
+        "sourceMap": true,
+        "strict": true,
+        "target": "es2022",
+        "types": [],
+        "verbatimModuleSyntax": true
+      },
+      "classic_emitted": [],
+      "native_emitted": [],
+      "classic_node_check": null,
+      "native_node_check": null,
+      "native_stdout": "Created a new tsconfig.json\n\nYou can learn more at https://aka.ms/tsconfig",
+      "sdk_agrees_exit_and_presence": true
+    },
+    "flags/layout-and-module-overrides#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_has_tsconfig": true,
+      "native_has_tsconfig": true,
+      "classic_compiler_options": {
+        "declaration": false,
+        "declarationMap": false,
+        "esModuleInterop": true,
+        "forceConsistentCasingInFileNames": true,
+        "module": "esnext",
+        "moduleResolution": "bundler",
+        "outDir": "dist",
+        "rootDir": "src",
+        "skipLibCheck": true,
+        "sourceMap": true,
+        "strict": true,
+        "target": "es2022"
+      },
+      "native_compiler_options": {
+        "declaration": false,
+        "declarationMap": false,
+        "exactOptionalPropertyTypes": true,
+        "isolatedModules": true,
+        "jsx": "react-jsx",
+        "module": "esnext",
+        "moduleDetection": "force",
+        "moduleResolution": "bundler",
+        "noUncheckedIndexedAccess": true,
+        "noUncheckedSideEffectImports": true,
+        "outDir": "dist",
+        "rootDir": "src",
+        "skipLibCheck": true,
+        "sourceMap": true,
+        "strict": true,
+        "target": "es2022",
+        "types": [],
+        "verbatimModuleSyntax": true
+      },
+      "classic_emitted": [
+        "dist/app.js",
+        "dist/app.js.map"
+      ],
+      "native_emitted": [
+        "dist/app.js",
+        "dist/app.js.map"
+      ],
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"greeting\":\"hello\"}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"greeting\":\"hello\"}",
+        "stderr": ""
+      },
+      "native_stdout": "",
+      "sdk_agrees_exit_and_presence": true
+    },
+    "flags/strict-and-style-overrides#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_has_tsconfig": true,
+      "native_has_tsconfig": true,
+      "classic_compiler_options": {
+        "esModuleInterop": true,
+        "exactOptionalPropertyTypes": false,
+        "forceConsistentCasingInFileNames": true,
+        "module": "commonjs",
+        "noFallthroughCasesInSwitch": true,
+        "noImplicitOverride": true,
+        "noImplicitReturns": true,
+        "noPropertyAccessFromIndexSignature": true,
+        "noUncheckedIndexedAccess": false,
+        "noUnusedLocals": true,
+        "noUnusedParameters": true,
+        "skipLibCheck": true,
+        "strict": false,
+        "target": "es2016"
+      },
+      "native_compiler_options": {
+        "declaration": true,
+        "declarationMap": true,
+        "exactOptionalPropertyTypes": false,
+        "isolatedModules": true,
+        "jsx": "react-jsx",
+        "module": "nodenext",
+        "moduleDetection": "force",
+        "noFallthroughCasesInSwitch": true,
+        "noImplicitOverride": true,
+        "noImplicitReturns": true,
+        "noPropertyAccessFromIndexSignature": true,
+        "noUncheckedIndexedAccess": false,
+        "noUncheckedSideEffectImports": true,
+        "noUnusedLocals": true,
+        "noUnusedParameters": true,
+        "skipLibCheck": true,
+        "sourceMap": true,
+        "strict": false,
+        "target": "esnext",
+        "types": [],
+        "verbatimModuleSyntax": true
+      },
+      "classic_emitted": [],
+      "native_emitted": [],
+      "classic_node_check": null,
+      "native_node_check": null,
+      "native_stdout": "Created a new tsconfig.json\n\nYou can learn more at https://aka.ms/tsconfig",
+      "sdk_agrees_exit_and_presence": true
+    },
+    "flags/jsx-decorators-and-metadata#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_has_tsconfig": true,
+      "native_has_tsconfig": true,
+      "classic_compiler_options": {
+        "declaration": false,
+        "declarationMap": false,
+        "emitDecoratorMetadata": true,
+        "esModuleInterop": true,
+        "experimentalDecorators": true,
+        "forceConsistentCasingInFileNames": true,
+        "isolatedModules": false,
+        "jsx": "react-jsx",
+        "module": "esnext",
+        "moduleResolution": "bundler",
+        "outDir": "dist",
+        "resolveJsonModule": true,
+        "rootDir": "src",
+        "skipLibCheck": true,
+        "strict": true,
+        "target": "es2022",
+        "verbatimModuleSyntax": false
+      },
+      "native_compiler_options": {
+        "declaration": false,
+        "declarationMap": false,
+        "emitDecoratorMetadata": true,
+        "exactOptionalPropertyTypes": true,
+        "experimentalDecorators": true,
+        "isolatedModules": false,
+        "jsx": "react-jsx",
+        "module": "esnext",
+        "moduleDetection": "force",
+        "moduleResolution": "bundler",
+        "noUncheckedIndexedAccess": true,
+        "noUncheckedSideEffectImports": true,
+        "outDir": "dist",
+        "resolveJsonModule": true,
+        "rootDir": "src",
+        "skipLibCheck": true,
+        "sourceMap": true,
+        "strict": true,
+        "target": "es2022",
+        "types": [],
+        "verbatimModuleSyntax": false
+      },
+      "classic_emitted": [],
+      "native_emitted": [],
+      "classic_node_check": null,
+      "native_node_check": null,
+      "native_stdout": "Created a new tsconfig.json\n\nYou can learn more at https://aka.ms/tsconfig",
+      "sdk_agrees_exit_and_presence": true
+    },
+    "flags/jsx-decorators-and-metadata#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_has_tsconfig": true,
+      "native_has_tsconfig": true,
+      "classic_compiler_options": {
+        "declaration": false,
+        "declarationMap": false,
+        "emitDecoratorMetadata": true,
+        "esModuleInterop": true,
+        "experimentalDecorators": true,
+        "forceConsistentCasingInFileNames": true,
+        "isolatedModules": false,
+        "jsx": "react-jsx",
+        "module": "esnext",
+        "moduleResolution": "bundler",
+        "outDir": "dist",
+        "resolveJsonModule": true,
+        "rootDir": "src",
+        "skipLibCheck": true,
+        "strict": true,
+        "target": "es2022",
+        "verbatimModuleSyntax": false
+      },
+      "native_compiler_options": {
+        "declaration": false,
+        "declarationMap": false,
+        "emitDecoratorMetadata": true,
+        "exactOptionalPropertyTypes": true,
+        "experimentalDecorators": true,
+        "isolatedModules": false,
+        "jsx": "react-jsx",
+        "module": "esnext",
+        "moduleDetection": "force",
+        "moduleResolution": "bundler",
+        "noUncheckedIndexedAccess": true,
+        "noUncheckedSideEffectImports": true,
+        "outDir": "dist",
+        "resolveJsonModule": true,
+        "rootDir": "src",
+        "skipLibCheck": true,
+        "sourceMap": true,
+        "strict": true,
+        "target": "es2022",
+        "types": [],
+        "verbatimModuleSyntax": false
+      },
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "native_emitted": [
+        "dist/a.js",
+        "dist/a.js.map"
+      ],
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"key\":\"design:paramtypes\",\"types\":[\"String\"]}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"key\":\"design:paramtypes\",\"types\":[\"String\"]}",
+        "stderr": ""
+      },
+      "native_stdout": "",
+      "sdk_agrees_exit_and_presence": true
+    },
+    "flags/lib-types-and-enums#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_has_tsconfig": true,
+      "native_has_tsconfig": true,
+      "classic_compiler_options": {
+        "esModuleInterop": true,
+        "forceConsistentCasingInFileNames": true,
+        "jsx": "react-jsx",
+        "lib": [
+          "es2022",
+          "dom"
+        ],
+        "module": "nodenext",
+        "moduleResolution": "nodenext",
+        "newLine": "lf",
+        "skipLibCheck": true,
+        "strict": true,
+        "target": "es2022",
+        "types": [
+          "node"
+        ]
+      },
+      "native_compiler_options": {
+        "declaration": true,
+        "declarationMap": true,
+        "exactOptionalPropertyTypes": true,
+        "isolatedModules": true,
+        "jsx": "react-jsx",
+        "lib": [
+          "es2022",
+          "dom"
+        ],
+        "module": "nodenext",
+        "moduleDetection": "force",
+        "moduleResolution": "nodenext",
+        "newLine": "lf",
+        "noUncheckedIndexedAccess": true,
+        "noUncheckedSideEffectImports": true,
+        "skipLibCheck": true,
+        "sourceMap": true,
+        "strict": true,
+        "target": "es2022",
+        "types": [
+          "node"
+        ],
+        "verbatimModuleSyntax": true
+      },
+      "classic_emitted": [],
+      "native_emitted": [],
+      "classic_node_check": null,
+      "native_node_check": null,
+      "native_stdout": "Created a new tsconfig.json\n\nYou can learn more at https://aka.ms/tsconfig",
+      "sdk_agrees_exit_and_presence": true
+    },
+    "flags/types-empty-string#0": {
+      "classic_exit": 1,
+      "native_exit": 0,
+      "classic_diags": [
+        "error TS6044: Compiler option 'types' expects an argument."
+      ],
+      "native_diags": [],
+      "classic_has_tsconfig": false,
+      "native_has_tsconfig": true,
+      "classic_compiler_options": null,
+      "native_compiler_options": {
+        "declaration": true,
+        "declarationMap": true,
+        "exactOptionalPropertyTypes": true,
+        "isolatedModules": true,
+        "jsx": "react-jsx",
+        "module": "nodenext",
+        "moduleDetection": "force",
+        "noUncheckedIndexedAccess": true,
+        "noUncheckedSideEffectImports": true,
+        "skipLibCheck": true,
+        "sourceMap": true,
+        "strict": true,
+        "target": "esnext",
+        "types": [],
+        "verbatimModuleSyntax": true
+      },
+      "classic_emitted": [],
+      "native_emitted": [],
+      "classic_node_check": null,
+      "native_node_check": null,
+      "native_stdout": "Created a new tsconfig.json\n\nYou can learn more at https://aka.ms/tsconfig",
+      "sdk_agrees_exit_and_presence": false
+    },
+    "flags/emit-map-and-incremental-options#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_has_tsconfig": true,
+      "native_has_tsconfig": true,
+      "classic_compiler_options": {
+        "emitBOM": true,
+        "esModuleInterop": true,
+        "forceConsistentCasingInFileNames": true,
+        "incremental": true,
+        "inlineSources": true,
+        "mapRoot": "/maps",
+        "module": "commonjs",
+        "noEmitOnError": true,
+        "preserveConstEnums": true,
+        "removeComments": true,
+        "skipLibCheck": true,
+        "sourceRoot": "/src",
+        "strict": true,
+        "stripInternal": true,
+        "target": "es2016",
+        "tsBuildInfoFile": ".cache/build.tsbuildinfo",
+        "useDefineForClassFields": false
+      },
+      "native_compiler_options": {
+        "declaration": true,
+        "declarationMap": true,
+        "emitBOM": true,
+        "exactOptionalPropertyTypes": true,
+        "incremental": true,
+        "inlineSources": true,
+        "isolatedModules": true,
+        "jsx": "react-jsx",
+        "mapRoot": "/maps",
+        "module": "nodenext",
+        "moduleDetection": "force",
+        "noEmitOnError": true,
+        "noUncheckedIndexedAccess": true,
+        "noUncheckedSideEffectImports": true,
+        "preserveConstEnums": true,
+        "removeComments": true,
+        "skipLibCheck": true,
+        "sourceMap": true,
+        "sourceRoot": "/src",
+        "strict": true,
+        "stripInternal": true,
+        "target": "esnext",
+        "tsBuildInfoFile": ".cache/build.tsbuildinfo",
+        "types": [],
+        "useDefineForClassFields": false,
+        "verbatimModuleSyntax": true
+      },
+      "classic_emitted": [],
+      "native_emitted": [],
+      "classic_node_check": null,
+      "native_node_check": null,
+      "native_stdout": "Created a new tsconfig.json\n\nYou can learn more at https://aka.ms/tsconfig",
+      "sdk_agrees_exit_and_presence": true
+    },
+    "precedence/init-over-help#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_has_tsconfig": true,
+      "native_has_tsconfig": true,
+      "classic_compiler_options": {
+        "esModuleInterop": true,
+        "forceConsistentCasingInFileNames": true,
+        "module": "commonjs",
+        "skipLibCheck": true,
+        "strict": true,
+        "target": "es2016"
+      },
+      "native_compiler_options": {
+        "declaration": true,
+        "declarationMap": true,
+        "exactOptionalPropertyTypes": true,
+        "isolatedModules": true,
+        "jsx": "react-jsx",
+        "module": "nodenext",
+        "moduleDetection": "force",
+        "noUncheckedIndexedAccess": true,
+        "noUncheckedSideEffectImports": true,
+        "skipLibCheck": true,
+        "sourceMap": true,
+        "strict": true,
+        "target": "esnext",
+        "types": [],
+        "verbatimModuleSyntax": true
+      },
+      "classic_emitted": [],
+      "native_emitted": [],
+      "classic_node_check": null,
+      "native_node_check": null,
+      "native_stdout": "Created a new tsconfig.json\n\nYou can learn more at https://aka.ms/tsconfig",
+      "sdk_agrees_exit_and_presence": true
+    },
+    "precedence/init-over-help#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_has_tsconfig": true,
+      "native_has_tsconfig": true,
+      "classic_compiler_options": {
+        "esModuleInterop": true,
+        "forceConsistentCasingInFileNames": true,
+        "module": "commonjs",
+        "skipLibCheck": true,
+        "strict": true,
+        "target": "es2016"
+      },
+      "native_compiler_options": {
+        "declaration": true,
+        "declarationMap": true,
+        "exactOptionalPropertyTypes": true,
+        "isolatedModules": true,
+        "jsx": "react-jsx",
+        "module": "nodenext",
+        "moduleDetection": "force",
+        "noUncheckedIndexedAccess": true,
+        "noUncheckedSideEffectImports": true,
+        "skipLibCheck": true,
+        "sourceMap": true,
+        "strict": true,
+        "target": "esnext",
+        "types": [],
+        "verbatimModuleSyntax": true
+      },
+      "classic_emitted": [],
+      "native_emitted": [],
+      "classic_node_check": null,
+      "native_node_check": null,
+      "native_stdout": "Created a new tsconfig.json\n\nYou can learn more at https://aka.ms/tsconfig",
+      "sdk_agrees_exit_and_presence": true
+    },
+    "precedence/init-over-version-watch-project-files#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_has_tsconfig": true,
+      "native_has_tsconfig": true,
+      "classic_compiler_options": {
+        "esModuleInterop": true,
+        "forceConsistentCasingInFileNames": true,
+        "module": "commonjs",
+        "skipLibCheck": true,
+        "strict": true,
+        "target": "es2016"
+      },
+      "native_compiler_options": {
+        "declaration": true,
+        "declarationMap": true,
+        "exactOptionalPropertyTypes": true,
+        "isolatedModules": true,
+        "jsx": "react-jsx",
+        "module": "nodenext",
+        "moduleDetection": "force",
+        "noUncheckedIndexedAccess": true,
+        "noUncheckedSideEffectImports": true,
+        "showConfig": true,
+        "skipLibCheck": true,
+        "sourceMap": true,
+        "strict": true,
+        "target": "esnext",
+        "types": [],
+        "verbatimModuleSyntax": true,
+        "version": true
+      },
+      "classic_emitted": [],
+      "native_emitted": [],
+      "classic_node_check": null,
+      "native_node_check": null,
+      "native_stdout": "Created a new tsconfig.json\n\nYou can learn more at https://aka.ms/tsconfig",
+      "sdk_agrees_exit_and_presence": true
+    },
+    "precedence/init-over-version-watch-project-files#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_has_tsconfig": true,
+      "native_has_tsconfig": true,
+      "classic_compiler_options": {
+        "esModuleInterop": true,
+        "forceConsistentCasingInFileNames": true,
+        "module": "commonjs",
+        "skipLibCheck": true,
+        "strict": true,
+        "target": "es2016"
+      },
+      "native_compiler_options": {
+        "declaration": true,
+        "declarationMap": true,
+        "exactOptionalPropertyTypes": true,
+        "isolatedModules": true,
+        "jsx": "react-jsx",
+        "module": "nodenext",
+        "moduleDetection": "force",
+        "noUncheckedIndexedAccess": true,
+        "noUncheckedSideEffectImports": true,
+        "project": "other.json",
+        "skipLibCheck": true,
+        "sourceMap": true,
+        "strict": true,
+        "target": "esnext",
+        "types": [],
+        "verbatimModuleSyntax": true
+      },
+      "classic_emitted": [],
+      "native_emitted": [],
+      "classic_node_check": null,
+      "native_node_check": null,
+      "native_stdout": "Created a new tsconfig.json\n\nYou can learn more at https://aka.ms/tsconfig",
+      "sdk_agrees_exit_and_presence": true
+    },
+    "errors/unknown-and-build-flags#0": {
+      "classic_exit": 1,
+      "native_exit": 1,
+      "classic_diags": [
+        "error TS5023: Unknown compiler option '--bogusFlag'."
+      ],
+      "native_diags": [
+        "error TS5023: Unknown compiler option '--bogusFlag'."
+      ],
+      "classic_has_tsconfig": false,
+      "native_has_tsconfig": false,
+      "classic_compiler_options": null,
+      "native_compiler_options": null,
+      "classic_emitted": [],
+      "native_emitted": [],
+      "classic_node_check": null,
+      "native_node_check": null,
+      "native_stdout": "error TS5023: Unknown compiler option '--bogusFlag'.",
+      "sdk_agrees_exit_and_presence": true
+    },
+    "errors/unknown-and-build-flags#1": {
+      "classic_exit": 1,
+      "native_exit": 1,
+      "classic_diags": [
+        "error TS5023: Unknown compiler option '-b'."
+      ],
+      "native_diags": [
+        "error TS5023: Unknown compiler option '-b'."
+      ],
+      "classic_has_tsconfig": false,
+      "native_has_tsconfig": false,
+      "classic_compiler_options": null,
+      "native_compiler_options": null,
+      "classic_emitted": [],
+      "native_emitted": [],
+      "classic_node_check": null,
+      "native_node_check": null,
+      "native_stdout": "error TS5023: Unknown compiler option '-b'.",
+      "sdk_agrees_exit_and_presence": true
+    },
+    "errors/invalid-enum-and-missing-value#0": {
+      "classic_exit": 1,
+      "native_exit": 1,
+      "classic_diags": [
+        "error TS6046: Argument for '--target' option must be: 'es5', 'es6', 'es2015', 'es2016', 'es2017', 'es2018', 'es2019', 'es2020', 'es2021', 'es2022', 'es2023', 'es2024', 'esnext'."
+      ],
+      "native_diags": [
+        "error TS6046: Argument for '--target' option must be: 'es6', 'es2015', 'es2016', 'es2017', 'es2018', 'es2019', 'es2020', 'es2021', 'es2022', 'es2023', 'es2024', 'es2025', 'esnext'."
+      ],
+      "classic_has_tsconfig": false,
+      "native_has_tsconfig": false,
+      "classic_compiler_options": null,
+      "native_compiler_options": null,
+      "classic_emitted": [],
+      "native_emitted": [],
+      "classic_node_check": null,
+      "native_node_check": null,
+      "native_stdout": "error TS6046: Argument for '--target' option must be: 'es6', 'es2015', 'es2016', 'es2017', 'es2018', 'es2019', 'es2020', 'es2021', 'es2022', 'es2023', 'es2024', 'es2025', 'esnext'.",
+      "sdk_agrees_exit_and_presence": true
+    },
+    "errors/invalid-enum-and-missing-value#1": {
+      "classic_exit": 1,
+      "native_exit": 1,
+      "classic_diags": [
+        "error TS6044: Compiler option 'outDir' expects an argument."
+      ],
+      "native_diags": [
+        "error TS6044: Compiler option 'outDir' expects an argument."
+      ],
+      "classic_has_tsconfig": false,
+      "native_has_tsconfig": false,
+      "classic_compiler_options": null,
+      "native_compiler_options": null,
+      "classic_emitted": [],
+      "native_emitted": [],
+      "classic_node_check": null,
+      "native_node_check": null,
+      "native_stdout": "error TS6044: Compiler option 'outDir' expects an argument.",
+      "sdk_agrees_exit_and_presence": true
+    },
+    "errors/existing-tsconfig-with-bad-flag#0": {
+      "classic_exit": 1,
+      "native_exit": 1,
+      "classic_diags": [
+        "error TS5023: Unknown compiler option '--bogusFlag'."
+      ],
+      "native_diags": [
+        "error TS5023: Unknown compiler option '--bogusFlag'."
+      ],
+      "classic_has_tsconfig": true,
+      "native_has_tsconfig": true,
+      "classic_compiler_options": {
+        "strict": true
+      },
+      "native_compiler_options": {
+        "strict": true
+      },
+      "classic_emitted": [],
+      "native_emitted": [],
+      "classic_node_check": null,
+      "native_node_check": null,
+      "native_stdout": "error TS5023: Unknown compiler option '--bogusFlag'.",
+      "sdk_agrees_exit_and_presence": true
+    }
+  },
+  "watch": {
+    "watch/init-layout-watch-edit#initial": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [
+        "dist/a.js",
+        "dist/a.js.map"
+      ],
+      "native_emitted": [
+        "dist/a.js",
+        "dist/a.js.map"
+      ],
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"n\":1}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"n\":1}",
+        "stderr": ""
+      },
+      "sdk_agrees_ready_and_node": true
+    },
+    "watch/init-layout-watch-edit#edit_source": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [
+        "dist/a.js",
+        "dist/a.js.map"
+      ],
+      "native_emitted": [
+        "dist/a.js",
+        "dist/a.js.map"
+      ],
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"n\":99}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"n\":99}",
+        "stderr": ""
+      },
+      "sdk_agrees_ready_and_node": true
+    },
+    "watch/init-default-nodenext-watch#initial": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [
+        "src/a.js"
+      ],
+      "native_emitted": [
+        "src/a.d.ts",
+        "src/a.d.ts.map",
+        "src/a.js",
+        "src/a.js.map"
+      ],
+      "classic_node_check": {
+        "exit": 1,
+        "stdout": "",
+        "stderr": "file:///private/var/folders/sq/p6y46h2x6ddgq6w1yyxhd_9h0000gn/T/g35-watch-classic-6t78h205/src/a.js:2\nObject.defineProperty(exports, \"__esModule\", { value: true });\n                      ^\n\nReferenceError: exports is not defined in ES module scope\nThis file is being treated as an ES module because it has a '.js' file extension and '/private/var/folders/sq/p6y46h2x6ddgq6w1yyxhd_9h0000gn/T/g35-watch-classic-6t78h205/package.json' contains \"type\": \"module\". To treat it as a CommonJS script, rename it to use the '.cjs' file extension.\n    at file:///private/var/folders/sq/p6y46h2x6ddgq6w1yyxhd_9h0000gn/T/g35-watch-classic-6t78h205/src/a.js:2:23\n    at ModuleJob.run (node:internal/modules/esm/module_job:370:25)\n    at async onImport.tracePromise.__proto__ (node:internal/modules/esm/loader:665:26)\n    at async file:///private/var/folders/sq/p6y46h2x6ddgq6w1yyxhd_9h0000gn/T/g35-watch-classic-6t78h205/[eval1]:1:11\n\nNode.js v24.4.1"
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":10}",
+        "stderr": ""
+      },
+      "sdk_agrees_ready_and_node": false
+    },
+    "watch/init-default-nodenext-watch#edit_fn": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [
+        "src/a.js"
+      ],
+      "native_emitted": [
+        "src/a.d.ts",
+        "src/a.d.ts.map",
+        "src/a.js",
+        "src/a.js.map"
+      ],
+      "classic_node_check": {
+        "exit": 1,
+        "stdout": "",
+        "stderr": "file:///private/var/folders/sq/p6y46h2x6ddgq6w1yyxhd_9h0000gn/T/g35-watch-classic-6t78h205/src/a.js:2\nObject.defineProperty(exports, \"__esModule\", { value: true });\n                      ^\n\nReferenceError: exports is not defined in ES module scope\nThis file is being treated as an ES module because it has a '.js' file extension and '/private/var/folders/sq/p6y46h2x6ddgq6w1yyxhd_9h0000gn/T/g35-watch-classic-6t78h205/package.json' contains \"type\": \"module\". To treat it as a CommonJS script, rename it to use the '.cjs' file extension.\n    at file:///private/var/folders/sq/p6y46h2x6ddgq6w1yyxhd_9h0000gn/T/g35-watch-classic-6t78h205/src/a.js:2:23\n    at ModuleJob.run (node:internal/modules/esm/module_job:370:25)\n    at async onImport.tracePromise.__proto__ (node:internal/modules/esm/loader:665:26)\n    at async file:///private/var/folders/sq/p6y46h2x6ddgq6w1yyxhd_9h0000gn/T/g35-watch-classic-6t78h205/[eval1]:1:11\n\nNode.js v24.4.1"
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":15}",
+        "stderr": ""
+      },
+      "sdk_agrees_ready_and_node": false
+    },
+    "watch/init-tsconfig-live-reload#initial": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"label\":\"ok\"}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"label\":\"ok\"}",
+        "stderr": ""
+      },
+      "sdk_agrees_ready_and_node": true
+    },
+    "watch/init-tsconfig-live-reload#enable_declaration_in_init_cfg": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [
+        "dist/a.d.ts",
+        "dist/a.js"
+      ],
+      "native_emitted": [
+        "dist/a.d.ts",
+        "dist/a.js"
+      ],
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"label\":\"ok\"}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"label\":\"ok\"}",
+        "stderr": ""
+      },
+      "sdk_agrees_ready_and_node": true
+    }
+  }
+}

@@ -1,0 +1,883 @@
+{
+  "matrix": {
+    "build-entry-and-spellings/build-upper-B": {
+      "classic": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "normalized_stderr": "",
+          "outputs": {
+            "lib/dist/index.d.ts": "export declare const val: number;\n",
+            "lib/dist/index.js": "export const val = 1;\n",
+            "lib/dist/tsconfig.tsbuildinfo": "<TSBUILDINFO>"
+          }
+        }
+      ],
+      "native": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "normalized_stderr": "",
+          "outputs": {
+            "lib/dist/index.d.ts": "export declare const val: number;\n",
+            "lib/dist/index.js": "export const val = 1;\n",
+            "lib/dist/tsconfig.tsbuildinfo": "<TSBUILDINFO>"
+          }
+        }
+      ]
+    },
+    "build-entry-and-spellings/build-single-dash": {
+      "classic": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "normalized_stderr": "",
+          "outputs": {
+            "lib/dist/index.d.ts": "export declare const val: number;\n",
+            "lib/dist/index.js": "export const val = 1;\n",
+            "lib/dist/tsconfig.tsbuildinfo": "<TSBUILDINFO>"
+          }
+        }
+      ],
+      "native": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "normalized_stderr": "",
+          "outputs": {
+            "lib/dist/index.d.ts": "export declare const val: number;\n",
+            "lib/dist/index.js": "export const val = 1;\n",
+            "lib/dist/tsconfig.tsbuildinfo": "<TSBUILDINFO>"
+          }
+        }
+      ]
+    },
+    "build-entry-and-spellings/build-upper-BUILD": {
+      "classic": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "normalized_stderr": "",
+          "outputs": {
+            "lib/dist/index.d.ts": "export declare const val: number;\n",
+            "lib/dist/index.js": "export const val = 1;\n",
+            "lib/dist/tsconfig.tsbuildinfo": "<TSBUILDINFO>"
+          }
+        }
+      ],
+      "native": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "normalized_stderr": "",
+          "outputs": {
+            "lib/dist/index.d.ts": "export declare const val: number;\n",
+            "lib/dist/index.js": "export const val = 1;\n",
+            "lib/dist/tsconfig.tsbuildinfo": "<TSBUILDINFO>"
+          }
+        }
+      ]
+    },
+    "build-entry-and-spellings/build-double-dash-b": {
+      "classic": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "normalized_stderr": "",
+          "outputs": {
+            "lib/dist/index.d.ts": "export declare const val: number;\n",
+            "lib/dist/index.js": "export const val = 1;\n",
+            "lib/dist/tsconfig.tsbuildinfo": "<TSBUILDINFO>"
+          }
+        }
+      ],
+      "native": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "normalized_stderr": "",
+          "outputs": {
+            "lib/dist/index.d.ts": "export declare const val: number;\n",
+            "lib/dist/index.js": "export const val = 1;\n",
+            "lib/dist/tsconfig.tsbuildinfo": "<TSBUILDINFO>"
+          }
+        }
+      ]
+    },
+    "build-entry-and-spellings/build-double-dash-B": {
+      "classic": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "normalized_stderr": "",
+          "outputs": {
+            "lib/dist/index.d.ts": "export declare const val: number;\n",
+            "lib/dist/index.js": "export const val = 1;\n",
+            "lib/dist/tsconfig.tsbuildinfo": "<TSBUILDINFO>"
+          }
+        }
+      ],
+      "native": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "normalized_stderr": "",
+          "outputs": {
+            "lib/dist/index.d.ts": "export declare const val: number;\n",
+            "lib/dist/index.js": "export const val = 1;\n",
+            "lib/dist/tsconfig.tsbuildinfo": "<TSBUILDINFO>"
+          }
+        }
+      ]
+    },
+    "build-entry-and-spellings/build-upper-short-V-F": {
+      "classic": [
+        {
+          "exit": 0,
+          "normalized_stdout": "Projects in this build: \n    * lib/tsconfig.json\n    * tsconfig.json\n\nProject 'lib/tsconfig.json' is being forcibly rebuilt\n\nBuilding project 'lib/tsconfig.json'...\n\n",
+          "normalized_stderr": "",
+          "outputs": {
+            "lib/dist/index.d.ts": "export declare const val: number;\n",
+            "lib/dist/index.js": "export const val = 1;\n",
+            "lib/dist/tsconfig.tsbuildinfo": "<TSBUILDINFO>"
+          }
+        }
+      ],
+      "native": [
+        {
+          "exit": 0,
+          "normalized_stdout": "Projects in this build: \n    * lib/tsconfig.json\n    * tsconfig.json\n\nProject 'lib/tsconfig.json' is being forcibly rebuilt\n\nBuilding project 'lib/tsconfig.json'...\n\n",
+          "normalized_stderr": "",
+          "outputs": {
+            "lib/dist/index.d.ts": "export declare const val: number;\n",
+            "lib/dist/index.js": "export const val = 1;\n",
+            "lib/dist/tsconfig.tsbuildinfo": "<TSBUILDINFO>"
+          }
+        }
+      ]
+    },
+    "build-entry-and-spellings/build-upper-short-D-dry": {
+      "classic": [
+        {
+          "exit": 0,
+          "normalized_stdout": "A non-dry build would build project 'lib/tsconfig.json'\n\n",
+          "normalized_stderr": "",
+          "outputs": {}
+        }
+      ],
+      "native": [
+        {
+          "exit": 0,
+          "normalized_stdout": "A non-dry build would build project 'lib/tsconfig.json'\n\n",
+          "normalized_stderr": "",
+          "outputs": {}
+        }
+      ]
+    },
+    "build-entry-and-spellings/build-clean-false-force": {
+      "classic": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "normalized_stderr": "",
+          "outputs": {
+            "lib/dist/index.d.ts": "export declare const val: number;\n",
+            "lib/dist/index.js": "export const val = 1;\n",
+            "lib/dist/tsconfig.tsbuildinfo": "<TSBUILDINFO>"
+          }
+        }
+      ],
+      "native": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "normalized_stderr": "",
+          "outputs": {
+            "lib/dist/index.d.ts": "export declare const val: number;\n",
+            "lib/dist/index.js": "export const val = 1;\n",
+            "lib/dist/tsconfig.tsbuildinfo": "<TSBUILDINFO>"
+          }
+        }
+      ]
+    },
+    "build-diagnostics-and-rsp/build-rejected-mixed-case": {
+      "classic": [
+        {
+          "exit": 1,
+          "normalized_stdout": "error TS5094: Compiler option '--STRICT' may not be used with '--build'.\nerror TS5094: Compiler option '--outDir' may not be used with '--build'.\n",
+          "normalized_stderr": "",
+          "outputs": {}
+        }
+      ],
+      "native": [
+        {
+          "exit": 1,
+          "normalized_stdout": "error TS5094: Compiler option '--STRICT' may not be used with '--build'.\nerror TS5094: Compiler option '--outDir' may not be used with '--build'.\n",
+          "normalized_stderr": "",
+          "outputs": {}
+        }
+      ]
+    },
+    "build-diagnostics-and-rsp/build-short-compiler-flags": {
+      "classic": [
+        {
+          "exit": 1,
+          "normalized_stdout": "error TS5072: Unknown build option '-p'.\nerror TS5072: Unknown build option '-t'.\nerror TS5072: Unknown build option '-m'.\n",
+          "normalized_stderr": "",
+          "outputs": {}
+        }
+      ],
+      "native": [
+        {
+          "exit": 1,
+          "normalized_stdout": "error TS5072: Unknown build option '-p'.\nerror TS5072: Unknown build option '-t'.\nerror TS5072: Unknown build option '-m'.\n",
+          "normalized_stderr": "",
+          "outputs": {}
+        }
+      ]
+    },
+    "build-diagnostics-and-rsp/build-unknown-and-typo": {
+      "classic": [
+        {
+          "exit": 1,
+          "normalized_stdout": "error TS5077: Unknown build option '--verbos'. Did you mean 'verbose'?\nerror TS5072: Unknown build option '--zzzqqq'.\n",
+          "normalized_stderr": "",
+          "outputs": {}
+        }
+      ],
+      "native": [
+        {
+          "exit": 1,
+          "normalized_stdout": "error TS5072: Unknown build option '--verbos'.\nerror TS5072: Unknown build option '--zzzqqq'.\n",
+          "normalized_stderr": "",
+          "outputs": {}
+        }
+      ]
+    },
+    "build-diagnostics-and-rsp/build-triple-dash-and-eq": {
+      "classic": [
+        {
+          "exit": 1,
+          "normalized_stdout": "error TS5077: Unknown build option '---verbose'. Did you mean 'verbose'?\nerror TS5072: Unknown build option '--verbose=true'.\n",
+          "normalized_stderr": "",
+          "outputs": {}
+        }
+      ],
+      "native": [
+        {
+          "exit": 1,
+          "normalized_stdout": "error TS5072: Unknown build option '---verbose'.\nerror TS5072: Unknown build option '--verbose=true'.\n",
+          "normalized_stderr": "",
+          "outputs": {}
+        }
+      ]
+    },
+    "build-diagnostics-and-rsp/build-repeated-build-flag": {
+      "classic": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "normalized_stderr": "",
+          "outputs": {
+            "lib/dist/index.d.ts": "export declare const val: number;\n",
+            "lib/dist/index.js": "export const val = 1;\n",
+            "lib/dist/tsconfig.tsbuildinfo": "<TSBUILDINFO>"
+          }
+        }
+      ],
+      "native": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "normalized_stderr": "",
+          "outputs": {
+            "lib/dist/index.d.ts": "export declare const val: number;\n",
+            "lib/dist/index.js": "export const val = 1;\n",
+            "lib/dist/tsconfig.tsbuildinfo": "<TSBUILDINFO>"
+          }
+        }
+      ]
+    },
+    "build-diagnostics-and-rsp/build-rsp-file": {
+      "classic": [
+        {
+          "exit": 0,
+          "normalized_stdout": "Projects in this build: \n    * lib/tsconfig.json\n    * tsconfig.json\n\nProject 'lib/tsconfig.json' is being forcibly rebuilt\n\nBuilding project 'lib/tsconfig.json'...\n\n",
+          "normalized_stderr": "",
+          "outputs": {
+            "lib/dist/index.d.ts": "export declare const val: number;\n",
+            "lib/dist/index.js": "export const val = 1;\n",
+            "lib/dist/tsconfig.tsbuildinfo": "<TSBUILDINFO>"
+          }
+        }
+      ],
+      "native": [
+        {
+          "exit": 0,
+          "normalized_stdout": "Projects in this build: \n    * lib/tsconfig.json\n    * tsconfig.json\n\nProject 'lib/tsconfig.json' is being forcibly rebuilt\n\nBuilding project 'lib/tsconfig.json'...\n\n",
+          "normalized_stderr": "",
+          "outputs": {
+            "lib/dist/index.d.ts": "export declare const val: number;\n",
+            "lib/dist/index.js": "export const val = 1;\n",
+            "lib/dist/tsconfig.tsbuildinfo": "<TSBUILDINFO>"
+          }
+        }
+      ]
+    },
+    "build-diagnostics-and-rsp/build-rsp-starts-with-b": {
+      "classic": [
+        {
+          "exit": 1,
+          "normalized_stdout": "error TS5023: Unknown compiler option '-b'.\nerror TS5093: Compiler option '--verbose' may only be used with '--build'.\n",
+          "normalized_stderr": "",
+          "outputs": {}
+        }
+      ],
+      "native": [
+        {
+          "exit": 1,
+          "normalized_stdout": "error TS5023: Unknown compiler option '-b'.\nerror TS5093: Compiler option '--verbose' may only be used with '--build'.\n",
+          "normalized_stderr": "",
+          "outputs": {}
+        }
+      ]
+    },
+    "normal-diagnostics-and-spellings/normal-build-only-upper-and-single": {
+      "classic": [
+        {
+          "exit": 1,
+          "normalized_stdout": "error TS5093: Compiler option '--VERBOSE' may only be used with '--build'.\nerror TS5093: Compiler option '--clean' may only be used with '--build'.\n",
+          "normalized_stderr": "",
+          "outputs": {}
+        }
+      ],
+      "native": [
+        {
+          "exit": 1,
+          "normalized_stdout": "error TS5093: Compiler option '--VERBOSE' may only be used with '--build'.\nerror TS5093: Compiler option '--clean' may only be used with '--build'.\n",
+          "normalized_stderr": "",
+          "outputs": {}
+        }
+      ]
+    },
+    "normal-diagnostics-and-spellings/normal-nonfirst-build-upper-and-single": {
+      "classic": [
+        {
+          "exit": 1,
+          "normalized_stdout": "error TS6369: Option '--build' must be the first command line argument.\nerror TS6369: Option '--build' must be the first command line argument.\n",
+          "normalized_stderr": "",
+          "outputs": {}
+        }
+      ],
+      "native": [
+        {
+          "exit": 1,
+          "normalized_stdout": "error TS6369: Option '--build' must be the first command line argument.\nerror TS6369: Option '--build' must be the first command line argument.\n",
+          "normalized_stderr": "",
+          "outputs": {}
+        }
+      ]
+    },
+    "normal-diagnostics-and-spellings/normal-nonfirst-short-b-B": {
+      "classic": [
+        {
+          "exit": 1,
+          "normalized_stdout": "error TS5023: Unknown compiler option '-b'.\nerror TS5023: Unknown compiler option '-B'.\n",
+          "normalized_stderr": "",
+          "outputs": {}
+        }
+      ],
+      "native": [
+        {
+          "exit": 1,
+          "normalized_stdout": "error TS5023: Unknown compiler option '-b'.\nerror TS5023: Unknown compiler option '-B'.\n",
+          "normalized_stderr": "",
+          "outputs": {}
+        }
+      ]
+    },
+    "normal-diagnostics-and-spellings/normal-unknown-triple-dash-and-eq": {
+      "classic": [
+        {
+          "exit": 1,
+          "normalized_stdout": "error TS5023: Unknown compiler option '--totallyUnknownFlag'.\nerror TS5025: Unknown compiler option '---strict'. Did you mean 'strict'?\nerror TS5023: Unknown compiler option '--noEmit=true'.\n",
+          "normalized_stderr": "",
+          "outputs": {}
+        }
+      ],
+      "native": [
+        {
+          "exit": 1,
+          "normalized_stdout": "error TS5023: Unknown compiler option '--totallyUnknownFlag'.\nerror TS5023: Unknown compiler option '---strict'.\nerror TS5023: Unknown compiler option '--noEmit=true'.\n",
+          "normalized_stderr": "",
+          "outputs": {}
+        }
+      ]
+    },
+    "normal-diagnostics-and-spellings/normal-missing-value-rootDir": {
+      "classic": [
+        {
+          "exit": 1,
+          "normalized_stdout": "error TS6044: Compiler option 'rootDir' expects an argument.\n",
+          "normalized_stderr": "",
+          "outputs": {}
+        }
+      ],
+      "native": [
+        {
+          "exit": 1,
+          "normalized_stdout": "error TS6044: Compiler option 'rootDir' expects an argument.\n",
+          "normalized_stderr": "",
+          "outputs": {}
+        }
+      ]
+    },
+    "normal-diagnostics-and-spellings/normal-upper-short-D-false": {
+      "classic": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "normalized_stderr": "",
+          "outputs": {
+            "dist/index.js": "export const x = 1;\n"
+          }
+        }
+      ],
+      "native": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "normalized_stderr": "",
+          "outputs": {
+            "dist/index.js": "export const x = 1;\n"
+          }
+        }
+      ]
+    },
+    "normal-diagnostics-and-spellings/normal-rsp-overridden-by-cli": {
+      "classic": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "normalized_stderr": "",
+          "outputs": {
+            "cli_out/index.d.ts": "export declare const x: number;\n",
+            "cli_out/index.js": "export const x = 1;\n"
+          }
+        }
+      ],
+      "native": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "normalized_stderr": "",
+          "outputs": {
+            "cli_out/index.d.ts": "export declare const x: number;\n",
+            "cli_out/index.js": "export const x = 1;\n"
+          }
+        }
+      ]
+    },
+    "normal-diagnostics-and-spellings/normal-repeated-last-wins": {
+      "classic": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "normalized_stderr": "",
+          "outputs": {
+            "second/index.d.ts": "export declare const x: number;\n",
+            "second/index.js": "export const x = 1;\n"
+          }
+        }
+      ],
+      "native": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "normalized_stderr": "",
+          "outputs": {
+            "second/index.d.ts": "export declare const x: number;\n",
+            "second/index.js": "export const x = 1;\n"
+          }
+        }
+      ]
+    },
+    "list-emitted-files-and-layout/normal-listEmittedFiles": {
+      "classic": [
+        {
+          "exit": 0,
+          "normalized_stdout": "TSFILE: <ROOT>/dist/index.js\nTSFILE: <ROOT>/dist/index.d.ts\n",
+          "normalized_stderr": "",
+          "outputs": {
+            "dist/index.d.ts": "export declare const x: number;\n",
+            "dist/index.js": "export const x = 1;\n"
+          }
+        }
+      ],
+      "native": [
+        {
+          "exit": 0,
+          "normalized_stdout": "TSFILE: <ROOT>/dist/index.js\nTSFILE: <ROOT>/dist/index.d.ts\n",
+          "normalized_stderr": "",
+          "outputs": {
+            "dist/index.d.ts": "export declare const x: number;\n",
+            "dist/index.js": "export const x = 1;\n"
+          }
+        }
+      ]
+    },
+    "list-emitted-files-and-layout/normal-listEmittedFiles-maps": {
+      "classic": [
+        {
+          "exit": 0,
+          "normalized_stdout": "TSFILE: <ROOT>/dist/index.js\nTSFILE: <ROOT>/dist/index.js.map\nTSFILE: <ROOT>/dist/index.d.ts\nTSFILE: <ROOT>/dist/index.d.ts.map\n",
+          "normalized_stderr": "",
+          "outputs": {
+            "dist/index.d.ts": "export declare const x: number;\n//# sourceMappingURL=index.d.ts.map",
+            "dist/index.d.ts.map": "{\"version\":3,\"file\":\"index.d.ts\",\"sourceRoot\":\"\",\"sources\":[\"../src/index.ts\"],\"names\":[],\"mappings\":\"AAAA,eAAO,MAAM,CAAC,EAAE,MAAU,CAAC\"}",
+            "dist/index.js": "export const x = 1;\n//# sourceMappingURL=index.js.map",
+            "dist/index.js.map": "{\"version\":3,\"file\":\"index.js\",\"sourceRoot\":\"\",\"sources\":[\"../src/index.ts\"],\"names\":[],\"mappings\":\"AAAA,MAAM,CAAC,MAAM,CAAC,GAAW,CAAC,CAAC\"}"
+          }
+        }
+      ],
+      "native": [
+        {
+          "exit": 0,
+          "normalized_stdout": "TSFILE: <ROOT>/dist/index.js.map\nTSFILE: <ROOT>/dist/index.js\nTSFILE: <ROOT>/dist/index.d.ts.map\nTSFILE: <ROOT>/dist/index.d.ts\n",
+          "normalized_stderr": "",
+          "outputs": {
+            "dist/index.d.ts": "export declare const x: number;\n//# sourceMappingURL=index.d.ts.map",
+            "dist/index.d.ts.map": "{\"version\":3,\"file\":\"index.d.ts\",\"sourceRoot\":\"\",\"sources\":[\"../src/index.ts\"],\"names\":[],\"mappings\":\"AAAA,eAAO,MAAM,CAAC,EAAE,MAAU,CAAC\"}",
+            "dist/index.js": "export const x = 1;\n//# sourceMappingURL=index.js.map",
+            "dist/index.js.map": "{\"version\":3,\"file\":\"index.js\",\"sourceRoot\":\"\",\"sources\":[\"../src/index.ts\"],\"names\":[],\"mappings\":\"AAAA,MAAM,CAAC,MAAM,CAAC,GAAW,CAAC,CAAC\"}"
+          }
+        }
+      ]
+    },
+    "list-emitted-files-and-layout/normal-listEmittedFiles-noEmit": {
+      "classic": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "normalized_stderr": "",
+          "outputs": {}
+        }
+      ],
+      "native": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "normalized_stderr": "",
+          "outputs": {}
+        }
+      ]
+    },
+    "list-emitted-files-and-layout/normal-listEmittedFiles-cfg-false": {
+      "classic": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "normalized_stderr": "",
+          "outputs": {
+            "dist/index.d.ts": "export declare const x: number;\n",
+            "dist/index.js": "export const x = 1;\n"
+          }
+        }
+      ],
+      "native": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "normalized_stderr": "",
+          "outputs": {
+            "dist/index.d.ts": "export declare const x: number;\n",
+            "dist/index.js": "export const x = 1;\n"
+          }
+        }
+      ]
+    },
+    "list-emitted-files-and-layout/build-listEmittedFiles": {
+      "classic": [
+        {
+          "exit": 0,
+          "normalized_stdout": "TSFILE: <ROOT>/lib/dist/index.js\nTSFILE: <ROOT>/lib/dist/index.d.ts\nTSFILE: <ROOT>/lib/dist/tsconfig.tsbuildinfo\n",
+          "normalized_stderr": "",
+          "outputs": {
+            "lib/dist/index.d.ts": "export declare const val: number;\n",
+            "lib/dist/index.js": "export const val = 1;\n",
+            "lib/dist/tsconfig.tsbuildinfo": "<TSBUILDINFO>"
+          }
+        }
+      ],
+      "native": [
+        {
+          "exit": 0,
+          "normalized_stdout": "TSFILE: <ROOT>/lib/dist/index.js\nTSFILE: <ROOT>/lib/dist/index.d.ts\nTSFILE: <ROOT>/lib/dist/tsconfig.tsbuildinfo\n",
+          "normalized_stderr": "",
+          "outputs": {
+            "lib/dist/index.d.ts": "export declare const val: number;\n",
+            "lib/dist/index.js": "export const val = 1;\n",
+            "lib/dist/tsconfig.tsbuildinfo": "<TSBUILDINFO>"
+          }
+        }
+      ]
+    },
+    "list-emitted-files-and-layout/build-listEmittedFiles-cfg-false": {
+      "classic": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "normalized_stderr": "",
+          "outputs": {
+            "lib/dist/index.d.ts": "export declare const val: number;\n",
+            "lib/dist/index.js": "export const val = 1;\n",
+            "lib/dist/tsconfig.tsbuildinfo": "<TSBUILDINFO>"
+          }
+        }
+      ],
+      "native": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "normalized_stderr": "",
+          "outputs": {
+            "lib/dist/index.d.ts": "export declare const val: number;\n",
+            "lib/dist/index.js": "export const val = 1;\n",
+            "lib/dist/tsconfig.tsbuildinfo": "<TSBUILDINFO>"
+          }
+        }
+      ]
+    },
+    "list-emitted-files-and-layout/normal-rootDir-and-removeComments": {
+      "classic": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "normalized_stderr": "",
+          "outputs": {
+            "dist/src/sub/index.js": "export const x = 1;\n"
+          }
+        }
+      ],
+      "native": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "normalized_stderr": "",
+          "outputs": {
+            "dist/src/sub/index.js": "export const x = 1;\n"
+          }
+        }
+      ]
+    },
+    "strictness-cli-overrides/strict-true-noImplicitAny-false": {
+      "classic": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "normalized_stderr": "",
+          "outputs": {}
+        }
+      ],
+      "native": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "normalized_stderr": "",
+          "outputs": {}
+        }
+      ]
+    },
+    "strictness-cli-overrides/strict-true-strictNullChecks-false": {
+      "classic": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "normalized_stderr": "",
+          "outputs": {}
+        }
+      ],
+      "native": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "normalized_stderr": "",
+          "outputs": {}
+        }
+      ]
+    },
+    "strictness-cli-overrides/strict-false-noImplicitAny-true": {
+      "classic": [
+        {
+          "exit": 2,
+          "normalized_stdout": "index.ts(1,19): error TS7006: Parameter 'x' implicitly has an 'any' type.\n",
+          "normalized_stderr": "",
+          "outputs": {}
+        }
+      ],
+      "native": [
+        {
+          "exit": 1,
+          "normalized_stdout": "index.ts(1,19): error TS7006: Parameter 'x' implicitly has an 'any' type.\n",
+          "normalized_stderr": "",
+          "outputs": {}
+        }
+      ]
+    },
+    "strictness-cli-overrides/noFallthroughCasesInSwitch-override": {
+      "classic": [
+        {
+          "exit": 2,
+          "normalized_stdout": "index.ts(1,45): error TS7029: Fallthrough case in switch.\n",
+          "normalized_stderr": "",
+          "outputs": {}
+        }
+      ],
+      "native": [
+        {
+          "exit": 1,
+          "normalized_stdout": "index.ts(1,45): error TS7029: Fallthrough case in switch.\n",
+          "normalized_stderr": "",
+          "outputs": {}
+        }
+      ]
+    },
+    "strictness-cli-overrides/noUncheckedIndexedAccess-override": {
+      "classic": [
+        {
+          "exit": 2,
+          "normalized_stdout": "index.ts(1,42): error TS2322: Type 'number | undefined' is not assignable to type 'number'.\n  Type 'undefined' is not assignable to type 'number'.\n",
+          "normalized_stderr": "",
+          "outputs": {}
+        }
+      ],
+      "native": [
+        {
+          "exit": 1,
+          "normalized_stdout": "index.ts(1,42): error TS2322: Type 'number | undefined' is not assignable to type 'number'.\n  Type 'undefined' is not assignable to type 'number'.\n",
+          "normalized_stderr": "",
+          "outputs": {}
+        }
+      ]
+    }
+  },
+  "compilers": {
+    "classic": {
+      "path": "/opt/homebrew/lib/node_modules/typescript/bin/tsc",
+      "sha256": "8d5fa5bd883fec0979fc2004f1fe1d99aef40570155d550eadc0b03b55513bf0",
+      "version": "Version 5.7.3\n",
+      "implementation_sha256": "66c4607764c07c9abdc75add38ff4fec3ec6d8434ca36dfd2d1906ce59e926b0"
+    },
+    "native": {
+      "path": "/Users/glennmichaeltorregosa/.bun/install/cache/@typescript/typescript-darwin-arm64@7.0.2@@@1/lib/tsc",
+      "sha256": "a82f731365ad69d5c4c15f5e18fba4584bf3b7b839960172a76c3462b5114bf2",
+      "version": "Version 7.0.2\n"
+    }
+  },
+  "watch": {
+    "watch-project-listEmittedFiles": {
+      "initial": {
+        "classic": {
+          "normalized_stdout": "\nStarting compilation in watch mode...\n\nTSFILE: <ROOT>/dist/index.js\nTSFILE: <ROOT>/dist/index.d.ts\n\nFound 0 errors. Watching for file changes.\n",
+          "outputs": {
+            "dist/index.d.ts": "export declare const count: number;\n",
+            "dist/index.js": "export const count = 1;\n"
+          }
+        },
+        "native": {
+          "normalized_stdout": "Starting compilation in watch mode...\n\nTSFILE: <ROOT>/dist/index.js\nTSFILE: <ROOT>/dist/index.d.ts\nFound 0 errors. Watching for file changes.\n\n",
+          "outputs": {
+            "dist/index.d.ts": "export declare const count: number;\n",
+            "dist/index.js": "export const count = 1;\n"
+          }
+        }
+      },
+      "edit-source": {
+        "classic": {
+          "normalized_stdout": "\nFile change detected. Starting incremental compilation...\n\nTSFILE: <ROOT>/dist/index.js\nTSFILE: <ROOT>/dist/index.d.ts\n\nFound 0 errors. Watching for file changes.\n",
+          "outputs": {
+            "dist/index.d.ts": "export declare const count: number;\n",
+            "dist/index.js": "export const count = 2;\n"
+          }
+        },
+        "native": {
+          "normalized_stdout": "File change detected. Starting incremental compilation...\n\nTSFILE: <ROOT>/dist/index.js\nTSFILE: <ROOT>/dist/index.d.ts\nFound 0 errors. Watching for file changes.\n\n",
+          "outputs": {
+            "dist/index.d.ts": "export declare const count: number;\n",
+            "dist/index.js": "export const count = 2;\n"
+          }
+        }
+      }
+    },
+    "watch-project-strict-override": {
+      "initial": {
+        "classic": {
+          "normalized_stdout": "\nStarting compilation in watch mode...\n\n\nFound 0 errors. Watching for file changes.\n",
+          "outputs": {}
+        },
+        "native": {
+          "normalized_stdout": "Starting compilation in watch mode...\n\nFound 0 errors. Watching for file changes.\n\n",
+          "outputs": {}
+        }
+      },
+      "introduce-error": {
+        "classic": {
+          "normalized_stdout": "\nFile change detected. Starting incremental compilation...\n\nindex.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\n\nFound 1 error. Watching for file changes.\n",
+          "outputs": {}
+        },
+        "native": {
+          "normalized_stdout": "File change detected. Starting incremental compilation...\n\nindex.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\nFound 1 error. Watching for file changes.\n\n",
+          "outputs": {}
+        }
+      },
+      "recover": {
+        "classic": {
+          "normalized_stdout": "\nFile change detected. Starting incremental compilation...\n\n\nFound 0 errors. Watching for file changes.\n",
+          "outputs": {}
+        },
+        "native": {
+          "normalized_stdout": "File change detected. Starting incremental compilation...\n\nFound 0 errors. Watching for file changes.\n\n",
+          "outputs": {}
+        }
+      }
+    },
+    "watch-build-upper-flags-listEmittedFiles": {
+      "initial": {
+        "classic": {
+          "normalized_stdout": "\nStarting compilation in watch mode...\n\nTSFILE: <ROOT>/lib/dist/index.js\nTSFILE: <ROOT>/lib/dist/index.d.ts\nTSFILE: <ROOT>/lib/dist/tsconfig.tsbuildinfo\n\nFound 0 errors. Watching for file changes.\n",
+          "outputs": {
+            "lib/dist/index.d.ts": "export declare const val: number;\n",
+            "lib/dist/index.js": "export const val = 1;\n",
+            "lib/dist/tsconfig.tsbuildinfo": "<TSBUILDINFO>"
+          }
+        },
+        "native": {
+          "normalized_stdout": "Starting compilation in watch mode...\n\nTSFILE: <ROOT>/lib/dist/index.js\nTSFILE: <ROOT>/lib/dist/index.d.ts\nTSFILE: <ROOT>/lib/dist/tsconfig.tsbuildinfo\nFound 0 errors. Watching for file changes.\n\n",
+          "outputs": {
+            "lib/dist/index.d.ts": "export declare const val: number;\n",
+            "lib/dist/index.js": "export const val = 1;\n",
+            "lib/dist/tsconfig.tsbuildinfo": "<TSBUILDINFO>"
+          }
+        }
+      },
+      "edit-lib": {
+        "classic": {
+          "normalized_stdout": "\nFile change detected. Starting incremental compilation...\n\nTSFILE: <ROOT>/lib/dist/index.js\nTSFILE: <ROOT>/lib/dist/tsconfig.tsbuildinfo\n\nFound 0 errors. Watching for file changes.\n",
+          "outputs": {
+            "lib/dist/index.d.ts": "export declare const val: number;\n",
+            "lib/dist/index.js": "export const val = 2;\n",
+            "lib/dist/tsconfig.tsbuildinfo": "<TSBUILDINFO>"
+          }
+        },
+        "native": {
+          "normalized_stdout": "File change detected. Starting incremental compilation...\n\nTSFILE: <ROOT>/lib/dist/index.js\nTSFILE: <ROOT>/lib/dist/tsconfig.tsbuildinfo\nFound 0 errors. Watching for file changes.\n\n",
+          "outputs": {
+            "lib/dist/index.d.ts": "export declare const val: number;\n",
+            "lib/dist/index.js": "export const val = 2;\n",
+            "lib/dist/tsconfig.tsbuildinfo": "<TSBUILDINFO>"
+          }
+        }
+      }
+    }
+  }
+}
