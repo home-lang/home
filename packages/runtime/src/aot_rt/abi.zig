@@ -1951,6 +1951,249 @@ pub export fn __home_rt_math_atanh(x: f64) callconv(.c) f64 {
     return std.math.atanh(x);
 }
 
+pub export fn __home_rt_object_is_f64(a: f64, b: f64) callconv(.c) i64 {
+    if (std.math.isNan(a) and std.math.isNan(b)) return 1;
+    return if (@as(u64, @bitCast(a)) == @as(u64, @bitCast(b))) 1 else 0;
+}
+
+pub export fn __home_rt_packed_arr_fill_range(arr_opt: ?*PackedArray, val: u64, start_raw: i64, end_raw: i64) callconv(.c) ?*PackedArray {
+    const arr = arr_opt orelse return null;
+    const n: i64 = @intCast(arr.len);
+    const data = arr.data orelse return arr;
+    const s: usize = @intCast(std.math.clamp(if (start_raw < 0) n + start_raw else start_raw, 0, n));
+    const e: usize = @intCast(std.math.clamp(if (end_raw < 0) n + end_raw else end_raw, 0, n));
+    if (s < e) {
+        for (s..e) |i| data[i] = val;
+    }
+    return arr;
+}
+
+pub export fn __home_rt_packed_arr_copy_within(arr_opt: ?*PackedArray, target_raw: i64, start_raw: i64, end_raw: i64) callconv(.c) ?*PackedArray {
+    const arr = arr_opt orelse return null;
+    const n: i64 = @intCast(arr.len);
+    const data = arr.data orelse return arr;
+    const to: usize = @intCast(std.math.clamp(if (target_raw < 0) n + target_raw else target_raw, 0, n));
+    const from: usize = @intCast(std.math.clamp(if (start_raw < 0) n + start_raw else start_raw, 0, n));
+    const fin: usize = @intCast(std.math.clamp(if (end_raw < 0) n + end_raw else end_raw, 0, n));
+    if (from >= fin or to >= @as(usize, @intCast(n))) return arr;
+    const count = @min(fin - from, @as(usize, @intCast(n)) - to);
+    if (to < from) {
+        for (0..count) |i| data[to + i] = data[from + i];
+    } else if (to > from) {
+        var i = count;
+        while (i > 0) {
+            i -= 1;
+            data[to + i] = data[from + i];
+        }
+    }
+    return arr;
+}
+
+pub export fn __home_rt_str_from_code_point(cp_raw: i64) callconv(.c) ?*SimpleStr {
+    if (cp_raw < 0 or cp_raw > 0x10FFFF) return __home_rt_str_from_lit("", 0);
+    const cp: u21 = @intCast(cp_raw);
+    var ubuf: [4]u8 = undefined;
+    const n: usize = std.unicode.utf8Encode(cp, &ubuf) catch 0;
+    const mem = g_nursery.allocUninit(@sizeOf(SimpleStr) + n) orelse return null;
+    const out: *SimpleStr = @ptrCast(mem);
+    const dst: [*]u8 = @as([*]u8, @ptrCast(mem)) + @sizeOf(SimpleStr);
+    if (n > 0) @memcpy(dst[0..n], ubuf[0..n]);
+    out.* = .{ .ptr = dst, .len = n };
+    return out;
+}
+
+pub export fn __home_rt_str_code_point_at(s_opt: ?*const SimpleStr, idx_raw: i64) callconv(.c) i64 {
+    const s = if (s_opt) |p| p.slice() else return -1;
+    if (idx_raw < 0 or @as(usize, @intCast(idx_raw)) >= s.len) return -1;
+    const idx: usize = @intCast(idx_raw);
+    const seq_len = std.unicode.utf8ByteSequenceLength(s[idx]) catch return s[idx];
+    if (idx + seq_len > s.len) return s[idx];
+    const cp = std.unicode.utf8Decode(s[idx .. idx + seq_len]) catch return s[idx];
+    return @intCast(cp);
+}
+
+fn formatNormalizedExp(buf: []u8, len_in: usize) []const u8 {
+    // Normalize C `e+05` / `e-05` to JS `e+5` / `e-5` (strip single leading '0' on 2-digit exponent).
+    var n = len_in;
+    for (0..n) |i| {
+        if (buf[i] == 'e' and i + 3 < n and (buf[i + 1] == '+' or buf[i + 1] == '-') and buf[i + 2] == '0' and i + 4 == n) {
+            buf[i + 2] = buf[i + 3];
+            n -= 1;
+            break;
+        }
+    }
+    return buf[0..n];
+}
+
+pub export fn __home_rt_f64_to_exponential(v: f64, digits_raw: i64) callconv(.c) ?*SimpleStr {
+    if (std.math.isNan(v)) return __home_rt_str_from_lit("NaN", 3);
+    if (std.math.isPositiveInf(v)) return __home_rt_str_from_lit("Infinity", 8);
+    if (std.math.isNegativeInf(v)) return __home_rt_str_from_lit("-Infinity", 9);
+    const d: c_int = @intCast(@max(@as(i64, 0), @min(digits_raw, 20)));
+    const clean_v: f64 = if (v == 0.0) 0.0 else v;
+    var buf: [128]u8 = undefined;
+    const n_c = snprintf(&buf, buf.len, "%.*e", d, clean_v);
+    if (n_c <= 0) return __home_rt_str_from_lit("0e+0", 4);
+    const sl = formatNormalizedExp(&buf, @min(@as(usize, @intCast(n_c)), buf.len - 1));
+    const mem = g_nursery.allocUninit(@sizeOf(SimpleStr) + sl.len) orelse return null;
+    const out: *SimpleStr = @ptrCast(mem);
+    const dst: [*]u8 = @as([*]u8, @ptrCast(mem)) + @sizeOf(SimpleStr);
+    @memcpy(dst[0..sl.len], sl);
+    out.* = .{ .ptr = dst, .len = sl.len };
+    return out;
+}
+
+pub export fn __home_rt_f64_to_precision(v: f64, prec_raw: i64) callconv(.c) ?*SimpleStr {
+    if (std.math.isNan(v)) return __home_rt_str_from_lit("NaN", 3);
+    if (std.math.isPositiveInf(v)) return __home_rt_str_from_lit("Infinity", 8);
+    if (std.math.isNegativeInf(v)) return __home_rt_str_from_lit("-Infinity", 9);
+    const p: c_int = @intCast(@max(@as(i64, 1), @min(prec_raw, 21)));
+    const clean_v: f64 = if (v == 0.0) 0.0 else v;
+    var buf: [128]u8 = undefined;
+    const n_c = snprintf(&buf, buf.len, "%#.*g", p, clean_v);
+    if (n_c <= 0) return __home_rt_str_from_lit("0", 1);
+    var n: usize = @min(@as(usize, @intCast(n_c)), buf.len - 1);
+    // Strip trailing '.' if `%#g` emitted e.g. `"123."`
+    if (n > 0 and buf[n - 1] == '.') n -= 1;
+    const sl = formatNormalizedExp(&buf, n);
+    const mem = g_nursery.allocUninit(@sizeOf(SimpleStr) + sl.len) orelse return null;
+    const out: *SimpleStr = @ptrCast(mem);
+    const dst: [*]u8 = @as([*]u8, @ptrCast(mem)) + @sizeOf(SimpleStr);
+    @memcpy(dst[0..sl.len], sl);
+    out.* = .{ .ptr = dst, .len = sl.len };
+    return out;
+}
+
+// ============================================================================
+// RFC-8259 Typed AOT `JSON.parse` Helpers (Zero-Box Primitive & Array Parsers)
+// ============================================================================
+
+fn jsonSkipWs(s: []const u8, pos: *usize) void {
+    while (pos.* < s.len and (s[pos.*] == ' ' or s[pos.*] == '\t' or s[pos.*] == '\n' or s[pos.*] == '\r')) {
+        pos.* += 1;
+    }
+}
+
+fn jsonHexVal(c: u8) ?u16 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return null;
+}
+
+fn jsonParseStrAt(s: []const u8, pos: *usize) ?*SimpleStr {
+    jsonSkipWs(s, pos);
+    if (pos.* >= s.len or s[pos.*] != '"') return null;
+    pos.* += 1;
+    var tmp: [2048]u8 = undefined;
+    var out_len: usize = 0;
+    while (pos.* < s.len) {
+        const c = s[pos.*];
+        pos.* += 1;
+        if (c == '"') break;
+        if (c == '\\' and pos.* < s.len) {
+            const e = s[pos.*];
+            pos.* += 1;
+            if (e == 'u' and pos.* + 4 <= s.len) {
+                const h0 = jsonHexVal(s[pos.*]) orelse 0;
+                const h1 = jsonHexVal(s[pos.* + 1]) orelse 0;
+                const h2 = jsonHexVal(s[pos.* + 2]) orelse 0;
+                const h3 = jsonHexVal(s[pos.* + 3]) orelse 0;
+                pos.* += 4;
+                const cp: u21 = (h0 << 12) | (h1 << 8) | (h2 << 4) | h3;
+                var ubuf: [4]u8 = undefined;
+                const un = std.unicode.utf8Encode(cp, &ubuf) catch 0;
+                if (out_len + un <= tmp.len) {
+                    @memcpy(tmp[out_len .. out_len + un], ubuf[0..un]);
+                    out_len += un;
+                }
+                continue;
+            }
+            const mapped: u8 = switch (e) {
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                'b' => 0x08,
+                'f' => 0x0C,
+                else => e,
+            };
+            if (out_len < tmp.len) {
+                tmp[out_len] = mapped;
+                out_len += 1;
+            }
+        } else if (out_len < tmp.len) {
+            tmp[out_len] = c;
+            out_len += 1;
+        }
+    }
+    const mem = g_nursery.allocUninit(@sizeOf(SimpleStr) + out_len) orelse return null;
+    const out: *SimpleStr = @ptrCast(mem);
+    const dst: [*]u8 = @as([*]u8, @ptrCast(mem)) + @sizeOf(SimpleStr);
+    if (out_len > 0) @memcpy(dst[0..out_len], tmp[0..out_len]);
+    out.* = .{ .ptr = dst, .len = out_len };
+    return out;
+}
+
+pub export fn __home_rt_json_parse_f64(s_opt: ?*const SimpleStr) callconv(.c) f64 {
+    const s = if (s_opt) |p| p.slice() else return std.math.nan(f64);
+    var pos: usize = 0;
+    jsonSkipWs(s, &pos);
+    const rem = std.mem.trimEnd(u8, s[pos..], " \t\n\r");
+    if (std.mem.eql(u8, rem, "true")) return 1.0;
+    if (std.mem.eql(u8, rem, "false") or std.mem.eql(u8, rem, "null")) return 0.0;
+    return std.fmt.parseFloat(f64, rem) catch std.math.nan(f64);
+}
+
+pub export fn __home_rt_json_parse_str(s_opt: ?*const SimpleStr) callconv(.c) ?*SimpleStr {
+    const s = if (s_opt) |p| p.slice() else return __home_rt_str_from_lit("", 0);
+    var pos: usize = 0;
+    return jsonParseStrAt(s, &pos) orelse __home_rt_str_from_lit("", 0);
+}
+
+pub export fn __home_rt_json_parse_arr_i64(s_opt: ?*const SimpleStr) callconv(.c) ?*PackedArray {
+    const out = __home_rt_packed_arr_new(8) orelse return null;
+    const s = if (s_opt) |p| p.slice() else return out;
+    var pos: usize = 0;
+    jsonSkipWs(s, &pos);
+    if (pos >= s.len or s[pos] != '[') return out;
+    pos += 1;
+    while (pos < s.len) {
+        jsonSkipWs(s, &pos);
+        if (pos >= s.len or s[pos] == ']') break;
+        const start = pos;
+        while (pos < s.len and s[pos] != ',' and s[pos] != ']' and s[pos] != ' ' and s[pos] != '\t' and s[pos] != '\n' and s[pos] != '\r') pos += 1;
+        if (pos > start) {
+            const iv: i64 = std.fmt.parseInt(i64, s[start..pos], 10) catch blk: {
+                const fv = std.fmt.parseFloat(f64, s[start..pos]) catch 0.0;
+                break :blk if (std.math.isFinite(fv)) @intFromFloat(fv) else 0;
+            };
+            _ = __home_rt_packed_arr_push(out, @bitCast(iv));
+        }
+        jsonSkipWs(s, &pos);
+        if (pos < s.len and s[pos] == ',') pos += 1;
+    }
+    return out;
+}
+
+pub export fn __home_rt_json_parse_arr_str(s_opt: ?*const SimpleStr) callconv(.c) ?*PackedArray {
+    const out = __home_rt_packed_arr_new(8) orelse return null;
+    const s = if (s_opt) |p| p.slice() else return out;
+    var pos: usize = 0;
+    jsonSkipWs(s, &pos);
+    if (pos >= s.len or s[pos] != '[') return out;
+    pos += 1;
+    while (pos < s.len) {
+        jsonSkipWs(s, &pos);
+        if (pos >= s.len or s[pos] == ']') break;
+        if (jsonParseStrAt(s, &pos)) |item| {
+            _ = __home_rt_packed_arr_push(out, @intFromPtr(item));
+        } else break;
+        jsonSkipWs(s, &pos);
+        if (pos < s.len and s[pos] == ',') pos += 1;
+    }
+    return out;
+}
+
 // ============================================================================
 // Native AOT `JSON.stringify` Helpers (RFC 8259 Escaping)
 // ============================================================================
@@ -2800,4 +3043,17 @@ test "libhome-aot-rt ABI: objects, IC, arrays, strings, operators, exceptions, p
     _ = __home_rt_packed_arr_push(outer, @intFromPtr(cloned));
     const flattened = __home_rt_packed_arr_flat(outer).?;
     try testing.expectEqualStrings("a,c,a,c", __home_rt_packed_arr_join(flattened, null, 2).?.slice());
+    try testing.expectEqual(@as(i64, 1), __home_rt_object_is_f64(std.math.nan(f64), std.math.nan(f64)));
+    try testing.expectEqual(@as(i64, 0), __home_rt_object_is_f64(0.0, -0.0));
+    try testing.expectEqual(@as(i64, 0x1F600), __home_rt_str_code_point_at(__home_rt_str_from_code_point(0x1F600), 0));
+    try testing.expectEqualStrings("1.23e+5", __home_rt_f64_to_exponential(123456.0, 2).?.slice());
+    try testing.expectEqualStrings("hello\n\"x\"", __home_rt_json_parse_str(__home_rt_str_from_lit(" \"hello\\n\\\"x\\\"\" ", 16)).?.slice());
+    const jp_arr = __home_rt_json_parse_arr_i64(__home_rt_str_from_lit("[10, -2, 35]", 12)).?;
+    try testing.expectEqualStrings("10,-2,35", __home_rt_packed_arr_join(jp_arr, null, 0).?.slice());
+    const jp_sarr = __home_rt_json_parse_arr_str(__home_rt_str_from_lit("[\"x\",\"y\"]", 9)).?;
+    try testing.expectEqualStrings("x,y", __home_rt_packed_arr_join(jp_sarr, null, 2).?.slice());
+    _ = __home_rt_packed_arr_fill_range(jp_arr, 7, 1, 3);
+    try testing.expectEqualStrings("10,7,7", __home_rt_packed_arr_join(jp_arr, null, 0).?.slice());
+    _ = __home_rt_packed_arr_copy_within(jp_arr, 1, 0, 2);
+    try testing.expectEqualStrings("10,10,7", __home_rt_packed_arr_join(jp_arr, null, 0).?.slice());
 }
