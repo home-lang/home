@@ -31,6 +31,6 @@ else:
     if '--home-profile' in sys.argv[3:]:
         child=subprocess.run(base+['--home-profile'],capture_output=True,timeout=15)
         assert child.returncode==0 and child.stderr==b'',child
-        assert child.stdout==b'HOME CONSOLE ASSERT PROFILE 6 INSPECTION REFUSALS; CIRCULAR JSON UNAVAILABLE\n',child
+        assert child.stdout==b'HOME CONSOLE ASSERT PROFILE OBJECT INSPECTION ENABLED\n',child
         print(child.stdout.decode(),end='')
     print('NATIVE CONSOLE ASSERT STDERR BYTES, RETURN VALUES AND WARN DISPATCH VERIFIED')

@@ -2,7 +2,7 @@
 globalThis.__home_tool_bun_extras_factory = function(deps) {
   'use strict';
   const {
-    bunApi, Buffer, cryptoApi, zlibApi, urlApi, posixPath, childProcess,
+    bunApi, Buffer, inspectMod, cryptoApi, zlibApi, urlApi, posixPath, childProcess,
     timers, isDeepStrictEqual, isDeepEqual, inspectValue, fs, sqliteApi,
     nativePasswordHash, nativePasswordVerify,
   } = deps;
@@ -259,7 +259,8 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
 
   bunApi.pathToFileURL = urlApi.pathToFileURL;
   bunApi.fileURLToPath = urlApi.fileURLToPath;
-  bunApi.inspect = function inspect(val, opts) { return inspectValue(val, opts, 0, null); };
+  bunApi.inspect = inspectMod ? inspectMod.bunInspect : function inspect(val, opts) { return inspectValue(val, opts, 0, null); };
+  bunApi.inspect.custom = Symbol.for('nodejs.util.inspect.custom');
 
   // Bun.semver (order + satisfies)
   function parseSemver(v) {

@@ -11,7 +11,7 @@
 globalThis.__home_tool_node_extras_factory = function(deps) {
   'use strict';
   const {
-    Buffer, assert, strict, AssertionError, utilApi, cryptoApi, urlApi,
+    Buffer, inspectMod, assert, strict, AssertionError, utilApi, cryptoApi, urlApi,
     posixPath, win32Path, builtins, eventsApi, childProcess, nativeRandomBytes,
     nativeHash, nativeHmac, nativePbkdf2, nativeHkdf, nativeTimingSafeEqual,
     nativeAesGcm, nativeAesKw, nativeEd25519, nativeCipher, nativeX25519, nativeEcdsa, nativeScrypt,
@@ -168,109 +168,18 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
 
   // ---- util.inspect & util.format ----
   function inspectValue(val, opts, depth, seen) {
-    const maxDepth = opts && typeof opts.depth === 'number' ? Math.min(opts.depth, 32) : 2;
-    if (depth > 64) return '[Object]';
-    if (val === null) return 'null';
-    if (val === undefined) return 'undefined';
-    const t = typeof val;
-    if (t === 'boolean') return val ? 'true' : 'false';
-    if (t === 'number') return Object.is(val, -0) ? '-0' : String(val);
-    if (t === 'bigint') return val.toString() + 'n';
-    if (t === 'symbol') return val.toString();
-    if (t === 'string') {
-      if (!val.includes("'")) return "'" + JSON.stringify(val).slice(1, -1).replace(/\\"/g, '"') + "'";
-      if (!val.includes('"')) return JSON.stringify(val);
-      return "'" + JSON.stringify(val).slice(1, -1).replace(/\\"/g, '"').replace(/'/g, "\\'") + "'";
-    }
-    if (t === 'function') return val.name ? `[Function: ${val.name}]` : '[Function (anonymous)]';
-    if (val instanceof Date) return Number.isNaN(val.getTime()) ? 'Invalid Date' : val.toISOString();
-    if (val instanceof RegExp) return val.toString();
-    if (val instanceof Error) return val.stack || `${val.name}: ${val.message}`;
-    const customInspectSym = Symbol.for('nodejs.util.inspect.custom');
-    if (val && typeof val === 'object' && (!opts || opts.customInspect !== false) && typeof val[customInspectSym] === 'function') {
-      const inspectOpts = Object.assign({
-        depth: maxDepth,
-        colors: false,
-        stylize(text, styleType) {
-          if (inspectOpts.colors && utilApi.inspect.styles && utilApi.inspect.colors) {
-            const style = utilApi.inspect.styles[styleType];
-            const codes = style && utilApi.inspect.colors[style];
-            if (codes) return `\x1b[${codes[0]}m${text}\x1b[${codes[1]}m`;
-          }
-          return String(text);
-        },
-      }, opts || {});
-      const customRes = val[customInspectSym](maxDepth - depth, inspectOpts, utilApi.inspect);
-      if (typeof customRes === 'string') return customRes;
-      if (customRes !== val) return inspectValue(customRes, opts, depth + 1, seen);
-    }
-    if (Buffer && Buffer.isBuffer && Buffer.isBuffer(val)) {
-      const hex = Array.from(val.subarray(0, 50)).map(b => b.toString(16).padStart(2, '0')).join(' ');
-      return `<Buffer ${hex}${val.length > 50 ? ' ...' : ''}>`;
-    }
-    if (!seen) seen = new Set();
-    if (seen.has(val)) return '[Circular]';
-    if (depth > maxDepth) return Array.isArray(val) ? '[Array]' : '[Object]';
-    seen.add(val);
-    try {
-      if (Array.isArray(val)) {
-        if (val.length === 0) return '[]';
-        const items = val.map(x => inspectValue(x, opts, depth + 1, seen));
-        return `[ ${items.join(', ')} ]`;
-      }
-      if (val instanceof Set) {
-        const items = Array.from(val).map(x => inspectValue(x, opts, depth + 1, seen));
-        return `Set(${val.size}) { ${items.join(', ')} }`;
-      }
-      if (val instanceof Map) {
-        const items = Array.from(val.entries()).map(([k, v]) => `${inspectValue(k, opts, depth + 1, seen)} => ${inspectValue(v, opts, depth + 1, seen)}`);
-        return `Map(${val.size}) { ${items.join(', ')} }`;
-      }
-      const keys = Object.keys(val);
-      if (keys.length === 0) return '{}';
-      const pairs = keys.map(k => `${/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k) ? k : JSON.stringify(k)}: ${inspectValue(val[k], opts, depth + 1, seen)}`);
-      return `{ ${pairs.join(', ')} }`;
-    } finally {
-      seen.delete(val);
-    }
+    if (inspectMod) return inspectMod.utilInspect(val, opts);
+    return String(val);
   }
 
-  function formatWithOptions(inspectOptions, first, ...rest) {
-    if (typeof first !== 'string') {
-      const all = arguments.length >= 2 ? [first, ...rest] : [];
-      return all.map(x => typeof x === 'string' ? x : inspectValue(x, inspectOptions, 0, null)).join(' ');
-    }
-    if (rest.length === 0) return first;
-    let idx = 0;
-    let out = '';
-    for (let i = 0; i < first.length; i++) {
-      if (first[i] === '%' && i + 1 < first.length) {
-        const next = first[i + 1];
-        if (next === '%') { out += '%'; i++; continue; }
-        if (idx < rest.length) {
-          if (next === 's') { out += String(rest[idx++]); i++; continue; }
-          if (next === 'd') { const v = rest[idx++]; out += typeof v === 'bigint' ? v.toString() + 'n' : String(Number(v)); i++; continue; }
-          if (next === 'i') { const v = rest[idx++]; out += typeof v === 'bigint' ? v.toString() + 'n' : String(parseInt(v, 10)); i++; continue; }
-          if (next === 'f') { out += String(parseFloat(rest[idx++])); i++; continue; }
-          if (next === 'j') {
-            try { out += JSON.stringify(rest[idx++]); } catch { out += '[Circular]'; }
-            i++; continue;
-          }
-          if (next === 'o' || next === 'O') { out += inspectValue(rest[idx++], inspectOptions, 0, null); i++; continue; }
-        }
-      }
-      out += first[i];
-    }
-    while (idx < rest.length) {
-      const arg = rest[idx++];
-      out += ' ' + (typeof arg === 'string' ? arg : inspectValue(arg, inspectOptions, 0, null));
-    }
-    return out;
+  function formatWithOptions(inspectOptions, ...args) {
+    if (inspectMod) return inspectMod.formatUtilWithOptions(inspectOptions, ...args);
+    return args.map(String).join(' ');
   }
 
   function format(...args) {
-    if (args.length === 0) return '';
-    return formatWithOptions({}, ...args);
+    if (inspectMod) return inspectMod.formatUtil(...args);
+    return args.map(String).join(' ');
   }
 
   function callbackify(original) {
@@ -298,22 +207,28 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   }
 
   utilApi.isDeepStrictEqual = isDeepStrictEqual;
-  utilApi.inspect = function(val, opts) { return inspectValue(val, opts, 0, null); };
-  utilApi.inspect.custom = Symbol.for('nodejs.util.inspect.custom');
-  utilApi.inspect.defaultOptions = {
-    showHidden: false, depth: 2, colors: false, customInspect: true, showProxy: false,
-    maxArrayLength: 100, maxStringLength: 10000, breakLength: 80, compact: 3, sorted: false, getters: false, numericSeparator: false,
-  };
-  utilApi.inspect.styles = {
-    special: 'cyan', number: 'yellow', bigint: 'yellow', boolean: 'yellow', undefined: 'grey',
-    null: 'bold', string: 'green', symbol: 'green', date: 'magenta', regexp: 'red', module: 'underline',
-  };
-  utilApi.inspect.colors = {
-    reset: [0, 0], bold: [1, 22], dim: [2, 22], italic: [3, 23], underline: [4, 24],
-    blink: [5, 25], inverse: [7, 27], hidden: [8, 28], strikethrough: [9, 29],
-    black: [30, 39], red: [31, 39], green: [32, 39], yellow: [33, 39], blue: [34, 39],
-    magenta: [35, 39], cyan: [36, 39], white: [37, 39], gray: [90, 39], grey: [90, 39],
-  };
+  utilApi.inspect = inspectMod ? inspectMod.utilInspect : function(val, opts) { return inspectValue(val, opts, 0, null); };
+  if (!utilApi.inspect.custom) utilApi.inspect.custom = Symbol.for('nodejs.util.inspect.custom');
+  if (!utilApi.inspect.defaultOptions) {
+    utilApi.inspect.defaultOptions = {
+      showHidden: false, depth: 2, colors: false, customInspect: true, showProxy: false,
+      maxArrayLength: 100, maxStringLength: 10000, breakLength: 80, compact: 3, sorted: false, getters: false, numericSeparator: false,
+    };
+  }
+  if (!utilApi.inspect.styles) {
+    utilApi.inspect.styles = {
+      special: 'cyan', number: 'yellow', bigint: 'yellow', boolean: 'yellow', undefined: 'grey',
+      null: 'bold', string: 'green', symbol: 'green', date: 'magenta', regexp: 'red', module: 'underline',
+    };
+  }
+  if (!utilApi.inspect.colors) {
+    utilApi.inspect.colors = {
+      reset: [0, 0], bold: [1, 22], dim: [2, 22], italic: [3, 23], underline: [4, 24],
+      blink: [5, 25], inverse: [7, 27], hidden: [8, 28], strikethrough: [9, 29],
+      black: [30, 39], red: [31, 39], green: [32, 39], yellow: [33, 39], blue: [34, 39],
+      magenta: [35, 39], cyan: [36, 39], white: [37, 39], gray: [90, 39], grey: [90, 39],
+    };
+  }
   globalThis.__home_util_inspect = utilApi.inspect;
   utilApi.format = format;
   utilApi.formatWithOptions = formatWithOptions;

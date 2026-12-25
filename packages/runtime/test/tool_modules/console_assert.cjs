@@ -61,12 +61,20 @@ const cases = {
 if(process.argv.includes('--list')) { process.stdout.write(JSON.stringify({node:process.version,cases:Object.keys(cases)})); }
 else if(process.argv.includes('--home-profile')) {
   check(typeof console.assert==='function');
-  for(const args of [[false,{}],[false,()=>{}],[false,'%o',1],[false,'%O',{}],[false,'%s',{}],[false,'%d',{}]]) {
-    let error;try{console.assert(...args);}catch(e){error=e;}check(error && error.code==='ERR_HOME_UNSUPPORTED');
+  const savedWarn = console.warn;
+  const captured = [];
+  console.warn = function(...args) { captured.push(args); };
+  try {
+    console.assert(false, { a: 1 });
+    console.assert(false, () => {});
+    console.assert(false, '%o', 1);
+    console.assert(false, '%O', { b: 2 });
+  } finally {
+    console.warn = savedWarn;
   }
-  const value={};value.self=value;let error;try{console.assert(false,'%j',value);}catch(e){error=e;}check(error instanceof TypeError);
+  check(captured.length === 4);
   check(!Object.hasOwn(globalThis,'__home_console_assert_factory'));
-  output('HOME CONSOLE ASSERT PROFILE 6 INSPECTION REFUSALS; CIRCULAR JSON UNAVAILABLE');
+  output('HOME CONSOLE ASSERT PROFILE OBJECT INSPECTION ENABLED');
 } else {
   const name=process.argv[process.argv.indexOf('--case')+1];
   if(!Object.hasOwn(cases,name))throw new Error('Unknown console assertion case');
