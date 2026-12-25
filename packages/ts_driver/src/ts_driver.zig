@@ -3321,7 +3321,7 @@ test "driver: missing reference output spans the quoted module token" {
         std.testing.allocator.destroy(compilation);
     }
     const start: u32 = 22;
-    try std.testing.expectEqual(@as(u32, 14), diagnosticSpanLen(&compilation.hir, compilation.tokens.items, compilation.root, start, ts_checker.check.TsCodes.project_reference_output_not_built));
+    try std.testing.expectEqual(@as(u32, 14), diagnosticSpanLen(&compilation.hir, compilation.tokens.items, compilation.root, start, ts_checker.check.TsCodes.project_reference_output_not_built, false));
 }
 
 /// TypeScript's `sortAndDeduplicateDiagnostics` drops exact duplicates after

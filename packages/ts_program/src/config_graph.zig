@@ -645,7 +645,9 @@ test "config graph: cyclic and missing array extends recover config options and 
         try T.expectEqual(@as(u32, 2), pkg_res.config.?.inherited_parse_diagnostics[0].location.?.line);
     }
 
-    try std.testing.checkAllAllocationFailures(T.allocator, testCyclicAndMissingExtendsAllocationFailures, .{fs.fs()});
+    var check_gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer std.debug.assert(check_gpa.deinit() == .ok);
+    try std.testing.checkAllAllocationFailures(check_gpa.allocator(), testCyclicAndMissingExtendsAllocationFailures, .{fs.fs()});
 }
 
 test "config graph: relative .json missing extends reports TS5083 while extensionless reports located TS6053" {

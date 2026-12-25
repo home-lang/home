@@ -15020,7 +15020,7 @@ pub const Checker = struct {
                 if (other == raw) continue;
                 try self.collectIdentifierRefsAcrossNamespaceValueBodies(other, &refs);
             }
-            try self.reportUnusedImportBindingIfNeeded(raw, imp.default_binding, &refs);
+            try self.reportUnusedImportBindingIfNeeded(raw, imp.default_binding, imp.is_type_only, &refs);
         }
     }
 

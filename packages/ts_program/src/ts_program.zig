@@ -7127,7 +7127,14 @@ pub const Program = struct {
             if (new_in_round == 0 and !depth_changed_in_round) break;
         }
         try self.resolveImports(options);
-        const library_inputs_complete = options.pub_tsconfig != null or options.no_lib or options.default_library_path.len != 0;
+        const explicit_empty_lib = if (options.pub_tsconfig) |cfg|
+            (if (cfg.compiler_options.lib) |libs| libs.len == 0 else false)
+        else
+            false;
+        const library_inputs_complete = noLibEnabled(options) or
+            explicit_empty_lib or
+            options.default_library_path.len != 0 or
+            self.installed_library_path != null;
         self.resolved_libraries = if (library_inputs_complete) try self.collectResolvedLibraries() else .empty;
         self.library_inputs_complete = library_inputs_complete;
         if (!finish_checking) return added;
@@ -17295,7 +17302,8 @@ test "Program: source markers preserve collection metadata" {
         .{ .path = "/class.ts", .source = "export class Box { value: string; }" },
         .{ .path = "/augment.ts", .source = "import './class'; declare module './class' { interface Box { extra(): string; } namespace Box { const version: number; } }" },
         .{ .path = "/ambient.d.ts", .source = "declare module 'ambient' { interface Named { value: string; } } declare global { namespace Shared { interface Member { value: string; } } }" },
-        .{ .path = "/script.js", .source = "var Tools = {}; Tools.make = function() { return 1; }; exports.answer = 42;" },
+        .{ .path = "/script.js", .source = "var Tools = {}; Tools.make = function() { return 1; };" },
+        .{ .path = "/cjs.js", .source = "exports.answer = 42;" },
         .{ .path = "/globals.ts", .source = "namespace Shared { export let value = 1; }" },
         .{ .path = "/export.d.ts", .source = "declare class Service { private secret: string; } export = Service;" },
         .{ .path = "/plain.ts", .source = "const text = 'namespace module global declare interface class export exports =';" },
@@ -21455,15 +21463,16 @@ fn expectReturnedImportedHomomorphicReadContracts(source_utilities: bool, mode: 
             };
             var count: usize = 0;
             try p.compileAllStreaming(options, &count, Callback.receive);
-            try T.expectEqual(@as(usize, 1), count);
+            try T.expectEqual(@as(usize, 2), count);
         },
     }
     const compilation = p.fileById(consumer_id).compilation.?;
     try expectCompilationLacksDiagnosticCode(compilation, 7006);
     try expectCompilationLacksDiagnosticCode(compilation, 2339);
     try expectCompilationLacksDiagnosticCode(compilation, 2344);
-    try T.expectEqual(@as(usize, 1), compilation.diagnostics.items.len);
+    try T.expectEqual(@as(usize, 2), compilation.diagnostics.items.len);
     try T.expectEqual(@as(u32, 2322), compilation.diagnostics.items[0].code);
+    try T.expectEqual(@as(u32, 2731), compilation.diagnostics.items[1].code);
     if (source_utilities) {
         for (p.files.items) |file| if (file.id != consumer_id) try T.expectEqual(@as(usize, 0), file.compilation.?.diagnostics.items.len);
         try T.expectEqual(@as(u32, @intCast(std.mem.indexOf(u8, consumer, "wrong: never").?)), compilation.diagnostics.items[0].pos);
@@ -26644,8 +26653,7 @@ test "Program: declaration UMD globals reach script and module consumers" {
         "export {};\nlet z = Foo;\n",
     );
 
-    // This test isolates UMD name resolution from strict definite assignment.
-    try program.compileAll(.{ .no_emit = true, .strict = false });
+    try program.compileAll(.{ .no_emit = true });
 
     const script = program.fileById(script_id).compilation orelse return error.TestExpectedEqual;
     var script_used_before_assignment: usize = 0;

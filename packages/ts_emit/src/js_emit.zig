@@ -1387,7 +1387,10 @@ pub const Printer = struct {
 
     fn printRawIdentifier(self: *Printer, node: NodeId) anyerror!void {
         if (self.hir.kindOf(node) == .identifier) {
+            const span = self.hir.spanOf(node);
+            if (span.end >= span.start) try self.mapAt(span.start);
             try self.write(self.interner.get(hir_mod.identifierOf(self.hir, node).name));
+            if (span.end >= span.start) try self.mapAt(span.end);
             return;
         }
         try self.printExpression(node);
@@ -23155,5 +23158,4 @@ test "js_emit: preserves leading triple-slash reference directives unless remove
     const stripped = try emitWithOpts(src, .{ .module_kind = .esm, .remove_comments = true });
     defer T.allocator.free(stripped);
     try T.expect(std.mem.indexOf(u8, stripped, "/// <reference") == null);
-}
 }
