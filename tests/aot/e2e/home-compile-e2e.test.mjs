@@ -412,3 +412,67 @@ console.log("arrRev", xs.join(","));
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('home compile AOT matches Node.js on Wave 3 features (destructuring, spread, capturing closures, inline array HOFs, parseInt/Float, rich str/arr)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'home-compile-wave3-'))
+  try {
+    const src = `class Profile {
+  name = "Alice";
+  count = 5;
+  tags = [10, 20];
+}
+
+function apply(cb: any, x: number): number {
+  return cb(x);
+}
+
+function makeAdder(k: number) {
+  return (x: number) => x + k;
+}
+
+const cmd = "st" + "art";
+let cmdCode = 0;
+switch (cmd) {
+  case "stop": cmdCode = 1; break;
+  case "start": cmdCode = 42; break;
+  default: cmdCode = -1; break;
+}
+
+const prof = new Profile();
+prof.count++;
+prof.tags[1]++;
+prof.tags.push(30, 40);
+let charsOut = "";
+for (const ch of "hi!") charsOut += ch + "-";
+const spreadArr = [...[1, 2], 99, ...[3, 4]];
+const [d0, d1, ...dRest] = spreadArr;
+const { name, count } = prof;
+const factor = 7;
+const baseArr = [1, 2, 3, 4, 5, 6];
+const mapped = baseArr.map((v: number) => (v % 2 === 0 ? v * 10 : v + factor));
+const evens = baseArr.filter((v: number) => v % 2 === 0);
+const redSum = evens.reduce((acc: number, v: number) => acc + v * 2, 100);
+const shArr = [2, 3, 2, 4];
+const shifted = shArr.shift();
+shArr.unshift(8, 9);
+console.log("w3_str", cmdCode, prof.name.toUpperCase(), prof.count, prof.tags.join(","), "abc"[1], "abc".at(-1), charsOut, Boolean("") ? 1 : 0);
+console.log("w3_destr", d0, d1, dRest.join(":"), name, count);
+console.log("w3_clo", apply((n: number) => n * factor, 6), makeAdder(10)(32), ((v: number) => v * 3)(14));
+console.log("w3_hof", mapped.join(","), evens.join(","), redSum, baseArr.find((v: number) => v > 3), baseArr.findIndex((v: number) => v > 3));
+console.log("w3_built", shifted, shArr.at(-1), shArr.lastIndexOf(2), shArr.concat([100]).join(","), Array.isArray(shArr) ? 1 : 0);
+console.log("w3_more", "a-b-a".replaceAll("a", "Z"), "7".padStart(3, "0"), parseInt("0xff"), parseFloat("-3.25x"), Date.now() > 1700000000000 ? 1 : 0);
+`
+    const tsFile = join(dir, 'wave3.ts')
+    const outBin = join(dir, 'wave3_aot')
+    writeFileSync(tsFile, src)
+
+    const nodeOut = runCmd(process.execPath, [tsFile], dir)
+    assert.equal(nodeOut.status, 0, nodeOut.stderr)
+
+    const { run } = compileAndRunAot(tsFile, outBin, ['--no-eval'])
+    assert.equal(run.stdout, nodeOut.stdout, 'Wave 3 AOT output must match Node.js byte-for-byte')
+  }
+  finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

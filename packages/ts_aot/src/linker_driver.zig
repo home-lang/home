@@ -485,6 +485,68 @@ test "end-to-end AOT pipeline differential parity vs Node.js across fusion, NaN,
         \\console.log("arr2", xs.indexOf(30), xs.indexOf(99), xs.includes(20) ? 1 : 0, xs.slice(1, 3).join("-"));
         \\xs.reverse();
         \\console.log("arrRev", xs.join(","));
+        \\
+        \\// Wave 3 parity: string switch/indexing/truthiness, field/elem ++/--, typed str/arr fields,
+        \\// multi-arg push, spread, destructuring, capturing closures, curried calls, inline array HOFs,
+        \\// parseInt/parseFloat, Array.isArray, rich str/arr built-ins, Math trig/hyp, Date/performance.now!
+        \\const cmd = "st" + "art";
+        \\let cmdCode = 0;
+        \\switch (cmd) {
+        \\  case "stop": cmdCode = 1; break;
+        \\  case "start": cmdCode = 42; break;
+        \\  default: cmdCode = -1; break;
+        \\}
+        \\class Profile {
+        \\  name = "Alice";
+        \\  count = 5;
+        \\  tags = [10, 20];
+        \\}
+        \\const prof = new Profile();
+        \\prof.count++;
+        \\const oldCnt = prof.count--;
+        \\prof.tags[1]++;
+        \\prof.tags.push(30, 40);
+        \\let charsOut = "";
+        \\for (const ch of "hi!") charsOut += ch + "-";
+        \\console.log("w3_str", cmdCode, prof.name.toUpperCase(), prof.count, oldCnt, prof.tags.join(","), "abc"[1], "abc".charAt(2), "abc".at(-1), charsOut, Boolean("") ? 1 : 0, Boolean("x") ? 1 : 0);
+        \\
+        \\const spreadArr = [...[1, 2], 99, ...[3, 4]];
+        \\const [d0, d1, ...dRest] = spreadArr;
+        \\const { name, count } = prof;
+        \\console.log("w3_destr", d0, d1, dRest.join(":"), name, count);
+        \\
+        \\const factor = 7;
+        \\function makeAdder(k: number) {
+        \\  return (x: number) => x + k;
+        \\}
+        \\const add10 = makeAdder(10);
+        \\const iifeVal = ((v: number) => v * 3)(14);
+        \\console.log("w3_clo", apply((n: number) => n * factor, 6), add10(32), makeAdder(5)(12), iifeVal);
+        \\
+        \\const baseArr = [1, 2, 3, 4, 5, 6];
+        \\const mapped = baseArr.map((v: number) => {
+        \\  if (v % 2 === 0) return v * 10;
+        \\  return v + factor;
+        \\});
+        \\const evens = baseArr.filter((v: number) => v % 2 === 0);
+        \\const redSum = evens.reduce((acc: number, v: number) => acc + v * 2, 100);
+        \\let feSum = 0;
+        \\evens.forEach((v: number, idx: number) => { feSum += v + idx; });
+        \\console.log("w3_hof", mapped.join(","), evens.join(","), redSum, feSum,
+        \\  evens.every((v: number) => v > 0) ? 1 : 0,
+        \\  evens.some((v: number) => v === 4) ? 1 : 0,
+        \\  baseArr.find((v: number) => v > 3),
+        \\  baseArr.findIndex((v: number) => v > 3));
+        \\
+        \\const shArr = [2, 3, 2, 4];
+        \\const shifted = shArr.shift();
+        \\shArr.unshift(8, 9);
+        \\const catArr = shArr.concat([100, 200]);
+        \\console.log("w3_arr", shifted, shArr.at(-1), shArr.lastIndexOf(2), catArr.join(","), Array.isArray(catArr) ? 1 : 0, Array.isArray(42) ? 1 : 0);
+        \\console.log("w3_str2", "  hi ".trimStart(), "  hi ".trimEnd(), "banana".lastIndexOf("na"), "a-b-a".replace("a", "Z"), "a-b-a".replaceAll("a", "Z"), "7".padStart(3, "0"), "7".padEnd(3, "."));
+        \\console.log("w3_num", parseInt("  0xffpx"), parseInt("101010", 2), parseFloat(" -3.25abc"), Number.parseInt("42"), Math.atan2(0, 1), Math.asin(0), Math.acos(1), Math.atan(0), Math.sinh(0), Math.cosh(0), Math.tanh(0));
+        \\const bigN = 8192;
+        \\console.log("w3_misc", Date.now() > 1700000000000 ? 1 : 0, performance.now() >= 0 ? 1 : 0, bigN === 8192 ? 1 : 0, bigN < 65536 ? 1 : 0);
     ;
 
     const helper_path = dir ++ "/helper.ts";
