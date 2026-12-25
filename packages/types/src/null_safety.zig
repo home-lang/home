@@ -511,7 +511,7 @@ test "unsafe dereference detection" {
 
     try tracker.setNullability("ptr", .Nullable);
 
-    const loc = ast.SourceLocation{ .line = 1, .column = 1, .file = "test.home" };
+    const loc = ast.SourceLocation{ .line = 1, .column = 1 };
     try tracker.checkDereference("ptr", loc);
 
     try std.testing.expect(tracker.hasErrors());
@@ -528,7 +528,7 @@ test "null check tracking" {
     try std.testing.expect(nullability == .NonNull);
 
     // Now dereference should be safe
-    const loc = ast.SourceLocation{ .line = 1, .column = 1, .file = "test.home" };
+    const loc = ast.SourceLocation{ .line = 1, .column = 1 };
     try tracker.checkDereference("ptr", loc);
 
     try std.testing.expect(!tracker.hasErrors());
@@ -538,7 +538,7 @@ test "nullable to non-null assignment" {
     var tracker = NullSafetyTracker.init(std.testing.allocator);
     defer tracker.deinit();
 
-    const loc = ast.SourceLocation{ .line = 1, .column = 1, .file = "test.home" };
+    const loc = ast.SourceLocation{ .line = 1, .column = 1 };
 
     try tracker.checkAssignment("var", .NonNull, .Nullable, loc);
 

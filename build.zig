@@ -3035,6 +3035,15 @@ pub fn build(b: *std.Build) void {
     types_inference_tests.root_module.addImport("types", types_pkg);
     const run_types_inference_tests = b.addRunArtifact(types_inference_tests);
 
+    const type_system_unit_tests = b.addTest(.{
+        .root_module = types_pkg,
+    });
+    const run_type_system_unit_tests = b.addRunArtifact(type_system_unit_tests);
+    const test_type_system_step = b.step("test-type-system", "Run Home type_system and parser unit tests");
+    test_type_system_step.dependOn(&run_type_system_unit_tests.step);
+    test_type_system_step.dependOn(&run_parser_tests.step);
+    test_type_system_step.dependOn(&run_types_inference_tests.step);
+
     // HTTP Router tests
     const http_router_tests = b.addTest(.{
         .root_module = b.createModule(.{

@@ -527,7 +527,7 @@ test "overflow tracker addition" {
 
     const range1 = ValueRange.init(100, 120);
     const range2 = ValueRange.init(20, 30);
-    const loc = ast.SourceLocation{ .line = 1, .column = 1, .file = "test.home" };
+    const loc = ast.SourceLocation{ .line = 1, .column = 1 };
 
     _ = try tracker.checkAdd(range1, range2, .I8, loc);
 
@@ -556,7 +556,7 @@ test "division by zero detection" {
 
     const dividend = ValueRange.init(100, 200);
     const divisor = ValueRange.init(-5, 5); // Includes zero
-    const loc = ast.SourceLocation{ .line = 1, .column = 1, .file = "test.home" };
+    const loc = ast.SourceLocation{ .line = 1, .column = 1 };
 
     try tracker.checkDiv(dividend, divisor, loc);
 

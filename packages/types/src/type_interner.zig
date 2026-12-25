@@ -19,7 +19,7 @@ pub const TypeInterner = struct {
         return .{
             .allocator = allocator,
             .types = std.AutoHashMap(u64, *Type).init(allocator),
-            .all_types = .{},
+            .all_types = .empty,
         };
     }
 

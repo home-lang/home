@@ -551,7 +551,7 @@ test "double drop detection" {
     try tracker.registerType("String", .Simple);
     try tracker.registerVariable("s", "String");
 
-    const loc = ast.SourceLocation{ .line = 1, .column = 1, .file = "test.home" };
+    const loc = ast.SourceLocation{ .line = 1, .column = 1 };
 
     // Drop once (OK)
     try tracker.dropVariable("s", loc);
@@ -573,7 +573,7 @@ test "drop order dependency" {
     // b depends on a (a must be dropped first)
     try tracker.addDependency("a", "b", "b references a");
 
-    const loc = ast.SourceLocation{ .line = 1, .column = 1, .file = "test.home" };
+    const loc = ast.SourceLocation{ .line = 1, .column = 1 };
 
     // Try to drop b before a (should error)
     try tracker.dropVariable("b", loc);
@@ -599,7 +599,7 @@ test "scope drop order" {
     var tracker = DropSafetyTracker.init(std.testing.allocator);
     defer tracker.deinit();
 
-    const loc = ast.SourceLocation{ .line = 1, .column = 1, .file = "test.home" };
+    const loc = ast.SourceLocation{ .line = 1, .column = 1 };
 
     try tracker.enterScope();
 
@@ -627,7 +627,7 @@ test "use after drop" {
     try tracker.registerType("String", .Simple);
     try tracker.registerVariable("s", "String");
 
-    const loc = ast.SourceLocation{ .line = 1, .column = 1, .file = "test.home" };
+    const loc = ast.SourceLocation{ .line = 1, .column = 1 };
 
     try tracker.dropVariable("s", loc);
 
