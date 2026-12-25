@@ -3894,6 +3894,42 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (builtins['fs/promises']) builtins['fs/promises'].cp = cpAsync;
     }
 
+    if (typeof fs.openAsBlobSync !== 'function' && typeof globalThis.Blob === 'function') {
+      fs.openAsBlobSync = function openAsBlobSync(filePath, options) {
+        const p = (filePath && typeof filePath === 'object' && filePath.protocol === 'file:' && builtins.url && builtins.url.fileURLToPath)
+          ? builtins.url.fileURLToPath(filePath)
+          : (Buffer.isBuffer(filePath) || filePath instanceof Uint8Array ? Buffer.from(filePath).toString('utf8') : String(filePath));
+        const data = fs.readFileSync(p);
+        const type = options && typeof options === 'object' && options.type ? String(options.type) : '';
+        return new globalThis.Blob([data], type ? { type } : undefined);
+      };
+      if (builtins['node:fs'] && builtins['node:fs'] !== fs) builtins['node:fs'].openAsBlobSync = fs.openAsBlobSync;
+    }
+
+    if (typeof fs.lchmodSync !== 'function') {
+      fs.lchmodSync = function lchmodSync(filePath, mode) {
+        const p = (filePath && typeof filePath === 'object' && filePath.protocol === 'file:' && builtins.url && builtins.url.fileURLToPath)
+          ? builtins.url.fileURLToPath(filePath)
+          : (Buffer.isBuffer(filePath) || filePath instanceof Uint8Array ? Buffer.from(filePath).toString('utf8') : String(filePath));
+        const st = fs.lstatSync(p);
+        if (!st.isSymbolicLink || !st.isSymbolicLink()) fs.chmodSync(p, mode);
+      };
+      fs.lchmod = function lchmod(filePath, mode, cb) {
+        if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+        queueMicrotask(() => { try { fs.lchmodSync(filePath, mode); cb(null); } catch (e) { cb(e); } });
+      };
+      if (fs.promises) {
+        fs.promises.lchmod = async function lchmodPromise(filePath, mode) { fs.lchmodSync(filePath, mode); };
+      }
+      if (builtins['node:fs'] && builtins['node:fs'] !== fs) {
+        builtins['node:fs'].lchmodSync = fs.lchmodSync;
+        builtins['node:fs'].lchmod = fs.lchmod;
+        if (builtins['node:fs'].promises) builtins['node:fs'].promises.lchmod = fs.promises && fs.promises.lchmod;
+      }
+      if (builtins['node:fs/promises'] && fs.promises) builtins['node:fs/promises'].lchmod = fs.promises.lchmod;
+      if (builtins['fs/promises'] && fs.promises) builtins['fs/promises'].lchmod = fs.promises.lchmod;
+    }
+
     if (typeof fs.globSync !== 'function' && globalThis.Bun && typeof globalThis.Bun.Glob === 'function') {
       fs.globSync = function globSync(pattern, opts = {}) {
         const patterns = Array.isArray(pattern) ? pattern : [pattern];

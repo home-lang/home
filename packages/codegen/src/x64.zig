@@ -160,6 +160,36 @@ pub const Assembler = struct {
         try self.code.appendSlice(self.allocator, &bytes);
     }
 
+    /// mov r32, imm32 (unsigned 32-bit zero-extended to 64-bit, 5-6 bytes)
+    pub fn movRegImmU32(self: *Assembler, dst: Register, imm: u32) !void {
+        if (dst.needsRexPrefix()) {
+            try self.code.append(self.allocator, 0x41); // REX.B
+        }
+        try self.code.append(self.allocator, 0xB8 + dst.encodeModRM());
+        var bytes: [4]u8 = undefined;
+        std.mem.writeInt(u32, &bytes, imm, .little);
+        try self.code.appendSlice(self.allocator, &bytes);
+    }
+
+    /// mov r/m64, imm32 (sign-extended to 64-bit: REX.W + C7 /0 + imm32, 7 bytes)
+    pub fn movRegImm32SignExt(self: *Assembler, dst: Register, imm: i32) !void {
+        try self.emitRex(true, false, false, dst.needsRexPrefix());
+        try self.code.append(self.allocator, 0xC7);
+        try self.emitModRM(0b11, 0, @intFromEnum(dst));
+        var bytes: [4]u8 = undefined;
+        std.mem.writeInt(i32, &bytes, imm, .little);
+        try self.code.appendSlice(self.allocator, &bytes);
+    }
+
+    /// xor r32, r32 (zero-extends to 64-bit; 2 bytes for rax..rdi, 3 bytes for r8..r15)
+    pub fn xorReg32Reg32(self: *Assembler, dst: Register, src: Register) !void {
+        if (src.needsRexPrefix() or dst.needsRexPrefix()) {
+            try self.emitRex(false, src.needsRexPrefix(), false, dst.needsRexPrefix());
+        }
+        try self.code.append(self.allocator, 0x31);
+        try self.emitModRM(0b11, @intFromEnum(src), @intFromEnum(dst));
+    }
+
     /// mov reg, reg
     pub fn movRegReg(self: *Assembler, dst: Register, src: Register) !void {
         // REX.W + 89 /r

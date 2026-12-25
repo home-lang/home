@@ -1035,7 +1035,27 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
       if (!byteView(source)) fail('ERR_INVALID_ARG_TYPE', 'The "source" argument must be an instance of Buffer or Uint8Array.', TypeError);
       const from = encoding(fromEnc, false);
       const to = encoding(toEnc, false);
-      return Buffer.from(Buffer.prototype.toString.call(source, from), to);
+      const allowed = ['ascii', 'latin1', 'utf8', 'utf16le'];
+      if (!allowed.includes(from)) fail('ERR_UNKNOWN_ENCODING', `Unable to transcode Buffer from ${fromEnc}`, TypeError);
+      if (!allowed.includes(to)) fail('ERR_UNKNOWN_ENCODING', `Unable to transcode Buffer to ${toEnc}`, TypeError);
+      const str = Buffer.prototype.toString.call(source, from);
+      if (to === 'ascii' || to === 'latin1') {
+        const limit = to === 'ascii' ? 0x7f : 0xff;
+        const out = Buffer.allocUnsafe(str.length);
+        let j = 0;
+        for (let i = 0; i < str.length; i++) {
+          const code = str.charCodeAt(i);
+          if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) {
+            const next = str.charCodeAt(i + 1);
+            if (next >= 0xdc00 && next <= 0xdfff) i++;
+            out[j++] = 0x3f;
+          } else {
+            out[j++] = code <= limit ? code : 0x3f;
+          }
+        }
+        return out.subarray(0, j);
+      }
+      return Buffer.from(str, to);
     };
     if (typeof globalThis.atob === 'function') api.atob = globalThis.atob;
     if (typeof globalThis.btoa === 'function') api.btoa = globalThis.btoa;

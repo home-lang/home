@@ -487,4 +487,22 @@ describe('Node.js compatibility wave 3', () => {
       { s: new Set([2]), m: new Map([['a', 1]]), d: new Date(1000), r: /abc/i },
     );
   });
+
+  test('buffer.transcode replaces unrepresentable chars with ? and fs.openAsBlobSync/lchmodSync work', async () => {
+    expect(bufferMod.transcode(Buffer.from('caf\u00e9', 'utf8'), 'utf8', 'ascii').toString('ascii')).toBe('caf?');
+    expect(bufferMod.transcode(Buffer.from('caf\u00e9', 'utf8'), 'utf8', 'latin1').toString('latin1')).toBe('caf\u00e9');
+    expect(bufferMod.transcode(Buffer.from('Hi', 'utf8'), 'utf8', 'utf16le').toString('hex')).toBe('48006900');
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'home-blob-lchmod-'));
+    try {
+      const f = path.join(tmp, 'sample.txt');
+      fs.writeFileSync(f, 'sync-blob-data');
+      const blob = fs.openAsBlobSync(f, { type: 'text/plain' });
+      expect(blob instanceof Blob).toBe(true);
+      expect(await blob.text()).toBe('sync-blob-data');
+      fs.lchmodSync(f, 0o644);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

@@ -74,7 +74,9 @@ const RegPlan = struct {
     use_count: []u32,
     used_callee_count: usize,
     has_calls: bool,
+    has_stack_params: bool,
     sub_rsp_bytes: u32,
+    total_frame_bytes: u32,
     gc_reg_bitmap: u32,
     gc_slot_bitmap: u64,
     stack_obj_offsets: []i32,
@@ -622,11 +624,25 @@ pub const X64SsaBackend = struct {
             stack_obj_offsets[inst.id] = -@as(i32, @intCast(next_callee * 8 + spill_count * 8 + stack_obj_bytes));
         }
 
+        var max_outgoing_stack_slots: u32 = 0;
+        for (f.insts.items) |inst| {
+            if (inst.dead) continue;
+            if (inst.op == .call_static or inst.op == .call_closure) {
+                const args = f.argSlice(inst);
+                const ov = self.countOutgoingStackArgs(f, args);
+                if (ov > max_outgoing_stack_slots) max_outgoing_stack_slots = ov;
+            }
+        }
+        const has_stack_params = self.functionHasStackParams(f);
+
         const shadow: u32 = if (self.abi == .win64 and has_calls) 32 else 0;
+        const outgoing_bytes: u32 = max_outgoing_stack_slots * 8;
         const callee_bytes: u32 = @intCast(next_callee * 8);
         const spill_bytes: u32 = spill_count * 8 + stack_obj_bytes;
-        const total_below_rbp: u32 = std.mem.alignForward(u32, callee_bytes + spill_bytes + shadow, 16);
+        const total_below_rbp: u32 = std.mem.alignForward(u32, callee_bytes + spill_bytes + shadow + outgoing_bytes, 16);
         const sub_rsp_bytes: u32 = if (total_below_rbp > callee_bytes) total_below_rbp - callee_bytes else 0;
+        const has_frame = has_calls or has_stack_params or next_callee > 0 or sub_rsp_bytes > 0;
+        const total_frame_bytes: u32 = if (has_frame) 8 + callee_bytes + sub_rsp_bytes else 0;
 
         return .{
             .locs = locs,
@@ -634,7 +650,9 @@ pub const X64SsaBackend = struct {
             .use_count = use_count,
             .used_callee_count = next_callee,
             .has_calls = has_calls,
+            .has_stack_params = has_stack_params,
             .sub_rsp_bytes = sub_rsp_bytes,
+            .total_frame_bytes = total_frame_bytes,
             .gc_reg_bitmap = gc_reg_bitmap,
             .gc_slot_bitmap = gc_slot_bitmap,
             .stack_obj_offsets = stack_obj_offsets,
@@ -642,9 +660,84 @@ pub const X64SsaBackend = struct {
         };
     }
 
+    fn countOutgoingStackArgs(self: *const X64SsaBackend, f: *const ir.FunctionIr, args: []const ir.ValueId) u32 {
+        if (self.abi == .win64) {
+            return if (args.len > 4) @intCast(args.len - 4) else 0;
+        }
+        var gpr_idx: usize = 0;
+        var fp_idx: usize = 0;
+        var stack_cnt: u32 = 0;
+        for (args) |av| {
+            if (f.insts.items[av].ty == .f64_t) {
+                if (fp_idx < 8) {
+                    fp_idx += 1;
+                } else {
+                    stack_cnt += 1;
+                }
+            } else {
+                if (gpr_idx < 6) {
+                    gpr_idx += 1;
+                } else {
+                    stack_cnt += 1;
+                }
+            }
+        }
+        return stack_cnt;
+    }
+
+    fn functionHasStackParams(self: *const X64SsaBackend, f: *const ir.FunctionIr) bool {
+        if (self.abi == .win64) return f.param_types.items.len > 4;
+        var gpr_idx: usize = 0;
+        var fp_idx: usize = 0;
+        for (f.param_types.items) |pt| {
+            if (pt == .f64_t) {
+                if (fp_idx < 8) fp_idx += 1 else return true;
+            } else {
+                if (gpr_idx < 6) gpr_idx += 1 else return true;
+            }
+        }
+        return false;
+    }
+
+    fn stackParamOffsetFromRbp(self: *const X64SsaBackend, f: *const ir.FunctionIr, pidx: usize) i32 {
+        if (self.abi == .win64) {
+            // [rbp+0]=saved rbp, [rbp+8]=ret addr, [rbp+16..+47]=32B shadow, [rbp+48+...]=arg 4+
+            return @intCast(16 + 32 + (pidx - 4) * 8);
+        }
+        // SysV: overflow args pushed left-to-right at [rbp+16 + stack_idx*8].
+        var gpr_idx: usize = 0;
+        var fp_idx: usize = 0;
+        var stack_idx: usize = 0;
+        const limit = @min(pidx, f.param_types.items.len);
+        for (f.param_types.items[0..limit]) |pt| {
+            if (pt == .f64_t) {
+                if (fp_idx < 8) fp_idx += 1 else stack_idx += 1;
+            } else {
+                if (gpr_idx < 6) gpr_idx += 1 else stack_idx += 1;
+            }
+        }
+        return @intCast(16 + stack_idx * 8);
+    }
+
+    fn emitLoadImm64(self: *X64SsaBackend, dst: x64.Register, imm: i64, preserve_flags: bool) !void {
+        if (imm == 0) {
+            if (preserve_flags) {
+                try self.asm_buf.movRegImmU32(dst, 0);
+            } else {
+                try self.asm_buf.xorReg32Reg32(dst, dst);
+            }
+        } else if (imm > 0 and imm <= 0xFFFF_FFFF) {
+            try self.asm_buf.movRegImmU32(dst, @intCast(imm));
+        } else if (imm >= std.math.minInt(i32) and imm < 0) {
+            try self.asm_buf.movRegImm32SignExt(dst, @intCast(imm));
+        } else {
+            try self.asm_buf.movRegImm64(dst, imm);
+        }
+    }
+
     fn loadValToReg(self: *X64SsaBackend, plan: *const RegPlan, id: ir.ValueId, tmp: x64.Register) !x64.Register {
         if (id == ir.NONE_VAL or id >= plan.locs.len) {
-            try self.asm_buf.xorRegReg(tmp, tmp);
+            try self.asm_buf.xorReg32Reg32(tmp, tmp);
             return tmp;
         }
         switch (plan.locs[id]) {
@@ -654,26 +747,20 @@ pub const X64SsaBackend = struct {
                 return tmp;
             },
             .inline_const => |imm| {
-                if (imm == 0) {
-                    try self.asm_buf.xorRegReg(tmp, tmp);
-                } else if (fitsI32(imm)) {
-                    try self.asm_buf.movRegImm32(tmp, @intCast(imm));
-                } else {
-                    try self.asm_buf.movRegImm64(tmp, imm);
-                }
+                try self.emitLoadImm64(tmp, imm, false);
                 return tmp;
             },
             .none => {
-                try self.asm_buf.xorRegReg(tmp, tmp);
+                try self.asm_buf.xorReg32Reg32(tmp, tmp);
                 return tmp;
             },
         }
     }
 
-    /// Loads a value into a register without clobbering EFLAGS (uses `mov reg, 0` instead of `xor reg, reg`).
+    /// Loads a value into a register without clobbering EFLAGS (uses `mov` instead of `xor`).
     fn loadValToRegPreserveFlags(self: *X64SsaBackend, plan: *const RegPlan, id: ir.ValueId, tmp: x64.Register) !x64.Register {
         if (id == ir.NONE_VAL or id >= plan.locs.len) {
-            try self.asm_buf.movRegImm32(tmp, 0);
+            try self.asm_buf.movRegImmU32(tmp, 0);
             return tmp;
         }
         switch (plan.locs[id]) {
@@ -683,15 +770,11 @@ pub const X64SsaBackend = struct {
                 return tmp;
             },
             .inline_const => |imm| {
-                if (fitsI32(imm)) {
-                    try self.asm_buf.movRegImm32(tmp, @intCast(imm));
-                } else {
-                    try self.asm_buf.movRegImm64(tmp, imm);
-                }
+                try self.emitLoadImm64(tmp, imm, true);
                 return tmp;
             },
             .none => {
-                try self.asm_buf.movRegImm32(tmp, 0);
+                try self.asm_buf.movRegImmU32(tmp, 0);
                 return tmp;
             },
         }
@@ -722,7 +805,7 @@ pub const X64SsaBackend = struct {
     }
 
     fn emitPrologue(self: *X64SsaBackend, plan: *const RegPlan) !void {
-        if (!plan.has_calls and plan.used_callee_count == 0 and plan.sub_rsp_bytes == 0) return;
+        if (!plan.has_calls and !plan.has_stack_params and plan.used_callee_count == 0 and plan.sub_rsp_bytes == 0) return;
         try self.asm_buf.pushReg(.rbp);
         try self.asm_buf.movRegReg(.rbp, .rsp);
         for (0..plan.used_callee_count) |i| {
@@ -734,7 +817,7 @@ pub const X64SsaBackend = struct {
     }
 
     fn emitEpilogue(self: *X64SsaBackend, plan: *const RegPlan) !void {
-        if (!plan.has_calls and plan.used_callee_count == 0 and plan.sub_rsp_bytes == 0) {
+        if (!plan.has_calls and !plan.has_stack_params and plan.used_callee_count == 0 and plan.sub_rsp_bytes == 0) {
             try self.asm_buf.ret();
             return;
         }
@@ -838,6 +921,49 @@ pub const X64SsaBackend = struct {
         });
     }
 
+    fn emitCallArgsX64(self: *X64SsaBackend, f: *const ir.FunctionIr, plan: *const RegPlan, args: []const ir.ValueId) !void {
+        const shadow: i32 = if (self.abi == .win64) 32 else 0;
+        const max_gpr: usize = if (self.abi == .win64) 4 else 6;
+        const max_fp: usize = if (self.abi == .win64) 4 else 8;
+        // Pass 1: spill overflow arguments onto pre-allocated outgoing stack frame `[rsp + shadow + k*8]`.
+        var gpr_idx: usize = 0;
+        var fp_idx: usize = 0;
+        var stack_idx: i32 = 0;
+        for (args, 0..) |av, ai| {
+            const is_fp = f.insts.items[av].ty == .f64_t;
+            const in_reg = if (self.abi == .win64) (ai < 4) else (if (is_fp) (fp_idx < max_fp) else (gpr_idx < max_gpr));
+            if (in_reg) {
+                if (is_fp) fp_idx += 1 else gpr_idx += 1;
+            } else {
+                const ar = try self.loadValToReg(plan, av, .rax);
+                try self.asm_buf.movMemReg(.rsp, shadow + stack_idx * 8, ar);
+                stack_idx += 1;
+            }
+        }
+        // Pass 2: populate register arguments (Win64 strictly uses rcx/rdx/r8/r9 and xmm0..xmm3; never xmm6..xmm7!).
+        gpr_idx = 0;
+        fp_idx = 0;
+        for (args, 0..) |av, ai| {
+            if (f.insts.items[av].ty == .f64_t) {
+                const slot_fp = if (self.abi == .win64) ai else fp_idx;
+                if (slot_fp < max_fp) {
+                    const ar = try self.loadValToReg(plan, av, .rax);
+                    if (ar != .rax) try self.asm_buf.movRegReg(.rax, ar);
+                    try self.emitMovqXmmFromRax(@intCast(slot_fp));
+                    fp_idx += 1;
+                }
+            } else {
+                const slot_g = if (self.abi == .win64) ai else gpr_idx;
+                if (slot_g < max_gpr) {
+                    const target_r = self.argReg(slot_g);
+                    const ar = try self.loadValToReg(plan, av, target_r);
+                    if (ar != target_r) try self.asm_buf.movRegReg(target_r, ar);
+                    gpr_idx += 1;
+                }
+            }
+        }
+    }
+
     fn emitInst(
         self: *X64SsaBackend,
         f: *const ir.FunctionIr,
@@ -851,16 +977,28 @@ pub const X64SsaBackend = struct {
             .param => {
                 if (plan.locs[inst.id] == .none) return;
                 const pidx: usize = @intCast(inst.imm_i64);
+                const max_fp: usize = if (self.abi == .win64) 4 else 8;
+                const max_gpr: usize = if (self.abi == .win64) 4 else 6;
                 if (inst.ty == .f64_t) {
                     const fp_i = self.abiIndexForParam(f, pidx, true);
-                    if (fp_i < 8) {
+                    if (fp_i < max_fp) {
                         try self.emitMovqRaxFromXmm(@intCast(fp_i));
+                        try self.storeRegToVal(plan, inst.id, .rax);
+                    } else {
+                        const off = self.stackParamOffsetFromRbp(f, pidx);
+                        try self.asm_buf.movRegMem(.rax, .rbp, off);
                         try self.storeRegToVal(plan, inst.id, .rax);
                     }
                 } else {
                     const gpr_i = self.abiIndexForParam(f, pidx, false);
-                    const reg = self.argReg(gpr_i);
-                    try self.storeRegToVal(plan, inst.id, reg);
+                    if (gpr_i < max_gpr) {
+                        const reg = self.argReg(gpr_i);
+                        try self.storeRegToVal(plan, inst.id, reg);
+                    } else {
+                        const off = self.stackParamOffsetFromRbp(f, pidx);
+                        try self.asm_buf.movRegMem(.rax, .rbp, off);
+                        try self.storeRegToVal(plan, inst.id, .rax);
+                    }
                 }
             },
             .const_i64, .const_bool => {}, // inlined at uses
@@ -913,14 +1051,7 @@ pub const X64SsaBackend = struct {
             .store_local => {
                 if (plan.locs[inst.b] == .inline_const) {
                     const dst: x64.Register = if (plan.locs[inst.a] == .reg) plan.locs[inst.a].reg else .rax;
-                    const imm = plan.locs[inst.b].inline_const;
-                    if (imm == 0) {
-                        try self.asm_buf.xorRegReg(dst, dst);
-                    } else if (fitsI32(imm)) {
-                        try self.asm_buf.movRegImm32(dst, @intCast(imm));
-                    } else {
-                        try self.asm_buf.movRegImm64(dst, imm);
-                    }
+                    try self.emitLoadImm64(dst, plan.locs[inst.b].inline_const, false);
                     try self.storeRegToVal(plan, inst.a, dst);
                 } else {
                     const src = try self.loadValToReg(plan, inst.b, .rax);
@@ -1344,16 +1475,33 @@ pub const X64SsaBackend = struct {
                 const rb = try self.loadValToReg(plan, inst.b, .r10);
                 if (rb != .r10) try self.asm_buf.movRegReg(.r10, rb);
                 if (inst.ty == .f64_t) {
+                    // ECMA-262 Math.min/max: propagate NaN from EITHER operand and preserve -0.0 vs +0.0!
+                    //   ucomisd xmm0, xmm1
+                    //   jp nan_case (+14)
+                    //   je eq_case (+6)
+                    //   minsd/maxsd xmm0, xmm1 (4B)
+                    //   jmp done (+10)
+                    // eq_case:
+                    //   orpd/andpd xmm0, xmm1 (4B)
+                    //   jmp done (+4)
+                    // nan_case:
+                    //   addsd xmm0, xmm1 (4B)
+                    // done:
+                    const mm_opc: u8 = if (inst.op == .math_min) 0x5D else 0x5F; // minsd / maxsd
+                    const eq_opc: u8 = if (inst.op == .math_min) 0x56 else 0x54; // orpd / andpd
                     try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{
                         0x66, 0x48, 0x0F, 0x6E, 0xC0, // movq xmm0, rax
                         0x66, 0x49, 0x0F, 0x6E, 0xCA, // movq xmm1, r10
+                        0x66, 0x0F, 0x2E, 0xC1, // ucomisd xmm0, xmm1
+                        0x7A, 14, // jp nan_case
+                        0x74, 6, // je eq_case
+                        0xF2, 0x0F, mm_opc, 0xC1, // minsd/maxsd xmm0, xmm1
+                        0xEB, 10, // jmp done
+                        0x66, 0x0F, eq_opc, 0xC1, // orpd/andpd xmm0, xmm1
+                        0xEB, 4, // jmp done
+                        0xF2, 0x0F, 0x58, 0xC1, // addsd xmm0, xmm1 (propagates NaN)
+                        0x66, 0x48, 0x0F, 0x7E, 0xC0, // movq rax, xmm0
                     });
-                    if (inst.op == .math_min) {
-                        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0xF2, 0x0F, 0x5D, 0xC1 }); // minsd xmm0, xmm1
-                    } else {
-                        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0xF2, 0x0F, 0x5F, 0xC1 }); // maxsd xmm0, xmm1
-                    }
-                    try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x66, 0x48, 0x0F, 0x7E, 0xC0 }); // movq rax, xmm0
                 } else {
                     try self.asm_buf.cmpRegReg(.rax, .r10);
                     // min: cmovg rax, r10 (49 0F 4F C2); max: cmovl rax, r10 (49 0F 4C C2)
@@ -1573,14 +1721,29 @@ pub const X64SsaBackend = struct {
             .str_concat => {
                 const aty = f.insts.items[inst.a].ty;
                 const bty = f.insts.items[inst.b].ty;
-                // Load raw a -> rax, raw b -> r10, push r10 to save across any conversion call!
+                if (aty == .js_string_t and bty == .js_string_t) {
+                    // Direct fast path: both operands are already strings (0 temp stack frame needed!).
+                    const a0 = self.argReg(0);
+                    const a1 = self.argReg(1);
+                    const ra = try self.loadValToReg(plan, inst.a, .rax);
+                    if (ra != .rax) try self.asm_buf.movRegReg(.rax, ra);
+                    const rb = try self.loadValToReg(plan, inst.b, a1);
+                    if (rb != a1) try self.asm_buf.movRegReg(a1, rb);
+                    if (a0 != .rax) try self.asm_buf.movRegReg(a0, .rax);
+                    _ = try self.emitCallSymbol("__home_rt_str_concat_simple");
+                    try self.storeRegToVal(plan, inst.id, .rax);
+                    return;
+                }
+                // Load raw a -> rax, raw b -> r10, save across conversion calls ABOVE Win64 32B shadow space!
+                const scratch_frame: i32 = if (self.abi == .win64) 48 else 16;
+                const off_b: i32 = if (self.abi == .win64) 32 else 0;
+                const off_a: i32 = off_b + 8;
                 const ra = try self.loadValToReg(plan, inst.a, .rax);
                 if (ra != .rax) try self.asm_buf.movRegReg(.rax, ra);
                 const rb = try self.loadValToReg(plan, inst.b, .r10);
                 if (rb != .r10) try self.asm_buf.movRegReg(.r10, rb);
-                // Keep stack 16-byte aligned across calls: sub rsp, 16; mov [rsp], r10
-                try self.asm_buf.subRegImm32(.rsp, 16);
-                try self.asm_buf.movMemReg(.rsp, 0, .r10);
+                try self.asm_buf.subRegImm32(.rsp, scratch_frame);
+                try self.asm_buf.movMemReg(.rsp, off_b, .r10);
                 if (aty != .js_string_t) {
                     if (aty == .f64_t) {
                         try self.emitMovqXmmFromRax(0);
@@ -1591,9 +1754,9 @@ pub const X64SsaBackend = struct {
                         _ = try self.emitCallSymbol(if (aty == .bool_t) "__home_rt_bool_to_str" else "__home_rt_i64_to_str");
                     }
                 }
-                // Now rax = str(a); save str(a) at [rsp+8], load raw b into rax
-                try self.asm_buf.movMemReg(.rsp, 8, .rax);
-                try self.asm_buf.movRegMem(.rax, .rsp, 0);
+                // Now rax = str(a); save str(a) at [rsp+off_a], load raw b from [rsp+off_b]
+                try self.asm_buf.movMemReg(.rsp, off_a, .rax);
+                try self.asm_buf.movRegMem(.rax, .rsp, off_b);
                 if (bty != .js_string_t) {
                     if (bty == .f64_t) {
                         try self.emitMovqXmmFromRax(0);
@@ -1604,11 +1767,11 @@ pub const X64SsaBackend = struct {
                         _ = try self.emitCallSymbol(if (bty == .bool_t) "__home_rt_bool_to_str" else "__home_rt_i64_to_str");
                     }
                 }
-                // arg1 = str(b) (in rax), arg0 = str(a) (at [rsp+8]), restore rsp
+                // arg1 = str(b) (in rax), arg0 = str(a) (at [rsp+off_a]), restore rsp
                 const a1 = self.argReg(1);
                 if (a1 != .rax) try self.asm_buf.movRegReg(a1, .rax);
-                try self.asm_buf.movRegMem(self.argReg(0), .rsp, 8);
-                try self.asm_buf.addRegImm32(.rsp, 16);
+                try self.asm_buf.movRegMem(self.argReg(0), .rsp, off_a);
+                try self.asm_buf.addRegImm32(.rsp, scratch_frame);
                 _ = try self.emitCallSymbol("__home_rt_str_concat_simple");
                 try self.storeRegToVal(plan, inst.id, .rax);
             },
@@ -1711,34 +1874,18 @@ pub const X64SsaBackend = struct {
                 try self.storeRegToVal(plan, inst.id, .rax);
             },
             .call_closure => {
-                const args = f.argSlice(inst);
-                const max_regs: usize = if (self.abi == .win64) 4 else 6;
-                var gpr_idx: usize = 0;
-                var fp_idx: usize = 0;
-                for (args, 0..) |av, ai| {
-                    if (f.insts.items[av].ty == .f64_t) {
-                        const slot_fp = if (self.abi == .win64) ai else fp_idx;
-                        if (slot_fp < 8) {
-                            const ar = try self.loadValToReg(plan, av, .rax);
-                            if (ar != .rax) try self.asm_buf.movRegReg(.rax, ar);
-                            try self.emitMovqXmmFromRax(@intCast(slot_fp));
-                            fp_idx += 1;
-                        }
-                    } else {
-                        const slot_g = if (self.abi == .win64) ai else gpr_idx;
-                        if (slot_g < max_regs) {
-                            const target_r = self.argReg(slot_g);
-                            const ar = try self.loadValToReg(plan, av, target_r);
-                            if (ar != target_r) try self.asm_buf.movRegReg(target_r, ar);
-                            gpr_idx += 1;
-                        }
-                    }
-                }
+                try self.emitCallArgsX64(f, plan, f.argSlice(inst));
                 const clo_r = try self.loadValToReg(plan, inst.a, .rax);
                 try self.asm_buf.movRegMem(.r10, clo_r, 0); // SimpleClosure.fn_ptr
                 try self.asm_buf.movRegMem(.r11, clo_r, 8); // SimpleClosure.env_ptr (hidden reg r11)
                 // call r10 -> 41 FF D2
                 try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x41, 0xFF, 0xD2 });
+                try self.stackmaps.append(self.allocator, .{
+                    .return_pc = @intCast(self.asm_buf.code.items.len),
+                    .frame_size = plan.total_frame_bytes,
+                    .reg_bitmap = plan.gc_reg_bitmap,
+                    .stack_slot_bitmap = plan.gc_slot_bitmap,
+                });
                 if (inst.ty != .void_t) {
                     if (inst.ty == .f64_t) try self.emitMovqRaxFromXmm(0);
                     try self.storeRegToVal(plan, inst.id, .rax);
@@ -1897,33 +2044,11 @@ pub const X64SsaBackend = struct {
             .print_space => _ = try self.emitCallSymbol("__home_rt_console_write_space"),
             .print_nl => _ = try self.emitCallSymbol("__home_rt_console_write_nl"),
             .call_static => {
-                const args = f.argSlice(inst);
-                const max_regs: usize = if (self.abi == .win64) 4 else 6;
-                var gpr_idx: usize = 0;
-                var fp_idx: usize = 0;
-                for (args, 0..) |av, ai| {
-                    if (f.insts.items[av].ty == .f64_t) {
-                        const slot_fp = if (self.abi == .win64) ai else fp_idx;
-                        if (slot_fp < 8) {
-                            const ar = try self.loadValToReg(plan, av, .rax);
-                            if (ar != .rax) try self.asm_buf.movRegReg(.rax, ar);
-                            try self.emitMovqXmmFromRax(@intCast(slot_fp));
-                            fp_idx += 1;
-                        }
-                    } else {
-                        const slot_g = if (self.abi == .win64) ai else gpr_idx;
-                        if (slot_g < max_regs) {
-                            const target_r = self.argReg(slot_g);
-                            const ar = try self.loadValToReg(plan, av, target_r);
-                            if (ar != target_r) try self.asm_buf.movRegReg(target_r, ar);
-                            gpr_idx += 1;
-                        }
-                    }
-                }
+                try self.emitCallArgsX64(f, plan, f.argSlice(inst));
                 const next_ip = try self.emitCallSymbol(inst.symbol orelse "__home_rt_noop");
                 try self.stackmaps.append(self.allocator, .{
                     .return_pc = @intCast(next_ip),
-                    .frame_size = plan.sub_rsp_bytes,
+                    .frame_size = plan.total_frame_bytes,
                     .reg_bitmap = plan.gc_reg_bitmap,
                     .stack_slot_bitmap = plan.gc_slot_bitmap,
                 });
@@ -2078,6 +2203,65 @@ test "X64SsaBackend lowers SSA IR to Linux ELF64, macOS Mach-O, and Win64 COFF o
             try testing.expect(std.mem.indexOf(u8, elf_bytes, ".rela.text") != null);
             try testing.expect(std.mem.indexOf(u8, elf_bytes, "__home_rt_str_from_lit") != null);
         }
+    }
+}
+
+test "X64SsaBackend sign-extends negative imm32 and preserves Win64 shadow space & XMM6/7" {
+    const testing = std.testing;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{ .environ = std.testing.environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var mod = ir.ModuleIr.init(testing.allocator);
+    defer mod.deinit();
+
+    // Test 1: return -1 must emit REX.W C7 C0 FF FF FF FF (sign-extending mov rax, -1), NOT B8 FF FF FF FF!
+    var f_neg = try ir.FunctionIr.init(testing.allocator, "retNegOne", .i64_t);
+    const b0 = try f_neg.addBlock();
+    const c_neg = try f_neg.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = -1 });
+    _ = try f_neg.emit(b0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = c_neg });
+    try mod.functions.append(testing.allocator, f_neg);
+
+    // Test 2: Win64 8-f64-arg call must NOT write xmm4..xmm7 (66 48 0F 6E E0..F8) and must spill args 4..7!
+    var f_call = try ir.FunctionIr.init(testing.allocator, "callEightFp", .f64_t);
+    for (0..8) |_| try f_call.param_types.append(testing.allocator, .f64_t);
+    const b1 = try f_call.addBlock();
+    var pvals: [8]ir.ValueId = undefined;
+    for (0..8) |i| {
+        pvals[i] = try f_call.emit(b1, .{ .id = 0, .op = .param, .ty = .f64_t, .imm_i64 = @intCast(i) });
+    }
+    const span = try f_call.emitCallArgs(&pvals);
+    const call_res = try f_call.emit(b1, .{
+        .id = 0,
+        .op = .call_static,
+        .ty = .f64_t,
+        .symbol = try f_call.internSymbol("extEight"),
+        .args_start = span.start,
+        .args_len = span.len,
+    });
+    _ = try f_call.emit(b1, .{ .id = 0, .op = .ret, .ty = .void_t, .a = call_res });
+    try mod.functions.append(testing.allocator, f_call);
+    try mod.verify();
+
+    var be = X64SsaBackend.init(testing.allocator, .win64, .coff);
+    defer be.deinit();
+    const out_path = "/tmp/home_aot_x64_p0_test.obj";
+    defer Io.Dir.cwd().deleteFile(io, out_path) catch {};
+    var res = try be.emitModuleObject(io, &mod, out_path, "p0.ts");
+    defer res.deinit(testing.allocator);
+
+    const code = be.asm_buf.code.items;
+    const f0_off = be.fn_offsets.get("retNegOne").?;
+    const f1_off = be.fn_offsets.get("callEightFp").?;
+    const f0_code = code[f0_off..f1_off];
+    // Verify sign-extending `mov rax, -1` (`48 C7 C0 FF FF FF FF`), not zero-extending `B8 FF FF FF FF`.
+    try testing.expect(std.mem.indexOf(u8, f0_code, &.{ 0x48, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF }) != null);
+    try testing.expect(std.mem.indexOf(u8, f0_code, &.{ 0xB8, 0xFF, 0xFF, 0xFF, 0xFF }) == null);
+
+    // Verify Win64 callEightFp never emits `movq xmm4..xmm7, rax` (`66 48 0F 6E E0/E8/F0/F8`).
+    const f1_code = code[f1_off..];
+    for ([_]u8{ 0xE0, 0xE8, 0xF0, 0xF8 }) |modrm| {
+        try testing.expect(std.mem.indexOf(u8, f1_code, &.{ 0x66, 0x48, 0x0F, 0x6E, modrm }) == null);
     }
 }
 
