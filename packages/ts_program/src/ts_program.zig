@@ -13364,6 +13364,16 @@ fn evaluateModuleExportFacts(
                         facts.exported_value = true;
                         has_direct_export = true;
                     }
+                    // `interface I {}` / `type T = …` exported by a separate
+                    // `export { I, T }` clause: the declaration itself carries
+                    // no export modifier.
+                    if (compilation.module.root.types.get(export_spec.imported)) |local_type| {
+                        if (local_type.flags.is_type and !local_type.flags.is_import) {
+                            facts.exported_type = true;
+                            facts.cannot_be_named = false;
+                            has_direct_export = true;
+                        }
+                    }
                     if (moduleRootDeclaresGenericFunction(
                         &compilation.hir,
                         compilation.root,

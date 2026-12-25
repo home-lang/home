@@ -17056,6 +17056,17 @@ test "tsc_main: dynamic import accepts the built-in Promise when no library is i
     });
 }
 
+test "tsc_main: types exported by a separate export clause can be imported" {
+    try expectProjectCodes(.{
+        .options = "\"module\":\"esnext\",\"moduleResolution\":\"bundler\"",
+        .files = &.{
+            .{ "/proj/types.ts", "interface I { a: 1 }\ntype T = number;\ninterface Hidden {}\nexport { I, T, T as Renamed };" },
+            .{ "/proj/a.ts", "import { I, T, Renamed, Hidden } from './types';\nexport let i: I; export let t: T; export let r: Renamed; export let h: Hidden;" },
+        },
+        .codes = &.{2459},
+    });
+}
+
 test "tsc_main: rewriteRelativeImportExtensions from tsconfig permits ts specifiers" {
     const files = [_][2][]const u8{ .{ "/proj/b.ts", "export const b = 1;" }, .{ "/proj/a.ts", "import { b } from './b.ts';\nb;" } };
     const base = "\"module\":\"esnext\",\"moduleResolution\":\"bundler\"";
