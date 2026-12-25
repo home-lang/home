@@ -38,6 +38,7 @@ fn installImpl(allocator: std.mem.Allocator, ctx: *opaques.JSContextRef, comptim
         minified_js.tool_vm ++ "\n;\n" ++
         (if (!is_app) minified_js.tool_function_mocks ++ "\n;\n" else "") ++
         minified_js.tool_parse_args ++ "\n;\n" ++
+        minified_js.tool_inspect ++ "\n;\n" ++
         minified_js.tool_node_extras ++ "\n;\n" ++
         minified_js.tool_bun_extras ++ "\n;\n";
 

@@ -1,0 +1,1487 @@
+// Faithful ports of Bun's ConsoleObject formatter (`Bun.inspect` + `console.*`)
+// and Node/Bun's `util.inspect` (`src/js/internal/util/inspect.js`) (#1142).
+globalThis.__home_tool_inspect_factory = function(deps) {
+  const BufferCtor = deps.Buffer;
+  const nativeIsPromise = deps.nativeIsPromise;
+  const nativeIsProxy = deps.nativeIsProxy;
+
+  // Capture intrinsics at install time so user code poisoning globals does not
+  // break console or inspect formatting.
+  const ObjectPrototype = Object.prototype;
+  const ArrayPrototype = Array.prototype;
+  const FunctionPrototypeToString = Function.prototype.toString;
+  const ObjectPrototypeToString = ObjectPrototype.toString;
+  const ObjectGetPrototypeOf = Object.getPrototypeOf;
+  const ObjectGetOwnPropertyNames = Object.getOwnPropertyNames;
+  const ObjectGetOwnPropertySymbols = Object.getOwnPropertySymbols;
+  const ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+  const ObjectIs = Object.is;
+  const ArrayIsArray = Array.isArray;
+  const ArrayBufferIsView = ArrayBuffer.isView;
+  const NumberIsNaN = Number.isNaN;
+  const NumberIsFinite = Number.isFinite;
+  const NumberPrototypeValueOf = Number.prototype.valueOf;
+  const BooleanPrototypeValueOf = Boolean.prototype.valueOf;
+  const StringPrototypeValueOf = String.prototype.valueOf;
+  const BigIntPrototypeValueOf = typeof BigInt === 'function' ? BigInt.prototype.valueOf : null;
+  const SymbolPrototypeValueOf = Symbol.prototype.valueOf;
+  const SymbolPrototypeToString = Symbol.prototype.toString;
+  const DatePrototypeGetTime = Date.prototype.getTime;
+  const DatePrototypeToISOString = Date.prototype.toISOString;
+  const RegExpPrototypeToString = RegExp.prototype.toString;
+  const MapPrototypeEntries = Map.prototype.entries;
+  const SetPrototypeValues = Set.prototype.values;
+  const ReflectApply = Reflect.apply;
+  const JsonStringify = JSON.stringify;
+  const StringCtor = String;
+  const NumberCtor = Number;
+  const ParseInt = parseInt;
+  const ParseFloat = parseFloat;
+  const ArraySlice = ArrayPrototype.slice;
+  const ArrayUnshift = ArrayPrototype.unshift;
+
+  const CUSTOM_INSPECT = Symbol.for('nodejs.util.inspect.custom');
+  const BUN_CUSTOM_INSPECT = Symbol.for('Bun.inspect.custom');
+
+  // Hooks for source-map frame mapping and source excerpts (#1147).
+  const errorFormatterHooks = {
+    mapFrame(line) {
+      return StringCtor(line).replace(/\?home-emitted(?=:\d+:\d+|\)|\s|$)/g, '');
+    },
+    sourceLines: null,
+  };
+
+  const utilInspectStyles = {
+    special: 'cyan',
+    number: 'yellow',
+    bigint: 'yellow',
+    boolean: 'yellow',
+    undefined: 'grey',
+    null: 'bold',
+    string: 'green',
+    symbol: 'green',
+    date: 'magenta',
+    regexp: 'red',
+    module: 'underline',
+  };
+
+  const utilInspectColors = {
+    reset: [0, 0],
+    bold: [1, 22],
+    dim: [2, 22],
+    italic: [3, 23],
+    underline: [4, 24],
+    blink: [5, 25],
+    inverse: [7, 27],
+    hidden: [8, 28],
+    strikethrough: [9, 29],
+    black: [30, 39],
+    red: [31, 39],
+    green: [32, 39],
+    yellow: [33, 39],
+    blue: [34, 39],
+    magenta: [35, 39],
+    cyan: [36, 39],
+    white: [37, 39],
+    gray: [90, 39],
+    grey: [90, 39],
+  };
+
+  const utilDefaultOptions = {
+    showHidden: false,
+    depth: 2,
+    colors: false,
+    customInspect: true,
+    showProxy: false,
+    maxArrayLength: 100,
+    maxStringLength: 10000,
+    breakLength: 80,
+    compact: 3,
+    sorted: false,
+    getters: false,
+    numericSeparator: false,
+  };
+
+  const ANSI_REGEX = /\x1b\[[0-9;]*m/g;
+  function stripAnsi(str) {
+    return str.indexOf('\x1b') === -1 ? str : str.replace(ANSI_REGEX, '');
+  }
+
+  function isValidIdentifierKey(key) {
+    return /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(key);
+  }
+
+  function isArrayIndex(key) {
+    if (key.length === 0) return false;
+    const n = NumberCtor(key);
+    return Number.isInteger(n) && n >= 0 && n < 4294967295 && StringCtor(n) === key;
+  }
+
+  function safeToStringTag(val) {
+    try {
+      return ObjectPrototypeToString.call(val);
+    } catch {
+      return '[object Object]';
+    }
+  }
+
+  function isPromiseValue(val) {
+    if (!val || typeof val !== 'object') return false;
+    if (typeof nativeIsPromise === 'function') {
+      try {
+        if (nativeIsPromise(val)) return true;
+      } catch {}
+    }
+    return safeToStringTag(val) === '[object Promise]';
+  }
+
+  function isProxyValue(val) {
+    if (!val || (typeof val !== 'object' && typeof val !== 'function')) return false;
+    if (typeof nativeIsProxy === 'function') {
+      try {
+        return Boolean(nativeIsProxy(val));
+      } catch {}
+    }
+    return false;
+  }
+
+  function isDateValue(val) {
+    if (!val || typeof val !== 'object') return false;
+    try {
+      DatePrototypeGetTime.call(val);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function isRegExpValue(val) {
+    if (!val || typeof val !== 'object') return false;
+    return val instanceof RegExp || safeToStringTag(val) === '[object RegExp]';
+  }
+
+  function isMapValue(val) {
+    if (!val || typeof val !== 'object') return false;
+    try {
+      MapPrototypeEntries.call(val);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function isSetValue(val) {
+    if (!val || typeof val !== 'object') return false;
+    try {
+      SetPrototypeValues.call(val);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function isWeakMapValue(val) {
+    return Boolean(val && typeof val === 'object' && (val instanceof WeakMap || safeToStringTag(val) === '[object WeakMap]'));
+  }
+
+  function isWeakSetValue(val) {
+    return Boolean(val && typeof val === 'object' && (val instanceof WeakSet || safeToStringTag(val) === '[object WeakSet]'));
+  }
+
+  function isArrayBufferValue(val) {
+    if (!val || typeof val !== 'object') return false;
+    const tag = safeToStringTag(val);
+    return tag === '[object ArrayBuffer]' || tag === '[object SharedArrayBuffer]';
+  }
+
+  function isDataViewValue(val) {
+    return Boolean(val && typeof val === 'object' && safeToStringTag(val) === '[object DataView]');
+  }
+
+  function isTypedArrayValue(val) {
+    return Boolean(val && typeof val === 'object' && ArrayBufferIsView(val) && !isDataViewValue(val) && !(BufferCtor && BufferCtor.isBuffer && BufferCtor.isBuffer(val)));
+  }
+
+  function isErrorValue(val) {
+    if (!val || typeof val !== 'object') return false;
+    return val instanceof Error || safeToStringTag(val) === '[object Error]';
+  }
+
+  function isURLValue(val) {
+    return Boolean(val && typeof val === 'object' && ((typeof globalThis.URL === 'function' && val instanceof globalThis.URL) || safeToStringTag(val) === '[object URL]'));
+  }
+
+  function isURLSearchParamsValue(val) {
+    return Boolean(val && typeof val === 'object' && ((typeof globalThis.URLSearchParams === 'function' && val instanceof globalThis.URLSearchParams) || safeToStringTag(val) === '[object URLSearchParams]'));
+  }
+
+  function isHeadersValue(val) {
+    return Boolean(val && typeof val === 'object' && ((typeof globalThis.Headers === 'function' && val instanceof globalThis.Headers) || safeToStringTag(val) === '[object Headers]'));
+  }
+
+  function getBoxedPrimitive(val) {
+    if (!val || typeof val !== 'object') return null;
+    try {
+      const n = NumberPrototypeValueOf.call(val);
+      return { kind: 'Number', value: n };
+    } catch {}
+    try {
+      const b = BooleanPrototypeValueOf.call(val);
+      return { kind: 'Boolean', value: b };
+    } catch {}
+    try {
+      const s = StringPrototypeValueOf.call(val);
+      return { kind: 'String', value: s };
+    } catch {}
+    if (BigIntPrototypeValueOf) {
+      try {
+        const bi = BigIntPrototypeValueOf.call(val);
+        return { kind: 'BigInt', value: bi };
+      } catch {}
+    }
+    try {
+      const sym = SymbolPrototypeValueOf.call(val);
+      return { kind: 'Symbol', value: sym };
+    } catch {}
+    return null;
+  }
+
+  function getConstructorName(val) {
+    try {
+      const proto = ObjectGetPrototypeOf(val);
+      if (proto === null) return null;
+      const ctor = proto.constructor;
+      if (typeof ctor === 'function' && typeof ctor.name === 'string' && ctor.name.length > 0) {
+        return ctor.name;
+      }
+      const tag = val[Symbol.toStringTag];
+      if (typeof tag === 'string' && tag.length > 0) return tag;
+    } catch {}
+    return 'Object';
+  }
+
+  function formatFunctionTag(fn, isBun) {
+    let src = '';
+    try {
+      src = FunctionPrototypeToString.call(fn);
+    } catch {}
+    const trimmed = src.trimStart();
+    if (/^class(?:\s|\{)/.test(trimmed)) {
+      const name = fn.name || '(anonymous)';
+      let superName = '';
+      try {
+        const superCtor = ObjectGetPrototypeOf(fn);
+        if (typeof superCtor === 'function' && superCtor.name) {
+          superName = ` extends ${superCtor.name}`;
+        }
+      } catch {}
+      return `[class ${name}${superName}]`;
+    }
+    const tag = safeToStringTag(fn);
+    let kind = 'Function';
+    if (tag === '[object AsyncGeneratorFunction]') kind = 'AsyncGeneratorFunction';
+    else if (tag === '[object AsyncFunction]') kind = 'AsyncFunction';
+    else if (tag === '[object GeneratorFunction]') kind = 'GeneratorFunction';
+    const name = fn.name;
+    if (name) return `[${kind}: ${name}]`;
+    return isBun ? `[${kind}]` : `[${kind} (anonymous)]`;
+  }
+
+  function formatNumberWithSeparator(numStr) {
+    const neg = numStr.startsWith('-');
+    const body = neg ? numStr.slice(1) : numStr;
+    if (body.includes('e') || body.includes('E') || body === 'NaN' || body === 'Infinity') {
+      return numStr;
+    }
+    const dot = body.indexOf('.');
+    const intPart = dot === -1 ? body : body.slice(0, dot);
+    const fracPart = dot === -1 ? '' : body.slice(dot + 1);
+    const sepInt = intPart.length > 3 ? intPart.replace(/\B(?=(\d{3})+(?!\d))/g, '_') : intPart;
+    let sepFrac = fracPart;
+    if (fracPart.length > 3) {
+      let out = '';
+      for (let i = 0; i < fracPart.length; i++) {
+        if (i > 0 && i % 3 === 0) out += '_';
+        out += fracPart[i];
+      }
+      sepFrac = out;
+    }
+    return (neg ? '-' : '') + sepInt + (dot === -1 ? '' : '.' + sepFrac);
+  }
+
+  function formatNumberPlain(n, numericSeparator) {
+    let s = ObjectIs(n, -0) ? '-0' : StringCtor(n);
+    if (numericSeparator && NumberIsFinite(n)) {
+      s = formatNumberWithSeparator(s);
+    }
+    return s;
+  }
+
+  function formatBigIntPlain(bi, numericSeparator) {
+    let s = bi.toString();
+    if (numericSeparator) s = formatNumberWithSeparator(s);
+    return s + 'n';
+  }
+
+  function escapeStringForUtil(str, quote) {
+    let out = '';
+    for (let i = 0; i < str.length; i++) {
+      const code = str.charCodeAt(i);
+      if (code === 0x5c) out += '\\\\';
+      else if (quote === "'" && code === 0x27) out += "\\'";
+      else if (quote === '"' && code === 0x22) out += '\\"';
+      else if (quote === '`' && code === 0x60) out += '\\`';
+      else if (code === 0x0a) out += '\\n';
+      else if (code === 0x0d) out += '\\r';
+      else if (code === 0x09) out += '\\t';
+      else if (code === 0x08) out += '\\b';
+      else if (code === 0x0c) out += '\\f';
+      else if (code === 0x0b) out += '\\v';
+      else if (code < 0x20 || code === 0x7f) {
+        out += '\\x' + code.toString(16).padStart(2, '0');
+      } else {
+        out += str[i];
+      }
+    }
+    return quote + out + quote;
+  }
+
+  function formatUtilString(str, maxStringLength) {
+    let suffix = '';
+    let body = str;
+    if (typeof maxStringLength === 'number' && maxStringLength >= 0 && body.length > maxStringLength) {
+      const rem = body.length - maxStringLength;
+      body = body.slice(0, maxStringLength);
+      suffix = `... ${rem} more character${rem === 1 ? '' : 's'}`;
+    }
+    let quoted;
+    if (!body.includes("'")) {
+      quoted = escapeStringForUtil(body, "'");
+    } else if (!body.includes('"')) {
+      quoted = escapeStringForUtil(body, '"');
+    } else if (!body.includes('`') && !body.includes('${')) {
+      quoted = escapeStringForUtil(body, '`');
+    } else {
+      quoted = escapeStringForUtil(body, "'");
+    }
+    return quoted + suffix;
+  }
+
+  function formatBunString(str, maxStringLength) {
+    let suffix = '';
+    let body = str;
+    if (typeof maxStringLength === 'number' && maxStringLength >= 0 && body.length > maxStringLength) {
+      const rem = body.length - maxStringLength;
+      body = body.slice(0, maxStringLength);
+      suffix = `... ${rem} more character${rem === 1 ? '' : 's'}`;
+    }
+    let out = '"';
+    for (let i = 0; i < body.length; i++) {
+      const code = body.charCodeAt(i);
+      if (code === 0x5c) out += '\\\\';
+      else if (code === 0x22) out += '\\"';
+      else if (code === 0x0a) out += '\\n';
+      else if (code === 0x0d) out += '\\r';
+      else if (code === 0x09) out += '\\t';
+      else if (code === 0x08) out += '\\b';
+      else if (code === 0x0c) out += '\\f';
+      else if (code < 0x20 || code === 0x7f) {
+        out += '\\u' + code.toString(16).padStart(4, '0');
+      } else {
+        out += body[i];
+      }
+    }
+    out += '"';
+    return out + suffix;
+  }
+
+  function sortKeys(keys, sorted) {
+    if (!sorted) return keys;
+    if (typeof sorted === 'function') return keys.slice().sort(sorted);
+    return keys.slice().sort();
+  }
+
+  function formatErrorFrames(stack, indent) {
+    if (!stack || typeof stack !== 'string') return '';
+    const lines = stack.split('\n');
+    const out = [];
+    for (let i = 0; i < lines.length; i++) {
+      const mapped = errorFormatterHooks.mapFrame ? errorFormatterHooks.mapFrame(lines[i]) : lines[i];
+      out.push(i === 0 ? mapped : indent + mapped);
+    }
+    return out.join('\n');
+  }
+
+  // =========================================================================
+  // 1. Bun ConsoleObject Formatter (`Bun.inspect` + `console.*`)
+  // =========================================================================
+  function bunStylize(text, kind, colors) {
+    if (!colors) return text;
+    switch (kind) {
+      case 'number':
+      case 'bigint':
+      case 'boolean':
+      case 'null':
+        return `\x1b[33m${text}\x1b[0m`;
+      case 'undefined':
+      case 'dim':
+        return `\x1b[2m${text}\x1b[0m`;
+      case 'string':
+        return `\x1b[32m${text}\x1b[0m`;
+      case 'symbol':
+        return `\x1b[34m${text}\x1b[0m`;
+      case 'regexp':
+        return `\x1b[31m${text}\x1b[0m`;
+      case 'date':
+        return `\x1b[35m${text}\x1b[0m`;
+      case 'special':
+        return `\x1b[36m${text}\x1b[0m`;
+      default:
+        return text;
+    }
+  }
+
+  function collectBunPrototypeAccessors(val, ownSet) {
+    const out = [];
+    try {
+      let proto = ObjectGetPrototypeOf(val);
+      while (proto && proto !== ObjectPrototype && proto !== ArrayPrototype && proto !== Function.prototype) {
+        const names = ObjectGetOwnPropertyNames(proto);
+        for (let i = 0; i < names.length; i++) {
+          const k = names[i];
+          if (k === 'constructor' || ownSet.has(k)) continue;
+          const desc = ObjectGetOwnPropertyDescriptor(proto, k);
+          if (desc && (desc.get || desc.set)) {
+            ownSet.add(k);
+            out.push([k, desc]);
+          }
+        }
+        proto = ObjectGetPrototypeOf(proto);
+      }
+    } catch {}
+    return out;
+  }
+
+  function bunInspectInternal(val, opts, depth, seen) {
+    const maxDepth = opts.depth === null ? Infinity : (typeof opts.depth === 'number' ? opts.depth : 2);
+    const colors = Boolean(opts.colors);
+    const sorted = opts.sorted || false;
+    const maxArrayLength = opts.maxArrayLength === null ? Infinity : (typeof opts.maxArrayLength === 'number' ? opts.maxArrayLength : 100);
+    const maxStringLength = opts.maxStringLength === null ? Infinity : (typeof opts.maxStringLength === 'number' ? opts.maxStringLength : 10000);
+    const customInspect = opts.customInspect !== false;
+    const showHidden = Boolean(opts.showHidden);
+    const indentStr = '  '.repeat(depth);
+    const nextIndent = '  '.repeat(depth + 1);
+
+    if (val === undefined) return bunStylize('undefined', 'undefined', colors);
+    if (val === null) return bunStylize('null', 'null', colors);
+    const t = typeof val;
+    if (t === 'boolean') return bunStylize(val ? 'true' : 'false', 'boolean', colors);
+    if (t === 'number') return bunStylize(formatNumberPlain(val, Boolean(opts.numericSeparator)), 'number', colors);
+    if (t === 'bigint') return bunStylize(formatBigIntPlain(val, Boolean(opts.numericSeparator)), 'bigint', colors);
+    if (t === 'symbol') return bunStylize(SymbolPrototypeToString.call(val), 'symbol', colors);
+    if (t === 'string') return bunStylize(formatBunString(val, maxStringLength), 'string', colors);
+    if (t === 'function') return bunStylize(formatFunctionTag(val, true), 'special', colors);
+
+    // Custom inspect symbols
+    if (customInspect) {
+      let fn = null;
+      try {
+        if (typeof val[BUN_CUSTOM_INSPECT] === 'function') fn = val[BUN_CUSTOM_INSPECT];
+        else if (typeof val[CUSTOM_INSPECT] === 'function') fn = val[CUSTOM_INSPECT];
+      } catch {}
+      if (fn) {
+        try {
+          const customOpts = Object.assign({}, opts, {
+            depth: maxDepth === Infinity ? null : maxDepth - depth,
+            stylize(text, styleType) { return bunStylize(StringCtor(text), styleType, colors); },
+          });
+          const res = fn.call(val, maxDepth - depth, customOpts, bunInspect);
+          if (typeof res === 'string') return res;
+          if (res !== val) return bunInspectInternal(res, opts, depth + 1, seen);
+        } catch {}
+      }
+    }
+
+    if (isDateValue(val)) {
+      const ms = DatePrototypeGetTime.call(val);
+      return bunStylize(NumberIsNaN(ms) ? 'Invalid Date' : DatePrototypeToISOString.call(val), 'date', colors);
+    }
+    if (isRegExpValue(val)) {
+      return bunStylize(RegExpPrototypeToString.call(val), 'regexp', colors);
+    }
+
+    // Boxed primitives (matching Bun 1.4.x)
+    const boxed = getBoxedPrimitive(val);
+    if (boxed) {
+      if (boxed.kind === 'Number') return bunStylize(`[Number: ${formatNumberPlain(boxed.value, false)}]`, 'number', colors);
+      if (boxed.kind === 'Boolean') return bunStylize(`[Boolean: ${boxed.value ? 'true' : 'false'}]`, 'boolean', colors);
+      if (boxed.kind === 'String') return bunStylize(formatBunString(boxed.value, maxStringLength), 'string', colors);
+      if (boxed.kind === 'BigInt') return bunStylize(`[BigInt: ${boxed.value}n]`, 'bigint', colors);
+      if (boxed.kind === 'Symbol') return bunStylize(`[Symbol: ${SymbolPrototypeToString.call(boxed.value)}]`, 'symbol', colors);
+    }
+
+    if (isPromiseValue(val)) {
+      return 'Promise { <pending> }';
+    }
+    if (isWeakMapValue(val)) return 'WeakMap {}';
+    if (isWeakSetValue(val)) return 'WeakSet {}';
+
+    if (BufferCtor && BufferCtor.isBuffer && BufferCtor.isBuffer(val)) {
+      const hex = [];
+      const limit = Math.min(val.length, 50);
+      for (let i = 0; i < limit; i++) hex.push(val[i].toString(16).padStart(2, '0'));
+      const more = val.length > 50 ? ` ... ${val.length - 50} more bytes` : '';
+      return hex.length === 0 ? '<Buffer >' : `<Buffer ${hex.join(' ')}${more}>`;
+    }
+
+    if (isArrayBufferValue(val)) {
+      const ctorName = safeToStringTag(val) === '[object SharedArrayBuffer]' ? 'SharedArrayBuffer' : 'ArrayBuffer';
+      const u8 = new Uint8Array(val);
+      return formatBunTypedValues(ctorName, u8, maxArrayLength, indentStr, nextIndent, colors, false);
+    }
+    if (isDataViewValue(val)) {
+      const u8 = new Uint8Array(val.buffer, val.byteOffset, val.byteLength);
+      return formatBunTypedValues('DataView', u8, maxArrayLength, indentStr, nextIndent, colors, false);
+    }
+    if (isTypedArrayValue(val)) {
+      const ctorName = getConstructorName(val) || 'TypedArray';
+      const isBig = ctorName.startsWith('Big');
+      return formatBunTypedValues(ctorName, val, maxArrayLength, indentStr, nextIndent, colors, isBig);
+    }
+
+    if (isErrorValue(val)) {
+      return formatBunError(val, opts, depth, seen, indentStr, nextIndent);
+    }
+
+    if (isURLValue(val)) {
+      return formatURLObject(val, indentStr, nextIndent, colors);
+    }
+
+    if (isURLSearchParamsValue(val)) {
+      const pairs = [];
+      try {
+        for (const [k, v] of val.entries()) {
+          pairs.push(`${nextIndent}${bunStylize(formatBunString(k, maxStringLength), 'string', colors)}: ${bunStylize(formatBunString(v, maxStringLength), 'string', colors)},`);
+        }
+      } catch {}
+      if (pairs.length === 0) return 'URLSearchParams {}';
+      return `URLSearchParams {\n${pairs.join('\n')}\n${indentStr}}`;
+    }
+
+    if (isHeadersValue(val)) {
+      const pairs = [];
+      try {
+        const entries = [];
+        val.forEach((v, k) => entries.push([k, v]));
+        entries.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+        for (let i = 0; i < entries.length; i++) {
+          pairs.push(`${nextIndent}${bunStylize(formatBunString(entries[i][0], maxStringLength), 'string', colors)}: ${bunStylize(formatBunString(entries[i][1], maxStringLength), 'string', colors)},`);
+        }
+      } catch {}
+      if (pairs.length === 0) return 'Headers {}';
+      return `Headers {\n${pairs.join('\n')}\n${indentStr}}`;
+    }
+
+    if (!seen) seen = new Set();
+    if (seen.has(val)) return bunStylize('[Circular]', 'special', colors);
+
+    if (depth > maxDepth) {
+      if (ArrayIsArray(val)) return bunStylize('[Array ...]', 'special', colors);
+      if (isMapValue(val)) return bunStylize('[Map ...]', 'special', colors);
+      if (isSetValue(val)) return bunStylize('[Set ...]', 'special', colors);
+      return bunStylize('[Object ...]', 'special', colors);
+    }
+
+    seen.add(val);
+    try {
+      if (ArrayIsArray(val)) {
+        return formatBunArray(val, opts, depth, seen, indentStr, nextIndent, maxArrayLength, colors);
+      }
+      if (isMapValue(val)) {
+        if (val.size === 0) return 'Map {}';
+        const lines = [];
+        let count = 0;
+        for (const [k, v] of MapPrototypeEntries.call(val)) {
+          if (count >= maxArrayLength) {
+            lines.push(`${nextIndent}... ${val.size - count} more items`);
+            break;
+          }
+          lines.push(`${nextIndent}${bunInspectInternal(k, opts, depth + 1, seen)}: ${bunInspectInternal(v, opts, depth + 1, seen)},`);
+          count++;
+        }
+        return `Map(${val.size}) {\n${lines.join('\n')}\n${indentStr}}`;
+      }
+      if (isSetValue(val)) {
+        if (val.size === 0) return 'Set {}';
+        const lines = [];
+        let count = 0;
+        for (const item of SetPrototypeValues.call(val)) {
+          if (count >= maxArrayLength) {
+            lines.push(`${nextIndent}... ${val.size - count} more items`);
+            break;
+          }
+          lines.push(`${nextIndent}${bunInspectInternal(item, opts, depth + 1, seen)},`);
+          count++;
+        }
+        return `Set(${val.size}) {\n${lines.join('\n')}\n${indentStr}}`;
+      }
+
+      // Plain or class object
+      const proto = ObjectGetPrototypeOf(val);
+      const ctorName = proto === null ? '[Object: null prototype]' : getConstructorName(val);
+      const prefix = ctorName === 'Object' ? '' : `${ctorName} `;
+
+      let ownNames = showHidden ? ObjectGetOwnPropertyNames(val) : Object.keys(val);
+      ownNames = sortKeys(ownNames, sorted);
+      const ownSyms = ObjectGetOwnPropertySymbols(val).filter(sym => {
+        if (showHidden) return true;
+        const d = ObjectGetOwnPropertyDescriptor(val, sym);
+        return Boolean(d && d.enumerable);
+      });
+
+      const seenNames = new Set(ownNames);
+      const protoAccessors = proto !== null && proto !== ObjectPrototype ? collectBunPrototypeAccessors(val, seenNames) : [];
+
+      const lines = [];
+      for (let i = 0; i < ownNames.length; i++) {
+        const k = ownNames[i];
+        const desc = ObjectGetOwnPropertyDescriptor(val, k);
+        const keyStr = isValidIdentifierKey(k) ? k : formatBunString(k, maxStringLength);
+        lines.push(`${nextIndent}${keyStr}: ${formatBunDescriptorValue(val, desc, opts, depth + 1, seen, colors)},`);
+      }
+      for (let i = 0; i < protoAccessors.length; i++) {
+        const [k, desc] = protoAccessors[i];
+        const keyStr = isValidIdentifierKey(k) ? k : formatBunString(k, maxStringLength);
+        lines.push(`${nextIndent}${keyStr}: ${formatBunDescriptorValue(val, desc, opts, depth + 1, seen, colors)},`);
+      }
+      for (let i = 0; i < ownSyms.length; i++) {
+        const sym = ownSyms[i];
+        const desc = ObjectGetOwnPropertyDescriptor(val, sym);
+        const keyStr = `[${SymbolPrototypeToString.call(sym)}]`;
+        lines.push(`${nextIndent}${keyStr}: ${formatBunDescriptorValue(val, desc, opts, depth + 1, seen, colors)},`);
+      }
+
+      if (lines.length === 0) return `${prefix}{}`;
+      if (opts.compact === true) {
+        const inline = lines.map(l => l.trim().replace(/,$/, '')).join(', ');
+        return `${prefix}{ ${inline} }`;
+      }
+      return `${prefix}{\n${lines.join('\n')}\n${indentStr}}`;
+    } finally {
+      seen.delete(val);
+    }
+  }
+
+  function formatBunDescriptorValue(obj, desc, opts, depth, seen, colors) {
+    if (!desc) return bunStylize('undefined', 'undefined', colors);
+    if (desc.get || desc.set) {
+      if (opts.getters && desc.get) {
+        try {
+          const v = desc.get.call(obj);
+          const tag = desc.set ? 'Getter/Setter' : 'Getter';
+          return `[${tag}: ${bunInspectInternal(v, opts, depth, seen)}]`;
+        } catch {}
+      }
+      if (desc.get && desc.set) return bunStylize('[Getter/Setter]', 'special', colors);
+      return bunStylize(desc.get ? '[Getter]' : '[Setter]', 'special', colors);
+    }
+    return bunInspectInternal(desc.value, opts, depth, seen);
+  }
+
+  function formatBunTypedValues(ctorName, arr, maxArrayLength, indentStr, nextIndent, colors, isBig) {
+    const len = arr.length;
+    if (len === 0) return `${ctorName}(0) []`;
+    const limit = Math.min(len, maxArrayLength);
+    const items = [];
+    for (let i = 0; i < limit; i++) {
+      items.push(isBig
+        ? bunStylize(formatBigIntPlain(arr[i], false), 'bigint', colors)
+        : bunStylize(formatNumberPlain(arr[i], false), 'number', colors));
+    }
+    if (len > limit) items.push(`... ${len - limit} more items`);
+    const single = `${ctorName}(${len}) [ ${items.join(', ')} ]`;
+    if (stripAnsi(single).length <= 80) return single;
+    return `${ctorName}(${len}) [\n${nextIndent}${items.join(', ')}\n${indentStr}]`;
+  }
+
+  function formatBunArray(arr, opts, depth, seen, indentStr, nextIndent, maxArrayLength, colors) {
+    const len = arr.length;
+    const extraKeys = Object.keys(arr).filter(k => !isArrayIndex(k));
+    if (len === 0 && extraKeys.length === 0) return '[]';
+
+    const items = [];
+    let hasNestedMultiline = false;
+    let hasNestedCollection = false;
+    let i = 0;
+    let shown = 0;
+    while (i < len && shown < maxArrayLength) {
+      if (!(i in arr)) {
+        let holeCount = 0;
+        while (i < len && !(i in arr)) {
+          holeCount++;
+          i++;
+        }
+        items.push(holeCount === 1 ? 'empty item' : `${holeCount} x empty items`);
+        shown++;
+      } else {
+        const item = arr[i];
+        if (item && typeof item === 'object' && !seen.has(item)) hasNestedCollection = true;
+        const formatted = bunInspectInternal(item, opts, depth + 1, seen);
+        if (formatted.includes('\n')) hasNestedMultiline = true;
+        items.push(formatted);
+        i++;
+        shown++;
+      }
+    }
+    if (i < len) {
+      const rem = len - i;
+      items.push(`... ${rem} more item${rem === 1 ? '' : 's'}`);
+    }
+    for (let j = 0; j < extraKeys.length; j++) {
+      const k = extraKeys[j];
+      const keyStr = isValidIdentifierKey(k) ? k : formatBunString(k, 10000);
+      items.push(`${keyStr}: ${bunInspectInternal(arr[k], opts, depth + 1, seen)}`);
+    }
+
+    const single = `[ ${items.join(', ')} ]`;
+    const singleWidth = stripAnsi(single).length;
+    if (!hasNestedMultiline && !hasNestedCollection && singleWidth <= 60) {
+      return single;
+    }
+    if (!hasNestedMultiline && singleWidth <= 76) {
+      return `[\n${nextIndent}${items.join(', ')}\n${indentStr}]`;
+    }
+    const lines = items.map(it => nextIndent + it.replace(/\n/g, '\n' + nextIndent));
+    return `[\n${lines.join(',\n')}\n${indentStr}]`;
+  }
+
+  function formatBunError(err, opts, depth, seen, indentStr, nextIndent) {
+    const header = err.stack
+      ? formatErrorFrames(err.stack, indentStr)
+      : `${err.name || 'Error'}${err.message ? ': ' + err.message : ''}`;
+    const extraKeys = Object.keys(err).filter(k => k !== 'name' && k !== 'message' && k !== 'stack' && k !== 'cause');
+    const extras = [];
+    for (let i = 0; i < extraKeys.length; i++) {
+      const k = extraKeys[i];
+      const keyStr = isValidIdentifierKey(k) ? k : formatBunString(k, 10000);
+      extras.push(`${nextIndent}${keyStr}: ${bunInspectInternal(err[k], opts, depth + 1, seen)},`);
+    }
+    let out = header;
+    if (extras.length > 0) {
+      out += '\n' + extras.join('\n');
+    }
+    if (ObjectPrototype.hasOwnProperty.call(err, 'cause') && err.cause !== undefined) {
+      out += '\n' + indentStr + 'cause: ' + bunInspectInternal(err.cause, opts, depth + 1, seen);
+    }
+    return out;
+  }
+
+  function formatURLObject(url, indentStr, nextIndent, colors) {
+    const spEntries = [];
+    try {
+      for (const [k, v] of url.searchParams.entries()) {
+        spEntries.push(`${escapeStringForUtil(k, "'")} => ${escapeStringForUtil(v, "'")}`);
+      }
+    } catch {}
+    const spStr = spEntries.length === 0 ? 'URLSearchParams {}' : `URLSearchParams { ${spEntries.join(', ')} }`;
+    const s = v => colors ? `\x1b[32m${escapeStringForUtil(StringCtor(v), "'")}\x1b[39m` : escapeStringForUtil(StringCtor(v), "'");
+    const fields = [
+      `href: ${s(url.href)}`,
+      `origin: ${s(url.origin)}`,
+      `protocol: ${s(url.protocol)}`,
+      `username: ${s(url.username)}`,
+      `password: ${s(url.password)}`,
+      `host: ${s(url.host)}`,
+      `hostname: ${s(url.hostname)}`,
+      `port: ${s(url.port)}`,
+      `pathname: ${s(url.pathname)}`,
+      `search: ${s(url.search)}`,
+      `searchParams: ${spStr}`,
+      `hash: ${s(url.hash)}`,
+    ];
+    return `URL {\n${fields.map(f => nextIndent + f).join(',\n')}\n${indentStr}}`;
+  }
+
+  function bunInspect(value, options) {
+    const opts = options && typeof options === 'object' ? options : {};
+    return bunInspectInternal(value, opts, 0, null);
+  }
+  bunInspect.custom = CUSTOM_INSPECT;
+
+  // =========================================================================
+  // 2. Node / Bun `util.inspect` Formatter (`src/js/internal/util/inspect.js`)
+  // =========================================================================
+  function utilStylize(text, styleType, opts) {
+    if (!opts.colors) return text;
+    const style = utilInspectStyles[styleType];
+    const codes = style && utilInspectColors[style];
+    if (!codes) return text;
+    return `\x1b[${codes[0]}m${text}\x1b[${codes[1]}m`;
+  }
+
+  function utilStylizeRegExp(text, opts) {
+    if (!opts.colors) return text;
+    const lastSlash = text.lastIndexOf('/');
+    if (lastSlash <= 0) return utilStylize(text, 'regexp', opts);
+    const body = text.slice(1, lastSlash);
+    const flags = text.slice(lastSlash + 1);
+    return `\x1b[32m/\x1b[39m\x1b[33m${body}\x1b[39m\x1b[32m/${flags}\x1b[39m`;
+  }
+
+  function findCircularTargets(root, maxDepth) {
+    const visiting = new Set();
+    const circular = new Set();
+    function walk(val, depth) {
+      if (!val || typeof val !== 'object') return;
+      if (visiting.has(val)) {
+        circular.add(val);
+        return;
+      }
+      if (depth > maxDepth) return;
+      if (isDateValue(val) || isRegExpValue(val) || isWeakMapValue(val) || isWeakSetValue(val) || isPromiseValue(val) || isTypedArrayValue(val) || isArrayBufferValue(val) || (BufferCtor && BufferCtor.isBuffer && BufferCtor.isBuffer(val))) {
+        return;
+      }
+      visiting.add(val);
+      try {
+        if (ArrayIsArray(val)) {
+          const limit = Math.min(val.length, 200);
+          for (let i = 0; i < limit; i++) {
+            if (i in val) walk(val[i], depth + 1);
+          }
+        } else if (isMapValue(val)) {
+          let c = 0;
+          for (const [k, v] of MapPrototypeEntries.call(val)) {
+            if (c++ >= 200) break;
+            walk(k, depth + 1);
+            walk(v, depth + 1);
+          }
+        } else if (isSetValue(val)) {
+          let c = 0;
+          for (const item of SetPrototypeValues.call(val)) {
+            if (c++ >= 200) break;
+            walk(item, depth + 1);
+          }
+        } else {
+          const keys = ObjectGetOwnPropertyNames(val);
+          for (let i = 0; i < keys.length; i++) {
+            const d = ObjectGetOwnPropertyDescriptor(val, keys[i]);
+            if (d && !d.get && !d.set) walk(d.value, depth + 1);
+          }
+        }
+      } catch {}
+      visiting.delete(val);
+    }
+    walk(root, 0);
+    return circular;
+  }
+
+  function utilInspectInternal(val, opts, depth, seen, circSet, circIds) {
+    const maxDepth = opts.depth === null ? Infinity : (typeof opts.depth === 'number' ? opts.depth : utilDefaultOptions.depth);
+    const breakLength = typeof opts.breakLength === 'number' ? opts.breakLength : utilDefaultOptions.breakLength;
+    const compact = opts.compact !== undefined ? opts.compact : utilDefaultOptions.compact;
+    const maxArrayLength = opts.maxArrayLength === null ? Infinity : (typeof opts.maxArrayLength === 'number' ? opts.maxArrayLength : utilDefaultOptions.maxArrayLength);
+    const maxStringLength = opts.maxStringLength === null ? Infinity : (typeof opts.maxStringLength === 'number' ? opts.maxStringLength : utilDefaultOptions.maxStringLength);
+    const showHidden = Boolean(opts.showHidden);
+    const sorted = opts.sorted || false;
+    const customInspect = opts.customInspect !== false;
+    const numericSeparator = Boolean(opts.numericSeparator);
+    const indentStr = '  '.repeat(depth);
+    const nextIndent = '  '.repeat(depth + 1);
+
+    if (val === undefined) return utilStylize('undefined', 'undefined', opts);
+    if (val === null) return utilStylize('null', 'null', opts);
+    const t = typeof val;
+    if (t === 'boolean') return utilStylize(val ? 'true' : 'false', 'boolean', opts);
+    if (t === 'number') return utilStylize(formatNumberPlain(val, numericSeparator), 'number', opts);
+    if (t === 'bigint') return utilStylize(formatBigIntPlain(val, numericSeparator), 'bigint', opts);
+    if (t === 'symbol') return utilStylize(SymbolPrototypeToString.call(val), 'symbol', opts);
+    if (t === 'string') return utilStylize(formatUtilString(val, maxStringLength), 'string', opts);
+    if (t === 'function') return utilStylize(formatFunctionTag(val, false), 'special', opts);
+
+    if (customInspect) {
+      let fn = null;
+      try {
+        if (typeof val[CUSTOM_INSPECT] === 'function') fn = val[CUSTOM_INSPECT];
+      } catch {}
+      if (fn) {
+        try {
+          const customOpts = Object.assign({}, utilDefaultOptions, opts, {
+            depth: maxDepth === Infinity ? null : maxDepth - depth,
+            stylize(text, styleType) { return utilStylize(StringCtor(text), styleType, opts); },
+          });
+          const res = fn.call(val, maxDepth - depth, customOpts, utilInspect);
+          if (typeof res === 'string') return res;
+          if (res !== val) return utilInspectInternal(res, opts, depth + 1, seen, circSet, circIds);
+        } catch {}
+      }
+    }
+
+    if (isDateValue(val)) {
+      const ms = DatePrototypeGetTime.call(val);
+      return utilStylize(NumberIsNaN(ms) ? 'Invalid Date' : DatePrototypeToISOString.call(val), 'date', opts);
+    }
+    if (isRegExpValue(val)) {
+      return utilStylizeRegExp(RegExpPrototypeToString.call(val), opts);
+    }
+
+    const boxed = getBoxedPrimitive(val);
+    if (boxed) {
+      if (boxed.kind === 'Number') return utilStylize(`[Number: ${formatNumberPlain(boxed.value, numericSeparator)}]`, 'number', opts);
+      if (boxed.kind === 'Boolean') return utilStylize(`[Boolean: ${boxed.value ? 'true' : 'false'}]`, 'boolean', opts);
+      if (boxed.kind === 'String') return utilStylize(`[String: ${formatUtilString(boxed.value, maxStringLength)}]`, 'string', opts);
+      if (boxed.kind === 'BigInt') return utilStylize(`[BigInt: ${formatBigIntPlain(boxed.value, numericSeparator)}]`, 'bigint', opts);
+      if (boxed.kind === 'Symbol') return utilStylize(`[Symbol: ${SymbolPrototypeToString.call(boxed.value)}]`, 'symbol', opts);
+    }
+
+    if (isPromiseValue(val)) return 'Promise { <pending> }';
+    if (isWeakMapValue(val)) return 'WeakMap { <items unknown> }';
+    if (isWeakSetValue(val)) return 'WeakSet { <items unknown> }';
+
+    if (BufferCtor && BufferCtor.isBuffer && BufferCtor.isBuffer(val)) {
+      const hex = [];
+      const limit = Math.min(val.length, 50);
+      for (let i = 0; i < limit; i++) hex.push(val[i].toString(16).padStart(2, '0'));
+      const more = val.length > 50 ? ` ... ${val.length - 50} more bytes` : '';
+      return hex.length === 0 ? '<Buffer >' : `<Buffer ${hex.join(' ')}${more}>`;
+    }
+
+    if (isArrayBufferValue(val)) {
+      const ctorName = safeToStringTag(val) === '[object SharedArrayBuffer]' ? 'SharedArrayBuffer' : 'ArrayBuffer';
+      const u8 = new Uint8Array(val);
+      const limit = Math.min(u8.length, 50);
+      const hex = [];
+      for (let i = 0; i < limit; i++) hex.push(u8[i].toString(16).padStart(2, '0'));
+      const more = u8.length > 50 ? ` ... ${u8.length - 50} more bytes` : '';
+      const bytesStr = hex.length === 0 ? '' : `${hex.join(' ')}${more}`;
+      return `${ctorName} { [Uint8Contents]: <${bytesStr}>, [byteLength]: ${u8.byteLength} }`;
+    }
+
+    if (isDataViewValue(val)) {
+      const bufStr = utilInspectInternal(val.buffer, opts, depth + 1, seen, circSet, circIds);
+      return `DataView {\n${nextIndent}[byteLength]: ${val.byteLength},\n${nextIndent}[byteOffset]: ${val.byteOffset},\n${nextIndent}[buffer]: ${bufStr}\n${indentStr}}`;
+    }
+
+    if (isTypedArrayValue(val)) {
+      const ctorName = getConstructorName(val) || 'TypedArray';
+      const isBig = ctorName.startsWith('Big');
+      const len = val.length;
+      if (len === 0) return `${ctorName}(0) []`;
+      const limit = Math.min(len, maxArrayLength);
+      const items = [];
+      for (let i = 0; i < limit; i++) {
+        items.push(isBig
+          ? utilStylize(formatBigIntPlain(val[i], numericSeparator), 'bigint', opts)
+          : utilStylize(formatNumberPlain(val[i], numericSeparator), 'number', opts));
+      }
+      if (len > limit) items.push(`... ${len - limit} more items`);
+      const single = `${ctorName}(${len}) [ ${items.join(', ')} ]`;
+      if (stripAnsi(single).length <= breakLength) return single;
+      return `${ctorName}(${len}) [\n${nextIndent}${items.join(', ')}\n${indentStr}]`;
+    }
+
+    if (isErrorValue(val)) {
+      return formatUtilError(val, opts, depth, seen, circSet, circIds, indentStr, nextIndent);
+    }
+
+    if (isURLValue(val)) {
+      return formatURLObject(val, indentStr, nextIndent, Boolean(opts.colors));
+    }
+
+    if (isURLSearchParamsValue(val)) {
+      const items = [];
+      try {
+        for (const [k, v] of val.entries()) {
+          items.push(`${utilStylize(formatUtilString(k, maxStringLength), 'string', opts)} => ${utilStylize(formatUtilString(v, maxStringLength), 'string', opts)}`);
+        }
+      } catch {}
+      if (items.length === 0) return 'URLSearchParams {}';
+      const single = `URLSearchParams { ${items.join(', ')} }`;
+      if (stripAnsi(single).length <= breakLength) return single;
+      return `URLSearchParams {\n${nextIndent}${items.join(',\n' + nextIndent)}\n${indentStr}}`;
+    }
+
+    if (isHeadersValue(val)) {
+      return 'Headers {}';
+    }
+
+    if (seen.has(val)) {
+      const id = circIds.get(val);
+      return utilStylize(id !== undefined ? `[Circular *${id}]` : '[Circular]', 'special', opts);
+    }
+
+    if (depth > maxDepth) {
+      if (ArrayIsArray(val)) return utilStylize('[Array]', 'special', opts);
+      if (isMapValue(val)) return utilStylize('[Map]', 'special', opts);
+      if (isSetValue(val)) return utilStylize('[Set]', 'special', opts);
+      const cn = getConstructorName(val) || 'Object';
+      return utilStylize(`[${cn}]`, 'special', opts);
+    }
+
+    let refPrefix = '';
+    if (circSet.has(val) && !circIds.has(val)) {
+      const id = circIds.size + 1;
+      circIds.set(val, id);
+      refPrefix = utilStylize(`<ref *${id}>`, 'special', opts) + ' ';
+    }
+
+    seen.add(val);
+    try {
+      if (ArrayIsArray(val)) {
+        return refPrefix + formatUtilArray(val, opts, depth, seen, circSet, circIds, indentStr, nextIndent, breakLength, compact, maxArrayLength);
+      }
+      if (isMapValue(val)) {
+        if (val.size === 0) return `${refPrefix}Map(0) {}`;
+        const items = [];
+        let count = 0;
+        for (const [k, v] of MapPrototypeEntries.call(val)) {
+          if (count >= maxArrayLength) {
+            items.push(`... ${val.size - count} more items`);
+            break;
+          }
+          items.push(`${utilInspectInternal(k, opts, depth + 1, seen, circSet, circIds)} => ${utilInspectInternal(v, opts, depth + 1, seen, circSet, circIds)}`);
+          count++;
+        }
+        const single = `${refPrefix}Map(${val.size}) { ${items.join(', ')} }`;
+        if (!single.includes('\n') && stripAnsi(single).length <= breakLength) return single;
+        return `${refPrefix}Map(${val.size}) {\n${items.map(it => nextIndent + it.replace(/\n/g, '\n' + nextIndent)).join(',\n')}\n${indentStr}}`;
+      }
+      if (isSetValue(val)) {
+        if (val.size === 0) return `${refPrefix}Set(0) {}`;
+        const items = [];
+        let count = 0;
+        for (const item of SetPrototypeValues.call(val)) {
+          if (count >= maxArrayLength) {
+            items.push(`... ${val.size - count} more items`);
+            break;
+          }
+          items.push(utilInspectInternal(item, opts, depth + 1, seen, circSet, circIds));
+          count++;
+        }
+        const single = `${refPrefix}Set(${val.size}) { ${items.join(', ')} }`;
+        if (!single.includes('\n') && stripAnsi(single).length <= breakLength) return single;
+        return `${refPrefix}Set(${val.size}) {\n${items.map(it => nextIndent + it.replace(/\n/g, '\n' + nextIndent)).join(',\n')}\n${indentStr}}`;
+      }
+
+      // Plain or class object
+      const proto = ObjectGetPrototypeOf(val);
+      const ctorName = proto === null ? '[Object: null prototype]' : getConstructorName(val);
+      const prefix = ctorName === 'Object' ? '' : `${ctorName} `;
+
+      let ownNames = showHidden ? ObjectGetOwnPropertyNames(val) : Object.keys(val);
+      ownNames = sortKeys(ownNames, sorted);
+      const ownSyms = ObjectGetOwnPropertySymbols(val).filter(sym => {
+        if (showHidden) return true;
+        const d = ObjectGetOwnPropertyDescriptor(val, sym);
+        return Boolean(d && d.enumerable);
+      });
+
+      const pairs = [];
+      for (let i = 0; i < ownNames.length; i++) {
+        const k = ownNames[i];
+        const desc = ObjectGetOwnPropertyDescriptor(val, k);
+        const keyBase = isValidIdentifierKey(k) ? k : formatUtilString(k, maxStringLength);
+        const keyStr = desc && !desc.enumerable ? `[${keyBase}]` : keyBase;
+        pairs.push(`${keyStr}: ${formatUtilDescriptorValue(val, desc, opts, depth + 1, seen, circSet, circIds)}`);
+      }
+      for (let i = 0; i < ownSyms.length; i++) {
+        const sym = ownSyms[i];
+        const desc = ObjectGetOwnPropertyDescriptor(val, sym);
+        const symStr = utilStylize(SymbolPrototypeToString.call(sym), 'symbol', opts);
+        const keyStr = desc && !desc.enumerable ? `[${symStr}]` : symStr;
+        pairs.push(`${keyStr}: ${formatUtilDescriptorValue(val, desc, opts, depth + 1, seen, circSet, circIds)}`);
+      }
+
+      if (pairs.length === 0) return `${refPrefix}${prefix}{}`;
+      const hasMulti = pairs.some(p => p.includes('\n'));
+      const single = `${refPrefix}${prefix}{ ${pairs.join(', ')} }`;
+      const compactLimit = typeof compact === 'number' ? compact : (compact === true ? Infinity : 0);
+      if (!hasMulti && compact !== false && pairs.length <= compactLimit && stripAnsi(single).length <= breakLength) {
+        return single;
+      }
+      const lines = pairs.map(p => nextIndent + p.replace(/\n/g, '\n' + nextIndent));
+      return `${refPrefix}${prefix}{\n${lines.join(',\n')}\n${indentStr}}`;
+    } finally {
+      seen.delete(val);
+    }
+  }
+
+  function formatUtilDescriptorValue(obj, desc, opts, depth, seen, circSet, circIds) {
+    if (!desc) return utilStylize('undefined', 'undefined', opts);
+    if (desc.get || desc.set) {
+      const wantGet = opts.getters === true || (opts.getters === 'get' && !desc.set) || (opts.getters === 'set' && Boolean(desc.set));
+      if (wantGet && desc.get) {
+        try {
+          const v = desc.get.call(obj);
+          const tag = desc.set ? 'Getter/Setter' : 'Getter';
+          return `[${tag}: ${utilInspectInternal(v, opts, depth, seen, circSet, circIds)}]`;
+        } catch {}
+      }
+      if (desc.get && desc.set) return utilStylize('[Getter/Setter]', 'special', opts);
+      return utilStylize(desc.get ? '[Getter]' : '[Setter]', 'special', opts);
+    }
+    return utilInspectInternal(desc.value, opts, depth, seen, circSet, circIds);
+  }
+
+  function formatUtilArray(arr, opts, depth, seen, circSet, circIds, indentStr, nextIndent, breakLength, compact, maxArrayLength) {
+    const len = arr.length;
+    const extraKeys = Object.keys(arr).filter(k => !isArrayIndex(k));
+    if (len === 0 && extraKeys.length === 0) return '[]';
+
+    const items = [];
+    let allSimplePrimitives = extraKeys.length === 0;
+    let hasMultiline = false;
+    let i = 0;
+    let shown = 0;
+    while (i < len && shown < maxArrayLength) {
+      if (!(i in arr)) {
+        allSimplePrimitives = false;
+        let holeCount = 0;
+        while (i < len && !(i in arr)) {
+          holeCount++;
+          i++;
+        }
+        items.push(utilStylize(holeCount === 1 ? '<1 empty item>' : `<${holeCount} empty items>`, 'undefined', opts));
+        shown++;
+      } else {
+        const el = arr[i];
+        if (el !== null && (typeof el === 'object' || typeof el === 'function')) allSimplePrimitives = false;
+        const formatted = utilInspectInternal(el, opts, depth + 1, seen, circSet, circIds);
+        if (formatted.includes('\n')) hasMultiline = true;
+        items.push(formatted);
+        i++;
+        shown++;
+      }
+    }
+    if (i < len) {
+      allSimplePrimitives = false;
+      const rem = len - i;
+      items.push(`... ${rem} more item${rem === 1 ? '' : 's'}`);
+    }
+    for (let j = 0; j < extraKeys.length; j++) {
+      const k = extraKeys[j];
+      const keyStr = isValidIdentifierKey(k) ? k : formatUtilString(k, 10000);
+      items.push(`${keyStr}: ${utilInspectInternal(arr[k], opts, depth + 1, seen, circSet, circIds)}`);
+    }
+
+    const single = `[ ${items.join(', ')} ]`;
+    const singleLen = stripAnsi(single).length;
+    const shouldGroup = allSimplePrimitives && compact !== false && items.length > 6 && (singleLen > breakLength || singleLen > 60);
+    if (!hasMultiline && compact !== false && !shouldGroup && singleLen <= breakLength) {
+      return single;
+    }
+
+    // Grouped compact array formatting for primitive arrays (matches Node/Bun util.inspect)
+    if (shouldGroup) {
+      const maxItemWidth = Math.max(...items.map(x => stripAnsi(x).length));
+      const padWidth = Math.max(maxItemWidth, 2);
+      const colWidth = padWidth + 2;
+      const avail = Math.max(10, breakLength - nextIndent.length);
+      const perLine = Math.max(1, Math.min(7, Math.floor((avail + 1) / colWidth)));
+      if (perLine > 1) {
+        const rows = [];
+        for (let r = 0; r < items.length; r += perLine) {
+          const chunk = items.slice(r, r + perLine);
+          const padded = chunk.map(item => {
+            const w = stripAnsi(item).length;
+            return ' '.repeat(Math.max(0, padWidth - w)) + item;
+          });
+          const isLastRow = r + perLine >= items.length;
+          rows.push(nextIndent + padded.join(', ') + (isLastRow ? '' : ','));
+        }
+        return `[\n${rows.join('\n')}\n${indentStr}]`;
+      }
+    }
+
+    const lines = items.map(it => nextIndent + it.replace(/\n/g, '\n' + nextIndent));
+    return `[\n${lines.join(',\n')}\n${indentStr}]`;
+  }
+
+  function formatUtilError(err, opts, depth, seen, circSet, circIds, indentStr, nextIndent) {
+    const header = err.stack
+      ? formatErrorFrames(err.stack, indentStr)
+      : `${err.name || 'Error'}${err.message ? ': ' + err.message : ''}`;
+    const props = [];
+    const ownKeys = Object.keys(err);
+    for (let i = 0; i < ownKeys.length; i++) {
+      const k = ownKeys[i];
+      if (k === 'name' || k === 'message' || k === 'stack' || k === 'cause') continue;
+      const keyStr = isValidIdentifierKey(k) ? k : formatUtilString(k, 10000);
+      props.push(`${nextIndent}${keyStr}: ${utilInspectInternal(err[k], opts, depth + 1, seen, circSet, circIds)}`);
+    }
+    if (ObjectPrototype.hasOwnProperty.call(err, 'cause') && err.cause !== undefined) {
+      const causeStr = utilInspectInternal(err.cause, opts, depth + 1, seen, circSet, circIds);
+      props.push(`${nextIndent}[cause]: ${causeStr.replace(/\n/g, '\n' + nextIndent)}`);
+    }
+    if (props.length === 0) return header;
+    return `${header} {\n${props.join(',\n')}\n${indentStr}}`;
+  }
+
+  function utilInspect(value, options) {
+    let opts = utilDefaultOptions;
+    if (options && typeof options === 'object') {
+      opts = Object.assign({}, utilDefaultOptions, options);
+    } else if (typeof options === 'boolean') {
+      // Legacy util.inspect(obj, showHidden, depth, colors)
+      opts = Object.assign({}, utilDefaultOptions, {
+        showHidden: options,
+        depth: arguments.length > 2 && arguments[2] !== undefined ? arguments[2] : utilDefaultOptions.depth,
+        colors: arguments.length > 3 ? Boolean(arguments[3]) : utilDefaultOptions.colors,
+      });
+    }
+    const maxDepth = opts.depth === null ? Infinity : (typeof opts.depth === 'number' ? opts.depth : utilDefaultOptions.depth);
+    const circSet = findCircularTargets(value, maxDepth);
+    return utilInspectInternal(value, opts, 0, new Set(), circSet, new Map());
+  }
+  utilInspect.custom = CUSTOM_INSPECT;
+  utilInspect.defaultOptions = utilDefaultOptions;
+  utilInspect.styles = utilInspectStyles;
+  utilInspect.colors = utilInspectColors;
+
+  // =========================================================================
+  // 3. Console & util.format formatting (Bun ConsoleObject + Node util.format)
+  // =========================================================================
+  function formatSpecifierNumeric(code, v) {
+    if (typeof v === 'symbol') return 'NaN';
+    if (typeof v === 'bigint') {
+      if (code === 'f') return StringCtor(NumberCtor(v));
+      return v.toString() + 'n';
+    }
+    const n = code === 'd' ? NumberCtor(v) : code === 'i' ? ParseInt(v, 10) : ParseFloat(v);
+    return ObjectIs(n, -0) ? '-0' : StringCtor(n);
+  }
+
+  function formatSpecifierString(v, inspectorFn, opts) {
+    if (v === null) return 'null';
+    if (v === undefined) return 'undefined';
+    const t = typeof v;
+    if (t === 'string') return v;
+    if (t === 'bigint') return v.toString() + 'n';
+    if (t === 'number') return ObjectIs(v, -0) ? '-0' : StringCtor(v);
+    if (t === 'boolean') return v ? 'true' : 'false';
+    if (t === 'symbol') return SymbolPrototypeToString.call(v);
+    return inspectorFn(v, opts);
+  }
+
+  function formatJsonArg(v) {
+    try {
+      const s = JsonStringify(v);
+      return s === undefined ? 'undefined' : s;
+    } catch (err) {
+      if (err instanceof TypeError && /circular|cyclic/i.test(StringCtor(err.message))) {
+        return '[Circular]';
+      }
+      throw err;
+    }
+  }
+
+  function formatWithInspector(inspectorFn, opts, args, handleCssSpecifier) {
+    if (args.length === 0) return '';
+    const first = args[0];
+    if (typeof first !== 'string') {
+      const parts = [];
+      for (let i = 0; i < args.length; i++) {
+        const v = args[i];
+        parts.push(typeof v === 'string' ? v : inspectorFn(v, opts));
+      }
+      return parts.join(' ');
+    }
+    if (args.length === 1) return first;
+    let out = '';
+    let next = 1;
+    for (let i = 0; i < first.length; i++) {
+      if (first[i] !== '%' || i + 1 === first.length) {
+        out += first[i];
+        continue;
+      }
+      const code = first[i + 1];
+      if (code === '%') {
+        out += '%';
+        i++;
+        continue;
+      }
+      if (next >= args.length) {
+        out += '%';
+        continue;
+      }
+      if (code === 's') {
+        out += formatSpecifierString(args[next++], inspectorFn, opts);
+        i++;
+        continue;
+      }
+      if (code === 'd' || code === 'i' || code === 'f') {
+        out += formatSpecifierNumeric(code, args[next++]);
+        i++;
+        continue;
+      }
+      if (code === 'j') {
+        out += formatJsonArg(args[next++]);
+        i++;
+        continue;
+      }
+      if (code === 'o' || code === 'O') {
+        const oOpts = code === 'o'
+          ? Object.assign({}, opts, { showHidden: true, showProxy: true })
+          : opts;
+        out += inspectorFn(args[next++], oOpts);
+        i++;
+        continue;
+      }
+      if (handleCssSpecifier && code === 'c') {
+        next++;
+        i++;
+        continue;
+      }
+      out += '%';
+    }
+    while (next < args.length) {
+      const v = args[next++];
+      out += ' ' + (typeof v === 'string' ? v : inspectorFn(v, opts));
+    }
+    return out;
+  }
+
+  function formatConsoleArgs(args, opts) {
+    return formatWithInspector(bunInspect, opts || {}, args, true);
+  }
+
+  function formatUtilWithOptions(inspectOptions, ...args) {
+    return formatWithInspector(utilInspect, inspectOptions || {}, args, false);
+  }
+
+  function formatUtil(...args) {
+    return formatWithInspector(utilInspect, {}, args, false);
+  }
+
+  // =========================================================================
+  // 4. Global `console` Installation (Bun ConsoleObject parity)
+  // =========================================================================
+  function installGlobalConsole(consoleObj, rawStdoutWrite, rawStderrWrite) {
+    if (!consoleObj || typeof rawStdoutWrite !== 'function' || typeof rawStderrWrite !== 'function') {
+      return;
+    }
+    const timersMap = new Map();
+    const countsMap = new Map();
+    let groupIndent = 0;
+
+    function prefixLine(text) {
+      if (groupIndent <= 0) return text;
+      const pad = '  '.repeat(groupIndent);
+      return pad + text.replace(/\n/g, '\n' + pad);
+    }
+
+    function writeStdout(...args) {
+      rawStdoutWrite(prefixLine(formatConsoleArgs(args)));
+    }
+    function writeStderr(...args) {
+      rawStderrWrite(prefixLine(formatConsoleArgs(args)));
+    }
+
+    const methods = {
+      log(...args) { writeStdout(...args); },
+      info(...args) { writeStdout(...args); },
+      debug(...args) { writeStdout(...args); },
+      warn(...args) { writeStderr(...args); },
+      error(...args) { writeStderr(...args); },
+      dir(obj, opts) { rawStdoutWrite(prefixLine(bunInspect(obj, opts || {}))); },
+      dirxml(...args) { writeStdout(...args); },
+      trace(...args) {
+        const msg = args.length ? formatConsoleArgs(args) : '';
+        const err = new Error(msg);
+        err.name = 'Trace';
+        const stack = err.stack ? formatErrorFrames(err.stack, '') : `Trace${msg ? ': ' + msg : ''}`;
+        rawStderrWrite(prefixLine(stack));
+      },
+      group(...args) {
+        if (args.length > 0) writeStdout(...args);
+        groupIndent++;
+      },
+      groupCollapsed(...args) {
+        if (args.length > 0) writeStdout(...args);
+        groupIndent++;
+      },
+      groupEnd() {
+        if (groupIndent > 0) groupIndent--;
+      },
+      count(label = 'default') {
+        const key = StringCtor(label);
+        const next = (countsMap.get(key) || 0) + 1;
+        countsMap.set(key, next);
+        rawStdoutWrite(prefixLine(`${key}: ${next}`));
+      },
+      countReset(label = 'default') {
+        countsMap.delete(StringCtor(label));
+      },
+      time(label = 'default') {
+        timersMap.set(StringCtor(label), Date.now());
+      },
+      timeLog(label = 'default', ...args) {
+        const key = StringCtor(label);
+        const start = timersMap.get(key);
+        if (start !== undefined) {
+          const suffix = args.length ? ' ' + formatConsoleArgs(args) : '';
+          rawStdoutWrite(prefixLine(`${key}: ${Date.now() - start}ms${suffix}`));
+        }
+      },
+      timeEnd(label = 'default') {
+        const key = StringCtor(label);
+        const start = timersMap.get(key);
+        if (start !== undefined) {
+          timersMap.delete(key);
+          rawStdoutWrite(prefixLine(`${key}: ${Date.now() - start}ms`));
+        }
+      },
+      table(data, properties) {
+        if (typeof globalThis.Bun === 'object' && globalThis.Bun && globalThis.Bun.inspect && typeof globalThis.Bun.inspect.table === 'function') {
+          const rendered = globalThis.Bun.inspect.table(data, properties);
+          if (rendered) {
+            rawStdoutWrite(rendered.endsWith('\n') ? rendered.slice(0, -1) : rendered);
+            return;
+          }
+        }
+        writeStdout(data);
+      },
+      clear() {},
+    };
+
+    // Preserve Node/Bun console.assert semantics:
+    // - non-constructible zero-arity function named `assert`
+    // - bound to original `consoleObj`, honoring replaced `consoleObj.warn`
+    // - does not access `consoleObj.warn` or format arguments when condition is truthy
+    // - uses captured intrinsics so poisoned globals do not break assertions
+    const defaultWarn = methods.warn;
+    methods.assert = {
+      assert(...values) {
+        if (values[0]) return;
+        const messages = ReflectApply(ArraySlice, values, [1]);
+        if (typeof messages[0] === 'string') messages[0] = 'Assertion failed: ' + messages[0];
+        else ReflectApply(ArrayUnshift, messages, ['Assertion failed']);
+        const warn = consoleObj.warn;
+        if (warn !== defaultWarn) {
+          ReflectApply(warn, consoleObj, messages);
+          return;
+        }
+        rawStderrWrite(prefixLine(formatConsoleArgs(messages)));
+      },
+    }.assert;
+
+    for (const [k, fn] of Object.entries(methods)) {
+      Object.defineProperty(consoleObj, k, {
+        value: fn,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    }
+  }
+
+  return {
+    bunInspect,
+    utilInspect,
+    formatConsoleArgs,
+    formatUtil,
+    formatUtilWithOptions,
+    installGlobalConsole,
+    errorFormatterHooks,
+  };
+};

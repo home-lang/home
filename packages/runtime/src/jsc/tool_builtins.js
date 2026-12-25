@@ -1938,10 +1938,21 @@
   const bunApi = { write, spawn: spawnFactory(nativeChild, timers), markdown: markdownApi, Glob: globFactory(nativeGlob), YAML: { parse: Home.parseYAML }, file: fileFactory(fsOperation, bufferApi.Buffer) };
   Object.defineProperty(bunApi, 'env', { value: process.env, enumerable: true });
   Object.defineProperty(bunApi, 'argv', { value: process.argv, writable: true, enumerable: true, configurable: false });
+  const inspectFactory = globalThis.__home_tool_inspect_factory;
+  delete globalThis.__home_tool_inspect_factory;
+  const inspectMod = typeof inspectFactory === 'function'
+    ? inspectFactory({ Buffer: bufferApi.Buffer, nativeIsPromise, nativeIsProxy })
+    : null;
+  if (inspectMod && globalThis.console) {
+    const rawStdout = globalThis.console.log;
+    const rawStderr = globalThis.console.error;
+    inspectMod.installGlobalConsole(globalThis.console, rawStdout, rawStderr);
+  }
   const nodeExtrasFactory = globalThis.__home_tool_node_extras_factory;
   delete globalThis.__home_tool_node_extras_factory;
   const nodeExtras = nodeExtrasFactory({
     Buffer: bufferApi.Buffer,
+    inspectMod,
     assert,
     strict,
     AssertionError,
@@ -1972,6 +1983,7 @@
   bunExtrasFactory({
     bunApi,
     Buffer: bufferApi.Buffer,
+    inspectMod,
     cryptoApi,
     zlibApi,
     urlApi,

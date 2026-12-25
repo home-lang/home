@@ -962,6 +962,7 @@ pub fn build(b: *std.Build) void {
             "packages/runtime/src/jsc/tool_vm.js",
             "packages/runtime/src/jsc/tool_function_mocks.js",
             "packages/runtime/src/jsc/tool_parse_args.js",
+            "packages/runtime/src/jsc/tool_inspect.js",
             "packages/runtime/src/jsc/tool_node_extras.js",
             "packages/runtime/src/jsc/tool_bun_extras.js",
             "packages/runtime/src/jsc/tool_bun_test.js",
