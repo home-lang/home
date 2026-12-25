@@ -150,6 +150,8 @@ pub const Arm64SsaBackend = struct {
         }
         var coff_relocs: std.ArrayListUnmanaged(coff.CoffReloc) = .empty;
         defer coff_relocs.deinit(self.allocator);
+        var elf_relocs: std.ArrayListUnmanaged(elf.ElfWriter.ElfReloc) = .empty;
+        defer elf_relocs.deinit(self.allocator);
 
         for (self.pending_calls.items) |pc| {
             if (self.fn_offsets.get(pc.symbol)) |target_pos| {
@@ -160,6 +162,12 @@ pub const Arm64SsaBackend = struct {
                 try macho_relocs.append(self.allocator, .{
                     .code_offset = @intCast(pc.pos),
                     .symbol = m_sym,
+                });
+                try elf_relocs.append(self.allocator, .{
+                    .offset = @intCast(pc.pos),
+                    .symbol = pc.symbol,
+                    .r_type = 283, // R_AARCH64_CALL26
+                    .addend = 0,
                 });
                 try coff_relocs.append(self.allocator, .{
                     .offset = @intCast(pc.pos),
@@ -189,7 +197,7 @@ pub const Arm64SsaBackend = struct {
                 writer.symbols = self.symbols.items;
                 writer.source_file = base_name;
                 writer.comp_dir = ".";
-                try writer.writeObject(out_path);
+                try writer.writeObjectWithRelocs(out_path, elf_relocs.items);
             },
             .coff => {
                 var csyms = try self.allocator.alloc(coff.CoffSymbol, self.symbols.items.len);

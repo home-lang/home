@@ -201,8 +201,22 @@ pub const ElfWriter = struct {
         try file.setPermissions(io_val, Io.File.Permissions.fromMode(0o755));
     }
 
+    /// External call/reference relocation for ELF64 relocatable `.o` files (`.rela.text`).
+    pub const ElfReloc = struct {
+        offset: u64,
+        symbol: []const u8,
+        /// e.g. `R_AARCH64_CALL26` (283) on aarch64, `R_X86_64_PLT32` (4) on x86_64.
+        r_type: u32,
+        addend: i64 = 0,
+    };
+
     /// Write a relocatable ELF64 object file (`ET_REL`) linkable with `cc` / `ld`.
     pub fn writeObject(self: *ElfWriter, path: []const u8) !void {
+        return self.writeObjectWithRelocs(path, &.{});
+    }
+
+    /// Write a relocatable ELF64 object file (`ET_REL`) with `.rela.text` external relocations.
+    pub fn writeObjectWithRelocs(self: *ElfWriter, path: []const u8, relocs: []const ElfReloc) !void {
         const io_val = self.io orelse return error.FileSystemAccessDenied;
         const min_inst_len: u8 = if (self.target_arch == .aarch64) 4 else 1;
 
@@ -224,8 +238,9 @@ pub const ElfWriter = struct {
 
         var symtab = std.ArrayList(u8).empty;
         defer symtab.deinit(self.allocator);
-        try symtab.appendNTimes(self.allocator, 0, 24); // STN_UNDEF
+        try symtab.appendNTimes(self.allocator, 0, 24); // index 0 = STN_UNDEF
 
+        // Defined local/global function symbols in `.text` (section index 1).
         for (self.symbols) |sym| {
             const name_off: u32 = @intCast(strtab.items.len);
             try strtab.appendSlice(self.allocator, sym.name);
@@ -233,7 +248,39 @@ pub const ElfWriter = struct {
             try appendElf64Sym(&symtab, self.allocator, name_off, (1 << 4) | 2, 1, sym.code_offset, sym.code_size);
         }
 
-        const shstrtab = "\x00.text\x00.data\x00.debug_line\x00.debug_abbrev\x00.debug_info\x00.symtab\x00.strtab\x00.shstrtab\x00";
+        // Deduplicate external undefined symbols referenced by `relocs` (STB_GLOBAL, SHN_UNDEF=0).
+        var ext_sym_indices = std.StringHashMap(u32).init(self.allocator);
+        defer ext_sym_indices.deinit();
+        var next_sym_idx: u32 = @intCast(1 + self.symbols.len);
+        for (relocs) |r| {
+            if (!ext_sym_indices.contains(r.symbol)) {
+                const name_off: u32 = @intCast(strtab.items.len);
+                try strtab.appendSlice(self.allocator, r.symbol);
+                try strtab.append(self.allocator, 0);
+                try appendElf64Sym(&symtab, self.allocator, name_off, (1 << 4) | 0, 0, 0, 0);
+                try ext_sym_indices.put(r.symbol, next_sym_idx);
+                next_sym_idx += 1;
+            }
+        }
+
+        // Build `.rela.text` entries (24 bytes each: r_offset: u64, r_info: u64, r_addend: i64).
+        var rela_text = std.ArrayList(u8).empty;
+        defer rela_text.deinit(self.allocator);
+        for (relocs) |r| {
+            const sym_idx = ext_sym_indices.get(r.symbol) orelse continue;
+            const r_info: u64 = (@as(u64, sym_idx) << 32) | @as(u64, r.r_type);
+            var entry: [24]u8 = undefined;
+            std.mem.writeInt(u64, entry[0..8], r.offset, .little);
+            std.mem.writeInt(u64, entry[8..16], r_info, .little);
+            std.mem.writeInt(i64, entry[16..24], r.addend, .little);
+            try rela_text.appendSlice(self.allocator, &entry);
+        }
+
+        const has_rela = rela_text.items.len > 0;
+        const shstrtab = if (has_rela)
+            "\x00.text\x00.data\x00.debug_line\x00.debug_abbrev\x00.debug_info\x00.symtab\x00.strtab\x00.shstrtab\x00.rela.text\x00"
+        else
+            "\x00.text\x00.data\x00.debug_line\x00.debug_abbrev\x00.debug_info\x00.symtab\x00.strtab\x00.shstrtab\x00";
 
         const text_off: u64 = 64;
         const data_off: u64 = std.mem.alignForward(u64, text_off + self.code.len, 8);
@@ -243,11 +290,13 @@ pub const ElfWriter = struct {
         const symtab_off: u64 = std.mem.alignForward(u64, dbg_info_off + dwarf_secs.debug_info.len, 8);
         const strtab_off: u64 = symtab_off + symtab.items.len;
         const shstrtab_off: u64 = strtab_off + strtab.items.len;
-        const shdr_off: u64 = std.mem.alignForward(u64, shstrtab_off + shstrtab.len, 8);
+        const rela_off: u64 = std.mem.alignForward(u64, shstrtab_off + shstrtab.len, 8);
+        const shdr_off: u64 = std.mem.alignForward(u64, rela_off + rela_text.items.len, 8);
 
         const file = try Io.Dir.cwd().createFile(io_val, path, .{});
         defer file.close(io_val);
 
+        const shnum: u16 = if (has_rela) 10 else 9;
         var ehdr: [64]u8 = @splat(0);
         ehdr[0] = 0x7F;
         ehdr[1] = 'E';
@@ -262,7 +311,7 @@ pub const ElfWriter = struct {
         std.mem.writeInt(u64, ehdr[40..48], shdr_off, .little);
         std.mem.writeInt(u16, ehdr[52..54], 64, .little);
         std.mem.writeInt(u16, ehdr[58..60], 64, .little);
-        std.mem.writeInt(u16, ehdr[60..62], 9, .little);
+        std.mem.writeInt(u16, ehdr[60..62], shnum, .little);
         std.mem.writeInt(u16, ehdr[62..64], 8, .little);
         try file.writePositionalAll(io_val, &ehdr, 0);
 
@@ -274,8 +323,10 @@ pub const ElfWriter = struct {
         try file.writePositionalAll(io_val, symtab.items, symtab_off);
         try file.writePositionalAll(io_val, strtab.items, strtab_off);
         try file.writePositionalAll(io_val, shstrtab, shstrtab_off);
+        if (has_rela) try file.writePositionalAll(io_val, rela_text.items, rela_off);
 
-        const shdrs = [9][64]u8{
+        const SHT_RELA: u32 = 4;
+        const shdrs = [10][64]u8{
             makeShdr(0, SHT_NULL, 0, 0, 0, 0, 0, 0, 0, 0),
             makeShdr(1, SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, 0, text_off, self.code.len, 0, 0, 16, 0),
             makeShdr(7, SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, 0, data_off, self.data.len, 0, 0, 8, 0),
@@ -285,9 +336,10 @@ pub const ElfWriter = struct {
             makeShdr(51, SHT_SYMTAB, 0, 0, symtab_off, symtab.items.len, 7, 1, 8, 24),
             makeShdr(59, SHT_STRTAB, 0, 0, strtab_off, strtab.items.len, 0, 0, 1, 0),
             makeShdr(67, SHT_STRTAB, 0, 0, shstrtab_off, shstrtab.len, 0, 0, 1, 0),
+            makeShdr(77, SHT_RELA, 0, 0, rela_off, rela_text.items.len, 6, 1, 8, 24),
         };
         var pos = shdr_off;
-        for (&shdrs) |*sh| {
+        for (shdrs[0..shnum]) |*sh| {
             try file.writePositionalAll(io_val, sh, pos);
             pos += 64;
         }

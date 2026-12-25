@@ -1481,15 +1481,25 @@ pub const HirAotCompiler = struct {
         // Patch internal BL calls and record external C relocations (`__ext__malloc`, etc.).
         var obj_relocs = std.ArrayList(macho.MachOWriter.ObjectReloc).empty;
         defer obj_relocs.deinit(self.allocator);
+        var elf_relocs = std.ArrayList(elf.ElfWriter.ElfReloc).empty;
+        defer elf_relocs.deinit(self.allocator);
         for (self.pending_calls.items) |pc| {
             if (self.functions.get(pc.callee)) |target_pos| {
                 try self.assembler.patchBl(pc.pos, target_pos);
             } else if (std.mem.startsWith(u8, pc.callee, "__ext_")) {
                 // On macOS Mach-O, C symbols carry one leading underscore (`_malloc`, `_free`).
+                // On Linux ELF64, C symbols carry NO leading underscore (`malloc`, `free`).
                 const ext_sym = pc.callee["__ext_".len..];
                 try obj_relocs.append(self.allocator, .{
                     .code_offset = @intCast(pc.pos),
                     .symbol = ext_sym,
+                });
+                const elf_sym = if (ext_sym.len > 0 and ext_sym[0] == '_') ext_sym[1..] else ext_sym;
+                try elf_relocs.append(self.allocator, .{
+                    .offset = @intCast(pc.pos),
+                    .symbol = elf_sym,
+                    .r_type = 283, // R_AARCH64_CALL26
+                    .addend = 0,
                 });
             } else {
                 return error.UndefinedFunction;
@@ -1515,7 +1525,7 @@ pub const HirAotCompiler = struct {
                 writer.symbols = self.func_symbols.items;
                 writer.source_file = src_name;
                 writer.comp_dir = ".";
-                writer.writeObject(out_obj_path) catch return error.FileSystemAccessDenied;
+                writer.writeObjectWithRelocs(out_obj_path, elf_relocs.items) catch return error.FileSystemAccessDenied;
             },
         }
         return emitted_count;

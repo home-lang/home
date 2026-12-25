@@ -168,6 +168,8 @@ pub const X64SsaBackend = struct {
         }
         var coff_relocs: std.ArrayListUnmanaged(coff.CoffReloc) = .empty;
         defer coff_relocs.deinit(self.allocator);
+        var elf_relocs: std.ArrayListUnmanaged(elf.ElfWriter.ElfReloc) = .empty;
+        defer elf_relocs.deinit(self.allocator);
 
         for (self.pending_calls.items) |pc| {
             if (self.fn_offsets.get(pc.symbol)) |target_off| {
@@ -179,6 +181,12 @@ pub const X64SsaBackend = struct {
                 try macho_relocs.append(self.allocator, .{
                     .code_offset = @intCast(pc.rel32_pos),
                     .symbol = m_sym,
+                });
+                try elf_relocs.append(self.allocator, .{
+                    .offset = @intCast(pc.rel32_pos),
+                    .symbol = pc.symbol,
+                    .r_type = 4, // R_X86_64_PLT32
+                    .addend = -4,
                 });
                 try coff_relocs.append(self.allocator, .{
                     .offset = @intCast(pc.rel32_pos),
@@ -198,7 +206,7 @@ pub const X64SsaBackend = struct {
                 writer.symbols = self.symbols.items;
                 writer.source_file = base_name;
                 writer.comp_dir = ".";
-                try writer.writeObject(out_path);
+                try writer.writeObjectWithRelocs(out_path, elf_relocs.items);
             },
             .macho => {
                 var writer = macho.MachOWriter.init(self.allocator, code, &.{});
@@ -1767,5 +1775,13 @@ test "X64SsaBackend lowers SSA IR to Linux ELF64, macOS Mach-O, and Win64 COFF o
         defer res.deinit(testing.allocator);
         try testing.expectEqual(@as(usize, 2), res.func_count);
         try testing.expect(res.code_bytes > 100);
+        if (case.fmt == .elf) {
+            const elf_bytes = try Io.Dir.cwd().readFileAlloc(io, case.path, testing.allocator, std.Io.Limit.limited(256 * 1024));
+            defer testing.allocator.free(elf_bytes);
+            // ELF64 ET_REL with external calls MUST have 10 sections (including `.rela.text`) and undefined runtime symbols!
+            try testing.expectEqual(@as(u16, 10), std.mem.readInt(u16, elf_bytes[60..62], .little));
+            try testing.expect(std.mem.indexOf(u8, elf_bytes, ".rela.text") != null);
+            try testing.expect(std.mem.indexOf(u8, elf_bytes, "__home_rt_str_from_lit") != null);
+        }
     }
 }
