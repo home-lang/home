@@ -81,16 +81,7 @@ jobs:
           git config user.name "Chris Breuer"
           git config user.email "chrisbreuer93@gmail.com"
           git add docs/compatibility-status.json docs/docs/COMPATIBILITY_STATUS.md docs/docs/PARITY-NODE.md
-          PCT=$(python3 -c '
-          import json
-          d = json.load(open("docs/compatibility-status.json"))
-          s = d.get("suites", {})
-          p = sum(s.get(k, {}).get("passed", 0) for k in ("node_parallel", "node_sequential", "bun_node"))
-          sk = sum(s.get(k, {}).get("skipped", 0) for k in ("node_parallel", "node_sequential", "bun_node"))
-          t = sum(s.get(k, {}).get("total", 0) for k in ("node_parallel", "node_sequential", "bun_node"))
-          r = t - sk
-          print(f"{(100.0 * p / r):.1f}% runnable ({p}/{r}), {(100.0 * p / t):.1f}% total" if r and t else "updated")
-          ')
+          PCT=$(python3 -c 'import json; d=json.load(open("docs/compatibility-status.json")).get("suites",{}); p=sum(d.get(k,{}).get("passed",0) for k in ("node_parallel","node_sequential","bun_node")); sk=sum(d.get(k,{}).get("skipped",0) for k in ("node_parallel","node_sequential","bun_node")); t=sum(d.get(k,{}).get("total",0) for k in ("node_parallel","node_sequential","bun_node")); r=t-sk; print(f"{100.0*p/r:.1f}% runnable ({p}/{r}), {100.0*p/t:.1f}% total" if r and t else "updated")')
           HOME_SKIP_COMPAT_HOOK=1 git commit -m "docs(compat): update Node.js compatibility status (${PCT})"
           git pull --rebase origin main
           HOME_SKIP_CI_LIVENESS=1 git push origin main
