@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import * as crypto from 'node:crypto';
 import * as dc from 'node:diagnostics_channel';
 import * as events from 'node:events';
 import * as moduleApi from 'node:module';
@@ -219,5 +220,39 @@ describe('Node.js compatibility wave 3', () => {
     const stripped = moduleApi.stripTypeScriptTypes('const x: number = 42;');
     expect(stripped).toContain('42');
     expect(stripped).not.toContain(': number');
+  });
+
+  test('node:crypto supports getCipherInfo, checkPrime/generatePrime, and DiffieHellman', async () => {
+    const gcm = crypto.getCipherInfo('aes-256-gcm');
+    expect(gcm?.mode).toBe('gcm');
+    expect(gcm?.keyLength).toBe(32);
+    expect(gcm?.ivLength).toBe(12);
+    expect(crypto.getCipherInfo(419)?.name).toBe('aes-128-cbc');
+    expect(crypto.getCipherInfo('aes-256-gcm', { keyLength: 16 })).toBeUndefined();
+    expect(crypto.getCipherInfo('unknown-cipher-xyz')).toBeUndefined();
+
+    expect(crypto.checkPrimeSync(104729n)).toBe(true);
+    expect(crypto.checkPrimeSync(104730n)).toBe(false);
+    expect(crypto.checkPrimeSync(Buffer.from([17]))).toBe(true);
+
+    const p = crypto.generatePrimeSync(32, { bigint: true });
+    expect(typeof p).toBe('bigint');
+    expect(crypto.checkPrimeSync(p)).toBe(true);
+
+    const asyncOk = await new Promise<boolean>((resolve, reject) => {
+      crypto.checkPrime(p, (err, result) => (err ? reject(err) : resolve(result)));
+    });
+    expect(asyncOk).toBe(true);
+
+    const dh1 = crypto.getDiffieHellman('modp1');
+    const dh2 = crypto.getDiffieHellman('modp1');
+    dh1.generateKeys();
+    dh2.generateKeys();
+    const s1 = dh1.computeSecret(dh2.getPublicKey());
+    const s2 = dh2.computeSecret(dh1.getPublicKey());
+    expect(s1.equals(s2)).toBe(true);
+
+    expect(crypto.getFips()).toBe(0);
+    expect(typeof crypto.secureHeapUsed().total).toBe('number');
   });
 });

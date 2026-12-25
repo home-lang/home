@@ -5513,6 +5513,375 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     };
   }
 
+  // ---- crypto.getCipherInfo, checkPrime/generatePrime, DiffieHellman/DiffieHellmanGroup, FIPS/secureHeapUsed ----
+  if (typeof cryptoApi.getCipherInfo !== 'function') {
+    const CIPHER_INFO_LIST = [
+      { aliases: ['aes-128-cbc', 'aes128'], name: 'aes-128-cbc', nid: 419, mode: 'cbc', keyLength: 16, blockSize: 16, ivLength: 16 },
+      { aliases: ['aes-192-cbc', 'aes192'], name: 'aes-192-cbc', nid: 423, mode: 'cbc', keyLength: 24, blockSize: 16, ivLength: 16 },
+      { aliases: ['aes-256-cbc', 'aes256'], name: 'aes-256-cbc', nid: 427, mode: 'cbc', keyLength: 32, blockSize: 16, ivLength: 16 },
+      { aliases: ['aes-128-ecb'], name: 'aes-128-ecb', nid: 418, mode: 'ecb', keyLength: 16, blockSize: 16, ivLength: undefined },
+      { aliases: ['aes-192-ecb'], name: 'aes-192-ecb', nid: 422, mode: 'ecb', keyLength: 24, blockSize: 16, ivLength: undefined },
+      { aliases: ['aes-256-ecb'], name: 'aes-256-ecb', nid: 426, mode: 'ecb', keyLength: 32, blockSize: 16, ivLength: undefined },
+      { aliases: ['aes-128-ctr'], name: 'aes-128-ctr', nid: 904, mode: 'ctr', keyLength: 16, blockSize: 1, ivLength: 16 },
+      { aliases: ['aes-192-ctr'], name: 'aes-192-ctr', nid: 905, mode: 'ctr', keyLength: 24, blockSize: 1, ivLength: 16 },
+      { aliases: ['aes-256-ctr'], name: 'aes-256-ctr', nid: 906, mode: 'ctr', keyLength: 32, blockSize: 1, ivLength: 16 },
+      { aliases: ['aes-128-gcm', 'id-aes128-gcm'], name: 'id-aes128-gcm', nid: 895, mode: 'gcm', keyLength: 16, blockSize: 1, ivLength: 12 },
+      { aliases: ['aes-192-gcm', 'id-aes192-gcm'], name: 'id-aes192-gcm', nid: 898, mode: 'gcm', keyLength: 24, blockSize: 1, ivLength: 12 },
+      { aliases: ['aes-256-gcm', 'id-aes256-gcm'], name: 'id-aes256-gcm', nid: 901, mode: 'gcm', keyLength: 32, blockSize: 1, ivLength: 12 },
+      { aliases: ['aes-128-ccm', 'id-aes128-ccm'], name: 'id-aes128-ccm', nid: 896, mode: 'ccm', keyLength: 16, blockSize: 1, ivLength: 12 },
+      { aliases: ['aes-192-ccm', 'id-aes192-ccm'], name: 'id-aes192-ccm', nid: 899, mode: 'ccm', keyLength: 24, blockSize: 1, ivLength: 12 },
+      { aliases: ['aes-256-ccm', 'id-aes256-ccm'], name: 'id-aes256-ccm', nid: 902, mode: 'ccm', keyLength: 32, blockSize: 1, ivLength: 12 },
+      { aliases: ['aes-128-ocb'], name: 'aes-128-ocb', nid: 958, mode: 'ocb', keyLength: 16, blockSize: 16, ivLength: 12 },
+      { aliases: ['aes-192-ocb'], name: 'aes-192-ocb', nid: 959, mode: 'ocb', keyLength: 24, blockSize: 16, ivLength: 12 },
+      { aliases: ['aes-256-ocb'], name: 'aes-256-ocb', nid: 960, mode: 'ocb', keyLength: 32, blockSize: 16, ivLength: 12 },
+      { aliases: ['aes-128-cfb'], name: 'aes-128-cfb', nid: 421, mode: 'cfb', keyLength: 16, blockSize: 1, ivLength: 16 },
+      { aliases: ['aes-192-cfb'], name: 'aes-192-cfb', nid: 425, mode: 'cfb', keyLength: 24, blockSize: 1, ivLength: 16 },
+      { aliases: ['aes-256-cfb'], name: 'aes-256-cfb', nid: 429, mode: 'cfb', keyLength: 32, blockSize: 1, ivLength: 16 },
+      { aliases: ['aes-128-ofb'], name: 'aes-128-ofb', nid: 420, mode: 'ofb', keyLength: 16, blockSize: 1, ivLength: 16 },
+      { aliases: ['aes-192-ofb'], name: 'aes-192-ofb', nid: 424, mode: 'ofb', keyLength: 24, blockSize: 1, ivLength: 16 },
+      { aliases: ['aes-256-ofb'], name: 'aes-256-ofb', nid: 428, mode: 'ofb', keyLength: 32, blockSize: 1, ivLength: 16 },
+      { aliases: ['aes-128-xts'], name: 'aes-128-xts', nid: 913, mode: 'xts', keyLength: 32, blockSize: 1, ivLength: 16 },
+      { aliases: ['aes-256-xts'], name: 'aes-256-xts', nid: 914, mode: 'xts', keyLength: 64, blockSize: 1, ivLength: 16 },
+      { aliases: ['chacha20-poly1305'], name: 'chacha20-poly1305', nid: 1018, mode: 'stream', keyLength: 32, blockSize: undefined, ivLength: 12 },
+      { aliases: ['chacha20'], name: 'chacha20', nid: 1019, mode: 'stream', keyLength: 32, blockSize: 1, ivLength: 16 },
+      { aliases: ['des-ede3-cbc', 'des3'], name: 'des-ede3-cbc', nid: 44, mode: 'cbc', keyLength: 24, blockSize: 8, ivLength: 8 },
+    ];
+    const cipherByName = new Map();
+    const cipherByNid = new Map();
+    for (const entry of CIPHER_INFO_LIST) {
+      cipherByNid.set(entry.nid, entry);
+      for (const a of entry.aliases) cipherByName.set(a, entry);
+    }
+    cryptoApi.getCipherInfo = function getCipherInfo(nameOrNid, options) {
+      if (typeof nameOrNid !== 'string' && typeof nameOrNid !== 'number') {
+        argError('ERR_INVALID_ARG_TYPE', 'The "nameOrNid" argument must be of type string or number.');
+      }
+      if (options !== undefined && (typeof options !== 'object' || options === null)) {
+        argError('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.');
+      }
+      const entry = typeof nameOrNid === 'number'
+        ? cipherByNid.get(nameOrNid)
+        : cipherByName.get(nameOrNid.toLowerCase());
+      if (!entry) return undefined;
+      if (options) {
+        if (options.keyLength !== undefined && options.keyLength !== entry.keyLength) return undefined;
+        if (options.ivLength !== undefined) {
+          if (entry.mode === 'gcm' || entry.mode === 'ocb') {
+            if (options.ivLength < 1) return undefined;
+          } else if (entry.mode === 'ccm') {
+            if (options.ivLength < 7 || options.ivLength > 13) return undefined;
+          } else if (options.ivLength !== entry.ivLength) {
+            return undefined;
+          }
+        }
+      }
+      const res = Object.create(null);
+      res.mode = entry.mode;
+      res.name = entry.name;
+      res.nid = entry.nid;
+      res.keyLength = entry.keyLength;
+      if (entry.blockSize !== undefined) res.blockSize = entry.blockSize;
+      if (entry.ivLength !== undefined) res.ivLength = entry.ivLength;
+      return res;
+    };
+  }
+
+  // Modular exponentiation & primality helpers (shared by checkPrime/generatePrime/DiffieHellman)
+  function modPowBig(base, exp, mod) {
+    if (mod === 1n) return 0n;
+    let result = 1n;
+    let b = ((base % mod) + mod) % mod;
+    let e = exp;
+    while (e > 0n) {
+      if ((e & 1n) === 1n) result = (result * b) % mod;
+      e >>= 1n;
+      b = (b * b) % mod;
+    }
+    return result;
+  }
+
+  function bytesToBigInt(buf) {
+    let val = 0n;
+    for (let i = 0; i < buf.length; i++) val = (val << 8n) | BigInt(buf[i]);
+    return val;
+  }
+
+  function bigIntToBuffer(val, byteLen) {
+    let hex = val.toString(16);
+    if (hex.length % 2 === 1) hex = '0' + hex;
+    let buf = Buffer.from(hex, 'hex');
+    if (byteLen !== undefined && buf.length < byteLen) {
+      const padded = Buffer.alloc(byteLen);
+      buf.copy(padded, byteLen - buf.length);
+      buf = padded;
+    }
+    return buf;
+  }
+
+  const SMALL_PRIMES = [
+    2n, 3n, 5n, 7n, 11n, 13n, 17n, 19n, 23n, 29n, 31n, 37n, 41n, 43n, 47n, 53n,
+    59n, 61n, 67n, 71n, 73n, 79n, 83n, 89n, 97n, 101n, 103n, 107n, 109n, 113n,
+    127n, 131n, 137n, 139n, 149n, 151n, 157n, 163n, 167n, 173n, 179n, 181n, 191n,
+    193n, 197n, 199n, 211n, 223n, 227n, 229n, 233n, 239n, 241n, 251n,
+  ];
+
+  function isProbablePrime(n, checks = 16) {
+    if (n < 2n) return false;
+    for (let i = 0; i < SMALL_PRIMES.length; i++) {
+      const p = SMALL_PRIMES[i];
+      if (n === p) return true;
+      if (n % p === 0n) return false;
+    }
+    let d = n - 1n;
+    let s = 0;
+    while ((d & 1n) === 0n) { d >>= 1n; s++; }
+    const bitLen = n.toString(2).length;
+    const byteLen = Math.ceil(bitLen / 8);
+    const rounds = Math.max(8, checks | 0);
+    const fixedBases = [2n, 3n, 5n, 7n, 11n, 13n, 17n, 19n, 23n, 29n, 31n, 37n];
+    for (let r = 0; r < rounds; r++) {
+      let a;
+      if (r < fixedBases.length && fixedBases[r] < n - 1n) {
+        a = fixedBases[r];
+      } else {
+        const rand = bytesToBigInt(cryptoApi.randomBytes(byteLen));
+        a = 2n + (rand % (n - 3n));
+      }
+      let x = modPowBig(a, d, n);
+      if (x === 1n || x === n - 1n) continue;
+      let composite = true;
+      for (let j = 1; j < s; j++) {
+        x = (x * x) % n;
+        if (x === n - 1n) { composite = false; break; }
+      }
+      if (composite) return false;
+    }
+    return true;
+  }
+
+  function parseCandidateBigInt(candidate) {
+    if (typeof candidate === 'bigint') {
+      if (candidate < 0n) argError('ERR_OUT_OF_RANGE', 'The value of "candidate" is out of range. It must be >= 0.', true);
+      return candidate;
+    }
+    if (candidate instanceof ArrayBuffer) return bytesToBigInt(new Uint8Array(candidate));
+    if (ArrayBuffer.isView(candidate)) return bytesToBigInt(new Uint8Array(candidate.buffer, candidate.byteOffset, candidate.byteLength));
+    argError('ERR_INVALID_ARG_TYPE', 'The "candidate" argument must be of type bigint or an instance of ArrayBuffer, Buffer, TypedArray, or DataView.');
+  }
+
+  if (typeof cryptoApi.checkPrimeSync !== 'function') {
+    cryptoApi.checkPrimeSync = function checkPrimeSync(candidate, options) {
+      const n = parseCandidateBigInt(candidate);
+      let checks = 16;
+      if (options !== undefined) {
+        if (typeof options !== 'object' || options === null) argError('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.');
+        if (options.checks !== undefined) {
+          if (typeof options.checks !== 'number' || !Number.isInteger(options.checks) || options.checks < 0) {
+            argError('ERR_OUT_OF_RANGE', 'The value of "options.checks" is out of range.', true);
+          }
+          checks = options.checks || 16;
+        }
+      }
+      return isProbablePrime(n, checks);
+    };
+  }
+  if (typeof cryptoApi.checkPrime !== 'function') {
+    cryptoApi.checkPrime = function checkPrime(candidate, optionsOrCb, maybeCb) {
+      const cb = typeof optionsOrCb === 'function' ? optionsOrCb : maybeCb;
+      const opts = typeof optionsOrCb === 'function' ? undefined : optionsOrCb;
+      if (typeof cb !== 'function') argError('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.');
+      queueMicrotask(() => {
+        try { cb(null, cryptoApi.checkPrimeSync(candidate, opts)); }
+        catch (err) { cb(err); }
+      });
+    };
+  }
+
+  if (typeof cryptoApi.generatePrimeSync !== 'function') {
+    cryptoApi.generatePrimeSync = function generatePrimeSync(size, options) {
+      if (typeof size !== 'number') argError('ERR_INVALID_ARG_TYPE', 'The "size" argument must be of type number.');
+      if (!Number.isInteger(size) || size < 2 || size > 4096) {
+        argError('ERR_OUT_OF_RANGE', 'The value of "size" is out of range.', true);
+      }
+      const opts = options && typeof options === 'object' ? options : {};
+      const safe = Boolean(opts.safe);
+      const wantBigInt = Boolean(opts.bigint);
+      const add = opts.add !== undefined ? parseCandidateBigInt(opts.add) : null;
+      const rem = opts.rem !== undefined ? parseCandidateBigInt(opts.rem) : null;
+      const byteLen = Math.ceil(size / 8);
+      const topBit = 1n << BigInt(size - 1);
+      const mask = (1n << BigInt(size)) - 1n;
+      for (let attempt = 0; attempt < 200000; attempt++) {
+        const raw = bytesToBigInt(cryptoApi.randomBytes(byteLen)) & mask;
+        let cand = raw | topBit | 1n;
+        if (safe) cand |= 2n; // safe primes > 5 are 3 mod 4
+        if (add !== null && add > 0n) {
+          const targetRem = rem !== null ? (rem % add) : 1n;
+          const diff = (targetRem - (cand % add) + add) % add;
+          cand += diff;
+          if ((cand & 1n) === 0n) cand += add;
+          if (cand > mask) continue;
+        }
+        if (isProbablePrime(cand, 16)) {
+          if (!safe || isProbablePrime((cand - 1n) >> 1n, 16)) {
+            if (wantBigInt) return cand;
+            const buf = bigIntToBuffer(cand, byteLen);
+            return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+          }
+        }
+      }
+      throw new Error('Failed to generate prime');
+    };
+  }
+  if (typeof cryptoApi.generatePrime !== 'function') {
+    cryptoApi.generatePrime = function generatePrime(size, optionsOrCb, maybeCb) {
+      const cb = typeof optionsOrCb === 'function' ? optionsOrCb : maybeCb;
+      const opts = typeof optionsOrCb === 'function' ? undefined : optionsOrCb;
+      if (typeof cb !== 'function') argError('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.');
+      queueMicrotask(() => {
+        try { cb(null, cryptoApi.generatePrimeSync(size, opts)); }
+        catch (err) { cb(err); }
+      });
+    };
+  }
+
+  if (typeof cryptoApi.DiffieHellman !== 'function') {
+    const MODP_GROUPS = {
+      modp1: 'FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020BBEA63B139B22514A08798E3404DDEF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245E485B576625E7EC6F44C42E9A63A3620FFFFFFFFFFFFFFFF',
+      modp2: 'FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020BBEA63B139B22514A08798E3404DDEF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7EDEE386BFB5A899FA5AE9F24117C4B1FE649286651ECE65381FFFFFFFFFFFFFFFF',
+      modp5: 'FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020BBEA63B139B22514A08798E3404DDEF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7EDEE386BFB5A899FA5AE9F24117C4B1FE649286651ECE45B3DC2007CB8A163BF0598DA48361C55D39A69163FA8FD24CF5F83655D23DCA3AD961C62F356208552BB9ED529077096966D670C354E4ABC9804F1746C08CA237327FFFFFFFFFFFFFFFF',
+      modp14: 'FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020BBEA63B139B22514A08798E3404DDEF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7EDEE386BFB5A899FA5AE9F24117C4B1FE649286651ECE45B3DC2007CB8A163BF0598DA48361C55D39A69163FA8FD24CF5F83655D23DCA3AD961C62F356208552BB9ED529077096966D670C354E4ABC9804F1746C08CA18217C32905E462E36CE3BE39E772C180E86039B2783A2EC07A28FB5C55DF06F4C52C9DE2BCBF6955817183995497CEA956AE515D2261898FA051015728E5A8AACAA68FFFFFFFFFFFFFFFF',
+    };
+    const toDhBuf = (val, enc) => {
+      if (Buffer.isBuffer(val)) return val;
+      if (typeof val === 'string') return Buffer.from(val, enc || 'utf8');
+      if (ArrayBuffer.isView(val)) return Buffer.from(val.buffer, val.byteOffset, val.byteLength);
+      if (val instanceof ArrayBuffer) return Buffer.from(val);
+      argError('ERR_INVALID_ARG_TYPE', 'Expected string, Buffer, TypedArray, or DataView.');
+    };
+    const fmtDhOut = (buf, enc) => (enc ? buf.toString(enc) : Buffer.from(buf));
+
+    class DiffieHellman {
+      constructor(sizeOrKey, keyEncoding, generator, genEncoding) {
+        if (typeof sizeOrKey === 'number') {
+          this._prime = cryptoApi.generatePrimeSync(sizeOrKey, { bigint: true });
+          this._primeBuf = bigIntToBuffer(this._prime, Math.ceil(sizeOrKey / 8));
+          const genVal = typeof keyEncoding === 'number' ? BigInt(keyEncoding) : (keyEncoding !== undefined ? bytesToBigInt(toDhBuf(keyEncoding, generator)) : 2n);
+          this._gen = genVal;
+          this._genBuf = bigIntToBuffer(genVal);
+        } else {
+          this._primeBuf = toDhBuf(sizeOrKey, typeof keyEncoding === 'string' ? keyEncoding : undefined);
+          this._prime = bytesToBigInt(this._primeBuf);
+          let genArg = typeof keyEncoding === 'string' ? generator : keyEncoding;
+          let genEnc = typeof keyEncoding === 'string' ? genEncoding : generator;
+          if (genArg === undefined) {
+            this._gen = 2n;
+            this._genBuf = Buffer.from([2]);
+          } else if (typeof genArg === 'number') {
+            this._gen = BigInt(genArg);
+            this._genBuf = bigIntToBuffer(this._gen);
+          } else {
+            this._genBuf = toDhBuf(genArg, typeof genEnc === 'string' ? genEnc : undefined);
+            this._gen = bytesToBigInt(this._genBuf);
+          }
+        }
+        this._priv = null;
+        this._privBuf = null;
+        this._pub = null;
+        this._pubBuf = null;
+        this.verifyError = 0;
+      }
+      generateKeys(encoding) {
+        const len = Math.max(1, this._primeBuf.length);
+        const privBytes = cryptoApi.randomBytes(len);
+        let priv = bytesToBigInt(privBytes) % (this._prime - 2n);
+        if (priv < 2n) priv = 2n;
+        this._priv = priv;
+        this._privBuf = bigIntToBuffer(priv, len);
+        this._pub = modPowBig(this._gen, priv, this._prime);
+        this._pubBuf = bigIntToBuffer(this._pub, len);
+        return fmtDhOut(this._pubBuf, encoding);
+      }
+      computeSecret(otherPublicKey, inputEncoding, outputEncoding) {
+        if (this._priv === null) throw new Error('Private key is not set');
+        const otherBuf = toDhBuf(otherPublicKey, inputEncoding);
+        const otherPub = bytesToBigInt(otherBuf);
+        if (otherPub <= 1n || otherPub >= this._prime - 1n) {
+          throw Object.assign(new Error('Supplied key is too small or too large'), { code: 'ERR_CRYPTO_INVALID_KEYLEN' });
+        }
+        const secret = modPowBig(otherPub, this._priv, this._prime);
+        const outBuf = bigIntToBuffer(secret, this._primeBuf.length);
+        return fmtDhOut(outBuf, outputEncoding);
+      }
+      getPrime(encoding) { return fmtDhOut(this._primeBuf, encoding); }
+      getGenerator(encoding) { return fmtDhOut(this._genBuf, encoding); }
+      getPublicKey(encoding) {
+        if (!this._pubBuf) throw new Error('No public key - did you forget to generate one?');
+        return fmtDhOut(this._pubBuf, encoding);
+      }
+      getPrivateKey(encoding) {
+        if (!this._privBuf) throw new Error('No private key - did you forget to generate one?');
+        return fmtDhOut(this._privBuf, encoding);
+      }
+      setPublicKey(key, encoding) {
+        this._pubBuf = toDhBuf(key, encoding);
+        this._pub = bytesToBigInt(this._pubBuf);
+        return this;
+      }
+      setPrivateKey(key, encoding) {
+        this._privBuf = toDhBuf(key, encoding);
+        this._priv = bytesToBigInt(this._privBuf);
+        return this;
+      }
+    }
+
+    class DiffieHellmanGroup extends DiffieHellman {
+      constructor(name) {
+        if (typeof name !== 'string') argError('ERR_INVALID_ARG_TYPE', 'The "name" argument must be of type string.');
+        const hex = MODP_GROUPS[name];
+        if (!hex) argError('ERR_CRYPTO_UNKNOWN_DH_GROUP', `Unknown Diffie-Hellman group: ${name}`);
+        super(Buffer.from(hex, 'hex'), undefined, 2);
+      }
+    }
+
+    cryptoApi.DiffieHellman = DiffieHellman;
+    cryptoApi.DiffieHellmanGroup = DiffieHellmanGroup;
+    cryptoApi.createDiffieHellman = (sizeOrKey, keyEncoding, generator, genEncoding) => new DiffieHellman(sizeOrKey, keyEncoding, generator, genEncoding);
+    cryptoApi.createDiffieHellmanGroup = (name) => new DiffieHellmanGroup(name);
+    cryptoApi.getDiffieHellman = (name) => new DiffieHellmanGroup(name);
+  }
+
+  if (typeof cryptoApi.getFips !== 'function') {
+    cryptoApi.getFips = () => 0;
+  }
+  if (typeof cryptoApi.setFips !== 'function') {
+    cryptoApi.setFips = (val) => {
+      if (typeof val !== 'boolean') argError('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type boolean.');
+      if (val) argError('ERR_CRYPTO_FIPS_UNAVAILABLE', 'Cannot set FIPS mode in a non-FIPS build.');
+    };
+  }
+  if (typeof cryptoApi.secureHeapUsed !== 'function') {
+    cryptoApi.secureHeapUsed = () => ({ total: 0, used: 0, utilization: NaN, min: 0 });
+  }
+  if (typeof cryptoApi.Hash !== 'function' && typeof cryptoApi.createHash === 'function') {
+    cryptoApi.Hash = function Hash(algorithm, options) { return cryptoApi.createHash(algorithm, options); };
+  }
+  if (typeof cryptoApi.Hmac !== 'function' && typeof cryptoApi.createHmac === 'function') {
+    cryptoApi.Hmac = function Hmac(hmac, key, options) { return cryptoApi.createHmac(hmac, key, options); };
+  }
+  if (typeof cryptoApi.Sign !== 'function' && typeof cryptoApi.createSign === 'function') {
+    cryptoApi.Sign = function Sign(algorithm, options) { return cryptoApi.createSign(algorithm, options); };
+  }
+  if (typeof cryptoApi.Verify !== 'function' && typeof cryptoApi.createVerify === 'function') {
+    cryptoApi.Verify = function Verify(algorithm, options) { return cryptoApi.createVerify(algorithm, options); };
+  }
+  if (typeof cryptoApi.Cipheriv !== 'function' && typeof cryptoApi.createCipheriv === 'function') {
+    cryptoApi.Cipheriv = function Cipheriv(cipher, key, iv, options) { return cryptoApi.createCipheriv(cipher, key, iv, options); };
+  }
+  if (typeof cryptoApi.Decipheriv !== 'function' && typeof cryptoApi.createDecipheriv === 'function') {
+    cryptoApi.Decipheriv = function Decipheriv(cipher, key, iv, options) { return cryptoApi.createDecipheriv(cipher, key, iv, options); };
+  }
+
   // ---- http WebSocket/CloseEvent/MessageEvent re-exports ----
   if (builtins.http) {
     if (!builtins.http.WebSocket && typeof globalThis.WebSocket === 'function') builtins.http.WebSocket = globalThis.WebSocket;
