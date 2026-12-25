@@ -1,0 +1,21 @@
+{
+  "description": "Installed TypeScript 5.7.3 versus native TSgo 7.0.2 controls. Differences below are SDK-only; Home follows native diagnostics/exits. Raw initial direct-file controls rejected by native TS5112 are preserved but superseded by explicit ignoreConfig runs. Watch clocks/blank lines and at most two complete duplicate SDK cycles are normalized; raw streams survive.",
+  "matrix": {
+    "references-build/error": {
+      "exit": 2
+    },
+    "references-build/retained": {
+      "exit": 2
+    },
+    "noemit-project/conflict": {
+      "exit": 2
+    },
+    "noemit-project/error": {
+      "exit": 2
+    },
+    "local-project/conflict": {
+      "normalized_stdout": "lib/tsconfig.json(5,5): error TS5053: Option 'sourceMap' cannot be specified with option 'inlineSourceMap'.\nlib/tsconfig.json(6,5): error TS5053: Option 'sourceMap' cannot be specified with option 'inlineSourceMap'.\n"
+    }
+  },
+  "watch": {}
+}

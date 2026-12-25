@@ -1,0 +1,2338 @@
+{
+  "matrix": {
+    "incremental-project/initial": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "inherited/source"
+        }
+      }
+    },
+    "incremental-project/sources": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": false,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": ""
+        }
+      }
+    },
+    "incremental-project/current": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": false,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": ""
+        }
+      }
+    },
+    "incremental-project/sources-off": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": false,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": ""
+        }
+      }
+    },
+    "incremental-project/source-relative": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": false,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "../source space"
+        }
+      }
+    },
+    "incremental-project/source-url": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": false,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "https://example.test/src space"
+        }
+      }
+    },
+    "incremental-project/map-relative": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": false,
+          "inlineSources": true,
+          "mapRoot": "../maps space",
+          "sourceMap": true,
+          "sourceRoot": ""
+        }
+      }
+    },
+    "incremental-project/map-absolute": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": false,
+          "inlineSources": true,
+          "mapRoot": "/virtual/maps space",
+          "sourceMap": true,
+          "sourceRoot": ""
+        }
+      }
+    },
+    "incremental-project/map-url": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": false,
+          "inlineSources": true,
+          "mapRoot": "https://example.test/maps",
+          "sourceMap": true,
+          "sourceRoot": ""
+        }
+      }
+    },
+    "incremental-project/cleared": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": false,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": ""
+        }
+      }
+    },
+    "incremental-project/inline": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        }
+      }
+    },
+    "incremental-project/recover-options": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        }
+      }
+    },
+    "incremental-project/error": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        }
+      }
+    },
+    "incremental-project/retained": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        }
+      }
+    },
+    "incremental-project/recover": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        }
+      }
+    },
+    "incremental-project/declarations": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        }
+      }
+    },
+    "incremental-project/return-js": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        }
+      }
+    },
+    "composite-project/initial": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "inherited/source"
+        }
+      }
+    },
+    "composite-project/sources": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": false,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": ""
+        }
+      }
+    },
+    "composite-project/current": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": false,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": ""
+        }
+      }
+    },
+    "composite-project/sources-off": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": false,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": ""
+        }
+      }
+    },
+    "composite-project/source-relative": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": false,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "../source space"
+        }
+      }
+    },
+    "composite-project/source-url": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": false,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "https://example.test/src space"
+        }
+      }
+    },
+    "composite-project/map-relative": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": false,
+          "inlineSources": true,
+          "mapRoot": "../maps space",
+          "sourceMap": true,
+          "sourceRoot": ""
+        }
+      }
+    },
+    "composite-project/map-absolute": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": false,
+          "inlineSources": true,
+          "mapRoot": "/virtual/maps space",
+          "sourceMap": true,
+          "sourceRoot": ""
+        }
+      }
+    },
+    "composite-project/map-url": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": false,
+          "inlineSources": true,
+          "mapRoot": "https://example.test/maps",
+          "sourceMap": true,
+          "sourceRoot": ""
+        }
+      }
+    },
+    "composite-project/cleared": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": false,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": ""
+        }
+      }
+    },
+    "composite-project/inline": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        }
+      }
+    },
+    "composite-project/recover-options": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        }
+      }
+    },
+    "composite-project/error": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        }
+      }
+    },
+    "composite-project/retained": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        }
+      }
+    },
+    "composite-project/recover": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        }
+      }
+    },
+    "composite-project/declarations": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        }
+      }
+    },
+    "composite-project/return-js": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        }
+      }
+    },
+    "references-build/initial": {
+      "map_options": {
+        "app/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "inherited/source"
+        },
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "inherited/source"
+        }
+      }
+    },
+    "references-build/sources": {
+      "map_options": {
+        "app/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "inherited/source"
+        },
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "inherited/source"
+        }
+      }
+    },
+    "references-build/current": {
+      "map_options": {
+        "app/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "inherited/source"
+        },
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "inherited/source"
+        }
+      }
+    },
+    "references-build/sources-off": {
+      "map_options": {
+        "app/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "inherited/source"
+        },
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "inherited/source"
+        }
+      }
+    },
+    "references-build/source-relative": {
+      "map_options": {
+        "app/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "../source space"
+        },
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "../source space"
+        }
+      }
+    },
+    "references-build/source-url": {
+      "map_options": {
+        "app/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "https://example.test/src space"
+        },
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "https://example.test/src space"
+        }
+      }
+    },
+    "references-build/map-relative": {
+      "map_options": {
+        "app/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": true,
+          "mapRoot": "../maps space",
+          "sourceMap": true,
+          "sourceRoot": ""
+        },
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": true,
+          "mapRoot": "../maps space",
+          "sourceMap": true,
+          "sourceRoot": ""
+        }
+      }
+    },
+    "references-build/map-absolute": {
+      "map_options": {
+        "app/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": true,
+          "mapRoot": "/virtual/maps space",
+          "sourceMap": true,
+          "sourceRoot": ""
+        },
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": true,
+          "mapRoot": "/virtual/maps space",
+          "sourceMap": true,
+          "sourceRoot": ""
+        }
+      }
+    },
+    "references-build/map-url": {
+      "map_options": {
+        "app/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": true,
+          "mapRoot": "https://example.test/maps",
+          "sourceMap": true,
+          "sourceRoot": ""
+        },
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": true,
+          "mapRoot": "https://example.test/maps",
+          "sourceMap": true,
+          "sourceRoot": ""
+        }
+      }
+    },
+    "references-build/cleared": {
+      "map_options": {
+        "app/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": ""
+        },
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": ""
+        }
+      }
+    },
+    "references-build/inline": {
+      "map_options": {
+        "app/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        },
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        }
+      }
+    },
+    "references-build/recover-options": {
+      "map_options": {
+        "app/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        },
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        }
+      }
+    },
+    "references-build/error": {
+      "exit": 2,
+      "map_options": {
+        "app/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        },
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        }
+      }
+    },
+    "references-build/retained": {
+      "exit": 2,
+      "map_options": {
+        "app/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        },
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        }
+      }
+    },
+    "references-build/recover": {
+      "map_options": {
+        "app/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        },
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        }
+      }
+    },
+    "references-build/last-wins": {
+      "map_options": {
+        "app/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        },
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        }
+      }
+    },
+    "references-build/declarations": {
+      "map_options": {
+        "app/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        },
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        }
+      }
+    },
+    "references-build/return-js": {
+      "map_options": {
+        "app/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        },
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        }
+      }
+    },
+    "references-build/dry": {
+      "map_options": {
+        "app/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        },
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        }
+      }
+    },
+    "references-build/force": {
+      "map_options": {
+        "app/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        },
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        }
+      }
+    },
+    "references-build/clean-dry": {
+      "map_options": {
+        "app/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        },
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        }
+      }
+    },
+    "references-build/rebuild": {
+      "map_options": {
+        "app/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        },
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        }
+      }
+    },
+    "noemit-project/initial": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "inherited/source"
+        }
+      }
+    },
+    "noemit-project/sources": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": false,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": ""
+        }
+      }
+    },
+    "noemit-project/current": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": false,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": ""
+        }
+      }
+    },
+    "noemit-project/sources-off": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": false,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": ""
+        }
+      }
+    },
+    "noemit-project/source-relative": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": false,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "../source space"
+        }
+      }
+    },
+    "noemit-project/source-url": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": false,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "https://example.test/src space"
+        }
+      }
+    },
+    "noemit-project/map-relative": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": false,
+          "inlineSources": true,
+          "mapRoot": "../maps space",
+          "sourceMap": true,
+          "sourceRoot": ""
+        }
+      }
+    },
+    "noemit-project/map-absolute": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": false,
+          "inlineSources": true,
+          "mapRoot": "/virtual/maps space",
+          "sourceMap": true,
+          "sourceRoot": ""
+        }
+      }
+    },
+    "noemit-project/map-url": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": false,
+          "inlineSources": true,
+          "mapRoot": "https://example.test/maps",
+          "sourceMap": true,
+          "sourceRoot": ""
+        }
+      }
+    },
+    "noemit-project/cleared": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": false,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": ""
+        }
+      }
+    },
+    "noemit-project/inline": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        }
+      }
+    },
+    "noemit-project/conflict": {
+      "exit": 2
+    },
+    "noemit-project/recover-options": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        }
+      }
+    },
+    "noemit-project/error": {
+      "exit": 2,
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        }
+      }
+    },
+    "noemit-project/retained": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        }
+      }
+    },
+    "noemit-project/recover": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        }
+      }
+    },
+    "noemit-project/last-wins": {
+      "exit": 2
+    },
+    "noemit-project/declarations": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        }
+      }
+    },
+    "noemit-project/return-js": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        }
+      }
+    },
+    "nocheck-build/initial": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "inherited/source"
+        }
+      }
+    },
+    "nocheck-build/sources": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "inherited/source"
+        }
+      }
+    },
+    "nocheck-build/current": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "inherited/source"
+        }
+      }
+    },
+    "nocheck-build/sources-off": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "inherited/source"
+        }
+      }
+    },
+    "nocheck-build/source-relative": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "../source space"
+        }
+      }
+    },
+    "nocheck-build/source-url": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "https://example.test/src space"
+        }
+      }
+    },
+    "nocheck-build/map-relative": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": true,
+          "mapRoot": "../maps space",
+          "sourceMap": true,
+          "sourceRoot": ""
+        }
+      }
+    },
+    "nocheck-build/map-absolute": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": true,
+          "mapRoot": "/virtual/maps space",
+          "sourceMap": true,
+          "sourceRoot": ""
+        }
+      }
+    },
+    "nocheck-build/map-url": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": true,
+          "mapRoot": "https://example.test/maps",
+          "sourceMap": true,
+          "sourceRoot": ""
+        }
+      }
+    },
+    "nocheck-build/cleared": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": ""
+        }
+      }
+    },
+    "nocheck-build/inline": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        }
+      }
+    },
+    "nocheck-build/recover-options": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        }
+      }
+    },
+    "nocheck-build/error": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        }
+      }
+    },
+    "nocheck-build/retained": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        }
+      }
+    },
+    "nocheck-build/recover": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        }
+      }
+    },
+    "nocheck-build/last-wins": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        }
+      }
+    },
+    "nocheck-build/declarations": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        }
+      }
+    },
+    "nocheck-build/return-js": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        }
+      }
+    },
+    "nocheck-build/dry": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        }
+      }
+    },
+    "nocheck-build/force": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        }
+      }
+    },
+    "nocheck-build/clean-dry": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        }
+      }
+    },
+    "nocheck-build/rebuild": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "https://example.test/code"
+        }
+      }
+    }
+  },
+  "watch": {
+    "project-config/initial": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "inherited/source"
+        }
+      }
+    },
+    "project-config/sources": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "inherited/source"
+        }
+      }
+    },
+    "project-config/source-relative": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "../source space"
+        }
+      }
+    },
+    "project-config/map-relative": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": true,
+          "mapRoot": "../maps space",
+          "sourceMap": true,
+          "sourceRoot": ""
+        }
+      }
+    },
+    "project-config/error": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": true,
+          "mapRoot": "../maps space",
+          "sourceMap": true,
+          "sourceRoot": ""
+        }
+      }
+    },
+    "project-config/map-url": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": true,
+          "mapRoot": "https://example.test/maps",
+          "sourceMap": true,
+          "sourceRoot": ""
+        }
+      }
+    },
+    "project-config/recover": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": true,
+          "mapRoot": "https://example.test/maps",
+          "sourceMap": true,
+          "sourceRoot": ""
+        }
+      }
+    },
+    "project-config/inline": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": ""
+        }
+      }
+    },
+    "project-config/restart-on": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "restart/source"
+        }
+      }
+    },
+    "project-config/restart-off": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": ""
+        }
+      }
+    },
+    "project-override/restart-on": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "restart/source"
+        }
+      }
+    },
+    "project-override/restart-off": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": ""
+        }
+      }
+    },
+    "build-config/initial": {
+      "map_options": {
+        "app/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "inherited/source"
+        },
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "inherited/source"
+        }
+      }
+    },
+    "build-config/sources": {
+      "map_options": {
+        "app/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "inherited/source"
+        },
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "inherited/source"
+        }
+      }
+    },
+    "build-config/source-relative": {
+      "map_options": {
+        "app/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "../source space"
+        },
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "../source space"
+        }
+      }
+    },
+    "build-config/map-relative": {
+      "map_options": {
+        "app/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": true,
+          "mapRoot": "../maps space",
+          "sourceMap": true,
+          "sourceRoot": ""
+        },
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": true,
+          "mapRoot": "../maps space",
+          "sourceMap": true,
+          "sourceRoot": ""
+        }
+      }
+    },
+    "build-config/error": {
+      "map_options": {
+        "app/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": true,
+          "mapRoot": "../maps space",
+          "sourceMap": true,
+          "sourceRoot": ""
+        },
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": true,
+          "mapRoot": "../maps space",
+          "sourceMap": true,
+          "sourceRoot": ""
+        }
+      }
+    },
+    "build-config/map-url": {
+      "map_options": {
+        "app/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": true,
+          "mapRoot": "https://example.test/maps",
+          "sourceMap": true,
+          "sourceRoot": ""
+        },
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": true,
+          "mapRoot": "https://example.test/maps",
+          "sourceMap": true,
+          "sourceRoot": ""
+        }
+      }
+    },
+    "build-config/recover": {
+      "map_options": {
+        "app/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": true,
+          "mapRoot": "https://example.test/maps",
+          "sourceMap": true,
+          "sourceRoot": ""
+        },
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": true,
+          "mapRoot": "https://example.test/maps",
+          "sourceMap": true,
+          "sourceRoot": ""
+        }
+      }
+    },
+    "build-config/inline": {
+      "map_options": {
+        "app/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": ""
+        },
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": ""
+        }
+      }
+    },
+    "build-config/restart-on": {
+      "map_options": {
+        "app/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": ""
+        },
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": ""
+        }
+      }
+    },
+    "build-config/restart-off": {
+      "map_options": {
+        "app/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": ""
+        },
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": ""
+        }
+      }
+    },
+    "build-override/initial": {
+      "map_options": {
+        "app/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": false,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "inherited/source"
+        },
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": false,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "inherited/source"
+        }
+      }
+    },
+    "build-override/sources": {
+      "map_options": {
+        "app/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": false,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "inherited/source"
+        },
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": false,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "inherited/source"
+        }
+      }
+    },
+    "build-override/source-relative": {
+      "map_options": {
+        "app/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": false,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "../source space"
+        },
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": false,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "../source space"
+        }
+      }
+    },
+    "build-override/map-relative": {
+      "map_options": {
+        "app/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": false,
+          "inlineSources": true,
+          "mapRoot": "../maps space",
+          "sourceMap": true,
+          "sourceRoot": ""
+        },
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": false,
+          "inlineSources": true,
+          "mapRoot": "../maps space",
+          "sourceMap": true,
+          "sourceRoot": ""
+        }
+      }
+    },
+    "build-override/error": {
+      "map_options": {
+        "app/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": false,
+          "inlineSources": true,
+          "mapRoot": "../maps space",
+          "sourceMap": true,
+          "sourceRoot": ""
+        },
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": false,
+          "inlineSources": true,
+          "mapRoot": "../maps space",
+          "sourceMap": true,
+          "sourceRoot": ""
+        }
+      }
+    },
+    "build-override/map-url": {
+      "map_options": {
+        "app/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": false,
+          "inlineSources": true,
+          "mapRoot": "https://example.test/maps",
+          "sourceMap": true,
+          "sourceRoot": ""
+        },
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": false,
+          "inlineSources": true,
+          "mapRoot": "https://example.test/maps",
+          "sourceMap": true,
+          "sourceRoot": ""
+        }
+      }
+    },
+    "build-override/recover": {
+      "map_options": {
+        "app/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": false,
+          "inlineSources": true,
+          "mapRoot": "https://example.test/maps",
+          "sourceMap": true,
+          "sourceRoot": ""
+        },
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": false,
+          "inlineSources": true,
+          "mapRoot": "https://example.test/maps",
+          "sourceMap": true,
+          "sourceRoot": ""
+        }
+      }
+    },
+    "build-override/inline": {
+      "map_options": {
+        "app/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": false,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": ""
+        },
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": false,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": ""
+        }
+      }
+    },
+    "build-override/restart-on": {
+      "map_options": {
+        "app/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": false,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": ""
+        },
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": false,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": ""
+        }
+      }
+    },
+    "build-override/restart-off": {
+      "map_options": {
+        "app/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": false,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": ""
+        },
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSourceMap": false,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": ""
+        }
+      }
+    }
+  },
+  "grammar": {
+    "grammar-project/initial": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "inherited/source"
+        }
+      }
+    },
+    "grammar-project/source-missing": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "inherited/source"
+        }
+      }
+    },
+    "grammar-project/map-missing": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "inherited/source"
+        }
+      }
+    },
+    "grammar-project/source-next-option": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "--noEmit"
+        }
+      }
+    },
+    "grammar-project/sources-implicit": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "inherited/source"
+        }
+      }
+    },
+    "grammar-project/sources-false": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "inherited/source"
+        }
+      }
+    },
+    "grammar-project/last-empty": {
+      "normalized_stdout": "error TS6044: Compiler option 'sourceRoot' expects an argument.\nerror TS6044: Compiler option 'mapRoot' expects an argument.\n",
+      "exit": 1,
+      "changed": [],
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": true,
+          "mapRoot": "../alias maps",
+          "sourceMap": true,
+          "sourceRoot": "../alias source"
+        }
+      },
+      "outputs": {
+        "lib/dist/other.js": "export const x = 1;\n//# sourceMappingURL=../alias%20maps/other.js.map",
+        "lib/dist/other.js.map": "{\"version\":3,\"file\":\"other.js\",\"sourceRoot\":\"../alias source/\",\"sources\":[\"other.ts\"],\"names\":[],\"mappings\":\"AAAA,MAAM,CAAC,MAAM,CAAC,GAAW,CAAC,CAAC\",\"sourcesContent\":[\"export const x: number = 1;\\n\"]}",
+        "lib/dist/sub/index.js": "export const x = 1;\n//# sourceMappingURL=../../alias%20maps/sub/index.js.map",
+        "lib/dist/sub/index.js.map": "{\"version\":3,\"file\":\"index.js\",\"sourceRoot\":\"../alias source/\",\"sources\":[\"sub/index.ts\"],\"names\":[],\"mappings\":\"AAAA,MAAM,CAAC,MAAM,CAAC,GAAW,CAAC,CAAC\",\"sourcesContent\":[\"export const x: number = 1;\\n\"]}",
+        "lib/dist/unrelated.js": "// another tool owns this\n",
+        "lib/types/other.d.ts": "export declare const x: number;\n//# sourceMappingURL=../alias%20maps/other.d.ts.map",
+        "lib/types/other.d.ts.map": "{\"version\":3,\"file\":\"other.d.ts\",\"sourceRoot\":\"../alias source/\",\"sources\":[\"other.ts\"],\"names\":[],\"mappings\":\"AAAA,eAAO,MAAM,CAAC,EAAE,MAAU,CAAC\"}",
+        "lib/types/sub/index.d.ts": "export declare const x: number;\n//# sourceMappingURL=../../alias%20maps/sub/index.d.ts.map",
+        "lib/types/sub/index.d.ts.map": "{\"version\":3,\"file\":\"index.d.ts\",\"sourceRoot\":\"../alias source/\",\"sources\":[\"sub/index.ts\"],\"names\":[],\"mappings\":\"AAAA,eAAO,MAAM,CAAC,EAAE,MAAU,CAAC\"}"
+      },
+      "maps": {
+        "lib/dist/other.js.map": {
+          "version": 3,
+          "file": "other.js",
+          "sourceRoot": "../alias source/",
+          "sources": [
+            "other.ts"
+          ],
+          "names": [],
+          "mappings": "AAAA,MAAM,CAAC,MAAM,CAAC,GAAW,CAAC,CAAC",
+          "sourcesContent": [
+            "export const x: number = 1;\n"
+          ]
+        },
+        "lib/dist/sub/index.js.map": {
+          "version": 3,
+          "file": "index.js",
+          "sourceRoot": "../alias source/",
+          "sources": [
+            "sub/index.ts"
+          ],
+          "names": [],
+          "mappings": "AAAA,MAAM,CAAC,MAAM,CAAC,GAAW,CAAC,CAAC",
+          "sourcesContent": [
+            "export const x: number = 1;\n"
+          ]
+        },
+        "lib/types/other.d.ts.map": {
+          "version": 3,
+          "file": "other.d.ts",
+          "sourceRoot": "../alias source/",
+          "sources": [
+            "other.ts"
+          ],
+          "names": [],
+          "mappings": "AAAA,eAAO,MAAM,CAAC,EAAE,MAAU,CAAC"
+        },
+        "lib/types/sub/index.d.ts.map": {
+          "version": 3,
+          "file": "index.d.ts",
+          "sourceRoot": "../alias source/",
+          "sources": [
+            "sub/index.ts"
+          ],
+          "names": [],
+          "mappings": "AAAA,eAAO,MAAM,CAAC,EAAE,MAAU,CAAC"
+        }
+      }
+    },
+    "grammar-project/source-url": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "https://example.test/source"
+        }
+      }
+    },
+    "grammar-project/sources-no-map": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": false,
+          "inlineSources": true,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "inherited/source"
+        }
+      }
+    },
+    "grammar-project/source-no-map": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": false,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "x"
+        }
+      }
+    },
+    "grammar-project/map-no-map": {
+      "normalized_stdout": "error TS6044: Compiler option 'sourceRoot' expects an argument.\n",
+      "changed": [],
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": false,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "x"
+        }
+      }
+    },
+    "grammar-project/empty-no-map": {
+      "normalized_stdout": "error TS6044: Compiler option 'sourceRoot' expects an argument.\nerror TS6044: Compiler option 'mapRoot' expects an argument.\n",
+      "changed": [],
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": false,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": false,
+          "sourceRoot": "x"
+        }
+      }
+    },
+    "grammar-build/initial": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "inherited/source"
+        }
+      }
+    },
+    "grammar-build/source-missing": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "inherited/source"
+        }
+      }
+    },
+    "grammar-build/map-missing": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "inherited/source"
+        }
+      }
+    },
+    "grammar-build/source-next-option": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "inherited/source"
+        }
+      }
+    },
+    "grammar-build/map-next-option": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "inherited/source"
+        }
+      }
+    },
+    "grammar-build/sources-implicit": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "inherited/source"
+        }
+      }
+    },
+    "grammar-build/sources-false": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "inherited/source"
+        }
+      }
+    },
+    "grammar-build/aliases": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "inherited/source"
+        }
+      }
+    },
+    "grammar-build/last-empty": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "inherited/source"
+        }
+      }
+    },
+    "grammar-build/source-url": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "inherited/source"
+        }
+      }
+    },
+    "grammar-build/map-url": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "inherited/source"
+        }
+      }
+    },
+    "grammar-build/sources-no-map": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "inherited/source"
+        }
+      }
+    },
+    "grammar-build/source-no-map": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "inherited/source"
+        }
+      }
+    },
+    "grammar-build/map-no-map": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "inherited/source"
+        }
+      }
+    },
+    "grammar-build/empty-no-map": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "inherited/source"
+        }
+      }
+    },
+    "grammar-build/inline-conflict": {
+      "map_options": {
+        "lib/tsconfig.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": false,
+          "mapRoot": "",
+          "sourceMap": true,
+          "sourceRoot": "inherited/source"
+        }
+      }
+    },
+    "grammar-direct/last-empty": {
+      "normalized_stdout": "error TS6044: Compiler option 'sourceRoot' expects an argument.\nerror TS6044: Compiler option 'mapRoot' expects an argument.\n",
+      "exit": 1,
+      "changed": [],
+      "map_options": {
+        "state.tsbuildinfo": {
+          "declarationMap": true,
+          "inlineSources": true,
+          "mapRoot": "../alias maps",
+          "sourceMap": true,
+          "sourceRoot": "../alias source"
+        }
+      },
+      "outputs": {
+        "dist/other.js": "export const x = 1;\n//# sourceMappingURL=../alias%20maps/other.js.map",
+        "dist/other.js.map": "{\"version\":3,\"file\":\"other.js\",\"sourceRoot\":\"../alias source/\",\"sources\":[\"other.ts\"],\"names\":[],\"mappings\":\"AAAA,MAAM,CAAC,MAAM,CAAC,GAAW,CAAC,CAAC\",\"sourcesContent\":[\"export const x: number = 1;\\n\"]}",
+        "dist/sub/index.js": "export const x = 1;\n//# sourceMappingURL=../../alias%20maps/sub/index.js.map",
+        "dist/sub/index.js.map": "{\"version\":3,\"file\":\"index.js\",\"sourceRoot\":\"../alias source/\",\"sources\":[\"sub/index.ts\"],\"names\":[],\"mappings\":\"AAAA,MAAM,CAAC,MAAM,CAAC,GAAW,CAAC,CAAC\",\"sourcesContent\":[\"export const x: number = 1;\\n\"]}",
+        "lib/dist/unrelated.js": "// another tool owns this\n",
+        "types/other.d.ts": "export declare const x: number;\n//# sourceMappingURL=../alias%20maps/other.d.ts.map",
+        "types/other.d.ts.map": "{\"version\":3,\"file\":\"other.d.ts\",\"sourceRoot\":\"../alias source/\",\"sources\":[\"other.ts\"],\"names\":[],\"mappings\":\"AAAA,eAAO,MAAM,CAAC,EAAE,MAAU,CAAC\"}",
+        "types/sub/index.d.ts": "export declare const x: number;\n//# sourceMappingURL=../../alias%20maps/sub/index.d.ts.map",
+        "types/sub/index.d.ts.map": "{\"version\":3,\"file\":\"index.d.ts\",\"sourceRoot\":\"../alias source/\",\"sources\":[\"sub/index.ts\"],\"names\":[],\"mappings\":\"AAAA,eAAO,MAAM,CAAC,EAAE,MAAU,CAAC\"}"
+      },
+      "maps": {
+        "dist/other.js.map": {
+          "version": 3,
+          "file": "other.js",
+          "sourceRoot": "../alias source/",
+          "sources": [
+            "other.ts"
+          ],
+          "names": [],
+          "mappings": "AAAA,MAAM,CAAC,MAAM,CAAC,GAAW,CAAC,CAAC",
+          "sourcesContent": [
+            "export const x: number = 1;\n"
+          ]
+        },
+        "dist/sub/index.js.map": {
+          "version": 3,
+          "file": "index.js",
+          "sourceRoot": "../alias source/",
+          "sources": [
+            "sub/index.ts"
+          ],
+          "names": [],
+          "mappings": "AAAA,MAAM,CAAC,MAAM,CAAC,GAAW,CAAC,CAAC",
+          "sourcesContent": [
+            "export const x: number = 1;\n"
+          ]
+        },
+        "types/other.d.ts.map": {
+          "version": 3,
+          "file": "other.d.ts",
+          "sourceRoot": "../alias source/",
+          "sources": [
+            "other.ts"
+          ],
+          "names": [],
+          "mappings": "AAAA,eAAO,MAAM,CAAC,EAAE,MAAU,CAAC"
+        },
+        "types/sub/index.d.ts.map": {
+          "version": 3,
+          "file": "index.d.ts",
+          "sourceRoot": "../alias source/",
+          "sources": [
+            "sub/index.ts"
+          ],
+          "names": [],
+          "mappings": "AAAA,eAAO,MAAM,CAAC,EAAE,MAAU,CAAC"
+        }
+      }
+    },
+    "grammar-direct/map-no-map": {
+      "normalized_stdout": "error TS6044: Compiler option 'sourceRoot' expects an argument.\n",
+      "changed": [],
+      "map_options": {
+        "state.tsbuildinfo": {
+          "declarationMap": false,
+          "sourceMap": false,
+          "sourceRoot": "x"
+        }
+      }
+    },
+    "grammar-direct/empty-no-map": {
+      "normalized_stdout": "error TS6044: Compiler option 'sourceRoot' expects an argument.\nerror TS6044: Compiler option 'mapRoot' expects an argument.\n",
+      "exit": 1,
+      "changed": [],
+      "build_info": {
+        "state.tsbuildinfo": {
+          "roots": [
+            "src space/other.ts",
+            "src space/sub/index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [
+            "src space/other.ts",
+            "src space/sub/index.ts"
+          ],
+          "missing_emit_signatures": [],
+          "signature_present": {
+            "src space/sub/index.ts": true,
+            "src space/other.ts": true
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      },
+      "map_options": {
+        "state.tsbuildinfo": {
+          "declarationMap": false,
+          "sourceMap": false,
+          "sourceRoot": "x"
+        }
+      },
+      "outputs": {
+        "dist/other.js": "export const x = 1;\n//# sourceMappingURL=https://example.test/maps/other.js.map",
+        "dist/other.js.map": "{\"version\":3,\"file\":\"other.js\",\"sourceRoot\":\"\",\"sources\":[\"file://<ROOT>/src space/other.ts\"],\"names\":[],\"mappings\":\"AAAA,MAAM,CAAC,MAAM,CAAC,GAAW,CAAC,CAAC\"}",
+        "dist/sub/index.js": "export const x = 1;\n//# sourceMappingURL=https://example.test/maps/sub/index.js.map",
+        "dist/sub/index.js.map": "{\"version\":3,\"file\":\"index.js\",\"sourceRoot\":\"\",\"sources\":[\"file://<ROOT>/src space/sub/index.ts\"],\"names\":[],\"mappings\":\"AAAA,MAAM,CAAC,MAAM,CAAC,GAAW,CAAC,CAAC\"}",
+        "lib/dist/unrelated.js": "// another tool owns this\n",
+        "types/other.d.ts": "export declare const x: number;\n//# sourceMappingURL=https://example.test/maps/other.d.ts.map",
+        "types/other.d.ts.map": "{\"version\":3,\"file\":\"other.d.ts\",\"sourceRoot\":\"\",\"sources\":[\"file://<ROOT>/src space/other.ts\"],\"names\":[],\"mappings\":\"AAAA,eAAO,MAAM,CAAC,EAAE,MAAU,CAAC\"}",
+        "types/sub/index.d.ts": "export declare const x: number;\n//# sourceMappingURL=https://example.test/maps/sub/index.d.ts.map",
+        "types/sub/index.d.ts.map": "{\"version\":3,\"file\":\"index.d.ts\",\"sourceRoot\":\"\",\"sources\":[\"file://<ROOT>/src space/sub/index.ts\"],\"names\":[],\"mappings\":\"AAAA,eAAO,MAAM,CAAC,EAAE,MAAU,CAAC\"}"
+      }
+    },
+    "grammar-direct/inline-conflict": {
+      "outputs": {
+        "dist/other.js": "export const x = 1;\n//# sourceMappingURL=https://example.test/maps/other.js.map",
+        "dist/other.js.map": "{\"version\":3,\"file\":\"other.js\",\"sourceRoot\":\"\",\"sources\":[\"file://<ROOT>/src space/other.ts\"],\"names\":[],\"mappings\":\"AAAA,MAAM,CAAC,MAAM,CAAC,GAAW,CAAC,CAAC\"}",
+        "dist/sub/index.js": "export const x = 1;\n//# sourceMappingURL=https://example.test/maps/sub/index.js.map",
+        "dist/sub/index.js.map": "{\"version\":3,\"file\":\"index.js\",\"sourceRoot\":\"\",\"sources\":[\"file://<ROOT>/src space/sub/index.ts\"],\"names\":[],\"mappings\":\"AAAA,MAAM,CAAC,MAAM,CAAC,GAAW,CAAC,CAAC\"}",
+        "lib/dist/unrelated.js": "// another tool owns this\n",
+        "types/other.d.ts": "export declare const x: number;\n//# sourceMappingURL=https://example.test/maps/other.d.ts.map",
+        "types/other.d.ts.map": "{\"version\":3,\"file\":\"other.d.ts\",\"sourceRoot\":\"\",\"sources\":[\"file://<ROOT>/src space/other.ts\"],\"names\":[],\"mappings\":\"AAAA,eAAO,MAAM,CAAC,EAAE,MAAU,CAAC\"}",
+        "types/sub/index.d.ts": "export declare const x: number;\n//# sourceMappingURL=https://example.test/maps/sub/index.d.ts.map",
+        "types/sub/index.d.ts.map": "{\"version\":3,\"file\":\"index.d.ts\",\"sourceRoot\":\"\",\"sources\":[\"file://<ROOT>/src space/sub/index.ts\"],\"names\":[],\"mappings\":\"AAAA,eAAO,MAAM,CAAC,EAAE,MAAU,CAAC\"}"
+      }
+    }
+  }
+}
