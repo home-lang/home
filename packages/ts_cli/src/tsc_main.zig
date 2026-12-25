@@ -17067,6 +17067,18 @@ test "tsc_main: types exported by a separate export clause can be imported" {
     });
 }
 
+test "tsc_main: export type star does not restrict a name also exported as a value" {
+    try expectProjectCodes(.{
+        .options = "\"module\":\"esnext\",\"moduleResolution\":\"bundler\"",
+        .files = &.{
+            .{ "/proj/a.ts", "export class A {}\nexport class X {}" },
+            .{ "/proj/b.ts", "export type * from './a';\nexport { X } from './a';" },
+            .{ "/proj/c.ts", "import { A, X } from './b';\nnew A();\nnew X();" },
+        },
+        .codes = &.{1362},
+    });
+}
+
 test "tsc_main: rewriteRelativeImportExtensions from tsconfig permits ts specifiers" {
     const files = [_][2][]const u8{ .{ "/proj/b.ts", "export const b = 1;" }, .{ "/proj/a.ts", "import { b } from './b.ts';\nb;" } };
     const base = "\"module\":\"esnext\",\"moduleResolution\":\"bundler\"";

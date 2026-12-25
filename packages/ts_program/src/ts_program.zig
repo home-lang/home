@@ -13434,7 +13434,13 @@ fn evaluateModuleExportFacts(
     facts.direct_export = has_direct_export;
     // Provenance comes from the complete origin worklist, not from which
     // dependency happened to publish its provisional facts first.
-    if (resolved_origins.restriction) |restriction| {
+    if (resolved_origins.value != null) {
+        // One unrestricted path to the value is enough: a sibling
+        // `export type *` does not make the name type-only.
+        facts.type_only_pos = null;
+        facts.type_only_path = "";
+        facts.type_only_import = false;
+    } else if (resolved_origins.restriction) |restriction| {
         facts.type_only_pos = restriction.position;
         facts.type_only_path = if (restriction.kind == .export_type and std.mem.eql(u8, restriction.path, module_path)) "" else restriction.path;
         facts.type_only_import = restriction.kind == .import_type;
