@@ -1217,9 +1217,26 @@ pub const Parser = struct {
         }
 
         if (self.match(&.{.Type})) {
-            var stmt = try self.typeAliasDeclaration();
-            if (is_pub or is_export) stmt.TypeAliasDecl.is_public = true;
-            stmt.TypeAliasDecl.attributes = attributes;
+            const stmt = try self.typeAliasDeclaration();
+            switch (stmt) {
+                .TypeAliasDecl => |d| {
+                    if (is_pub or is_export) d.is_public = true;
+                    d.attributes = attributes;
+                },
+                .StructDecl => |d| {
+                    if (is_pub or is_export) d.is_public = true;
+                    d.attributes = attributes;
+                },
+                .EnumDecl => |d| {
+                    if (is_pub or is_export) d.is_public = true;
+                    d.attributes = attributes;
+                },
+                .UnionDecl => |d| {
+                    if (is_pub or is_export) d.is_public = true;
+                    d.attributes = attributes;
+                },
+                else => {},
+            }
             return stmt;
         }
 
@@ -1437,6 +1454,22 @@ pub const Parser = struct {
                     self.peekNext().type != .Comma and self.peekNext().type != .RightParen)
                 {
                     _ = self.advance();
+                }
+
+                // Bare C-style variadic parameter: `fn open(path: *const u8, flags: i32, ...): i32`
+                if (self.match(&.{.DotDotDot})) {
+                    const dots_tok = self.previous();
+                    try params.append(self.allocator, .{
+                        .name = "...",
+                        .type_name = try self.allocator.dupe(u8, "..."),
+                        .default_value = null,
+                        .loc = ast.SourceLocation.fromToken(dots_tok),
+                        .is_variadic = true,
+                    });
+                    if (!self.match(&.{.Comma})) break;
+                    if (self.check(.RightParen)) break;
+                    try self.reportError("Variadic parameter '...' must be the last parameter");
+                    return error.UnexpectedToken;
                 }
 
                 // Accept Identifier and keywords as parameter names (to support C&C Generals codebase)
@@ -2563,91 +2596,23 @@ pub const Parser = struct {
         const name_token = try self.expect(.Identifier, "Expected type alias name");
         const name = name_token.lexeme;
 
-        _ = try self.expect(.Equal, "Expected '=' after type alias name");
-
-        // Check if this is a function type alias: type Foo = fn(...)
-        var target_type: []const u8 = undefined;
-        // Tracks whether `target_type` is heap-owned (must be freed by the
-        // AST deinit) vs. a token lexeme / string literal (lifetime owned
-        // elsewhere). Mirrors the discriminator on TypeAliasDecl.
-        var target_owned: bool = false;
-        if (self.check(.Fn)) {
-            // `type Name = fn(...)` goes through the same type-expression
-            // parser as `const Name = fn(...)`, so the two spellings of one
-            // declaration produce the same thing. This branch used to parse
-            // the signature and throw it away, storing the bare string "fn":
-            // the arity and return type were gone, and anything asking "is
-            // this a function pointer?" by looking for `fn(` said no. A
-            // variable declared with such an alias was therefore not
-            // recognised as callable, and calling it compiled to a direct
-            // call to a symbol named after the variable, which the linker
-            // could not find.
-            target_type = try self.parseTypeAnnotation();
-            target_owned = true;
-        } else if (self.check(.LeftParen)) {
-            // Parse tuple type: (T1, T2, ...)
-            _ = self.advance(); // consume '('
-            var tuple_str = std.ArrayList(u8).empty;
-            defer tuple_str.deinit(self.allocator);
-            try tuple_str.append(self.allocator, '(');
-
-            var first = true;
-            while (!self.check(.RightParen) and !self.isAtEnd()) {
-                if (!first) {
-                    try tuple_str.appendSlice(self.allocator, ", ");
-                }
-                first = false;
-
-                // Parse type (could be identifier or nested tuple/array)
-                const type_str = try self.parseTypeString();
-                try tuple_str.appendSlice(self.allocator, type_str);
-
-                if (!self.match(&.{.Comma})) break;
-            }
-            _ = try self.expect(.RightParen, "Expected ')' after tuple type");
-            try tuple_str.append(self.allocator, ')');
-            target_type = try tuple_str.toOwnedSlice(self.allocator);
-            target_owned = true;
-        } else if (self.check(.LeftBracket)) {
-            // Parse array type: [T] or [T; N]
-            _ = self.advance(); // consume '['
-            var arr_str = std.ArrayList(u8).empty;
-            defer arr_str.deinit(self.allocator);
-            try arr_str.append(self.allocator, '[');
-
-            const elem_type = try self.parseTypeString();
-            try arr_str.appendSlice(self.allocator, elem_type);
-
-            // Check for fixed-size array [T; N]
-            if (self.match(&.{.Semicolon})) {
-                try arr_str.appendSlice(self.allocator, "; ");
-                const size_token = try self.expect(.Integer, "Expected array size");
-                try arr_str.appendSlice(self.allocator, size_token.lexeme);
-            }
-
-            _ = try self.expect(.RightBracket, "Expected ']' after array type");
-            try arr_str.append(self.allocator, ']');
-            target_type = try arr_str.toOwnedSlice(self.allocator);
-            target_owned = true;
-        } else {
-            const target_type_token = try self.expect(.Identifier, "Expected target type");
-            target_type = target_type_token.lexeme;
+        // Handle Zig-style `type Name = struct { ... }` / `enum` / `union` / `packed struct`.
+        if (self.peekTypeBindingAfterEquals()) |kind| {
+            _ = self.advance(); // consume '='
+            return try self.parseAnonymousTypeBinding(kind, name);
         }
 
-        const type_alias_decl = if (target_owned)
-            try ast.TypeAliasDecl.initOwned(
-                self.allocator,
-                name,
-                target_type,
-                ast.SourceLocation.fromToken(type_token),
-            )
-        else
-            try ast.TypeAliasDecl.init(
-                self.allocator,
-                name,
-                target_type,
-                ast.SourceLocation.fromToken(type_token),
-            );
+        _ = try self.expect(.Equal, "Expected '=' after type alias name");
+
+        // Delegate to the full type-annotation parser so `[1]T`, `[T; N]`, `*T`,
+        // `?T`, `fn(...)`, `(T1, T2)`, `mod.Type`, and generics all work uniformly.
+        const target_type = try self.parseTypeAnnotation();
+        const type_alias_decl = try ast.TypeAliasDecl.initOwned(
+            self.allocator,
+            name,
+            target_type,
+            ast.SourceLocation.fromToken(type_token),
+        );
 
         return ast.Stmt{ .TypeAliasDecl = type_alias_decl };
     }
@@ -4902,6 +4867,22 @@ pub const Parser = struct {
                 ast.SourceLocation.fromToken(ret_token),
             );
             try body_stmts.append(self.allocator, ast.Stmt{ .ReturnStmt = ret_stmt });
+        } else if (self.match(&.{.Break})) {
+            const break_token = self.previous();
+            const break_stmt = try ast.BreakStmt.init(
+                self.allocator,
+                null,
+                ast.SourceLocation.fromToken(break_token),
+            );
+            try body_stmts.append(self.allocator, ast.Stmt{ .BreakStmt = break_stmt });
+        } else if (self.match(&.{.Continue})) {
+            const cont_token = self.previous();
+            const cont_stmt = try ast.ContinueStmt.init(
+                self.allocator,
+                null,
+                ast.SourceLocation.fromToken(cont_token),
+            );
+            try body_stmts.append(self.allocator, ast.Stmt{ .ContinueStmt = cont_stmt });
         } else {
             // Bare expression — wrap as ExprStmt so it lives in `body`.
             const body_expr = try self.expression();

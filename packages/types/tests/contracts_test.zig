@@ -611,3 +611,85 @@ test "verifier discharges non-zero float division and break/continue loop guards
     try std.testing.expectEqual(@as(usize, 2), ok_report.summary().elided_div_checks);
     try std.testing.expectEqual(@as(usize, 1), ok_report.summary().elided_bounds_checks);
 }
+
+test "verifier tracks top-level consts, [N]T/[T;N] globals, unsigned loop vars, and bitwise/div/mod intervals" {
+    const allocator = std.testing.allocator;
+    const ok_prog = try parseSource(allocator,
+        \\const TABLE_SIZE: u32 = 256
+        \\const TABLE_MASK: u32 = TABLE_SIZE - 1
+        \\const BITMAP_LEN: u32 = 32
+        \\var table: [TABLE_SIZE]u32 = undefined
+        \\var bitmap: [u8; BITMAP_LEN] = undefined
+        \\
+        \\fn init_all() {
+        \\  var i: u32 = 0
+        \\  while (i < TABLE_SIZE) {
+        \\    table[i] = 0
+        \\    bitmap[i / 8] = 0
+        \\    i = i + 1
+        \\  }
+        \\}
+        \\
+        \\fn probe_hash(seed: u32, dest: *[16]u8): u32 {
+        \\  var h: u32 = seed & TABLE_MASK
+        \\  var probes: u32 = 0
+        \\  while (probes < 16) {
+        \\    dest[probes] = @as(u8, probes)
+        \\    if (table[h] == seed) { return h }
+        \\    h = (h + 1) & TABLE_MASK
+        \\    probes = probes + 1
+        \\  }
+        \\  return table[seed % TABLE_SIZE]
+        \\}
+    );
+    defer ok_prog.deinit(allocator);
+
+    var ok_report = try home.types.contract_verifier.verifyProgram(allocator, "kernel_idioms.home", ok_prog, .{});
+    defer ok_report.deinit(allocator);
+    try std.testing.expect(ok_report.allDischarged());
+    try std.testing.expectEqual(@as(usize, 5), ok_report.summary().elided_bounds_checks);
+    try std.testing.expectEqual(@as(usize, 2), ok_report.summary().elided_div_checks);
+}
+
+test "verifier stays sound for signed loop indices, mutated globals across calls, and OOB constants" {
+    const allocator = std.testing.allocator;
+    const bad_signed = try parseSource(allocator,
+        \\var arr: [16]u32 = undefined
+        \\fn bad_loop(start: i32) {
+        \\  var i: i32 = start
+        \\  while (i < 16) {
+        \\    arr[i] = 0
+        \\    i = i + 1
+        \\  }
+        \\}
+    );
+    defer bad_signed.deinit(allocator);
+    var r1 = try home.types.contract_verifier.verifyProgram(allocator, "bad_signed.home", bad_signed, .{});
+    defer r1.deinit(allocator);
+    try std.testing.expect(!r1.allDischarged());
+
+    const bad_toctou = try parseSource(allocator,
+        \\var arr: [16]u32 = undefined
+        \\var count: u32 = 0
+        \\fn clobber() { count = 99 }
+        \\fn use_after_call() {
+        \\  if (count < 16) {
+        \\    clobber()
+        \\    arr[count] = 1
+        \\  }
+        \\}
+    );
+    defer bad_toctou.deinit(allocator);
+    var r2 = try home.types.contract_verifier.verifyProgram(allocator, "bad_toctou.home", bad_toctou, .{});
+    defer r2.deinit(allocator);
+    try std.testing.expect(!r2.allDischarged());
+
+    const bad_oob = try parseSource(allocator,
+        \\var arr: [16]u32 = undefined
+        \\fn oob() { arr[16] = 1 }
+    );
+    defer bad_oob.deinit(allocator);
+    var r3 = try home.types.contract_verifier.verifyProgram(allocator, "bad_oob.home", bad_oob, .{});
+    defer r3.deinit(allocator);
+    try std.testing.expect(!r3.allDischarged());
+}

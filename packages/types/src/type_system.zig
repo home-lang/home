@@ -1193,7 +1193,9 @@ pub const TypeChecker = struct {
             }
         }
 
-        // First pass: process imports and collect module-level declarations
+        // First pass (phase 0): resolve imports and type aliases before
+        // function/struct signatures so forward-referenced `type Alias = ...`
+        // declarations are visible regardless of source order.
         for (self.program.statements) |stmt| {
             switch (stmt) {
                 .ImportDecl => |import_decl| {
@@ -1217,16 +1219,38 @@ pub const TypeChecker = struct {
                         }
                     }
                 },
+                .TypeAliasDecl => |alias_decl| {
+                    const alias_type = try self.parseTypeName(alias_decl.target_type);
+                    if (alias_type != .Unknown) {
+                        try self.env.define(alias_decl.name, alias_type);
+                    }
+                },
+                else => {},
+            }
+        }
+
+        // First pass (phase 1): collect module-level declarations
+        for (self.program.statements) |stmt| {
+            switch (stmt) {
                 .FnDecl => |fn_decl| {
                     try self.collectFunctionSignature(fn_decl);
                 },
                 .LetDecl => |decl| {
                     // Module-level let declaration - register in environment
                     if (decl.value) |value| {
+                        const err_count_before = self.errors.items.len;
                         const value_type = if (decl.type_name) |type_name|
                             try self.parseTypeName(type_name)
                         else
-                            try self.inferExpression(value);
+                            self.inferExpression(value) catch |err| blk: {
+                                if (err == error.OutOfMemory) return err;
+                                // Discard speculative Pass-1 errors; Pass 2 reports them once with full diagnostics.
+                                while (self.errors.items.len > err_count_before) {
+                                    const popped = self.errors.pop().?;
+                                    self.allocator.free(popped.message);
+                                }
+                                break :blk Type.Unknown;
+                            };
                         try self.env.define(decl.name, value_type);
                     } else if (decl.type_name) |type_name| {
                         const var_type = try self.parseTypeName(type_name);
@@ -1311,8 +1335,14 @@ pub const TypeChecker = struct {
         // depending on source order. The checking pass below rebuilds these
         // signatures with declared-type diagnostics enabled.
         for (self.program.statements) |stmt| switch (stmt) {
-            .ImplDecl => |impl_decl| _ = try self.attachStructMethods(impl_decl.for_type, impl_decl.methods, false),
-            .ExtendDecl => |extend_decl| _ = try self.attachStructMethods(extend_decl.target_type, extend_decl.methods, false),
+            .ImplDecl => |impl_decl| _ = self.attachStructMethods(impl_decl.for_type, impl_decl.methods, false) catch |err| blk: {
+                if (err == error.OutOfMemory) return err;
+                break :blk Type.Unknown;
+            },
+            .ExtendDecl => |extend_decl| _ = self.attachStructMethods(extend_decl.target_type, extend_decl.methods, false) catch |err| blk: {
+                if (err == error.OutOfMemory) return err;
+                break :blk Type.Unknown;
+            },
             else => {},
         };
 
@@ -2579,7 +2609,9 @@ pub const TypeChecker = struct {
 
                 if (return_stmt.value) |value| {
                     try self.checkExpression(value, expected);
-                } else if (!expected.equals(Type.Void)) {
+                } else if (!expected.equals(Type.Void) and
+                    !(expected == .Result and expected.Result.ok_type.equals(Type.Void)))
+                {
                     try self.addTypeMismatchError(expected, Type.Void, return_stmt.node.loc);
                     return error.TypeMismatch;
                 }
@@ -2730,9 +2762,12 @@ pub const TypeChecker = struct {
                 }
             },
             .WhileStmt => |while_stmt| {
+                // Invalidate flow-sensitive ranges for any variable mutated inside the loop
+                // so a loop counter initialized to 0 before the loop does not keep a stale [0, 0].
+                self.forgetAssignedOverflowRangesInBlock(while_stmt.body);
                 // Check condition is boolean or optional (optionals are truthy if Some, falsy if None)
                 const cond_type = try self.inferExpression(while_stmt.condition);
-                if (!cond_type.equals(Type.Bool) and cond_type != .Optional) {
+                if (cond_type != .Unknown and !cond_type.equals(Type.Bool) and cond_type != .Optional) {
                     try self.addError("While condition must be boolean or optional", while_stmt.node.loc);
                     return error.TypeMismatch;
                 }
@@ -2755,6 +2790,7 @@ pub const TypeChecker = struct {
                         }
                     };
                 }
+                self.forgetAssignedOverflowRangesInBlock(while_stmt.body);
             },
             .ForStmt => |for_stmt| {
                 // Infer the type of the iterable
@@ -3348,6 +3384,7 @@ pub const TypeChecker = struct {
 
     /// Check mode: Verify that an expression has the expected type
     fn checkExpression(self: *TypeChecker, expr: *const ast.Expr, expected: Type) TypeError!void {
+        if (isUndefinedLiteral(expr)) return;
         // First synthesize the actual type
         const actual = try self.synthesizeExpression(expr);
         try self.checkExpressionAgainst(expr, expected, actual);
@@ -3682,6 +3719,19 @@ pub const TypeChecker = struct {
             // Also check if from can coerce to inner type
             return canCoerce(from, inner_type);
         }
+        // Error-union sugar (`!T` desugars to `Result<T, AnyError>`):
+        // allow both ok-values (`T`) and `error.Variant` (`AnyError`) to flow into `!T`.
+        if (to == .Result and to.Result.err_type.* == .Struct and
+            std.mem.eql(u8, to.Result.err_type.Struct.name, "AnyError"))
+        {
+            if (from == .Struct and std.mem.eql(u8, from.Struct.name, "AnyError")) {
+                return true;
+            }
+            const ok_type = to.Result.ok_type.*;
+            if (from.equals(ok_type) or canCoerce(from, ok_type)) {
+                return true;
+            }
+        }
         // Pointer-style coercion: kernel code mixes `*T`, `*const T`,
         // `*volatile T` freely. Treat all Reference / MutableReference
         // types as interchangeable — the volatile/const distinction is
@@ -3727,6 +3777,15 @@ pub const TypeChecker = struct {
         }
         // Float widening similarly.
         if (isFloatType(from) and isFloatType(to)) {
+            return true;
+        }
+        // Tuple element-wise coercion (e.g. `(Int, Int)` -> `(u64, u64)`).
+        if (from == .Tuple and to == .Tuple and
+            from.Tuple.element_types.len == to.Tuple.element_types.len)
+        {
+            for (from.Tuple.element_types, to.Tuple.element_types) |fe, te| {
+                if (!fe.equals(te) and !canCoerce(fe, te)) return false;
+            }
             return true;
         }
         // Struct name-based coercion: structs with the same name are compatible
@@ -4552,6 +4611,7 @@ pub const TypeChecker = struct {
                 // underlying local's may-uninit bit.
                 if (self.aliasedRootIdent(assign.target)) |root| {
                     _ = self.uninitialized_vars.remove(root);
+                    self.overflow_tracker.forgetRange(root);
                 }
                 break :blk val_type;
             },
@@ -4592,6 +4652,18 @@ pub const TypeChecker = struct {
             .BlockExpr => |block| try self.inferBlockExpression(block, null),
             .ComptimeExpr => |comptime_expr| try self.inferExpression(comptime_expr.expression),
             .AwaitExpr => |await_expr| try self.inferAwaitExpression(await_expr),
+            .InlineAsm => |ia| blk: {
+                for (ia.inputs) |inp| {
+                    _ = try self.inferExpression(inp.expr);
+                }
+                for (ia.outputs) |out| {
+                    if (self.aliasedRootIdent(out.expr)) |root| {
+                        _ = self.uninitialized_vars.remove(root);
+                        self.overflow_tracker.forgetRange(root);
+                    }
+                }
+                break :blk Type.Void;
+            },
             .SpawnExpr => |spawn_expr| try self.inferSpawnExpression(spawn_expr),
             else => Type.Void,
         };
@@ -4749,6 +4821,60 @@ pub const TypeChecker = struct {
             },
             else => Type.Void,
         };
+    }
+
+    fn forgetAssignedOverflowRangesInBlock(self: *TypeChecker, block: *const ast.BlockStmt) void {
+        for (block.statements) |stmt| {
+            switch (stmt) {
+                .BlockStmt => |b| self.forgetAssignedOverflowRangesInBlock(b),
+                .IfStmt => |is| {
+                    self.forgetAssignedOverflowRangesInExpr(is.condition);
+                    self.forgetAssignedOverflowRangesInBlock(is.then_block);
+                    if (is.else_block) |eb| self.forgetAssignedOverflowRangesInBlock(eb);
+                },
+                .WhileStmt => |w| {
+                    self.forgetAssignedOverflowRangesInExpr(w.condition);
+                    self.forgetAssignedOverflowRangesInBlock(w.body);
+                },
+                .ForStmt => |f| self.forgetAssignedOverflowRangesInBlock(f.body),
+                .ExprStmt => |e| self.forgetAssignedOverflowRangesInExpr(e),
+                .LetDecl => |ld| if (ld.value) |v| self.forgetAssignedOverflowRangesInExpr(v),
+                else => {},
+            }
+        }
+    }
+
+    fn forgetAssignedOverflowRangesInExpr(self: *TypeChecker, expr: *const ast.Expr) void {
+        switch (expr.*) {
+            .AssignmentExpr => |a| {
+                if (self.aliasedRootIdent(a.target)) |root| {
+                    self.overflow_tracker.forgetRange(root);
+                }
+                self.forgetAssignedOverflowRangesInExpr(a.value);
+            },
+            .BinaryExpr => |b| {
+                self.forgetAssignedOverflowRangesInExpr(b.left);
+                self.forgetAssignedOverflowRangesInExpr(b.right);
+            },
+            .UnaryExpr => |u| self.forgetAssignedOverflowRangesInExpr(u.operand),
+            .InlineAsm => |ia| {
+                for (ia.outputs) |out| {
+                    if (self.aliasedRootIdent(out.expr)) |root| {
+                        self.overflow_tracker.forgetRange(root);
+                    }
+                }
+            },
+            .BlockExpr => |be| {
+                for (be.statements) |s| {
+                    switch (s) {
+                        .ExprStmt => |e| self.forgetAssignedOverflowRangesInExpr(e),
+                        .BlockStmt => |b| self.forgetAssignedOverflowRangesInBlock(b),
+                        else => {},
+                    }
+                }
+            },
+            else => {},
+        }
     }
 
     fn knownIntegerRange(self: *TypeChecker, expr: *const ast.Expr) ?overflow_detection.ValueRange {
@@ -5576,6 +5702,11 @@ pub const TypeChecker = struct {
         // Only apply this for identifiers that start with uppercase (type names by convention)
         if (member.object.* == .Identifier) {
             const type_name = member.object.*.Identifier.name;
+            // Error-set literal syntax (`error.OutOfMemory`, `error.InvalidArg`):
+            // when `error` is not shadowed by a local binding, treat `error.<Name>` as `AnyError`.
+            if (std.mem.eql(u8, type_name, "error") and self.env.get("error") == null) {
+                return Type{ .Struct = .{ .name = "AnyError", .fields = &.{} } };
+            }
             // Check if it starts with uppercase - convention for type names
             if (type_name.len > 0 and type_name[0] >= 'A' and type_name[0] <= 'Z') {
                 if (self.env.get(type_name)) |type_val| {
@@ -6212,7 +6343,10 @@ pub const TypeChecker = struct {
         if (std.mem.eql(u8, name, "str")) return Type.String; // Allow both string and str
         if (std.mem.eql(u8, name, "String")) return Type.String; // Allow String (capitalized) as well
         if (std.mem.eql(u8, name, "void") or std.mem.eql(u8, name, "()")) return Type.Void;
-        if (std.mem.eql(u8, name, "never")) return Type.Never;
+        if (std.mem.eql(u8, name, "never") or std.mem.eql(u8, name, "noreturn")) return Type.Never;
+        if (std.mem.eql(u8, name, "AnyError") or std.mem.eql(u8, name, "anyerror")) {
+            return Type{ .Struct = .{ .name = "AnyError", .fields = &.{} } };
+        }
         // Allow capitalized versions for Rust-like style
         if (std.mem.eql(u8, name, "Int")) return Type.Int;
         if (std.mem.eql(u8, name, "Float")) return Type.Float;
@@ -6239,12 +6373,102 @@ pub const TypeChecker = struct {
             if (width <= 128) return if (unsigned) Type.U128 else Type.I128;
         }
 
-        // Check if it's a mutable type (mut T) - for by-value mutable parameters
-        // This is different from &mut T which is a mutable reference
+        // Check if it's a mutable/readonly/const type modifier
         if (std.mem.startsWith(u8, name, "mut ")) {
-            const inner_type_name = name[4..];
-            // For type checking, mut T is treated as T (mutability is a binding property)
-            return try self.parseTypeName(inner_type_name);
+            return try self.parseTypeName(name[4..]);
+        }
+        if (std.mem.startsWith(u8, name, "readonly ")) {
+            return try self.parseTypeName(name[9..]);
+        }
+        if (std.mem.startsWith(u8, name, "const ")) {
+            return try self.parseTypeName(name[6..]);
+        }
+
+        // Tuple types: `(T1, T2, ...)`
+        if (name.len > 2 and name[0] == '(' and name[name.len - 1] == ')') {
+            const inner = name[1 .. name.len - 1];
+            var elem_types = std.ArrayList(Type).empty;
+            defer elem_types.deinit(self.allocator);
+            var start: usize = 0;
+            var depth: usize = 0;
+            var matched = true;
+            for (inner, 0..) |ch, i| {
+                switch (ch) {
+                    '(', '[', '<', '{' => depth += 1,
+                    ')', ']', '>', '}' => {
+                        if (depth == 0) {
+                            matched = false;
+                            break;
+                        }
+                        depth -= 1;
+                    },
+                    ',' => if (depth == 0) {
+                        const part = std.mem.trim(u8, inner[start..i], " \t");
+                        if (part.len > 0) {
+                            try elem_types.append(self.allocator, try self.parseTypeName(part));
+                        }
+                        start = i + 1;
+                    },
+                    else => {},
+                }
+            }
+            if (matched and depth == 0) {
+                const last_part = std.mem.trim(u8, inner[start..], " \t");
+                if (last_part.len > 0) {
+                    try elem_types.append(self.allocator, try self.parseTypeName(last_part));
+                }
+                if (elem_types.items.len > 0) {
+                    const owned_elems = try elem_types.toOwnedSlice(self.allocator);
+                    try self.allocated_slices.append(self.allocator, owned_elems);
+                    return Type{ .Tuple = .{ .element_types = owned_elems } };
+                }
+            }
+        }
+
+        // Anonymous struct types: `struct { f1: T1, f2: T2 }`
+        if (std.mem.startsWith(u8, name, "struct {") and name[name.len - 1] == '}') {
+            const inner = std.mem.trim(u8, name["struct {".len .. name.len - 1], " \t");
+            var fields = std.ArrayList(Type.StructType.Field).empty;
+            defer fields.deinit(self.allocator);
+            if (inner.len > 0) {
+                var start: usize = 0;
+                var depth: usize = 0;
+                var i: usize = 0;
+                while (i <= inner.len) : (i += 1) {
+                    const at_end = i == inner.len;
+                    const ch: u8 = if (at_end) ',' else inner[i];
+                    if (!at_end) {
+                        switch (ch) {
+                            '(', '[', '<', '{' => depth += 1,
+                            ')', ']', '>', '}' => if (depth > 0) {
+                                depth -= 1;
+                            },
+                            else => {},
+                        }
+                    }
+                    if ((at_end or ch == ',') and depth == 0) {
+                        const entry = std.mem.trim(u8, inner[start..i], " \t");
+                        if (entry.len > 0) {
+                            if (std.mem.indexOfScalar(u8, entry, ':')) |colon| {
+                                const fname = std.mem.trim(u8, entry[0..colon], " \t");
+                                const ftype_str = std.mem.trim(u8, entry[colon + 1 ..], " \t");
+                                const ftype = try self.parseTypeName(ftype_str);
+                                try fields.append(self.allocator, .{
+                                    .name = try self.ownString(fname),
+                                    .type = ftype,
+                                });
+                            }
+                        }
+                        start = i + 1;
+                    }
+                }
+            }
+            const owned_fields = try fields.toOwnedSlice(self.allocator);
+            try self.allocated_field_slices.append(self.allocator, owned_fields);
+            return Type{ .Struct = .{
+                .name = "struct",
+                .fields = owned_fields,
+            } };
         }
 
         // Check if it's a reference type
@@ -6309,6 +6533,61 @@ pub const TypeChecker = struct {
             return Type{ .Optional = inner_ptr };
         }
 
+        // Check if it's an array type [T], [T; N], or [N]T BEFORE generic `<`
+        // so arrays of generic types like `[Option<fn(u8): ()>; MAX_GPIO_PINS]`
+        // or `[N]Result<T, E>` parse as arrays rather than matching `<` inside.
+        if (name.len > 2 and name[0] == '[') {
+            var depth: usize = 0;
+            var close_idx_opt: ?usize = null;
+            for (name, 0..) |ch, idx| {
+                if (ch == '[') {
+                    depth += 1;
+                } else if (ch == ']') {
+                    if (depth == 0) break;
+                    depth -= 1;
+                    if (depth == 0) {
+                        close_idx_opt = idx;
+                        break;
+                    }
+                }
+            }
+            if (close_idx_opt) |close_idx| {
+                if (close_idx < name.len - 1) {
+                    const elem_type_name = std.mem.trim(u8, name[close_idx + 1 ..], " ");
+                    const elem_type = try self.allocator.create(Type);
+                    errdefer self.allocator.destroy(elem_type);
+                    elem_type.* = try self.parseTypeName(elem_type_name);
+                    try self.allocated_types.append(self.allocator, elem_type);
+
+                    return Type{ .Array = .{
+                        .element_type = elem_type,
+                    } };
+                }
+
+                var end_pos = close_idx;
+                var semi_depth: usize = 0;
+                for (name[1..close_idx], 1..) |ch, idx| {
+                    if (ch == '[' or ch == '(' or ch == '<' or ch == '{') {
+                        semi_depth += 1;
+                    } else if (ch == ']' or ch == ')' or ch == '>' or ch == '}') {
+                        if (semi_depth > 0) semi_depth -= 1;
+                    } else if (ch == ';' and semi_depth == 0) {
+                        end_pos = idx;
+                    }
+                }
+
+                const elem_type_name = std.mem.trim(u8, name[1..end_pos], " ");
+                const elem_type = try self.allocator.create(Type);
+                errdefer self.allocator.destroy(elem_type);
+                elem_type.* = try self.parseTypeName(elem_type_name);
+                try self.allocated_types.append(self.allocator, elem_type);
+
+                return Type{ .Array = .{
+                    .element_type = elem_type,
+                } };
+            }
+        }
+
         // Check if it's a generic type (e.g., "Result<T, E>", "Vec<T>", "Option<T>")
         if (std.mem.indexOf(u8, name, "<")) |angle_start| {
             const base_name = name[0..angle_start];
@@ -6318,16 +6597,16 @@ pub const TypeChecker = struct {
             const type_params = name[angle_start + 1 .. angle_end];
 
             if (std.mem.eql(u8, base_name, "Result")) {
-                // Parse Result<T, E>
-                // Find comma to split ok_type and err_type
+                // Parse Result<T, E> splitting at the top-level comma so nested
+                // tuples/generics like `Result<(u64, u64), AnyError>` parse cleanly.
                 var ok_type_name: []const u8 = "void";
                 var err_type_name: []const u8 = "void";
 
-                if (std.mem.indexOf(u8, type_params, ",")) |comma_pos| {
-                    ok_type_name = std.mem.trim(u8, type_params[0..comma_pos], " ");
-                    err_type_name = std.mem.trim(u8, type_params[comma_pos + 1 ..], " ");
+                if (findTopLevelComma(type_params)) |comma_pos| {
+                    ok_type_name = std.mem.trim(u8, type_params[0..comma_pos], " \t\n");
+                    err_type_name = std.mem.trim(u8, type_params[comma_pos + 1 ..], " \t\n");
                 } else {
-                    ok_type_name = std.mem.trim(u8, type_params, " ");
+                    ok_type_name = std.mem.trim(u8, type_params, " \t\n");
                 }
 
                 const ok_type = try self.allocator.create(Type);
@@ -6371,8 +6650,8 @@ pub const TypeChecker = struct {
             }
 
             if (std.mem.eql(u8, base_name, "HashMap") or std.mem.eql(u8, base_name, "Map") or std.mem.eql(u8, base_name, "Dict")) {
-                // Parse Map<K, V> syntax to extract key and value types
-                const comma_pos = std.mem.indexOf(u8, type_params, ",") orelse {
+                // Parse Map<K, V> syntax splitting at the top-level comma.
+                const comma_pos = findTopLevelComma(type_params) orelse {
                     // No comma found - invalid generic syntax.
                     return Type.Unknown;
                 };
@@ -6492,52 +6771,6 @@ pub const TypeChecker = struct {
             }
 
             return Type.Unknown;
-        }
-
-        // Check if it's an array type [T], [T; N], or [N]T.
-        // The `[N]T` form is produced by the parser for fixed-size
-        // arrays declared in Zig style — e.g. `[40]u32` becomes the
-        // string "[40]u32". The matching closing bracket is in the
-        // *middle* of the string in that case, not at the end.
-        if (name.len > 2 and name[0] == '[') {
-            // Try `[N]T` form first: an integer/identifier between `[`
-            // and `]`, followed by the element type. We don't actually
-            // need the size at the type-system level (we model arrays
-            // homogeneously), so just extract the element type after
-            // the closing bracket.
-            if (std.mem.indexOfScalar(u8, name, ']')) |close_idx| {
-                if (close_idx < name.len - 1) {
-                    // There's content after the `]` — this is `[N]T`.
-                    const elem_type_name = std.mem.trim(u8, name[close_idx + 1 ..], " ");
-                    const elem_type = try self.allocator.create(Type);
-                    errdefer self.allocator.destroy(elem_type);
-                    elem_type.* = try self.parseTypeName(elem_type_name);
-                    try self.allocated_types.append(self.allocator, elem_type);
-
-                    return Type{ .Array = .{
-                        .element_type = elem_type,
-                    } };
-                }
-            }
-
-            // Find the element type (skip ; and size if present)
-            var end_pos = name.len - 1;
-            if (name[end_pos] == ']') {
-                // Check for [T; N] syntax
-                if (std.mem.indexOf(u8, name, ";")) |semi_pos| {
-                    end_pos = semi_pos;
-                }
-
-                const elem_type_name = std.mem.trim(u8, name[1..end_pos], " ");
-                const elem_type = try self.allocator.create(Type);
-                errdefer self.allocator.destroy(elem_type);
-                elem_type.* = try self.parseTypeName(elem_type_name);
-                try self.allocated_types.append(self.allocator, elem_type);
-
-                return Type{ .Array = .{
-                    .element_type = elem_type,
-                } };
-            }
         }
 
         // Handle Zig stdlib types (std.fs.File, std.mem.Allocator, etc.)
@@ -7212,6 +7445,21 @@ test "type: parseTypeName handles unit (), module.Type, and readable typeToStrin
     try testing.expectEqualStrings("Key", key_str);
 }
 
+fn findTopLevelComma(s: []const u8) ?usize {
+    var depth: usize = 0;
+    for (s, 0..) |ch, i| {
+        switch (ch) {
+            '(', '[', '<', '{' => depth += 1,
+            ')', ']', '>', '}' => if (depth > 0) {
+                depth -= 1;
+            },
+            ',' => if (depth == 0) return i,
+            else => {},
+        }
+    }
+    return null;
+}
+
 test "type: packed struct bitfield width overflow is diagnosed" {
     const testing = std.testing;
 
@@ -7236,4 +7484,136 @@ test "type: packed struct bitfield width overflow is diagnosed" {
     try testing.expect(!ok);
     try testing.expect(checker.errors.items.len >= 1);
     try testing.expect(std.mem.indexOf(u8, checker.errors.items[0].message, "exceeding backing type") != null);
+}
+
+test "type: error unions (!T), tuples, anonymous structs, nested arrays, and forward type aliases" {
+    const testing = std.testing;
+
+    const src =
+        \\fn make_pair(): (u64, u64) {
+        \\  return (1, 2)
+        \\}
+        \\fn may_fail(flag: bool): !u32 {
+        \\  if (flag) { return error.InvalidArg }
+        \\  return 42
+        \\}
+        \\fn void_fail(flag: bool): !void {
+        \\  if (flag) { return error.Busy }
+        \\  let x: u32 = try may_fail(false)
+        \\  let _ = x
+        \\  return
+        \\}
+        \\fn make_ts(): struct { tv_sec: i64, tv_nsec: i64 } {
+        \\  return undefined
+        \\}
+        \\fn use_alias(x: MyAlias): u32 { return x }
+        \\type MyAlias = u32
+    ;
+    var lexer = Lexer.init(testing.allocator, src);
+    var tokens = try lexer.tokenize();
+    defer tokens.deinit(testing.allocator);
+
+    var parser = try Parser.init(testing.allocator, tokens.items);
+    defer parser.deinit();
+    const program = try parser.parse();
+    defer program.deinit(testing.allocator);
+
+    var checker = TypeChecker.init(testing.allocator, program);
+    defer checker.deinit();
+
+    // Nested `[T; N]` array type parses cleanly without splitting at inner `]`.
+    const nested = try checker.parseTypeName("[[u8; 64]; 64]");
+    try testing.expect(nested == .Array);
+    try testing.expect(nested.Array.element_type.* == .Array);
+    try testing.expect(nested.Array.element_type.*.Array.element_type.* == .U8);
+
+    // Result with tuple payload splits at top-level comma.
+    const res_tup = try checker.parseTypeName("Result<(u64, u64), AnyError>");
+    try testing.expect(res_tup == .Result);
+    try testing.expect(res_tup.Result.ok_type.* == .Tuple);
+    try testing.expectEqual(@as(usize, 2), res_tup.Result.ok_type.*.Tuple.element_types.len);
+
+    // Full program with !T, error.Variant, try, tuples, anon struct, and forward type alias checks cleanly.
+    const ok = try checker.check();
+    if (!ok) {
+        for (checker.errors.items) |e| {
+            std.debug.print("unexpected type error ({d}:{d}): {s}\n", .{ e.loc.line, e.loc.column, e.message });
+        }
+    }
+    try testing.expect(ok);
+}
+
+test "type: pass-1 top-level let inference error produces diagnostic instead of aborting check" {
+    const testing = std.testing;
+
+    const src = "const BAD = missing_symbol\n";
+    var lexer = Lexer.init(testing.allocator, src);
+    var tokens = try lexer.tokenize();
+    defer tokens.deinit(testing.allocator);
+
+    var parser = try Parser.init(testing.allocator, tokens.items);
+    defer parser.deinit();
+    const program = try parser.parse();
+    defer program.deinit(testing.allocator);
+
+    var checker = TypeChecker.init(testing.allocator, program);
+    defer checker.deinit();
+
+    // Must return `false` with a recorded diagnostic rather than returning `error.UndefinedVariable`.
+    const ok = try checker.check();
+    try testing.expect(!ok);
+    try testing.expect(checker.errors.items.len >= 1);
+}
+
+test "type: overflow_tracker forgets stale constant range after reassignment and while loop" {
+    const testing = std.testing;
+
+    const src =
+        \\fn suffix_offset(limit: u32): u32 {
+        \\  var len: u32 = 0
+        \\  while (len < limit) {
+        \\    len = len + 1
+        \\  }
+        \\  if (len < 4) { return 0 }
+        \\  return len - 4
+        \\}
+    ;
+    var lexer = Lexer.init(testing.allocator, src);
+    var tokens = try lexer.tokenize();
+    defer tokens.deinit(testing.allocator);
+
+    var parser = try Parser.init(testing.allocator, tokens.items);
+    defer parser.deinit();
+    const program = try parser.parse();
+    defer program.deinit(testing.allocator);
+
+    var checker = TypeChecker.init(testing.allocator, program);
+    defer checker.deinit();
+    const ok = try checker.check();
+    try testing.expect(ok);
+}
+
+test "type: pass-1 invalid impl target produces diagnostic instead of aborting check" {
+    const testing = std.testing;
+
+    const src =
+        \\impl MissingStruct {
+        \\  fn foo(self): void {}
+        \\}
+    ;
+    var lexer = Lexer.init(testing.allocator, src);
+    var tokens = try lexer.tokenize();
+    defer tokens.deinit(testing.allocator);
+
+    var parser = try Parser.init(testing.allocator, tokens.items);
+    defer parser.deinit();
+    const program = try parser.parse();
+    defer program.deinit(testing.allocator);
+
+    var checker = TypeChecker.init(testing.allocator, program);
+    defer checker.deinit();
+
+    const ok = try checker.check();
+    try testing.expect(!ok);
+    try testing.expect(checker.errors.items.len >= 1);
 }

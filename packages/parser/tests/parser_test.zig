@@ -2174,3 +2174,41 @@ test "parser: multi-line doc comments preserve following export fn declaration" 
     try testing.expectEqualStrings("write_cr3", fn_decl.name);
     try testing.expect(fn_decl.is_exported);
 }
+
+test "parser: switch arrow break/continue, C-style varargs, and type alias structs/arrays" {
+    const source =
+        \\pub type DIR = struct {
+        \\    fd: i32
+        \\}
+        \\pub type jmp_buf_t = [1]u64
+        \\export fn open(path: *const u8, flags: i32, ...): i32 {
+        \\    while (flags > 0) {
+        \\        switch (flags) {
+        \\            0 => break,
+        \\            1 => continue,
+        \\            else => return flags,
+        \\        }
+        \\    }
+        \\    return 0
+        \\}
+    ;
+    var lexer = Lexer.init(testing.allocator, source);
+    var tokens = try lexer.tokenize();
+    defer tokens.deinit(testing.allocator);
+
+    var parser = try Parser.init(testing.allocator, tokens.items);
+    defer parser.deinit();
+
+    const program = try parser.parse();
+    defer program.deinit(testing.allocator);
+
+    try testing.expectEqual(@as(usize, 0), parser.errors.items.len);
+    try testing.expectEqual(@as(usize, 3), program.statements.len);
+    try testing.expect(program.statements[0] == .StructDecl);
+    try testing.expect(program.statements[0].StructDecl.is_public);
+    try testing.expect(program.statements[1] == .TypeAliasDecl);
+    try testing.expectEqualStrings("[1]u64", program.statements[1].TypeAliasDecl.target_type);
+    try testing.expect(program.statements[2] == .FnDecl);
+    try testing.expectEqual(@as(usize, 3), program.statements[2].FnDecl.params.len);
+    try testing.expect(program.statements[2].FnDecl.params[2].is_variadic);
+}

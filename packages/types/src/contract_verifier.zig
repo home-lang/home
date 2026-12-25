@@ -387,17 +387,29 @@ pub const Interval = struct {
 };
 
 pub fn intervalForTypeName(type_name: []const u8) ?Interval {
-    const trimmed = std.mem.trim(u8, type_name, " \t");
-    if (std.mem.eql(u8, trimmed, "u8")) return .{ .min = 0, .max = 255 };
-    if (std.mem.eql(u8, trimmed, "u16")) return .{ .min = 0, .max = 65535 };
-    if (std.mem.eql(u8, trimmed, "u32")) return .{ .min = 0, .max = 4294967295 };
-    if (std.mem.eql(u8, trimmed, "u64") or std.mem.eql(u8, trimmed, "usize"))
-        return .{ .min = 0, .max = std.math.maxInt(u64) };
-    if (std.mem.eql(u8, trimmed, "i8")) return .{ .min = -128, .max = 127 };
-    if (std.mem.eql(u8, trimmed, "i16")) return .{ .min = -32768, .max = 32767 };
-    if (std.mem.eql(u8, trimmed, "i32")) return .{ .min = std.math.minInt(i32), .max = std.math.maxInt(i32) };
-    if (std.mem.eql(u8, trimmed, "i64") or std.mem.eql(u8, trimmed, "isize") or std.mem.eql(u8, trimmed, "int"))
+    var trimmed = std.mem.trim(u8, type_name, " \t");
+    if (std.mem.startsWith(u8, trimmed, "mut ")) {
+        trimmed = std.mem.trimStart(u8, trimmed["mut ".len..], " \t");
+    } else if (std.mem.startsWith(u8, trimmed, "const ")) {
+        trimmed = std.mem.trimStart(u8, trimmed["const ".len..], " \t");
+    } else if (std.mem.startsWith(u8, trimmed, "readonly ")) {
+        trimmed = std.mem.trimStart(u8, trimmed["readonly ".len..], " \t");
+    }
+    if (std.mem.eql(u8, trimmed, "usize")) return .{ .min = 0, .max = std.math.maxInt(u64) };
+    if (std.mem.eql(u8, trimmed, "isize") or std.mem.eql(u8, trimmed, "int"))
         return .{ .min = std.math.minInt(i64), .max = std.math.maxInt(i64) };
+    if (trimmed.len >= 2 and (trimmed[0] == 'u' or trimmed[0] == 'i')) {
+        const bits = std.fmt.parseInt(u8, trimmed[1..], 10) catch return null;
+        if (bits >= 1 and bits <= 64) {
+            if (trimmed[0] == 'u') {
+                const max_v: i128 = (@as(i128, 1) << @as(u7, @intCast(bits))) - 1;
+                return .{ .min = 0, .max = max_v };
+            } else {
+                const half: i128 = @as(i128, 1) << @as(u7, @intCast(bits - 1));
+                return .{ .min = -half, .max = half - 1 };
+            }
+        }
+    }
     return null;
 }
 
@@ -440,6 +452,9 @@ pub const FactState = struct {
     /// All FactStates within one function share the same key interner.
     key_interner: *KeyInterner,
     intervals: std.StringHashMap(Interval),
+    /// Declared machine-type intervals for variables in scope.
+    /// Restored across `havoc` because a typed variable cannot hold values outside its type.
+    type_intervals: std.StringHashMap(Interval),
     diffs: std.ArrayList(DiffBound),
     neqs: std.ArrayList(NeqPair),
     non_zero: std.StringHashMap(void),
@@ -451,6 +466,7 @@ pub const FactState = struct {
             .allocator = allocator,
             .key_interner = key_interner,
             .intervals = std.StringHashMap(Interval).init(allocator),
+            .type_intervals = std.StringHashMap(Interval).init(allocator),
             .diffs = std.ArrayList(DiffBound).empty,
             .neqs = std.ArrayList(NeqPair).empty,
             .non_zero = std.StringHashMap(void).init(allocator),
@@ -461,6 +477,7 @@ pub const FactState = struct {
 
     pub fn deinit(self: *FactState) void {
         self.intervals.deinit();
+        self.type_intervals.deinit();
         self.diffs.deinit(self.allocator);
         self.neqs.deinit(self.allocator);
         self.non_zero.deinit();
@@ -474,6 +491,8 @@ pub const FactState = struct {
 
         var iv_it = self.intervals.iterator();
         while (iv_it.next()) |e| try copy.intervals.put(e.key_ptr.*, e.value_ptr.*);
+        var tiv_it = self.type_intervals.iterator();
+        while (tiv_it.next()) |e| try copy.type_intervals.put(e.key_ptr.*, e.value_ptr.*);
         try copy.diffs.appendSlice(self.allocator, self.diffs.items);
         try copy.neqs.appendSlice(self.allocator, self.neqs.items);
         var nz_it = self.non_zero.iterator();
@@ -552,9 +571,31 @@ pub const FactState = struct {
         }
         self.non_null.deinit();
         self.non_null = new_nn;
+
+        var new_tiv = std.StringHashMap(Interval).init(self.allocator);
+        errdefer new_tiv.deinit();
+        var tiv_it = self.type_intervals.iterator();
+        while (tiv_it.next()) |e| {
+            if (other.type_intervals.get(e.key_ptr.*)) |other_tiv| {
+                try new_tiv.put(e.key_ptr.*, e.value_ptr.join(other_tiv));
+            }
+        }
+        self.type_intervals.deinit();
+        self.type_intervals = new_tiv;
     }
 
-    /// Soundly remove every fact referencing `var_name` (on reassignment or loop modification).
+    pub fn setTypeInterval(self: *FactState, raw_key: []const u8, iv: Interval) std.mem.Allocator.Error!void {
+        const key = try self.key_interner.intern(raw_key);
+        try self.type_intervals.put(key, iv);
+        try self.tightenInterval(key, iv);
+    }
+
+    pub fn clearTypeInterval(self: *FactState, var_name: []const u8) void {
+        _ = self.type_intervals.remove(var_name);
+    }
+
+    /// Soundly remove every fact referencing `var_name` (on reassignment or loop modification),
+    /// preserving only the variable's declared machine-type interval.
     pub fn havoc(self: *FactState, var_name: []const u8) void {
         _ = self.intervals.remove(var_name);
         _ = self.non_zero.remove(var_name);
@@ -589,6 +630,10 @@ pub const FactState = struct {
             } else {
                 i += 1;
             }
+        }
+
+        if (self.type_intervals.getEntry(var_name)) |entry| {
+            self.intervals.put(entry.key_ptr.*, entry.value_ptr.*) catch {};
         }
     }
 
@@ -865,6 +910,33 @@ pub const FactState = struct {
                 }
                 return null;
             },
+            .TypeCastExpr => |tc| {
+                // Value-preserving cast (inner interval fits strictly inside target type).
+                if (intervalForTypeName(tc.target_type)) |target_iv| {
+                    if (try self.evalInterval(tc.value)) |inner_iv| {
+                        if (inner_iv.min >= target_iv.min and inner_iv.max <= target_iv.max) {
+                            return self.toAffineTerm(tc.value);
+                        }
+                    }
+                }
+                return null;
+            },
+            .ReflectExpr => |re| {
+                if (re.kind == .As or re.kind == .IntCast) {
+                    if (re.target_type) |tt| {
+                        if (intervalForTypeName(tt)) |target_iv| {
+                            if (try self.evalInterval(re.target)) |inner_iv| {
+                                if (inner_iv.min >= target_iv.min and inner_iv.max <= target_iv.max) {
+                                    return self.toAffineTerm(re.target);
+                                }
+                            }
+                        }
+                    } else if (re.kind == .IntCast) {
+                        return self.toAffineTerm(re.target);
+                    }
+                }
+                return null;
+            },
             else => return null,
         }
     }
@@ -891,6 +963,61 @@ pub const FactState = struct {
                 }
                 return null;
             },
+            .TypeCastExpr => |tc| {
+                if (intervalForTypeName(tc.target_type)) |target_iv| {
+                    if (try self.evalInterval(tc.value)) |inner_iv| {
+                        if (inner_iv.min >= target_iv.min and inner_iv.max <= target_iv.max) {
+                            return inner_iv;
+                        }
+                    }
+                    return target_iv;
+                }
+                return null;
+            },
+            .ReflectExpr => |re| {
+                switch (re.kind) {
+                    .As, .Truncate, .IntCast => {
+                        if (re.target_type) |tt| {
+                            if (intervalForTypeName(tt)) |target_iv| {
+                                if (try self.evalInterval(re.target)) |inner_iv| {
+                                    if (inner_iv.min >= target_iv.min and inner_iv.max <= target_iv.max) {
+                                        return inner_iv;
+                                    }
+                                }
+                                return target_iv;
+                            }
+                        } else if (re.kind == .IntCast) {
+                            return self.evalInterval(re.target);
+                        }
+                        return null;
+                    },
+                    .Min => {
+                        const second = re.second_arg orelse return null;
+                        const a = (try self.evalInterval(re.target)) orelse return null;
+                        const b = (try self.evalInterval(second)) orelse return null;
+                        return Interval{ .min = @min(a.min, b.min), .max = @min(a.max, b.max) };
+                    },
+                    .Max => {
+                        const second = re.second_arg orelse return null;
+                        const a = (try self.evalInterval(re.target)) orelse return null;
+                        const b = (try self.evalInterval(second)) orelse return null;
+                        return Interval{ .min = @max(a.min, b.min), .max = @max(a.max, b.max) };
+                    },
+                    .Abs => {
+                        const a = (try self.evalInterval(re.target)) orelse return null;
+                        if (a.min >= 0) return a;
+                        if (a.max <= 0) {
+                            return Interval{
+                                .min = safeSub(0, a.max) orelse return null,
+                                .max = safeSub(0, a.min) orelse return null,
+                            };
+                        }
+                        const hi_neg = safeSub(0, a.min) orelse return null;
+                        return Interval{ .min = 0, .max = @max(hi_neg, a.max) };
+                    },
+                    else => return null,
+                }
+            },
             .UnaryExpr => |un| {
                 if (un.op == .Neg) {
                     const inner = (try self.evalInterval(un.operand)) orelse return null;
@@ -901,8 +1028,22 @@ pub const FactState = struct {
                 return null;
             },
             .BinaryExpr => |bin| {
-                const l = (try self.evalInterval(bin.left)) orelse return null;
-                const r = (try self.evalInterval(bin.right)) orelse return null;
+                const l_opt = try self.evalInterval(bin.left);
+                const r_opt = try self.evalInterval(bin.right);
+                if (bin.op == .BitAnd) {
+                    if (l_opt != null and l_opt.?.min >= 0 and r_opt != null and r_opt.?.min >= 0) {
+                        return .{ .min = 0, .max = @min(l_opt.?.max, r_opt.?.max) };
+                    }
+                    if (r_opt != null and r_opt.?.min >= 0) {
+                        return .{ .min = 0, .max = r_opt.?.max };
+                    }
+                    if (l_opt != null and l_opt.?.min >= 0) {
+                        return .{ .min = 0, .max = l_opt.?.max };
+                    }
+                    return null;
+                }
+                const l = l_opt orelse return null;
+                const r = r_opt orelse return null;
                 return switch (bin.op) {
                     .Add, .CheckedAdd => .{
                         .min = safeAdd(l.min, r.min) orelse return null,
@@ -921,6 +1062,59 @@ pub const FactState = struct {
                             .min = @min(@min(p1, p2), @min(p3, p4)),
                             .max = @max(@max(p1, p2), @max(p3, p4)),
                         };
+                    },
+                    .Div, .IntDiv, .CheckedDiv => blk: {
+                        if (l.min >= 0 and r.min >= 1) {
+                            break :blk .{
+                                .min = @divTrunc(l.min, r.max),
+                                .max = @divTrunc(l.max, r.min),
+                            };
+                        }
+                        break :blk null;
+                    },
+                    .Mod => blk: {
+                        if (l.min >= 0 and r.min >= 1) {
+                            const r_m1 = safeSub(r.max, 1) orelse break :blk null;
+                            break :blk .{
+                                .min = 0,
+                                .max = @min(l.max, r_m1),
+                            };
+                        }
+                        break :blk null;
+                    },
+                    .RightShift => blk: {
+                        if (l.min >= 0 and r.min >= 0 and r.max < 64) {
+                            const sh_lo: u7 = @intCast(r.min);
+                            const sh_hi: u7 = @intCast(r.max);
+                            break :blk .{
+                                .min = l.min >> sh_hi,
+                                .max = l.max >> sh_lo,
+                            };
+                        }
+                        break :blk null;
+                    },
+                    .LeftShift => blk: {
+                        if (l.min >= 0 and r.min >= 0 and r.max <= 60 and l.max <= (@as(i128, 1) << 62)) {
+                            const sh_lo: u7 = @intCast(r.min);
+                            const sh_hi: u7 = @intCast(r.max);
+                            const factor_hi = @as(i128, 1) << sh_hi;
+                            const max_v = safeMul(l.max, factor_hi) orelse break :blk null;
+                            break :blk .{
+                                .min = l.min << sh_lo,
+                                .max = max_v,
+                            };
+                        }
+                        break :blk null;
+                    },
+                    .BitOr => blk: {
+                        if (l.min >= 0 and r.min >= 0) {
+                            const hi = safeAdd(l.max, r.max) orelse Interval.max_bound;
+                            break :blk .{
+                                .min = @max(l.min, r.min),
+                                .max = hi,
+                            };
+                        }
+                        break :blk null;
                     },
                     else => null,
                 };
@@ -1474,10 +1668,20 @@ const Verifier = struct {
     report: *VerificationReport,
     interner: *KeyInterner,
     functions: std.StringHashMap(*const ast.FnDecl),
+    /// Immutable top-level `const` integer definitions (`const N: u32 = 64`).
+    const_ints: std.StringHashMap(i128),
+    /// Module-level fixed-size array lengths (`var arr: [64]u8`, `var arr: [T; 64]`).
+    global_array_lens: std.StringHashMap(usize),
+    /// Module-level scalar variable declared machine-type intervals.
+    global_type_intervals: std.StringHashMap(Interval),
+    /// Module-level mutable scalar variable names (havoced across function calls).
+    mutable_globals: std.StringHashMap(void),
+    /// Parameter & local variable names in the current function (shadow globals).
+    local_names: std.StringHashMap(void),
     options: VerifyOptions,
     current_fn: ?*const ast.FnDecl = null,
     /// Tracks statically known fixed array lengths (from `[a, b, c]` literals)
-    /// or type annotations (`[T; N]`) per variable in the current function.
+    /// or type annotations (`[T; N]` / `[N]T`) per variable in the current function.
     known_array_lens: std.StringHashMap(usize),
 
     fn init(
@@ -1491,6 +1695,11 @@ const Verifier = struct {
             .report = report,
             .interner = interner,
             .functions = std.StringHashMap(*const ast.FnDecl).init(allocator),
+            .const_ints = std.StringHashMap(i128).init(allocator),
+            .global_array_lens = std.StringHashMap(usize).init(allocator),
+            .global_type_intervals = std.StringHashMap(Interval).init(allocator),
+            .mutable_globals = std.StringHashMap(void).init(allocator),
+            .local_names = std.StringHashMap(void).init(allocator),
             .options = options,
             .known_array_lens = std.StringHashMap(usize).init(allocator),
         };
@@ -1498,7 +1707,42 @@ const Verifier = struct {
 
     fn deinit(self: *Verifier) void {
         self.functions.deinit();
+        self.const_ints.deinit();
+        self.global_array_lens.deinit();
+        self.global_type_intervals.deinit();
+        self.mutable_globals.deinit();
+        self.local_names.deinit();
         self.known_array_lens.deinit();
+    }
+
+    fn indexTopLevelDecls(self: *Verifier, program: *const ast.Program) std.mem.Allocator.Error!void {
+        for (program.statements) |stmt| {
+            switch (stmt) {
+                .LetDecl => |decl| {
+                    if (!decl.is_mutable) {
+                        if (decl.value) |val| {
+                            if (evalConstIntExpr(val, &self.const_ints)) |cval| {
+                                try self.const_ints.put(decl.name, cval);
+                            }
+                        }
+                    } else {
+                        try self.mutable_globals.put(decl.name, {});
+                    }
+                    if (decl.type_name) |tn| {
+                        if (parseFixedArrayLen(tn, &self.const_ints)) |arr_len| {
+                            try self.global_array_lens.put(decl.name, arr_len);
+                        } else if (intervalForTypeName(tn)) |iv| {
+                            try self.global_type_intervals.put(decl.name, iv);
+                        }
+                    } else if (decl.value) |val| {
+                        if (val.* == .ArrayLiteral) {
+                            try self.global_array_lens.put(decl.name, val.ArrayLiteral.elements.len);
+                        }
+                    }
+                },
+                else => {},
+            }
+        }
     }
 
     fn indexFunctions(self: *Verifier, program: *const ast.Program) std.mem.Allocator.Error!void {
@@ -1539,16 +1783,41 @@ const Verifier = struct {
         self.current_fn = fn_decl;
         defer self.current_fn = null;
         self.known_array_lens.clearRetainingCapacity();
+        self.local_names.clearRetainingCapacity();
 
         var state = FactState.init(self.allocator, self.interner);
         defer state.deinit();
 
+        // Seed module-level immutable constants, fixed array lengths, and scalar types
+        // (skipping any identifier shadowed by a function parameter).
+        var ci_it = self.const_ints.iterator();
+        while (ci_it.next()) |e| {
+            if (!hasParamNamed(fn_decl, e.key_ptr.*)) {
+                try state.setTypeInterval(e.key_ptr.*, Interval.fromConst(e.value_ptr.*));
+            }
+        }
+        var ga_it = self.global_array_lens.iterator();
+        while (ga_it.next()) |e| {
+            if (!hasParamNamed(fn_decl, e.key_ptr.*)) {
+                const len_key = try self.interner.internLen(e.key_ptr.*);
+                try state.tightenInterval(len_key, Interval.fromConst(e.value_ptr.*));
+                try self.known_array_lens.put(e.key_ptr.*, e.value_ptr.*);
+            }
+        }
+        var gt_it = self.global_type_intervals.iterator();
+        while (gt_it.next()) |e| {
+            if (!hasParamNamed(fn_decl, e.key_ptr.*)) {
+                try state.setTypeInterval(e.key_ptr.*, e.value_ptr.*);
+            }
+        }
+
         // Seed parameter intervals from declared machine/integer types.
         for (fn_decl.params) |param| {
+            try self.local_names.put(param.name, {});
             if (intervalForTypeName(param.type_name)) |iv| {
-                try state.tightenInterval(param.name, iv);
+                try state.setTypeInterval(param.name, iv);
             }
-            if (parseFixedArrayLen(param.type_name)) |arr_len| {
+            if (parseFixedArrayLen(param.type_name, &self.const_ints)) |arr_len| {
                 const len_key = try self.interner.internLen(param.name);
                 try state.tightenInterval(len_key, Interval.fromConst(arr_len));
                 try self.known_array_lens.put(param.name, arr_len);
@@ -1631,9 +1900,22 @@ const Verifier = struct {
                 if (decl.value) |val| {
                     try self.verifyExpr(val, state);
                     try self.bindVariableFact(decl.name, decl.type_name, val, state);
-                } else if (decl.type_name) |tn| {
-                    if (intervalForTypeName(tn)) |iv| {
-                        try state.tightenInterval(decl.name, iv);
+                } else {
+                    try self.local_names.put(decl.name, {});
+                    state.clearTypeInterval(decl.name);
+                    state.havoc(decl.name);
+                    if (decl.type_name) |tn| {
+                        if (intervalForTypeName(tn)) |iv| {
+                            try state.setTypeInterval(decl.name, iv);
+                        }
+                        if (parseFixedArrayLen(tn, &self.const_ints)) |arr_len| {
+                            const len_key = try self.interner.internLen(decl.name);
+                            try state.tightenInterval(len_key, Interval.fromConst(arr_len));
+                            try self.known_array_lens.put(decl.name, arr_len);
+                        } else if (isSliceOrArrayType(tn)) {
+                            const len_key = try self.interner.internLen(decl.name);
+                            try state.tightenInterval(len_key, .{ .min = 0, .max = std.math.maxInt(u64) });
+                        }
                     }
                 }
                 return false;
@@ -1695,13 +1977,43 @@ const Verifier = struct {
                 return false;
             },
             .WhileStmt => |w| {
-                // Soundly havoc every variable mutated inside the loop before
-                // checking the condition and loop body.
+                // Save pre-loop intervals of variables modified in the loop so we
+                // can soundly retain inductive invariants (e.g. `h = (h + 1) & MASK`).
                 var modified = std.StringHashMap(void).init(self.allocator);
                 defer modified.deinit();
                 try collectAssignedVarsInBlock(w.body, &modified);
+
+                var pre_intervals = std.StringHashMap(Interval).init(self.allocator);
+                defer pre_intervals.deinit();
+                {
+                    var pre_it = modified.iterator();
+                    while (pre_it.next()) |e| {
+                        if (state.intervals.get(e.key_ptr.*)) |iv| {
+                            try pre_intervals.put(e.key_ptr.*, iv);
+                        }
+                    }
+                }
+
+                // Soundly havoc every variable mutated inside the loop before
+                // checking the condition and loop body.
                 var it = modified.iterator();
                 while (it.next()) |e| state.havoc(e.key_ptr.*);
+
+                // Sound inductive invariant synthesis: if a modified variable `v`
+                // starts in `pre_iv` and every assignment to `v` in the loop body
+                // evaluates (even under the havoc'd state) to a bounded interval,
+                // then `pre_iv ⊔ ⋃ rhs_iv` holds inductively across all iterations.
+                {
+                    var inv_it = pre_intervals.iterator();
+                    while (inv_it.next()) |e| {
+                        const vname = e.key_ptr.*;
+                        if (self.mutable_globals.contains(vname) and !self.local_names.contains(vname)) continue;
+                        if (varAddressTakenInBlock(w.body, vname)) continue;
+                        if (try computeInductiveLoopInterval(w.body, vname, e.value_ptr.*, state)) |inv_iv| {
+                            try state.tightenInterval(vname, inv_iv);
+                        }
+                    }
+                }
 
                 try self.verifyExpr(w.condition, state);
 
@@ -1710,9 +2022,23 @@ const Verifier = struct {
                 try body_state.assumeCondition(w.condition, false);
                 _ = try self.verifyBlock(w.body, &body_state);
 
-                // Post-loop state: modified variables remain havoced.
-                var it2 = modified.iterator();
-                while (it2.next()) |e| state.havoc(e.key_ptr.*);
+                // Post-loop state: modified variables remain havoced (retaining
+                // any sound inductive interval proved above).
+                var post_ivs = std.StringHashMap(Interval).init(self.allocator);
+                defer post_ivs.deinit();
+                {
+                    var it2 = modified.iterator();
+                    while (it2.next()) |e| {
+                        if (state.intervals.get(e.key_ptr.*)) |iv| {
+                            try post_ivs.put(e.key_ptr.*, iv);
+                        }
+                        state.havoc(e.key_ptr.*);
+                    }
+                    var pi_it = post_ivs.iterator();
+                    while (pi_it.next()) |e| {
+                        try state.tightenInterval(e.key_ptr.*, e.value_ptr.*);
+                    }
+                }
                 return false;
             },
             .ForStmt => |f| {
@@ -1764,15 +2090,22 @@ const Verifier = struct {
         val: *const ast.Expr,
         state: *FactState,
     ) std.mem.Allocator.Error!void {
+        try self.local_names.put(var_name, {});
+        state.clearTypeInterval(var_name);
         state.havoc(var_name);
+        var decl_type_iv: ?Interval = null;
         if (declared_type) |tn| {
             if (intervalForTypeName(tn)) |iv| {
-                try state.tightenInterval(var_name, iv);
+                decl_type_iv = iv;
+                try state.setTypeInterval(var_name, iv);
             }
-            if (parseFixedArrayLen(tn)) |arr_len| {
+            if (parseFixedArrayLen(tn, &self.const_ints)) |arr_len| {
                 const len_key = try self.interner.internLen(var_name);
                 try state.tightenInterval(len_key, Interval.fromConst(arr_len));
                 try self.known_array_lens.put(var_name, arr_len);
+            } else if (isSliceOrArrayType(tn)) {
+                const len_key = try self.interner.internLen(var_name);
+                try state.tightenInterval(len_key, .{ .min = 0, .max = std.math.maxInt(u64) });
             }
         }
 
@@ -1783,29 +2116,46 @@ const Verifier = struct {
             try self.known_array_lens.put(var_name, len);
         }
 
+        const val_iv = try state.evalInterval(val);
+        // Only assert exact affine/interval equality when the RHS cannot wrap
+        // outside the variable's declared machine type.
+        const val_fits_type = blk: {
+            const tiv = decl_type_iv orelse break :blk true;
+            const iv = val_iv orelse break :blk true;
+            break :blk iv.min >= tiv.min and iv.max <= tiv.max;
+        };
+
         // Affine relation: `let y = x + c` => `y - x == c`
-        if (try state.toAffineTerm(val)) |aff| {
-            if (aff.term == null) {
-                try state.tightenInterval(var_name, Interval.fromConst(aff.offset));
-            } else {
-                const rhs_key = aff.term.?;
-                if (!std.mem.eql(u8, var_name, rhs_key)) {
-                    try state.addDiff(var_name, rhs_key, aff.offset);
-                    if (safeSub(0, aff.offset)) |neg| {
-                        try state.addDiff(rhs_key, var_name, neg);
+        if (val_fits_type) {
+            if (try state.toAffineTerm(val)) |aff| {
+                if (aff.term == null) {
+                    const fits_const = if (decl_type_iv) |tiv|
+                        aff.offset >= tiv.min and aff.offset <= tiv.max
+                    else
+                        true;
+                    if (fits_const) {
+                        try state.tightenInterval(var_name, Interval.fromConst(aff.offset));
                     }
-                    if (aff.offset == 0 and state.knowsNonZeroKey(rhs_key)) {
-                        try state.addNonZero(var_name);
-                    }
-                    if (aff.offset == 0 and state.non_null.contains(rhs_key)) {
-                        try state.addNonNull(var_name);
+                } else {
+                    const rhs_key = aff.term.?;
+                    if (!std.mem.eql(u8, var_name, rhs_key)) {
+                        try state.addDiff(var_name, rhs_key, aff.offset);
+                        if (safeSub(0, aff.offset)) |neg| {
+                            try state.addDiff(rhs_key, var_name, neg);
+                        }
+                        if (aff.offset == 0 and state.knowsNonZeroKey(rhs_key)) {
+                            try state.addNonZero(var_name);
+                        }
+                        if (aff.offset == 0 and state.non_null.contains(rhs_key)) {
+                            try state.addNonNull(var_name);
+                        }
                     }
                 }
             }
-        }
 
-        if (try state.evalInterval(val)) |iv| {
-            try state.tightenInterval(var_name, iv);
+            if (val_iv) |iv| {
+                try state.tightenInterval(var_name, iv);
+            }
         }
 
         // Opaque callee contract absorption: if `val` is a call to a known
@@ -1822,11 +2172,19 @@ const Verifier = struct {
                 try self.verifyExpr(assign.value, state);
                 if (assign.target.* == .Identifier) {
                     const target_name = assign.target.Identifier.name;
-                    // Evaluate affine/interval BEFORE havoc if RHS mentions target,
-                    // otherwise safely havoc first.
+                    // Evaluate interval BEFORE havoc if RHS mentions target,
+                    // otherwise safely havoc first (preserving declared machine type).
                     const rhs_iv = try state.evalInterval(assign.value);
                     state.havoc(target_name);
-                    if (rhs_iv) |iv| try state.tightenInterval(target_name, iv);
+                    if (rhs_iv) |iv| {
+                        const fits = if (state.type_intervals.get(target_name)) |tiv|
+                            iv.min >= tiv.min and iv.max <= tiv.max
+                        else
+                            true;
+                        if (fits) {
+                            try state.tightenInterval(target_name, iv);
+                        }
+                    }
                 } else {
                     try self.verifyExpr(assign.target, state);
                 }
@@ -1923,6 +2281,16 @@ const Verifier = struct {
                         try self.checkCalleeRequiresMethod(callee_fn, mem.object, call, state);
                     }
                 }
+
+                // Soundly havoc mutable module-level variables across calls (preserving
+                // their declared machine types), unless shadowed by a local or parameter.
+                var mg_it = self.mutable_globals.iterator();
+                while (mg_it.next()) |e| {
+                    const gname = e.key_ptr.*;
+                    if (!self.local_names.contains(gname) and !self.global_array_lens.contains(gname)) {
+                        state.havoc(gname);
+                    }
+                }
             },
             .IfExpr => |ie| {
                 try self.verifyExpr(ie.condition, state);
@@ -1966,6 +2334,19 @@ const Verifier = struct {
                 for (sl.fields) |f| try self.verifyExpr(f.value, state);
             },
             .TypeCastExpr => |tc| try self.verifyExpr(tc.value, state),
+            .ReflectExpr => |re| {
+                try self.verifyExpr(re.target, state);
+                if (re.second_arg) |a2| try self.verifyExpr(a2, state);
+                if (re.third_arg) |a3| try self.verifyExpr(a3, state);
+            },
+            .InlineAsm => |ia| {
+                for (ia.inputs) |inp| try self.verifyExpr(inp.expr, state);
+                for (ia.outputs) |out| {
+                    if (out.expr.* == .Identifier) {
+                        state.havoc(out.expr.Identifier.name);
+                    }
+                }
+            },
             else => {},
         }
     }
@@ -2306,13 +2687,261 @@ fn isSliceOrArrayType(type_name: []const u8) bool {
     return std.mem.startsWith(u8, trimmed, "[");
 }
 
-fn parseFixedArrayLen(type_name: []const u8) ?usize {
-    const trimmed = std.mem.trim(u8, type_name, " \t");
-    if (trimmed.len < 4 or trimmed[0] != '[' or trimmed[trimmed.len - 1] != ']') return null;
-    const inner = trimmed[1 .. trimmed.len - 1];
-    const semi = std.mem.indexOfScalar(u8, inner, ';') orelse return null;
-    const len_str = std.mem.trim(u8, inner[semi + 1 ..], " \t");
-    return std.fmt.parseInt(usize, len_str, 10) catch null;
+fn evalConstIntExpr(expr: *const ast.Expr, const_ints: *const std.StringHashMap(i128)) ?i128 {
+    return switch (expr.*) {
+        .IntegerLiteral => |lit| lit.value,
+        .Identifier => |id| const_ints.get(id.name),
+        .UnaryExpr => |un| switch (un.op) {
+            .Neg => safeSub(0, evalConstIntExpr(un.operand, const_ints) orelse return null),
+            else => null,
+        },
+        .TypeCastExpr => |tc| evalConstIntExpr(tc.value, const_ints),
+        .ReflectExpr => |re| switch (re.kind) {
+            .As, .IntCast => evalConstIntExpr(re.target, const_ints),
+            else => null,
+        },
+        .BinaryExpr => |bin| blk: {
+            const l = evalConstIntExpr(bin.left, const_ints) orelse break :blk null;
+            const r = evalConstIntExpr(bin.right, const_ints) orelse break :blk null;
+            break :blk switch (bin.op) {
+                .Add, .CheckedAdd => safeAdd(l, r),
+                .Sub, .CheckedSub => safeSub(l, r),
+                .Mul, .CheckedMul => safeMul(l, r),
+                .Div, .IntDiv, .CheckedDiv => if (r != 0) @divTrunc(l, r) else null,
+                .Mod => if (r != 0) @rem(l, r) else null,
+                .LeftShift => if (r >= 0 and r <= 60 and l >= 0 and l <= (@as(i128, 1) << 62))
+                    safeMul(l, @as(i128, 1) << @as(u7, @intCast(r)))
+                else
+                    null,
+                .RightShift => if (r >= 0 and r < 64 and l >= 0)
+                    l >> @as(u7, @intCast(r))
+                else
+                    null,
+                .BitAnd => l & r,
+                .BitOr => l | r,
+                .BitXor => l ^ r,
+                else => null,
+            };
+        },
+        else => null,
+    };
+}
+
+fn parseFixedArrayLen(type_name: []const u8, const_ints: *const std.StringHashMap(i128)) ?usize {
+    var trimmed = std.mem.trim(u8, type_name, " \t");
+    // Strip optional pointer / reference / qualifier wrappers around a fixed array (`*[16]u8`, `&[u8; 64]`).
+    while (true) {
+        if (std.mem.startsWith(u8, trimmed, "*const volatile ")) {
+            trimmed = std.mem.trimStart(u8, trimmed["*const volatile ".len..], " \t");
+        } else if (std.mem.startsWith(u8, trimmed, "*const ")) {
+            trimmed = std.mem.trimStart(u8, trimmed["*const ".len..], " \t");
+        } else if (std.mem.startsWith(u8, trimmed, "*volatile ")) {
+            trimmed = std.mem.trimStart(u8, trimmed["*volatile ".len..], " \t");
+        } else if (std.mem.startsWith(u8, trimmed, "&mut ")) {
+            trimmed = std.mem.trimStart(u8, trimmed["&mut ".len..], " \t");
+        } else if (std.mem.startsWith(u8, trimmed, "mut ")) {
+            trimmed = std.mem.trimStart(u8, trimmed["mut ".len..], " \t");
+        } else if (std.mem.startsWith(u8, trimmed, "readonly ")) {
+            trimmed = std.mem.trimStart(u8, trimmed["readonly ".len..], " \t");
+        } else if (trimmed.len > 1 and (trimmed[0] == '*' or trimmed[0] == '&')) {
+            trimmed = std.mem.trimStart(u8, trimmed[1..], " \t");
+        } else {
+            break;
+        }
+    }
+
+    if (trimmed.len < 3 or trimmed[0] != '[') return null;
+
+    // Find the matching `]` for the leading `[`.
+    var depth: usize = 0;
+    var close_idx: ?usize = null;
+    for (trimmed, 0..) |ch, idx| {
+        if (ch == '[') {
+            depth += 1;
+        } else if (ch == ']') {
+            if (depth == 0) return null;
+            depth -= 1;
+            if (depth == 0) {
+                close_idx = idx;
+                break;
+            }
+        }
+    }
+    const ci = close_idx orelse return null;
+    const inside = std.mem.trim(u8, trimmed[1..ci], " \t");
+    const after = std.mem.trim(u8, trimmed[ci + 1 ..], " \t");
+
+    // Case A: `[N]T` or `[CONST]T` (Home native fixed array, incl. `[64][256]u8`).
+    if (after.len > 0) {
+        if (inside.len == 0 or std.mem.eql(u8, inside, "*") or std.mem.indexOfScalar(u8, inside, ';') != null) {
+            return null;
+        }
+        if (std.fmt.parseInt(usize, inside, 10)) |n| {
+            return n;
+        } else |_| {}
+        if (const_ints.get(inside)) |cv| {
+            if (cv >= 0 and cv <= std.math.maxInt(usize)) return @intCast(cv);
+        }
+        return null;
+    }
+
+    // Case B: `[T; N]` or `[T; CONST]` (find top-level `;`).
+    var semi_idx: ?usize = null;
+    depth = 0;
+    for (inside, 0..) |ch, idx| {
+        if (ch == '[') {
+            depth += 1;
+        } else if (ch == ']') {
+            if (depth > 0) depth -= 1;
+        } else if (ch == ';' and depth == 0) {
+            semi_idx = idx;
+        }
+    }
+    const si = semi_idx orelse return null;
+    const len_str = std.mem.trim(u8, inside[si + 1 ..], " \t");
+    if (std.fmt.parseInt(usize, len_str, 10)) |n| {
+        return n;
+    } else |_| {}
+    if (const_ints.get(len_str)) |cv| {
+        if (cv >= 0 and cv <= std.math.maxInt(usize)) return @intCast(cv);
+    }
+    return null;
+}
+
+fn varAddressTakenInBlock(block: *const ast.BlockStmt, name: []const u8) bool {
+    for (block.statements) |stmt| {
+        switch (stmt) {
+            .BlockStmt => |b| if (varAddressTakenInBlock(b, name)) return true,
+            .IfStmt => |is| {
+                if (varAddressTakenInExpr(is.condition, name)) return true;
+                if (varAddressTakenInBlock(is.then_block, name)) return true;
+                if (is.else_block) |eb| if (varAddressTakenInBlock(eb, name)) return true;
+            },
+            .WhileStmt => |w| {
+                if (varAddressTakenInExpr(w.condition, name)) return true;
+                if (varAddressTakenInBlock(w.body, name)) return true;
+            },
+            .ForStmt => |f| if (varAddressTakenInBlock(f.body, name)) return true,
+            .ExprStmt => |e| if (varAddressTakenInExpr(e, name)) return true,
+            .LetDecl => |ld| if (ld.value) |v| if (varAddressTakenInExpr(v, name)) return true,
+            .ReturnStmt => |r| if (r.value) |v| if (varAddressTakenInExpr(v, name)) return true,
+            else => {},
+        }
+    }
+    return false;
+}
+
+fn varAddressTakenInExpr(expr: *const ast.Expr, name: []const u8) bool {
+    return switch (expr.*) {
+        .UnaryExpr => |u| (u.op == .AddressOf and u.operand.* == .Identifier and std.mem.eql(u8, u.operand.Identifier.name, name)) or
+            varAddressTakenInExpr(u.operand, name),
+        .AssignmentExpr => |a| varAddressTakenInExpr(a.target, name) or varAddressTakenInExpr(a.value, name),
+        .BinaryExpr => |b| varAddressTakenInExpr(b.left, name) or varAddressTakenInExpr(b.right, name),
+        .CallExpr => |c| blk: {
+            for (c.args) |arg| {
+                if (varAddressTakenInExpr(arg, name)) break :blk true;
+            }
+            break :blk false;
+        },
+        .ReflectExpr => |re| varAddressTakenInExpr(re.target, name) or
+            (if (re.second_arg) |a2| varAddressTakenInExpr(a2, name) else false) or
+            (if (re.third_arg) |a3| varAddressTakenInExpr(a3, name) else false),
+        else => false,
+    };
+}
+
+/// Computes a sound inductive interval for variable `name` across a loop body:
+/// joins `pre_iv` with `havoc_state.evalInterval(rhs)` for every assignment to `name`
+/// in `block`. Returns null if any assignment cannot be bounded under `havoc_state`.
+fn computeInductiveLoopInterval(
+    block: *const ast.BlockStmt,
+    name: []const u8,
+    pre_iv: Interval,
+    havoc_state: *const FactState,
+) std.mem.Allocator.Error!?Interval {
+    var acc = pre_iv;
+    var ok = true;
+    try foldLoopAssignedIntervalsBlock(block, name, havoc_state, &acc, &ok);
+    if (!ok) return null;
+    if (havoc_state.type_intervals.get(name)) |tiv| {
+        if (acc.min < tiv.min or acc.max > tiv.max) return null;
+    }
+    return acc;
+}
+
+fn foldLoopAssignedIntervalsBlock(
+    block: *const ast.BlockStmt,
+    name: []const u8,
+    havoc_state: *const FactState,
+    acc: *Interval,
+    ok: *bool,
+) std.mem.Allocator.Error!void {
+    if (!ok.*) return;
+    for (block.statements) |stmt| {
+        if (!ok.*) return;
+        switch (stmt) {
+            .BlockStmt => |b| try foldLoopAssignedIntervalsBlock(b, name, havoc_state, acc, ok),
+            .IfStmt => |is| {
+                try foldLoopAssignedIntervalsExpr(is.condition, name, havoc_state, acc, ok);
+                try foldLoopAssignedIntervalsBlock(is.then_block, name, havoc_state, acc, ok);
+                if (is.else_block) |eb| try foldLoopAssignedIntervalsBlock(eb, name, havoc_state, acc, ok);
+            },
+            .WhileStmt => |w| {
+                try foldLoopAssignedIntervalsExpr(w.condition, name, havoc_state, acc, ok);
+                try foldLoopAssignedIntervalsBlock(w.body, name, havoc_state, acc, ok);
+            },
+            .ForStmt => |f| try foldLoopAssignedIntervalsBlock(f.body, name, havoc_state, acc, ok),
+            .ExprStmt => |e| try foldLoopAssignedIntervalsExpr(e, name, havoc_state, acc, ok),
+            .LetDecl => |ld| {
+                if (ld.value) |v| try foldLoopAssignedIntervalsExpr(v, name, havoc_state, acc, ok);
+            },
+            .ReturnStmt => |r| {
+                if (r.value) |v| try foldLoopAssignedIntervalsExpr(v, name, havoc_state, acc, ok);
+            },
+            else => {},
+        }
+    }
+}
+
+fn foldLoopAssignedIntervalsExpr(
+    expr: *const ast.Expr,
+    name: []const u8,
+    havoc_state: *const FactState,
+    acc: *Interval,
+    ok: *bool,
+) std.mem.Allocator.Error!void {
+    if (!ok.*) return;
+    switch (expr.*) {
+        .AssignmentExpr => |a| {
+            if (a.target.* == .Identifier and std.mem.eql(u8, a.target.Identifier.name, name)) {
+                if (try havoc_state.evalInterval(a.value)) |rhs_iv| {
+                    acc.* = acc.join(rhs_iv);
+                } else {
+                    ok.* = false;
+                    return;
+                }
+            }
+            try foldLoopAssignedIntervalsExpr(a.value, name, havoc_state, acc, ok);
+        },
+        .BinaryExpr => |b| {
+            try foldLoopAssignedIntervalsExpr(b.left, name, havoc_state, acc, ok);
+            try foldLoopAssignedIntervalsExpr(b.right, name, havoc_state, acc, ok);
+        },
+        .UnaryExpr => |u| try foldLoopAssignedIntervalsExpr(u.operand, name, havoc_state, acc, ok),
+        .CallExpr => |c| {
+            for (c.args) |arg| try foldLoopAssignedIntervalsExpr(arg, name, havoc_state, acc, ok);
+        },
+        .BlockExpr => |be| {
+            for (be.statements) |s| {
+                switch (s) {
+                    .ExprStmt => |e| try foldLoopAssignedIntervalsExpr(e, name, havoc_state, acc, ok),
+                    .BlockStmt => |b| try foldLoopAssignedIntervalsBlock(b, name, havoc_state, acc, ok),
+                    else => {},
+                }
+            }
+        },
+        else => {},
+    }
 }
 
 fn collectAssignedVarsInBlock(block: *const ast.BlockStmt, out: *std.StringHashMap(void)) std.mem.Allocator.Error!void {
@@ -2359,6 +2988,13 @@ fn collectAssignedVarsInExpr(expr: *const ast.Expr, out: *std.StringHashMap(void
         .CallExpr => |c| {
             for (c.args) |arg| try collectAssignedVarsInExpr(arg, out);
         },
+        .InlineAsm => |ia| {
+            for (ia.outputs) |out_op| {
+                if (out_op.expr.* == .Identifier) {
+                    try out.put(out_op.expr.Identifier.name, {});
+                }
+            }
+        },
         .BlockExpr => |be| {
             for (be.statements) |s| {
                 switch (s) {
@@ -2389,6 +3025,7 @@ pub fn verifyProgram(
     var verifier = Verifier.init(allocator, &report, &interner, options);
     defer verifier.deinit();
 
+    try verifier.indexTopLevelDecls(program);
     try verifier.indexFunctions(program);
 
     for (program.statements) |stmt| {
