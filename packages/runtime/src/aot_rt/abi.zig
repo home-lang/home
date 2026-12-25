@@ -1846,6 +1846,37 @@ pub export fn __home_rt_packed_arr_clone(arr_opt: ?*const PackedArray) callconv(
     return out;
 }
 
+pub export fn __home_rt_packed_arr_flat(arr_opt: ?*const PackedArray) callconv(.c) ?*PackedArray {
+    const arr = arr_opt orelse return __home_rt_packed_arr_new(0);
+    const n: usize = @intCast(arr.len);
+    const outer_data = arr.data orelse return __home_rt_packed_arr_new(0);
+    var total: usize = 0;
+    for (0..n) |i| {
+        if (outer_data[i] != 0) {
+            const inner: *const PackedArray = @ptrFromInt(@as(usize, @intCast(outer_data[i])));
+            total += @intCast(inner.len);
+        }
+    }
+    const out = __home_rt_packed_arr_new(@intCast(@max(total, 4))) orelse return null;
+    if (total == 0) return out;
+    const dst = out.data orelse return out;
+    var off: usize = 0;
+    for (0..n) |i| {
+        if (outer_data[i] != 0) {
+            const inner: *const PackedArray = @ptrFromInt(@as(usize, @intCast(outer_data[i])));
+            const ilen: usize = @intCast(inner.len);
+            if (ilen > 0) {
+                if (inner.data) |src| {
+                    @memcpy(dst[off .. off + ilen], src[0..ilen]);
+                    off += ilen;
+                }
+            }
+        }
+    }
+    out.len = @intCast(off);
+    return out;
+}
+
 extern "c" fn snprintf(buf: [*]u8, size: usize, fmt: [*:0]const u8, ...) c_int;
 
 pub export fn __home_rt_f64_to_fixed(v: f64, digits_raw: i64) callconv(.c) ?*SimpleStr {
@@ -2446,6 +2477,41 @@ pub export fn __home_rt_regex_replace(
     return out;
 }
 
+pub export fn __home_rt_regex_match(
+    bc_opt: ?*const SimpleStr,
+    flags_bits: i64,
+    anchored_zero: i64,
+    input_opt: ?*const SimpleStr,
+    global_flag: i64,
+) callconv(.c) ?*PackedArray {
+    const out = __home_rt_packed_arr_new(4) orelse return null;
+    const bc = (bc_opt orelse return out).slice();
+    const input = if (input_opt) |p| p.slice() else "";
+    const icase = (flags_bits & 1) != 0;
+    const multiline = (flags_bits & 2) != 0;
+    const dot_all = (flags_bits & 4) != 0;
+    const do_all = (global_flag != 0);
+    const limit: usize = if (anchored_zero != 0) 0 else input.len;
+    var pos: usize = 0;
+    while (pos <= limit) {
+        if (rxMatchAt(bc, input, pos, icase, multiline, dot_all)) |end_p| {
+            const slice = input[pos..end_p];
+            if (g_nursery.allocUninit(@sizeOf(SimpleStr) + slice.len)) |mem| {
+                const s: *SimpleStr = @ptrCast(mem);
+                const dst: [*]u8 = @as([*]u8, @ptrCast(mem)) + @sizeOf(SimpleStr);
+                if (slice.len > 0) @memcpy(dst[0..slice.len], slice);
+                s.* = .{ .ptr = dst, .len = slice.len };
+                _ = __home_rt_packed_arr_push(out, @intFromPtr(s));
+            }
+            if (!do_all) break;
+            pos = if (end_p > pos) end_p else pos + 1;
+        } else {
+            pos += 1;
+        }
+    }
+    return out;
+}
+
 /// Runtime-free module-level mutable global slots (shared across `main()`, `__mod_init_*`, and all functions/methods).
 var g_module_globals: [1024]u64 = @splat(0);
 
@@ -2722,8 +2788,16 @@ test "libhome-aot-rt ABI: objects, IC, arrays, strings, operators, exceptions, p
     const dplus_str = SimpleStr{ .ptr = &dplus_bc, .len = dplus_bc.len };
     try testing.expectEqual(@as(i64, 4), __home_rt_regex_search(&dplus_str, 0, 0, __home_rt_str_from_lit("abc_123_def", 11)));
     try testing.expectEqualStrings("a#b#c", __home_rt_regex_replace(&dplus_str, 0, 0, __home_rt_str_from_lit("a12b345c", 8), __home_rt_str_from_lit("#", 1), 1).?.slice());
+    const matches = __home_rt_regex_match(&dplus_str, 0, 0, __home_rt_str_from_lit("x10y205z3", 9), 1).?;
+    try testing.expectEqual(@as(u64, 3), matches.len);
+    try testing.expectEqualStrings("10,205,3", __home_rt_packed_arr_join(matches, null, 2).?.slice());
     const mk = __home_rt_map_keys(smap).?;
     try testing.expectEqual(@as(u64, 1), mk.len);
     const cloned = __home_rt_packed_arr_clone(parts).?;
     try testing.expectEqual(@as(u64, 2), cloned.len);
+    const outer = __home_rt_packed_arr_new(2).?;
+    _ = __home_rt_packed_arr_push(outer, @intFromPtr(parts));
+    _ = __home_rt_packed_arr_push(outer, @intFromPtr(cloned));
+    const flattened = __home_rt_packed_arr_flat(outer).?;
+    try testing.expectEqualStrings("a,c,a,c", __home_rt_packed_arr_join(flattened, null, 2).?.slice());
 }
