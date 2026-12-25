@@ -2880,6 +2880,12 @@ pub const TypeChecker = struct {
                     // pre-if uninitialized set is still authoritative.
                     // (after_then effects are discarded.)
                 }
+                // Invalidate constant overflow ranges for variables assigned in either branch
+                // so a branch-local assignment never leaves stale pre-branch ranges.
+                self.forgetAssignedOverflowRangesInBlock(if_stmt.then_block);
+                if (if_stmt.else_block) |else_block| {
+                    self.forgetAssignedOverflowRangesInBlock(else_block);
+                }
             },
             .IfLetStmt => |if_let_stmt| {
                 // Check the value expression
@@ -2895,24 +2901,30 @@ pub const TypeChecker = struct {
 
                 // Define the binding variable if present (assume Int for now)
                 if (if_let_stmt.binding) |binding| {
-                    try let_env.define(binding, Type.Int);
-                }
-
-                // Check then block with binding scope
-                self.env = let_env;
-
-                for (if_let_stmt.then_block.statements) |then_stmt| {
-                    self.checkStatement(then_stmt) catch |err| {
-                        if (err != error.TypeMismatch and err != error.UndefinedVariable) {
-                            self.env = saved_env_ptr.*;
-                            self.allocator.destroy(saved_env_ptr);
-                            return err;
-                        }
+                    let_env.define(binding, Type.Int) catch |err| {
+                        let_env.deinit();
+                        self.allocator.destroy(saved_env_ptr);
+                        return err;
                     };
                 }
 
-                self.env = saved_env_ptr.*;
-                self.allocator.destroy(saved_env_ptr);
+                // Check then block with binding scope (always deinit child env before restoring)
+                self.env = let_env;
+                {
+                    defer {
+                        self.env.deinit();
+                        self.env = saved_env_ptr.*;
+                        self.allocator.destroy(saved_env_ptr);
+                    }
+                    for (if_let_stmt.then_block.statements) |then_stmt| {
+                        self.checkStatement(then_stmt) catch |err| {
+                            if (err != error.TypeMismatch and err != error.UndefinedVariable) {
+                                return err;
+                            }
+                        };
+                    }
+                }
+                self.forgetAssignedOverflowRangesInBlock(if_let_stmt.then_block);
 
                 // Check else block if present
                 if (if_let_stmt.else_block) |else_block| {
@@ -2923,12 +2935,16 @@ pub const TypeChecker = struct {
                             }
                         };
                     }
+                    self.forgetAssignedOverflowRangesInBlock(else_block);
                 }
             },
             .WhileStmt => |while_stmt| {
                 // Invalidate flow-sensitive ranges for any variable mutated inside the loop
                 // so a loop counter initialized to 0 before the loop does not keep a stale [0, 0].
                 self.forgetAssignedOverflowRangesInBlock(while_stmt.body);
+                if (while_stmt.continue_expr) |cexpr| {
+                    self.forgetAssignedOverflowRangesInExpr(cexpr);
+                }
                 // Check condition is boolean or optional (optionals are truthy if Some, falsy if None)
                 const cond_type = try self.inferExpression(while_stmt.condition);
                 if (cond_type != .Unknown and !cond_type.equals(Type.Bool) and cond_type != .Optional) {
@@ -2953,10 +2969,14 @@ pub const TypeChecker = struct {
                             return err;
                         }
                     };
+                    self.forgetAssignedOverflowRangesInExpr(cexpr);
                 }
                 self.forgetAssignedOverflowRangesInBlock(while_stmt.body);
             },
             .ForStmt => |for_stmt| {
+                // Invalidate ranges for outer variables mutated inside the loop body
+                self.forgetAssignedOverflowRangesInBlock(for_stmt.body);
+
                 // Infer the type of the iterable
                 const iterable_type = try self.inferExpression(for_stmt.iterable);
 
@@ -2975,23 +2995,29 @@ pub const TypeChecker = struct {
                     iterable_type.Array.element_type.*
                 else
                     Type.Int;
-                try loop_env.define(for_stmt.iterator, iterator_type);
+                loop_env.define(for_stmt.iterator, iterator_type) catch |err| {
+                    loop_env.deinit();
+                    self.allocator.destroy(saved_env_ptr);
+                    return err;
+                };
 
-                // Check body with loop scope
+                // Check body with loop scope (always deinit child env before restoring)
                 self.env = loop_env;
-
-                for (for_stmt.body.statements) |body_stmt| {
-                    self.checkStatement(body_stmt) catch |err| {
-                        if (err != error.TypeMismatch and err != error.UndefinedVariable) {
-                            self.env = saved_env_ptr.*;
-                            self.allocator.destroy(saved_env_ptr);
-                            return err;
-                        }
-                    };
+                {
+                    defer {
+                        self.env.deinit();
+                        self.env = saved_env_ptr.*;
+                        self.allocator.destroy(saved_env_ptr);
+                    }
+                    for (for_stmt.body.statements) |body_stmt| {
+                        self.checkStatement(body_stmt) catch |err| {
+                            if (err != error.TypeMismatch and err != error.UndefinedVariable) {
+                                return err;
+                            }
+                        };
+                    }
                 }
-
-                self.env = saved_env_ptr.*;
-                self.allocator.destroy(saved_env_ptr);
+                self.forgetAssignedOverflowRangesInBlock(for_stmt.body);
             },
             .StructDecl => |struct_decl| {
                 // Build struct type from fields
@@ -3127,6 +3153,9 @@ pub const TypeChecker = struct {
                 _ = try self.inferExpression(expr);
             },
             .DoWhileStmt => |do_while| {
+                // Invalidate ranges for variables mutated across iterations
+                self.forgetAssignedOverflowRangesInBlock(do_while.body);
+
                 // Check body
                 for (do_while.body.statements) |body_stmt| {
                     self.checkStatement(body_stmt) catch |err| {
@@ -3142,6 +3171,7 @@ pub const TypeChecker = struct {
                     try self.addError("Do-while condition must be boolean", do_while.node.loc);
                     return error.TypeMismatch;
                 }
+                self.forgetAssignedOverflowRangesInBlock(do_while.body);
             },
             .SwitchStmt => |switch_stmt| {
                 // Infer the type of the switch value
@@ -3182,6 +3212,7 @@ pub const TypeChecker = struct {
                             }
                         };
                     }
+                    self.forgetAssignedOverflowRangesInStmts(case_clause.body);
                 }
             },
             .TryStmt => |try_stmt| {
@@ -3193,21 +3224,33 @@ pub const TypeChecker = struct {
                         }
                     };
                 }
+                self.forgetAssignedOverflowRangesInBlock(try_stmt.try_block);
 
                 // Check catch clauses
                 for (try_stmt.catch_clauses) |catch_clause| {
-                    // Create new scope for error variable if present
+                    // Create new scope for error variable if present.
+                    // Heap-allocate saved_env_ptr so catch_env.parent points to the
+                    // saved outer env rather than self.env (which would create a
+                    // self-referential cycle once self.env = catch_env).
                     if (catch_clause.error_name) |error_name| {
+                        const saved_env_ptr = try self.allocator.create(TypeEnvironment);
+                        saved_env_ptr.* = self.env;
+
                         var catch_env = TypeEnvironment.init(self.allocator);
-                        catch_env.parent = &self.env;
-                        defer catch_env.deinit();
+                        catch_env.parent = saved_env_ptr;
 
-                        // Define error variable (type is string for now)
-                        try catch_env.define(error_name, Type.String);
+                        catch_env.define(error_name, Type.String) catch |err| {
+                            catch_env.deinit();
+                            self.allocator.destroy(saved_env_ptr);
+                            return err;
+                        };
 
-                        const saved_env = self.env;
                         self.env = catch_env;
-                        defer self.env = saved_env;
+                        defer {
+                            self.env.deinit();
+                            self.env = saved_env_ptr.*;
+                            self.allocator.destroy(saved_env_ptr);
+                        }
 
                         for (catch_clause.body.statements) |catch_body_stmt| {
                             self.checkStatement(catch_body_stmt) catch |err| {
@@ -3226,6 +3269,7 @@ pub const TypeChecker = struct {
                             };
                         }
                     }
+                    self.forgetAssignedOverflowRangesInBlock(catch_clause.body);
                 }
 
                 // Check finally block if present
@@ -5095,7 +5139,11 @@ pub const TypeChecker = struct {
     }
 
     fn forgetAssignedOverflowRangesInBlock(self: *TypeChecker, block: *const ast.BlockStmt) void {
-        for (block.statements) |stmt| {
+        self.forgetAssignedOverflowRangesInStmts(block.statements);
+    }
+
+    fn forgetAssignedOverflowRangesInStmts(self: *TypeChecker, stmts: []const ast.Stmt) void {
+        for (stmts) |stmt| {
             switch (stmt) {
                 .BlockStmt => |b| self.forgetAssignedOverflowRangesInBlock(b),
                 .IfStmt => |is| {
@@ -5103,11 +5151,35 @@ pub const TypeChecker = struct {
                     self.forgetAssignedOverflowRangesInBlock(is.then_block);
                     if (is.else_block) |eb| self.forgetAssignedOverflowRangesInBlock(eb);
                 },
+                .IfLetStmt => |il| {
+                    self.forgetAssignedOverflowRangesInExpr(il.value);
+                    self.forgetAssignedOverflowRangesInBlock(il.then_block);
+                    if (il.else_block) |eb| self.forgetAssignedOverflowRangesInBlock(eb);
+                },
                 .WhileStmt => |w| {
                     self.forgetAssignedOverflowRangesInExpr(w.condition);
                     self.forgetAssignedOverflowRangesInBlock(w.body);
+                    if (w.continue_expr) |ce| self.forgetAssignedOverflowRangesInExpr(ce);
                 },
-                .ForStmt => |f| self.forgetAssignedOverflowRangesInBlock(f.body),
+                .DoWhileStmt => |dw| {
+                    self.forgetAssignedOverflowRangesInBlock(dw.body);
+                    self.forgetAssignedOverflowRangesInExpr(dw.condition);
+                },
+                .ForStmt => |f| {
+                    self.forgetAssignedOverflowRangesInExpr(f.iterable);
+                    self.forgetAssignedOverflowRangesInBlock(f.body);
+                },
+                .SwitchStmt => |sw| {
+                    self.forgetAssignedOverflowRangesInExpr(sw.value);
+                    for (sw.cases) |cc| self.forgetAssignedOverflowRangesInStmts(cc.body);
+                },
+                .TryStmt => |ts| {
+                    self.forgetAssignedOverflowRangesInBlock(ts.try_block);
+                    for (ts.catch_clauses) |cc| self.forgetAssignedOverflowRangesInBlock(cc.body);
+                    if (ts.finally_block) |fb| self.forgetAssignedOverflowRangesInBlock(fb);
+                },
+                .DeferStmt => |ds| self.forgetAssignedOverflowRangesInExpr(ds.body),
+                .ReturnStmt => |rs| if (rs.value) |v| self.forgetAssignedOverflowRangesInExpr(v),
                 .ExprStmt => |e| self.forgetAssignedOverflowRangesInExpr(e),
                 .LetDecl => |ld| if (ld.value) |v| self.forgetAssignedOverflowRangesInExpr(v),
                 else => {},
@@ -5121,6 +5193,7 @@ pub const TypeChecker = struct {
                 if (self.aliasedRootIdent(a.target)) |root| {
                     self.overflow_tracker.forgetRange(root);
                 }
+                self.forgetAssignedOverflowRangesInExpr(a.target);
                 self.forgetAssignedOverflowRangesInExpr(a.value);
             },
             .BinaryExpr => |b| {
@@ -5128,6 +5201,27 @@ pub const TypeChecker = struct {
                 self.forgetAssignedOverflowRangesInExpr(b.right);
             },
             .UnaryExpr => |u| self.forgetAssignedOverflowRangesInExpr(u.operand),
+            .IfExpr => |ie| {
+                self.forgetAssignedOverflowRangesInExpr(ie.condition);
+                self.forgetAssignedOverflowRangesInExpr(ie.then_branch);
+                self.forgetAssignedOverflowRangesInExpr(ie.else_branch);
+            },
+            .TernaryExpr => |te| {
+                self.forgetAssignedOverflowRangesInExpr(te.condition);
+                self.forgetAssignedOverflowRangesInExpr(te.true_val);
+                self.forgetAssignedOverflowRangesInExpr(te.false_val);
+            },
+            .CallExpr => |ce| {
+                self.forgetAssignedOverflowRangesInExpr(ce.callee);
+                for (ce.args) |arg| self.forgetAssignedOverflowRangesInExpr(arg);
+                for (ce.named_args) |na| self.forgetAssignedOverflowRangesInExpr(na.value);
+            },
+            .IndexExpr => |ie| {
+                self.forgetAssignedOverflowRangesInExpr(ie.array);
+                self.forgetAssignedOverflowRangesInExpr(ie.index);
+            },
+            .MemberExpr => |me| self.forgetAssignedOverflowRangesInExpr(me.object),
+            .TypeCastExpr => |tc| self.forgetAssignedOverflowRangesInExpr(tc.value),
             .InlineAsm => |ia| {
                 for (ia.outputs) |out| {
                     if (self.aliasedRootIdent(out.expr)) |root| {
@@ -5135,15 +5229,7 @@ pub const TypeChecker = struct {
                     }
                 }
             },
-            .BlockExpr => |be| {
-                for (be.statements) |s| {
-                    switch (s) {
-                        .ExprStmt => |e| self.forgetAssignedOverflowRangesInExpr(e),
-                        .BlockStmt => |b| self.forgetAssignedOverflowRangesInBlock(b),
-                        else => {},
-                    }
-                }
-            },
+            .BlockExpr => |be| self.forgetAssignedOverflowRangesInStmts(be.statements),
             else => {},
         }
     }
@@ -5181,7 +5267,7 @@ pub const TypeChecker = struct {
             .Sub => try self.overflow_tracker.checkSub(left, right, result_type, binary.node.loc),
             .Mul => try self.overflow_tracker.checkMul(left, right, result_type, binary.node.loc),
             .Div, .Mod => blk: {
-                try self.overflow_tracker.checkDiv(left, right, binary.node.loc);
+                try self.overflow_tracker.checkDivForType(left, right, result_type, binary.node.loc);
                 break :blk null;
             },
             else => null,

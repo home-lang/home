@@ -79,18 +79,28 @@ pub const Opcode = enum(u8) {
     sub_f64,
     mul_f64,
     div_f64,
+    mod_f64,
     neg_f64,
 
-    // Hardware math intrinsics (single ARM64/x64 instruction)
+    // Hardware & runtime math intrinsics
     math_sqrt,
     math_abs,
     math_floor,
     math_ceil,
     math_trunc,
+    math_round,
     math_min,
     math_max,
     math_imul,
     math_clz32,
+    math_pow,
+    math_sin,
+    math_cos,
+    math_tan,
+    math_exp,
+    math_log,
+    math_log2,
+    math_log10,
 
     // Branchless conditional select (`a ? b : c` -> ARM64 CSEL / x64 CMOV)
     select,
@@ -134,7 +144,9 @@ pub const Opcode = enum(u8) {
     get_elem,
     set_elem,
     alloc_packed_array,
+    alloc_packed_array_sized,
     packed_array_push,
+    packed_array_pop,
     get_packed_elem,
     set_packed_elem,
     packed_array_sum_i64,
@@ -146,6 +158,10 @@ pub const Opcode = enum(u8) {
     store_cell,
     str_concat,
     str_len,
+    str_eq,
+    str_char_code_at,
+    str_index_of,
+    str_slice,
     typeof_val,
 
     // Runtime & static calls
@@ -155,6 +171,12 @@ pub const Opcode = enum(u8) {
     print_f64,
     print_str,
     print_val,
+    print_i64_raw,
+    print_f64_raw,
+    print_str_raw,
+    print_val_raw,
+    print_space,
+    print_nl,
     gc_safepoint,
 
     // Exceptions & Coroutines
@@ -179,6 +201,7 @@ pub const Opcode = enum(u8) {
             .array_push,
             .set_elem,
             .packed_array_push,
+            .packed_array_pop,
             .set_packed_elem,
             .store_cell,
             .call_static,
@@ -188,6 +211,12 @@ pub const Opcode = enum(u8) {
             .print_f64,
             .print_str,
             .print_val,
+            .print_i64_raw,
+            .print_f64_raw,
+            .print_str_raw,
+            .print_val_raw,
+            .print_space,
+            .print_nl,
             .gc_safepoint,
             .throw_exc,
             .catch_exc,
@@ -392,6 +421,16 @@ pub fn verifyFunction(f: *const FunctionIr) VerifyError!void {
             if (inst.a != NONE_VAL and inst.a >= n_insts) return error.InvalidOperand;
             if (inst.b != NONE_VAL and inst.b >= n_insts) return error.InvalidOperand;
             if (inst.c != NONE_VAL and inst.c >= n_insts) return error.InvalidOperand;
+            if (inst.op == .select and (inst.a == NONE_VAL or inst.b == NONE_VAL or inst.c == NONE_VAL)) {
+                return error.InvalidOperand;
+            }
+            if (inst.args_len > 0) {
+                const args_end = @as(usize, inst.args_start) + @as(usize, inst.args_len);
+                if (args_end > f.call_args.items.len) return error.InvalidOperand;
+                for (f.call_args.items[inst.args_start..args_end]) |av| {
+                    if (av >= n_insts) return error.InvalidOperand;
+                }
+            }
 
             if (inst.op == .br and inst.target_block >= n_blocks) return error.InvalidBlockTarget;
             if (inst.op == .br_if and (inst.target_block >= n_blocks or inst.else_block >= n_blocks)) {
@@ -400,7 +439,7 @@ pub fn verifyFunction(f: *const FunctionIr) VerifyError!void {
             if (inst.catch_block) |cb| {
                 if (cb >= n_blocks) return error.InvalidBlockTarget;
             }
-            if (inst.op == .add_f64 or inst.op == .sub_f64 or inst.op == .mul_f64 or inst.op == .div_f64) {
+            if (inst.op == .add_f64 or inst.op == .sub_f64 or inst.op == .mul_f64 or inst.op == .div_f64 or inst.op == .mod_f64) {
                 if (inst.ty != .f64_t) return error.TypeMismatch;
             }
             if (inst.op.isTerminator()) saw_term = true;

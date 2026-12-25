@@ -79,6 +79,12 @@ pub const IntegerInfo = struct {
                 .min_value = std.math.minInt(i64),
                 .max_value = std.math.maxInt(i64),
             },
+            .I128 => .{
+                .is_signed = true,
+                .bit_width = 128,
+                .min_value = std.math.minInt(i128),
+                .max_value = std.math.maxInt(i128),
+            },
             else => null,
         };
     }
@@ -284,7 +290,7 @@ pub const OverflowTracker = struct {
                     .location = loc,
                     .operation = .Addition,
                 });
-            } else {
+            } else if (self.default_mode == .Unchecked) {
                 try self.addWarning(.{
                     .message = try std.fmt.allocPrint(
                         self.allocator,
@@ -323,6 +329,15 @@ pub const OverflowTracker = struct {
                     .location = loc,
                     .operation = .Subtraction,
                 });
+            } else if (self.default_mode == .Unchecked) {
+                try self.addWarning(.{
+                    .message = try std.fmt.allocPrint(
+                        self.allocator,
+                        "Potential overflow in subtraction (unchecked mode)",
+                        .{},
+                    ),
+                    .location = loc,
+                });
             }
         }
 
@@ -353,6 +368,15 @@ pub const OverflowTracker = struct {
                     .location = loc,
                     .operation = .Multiplication,
                 });
+            } else if (self.default_mode == .Unchecked) {
+                try self.addWarning(.{
+                    .message = try std.fmt.allocPrint(
+                        self.allocator,
+                        "Potential overflow in multiplication (unchecked mode)",
+                        .{},
+                    ),
+                    .location = loc,
+                });
             }
         }
 
@@ -377,6 +401,35 @@ pub const OverflowTracker = struct {
                 .location = loc,
                 .operation = .Division,
             });
+        }
+    }
+
+    /// Check division for division-by-zero and signed MIN / -1 overflow
+    pub fn checkDivForType(
+        self: *OverflowTracker,
+        left: ValueRange,
+        right: ValueRange,
+        result_type: Type,
+        loc: ast.SourceLocation,
+    ) !void {
+        if (left.canOverflowDiv(right)) {
+            try self.checkDiv(left, right, loc);
+            return;
+        }
+        const int_info = IntegerInfo.fromType(result_type) orelse return;
+        if (left.canOverflowDivForType(right, int_info)) {
+            if (self.default_mode == .CompileTime or self.default_mode == .Runtime) {
+                try self.addError(.{
+                    .kind = .Division,
+                    .message = try std.fmt.allocPrint(
+                        self.allocator,
+                        "Potential signed division overflow: [{}, {}] / [{}, {}] may exceed {s} range",
+                        .{ left.min, left.max, right.min, right.max, @tagName(result_type) },
+                    ),
+                    .location = loc,
+                    .operation = .Division,
+                });
+            }
         }
     }
 
@@ -405,10 +458,12 @@ pub const OverflowTracker = struct {
     }
 
     fn addError(self: *OverflowTracker, err: OverflowError) !void {
+        errdefer self.allocator.free(err.message);
         try self.errors.append(self.allocator, err);
     }
 
     fn addWarning(self: *OverflowTracker, warning: OverflowWarning) !void {
+        errdefer self.allocator.free(warning.message);
         try self.warnings.append(self.allocator, warning);
     }
 

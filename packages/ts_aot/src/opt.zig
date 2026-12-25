@@ -53,7 +53,7 @@ pub fn optimizeModule(allocator: std.mem.Allocator, mod: *ir.ModuleIr, level: Op
 
     for (0..max_rounds) |round| {
         const prev_total = totalChanges(stats);
-        if (round == 0 and (level == .O2 or level == .O3)) {
+        if (round < 2 and (level == .O2 or level == .O3)) {
             try inlineSmallFunctions(allocator, mod, &stats);
         }
         for (mod.functions.items) |*f| {
@@ -207,7 +207,7 @@ fn inlineSmallFunctions(allocator: std.mem.Allocator, mod: *ir.ModuleIr, stats: 
             var did_inline_blk = false;
             for (blk.insts.items) |iid| {
                 const call_inst = caller.insts.items[iid];
-                if (call_inst.dead or call_inst.op != .call_static or inlined_in_fn >= 16) {
+                if (call_inst.dead or call_inst.op != .call_static or inlined_in_fn >= 16 or caller.insts.items.len > 512) {
                     try new_insts.append(allocator, iid);
                     continue;
                 }
@@ -225,6 +225,11 @@ fn inlineSmallFunctions(allocator: std.mem.Allocator, mod: *ir.ModuleIr, stats: 
                 }
                 const callee = &mod.functions.items[callee_idx];
                 if (!isInlineableCallee(callee)) {
+                    try new_insts.append(allocator, iid);
+                    continue;
+                }
+                // Avoid inlining if return type mismatches caller's expected call result type (e.g. f64 vs i64).
+                if (call_inst.ty != .void_t and callee.return_type != .void_t and call_inst.ty != callee.return_type) {
                     try new_insts.append(allocator, iid);
                     continue;
                 }
@@ -253,10 +258,16 @@ fn inlineSmallFunctions(allocator: std.mem.Allocator, mod: *ir.ModuleIr, stats: 
                         if (pidx < call_args.len) {
                             val_map[ciid] = call_args[pidx];
                         } else {
-                            const undef_id: ir.ValueId = @intCast(caller.insts.items.len);
-                            try caller.insts.append(allocator, .{ .id = undef_id, .op = .const_undef, .ty = .nanbox_t });
-                            try new_insts.append(allocator, undef_id);
-                            val_map[ciid] = undef_id;
+                            const fallback_id: ir.ValueId = @intCast(caller.insts.items.len);
+                            const fallback: ir.Inst = switch (ci.ty) {
+                                .f64_t => .{ .id = fallback_id, .op = .const_f64, .ty = .f64_t, .imm_f64 = 0.0 },
+                                .i64_t, .i32_t => .{ .id = fallback_id, .op = .const_i64, .ty = ci.ty, .imm_i64 = 0 },
+                                .bool_t => .{ .id = fallback_id, .op = .const_bool, .ty = .bool_t, .imm_i64 = 0 },
+                                else => .{ .id = fallback_id, .op = .const_undef, .ty = .nanbox_t },
+                            };
+                            try caller.insts.append(allocator, fallback);
+                            try new_insts.append(allocator, fallback_id);
+                            val_map[ciid] = fallback_id;
                         }
                         continue;
                     }
@@ -277,7 +288,9 @@ fn inlineSmallFunctions(allocator: std.mem.Allocator, mod: *ir.ModuleIr, stats: 
                         const cargs = callee.argSlice(ci);
                         var mapped_args = try allocator.alloc(ir.ValueId, cargs.len);
                         defer allocator.free(mapped_args);
-                        for (cargs, 0..) |ca, k| mapped_args[k] = val_map[ca];
+                        for (cargs, 0..) |ca, k| {
+                            mapped_args[k] = if (ca < val_map.len and val_map[ca] != ir.NONE_VAL) val_map[ca] else ca;
+                        }
                         const span = try caller.emitCallArgs(mapped_args);
                         cloned.args_start = span.start;
                         cloned.args_len = span.len;
@@ -318,6 +331,10 @@ fn promoteAndForwardLocals(allocator: std.mem.Allocator, f: *ir.FunctionIr, stat
     defer allocator.free(store_count);
     @memset(store_count, 0);
 
+    const load_count = try allocator.alloc(u32, n);
+    defer allocator.free(load_count);
+    @memset(load_count, 0);
+
     const only_store_id = try allocator.alloc(ir.ValueId, n);
     defer allocator.free(only_store_id);
     @memset(only_store_id, ir.NONE_VAL);
@@ -335,7 +352,25 @@ fn promoteAndForwardLocals(allocator: std.mem.Allocator, f: *ir.FunctionIr, stat
             if (inst.op == .store_local and inst.a != ir.NONE_VAL and inst.a < n) {
                 store_count[inst.a] += 1;
                 only_store_id[inst.a] = iid;
+            } else if (inst.op == .load_local and inst.a != ir.NONE_VAL and inst.a < n) {
+                load_count[inst.a] += 1;
             }
+        }
+    }
+
+    // 0. Dead write-only local elimination: an `alloc_local` never loaded anywhere can drop all stores!
+    for (f.insts.items) |*inst| {
+        if (inst.dead or inst.op != .alloc_local) continue;
+        if (load_count[inst.id] == 0) {
+            const slot = inst.id;
+            for (f.insts.items) |*other| {
+                if (!other.dead and other.op == .store_local and other.a == slot) {
+                    other.dead = true;
+                    stats.dead_insts_removed += 1;
+                }
+            }
+            inst.dead = true;
+            stats.dead_insts_removed += 1;
         }
     }
 
@@ -402,13 +437,17 @@ fn promoteAndForwardLocals(allocator: std.mem.Allocator, f: *ir.FunctionIr, stat
         known_val.clearRetainingCapacity();
         unread_store.clearRetainingCapacity();
         seen_load.clearRetainingCapacity();
+        var saw_throwing = false;
 
         for (blk.insts.items) |iid| {
             const inst = &f.insts.items[iid];
             if (inst.dead) continue;
+            if (inst.catch_block != null or inst.op == .throw_exc) {
+                saw_throwing = true;
+            }
             if (inst.op == .store_local and inst.a != ir.NONE_VAL) {
-                // If this slot was allocated in this block and never read yet, skip zero-init!
-                if (def_block[inst.a] == blk.id and !seen_load.contains(inst.a)) {
+                // If this slot was allocated in this block and never read or exposed to a catch handler yet, skip zero-init!
+                if (def_block[inst.a] == blk.id and !seen_load.contains(inst.a) and !saw_throwing) {
                     f.insts.items[inst.a].imm_i64 = 1; // skip zero-init flag
                 }
                 // Dead store elimination: previous store to same slot in same block without read!
@@ -488,9 +527,49 @@ fn isExactF64Pow2(v: f64) bool {
     return mant == 0 and exp >= 2 and exp <= 2044;
 }
 
+fn invertCmpOpcode(op: ir.Opcode) ?ir.Opcode {
+    return switch (op) {
+        .cmp_eq => .cmp_ne,
+        .cmp_ne => .cmp_eq,
+        .cmp_lt => .cmp_ge,
+        .cmp_ge => .cmp_lt,
+        .cmp_le => .cmp_gt,
+        .cmp_gt => .cmp_le,
+        else => null,
+    };
+}
+
+fn swapCmpOpcode(op: ir.Opcode) ?ir.Opcode {
+    return switch (op) {
+        .cmp_eq => .cmp_eq,
+        .cmp_ne => .cmp_ne,
+        .cmp_lt => .cmp_gt,
+        .cmp_le => .cmp_ge,
+        .cmp_gt => .cmp_lt,
+        .cmp_ge => .cmp_le,
+        else => null,
+    };
+}
+
 fn foldAndSimplify(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptStats) !void {
     const n = f.insts.items.len;
     if (n == 0) return;
+
+    // Precompute def_block & block-local def_pos for safe dominance checks (e.g. reassociation).
+    const def_block = try allocator.alloc(ir.BlockId, n);
+    defer allocator.free(def_block);
+    @memset(def_block, 0);
+    const def_pos = try allocator.alloc(u32, n);
+    defer allocator.free(def_pos);
+    @memset(def_pos, 0);
+    for (f.blocks.items) |blk| {
+        if (blk.is_dead) continue;
+        for (blk.insts.items, 0..) |iid, bi| {
+            def_block[iid] = blk.id;
+            def_pos[iid] = @intCast(bi);
+        }
+    }
+
     var remap: ?[]ir.ValueId = null;
     defer if (remap) |r| allocator.free(r);
 
@@ -584,6 +663,10 @@ fn foldAndSimplify(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptS
                         inst.a = ir.NONE_VAL;
                         inst.imm_f64 = -src.imm_f64;
                         stats.constants_folded += 1;
+                    } else if (src.op == .neg_f64 and src.a != ir.NONE_VAL) {
+                        try recordRemap(allocator, &remap, n, inst.id, src.a);
+                        inst.dead = true;
+                        stats.algebraic_simplified += 1;
                     }
                 },
                 .i64_to_f64 => {
@@ -596,22 +679,58 @@ fn foldAndSimplify(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptS
                     }
                 },
                 .f64_to_i64 => {
-                    if (src.op == .const_f64 and !std.math.isNan(src.imm_f64) and !std.math.isInf(src.imm_f64)) {
+                    if (src.op == .const_f64 and std.math.isFinite(src.imm_f64) and src.imm_f64 >= -9223372036854775808.0 and src.imm_f64 < 9223372036854774784.0) {
                         inst.op = .const_i64;
                         inst.ty = .i64_t;
                         inst.a = ir.NONE_VAL;
-                        inst.imm_i64 = @intFromFloat(src.imm_f64);
+                        inst.imm_i64 = @intFromFloat(@trunc(src.imm_f64));
                         stats.constants_folded += 1;
                     }
                 },
-                .math_sqrt, .math_abs, .math_floor, .math_ceil, .math_trunc => {
+                .math_abs => {
+                    if (src.op == .const_f64) {
+                        inst.imm_f64 = @abs(src.imm_f64);
+                        inst.op = .const_f64;
+                        inst.ty = .f64_t;
+                        inst.a = ir.NONE_VAL;
+                        stats.constants_folded += 1;
+                    } else if (src.op == .const_i64 and src.imm_i64 != std.math.minInt(i64)) {
+                        inst.imm_i64 = if (src.imm_i64 < 0) -src.imm_i64 else src.imm_i64;
+                        inst.op = .const_i64;
+                        inst.ty = .i64_t;
+                        inst.a = ir.NONE_VAL;
+                        stats.constants_folded += 1;
+                    } else if (src.op == .math_abs) {
+                        try recordRemap(allocator, &remap, n, inst.id, inst.a);
+                        inst.dead = true;
+                        stats.algebraic_simplified += 1;
+                    } else if (src.op == .neg_f64 and src.a != ir.NONE_VAL and inst.ty == .f64_t) {
+                        inst.a = src.a;
+                        stats.algebraic_simplified += 1;
+                    }
+                },
+                .math_sqrt, .math_floor, .math_ceil, .math_trunc, .math_round, .math_sin, .math_cos, .math_tan, .math_exp, .math_log, .math_log2, .math_log10 => {
                     if (src.op == .const_f64) {
                         inst.imm_f64 = switch (inst.op) {
                             .math_sqrt => @sqrt(src.imm_f64),
-                            .math_abs => @abs(src.imm_f64),
                             .math_floor => @floor(src.imm_f64),
                             .math_ceil => @ceil(src.imm_f64),
                             .math_trunc => @trunc(src.imm_f64),
+                            .math_round => blk: {
+                                const x = src.imm_f64;
+                                if (!std.math.isFinite(x) or x == 0.0) break :blk x;
+                                if (x >= -0.5 and x < 0.0) break :blk -0.0;
+                                if (x == 0.49999999999999994) break :blk 0.0;
+                                if (@abs(x) >= 4503599627370496.0) break :blk x;
+                                break :blk @floor(x + 0.5);
+                            },
+                            .math_sin => @sin(src.imm_f64),
+                            .math_cos => @cos(src.imm_f64),
+                            .math_tan => @tan(src.imm_f64),
+                            .math_exp => @exp(src.imm_f64),
+                            .math_log => @log(src.imm_f64),
+                            .math_log2 => @log2(src.imm_f64),
+                            .math_log10 => @log10(src.imm_f64),
                             else => unreachable,
                         };
                         inst.op = .const_f64;
@@ -655,6 +774,8 @@ fn foldAndSimplify(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptS
                 .shl => a << @as(u6, @truncate(@as(u64, @bitCast(b)))),
                 .shr => a >> @as(u6, @truncate(@as(u64, @bitCast(b)))),
                 .ushr => @bitCast(@as(u64, @bitCast(a)) >> @as(u6, @truncate(@as(u64, @bitCast(b))))),
+                .math_min => @min(a, b),
+                .math_max => @max(a, b),
                 .math_imul => blk: {
                     const a32: i32 = @truncate(a);
                     const b32: i32 = @truncate(b);
@@ -697,8 +818,10 @@ fn foldAndSimplify(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptS
                 .sub_f64 => a - b,
                 .mul_f64 => a * b,
                 .div_f64 => a / b,
+                .mod_f64 => if (b != 0.0) @rem(a, b) else std.math.nan(f64),
                 .math_min => @min(a, b),
                 .math_max => @max(a, b),
+                .math_pow => std.math.pow(f64, a, b),
                 else => null,
             };
             if (folded_f) |v| {
@@ -731,28 +854,53 @@ fn foldAndSimplify(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptS
         }
 
         // 1b. Associative `add_i64` reassociation for dual-`madd` (`acc + (a*b + c*d) -> (acc + a*b) + c*d`).
+        // Safety: `acc` MUST be defined strictly before `rhs` (same block earlier or dominating bb0) AND
+        // `rhs` MUST have exactly 1 use across both instruction operands AND `call_args`!
         if (inst.op == .add_i64 and rhs.op == .add_i64 and
             rhs.a != ir.NONE_VAL and rhs.b != ir.NONE_VAL and
             f.insts.items[rhs.a].op == .mul_i64 and f.insts.items[rhs.b].op == .mul_i64)
         {
-            // Only reassociate if `rhs` has a single use (`inst.id`).
-            var rhs_uses: u32 = 0;
-            for (f.insts.items) |u| {
-                if (u.dead) continue;
-                if (u.a == inst.b) rhs_uses += 1;
-                if (u.b == inst.b) rhs_uses += 1;
-                if (u.c == inst.b) rhs_uses += 1;
+            const acc = inst.a;
+            const rhs_id = inst.b;
+            const acc_dominates_rhs = (def_block[acc] == def_block[rhs_id] and def_pos[acc] < def_pos[rhs_id]) or
+                (def_block[acc] == 0 and def_block[rhs_id] != 0);
+            if (acc_dominates_rhs) {
+                var rhs_uses: u32 = 0;
+                for (f.insts.items) |u| {
+                    if (u.dead) continue;
+                    if (u.a == rhs_id) rhs_uses += 1;
+                    if (u.b == rhs_id) rhs_uses += 1;
+                    if (u.c == rhs_id) rhs_uses += 1;
+                }
+                for (f.call_args.items) |av| {
+                    if (av == rhs_id) rhs_uses += 1;
+                }
+                if (rhs_uses == 1) {
+                    const m1 = rhs.a;
+                    const m2 = rhs.b;
+                    f.insts.items[rhs_id].a = acc;
+                    f.insts.items[rhs_id].b = m1;
+                    inst.a = rhs_id;
+                    inst.b = m2;
+                    stats.algebraic_simplified += 1;
+                    continue;
+                }
             }
-            if (rhs_uses == 1) {
-                const acc = inst.a;
-                const m1 = rhs.a;
-                const m2 = rhs.b;
-                f.insts.items[inst.b].a = acc;
-                f.insts.items[inst.b].b = m1;
-                inst.a = inst.b;
-                inst.b = m2;
-                stats.algebraic_simplified += 1;
-                continue;
+        }
+
+        // 1c. Negated-comparison simplification (`!(a < b)` lowers to `cmp_eq(cmp_lt(a, b), 0)`).
+        // For non-float comparisons, fold directly to inverted `cmp_ge(a, b)` so `cmp + br_if` fuses!
+        if ((inst.op == .cmp_eq or inst.op == .cmp_ne) and rhs.op == .const_i64 and rhs.imm_i64 == 0) {
+            if (invertCmpOpcode(lhs.op)) |inv_op| {
+                const lhs_is_fp = (lhs.a != ir.NONE_VAL and f.insts.items[lhs.a].ty == .f64_t) or
+                    (lhs.b != ir.NONE_VAL and f.insts.items[lhs.b].ty == .f64_t);
+                if (!lhs_is_fp or inst.op == .cmp_ne or lhs.op == .cmp_eq or lhs.op == .cmp_ne) {
+                    inst.op = if (inst.op == .cmp_eq) inv_op else lhs.op;
+                    inst.a = lhs.a;
+                    inst.b = lhs.b;
+                    stats.algebraic_simplified += 1;
+                    continue;
+                }
             }
         }
 
@@ -798,10 +946,41 @@ fn foldAndSimplify(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptS
         if (rhs.op == .const_i64) {
             const k = rhs.imm_i64;
             switch (inst.op) {
-                .add_i64, .sub_i64, .bit_or, .bit_xor, .shl, .shr, .ushr => {
+                .add_i64, .sub_i64, .shl, .shr, .ushr => {
                     if (k == 0) {
                         try recordRemap(allocator, &remap, n, inst.id, inst.a);
                         inst.dead = true;
+                        stats.algebraic_simplified += 1;
+                        continue;
+                    }
+                },
+                .bit_or => {
+                    if (k == 0) {
+                        try recordRemap(allocator, &remap, n, inst.id, inst.a);
+                        inst.dead = true;
+                        stats.algebraic_simplified += 1;
+                        continue;
+                    }
+                    if (k == -1) {
+                        inst.op = .const_i64;
+                        inst.ty = .i64_t;
+                        inst.a = ir.NONE_VAL;
+                        inst.b = ir.NONE_VAL;
+                        inst.imm_i64 = -1;
+                        stats.algebraic_simplified += 1;
+                        continue;
+                    }
+                },
+                .bit_xor => {
+                    if (k == 0) {
+                        try recordRemap(allocator, &remap, n, inst.id, inst.a);
+                        inst.dead = true;
+                        stats.algebraic_simplified += 1;
+                        continue;
+                    }
+                    if (k == -1) {
+                        inst.op = .bit_not;
+                        inst.b = ir.NONE_VAL;
                         stats.algebraic_simplified += 1;
                         continue;
                     }
@@ -813,7 +992,24 @@ fn foldAndSimplify(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptS
                         stats.algebraic_simplified += 1;
                         continue;
                     }
+                    if (inst.op == .mul_i64 and k == -1) {
+                        inst.op = .neg_i64;
+                        inst.b = ir.NONE_VAL;
+                        stats.algebraic_simplified += 1;
+                        continue;
+                    }
                     if (inst.op == .mul_i64 and k == 0) {
+                        inst.op = .const_i64;
+                        inst.ty = .i64_t;
+                        inst.a = ir.NONE_VAL;
+                        inst.b = ir.NONE_VAL;
+                        inst.imm_i64 = 0;
+                        stats.algebraic_simplified += 1;
+                        continue;
+                    }
+                },
+                .mod_i64 => {
+                    if (k == 1 or k == -1) {
                         inst.op = .const_i64;
                         inst.ty = .i64_t;
                         inst.a = ir.NONE_VAL;
@@ -854,10 +1050,26 @@ fn foldAndSimplify(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptS
                         continue;
                     }
                 },
+                .sub_i64 => {
+                    if (k == 0) {
+                        inst.op = .neg_i64;
+                        inst.a = inst.b;
+                        inst.b = ir.NONE_VAL;
+                        stats.algebraic_simplified += 1;
+                        continue;
+                    }
+                },
                 .mul_i64 => {
                     if (k == 1) {
                         try recordRemap(allocator, &remap, n, inst.id, inst.b);
                         inst.dead = true;
+                        stats.algebraic_simplified += 1;
+                        continue;
+                    }
+                    if (k == -1) {
+                        inst.op = .neg_i64;
+                        inst.a = inst.b;
+                        inst.b = ir.NONE_VAL;
                         stats.algebraic_simplified += 1;
                         continue;
                     }
@@ -873,11 +1085,18 @@ fn foldAndSimplify(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptS
                 },
                 else => {},
             }
-            // Canonicalize commutative ops so constant is on RHS (enables immediate folding in backends!).
-            if (rhs.op != .const_i64 and (inst.op == .add_i64 or inst.op == .mul_i64 or inst.op == .bit_and or inst.op == .bit_or or inst.op == .bit_xor)) {
-                const tmp = inst.a;
-                inst.a = inst.b;
-                inst.b = tmp;
+            // Canonicalize commutative ops & comparisons so constant is on RHS (enables immediate folding in backends!).
+            if (rhs.op != .const_i64) {
+                if (inst.op == .add_i64 or inst.op == .mul_i64 or inst.op == .bit_and or inst.op == .bit_or or inst.op == .bit_xor) {
+                    const tmp = inst.a;
+                    inst.a = inst.b;
+                    inst.b = tmp;
+                } else if (swapCmpOpcode(inst.op)) |swapped| {
+                    const tmp = inst.a;
+                    inst.a = inst.b;
+                    inst.b = tmp;
+                    inst.op = swapped;
+                }
             }
         }
         // 3. Exact IEEE-754 floating-point algebraic identities & power-of-2 reciprocal strength reduction.
@@ -886,6 +1105,12 @@ fn foldAndSimplify(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptS
             if ((inst.op == .mul_f64 or inst.op == .div_f64) and k == 1.0) {
                 try recordRemap(allocator, &remap, n, inst.id, inst.a);
                 inst.dead = true;
+                stats.algebraic_simplified += 1;
+                continue;
+            }
+            if (inst.op == .mul_f64 and k == -1.0) {
+                inst.op = .neg_f64;
+                inst.b = ir.NONE_VAL;
                 stats.algebraic_simplified += 1;
                 continue;
             }
@@ -1041,6 +1266,62 @@ fn simplifyCfg(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptStats
             }
         }
     }
+
+    // 3. Linear block merging: if live block A ends with unconditional `br B` and B has exactly
+    // 1 predecessor (A) and is not bb0 or a catch pad, merge B into A!
+    const pred_count = try allocator.alloc(u32, nb);
+    defer allocator.free(pred_count);
+    @memset(pred_count, 0);
+    for (f.blocks.items) |blk| {
+        if (blk.is_dead) continue;
+        for (blk.insts.items) |iid| {
+            const ins = f.insts.items[iid];
+            if (ins.dead) continue;
+            if (ins.op == .br) pred_count[ins.target_block] += 1;
+            if (ins.op == .br_if) {
+                pred_count[ins.target_block] += 1;
+                pred_count[ins.else_block] += 1;
+            }
+            if (ins.catch_block) |cb| pred_count[cb] += 1;
+        }
+    }
+
+    for (f.blocks.items, 0..) |*blk_a, aid| {
+        if (blk_a.is_dead) continue;
+        var merged = true;
+        while (merged) {
+            merged = false;
+            var last_live_idx: ?usize = null;
+            var idx_scan = blk_a.insts.items.len;
+            while (idx_scan > 0) {
+                idx_scan -= 1;
+                if (!f.insts.items[blk_a.insts.items[idx_scan]].dead) {
+                    last_live_idx = idx_scan;
+                    break;
+                }
+            }
+            const li = last_live_idx orelse break;
+            const term_id = blk_a.insts.items[li];
+            const term = f.insts.items[term_id];
+            if (term.op != .br) break;
+            const bid = term.target_block;
+            if (bid == 0 or bid == aid or f.blocks.items[bid].is_dead or f.blocks.items[bid].is_catch_pad) break;
+            if (pred_count[bid] != 1) break;
+
+            // Kill `br B`, splice B's live instructions into A, and mark B dead!
+            f.insts.items[term_id].dead = true;
+            for (f.blocks.items[bid].insts.items) |biid| {
+                if (!f.insts.items[biid].dead) {
+                    try blk_a.insts.append(f.allocator, biid);
+                }
+            }
+            f.blocks.items[bid].insts.clearRetainingCapacity();
+            f.blocks.items[bid].is_dead = true;
+            pred_count[bid] = 0;
+            stats.blocks_pruned += 1;
+            merged = true;
+        }
+    }
 }
 
 // ============================================================================
@@ -1157,9 +1438,11 @@ fn isCsePure(op: ir.Opcode) bool {
     return switch (op) {
         .add_i64, .sub_i64, .mul_i64, .div_i64, .mod_i64, .neg_i64,
         .bit_and, .bit_or, .bit_xor, .bit_not, .shl, .shr, .ushr,
-        .add_f64, .sub_f64, .mul_f64, .div_f64, .neg_f64,
-        .math_sqrt, .math_abs, .math_floor, .math_ceil, .math_trunc,
+        .add_f64, .sub_f64, .mul_f64, .div_f64, .mod_f64, .neg_f64,
+        .math_sqrt, .math_abs, .math_floor, .math_ceil, .math_trunc, .math_round,
         .math_min, .math_max, .math_imul, .math_clz32,
+        .math_pow, .math_sin, .math_cos, .math_tan, .math_exp, .math_log, .math_log2, .math_log10,
+        .str_eq, .str_char_code_at, .str_index_of, .str_slice,
         .i64_to_f64, .f64_to_i64, .select,
         => true,
         else => false,
@@ -1652,7 +1935,9 @@ fn tryLoopifyAdditiveRecursion(allocator: std.mem.Allocator, f: *ir.FunctionIr) 
     const call2_i = f.insts.items[call2_iid];
 
     if (ret_i.op != .ret or ret_i.a != add_iid) return false;
-    if (add_i.op != .add_i64) return false;
+    if (add_i.op != .add_i64 and add_i.op != .mul_i64) return false;
+    const accum_op = add_i.op;
+    const accum_identity: i64 = if (accum_op == .mul_i64) 1 else 0;
     if (call2_i.op != .call_static or call2_i.symbol == null or !std.mem.eql(u8, call2_i.symbol.?, f.name)) return false;
     const call2_args = f.argSlice(call2_i);
     if (call2_args.len != 1) return false;
@@ -1667,10 +1952,10 @@ fn tryLoopifyAdditiveRecursion(allocator: std.mem.Allocator, f: *ir.FunctionIr) 
 
     // Build transformed CFG preserving bb0 -> fast_ret_bb (for 3-instruction shrink-wrapping!)
     //   bb0: if (p0 < K) -> fast_ret_bb else -> init_bb
-    //   init_bb: acc = alloc_local(0); cur = alloc_local(p0); br loop_body_bb
-    //   loop_body_bb: [cloned rec_bb prefix with p0 -> cur_v]; acc += acc_term; cur = next_n;
+    //   init_bb: acc = alloc_local(0 or 1); cur = alloc_local(p0); br loop_body_bb
+    //   loop_body_bb: [cloned rec_bb prefix with p0 -> cur_v]; acc = acc op acc_term; cur = next_n;
     //                 cmp(cur, K); br_if -> loop_exit_bb, loop_body_bb
-    //   loop_exit_bb: ret acc + (base_rv == p0 ? cur : base_const)
+    //   loop_exit_bb: ret acc op (base_rv == p0 ? cur : base_const)
     const init_bb = try f.addBlock();
     const loop_body_bb = try f.addBlock();
     const loop_exit_bb = try f.addBlock();
@@ -1679,7 +1964,7 @@ fn tryLoopifyAdditiveRecursion(allocator: std.mem.Allocator, f: *ir.FunctionIr) 
     f.insts.items[bid].else_block = init_bb;
 
     // Emit init_bb.
-    const z0 = try f.emit(init_bb, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+    const z0 = try f.emit(init_bb, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = accum_identity });
     const acc_slot = try f.emit(init_bb, .{ .id = 0, .op = .alloc_local, .ty = .i64_t, .imm_i64 = 1 });
     _ = try f.emit(init_bb, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = acc_slot, .b = z0 });
     const cur_slot = try f.emit(init_bb, .{ .id = 0, .op = .alloc_local, .ty = .i64_t, .imm_i64 = 1 });
@@ -1694,7 +1979,7 @@ fn tryLoopifyAdditiveRecursion(allocator: std.mem.Allocator, f: *ir.FunctionIr) 
     vmap[p0] = cur_val;
 
     for (live_rec.items[0 .. live_rec.items.len - 3]) |old_iid| {
-        if (old_iid == next_n_val) continue; // emit next_n AFTER acc += r1 so r1 stays in x0!
+        if (old_iid == next_n_val) continue; // emit next_n AFTER acc op r1 so r1 stays in x0!
         var cloned = f.insts.items[old_iid];
         if (cloned.a != ir.NONE_VAL and cloned.a < vmap.len) cloned.a = vmap[cloned.a];
         if (cloned.b != ir.NONE_VAL and cloned.b < vmap.len) cloned.b = vmap[cloned.b];
@@ -1724,10 +2009,10 @@ fn tryLoopifyAdditiveRecursion(allocator: std.mem.Allocator, f: *ir.FunctionIr) 
 
     const mapped_acc_term = if (acc_term_val < vmap.len) vmap[acc_term_val] else acc_term_val;
     const old_acc = try f.emit(loop_body_bb, .{ .id = 0, .op = .load_local, .ty = .i64_t, .a = acc_slot });
-    const new_acc = try f.emit(loop_body_bb, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = old_acc, .b = mapped_acc_term });
+    const new_acc = try f.emit(loop_body_bb, .{ .id = 0, .op = accum_op, .ty = .i64_t, .a = old_acc, .b = mapped_acc_term });
     _ = try f.emit(loop_body_bb, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = acc_slot, .b = new_acc });
 
-    // Emit next_n (e.g. `cur - 2`) right before `store_local(cur_slot, next_n)` + `cmp`!
+    // Emit next_n (e.g. `cur - 2` or `cur - 1`) right before `store_local(cur_slot, next_n)` + `cmp`!
     var mapped_next_n = if (next_n_val < vmap.len) vmap[next_n_val] else next_n_val;
     if (mapped_next_n == next_n_val and next_n_val != p0) {
         var cloned_n = f.insts.items[next_n_val];
@@ -1756,13 +2041,13 @@ fn tryLoopifyAdditiveRecursion(allocator: std.mem.Allocator, f: *ir.FunctionIr) 
         .else_block = loop_body_bb,
     });
 
-    // Emit loop_exit_bb: return acc + base_val!
+    // Emit loop_exit_bb: return acc op base_val!
     const final_acc = try f.emit(loop_exit_bb, .{ .id = 0, .op = .load_local, .ty = .i64_t, .a = acc_slot });
     const final_base = if (base_rv == p0)
         try f.emit(loop_exit_bb, .{ .id = 0, .op = .load_local, .ty = .i64_t, .a = cur_slot })
     else
         try f.emit(loop_exit_bb, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = f.insts.items[base_rv].imm_i64 });
-    const final_sum = try f.emit(loop_exit_bb, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = final_acc, .b = final_base });
+    const final_sum = try f.emit(loop_exit_bb, .{ .id = 0, .op = accum_op, .ty = .i64_t, .a = final_acc, .b = final_base });
     _ = try f.emit(loop_exit_bb, .{ .id = 0, .op = .ret, .ty = .void_t, .a = final_sum });
 
     // Mark old rec_bb dead.
@@ -2112,4 +2397,65 @@ test "SSA optimizer inlines Vec2 ctor + method, SROA-eliminates object, folds to
     try testing.expectEqual(@as(usize, 1), stats.tail_loops_created);
     try testing.expectEqual(@as(usize, 1), stats.dead_funcs_stripped); // `sq` fully inlined & stripped!
     try mod.verify();
+}
+
+test "SSA optimizer merges linear blocks, folds negated comparisons, eliminates write-only locals, and loopifies multiplicative fact(n)" {
+    const testing = std.testing;
+
+    // 1. Linear block merging + negated comparison + write-only local elimination + algebraic identities
+    var f = try ir.FunctionIr.init(testing.allocator, "alg_cfg", .i64_t);
+    defer f.deinit();
+    try f.param_types.append(testing.allocator, .i64_t);
+    const b0 = try f.addBlock();
+    const b1 = try f.addBlock();
+    const p0 = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 0 });
+    const dead_slot = try f.emit(b0, .{ .id = 0, .op = .alloc_local, .ty = .i64_t });
+    _ = try f.emit(b0, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = dead_slot, .b = p0 });
+    const k1 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 1 });
+    const mod1 = try f.emit(b0, .{ .id = 0, .op = .mod_i64, .ty = .i64_t, .a = p0, .b = k1 });
+    _ = try f.emit(b0, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = b1 });
+    const k10 = try f.emit(b1, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 10 });
+    const lt = try f.emit(b1, .{ .id = 0, .op = .cmp_lt, .ty = .bool_t, .a = p0, .b = k10 });
+    const k0 = try f.emit(b1, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+    const not_lt = try f.emit(b1, .{ .id = 0, .op = .cmp_eq, .ty = .bool_t, .a = lt, .b = k0 });
+    const sum = try f.emit(b1, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = mod1, .b = not_lt });
+    _ = try f.emit(b1, .{ .id = 0, .op = .ret, .ty = .void_t, .a = sum });
+
+    var stats = OptStats{};
+    try optimizeFunction(testing.allocator, &f, .O2, &stats);
+    try ir.verifyFunction(&f);
+    // b1 merged into b0 -> only 1 live block!
+    try testing.expect(f.blocks.items[b1].is_dead);
+    // dead_slot + its store removed!
+    try testing.expect(f.insts.items[dead_slot].dead);
+    // !(p0 < 10) folded to cmp_ge(p0, 10)!
+    try testing.expectEqual(ir.Opcode.cmp_ge, f.insts.items[not_lt].op);
+
+    // 2. Multiplicative recursion loopification: fact(n) = n <= 1 ? 1 : n * fact(n - 1)
+    var fact = try ir.FunctionIr.init(testing.allocator, "fact", .i64_t);
+    defer fact.deinit();
+    try fact.param_types.append(testing.allocator, .i64_t);
+    const fb0 = try fact.addBlock();
+    const fb1 = try fact.addBlock();
+    const fb2 = try fact.addBlock();
+    const np = try fact.emit(fb0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 0 });
+    const c1 = try fact.emit(fb0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 1 });
+    const le = try fact.emit(fb0, .{ .id = 0, .op = .cmp_le, .ty = .bool_t, .a = np, .b = c1 });
+    _ = try fact.emit(fb0, .{ .id = 0, .op = .br_if, .ty = .void_t, .a = le, .target_block = fb1, .else_block = fb2 });
+    const c1_ret = try fact.emit(fb1, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 1 });
+    _ = try fact.emit(fb1, .{ .id = 0, .op = .ret, .ty = .void_t, .a = c1_ret });
+    const nm1 = try fact.emit(fb2, .{ .id = 0, .op = .sub_i64, .ty = .i64_t, .a = np, .b = c1 });
+    const fargs = try fact.emitCallArgs(&.{nm1});
+    const rec = try fact.emit(fb2, .{ .id = 0, .op = .call_static, .ty = .i64_t, .symbol = try fact.internSymbol("fact"), .args_start = fargs.start, .args_len = fargs.len });
+    const prod = try fact.emit(fb2, .{ .id = 0, .op = .mul_i64, .ty = .i64_t, .a = np, .b = rec });
+    _ = try fact.emit(fb2, .{ .id = 0, .op = .ret, .ty = .void_t, .a = prod });
+
+    var fstats = OptStats{};
+    try optimizeFunction(testing.allocator, &fact, .O2, &fstats);
+    try ir.verifyFunction(&fact);
+    try testing.expectEqual(@as(usize, 1), fstats.tail_loops_created);
+    // Zero remaining live recursive call_static instructions!
+    for (fact.insts.items) |ins| {
+        if (!ins.dead) try testing.expect(ins.op != .call_static);
+    }
 }
