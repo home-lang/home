@@ -130,7 +130,11 @@ globalThis.__home_tool_async_hooks_factory = function(getContext, swapContext) {
         error.code = 'ERR_INVALID_ARG_TYPE';
         throw error;
       }
-      states.set(this, { disabled: false, defaultValue: options ? options.defaultValue : undefined });
+      const name = options && options.name !== undefined ? String(options.name) : '';
+      states.set(this, { disabled: false, defaultValue: options ? options.defaultValue : undefined, name });
+    }
+    get name() {
+      return stateFor(this).name;
     }
     getStore() {
       const st = stateFor(this);

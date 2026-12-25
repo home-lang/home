@@ -19,6 +19,7 @@ import * as perfHooks from 'node:perf_hooks';
 import * as qs from 'node:querystring';
 import * as repl from 'node:repl';
 import * as sqlite from 'node:sqlite';
+import * as timers from 'node:timers';
 import * as tls from 'node:tls';
 import * as url from 'node:url';
 import * as util from 'node:util';
@@ -524,5 +525,19 @@ describe('Node.js compatibility wave 3', () => {
     const r3 = await reader.read(new Uint8Array(2));
     expect(r3.done).toBe(true);
     expect(r3.value!.byteLength).toBe(0);
+  });
+
+  test('node:timers enroll/active/unenroll and AsyncLocalStorage.name parity', async () => {
+    const als = new AsyncLocalStorage({ name: 'request-scope', defaultValue: 'none' });
+    expect(als.name).toBe('request-scope');
+    expect(als.getStore()).toBe('none');
+
+    let fired = false;
+    const item = { _onTimeout() { fired = true; } };
+    timers.enroll(item, 15);
+    timers.active(item);
+    await new Promise((r) => setTimeout(r, 40));
+    expect(fired).toBe(true);
+    timers.unenroll(item);
   });
 });

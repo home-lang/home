@@ -244,7 +244,60 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     };
     builtins['timers/promises'] = timersPromisesMod;
     builtins['node:timers/promises'] = timersPromisesMod;
-    if (builtins.timers) builtins.timers.promises = timersPromisesMod;
+    if (builtins.timers) {
+      builtins.timers.promises = timersPromisesMod;
+      const kIdleTimer = Symbol('kIdleTimer');
+      const kIdleTimeout = Symbol('kIdleTimeout');
+      if (typeof builtins.timers.enroll !== 'function') {
+        builtins.timers.enroll = function enroll(item, msecs) {
+          if (!item || (typeof item !== 'object' && typeof item !== 'function')) {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "item" argument must be of type object.', TypeError);
+          }
+          if (typeof msecs !== 'number') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "msecs" argument must be of type number.', TypeError);
+          }
+          if (msecs < 0 || !Number.isFinite(msecs)) {
+            throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "msecs" is out of range.', RangeError);
+          }
+          if (item[kIdleTimer]) {
+            globalThis.clearTimeout(item[kIdleTimer]);
+            item[kIdleTimer] = null;
+          }
+          item[kIdleTimeout] = msecs;
+        };
+      }
+      if (typeof builtins.timers.unenroll !== 'function') {
+        builtins.timers.unenroll = function unenroll(item) {
+          if (!item) return;
+          if (item[kIdleTimer]) {
+            globalThis.clearTimeout(item[kIdleTimer]);
+            item[kIdleTimer] = null;
+          }
+          item[kIdleTimeout] = -1;
+        };
+      }
+      if (typeof builtins.timers.active !== 'function') {
+        builtins.timers.active = function active(item) {
+          if (!item || typeof item[kIdleTimeout] !== 'number' || item[kIdleTimeout] < 0) return;
+          if (item[kIdleTimer]) globalThis.clearTimeout(item[kIdleTimer]);
+          item[kIdleTimer] = globalThis.setTimeout(() => {
+            item[kIdleTimer] = null;
+            if (typeof item._onTimeout === 'function') item._onTimeout();
+          }, item[kIdleTimeout]);
+        };
+      }
+      if (typeof builtins.timers._unrefActive !== 'function') {
+        builtins.timers._unrefActive = function _unrefActive(item) {
+          builtins.timers.active(item);
+          if (item && item[kIdleTimer] && typeof item[kIdleTimer].unref === 'function') {
+            item[kIdleTimer].unref();
+          }
+        };
+      }
+      if (builtins['node:timers'] && builtins['node:timers'] !== builtins.timers) {
+        Object.assign(builtins['node:timers'], builtins.timers);
+      }
+    }
     globalThis.setTimeout[promisifyCustomSym] = timersPromiseSetTimeout;
     globalThis.setImmediate[promisifyCustomSym] = timersPromiseSetImmediate;
   }
