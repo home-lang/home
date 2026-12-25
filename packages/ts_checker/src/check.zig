@@ -71850,7 +71850,14 @@ pub const Checker = struct {
 
     fn externalTypeOnlyOriginKind(self: *Checker, name: hir_mod.StringId, anchor: NodeId) TypeOnlyOriginKind {
         if (self.sourceHasVirtualFilenameSections()) return .none;
-        const import = self.plainNamedImport(name, anchor) orelse return .none;
+        const import = self.plainNamedImport(name, anchor) orelse blk: {
+            // `export default <type-only import>` keeps its restriction too.
+            const module = self.defaultImportModuleForLocalBinding(name, anchor) orelse return .none;
+            break :blk PlainNamedImport{
+                .module = module,
+                .imported = self.string_interner.intern("default") catch return .none,
+            };
+        };
         // The module-level alias's cached restriction does not apply to a
         // nearer value binding. Check scope before consulting the name cache.
         if (self.valueNameShadowsImport(name, anchor)) return .none;
@@ -89267,6 +89274,9 @@ pub const Checker = struct {
         const spec = self.string_interner.get(import_info.specifier);
         const facts = self.externalModuleExportInfo(import_info.import_node, spec, exported_root) orelse return false;
         if (!(facts.namespace_meaning orelse false) or (facts.runtime_value orelse facts.exported_value)) return false;
+        // An enum or instantiated namespace behind a type-only path has a
+        // value; its use reports that restriction (TS1361) instead.
+        if (facts.type_only_value) return false;
         return facts.runtime_value != null or facts.ambient_module_exports_known;
     }
 

@@ -17079,6 +17079,17 @@ test "tsc_main: export type star does not restrict a name also exported as a val
     });
 }
 
+test "tsc_main: a type-only enum or namespace used as a value names the import" {
+    try expectProjectCodes(.{
+        .options = "\"module\":\"esnext\",\"moduleResolution\":\"bundler\"",
+        .files = &.{
+            .{ "/proj/a.ts", "enum Kind { One }\nexport type { Kind };" },
+            .{ "/proj/b.ts", "import type { Kind } from './a';\nKind.One;" },
+        },
+        .codes = &.{1361},
+    });
+}
+
 test "tsc_main: rewriteRelativeImportExtensions from tsconfig permits ts specifiers" {
     const files = [_][2][]const u8{ .{ "/proj/b.ts", "export const b = 1;" }, .{ "/proj/a.ts", "import { b } from './b.ts';\nb;" } };
     const base = "\"module\":\"esnext\",\"moduleResolution\":\"bundler\"";
@@ -17120,4 +17131,16 @@ test "tsc_main: allowUnreachableCode and allowUnusedLabels from tsconfig are enf
     try expectProjectCodes(.{ .files = &files, .codes = &.{} });
     try expectProjectCodes(.{ .options = "\"allowUnreachableCode\":false", .files = &files, .codes = &.{7027} });
     try expectProjectCodes(.{ .options = "\"allowUnusedLabels\":false", .files = &files, .codes = &.{7028} });
+}
+
+test "tsc_main: a type-only import stays restricted through export default" {
+    try expectProjectCodes(.{
+        .options = "\"module\":\"esnext\",\"moduleResolution\":\"bundler\"",
+        .files = &.{
+            .{ "/proj/a.ts", "export class A {}" },
+            .{ "/proj/b.ts", "import type * as types from './a';\nexport default types;" },
+            .{ "/proj/c.ts", "import types from './b';\nnew types.A();" },
+        },
+        .codes = &.{1361},
+    });
 }
