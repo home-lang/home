@@ -39,6 +39,7 @@ pub const LowerContext = struct {
     module_ir: ir.ModuleIr,
     class_has_ctor: std.StringHashMap(bool),
     class_decls: std.StringHashMap(ClassDeclRef),
+    fn_decls: std.StringHashMap(ClassDeclRef),
     fn_return_types: std.StringHashMap(ir.ValType),
     fn_return_shapes: std.StringHashMap(sema_mod.ShapeId),
     non_empty_mod_inits: std.ArrayListUnmanaged(mg.ModuleId) = .empty,
@@ -59,12 +60,14 @@ pub const LowerContext = struct {
             .module_ir = ir.ModuleIr.init(allocator),
             .class_has_ctor = std.StringHashMap(bool).init(allocator),
             .class_decls = std.StringHashMap(ClassDeclRef).init(allocator),
+            .fn_decls = std.StringHashMap(ClassDeclRef).init(allocator),
             .fn_return_types = std.StringHashMap(ir.ValType).init(allocator),
             .fn_return_shapes = std.StringHashMap(sema_mod.ShapeId).init(allocator),
         };
         defer {
             ctx.class_has_ctor.deinit();
             ctx.class_decls.deinit();
+            ctx.fn_decls.deinit();
             ctx.fn_return_types.deinit();
             ctx.fn_return_shapes.deinit();
             ctx.non_empty_mod_inits.deinit(allocator);
@@ -84,6 +87,7 @@ pub const LowerContext = struct {
                     .fn_decl => {
                         const fp = hir_mod.fnDeclOf(&mod.hir, s);
                         const fname = identText(&mod.hir, &mod.sint, fp.name) orelse continue;
+                        try ctx.fn_decls.put(fname, .{ .mod = mod, .node = s });
                         const rty = inferFnReturnType(&mod.hir, &mod.sint, s, sema);
                         try ctx.putFnSig(fname, rty, inferFnReturnShape(&mod.hir, &mod.sint, s, sema));
                     },
@@ -256,7 +260,7 @@ pub const LowerContext = struct {
         var builder = FnBuilder.init(self, mod, &f, entry, class_name);
         defer builder.deinit();
 
-        const body_uses_floats = subtreeHasFloat(&mod.hir, fp.body);
+        const body_uses_floats = subtreeHasFloat(&mod.hir, &mod.sint, fp.body);
 
         var p_idx: i64 = 0;
         if (class_name) |cn| {
@@ -672,6 +676,91 @@ const FnBuilder = struct {
 
                 self.cur_block = exit_bb;
             },
+            .for_of_stmt => {
+                // Lower `for (const/let x of arr)` over packed arrays to a bottom-tested indexed loop
+                // (automatically eligible for 8-wide NEON/SSE2 SIMD vectorization for sum reductions!).
+                var for_snap = try self.saveScope();
+                defer self.restoreScope(&for_snap);
+                const fop = hir_mod.forInOf(self.hir, id);
+                const arr_v = try self.lowerExpr(fop.source);
+                const ety = self.array_elem_types.get(arr_v) orelse .i64_t;
+                const len_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .array_len, .ty = .i64_t, .a = arr_v });
+                const z0 = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+                const idx_slot = try self.f.emit(self.cur_block, .{ .id = 0, .op = .alloc_local, .ty = .i64_t, .imm_i64 = 1 });
+                _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = idx_slot, .b = z0 });
+
+                const body_bb = try self.f.addBlock();
+                const cont_bb = try self.f.addBlock();
+                const exit_bb = try self.f.addBlock();
+
+                const init_lt = try self.f.emit(self.cur_block, .{ .id = 0, .op = .cmp_lt, .ty = .bool_t, .a = z0, .b = len_v });
+                _ = try self.f.emit(self.cur_block, .{
+                    .id = 0,
+                    .op = .br_if,
+                    .ty = .void_t,
+                    .a = init_lt,
+                    .target_block = body_bb,
+                    .else_block = exit_bb,
+                });
+
+                const target_kind = self.hir.kindOf(fop.target);
+                const is_mutable_target = (target_kind == .let_decl or target_kind == .var_decl);
+                const elem_name: ?[]const u8 = switch (target_kind) {
+                    .let_decl, .const_decl, .var_decl => identText(self.hir, self.sint, hir_mod.varDeclOf(self.hir, fop.target).name),
+                    .identifier => identText(self.hir, self.sint, fop.target),
+                    else => null,
+                };
+
+                try self.loop_stack.append(self.allocator, .{ .break_bb = exit_bb, .continue_bb = cont_bb });
+                self.cur_block = body_bb;
+                const cur_i = try self.f.emit(self.cur_block, .{ .id = 0, .op = .load_local, .ty = .i64_t, .a = idx_slot });
+                const elem_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .get_packed_elem, .ty = ety, .a = arr_v, .b = cur_i });
+                if (elem_name) |ename| {
+                    if (is_mutable_target) {
+                        const eslot = try self.f.emit(self.cur_block, .{ .id = 0, .op = .alloc_local, .ty = ety, .imm_i64 = 1 });
+                        _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = eslot, .b = elem_v });
+                        try self.mutable_locals.put(ename, eslot);
+                        _ = self.env.remove(ename);
+                    } else {
+                        try self.env.put(ename, elem_v);
+                        _ = self.mutable_locals.remove(ename);
+                    }
+                }
+                try self.lowerStmt(fop.body);
+                if (!self.blockHasTerminator(self.cur_block)) {
+                    const ld_i = try self.f.emit(self.cur_block, .{ .id = 0, .op = .load_local, .ty = .i64_t, .a = idx_slot });
+                    const c1 = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 1 });
+                    const next_i = try self.f.emit(self.cur_block, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = ld_i, .b = c1 });
+                    _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = idx_slot, .b = next_i });
+                    const back_lt = try self.f.emit(self.cur_block, .{ .id = 0, .op = .cmp_lt, .ty = .bool_t, .a = next_i, .b = len_v });
+                    _ = try self.f.emit(self.cur_block, .{
+                        .id = 0,
+                        .op = .br_if,
+                        .ty = .void_t,
+                        .a = back_lt,
+                        .target_block = body_bb,
+                        .else_block = exit_bb,
+                    });
+                }
+                _ = self.loop_stack.pop();
+
+                self.cur_block = cont_bb;
+                const c_ld_i = try self.f.emit(self.cur_block, .{ .id = 0, .op = .load_local, .ty = .i64_t, .a = idx_slot });
+                const c_one = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 1 });
+                const c_next_i = try self.f.emit(self.cur_block, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = c_ld_i, .b = c_one });
+                _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = idx_slot, .b = c_next_i });
+                const c_lt = try self.f.emit(self.cur_block, .{ .id = 0, .op = .cmp_lt, .ty = .bool_t, .a = c_next_i, .b = len_v });
+                _ = try self.f.emit(self.cur_block, .{
+                    .id = 0,
+                    .op = .br_if,
+                    .ty = .void_t,
+                    .a = c_lt,
+                    .target_block = body_bb,
+                    .else_block = exit_bb,
+                });
+
+                self.cur_block = exit_bb;
+            },
             .switch_stmt => {
                 const sp = hir_mod.switchOf(self.hir, id);
                 const disc = try self.lowerExpr(sp.discriminant);
@@ -829,6 +918,58 @@ const FnBuilder = struct {
                 const sid = try self.ctx.module_ir.addString(s);
                 return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_str, .ty = .js_string_t, .imm_i64 = sid });
             },
+            .template_literal => {
+                const texts = hir_mod.templateLiteralTexts(self.hir, id);
+                const exprs = hir_mod.templateLiteralExprs(self.hir, id);
+                if (exprs.len == 0 and texts.len > 0) {
+                    return self.lowerExpr(texts[0]);
+                }
+                var acc: ?ir.ValueId = null;
+                for (texts, 0..) |t_node, ti| {
+                    const t_str = if (self.hir.kindOf(t_node) == .literal_string)
+                        self.sint.get(hir_mod.literalStringOf(self.hir, t_node).value)
+                    else
+                        "";
+                    if (t_str.len > 0) {
+                        const tv = try self.lowerExpr(t_node);
+                        acc = if (acc) |prev|
+                            try self.f.emit(self.cur_block, .{ .id = 0, .op = .str_concat, .ty = .js_string_t, .a = prev, .b = tv })
+                        else
+                            tv;
+                    }
+                    if (ti < exprs.len) {
+                        const ev = try self.lowerExpr(exprs[ti]);
+                        if (acc) |prev| {
+                            acc = try self.f.emit(self.cur_block, .{ .id = 0, .op = .str_concat, .ty = .js_string_t, .a = prev, .b = ev });
+                        } else if (self.f.insts.items[ev].ty == .js_string_t) {
+                            acc = ev;
+                        } else {
+                            // Leading non-string interpolation `` `${x}` `` -> concat with empty string ""
+                            const empty_sid = try self.ctx.module_ir.addString("");
+                            const empty_s = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_str, .ty = .js_string_t, .imm_i64 = empty_sid });
+                            acc = try self.f.emit(self.cur_block, .{ .id = 0, .op = .str_concat, .ty = .js_string_t, .a = empty_s, .b = ev });
+                        }
+                    }
+                }
+                if (acc) |res| return res;
+                const empty_sid = try self.ctx.module_ir.addString("");
+                return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_str, .ty = .js_string_t, .imm_i64 = empty_sid });
+            },
+            .arrow_fn, .fn_expr => {
+                const sym_owned = try std.fmt.allocPrint(self.allocator, "__fn_anon_{d}", .{self.ctx.anon_fn_counter});
+                self.ctx.anon_fn_counter += 1;
+                try self.ctx.owned_keys.append(self.allocator, sym_owned);
+                var anon_f = try self.ctx.lowerFunction(self.mod, sym_owned, id, null);
+                errdefer anon_f.deinit();
+                try self.ctx.fn_return_types.put(sym_owned, anon_f.return_type);
+                try self.ctx.module_ir.functions.append(self.allocator, anon_f);
+                return self.f.emit(self.cur_block, .{
+                    .id = 0,
+                    .op = .alloc_closure,
+                    .ty = .js_closure_t,
+                    .symbol = try self.f.internSymbol(sym_owned),
+                });
+            },
             .literal_null => return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_null, .ty = .nanbox_t }),
             .this_expr => {
                 if (self.env.get("this")) |v| return v;
@@ -844,6 +985,15 @@ const FnBuilder = struct {
                     return ld;
                 }
                 if (self.env.get(name)) |v| return v;
+                // First-class top-level function value passed as callback!
+                if (self.ctx.fn_return_types.contains(name)) {
+                    return self.f.emit(self.cur_block, .{
+                        .id = 0,
+                        .op = .alloc_closure,
+                        .ty = .js_closure_t,
+                        .symbol = try self.f.internSymbol(name),
+                    });
+                }
                 return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t });
             },
             .array_literal => {
@@ -1124,6 +1274,40 @@ const FnBuilder = struct {
                         return self.f.emit(self.cur_block, .{ .id = 0, .op = .cmp_eq, .ty = .bool_t, .a = eq, .b = z });
                     }
                 }
+                // Exponentiation `a ** b` with fast inline paths for common small integer exponents & 0.5!
+                if (bp.op == .pow) {
+                    const rhs_inst = self.f.insts.items[rhs];
+                    if (rhs_inst.op == .const_i64) {
+                        if (rhs_inst.imm_i64 == 0) {
+                            return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 1 });
+                        }
+                        if (rhs_inst.imm_i64 == 1) return lhs;
+                        if (rhs_inst.imm_i64 == 2) {
+                            return self.f.emit(self.cur_block, .{
+                                .id = 0,
+                                .op = if (lty == .f64_t) .mul_f64 else .mul_i64,
+                                .ty = if (lty == .f64_t) .f64_t else .i64_t,
+                                .a = lhs,
+                                .b = lhs,
+                            });
+                        }
+                        if (rhs_inst.imm_i64 == 3) {
+                            const mul_op: ir.Opcode = if (lty == .f64_t) .mul_f64 else .mul_i64;
+                            const mty: ir.ValType = if (lty == .f64_t) .f64_t else .i64_t;
+                            const sq = try self.f.emit(self.cur_block, .{ .id = 0, .op = mul_op, .ty = mty, .a = lhs, .b = lhs });
+                            return self.f.emit(self.cur_block, .{ .id = 0, .op = mul_op, .ty = mty, .a = sq, .b = lhs });
+                        }
+                    } else if (rhs_inst.op == .const_f64 and rhs_inst.imm_f64 == 0.5) {
+                        return self.f.emit(self.cur_block, .{ .id = 0, .op = .math_sqrt, .ty = .f64_t, .a = try self.toF64(lhs) });
+                    }
+                    return self.f.emit(self.cur_block, .{
+                        .id = 0,
+                        .op = .math_pow,
+                        .ty = .f64_t,
+                        .a = try self.toF64(lhs),
+                        .b = try self.toF64(rhs),
+                    });
+                }
                 const is_bitwise = switch (bp.op) {
                     .bit_and, .bit_or, .bit_xor, .shl, .shr, .shr_unsigned => true,
                     else => false,
@@ -1173,6 +1357,33 @@ const FnBuilder = struct {
             .new_expr => {
                 const cp = hir_mod.callOf(self.hir, id);
                 const cname = identText(self.hir, self.sint, cp.callee) orelse "Object";
+                // `new Array(n)` -> pre-sized zero-initialized packed array!
+                if (std.mem.eql(u8, cname, "Array")) {
+                    const args_hir = hir_mod.callArgs(self.hir, id);
+                    if (args_hir.len == 1) {
+                        const n_val = try self.lowerExpr(args_hir[0]);
+                        const arr = try self.f.emit(self.cur_block, .{
+                            .id = 0,
+                            .op = .alloc_packed_array_sized,
+                            .ty = .js_array_t,
+                            .a = n_val,
+                        });
+                        try self.array_elem_types.put(arr, .i64_t);
+                        return arr;
+                    }
+                    const arr = try self.f.emit(self.cur_block, .{
+                        .id = 0,
+                        .op = .alloc_packed_array,
+                        .ty = .js_array_t,
+                        .imm_i64 = @intCast(@max(args_hir.len, 8)),
+                    });
+                    try self.array_elem_types.put(arr, .i64_t);
+                    for (args_hir) |a| {
+                        const ev = try self.lowerExpr(a);
+                        _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .packed_array_push, .ty = .void_t, .a = arr, .b = ev });
+                    }
+                    return arr;
+                }
                 const sid = self.sema.class_to_shape.get(cname) orelse 0;
                 const slot_count: i64 = if (sid > 0 and sid <= self.sema.shapes.items.len)
                     @intCast(@max(self.sema.shapes.items[sid - 1].fields.items.len, 1))
@@ -1243,9 +1454,44 @@ const FnBuilder = struct {
             },
             .member_access => {
                 const mp = hir_mod.memberOf(self.hir, id);
+                const fname = self.sint.get(mp.name);
+
+                // Compile-time Math.* and Number.* constants (zero runtime cost!)
+                if (objBindingName(self.hir, self.sint, mp.object)) |oname| {
+                    if (std.mem.eql(u8, oname, "Math")) {
+                        const math_const: ?f64 = if (std.mem.eql(u8, fname, "PI"))
+                            std.math.pi
+                        else if (std.mem.eql(u8, fname, "E"))
+                            std.math.e
+                        else if (std.mem.eql(u8, fname, "SQRT2"))
+                            std.math.sqrt2
+                        else if (std.mem.eql(u8, fname, "SQRT1_2"))
+                            std.math.sqrt1_2
+                        else if (std.mem.eql(u8, fname, "LN2"))
+                            std.math.ln2
+                        else if (std.mem.eql(u8, fname, "LN10"))
+                            std.math.ln10
+                        else if (std.mem.eql(u8, fname, "LOG2E"))
+                            std.math.log2e
+                        else if (std.mem.eql(u8, fname, "LOG10E"))
+                            std.math.log10e
+                        else
+                            null;
+                        if (math_const) |mc| {
+                            return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_f64, .ty = .f64_t, .imm_f64 = mc });
+                        }
+                    } else if (std.mem.eql(u8, oname, "Number")) {
+                        if (std.mem.eql(u8, fname, "MAX_SAFE_INTEGER")) {
+                            return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 9007199254740991 });
+                        }
+                        if (std.mem.eql(u8, fname, "MIN_SAFE_INTEGER")) {
+                            return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = -9007199254740991 });
+                        }
+                    }
+                }
+
                 const obj = try self.lowerExpr(mp.object);
                 const obj_ty = self.f.insts.items[obj].ty;
-                const fname = self.sint.get(mp.name);
 
                 if (std.mem.eql(u8, fname, "length")) {
                     if (obj_ty == .js_array_t) {
@@ -1432,15 +1678,47 @@ const FnBuilder = struct {
                         }
                     }
 
-                    // 3. Array `.push(v)`
+                    // 3. Array & String built-in methods (`.push`, `.pop`, `.charCodeAt`, `.indexOf`, `.includes`, `.slice`, `.startsWith`)
                     const recv = try self.lowerExpr(mp.object);
-                    if (self.f.insts.items[recv].ty == .js_array_t and std.mem.eql(u8, mname, "push") and lowered_args.items.len >= 1) {
-                        var pv = lowered_args.items[0];
-                        if ((self.array_elem_types.get(recv) orelse .i64_t) == .f64_t and self.f.insts.items[pv].ty == .i64_t) {
-                            pv = try self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = pv });
+                    const recv_ty = self.f.insts.items[recv].ty;
+                    if (recv_ty == .js_array_t) {
+                        if (std.mem.eql(u8, mname, "push") and lowered_args.items.len >= 1) {
+                            var pv = lowered_args.items[0];
+                            if ((self.array_elem_types.get(recv) orelse .i64_t) == .f64_t and self.f.insts.items[pv].ty == .i64_t) {
+                                pv = try self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = pv });
+                            }
+                            _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .packed_array_push, .ty = .void_t, .a = recv, .b = pv });
+                            return self.f.emit(self.cur_block, .{ .id = 0, .op = .array_len, .ty = .i64_t, .a = recv });
                         }
-                        _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .packed_array_push, .ty = .void_t, .a = recv, .b = pv });
-                        return self.f.emit(self.cur_block, .{ .id = 0, .op = .array_len, .ty = .i64_t, .a = recv });
+                        if (std.mem.eql(u8, mname, "pop")) {
+                            const ety = self.array_elem_types.get(recv) orelse .i64_t;
+                            return self.f.emit(self.cur_block, .{ .id = 0, .op = .packed_array_pop, .ty = ety, .a = recv });
+                        }
+                    } else if (recv_ty == .js_string_t) {
+                        if (std.mem.eql(u8, mname, "charCodeAt") and lowered_args.items.len >= 1) {
+                            return self.f.emit(self.cur_block, .{ .id = 0, .op = .str_char_code_at, .ty = .i64_t, .a = recv, .b = lowered_args.items[0] });
+                        }
+                        if (std.mem.eql(u8, mname, "indexOf") and lowered_args.items.len >= 1) {
+                            return self.f.emit(self.cur_block, .{ .id = 0, .op = .str_index_of, .ty = .i64_t, .a = recv, .b = lowered_args.items[0] });
+                        }
+                        if (std.mem.eql(u8, mname, "includes") and lowered_args.items.len >= 1) {
+                            const pos = try self.f.emit(self.cur_block, .{ .id = 0, .op = .str_index_of, .ty = .i64_t, .a = recv, .b = lowered_args.items[0] });
+                            const z = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+                            return self.f.emit(self.cur_block, .{ .id = 0, .op = .cmp_ge, .ty = .bool_t, .a = pos, .b = z });
+                        }
+                        if (std.mem.eql(u8, mname, "startsWith") and lowered_args.items.len >= 1) {
+                            const pos = try self.f.emit(self.cur_block, .{ .id = 0, .op = .str_index_of, .ty = .i64_t, .a = recv, .b = lowered_args.items[0] });
+                            const z = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+                            return self.f.emit(self.cur_block, .{ .id = 0, .op = .cmp_eq, .ty = .bool_t, .a = pos, .b = z });
+                        }
+                        if (std.mem.eql(u8, mname, "slice") and lowered_args.items.len >= 1) {
+                            const start_v = lowered_args.items[0];
+                            const end_v = if (lowered_args.items.len >= 2)
+                                lowered_args.items[1]
+                            else
+                                try self.f.emit(self.cur_block, .{ .id = 0, .op = .str_len, .ty = .i64_t, .a = recv });
+                            return self.f.emit(self.cur_block, .{ .id = 0, .op = .str_slice, .ty = .js_string_t, .a = recv, .b = start_v, .c = end_v });
+                        }
                     }
 
                     // 4. Closed-world devirtualized method call (works on chained `a.add(b).magSq()` too!)
@@ -1473,12 +1751,54 @@ const FnBuilder = struct {
                     }
                 }
 
-                const arg_span = try self.f.emitCallArgs(lowered_args.items);
                 if (identText(self.hir, self.sint, cp.callee)) |fname| {
                     // Direct call to local arrow function alias -> zero indirect call overhead!
-                    const target_name = self.local_fn_aliases.get(fname) orelse fname;
-                    const sym = try self.f.internSymbol(target_name);
-                    const rty = self.ctx.fn_return_types.get(target_name) orelse .i64_t;
+                    if (self.local_fn_aliases.get(fname)) |alias_sym| {
+                        const arg_span = try self.f.emitCallArgs(lowered_args.items);
+                        const sym = try self.f.internSymbol(alias_sym);
+                        const rty = self.ctx.fn_return_types.get(alias_sym) orelse .i64_t;
+                        return self.f.emit(self.cur_block, .{
+                            .id = 0,
+                            .op = .call_static,
+                            .ty = rty,
+                            .symbol = sym,
+                            .args_start = arg_span.start,
+                            .args_len = arg_span.len,
+                            .catch_block = self.active_catch_block,
+                        });
+                    }
+                    // Indirect call through a first-class function parameter / variable (`fn_cb(x)`)!
+                    if (!self.ctx.fn_return_types.contains(fname) and (self.env.contains(fname) or self.mutable_locals.contains(fname))) {
+                        const clo_v = try self.lowerExpr(cp.callee);
+                        const arg_span = try self.f.emitCallArgs(lowered_args.items);
+                        return self.f.emit(self.cur_block, .{
+                            .id = 0,
+                            .op = .call_closure,
+                            .ty = .i64_t,
+                            .a = clo_v,
+                            .args_start = arg_span.start,
+                            .args_len = arg_span.len,
+                            .catch_block = self.active_catch_block,
+                        });
+                    }
+                    // Supply omitted trailing parameter default values (`function f(a, b = 10)`)!
+                    if (self.ctx.fn_decls.get(fname)) |fref| {
+                        const params = hir_mod.fnParams(&fref.mod.hir, fref.node);
+                        var pi = lowered_args.items.len;
+                        while (pi < params.len) : (pi += 1) {
+                            const pp = hir_mod.parameterOf(&fref.mod.hir, params[pi]);
+                            if (pp.default_value != hir_mod.none_node_id) {
+                                const dv: ?ir.ValueId = if (fref.mod == self.mod)
+                                    try self.lowerExpr(pp.default_value)
+                                else
+                                    try self.lowerCrossModConst(&fref.mod.hir, &fref.mod.sint, pp.default_value);
+                                if (dv) |v| try lowered_args.append(self.allocator, v);
+                            }
+                        }
+                    }
+                    const arg_span = try self.f.emitCallArgs(lowered_args.items);
+                    const sym = try self.f.internSymbol(fname);
+                    const rty = self.ctx.fn_return_types.get(fname) orelse .i64_t;
                     const call_v = try self.f.emit(self.cur_block, .{
                         .id = 0,
                         .op = .call_static,
@@ -1488,11 +1808,12 @@ const FnBuilder = struct {
                         .args_len = arg_span.len,
                         .catch_block = self.active_catch_block,
                     });
-                    if (self.ctx.fn_return_shapes.get(target_name)) |rsid| {
+                    if (self.ctx.fn_return_shapes.get(fname)) |rsid| {
                         try self.val_shapes.put(call_v, rsid);
                     }
                     return call_v;
                 }
+                const arg_span = try self.f.emitCallArgs(lowered_args.items);
                 return self.f.emit(self.cur_block, .{
                     .id = 0,
                     .op = .call_rt,
@@ -1559,22 +1880,86 @@ const FnBuilder = struct {
             if (std.mem.eql(u8, mname, "trunc")) {
                 return try self.f.emit(self.cur_block, .{ .id = 0, .op = .math_trunc, .ty = .f64_t, .a = try self.toF64(args[0]) });
             }
+            if (std.mem.eql(u8, mname, "round")) {
+                return try self.f.emit(self.cur_block, .{ .id = 0, .op = .math_round, .ty = .f64_t, .a = try self.toF64(args[0]) });
+            }
+            if (std.mem.eql(u8, mname, "sin")) {
+                return try self.f.emit(self.cur_block, .{ .id = 0, .op = .math_sin, .ty = .f64_t, .a = try self.toF64(args[0]) });
+            }
+            if (std.mem.eql(u8, mname, "cos")) {
+                return try self.f.emit(self.cur_block, .{ .id = 0, .op = .math_cos, .ty = .f64_t, .a = try self.toF64(args[0]) });
+            }
+            if (std.mem.eql(u8, mname, "tan")) {
+                return try self.f.emit(self.cur_block, .{ .id = 0, .op = .math_tan, .ty = .f64_t, .a = try self.toF64(args[0]) });
+            }
+            if (std.mem.eql(u8, mname, "exp")) {
+                return try self.f.emit(self.cur_block, .{ .id = 0, .op = .math_exp, .ty = .f64_t, .a = try self.toF64(args[0]) });
+            }
+            if (std.mem.eql(u8, mname, "log")) {
+                return try self.f.emit(self.cur_block, .{ .id = 0, .op = .math_log, .ty = .f64_t, .a = try self.toF64(args[0]) });
+            }
+            if (std.mem.eql(u8, mname, "log2")) {
+                return try self.f.emit(self.cur_block, .{ .id = 0, .op = .math_log2, .ty = .f64_t, .a = try self.toF64(args[0]) });
+            }
+            if (std.mem.eql(u8, mname, "log10")) {
+                return try self.f.emit(self.cur_block, .{ .id = 0, .op = .math_log10, .ty = .f64_t, .a = try self.toF64(args[0]) });
+            }
+            if (std.mem.eql(u8, mname, "sign")) {
+                const v = args[0];
+                const is_fp = self.f.insts.items[v].ty == .f64_t;
+                const z = if (is_fp)
+                    try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_f64, .ty = .f64_t, .imm_f64 = 0.0 })
+                else
+                    try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+                const pos_one = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 1 });
+                const neg_one = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = -1 });
+                const zero_i = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+                const is_neg = try self.f.emit(self.cur_block, .{ .id = 0, .op = .cmp_lt, .ty = .bool_t, .a = v, .b = z });
+                const neg_or_z = try self.f.emit(self.cur_block, .{ .id = 0, .op = .select, .ty = .i64_t, .a = is_neg, .b = neg_one, .c = zero_i });
+                const is_pos = try self.f.emit(self.cur_block, .{ .id = 0, .op = .cmp_gt, .ty = .bool_t, .a = v, .b = z });
+                return try self.f.emit(self.cur_block, .{ .id = 0, .op = .select, .ty = .i64_t, .a = is_pos, .b = pos_one, .c = neg_or_z });
+            }
             if (std.mem.eql(u8, mname, "clz32")) {
                 return try self.f.emit(self.cur_block, .{ .id = 0, .op = .math_clz32, .ty = .i64_t, .a = args[0] });
             }
         }
         if (args.len >= 2) {
-            if (std.mem.eql(u8, mname, "min")) {
-                const is_fp = self.f.insts.items[args[0]].ty == .f64_t or self.f.insts.items[args[1]].ty == .f64_t;
-                const a = if (is_fp) try self.toF64(args[0]) else args[0];
-                const b = if (is_fp) try self.toF64(args[1]) else args[1];
-                return try self.f.emit(self.cur_block, .{ .id = 0, .op = .math_min, .ty = if (is_fp) .f64_t else .i64_t, .a = a, .b = b });
+            if (std.mem.eql(u8, mname, "min") or std.mem.eql(u8, mname, "max")) {
+                var is_fp = false;
+                for (args) |a| {
+                    if (self.f.insts.items[a].ty == .f64_t) {
+                        is_fp = true;
+                        break;
+                    }
+                }
+                const op: ir.Opcode = if (std.mem.eql(u8, mname, "min")) .math_min else .math_max;
+                var acc = if (is_fp) try self.toF64(args[0]) else args[0];
+                for (args[1..]) |arg| {
+                    const rhs = if (is_fp) try self.toF64(arg) else arg;
+                    acc = try self.f.emit(self.cur_block, .{ .id = 0, .op = op, .ty = if (is_fp) .f64_t else .i64_t, .a = acc, .b = rhs });
+                }
+                return acc;
             }
-            if (std.mem.eql(u8, mname, "max")) {
-                const is_fp = self.f.insts.items[args[0]].ty == .f64_t or self.f.insts.items[args[1]].ty == .f64_t;
-                const a = if (is_fp) try self.toF64(args[0]) else args[0];
-                const b = if (is_fp) try self.toF64(args[1]) else args[1];
-                return try self.f.emit(self.cur_block, .{ .id = 0, .op = .math_max, .ty = if (is_fp) .f64_t else .i64_t, .a = a, .b = b });
+            if (std.mem.eql(u8, mname, "pow")) {
+                return try self.f.emit(self.cur_block, .{
+                    .id = 0,
+                    .op = .math_pow,
+                    .ty = .f64_t,
+                    .a = try self.toF64(args[0]),
+                    .b = try self.toF64(args[1]),
+                });
+            }
+            if (std.mem.eql(u8, mname, "hypot")) {
+                var sum_sq: ?ir.ValueId = null;
+                for (args) |arg| {
+                    const farg = try self.toF64(arg);
+                    const sq = try self.f.emit(self.cur_block, .{ .id = 0, .op = .mul_f64, .ty = .f64_t, .a = farg, .b = farg });
+                    sum_sq = if (sum_sq) |prev|
+                        try self.f.emit(self.cur_block, .{ .id = 0, .op = .add_f64, .ty = .f64_t, .a = prev, .b = sq })
+                    else
+                        sq;
+                }
+                return try self.f.emit(self.cur_block, .{ .id = 0, .op = .math_sqrt, .ty = .f64_t, .a = sum_sq.? });
             }
             if (std.mem.eql(u8, mname, "imul")) {
                 return try self.f.emit(self.cur_block, .{ .id = 0, .op = .math_imul, .ty = .i64_t, .a = args[0], .b = args[1] });
@@ -1620,7 +2005,7 @@ fn typeFromHir(hir: *const Hir, sint: *const StringInterner, tid: NodeId, sema: 
     return .nanbox_t;
 }
 
-fn subtreeHasFloat(hir: *const Hir, id: NodeId) bool {
+fn subtreeHasFloat(hir: *const Hir, sint: *const StringInterner, id: NodeId) bool {
     if (id == hir_mod.none_node_id) return false;
     return switch (hir.kindOf(id)) {
         .literal_number => blk: {
@@ -1629,35 +2014,55 @@ fn subtreeHasFloat(hir: *const Hir, id: NodeId) bool {
         },
         .block_stmt => blk: {
             for (hir_mod.blockStmts(hir, id)) |s| {
-                if (subtreeHasFloat(hir, s)) break :blk true;
+                if (subtreeHasFloat(hir, sint, s)) break :blk true;
             }
             break :blk false;
         },
-        .let_decl, .const_decl, .var_decl => subtreeHasFloat(hir, hir_mod.varDeclOf(hir, id).init),
-        .return_stmt => subtreeHasFloat(hir, hir_mod.returnOf(hir, id).value),
+        .let_decl, .const_decl, .var_decl => subtreeHasFloat(hir, sint, hir_mod.varDeclOf(hir, id).init),
+        .return_stmt => subtreeHasFloat(hir, sint, hir_mod.returnOf(hir, id).value),
         .if_stmt => blk: {
             const ip = hir_mod.ifOf(hir, id);
-            break :blk subtreeHasFloat(hir, ip.cond) or subtreeHasFloat(hir, ip.then_branch) or subtreeHasFloat(hir, ip.else_branch);
+            break :blk subtreeHasFloat(hir, sint, ip.cond) or subtreeHasFloat(hir, sint, ip.then_branch) or subtreeHasFloat(hir, sint, ip.else_branch);
         },
         .for_stmt => blk: {
             const fp = hir_mod.forStmtOf(hir, id);
-            break :blk subtreeHasFloat(hir, fp.init) or subtreeHasFloat(hir, fp.cond) or subtreeHasFloat(hir, fp.body);
+            break :blk subtreeHasFloat(hir, sint, fp.init) or subtreeHasFloat(hir, sint, fp.cond) or subtreeHasFloat(hir, sint, fp.body);
         },
         .while_stmt => blk: {
             const wp = hir_mod.whileOf(hir, id);
-            break :blk subtreeHasFloat(hir, wp.cond) or subtreeHasFloat(hir, wp.body);
+            break :blk subtreeHasFloat(hir, sint, wp.cond) or subtreeHasFloat(hir, sint, wp.body);
         },
         .binary_op => blk: {
             const bp = hir_mod.binopOf(hir, id);
-            break :blk subtreeHasFloat(hir, bp.lhs) or subtreeHasFloat(hir, bp.rhs);
+            break :blk subtreeHasFloat(hir, sint, bp.lhs) or subtreeHasFloat(hir, sint, bp.rhs);
         },
-        .assignment => subtreeHasFloat(hir, hir_mod.assignmentOf(hir, id).value),
+        .assignment => subtreeHasFloat(hir, sint, hir_mod.assignmentOf(hir, id).value),
+        .member_access => blk: {
+            const mp = hir_mod.memberOf(hir, id);
+            if (identText(hir, sint, mp.object)) |oname| {
+                if (std.mem.eql(u8, oname, "Math")) {
+                    const m = sint.get(mp.name);
+                    if (std.mem.eql(u8, m, "PI") or std.mem.eql(u8, m, "E") or std.mem.eql(u8, m, "SQRT2") or
+                        std.mem.eql(u8, m, "SQRT1_2") or std.mem.eql(u8, m, "LN2") or std.mem.eql(u8, m, "LN10") or
+                        std.mem.eql(u8, m, "LOG2E") or std.mem.eql(u8, m, "LOG10E") or
+                        std.mem.eql(u8, m, "sqrt") or std.mem.eql(u8, m, "sin") or std.mem.eql(u8, m, "cos") or
+                        std.mem.eql(u8, m, "tan") or std.mem.eql(u8, m, "exp") or std.mem.eql(u8, m, "log") or
+                        std.mem.eql(u8, m, "log2") or std.mem.eql(u8, m, "log10") or std.mem.eql(u8, m, "pow") or
+                        std.mem.eql(u8, m, "hypot") or std.mem.eql(u8, m, "round") or std.mem.eql(u8, m, "floor") or
+                        std.mem.eql(u8, m, "ceil") or std.mem.eql(u8, m, "trunc"))
+                    {
+                        break :blk true;
+                    }
+                }
+            }
+            break :blk subtreeHasFloat(hir, sint, mp.object);
+        },
         .call_expr => blk: {
             const cp = hir_mod.callOf(hir, id);
             for (hir_mod.callArgs(hir, id)) |a| {
-                if (subtreeHasFloat(hir, a)) break :blk true;
+                if (subtreeHasFloat(hir, sint, a)) break :blk true;
             }
-            break :blk subtreeHasFloat(hir, cp.callee);
+            break :blk subtreeHasFloat(hir, sint, cp.callee);
         },
         else => false,
     };
@@ -1668,14 +2073,14 @@ fn inferFnReturnType(hir: *const Hir, sint: *const StringInterner, fn_id: NodeId
     if (fp.return_type != hir_mod.none_node_id) {
         const decl = typeFromHir(hir, sint, fp.return_type, sema);
         // TypeScript `number` covers both i64 and IEEE-754 f64; promote to f64 if body uses floats!
-        if (decl == .i64_t and subtreeHasFloat(hir, fp.body)) return .f64_t;
+        if (decl == .i64_t and subtreeHasFloat(hir, sint, fp.body)) return .f64_t;
         return decl;
     }
     if (fp.flags.is_constructor) return .void_t;
     for (hir_mod.fnParams(hir, fn_id)) |pid| {
         if (typeFromHir(hir, sint, hir_mod.parameterOf(hir, pid).type_annotation, sema) == .f64_t) return .f64_t;
     }
-    if (subtreeHasFloat(hir, fp.body)) return .f64_t;
+    if (subtreeHasFloat(hir, sint, fp.body)) return .f64_t;
     return .i64_t;
 }
 
@@ -1717,4 +2122,45 @@ test "LowerContext lowers dual-tier TS classes, try/catch, strings, floats, arra
 
     try mod_ir.verify();
     try testing.expect(mod_ir.functions.items.len >= 2);
+}
+
+test "LowerContext lowers template literals, for..of, **, Math.*, string/array methods, defaults, and closure callbacks" {
+    const testing = std.testing;
+    const src =
+        \\function apply(cb: any, x: number): number {
+        \\  return cb(x);
+        \\}
+        \\function addDef(a: number, b: number = 10): number {
+        \\  return a + b;
+        \\}
+        \\function demo(arr: number[]): number {
+        \\  let total = 0;
+        \\  for (const v of arr) {
+        \\    total += v;
+        \\  }
+        \\  const msg = `total=${total}`;
+        \\  const ok = msg.startsWith("total") && msg.includes("=");
+        \\  const code = msg.charCodeAt(0);
+        \\  const sub = msg.slice(0, 5);
+        \\  const eq = sub === "total";
+        \\  const p = 2 ** 3 + Math.hypot(3, 4) + Math.round(2.5) + Math.sign(-9);
+        \\  const doubled = apply((n: number) => n * 2, addDef(5));
+        \\  console.log(msg, total, eq, ok);
+        \\  return code + doubled + (p | 0);
+        \\}
+        \\const a = [1, 2, 3, 4];
+        \\const popped = a.pop();
+        \\console.log(demo(a), popped);
+    ;
+    var graph = try mg.ModuleGraph.loadFromMemory(testing.allocator, "rich.ts", src);
+    defer graph.deinit();
+    var sema = try sema_mod.ProgramSema.analyze(testing.allocator, &graph);
+    defer sema.deinit();
+    var pool = cp_mod.ConstPool.init(testing.allocator);
+    defer pool.deinit();
+
+    var mod_ir = try LowerContext.lowerGraph(testing.allocator, &graph, &sema, &pool);
+    defer mod_ir.deinit();
+    try mod_ir.verify();
+    try testing.expect(mod_ir.functions.items.len >= 5);
 }

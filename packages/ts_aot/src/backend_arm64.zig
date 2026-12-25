@@ -1754,6 +1754,33 @@ pub const Arm64SsaBackend = struct {
                 try self.emitRaw32(base | (@as(u32, da) << 5) | @as(u32, dst_d));
                 try self.storeFpRegToVal(plan, inst.id, dst_d);
             },
+            .math_round, .math_sin, .math_cos, .math_tan, .math_exp, .math_log, .math_log2, .math_log10 => {
+                if (plan.locs[inst.id] == .none) return;
+                const da = try self.loadValToFpReg(plan, inst.a, 0);
+                try self.emitFmovFpToFp(0, da);
+                const sym = switch (inst.op) {
+                    .math_round => "__home_rt_math_round",
+                    .math_sin => "__home_rt_math_sin",
+                    .math_cos => "__home_rt_math_cos",
+                    .math_tan => "__home_rt_math_tan",
+                    .math_exp => "__home_rt_math_exp",
+                    .math_log => "__home_rt_math_log",
+                    .math_log2 => "__home_rt_math_log2",
+                    .math_log10 => "__home_rt_math_log10",
+                    else => unreachable,
+                };
+                try self.emitCallSymbol(sym);
+                try self.storeFpRegToVal(plan, inst.id, 0);
+            },
+            .math_pow => {
+                if (plan.locs[inst.id] == .none) return;
+                const da = try self.loadValToFpReg(plan, inst.a, FP_TMP_A);
+                const db = try self.loadValToFpReg(plan, inst.b, FP_TMP_B);
+                try self.emitFmovFpToFp(0, da);
+                try self.emitFmovFpToFp(1, db);
+                try self.emitCallSymbol("__home_rt_math_pow");
+                try self.storeFpRegToVal(plan, inst.id, 0);
+            },
             .math_abs => {
                 if (plan.locs[inst.id] == .none) return;
                 if (inst.ty == .f64_t) {
@@ -1905,6 +1932,26 @@ pub const Arm64SsaBackend = struct {
                 try self.asm_buf.movRegImm64(.x0, if (inst.imm_i64 > 0) inst.imm_i64 else 8);
                 try self.emitCallSymbol("__home_rt_packed_arr_new");
                 try self.storeRegToVal(plan, inst.id, .x0);
+            },
+            .alloc_packed_array_sized => {
+                const rn = try self.loadValToReg(plan, inst.a, .x0);
+                if (rn != .x0) try self.asm_buf.movRegReg(.x0, rn);
+                try self.emitCallSymbol("__home_rt_packed_arr_new_sized");
+                try self.storeRegToVal(plan, inst.id, .x0);
+            },
+            .packed_array_pop => {
+                const ra = try self.loadValToReg(plan, inst.a, .x0);
+                if (ra != .x0) try self.asm_buf.movRegReg(.x0, ra);
+                try self.emitCallSymbol("__home_rt_packed_arr_pop");
+                if (plan.locs[inst.id] != .none) {
+                    if (inst.ty == .f64_t) {
+                        const d = destFpReg(plan, inst.id, FP_TMP_A);
+                        try self.emitFmovGprToFp(d, .x0);
+                        try self.storeFpRegToVal(plan, inst.id, d);
+                    } else {
+                        try self.storeRegToVal(plan, inst.id, .x0);
+                    }
+                }
             },
             .packed_array_push => {
                 // Inline fast path: zero function call overhead when `len < cap` (99.999% of pushes!)
@@ -2150,6 +2197,64 @@ pub const Arm64SsaBackend = struct {
                 if (rb != .x1) try self.asm_buf.movRegReg(.x1, rb);
                 try self.emitCallSymbol("__home_rt_str_eq");
                 try self.storeRegToVal(plan, inst.id, .x0);
+            },
+            .str_char_code_at, .str_index_of => {
+                if (plan.locs[inst.id] == .none) return;
+                const ra = try self.loadValToReg(plan, inst.a, .x16);
+                const rb = try self.loadValToReg(plan, inst.b, .x17);
+                if (ra != .x0) try self.asm_buf.movRegReg(.x0, ra);
+                if (rb != .x1) try self.asm_buf.movRegReg(.x1, rb);
+                try self.emitCallSymbol(if (inst.op == .str_char_code_at) "__home_rt_str_char_code_at" else "__home_rt_str_index_of");
+                try self.storeRegToVal(plan, inst.id, .x0);
+            },
+            .str_slice => {
+                if (plan.locs[inst.id] == .none) return;
+                const ra = try self.loadValToReg(plan, inst.a, .x16);
+                const rb = try self.loadValToReg(plan, inst.b, .x17);
+                const rc = try self.loadValToReg(plan, inst.c, .x8);
+                if (ra != .x0) try self.asm_buf.movRegReg(.x0, ra);
+                if (rb != .x1) try self.asm_buf.movRegReg(.x1, rb);
+                if (rc != .x2) try self.asm_buf.movRegReg(.x2, rc);
+                try self.emitCallSymbol("__home_rt_str_slice");
+                try self.storeRegToVal(plan, inst.id, .x0);
+            },
+            .call_closure => {
+                // Load fn_ptr into x17 (never touched by x0..x7 arg loads or loadValToFpReg's x16!).
+                const clo_r = try self.loadValToReg(plan, inst.a, .x17);
+                try self.asm_buf.ldrRegMem(.x17, clo_r, 0); // SimpleClosure.fn_ptr at +0
+                const args = f.argSlice(inst);
+                const gpr_regs = [_]arm64.Assembler.Register{ .x0, .x1, .x2, .x3, .x4, .x5, .x6, .x7 };
+                var gpr_idx: usize = 0;
+                var fp_idx: usize = 0;
+                for (args) |av| {
+                    if (f.insts.items[av].ty == .f64_t) {
+                        if (fp_idx < 8) {
+                            const da = try self.loadValToFpReg(plan, av, @intCast(fp_idx));
+                            try self.emitFmovFpToFp(@intCast(fp_idx), da);
+                            fp_idx += 1;
+                        }
+                    } else {
+                        if (gpr_idx < gpr_regs.len) {
+                            const ar = try self.loadValToReg(plan, av, gpr_regs[gpr_idx]);
+                            if (ar != gpr_regs[gpr_idx]) try self.asm_buf.movRegReg(gpr_regs[gpr_idx], ar);
+                            gpr_idx += 1;
+                        }
+                    }
+                }
+                try self.emitRaw32(0xD63F0220); // blr x17
+                if (inst.ty != .void_t) {
+                    if (inst.ty == .f64_t) {
+                        try self.storeFpRegToVal(plan, inst.id, 0);
+                    } else {
+                        try self.storeRegToVal(plan, inst.id, .x0);
+                    }
+                }
+                if (inst.catch_block) |cb| {
+                    try self.emitCallSymbol("__home_rt_has_exc_simple");
+                    const bpos = self.asm_buf.getPosition();
+                    try branches.append(self.allocator, .{ .pos = bpos, .target_bb = cb, .kind = .cbnz, .reg = .x0 });
+                    try self.emitRaw32(0xB5000000);
+                }
             },
             .typeof_val => {
                 if (plan.locs[inst.id] == .none) return;
