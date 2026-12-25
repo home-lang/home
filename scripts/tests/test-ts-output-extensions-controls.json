@@ -1,0 +1,116 @@
+{
+  "matrix": {
+    "allowjs/jsx-react-emits-js#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "sdk_agrees_exactly": true
+    },
+    "allowjs/mjs-cjs-jsx-preserve#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "sdk_agrees_exactly": true
+    },
+    "build/solution-mts-build-warm-clean#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "sdk_agrees_exactly": false
+    },
+    "build/solution-mts-build-warm-clean#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "sdk_agrees_exactly": true
+    },
+    "build/solution-mts-build-warm-clean#2": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "sdk_agrees_exactly": true
+    },
+    "build/solution-mts-explain-files#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "sdk_agrees_exactly": false
+    },
+    "cli/jsx-preserve-override#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "sdk_agrees_exactly": true
+    },
+    "cts/cjs-dcts-preserve-module#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "sdk_agrees_exactly": false
+    },
+    "cts/cjs-source-map#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "sdk_agrees_exactly": false
+    },
+    "incremental/mts-cold-warm#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "sdk_agrees_exactly": false
+    },
+    "incremental/mts-cold-warm#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "sdk_agrees_exactly": true
+    },
+    "mts/mjs-dmts-and-maps#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "sdk_agrees_exactly": false
+    },
+    "tsx/jsx-preserve-emits-jsx-and-dts#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "sdk_agrees_exactly": false
+    },
+    "tsx/jsx-preserve-sourcemap#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "sdk_agrees_exactly": false
+    },
+    "tsx/jsx-react-jsx-emits-js#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "sdk_agrees_exactly": true
+    },
+    "tsx/jsx-react-native-emits-js#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "sdk_agrees_exactly": true
+    }
+  },
+  "watch": {
+    "watch/mts-cts-tsx-preserve#edit-mts": {
+      "classic_has_errors": false,
+      "native_has_errors": false,
+      "sdk_agrees_exactly": true
+    },
+    "watch/mts-cts-tsx-preserve#edit-tsx": {
+      "classic_has_errors": false,
+      "native_has_errors": false,
+      "sdk_agrees_exactly": true
+    },
+    "watch/mts-cts-tsx-preserve#initial": {
+      "classic_has_errors": false,
+      "native_has_errors": false,
+      "sdk_agrees_exactly": true
+    },
+    "watch/solution-mts-build#edit-app": {
+      "classic_has_errors": false,
+      "native_has_errors": false,
+      "sdk_agrees_exactly": true
+    },
+    "watch/solution-mts-build#edit-lib-body": {
+      "classic_has_errors": false,
+      "native_has_errors": false,
+      "sdk_agrees_exactly": true
+    },
+    "watch/solution-mts-build#initial": {
+      "classic_has_errors": false,
+      "native_has_errors": false,
+      "sdk_agrees_exactly": true
+    }
+  }
+}

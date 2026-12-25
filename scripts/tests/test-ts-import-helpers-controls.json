@@ -1,0 +1,1398 @@
+{
+  "matrix": {
+    "build/solution-composite-importHelpers#0": {
+      "classic_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "lib/dist/index.d.ts",
+        "lib/dist/index.js",
+        "lib/dist/index.js.map"
+      ],
+      "classic_exit": 0,
+      "classic_js_info": {
+        "app/dist/main.js": {
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false,
+          "uses_tslib_1_prefix": false
+        },
+        "lib/dist/index.js": {
+          "esm_tslib_helpers": [
+            "__awaiter",
+            "__decorate"
+          ],
+          "has_cjs_tslib": false,
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": true,
+          "has_use_strict_first": false,
+          "uses_tslib_1_prefix": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"tagged\":true,\"val\":15}"
+      },
+      "native_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "lib/dist/index.d.ts",
+        "lib/dist/index.js",
+        "lib/dist/index.js.map"
+      ],
+      "native_exit": 0,
+      "native_js_info": {
+        "app/dist/main.js": {
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false,
+          "uses_tslib_1_prefix": false
+        },
+        "lib/dist/index.js": {
+          "esm_tslib_helpers": [
+            "__awaiter",
+            "__decorate"
+          ],
+          "has_cjs_tslib": false,
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": true,
+          "has_use_strict_first": false,
+          "uses_tslib_1_prefix": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"tagged\":true,\"val\":15}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "build/solution-composite-importHelpers#1": {
+      "classic_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "lib/dist/index.d.ts",
+        "lib/dist/index.js",
+        "lib/dist/index.js.map"
+      ],
+      "classic_exit": 0,
+      "classic_js_info": {
+        "app/dist/main.js": {
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false,
+          "uses_tslib_1_prefix": false
+        },
+        "lib/dist/index.js": {
+          "esm_tslib_helpers": [
+            "__awaiter",
+            "__decorate"
+          ],
+          "has_cjs_tslib": false,
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": true,
+          "has_use_strict_first": false,
+          "uses_tslib_1_prefix": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"tagged\":true,\"val\":15}"
+      },
+      "native_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "lib/dist/index.d.ts",
+        "lib/dist/index.js",
+        "lib/dist/index.js.map"
+      ],
+      "native_exit": 0,
+      "native_js_info": {
+        "app/dist/main.js": {
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false,
+          "uses_tslib_1_prefix": false
+        },
+        "lib/dist/index.js": {
+          "esm_tslib_helpers": [
+            "__awaiter",
+            "__decorate"
+          ],
+          "has_cjs_tslib": false,
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": true,
+          "has_use_strict_first": false,
+          "uses_tslib_1_prefix": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"tagged\":true,\"val\":15}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "cjs/async-and-decorator#0": {
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "classic_exit": 0,
+      "classic_js_info": {
+        "dist/a.js": {
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": true,
+          "has_esm_import": false,
+          "has_esmodule_marker": true,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": true,
+          "uses_tslib_1_prefix": true
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"tagged\":true,\"val\":5}"
+      },
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "native_exit": 0,
+      "native_js_info": {
+        "dist/a.js": {
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": true,
+          "has_esm_import": false,
+          "has_esmodule_marker": true,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": true,
+          "uses_tslib_1_prefix": true
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"tagged\":true,\"val\":5}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "cjs/import-default-and-star#0": {
+      "classic_emitted": [
+        "dist/a.js",
+        "dist/dep.js"
+      ],
+      "classic_exit": 0,
+      "classic_js_info": {
+        "dist/a.js": {
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": true,
+          "has_esm_import": false,
+          "has_esmodule_marker": true,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": true,
+          "uses_tslib_1_prefix": true
+        },
+        "dist/dep.js": {
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "has_esm_import": false,
+          "has_esmodule_marker": true,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": true,
+          "uses_tslib_1_prefix": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"out\":42}"
+      },
+      "native_emitted": [
+        "dist/a.js",
+        "dist/dep.js"
+      ],
+      "native_exit": 0,
+      "native_js_info": {
+        "dist/a.js": {
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": true,
+          "has_esm_import": false,
+          "has_esmodule_marker": true,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": true,
+          "uses_tslib_1_prefix": true
+        },
+        "dist/dep.js": {
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "has_esm_import": false,
+          "has_esmodule_marker": true,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": true,
+          "uses_tslib_1_prefix": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"out\":42}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "cjs/no-helpers-needed#0": {
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "classic_exit": 0,
+      "classic_js_info": {
+        "dist/a.js": {
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "has_esm_import": false,
+          "has_esmodule_marker": true,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": true,
+          "uses_tslib_1_prefix": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"x\":9}"
+      },
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "native_exit": 0,
+      "native_js_info": {
+        "dist/a.js": {
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "has_esm_import": false,
+          "has_esmodule_marker": true,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": true,
+          "uses_tslib_1_prefix": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"x\":9}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "esm/async-await-es2015#0": {
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "classic_exit": 0,
+      "classic_js_info": {
+        "dist/a.js": {
+          "esm_tslib_helpers": [
+            "__awaiter"
+          ],
+          "has_cjs_tslib": false,
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false,
+          "uses_tslib_1_prefix": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"r\":42}"
+      },
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "native_exit": 0,
+      "native_js_info": {
+        "dist/a.js": {
+          "esm_tslib_helpers": [
+            "__awaiter"
+          ],
+          "has_cjs_tslib": false,
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false,
+          "uses_tslib_1_prefix": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"r\":42}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "esm/legacy-decorator-and-async#0": {
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "classic_exit": 0,
+      "classic_js_info": {
+        "dist/a.js": {
+          "esm_tslib_helpers": [
+            "__awaiter",
+            "__decorate"
+          ],
+          "has_cjs_tslib": false,
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false,
+          "uses_tslib_1_prefix": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"tagged\":true,\"val\":7}"
+      },
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "native_exit": 0,
+      "native_js_info": {
+        "dist/a.js": {
+          "esm_tslib_helpers": [
+            "__awaiter",
+            "__decorate"
+          ],
+          "has_cjs_tslib": false,
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false,
+          "uses_tslib_1_prefix": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"tagged\":true,\"val\":7}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "esm/no-helpers-needed#0": {
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "classic_exit": 0,
+      "classic_js_info": {
+        "dist/a.js": {
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "has_esm_import": false,
+          "has_esmodule_marker": false,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false,
+          "uses_tslib_1_prefix": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"x\":1}"
+      },
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "native_exit": 0,
+      "native_js_info": {
+        "dist/a.js": {
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "has_esm_import": false,
+          "has_esmodule_marker": false,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false,
+          "uses_tslib_1_prefix": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"x\":1}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "esm/rewrite-dynamic-import#0": {
+      "classic_emitted": [
+        "dist/a.js",
+        "dist/target.js"
+      ],
+      "classic_exit": 0,
+      "classic_js_info": {
+        "dist/a.js": {
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "has_esm_import": false,
+          "has_esmodule_marker": false,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": true,
+          "has_source_map_url": false,
+          "has_use_strict_first": false,
+          "uses_tslib_1_prefix": false
+        },
+        "dist/target.js": {
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "has_esm_import": false,
+          "has_esmodule_marker": false,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false,
+          "uses_tslib_1_prefix": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"v\":99}"
+      },
+      "native_emitted": [
+        "dist/a.js",
+        "dist/target.js"
+      ],
+      "native_exit": 0,
+      "native_js_info": {
+        "dist/a.js": {
+          "esm_tslib_helpers": [
+            "__rewriteRelativeImportExtension"
+          ],
+          "has_cjs_tslib": false,
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false,
+          "uses_tslib_1_prefix": false
+        },
+        "dist/target.js": {
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "has_esm_import": false,
+          "has_esmodule_marker": false,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false,
+          "uses_tslib_1_prefix": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"v\":99}"
+      },
+      "sdk_agrees_exactly": false
+    },
+    "esm/stage3-decorator#0": {
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "classic_exit": 0,
+      "classic_js_info": {
+        "dist/a.js": {
+          "esm_tslib_helpers": [
+            "__esDecorate",
+            "__runInitializers"
+          ],
+          "has_cjs_tslib": false,
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false,
+          "uses_tslib_1_prefix": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"ran\":true,\"name\":\"Service\"}"
+      },
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "native_exit": 0,
+      "native_js_info": {
+        "dist/a.js": {
+          "esm_tslib_helpers": [
+            "__esDecorate",
+            "__runInitializers"
+          ],
+          "has_cjs_tslib": false,
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false,
+          "uses_tslib_1_prefix": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"ran\":true,\"name\":\"Service\"}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "flags/noEmitHelpers-and-cli-override#0": {
+      "classic_emitted": [
+        "dist/a.js",
+        "dist/dep.js"
+      ],
+      "classic_exit": 0,
+      "classic_js_info": {
+        "dist/a.js": {
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "has_esm_import": false,
+          "has_esmodule_marker": true,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": true,
+          "uses_tslib_1_prefix": false
+        },
+        "dist/dep.js": {
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "has_esm_import": false,
+          "has_esmodule_marker": true,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": true,
+          "uses_tslib_1_prefix": false
+        }
+      },
+      "classic_node_check": null,
+      "native_emitted": [
+        "dist/a.js",
+        "dist/dep.js"
+      ],
+      "native_exit": 0,
+      "native_js_info": {
+        "dist/a.js": {
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "has_esm_import": false,
+          "has_esmodule_marker": true,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": true,
+          "uses_tslib_1_prefix": false
+        },
+        "dist/dep.js": {
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "has_esm_import": false,
+          "has_esmodule_marker": true,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": true,
+          "uses_tslib_1_prefix": false
+        }
+      },
+      "native_node_check": null,
+      "sdk_agrees_exactly": true
+    },
+    "flags/noEmitHelpers-and-cli-override#1": {
+      "classic_emitted": [
+        "dist/a.js",
+        "dist/dep.js"
+      ],
+      "classic_exit": 0,
+      "classic_js_info": {
+        "dist/a.js": {
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": true,
+          "has_esm_import": false,
+          "has_esmodule_marker": true,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": true,
+          "uses_tslib_1_prefix": true
+        },
+        "dist/dep.js": {
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "has_esm_import": false,
+          "has_esmodule_marker": true,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": true,
+          "uses_tslib_1_prefix": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"v\":77}"
+      },
+      "native_emitted": [
+        "dist/a.js",
+        "dist/dep.js"
+      ],
+      "native_exit": 0,
+      "native_js_info": {
+        "dist/a.js": {
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": true,
+          "has_esm_import": false,
+          "has_esmodule_marker": true,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": true,
+          "uses_tslib_1_prefix": true
+        },
+        "dist/dep.js": {
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "has_esm_import": false,
+          "has_esmodule_marker": true,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": true,
+          "uses_tslib_1_prefix": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"v\":77}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "incremental/add-and-remove-helper#0": {
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "classic_exit": 0,
+      "classic_js_info": {
+        "dist/a.js": {
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "has_esm_import": false,
+          "has_esmodule_marker": false,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false,
+          "uses_tslib_1_prefix": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"v\":1}"
+      },
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "native_exit": 0,
+      "native_js_info": {
+        "dist/a.js": {
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "has_esm_import": false,
+          "has_esmodule_marker": false,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false,
+          "uses_tslib_1_prefix": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"v\":1}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "incremental/add-and-remove-helper#1": {
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "classic_exit": 0,
+      "classic_js_info": {
+        "dist/a.js": {
+          "esm_tslib_helpers": [
+            "__awaiter"
+          ],
+          "has_cjs_tslib": false,
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false,
+          "uses_tslib_1_prefix": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"v\":10}"
+      },
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "native_exit": 0,
+      "native_js_info": {
+        "dist/a.js": {
+          "esm_tslib_helpers": [
+            "__awaiter"
+          ],
+          "has_cjs_tslib": false,
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false,
+          "uses_tslib_1_prefix": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"v\":10}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "incremental/add-and-remove-helper#2": {
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "classic_exit": 0,
+      "classic_js_info": {
+        "dist/a.js": {
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "has_esm_import": false,
+          "has_esmodule_marker": false,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false,
+          "uses_tslib_1_prefix": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"v\":2}"
+      },
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "native_exit": 0,
+      "native_js_info": {
+        "dist/a.js": {
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "has_esm_import": false,
+          "has_esmodule_marker": false,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false,
+          "uses_tslib_1_prefix": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"v\":2}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "nodenext/dual-cjs-and-esm-sourcemap#0": {
+      "classic_emitted": [
+        "dist/cjs.js",
+        "dist/cjs.js.map",
+        "dist/esm/mod.js",
+        "dist/esm/mod.js.map",
+        "dist/esm/package.json"
+      ],
+      "classic_exit": 0,
+      "classic_js_info": {
+        "dist/cjs.js": {
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": true,
+          "has_esm_import": false,
+          "has_esmodule_marker": true,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": true,
+          "has_use_strict_first": true,
+          "uses_tslib_1_prefix": true
+        },
+        "dist/esm/mod.js": {
+          "esm_tslib_helpers": [
+            "__awaiter"
+          ],
+          "has_cjs_tslib": false,
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": true,
+          "has_use_strict_first": false,
+          "uses_tslib_1_prefix": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"c\":11,\"e\":22}"
+      },
+      "native_emitted": [
+        "dist/cjs.js",
+        "dist/cjs.js.map",
+        "dist/esm/mod.js",
+        "dist/esm/mod.js.map",
+        "dist/esm/package.json"
+      ],
+      "native_exit": 0,
+      "native_js_info": {
+        "dist/cjs.js": {
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": true,
+          "has_esm_import": false,
+          "has_esmodule_marker": true,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": true,
+          "has_use_strict_first": true,
+          "uses_tslib_1_prefix": true
+        },
+        "dist/esm/mod.js": {
+          "esm_tslib_helpers": [
+            "__awaiter"
+          ],
+          "has_cjs_tslib": false,
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": true,
+          "has_use_strict_first": false,
+          "uses_tslib_1_prefix": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"c\":11,\"e\":22}"
+      },
+      "sdk_agrees_exactly": true
+    }
+  },
+  "watch": {
+    "watch/nodenext-cjs-to-esm-tslib#flip_to_module": {
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "classic_js_info": {
+        "dist/a.js": {
+          "esm_tslib_helpers": [
+            "__awaiter"
+          ],
+          "has_cjs_tslib": false,
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false,
+          "uses_tslib_1_prefix": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"v\":12}"
+      },
+      "classic_watched": true,
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "native_js_info": {
+        "dist/a.js": {
+          "esm_tslib_helpers": [
+            "__awaiter"
+          ],
+          "has_cjs_tslib": false,
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false,
+          "uses_tslib_1_prefix": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"v\":12}"
+      },
+      "native_watched": true,
+      "sdk_agrees_exactly": true
+    },
+    "watch/nodenext-cjs-to-esm-tslib#initial": {
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "classic_js_info": {
+        "dist/a.js": {
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": true,
+          "has_esm_import": false,
+          "has_esmodule_marker": true,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": true,
+          "uses_tslib_1_prefix": true
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"v\":12}"
+      },
+      "classic_watched": true,
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "native_js_info": {
+        "dist/a.js": {
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": true,
+          "has_esm_import": false,
+          "has_esmodule_marker": true,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": true,
+          "uses_tslib_1_prefix": true
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"v\":12}"
+      },
+      "native_watched": true,
+      "sdk_agrees_exactly": true
+    },
+    "watch/ordinary-helper-toggle#add_async": {
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "classic_js_info": {
+        "dist/a.js": {
+          "esm_tslib_helpers": [
+            "__awaiter"
+          ],
+          "has_cjs_tslib": false,
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false,
+          "uses_tslib_1_prefix": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"v\":33}"
+      },
+      "classic_watched": true,
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "native_js_info": {
+        "dist/a.js": {
+          "esm_tslib_helpers": [
+            "__awaiter"
+          ],
+          "has_cjs_tslib": false,
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false,
+          "uses_tslib_1_prefix": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"v\":33}"
+      },
+      "native_watched": true,
+      "sdk_agrees_exactly": true
+    },
+    "watch/ordinary-helper-toggle#initial": {
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "classic_js_info": {
+        "dist/a.js": {
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "has_esm_import": false,
+          "has_esmodule_marker": false,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false,
+          "uses_tslib_1_prefix": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"v\":1}"
+      },
+      "classic_watched": true,
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "native_js_info": {
+        "dist/a.js": {
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "has_esm_import": false,
+          "has_esmodule_marker": false,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false,
+          "uses_tslib_1_prefix": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"v\":1}"
+      },
+      "native_watched": true,
+      "sdk_agrees_exactly": true
+    },
+    "watch/solution-build-tslib#edit_lib": {
+      "classic_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "lib/dist/index.d.ts",
+        "lib/dist/index.js",
+        "lib/dist/index.js.map"
+      ],
+      "classic_js_info": {
+        "app/dist/main.js": {
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false,
+          "uses_tslib_1_prefix": false
+        },
+        "lib/dist/index.js": {
+          "esm_tslib_helpers": [
+            "__awaiter",
+            "__decorate"
+          ],
+          "has_cjs_tslib": false,
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": true,
+          "has_use_strict_first": false,
+          "uses_tslib_1_prefix": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"tagged\":true,\"val\":25}"
+      },
+      "classic_watched": true,
+      "native_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "lib/dist/index.d.ts",
+        "lib/dist/index.js",
+        "lib/dist/index.js.map"
+      ],
+      "native_js_info": {
+        "app/dist/main.js": {
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false,
+          "uses_tslib_1_prefix": false
+        },
+        "lib/dist/index.js": {
+          "esm_tslib_helpers": [
+            "__awaiter",
+            "__decorate"
+          ],
+          "has_cjs_tslib": false,
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": true,
+          "has_use_strict_first": false,
+          "uses_tslib_1_prefix": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"tagged\":true,\"val\":25}"
+      },
+      "native_watched": true,
+      "sdk_agrees_exactly": true
+    },
+    "watch/solution-build-tslib#initial": {
+      "classic_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "lib/dist/index.d.ts",
+        "lib/dist/index.js",
+        "lib/dist/index.js.map"
+      ],
+      "classic_js_info": {
+        "app/dist/main.js": {
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false,
+          "uses_tslib_1_prefix": false
+        },
+        "lib/dist/index.js": {
+          "esm_tslib_helpers": [
+            "__awaiter",
+            "__decorate"
+          ],
+          "has_cjs_tslib": false,
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": true,
+          "has_use_strict_first": false,
+          "uses_tslib_1_prefix": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"tagged\":true,\"val\":15}"
+      },
+      "classic_watched": true,
+      "native_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "lib/dist/index.d.ts",
+        "lib/dist/index.js",
+        "lib/dist/index.js.map"
+      ],
+      "native_js_info": {
+        "app/dist/main.js": {
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false,
+          "uses_tslib_1_prefix": false
+        },
+        "lib/dist/index.js": {
+          "esm_tslib_helpers": [
+            "__awaiter",
+            "__decorate"
+          ],
+          "has_cjs_tslib": false,
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_inline_import_default": false,
+          "has_inline_import_star": false,
+          "has_inline_rewrite": false,
+          "has_source_map_url": true,
+          "has_use_strict_first": false,
+          "uses_tslib_1_prefix": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"tagged\":true,\"val\":15}"
+      },
+      "native_watched": true,
+      "sdk_agrees_exactly": true
+    }
+  }
+}
