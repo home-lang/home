@@ -75,6 +75,8 @@ pub const ExitCode = enum(u8) {
     /// Diagnostics with outputs generated; the historical name is retained.
     config_error = 2,
     internal_error = 3,
+    /// ProjectReferenceCycle_OutputsSkipped (TS6202 in --build).
+    project_reference_cycle = 4,
 };
 
 /// Match the reference emit-skipped result: program diagnostics use status 1
@@ -97,6 +99,10 @@ pub const Options = struct {
     project: ?[]const u8 = null,
     /// `--noEmit`. Null preserves the project setting; false overrides it.
     no_emit: ?bool = null,
+    no_check: ?bool = null,
+    incremental: ?bool = null,
+    /// Explicit build-state path, including positional-file compilation.
+    ts_buildinfo_file: ?[]const u8 = null,
     /// `--noEmitOnError`. Null preserves the project setting.
     no_emit_on_error: ?bool = null,
     no_lib: ?bool = null,
@@ -104,6 +110,8 @@ pub const Options = struct {
     lib: ?[]const u8 = null,
     no_resolve: ?bool = null,
     resolve_json_module: ?bool = null,
+    resolve_package_json_exports: ?bool = null,
+    resolve_package_json_imports: ?bool = null,
     /// `--skipLibCheck`. `null` means defer to tsconfig.
     skip_lib_check: ?bool = null,
     /// `--ignoreConfig`. This only suppresses config discovery when source
@@ -113,14 +121,22 @@ pub const Options = struct {
     watch: bool = false,
     /// `--pretty` / `--no-pretty`. `null` means "auto" (TTY detect).
     pretty: ?bool = null,
+    /// `--preserveWatchOutput`. `null` preserves the project setting.
+    preserve_watch_output: ?bool = null,
     /// `--traceResolution`. Null preserves the project setting.
     trace_resolution: ?bool = null,
-    /// `--listFiles`.
-    list_files: bool = false,
+    /// `--listFiles`. `null` preserves the project setting.
+    list_files: ?bool = null,
     /// `--listFilesOnly`.
     list_files_only: bool = false,
-    /// `--explainFiles`.
-    explain_files: bool = false,
+    /// `--listEmittedFiles`. `null` preserves the project setting.
+    list_emitted_files: ?bool = null,
+    /// `--explainFiles`. `null` preserves the project setting.
+    explain_files: ?bool = null,
+    /// `--diagnostics`. `null` preserves the project setting.
+    diagnostics: ?bool = null,
+    /// `--extendedDiagnostics`. `null` preserves the project setting.
+    extended_diagnostics: ?bool = null,
     /// `--showConfig`.
     show_config: bool = false,
     /// `--init`.
@@ -133,6 +149,46 @@ pub const Options = struct {
     /// `--strict`. Individual toggles remain nullable until option resolution.
     strict: ?bool = null,
     strict_overrides: tsconfig_mod.StrictOptionOverrides = .{},
+    no_implicit_any: ?bool = null,
+    strict_null_checks: ?bool = null,
+    strict_function_types: ?bool = null,
+    strict_bind_call_apply: ?bool = null,
+    strict_property_initialization: ?bool = null,
+    no_implicit_this: ?bool = null,
+    use_unknown_in_catch_variables: ?bool = null,
+    always_strict: ?bool = null,
+    no_unused_locals: ?bool = null,
+    no_unused_parameters: ?bool = null,
+    exact_optional_property_types: ?bool = null,
+    no_implicit_returns: ?bool = null,
+    no_fallthrough_cases_in_switch: ?bool = null,
+    allow_unreachable_code: ?bool = null,
+    allow_unused_labels: ?bool = null,
+    no_unchecked_indexed_access: ?bool = null,
+    no_unchecked_side_effect_imports: ?bool = null,
+    no_implicit_override: ?bool = null,
+    no_property_access_from_index_signature: ?bool = null,
+    erasable_syntax_only: ?bool = null,
+    isolated_declarations: ?bool = null,
+    skip_default_lib_check: ?bool = null,
+    force_consistent_casing_in_file_names: ?bool = null,
+    es_module_interop: ?bool = null,
+    allow_synthetic_default_imports: ?bool = null,
+    preserve_symlinks: ?bool = null,
+    allow_arbitrary_extensions: ?bool = null,
+    allow_importing_ts_extensions: ?bool = null,
+    rewrite_relative_import_extensions: ?bool = null,
+    remove_comments: ?bool = null,
+    emit_bom: ?bool = null,
+    strip_internal: ?bool = null,
+    import_helpers: ?bool = null,
+    no_emit_helpers: ?bool = null,
+    down_level_iteration: ?bool = null,
+    preserve_const_enums: ?bool = null,
+    experimental_decorators: ?bool = null,
+    emit_decorator_metadata: ?bool = null,
+    use_define_for_class_fields: ?bool = null,
+    assume_changes_only_affect_direct_dependencies: ?bool = null,
     /// `--verbatimModuleSyntax`. Null defers to tsconfig/default false.
     verbatim_module_syntax: ?bool = null,
     /// `--isolatedModules`. Null defers to tsconfig/default false.
@@ -146,12 +202,41 @@ pub const Options = struct {
     target: ?[]const u8 = null,
     /// `--outDir=PATH`.
     out_dir: ?[]const u8 = null,
+    /// `--outFile=PATH`.
+    out_file: ?[]const u8 = null,
+    /// `--rootDir PATH`.
+    root_dir: ?[]const u8 = null,
+    /// `--baseUrl PATH`.
+    base_url: ?[]const u8 = null,
+    /// `--jsxFactory`, `--jsxFragmentFactory`, `--jsxImportSource`, `--reactNamespace`.
+    jsx_factory: ?[]const u8 = null,
+    jsx_fragment_factory: ?[]const u8 = null,
+    jsx_import_source: ?[]const u8 = null,
+    react_namespace: ?[]const u8 = null,
+    /// `--moduleDetection`.
+    module_detection: ?[]const u8 = null,
+    /// `--lib` (comma-separated list, preserved for `--init`).
+    lib: ?[]const u8 = null,
+    /// `--types` (comma-separated list, preserved for `--init` and compilation).
+    types: ?[]const u8 = null,
+    /// `--typeRoots` (comma-separated list of type root directories).
+    type_roots: ?[]const u8 = null,
+    /// `--moduleSuffixes` (comma-separated list).
+    module_suffixes: ?[]const u8 = null,
+    /// `--customConditions` (comma-separated list).
+    custom_conditions: ?[]const u8 = null,
+    /// `--ignoreDeprecations`.
+    ignore_deprecations: ?[]const u8 = null,
+    /// `--generateTrace DIR`.
+    generate_trace: ?[]const u8 = null,
     /// `--module=…`.
     module: ?[]const u8 = null,
     /// `--moduleResolution=…`.
     module_resolution: ?[]const u8 = null,
     /// `--jsx=…`.
     jsx: ?[]const u8 = null,
+    /// `--newLine` / `--newLine=…`.
+    new_line: ?[]const u8 = null,
     /// `--maxNodeModuleJsDepth=N`. Null means defer to tsconfig/default zero.
     max_node_module_js_depth: ?f64 = null,
     /// `--declaration` / `-d`. `null` means defer to tsconfig.
@@ -162,6 +247,11 @@ pub const Options = struct {
     declaration_dir: ?[]const u8 = null,
     /// `--sourceMap`. `null` means defer to tsconfig.
     source_map: ?bool = null,
+    /// Embed the JavaScript source map in its sourceMappingURL trailer.
+    inline_source_map: ?bool = null,
+    inline_sources: ?bool = null,
+    source_root: ?[]const u8 = null,
+    map_root: ?[]const u8 = null,
     /// `--declarationMap`. `null` means defer to tsconfig. When true,
     /// emit a `.d.ts.map` (or `.d.hm.map`) alongside each `.d.ts` /
     /// `.d.hm`. Implies `--declaration` at emit time.
@@ -252,13 +342,74 @@ pub fn applyCompileOptions(compile_opts: *ts_driver.CompileOptions, opts: Option
     inline for (comptime std.meta.fieldNames(tsconfig_mod.StrictOptionOverrides)) |field| {
         if (@field(opts.strict_overrides, field)) |value| @field(compile_opts.strict_overrides, field) = value;
     }
+    if (opts.no_implicit_any) |value| compile_opts.strict_overrides.no_implicit_any = value;
+    if (opts.no_implicit_this) |value| compile_opts.strict_overrides.no_implicit_this = value;
+    if (opts.no_unused_parameters) |value| compile_opts.strict_overrides.no_unused_parameters = value;
+    if (opts.no_unused_locals) |value| compile_opts.strict_overrides.no_unused_locals = value;
+    if (opts.strict_function_types) |value| compile_opts.strict_overrides.strict_function_types = value;
+    if (opts.strict_bind_call_apply) |value| compile_opts.strict_overrides.strict_bind_call_apply = value;
+    if (opts.strict_null_checks) |value| compile_opts.strict_overrides.strict_null_checks = value;
+    if (opts.strict_property_initialization) |value| compile_opts.strict_overrides.strict_property_initialization = value;
+    if (opts.no_unchecked_indexed_access) |value| compile_opts.strict_overrides.no_unchecked_indexed_access = value;
+    if (opts.no_unchecked_side_effect_imports) |value| compile_opts.strict_overrides.no_unchecked_side_effect_imports = value;
+    if (opts.allow_arbitrary_extensions) |value| compile_opts.strict_overrides.allow_arbitrary_extensions = value;
+    if (opts.exact_optional_property_types) |value| compile_opts.strict_overrides.exact_optional_property_types = value;
+    if (opts.erasable_syntax_only) |value| compile_opts.strict_overrides.erasable_syntax_only = value;
+    if (opts.isolated_declarations) |value| compile_opts.strict_overrides.isolated_declarations = value;
+    if (opts.allow_synthetic_default_imports) |value| compile_opts.strict_overrides.allow_synthetic_default_imports = value;
+    if (opts.no_implicit_override) |value| compile_opts.strict_overrides.no_implicit_override = value;
+    if (opts.no_property_access_from_index_signature) |value| compile_opts.strict_overrides.no_property_access_from_index_signature = value;
+    if (opts.use_unknown_in_catch_variables) |value| compile_opts.strict_overrides.use_unknown_in_catch_variables = value;
+    if (opts.no_implicit_returns) |value| compile_opts.strict_overrides.no_implicit_returns = value;
+    if (opts.no_fallthrough_cases_in_switch) |value| compile_opts.strict_overrides.no_fallthrough_cases_in_switch = value;
+    if (opts.allow_unreachable_code) |value| compile_opts.strict_overrides.allow_unreachable_code = value;
+    if (opts.allow_unused_labels) |value| compile_opts.strict_overrides.allow_unused_labels = value;
+    if (opts.always_strict) |value| {
+        compile_opts.always_strict = value;
+        compile_opts.strict_overrides.always_strict = value;
+    }
     if (opts.verbatim_module_syntax) |value| compile_opts.verbatim_module_syntax = value;
-    if (opts.isolated_modules) |value| compile_opts.isolated_modules = value;
+    if (opts.isolated_modules) |value| {
+        compile_opts.isolated_modules = value;
+        compile_opts.emit.isolated_modules = value;
+    }
+    if (opts.preserve_const_enums) |value| compile_opts.emit.preserve_const_enums = value;
     if (opts.no_emit) |value| compile_opts.no_emit = value;
+    if (opts.no_check) |value| compile_opts.no_check = value;
+    if (opts.declaration) |value| compile_opts.declaration_emit = value;
     if (opts.no_lib) |value| compile_opts.no_lib = value;
     if (opts.no_resolve) |value| compile_opts.no_resolve = value;
+    if (opts.root_dir) |value| compile_opts.root_dir = value;
+    if (opts.force_consistent_casing_in_file_names) |value| compile_opts.force_consistent_casing_in_file_names = value;
     if (opts.resolve_json_module) |value| compile_opts.resolve_json_module = value;
     compile_opts.skip_lib_check = opts.skip_lib_check orelse compile_opts.skip_lib_check;
+    if (opts.skip_default_lib_check) |value| compile_opts.skip_default_lib_check = value;
+    if (opts.remove_comments) |value| compile_opts.emit.remove_comments = value;
+    if (opts.es_module_interop) |value| compile_opts.emit.es_module_interop = value;
+    if (opts.import_helpers) |value| compile_opts.emit.import_helpers = value;
+    if (opts.no_emit_helpers) |value| compile_opts.emit.no_emit_helpers = value;
+    if (opts.experimental_decorators) |value| {
+        compile_opts.experimental_decorators = value;
+        compile_opts.emit.experimental_decorators = value;
+    }
+    if (opts.emit_decorator_metadata) |value| {
+        compile_opts.emit_decorator_metadata = value;
+        compile_opts.emit.emit_decorator_metadata = value;
+    }
+    if (opts.use_define_for_class_fields) |value| {
+        compile_opts.emit.use_define_for_class_fields = value;
+        compile_opts.emit.use_define_for_class_fields_explicit = true;
+    }
+    if (opts.allow_importing_ts_extensions) |value| compile_opts.allow_importing_ts_extensions = value;
+    if (opts.rewrite_relative_import_extensions) |value| {
+        compile_opts.rewrite_relative_import_extensions = value;
+        compile_opts.emit.rewrite_relative_import_extensions = value;
+    }
+    if (opts.jsx_factory) |value| compile_opts.emit.jsx_factory = value;
+    if (opts.jsx_fragment_factory) |value| compile_opts.emit.jsx_fragment_factory = value;
+    if (opts.jsx_import_source) |value| compile_opts.emit.jsx_import_source = value;
+    if (opts.react_namespace) |value| compile_opts.react_namespace = value;
+    if (opts.module_detection) |value| compile_opts.module_detection = tsconfig_mod.normalizeModuleDetection(value) orelse value;
     if (opts.allow_js) |value| compile_opts.allow_js = value;
     if (opts.check_js) |value| {
         compile_opts.check_js = value;
@@ -285,6 +436,11 @@ pub fn applyCompileOptions(compile_opts: *ts_driver.CompileOptions, opts: Option
     if (opts.jsx) |value| {
         if (tsconfig_mod.Jsx.fromString(value)) |jsx| {
             ts_driver.applyJsxOption(compile_opts, jsx);
+        }
+    }
+    if (opts.new_line) |value| {
+        if (tsconfig_mod.NewLine.fromString(value)) |nl| {
+            compile_opts.emit.newline = if (nl == .crlf) "\r\n" else "\n";
         }
     }
     if (opts.max_node_module_js_depth) |value| {
@@ -321,22 +477,84 @@ pub fn applyConfigOverrides(allocator: std.mem.Allocator, config: *tsconfig_mod.
     if (libraries) |value| compiler_options.lib = value;
     if (opts.strict) |value| compiler_options.strict = value;
     opts.strict_overrides.apply(compiler_options);
+    if (opts.no_implicit_any) |value| compiler_options.no_implicit_any = value;
+    if (opts.strict_null_checks) |value| compiler_options.strict_null_checks = value;
+    if (opts.strict_function_types) |value| compiler_options.strict_function_types = value;
+    if (opts.strict_bind_call_apply) |value| compiler_options.strict_bind_call_apply = value;
+    if (opts.strict_property_initialization) |value| compiler_options.strict_property_initialization = value;
+    if (opts.no_implicit_this) |value| compiler_options.no_implicit_this = value;
+    if (opts.use_unknown_in_catch_variables) |value| compiler_options.use_unknown_in_catch_variables = value;
+    if (opts.always_strict) |value| compiler_options.always_strict = value;
+    if (opts.no_unused_locals) |value| compiler_options.no_unused_locals = value;
+    if (opts.no_unused_parameters) |value| compiler_options.no_unused_parameters = value;
+    if (opts.exact_optional_property_types) |value| compiler_options.exact_optional_property_types = value;
+    if (opts.no_implicit_returns) |value| compiler_options.no_implicit_returns = value;
+    if (opts.no_fallthrough_cases_in_switch) |value| compiler_options.no_fallthrough_cases_in_switch = value;
+    if (opts.allow_unreachable_code) |value| compiler_options.allow_unreachable_code = value;
+    if (opts.allow_unused_labels) |value| compiler_options.allow_unused_labels = value;
+    if (opts.no_unchecked_indexed_access) |value| compiler_options.no_unchecked_indexed_access = value;
+    if (opts.no_implicit_override) |value| compiler_options.no_implicit_override = value;
+    if (opts.no_property_access_from_index_signature) |value| compiler_options.no_property_access_from_index_signature = value;
+    if (opts.erasable_syntax_only) |value| compiler_options.erasable_syntax_only = value;
+    if (opts.isolated_declarations) |value| compiler_options.isolated_declarations = value;
+    if (opts.skip_default_lib_check) |value| compiler_options.skip_default_lib_check = value;
+    if (opts.force_consistent_casing_in_file_names) |value| compiler_options.force_consistent_casing_in_file_names = value;
+    if (opts.es_module_interop) |value| compiler_options.es_module_interop = value;
+    if (opts.allow_synthetic_default_imports) |value| compiler_options.allow_synthetic_default_imports = value;
+    if (opts.allow_importing_ts_extensions) |value| compiler_options.allow_importing_ts_extensions = value;
+    if (opts.rewrite_relative_import_extensions) |value| compiler_options.rewrite_relative_import_extensions = value;
+    if (opts.remove_comments) |value| compiler_options.remove_comments = value;
+    if (opts.emit_bom) |value| compiler_options.emit_bom = value;
+    if (opts.strip_internal) |value| compiler_options.strip_internal = value;
+    if (opts.import_helpers) |value| compiler_options.import_helpers = value;
+    if (opts.no_emit_helpers) |value| compiler_options.no_emit_helpers = value;
+    if (opts.down_level_iteration) |value| compiler_options.down_level_iteration = value;
+    if (opts.preserve_const_enums) |value| compiler_options.preserve_const_enums = value;
+    if (opts.experimental_decorators) |value| compiler_options.experimental_decorators = value;
+    if (opts.emit_decorator_metadata) |value| compiler_options.emit_decorator_metadata = value;
+    if (opts.use_define_for_class_fields) |value| compiler_options.use_define_for_class_fields = value;
+    if (opts.assume_changes_only_affect_direct_dependencies) |value| compiler_options.assume_changes_only_affect_direct_dependencies = value;
+    if (opts.list_emitted_files) |value| compiler_options.list_emitted_files = value;
+    if (opts.list_files) |value| compiler_options.list_files = value;
+    if (opts.explain_files) |value| compiler_options.explain_files = value;
+    if (opts.diagnostics) |value| compiler_options.diagnostics = value;
+    if (opts.extended_diagnostics) |value| compiler_options.extended_diagnostics = value;
     if (opts.verbatim_module_syntax) |value| compiler_options.verbatim_module_syntax = value;
     if (opts.isolated_modules) |value| compiler_options.isolated_modules = value;
     if (opts.allow_js) |value| compiler_options.allow_js = value;
     if (opts.check_js) |value| compiler_options.check_js = value;
     if (opts.no_emit) |value| compiler_options.no_emit = value;
+    if (opts.no_check) |value| compiler_options.no_check = value;
+    if (opts.incremental) |value| compiler_options.incremental = value;
+    if (opts.ts_buildinfo_file) |value| compiler_options.ts_buildinfo_file = value;
     if (opts.no_emit_on_error) |value| compiler_options.no_emit_on_error = value;
     if (opts.no_lib) |value| compiler_options.no_lib = value;
     if (opts.no_resolve) |value| compiler_options.no_resolve = value;
     if (opts.resolve_json_module) |value| compiler_options.resolve_json_module = value;
+    if (opts.resolve_package_json_exports) |value| compiler_options.resolve_package_json_exports = value;
+    if (opts.resolve_package_json_imports) |value| compiler_options.resolve_package_json_imports = value;
+    if (opts.no_unchecked_side_effect_imports) |value| compiler_options.no_unchecked_side_effect_imports = value;
+    if (opts.preserve_symlinks) |value| compiler_options.preserve_symlinks = value;
+    if (opts.allow_arbitrary_extensions) |value| compiler_options.allow_arbitrary_extensions = value;
     if (opts.skip_lib_check) |value| compiler_options.skip_lib_check = value;
     if (opts.pretty) |value| compiler_options.pretty = value;
+    if (opts.preserve_watch_output) |value| compiler_options.preserve_watch_output = value;
     if (opts.trace_resolution) |value| compiler_options.trace_resolution = value;
     if (opts.target) |value| {
         if (tsconfig_mod.Target.fromString(value)) |target| compiler_options.target = target;
     }
     if (opts.out_dir) |value| compiler_options.out_dir = value;
+    if (opts.out_file) |value| compiler_options.out_file = value;
+    if (opts.root_dir) |value| compiler_options.root_dir = value;
+    if (opts.base_url) |value| compiler_options.base_url = value;
+    if (opts.jsx_factory) |value| compiler_options.jsx_factory = value;
+    if (opts.jsx_fragment_factory) |value| compiler_options.jsx_fragment_factory = value;
+    if (opts.jsx_import_source) |value| compiler_options.jsx_import_source = value;
+    if (opts.react_namespace) |value| compiler_options.react_namespace = value;
+    if (opts.module_detection) |value| {
+        compiler_options.module_detection = tsconfig_mod.normalizeModuleDetection(value) orelse value;
+    }
+    if (opts.ignore_deprecations) |value| compiler_options.ignore_deprecations = value;
     if (opts.module) |value| {
         if (tsconfig_mod.Module.fromString(value)) |module| compiler_options.module = module;
     }
@@ -346,17 +564,90 @@ pub fn applyConfigOverrides(allocator: std.mem.Allocator, config: *tsconfig_mod.
     if (opts.jsx) |value| {
         if (tsconfig_mod.Jsx.fromString(value)) |jsx| compiler_options.jsx = jsx;
     }
+    if (opts.new_line) |value| {
+        if (tsconfig_mod.NewLine.fromString(value)) |nl| compiler_options.new_line = nl;
+    }
     if (opts.max_node_module_js_depth) |value| compiler_options.max_node_module_js_depth = value;
     if (opts.declaration) |value| compiler_options.declaration = value;
     if (opts.emit_declaration_only) |value| compiler_options.emit_declaration_only = value;
     if (opts.declaration_dir) |value| compiler_options.declaration_dir = value;
     if (opts.source_map) |value| compiler_options.source_map = value;
+    if (opts.inline_source_map) |value| compiler_options.inline_source_map = value;
+    if (opts.inline_sources) |value| compiler_options.inline_sources = value;
+    // Native empty CLI strings remove the CLI override, exposing config values.
+    if (opts.source_root) |value| {
+        if (value.len != 0) compiler_options.source_root = value;
+    }
+    if (opts.map_root) |value| {
+        if (value.len != 0) compiler_options.map_root = value;
+    }
+    if (opts.generate_trace) |value| compiler_options.generate_trace = value;
     if (opts.declaration_map) |value| compiler_options.declaration_map = value;
     if (opts.incremental) |value| compiler_options.incremental = value;
     if (opts.ts_buildinfo_file) |value| compiler_options.ts_buildinfo_file = value;
     if (opts.home_options.sound) |value| config.home_options.sound = value;
     if (opts.home_options.list_unmodeled_any) |value| config.home_options.list_unmodeled_any = value;
     if (opts.home_options.overload_diagnostics) |value| config.home_options.overload_diagnostics = value;
+}
+
+/// Apply CLI string-list compiler options (`--moduleSuffixes`, `--customConditions`,
+/// `--typeRoots`, `--types`) that require arena-owned slice storage on
+/// `TsConfig.compiler_options`.
+pub fn applyConfigListOverrides(
+    arena: std.mem.Allocator,
+    config: *tsconfig_mod.TsConfig,
+    opts: Options,
+) !void {
+    if (opts.lib) |raw| {
+        var list: std.ArrayListUnmanaged([]const u8) = .empty;
+        var it = std.mem.splitScalar(u8, raw, ',');
+        while (it.next()) |item| {
+            const trimmed = std.mem.trim(u8, item, " \t\r\n");
+            if (trimmed.len == 0) continue;
+            try list.append(arena, try arena.dupe(u8, trimmed));
+        }
+        config.compiler_options.lib = try list.toOwnedSlice(arena);
+    }
+    if (opts.type_roots) |raw| {
+        var list: std.ArrayListUnmanaged([]const u8) = .empty;
+        var it = std.mem.splitScalar(u8, raw, ',');
+        while (it.next()) |item| {
+            const trimmed = std.mem.trim(u8, item, " \t\r\n");
+            if (trimmed.len == 0) continue;
+            try list.append(arena, try arena.dupe(u8, trimmed));
+        }
+        config.compiler_options.type_roots = try list.toOwnedSlice(arena);
+    }
+    if (opts.types) |raw| {
+        var list: std.ArrayListUnmanaged([]const u8) = .empty;
+        var it = std.mem.splitScalar(u8, raw, ',');
+        while (it.next()) |item| {
+            const trimmed = std.mem.trim(u8, item, " \t\r\n");
+            if (trimmed.len == 0) continue;
+            try list.append(arena, try arena.dupe(u8, trimmed));
+        }
+        config.compiler_options.types = try list.toOwnedSlice(arena);
+    }
+    if (opts.module_suffixes) |raw| {
+        // Preserve empty items (e.g. `.ios,` -> `[".ios", ""]`) because an empty
+        // suffix is the explicit unsuffixed fallback in TypeScript.
+        var list: std.ArrayListUnmanaged([]const u8) = .empty;
+        var it = std.mem.splitScalar(u8, raw, ',');
+        while (it.next()) |item| {
+            try list.append(arena, try arena.dupe(u8, item));
+        }
+        config.compiler_options.module_suffixes = try list.toOwnedSlice(arena);
+    }
+    if (opts.custom_conditions) |raw| {
+        var list: std.ArrayListUnmanaged([]const u8) = .empty;
+        var it = std.mem.splitScalar(u8, raw, ',');
+        while (it.next()) |item| {
+            const trimmed = std.mem.trim(u8, item, " \t\r\n");
+            if (trimmed.len == 0) continue;
+            try list.append(arena, try arena.dupe(u8, trimmed));
+        }
+        config.compiler_options.custom_conditions = try list.toOwnedSlice(arena);
+    }
 }
 
 /// Effective JavaScript admission for command-line-only programs. Parsed
@@ -389,6 +680,9 @@ pub const ParseContext = struct {
     enum_allowed_values: []const u8 = "",
     watch_option: []const u8 = "",
     watch_option_type: []const u8 = "",
+    /// Optional collector for non-fatal CLI option diagnostics (TS5023,
+    /// TS5093, TS6369) gathered in argument order during `parseArgsCtx`.
+    cli_diagnostics: ?*std.ArrayListUnmanaged([]u8) = null,
 };
 
 /// Parse argv (excluding the program name) into a typed Options.
@@ -410,8 +704,17 @@ pub fn parseArgsCtx(gpa: std.mem.Allocator, args: []const []const u8, ctx: *Pars
         const a = args[i];
         if (optionIs(a, "--noEmit")) {
             opts.no_emit = parseOptionalBooleanArg(args, &i);
+        } else if (optionIs(a, "--noCheck")) {
+            opts.no_check = parseOptionalBooleanArg(args, &i);
         } else if (optionIs(a, "--incremental") or std.mem.eql(u8, a, "-i")) {
             opts.incremental = parseOptionalBooleanArg(args, &i);
+        } else if (optionIs(a, "--tsBuildInfoFile")) {
+            i += 1;
+            if (i >= args.len) {
+                ctx.missing_value_option = "tsBuildInfoFile";
+                return error.MissingValue;
+            }
+            opts.ts_buildinfo_file = args[i];
         } else if (optionIs(a, "--noEmitOnError")) {
             opts.no_emit_on_error = parseOptionalBooleanArg(args, &i);
         } else if (optionIs(a, "--noLib")) {
@@ -446,6 +749,10 @@ pub fn parseArgsCtx(gpa: std.mem.Allocator, args: []const []const u8, ctx: *Pars
             opts.pretty = parseOptionalBooleanArg(args, &i);
         } else if (optionIs(a, "--no-pretty")) {
             opts.pretty = false;
+        } else if (optionIs(a, "--preserveWatchOutput")) {
+            opts.preserve_watch_output = parseOptionalBooleanArg(args, &i);
+        } else if (optionIs(a, "--no-preserveWatchOutput")) {
+            opts.preserve_watch_output = false;
         } else if (optionIs(a, "--traceResolution")) {
             opts.trace_resolution = parseOptionalBooleanArg(args, &i);
         } else if (optionIs(a, "--no-traceResolution")) {
@@ -454,8 +761,18 @@ pub fn parseArgsCtx(gpa: std.mem.Allocator, args: []const []const u8, ctx: *Pars
             opts.list_files = parseOptionalBooleanArg(args, &i);
         } else if (optionIs(a, "--listFilesOnly")) {
             opts.list_files_only = parseOptionalBooleanArg(args, &i);
+        } else if (optionIs(a, "--listEmittedFiles")) {
+            opts.list_emitted_files = parseOptionalBooleanArg(args, &i);
         } else if (optionIs(a, "--explainFiles")) {
             opts.explain_files = parseOptionalBooleanArg(args, &i);
+        } else if (optionIs(a, "--diagnostics")) {
+            opts.diagnostics = parseOptionalBooleanArg(args, &i);
+        } else if (optionIs(a, "--no-diagnostics")) {
+            opts.diagnostics = false;
+        } else if (optionIs(a, "--extendedDiagnostics")) {
+            opts.extended_diagnostics = parseOptionalBooleanArg(args, &i);
+        } else if (optionIs(a, "--no-extendedDiagnostics")) {
+            opts.extended_diagnostics = false;
         } else if (optionIs(a, "--showConfig")) {
             opts.show_config = parseOptionalBooleanArg(args, &i);
         } else if (optionIs(a, "--init")) {
@@ -596,6 +913,20 @@ pub fn parseArgsCtx(gpa: std.mem.Allocator, args: []const []const u8, ctx: *Pars
                 return error.InvalidEnumOption;
             }
             opts.jsx = v;
+        } else if (parseEqFlag(a, "--newLine=")) |v| {
+            if (!tsconfig_mod.enumOptionValueIsValid("newLine", v)) {
+                ctx.enum_option = "newLine";
+                ctx.enum_allowed_values = tsconfig_mod.enumOptionAllowedValues("newLine").?;
+                return error.InvalidEnumOption;
+            }
+            opts.new_line = v;
+        } else if (parseEqFlag(a, "--moduleDetection=")) |v| {
+            if (!tsconfig_mod.enumOptionValueIsValid("moduleDetection", v)) {
+                ctx.enum_option = "moduleDetection";
+                ctx.enum_allowed_values = tsconfig_mod.enumOptionAllowedValues("moduleDetection").?;
+                return error.InvalidEnumOption;
+            }
+            opts.module_detection = v;
         } else if (parseEqFlag(a, "--moduleResolution=")) |v| {
             if (!tsconfig_mod.enumOptionValueIsValid("moduleResolution", v)) {
                 ctx.enum_option = "moduleResolution";
@@ -627,6 +958,30 @@ pub fn parseArgsCtx(gpa: std.mem.Allocator, args: []const []const u8, ctx: *Pars
                 return error.InvalidEnumOption;
             }
             opts.jsx = args[i];
+        } else if (optionIs(a, "--newLine")) {
+            i += 1;
+            if (i >= args.len) {
+                ctx.missing_value_option = "newLine";
+                return error.MissingValue;
+            }
+            if (!tsconfig_mod.enumOptionValueIsValid("newLine", args[i])) {
+                ctx.enum_option = "newLine";
+                ctx.enum_allowed_values = tsconfig_mod.enumOptionAllowedValues("newLine").?;
+                return error.InvalidEnumOption;
+            }
+            opts.new_line = args[i];
+        } else if (optionIs(a, "--moduleDetection")) {
+            i += 1;
+            if (i >= args.len) {
+                ctx.missing_value_option = "moduleDetection";
+                return error.MissingValue;
+            }
+            if (!tsconfig_mod.enumOptionValueIsValid("moduleDetection", args[i])) {
+                ctx.enum_option = "moduleDetection";
+                ctx.enum_allowed_values = tsconfig_mod.enumOptionAllowedValues("moduleDetection").?;
+                return error.InvalidEnumOption;
+            }
+            opts.module_detection = args[i];
         } else if (configOnlyBooleanOptionName(a)) |name| {
             i += 1;
             if (i >= args.len or !(std.mem.eql(u8, args[i], "false") or std.mem.eql(u8, args[i], "null"))) {
@@ -662,30 +1017,63 @@ pub fn parseArgsCtx(gpa: std.mem.Allocator, args: []const []const u8, ctx: *Pars
             opts.declaration = false;
         } else if (optionIs(a, "--sourceMap")) {
             opts.source_map = parseOptionalBooleanArg(args, &i);
+        } else if (optionIs(a, "--inlineSourceMap")) {
+            opts.inline_source_map = parseOptionalBooleanArg(args, &i);
+        } else if (optionIs(a, "--inlineSources")) {
+            opts.inline_sources = parseOptionalBooleanArg(args, &i);
+        } else if (optionIs(a, "--sourceRoot") or optionIs(a, "--mapRoot")) {
+            const source_root = optionIs(a, "--sourceRoot");
+            i += 1;
+            if (i >= args.len) {
+                ctx.missing_value_option = if (source_root) "sourceRoot" else "mapRoot";
+                return error.MissingValue;
+            }
+            // Native 7 accepts an empty string and treats a following flag
+            // as the literal value of these string options.
+            if (source_root) opts.source_root = args[i] else opts.map_root = args[i];
         } else if (optionIs(a, "--no-sourceMap")) {
             opts.source_map = false;
         } else if (optionIs(a, "--declarationMap")) {
             opts.declaration_map = parseOptionalBooleanArg(args, &i);
         } else if (optionIs(a, "--no-declarationMap")) {
             opts.declaration_map = false;
+        } else if (parseExtraBooleanOption(a, &opts, args, &i)) {
+            // Handled via table of typed boolean compiler options.
+        } else if (try parseExtraStringOption(a, &opts, args, &i, ctx)) {
+            // Handled via table of typed string compiler options.
         } else if (watchOptionFromFlag(a)) |watch| {
             try parseWatchOptionArg(args, &i, watch, ctx);
         } else if (a.len > 0 and a[0] == '-') {
-            const name = if (std.mem.startsWith(u8, a, "--")) a[2..] else a[1..];
-            const declaration = compilerOptionDeclaration(name) orelse {
-                ctx.unknown_option = a;
-                return error.UnknownFlag;
-            };
-            // Options not yet represented by typed fields retain their
-            // existing behavior, but the registry owns their argument arity.
-            if (std.mem.eql(u8, declaration.kind, "boolean")) {
-                _ = parseOptionalBooleanArg(args, &i);
-            } else {
-                if (i + 1 >= args.len) {
-                    ctx.missing_value_option = declaration.name;
-                    return error.MissingValue;
+            if (isNonFirstBuildLongArg(a)) {
+                if (ctx.cli_diagnostics) |diags| {
+                    try diags.append(gpa, try std.fmt.allocPrint(gpa, "error TS6369: Option '--build' must be the first command line argument.", .{}));
                 }
-                i += 1;
+            } else if (buildOnlyOptionInNormalMode(a)) |bn| {
+                if (std.ascii.eqlIgnoreCase(bn, "builders")) {
+                    if (i + 1 < args.len and std.fmt.parseInt(u32, args[i + 1], 10) catch null != null) i += 1;
+                } else {
+                    _ = parseOptionalBooleanArg(args, &i);
+                }
+                if (ctx.cli_diagnostics) |diags| {
+                    try diags.append(gpa, try std.fmt.allocPrint(gpa, "error TS5093: Compiler option '--{s}' may only be used with '--build'.", .{bn}));
+                }
+            } else if (lookupOptionDecl(a)) |decl| {
+                if (std.mem.eql(u8, decl.kind, "boolean")) {
+                    _ = parseOptionalBooleanArg(args, &i);
+                } else {
+                    i += 1;
+                    if (i >= args.len) {
+                        ctx.missing_value_option = decl.name;
+                        return error.MissingValue;
+                    }
+                }
+            } else {
+                if (ctx.cli_diagnostics) |diags| {
+                    try diags.append(gpa, try std.fmt.allocPrint(gpa, "error TS5023: Unknown compiler option '{s}'.", .{a}));
+                } else {
+                    ctx.unknown_option = a;
+                    return error.UnknownFlag;
+                }
             }
         } else {
             try files.append(gpa, a);
@@ -730,15 +1118,136 @@ test "CLI: individual strict options retain both values for configured and stand
 /// Values and positional paths remain borrowed from the original argv: only
 /// the flag name is case-insensitive and permits either one or two dashes.
 pub fn optionIs(flag: []const u8, canonical_flag: []const u8) bool {
-    if (flag.len == 0 or flag[0] != '-') return false;
+    const name = stripOneOrTwoDashes(flag) orelse return false;
     std.debug.assert(std.mem.startsWith(u8, canonical_flag, "--"));
-    const prefix_length: usize = if (flag.len > 1 and flag[1] == '-') 2 else 1;
-    const name = flag[prefix_length..];
     const canonical_name = canonical_flag[2..];
     if (std.ascii.eqlIgnoreCase(name, canonical_name)) return true;
     for (all_options) |decl| {
         if (decl.short.len != 0 and std.mem.eql(u8, decl.name, canonical_name) and
             std.ascii.eqlIgnoreCase(name, decl.short)) return true;
+    }
+    return false;
+}
+
+/// Strip one or two leading dashes (`-x` / `--flag`). Flags with three or more
+/// leading dashes or no option body return null so they stay unknown.
+fn stripOneOrTwoDashes(flag: []const u8) ?[]const u8 {
+    if (flag.len < 2 or flag[0] != '-') return null;
+    if (flag[1] == '-') {
+        if (flag.len < 3 or flag[2] == '-') return null;
+        return flag[2..];
+    }
+    return flag[1..];
+}
+
+fn lookupOptionDecl(flag: []const u8) ?options_table.OptionDecl {
+    const name = stripOneOrTwoDashes(flag) orelse return null;
+    for (all_options) |decl| {
+        if (std.mem.eql(u8, decl.name, "build")) continue;
+        var is_build_only = false;
+        for (build_only_names) |bn| {
+            if (std.mem.eql(u8, decl.name, bn)) {
+                is_build_only = true;
+                break;
+            }
+        }
+        if (is_build_only) continue;
+        if (std.ascii.eqlIgnoreCase(name, decl.name)) return decl;
+        if (decl.short.len != 0 and std.ascii.eqlIgnoreCase(name, decl.short)) return decl;
+    }
+    return null;
+}
+
+fn parseExtraBooleanOption(a: []const u8, opts: *Options, args: []const []const u8, i: *usize) bool {
+    const table = .{
+        .{ "--noImplicitAny", "no_implicit_any" },
+        .{ "--strictNullChecks", "strict_null_checks" },
+        .{ "--strictFunctionTypes", "strict_function_types" },
+        .{ "--strictBindCallApply", "strict_bind_call_apply" },
+        .{ "--strictPropertyInitialization", "strict_property_initialization" },
+        .{ "--noImplicitThis", "no_implicit_this" },
+        .{ "--useUnknownInCatchVariables", "use_unknown_in_catch_variables" },
+        .{ "--alwaysStrict", "always_strict" },
+        .{ "--noUnusedLocals", "no_unused_locals" },
+        .{ "--noUnusedParameters", "no_unused_parameters" },
+        .{ "--exactOptionalPropertyTypes", "exact_optional_property_types" },
+        .{ "--noImplicitReturns", "no_implicit_returns" },
+        .{ "--noFallthroughCasesInSwitch", "no_fallthrough_cases_in_switch" },
+        .{ "--allowUnreachableCode", "allow_unreachable_code" },
+        .{ "--allowUnusedLabels", "allow_unused_labels" },
+        .{ "--noUncheckedIndexedAccess", "no_unchecked_indexed_access" },
+        .{ "--noUncheckedSideEffectImports", "no_unchecked_side_effect_imports" },
+        .{ "--noImplicitOverride", "no_implicit_override" },
+        .{ "--noPropertyAccessFromIndexSignature", "no_property_access_from_index_signature" },
+        .{ "--erasableSyntaxOnly", "erasable_syntax_only" },
+        .{ "--isolatedDeclarations", "isolated_declarations" },
+        .{ "--skipDefaultLibCheck", "skip_default_lib_check" },
+        .{ "--forceConsistentCasingInFileNames", "force_consistent_casing_in_file_names" },
+        .{ "--esModuleInterop", "es_module_interop" },
+        .{ "--allowSyntheticDefaultImports", "allow_synthetic_default_imports" },
+        .{ "--resolvePackageJsonExports", "resolve_package_json_exports" },
+        .{ "--resolvePackageJsonImports", "resolve_package_json_imports" },
+        .{ "--preserveSymlinks", "preserve_symlinks" },
+        .{ "--allowArbitraryExtensions", "allow_arbitrary_extensions" },
+        .{ "--allowImportingTsExtensions", "allow_importing_ts_extensions" },
+        .{ "--rewriteRelativeImportExtensions", "rewrite_relative_import_extensions" },
+        .{ "--removeComments", "remove_comments" },
+        .{ "--emitBOM", "emit_bom" },
+        .{ "--stripInternal", "strip_internal" },
+        .{ "--importHelpers", "import_helpers" },
+        .{ "--noEmitHelpers", "no_emit_helpers" },
+        .{ "--downlevelIteration", "down_level_iteration" },
+        .{ "--preserveConstEnums", "preserve_const_enums" },
+        .{ "--experimentalDecorators", "experimental_decorators" },
+        .{ "--emitDecoratorMetadata", "emit_decorator_metadata" },
+        .{ "--useDefineForClassFields", "use_define_for_class_fields" },
+        .{ "--assumeChangesOnlyAffectDirectDependencies", "assume_changes_only_affect_direct_dependencies" },
+    };
+    inline for (table) |entry| {
+        if (optionIs(a, entry[0])) {
+            @field(opts, entry[1]) = parseOptionalBooleanArg(args, i);
+            return true;
+        }
+    }
+    return false;
+}
+
+fn parseExtraStringOption(
+    a: []const u8,
+    opts: *Options,
+    args: []const []const u8,
+    i: *usize,
+    ctx: *ParseContext,
+) ParseError!bool {
+    const table = .{
+        .{ "--rootDir", "--rootDir=", "rootDir", "root_dir" },
+        .{ "--outFile", "--outFile=", "outFile", "out_file" },
+        .{ "--baseUrl", "--baseUrl=", "baseUrl", "base_url" },
+        .{ "--jsxFactory", "--jsxFactory=", "jsxFactory", "jsx_factory" },
+        .{ "--jsxFragmentFactory", "--jsxFragmentFactory=", "jsxFragmentFactory", "jsx_fragment_factory" },
+        .{ "--jsxImportSource", "--jsxImportSource=", "jsxImportSource", "jsx_import_source" },
+        .{ "--reactNamespace", "--reactNamespace=", "reactNamespace", "react_namespace" },
+        .{ "--lib", "--lib=", "lib", "lib" },
+        .{ "--types", "--types=", "types", "types" },
+        .{ "--typeRoots", "--typeRoots=", "typeRoots", "type_roots" },
+        .{ "--moduleSuffixes", "--moduleSuffixes=", "moduleSuffixes", "module_suffixes" },
+        .{ "--customConditions", "--customConditions=", "customConditions", "custom_conditions" },
+        .{ "--generateTrace", "--generateTrace=", "generateTrace", "generate_trace" },
+        .{ "--ignoreDeprecations", "--ignoreDeprecations=", "ignoreDeprecations", "ignore_deprecations" },
+    };
+    inline for (table) |entry| {
+        if (optionIs(a, entry[0])) {
+            i.* += 1;
+            if (i.* >= args.len) {
+                ctx.missing_value_option = entry[2];
+                return error.MissingValue;
+            }
+            @field(opts, entry[3]) = args[i.*];
+            return true;
+        } else if (parseEqFlag(a, entry[1])) |value| {
+            @field(opts, entry[3]) = value;
+            return true;
+        }
     }
     return false;
 }
@@ -1237,39 +1746,247 @@ pub const defaultTsconfigContents: []const u8 =
     \\
 ;
 
-/// Default `tsconfig.json` body with diagnostic-backed header comments,
-/// matching tsgo's generated `--init` scaffold where Home has the
-/// corresponding option defaults.
-pub fn defaultTsconfigContentsWithDiagnostics(gpa: std.mem.Allocator) ![]u8 {
+fn appendJsonEscapedString(gpa: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), value: []const u8, lowercase: bool) !void {
+    try out.append(gpa, '"');
+    for (value) |ch| {
+        const c = if (lowercase) std.ascii.toLower(ch) else ch;
+        switch (c) {
+            '"' => try out.appendSlice(gpa, "\\\""),
+            '\\' => try out.appendSlice(gpa, "\\\\"),
+            '\n' => try out.appendSlice(gpa, "\\n"),
+            '\r' => try out.appendSlice(gpa, "\\r"),
+            '\t' => try out.appendSlice(gpa, "\\t"),
+            else => try out.append(gpa, c),
+        }
+    }
+    try out.append(gpa, '"');
+}
+
+fn appendInitBoolLine(gpa: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), name: []const u8, value: bool) !void {
+    try out.appendSlice(gpa, "    \"");
+    try out.appendSlice(gpa, name);
+    try out.appendSlice(gpa, "\": ");
+    try out.appendSlice(gpa, if (value) "true,\n" else "false,\n");
+}
+
+fn appendInitStringLine(gpa: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), name: []const u8, value: []const u8, lowercase: bool) !void {
+    try out.appendSlice(gpa, "    \"");
+    try out.appendSlice(gpa, name);
+    try out.appendSlice(gpa, "\": ");
+    try appendJsonEscapedString(gpa, out, value, lowercase);
+    try out.appendSlice(gpa, ",\n");
+}
+
+fn appendInitCsvArrayLine(gpa: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), name: []const u8, csv: []const u8, lowercase: bool) !void {
+    try out.appendSlice(gpa, "    \"");
+    try out.appendSlice(gpa, name);
+    try out.appendSlice(gpa, "\": [");
+    var first = true;
+    var it = std.mem.splitScalar(u8, csv, ',');
+    while (it.next()) |raw| {
+        const item = std.mem.trim(u8, raw, " \t");
+        if (item.len == 0) continue;
+        if (!first) try out.appendSlice(gpa, ", ");
+        first = false;
+        try appendJsonEscapedString(gpa, out, item, lowercase);
+    }
+    try out.appendSlice(gpa, "],\n");
+}
+
+/// Render a `tsconfig.json` scaffold for `tsc --init`, matching tsgo 7.0's
+/// default layout while honoring explicit CLI compiler option overrides.
+pub fn renderInitTsconfig(gpa: std.mem.Allocator, opts: Options) ![]u8 {
     const comment_code: u32 = 95110;
     const comment = if (codes.lookup(comment_code)) |ci|
         ci.message
     else
         "Visit https://aka.ms/tsconfig to read more about this file";
-    return try std.fmt.allocPrint(
-        gpa,
-        \\{{
-        \\  // {s}
-        \\  "compilerOptions": {{
-        \\    "target": "esnext",
-        \\    "module": "esnext",
-        \\    "moduleResolution": "bundler",
-        \\    "strict": true,
-        \\    "esModuleInterop": true,
-        \\    "skipLibCheck": true,
-        \\    "forceConsistentCasingInFileNames": true
-        \\  }}
-        \\}}
+
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(gpa);
+
+    try out.appendSlice(gpa, "{\n  // ");
+    try out.appendSlice(gpa, comment);
+    try out.appendSlice(gpa, "\n  \"compilerOptions\": {\n");
+
+    // File Layout
+    try out.appendSlice(gpa, "    // File Layout\n");
+    if (opts.root_dir) |rd| {
+        try appendInitStringLine(gpa, &out, "rootDir", rd, false);
+    } else {
+        try out.appendSlice(gpa, "    // \"rootDir\": \"./src\",\n");
+    }
+    if (opts.out_dir) |od| {
+        try appendInitStringLine(gpa, &out, "outDir", od, false);
+    } else {
+        try out.appendSlice(gpa, "    // \"outDir\": \"./dist\",\n");
+    }
+
+    // Environment Settings
+    try out.appendSlice(gpa, "\n    // Environment Settings\n");
+    try out.appendSlice(gpa, "    // See also https://aka.ms/tsconfig/module\n");
+    try appendInitStringLine(gpa, &out, "module", opts.module orelse "nodenext", true);
+    try appendInitStringLine(gpa, &out, "target", opts.target orelse "esnext", true);
+    if (opts.types) |t| {
+        try appendInitCsvArrayLine(gpa, &out, "types", t, false);
+    } else {
+        try out.appendSlice(gpa, "    \"types\": [],\n");
+    }
+    if (opts.lib) |l| {
+        try appendInitCsvArrayLine(gpa, &out, "lib", l, true);
+    }
+    try out.appendSlice(gpa,
+        \\    // For nodejs:
+        \\    // "lib": ["esnext"],
+        \\    // "types": ["node"],
+        \\    // and npm install -D @types/node
         \\
-    ,
-        .{comment},
     );
+
+    // Other Outputs
+    try out.appendSlice(gpa, "\n    // Other Outputs\n");
+    try appendInitBoolLine(gpa, &out, "sourceMap", opts.source_map orelse true);
+    try appendInitBoolLine(gpa, &out, "declaration", opts.declaration orelse true);
+    try appendInitBoolLine(gpa, &out, "declarationMap", opts.declaration_map orelse true);
+
+    // Stricter Typechecking Options
+    try out.appendSlice(gpa, "\n    // Stricter Typechecking Options\n");
+    try appendInitBoolLine(gpa, &out, "noUncheckedIndexedAccess", opts.no_unchecked_indexed_access orelse true);
+    try appendInitBoolLine(gpa, &out, "exactOptionalPropertyTypes", opts.exact_optional_property_types orelse true);
+
+    // Style Options
+    try out.appendSlice(gpa, "\n    // Style Options\n");
+    const style_opts = .{
+        .{ "noImplicitReturns", "no_implicit_returns" },
+        .{ "noImplicitOverride", "no_implicit_override" },
+        .{ "noUnusedLocals", "no_unused_locals" },
+        .{ "noUnusedParameters", "no_unused_parameters" },
+        .{ "noFallthroughCasesInSwitch", "no_fallthrough_cases_in_switch" },
+        .{ "noPropertyAccessFromIndexSignature", "no_property_access_from_index_signature" },
+    };
+    inline for (style_opts) |entry| {
+        if (@field(opts, entry[1])) |v| {
+            try appendInitBoolLine(gpa, &out, entry[0], v);
+        } else {
+            try out.appendSlice(gpa, "    // \"" ++ entry[0] ++ "\": true,\n");
+        }
+    }
+
+    // Recommended Options
+    try out.appendSlice(gpa, "\n    // Recommended Options\n");
+    try appendInitBoolLine(gpa, &out, "strict", opts.strict orelse true);
+    try appendInitStringLine(gpa, &out, "jsx", opts.jsx orelse "react-jsx", true);
+    try appendInitBoolLine(gpa, &out, "verbatimModuleSyntax", opts.verbatim_module_syntax orelse true);
+    try appendInitBoolLine(gpa, &out, "isolatedModules", opts.isolated_modules orelse true);
+    try appendInitBoolLine(gpa, &out, "noUncheckedSideEffectImports", opts.no_unchecked_side_effect_imports orelse true);
+    try appendInitStringLine(gpa, &out, "moduleDetection", opts.module_detection orelse "force", true);
+    try appendInitBoolLine(gpa, &out, "skipLibCheck", opts.skip_lib_check orelse true);
+
+    // Additional CLI compiler options not part of the default sections.
+    var extras: std.ArrayListUnmanaged(u8) = .empty;
+    defer extras.deinit(gpa);
+
+    const extra_enum_strings = .{
+        .{ "moduleResolution", "module_resolution" },
+        .{ "newLine", "new_line" },
+    };
+    inline for (extra_enum_strings) |entry| {
+        if (@field(opts, entry[1])) |v| {
+            try appendInitStringLine(gpa, &extras, entry[0], v, true);
+        }
+    }
+    const extra_raw_strings = .{
+        .{ "baseUrl", "base_url" },
+        .{ "outFile", "out_file" },
+        .{ "declarationDir", "declaration_dir" },
+        .{ "tsBuildInfoFile", "ts_buildinfo_file" },
+        .{ "jsxFactory", "jsx_factory" },
+        .{ "jsxFragmentFactory", "jsx_fragment_factory" },
+        .{ "jsxImportSource", "jsx_import_source" },
+        .{ "reactNamespace", "react_namespace" },
+        .{ "sourceRoot", "source_root" },
+        .{ "mapRoot", "map_root" },
+        .{ "generateTrace", "generate_trace" },
+        .{ "ignoreDeprecations", "ignore_deprecations" },
+    };
+    inline for (extra_raw_strings) |entry| {
+        if (@field(opts, entry[1])) |v| {
+            try appendInitStringLine(gpa, &extras, entry[0], v, false);
+        }
+    }
+    if (opts.max_node_module_js_depth) |depth| {
+        const line = try std.fmt.allocPrint(gpa, "    \"maxNodeModuleJsDepth\": {d},\n", .{depth});
+        defer gpa.free(line);
+        try extras.appendSlice(gpa, line);
+    }
+    const extra_bools = .{
+        .{ "noEmit", "no_emit" },
+        .{ "noCheck", "no_check" },
+        .{ "incremental", "incremental" },
+        .{ "noEmitOnError", "no_emit_on_error" },
+        .{ "emitDeclarationOnly", "emit_declaration_only" },
+        .{ "inlineSourceMap", "inline_source_map" },
+        .{ "inlineSources", "inline_sources" },
+        .{ "noLib", "no_lib" },
+        .{ "noResolve", "no_resolve" },
+        .{ "resolveJsonModule", "resolve_json_module" },
+        .{ "skipDefaultLibCheck", "skip_default_lib_check" },
+        .{ "forceConsistentCasingInFileNames", "force_consistent_casing_in_file_names" },
+        .{ "esModuleInterop", "es_module_interop" },
+        .{ "allowSyntheticDefaultImports", "allow_synthetic_default_imports" },
+        .{ "preserveSymlinks", "preserve_symlinks" },
+        .{ "allowImportingTsExtensions", "allow_importing_ts_extensions" },
+        .{ "rewriteRelativeImportExtensions", "rewrite_relative_import_extensions" },
+        .{ "removeComments", "remove_comments" },
+        .{ "emitBOM", "emit_bom" },
+        .{ "stripInternal", "strip_internal" },
+        .{ "importHelpers", "import_helpers" },
+        .{ "noEmitHelpers", "no_emit_helpers" },
+        .{ "downlevelIteration", "down_level_iteration" },
+        .{ "preserveConstEnums", "preserve_const_enums" },
+        .{ "experimentalDecorators", "experimental_decorators" },
+        .{ "emitDecoratorMetadata", "emit_decorator_metadata" },
+        .{ "useDefineForClassFields", "use_define_for_class_fields" },
+        .{ "assumeChangesOnlyAffectDirectDependencies", "assume_changes_only_affect_direct_dependencies" },
+        .{ "allowJs", "allow_js" },
+        .{ "checkJs", "check_js" },
+        .{ "noImplicitAny", "no_implicit_any" },
+        .{ "strictNullChecks", "strict_null_checks" },
+        .{ "strictFunctionTypes", "strict_function_types" },
+        .{ "strictBindCallApply", "strict_bind_call_apply" },
+        .{ "strictPropertyInitialization", "strict_property_initialization" },
+        .{ "noImplicitThis", "no_implicit_this" },
+        .{ "useUnknownInCatchVariables", "use_unknown_in_catch_variables" },
+        .{ "alwaysStrict", "always_strict" },
+        .{ "erasableSyntaxOnly", "erasable_syntax_only" },
+        .{ "isolatedDeclarations", "isolated_declarations" },
+    };
+    inline for (extra_bools) |entry| {
+        if (@field(opts, entry[1])) |v| {
+            try appendInitBoolLine(gpa, &extras, entry[0], v);
+        }
+    }
+
+    if (extras.items.len > 0) {
+        try out.append(gpa, '\n');
+        try out.appendSlice(gpa, extras.items);
+    }
+
+    try out.appendSlice(gpa, "  }\n}\n");
+    return out.toOwnedSlice(gpa);
+}
+
+/// Default `tsconfig.json` body with diagnostic-backed header comments,
+/// matching tsgo's generated `--init` scaffold where Home has the
+/// corresponding option defaults.
+pub fn defaultTsconfigContentsWithDiagnostics(gpa: std.mem.Allocator) ![]u8 {
+    return renderInitTsconfig(gpa, .{});
 }
 
 /// Message printed after `--init` successfully writes a new config.
-/// Mirrors tsc's "Created a new tsconfig.json" header + learn-more line.
+/// Mirrors tsgo's "Created a new tsconfig.json" header + learn-more line.
 pub const initCreatedMessage: []const u8 =
-    "Created a new tsconfig.json.\nYou can learn more at https://aka.ms/tsconfig";
+    "Created a new tsconfig.json\n\nYou can learn more at https://aka.ms/tsconfig";
 
 /// TS5033: an output file could not be written. `{0}` is the path, `{1}`
 /// is the underlying OS error text. Mirrors tsc's emitter write-failure
@@ -1436,13 +2153,80 @@ pub fn formatOutputCollision(gpa: std.mem.Allocator, col: OutputCollision) ![]u8
 
 /// `OptionsForBuild` — the build-specific flags. Boolean unless noted.
 /// Mirrors tsgo `internal/tsoptions/declsbuild.go`.
+/// Emit overrides belong to the build invocation, and are reapplied after each
+/// project's inherited configuration is resolved (including watch revisions).
+pub const BuildCompilerOverrides = struct {
+    no_emit: ?bool = null,
+    no_check: ?bool = null,
+    incremental: ?bool = null,
+    declaration: ?bool = null,
+    emit_declaration_only: ?bool = null,
+    source_map: ?bool = null,
+    inline_source_map: ?bool = null,
+    declaration_map: ?bool = null,
+    list_emitted_files: ?bool = null,
+    list_files: ?bool = null,
+    explain_files: ?bool = null,
+    trace_resolution: ?bool = null,
+    diagnostics: ?bool = null,
+    extended_diagnostics: ?bool = null,
+
+    const emit_fields = .{
+        .{ "noEmit", "no_emit" },
+        .{ "noCheck", "no_check" },
+        .{ "incremental", "incremental" },
+        .{ "declaration", "declaration" },
+        .{ "emitDeclarationOnly", "emit_declaration_only" },
+        .{ "sourceMap", "source_map" },
+        .{ "inlineSourceMap", "inline_source_map" },
+        .{ "declarationMap", "declaration_map" },
+    };
+
+    const all_fields = emit_fields ++ .{
+        .{ "listEmittedFiles", "list_emitted_files" },
+        .{ "listFiles", "list_files" },
+        .{ "explainFiles", "explain_files" },
+        .{ "traceResolution", "trace_resolution" },
+        .{ "diagnostics", "diagnostics" },
+        .{ "extendedDiagnostics", "extended_diagnostics" },
+    };
+
+    fn set(self: *BuildCompilerOverrides, name: []const u8, value: bool) bool {
+        inline for (all_fields) |pair| {
+            if (std.ascii.eqlIgnoreCase(name, pair[0])) {
+                @field(self, pair[1]) = value;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    pub fn apply(self: BuildCompilerOverrides, config: *tsconfig_mod.TsConfig) void {
+        inline for (all_fields) |pair| {
+            if (@field(self, pair[1])) |value| @field(config.compiler_options, pair[1]) = value;
+        }
+    }
+
+    pub fn any(self: BuildCompilerOverrides) bool {
+        inline for (emit_fields) |pair| {
+            if (@field(self, pair[1]) != null) return true;
+        }
+        return false;
+    }
+};
+
 const BuildOptions = struct {
+    compiler_overrides: BuildCompilerOverrides = .{},
+    watch: bool = false,
+    pretty: ?bool = null,
+    preserve_watch_output: bool = false,
     verbose: bool = false,
     dry: bool = false,
     force: bool = false,
     clean: bool = false,
     builders: ?u32 = null, // number
     stop_build_on_errors: bool = false,
+    generate_trace: ?[]const u8 = null,
 };
 
 /// `commonOptionsWithBuild` ∪ `OptionsForBuild` — every option valid in
@@ -1472,9 +2256,24 @@ const build_only_names = [_][]const u8{
     "verbose", "dry", "force", "clean", "builders", "stopBuildOnErrors",
 };
 
-/// Resolve a build-mode short alias to its canonical name (tsgo
-/// `BuildNameMap`, `allowShort`). Returns the input unchanged if not a
-/// recognized short.
+/// Return true when `arg` is a valid leading `--build` / `-b` mode switch
+/// (one or two dashes, case-insensitive `b` or `build`). Checked against raw
+/// argv[0] before `@response-file` expansion, matching tsc.
+pub fn isBuildModeArg(arg: []const u8) bool {
+    const name = stripOneOrTwoDashes(arg) orelse return false;
+    return std.ascii.eqlIgnoreCase(name, "b") or std.ascii.eqlIgnoreCase(name, "build");
+}
+
+/// Return true when `arg` is a non-first long `--build` / `-build` spelling
+/// (emitting TS6369 in normal mode, while `-b`/`-B` emits TS5023).
+pub fn isNonFirstBuildLongArg(arg: []const u8) bool {
+    const name = stripOneOrTwoDashes(arg) orelse return false;
+    return std.ascii.eqlIgnoreCase(name, "build");
+}
+
+/// Resolve a build-mode short alias or mixed-case name to its canonical name
+/// (tsgo `BuildNameMap`, `allowShort`). Returns the input unchanged if not a
+/// recognized build option.
 fn canonicalBuildName(name: []const u8) []const u8 {
     const pairs = [_]struct { short: []const u8, long: []const u8 }{
         .{ .short = "b", .long = "build" },       .{ .short = "v", .long = "verbose" },
@@ -1482,29 +2281,23 @@ fn canonicalBuildName(name: []const u8) []const u8 {
         .{ .short = "h", .long = "help" },        .{ .short = "w", .long = "watch" },
         .{ .short = "i", .long = "incremental" }, .{ .short = "q", .long = "quiet" },
     };
-    for (pairs) |p| if (std.mem.eql(u8, name, p.short)) return p.long;
+    for (pairs) |p| if (std.ascii.eqlIgnoreCase(name, p.short)) return p.long;
+    for (build_valid_names) |valid| if (std.ascii.eqlIgnoreCase(name, valid)) return valid;
     return name;
 }
 
 fn isBuildValidName(name: []const u8) bool {
-    for (build_valid_names) |n| if (std.mem.eql(u8, name, n)) return true;
+    for (build_valid_names) |n| if (std.ascii.eqlIgnoreCase(name, n)) return true;
     return false;
 }
 
-/// Strip leading `-` characters from a flag (`--verbose` → `verbose`).
-fn stripDashes(flag: []const u8) []const u8 {
-    var s = flag;
-    while (s.len > 0 and s[0] == '-') s = s[1..];
-    return s;
-}
-
-/// If `flag` (a raw `--name` / `-x` argument) names a build-only option,
-/// return its canonical name — used by plain `tsc` to emit TS5093. Matches
-/// canonical full names only (short aliases mean compiler options like
+/// If `flag` (a raw `--name` / `-name` argument) names a build-only option,
+/// return the user's stripped flag spelling (preserving case) for TS5093.
+/// Matches full names only (short aliases mean compiler options like
 /// `-d`=declaration in non-build mode).
 pub fn buildOnlyOptionInNormalMode(flag: []const u8) ?[]const u8 {
-    const name = stripDashes(flag);
-    for (build_only_names) |n| if (std.mem.eql(u8, name, n)) return n;
+    const name = stripOneOrTwoDashes(flag) orelse return null;
+    for (build_only_names) |n| if (std.ascii.eqlIgnoreCase(name, n)) return name;
     return null;
 }
 
@@ -1566,18 +2359,46 @@ pub fn parseBuildArgs(gpa: std.mem.Allocator, args: []const []const u8) !BuildPa
             try projects.append(gpa, a);
             continue;
         }
-        const raw = stripDashes(a);
+        const raw = stripOneOrTwoDashes(a) orelse {
+            try diags.append(gpa, try std.fmt.allocPrint(gpa, "error TS5072: Unknown build option '{s}'.", .{a}));
+            continue;
+        };
         const name = canonicalBuildName(raw);
-        if (std.mem.eql(u8, name, "verbose")) {
-            opts.verbose = true;
+        var boolean_value = true;
+        inline for (.{
+            "watch",               "pretty",              "preserveWatchOutput",
+            "verbose",             "dry",                 "force",
+            "clean",               "stopBuildOnErrors",   "noEmit",
+            "noCheck",             "incremental",         "declaration",
+            "emitDeclarationOnly", "sourceMap",           "inlineSourceMap",
+            "declarationMap",      "listEmittedFiles",    "listFiles",
+            "explainFiles",        "traceResolution",     "diagnostics",
+            "extendedDiagnostics", "help",                "quiet",
+            "singleThreaded",      "deduplicatePackages", "assumeChangesOnlyAffectDirectDependencies",
+        }) |boolean_name| {
+            if (std.mem.eql(u8, name, boolean_name) and i + 1 < args.len) {
+                if (std.mem.eql(u8, args[i + 1], "true") or std.mem.eql(u8, args[i + 1], "false")) {
+                    boolean_value = std.mem.eql(u8, args[i + 1], "true");
+                    i += 1;
+                }
+            }
+        }
+        if (std.mem.eql(u8, name, "watch")) {
+            opts.watch = boolean_value;
+        } else if (std.mem.eql(u8, name, "pretty")) {
+            opts.pretty = boolean_value;
+        } else if (std.mem.eql(u8, name, "preserveWatchOutput")) {
+            opts.preserve_watch_output = boolean_value;
+        } else if (std.mem.eql(u8, name, "verbose")) {
+            opts.verbose = boolean_value;
         } else if (std.mem.eql(u8, name, "dry")) {
-            opts.dry = true;
+            opts.dry = boolean_value;
         } else if (std.mem.eql(u8, name, "force")) {
-            opts.force = true;
+            opts.force = boolean_value;
         } else if (std.mem.eql(u8, name, "clean")) {
-            opts.clean = true;
+            opts.clean = boolean_value;
         } else if (std.mem.eql(u8, name, "stopBuildOnErrors")) {
-            opts.stop_build_on_errors = true;
+            opts.stop_build_on_errors = boolean_value;
         } else if (std.mem.eql(u8, name, "builders")) {
             // Number option: needs a numeric value.
             if (i + 1 < args.len and std.fmt.parseInt(u32, args[i + 1], 10) catch null != null) {
@@ -1587,23 +2408,38 @@ pub fn parseBuildArgs(gpa: std.mem.Allocator, args: []const []const u8) !BuildPa
                 const code: u32 = 5073;
                 try diags.append(gpa, try std.fmt.allocPrint(gpa, "error TS{d}: Build option '{s}' requires a value of type number.", .{ code, name }));
             }
-        } else if (isBuildValidName(name)) {
-            // Other valid build option (a common option) — accepted; value
-            // handling for these is the orchestrator's concern.
-        } else if (tsconfig_mod.isKnownCompilerOptionName(name)) {
-            if (std.mem.eql(u8, name, "build")) {
-                const code: u32 = 6369;
-                try diags.append(gpa, try std.fmt.allocPrint(gpa, "error TS{d}: Option '--build' must be the first command line argument.", .{code}));
+        } else if (opts.compiler_overrides.set(name, boolean_value)) {
+            // Optional booleans retain explicit false; the last occurrence wins.
+        } else if (std.mem.eql(u8, name, "generateTrace")) {
+            if (i + 1 < args.len) {
+                i += 1;
+                opts.generate_trace = args[i];
             } else {
-                const code: u32 = 5094;
-                try diags.append(gpa, try std.fmt.allocPrint(gpa, "error TS{d}: Compiler option '--{s}' may not be used with '--build'.", .{ code, name }));
+                const code: u32 = 5073;
+                try diags.append(gpa, try std.fmt.allocPrint(gpa, "error TS{d}: Build option '{s}' requires a value of type string.", .{ code, "generateTrace" }));
             }
-        } else if (closestBuildOptionName(name)) |suggestion| {
+        } else if (parseEqFlag(a, "--generateTrace=")) |trace_dir| {
+            opts.generate_trace = trace_dir;
+        } else if (isBuildValidName(name)) {
+            // Other valid build option (a common option) — consume its value
+            // when the option takes a string/number argument.
+            if (std.mem.eql(u8, name, "locale") or
+                std.mem.eql(u8, name, "generateCpuProfile") or
+                std.mem.eql(u8, name, "pprofDir") or
+                std.mem.eql(u8, name, "checkers"))
+            {
+                if (i + 1 < args.len) i += 1;
+            }
+        } else if (tsconfig_mod.isKnownCompilerOptionNameIgnoreCase(raw) or std.ascii.eqlIgnoreCase(raw, "sourceRoot") or std.ascii.eqlIgnoreCase(raw, "mapRoot") or std.ascii.eqlIgnoreCase(raw, "inlineSources")) {
+            const code: u32 = 5094;
+            try diags.append(gpa, try std.fmt.allocPrint(gpa, "error TS{d}: Compiler option '--{s}' may not be used with '--build'.", .{ code, raw }));
+        } else if (std.mem.indexOfScalar(u8, raw, '=') == null and raw.len > 1 and closestBuildOptionName(raw) != null) {
+            const suggestion = closestBuildOptionName(raw).?;
             const code: u32 = 5077;
-            try diags.append(gpa, try std.fmt.allocPrint(gpa, "error TS{d}: Unknown build option '{s}'. Did you mean '{s}'?", .{ code, name, suggestion }));
+            try diags.append(gpa, try std.fmt.allocPrint(gpa, "error TS{d}: Unknown build option '{s}'. Did you mean '{s}'?", .{ code, a, suggestion }));
         } else {
             const code: u32 = 5072;
-            try diags.append(gpa, try std.fmt.allocPrint(gpa, "error TS{d}: Unknown build option '{s}'.", .{ code, name }));
+            try diags.append(gpa, try std.fmt.allocPrint(gpa, "error TS{d}: Unknown build option '{s}'.", .{ code, a }));
         }
     }
 
@@ -1616,6 +2452,12 @@ pub fn parseBuildArgs(gpa: std.mem.Allocator, args: []const []const u8) !BuildPa
         const code: u32 = 6370;
         try diags.append(gpa, try std.fmt.allocPrint(gpa, "error TS{d}: Options '{s}' and '{s}' cannot be combined.", .{ code, "clean", "verbose" }));
     }
+    if (opts.clean and opts.watch) {
+        try diags.append(gpa, try std.fmt.allocPrint(gpa, "error TS{d}: Options '{s}' and '{s}' cannot be combined.", .{ @as(u32, 6370), "clean", "watch" }));
+    }
+    if (opts.watch and opts.dry) {
+        try diags.append(gpa, try std.fmt.allocPrint(gpa, "error TS{d}: Options '{s}' and '{s}' cannot be combined.", .{ @as(u32, 6370), "watch", "dry" }));
+    }
 
     if (projects.items.len == 0) try projects.append(gpa, ".");
 
@@ -1624,6 +2466,29 @@ pub fn parseBuildArgs(gpa: std.mem.Allocator, args: []const []const u8) !BuildPa
         .projects = try projects.toOwnedSlice(gpa),
         .diagnostics = try diags.toOwnedSlice(gpa),
     };
+}
+
+test "build watch rejects clean and dry before entering the watch lifecycle" {
+    var clean = try parseBuildArgs(std.testing.allocator, &.{ "--watch", "--clean" });
+    defer clean.deinit(std.testing.allocator);
+    try std.testing.expect(buildDiagHas(clean, "error TS6370: Options 'clean' and 'watch' cannot be combined."));
+    var dry = try parseBuildArgs(std.testing.allocator, &.{ "--watch", "--dry" });
+    defer dry.deinit(std.testing.allocator);
+    try std.testing.expect(buildDiagHas(dry, "error TS6370: Options 'watch' and 'dry' cannot be combined."));
+}
+
+test "build watch options retain boolean values without adding project roots" {
+    var parsed = try parseBuildArgs(std.testing.allocator, &.{ "lib", "--watch", "false", "-w", "--pretty", "false", "--preserveWatchOutput", "--stopBuildOnErrors", "false", "--force", "false", "app" });
+    defer parsed.deinit(std.testing.allocator);
+    try std.testing.expect(parsed.options.watch);
+    try std.testing.expectEqual(@as(?bool, false), parsed.options.pretty);
+    try std.testing.expect(parsed.options.preserve_watch_output);
+    try std.testing.expect(!parsed.options.stop_build_on_errors);
+    try std.testing.expect(!parsed.options.force);
+    try std.testing.expectEqual(@as(usize, 2), parsed.projects.len);
+    try std.testing.expectEqualStrings("lib", parsed.projects[0]);
+    try std.testing.expectEqualStrings("app", parsed.projects[1]);
+    try std.testing.expectEqual(@as(usize, 0), parsed.diagnostics.len);
 }
 
 /// A project in the `tsc --build` reference graph.
@@ -1678,18 +2543,12 @@ pub fn topoSortProjects(gpa: std.mem.Allocator, nodes: []const ProjectNode) !Bui
             if (st[idx] == .completed) return;
             if (st[idx] == .analyzing) {
                 if (cyc.* == null) {
-                    // Record the path from the earlier occurrence of `idx`
-                    // on the stack through to the current node.
-                    var start: usize = 0;
-                    for (stk.items, 0..) |s, i| {
-                        if (s == idx) {
-                            start = i;
-                            break;
-                        }
-                    }
+                    // Upstream records the active DFS circularityStack from the
+                    // build root down to the node whose reference re-entered an
+                    // analyzing ancestor, without repeating the back-edge target.
                     var names: std.ArrayListUnmanaged([]const u8) = .empty;
-                    for (stk.items[start..]) |s| try names.append(g, ns[s].name);
-                    try names.append(g, ns[idx].name); // close the cycle
+                    errdefer names.deinit(g);
+                    for (stk.items) |s| try names.append(g, ns[s].name);
                     cyc.* = try names.toOwnedSlice(g);
                 }
                 return;
@@ -1721,7 +2580,7 @@ pub fn projectReferenceCycleDiagnostic(gpa: std.mem.Allocator, cycle_names: []co
     defer gpa.free(joined);
     return try std.fmt.allocPrint(
         gpa,
-        "error TS{d}: Project references may not form a circular graph. Cycle detected:\n{s}",
+        "error TS{d}: Project references may not form a circular graph. Cycle detected: {s}",
         .{ code, joined },
     );
 }
@@ -2154,6 +3013,28 @@ test "parseArgs: --pretty and --no-pretty" {
     }
 }
 
+test "parseArgs: --preserveWatchOutput overrides tsconfig" {
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    {
+        const opts = try parseArgs(T.allocator, &.{ "--preserveWatchOutput", "a.ts" });
+        defer T.allocator.free(opts.files);
+        try T.expectEqual(@as(?bool, true), opts.preserve_watch_output);
+        try T.expectEqual(@as(usize, 1), opts.files.len);
+        var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), "{}");
+        applyConfigOverrides(&cfg, opts);
+        try T.expectEqual(@as(?bool, true), cfg.compiler_options.preserve_watch_output);
+    }
+    {
+        const opts = try parseArgs(T.allocator, &.{ "--preserveWatchOutput", "false", "a.ts" });
+        defer T.allocator.free(opts.files);
+        try T.expectEqual(@as(?bool, false), opts.preserve_watch_output);
+        var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), "{\"compilerOptions\":{\"preserveWatchOutput\":true}}");
+        applyConfigOverrides(&cfg, opts);
+        try T.expectEqual(@as(?bool, false), cfg.compiler_options.preserve_watch_output);
+    }
+}
+
 test "parseArgs: --traceResolution toggles resolver tracing" {
     const argv = [_][]const u8{"--traceResolution"};
     const opts = try parseArgs(T.allocator, &argv);
@@ -2304,7 +3185,7 @@ test "parseArgs: --listFiles / --listFilesOnly / --showConfig / --init" {
     const argv = [_][]const u8{ "--listFiles", "--listFilesOnly", "--showConfig", "--init" };
     const opts = try parseArgs(T.allocator, &argv);
     defer T.allocator.free(opts.files);
-    try T.expect(opts.list_files);
+    try T.expectEqual(@as(?bool, true), opts.list_files);
     try T.expect(opts.list_files_only);
     try T.expect(opts.show_config);
     try T.expect(opts.init_config);
@@ -2634,6 +3515,65 @@ test "defaultTsconfigContentsWithDiagnostics includes TS95110 header" {
     try T.expectEqual(@as(?bool, true), cfg.compiler_options.strict);
 }
 
+test "renderInitTsconfig honors CLI compiler option overrides and round-trips through tsconfig" {
+    const argv = [_][]const u8{
+        "--init",
+        "--target",
+        "ES2022",
+        "--module",
+        "ESNext",
+        "--moduleResolution",
+        "Bundler",
+        "--rootDir",
+        "src",
+        "--outDir",
+        "dist",
+        "--lib",
+        "ES2022,DOM",
+        "--types",
+        "node",
+        "--strict",
+        "false",
+        "--sourceMap",
+        "false",
+        "--declaration",
+        "false",
+        "--noUnusedLocals",
+        "--experimentalDecorators",
+        "--emitDecoratorMetadata",
+        "--resolveJsonModule",
+        "--verbatimModuleSyntax",
+        "false",
+    };
+    const opts = try parseArgs(T.allocator, &argv);
+    defer T.allocator.free(opts.files);
+    const text = try renderInitTsconfig(T.allocator, opts);
+    defer T.allocator.free(text);
+
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), text);
+    try T.expect(!cfg.root_not_object);
+    try T.expectEqual(tsconfig_mod.Target.es2022, cfg.compiler_options.target.?);
+    try T.expectEqual(tsconfig_mod.Module.esnext, cfg.compiler_options.module.?);
+    try T.expectEqual(tsconfig_mod.ModuleResolution.bundler, cfg.compiler_options.module_resolution.?);
+    try T.expectEqualStrings("src", cfg.compiler_options.root_dir.?);
+    try T.expectEqualStrings("dist", cfg.compiler_options.out_dir.?);
+    try T.expectEqual(@as(?bool, false), cfg.compiler_options.strict);
+    try T.expectEqual(@as(?bool, false), cfg.compiler_options.source_map);
+    try T.expectEqual(@as(?bool, false), cfg.compiler_options.declaration);
+    try T.expectEqual(@as(?bool, true), cfg.compiler_options.no_unused_locals);
+    try T.expectEqual(@as(?bool, true), cfg.compiler_options.experimental_decorators);
+    try T.expectEqual(@as(?bool, true), cfg.compiler_options.emit_decorator_metadata);
+    try T.expectEqual(@as(?bool, true), cfg.compiler_options.resolve_json_module);
+    try T.expectEqual(@as(?bool, false), cfg.compiler_options.verbatim_module_syntax);
+    try T.expectEqual(@as(usize, 2), cfg.compiler_options.lib.?.len);
+    try T.expectEqualStrings("es2022", cfg.compiler_options.lib.?[0]);
+    try T.expectEqualStrings("dom", cfg.compiler_options.lib.?[1]);
+    try T.expectEqual(@as(usize, 1), cfg.compiler_options.types.?.len);
+    try T.expectEqualStrings("node", cfg.compiler_options.types.?[0]);
+}
+
 test "couldNotWriteFileDiagnostic: TS5033 message text" {
     const msg = try couldNotWriteFileDiagnostic(T.allocator, "dist/a.js", "AccessDenied");
     defer T.allocator.free(msg);
@@ -2765,13 +3705,13 @@ test "parseBuildArgs: TS5073 when builders has no numeric value" {
 test "parseBuildArgs: TS5077 did-you-mean for a near-miss build option" {
     var p = try parseBuildArgs(T.allocator, &.{"--verbos"});
     defer p.deinit(T.allocator);
-    try T.expect(buildDiagHas(p, "error TS5077: Unknown build option 'verbos'. Did you mean 'verbose'?"));
+    try T.expect(buildDiagHas(p, "error TS5077: Unknown build option '--verbos'. Did you mean 'verbose'?"));
 }
 
 test "parseBuildArgs: TS5072 for a wholly-unknown build option" {
     var p = try parseBuildArgs(T.allocator, &.{"--zzzqqq"});
     defer p.deinit(T.allocator);
-    try T.expect(buildDiagHas(p, "error TS5072: Unknown build option 'zzzqqq'."));
+    try T.expect(buildDiagHas(p, "error TS5072: Unknown build option '--zzzqqq'."));
 }
 
 test "parseBuildArgs: TS6370 for clean+force and clean+verbose" {
@@ -2815,28 +3755,63 @@ test "topoSortProjects: diamond graph orders each dep before dependents" {
     try T.expectEqual(@as(usize, 0), r.order[r.order.len - 1]); // a last
 }
 
-test "topoSortProjects: detects a cycle and reports the path" {
-    // a → b → c → a.
-    const nodes = [_]ProjectNode{
-        .{ .name = "a", .deps = &.{1} },
-        .{ .name = "b", .deps = &.{2} },
-        .{ .name = "c", .deps = &.{0} },
-    };
-    var r = try topoSortProjects(T.allocator, &nodes);
-    defer r.deinit(T.allocator);
-    try T.expect(r.cycle != null);
-    const c = r.cycle.?;
-    // Path starts and ends at the same node (a … a).
-    try T.expectEqualStrings(c[0], c[c.len - 1]);
-    try T.expect(c.len >= 4); // a, b, c, a
+test "topoSortProjects: detects cycles and reports the upstream circularity stack" {
+    // Direct 3-cycle: a → b → c → a.
+    {
+        const nodes = [_]ProjectNode{
+            .{ .name = "a", .deps = &.{1} },
+            .{ .name = "b", .deps = &.{2} },
+            .{ .name = "c", .deps = &.{0} },
+        };
+        var r = try topoSortProjects(T.allocator, &nodes);
+        defer r.deinit(T.allocator);
+        try T.expect(r.cycle != null);
+        const c = r.cycle.?;
+        try T.expectEqual(@as(usize, 3), c.len);
+        try T.expectEqualStrings("a", c[0]);
+        try T.expectEqualStrings("b", c[1]);
+        try T.expectEqualStrings("c", c[2]);
+    }
+    // Self-cycle: a → a.
+    {
+        const nodes = [_]ProjectNode{
+            .{ .name = "/repo/tsconfig.json", .deps = &.{0} },
+        };
+        var r = try topoSortProjects(T.allocator, &nodes);
+        defer r.deinit(T.allocator);
+        try T.expect(r.cycle != null);
+        try T.expectEqual(@as(usize, 1), r.cycle.?.len);
+        try T.expectEqualStrings("/repo/tsconfig.json", r.cycle.?[0]);
+    }
+    // Solution root → [spare, app ↔ lib]: stack includes root → app → lib,
+    // and partial post-order still lists spare, lib, app, root.
+    {
+        const nodes = [_]ProjectNode{
+            .{ .name = "/repo/tsconfig.json", .deps = &.{ 1, 2 } },
+            .{ .name = "/repo/spare/tsconfig.json", .deps = &.{} },
+            .{ .name = "/repo/app/tsconfig.json", .deps = &.{3} },
+            .{ .name = "/repo/lib/tsconfig.json", .deps = &.{2} },
+        };
+        var r = try topoSortProjects(T.allocator, &nodes);
+        defer r.deinit(T.allocator);
+        try T.expect(r.cycle != null);
+        try T.expectEqual(@as(usize, 3), r.cycle.?.len);
+        try T.expectEqualStrings("/repo/tsconfig.json", r.cycle.?[0]);
+        try T.expectEqualStrings("/repo/app/tsconfig.json", r.cycle.?[1]);
+        try T.expectEqualStrings("/repo/lib/tsconfig.json", r.cycle.?[2]);
+        try T.expectEqualSlices(usize, &.{ 1, 3, 2, 0 }, r.order);
+    }
 }
 
-test "projectReferenceCycleDiagnostic: TS6202 message joins names with newlines" {
-    const names = [_][]const u8{ "a/tsconfig.json", "b/tsconfig.json", "a/tsconfig.json" };
+test "projectReferenceCycleDiagnostic: TS6202 message and exit code match upstream" {
+    try T.expectEqual(@as(u8, 4), @backingInt(ExitCode.project_reference_cycle));
+    const names = [_][]const u8{ "/repo/tsconfig.json", "/repo/app/tsconfig.json", "/repo/lib/tsconfig.json" };
     const msg = try projectReferenceCycleDiagnostic(T.allocator, &names);
     defer T.allocator.free(msg);
-    try T.expect(std.mem.startsWith(u8, msg, "error TS6202: Project references may not form a circular graph. Cycle detected:\n"));
-    try T.expect(std.mem.indexOf(u8, msg, "a/tsconfig.json\nb/tsconfig.json\na/tsconfig.json") != null);
+    try T.expectEqualStrings(
+        "error TS6202: Project references may not form a circular graph. Cycle detected: /repo/tsconfig.json\n/repo/app/tsconfig.json\n/repo/lib/tsconfig.json",
+        msg,
+    );
 }
 
 test "buildOnlyOptionInNormalMode: detects build-only flags for TS5093" {
@@ -2976,4 +3951,583 @@ test "CLI: library config overrides roll back on every allocation failure" {
         }
     };
     try T.checkAllAllocationFailures(T.allocator, Lifecycle.run, .{});
+}
+
+test "build emit overrides retain false and last occurrence without consuming project roots" {
+    var parsed = try parseBuildArgs(T.allocator, &.{ "lib", "--noEmit", "true", "--noEmit", "false", "--declaration", "false", "--declaration", "--emitDeclarationOnly", "false", "--sourceMap", "true", "--sourceMap", "false", "--declarationMap", "false", "app" });
+    defer parsed.deinit(T.allocator);
+    try T.expectEqual(@as(usize, 0), parsed.diagnostics.len);
+    try T.expectEqual(@as(usize, 2), parsed.projects.len);
+    try T.expectEqualStrings("lib", parsed.projects[0]);
+    try T.expectEqualStrings("app", parsed.projects[1]);
+    try T.expectEqual(@as(?bool, false), parsed.options.compiler_overrides.no_emit);
+    try T.expectEqual(@as(?bool, true), parsed.options.compiler_overrides.declaration);
+    try T.expectEqual(@as(?bool, false), parsed.options.compiler_overrides.emit_declaration_only);
+    try T.expectEqual(@as(?bool, false), parsed.options.compiler_overrides.source_map);
+    try T.expectEqual(@as(?bool, false), parsed.options.compiler_overrides.declaration_map);
+    var dry = try parseBuildArgs(T.allocator, &.{ "-d", "--declaration" });
+    defer dry.deinit(T.allocator);
+    try T.expect(dry.options.dry);
+    try T.expectEqual(@as(?bool, true), dry.options.compiler_overrides.declaration);
+}
+
+test "build emit overrides apply after inherited values while omitted flags preserve configuration" {
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const source = "{\"compilerOptions\":{\"noEmit\":true,\"declaration\":true,\"emitDeclarationOnly\":true,\"sourceMap\":true,\"declarationMap\":true,\"strict\":true}}";
+    var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), source);
+    const overrides: BuildCompilerOverrides = .{ .no_emit = false, .emit_declaration_only = false, .source_map = false, .declaration_map = false };
+    overrides.apply(&cfg);
+    try T.expectEqual(@as(?bool, false), cfg.compiler_options.no_emit);
+    try T.expectEqual(@as(?bool, true), cfg.compiler_options.declaration);
+    try T.expectEqual(@as(?bool, false), cfg.compiler_options.emit_declaration_only);
+    try T.expectEqual(@as(?bool, false), cfg.compiler_options.source_map);
+    try T.expectEqual(@as(?bool, false), cfg.compiler_options.declaration_map);
+    try T.expectEqual(@as(?bool, true), cfg.compiler_options.strict);
+    // Every watch reload starts from current authored configuration.
+    cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), source);
+    overrides.apply(&cfg);
+    try T.expectEqual(@as(?bool, false), cfg.compiler_options.no_emit);
+}
+
+test "noCheck ordinary and build parsing retain false and last occurrence" {
+    const opts = try parseArgs(T.allocator, &.{ "--noCheck", "true", "--noCheck", "false", "index.ts" });
+    defer T.allocator.free(opts.files);
+    try T.expectEqual(@as(?bool, false), opts.no_check);
+    try T.expectEqualStrings("index.ts", opts.files[0]);
+    var built = try parseBuildArgs(T.allocator, &.{ "lib", "--noCheck", "false", "--noCheck", "app" });
+    defer built.deinit(T.allocator);
+    try T.expectEqual(@as(usize, 0), built.diagnostics.len);
+    try T.expectEqual(@as(?bool, true), built.options.compiler_overrides.no_check);
+    try T.expectEqual(@as(usize, 2), built.projects.len);
+    try T.expectEqualStrings("app", built.projects[1]);
+}
+
+test "noCheck CLI overrides inherited true without changing other compiler options" {
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), "{\"compilerOptions\":{\"noCheck\":true,\"strict\":true,\"noEmitOnError\":true}}");
+    applyConfigOverrides(&cfg, .{ .no_check = false });
+    var direct = ts_driver.optionsFromConfig(&cfg);
+    try T.expect(!direct.no_check);
+    applyCompileOptions(&direct, .{ .no_check = true });
+    try T.expect(direct.no_check);
+    (BuildCompilerOverrides{ .no_check = false }).apply(&cfg);
+    try T.expectEqual(@as(?bool, false), cfg.compiler_options.no_check);
+    try T.expectEqual(@as(?bool, true), cfg.compiler_options.strict);
+    try T.expectEqual(@as(?bool, true), cfg.compiler_options.no_emit_on_error);
+}
+
+test "incremental CLI and build flags preserve explicit false, aliases and last occurrence" {
+    const opts = try parseArgs(T.allocator, &.{ "--incremental", "true", "-i", "false", "--tsBuildInfoFile", "cache/state.tsbuildinfo", "index.ts" });
+    defer T.allocator.free(opts.files);
+    try T.expectEqual(@as(?bool, false), opts.incremental);
+    try T.expectEqualStrings("cache/state.tsbuildinfo", opts.ts_buildinfo_file.?);
+    try T.expectEqualStrings("index.ts", opts.files[0]);
+    var built = try parseBuildArgs(T.allocator, &.{ "lib", "--incremental", "false", "-i", "app" });
+    defer built.deinit(T.allocator);
+    try T.expectEqual(@as(usize, 0), built.diagnostics.len);
+    try T.expectEqual(@as(?bool, true), built.options.compiler_overrides.incremental);
+    try T.expectEqual(@as(usize, 2), built.projects.len);
+    try T.expectEqualStrings("app", built.projects[1]);
+    var context: ParseContext = .{};
+    try T.expectError(error.MissingValue, parseArgsCtx(T.allocator, &.{"--tsBuildInfoFile"}, &context));
+    try T.expectEqualStrings("tsBuildInfoFile", context.missing_value_option);
+}
+
+test "incremental overrides change persistence without changing inherited validation policy" {
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), "{\"compilerOptions\":{\"incremental\":true,\"strict\":true,\"noEmitOnError\":true}}");
+    applyConfigOverrides(&cfg, .{ .incremental = false, .ts_buildinfo_file = "state.tsbuildinfo" });
+    try T.expectEqual(@as(?bool, false), cfg.compiler_options.incremental);
+    try T.expectEqualStrings("state.tsbuildinfo", cfg.compiler_options.ts_buildinfo_file.?);
+    (BuildCompilerOverrides{ .incremental = true }).apply(&cfg);
+    try T.expectEqual(@as(?bool, true), cfg.compiler_options.incremental);
+    try T.expectEqual(@as(?bool, true), cfg.compiler_options.strict);
+    try T.expectEqual(@as(?bool, true), cfg.compiler_options.no_emit_on_error);
+}
+
+test "inline source map overrides retain false, last occurrence and inherited precedence" {
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    for ([_]bool{ true, false }) |enabled| {
+        const value: []const u8 = if (enabled) "true" else "false";
+        const opts = try parseArgs(T.allocator, &.{ "--inlineSourceMap", "--inlineSourceMap", value, "index.ts" });
+        defer T.allocator.free(opts.files);
+        try T.expectEqual(@as(?bool, enabled), opts.inline_source_map);
+        try T.expectEqualSlices([]const u8, &.{"index.ts"}, opts.files);
+        var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), "{\"compilerOptions\":{\"inlineSourceMap\":true,\"sourceMap\":false}}");
+        applyConfigOverrides(&cfg, opts);
+        try T.expectEqual(@as(?bool, enabled), cfg.compiler_options.inline_source_map);
+        try T.expectEqual(@as(?bool, false), cfg.compiler_options.source_map);
+        var build = try parseBuildArgs(T.allocator, &.{ "--inlineSourceMap", "false", "--inlineSourceMap", value, "lib", "--watch" });
+        defer build.deinit(T.allocator);
+        try T.expectEqual(@as(usize, 0), build.diagnostics.len);
+        try T.expectEqualSlices([]const u8, &.{"lib"}, build.projects);
+        try T.expect(build.options.watch);
+        build.options.compiler_overrides.apply(&cfg);
+        try T.expectEqual(@as(?bool, enabled), cfg.compiler_options.inline_source_map);
+    }
+    const implicit = try parseArgs(T.allocator, &.{"--inlineSourceMap"});
+    defer T.allocator.free(implicit.files);
+    try T.expectEqual(@as(?bool, true), implicit.inline_source_map);
+}
+
+test "CLI: source map companion overrides preserve borrowed strings, false and empty values" {
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const opts = try parseArgs(T.allocator, &.{ "--INLINESOURCES", "--inlineSources", "false", "-sourceRoot", "../first", "--sourceRoot", "", "--MAPROOT", "https://example.test/maps", "index.ts" });
+    defer T.allocator.free(opts.files);
+    try T.expectEqual(@as(?bool, false), opts.inline_sources);
+    try T.expectEqualStrings("", opts.source_root.?);
+    try T.expectEqualStrings("https://example.test/maps", opts.map_root.?);
+    try T.expectEqualSlices([]const u8, &.{"index.ts"}, opts.files);
+    var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), "{\"compilerOptions\":{\"sourceRoot\":\"base\",\"mapRoot\":\"base\",\"inlineSources\":true}}");
+    applyConfigOverrides(&cfg, opts);
+    try T.expectEqualStrings("base", cfg.compiler_options.source_root.?);
+    try T.expectEqualStrings(opts.map_root.?, cfg.compiler_options.map_root.?);
+    try T.expectEqual(@as(?bool, false), cfg.compiler_options.inline_sources);
+    const literal = try parseArgs(T.allocator, &.{ "--sourceRoot", "--noEmit" });
+    defer T.allocator.free(literal.files);
+    try T.expectEqualStrings("--noEmit", literal.source_root.?);
+    for ([_][]const u8{ "--sourceRoot", "--mapRoot" }) |flag| {
+        var context: ParseContext = .{};
+        try T.expectError(error.MissingValue, parseArgsCtx(T.allocator, &.{flag}, &context));
+        try T.expectEqualStrings(flag[2..], context.missing_value_option);
+    }
+}
+
+test "CLI: source map companion options are rejected in build mode with original spelling" {
+    var parsed = try parseBuildArgs(T.allocator, &.{ "--INLINESOURCES", "true", "--sourceRoot", "src", "--MAPROOT", "maps" });
+    defer parsed.deinit(T.allocator);
+    try T.expectEqual(@as(usize, 3), parsed.diagnostics.len);
+    for (parsed.diagnostics, [_][]const u8{ "INLINESOURCES", "sourceRoot", "MAPROOT" }) |message, name| {
+        const expected = try std.fmt.allocPrint(T.allocator, "error TS5094: Compiler option '--{s}' may not be used with '--build'.", .{name});
+        defer T.allocator.free(expected);
+        try T.expectEqualStrings(expected, message);
+    }
+}
+
+test "CLI: build-mode entry and flags accept case-insensitive and single-dash spellings while rejecting triple-dash" {
+    for ([_][]const u8{ "-b", "-B", "--b", "--B", "-build", "--build", "--BUILD", "--Build" }) |arg| {
+        try T.expect(isBuildModeArg(arg));
+    }
+    for ([_][]const u8{ "---b", "---build", "b", "build", "-v", "--verbose", "@args.rsp" }) |arg| {
+        try T.expect(!isBuildModeArg(arg));
+    }
+    var p = try parseBuildArgs(T.allocator, &.{ "-V", "-F", "--BUILD", "--NOEMIT", "false", "--LISTEMITTEDFILES", "true", "--LISTFILES", "false", "--PRETTY", "false" });
+    defer p.deinit(T.allocator);
+    try T.expectEqual(@as(usize, 0), p.diagnostics.len);
+    try T.expect(p.options.verbose);
+    try T.expect(p.options.force);
+    try T.expectEqual(@as(?bool, false), p.options.compiler_overrides.no_emit);
+    try T.expectEqual(@as(?bool, true), p.options.compiler_overrides.list_emitted_files);
+    try T.expectEqual(@as(?bool, false), p.options.compiler_overrides.list_files);
+    try T.expectEqual(@as(?bool, false), p.options.pretty);
+
+    var bad = try parseBuildArgs(T.allocator, &.{ "---verbose", "--STRICT", "-p", "--verbose=true" });
+    defer bad.deinit(T.allocator);
+    try T.expectEqual(@as(usize, 4), bad.diagnostics.len);
+    try T.expectEqualStrings("error TS5072: Unknown build option '---verbose'.", bad.diagnostics[0]);
+    try T.expectEqualStrings("error TS5094: Compiler option '--STRICT' may not be used with '--build'.", bad.diagnostics[1]);
+    try T.expectEqualStrings("error TS5072: Unknown build option '-p'.", bad.diagnostics[2]);
+    try T.expectEqualStrings("error TS5072: Unknown build option '--verbose=true'.", bad.diagnostics[3]);
+}
+
+test "CLI: strictness sub-flags, rootDir, removeComments, and listEmittedFiles reach config and compile options" {
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const opts = try parseArgs(T.allocator, &.{
+        "--strict",                   "false",
+        "--noImplicitAny",            "true",
+        "--strictNullChecks",         "false",
+        "--noUnusedLocals",           "--noFallthroughCasesInSwitch",
+        "--allowUnreachableCode",     "false",
+        "--allowUnusedLabels",        "false",
+        "--noUncheckedIndexedAccess", "--erasableSyntaxOnly",
+        "--removeComments",           "--listEmittedFiles",
+        "--rootDir",                  "src",
+        "src/index.ts",
+    });
+    defer T.allocator.free(opts.files);
+    try T.expectEqual(@as(?bool, false), opts.strict);
+    try T.expectEqual(@as(?bool, true), opts.no_implicit_any);
+    try T.expectEqual(@as(?bool, false), opts.strict_null_checks);
+    try T.expectEqual(@as(?bool, true), opts.no_unused_locals);
+    try T.expectEqual(@as(?bool, true), opts.no_fallthrough_cases_in_switch);
+    try T.expectEqual(@as(?bool, false), opts.allow_unreachable_code);
+    try T.expectEqual(@as(?bool, false), opts.allow_unused_labels);
+    try T.expectEqual(@as(?bool, true), opts.no_unchecked_indexed_access);
+    try T.expectEqual(@as(?bool, true), opts.erasable_syntax_only);
+    try T.expectEqual(@as(?bool, true), opts.remove_comments);
+    try T.expectEqual(@as(?bool, true), opts.list_emitted_files);
+    try T.expectEqualStrings("src", opts.root_dir.?);
+
+    var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), "{\"compilerOptions\":{\"strict\":true,\"listEmittedFiles\":false}}");
+    applyConfigOverrides(&cfg, opts);
+    try T.expectEqual(@as(?bool, false), cfg.compiler_options.strict);
+    try T.expectEqual(@as(?bool, true), cfg.compiler_options.no_implicit_any);
+    try T.expectEqual(@as(?bool, false), cfg.compiler_options.strict_null_checks);
+    try T.expectEqual(@as(?bool, true), cfg.compiler_options.no_unused_locals);
+    try T.expectEqual(@as(?bool, false), cfg.compiler_options.allow_unreachable_code);
+    try T.expectEqual(@as(?bool, false), cfg.compiler_options.allow_unused_labels);
+    try T.expectEqual(@as(?bool, true), cfg.compiler_options.erasable_syntax_only);
+    try T.expectEqual(@as(?bool, true), cfg.compiler_options.remove_comments);
+    try T.expectEqual(@as(?bool, true), cfg.compiler_options.list_emitted_files);
+    try T.expectEqualStrings("src", cfg.compiler_options.root_dir.?);
+
+    var direct: ts_driver.CompileOptions = .{};
+    applyCompileOptions(&direct, opts);
+    try T.expectEqual(@as(?bool, true), direct.strict_overrides.no_implicit_any);
+    try T.expectEqual(@as(?bool, false), direct.strict_overrides.strict_null_checks);
+    try T.expectEqual(@as(?bool, true), direct.strict_overrides.no_unused_locals);
+    try T.expectEqual(@as(?bool, false), direct.strict_overrides.allow_unreachable_code);
+    try T.expectEqual(@as(?bool, false), direct.strict_overrides.allow_unused_labels);
+    try T.expectEqual(@as(?bool, true), direct.strict_overrides.erasable_syntax_only);
+    try T.expect(direct.emit.remove_comments);
+}
+
+test "CLI: parseArgsCtx collects TS5023, TS5093, and TS6369 in argument order" {
+    var diags: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (diags.items) |d| T.allocator.free(d);
+        diags.deinit(T.allocator);
+    }
+    var ctx: ParseContext = .{ .cli_diagnostics = &diags };
+    const opts = try parseArgsCtx(T.allocator, &.{ "-b", "--VERBOSE", "---strict", "--totallyUnknown", "--BUILD", "index.ts" }, &ctx);
+    defer T.allocator.free(opts.files);
+    try T.expectEqualSlices([]const u8, &.{"index.ts"}, opts.files);
+    try T.expectEqual(@as(usize, 5), diags.items.len);
+    try T.expectEqualStrings("error TS5023: Unknown compiler option '-b'.", diags.items[0]);
+    try T.expectEqualStrings("error TS5093: Compiler option '--VERBOSE' may only be used with '--build'.", diags.items[1]);
+    try T.expectEqualStrings("error TS5023: Unknown compiler option '---strict'.", diags.items[2]);
+    try T.expectEqualStrings("error TS5023: Unknown compiler option '--totallyUnknown'.", diags.items[3]);
+    try T.expectEqualStrings("error TS6369: Option '--build' must be the first command line argument.", diags.items[4]);
+}
+
+test "CLI: --newLine parses case-insensitively and overrides config and emit newline" {
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+
+    const opts = try parseArgs(T.allocator, &.{ "--newLine", "CRLF", "index.ts" });
+    defer T.allocator.free(opts.files);
+    try T.expectEqualStrings("CRLF", opts.new_line.?);
+
+    var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), "{\"compilerOptions\":{\"newLine\":\"lf\"}}");
+    applyConfigOverrides(&cfg, opts);
+    try T.expectEqual(@as(?tsconfig_mod.NewLine, .crlf), cfg.compiler_options.new_line);
+
+    var compile_opts: ts_driver.CompileOptions = .{};
+    applyCompileOptions(&compile_opts, opts);
+    try T.expectEqualStrings("\r\n", compile_opts.emit.newline);
+}
+
+test "CLI: --emitBOM and --stripInternal parse and override tsconfig" {
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+
+    const opts = try parseArgs(T.allocator, &.{ "--emitBOM", "--stripInternal", "true", "index.ts" });
+    defer T.allocator.free(opts.files);
+    try T.expectEqual(@as(?bool, true), opts.emit_bom);
+    try T.expectEqual(@as(?bool, true), opts.strip_internal);
+
+    var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), "{\"compilerOptions\":{\"emitBOM\":false,\"stripInternal\":false}}");
+    applyConfigOverrides(&cfg, opts);
+    try T.expectEqual(@as(?bool, true), cfg.compiler_options.emit_bom);
+    try T.expectEqual(@as(?bool, true), cfg.compiler_options.strip_internal);
+}
+
+test "CLI: --listFiles false and --listEmittedFiles false override tsconfig true" {
+    const argv = [_][]const u8{ "--listFiles", "false", "--listEmittedFiles", "false" };
+    const opts = try parseArgs(T.allocator, &argv);
+    defer T.allocator.free(opts.files);
+    try T.expectEqual(@as(?bool, false), opts.list_files);
+    try T.expectEqual(@as(?bool, false), opts.list_emitted_files);
+
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), "{\"compilerOptions\":{\"listFiles\":true,\"listEmittedFiles\":true}}");
+    applyConfigOverrides(&cfg, opts);
+    try T.expectEqual(@as(?bool, false), cfg.compiler_options.list_files);
+    try T.expectEqual(@as(?bool, false), cfg.compiler_options.list_emitted_files);
+}
+
+test "CLI: --explainFiles false overrides tsconfig and -b --explainFiles populates BuildCompilerOverrides" {
+    const argv = [_][]const u8{ "--explainFiles", "false" };
+    const opts = try parseArgs(T.allocator, &argv);
+    defer T.allocator.free(opts.files);
+    try T.expectEqual(@as(?bool, false), opts.explain_files);
+
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), "{\"compilerOptions\":{\"explainFiles\":true}}");
+    applyConfigOverrides(&cfg, opts);
+    try T.expectEqual(@as(?bool, false), cfg.compiler_options.explain_files);
+
+    const b_argv = [_][]const u8{ "-b", "--explainFiles" };
+    var parsed = try parseBuildArgs(T.allocator, &b_argv);
+    defer parsed.deinit(T.allocator);
+    try T.expectEqual(@as(?bool, true), parsed.options.compiler_overrides.explain_files);
+}
+
+test "CLI: --rewriteRelativeImportExtensions and --noEmitHelpers override config and compile options" {
+    const argv = [_][]const u8{ "--rewriteRelativeImportExtensions", "false", "--noEmitHelpers", "true" };
+    const opts = try parseArgs(T.allocator, &argv);
+    defer T.allocator.free(opts.files);
+    try T.expectEqual(@as(?bool, false), opts.rewrite_relative_import_extensions);
+    try T.expectEqual(@as(?bool, true), opts.no_emit_helpers);
+
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), "{\"compilerOptions\":{\"rewriteRelativeImportExtensions\":true,\"noEmitHelpers\":false}}");
+    applyConfigOverrides(&cfg, opts);
+    try T.expectEqual(@as(?bool, false), cfg.compiler_options.rewrite_relative_import_extensions);
+    try T.expectEqual(@as(?bool, true), cfg.compiler_options.no_emit_helpers);
+
+    var compile_opts = ts_driver.optionsFromConfig(&cfg);
+    applyCompileOptions(&compile_opts, opts);
+    try T.expect(!compile_opts.rewrite_relative_import_extensions);
+    try T.expect(!compile_opts.emit.rewrite_relative_import_extensions);
+    try T.expect(compile_opts.emit.no_emit_helpers);
+}
+
+test "CLI: -b --traceResolution populates BuildCompilerOverrides without marking emit overrides" {
+    const argv = [_][]const u8{ "-b", "--traceResolution" };
+    var parsed = try parseBuildArgs(T.allocator, &argv);
+    defer parsed.deinit(T.allocator);
+    try T.expectEqual(@as(?bool, true), parsed.options.compiler_overrides.trace_resolution);
+    try T.expect(!parsed.options.compiler_overrides.any());
+
+    const argv_false = [_][]const u8{ "-b", "--traceResolution", "false" };
+    var parsed_false = try parseBuildArgs(T.allocator, &argv_false);
+    defer parsed_false.deinit(T.allocator);
+    try T.expectEqual(@as(?bool, false), parsed_false.options.compiler_overrides.trace_resolution);
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), "{\"compilerOptions\":{\"traceResolution\":true}}");
+    parsed_false.options.compiler_overrides.apply(&cfg);
+    try T.expectEqual(@as(?bool, false), cfg.compiler_options.trace_resolution);
+}
+
+test "CLI: --diagnostics and --extendedDiagnostics parse, override config, and stay non-emit in -b" {
+    const argv = [_][]const u8{ "--diagnostics", "--extendedDiagnostics", "false" };
+    const opts = try parseArgs(T.allocator, &argv);
+    defer T.allocator.free(opts.files);
+    try T.expectEqual(@as(?bool, true), opts.diagnostics);
+    try T.expectEqual(@as(?bool, false), opts.extended_diagnostics);
+
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), "{\"compilerOptions\":{\"diagnostics\":false,\"extendedDiagnostics\":true}}");
+    applyConfigOverrides(&cfg, opts);
+    try T.expectEqual(@as(?bool, true), cfg.compiler_options.diagnostics);
+    try T.expectEqual(@as(?bool, false), cfg.compiler_options.extended_diagnostics);
+
+    const b_argv = [_][]const u8{ "--diagnostics", "false", "--extendedDiagnostics" };
+    var parsed = try parseBuildArgs(T.allocator, &b_argv);
+    defer parsed.deinit(T.allocator);
+    try T.expectEqual(@as(usize, 0), parsed.diagnostics.len);
+    try T.expectEqual(@as(?bool, false), parsed.options.compiler_overrides.diagnostics);
+    try T.expectEqual(@as(?bool, true), parsed.options.compiler_overrides.extended_diagnostics);
+    try T.expect(!parsed.options.compiler_overrides.any());
+    parsed.options.compiler_overrides.apply(&cfg);
+    try T.expectEqual(@as(?bool, false), cfg.compiler_options.diagnostics);
+    try T.expectEqual(@as(?bool, true), cfg.compiler_options.extended_diagnostics);
+}
+
+test "CLI: --generateTrace parses in ordinary and -b modes and overrides tsconfig" {
+    const argv = [_][]const u8{ "-GENERATETRACE", "out/trace" };
+    const opts = try parseArgs(T.allocator, &argv);
+    defer T.allocator.free(opts.files);
+    try T.expectEqualStrings("out/trace", opts.generate_trace.?);
+
+    const eq_argv = [_][]const u8{"--generateTrace=eq/trace"};
+    const eq_opts = try parseArgs(T.allocator, &eq_argv);
+    defer T.allocator.free(eq_opts.files);
+    try T.expectEqualStrings("eq/trace", eq_opts.generate_trace.?);
+
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), "{\"compilerOptions\":{\"generateTrace\":\"cfg/trace\"}}");
+    try T.expectEqualStrings("cfg/trace", cfg.compiler_options.generate_trace.?);
+    applyConfigOverrides(&cfg, opts);
+    try T.expectEqualStrings("out/trace", cfg.compiler_options.generate_trace.?);
+
+    const b_argv = [_][]const u8{ "--generateTrace", "build/trace" };
+    var parsed = try parseBuildArgs(T.allocator, &b_argv);
+    defer parsed.deinit(T.allocator);
+    try T.expectEqual(@as(usize, 0), parsed.diagnostics.len);
+    try T.expectEqualStrings("build/trace", parsed.options.generate_trace.?);
+
+    const b_missing = [_][]const u8{"--generateTrace"};
+    var missing = try parseBuildArgs(T.allocator, &b_missing);
+    defer missing.deinit(T.allocator);
+    try T.expectEqual(@as(usize, 1), missing.diagnostics.len);
+    try T.expect(std.mem.indexOf(u8, missing.diagnostics[0], "TS5073") != null);
+}
+
+test "CLI: moduleSuffixes, customConditions, resolvePackageJsonExports/Imports parse and override tsconfig" {
+    const argv = [_][]const u8{
+        "--moduleSuffixes",
+        ".ios,",
+        "--customConditions=my-cond,extra",
+        "--resolvePackageJsonExports",
+        "false",
+        "-RESOLVEPACKAGEJSONIMPORTS",
+        "false",
+    };
+    const opts = try parseArgs(T.allocator, &argv);
+    defer T.allocator.free(opts.files);
+    try T.expectEqualStrings(".ios,", opts.module_suffixes.?);
+    try T.expectEqualStrings("my-cond,extra", opts.custom_conditions.?);
+    try T.expectEqual(@as(?bool, false), opts.resolve_package_json_exports);
+    try T.expectEqual(@as(?bool, false), opts.resolve_package_json_imports);
+
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    var cfg = try tsconfig_mod.parseString(
+        T.allocator,
+        arena.allocator(),
+        "{\"compilerOptions\":{\"moduleSuffixes\":[\".web\"],\"customConditions\":[\"old\"],\"resolvePackageJsonExports\":true,\"resolvePackageJsonImports\":true}}",
+    );
+    applyConfigOverrides(&cfg, opts);
+    try applyConfigListOverrides(arena.allocator(), &cfg, opts);
+
+    try T.expectEqual(@as(?bool, false), cfg.compiler_options.resolve_package_json_exports);
+    try T.expectEqual(@as(?bool, false), cfg.compiler_options.resolve_package_json_imports);
+    const suffixes = cfg.compiler_options.module_suffixes.?;
+    try T.expectEqual(@as(usize, 2), suffixes.len);
+    try T.expectEqualStrings(".ios", suffixes[0]);
+    try T.expectEqualStrings("", suffixes[1]);
+    const conds = cfg.compiler_options.custom_conditions.?;
+    try T.expectEqual(@as(usize, 2), conds.len);
+    try T.expectEqualStrings("my-cond", conds[0]);
+    try T.expectEqualStrings("extra", conds[1]);
+}
+
+test "CLI: allowArbitraryExtensions, noUncheckedSideEffectImports, and preserveSymlinks parse and override" {
+    const argv = [_][]const u8{
+        "--allowArbitraryExtensions",
+        "--noUncheckedSideEffectImports",
+        "false",
+        "-PRESERVESYMLINKS",
+    };
+    const opts = try parseArgs(T.allocator, &argv);
+    defer T.allocator.free(opts.files);
+    try T.expectEqual(@as(?bool, true), opts.allow_arbitrary_extensions);
+    try T.expectEqual(@as(?bool, false), opts.no_unchecked_side_effect_imports);
+    try T.expectEqual(@as(?bool, true), opts.preserve_symlinks);
+
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), "{}");
+    applyConfigOverrides(&cfg, opts);
+    try T.expectEqual(@as(?bool, true), cfg.compiler_options.allow_arbitrary_extensions);
+    try T.expectEqual(@as(?bool, false), cfg.compiler_options.no_unchecked_side_effect_imports);
+    try T.expectEqual(@as(?bool, true), cfg.compiler_options.preserve_symlinks);
+
+    var compile_opts = ts_driver.optionsFromConfig(&cfg);
+    applyCompileOptions(&compile_opts, opts);
+    try T.expectEqual(@as(?bool, true), compile_opts.strict_overrides.allow_arbitrary_extensions);
+    try T.expectEqual(@as(?bool, false), compile_opts.strict_overrides.no_unchecked_side_effect_imports);
+}
+
+test "CLI: --moduleDetection validates enum values and overrides config and compile options" {
+    const good_argv = [_][]const u8{ "--moduleDetection", "FORCE" };
+    const opts = try parseArgs(T.allocator, &good_argv);
+    defer T.allocator.free(opts.files);
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), "{\"compilerOptions\":{\"moduleDetection\":\"legacy\"}}");
+    applyConfigOverrides(&cfg, opts);
+    try T.expectEqualStrings("force", cfg.compiler_options.module_detection.?);
+    var compile_opts = ts_driver.optionsFromConfig(&cfg);
+    applyCompileOptions(&compile_opts, opts);
+    try T.expectEqualStrings("force", compile_opts.module_detection.?);
+
+    var ctx: ParseContext = .{};
+    const bad_argv = [_][]const u8{ "--moduleDetection", "bogus" };
+    try T.expectError(error.InvalidEnumOption, parseArgsCtx(T.allocator, &bad_argv, &ctx));
+    try T.expectEqualStrings("moduleDetection", ctx.enum_option);
+    try T.expectEqualStrings("'auto', 'legacy', 'force'", ctx.enum_allowed_values);
+}
+
+test "CLI: --forceConsistentCasingInFileNames overrides config and compile options" {
+    const argv = [_][]const u8{ "--forceConsistentCasingInFileNames", "false" };
+    const opts = try parseArgs(T.allocator, &argv);
+    defer T.allocator.free(opts.files);
+    try T.expectEqual(@as(?bool, false), opts.force_consistent_casing_in_file_names);
+
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    var cfg = try tsconfig_mod.parseString(
+        T.allocator,
+        arena.allocator(),
+        "{\"compilerOptions\":{\"forceConsistentCasingInFileNames\":true}}",
+    );
+    applyConfigOverrides(&cfg, opts);
+    try T.expectEqual(@as(?bool, false), cfg.compiler_options.force_consistent_casing_in_file_names);
+
+    var compile_opts = ts_driver.optionsFromConfig(&cfg);
+    applyCompileOptions(&compile_opts, opts);
+    try T.expect(!compile_opts.force_consistent_casing_in_file_names);
+}
+
+test "CLI: --typeRoots and --types parse and override config list options" {
+    const argv = [_][]const u8{ "--typeRoots", "./types-a,./types-b", "--types", "a,b" };
+    const opts = try parseArgs(T.allocator, &argv);
+    defer T.allocator.free(opts.files);
+    try T.expectEqualStrings("./types-a,./types-b", opts.type_roots.?);
+    try T.expectEqualStrings("a,b", opts.types.?);
+
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), "{}");
+    try applyConfigListOverrides(arena.allocator(), &cfg, opts);
+    try T.expectEqual(@as(usize, 2), cfg.compiler_options.type_roots.?.len);
+    try T.expectEqualStrings("./types-a", cfg.compiler_options.type_roots.?[0]);
+    try T.expectEqualStrings("./types-b", cfg.compiler_options.type_roots.?[1]);
+    try T.expectEqual(@as(usize, 2), cfg.compiler_options.types.?.len);
+    try T.expectEqualStrings("a", cfg.compiler_options.types.?[0]);
+    try T.expectEqualStrings("b", cfg.compiler_options.types.?[1]);
+
+    // Empty --types overrides tsconfig types with an empty list.
+    const empty_argv = [_][]const u8{ "--types", "" };
+    const empty_opts = try parseArgs(T.allocator, &empty_argv);
+    defer T.allocator.free(empty_opts.files);
+    try applyConfigListOverrides(arena.allocator(), &cfg, empty_opts);
+    try T.expectEqual(@as(usize, 0), cfg.compiler_options.types.?.len);
+}
+
+test "CLI: --lib overrides config compilerOptions.lib" {
+    const argv = [_][]const u8{ "--lib", "es2020,dom" };
+    const opts = try parseArgs(T.allocator, &argv);
+    defer T.allocator.free(opts.files);
+    try T.expectEqualStrings("es2020,dom", opts.lib.?);
+
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), "{}");
+    try applyConfigListOverrides(arena.allocator(), &cfg, opts);
+    try T.expectEqual(@as(usize, 2), cfg.compiler_options.lib.?.len);
+    try T.expectEqualStrings("es2020", cfg.compiler_options.lib.?[0]);
+    try T.expectEqualStrings("dom", cfg.compiler_options.lib.?[1]);
+}
+
+test "CLI: --outFile parses and propagates into config compilerOptions.out_file" {
+    const argv = [_][]const u8{ "--outFile", "dist/bundle.js", "--downlevelIteration", "--baseUrl", "." };
+    const opts = try parseArgs(T.allocator, &argv);
+    defer T.allocator.free(opts.files);
+    try T.expectEqualStrings("dist/bundle.js", opts.out_file.?);
+    try T.expectEqual(@as(?bool, true), opts.down_level_iteration);
+    try T.expectEqualStrings(".", opts.base_url.?);
+
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), "{}");
+    applyConfigOverrides(&cfg, opts);
+    try T.expectEqualStrings("dist/bundle.js", cfg.compiler_options.out_file.?);
+    try T.expectEqual(@as(?bool, true), cfg.compiler_options.down_level_iteration);
+    try T.expectEqualStrings(".", cfg.compiler_options.base_url.?);
 }
