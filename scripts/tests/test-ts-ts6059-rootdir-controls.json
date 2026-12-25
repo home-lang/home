@@ -1,0 +1,444 @@
+{
+  "matrix": {
+    "import/single-import-outside-rootdir#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/app.ts(1,19): error TS6059: File '<ROOT>/shared/util.ts' is not under 'rootDir' '<ROOT>/src'. 'rootDir' is expected to contain all source files."
+      ],
+      "native_diags": [
+        "src/app.ts(1,19): error TS6059: File '<ROOT>/shared/util.ts' is not under 'rootDir' '<ROOT>/src'. 'rootDir' is expected to contain all source files."
+      ],
+      "classic_pretty": null,
+      "native_pretty": null,
+      "classic_emitted": {
+        "dist/app.js": "import { u } from \"../shared/util\";\nexport const x = u;\n"
+      },
+      "native_emitted": {
+        "dist/app.js": "import { u } from \"../shared/util\";\nexport const x = u;\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "import/multi-import-and-transitive#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "shared/mid.ts(1,22): error TS6059: File '<ROOT>/shared/leaf.ts' is not under 'rootDir' '<ROOT>/src'. 'rootDir' is expected to contain all source files.",
+        "src/a.ts(1,21): error TS6059: File '<ROOT>/shared/mid.ts' is not under 'rootDir' '<ROOT>/src'. 'rootDir' is expected to contain all source files.",
+        "  The file is in the program because:",
+        "    Imported via \"../shared/mid\" from file '<ROOT>/src/a.ts'",
+        "    Imported via \"../shared/mid\" from file '<ROOT>/src/b.ts'"
+      ],
+      "native_diags": [
+        "shared/mid.ts(1,22): error TS6059: File '<ROOT>/shared/leaf.ts' is not under 'rootDir' '<ROOT>/src'. 'rootDir' is expected to contain all source files.",
+        "src/a.ts(1,21): error TS6059: File '<ROOT>/shared/mid.ts' is not under 'rootDir' '<ROOT>/src'. 'rootDir' is expected to contain all source files.",
+        "  The file is in the program because:",
+        "    Imported via \"../shared/mid\" from file '<ROOT>/src/a.ts'",
+        "    Imported via \"../shared/mid\" from file '<ROOT>/src/b.ts'"
+      ],
+      "classic_pretty": null,
+      "native_pretty": null,
+      "classic_emitted": {
+        "dist/a.js": "import { mid } from \"../shared/mid\";\nexport const a = mid;\n",
+        "dist/b.js": "import { mid } from \"../shared/mid\";\nexport const b = mid;\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "import { mid } from \"../shared/mid\";\nexport const a = mid;\n",
+        "dist/b.js": "import { mid } from \"../shared/mid\";\nexport const b = mid;\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "import/triple-slash-reference-path#0": {
+      "classic_exit": 2,
+      "native_exit": 1,
+      "classic_diags": [
+        "src/app.ts(1,22): error TS6059: File '<ROOT>/shared/ref.ts' is not under 'rootDir' '<ROOT>/src'. 'rootDir' is expected to contain all source files."
+      ],
+      "native_diags": [
+        "src/app.ts(1,22): error TS6059: File '<ROOT>/shared/ref.ts' is not under 'rootDir' '<ROOT>/src'. 'rootDir' is expected to contain all source files."
+      ],
+      "classic_pretty": null,
+      "native_pretty": null,
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "import/paths-alias-outside-rootdir#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/app.ts(1,19): error TS6059: File '<ROOT>/shared/util.ts' is not under 'rootDir' '<ROOT>/src'. 'rootDir' is expected to contain all source files."
+      ],
+      "native_diags": [
+        "src/app.ts(1,19): error TS6059: File '<ROOT>/shared/util.ts' is not under 'rootDir' '<ROOT>/src'. 'rootDir' is expected to contain all source files."
+      ],
+      "classic_pretty": null,
+      "native_pretty": null,
+      "classic_emitted": {
+        "dist/app.js": "import { u } from \"@shared/util\";\nexport const a = u;\n"
+      },
+      "native_emitted": {
+        "dist/app.js": "import { u } from \"@shared/util\";\nexport const a = u;\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "root/include-pattern-outside-rootdir#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "error TS6059: File '<ROOT>/extra/outside.ts' is not under 'rootDir' '<ROOT>/src'. 'rootDir' is expected to contain all source files.",
+        "  The file is in the program because:",
+        "    Matched by include pattern 'extra/**/*' in '<ROOT>/tsconfig.json'"
+      ],
+      "native_diags": [
+        "error TS6059: File '<ROOT>/extra/outside.ts' is not under 'rootDir' '<ROOT>/src'. 'rootDir' is expected to contain all source files.",
+        "  The file is in the program because:",
+        "    Matched by include pattern 'extra/**/*' in '<ROOT>/tsconfig.json'"
+      ],
+      "classic_pretty": null,
+      "native_pretty": null,
+      "classic_emitted": {
+        "dist/app.js": "export const a = 2;\n"
+      },
+      "native_emitted": {
+        "dist/app.js": "export const a = 2;\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "root/default-include-outside-rootdir#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "error TS6059: File '<ROOT>/extra/outside.ts' is not under 'rootDir' '<ROOT>/src'. 'rootDir' is expected to contain all source files.",
+        "  The file is in the program because:",
+        "    Matched by default include pattern '**/*'"
+      ],
+      "native_diags": [
+        "error TS6059: File '<ROOT>/extra/outside.ts' is not under 'rootDir' '<ROOT>/src'. 'rootDir' is expected to contain all source files.",
+        "  The file is in the program because:",
+        "    Matched by default include pattern '**/*'"
+      ],
+      "classic_pretty": null,
+      "native_pretty": null,
+      "classic_emitted": {
+        "dist/app.js": "export const a = 2;\n"
+      },
+      "native_emitted": {
+        "dist/app.js": "export const a = 2;\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "root/files-list-p-subdir#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "error TS6059: File '<ROOT>/shared/util.ts' is not under 'rootDir' '<ROOT>/sub/src'. 'rootDir' is expected to contain all source files.",
+        "  The file is in the program because:",
+        "    Part of 'files' list in tsconfig.json"
+      ],
+      "native_diags": [
+        "error TS6059: File '<ROOT>/shared/util.ts' is not under 'rootDir' '<ROOT>/sub/src'. 'rootDir' is expected to contain all source files.",
+        "  The file is in the program because:",
+        "    Part of 'files' list in tsconfig.json"
+      ],
+      "classic_pretty": null,
+      "native_pretty": null,
+      "classic_emitted": {
+        "sub/dist/app.js": "export const a = 2;\n"
+      },
+      "native_emitted": {
+        "sub/dist/app.js": "export const a = 2;\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "root/files-and-import-combined#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/app.ts(1,19): error TS6059: File '<ROOT>/shared/util.ts' is not under 'rootDir' '<ROOT>/src'. 'rootDir' is expected to contain all source files.",
+        "  The file is in the program because:",
+        "    Part of 'files' list in tsconfig.json",
+        "    Imported via \"../shared/util\" from file '<ROOT>/src/app.ts'"
+      ],
+      "native_diags": [
+        "src/app.ts(1,19): error TS6059: File '<ROOT>/shared/util.ts' is not under 'rootDir' '<ROOT>/src'. 'rootDir' is expected to contain all source files.",
+        "  The file is in the program because:",
+        "    Part of 'files' list in tsconfig.json",
+        "    Imported via \"../shared/util\" from file '<ROOT>/src/app.ts'"
+      ],
+      "classic_pretty": null,
+      "native_pretty": null,
+      "classic_emitted": {
+        "dist/app.js": "import { u } from \"../shared/util\";\nexport const a = u;\n"
+      },
+      "native_emitted": {
+        "dist/app.js": "import { u } from \"../shared/util\";\nexport const a = u;\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "cli/rootdir-positional-files#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "error TS6059: File 'extra/outside.ts' is not under 'rootDir' '<ROOT>/src'. 'rootDir' is expected to contain all source files.",
+        "  The file is in the program because:",
+        "    Root file specified for compilation"
+      ],
+      "native_diags": [
+        "error TS6059: File '<ROOT>/extra/outside.ts' is not under 'rootDir' '<ROOT>/src'. 'rootDir' is expected to contain all source files.",
+        "  The file is in the program because:",
+        "    Root file specified for compilation"
+      ],
+      "classic_pretty": null,
+      "native_pretty": null,
+      "classic_emitted": {
+        "dist/app.js": "\"use strict\";\nObject.defineProperty(exports, \"__esModule\", { value: true });\nexports.a = void 0;\nexports.a = 2;\n"
+      },
+      "native_emitted": {
+        "dist/app.js": "export const a = 2;\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "pretty/anchored-single-and-multi-import#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_pretty": "\u001b[96msrc/a.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m19\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS6059: \u001b[0mFile '<ROOT>/shared/util.ts' is not under 'rootDir' '<ROOT>/src'. 'rootDir' is expected to contain all source files.\n\n\u001b[7m1\u001b[0m import { u } from \"../shared/util\";\n\u001b[7m \u001b[0m \u001b[91m                  ~~~~~~~~~~~~~~~~\u001b[0m\n\n\nFound 1 error in src/a.ts\u001b[90m:1\u001b[0m",
+      "native_pretty": "\u001b[96msrc/a.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m19\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS6059: \u001b[0mFile '<ROOT>/shared/util.ts' is not under 'rootDir' '<ROOT>/src'. 'rootDir' is expected to contain all source files.\n\n\u001b[7m1\u001b[0m import { u } from \"../shared/util\";\n\u001b[7m \u001b[0m \u001b[91m                  ~~~~~~~~~~~~~~~~\u001b[0m\n\n\nFound 1 error in src/a.ts\u001b[90m:1\u001b[0m",
+      "classic_emitted": {
+        "dist/a.js": "import { u } from \"../shared/util\";\nexport const a = u;\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "import { u } from \"../shared/util\";\nexport const a = u;\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "pretty/anchored-single-and-multi-import#1": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_pretty": "\u001b[96msrc/a.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m19\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS6059: \u001b[0mFile '<ROOT>/shared/util.ts' is not under 'rootDir' '<ROOT>/src'. 'rootDir' is expected to contain all source files.\n  The file is in the program because:\n    Imported via \"../shared/util\" from file '<ROOT>/src/a.ts'\n    Imported via \"../shared/util\" from file '<ROOT>/src/b.ts'\n\n\u001b[7m1\u001b[0m import { u } from \"../shared/util\";\n\u001b[7m \u001b[0m \u001b[91m                  ~~~~~~~~~~~~~~~~\u001b[0m\n\n  \u001b[96msrc/b.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m19\u001b[0m\n    \u001b[7m1\u001b[0m import { u } from \"../shared/util\";\n    \u001b[7m \u001b[0m \u001b[96m                  ~~~~~~~~~~~~~~~~\u001b[0m\n    File is included via import here.\n\n\nFound 1 error in src/a.ts\u001b[90m:1\u001b[0m",
+      "native_pretty": "\u001b[96msrc/a.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m19\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS6059: \u001b[0mFile '<ROOT>/shared/util.ts' is not under 'rootDir' '<ROOT>/src'. 'rootDir' is expected to contain all source files.\n  The file is in the program because:\n    Imported via \"../shared/util\" from file '<ROOT>/src/a.ts'\n    Imported via \"../shared/util\" from file '<ROOT>/src/b.ts'\n\n\u001b[7m1\u001b[0m import { u } from \"../shared/util\";\n\u001b[7m \u001b[0m \u001b[91m                  ~~~~~~~~~~~~~~~~\u001b[0m\n\n  \u001b[96msrc/b.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m19\u001b[0m - File is included via import here.\n    \u001b[7m1\u001b[0m import { u } from \"../shared/util\";\n    \u001b[7m \u001b[0m \u001b[96m                  ~~~~~~~~~~~~~~~~\u001b[0m\n\n\nFound 1 error in src/a.ts\u001b[90m:1\u001b[0m",
+      "classic_emitted": {
+        "dist/a.js": "import { u } from \"../shared/util\";\nexport const a = u;\n",
+        "dist/b.js": "import { u } from \"../shared/util\";\nexport const b = u;\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "import { u } from \"../shared/util\";\nexport const a = u;\n",
+        "dist/b.js": "import { u } from \"../shared/util\";\nexport const b = u;\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "composite/multi-import-ts6059-and-ts6307#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/a.ts(1,19): error TS6059: File '<ROOT>/shared/util.ts' is not under 'rootDir' '<ROOT>/src'. 'rootDir' is expected to contain all source files.",
+        "  The file is in the program because:",
+        "    Imported via \"../shared/util\" from file '<ROOT>/src/a.ts'",
+        "    Imported via \"../shared/util\" from file '<ROOT>/src/b.ts'",
+        "src/a.ts(1,19): error TS6307: File '<ROOT>/shared/util.ts' is not listed within the file list of project '<ROOT>/tsconfig.json'. Projects must list all files or use an 'include' pattern.",
+        "  The file is in the program because:",
+        "    Imported via \"../shared/util\" from file '<ROOT>/src/a.ts'",
+        "    Imported via \"../shared/util\" from file '<ROOT>/src/b.ts'"
+      ],
+      "native_diags": [
+        "src/a.ts(1,19): error TS6059: File '<ROOT>/shared/util.ts' is not under 'rootDir' '<ROOT>/src'. 'rootDir' is expected to contain all source files.",
+        "  The file is in the program because:",
+        "    Imported via \"../shared/util\" from file '<ROOT>/src/a.ts'",
+        "    Imported via \"../shared/util\" from file '<ROOT>/src/b.ts'",
+        "src/a.ts(1,19): error TS6307: File '<ROOT>/shared/util.ts' is not listed within the file list of project '<ROOT>/tsconfig.json'. Projects must list all files or use an 'include' pattern.",
+        "  The file is in the program because:",
+        "    Imported via \"../shared/util\" from file '<ROOT>/src/a.ts'",
+        "    Imported via \"../shared/util\" from file '<ROOT>/src/b.ts'"
+      ],
+      "classic_pretty": null,
+      "native_pretty": null,
+      "classic_emitted": {
+        "dist/a.d.ts": "export declare const a = 42;\n",
+        "dist/a.js": "import { u } from \"../shared/util\";\nexport const a = u;\n",
+        "dist/b.d.ts": "export declare const b = 42;\n",
+        "dist/b.js": "import { u } from \"../shared/util\";\nexport const b = u;\n"
+      },
+      "native_emitted": {
+        "dist/a.d.ts": "export declare const a = 42;\n",
+        "dist/a.js": "import { u } from \"../shared/util\";\nexport const a = u;\n",
+        "dist/b.d.ts": "export declare const b = 42;\n",
+        "dist/b.js": "import { u } from \"../shared/util\";\nexport const b = u;\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "build/solution-rootdir-violation-and-fix#0": {
+      "classic_exit": 1,
+      "native_exit": 2,
+      "classic_diags": [
+        "app/src/main.ts(1,19): error TS6059: File '<ROOT>/shared/util.ts' is not under 'rootDir' '<ROOT>/app/src'. 'rootDir' is expected to contain all source files.",
+        "app/src/main.ts(1,19): error TS6307: File '<ROOT>/shared/util.ts' is not listed within the file list of project '<ROOT>/app/tsconfig.json'. Projects must list all files or use an 'include' pattern."
+      ],
+      "native_diags": [
+        "app/src/main.ts(1,19): error TS6059: File '<ROOT>/shared/util.ts' is not under 'rootDir' '<ROOT>/app/src'. 'rootDir' is expected to contain all source files.",
+        "app/src/main.ts(1,19): error TS6307: File '<ROOT>/shared/util.ts' is not listed within the file list of project '<ROOT>/app/tsconfig.json'. Projects must list all files or use an 'include' pattern."
+      ],
+      "classic_pretty": null,
+      "native_pretty": null,
+      "classic_emitted": {
+        "app/dist/main.d.ts": "export declare const total: number;\n",
+        "app/dist/main.js": "import { u } from \"../../shared/util\";\nexport const total = u;\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "export declare const total: number;\n",
+        "app/dist/main.js": "import { u } from \"../../shared/util\";\nexport const total = u;\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "build/solution-rootdir-violation-and-fix#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_pretty": null,
+      "native_pretty": null,
+      "classic_emitted": {
+        "app/dist/main.d.ts": "export declare const total: number;\n",
+        "app/dist/main.js": "import { u } from \"./util.js\";\nexport const total = u;\n",
+        "app/dist/util.d.ts": "export declare const u: number;\n",
+        "app/dist/util.js": "export const u = 42;\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "export declare const total: number;\n",
+        "app/dist/main.js": "import { u } from \"./util.js\";\nexport const total = u;\n",
+        "app/dist/util.d.ts": "export declare const u: number;\n",
+        "app/dist/util.js": "export const u = 42;\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"total\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"total\":42}",
+        "stderr": ""
+      }
+    }
+  },
+  "watch": {
+    "watch/import-outside-rootdir-then-fix#initial_ts6059": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "src/app.ts(1,19): error TS6059: File '<ROOT>/shared/util.ts' is not under 'rootDir' '<ROOT>/src'. 'rootDir' is expected to contain all source files."
+      ],
+      "native_diags": [
+        "src/app.ts(1,19): error TS6059: File '<ROOT>/shared/util.ts' is not under 'rootDir' '<ROOT>/src'. 'rootDir' is expected to contain all source files."
+      ],
+      "classic_emitted": {
+        "dist/app.js": "import { u } from \"../shared/util\";\nexport const x = u;\n",
+        "dist/local.js": "export const u = 42;\n"
+      },
+      "native_emitted": {
+        "dist/app.js": "import { u } from \"../shared/util\";\nexport const x = u;\n",
+        "dist/local.js": "export const u = 42;\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/import-outside-rootdir-then-fix#switch_to_local": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/app.js": "import { u } from \"./local.js\";\nexport const x = u;\n",
+        "dist/local.js": "export const u = 42;\n"
+      },
+      "native_emitted": {
+        "dist/app.js": "import { u } from \"./local.js\";\nexport const x = u;\n",
+        "dist/local.js": "export const u = 42;\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"x\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"x\":42}",
+        "stderr": ""
+      }
+    },
+    "watch/multi-import-drop-first-importer#initial_two_importers": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "src/a.ts(1,19): error TS6059: File '<ROOT>/shared/util.ts' is not under 'rootDir' '<ROOT>/src'. 'rootDir' is expected to contain all source files.",
+        "  The file is in the program because:",
+        "    Imported via \"../shared/util\" from file '<ROOT>/src/a.ts'",
+        "    Imported via \"../shared/util\" from file '<ROOT>/src/b.ts'"
+      ],
+      "native_diags": [
+        "src/a.ts(1,19): error TS6059: File '<ROOT>/shared/util.ts' is not under 'rootDir' '<ROOT>/src'. 'rootDir' is expected to contain all source files.",
+        "  The file is in the program because:",
+        "    Imported via \"../shared/util\" from file '<ROOT>/src/a.ts'",
+        "    Imported via \"../shared/util\" from file '<ROOT>/src/b.ts'"
+      ],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/multi-import-drop-first-importer#drop_first_importer": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "src/b.ts(1,19): error TS6059: File '<ROOT>/shared/util.ts' is not under 'rootDir' '<ROOT>/src'. 'rootDir' is expected to contain all source files."
+      ],
+      "native_diags": [
+        "src/b.ts(1,19): error TS6059: File '<ROOT>/shared/util.ts' is not under 'rootDir' '<ROOT>/src'. 'rootDir' is expected to contain all source files."
+      ],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/config-rootdir-relax#initial_ts6059": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "src/app.ts(1,19): error TS6059: File '<ROOT>/shared/util.ts' is not under 'rootDir' '<ROOT>/src'. 'rootDir' is expected to contain all source files."
+      ],
+      "native_diags": [
+        "src/app.ts(1,19): error TS6059: File '<ROOT>/shared/util.ts' is not under 'rootDir' '<ROOT>/src'. 'rootDir' is expected to contain all source files."
+      ],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/config-rootdir-relax#relax_rootdir": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_node_check": null,
+      "native_node_check": null
+    }
+  }
+}

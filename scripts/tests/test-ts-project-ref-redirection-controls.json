@@ -1,0 +1,634 @@
+{
+  "matrix": {
+    "ordinary/p-built-ref-source-redirect#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "lib/dist/math.d.ts": "export declare function add(a: number, b: number): number;\n",
+        "lib/dist/math.js": "export function add(a, b) { return a + b; }\n"
+      },
+      "native_emitted": {
+        "lib/dist/math.d.ts": "export declare function add(a: number, b: number): number;\n",
+        "lib/dist/math.js": "export function add(a, b) { return a + b; }\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "ordinary/p-built-ref-source-redirect#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "export declare const n: number;\n",
+        "app/dist/main.js": "import { add } from '../../lib/src/math';\nexport const n = add(40, 2);\n",
+        "lib/dist/math.d.ts": "export declare function add(a: number, b: number): number;\n",
+        "lib/dist/math.js": "export function add(a, b) { return a + b; }\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "export declare const n: number;\n",
+        "app/dist/main.js": "import { add } from '../../lib/src/math';\nexport const n = add(40, 2);\n",
+        "lib/dist/math.d.ts": "export declare function add(a: number, b: number): number;\n",
+        "lib/dist/math.js": "export function add(a, b) { return a + b; }\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "ordinary/p-built-ref-type-error#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "lib/dist/math.d.ts": "export declare function add(a: number, b: number): number;\n",
+        "lib/dist/math.js": "export function add(a, b) { return a + b; }\n"
+      },
+      "native_emitted": {
+        "lib/dist/math.d.ts": "export declare function add(a: number, b: number): number;\n",
+        "lib/dist/math.js": "export function add(a, b) { return a + b; }\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "ordinary/p-built-ref-type-error#1": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "app/src/main.ts(2,30): error TS2345: Argument of type 'string' is not assignable to parameter of type 'number'."
+      ],
+      "native_diags": [
+        "app/src/main.ts(2,30): error TS2345: Argument of type 'string' is not assignable to parameter of type 'number'."
+      ],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "export declare const n: number;\n",
+        "app/dist/main.js": "import { add } from '../../lib/src/math';\nexport const n = add('bad', 2);\n",
+        "lib/dist/math.d.ts": "export declare function add(a: number, b: number): number;\n",
+        "lib/dist/math.js": "export function add(a, b) { return a + b; }\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "export declare const n: number;\n",
+        "app/dist/main.js": "import { add } from '../../lib/src/math';\nexport const n = add('bad', 2);\n",
+        "lib/dist/math.d.ts": "export declare function add(a: number, b: number): number;\n",
+        "lib/dist/math.js": "export function add(a, b) { return a + b; }\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "ordinary/p-unbuilt-ref-ts6305#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "app/src/main.ts(1,21): error TS6305: Output file '<ROOT>/lib/dist/math.d.ts' has not been built from source file '<ROOT>/lib/src/math.ts'."
+      ],
+      "native_diags": [
+        "app/src/main.ts(1,21): error TS6305: Output file '<ROOT>/lib/dist/math.d.ts' has not been built from source file '<ROOT>/lib/src/math.ts'."
+      ],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "export declare const n: number;\n",
+        "app/dist/main.js": "import { add } from '../../lib/src/math';\nexport const n = add(40, 2);\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "export declare const n: number;\n",
+        "app/dist/main.js": "import { add } from '../../lib/src/math';\nexport const n = add(40, 2);\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "ordinary/p-unbuilt-then-built-recovery#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "app/src/main.ts(1,21): error TS6305: Output file '<ROOT>/lib/dist/math.d.ts' has not been built from source file '<ROOT>/lib/src/math.ts'."
+      ],
+      "native_diags": [
+        "app/src/main.ts(1,21): error TS6305: Output file '<ROOT>/lib/dist/math.d.ts' has not been built from source file '<ROOT>/lib/src/math.ts'."
+      ],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "export declare const n: number;\n",
+        "app/dist/main.js": "import { add } from '../../lib/src/math';\nexport const n = add(40, 2);\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "export declare const n: number;\n",
+        "app/dist/main.js": "import { add } from '../../lib/src/math';\nexport const n = add(40, 2);\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "ordinary/p-unbuilt-then-built-recovery#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "export declare const n: number;\n",
+        "app/dist/main.js": "import { add } from '../../lib/src/math';\nexport const n = add(40, 2);\n",
+        "lib/dist/math.d.ts": "export declare function add(a: number, b: number): number;\n",
+        "lib/dist/math.js": "export function add(a, b) { return a + b; }\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "export declare const n: number;\n",
+        "app/dist/main.js": "import { add } from '../../lib/src/math';\nexport const n = add(40, 2);\n",
+        "lib/dist/math.d.ts": "export declare function add(a: number, b: number): number;\n",
+        "lib/dist/math.js": "export function add(a, b) { return a + b; }\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "ordinary/p-unbuilt-then-built-recovery#2": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "export declare const n: number;\n",
+        "app/dist/main.js": "import { add } from '../../lib/src/math';\nexport const n = add(40, 2);\n",
+        "lib/dist/math.d.ts": "export declare function add(a: number, b: number): number;\n",
+        "lib/dist/math.js": "export function add(a, b) { return a + b; }\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "export declare const n: number;\n",
+        "app/dist/main.js": "import { add } from '../../lib/src/math';\nexport const n = add(40, 2);\n",
+        "lib/dist/math.d.ts": "export declare function add(a: number, b: number): number;\n",
+        "lib/dist/math.js": "export function add(a, b) { return a + b; }\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "ordinary/p-configdir-conflicting-paths-valid#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "lib/dist/index.d.ts": "import type { Scale } from '@pkg/types';\nexport declare function scale(n: number, s: Scale): number;\n",
+        "lib/dist/index.js": "export function scale(n, s) { return n * s.factor; }\n",
+        "lib/dist/types.d.ts": "export interface Scale {\n    factor: number;\n}\n",
+        "lib/dist/types.js": "export {};\n"
+      },
+      "native_emitted": {
+        "lib/dist/index.d.ts": "import type { Scale } from '@pkg/types';\nexport declare function scale(n: number, s: Scale): number;\n",
+        "lib/dist/index.js": "export function scale(n, s) { return n * s.factor; }\n",
+        "lib/dist/types.d.ts": "export interface Scale {\n    factor: number;\n}\n",
+        "lib/dist/types.js": "export {};\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "ordinary/p-configdir-conflicting-paths-valid#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "import type { Bonus } from '@pkg/types';\nexport declare const out: number;\nexport declare function withBonus(b: Bonus): number;\n",
+        "app/dist/main.js": "import { scale } from '../../lib/dist/index.js';\nexport const out = scale(20, { factor: 2 }) + 2;\nexport function withBonus(b) { return out + b.delta; }\n",
+        "app/dist/types.d.ts": "export interface Scale {\n    wrong: string;\n}\nexport interface Bonus {\n    delta: number;\n}\n",
+        "app/dist/types.js": "export {};\n",
+        "lib/dist/index.d.ts": "import type { Scale } from '@pkg/types';\nexport declare function scale(n: number, s: Scale): number;\n",
+        "lib/dist/index.js": "export function scale(n, s) { return n * s.factor; }\n",
+        "lib/dist/types.d.ts": "export interface Scale {\n    factor: number;\n}\n",
+        "lib/dist/types.js": "export {};\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "import type { Bonus } from '@pkg/types';\nexport declare const out: number;\nexport declare function withBonus(b: Bonus): number;\n",
+        "app/dist/main.js": "import { scale } from '../../lib/dist/index.js';\nexport const out = scale(20, { factor: 2 }) + 2;\nexport function withBonus(b) { return out + b.delta; }\n",
+        "app/dist/types.d.ts": "export interface Scale {\n    wrong: string;\n}\nexport interface Bonus {\n    delta: number;\n}\n",
+        "app/dist/types.js": "export {};\n",
+        "lib/dist/index.d.ts": "import type { Scale } from '@pkg/types';\nexport declare function scale(n: number, s: Scale): number;\n",
+        "lib/dist/index.js": "export function scale(n, s) { return n * s.factor; }\n",
+        "lib/dist/types.d.ts": "export interface Scale {\n    factor: number;\n}\n",
+        "lib/dist/types.js": "export {};\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"out\":42,\"bonus\":45}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"out\":42,\"bonus\":45}",
+        "stderr": ""
+      }
+    },
+    "ordinary/p-configdir-conflicting-paths-type-error#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "lib/dist/index.d.ts": "import type { Scale } from '@pkg/types';\nexport declare function scale(n: number, s: Scale): number;\n",
+        "lib/dist/index.js": "export function scale(n, s) { return n * s.factor; }\n",
+        "lib/dist/types.d.ts": "export interface Scale {\n    factor: number;\n}\n",
+        "lib/dist/types.js": "export {};\n"
+      },
+      "native_emitted": {
+        "lib/dist/index.d.ts": "import type { Scale } from '@pkg/types';\nexport declare function scale(n: number, s: Scale): number;\n",
+        "lib/dist/index.js": "export function scale(n, s) { return n * s.factor; }\n",
+        "lib/dist/types.d.ts": "export interface Scale {\n    factor: number;\n}\n",
+        "lib/dist/types.js": "export {};\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "ordinary/p-configdir-conflicting-paths-type-error#1": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "app/src/main.ts(3,40): error TS2322: Type 'string' is not assignable to type 'number'."
+      ],
+      "native_diags": [
+        "app/src/main.ts(3,40): error TS2322: Type 'string' is not assignable to type 'number'."
+      ],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "import type { Bonus } from '@pkg/types';\nexport declare const out: number;\nexport declare function withBonus(b: Bonus): number;\n",
+        "app/dist/main.js": "import { scale } from '../../lib/dist/index.js';\nexport const out = scale(20, { factor: 'wrong' });\nexport function withBonus(b) { return out + b.delta; }\n",
+        "app/dist/types.d.ts": "export interface Scale {\n    wrong: string;\n}\nexport interface Bonus {\n    delta: number;\n}\n",
+        "app/dist/types.js": "export {};\n",
+        "lib/dist/index.d.ts": "import type { Scale } from '@pkg/types';\nexport declare function scale(n: number, s: Scale): number;\n",
+        "lib/dist/index.js": "export function scale(n, s) { return n * s.factor; }\n",
+        "lib/dist/types.d.ts": "export interface Scale {\n    factor: number;\n}\n",
+        "lib/dist/types.js": "export {};\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "import type { Bonus } from '@pkg/types';\nexport declare const out: number;\nexport declare function withBonus(b: Bonus): number;\n",
+        "app/dist/main.js": "import { scale } from '../../lib/dist/index.js';\nexport const out = scale(20, { factor: 'wrong' });\nexport function withBonus(b) { return out + b.delta; }\n",
+        "app/dist/types.d.ts": "export interface Scale {\n    wrong: string;\n}\nexport interface Bonus {\n    delta: number;\n}\n",
+        "app/dist/types.js": "export {};\n",
+        "lib/dist/index.d.ts": "import type { Scale } from '@pkg/types';\nexport declare function scale(n: number, s: Scale): number;\n",
+        "lib/dist/index.js": "export function scale(n, s) { return n * s.factor; }\n",
+        "lib/dist/types.d.ts": "export interface Scale {\n    factor: number;\n}\n",
+        "lib/dist/types.js": "export {};\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "ordinary/p-declarationdir-ts6305-and-recovery#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "app/src/main.ts(1,21): error TS6305: Output file '<ROOT>/lib/types/math.d.ts' has not been built from source file '<ROOT>/lib/src/math.ts'."
+      ],
+      "native_diags": [
+        "app/src/main.ts(1,21): error TS6305: Output file '<ROOT>/lib/types/math.d.ts' has not been built from source file '<ROOT>/lib/src/math.ts'."
+      ],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "export declare const n: number;\n",
+        "app/dist/main.js": "import { add } from '../../lib/src/math';\nexport const n = add(40, 2);\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "export declare const n: number;\n",
+        "app/dist/main.js": "import { add } from '../../lib/src/math';\nexport const n = add(40, 2);\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "ordinary/p-declarationdir-ts6305-and-recovery#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "export declare const n: number;\n",
+        "app/dist/main.js": "import { add } from '../../lib/src/math';\nexport const n = add(40, 2);\n",
+        "lib/dist/math.js": "export function add(a, b) { return a + b; }\n",
+        "lib/types/math.d.ts": "export declare function add(a: number, b: number): number;\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "export declare const n: number;\n",
+        "app/dist/main.js": "import { add } from '../../lib/src/math';\nexport const n = add(40, 2);\n",
+        "lib/dist/math.js": "export function add(a, b) { return a + b; }\n",
+        "lib/types/math.d.ts": "export declare function add(a: number, b: number): number;\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "ordinary/p-declarationdir-ts6305-and-recovery#2": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "export declare const n: number;\n",
+        "app/dist/main.js": "import { add } from '../../lib/src/math';\nexport const n = add(40, 2);\n",
+        "lib/dist/math.js": "export function add(a, b) { return a + b; }\n",
+        "lib/types/math.d.ts": "export declare function add(a: number, b: number): number;\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "export declare const n: number;\n",
+        "app/dist/main.js": "import { add } from '../../lib/src/math';\nexport const n = add(40, 2);\n",
+        "lib/dist/math.js": "export function add(a, b) { return a + b; }\n",
+        "lib/types/math.d.ts": "export declare function add(a: number, b: number): number;\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "build/solution-conflicting-paths-valid#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "import type { Bonus } from '@pkg/types';\nexport declare const out: number;\nexport declare function withBonus(b: Bonus): number;\n",
+        "app/dist/main.js": "import { scale } from '../../lib/dist/index.js';\nexport const out = scale(20, { factor: 2 }) + 2;\nexport function withBonus(b) { return out + b.delta; }\n",
+        "app/dist/types.d.ts": "export interface Scale {\n    wrong: string;\n}\nexport interface Bonus {\n    delta: number;\n}\n",
+        "app/dist/types.js": "export {};\n",
+        "lib/dist/index.d.ts": "import type { Scale } from '@pkg/types';\nexport declare function scale(n: number, s: Scale): number;\n",
+        "lib/dist/index.js": "export function scale(n, s) { return n * s.factor; }\n",
+        "lib/dist/types.d.ts": "export interface Scale {\n    factor: number;\n}\n",
+        "lib/dist/types.js": "export {};\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "import type { Bonus } from '@pkg/types';\nexport declare const out: number;\nexport declare function withBonus(b: Bonus): number;\n",
+        "app/dist/main.js": "import { scale } from '../../lib/dist/index.js';\nexport const out = scale(20, { factor: 2 }) + 2;\nexport function withBonus(b) { return out + b.delta; }\n",
+        "app/dist/types.d.ts": "export interface Scale {\n    wrong: string;\n}\nexport interface Bonus {\n    delta: number;\n}\n",
+        "app/dist/types.js": "export {};\n",
+        "lib/dist/index.d.ts": "import type { Scale } from '@pkg/types';\nexport declare function scale(n: number, s: Scale): number;\n",
+        "lib/dist/index.js": "export function scale(n, s) { return n * s.factor; }\n",
+        "lib/dist/types.d.ts": "export interface Scale {\n    factor: number;\n}\n",
+        "lib/dist/types.js": "export {};\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"out\":42,\"bonus\":45}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"out\":42,\"bonus\":45}",
+        "stderr": ""
+      }
+    },
+    "build/solution-conflicting-paths-valid#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "import type { Bonus } from '@pkg/types';\nexport declare const out: number;\nexport declare function withBonus(b: Bonus): number;\n",
+        "app/dist/main.js": "import { scale } from '../../lib/dist/index.js';\nexport const out = scale(20, { factor: 2 }) + 2;\nexport function withBonus(b) { return out + b.delta; }\n",
+        "app/dist/types.d.ts": "export interface Scale {\n    wrong: string;\n}\nexport interface Bonus {\n    delta: number;\n}\n",
+        "app/dist/types.js": "export {};\n",
+        "lib/dist/index.d.ts": "import type { Scale } from '@pkg/types';\nexport declare function scale(n: number, s: Scale): number;\n",
+        "lib/dist/index.js": "export function scale(n, s) { return n * s.factor; }\n",
+        "lib/dist/types.d.ts": "export interface Scale {\n    factor: number;\n}\n",
+        "lib/dist/types.js": "export {};\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "import type { Bonus } from '@pkg/types';\nexport declare const out: number;\nexport declare function withBonus(b: Bonus): number;\n",
+        "app/dist/main.js": "import { scale } from '../../lib/dist/index.js';\nexport const out = scale(20, { factor: 2 }) + 2;\nexport function withBonus(b) { return out + b.delta; }\n",
+        "app/dist/types.d.ts": "export interface Scale {\n    wrong: string;\n}\nexport interface Bonus {\n    delta: number;\n}\n",
+        "app/dist/types.js": "export {};\n",
+        "lib/dist/index.d.ts": "import type { Scale } from '@pkg/types';\nexport declare function scale(n: number, s: Scale): number;\n",
+        "lib/dist/index.js": "export function scale(n, s) { return n * s.factor; }\n",
+        "lib/dist/types.d.ts": "export interface Scale {\n    factor: number;\n}\n",
+        "lib/dist/types.js": "export {};\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"out\":42,\"bonus\":45}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"out\":42,\"bonus\":45}",
+        "stderr": ""
+      }
+    },
+    "build/solution-conflicting-paths-type-error#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "app/src/main.ts(3,40): error TS2322: Type 'string' is not assignable to type 'number'."
+      ],
+      "native_diags": [
+        "app/src/main.ts(3,40): error TS2322: Type 'string' is not assignable to type 'number'."
+      ],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "import type { Bonus } from '@pkg/types';\nexport declare const out: number;\nexport declare function withBonus(b: Bonus): number;\n",
+        "app/dist/main.js": "import { scale } from '../../lib/dist/index.js';\nexport const out = scale(20, { factor: 'wrong' });\nexport function withBonus(b) { return out + b.delta; }\n",
+        "app/dist/types.d.ts": "export interface Scale {\n    wrong: string;\n}\nexport interface Bonus {\n    delta: number;\n}\n",
+        "app/dist/types.js": "export {};\n",
+        "lib/dist/index.d.ts": "import type { Scale } from '@pkg/types';\nexport declare function scale(n: number, s: Scale): number;\n",
+        "lib/dist/index.js": "export function scale(n, s) { return n * s.factor; }\n",
+        "lib/dist/types.d.ts": "export interface Scale {\n    factor: number;\n}\n",
+        "lib/dist/types.js": "export {};\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "import type { Bonus } from '@pkg/types';\nexport declare const out: number;\nexport declare function withBonus(b: Bonus): number;\n",
+        "app/dist/main.js": "import { scale } from '../../lib/dist/index.js';\nexport const out = scale(20, { factor: 'wrong' });\nexport function withBonus(b) { return out + b.delta; }\n",
+        "app/dist/types.d.ts": "export interface Scale {\n    wrong: string;\n}\nexport interface Bonus {\n    delta: number;\n}\n",
+        "app/dist/types.js": "export {};\n",
+        "lib/dist/index.d.ts": "import type { Scale } from '@pkg/types';\nexport declare function scale(n: number, s: Scale): number;\n",
+        "lib/dist/index.js": "export function scale(n, s) { return n * s.factor; }\n",
+        "lib/dist/types.d.ts": "export interface Scale {\n    factor: number;\n}\n",
+        "lib/dist/types.js": "export {};\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "build/solution-transitive-ref-paths#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "export declare const total: number;\n",
+        "app/dist/main.js": "import { combine } from '../../mid/dist/index.js';\nexport const total = combine({ k: 20 }, { delta: 2 });\n",
+        "app/dist/types.d.ts": "export interface Mid {\n    completelyWrong: boolean;\n}\n",
+        "app/dist/types.js": "export {};\n",
+        "core/dist/unit.d.ts": "export interface Unit {\n    k: number;\n}\n",
+        "core/dist/unit.js": "export {};\n",
+        "mid/dist/index.d.ts": "import type { Unit } from '@core/unit';\nimport type { Mid } from '@mid/types';\nexport declare function combine(u: Unit, m: Mid): number;\n",
+        "mid/dist/index.js": "export function combine(u, m) { return u.k * 2 + m.delta; }\n",
+        "mid/dist/types.d.ts": "export interface Mid {\n    delta: number;\n}\n",
+        "mid/dist/types.js": "export {};\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "export declare const total: number;\n",
+        "app/dist/main.js": "import { combine } from '../../mid/dist/index.js';\nexport const total = combine({ k: 20 }, { delta: 2 });\n",
+        "app/dist/types.d.ts": "export interface Mid {\n    completelyWrong: boolean;\n}\n",
+        "app/dist/types.js": "export {};\n",
+        "core/dist/unit.d.ts": "export interface Unit {\n    k: number;\n}\n",
+        "core/dist/unit.js": "export {};\n",
+        "mid/dist/index.d.ts": "import type { Unit } from '@core/unit';\nimport type { Mid } from '@mid/types';\nexport declare function combine(u: Unit, m: Mid): number;\n",
+        "mid/dist/index.js": "export function combine(u, m) { return u.k * 2 + m.delta; }\n",
+        "mid/dist/types.d.ts": "export interface Mid {\n    delta: number;\n}\n",
+        "mid/dist/types.js": "export {};\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"total\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"total\":42}",
+        "stderr": ""
+      }
+    }
+  },
+  "watch": {
+    "watch/ordinary-p-app-missing-output-then-built#initial_missing_ts6305": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "app/src/main.ts(1,21): error TS6305: Output file '<ROOT>/lib/dist/math.d.ts' has not been built from source file '<ROOT>/lib/src/math.ts'."
+      ],
+      "native_diags": [
+        "app/src/main.ts(1,21): error TS6305: Output file '<ROOT>/lib/dist/math.d.ts' has not been built from source file '<ROOT>/lib/src/math.ts'."
+      ],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "export declare const n: number;\n",
+        "app/dist/main.js": "import { add } from '../../lib/src/math';\nexport const n = add(40, 2);\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "export declare const n: number;\n",
+        "app/dist/main.js": "import { add } from '../../lib/src/math';\nexport const n = add(40, 2);\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/ordinary-p-app-missing-output-then-built#publish_ref_dts": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "export declare const n: number;\n",
+        "app/dist/main.js": "import { add } from '../../lib/src/math';\nexport const n = add(40, 2);\n",
+        "lib/dist/math.d.ts": "export declare function add(a: number, b: number): number;\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "export declare const n: number;\n",
+        "app/dist/main.js": "import { add } from '../../lib/src/math';\nexport const n = add(40, 2);\n",
+        "lib/dist/math.d.ts": "export declare function add(a: number, b: number): number;\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/ordinary-p-app-ref-dts-paths-type-fix#initial_ref_type_error": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "app/src/main.ts(3,40): error TS2322: Type 'number' is not assignable to type 'string'."
+      ],
+      "native_diags": [
+        "app/src/main.ts(3,40): error TS2322: Type 'number' is not assignable to type 'string'."
+      ],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "import type { Bonus } from '@pkg/types';\nexport declare const out: number;\nexport declare function withBonus(b: Bonus): number;\n",
+        "app/dist/main.js": "import { scale } from '../../lib/dist/index.js';\nexport const out = scale(20, { factor: 2 }) + 2;\nexport function withBonus(b) { return out + b.delta; }\n",
+        "app/dist/types.d.ts": "export interface Scale {\n    wrong: string;\n}\nexport interface Bonus {\n    delta: number;\n}\n",
+        "app/dist/types.js": "export {};\n",
+        "lib/dist/index.d.ts": "import type { Scale } from '@pkg/types';\nexport declare function scale(n: number, s: Scale): number;\n",
+        "lib/dist/types.d.ts": "export interface Scale { factor: string; }\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "import type { Bonus } from '@pkg/types';\nexport declare const out: number;\nexport declare function withBonus(b: Bonus): number;\n",
+        "app/dist/main.js": "import { scale } from '../../lib/dist/index.js';\nexport const out = scale(20, { factor: 2 }) + 2;\nexport function withBonus(b) { return out + b.delta; }\n",
+        "app/dist/types.d.ts": "export interface Scale {\n    wrong: string;\n}\nexport interface Bonus {\n    delta: number;\n}\n",
+        "app/dist/types.js": "export {};\n",
+        "lib/dist/index.d.ts": "import type { Scale } from '@pkg/types';\nexport declare function scale(n: number, s: Scale): number;\n",
+        "lib/dist/types.d.ts": "export interface Scale { factor: string; }\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/ordinary-p-app-ref-dts-paths-type-fix#fix_ref_types_dts": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "import type { Bonus } from '@pkg/types';\nexport declare const out: number;\nexport declare function withBonus(b: Bonus): number;\n",
+        "app/dist/main.js": "import { scale } from '../../lib/dist/index.js';\nexport const out = scale(20, { factor: 2 }) + 2;\nexport function withBonus(b) { return out + b.delta; }\n",
+        "app/dist/types.d.ts": "export interface Scale {\n    wrong: string;\n}\nexport interface Bonus {\n    delta: number;\n}\n",
+        "app/dist/types.js": "export {};\n",
+        "lib/dist/index.d.ts": "import type { Scale } from '@pkg/types';\nexport declare function scale(n: number, s: Scale): number;\n",
+        "lib/dist/types.d.ts": "export interface Scale { factor: number; }\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "import type { Bonus } from '@pkg/types';\nexport declare const out: number;\nexport declare function withBonus(b: Bonus): number;\n",
+        "app/dist/main.js": "import { scale } from '../../lib/dist/index.js';\nexport const out = scale(20, { factor: 2 }) + 2;\nexport function withBonus(b) { return out + b.delta; }\n",
+        "app/dist/types.d.ts": "export interface Scale {\n    wrong: string;\n}\nexport interface Bonus {\n    delta: number;\n}\n",
+        "app/dist/types.js": "export {};\n",
+        "lib/dist/index.d.ts": "import type { Scale } from '@pkg/types';\nexport declare function scale(n: number, s: Scale): number;\n",
+        "lib/dist/types.d.ts": "export interface Scale { factor: number; }\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/build-solution-shared-configdir-paths#initial_clean_build": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "import type { Bonus } from '@pkg/types';\nexport declare const out: number;\nexport declare function withBonus(b: Bonus): number;\n",
+        "app/dist/main.js": "import { scale } from '../../lib/dist/index.js';\nexport const out = scale(20, { factor: 2 }) + 2;\nexport function withBonus(b) { return out + b.delta; }\n",
+        "app/dist/types.d.ts": "export interface Scale {\n    wrong: string;\n}\nexport interface Bonus {\n    delta: number;\n}\n",
+        "app/dist/types.js": "export {};\n",
+        "lib/dist/index.d.ts": "import type { Scale } from '@pkg/types';\nexport declare function scale(n: number, s: Scale): number;\n",
+        "lib/dist/index.js": "export function scale(n, s) { return n * s.factor; }\n",
+        "lib/dist/types.d.ts": "export interface Scale {\n    factor: number;\n}\n",
+        "lib/dist/types.js": "export {};\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "import type { Bonus } from '@pkg/types';\nexport declare const out: number;\nexport declare function withBonus(b: Bonus): number;\n",
+        "app/dist/main.js": "import { scale } from '../../lib/dist/index.js';\nexport const out = scale(20, { factor: 2 }) + 2;\nexport function withBonus(b) { return out + b.delta; }\n",
+        "app/dist/types.d.ts": "export interface Scale {\n    wrong: string;\n}\nexport interface Bonus {\n    delta: number;\n}\n",
+        "app/dist/types.js": "export {};\n",
+        "lib/dist/index.d.ts": "import type { Scale } from '@pkg/types';\nexport declare function scale(n: number, s: Scale): number;\n",
+        "lib/dist/index.js": "export function scale(n, s) { return n * s.factor; }\n",
+        "lib/dist/types.d.ts": "export interface Scale {\n    factor: number;\n}\n",
+        "lib/dist/types.js": "export {};\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"out\":42,\"bonus\":45}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"out\":42,\"bonus\":45}",
+        "stderr": ""
+      }
+    },
+    "watch/build-solution-shared-configdir-paths#break_lib_type": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "lib/src/index.ts(2,65): error TS2363: The right-hand side of an arithmetic operation must be of type 'any', 'number', 'bigint' or an enum type.",
+        "app/src/main.ts(3,40): error TS2322: Type 'number' is not assignable to type 'string'."
+      ],
+      "native_diags": [
+        "lib/src/index.ts(2,65): error TS2363: The right-hand side of an arithmetic operation must be of type 'any', 'number', 'bigint' or an enum type.",
+        "app/src/main.ts(3,40): error TS2322: Type 'number' is not assignable to type 'string'."
+      ],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "import type { Bonus } from '@pkg/types';\nexport declare const out: number;\nexport declare function withBonus(b: Bonus): number;\n",
+        "app/dist/main.js": "import { scale } from '../../lib/dist/index.js';\nexport const out = scale(20, { factor: 2 }) + 2;\nexport function withBonus(b) { return out + b.delta; }\n",
+        "app/dist/types.d.ts": "export interface Scale {\n    wrong: string;\n}\nexport interface Bonus {\n    delta: number;\n}\n",
+        "app/dist/types.js": "export {};\n",
+        "lib/dist/index.d.ts": "import type { Scale } from '@pkg/types';\nexport declare function scale(n: number, s: Scale): number;\n",
+        "lib/dist/index.js": "export function scale(n, s) { return n * s.factor; }\n",
+        "lib/dist/types.d.ts": "export interface Scale {\n    factor: string;\n}\n",
+        "lib/dist/types.js": "export {};\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "import type { Bonus } from '@pkg/types';\nexport declare const out: number;\nexport declare function withBonus(b: Bonus): number;\n",
+        "app/dist/main.js": "import { scale } from '../../lib/dist/index.js';\nexport const out = scale(20, { factor: 2 }) + 2;\nexport function withBonus(b) { return out + b.delta; }\n",
+        "app/dist/types.d.ts": "export interface Scale {\n    wrong: string;\n}\nexport interface Bonus {\n    delta: number;\n}\n",
+        "app/dist/types.js": "export {};\n",
+        "lib/dist/index.d.ts": "import type { Scale } from '@pkg/types';\nexport declare function scale(n: number, s: Scale): number;\n",
+        "lib/dist/index.js": "export function scale(n, s) { return n * s.factor; }\n",
+        "lib/dist/types.d.ts": "export interface Scale {\n    factor: string;\n}\n",
+        "lib/dist/types.js": "export {};\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    }
+  }
+}
