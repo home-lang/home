@@ -3044,6 +3044,7 @@ fn buildInfoOptionsJson(gpa: std.mem.Allocator, cfg: tsconfig_mod.TsConfig) ![]u
         .{ .name = "preserveSymlinks", .field = "preserve_symlinks" },
         .{ .name = "allowArbitraryExtensions", .field = "allow_arbitrary_extensions" },
         .{ .name = "allowImportingTsExtensions", .field = "allow_importing_ts_extensions" },
+        .{ .name = "allowUmdGlobalAccess", .field = "allow_umd_global_access" },
         .{ .name = "rewriteRelativeImportExtensions", .field = "rewrite_relative_import_extensions" },
         .{ .name = "esModuleInterop", .field = "es_module_interop" },
         .{ .name = "isolatedModules", .field = "isolated_modules" },
@@ -16995,4 +16996,60 @@ test "tsc_main: isolatedDeclarations skips d.ts emit only for files with TS9xxx 
     try std.testing.expect(!compilationSkipsIsolatedDeclarationsDtsEmit(program.files.items[good_id].compilation.?, compile_opts));
     try std.testing.expect(compilationSkipsIsolatedDeclarationsDtsEmit(program.files.items[bad_id].compilation.?, compile_opts));
     try std.testing.expect(!compilationSkipsIsolatedDeclarationsDtsEmit(program.files.items[semantic_id].compilation.?, compile_opts));
+}
+
+const ProjectCheckCase = struct {
+    /// `compilerOptions` members, without the braces.
+    options: []const u8 = "",
+    files: []const [2][]const u8,
+    /// Codes expected in the last file, in source order.
+    codes: []const u32,
+};
+
+/// Check a small project through the resolver adapter the CLI installs, so
+/// options and cross-file export facts take the same path as `home tsc`.
+fn expectProjectCodes(case: ProjectCheckCase) !void {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const separator = if (case.options.len == 0) "" else ",";
+    const json = try std.fmt.allocPrint(
+        arena.allocator(),
+        "{{\"compilerOptions\":{{\"noEmit\":true,\"target\":\"es2022\",\"types\":[]{s}{s}}}}}",
+        .{ separator, case.options },
+    );
+    var config = try tsconfig_mod.parseString(gpa, arena.allocator(), json);
+    config.file_path = "/proj/tsconfig.json";
+    var vfs = ts_resolver.VirtualFs.init(gpa);
+    defer vfs.deinit();
+    for (case.files) |file| try vfs.addFile(file[0], file[1]);
+    var resolver = ts_resolver.Resolver.init(gpa, vfs.fs(), try resolverConfigFromConfig(arena.allocator(), config, null));
+    defer resolver.deinit();
+    var program = ts_program.Program.init(gpa, &resolver);
+    defer program.deinit();
+    const main_file = case.files[case.files.len - 1];
+    const main_id = try program.add(main_file[0], main_file[1]);
+    var adapter = CheckerResolverAdapter.init(gpa, &resolver);
+    defer adapter.deinit();
+    var options = ts_driver.optionsFromConfig(&config);
+    adapter.setProgramSources(&program, options);
+    options.external_resolver = .{ .ptr = &adapter, .vtable = &CheckerResolverAdapter.vtable };
+    _ = try program.loadImportClosure(options);
+    try program.compileAll(options);
+    const diagnostics = program.fileById(main_id).compilation.?.diagnostics.items;
+    var actual: std.ArrayListUnmanaged(u32) = .empty;
+    defer actual.deinit(gpa);
+    for (diagnostics) |diagnostic| try actual.append(gpa, diagnostic.code);
+    std.mem.sort(u32, actual.items, {}, std.sort.asc(u32));
+    try std.testing.expectEqualSlices(u32, case.codes, actual.items);
+}
+
+test "tsc_main: allowUmdGlobalAccess from tsconfig permits UMD globals in modules" {
+    const files = [_][2][]const u8{
+        .{ "/proj/foo.d.ts", "declare class Thing { foo(): number; }\nexport = Thing;\nexport as namespace Foo;" },
+        .{ "/proj/a.ts", "/// <reference path=\"foo.d.ts\" />\nexport const x = Foo;" },
+    };
+    const base = "\"module\":\"commonjs\"";
+    try expectProjectCodes(.{ .options = base, .files = &files, .codes = &.{2686} });
+    try expectProjectCodes(.{ .options = base ++ ",\"allowUmdGlobalAccess\":true", .files = &files, .codes = &.{} });
 }

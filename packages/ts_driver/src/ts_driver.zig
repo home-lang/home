@@ -2246,6 +2246,7 @@ fn effectiveStrictFlags(options: CompileOptions) StrictFlags {
         .allow_synthetic_default_imports = co.allow_synthetic_default_imports orelse true,
         .no_unchecked_side_effect_imports = co.no_unchecked_side_effect_imports orelse true,
         .allow_arbitrary_extensions = co.allow_arbitrary_extensions orelse false,
+        .allow_umd_global_access = co.allow_umd_global_access orelse false,
         .isolated_declarations = co.isolated_declarations orelse false,
         .declaration = options.declaration_emit or (co.declaration orelse false) or (co.composite orelse false),
         .resolve_json_module = effectiveResolveJsonModule(options),

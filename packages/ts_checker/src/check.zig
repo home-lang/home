@@ -3798,6 +3798,8 @@ pub const StrictFlags = struct {
     /// `allowArbitraryExtensions`. When true, sibling `.d.<ext>.ts` declarations
     /// satisfy imports of non-JS/TS extensions without emitting TS6263.
     allow_arbitrary_extensions: bool = false,
+    /// `allowUmdGlobalAccess`: a module may read a UMD global (no TS2686).
+    allow_umd_global_access: bool = false,
     /// `declaration` (`--declaration` / `composite`). When true the
     /// compiler emits `.d.ts` files, which surfaces declaration-emit
     /// symbol-accessibility diagnostics ÃÂ¢ÃÂÃÂ notably the "private name in
@@ -165373,6 +165375,7 @@ pub const Checker = struct {
     }
 
     fn reportUmdGlobalInExternalModule(self: *Checker, node: NodeId, name: hir_mod.StringId) !void {
+        if (self.strict_flags.allow_umd_global_access) return;
         for (self.diagnostics.items) |d| {
             if (d.node == node and d.code == TsCodes.umd_global_in_module) return;
         }
