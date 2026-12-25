@@ -99,7 +99,8 @@ fn totalChanges(s: OptStats) usize {
         s.boxes_eliminated + s.constants_folded + s.algebraic_simplified +
         s.branches_folded + s.blocks_pruned + s.allocs_stack_promoted +
         s.loads_forwarded + s.allocs_eliminated + s.cse_eliminated +
-        s.licm_hoisted + s.bounds_checks_eliminated + s.guards_eliminated + s.dead_insts_removed;
+        s.licm_hoisted + s.loops_vectorized + s.tail_loops_created +
+        s.bounds_checks_eliminated + s.guards_eliminated + s.dead_insts_removed;
 }
 
 fn optimizeFunctionRound(allocator: std.mem.Allocator, f: *ir.FunctionIr, level: OptLevel, stats: *OptStats) !void {
@@ -208,7 +209,7 @@ fn inlineSmallFunctions(allocator: std.mem.Allocator, mod: *ir.ModuleIr, stats: 
         while (bi < caller.blocks.items.len) : (bi += 1) {
             if (caller.blocks.items[bi].is_dead) continue;
             var new_insts: std.ArrayListUnmanaged(ir.InstId) = .empty;
-            errdefer new_insts.deinit(allocator);
+            errdefer new_insts.deinit(caller.allocator);
 
             var did_inline_blk = false;
             const orig_len = caller.blocks.items[bi].insts.items.len;
@@ -217,48 +218,70 @@ fn inlineSmallFunctions(allocator: std.mem.Allocator, mod: *ir.ModuleIr, stats: 
                 const iid = caller.blocks.items[bi].insts.items[ii];
                 const call_inst = caller.insts.items[iid];
                 if (call_inst.dead or call_inst.op != .call_static or inlined_in_fn >= 16 or caller.insts.items.len > 512) {
-                    try new_insts.append(allocator, iid);
+                    try new_insts.append(caller.allocator, iid);
                     continue;
                 }
                 const sym = call_inst.symbol orelse {
-                    try new_insts.append(allocator, iid);
+                    try new_insts.append(caller.allocator, iid);
                     continue;
                 };
                 const callee_idx = name_to_idx.get(sym) orelse {
-                    try new_insts.append(allocator, iid);
+                    try new_insts.append(caller.allocator, iid);
                     continue;
                 };
                 if (callee_idx == caller_idx) {
-                    try new_insts.append(allocator, iid);
+                    try new_insts.append(caller.allocator, iid);
                     continue;
                 }
                 const callee = &mod.functions.items[callee_idx];
                 if (!isInlineableCallee(callee)) {
-                    try new_insts.append(allocator, iid);
+                    try new_insts.append(caller.allocator, iid);
                     continue;
                 }
-                // Avoid inlining if return type mismatches caller's expected call result type (e.g. f64 vs i64).
-                if (call_inst.ty != .void_t and callee.return_type != .void_t and call_inst.ty != callee.return_type) {
-                    try new_insts.append(allocator, iid);
-                    continue;
-                }
-
-                // Count live blocks in callee.
-                var callee_live_blocks: usize = 0;
-                var callee_entry: ir.BlockId = 0;
-                for (callee.blocks.items) |cb| {
-                    if (!cb.is_dead) {
-                        if (callee_live_blocks == 0) callee_entry = cb.id;
-                        callee_live_blocks += 1;
-                    }
-                }
-
-                if (callee_live_blocks > 1 and call_inst.catch_block != null) {
-                    try new_insts.append(allocator, iid);
+                // Avoid inlining if return type mismatches caller's expected call result type (including void vs non-void).
+                if (call_inst.ty != .void_t and callee.return_type != call_inst.ty) {
+                    try new_insts.append(caller.allocator, iid);
                     continue;
                 }
 
                 const call_args = caller.argSlice(call_inst);
+                // Verify every passed argument type matches callee's parameter type.
+                var arg_types_ok = true;
+                for (call_args, 0..) |av, ai| {
+                    if (ai < callee.param_types.items.len and caller.insts.items[av].ty != callee.param_types.items[ai]) {
+                        arg_types_ok = false;
+                        break;
+                    }
+                }
+                if (!arg_types_ok) {
+                    try new_insts.append(caller.allocator, iid);
+                    continue;
+                }
+
+                // Count live blocks in callee and check for throwing/calling ops when inside try/catch.
+                var callee_live_blocks: usize = 0;
+                var callee_entry: ir.BlockId = 0;
+                var callee_may_throw = false;
+                for (callee.blocks.items) |cb| {
+                    if (!cb.is_dead) {
+                        if (callee_live_blocks == 0) callee_entry = cb.id;
+                        callee_live_blocks += 1;
+                        if (call_inst.catch_block != null) {
+                            for (cb.insts.items) |ciid| {
+                                const ci = callee.insts.items[ciid];
+                                if (!ci.dead and (ci.op == .throw_exc or ci.op == .call_static or ci.op == .call_closure or ci.op == .call_rt or ci.op == .get_prop_ic or ci.op == .set_prop_ic)) {
+                                    callee_may_throw = true;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if ((callee_live_blocks > 1 and call_inst.catch_block != null) or callee_may_throw) {
+                    try new_insts.append(caller.allocator, iid);
+                    continue;
+                }
+
                 const val_map = try allocator.alloc(ir.ValueId, callee.insts.items.len);
                 defer allocator.free(val_map);
                 @memset(val_map, ir.NONE_VAL);
@@ -282,8 +305,8 @@ fn inlineSmallFunctions(allocator: std.mem.Allocator, mod: *ir.ModuleIr, stats: 
                                     .bool_t => .{ .id = fallback_id, .op = .const_bool, .ty = .bool_t, .imm_i64 = 0 },
                                     else => .{ .id = fallback_id, .op = .const_undef, .ty = .nanbox_t },
                                 };
-                                try caller.insts.append(allocator, fallback);
-                                try new_insts.append(allocator, fallback_id);
+                                try caller.insts.append(caller.allocator, fallback);
+                                try new_insts.append(caller.allocator, fallback_id);
                                 val_map[ciid] = fallback_id;
                             }
                             continue;
@@ -312,8 +335,8 @@ fn inlineSmallFunctions(allocator: std.mem.Allocator, mod: *ir.ModuleIr, stats: 
                             cloned.args_start = span.start;
                             cloned.args_len = span.len;
                         }
-                        try caller.insts.append(allocator, cloned);
-                        try new_insts.append(allocator, new_id);
+                        try caller.insts.append(caller.allocator, cloned);
+                        try new_insts.append(caller.allocator, new_id);
                         val_map[ciid] = new_id;
                     }
 
@@ -328,8 +351,8 @@ fn inlineSmallFunctions(allocator: std.mem.Allocator, mod: *ir.ModuleIr, stats: 
                     // Multi-block acyclic DAG inlining (splits caller block at `call_inst`!).
                     const res_slot: ir.ValueId = if (call_inst.ty != .void_t) blk_rs: {
                         const rsid: ir.ValueId = @intCast(caller.insts.items.len);
-                        try caller.insts.append(allocator, .{ .id = rsid, .op = .alloc_local, .ty = call_inst.ty, .imm_i64 = 1 });
-                        try new_insts.append(allocator, rsid);
+                        try caller.insts.append(caller.allocator, .{ .id = rsid, .op = .alloc_local, .ty = call_inst.ty, .imm_i64 = 0 });
+                        try new_insts.append(caller.allocator, rsid);
                         break :blk_rs rsid;
                     } else ir.NONE_VAL;
 
@@ -345,8 +368,8 @@ fn inlineSmallFunctions(allocator: std.mem.Allocator, mod: *ir.ModuleIr, stats: 
 
                     // Jump from caller pre-block into cloned callee entry.
                     const jmp_id: ir.ValueId = @intCast(caller.insts.items.len);
-                    try caller.insts.append(allocator, .{ .id = jmp_id, .op = .br, .ty = .void_t, .target_block = block_map[callee_entry] });
-                    try new_insts.append(allocator, jmp_id);
+                    try caller.insts.append(caller.allocator, .{ .id = jmp_id, .op = .br, .ty = .void_t, .target_block = block_map[callee_entry] });
+                    try new_insts.append(caller.allocator, jmp_id);
 
                     // Clone every live callee block in forward topological order.
                     for (callee.blocks.items) |cb| {
@@ -367,8 +390,8 @@ fn inlineSmallFunctions(allocator: std.mem.Allocator, mod: *ir.ModuleIr, stats: 
                                         .bool_t => .{ .id = fb_id, .op = .const_bool, .ty = .bool_t, .imm_i64 = 0 },
                                         else => .{ .id = fb_id, .op = .const_undef, .ty = .nanbox_t },
                                     };
-                                    try caller.insts.append(allocator, fb);
-                                    try caller.blocks.items[dst_bb].insts.append(allocator, fb_id);
+                                    try caller.insts.append(caller.allocator, fb);
+                                    try caller.blocks.items[dst_bb].insts.append(caller.allocator, fb_id);
                                     val_map[ciid] = fb_id;
                                 }
                                 continue;
@@ -376,12 +399,12 @@ fn inlineSmallFunctions(allocator: std.mem.Allocator, mod: *ir.ModuleIr, stats: 
                             if (ci.op == .ret) {
                                 if (res_slot != ir.NONE_VAL and ci.a != ir.NONE_VAL) {
                                     const st_id: ir.ValueId = @intCast(caller.insts.items.len);
-                                    try caller.insts.append(allocator, .{ .id = st_id, .op = .store_local, .ty = .void_t, .a = res_slot, .b = val_map[ci.a] });
-                                    try caller.blocks.items[dst_bb].insts.append(allocator, st_id);
+                                    try caller.insts.append(caller.allocator, .{ .id = st_id, .op = .store_local, .ty = .void_t, .a = res_slot, .b = val_map[ci.a] });
+                                    try caller.blocks.items[dst_bb].insts.append(caller.allocator, st_id);
                                 }
                                 const br_id: ir.ValueId = @intCast(caller.insts.items.len);
-                                try caller.insts.append(allocator, .{ .id = br_id, .op = .br, .ty = .void_t, .target_block = cont_bb });
-                                try caller.blocks.items[dst_bb].insts.append(allocator, br_id);
+                                try caller.insts.append(caller.allocator, .{ .id = br_id, .op = .br, .ty = .void_t, .target_block = cont_bb });
+                                try caller.blocks.items[dst_bb].insts.append(caller.allocator, br_id);
                                 break;
                             }
                             var cloned = ci;
@@ -410,8 +433,8 @@ fn inlineSmallFunctions(allocator: std.mem.Allocator, mod: *ir.ModuleIr, stats: 
                                 cloned.args_start = span.start;
                                 cloned.args_len = span.len;
                             }
-                            try caller.insts.append(allocator, cloned);
-                            try caller.blocks.items[dst_bb].insts.append(allocator, new_id);
+                            try caller.insts.append(caller.allocator, cloned);
+                            try caller.blocks.items[dst_bb].insts.append(caller.allocator, new_id);
                             val_map[ciid] = new_id;
                         }
                     }
@@ -419,13 +442,13 @@ fn inlineSmallFunctions(allocator: std.mem.Allocator, mod: *ir.ModuleIr, stats: 
                     // Populate `cont_bb`: load return value + move all remaining instructions from `bi`!
                     if (res_slot != ir.NONE_VAL) {
                         const ld_id: ir.ValueId = @intCast(caller.insts.items.len);
-                        try caller.insts.append(allocator, .{ .id = ld_id, .op = .load_local, .ty = call_inst.ty, .a = res_slot });
-                        try caller.blocks.items[cont_bb].insts.append(allocator, ld_id);
+                        try caller.insts.append(caller.allocator, .{ .id = ld_id, .op = .load_local, .ty = call_inst.ty, .a = res_slot });
+                        try caller.blocks.items[cont_bb].insts.append(caller.allocator, ld_id);
                         replaceAllUses(caller, iid, ld_id);
                     }
                     var rem_i = ii + 1;
                     while (rem_i < orig_len) : (rem_i += 1) {
-                        try caller.blocks.items[cont_bb].insts.append(allocator, caller.blocks.items[bi].insts.items[rem_i]);
+                        try caller.blocks.items[cont_bb].insts.append(caller.allocator, caller.blocks.items[bi].insts.items[rem_i]);
                     }
                     caller.insts.items[iid].dead = true;
                     did_inline_blk = true;
@@ -436,10 +459,10 @@ fn inlineSmallFunctions(allocator: std.mem.Allocator, mod: *ir.ModuleIr, stats: 
             }
 
             if (did_inline_blk) {
-                caller.blocks.items[bi].insts.deinit(allocator);
+                caller.blocks.items[bi].insts.deinit(caller.allocator);
                 caller.blocks.items[bi].insts = new_insts;
             } else {
-                new_insts.deinit(allocator);
+                new_insts.deinit(caller.allocator);
             }
         }
     }
@@ -513,17 +536,18 @@ fn promoteAndForwardLocals(allocator: std.mem.Allocator, f: *ir.FunctionIr, stat
             const sid = only_store_id[slot];
             const store_inst = f.insts.items[sid];
             if (def_block[sid] == 0 and store_inst.b != ir.NONE_VAL) {
-                // Verify no load precedes the store in bb0.
-                var load_before_store = false;
+                // Verify no load or throwing op precedes the store in bb0.
+                var blocked_before_store = false;
                 for (f.blocks.items[0].insts.items) |biid| {
                     if (biid == sid) break;
                     const bi = f.insts.items[biid];
-                    if (!bi.dead and bi.op == .load_local and bi.a == slot) {
-                        load_before_store = true;
+                    if (bi.dead) continue;
+                    if ((bi.op == .load_local and bi.a == slot) or bi.catch_block != null or bi.op == .throw_exc or bi.op == .coro_suspend) {
+                        blocked_before_store = true;
                         break;
                     }
                 }
-                if (!load_before_store) {
+                if (!blocked_before_store) {
                     const target_val = if (remap) |r| resolveRemap(r, store_inst.b) else store_inst.b;
                     for (f.insts.items) |*other| {
                         if (!other.dead and other.op == .load_local and other.a == slot) {
@@ -568,8 +592,10 @@ fn promoteAndForwardLocals(allocator: std.mem.Allocator, f: *ir.FunctionIr, stat
         for (blk.insts.items) |iid| {
             const inst = &f.insts.items[iid];
             if (inst.dead) continue;
-            if (inst.catch_block != null or inst.op == .throw_exc) {
+            if (inst.catch_block != null or inst.op == .throw_exc or inst.op == .coro_suspend) {
                 saw_throwing = true;
+                // A catch handler or coroutine resume can observe prior stores to locals, so they are NOT dead!
+                unread_store.clearRetainingCapacity();
             }
             if (inst.op == .store_local and inst.a != ir.NONE_VAL) {
                 // If this slot was allocated in this block and never read or exposed to a catch handler yet, skip zero-init!
@@ -780,8 +806,8 @@ fn foldAndSimplify(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptS
                 stats.algebraic_simplified += 1;
                 continue;
             }
-            // `cond ? 1 : 0` when `cond` is already `bool_t` -> `cond`!
-            if (cond.ty == .bool_t and f.insts.items[inst.b].op == .const_i64 and f.insts.items[inst.b].imm_i64 == 1 and
+            // `cond ? 1 : 0` when `cond` is already `bool_t` and result is `bool_t` -> `cond`!
+            if (inst.ty == .bool_t and cond.ty == .bool_t and f.insts.items[inst.b].op == .const_i64 and f.insts.items[inst.b].imm_i64 == 1 and
                 f.insts.items[inst.c].op == .const_i64 and f.insts.items[inst.c].imm_i64 == 0)
             {
                 try recordRemap(allocator, &remap, n, inst.id, inst.a);
@@ -791,7 +817,7 @@ fn foldAndSimplify(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptS
             }
             // Integer min/max recognition: `a < b ? a : b` -> `math_min(a, b)`, `a > b ? a : b` -> `math_max(a, b)`!
             if (inst.ty == .i64_t and cond.a != ir.NONE_VAL and cond.b != ir.NONE_VAL and
-                f.insts.items[cond.a].ty != .f64_t and f.insts.items[cond.b].ty != .f64_t)
+                f.insts.items[cond.a].ty == .i64_t and f.insts.items[cond.b].ty == .i64_t)
             {
                 if ((cond.op == .cmp_lt or cond.op == .cmp_le) and cond.a == inst.b and cond.b == inst.c) {
                     inst.op = .math_min;
@@ -902,7 +928,7 @@ fn foldAndSimplify(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptS
                         inst.ty = .i64_t;
                         inst.a = ir.NONE_VAL;
                         stats.constants_folded += 1;
-                    } else if (src.op == .math_abs) {
+                    } else if (src.op == .math_abs and inst.ty == src.ty) {
                         try recordRemap(allocator, &remap, n, inst.id, inst.a);
                         inst.dead = true;
                         stats.algebraic_simplified += 1;
@@ -1032,7 +1058,14 @@ fn foldAndSimplify(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptS
                 .mod_f64 => if (b != 0.0) @rem(a, b) else std.math.nan(f64),
                 .math_min => if (std.math.isNan(a) or std.math.isNan(b)) std.math.nan(f64) else @min(a, b),
                 .math_max => if (std.math.isNan(a) or std.math.isNan(b)) std.math.nan(f64) else @max(a, b),
-                .math_pow => std.math.pow(f64, a, b),
+                .math_pow => if (b == 0.0)
+                    1.0
+                else if (std.math.isNan(b))
+                    std.math.nan(f64)
+                else if (@abs(a) == 1.0 and std.math.isInf(b))
+                    std.math.nan(f64)
+                else
+                    std.math.pow(f64, a, b),
                 else => null,
             };
             if (folded_f) |v| {
@@ -1220,9 +1253,9 @@ fn foldAndSimplify(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptS
                     .bit_and => if (lhs.op == .bit_and) .{ .op = .bit_and, .val = c1 & k } else null,
                     .bit_or => if (lhs.op == .bit_or) .{ .op = .bit_or, .val = c1 | k } else null,
                     .bit_xor => if (lhs.op == .bit_xor) .{ .op = .bit_xor, .val = c1 ^ k } else null,
-                    .shl => if (lhs.op == .shl and c1 >= 0 and k >= 0 and c1 + k < 64) .{ .op = .shl, .val = c1 + k } else null,
-                    .shr => if (lhs.op == .shr and c1 >= 0 and k >= 0 and c1 + k < 64) .{ .op = .shr, .val = c1 + k } else null,
-                    .ushr => if (lhs.op == .ushr and c1 >= 0 and k >= 0 and c1 + k < 64) .{ .op = .ushr, .val = c1 + k } else null,
+                    .shl => if (lhs.op == .shl and c1 >= 0 and c1 < 64 and k >= 0 and k < 64 and c1 + k < 64) .{ .op = .shl, .val = c1 + k } else null,
+                    .shr => if (lhs.op == .shr and c1 >= 0 and c1 < 64 and k >= 0 and k < 64 and c1 + k < 64) .{ .op = .shr, .val = c1 + k } else null,
+                    .ushr => if (lhs.op == .ushr and c1 >= 0 and c1 < 64 and k >= 0 and k < 64 and c1 + k < 64) .{ .op = .ushr, .val = c1 + k } else null,
                     else => null,
                 };
                 if (reassoc) |ra| {
@@ -1763,24 +1796,26 @@ fn promoteNonEscapingObjectsAndSroa(allocator: std.mem.Allocator, f: *ir.Functio
     defer allocator.free(escapes);
     @memset(escapes, false);
 
-    // Mark any object returned, passed to a call, stored as a value, printed, or thrown as escaping.
+    // Allowlist-safe escape analysis: only `load_field.a`, `store_field.a`, and `shape_guard.a`
+    // are proven non-escaping object receiver positions. Any other use (including `set_elem.c`,
+    // `set_packed_elem.c`, `packed_array_fill.b`, `set_prop_ic.a`, `get_prop_ic.a`, `print_*_raw`,
+    // calls, returns, selects, stores) marks the value as escaping!
     for (f.insts.items) |inst| {
         if (inst.dead) continue;
         switch (inst.op) {
-            .ret, .throw_exc, .coro_suspend, .print_val, .print_i64, .print_f64, .print_str, .alloc_closure => {
-                if (inst.a != ir.NONE_VAL) escapes[inst.a] = true;
-            },
-            .store_field, .store_local, .set_prop_ic, .array_push, .set_elem, .packed_array_push, .set_packed_elem, .store_cell => {
+            .load_field, .shape_guard => {},
+            .store_field => {
                 if (inst.b != ir.NONE_VAL) escapes[inst.b] = true;
             },
             .call_static, .call_closure, .call_rt => {
+                if (inst.a != ir.NONE_VAL) escapes[inst.a] = true;
                 for (f.argSlice(inst)) |arg| escapes[arg] = true;
             },
-            .select => {
+            else => {
+                if (inst.a != ir.NONE_VAL) escapes[inst.a] = true;
                 if (inst.b != ir.NONE_VAL) escapes[inst.b] = true;
                 if (inst.c != ir.NONE_VAL) escapes[inst.c] = true;
             },
-            else => {},
         }
     }
 
@@ -1885,6 +1920,7 @@ fn eliminateCommonSubexprs(allocator: std.mem.Allocator, f: *ir.FunctionIr, stat
     if (n == 0) return;
     const ExprKey = struct {
         op: ir.Opcode,
+        ty: ir.ValType,
         a: ir.ValueId,
         b: ir.ValueId,
         c: ir.ValueId,
@@ -1910,7 +1946,8 @@ fn eliminateCommonSubexprs(allocator: std.mem.Allocator, f: *ir.FunctionIr, stat
                 if (inst.c != ir.NONE_VAL) inst.c = resolveRemap(r, inst.c);
             }
             // Invalidate `array_len` CSE entries when an array may be resized/mutated.
-            if (inst.op == .packed_array_push or inst.op == .array_push or inst.op == .set_packed_elem or
+            if (inst.op == .packed_array_push or inst.op == .packed_array_pop or inst.op == .array_push or
+                inst.op == .set_packed_elem or inst.op == .set_elem or
                 inst.op == .call_static or inst.op == .call_closure or inst.op == .call_rt)
             {
                 if (has_array_len) {
@@ -1927,15 +1964,17 @@ fn eliminateCommonSubexprs(allocator: std.mem.Allocator, f: *ir.FunctionIr, stat
             if (!isCsePure(inst.op) and inst.op != .array_len and inst.op != .str_len) continue;
             var a = inst.a;
             var b = inst.b;
-            // Commutative normalization
-            if ((inst.op == .add_i64 or inst.op == .mul_i64 or inst.op == .bit_and or inst.op == .bit_or or inst.op == .bit_xor or
-                inst.op == .add_f64 or inst.op == .mul_f64 or inst.op == .math_min or inst.op == .math_max or inst.op == .math_imul) and a > b)
-            {
+            // Commutative normalization (never commute f64 math_min/math_max: IEEE-754/x64 order matters for -0.0/NaN).
+            const is_comm = (inst.op == .add_i64 or inst.op == .mul_i64 or inst.op == .bit_and or inst.op == .bit_or or
+                inst.op == .bit_xor or inst.op == .add_f64 or inst.op == .mul_f64 or inst.op == .math_imul or
+                inst.op == .cmp_eq or inst.op == .cmp_ne or
+                ((inst.op == .math_min or inst.op == .math_max) and inst.ty != .f64_t));
+            if (is_comm and a > b) {
                 const tmp = a;
                 a = b;
                 b = tmp;
             }
-            const key = ExprKey{ .op = inst.op, .a = a, .b = b, .c = inst.c };
+            const key = ExprKey{ .op = inst.op, .ty = inst.ty, .a = a, .b = b, .c = inst.c };
             if (seen.get(key)) |existing| {
                 if (remap == null) {
                     const buf = try allocator.alloc(ir.ValueId, n);
@@ -1973,13 +2012,15 @@ fn hoistLoopInvariants(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *
         for (blk.insts.items) |iid| def_block[iid] = blk.id;
     }
 
-    for (f.blocks.items, 0..) |*body_blk, body_bid_usize| {
-        if (body_blk.is_dead or body_blk.insts.items.len < 2) continue;
+    const orig_nb = f.blocks.items.len;
+    var body_bid_usize: usize = 0;
+    while (body_bid_usize < orig_nb) : (body_bid_usize += 1) {
+        if (f.blocks.items[body_bid_usize].is_dead or f.blocks.items[body_bid_usize].insts.items.len < 2) continue;
         const body_bid: ir.BlockId = @intCast(body_bid_usize);
 
         // Find self-loop back-edge (`br_if` back to `body_bid`)!
         var is_self_loop = false;
-        for (body_blk.insts.items) |iid| {
+        for (f.blocks.items[body_bid_usize].insts.items) |iid| {
             const ins = f.insts.items[iid];
             if (!ins.dead and ins.op == .br_if and (ins.target_block == body_bid or ins.else_block == body_bid)) {
                 is_self_loop = true;
@@ -2007,81 +2048,125 @@ fn hoistLoopInvariants(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *
         if (ext_preds != 1) continue;
         const pre_bid = preheader_opt.?;
 
+        // Check whether preheader unconditionally enters `body_bid` or uses `br_if` (in which case
+        // hoisting memory/faulting ops requires splitting the taken edge into a dedicated preheader!).
+        var pre_uncond = false;
+        var pre_term_id: ?ir.InstId = null;
+        var pi_rev = f.blocks.items[pre_bid].insts.items.len;
+        while (pi_rev > 0) {
+            pi_rev -= 1;
+            const ti_id = f.blocks.items[pre_bid].insts.items[pi_rev];
+            const ti = f.insts.items[ti_id];
+            if (ti.dead) continue;
+            pre_term_id = ti_id;
+            if (ti.op == .br and ti.target_block == body_bid) pre_uncond = true;
+            break;
+        }
+        const can_split_edge = !pre_uncond and pre_term_id != null and f.insts.items[pre_term_id.?].op == .br_if and
+            f.insts.items[pre_term_id.?].target_block != f.insts.items[pre_term_id.?].else_block;
+
         // Check if body mutates arrays, fields, local slots, or performs calls.
-        var has_calls = false;
+        var has_array_mut = false;
         var has_field_stores = false;
         const stored_in_body = try allocator.alloc(bool, n_insts);
         defer allocator.free(stored_in_body);
         @memset(stored_in_body, false);
-        for (body_blk.insts.items) |iid| {
+        for (f.blocks.items[body_bid_usize].insts.items) |iid| {
             const ins = f.insts.items[iid];
             if (ins.dead) continue;
             if (ins.op == .store_local and ins.a != ir.NONE_VAL and ins.a < n_insts) {
                 stored_in_body[ins.a] = true;
-            } else if (ins.op == .call_static or ins.op == .call_closure or ins.op == .call_rt or
-                ins.op == .array_push or ins.op == .packed_array_push or ins.op == .packed_array_pop)
-            {
-                has_calls = true;
+            } else if (ins.op == .call_static or ins.op == .call_closure or ins.op == .call_rt) {
+                has_array_mut = true;
                 has_field_stores = true;
+            } else if (ins.op == .array_push or ins.op == .packed_array_push or ins.op == .packed_array_pop or
+                ins.op == .set_packed_elem or ins.op == .set_elem)
+            {
+                has_array_mut = true;
             } else if (ins.op == .store_field or ins.op == .set_prop_ic) {
                 has_field_stores = true;
             }
         }
 
-        // Hoist pure instructions + immutable `str_len` + invariant `array_len`/`load_field`/`load_local` into `pre_bid`!
+        // Hoist pure non-trapping instructions + invariant `load_local` + `str_len`/`array_len`/`load_field`
+        // (splitting `br_if` preheader edge when needed so 0-trip loops NEVER speculatively fault!).
         var hoisted: std.ArrayListUnmanaged(ir.InstId) = .empty;
         defer hoisted.deinit(allocator);
         var kept: std.ArrayListUnmanaged(ir.InstId) = .empty;
-        errdefer kept.deinit(allocator);
+        errdefer kept.deinit(f.allocator);
+        var needs_exec_guard = false;
 
-        for (body_blk.insts.items) |iid| {
+        for (f.blocks.items[body_bid_usize].insts.items) |iid| {
             const ins = f.insts.items[iid];
             const is_inv_local = (ins.op == .load_local and ins.a != ir.NONE_VAL and ins.a < n_insts and
                 def_block[ins.a] != body_bid and !stored_in_body[ins.a]);
-            const can_hoist = !ins.dead and (isCsePure(ins.op) or ins.op == .const_f64 or ins.op == .str_len or
-                is_inv_local or (!has_calls and ins.op == .array_len) or (!has_field_stores and ins.op == .load_field));
+            const is_safe_div = (ins.op == .div_i64 or ins.op == .mod_i64) and
+                ins.b != ir.NONE_VAL and f.insts.items[ins.b].op == .const_i64 and
+                f.insts.items[ins.b].imm_i64 != 0 and f.insts.items[ins.b].imm_i64 != -1;
+            const is_non_trapping_pure = isCsePure(ins.op) and !ins.op.mayTrap() and ins.op != .f64_to_i64;
+            const is_mem_hoistable = (pre_uncond or can_split_edge) and
+                (ins.op == .str_len or (!has_array_mut and ins.op == .array_len) or (!has_field_stores and ins.op == .load_field));
+            const can_hoist = !ins.dead and (is_non_trapping_pure or is_safe_div or ins.op == .const_f64 or is_inv_local or is_mem_hoistable);
             if (can_hoist) {
                 const a_ok = (ins.a == ir.NONE_VAL or def_block[ins.a] != body_bid);
                 const b_ok = (ins.b == ir.NONE_VAL or def_block[ins.b] != body_bid);
                 const c_ok = (ins.c == ir.NONE_VAL or def_block[ins.c] != body_bid);
                 if (a_ok and b_ok and c_ok) {
+                    if (is_mem_hoistable and !pre_uncond) needs_exec_guard = true;
                     try hoisted.append(allocator, iid);
                     def_block[iid] = pre_bid;
                     stats.licm_hoisted += 1;
                     continue;
                 }
             }
-            try kept.append(allocator, iid);
+            try kept.append(f.allocator, iid);
         }
 
         if (hoisted.items.len > 0) {
-            body_blk.insts.deinit(allocator);
-            body_blk.insts = kept;
+            f.blocks.items[body_bid_usize].insts.deinit(f.allocator);
+            f.blocks.items[body_bid_usize].insts = kept;
 
-            const pre_blk = &f.blocks.items[pre_bid];
-            // Insert hoisted instructions just before preheader's terminator.
-            var insert_at = pre_blk.insts.items.len;
-            while (insert_at > 0) {
-                const prev = f.insts.items[pre_blk.insts.items[insert_at - 1]];
-                if (!prev.dead and prev.op.isTerminator()) {
-                    insert_at -= 1;
-                } else {
-                    break;
+            if (needs_exec_guard) {
+                // Split `pre_bid -> body_bid` into `pre_bid -> split_pre -> body_bid` so hoisted
+                // memory loads execute ONLY when the loop executes at least once (0-trip sound!).
+                const split_pre = try f.addBlock();
+                const term = &f.insts.items[pre_term_id.?];
+                if (term.target_block == body_bid) {
+                    term.target_block = split_pre;
+                } else if (term.else_block == body_bid) {
+                    term.else_block = split_pre;
                 }
-            }
-            // Also keep fused `cmp` right before `br_if` in preheader!
-            if (insert_at > 0) {
-                const maybe_cmp = f.insts.items[pre_blk.insts.items[insert_at - 1]];
-                if (!maybe_cmp.dead and switch (maybe_cmp.op) {
-                    .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => true,
-                    else => false,
-                }) {
-                    insert_at -= 1;
+                for (hoisted.items) |hiid| {
+                    def_block[hiid] = split_pre;
                 }
+                try f.blocks.items[split_pre].insts.appendSlice(f.allocator, hoisted.items);
+                _ = try f.emit(split_pre, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = body_bid });
+            } else {
+                const pre_blk = &f.blocks.items[pre_bid];
+                // Insert hoisted instructions just before preheader's terminator.
+                var insert_at = pre_blk.insts.items.len;
+                while (insert_at > 0) {
+                    const prev = f.insts.items[pre_blk.insts.items[insert_at - 1]];
+                    if (!prev.dead and prev.op.isTerminator()) {
+                        insert_at -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                // Also keep fused `cmp` right before `br_if` in preheader!
+                if (insert_at > 0) {
+                    const maybe_cmp = f.insts.items[pre_blk.insts.items[insert_at - 1]];
+                    if (!maybe_cmp.dead and switch (maybe_cmp.op) {
+                        .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => true,
+                        else => false,
+                    }) {
+                        insert_at -= 1;
+                    }
+                }
+                try pre_blk.insts.insertSlice(f.allocator, insert_at, hoisted.items);
             }
-            try pre_blk.insts.insertSlice(allocator, insert_at, hoisted.items);
         } else {
-            kept.deinit(allocator);
+            kept.deinit(f.allocator);
         }
     }
 }
@@ -2332,7 +2417,42 @@ fn eliminateLoopBoundsChecks(f: *ir.FunctionIr, stats: *OptStats) void {
             }
         }
         if (ext_preds != 1) continue;
-        const pre_blk = &f.blocks.items[pre_opt.?];
+        // Walk through a single-pred unconditional LICM split preheader if present!
+        var guard_bid = pre_opt.?;
+        var guard_target: ir.BlockId = body_bid;
+        {
+            const pblk = &f.blocks.items[guard_bid];
+            var ends_uncond_to_body = false;
+            var writes_idx_in_pre = false;
+            for (pblk.insts.items) |iid| {
+                const ins = f.insts.items[iid];
+                if (ins.dead) continue;
+                if (ins.op == .store_local and ins.a == idx_slot) writes_idx_in_pre = true;
+                if (ins.op == .br and ins.target_block == body_bid) ends_uncond_to_body = true;
+            }
+            if (ends_uncond_to_body and !writes_idx_in_pre) {
+                var up_opt: ?ir.BlockId = null;
+                var up_preds: usize = 0;
+                for (f.blocks.items) |other| {
+                    if (other.is_dead or other.id == guard_bid) continue;
+                    for (other.insts.items) |iid| {
+                        const ins = f.insts.items[iid];
+                        if (ins.dead) continue;
+                        if ((ins.op == .br and ins.target_block == guard_bid) or
+                            (ins.op == .br_if and (ins.target_block == guard_bid or ins.else_block == guard_bid)))
+                        {
+                            up_preds += 1;
+                            up_opt = other.id;
+                        }
+                    }
+                }
+                if (up_preds == 1) {
+                    guard_target = guard_bid;
+                    guard_bid = up_opt.?;
+                }
+            }
+        }
+        const pre_blk = &f.blocks.items[guard_bid];
         var init_nonneg = false;
         var init_val_id: ir.ValueId = ir.NONE_VAL;
         var init_const: i64 = 0;
@@ -2349,7 +2469,7 @@ fn eliminateLoopBoundsChecks(f: *ir.FunctionIr, stats: *OptStats) void {
                 } else {
                     init_nonneg = false;
                 }
-            } else if (ins.op == .br_if and ins.target_block == body_bid and ins.a != ir.NONE_VAL) {
+            } else if (ins.op == .br_if and ins.target_block == guard_target and ins.a != ir.NONE_VAL) {
                 const gcmp = f.insts.items[ins.a];
                 if (gcmp.a != ir.NONE_VAL and gcmp.b != ir.NONE_VAL) {
                     const ga = f.insts.items[gcmp.a];
@@ -2568,8 +2688,27 @@ fn tryLoopifyAdditiveRecursion(allocator: std.mem.Allocator, f: *ir.FunctionIr) 
     for (0..vmap.len) |i| vmap[i] = @intCast(i);
     vmap[p0] = cur_val;
 
+    // Check if `next_n_val` is used by any prefix instruction before deferring it!
+    var next_n_used_in_prefix = false;
     for (live_rec.items[0 .. live_rec.items.len - 3]) |old_iid| {
-        if (old_iid == next_n_val) continue; // emit next_n AFTER acc op r1 so r1 stays in x0!
+        const oi = f.insts.items[old_iid];
+        if (oi.a == next_n_val or oi.b == next_n_val or oi.c == next_n_val) {
+            next_n_used_in_prefix = true;
+            break;
+        }
+        if (oi.args_len > 0) {
+            for (f.argSlice(oi)) |oa| {
+                if (oa == next_n_val) {
+                    next_n_used_in_prefix = true;
+                    break;
+                }
+            }
+        }
+        if (next_n_used_in_prefix) break;
+    }
+
+    for (live_rec.items[0 .. live_rec.items.len - 3]) |old_iid| {
+        if (!next_n_used_in_prefix and old_iid == next_n_val) continue; // emit next_n AFTER acc op r1 so r1 stays in x0!
         var cloned = f.insts.items[old_iid];
         if (cloned.a != ir.NONE_VAL and cloned.a < vmap.len) cloned.a = vmap[cloned.a];
         if (cloned.b != ir.NONE_VAL and cloned.b < vmap.len) cloned.b = vmap[cloned.b];
@@ -2694,17 +2833,17 @@ fn tryLoopifyDirectTailCall(allocator: std.mem.Allocator, f: *ir.FunctionIr) !bo
     defer allocator.free(param_slots);
 
     var bb0_new: std.ArrayListUnmanaged(ir.InstId) = .empty;
-    errdefer bb0_new.deinit(allocator);
+    errdefer bb0_new.deinit(f.allocator);
     var head_insts: std.ArrayListUnmanaged(ir.InstId) = .empty;
-    errdefer head_insts.deinit(allocator);
+    errdefer head_insts.deinit(f.allocator);
 
     for (f.blocks.items[0].insts.items) |iid| {
         const ins = f.insts.items[iid];
         if (ins.dead) continue;
         if (ins.op == .param) {
-            try bb0_new.append(allocator, iid);
+            try bb0_new.append(f.allocator, iid);
         } else {
-            try head_insts.append(allocator, iid);
+            try head_insts.append(f.allocator, iid);
         }
     }
 
@@ -2712,15 +2851,15 @@ fn tryLoopifyDirectTailCall(allocator: std.mem.Allocator, f: *ir.FunctionIr) !bo
     for (param_ids, 0..) |pid, pi| {
         const pty = f.param_types.items[pi];
         const slot_id: ir.ValueId = @intCast(f.insts.items.len);
-        try f.insts.append(allocator, .{ .id = slot_id, .op = .alloc_local, .ty = pty, .imm_i64 = 1 });
-        try bb0_new.append(allocator, slot_id);
+        try f.insts.append(f.allocator, .{ .id = slot_id, .op = .alloc_local, .ty = pty, .imm_i64 = 1 });
+        try bb0_new.append(f.allocator, slot_id);
         const st_id: ir.ValueId = @intCast(f.insts.items.len);
-        try f.insts.append(allocator, .{ .id = st_id, .op = .store_local, .ty = .void_t, .a = slot_id, .b = pid });
-        try bb0_new.append(allocator, st_id);
+        try f.insts.append(f.allocator, .{ .id = st_id, .op = .store_local, .ty = .void_t, .a = slot_id, .b = pid });
+        try bb0_new.append(f.allocator, st_id);
         param_slots[pi] = slot_id;
 
         const ld_id: ir.ValueId = @intCast(f.insts.items.len);
-        try f.insts.append(allocator, .{ .id = ld_id, .op = .load_local, .ty = pty, .a = slot_id });
+        try f.insts.append(f.allocator, .{ .id = ld_id, .op = .load_local, .ty = pty, .a = slot_id });
         // Replace all uses of `pid` (except the initial `st_id` in bb0!) with `ld_id`.
         for (f.insts.items) |*inst| {
             if (inst.id == st_id) continue;
@@ -2731,14 +2870,14 @@ fn tryLoopifyDirectTailCall(allocator: std.mem.Allocator, f: *ir.FunctionIr) !bo
         for (f.call_args.items) |*arg| {
             if (arg.* == pid) arg.* = ld_id;
         }
-        try head_insts.insert(allocator, pi, ld_id);
+        try head_insts.insert(f.allocator, pi, ld_id);
     }
 
     const br_to_head_id: ir.ValueId = @intCast(f.insts.items.len);
-    try f.insts.append(allocator, .{ .id = br_to_head_id, .op = .br, .ty = .void_t, .target_block = loop_head });
-    try bb0_new.append(allocator, br_to_head_id);
+    try f.insts.append(f.allocator, .{ .id = br_to_head_id, .op = .br, .ty = .void_t, .target_block = loop_head });
+    try bb0_new.append(f.allocator, br_to_head_id);
 
-    f.blocks.items[0].insts.deinit(allocator);
+    f.blocks.items[0].insts.deinit(f.allocator);
     f.blocks.items[0].insts = bb0_new;
     f.blocks.items[loop_head].insts = head_insts;
 
@@ -2998,7 +3137,8 @@ fn foldConstStrings(allocator: std.mem.Allocator, mod: *ir.ModuleIr, stats: *Opt
                         la.imm_i64 >= 0 and @as(usize, @intCast(la.imm_i64)) < mod.strings.items.len)
                     {
                         const sa = mod.strings.items[@intCast(la.imm_i64)];
-                        if (lb.imm_i64 <= 0 or sa.len == 0) {
+                        if (lb.imm_i64 < 0) continue; // preserve RangeError on negative repeat counts!
+                        if (lb.imm_i64 == 0 or sa.len == 0) {
                             inst.op = .const_str;
                             inst.ty = .js_string_t;
                             inst.a = ir.NONE_VAL;
@@ -3521,5 +3661,52 @@ test "SSA optimizer simplifies negated comparisons/selects, folds str_to_f64, an
             if (biid == lf and !f.insts.items[biid].dead) still_in_body = true;
         }
         try testing.expect(!still_in_body);
+    }
+
+    // 5. Soundness regressions:
+    //   (a) Escape analysis MUST mark `set_packed_elem`'s stored value `inst.c` (not index `inst.b`) as escaping!
+    //   (b) Try/catch local DSE MUST NOT delete a store preceding a throwing call with `catch_block != null`!
+    //   (c) Negative `str_repeat` MUST NOT fold to `""` (preserves RangeError)!
+    {
+        var f = try ir.FunctionIr.init(testing.allocator, "escapeElemVal", .void_t);
+        defer f.deinit();
+        try f.param_types.appendSlice(testing.allocator, &.{ .js_array_t, .i64_t });
+        const b0 = try f.addBlock();
+        const arr = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .js_array_t, .imm_i64 = 0 });
+        const idx = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 1 });
+        const obj = try f.emit(b0, .{ .id = 0, .op = .alloc_aot_obj, .ty = .aot_obj_t, .imm_i64 = 2 });
+        _ = try f.emit(b0, .{ .id = 0, .op = .set_packed_elem, .ty = .void_t, .a = arr, .b = idx, .c = obj });
+        _ = try f.emit(b0, .{ .id = 0, .op = .ret, .ty = .void_t });
+
+        var stats = OptStats{};
+        try optimizeFunction(testing.allocator, &f, .O2, &stats);
+        try ir.verifyFunction(&f);
+        // `obj` escaped into `arr[idx]`, so it MUST remain heap `.alloc_aot_obj` (never `.alloc_stack_obj`)!
+        try testing.expectEqual(ir.Opcode.alloc_aot_obj, f.insts.items[obj].op);
+    }
+    {
+        var f = try ir.FunctionIr.init(testing.allocator, "tryCatchDse", .i64_t);
+        defer f.deinit();
+        const b0 = try f.addBlock();
+        const b_catch = try f.addBlock();
+        f.blocks.items[b_catch].is_catch_pad = true;
+        const slot = try f.emit(b0, .{ .id = 0, .op = .alloc_local, .ty = .i64_t });
+        const c1 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 11 });
+        const st1 = try f.emit(b0, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = slot, .b = c1 });
+        _ = try f.emit(b0, .{ .id = 0, .op = .call_static, .ty = .void_t, .symbol = try f.internSymbol("mayThrow"), .catch_block = b_catch });
+        const c2 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 22 });
+        _ = try f.emit(b0, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = slot, .b = c2 });
+        const r_ok = try f.emit(b0, .{ .id = 0, .op = .load_local, .ty = .i64_t, .a = slot });
+        _ = try f.emit(b0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = r_ok });
+
+        _ = try f.emit(b_catch, .{ .id = 0, .op = .catch_exc, .ty = .i64_t });
+        const r_err = try f.emit(b_catch, .{ .id = 0, .op = .load_local, .ty = .i64_t, .a = slot });
+        _ = try f.emit(b_catch, .{ .id = 0, .op = .ret, .ty = .void_t, .a = r_err });
+
+        var stats = OptStats{};
+        try optimizeFunction(testing.allocator, &f, .O2, &stats);
+        try ir.verifyFunction(&f);
+        // `st1` MUST remain live because `b_catch` reads `slot` if `mayThrow` throws!
+        try testing.expect(!f.insts.items[st1].dead);
     }
 }

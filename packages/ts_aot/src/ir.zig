@@ -213,10 +213,15 @@ pub const Opcode = enum(u8) {
         return self == .br or self == .br_if or self == .ret or self == .throw_exc;
     }
 
+    pub fn mayTrap(self: Opcode) bool {
+        return self == .div_i64 or self == .mod_i64 or self == .str_repeat;
+    }
+
     pub fn hasSideEffects(self: Opcode) bool {
         return switch (self) {
             .store_local,
             .store_field,
+            .get_prop_ic,
             .set_prop_ic,
             .array_push,
             .set_elem,
@@ -440,9 +445,9 @@ pub fn verifyFunction(f: *const FunctionIr) VerifyError!void {
             if (iid >= n_insts) return error.InvalidOperand;
             const inst = f.insts.items[iid];
             if (inst.dead) continue;
-            if (inst.a != NONE_VAL and inst.a >= n_insts) return error.InvalidOperand;
-            if (inst.b != NONE_VAL and inst.b >= n_insts) return error.InvalidOperand;
-            if (inst.c != NONE_VAL and inst.c >= n_insts) return error.InvalidOperand;
+            if (inst.a != NONE_VAL and (inst.a >= n_insts or f.insts.items[inst.a].dead)) return error.InvalidOperand;
+            if (inst.b != NONE_VAL and (inst.b >= n_insts or f.insts.items[inst.b].dead)) return error.InvalidOperand;
+            if (inst.c != NONE_VAL and (inst.c >= n_insts or f.insts.items[inst.c].dead)) return error.InvalidOperand;
             if (inst.op == .select and (inst.a == NONE_VAL or inst.b == NONE_VAL or inst.c == NONE_VAL)) {
                 return error.InvalidOperand;
             }
@@ -450,16 +455,18 @@ pub fn verifyFunction(f: *const FunctionIr) VerifyError!void {
                 const args_end = @as(usize, inst.args_start) + @as(usize, inst.args_len);
                 if (args_end > f.call_args.items.len) return error.InvalidOperand;
                 for (f.call_args.items[inst.args_start..args_end]) |av| {
-                    if (av >= n_insts) return error.InvalidOperand;
+                    if (av >= n_insts or f.insts.items[av].dead) return error.InvalidOperand;
                 }
             }
 
-            if (inst.op == .br and inst.target_block >= n_blocks) return error.InvalidBlockTarget;
-            if (inst.op == .br_if and (inst.target_block >= n_blocks or inst.else_block >= n_blocks)) {
+            if (inst.op == .br and (inst.target_block >= n_blocks or f.blocks.items[inst.target_block].is_dead)) return error.InvalidBlockTarget;
+            if (inst.op == .br_if and (inst.target_block >= n_blocks or inst.else_block >= n_blocks or
+                f.blocks.items[inst.target_block].is_dead or f.blocks.items[inst.else_block].is_dead))
+            {
                 return error.InvalidBlockTarget;
             }
             if (inst.catch_block) |cb| {
-                if (cb >= n_blocks) return error.InvalidBlockTarget;
+                if (cb >= n_blocks or f.blocks.items[cb].is_dead) return error.InvalidBlockTarget;
             }
             if (inst.op == .add_f64 or inst.op == .sub_f64 or inst.op == .mul_f64 or inst.op == .div_f64 or inst.op == .mod_f64) {
                 if (inst.ty != .f64_t) return error.TypeMismatch;
