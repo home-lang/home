@@ -101,6 +101,10 @@ pub const Opcode = enum(u8) {
     math_log,
     math_log2,
     math_log10,
+    math_fround,
+    math_cbrt,
+    math_expm1,
+    math_log1p,
 
     // Branchless conditional select (`a ? b : c` -> ARM64 CSEL / x64 CMOV)
     select,
@@ -163,6 +167,10 @@ pub const Opcode = enum(u8) {
     str_char_code_at,
     str_index_of,
     str_slice,
+    str_to_f64,
+    i64_to_str,
+    f64_to_str,
+    bool_to_str,
     typeof_val,
 
     // Runtime & static calls

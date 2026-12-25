@@ -861,6 +861,26 @@ pub export fn __home_rt_f64_to_str(v: f64) callconv(.c) ?*SimpleStr {
     return out;
 }
 
+const BOOL_STR_TRUE = SimpleStr{ .ptr = "true", .len = 4 };
+const BOOL_STR_FALSE = SimpleStr{ .ptr = "false", .len = 5 };
+
+pub export fn __home_rt_bool_to_str(b: i64) callconv(.c) ?*const SimpleStr {
+    return if (b != 0) &BOOL_STR_TRUE else &BOOL_STR_FALSE;
+}
+
+pub export fn __home_rt_str_to_f64(s_opt: ?*const SimpleStr) callconv(.c) f64 {
+    const raw = (s_opt orelse return 0.0).slice();
+    const s = std.mem.trim(u8, raw, " \t\n\r\x0B\x0C");
+    if (s.len == 0) return 0.0;
+    if (std.mem.eql(u8, s, "Infinity") or std.mem.eql(u8, s, "+Infinity")) return std.math.inf(f64);
+    if (std.mem.eql(u8, s, "-Infinity")) return -std.math.inf(f64);
+    if (s.len > 2 and s[0] == '0' and (s[1] == 'x' or s[1] == 'X')) {
+        const iv = std.fmt.parseInt(u64, s[2..], 16) catch return std.math.nan(f64);
+        return @floatFromInt(iv);
+    }
+    return std.fmt.parseFloat(f64, s) catch std.math.nan(f64);
+}
+
 const TYPEOF_NUMBER = SimpleStr{ .ptr = "number", .len = 6 };
 const TYPEOF_BOOLEAN = SimpleStr{ .ptr = "boolean", .len = 7 };
 const TYPEOF_STRING = SimpleStr{ .ptr = "string", .len = 6 };
@@ -997,6 +1017,18 @@ pub export fn __home_rt_math_log2(x: f64) callconv(.c) f64 {
 
 pub export fn __home_rt_math_log10(x: f64) callconv(.c) f64 {
     return @log10(x);
+}
+
+pub export fn __home_rt_math_cbrt(x: f64) callconv(.c) f64 {
+    return std.math.cbrt(x);
+}
+
+pub export fn __home_rt_math_expm1(x: f64) callconv(.c) f64 {
+    return std.math.expm1(x);
+}
+
+pub export fn __home_rt_math_log1p(x: f64) callconv(.c) f64 {
+    return std.math.log1p(x);
 }
 
 /// ECMAScript `Math.round(x)`: ties round toward +Infinity (`floor(x + 0.5)` for non-edge floats).
@@ -1182,4 +1214,12 @@ test "libhome-aot-rt ABI: objects, IC, arrays, strings, operators, exceptions, p
     try testing.expectEqual(@as(f64, -3.0), __home_rt_math_round(-3.5));
     try testing.expectEqual(@as(f64, 0.0), __home_rt_math_round(0.49999999999999994));
     try testing.expectEqual(@as(f64, 8.0), __home_rt_math_pow(2.0, 3.0));
+    try testing.expectEqual(@as(f64, 3.0), __home_rt_math_cbrt(27.0));
+    try testing.expectEqual(@as(f64, 0.0), __home_rt_math_expm1(0.0));
+    try testing.expectEqual(@as(f64, 0.0), __home_rt_math_log1p(0.0));
+    try testing.expectEqualStrings("true", __home_rt_bool_to_str(1).?.slice());
+    try testing.expectEqualStrings("false", __home_rt_bool_to_str(0).?.slice());
+    try testing.expectEqual(@as(f64, 42.5), __home_rt_str_to_f64(__home_rt_str_from_lit("  42.5 ", 7)));
+    try testing.expectEqual(@as(f64, 255.0), __home_rt_str_to_f64(__home_rt_str_from_lit("0xff", 4)));
+    try testing.expect(std.math.isNan(__home_rt_str_to_f64(__home_rt_str_from_lit("abc", 3))));
 }

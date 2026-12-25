@@ -1243,6 +1243,16 @@ const FnBuilder = struct {
                         }
                         break :blk self.f.emit(self.cur_block, .{ .id = 0, .op = .bit_not, .ty = .i64_t, .a = int_v });
                     },
+                    .plus => blk: {
+                        if (inner_ty == .js_string_t) {
+                            break :blk self.f.emit(self.cur_block, .{ .id = 0, .op = .str_to_f64, .ty = .f64_t, .a = inner });
+                        }
+                        if (inner_ty == .bool_t) {
+                            const z = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+                            break :blk self.f.emit(self.cur_block, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = inner, .b = z });
+                        }
+                        break :blk inner;
+                    },
                     .typeof => blk: {
                         const kind_code: i64 = switch (inner_ty) {
                             .i32_t, .i64_t, .f64_t => 1, // "number"
@@ -1408,47 +1418,18 @@ const FnBuilder = struct {
                     .imm_i64 = slot_count,
                 });
                 if (sid > 0) try self.val_shapes.put(obj, sid);
-                // Initialize class field default values (`class Box { val = 10; }`) BEFORE running constructor!
+                // Initialize class field default values along the inheritance chain (ancestor-first) BEFORE constructor!
                 if (sid > 0 and sid <= self.sema.shapes.items.len) {
-                    if (self.ctx.class_decls.get(cname)) |cref| {
-                        const shape = &self.sema.shapes.items[sid - 1];
-                        for (hir_mod.classMembers(&cref.mod.hir, cref.node)) |member| {
-                            if (cref.mod.hir.kindOf(member) != .object_property) continue;
-                            const op = hir_mod.objectPropertyOf(&cref.mod.hir, member);
-                            if (op.is_method or op.value == hir_mod.none_node_id) continue;
-                            const fname = identText(&cref.mod.hir, &cref.mod.sint, op.key) orelse continue;
-                            const slot = shape.findFieldSlot(fname) orelse continue;
-                            const init_v: ?ir.ValueId = if (cref.mod == self.mod)
-                                try self.lowerExpr(op.value)
-                            else
-                                try self.lowerCrossModConst(&cref.mod.hir, &cref.mod.sint, op.value);
-                            if (init_v) |iv| {
-                                var store_v = iv;
-                                const fkind = shape.findFieldKind(fname) orelse .i64_val;
-                                if (fkind == .f64_val and self.f.insts.items[store_v].ty == .i64_t) {
-                                    store_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = store_v });
-                                }
-                                _ = try self.f.emit(self.cur_block, .{
-                                    .id = 0,
-                                    .op = .store_field,
-                                    .ty = .void_t,
-                                    .a = obj,
-                                    .b = store_v,
-                                    .shape_id = sid,
-                                    .slot_index = slot,
-                                });
-                            }
-                        }
-                    }
+                    try self.initClassFieldDefaults(obj, sid, 0);
                 }
-                if (self.ctx.class_has_ctor.contains(cname)) {
+                if (self.findInheritedCtorClass(cname)) |ctor_cls| {
                     const args_hir = hir_mod.callArgs(self.hir, id);
                     var call_vals: std.ArrayListUnmanaged(ir.ValueId) = .empty;
                     defer call_vals.deinit(self.allocator);
                     try call_vals.append(self.allocator, obj);
                     for (args_hir) |a| try call_vals.append(self.allocator, try self.lowerExpr(a));
                     const arg_span = try self.f.emitCallArgs(call_vals.items);
-                    const ctor_sym = try std.fmt.allocPrint(self.allocator, "{s}__ctor", .{cname});
+                    const ctor_sym = try std.fmt.allocPrint(self.allocator, "{s}__ctor", .{ctor_cls});
                     defer self.allocator.free(ctor_sym);
                     const interned = try self.f.internSymbol(ctor_sym);
                     _ = try self.f.emit(self.cur_block, .{
@@ -1556,6 +1537,29 @@ const FnBuilder = struct {
                 const rhs: ir.ValueId = if (ap.op) |compound_op| blk: {
                     var cur = try self.lowerExpr(ap.target);
                     var r = raw_rhs;
+                    if (compound_op == .add and (self.f.insts.items[cur].ty == .js_string_t or self.f.insts.items[r].ty == .js_string_t)) {
+                        break :blk try self.f.emit(self.cur_block, .{ .id = 0, .op = .str_concat, .ty = .js_string_t, .a = cur, .b = r });
+                    }
+                    if (compound_op == .pow) {
+                        const r_inst = self.f.insts.items[r];
+                        if (r_inst.op == .const_i64 and r_inst.imm_i64 == 2) {
+                            const cur_fp = self.f.insts.items[cur].ty == .f64_t;
+                            break :blk try self.f.emit(self.cur_block, .{
+                                .id = 0,
+                                .op = if (cur_fp) .mul_f64 else .mul_i64,
+                                .ty = if (cur_fp) .f64_t else .i64_t,
+                                .a = cur,
+                                .b = cur,
+                            });
+                        }
+                        break :blk try self.f.emit(self.cur_block, .{
+                            .id = 0,
+                            .op = .math_pow,
+                            .ty = .f64_t,
+                            .a = try self.toF64(cur),
+                            .b = try self.toF64(r),
+                        });
+                    }
                     const is_bitwise = switch (compound_op) {
                         .bit_and, .bit_or, .bit_xor, .shl, .shr, .shr_unsigned => true,
                         else => false,
@@ -1692,9 +1696,77 @@ const FnBuilder = struct {
                             return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t });
                         }
 
-                        // 2. Hardware `Math.*` intrinsics!
+                        // 2. Hardware `Math.*` and `Number.*` intrinsics!
                         if (std.mem.eql(u8, oname, "Math")) {
                             if (try self.lowerMathIntrinsic(mname, lowered_args.items)) |res| return res;
+                        }
+                        if (std.mem.eql(u8, oname, "Number") and lowered_args.items.len >= 1) {
+                            const av = lowered_args.items[0];
+                            const aty = self.f.insts.items[av].ty;
+                            if (std.mem.eql(u8, mname, "isNaN")) {
+                                if (aty == .f64_t) {
+                                    return self.f.emit(self.cur_block, .{ .id = 0, .op = .cmp_ne, .ty = .bool_t, .a = av, .b = av });
+                                }
+                                return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_bool, .ty = .bool_t, .imm_i64 = 0 });
+                            }
+                            if (std.mem.eql(u8, mname, "isFinite")) {
+                                if (aty == .f64_t) {
+                                    const abs_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .math_abs, .ty = .f64_t, .a = av });
+                                    const inf_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_f64, .ty = .f64_t, .imm_f64 = std.math.inf(f64) });
+                                    return self.f.emit(self.cur_block, .{ .id = 0, .op = .cmp_lt, .ty = .bool_t, .a = abs_v, .b = inf_v });
+                                }
+                                return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_bool, .ty = .bool_t, .imm_i64 = if (aty == .i64_t or aty == .i32_t) 1 else 0 });
+                            }
+                            if (std.mem.eql(u8, mname, "isInteger")) {
+                                if (aty == .i64_t or aty == .i32_t) {
+                                    return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_bool, .ty = .bool_t, .imm_i64 = 1 });
+                                }
+                                if (aty == .f64_t) {
+                                    const abs_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .math_abs, .ty = .f64_t, .a = av });
+                                    const inf_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_f64, .ty = .f64_t, .imm_f64 = std.math.inf(f64) });
+                                    const is_fin = try self.f.emit(self.cur_block, .{ .id = 0, .op = .cmp_lt, .ty = .bool_t, .a = abs_v, .b = inf_v });
+                                    const tr = try self.f.emit(self.cur_block, .{ .id = 0, .op = .math_trunc, .ty = .f64_t, .a = av });
+                                    const eq_tr = try self.f.emit(self.cur_block, .{ .id = 0, .op = .cmp_eq, .ty = .bool_t, .a = tr, .b = av });
+                                    const f_val = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_bool, .ty = .bool_t, .imm_i64 = 0 });
+                                    return self.f.emit(self.cur_block, .{ .id = 0, .op = .select, .ty = .bool_t, .a = is_fin, .b = eq_tr, .c = f_val });
+                                }
+                                return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_bool, .ty = .bool_t, .imm_i64 = 0 });
+                            }
+                        }
+                        // 2b. `super.method(...)` dispatch to parent class method!
+                        if (std.mem.eql(u8, oname, "super")) {
+                            if (self.class_name) |cname| {
+                                if (self.sema.class_to_shape.get(cname)) |sid| {
+                                    if (sid > 0 and sid <= self.sema.shapes.items.len) {
+                                        if (self.sema.shapes.items[sid - 1].parent_shape) |psid| {
+                                            if (try self.resolveMethodSymbol(psid, mname)) |m_sym_owned| {
+                                                defer self.allocator.free(m_sym_owned);
+                                                const this_v = self.env.get("this") orelse try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+                                                var m_args: std.ArrayListUnmanaged(ir.ValueId) = .empty;
+                                                defer m_args.deinit(self.allocator);
+                                                try m_args.append(self.allocator, this_v);
+                                                try m_args.appendSlice(self.allocator, lowered_args.items);
+                                                const m_span = try self.f.emitCallArgs(m_args.items);
+                                                const m_sym = try self.f.internSymbol(m_sym_owned);
+                                                const rty = self.ctx.fn_return_types.get(m_sym_owned) orelse .i64_t;
+                                                const call_v = try self.f.emit(self.cur_block, .{
+                                                    .id = 0,
+                                                    .op = .call_static,
+                                                    .ty = rty,
+                                                    .symbol = m_sym,
+                                                    .args_start = m_span.start,
+                                                    .args_len = m_span.len,
+                                                    .catch_block = self.active_catch_block,
+                                                });
+                                                if (self.ctx.fn_return_shapes.get(m_sym_owned)) |rsid| {
+                                                    try self.val_shapes.put(call_v, rsid);
+                                                }
+                                                return call_v;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -1750,17 +1822,17 @@ const FnBuilder = struct {
                         }
                     }
 
-                    // 4. Closed-world devirtualized method call (works on chained `a.add(b).magSq()` too!)
+                    // 4. Closed-world devirtualized method call (walks inheritance chain for inherited methods!)
                     if (self.shapeOfValue(mp.object, recv)) |sid| {
                         if (sid > 0 and sid <= self.sema.shapes.items.len) {
-                            const shape = &self.sema.shapes.items[sid - 1];
+                            const m_sym_owned = (try self.resolveMethodSymbol(sid, mname)) orelse
+                                try std.fmt.allocPrint(self.allocator, "{s}__{s}", .{ self.sema.shapes.items[sid - 1].name, mname });
+                            defer self.allocator.free(m_sym_owned);
                             var m_args: std.ArrayListUnmanaged(ir.ValueId) = .empty;
                             defer m_args.deinit(self.allocator);
                             try m_args.append(self.allocator, recv);
                             try m_args.appendSlice(self.allocator, lowered_args.items);
                             const m_span = try self.f.emitCallArgs(m_args.items);
-                            const m_sym_owned = try std.fmt.allocPrint(self.allocator, "{s}__{s}", .{ shape.name, mname });
-                            defer self.allocator.free(m_sym_owned);
                             const m_sym = try self.f.internSymbol(m_sym_owned);
                             const rty = self.ctx.fn_return_types.get(m_sym_owned) orelse .i64_t;
                             const call_v = try self.f.emit(self.cur_block, .{
@@ -1781,6 +1853,91 @@ const FnBuilder = struct {
                 }
 
                 if (identText(self.hir, self.sint, cp.callee)) |fname| {
+                    // `super(...)` constructor call inside subclass constructor!
+                    if (std.mem.eql(u8, fname, "super")) {
+                        if (self.class_name) |cname| {
+                            if (self.sema.class_to_shape.get(cname)) |sid| {
+                                if (sid > 0 and sid <= self.sema.shapes.items.len) {
+                                    if (self.sema.shapes.items[sid - 1].parent_shape) |psid| {
+                                        if (psid > 0 and psid <= self.sema.shapes.items.len) {
+                                            if (self.findInheritedCtorClass(self.sema.shapes.items[psid - 1].name)) |p_ctor_cls| {
+                                                const this_v = self.env.get("this") orelse try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+                                                var c_args: std.ArrayListUnmanaged(ir.ValueId) = .empty;
+                                                defer c_args.deinit(self.allocator);
+                                                try c_args.append(self.allocator, this_v);
+                                                try c_args.appendSlice(self.allocator, lowered_args.items);
+                                                const c_span = try self.f.emitCallArgs(c_args.items);
+                                                const ctor_sym = try std.fmt.allocPrint(self.allocator, "{s}__ctor", .{p_ctor_cls});
+                                                defer self.allocator.free(ctor_sym);
+                                                const interned = try self.f.internSymbol(ctor_sym);
+                                                _ = try self.f.emit(self.cur_block, .{
+                                                    .id = 0,
+                                                    .op = .call_static,
+                                                    .ty = .void_t,
+                                                    .symbol = interned,
+                                                    .args_start = c_span.start,
+                                                    .args_len = c_span.len,
+                                                    .catch_block = self.active_catch_block,
+                                                });
+                                                return this_v;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t });
+                    }
+                    // Built-in global conversions & IEEE-754 predicates: String(), Number(), Boolean(), isNaN(), isFinite()!
+                    if (std.mem.eql(u8, fname, "String") and lowered_args.items.len >= 1) {
+                        const av = lowered_args.items[0];
+                        return switch (self.f.insts.items[av].ty) {
+                            .js_string_t => av,
+                            .f64_t => self.f.emit(self.cur_block, .{ .id = 0, .op = .f64_to_str, .ty = .js_string_t, .a = av }),
+                            .bool_t => self.f.emit(self.cur_block, .{ .id = 0, .op = .bool_to_str, .ty = .js_string_t, .a = av }),
+                            else => self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_str, .ty = .js_string_t, .a = av }),
+                        };
+                    }
+                    if (std.mem.eql(u8, fname, "Number") and lowered_args.items.len >= 1) {
+                        const av = lowered_args.items[0];
+                        return switch (self.f.insts.items[av].ty) {
+                            .js_string_t => self.f.emit(self.cur_block, .{ .id = 0, .op = .str_to_f64, .ty = .f64_t, .a = av }),
+                            .bool_t => blk: {
+                                const z = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+                                break :blk self.f.emit(self.cur_block, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = av, .b = z });
+                            },
+                            else => av,
+                        };
+                    }
+                    if (std.mem.eql(u8, fname, "Boolean") and lowered_args.items.len >= 1) {
+                        return self.toBranchCond(lowered_args.items[0]);
+                    }
+                    if (std.mem.eql(u8, fname, "isNaN") and lowered_args.items.len >= 1) {
+                        const av = lowered_args.items[0];
+                        const aty = self.f.insts.items[av].ty;
+                        if (aty == .f64_t) {
+                            return self.f.emit(self.cur_block, .{ .id = 0, .op = .cmp_ne, .ty = .bool_t, .a = av, .b = av });
+                        }
+                        if (aty == .js_string_t) {
+                            const fv = try self.f.emit(self.cur_block, .{ .id = 0, .op = .str_to_f64, .ty = .f64_t, .a = av });
+                            return self.f.emit(self.cur_block, .{ .id = 0, .op = .cmp_ne, .ty = .bool_t, .a = fv, .b = fv });
+                        }
+                        return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_bool, .ty = .bool_t, .imm_i64 = 0 });
+                    }
+                    if (std.mem.eql(u8, fname, "isFinite") and lowered_args.items.len >= 1) {
+                        const av = lowered_args.items[0];
+                        const aty = self.f.insts.items[av].ty;
+                        if (aty == .f64_t or aty == .js_string_t) {
+                            const fv = if (aty == .js_string_t)
+                                try self.f.emit(self.cur_block, .{ .id = 0, .op = .str_to_f64, .ty = .f64_t, .a = av })
+                            else
+                                av;
+                            const abs_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .math_abs, .ty = .f64_t, .a = fv });
+                            const inf_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_f64, .ty = .f64_t, .imm_f64 = std.math.inf(f64) });
+                            return self.f.emit(self.cur_block, .{ .id = 0, .op = .cmp_lt, .ty = .bool_t, .a = abs_v, .b = inf_v });
+                        }
+                        return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_bool, .ty = .bool_t, .imm_i64 = 1 });
+                    }
                     // Direct call to local arrow function alias -> zero indirect call overhead!
                     if (self.local_fn_aliases.get(fname)) |alias_sym| {
                         const arg_span = try self.f.emitCallArgs(lowered_args.items);
@@ -1854,6 +2011,72 @@ const FnBuilder = struct {
             },
             else => return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t }),
         }
+    }
+
+    fn initClassFieldDefaults(self: *FnBuilder, obj: ir.ValueId, sid: sema_mod.ShapeId, depth: usize) anyerror!void {
+        if (depth >= 32 or sid == 0 or sid > self.sema.shapes.items.len) return;
+        const shape = &self.sema.shapes.items[sid - 1];
+        if (shape.parent_shape) |psid| {
+            try self.initClassFieldDefaults(obj, psid, depth + 1);
+        }
+        if (self.ctx.class_decls.get(shape.name)) |cref| {
+            for (hir_mod.classMembers(&cref.mod.hir, cref.node)) |member| {
+                if (cref.mod.hir.kindOf(member) != .object_property) continue;
+                const op = hir_mod.objectPropertyOf(&cref.mod.hir, member);
+                if (op.is_method or op.value == hir_mod.none_node_id) continue;
+                const fname = identText(&cref.mod.hir, &cref.mod.sint, op.key) orelse continue;
+                const slot = shape.findFieldSlot(fname) orelse continue;
+                const init_v: ?ir.ValueId = if (cref.mod == self.mod)
+                    try self.lowerExpr(op.value)
+                else
+                    try self.lowerCrossModConst(&cref.mod.hir, &cref.mod.sint, op.value);
+                if (init_v) |iv| {
+                    var store_v = iv;
+                    const fkind = shape.findFieldKind(fname) orelse .i64_val;
+                    if (fkind == .f64_val and self.f.insts.items[store_v].ty == .i64_t) {
+                        store_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = store_v });
+                    }
+                    _ = try self.f.emit(self.cur_block, .{
+                        .id = 0,
+                        .op = .store_field,
+                        .ty = .void_t,
+                        .a = obj,
+                        .b = store_v,
+                        .shape_id = sid,
+                        .slot_index = slot,
+                    });
+                }
+            }
+        }
+    }
+
+    fn findInheritedCtorClass(self: *FnBuilder, start_cname: []const u8) ?[]const u8 {
+        var cur_name: []const u8 = start_cname;
+        var depth: usize = 0;
+        while (depth < 32) : (depth += 1) {
+            if (self.ctx.class_has_ctor.contains(cur_name)) return cur_name;
+            const sid = self.sema.class_to_shape.get(cur_name) orelse return null;
+            if (sid == 0 or sid > self.sema.shapes.items.len) return null;
+            const psid = self.sema.shapes.items[sid - 1].parent_shape orelse return null;
+            if (psid == 0 or psid > self.sema.shapes.items.len) return null;
+            cur_name = self.sema.shapes.items[psid - 1].name;
+        }
+        return null;
+    }
+
+    fn resolveMethodSymbol(self: *FnBuilder, start_sid: sema_mod.ShapeId, mname: []const u8) !?[]u8 {
+        var cur_sid: ?sema_mod.ShapeId = start_sid;
+        var depth: usize = 0;
+        while (cur_sid != null and depth < 32) : (depth += 1) {
+            const sid = cur_sid.?;
+            if (sid == 0 or sid > self.sema.shapes.items.len) break;
+            const shape = &self.sema.shapes.items[sid - 1];
+            const cand = try std.fmt.allocPrint(self.allocator, "{s}__{s}", .{ shape.name, mname });
+            if (self.ctx.fn_return_types.contains(cand)) return cand;
+            self.allocator.free(cand);
+            cur_sid = shape.parent_shape;
+        }
+        return null;
     }
 
     fn toF64(self: *FnBuilder, v: ir.ValueId) !ir.ValueId {
@@ -1932,6 +2155,18 @@ const FnBuilder = struct {
             }
             if (std.mem.eql(u8, mname, "log10")) {
                 return try self.f.emit(self.cur_block, .{ .id = 0, .op = .math_log10, .ty = .f64_t, .a = try self.toF64(args[0]) });
+            }
+            if (std.mem.eql(u8, mname, "fround")) {
+                return try self.f.emit(self.cur_block, .{ .id = 0, .op = .math_fround, .ty = .f64_t, .a = try self.toF64(args[0]) });
+            }
+            if (std.mem.eql(u8, mname, "cbrt")) {
+                return try self.f.emit(self.cur_block, .{ .id = 0, .op = .math_cbrt, .ty = .f64_t, .a = try self.toF64(args[0]) });
+            }
+            if (std.mem.eql(u8, mname, "expm1")) {
+                return try self.f.emit(self.cur_block, .{ .id = 0, .op = .math_expm1, .ty = .f64_t, .a = try self.toF64(args[0]) });
+            }
+            if (std.mem.eql(u8, mname, "log1p")) {
+                return try self.f.emit(self.cur_block, .{ .id = 0, .op = .math_log1p, .ty = .f64_t, .a = try self.toF64(args[0]) });
             }
             if (std.mem.eql(u8, mname, "sign")) {
                 const v = args[0];

@@ -33,6 +33,7 @@ pub const InferredShape = struct {
     is_class: bool = true,
     is_sealed: bool = true,
     has_dynamic_mutation: bool = false,
+    parent_name: ?[]u8 = null,
     parent_shape: ?ShapeId = null,
     fields: std.ArrayListUnmanaged(InferredField) = .empty,
     methods: std.ArrayListUnmanaged([]u8) = .empty,
@@ -63,6 +64,7 @@ pub const InferredShape = struct {
 
     pub fn deinit(self: *InferredShape, allocator: std.mem.Allocator) void {
         allocator.free(self.name);
+        if (self.parent_name) |pn| allocator.free(pn);
         for (self.fields.items) |f| allocator.free(f.name);
         self.fields.deinit(allocator);
         for (self.methods.items) |m| allocator.free(m);
@@ -163,6 +165,8 @@ pub const ProgramSema = struct {
             if (mod.kind == .json or mod.root == hir_mod.none_node_id) continue;
             try sema.collectShapesInModule(mod);
         }
+        // Pass 1b: Resolve single class inheritance (`extends`) and prepend parent fields for prefix-compatible layouts.
+        try sema.resolveInheritance();
 
         // Pass 2: Walk statements/expressions to classify calls, escapes, dynamic ops, and deopt sites.
         for (graph.modules.items) |*mod| {
@@ -197,12 +201,17 @@ pub const ProgramSema = struct {
                 if (cp.name == hir_mod.none_node_id or mod.hir.kindOf(cp.name) != .identifier) continue;
                 const cname = mod.sint.get(hir_mod.identifierOf(&mod.hir, cp.name).name);
                 const sid: ShapeId = @intCast(self.shapes.items.len + 1);
+                const parent_name: ?[]u8 = if (cp.extends != hir_mod.none_node_id and mod.hir.kindOf(cp.extends) == .identifier)
+                    try self.allocator.dupe(u8, mod.sint.get(hir_mod.identifierOf(&mod.hir, cp.extends).name))
+                else
+                    null;
                 var shape = InferredShape{
                     .id = sid,
                     .name = try self.allocator.dupe(u8, cname),
                     .module_id = mod.id,
                     .is_class = true,
                     .is_sealed = true,
+                    .parent_name = parent_name,
                 };
                 errdefer shape.deinit(self.allocator);
 
@@ -238,6 +247,70 @@ pub const ProgramSema = struct {
                 try self.shapes.append(self.allocator, shape);
             }
         }
+    }
+
+    fn resolveInheritance(self: *ProgramSema) !void {
+        // First link `parent_shape` IDs.
+        for (self.shapes.items) |*shape| {
+            if (shape.parent_name) |pn| {
+                shape.parent_shape = self.class_to_shape.get(pn);
+            }
+        }
+        // Then flatten ancestor fields in root-to-child order so every subclass layout
+        // is strictly prefix-compatible with its base class!
+        const n = self.shapes.items.len;
+        const resolved = try self.allocator.alloc(bool, n);
+        defer self.allocator.free(resolved);
+        @memset(resolved, false);
+
+        for (0..n) |i| {
+            try self.flattenShapeFields(i, resolved, 0);
+        }
+    }
+
+    fn flattenShapeFields(self: *ProgramSema, idx: usize, resolved: []bool, depth: usize) !void {
+        if (resolved[idx] or depth >= 32) return;
+        resolved[idx] = true;
+        const parent_sid = self.shapes.items[idx].parent_shape orelse return;
+        if (parent_sid == 0 or parent_sid > self.shapes.items.len) return;
+        const pidx = parent_sid - 1;
+        if (pidx == idx) return;
+        try self.flattenShapeFields(pidx, resolved, depth + 1);
+
+        // Build combined field list: all parent fields first, then non-shadowed own fields.
+        var merged: std.ArrayListUnmanaged(InferredField) = .empty;
+        errdefer {
+            for (merged.items) |f| self.allocator.free(f.name);
+            merged.deinit(self.allocator);
+        }
+        for (self.shapes.items[pidx].fields.items) |pf| {
+            try merged.append(self.allocator, .{
+                .name = try self.allocator.dupe(u8, pf.name),
+                .kind = pf.kind,
+                .slot_index = @intCast(merged.items.len),
+                .is_readonly = pf.is_readonly,
+            });
+        }
+        for (self.shapes.items[idx].fields.items) |own_f| {
+            var shadowed = false;
+            for (merged.items) |mf| {
+                if (std.mem.eql(u8, mf.name, own_f.name)) {
+                    shadowed = true;
+                    break;
+                }
+            }
+            if (!shadowed) {
+                try merged.append(self.allocator, .{
+                    .name = try self.allocator.dupe(u8, own_f.name),
+                    .kind = own_f.kind,
+                    .slot_index = @intCast(merged.items.len),
+                    .is_readonly = own_f.is_readonly,
+                });
+            }
+        }
+        for (self.shapes.items[idx].fields.items) |old_f| self.allocator.free(old_f.name);
+        self.shapes.items[idx].fields.deinit(self.allocator);
+        self.shapes.items[idx].fields = merged;
     }
 
     fn analyzeNode(self: *ProgramSema, mod: *const mg.LoadedModule, id: NodeId, fn_name: []const u8, loop_depth: u8) !void {

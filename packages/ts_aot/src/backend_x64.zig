@@ -276,6 +276,10 @@ pub const X64SsaBackend = struct {
             .str_char_code_at,
             .str_index_of,
             .str_slice,
+            .str_to_f64,
+            .i64_to_str,
+            .f64_to_str,
+            .bool_to_str,
             .typeof_val,
             .alloc_packed_array,
             .alloc_packed_array_sized,
@@ -294,6 +298,9 @@ pub const X64SsaBackend = struct {
             .math_log,
             .math_log2,
             .math_log10,
+            .math_cbrt,
+            .math_expm1,
+            .math_log1p,
             .throw_exc,
             .catch_exc,
             => true,
@@ -1217,7 +1224,19 @@ pub const X64SsaBackend = struct {
                 });
                 try self.storeRegToVal(plan, inst.id, .rax);
             },
-            .math_round, .math_sin, .math_cos, .math_tan, .math_exp, .math_log, .math_log2, .math_log10 => {
+            .math_fround => {
+                if (plan.locs[inst.id] == .none) return;
+                const ra = try self.loadValToReg(plan, inst.a, .rax);
+                if (ra != .rax) try self.asm_buf.movRegReg(.rax, ra);
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{
+                    0x66, 0x48, 0x0F, 0x6E, 0xC0, // movq xmm0, rax
+                    0xF2, 0x0F, 0x5A, 0xC0, // cvtsd2ss xmm0, xmm0
+                    0xF3, 0x0F, 0x5A, 0xC0, // cvtss2sd xmm0, xmm0
+                    0x66, 0x48, 0x0F, 0x7E, 0xC0, // movq rax, xmm0
+                });
+                try self.storeRegToVal(plan, inst.id, .rax);
+            },
+            .math_round, .math_sin, .math_cos, .math_tan, .math_exp, .math_log, .math_log2, .math_log10, .math_cbrt, .math_expm1, .math_log1p => {
                 if (plan.locs[inst.id] == .none) return;
                 const ra = try self.loadValToReg(plan, inst.a, .rax);
                 if (ra != .rax) try self.asm_buf.movRegReg(.rax, ra);
@@ -1231,6 +1250,9 @@ pub const X64SsaBackend = struct {
                     .math_log => "__home_rt_math_log",
                     .math_log2 => "__home_rt_math_log2",
                     .math_log10 => "__home_rt_math_log10",
+                    .math_cbrt => "__home_rt_math_cbrt",
+                    .math_expm1 => "__home_rt_math_expm1",
+                    .math_log1p => "__home_rt_math_log1p",
                     else => unreachable,
                 };
                 _ = try self.emitCallSymbol(sym);
@@ -1369,7 +1391,7 @@ pub const X64SsaBackend = struct {
                     } else {
                         const a0 = self.argReg(0);
                         if (a0 != .rax) try self.asm_buf.movRegReg(a0, .rax);
-                        _ = try self.emitCallSymbol("__home_rt_i64_to_str");
+                        _ = try self.emitCallSymbol(if (aty == .bool_t) "__home_rt_bool_to_str" else "__home_rt_i64_to_str");
                     }
                 }
                 // Now rax = str(a); save str(a) at [rsp+8], load raw b into rax
@@ -1382,7 +1404,7 @@ pub const X64SsaBackend = struct {
                     } else {
                         const a0 = self.argReg(0);
                         if (a0 != .rax) try self.asm_buf.movRegReg(a0, .rax);
-                        _ = try self.emitCallSymbol("__home_rt_i64_to_str");
+                        _ = try self.emitCallSymbol(if (bty == .bool_t) "__home_rt_bool_to_str" else "__home_rt_i64_to_str");
                     }
                 }
                 // arg1 = str(b) (in rax), arg0 = str(a) (at [rsp+8]), restore rsp
@@ -1421,6 +1443,31 @@ pub const X64SsaBackend = struct {
                 const rc = try self.loadValToReg(plan, inst.c, a2);
                 if (rc != a2) try self.asm_buf.movRegReg(a2, rc);
                 _ = try self.emitCallSymbol("__home_rt_str_slice");
+                try self.storeRegToVal(plan, inst.id, .rax);
+            },
+            .str_to_f64 => {
+                if (plan.locs[inst.id] == .none) return;
+                const a0 = self.argReg(0);
+                const ra = try self.loadValToReg(plan, inst.a, a0);
+                if (ra != a0) try self.asm_buf.movRegReg(a0, ra);
+                _ = try self.emitCallSymbol("__home_rt_str_to_f64");
+                try self.emitMovqRaxFromXmm(0);
+                try self.storeRegToVal(plan, inst.id, .rax);
+            },
+            .i64_to_str, .bool_to_str => {
+                if (plan.locs[inst.id] == .none) return;
+                const a0 = self.argReg(0);
+                const ra = try self.loadValToReg(plan, inst.a, a0);
+                if (ra != a0) try self.asm_buf.movRegReg(a0, ra);
+                _ = try self.emitCallSymbol(if (inst.op == .bool_to_str) "__home_rt_bool_to_str" else "__home_rt_i64_to_str");
+                try self.storeRegToVal(plan, inst.id, .rax);
+            },
+            .f64_to_str => {
+                if (plan.locs[inst.id] == .none) return;
+                const ra = try self.loadValToReg(plan, inst.a, .rax);
+                if (ra != .rax) try self.asm_buf.movRegReg(.rax, ra);
+                try self.emitMovqXmmFromRax(0);
+                _ = try self.emitCallSymbol("__home_rt_f64_to_str");
                 try self.storeRegToVal(plan, inst.id, .rax);
             },
             .typeof_val => {
