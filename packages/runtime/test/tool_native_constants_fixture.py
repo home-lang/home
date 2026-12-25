@@ -9,7 +9,7 @@ import tempfile
 
 binary, script = [str(Path(p).resolve()) for p in sys.argv[1:3]]
 with tempfile.TemporaryDirectory(prefix='home-native-constants-') as directory:
-    args=[binary]+([] if '--node' in sys.argv[3:] else ['run'])+[script,'--root',directory]
+    args=[binary]+([] if '--node' in sys.argv[3:] else (['run-profile'] if '--home-profile' in sys.argv[3:] else ['run']))+[script,'--root',directory]
     if '--home-profile' in sys.argv[3:]:args.append('--home-profile')
     child=subprocess.run(args,capture_output=True,timeout=30)
     print(child.stdout.decode(),end='')

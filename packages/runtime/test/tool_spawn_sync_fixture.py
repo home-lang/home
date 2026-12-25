@@ -2,7 +2,7 @@
 from pathlib import Path
 import errno, hashlib, json, os, shlex, stat, subprocess, sys, tempfile
 binary, script = [str(Path(p).resolve()) for p in sys.argv[1:3]]
-base = [binary] + ([] if '--node' in sys.argv[3:] else ['run'])
+base = [binary] + ([] if '--node' in sys.argv[3:] else (['run-profile'] if '--home-profile' in sys.argv[3:] else ['run']))
 helper = str(Path(script).parents[1] / 'tool_spawn_sync_child.py')
 with tempfile.TemporaryDirectory(prefix='home-spawn-sync-') as folder:
     root = Path(folder).resolve(); work = root/'work'; work.mkdir(); (work/'tools').mkdir(); denied=root/'denied'; denied.mkdir()

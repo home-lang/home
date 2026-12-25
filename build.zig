@@ -1091,7 +1091,7 @@ pub fn build(b: *std.Build) void {
         home_runtime_smoke_step.dependOn(unicode_property);
         const builtin_modules = b.step("home-tool-builtin-modules", "Verify builtin discovery against real module loads and unsupported namespace refusals");
         const run_builtin_modules = b.addRunArtifact(exe);
-        run_builtin_modules.addArgs(&.{ "run", "packages/runtime/test/tool_modules/node_builtin_modules.mjs", "--home-profile" });
+        run_builtin_modules.addArgs(&.{ "run-profile", "packages/runtime/test/tool_modules/node_builtin_modules.mjs", "--home-profile" });
         run_builtin_modules.expectStdOutEqual("NODE BUILTIN MODULES 42 CHECKS OK\nESM BUILTIN MODULES 7 CHECKS OK\nHOME BUILTIN INVENTORY ALL REAL NAMES LOADED; REFUSALS OK\n");
         builtin_modules.dependOn(&run_builtin_modules.step);
         home_runtime_smoke_step.dependOn(builtin_modules);
@@ -1344,7 +1344,7 @@ pub fn build(b: *std.Build) void {
         home_runtime_smoke_step.dependOn(&sqlite_fixture.step);
         const sqlite_unsupported = b.addRunArtifact(exe);
         sqlite_unsupported.setCwd(b.path("packages/runtime/test/tool_modules"));
-        sqlite_unsupported.addArgs(&.{ "run", "bun_sqlite_unsupported.mjs" });
+        sqlite_unsupported.addArgs(&.{ "run-profile", "bun_sqlite_unsupported.mjs" });
         sqlite_unsupported.expectStdOutEqual("HOME SQLITE UNSUPPORTED 12 REFUSALS OK\n");
         home_runtime_smoke_step.dependOn(&sqlite_unsupported.step);
 
@@ -1451,7 +1451,7 @@ pub fn build(b: *std.Build) void {
         b.step("home-tool-bun-write-smoke", "Verify actual pathname writes and byte acknowledgements").dependOn(&run_home_tool_write.step);
         const run_home_tool_write_unsupported = b.addRunArtifact(exe);
         run_home_tool_write_unsupported.setCwd(b.path("packages/runtime/test/tool_modules"));
-        run_home_tool_write_unsupported.addArgs(&.{ "run", "bun_write_unsupported.mjs" });
+        run_home_tool_write_unsupported.addArgs(&.{ "run-profile", "bun_write_unsupported.mjs" });
         run_home_tool_write_unsupported.expectStdOutEqual("OK unsupported Bun writes remain explicit failures\n");
         home_runtime_smoke_step.dependOn(&run_home_tool_write_unsupported.step);
         b.step("home-tool-bun-write-profile-smoke", "Verify unsupported write forms remain failures").dependOn(&run_home_tool_write_unsupported.step);
@@ -1651,7 +1651,7 @@ pub fn build(b: *std.Build) void {
         home_runtime_smoke_step.dependOn(source_extensions);
         const transpiler_sync = b.step("home-tool-transpiler-sync", "Verify real in-memory TypeScript transforms and explicit unsupported options");
         const run_transpiler_sync = b.addRunArtifact(exe);
-        run_transpiler_sync.addArgs(&.{ "run", "packages/runtime/test/tool_modules/transpiler_sync.mjs", "--home-refusals" });
+        run_transpiler_sync.addArgs(&.{ "run-profile", "packages/runtime/test/tool_modules/transpiler_sync.mjs", "--home-refusals" });
         run_transpiler_sync.expectStdOutEqual("TRANSPILE SYNC RESULTS {\"checks\":20,\"passed\":20,\"failures\":[]}\nTRANSPILE EXPLICIT REFUSALS 16\nTRANSPILE 20 EXECUTED CHECKS OK\n");
         transpiler_sync.dependOn(&run_transpiler_sync.step);
         home_runtime_smoke_step.dependOn(transpiler_sync);

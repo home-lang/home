@@ -49,7 +49,7 @@ with tempfile.TemporaryDirectory(prefix='home-real-copy-') as temporary:
         if result.returncode:
             raise SystemExit(result.returncode)
         if not direct_reference:
-            rejected = subprocess.run([executable, 'run', sys.argv[3]], env={**os.environ, 'HOME_TOOL_COPY_FIXTURE': str(root)})
+            rejected = subprocess.run([executable, 'run-profile', sys.argv[3]], env={**os.environ, 'HOME_TOOL_COPY_FIXTURE': str(root)})
             if rejected.returncode:
                 raise SystemExit(rejected.returncode)
         expected = hashlib.sha256((source / 'large.bin').read_bytes()).hexdigest()
