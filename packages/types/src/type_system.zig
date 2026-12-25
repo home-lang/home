@@ -3960,6 +3960,7 @@ pub const TypeChecker = struct {
             .BlockExpr => |block| try self.inferBlockExpression(block, eff_hint),
             .UnaryExpr => |unary| try self.inferUnaryExprWithHint(unary, eff_hint),
             .ReflectExpr => |reflect| try self.inferReflectExpression(reflect, eff_hint),
+            .MemberExpr => |member| try self.inferMemberExpressionWithHint(member, eff_hint),
             else => try self.inferExpression(expr),
         };
     }
@@ -4604,7 +4605,14 @@ pub const TypeChecker = struct {
             .StructLiteral => |struct_lit| try self.inferStructLiteral(struct_lit),
             .UnaryExpr => |unary| try self.inferUnaryExpression(unary),
             .AssignmentExpr => |assign| blk: {
-                const val_type = try self.inferExpression(assign.value);
+                const target_hint: ?Type = if (isLeadingDotEnumLiteral(assign.value))
+                    self.inferExpression(assign.target) catch |err| if (err == error.OutOfMemory) return err else null
+                else
+                    null;
+                const val_type = if (target_hint) |h|
+                    try self.inferExpressionWithHint(assign.value, h)
+                else
+                    try self.inferExpression(assign.value);
                 // Clear the may-uninit bit for the root local: this covers
                 // direct `x = …`, sub-component writes like `x.f = …` and
                 // `x[i] = …`, and writes through a pointer alias such as
@@ -4730,9 +4738,43 @@ pub const TypeChecker = struct {
         } };
     }
 
+    fn isLeadingDotEnumLiteral(expr: *const ast.Expr) bool {
+        if (expr.* != .MemberExpr) return false;
+        const obj = expr.MemberExpr.object;
+        return obj.* == .Identifier and obj.Identifier.name.len == 0;
+    }
+
+    fn findEnumWithVariantInEnv(self: *const TypeChecker, variant_name: []const u8) ?Type {
+        var cur: ?*const TypeEnvironment = &self.env;
+        while (cur) |env| : (cur = env.parent) {
+            var it = env.bindings.valueIterator();
+            while (it.next()) |ty| {
+                if (ty.* == .Enum) {
+                    for (ty.Enum.variants) |v| {
+                        if (std.mem.eql(u8, v.name, variant_name)) return ty.*;
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
     fn inferBinaryExpression(self: *TypeChecker, binary: *const ast.BinaryExpr) TypeError!Type {
-        const left_type = try self.inferExpression(binary.left);
-        const right_type = try self.inferExpression(binary.right);
+        const left_is_dot = (binary.op == .Equal or binary.op == .NotEqual) and isLeadingDotEnumLiteral(binary.left);
+        const right_is_dot = (binary.op == .Equal or binary.op == .NotEqual) and isLeadingDotEnumLiteral(binary.right);
+
+        var left_type: Type = undefined;
+        var right_type: Type = undefined;
+        if (left_is_dot and !right_is_dot) {
+            right_type = try self.inferExpression(binary.right);
+            left_type = try self.inferExpressionWithHint(binary.left, right_type);
+        } else if (right_is_dot and !left_is_dot) {
+            left_type = try self.inferExpression(binary.left);
+            right_type = try self.inferExpressionWithHint(binary.right, left_type);
+        } else {
+            left_type = try self.inferExpression(binary.left);
+            right_type = try self.inferExpression(binary.right);
+        }
         if (left_type == .Unknown or right_type == .Unknown) return Type.Unknown;
 
         return switch (binary.op) {
@@ -5694,10 +5736,48 @@ pub const TypeChecker = struct {
     }
 
     fn inferMemberExpression(self: *TypeChecker, member: *const ast.MemberExpr) TypeError!Type {
+        return try self.inferMemberExpressionWithHint(member, null);
+    }
+
+    fn inferMemberExpressionWithHint(self: *TypeChecker, member: *const ast.MemberExpr, hint: ?Type) TypeError!Type {
         const member_name = member.member;
         if (member_name.len == 0) {
             try self.addError("Empty member name in member access", member.node.loc);
             return error.TypeMismatch;
+        }
+
+        // Leading-dot enum literal shorthand (`.IDLE`, `.KERNEL_TEXT`, `.OPEN`):
+        // the parser encodes this as a MemberExpr whose object is an empty-name Identifier.
+        if (member.object.* == .Identifier and member.object.*.Identifier.name.len == 0) {
+            if (hint) |raw_hint| {
+                const unwrapped = unwrapHint(raw_hint);
+                if (unwrapped == .Enum) {
+                    for (unwrapped.Enum.variants) |variant| {
+                        if (std.mem.eql(u8, variant.name, member_name)) {
+                            return unwrapped;
+                        }
+                    }
+                    const msg = try std.fmt.allocPrint(
+                        self.allocator,
+                        "Enum '{s}' has no variant '{s}'",
+                        .{ unwrapped.Enum.name, member_name },
+                    );
+                    defer self.allocator.free(msg);
+                    try self.addError(msg, member.node.loc);
+                    return error.TypeMismatch;
+                }
+            }
+            if (self.findEnumWithVariantInEnv(member_name)) |enum_ty| {
+                return enum_ty;
+            }
+            const msg = try std.fmt.allocPrint(
+                self.allocator,
+                "Unknown enum variant '.{s}'",
+                .{member_name},
+            );
+            defer self.allocator.free(msg);
+            try self.addError(msg, member.node.loc);
+            return error.UndefinedVariable;
         }
 
         // First check if the object is a type name (for static member access like Type.method())
@@ -7639,6 +7719,44 @@ test "type: @va_list / @va_start / @va_arg / @va_end and let self" {
         \\export fn printf_like(fmt: *const u8, ...): i32 {
         \\    if fmt == null { return -1 }
         \\    return consume(@va_start())
+        \\}
+    ;
+    var lexer = Lexer.init(testing.allocator, src);
+    var tokens = try lexer.tokenize();
+    defer tokens.deinit(testing.allocator);
+
+    var parser = try Parser.init(testing.allocator, tokens.items);
+    defer parser.deinit();
+    const program = try parser.parse();
+    defer program.deinit(testing.allocator);
+
+    var checker = TypeChecker.init(testing.allocator, program);
+    defer checker.deinit();
+    const ok = try checker.check();
+    try testing.expect(ok);
+}
+
+test "type: leading-dot enum shorthand resolves from context and environment" {
+    const testing = std.testing;
+
+    const src =
+        \\enum Mode {
+        \\    IDLE,
+        \\    RUNNING,
+        \\    STOPPED,
+        \\}
+        \\struct Device {
+        \\    mode: Mode,
+        \\}
+        \\fn accept_mode(m: Mode): Mode {
+        \\    if m == .IDLE or .STOPPED == m {
+        \\        return .RUNNING
+        \\    }
+        \\    return m
+        \\}
+        \\fn drive(d: *Device): Mode {
+        \\    d.mode = .IDLE
+        \\    return accept_mode(.STOPPED)
         \\}
     ;
     var lexer = Lexer.init(testing.allocator, src);
