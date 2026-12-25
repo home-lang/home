@@ -1,0 +1,883 @@
+{
+  "matrix": {
+    "build/solution-composite-class-fields#0": {
+      "classic_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "base/dist/index.d.ts",
+        "base/dist/index.js",
+        "base/dist/index.js.map"
+      ],
+      "classic_exit": 0,
+      "classic_js_info": {
+        "app/dist/main.js": {
+          "has_source_map_url": false,
+          "has_static_this_assign": false,
+          "uses_define_property": false
+        },
+        "base/dist/index.js": {
+          "has_source_map_url": true,
+          "has_static_this_assign": false,
+          "uses_define_property": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"log\":[\"base:n\",\"sub:t:20\"],\"doubled\":20,\"hasUninit\":false,\"hasExtra\":false,\"hasAmb\":false}"
+      },
+      "native_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "base/dist/index.d.ts",
+        "base/dist/index.js",
+        "base/dist/index.js.map"
+      ],
+      "native_exit": 0,
+      "native_js_info": {
+        "app/dist/main.js": {
+          "has_source_map_url": false,
+          "has_static_this_assign": false,
+          "uses_define_property": false
+        },
+        "base/dist/index.js": {
+          "has_source_map_url": true,
+          "has_static_this_assign": false,
+          "uses_define_property": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"log\":[\"base:n\",\"sub:t:20\"],\"doubled\":20,\"hasUninit\":false,\"hasExtra\":false,\"hasAmb\":false}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "build/solution-composite-class-fields#1": {
+      "classic_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "base/dist/index.d.ts",
+        "base/dist/index.js",
+        "base/dist/index.js.map"
+      ],
+      "classic_exit": 0,
+      "classic_js_info": {
+        "app/dist/main.js": {
+          "has_source_map_url": false,
+          "has_static_this_assign": false,
+          "uses_define_property": false
+        },
+        "base/dist/index.js": {
+          "has_source_map_url": true,
+          "has_static_this_assign": false,
+          "uses_define_property": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"log\":[\"base:n\",\"sub:t:20\"],\"doubled\":20,\"hasUninit\":false,\"hasExtra\":false,\"hasAmb\":false}"
+      },
+      "native_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "base/dist/index.d.ts",
+        "base/dist/index.js",
+        "base/dist/index.js.map"
+      ],
+      "native_exit": 0,
+      "native_js_info": {
+        "app/dist/main.js": {
+          "has_source_map_url": false,
+          "has_static_this_assign": false,
+          "uses_define_property": false
+        },
+        "base/dist/index.js": {
+          "has_source_map_url": true,
+          "has_static_this_assign": false,
+          "uses_define_property": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"log\":[\"base:n\",\"sub:t:20\"],\"doubled\":20,\"hasUninit\":false,\"hasExtra\":false,\"hasAmb\":false}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "derived/false-super-order-and-param-prop#0": {
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "classic_exit": 2,
+      "classic_js_info": {
+        "dist/a.js": {
+          "has_source_map_url": false,
+          "has_static_this_assign": false,
+          "uses_define_property": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"tag\":\"abc\",\"log\":[\"set:3\",\"sub:abc\"],\"hasOther\":false}"
+      },
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "native_exit": 2,
+      "native_js_info": {
+        "dist/a.js": {
+          "has_source_map_url": false,
+          "has_static_this_assign": false,
+          "uses_define_property": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"tag\":\"abc\",\"log\":[\"set:3\",\"sub:abc\"],\"hasOther\":false}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "derived/false-synthesized-ctor#0": {
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "classic_exit": 0,
+      "classic_js_info": {
+        "dist/a.js": {
+          "has_source_map_url": false,
+          "has_static_this_assign": false,
+          "uses_define_property": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"name\":\"hero\",\"extra\":\"ok\",\"log\":[\"base:hero\"],\"hasUninit\":false}"
+      },
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "native_exit": 0,
+      "native_js_info": {
+        "dist/a.js": {
+          "has_source_map_url": false,
+          "has_static_this_assign": false,
+          "uses_define_property": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"name\":\"hero\",\"extra\":\"ok\",\"log\":[\"base:hero\"],\"hasUninit\":false}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "derived/true-declare-preserves-inherited#0": {
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "classic_exit": 0,
+      "classic_js_info": {
+        "dist/a.js": {
+          "has_source_map_url": false,
+          "has_static_this_assign": false,
+          "uses_define_property": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"inherited\":99,\"ownY\":true}"
+      },
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "native_exit": 0,
+      "native_js_info": {
+        "dist/a.js": {
+          "has_source_map_url": false,
+          "has_static_this_assign": false,
+          "uses_define_property": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"inherited\":99,\"ownY\":true}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "es2022/default-true-define-semantics#0": {
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "classic_exit": 2,
+      "classic_js_info": {
+        "dist/a.js": {
+          "has_source_map_url": false,
+          "has_static_this_assign": false,
+          "uses_define_property": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"keys\":[\"log\",\"p\",\"x\",\"y\"],\"p\":7,\"x\":1,\"hasY\":true,\"hasZ\":false,\"log\":[]}"
+      },
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "native_exit": 2,
+      "native_js_info": {
+        "dist/a.js": {
+          "has_source_map_url": false,
+          "has_static_this_assign": false,
+          "uses_define_property": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"keys\":[\"log\",\"p\",\"x\",\"y\"],\"p\":7,\"x\":1,\"hasY\":true,\"hasZ\":false,\"log\":[]}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "es2022/explicit-false-assign-semantics#0": {
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "classic_exit": 2,
+      "classic_js_info": {
+        "dist/a.js": {
+          "has_source_map_url": false,
+          "has_static_this_assign": false,
+          "uses_define_property": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"keys\":[\"log\",\"p\"],\"p\":7,\"hasY\":false,\"hasZ\":false,\"log\":[\"setter:1\"]}"
+      },
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "native_exit": 2,
+      "native_js_info": {
+        "dist/a.js": {
+          "has_source_map_url": false,
+          "has_static_this_assign": false,
+          "uses_define_property": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"keys\":[\"log\",\"p\"],\"p\":7,\"hasY\":false,\"hasZ\":false,\"log\":[\"setter:1\"]}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "fields/computed-and-private-under-false#0": {
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "classic_exit": 0,
+      "classic_js_info": {
+        "dist/a.js": {
+          "has_source_map_url": false,
+          "has_static_this_assign": false,
+          "uses_define_property": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"dyn\":20,\"hasK\":false,\"sec\":10}"
+      },
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "native_exit": 0,
+      "native_js_info": {
+        "dist/a.js": {
+          "has_source_map_url": false,
+          "has_static_this_assign": false,
+          "uses_define_property": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"dyn\":20,\"hasK\":false,\"sec\":10}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "flags/cli-override-true-to-false#0": {
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "classic_exit": 0,
+      "classic_js_info": {
+        "dist/a.js": {
+          "has_source_map_url": false,
+          "has_static_this_assign": false,
+          "uses_define_property": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"hasY\":true,\"x\":3}"
+      },
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "native_exit": 0,
+      "native_js_info": {
+        "dist/a.js": {
+          "has_source_map_url": false,
+          "has_static_this_assign": false,
+          "uses_define_property": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"hasY\":true,\"x\":3}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "flags/cli-override-true-to-false#1": {
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "classic_exit": 0,
+      "classic_js_info": {
+        "dist/a.js": {
+          "has_source_map_url": false,
+          "has_static_this_assign": false,
+          "uses_define_property": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"hasY\":false,\"x\":3}"
+      },
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "native_exit": 0,
+      "native_js_info": {
+        "dist/a.js": {
+          "has_source_map_url": false,
+          "has_static_this_assign": false,
+          "uses_define_property": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"hasY\":false,\"x\":3}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "incremental/class-field-edit#0": {
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "classic_exit": 0,
+      "classic_js_info": {
+        "dist/a.js": {
+          "has_source_map_url": false,
+          "has_static_this_assign": false,
+          "uses_define_property": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"x\":1,\"hasY\":false}"
+      },
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "native_exit": 0,
+      "native_js_info": {
+        "dist/a.js": {
+          "has_source_map_url": false,
+          "has_static_this_assign": false,
+          "uses_define_property": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"x\":1,\"hasY\":false}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "incremental/class-field-edit#1": {
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "classic_exit": 0,
+      "classic_js_info": {
+        "dist/a.js": {
+          "has_source_map_url": false,
+          "has_static_this_assign": false,
+          "uses_define_property": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"x\":2,\"hasY\":true,\"y\":9}"
+      },
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "native_exit": 0,
+      "native_js_info": {
+        "dist/a.js": {
+          "has_source_map_url": false,
+          "has_static_this_assign": false,
+          "uses_define_property": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"x\":2,\"hasY\":true,\"y\":9}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "incremental/class-field-edit#2": {
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "classic_exit": 0,
+      "classic_js_info": {
+        "dist/a.js": {
+          "has_source_map_url": false,
+          "has_static_this_assign": false,
+          "uses_define_property": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"x\":2,\"hasY\":true,\"y\":9}"
+      },
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "native_exit": 0,
+      "native_js_info": {
+        "dist/a.js": {
+          "has_source_map_url": false,
+          "has_static_this_assign": false,
+          "uses_define_property": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"x\":2,\"hasY\":true,\"y\":9}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "static/false-vs-true-static-fields#0": {
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "classic_exit": 0,
+      "classic_js_info": {
+        "dist/a.js": {
+          "has_source_map_url": false,
+          "has_static_this_assign": true,
+          "uses_define_property": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"log\":[\"static-set:5\"],\"hasEmpty\":false,\"hasAmb\":false}"
+      },
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "native_exit": 0,
+      "native_js_info": {
+        "dist/a.js": {
+          "has_source_map_url": false,
+          "has_static_this_assign": true,
+          "uses_define_property": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"log\":[\"static-set:5\"],\"hasEmpty\":false,\"hasAmb\":false}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "static/false-vs-true-static-fields#1": {
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "classic_exit": 0,
+      "classic_js_info": {
+        "dist/a.js": {
+          "has_source_map_url": false,
+          "has_static_this_assign": false,
+          "uses_define_property": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"log\":[],\"count\":5,\"hasEmpty\":true,\"hasAmb\":false}"
+      },
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "native_exit": 0,
+      "native_js_info": {
+        "dist/a.js": {
+          "has_source_map_url": false,
+          "has_static_this_assign": false,
+          "uses_define_property": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"log\":[],\"count\":5,\"hasEmpty\":true,\"hasAmb\":false}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "target-default/es2021-defaults-false#0": {
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "classic_exit": 2,
+      "classic_js_info": {
+        "dist/a.js": {
+          "has_source_map_url": false,
+          "has_static_this_assign": false,
+          "uses_define_property": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"keys\":[\"log\",\"p\"],\"p\":9,\"hasY\":false,\"hasZ\":false,\"log\":[\"setter:1\"]}"
+      },
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "native_exit": 2,
+      "native_js_info": {
+        "dist/a.js": {
+          "has_source_map_url": false,
+          "has_static_this_assign": false,
+          "uses_define_property": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"keys\":[\"log\",\"p\"],\"p\":9,\"hasY\":false,\"hasZ\":false,\"log\":[\"setter:1\"]}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "target-default/es2021-explicit-true-define-property#0": {
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "classic_exit": 2,
+      "classic_js_info": {
+        "dist/a.js": {
+          "has_source_map_url": false,
+          "has_static_this_assign": false,
+          "uses_define_property": true
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"keys\":[\"log\",\"p\",\"x\",\"y\"],\"p\":5,\"x\":1,\"hasY\":true,\"hasZ\":false,\"sc\":11,\"hasSu\":false,\"log\":[]}"
+      },
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "native_exit": 2,
+      "native_js_info": {
+        "dist/a.js": {
+          "has_source_map_url": false,
+          "has_static_this_assign": false,
+          "uses_define_property": true
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"keys\":[\"log\",\"p\",\"x\",\"y\"],\"p\":5,\"x\":1,\"hasY\":true,\"hasZ\":false,\"sc\":11,\"hasSu\":false,\"log\":[]}"
+      },
+      "sdk_agrees_exactly": true
+    }
+  },
+  "watch": {
+    "watch/ordinary-field-init-toggle#init_y": {
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "classic_js_info": {
+        "dist/a.js": {
+          "has_source_map_url": false,
+          "has_static_this_assign": false,
+          "uses_define_property": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"x\":1,\"hasY\":true,\"y\":5}"
+      },
+      "classic_watched": true,
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "native_js_info": {
+        "dist/a.js": {
+          "has_source_map_url": false,
+          "has_static_this_assign": false,
+          "uses_define_property": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"x\":1,\"hasY\":true,\"y\":5}"
+      },
+      "native_watched": true,
+      "sdk_agrees_exactly": true
+    },
+    "watch/ordinary-field-init-toggle#initial": {
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "classic_js_info": {
+        "dist/a.js": {
+          "has_source_map_url": false,
+          "has_static_this_assign": false,
+          "uses_define_property": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"x\":1,\"hasY\":false}"
+      },
+      "classic_watched": true,
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "native_js_info": {
+        "dist/a.js": {
+          "has_source_map_url": false,
+          "has_static_this_assign": false,
+          "uses_define_property": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"x\":1,\"hasY\":false}"
+      },
+      "native_watched": true,
+      "sdk_agrees_exactly": true
+    },
+    "watch/solution-build-class-fields#edit_base_amount": {
+      "classic_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "base/dist/index.d.ts",
+        "base/dist/index.js",
+        "base/dist/index.js.map"
+      ],
+      "classic_js_info": {
+        "app/dist/main.js": {
+          "has_source_map_url": false,
+          "has_static_this_assign": false,
+          "uses_define_property": false
+        },
+        "base/dist/index.js": {
+          "has_source_map_url": true,
+          "has_static_this_assign": false,
+          "uses_define_property": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"doubled\":50,\"log\":[\"base:n\",\"sub:t:50\"]}"
+      },
+      "classic_watched": true,
+      "native_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "base/dist/index.d.ts",
+        "base/dist/index.js",
+        "base/dist/index.js.map"
+      ],
+      "native_js_info": {
+        "app/dist/main.js": {
+          "has_source_map_url": false,
+          "has_static_this_assign": false,
+          "uses_define_property": false
+        },
+        "base/dist/index.js": {
+          "has_source_map_url": true,
+          "has_static_this_assign": false,
+          "uses_define_property": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"doubled\":50,\"log\":[\"base:n\",\"sub:t:50\"]}"
+      },
+      "native_watched": true,
+      "sdk_agrees_exactly": true
+    },
+    "watch/solution-build-class-fields#initial": {
+      "classic_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "base/dist/index.d.ts",
+        "base/dist/index.js",
+        "base/dist/index.js.map"
+      ],
+      "classic_js_info": {
+        "app/dist/main.js": {
+          "has_source_map_url": false,
+          "has_static_this_assign": false,
+          "uses_define_property": false
+        },
+        "base/dist/index.js": {
+          "has_source_map_url": true,
+          "has_static_this_assign": false,
+          "uses_define_property": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"doubled\":20,\"log\":[\"base:n\",\"sub:t:20\"]}"
+      },
+      "classic_watched": true,
+      "native_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "base/dist/index.d.ts",
+        "base/dist/index.js",
+        "base/dist/index.js.map"
+      ],
+      "native_js_info": {
+        "app/dist/main.js": {
+          "has_source_map_url": false,
+          "has_static_this_assign": false,
+          "uses_define_property": false
+        },
+        "base/dist/index.js": {
+          "has_source_map_url": true,
+          "has_static_this_assign": false,
+          "uses_define_property": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"doubled\":20,\"log\":[\"base:n\",\"sub:t:20\"]}"
+      },
+      "native_watched": true,
+      "sdk_agrees_exactly": true
+    },
+    "watch/tsconfig-flag-flip#flip_false": {
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "classic_js_info": {
+        "dist/a.js": {
+          "has_source_map_url": false,
+          "has_static_this_assign": false,
+          "uses_define_property": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"hasY\":false}"
+      },
+      "classic_watched": true,
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "native_js_info": {
+        "dist/a.js": {
+          "has_source_map_url": false,
+          "has_static_this_assign": false,
+          "uses_define_property": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"hasY\":false}"
+      },
+      "native_watched": true,
+      "sdk_agrees_exactly": true
+    },
+    "watch/tsconfig-flag-flip#initial": {
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "classic_js_info": {
+        "dist/a.js": {
+          "has_source_map_url": false,
+          "has_static_this_assign": false,
+          "uses_define_property": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"hasY\":true}"
+      },
+      "classic_watched": true,
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "native_js_info": {
+        "dist/a.js": {
+          "has_source_map_url": false,
+          "has_static_this_assign": false,
+          "uses_define_property": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"hasY\":true}"
+      },
+      "native_watched": true,
+      "sdk_agrees_exactly": true
+    }
+  }
+}

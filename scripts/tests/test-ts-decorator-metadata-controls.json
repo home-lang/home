@@ -1,0 +1,1384 @@
+{
+  "matrix": {
+    "class/ctor-types-and-erasure#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "classic_js_info": {
+        "dist/a.js": {
+          "has_inline_decorate": true,
+          "has_inline_metadata": true,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": true,
+          "has_param_call": false,
+          "has_source_map_url": false
+        }
+      },
+      "native_js_info": {
+        "dist/a.js": {
+          "has_inline_decorate": true,
+          "has_inline_metadata": true,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": true,
+          "has_param_call": false,
+          "has_source_map_url": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "[\"String\",\"Number\",\"Boolean\",\"Symbol\",\"BigInt\",\"Dep\",\"Object\",\"String\",\"Object\",\"Object\",\"Object\",\"Object\",\"String\",\"Number\",\"Boolean\",\"String\",\"Number\",\"Boolean\",\"Array\",\"Array\",\"Function\",\"Object\",\"Object\",\"undefined\",\"Date\",\"Map\",\"Number\",\"String\",\"Object\",\"Number\"]",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "[\"String\",\"Number\",\"Boolean\",\"Symbol\",\"BigInt\",\"Dep\",\"Object\",\"String\",\"Object\",\"Object\",\"Object\",\"Object\",\"String\",\"Number\",\"Boolean\",\"String\",\"Number\",\"Boolean\",\"Array\",\"Array\",\"Function\",\"Object\",\"Object\",\"undefined\",\"Date\",\"Map\",\"Number\",\"String\",\"Object\",\"Number\"]",
+        "stderr": ""
+      },
+      "sdk_agrees_exactly": true
+    },
+    "class/no-ctor-vs-empty-ctor#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "classic_js_info": {
+        "dist/a.js": {
+          "has_inline_decorate": true,
+          "has_inline_metadata": true,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": true,
+          "has_param_call": false,
+          "has_source_map_url": false
+        }
+      },
+      "native_js_info": {
+        "dist/a.js": {
+          "has_inline_decorate": true,
+          "has_inline_metadata": true,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": true,
+          "has_param_call": false,
+          "has_source_map_url": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"noCtor\":null,\"emptyCtor\":[],\"defSvc\":[\"Number\"]}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"noCtor\":null,\"emptyCtor\":[],\"defSvc\":[\"Number\"]}",
+        "stderr": ""
+      },
+      "sdk_agrees_exactly": true
+    },
+    "param/ctor-and-method-param-decorators#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "classic_js_info": {
+        "dist/a.js": {
+          "has_inline_decorate": true,
+          "has_inline_metadata": true,
+          "has_inline_param": true,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": true,
+          "has_param_call": true,
+          "has_source_map_url": false
+        }
+      },
+      "native_js_info": {
+        "dist/a.js": {
+          "has_inline_decorate": true,
+          "has_inline_metadata": true,
+          "has_inline_param": true,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": true,
+          "has_param_call": true,
+          "has_source_map_url": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"log\":[\"param:OnlyCtorParam:undefined:0\",\"param:ClassAndCtorParam:undefined:0\",\"class:ClassAndCtorParam\",\"param:OnlyMethodParam:greet:0\",\"param:MethodAndParam:compute:0\",\"method:MethodAndParam:compute:object\"],\"onlyCtor\":[\"Dep\",\"String\"],\"classCtor\":[\"Dep\"],\"onlyMethodType\":\"Function\",\"onlyMethodParams\":[\"String\",\"Number\"],\"onlyMethodRet\":\"Boolean\",\"staticParams\":[\"Number\"],\"staticRet\":\"String\"}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"log\":[\"param:OnlyCtorParam:undefined:0\",\"param:ClassAndCtorParam:undefined:0\",\"class:ClassAndCtorParam\",\"param:OnlyMethodParam:greet:0\",\"param:MethodAndParam:compute:0\",\"method:MethodAndParam:compute:object\"],\"onlyCtor\":[\"Dep\",\"String\"],\"classCtor\":[\"Dep\"],\"onlyMethodType\":\"Function\",\"onlyMethodParams\":[\"String\",\"Number\"],\"onlyMethodRet\":\"Boolean\",\"staticParams\":[\"Number\"],\"staticRet\":\"String\"}",
+        "stderr": ""
+      },
+      "sdk_agrees_exactly": true
+    },
+    "methods/return-types-and-async#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "classic_js_info": {
+        "dist/a.js": {
+          "has_inline_decorate": true,
+          "has_inline_metadata": true,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": true,
+          "has_param_call": false,
+          "has_source_map_url": false
+        }
+      },
+      "native_js_info": {
+        "dist/a.js": {
+          "has_inline_decorate": true,
+          "has_inline_metadata": true,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": true,
+          "has_param_call": false,
+          "has_source_map_url": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"m1\":{\"type\":\"Function\",\"params\":[\"String\"],\"ret\":\"Number\"},\"m2\":{\"type\":\"Function\",\"params\":[\"String\"],\"ret\":\"undefined\"},\"m3\":{\"type\":\"Function\",\"params\":[\"String\"],\"ret\":\"undefined\"},\"m4\":{\"type\":\"Function\",\"params\":[\"String\"],\"ret\":\"Promise\"},\"m5\":{\"type\":\"Function\",\"params\":[\"String\"],\"ret\":\"Promise\"}}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"m1\":{\"type\":\"Function\",\"params\":[\"String\"],\"ret\":\"Number\"},\"m2\":{\"type\":\"Function\",\"params\":[\"String\"],\"ret\":\"undefined\"},\"m3\":{\"type\":\"Function\",\"params\":[\"String\"],\"ret\":\"undefined\"},\"m4\":{\"type\":\"Function\",\"params\":[\"String\"],\"ret\":\"Promise\"},\"m5\":{\"type\":\"Function\",\"params\":[\"String\"],\"ret\":\"Promise\"}}",
+        "stderr": ""
+      },
+      "sdk_agrees_exactly": true
+    },
+    "members/properties-and-accessors#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "classic_js_info": {
+        "dist/a.js": {
+          "has_inline_decorate": true,
+          "has_inline_metadata": true,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": true,
+          "has_param_call": false,
+          "has_source_map_url": false
+        }
+      },
+      "native_js_info": {
+        "dist/a.js": {
+          "has_inline_decorate": true,
+          "has_inline_metadata": true,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": true,
+          "has_param_call": false,
+          "has_source_map_url": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"log\":[\"prop:a:undefined\",\"prop:b:undefined\",\"prop:c:undefined\",\"prop:d:undefined\",\"prop:e:undefined\",\"acc:val:object\",\"acc:onlySet:object\",\"acc:unannotated:object\",\"prop:s:undefined\"],\"a\":\"String\",\"b\":\"Number\",\"c\":\"Dep\",\"d\":\"Object\",\"e\":\"Object\",\"s\":\"Boolean\",\"valType\":\"Number\",\"valParams\":[\"Number\"],\"valRet\":\"undefined\",\"onlySetType\":\"String\",\"onlySetParams\":[\"String\"],\"unannType\":\"Object\",\"unannParams\":[]}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"log\":[\"prop:a:undefined\",\"prop:b:undefined\",\"prop:c:undefined\",\"prop:d:undefined\",\"prop:e:undefined\",\"acc:val:object\",\"acc:onlySet:object\",\"acc:unannotated:object\",\"prop:s:undefined\"],\"a\":\"String\",\"b\":\"Number\",\"c\":\"Dep\",\"d\":\"Object\",\"e\":\"Object\",\"s\":\"Boolean\",\"valType\":\"Number\",\"valParams\":[\"Number\"],\"valRet\":\"undefined\",\"onlySetType\":\"String\",\"onlySetParams\":[\"String\"],\"unannType\":\"Object\",\"unannParams\":[]}",
+        "stderr": ""
+      },
+      "sdk_agrees_exactly": true
+    },
+    "imports/value-import-preservation-and-elision#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [
+        "dist/a.js",
+        "dist/dep.js"
+      ],
+      "native_emitted": [
+        "dist/a.js",
+        "dist/dep.js"
+      ],
+      "classic_js_info": {
+        "dist/a.js": {
+          "has_inline_decorate": true,
+          "has_inline_metadata": true,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": true,
+          "has_param_call": false,
+          "has_source_map_url": false
+        },
+        "dist/dep.js": {
+          "has_inline_decorate": false,
+          "has_inline_metadata": false,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": false,
+          "has_param_call": false,
+          "has_source_map_url": false
+        }
+      },
+      "native_js_info": {
+        "dist/a.js": {
+          "has_inline_decorate": true,
+          "has_inline_metadata": true,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": true,
+          "has_param_call": false,
+          "has_source_map_url": false
+        },
+        "dist/dep.js": {
+          "has_inline_decorate": false,
+          "has_inline_metadata": false,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": false,
+          "has_param_call": false,
+          "has_source_map_url": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"param0IsDep\":true,\"paramNames\":[\"Dep\",\"Object\"],\"pType\":\"Function\",\"tdType\":\"Object\"}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"param0IsDep\":true,\"paramNames\":[\"Dep\",\"Object\"],\"pType\":\"Function\",\"tdType\":\"Object\"}",
+        "stderr": ""
+      },
+      "sdk_agrees_exactly": true
+    },
+    "strict/non-strict-union-nullish-collapse#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "classic_js_info": {
+        "dist/a.js": {
+          "has_inline_decorate": true,
+          "has_inline_metadata": true,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": true,
+          "has_param_call": false,
+          "has_source_map_url": false
+        }
+      },
+      "native_js_info": {
+        "dist/a.js": {
+          "has_inline_decorate": true,
+          "has_inline_metadata": true,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": true,
+          "has_param_call": false,
+          "has_source_map_url": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "[\"String\",\"String\",\"Number\",\"Object\"]",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "[\"String\",\"String\",\"Number\",\"Object\"]",
+        "stderr": ""
+      },
+      "sdk_agrees_exactly": true
+    },
+    "helpers/import-helpers-esm#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "classic_js_info": {
+        "dist/a.js": {
+          "has_inline_decorate": false,
+          "has_inline_metadata": false,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [
+            "__decorate",
+            "__metadata",
+            "__param"
+          ],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": true,
+          "has_param_call": true,
+          "has_source_map_url": false
+        }
+      },
+      "native_js_info": {
+        "dist/a.js": {
+          "has_inline_decorate": false,
+          "has_inline_metadata": false,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [
+            "__decorate",
+            "__metadata",
+            "__param"
+          ],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": true,
+          "has_param_call": true,
+          "has_source_map_url": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "[\"String\",\"Number\"]",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "[\"String\",\"Number\"]",
+        "stderr": ""
+      },
+      "sdk_agrees_exactly": true
+    },
+    "helpers/import-helpers-cjs#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "classic_js_info": {
+        "dist/a.js": {
+          "has_inline_decorate": false,
+          "has_inline_metadata": false,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": true,
+          "uses_tslib_metadata": true,
+          "uses_tslib_param": true,
+          "has_metadata_call": true,
+          "has_param_call": true,
+          "has_source_map_url": false
+        }
+      },
+      "native_js_info": {
+        "dist/a.js": {
+          "has_inline_decorate": false,
+          "has_inline_metadata": false,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": true,
+          "uses_tslib_metadata": true,
+          "uses_tslib_param": true,
+          "has_metadata_call": true,
+          "has_param_call": true,
+          "has_source_map_url": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "[\"String\",\"Number\"]",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "[\"String\",\"Number\"]",
+        "stderr": ""
+      },
+      "sdk_agrees_exactly": true
+    },
+    "flags/no-emit-helpers-and-cli-override#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "classic_js_info": {
+        "dist/a.js": {
+          "has_inline_decorate": false,
+          "has_inline_metadata": false,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": true,
+          "has_param_call": false,
+          "has_source_map_url": false
+        }
+      },
+      "native_js_info": {
+        "dist/a.js": {
+          "has_inline_decorate": false,
+          "has_inline_metadata": false,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": true,
+          "has_param_call": false,
+          "has_source_map_url": false
+        }
+      },
+      "classic_node_check": null,
+      "native_node_check": null,
+      "sdk_agrees_exactly": true
+    },
+    "flags/no-emit-helpers-and-cli-override#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "classic_js_info": {
+        "dist/a.js": {
+          "has_inline_decorate": true,
+          "has_inline_metadata": false,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": false,
+          "has_param_call": false,
+          "has_source_map_url": false
+        }
+      },
+      "native_js_info": {
+        "dist/a.js": {
+          "has_inline_decorate": true,
+          "has_inline_metadata": false,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": false,
+          "has_param_call": false,
+          "has_source_map_url": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"hasMeta\":false}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"hasMeta\":false}",
+        "stderr": ""
+      },
+      "sdk_agrees_exactly": true
+    },
+    "diagnostics/missing-experimental-decorators#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "tsconfig.json(6,5): error TS5052: Option 'emitDecoratorMetadata' cannot be specified without specifying option 'experimentalDecorators'."
+      ],
+      "native_diags": [
+        "tsconfig.json(6,5): error TS5052: Option 'emitDecoratorMetadata' cannot be specified without specifying option 'experimentalDecorators'."
+      ],
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "classic_js_info": {
+        "dist/a.js": {
+          "has_inline_decorate": false,
+          "has_inline_metadata": false,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": false,
+          "has_param_call": false,
+          "has_source_map_url": false
+        }
+      },
+      "native_js_info": {
+        "dist/a.js": {
+          "has_inline_decorate": false,
+          "has_inline_metadata": false,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": false,
+          "has_param_call": false,
+          "has_source_map_url": false
+        }
+      },
+      "classic_node_check": null,
+      "native_node_check": null,
+      "sdk_agrees_exactly": true
+    },
+    "diagnostics/missing-experimental-decorators#1": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "tsconfig.json(2,3): error TS5052: Option 'emitDecoratorMetadata' cannot be specified without specifying option 'experimentalDecorators'."
+      ],
+      "native_diags": [
+        "tsconfig.json(2,3): error TS5052: Option 'emitDecoratorMetadata' cannot be specified without specifying option 'experimentalDecorators'."
+      ],
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "classic_js_info": {
+        "dist/a.js": {
+          "has_inline_decorate": false,
+          "has_inline_metadata": false,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": false,
+          "has_param_call": false,
+          "has_source_map_url": false
+        }
+      },
+      "native_js_info": {
+        "dist/a.js": {
+          "has_inline_decorate": false,
+          "has_inline_metadata": false,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": false,
+          "has_param_call": false,
+          "has_source_map_url": false
+        }
+      },
+      "classic_node_check": null,
+      "native_node_check": null,
+      "sdk_agrees_exactly": true
+    },
+    "incremental/metadata-edit-and-warm#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "classic_js_info": {
+        "dist/a.js": {
+          "has_inline_decorate": true,
+          "has_inline_metadata": true,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": true,
+          "has_param_call": false,
+          "has_source_map_url": false
+        }
+      },
+      "native_js_info": {
+        "dist/a.js": {
+          "has_inline_decorate": true,
+          "has_inline_metadata": true,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": true,
+          "has_param_call": false,
+          "has_source_map_url": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "[\"String\"]",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "[\"String\"]",
+        "stderr": ""
+      },
+      "sdk_agrees_exactly": true
+    },
+    "incremental/metadata-edit-and-warm#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "classic_js_info": {
+        "dist/a.js": {
+          "has_inline_decorate": true,
+          "has_inline_metadata": true,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": true,
+          "has_param_call": false,
+          "has_source_map_url": false
+        }
+      },
+      "native_js_info": {
+        "dist/a.js": {
+          "has_inline_decorate": true,
+          "has_inline_metadata": true,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": true,
+          "has_param_call": false,
+          "has_source_map_url": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "[\"Dep\",\"Boolean\"]",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "[\"Dep\",\"Boolean\"]",
+        "stderr": ""
+      },
+      "sdk_agrees_exactly": true
+    },
+    "incremental/metadata-edit-and-warm#2": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "classic_js_info": {
+        "dist/a.js": {
+          "has_inline_decorate": true,
+          "has_inline_metadata": true,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": true,
+          "has_param_call": false,
+          "has_source_map_url": false
+        }
+      },
+      "native_js_info": {
+        "dist/a.js": {
+          "has_inline_decorate": true,
+          "has_inline_metadata": true,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": true,
+          "has_param_call": false,
+          "has_source_map_url": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "[\"Dep\",\"Boolean\"]",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "[\"Dep\",\"Boolean\"]",
+        "stderr": ""
+      },
+      "sdk_agrees_exactly": true
+    },
+    "build/solution-composite-metadata#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "app/dist/main.js.map",
+        "base/dist/index.d.ts",
+        "base/dist/index.js",
+        "base/dist/index.js.map"
+      ],
+      "native_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "app/dist/main.js.map",
+        "base/dist/index.d.ts",
+        "base/dist/index.js",
+        "base/dist/index.js.map"
+      ],
+      "classic_js_info": {
+        "app/dist/main.js": {
+          "has_inline_decorate": true,
+          "has_inline_metadata": true,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": true,
+          "has_param_call": false,
+          "has_source_map_url": true
+        },
+        "base/dist/index.js": {
+          "has_inline_decorate": false,
+          "has_inline_metadata": false,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": false,
+          "has_param_call": false,
+          "has_source_map_url": true
+        }
+      },
+      "native_js_info": {
+        "app/dist/main.js": {
+          "has_inline_decorate": true,
+          "has_inline_metadata": true,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": true,
+          "has_param_call": false,
+          "has_source_map_url": true
+        },
+        "base/dist/index.js": {
+          "has_inline_decorate": false,
+          "has_inline_metadata": false,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": false,
+          "has_param_call": false,
+          "has_source_map_url": true
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"isDep\":true,\"names\":[\"Dep\",\"Object\"]}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"isDep\":true,\"names\":[\"Dep\",\"Object\"]}",
+        "stderr": ""
+      },
+      "sdk_agrees_exactly": true
+    },
+    "build/solution-composite-metadata#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "app/dist/main.js.map",
+        "base/dist/index.d.ts",
+        "base/dist/index.js",
+        "base/dist/index.js.map"
+      ],
+      "native_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "app/dist/main.js.map",
+        "base/dist/index.d.ts",
+        "base/dist/index.js",
+        "base/dist/index.js.map"
+      ],
+      "classic_js_info": {
+        "app/dist/main.js": {
+          "has_inline_decorate": true,
+          "has_inline_metadata": true,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": true,
+          "has_param_call": false,
+          "has_source_map_url": true
+        },
+        "base/dist/index.js": {
+          "has_inline_decorate": false,
+          "has_inline_metadata": false,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": false,
+          "has_param_call": false,
+          "has_source_map_url": true
+        }
+      },
+      "native_js_info": {
+        "app/dist/main.js": {
+          "has_inline_decorate": true,
+          "has_inline_metadata": true,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": true,
+          "has_param_call": false,
+          "has_source_map_url": true
+        },
+        "base/dist/index.js": {
+          "has_inline_decorate": false,
+          "has_inline_metadata": false,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": false,
+          "has_param_call": false,
+          "has_source_map_url": true
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"isDep\":true,\"names\":[\"Dep\",\"Object\"]}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"isDep\":true,\"names\":[\"Dep\",\"Object\"]}",
+        "stderr": ""
+      },
+      "sdk_agrees_exactly": true
+    }
+  },
+  "watch": {
+    "watch/ordinary-param-type-edit#initial": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "classic_js_info": {
+        "dist/a.js": {
+          "has_inline_decorate": true,
+          "has_inline_metadata": true,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": true,
+          "has_param_call": false,
+          "has_source_map_url": false
+        }
+      },
+      "native_js_info": {
+        "dist/a.js": {
+          "has_inline_decorate": true,
+          "has_inline_metadata": true,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": true,
+          "has_param_call": false,
+          "has_source_map_url": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "[\"String\"]",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "[\"String\"]",
+        "stderr": ""
+      },
+      "sdk_agrees_exactly": true
+    },
+    "watch/ordinary-param-type-edit#change_param_type": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "classic_js_info": {
+        "dist/a.js": {
+          "has_inline_decorate": true,
+          "has_inline_metadata": true,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": true,
+          "has_param_call": false,
+          "has_source_map_url": false
+        }
+      },
+      "native_js_info": {
+        "dist/a.js": {
+          "has_inline_decorate": true,
+          "has_inline_metadata": true,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": true,
+          "has_param_call": false,
+          "has_source_map_url": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "[\"Number\",\"Boolean\"]",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "[\"Number\",\"Boolean\"]",
+        "stderr": ""
+      },
+      "sdk_agrees_exactly": true
+    },
+    "watch/tsconfig-metadata-toggle#initial": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "classic_js_info": {
+        "dist/a.js": {
+          "has_inline_decorate": true,
+          "has_inline_metadata": true,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": true,
+          "has_param_call": false,
+          "has_source_map_url": false
+        }
+      },
+      "native_js_info": {
+        "dist/a.js": {
+          "has_inline_decorate": true,
+          "has_inline_metadata": true,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": true,
+          "has_param_call": false,
+          "has_source_map_url": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "[\"String\"]",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "[\"String\"]",
+        "stderr": ""
+      },
+      "sdk_agrees_exactly": true
+    },
+    "watch/tsconfig-metadata-toggle#disable_metadata": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "classic_js_info": {
+        "dist/a.js": {
+          "has_inline_decorate": true,
+          "has_inline_metadata": false,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": false,
+          "has_param_call": false,
+          "has_source_map_url": false
+        }
+      },
+      "native_js_info": {
+        "dist/a.js": {
+          "has_inline_decorate": true,
+          "has_inline_metadata": false,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": false,
+          "has_param_call": false,
+          "has_source_map_url": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "null",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "null",
+        "stderr": ""
+      },
+      "sdk_agrees_exactly": true
+    },
+    "watch/solution-build-metadata#initial": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "app/dist/main.js.map",
+        "base/dist/index.d.ts",
+        "base/dist/index.js",
+        "base/dist/index.js.map"
+      ],
+      "native_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "app/dist/main.js.map",
+        "base/dist/index.d.ts",
+        "base/dist/index.js",
+        "base/dist/index.js.map"
+      ],
+      "classic_js_info": {
+        "app/dist/main.js": {
+          "has_inline_decorate": true,
+          "has_inline_metadata": true,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": true,
+          "has_param_call": false,
+          "has_source_map_url": true
+        },
+        "base/dist/index.js": {
+          "has_inline_decorate": false,
+          "has_inline_metadata": false,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": false,
+          "has_param_call": false,
+          "has_source_map_url": true
+        }
+      },
+      "native_js_info": {
+        "app/dist/main.js": {
+          "has_inline_decorate": true,
+          "has_inline_metadata": true,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": true,
+          "has_param_call": false,
+          "has_source_map_url": true
+        },
+        "base/dist/index.js": {
+          "has_inline_decorate": false,
+          "has_inline_metadata": false,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": false,
+          "has_param_call": false,
+          "has_source_map_url": true
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "[\"Dep\",\"Object\"]",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "[\"Dep\",\"Object\"]",
+        "stderr": ""
+      },
+      "sdk_agrees_exactly": true
+    },
+    "watch/solution-build-metadata#edit_app_ctor": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "app/dist/main.js.map",
+        "base/dist/index.d.ts",
+        "base/dist/index.js",
+        "base/dist/index.js.map"
+      ],
+      "native_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "app/dist/main.js.map",
+        "base/dist/index.d.ts",
+        "base/dist/index.js",
+        "base/dist/index.js.map"
+      ],
+      "classic_js_info": {
+        "app/dist/main.js": {
+          "has_inline_decorate": true,
+          "has_inline_metadata": true,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": true,
+          "has_param_call": false,
+          "has_source_map_url": true
+        },
+        "base/dist/index.js": {
+          "has_inline_decorate": false,
+          "has_inline_metadata": false,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": false,
+          "has_param_call": false,
+          "has_source_map_url": true
+        }
+      },
+      "native_js_info": {
+        "app/dist/main.js": {
+          "has_inline_decorate": true,
+          "has_inline_metadata": true,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": true,
+          "has_param_call": false,
+          "has_source_map_url": true
+        },
+        "base/dist/index.js": {
+          "has_inline_decorate": false,
+          "has_inline_metadata": false,
+          "has_inline_param": false,
+          "esm_tslib_helpers": [],
+          "has_cjs_tslib": false,
+          "uses_tslib_metadata": false,
+          "uses_tslib_param": false,
+          "has_metadata_call": false,
+          "has_param_call": false,
+          "has_source_map_url": true
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "[\"Dep\",\"Object\",\"Number\"]",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "[\"Dep\",\"Object\",\"Number\"]",
+        "stderr": ""
+      },
+      "sdk_agrees_exactly": true
+    }
+  }
+}
