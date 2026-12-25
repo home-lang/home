@@ -28,14 +28,23 @@ const std = @import("std");
 const hir_mod = @import("hir");
 const string_interner = @import("string_interner");
 const ts_checker = @import("ts_checker");
+const js_emit = @import("js_emit.zig");
+const SourceMap = @import("source_map.zig").SourceMap;
 
 pub const NodeId = hir_mod.NodeId;
 pub const Hir = hir_mod.Hir;
 
 pub const Options = struct {
+    source_map: ?*SourceMap = null,
+    source_map_src_idx: u32 = 0,
     indent: []const u8 = "  ",
     newline: []const u8 = "\n",
+    multiline_object_types: bool = false,
+    strip_internal: bool = false,
+    force_module_emit: bool = false,
+    is_js_source: bool = false,
     max_inferred_type_serialization_len: usize = 1_000_000,
+    external_const_enums: ?*const std.StringHashMapUnmanaged(js_emit.ConstEnumTable) = null,
 };
 
 pub const Diagnostic = struct {
@@ -64,6 +73,17 @@ pub const Emitter = struct {
     options: Options,
     depth: u32,
     namespace_depth: u32,
+    source: ?[]const u8 = null,
+    import_uses: std.StringHashMapUnmanaged(void) = .empty,
+    type_names: std.AutoHashMapUnmanaged(ts_checker.TypeId, []const u8) = .empty,
+    kept_locals: std.AutoHashMapUnmanaged(NodeId, void) = .empty,
+    local_const_enums: std.StringHashMapUnmanaged(js_emit.ConstEnumTable) = .empty,
+    collect_import_uses: bool = false,
+    filter_imports: bool = false,
+    filter_locals: bool = false,
+    preserve_imports: bool = false,
+    in_export_default: bool = false,
+    current_fn_jsdoc: ?[]const u8 = null,
 
     pub fn init(
         gpa: std.mem.Allocator,
@@ -107,6 +127,10 @@ pub const Emitter = struct {
     }
 
     pub fn deinit(self: *Emitter) void {
+        self.import_uses.deinit(self.gpa);
+        self.type_names.deinit(self.gpa);
+        self.kept_locals.deinit(self.gpa);
+        js_emit.deinitConstEnumMap(self.gpa, &self.local_const_enums);
         for (self.diagnostics.items) |d| self.gpa.free(d.message);
         self.diagnostics.deinit(self.gpa);
         self.out.deinit(self.gpa);
@@ -114,6 +138,16 @@ pub const Emitter = struct {
 
     pub fn toOwnedSlice(self: *Emitter) ![]u8 {
         return self.out.toOwnedSlice(self.gpa);
+    }
+
+    pub fn setSource(self: *Emitter, source: []const u8) void {
+        self.source = source;
+    }
+
+    fn mapAt(self: *Emitter, position: u32) !void {
+        const map = self.options.source_map orelse return;
+        const source = self.source orelse return;
+        try map.addSourcePosition(self.out.items, source, position, self.options.source_map_src_idx);
     }
 
     fn write(self: *Emitter, s: []const u8) !void {
@@ -137,19 +171,434 @@ pub const Emitter = struct {
         while (i < self.depth) : (i += 1) try self.write(self.options.indent);
     }
 
+    fn isAsciiIdentByte(b: u8) bool {
+        return std.ascii.isAlphanumeric(b) or b == '_' or b == '$';
+    }
+
+    fn skipSourceTrivia(self: *const Emitter, start: u32, limit: u32) u32 {
+        const src = self.source orelse return start;
+        const end = @min(@as(usize, limit), src.len);
+        var i = @min(@as(usize, start), end);
+        while (i < end) {
+            const c = src[i];
+            if (c == ' ' or c == '\t' or c == '\r' or c == '\n') {
+                i += 1;
+                continue;
+            }
+            if (c == '/' and i + 1 < end and src[i + 1] == '/') {
+                i += 2;
+                while (i < end and src[i] != '\n' and src[i] != '\r') : (i += 1) {}
+                continue;
+            }
+            if (c == '/' and i + 1 < end and src[i + 1] == '*') {
+                i += 2;
+                while (i + 1 < end and !(src[i] == '*' and src[i + 1] == '/')) : (i += 1) {}
+                i = @min(i + 2, end);
+                continue;
+            }
+            break;
+        }
+        return @intCast(i);
+    }
+
+    fn findCharInSource(self: *const Emitter, start: u32, limit: u32, target: u8) ?u32 {
+        const src = self.source orelse return null;
+        const end = @min(@as(usize, limit), src.len);
+        var i = @min(@as(usize, start), end);
+        while (i < end) {
+            i = self.skipSourceTrivia(@intCast(i), @intCast(end));
+            if (i >= end) break;
+            const c = src[i];
+            if (c == target) return @intCast(i);
+            if (c == '"' or c == '\'') {
+                i += 1;
+                while (i < end) : (i += 1) {
+                    if (src[i] == '\\') {
+                        i += 1;
+                        continue;
+                    }
+                    if (src[i] == c) {
+                        i += 1;
+                        break;
+                    }
+                }
+                continue;
+            }
+            i += 1;
+        }
+        return null;
+    }
+
+    fn findKeywordInSource(self: *const Emitter, start: u32, limit: u32, kw: []const u8) ?u32 {
+        const src = self.source orelse return null;
+        const end = @min(@as(usize, limit), src.len);
+        var i = @min(@as(usize, start), end);
+        while (i + kw.len <= end) {
+            i = self.skipSourceTrivia(@intCast(i), @intCast(end));
+            if (i + kw.len > end) break;
+            const c = src[i];
+            if (c == '"' or c == '\'') {
+                i += 1;
+                while (i < end) : (i += 1) {
+                    if (src[i] == '\\') {
+                        i += 1;
+                        continue;
+                    }
+                    if (src[i] == c) {
+                        i += 1;
+                        break;
+                    }
+                }
+                continue;
+            }
+            const prev_ok = i == 0 or !isAsciiIdentByte(src[i - 1]);
+            const next_ok = i + kw.len == end or !isAsciiIdentByte(src[i + kw.len]);
+            if (prev_ok and next_ok and std.mem.eql(u8, src[i .. i + kw.len], kw)) {
+                return @intCast(i);
+            }
+            i += 1;
+        }
+        return null;
+    }
+
+    const ModuleStringSpan = struct { start: u32, end: u32, quote: u8 };
+
+    fn scanStringAt(src: []const u8, quote_pos: usize, limit: usize) ?ModuleStringSpan {
+        if (quote_pos >= limit or quote_pos >= src.len) return null;
+        const q = src[quote_pos];
+        if (q != '"' and q != '\'') return null;
+        var i = quote_pos + 1;
+        const end = @min(limit, src.len);
+        while (i < end) : (i += 1) {
+            if (src[i] == '\\') {
+                i += 1;
+                continue;
+            }
+            if (src[i] == q) {
+                return .{ .start = @intCast(quote_pos), .end = @intCast(i + 1), .quote = q };
+            }
+        }
+        return null;
+    }
+
+    fn moduleStringSpan(self: *const Emitter, pos_hint: ?u32, search_from: u32, limit: u32) ?ModuleStringSpan {
+        const src = self.source orelse return null;
+        if (pos_hint) |pos| {
+            if (scanStringAt(src, pos, limit)) |s| return s;
+        }
+        if (self.findKeywordInSource(search_from, limit, "from")) |from_pos| {
+            const q_pos = self.skipSourceTrivia(from_pos + 4, limit);
+            if (scanStringAt(src, q_pos, limit)) |s| return s;
+        }
+        const direct_pos = self.skipSourceTrivia(search_from, limit);
+        return scanStringAt(src, direct_pos, limit);
+    }
+
+    fn specifierImportedEnd(self: *const Emitter, sp: hir_mod.ImportSpecifierPayload, spec_end: u32) u32 {
+        if (sp.imported == sp.local) return spec_end;
+        if (self.source) |src| {
+            if (scanStringAt(src, sp.imported_pos, spec_end)) |s| return s.end;
+        }
+        return @min(spec_end, sp.imported_pos + @as(u32, @intCast(self.interner.get(sp.imported).len)));
+    }
+
+    fn interfaceMemberEnd(self: *const Emitter, after_type: u32) u32 {
+        const src = self.source orelse return after_type;
+        var i = @min(@as(usize, after_type), src.len);
+        while (i < src.len and (src[i] == ' ' or src[i] == '\t')) : (i += 1) {}
+        if (i < src.len and (src[i] == ';' or src[i] == ',')) return @intCast(i + 1);
+        return after_type;
+    }
+
+    fn registerTypeName(self: *Emitter, type_id: ts_checker.TypeId, name: []const u8) !void {
+        if (type_id < ts_checker.types.Primitive.first_dynamic or name.len == 0) return;
+        const ti = self.type_interner orelse return;
+        if (type_id >= ti.pool.typeCount()) return;
+        const flags = ti.pool.flagsOf(type_id);
+        if (!flags.is_object_type and !flags.is_union and !flags.is_intersection and !flags.is_tuple) return;
+        if (ti.objectIsArrayType(type_id)) return;
+        if (!self.type_names.contains(type_id)) {
+            try self.type_names.put(self.gpa, type_id, name);
+        }
+    }
+
+    fn populateTypeNames(self: *Emitter, stmts: []const NodeId) !void {
+        if (self.type_interner == null) return;
+        for (stmts) |raw| {
+            const node = if (self.hir.kindOf(raw) == .export_decl) blk: {
+                const ex = hir_mod.exportOf(self.hir, raw);
+                break :blk if (ex.decl != hir_mod.none_node_id) ex.decl else raw;
+            } else raw;
+            switch (self.hir.kindOf(node)) {
+                .class_decl => {
+                    const c = hir_mod.classOf(self.hir, node);
+                    if (c.name != hir_mod.none_node_id and self.hir.kindOf(c.name) == .identifier) {
+                        const nm = self.interner.get(hir_mod.identifierOf(self.hir, c.name).name);
+                        try self.registerTypeName(self.hir.typeOf(node), nm);
+                        try self.registerTypeName(self.hir.typeOf(c.name), nm);
+                    }
+                },
+                .interface_decl => {
+                    const iface = hir_mod.interfaceOf(self.hir, node);
+                    if (iface.name != hir_mod.none_node_id and self.hir.kindOf(iface.name) == .identifier) {
+                        const nm = self.interner.get(hir_mod.identifierOf(self.hir, iface.name).name);
+                        try self.registerTypeName(self.hir.typeOf(node), nm);
+                        try self.registerTypeName(self.hir.typeOf(iface.name), nm);
+                    }
+                },
+                .type_alias_decl => {
+                    const ta = hir_mod.typeAliasOf(self.hir, node);
+                    if (ta.name != hir_mod.none_node_id and self.hir.kindOf(ta.name) == .identifier) {
+                        const nm = self.interner.get(hir_mod.identifierOf(self.hir, ta.name).name);
+                        try self.registerTypeName(self.hir.typeOf(node), nm);
+                        try self.registerTypeName(self.hir.typeOf(ta.name), nm);
+                    }
+                },
+                .enum_decl => {
+                    const e = hir_mod.enumOf(self.hir, node);
+                    if (e.name != hir_mod.none_node_id and self.hir.kindOf(e.name) == .identifier) {
+                        const nm = self.interner.get(hir_mod.identifierOf(self.hir, e.name).name);
+                        try self.registerTypeName(self.hir.typeOf(node), nm);
+                        try self.registerTypeName(self.hir.typeOf(e.name), nm);
+                    }
+                },
+                .import_decl => {
+                    const imp = hir_mod.importOf(self.hir, node);
+                    if (imp.default_binding != hir_mod.none_node_id and self.hir.kindOf(imp.default_binding) == .identifier) {
+                        const nm = self.interner.get(hir_mod.identifierOf(self.hir, imp.default_binding).name);
+                        try self.registerTypeName(self.hir.typeOf(imp.default_binding), nm);
+                    }
+                    for (hir_mod.importNamed(self.hir, node)) |spec| {
+                        if (self.hir.kindOf(spec) != .import_specifier) continue;
+                        const sp = hir_mod.importSpecifierOf(self.hir, spec);
+                        const nm = self.interner.get(sp.local);
+                        try self.registerTypeName(self.hir.typeOf(spec), nm);
+                    }
+                },
+                else => {},
+            }
+        }
+    }
+
+    fn declaredNameOf(self: *const Emitter, node: NodeId) ?[]const u8 {
+        const name_node: NodeId = switch (self.hir.kindOf(node)) {
+            .fn_decl => hir_mod.fnDeclOf(self.hir, node).name,
+            .class_decl => hir_mod.classOf(self.hir, node).name,
+            .interface_decl => hir_mod.interfaceOf(self.hir, node).name,
+            .type_alias_decl => hir_mod.typeAliasOf(self.hir, node).name,
+            .enum_decl => hir_mod.enumOf(self.hir, node).name,
+            .namespace_decl => hir_mod.namespaceOf(self.hir, node).name,
+            .var_decl, .let_decl, .const_decl => hir_mod.varDeclOf(self.hir, node).name,
+            else => return null,
+        };
+        if (name_node == hir_mod.none_node_id or self.hir.kindOf(name_node) != .identifier) return null;
+        return self.interner.get(hir_mod.identifierOf(self.hir, name_node).name);
+    }
+
     pub fn emitSourceFile(self: *Emitter, root: NodeId) !void {
         const stmts = hir_mod.blockStmts(self.hir, root);
+        {
+            var it = self.local_const_enums.valueIterator();
+            while (it.next()) |tbl| tbl.deinit(self.gpa);
+            self.local_const_enums.clearRetainingCapacity();
+        }
+        try js_emit.collectConstEnums(self.gpa, self.hir, self.interner, root, &self.local_const_enums, self.options.external_const_enums, false);
+        try self.populateTypeNames(stmts);
+        var has_import = false;
+        var has_export = self.options.force_module_emit;
+        for (stmts) |node| {
+            has_import = has_import or self.hir.kindOf(node) == .import_decl;
+            has_export = has_export or self.hir.kindOf(node) == .export_decl;
+        }
+        if (has_export and !self.collect_import_uses) {
+            // Visit the exported declaration surface (and transitively any
+            // referenced local declarations) through the same HIR emitter so
+            // unused imports and unreferenced non-exported module locals are
+            // omitted from `.d.ts`.
+            var options = self.options;
+            options.source_map = null;
+            var collector = Emitter.init(self.gpa, self.hir, self.interner, options);
+            defer collector.deinit();
+            collector.type_interner = self.type_interner;
+            collector.source = self.source;
+            collector.collect_import_uses = true;
+            try js_emit.collectConstEnums(self.gpa, self.hir, self.interner, root, &collector.local_const_enums, self.options.external_const_enums, false);
+            try collector.populateTypeNames(stmts);
+            for (stmts) |node| {
+                if (self.hir.kindOf(node) != .export_decl) continue;
+                if (self.options.strip_internal and self.isInternalDecl(node)) continue;
+                try collector.emitDeclaration(node);
+            }
+            var visited_locals: std.AutoHashMapUnmanaged(NodeId, void) = .empty;
+            defer visited_locals.deinit(self.gpa);
+            var changed = true;
+            while (changed) {
+                changed = false;
+                for (stmts) |node| {
+                    const k = self.hir.kindOf(node);
+                    if (k == .export_decl or k == .import_decl) continue;
+                    if (visited_locals.contains(node)) continue;
+                    const nm = self.declaredNameOf(node) orelse continue;
+                    if (!collector.import_uses.contains(nm)) continue;
+                    try visited_locals.put(self.gpa, node, {});
+                    try collector.emitDeclaration(node);
+                    changed = true;
+                }
+            }
+            self.import_uses.deinit(self.gpa);
+            self.import_uses = collector.import_uses;
+            collector.import_uses = .empty;
+            self.kept_locals.deinit(self.gpa);
+            self.kept_locals = visited_locals;
+            visited_locals = .empty;
+            self.filter_imports = has_import and !collector.preserve_imports;
+            self.filter_locals = true;
+        }
         var first = true;
+        var emitted_local = false;
+        var has_explicit_module_export = false;
+        if (self.options.is_js_source and !self.collect_import_uses) {
+            if (try self.emitJsTopLevelTypedefs(has_export)) {
+                first = false;
+            }
+        }
         for (stmts) |s| {
             if (!self.shouldEmit(s)) continue;
+            const k = self.hir.kindOf(s);
+            if (has_export and k != .export_decl and k != .import_decl) {
+                emitted_local = true;
+            } else if (k == .export_decl) {
+                const ex = hir_mod.exportOf(self.hir, s);
+                if (ex.is_default or ex.is_export_equals or ex.decl == hir_mod.none_node_id) {
+                    has_explicit_module_export = true;
+                }
+            }
             if (!first) try self.write(self.options.newline);
             first = false;
+            if (self.options.is_js_source and !self.collect_import_uses) {
+                try self.emitLeadingJsDocComments(s);
+            }
             try self.emitDeclaration(s);
+        }
+        if (has_export and (first or (emitted_local and !has_explicit_module_export))) {
+            if (!first) try self.write(self.options.newline);
+            first = false;
+            try self.write("export {};");
         }
         if (!first) try self.write(self.options.newline);
     }
 
+    fn isModifierKeyword(word: []const u8) bool {
+        const keywords = [_][]const u8{
+            "export", "default",  "declare",  "abstract",
+            "async",  "public",   "private",  "protected",
+            "static", "readonly", "override", "const",
+            "get",    "set",      "accessor",
+        };
+        for (keywords) |kw| {
+            if (std.mem.eql(u8, word, kw)) return true;
+        }
+        return false;
+    }
+
+    fn walkBackModifiers(src: []const u8, start_pos: usize) usize {
+        var pos = @min(start_pos, src.len);
+        while (pos > 0) {
+            var ws = pos;
+            while (ws > 0 and (src[ws - 1] == ' ' or src[ws - 1] == '\t' or src[ws - 1] == '\r' or src[ws - 1] == '\n')) : (ws -= 1) {}
+            if (ws == 0) break;
+            var word_start = ws;
+            while (word_start > 0 and isAsciiIdentByte(src[word_start - 1])) : (word_start -= 1) {}
+            if (word_start == ws) break;
+            if (!isModifierKeyword(src[word_start..ws])) break;
+            pos = word_start;
+        }
+        return pos;
+    }
+
+    fn hasLeadingInternalCommentAt(self: *const Emitter, pos_u32: u32) bool {
+        const src = self.source orelse return false;
+        var pos = walkBackModifiers(src, @as(usize, pos_u32));
+        while (pos > 0) {
+            var crossed_newline = false;
+            while (pos > 0) {
+                const c = src[pos - 1];
+                if (c == '\n' or c == '\r') {
+                    crossed_newline = true;
+                    pos -= 1;
+                } else if (c == ' ' or c == '\t') {
+                    pos -= 1;
+                } else {
+                    break;
+                }
+            }
+            if (pos == 0) return false;
+            // Block comment immediately ending at `pos` (`/* ... */` or `/** ... */`).
+            if (pos >= 2 and src[pos - 1] == '/' and src[pos - 2] == '*') {
+                var open = pos - 2;
+                var found = false;
+                while (open >= 2) : (open -= 1) {
+                    if (src[open - 2] == '/' and src[open - 1] == '*') {
+                        open -= 2;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) return false;
+                if (std.mem.indexOf(u8, src[open..pos], "@internal") != null) return true;
+                pos = open;
+                continue;
+            }
+            // Preceding line comment (`// ...`) if we crossed a line boundary.
+            if (crossed_newline) {
+                var line_start = pos;
+                while (line_start > 0 and src[line_start - 1] != '\n') : (line_start -= 1) {}
+                // Scan forward on this line to verify only whitespace/comments precede `//`.
+                var scan = line_start;
+                var line_comment_start: ?usize = null;
+                while (scan < pos) {
+                    const b = src[scan];
+                    if (b == ' ' or b == '\t' or b == '\r') {
+                        scan += 1;
+                    } else if (scan + 1 < pos and b == '/' and src[scan + 1] == '/') {
+                        line_comment_start = scan;
+                        break;
+                    } else if (scan + 1 < pos and b == '/' and src[scan + 1] == '*') {
+                        scan += 2;
+                        while (scan + 1 < pos and !(src[scan] == '*' and src[scan + 1] == '/')) : (scan += 1) {}
+                        if (scan + 1 < pos) {
+                            scan += 2;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if (line_comment_start) |lc| {
+                    if (std.mem.indexOf(u8, src[lc..pos], "@internal") != null) return true;
+                    pos = lc;
+                    continue;
+                }
+            }
+            break;
+        }
+        return false;
+    }
+
+    fn isInternalDecl(self: *const Emitter, node: NodeId) bool {
+        if (self.hasLeadingInternalCommentAt(self.hir.spanOf(node).start)) return true;
+        if (self.hir.kindOf(node) == .export_decl) {
+            const ex = hir_mod.exportOf(self.hir, node);
+            if (ex.decl != hir_mod.none_node_id and self.hasLeadingInternalCommentAt(self.hir.spanOf(ex.decl).start)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     fn shouldEmit(self: *const Emitter, node: NodeId) bool {
+        if (self.options.strip_internal and self.isInternalDecl(node)) return false;
         return switch (self.hir.kindOf(node)) {
             .fn_decl,
             .class_decl,
@@ -160,15 +609,50 @@ pub const Emitter = struct {
             .var_decl,
             .let_decl,
             .const_decl,
-            .import_decl,
-            .export_decl,
-            => true,
+            => !self.filter_locals or self.kept_locals.contains(node),
+            .export_decl => true,
+            .import_decl => self.importHasUsedBinding(node),
             else => false,
         };
     }
 
+    fn noteImportUse(self: *Emitter, name: []const u8) !void {
+        if (self.collect_import_uses) try self.import_uses.put(self.gpa, name, {});
+    }
+
+    fn importNameUsed(self: *const Emitter, name: []const u8) bool {
+        return !self.filter_imports or self.import_uses.contains(name);
+    }
+
+    fn importBindingUsed(self: *const Emitter, binding: NodeId) bool {
+        return binding != hir_mod.none_node_id and self.importNameUsed(self.interner.get(hir_mod.identifierOf(self.hir, binding).name));
+    }
+
+    fn importHasUsedBinding(self: *const Emitter, node: NodeId) bool {
+        const imp = hir_mod.importOf(self.hir, node);
+        const named = hir_mod.importNamed(self.hir, node);
+        if (imp.default_binding == hir_mod.none_node_id and imp.namespace_binding == hir_mod.none_node_id and named.len == 0) return true;
+        if (self.importBindingUsed(imp.default_binding) or self.importBindingUsed(imp.namespace_binding)) return true;
+        for (named) |specifier| {
+            if (self.hir.kindOf(specifier) != .import_specifier) continue;
+            if (self.importNameUsed(self.interner.get(hir_mod.importSpecifierOf(self.hir, specifier).local))) return true;
+        }
+        return false;
+    }
+
     fn emitDeclaration(self: *Emitter, node: NodeId) anyerror!void {
         try self.indent();
+        const skip_outer_map = self.hir.kindOf(node) == .export_decl and blk: {
+            const ex = hir_mod.exportOf(self.hir, node);
+            break :blk ex.is_default and ex.decl != hir_mod.none_node_id and self.hir.kindOf(ex.decl) == .identifier;
+        };
+        if (!skip_outer_map) {
+            var outer_start = self.hir.spanOf(node).start;
+            if (self.hir.kindOf(node) == .enum_decl and hir_mod.enumOf(self.hir, node).is_const) {
+                if (self.source) |src| outer_start = @intCast(walkBackModifiers(src, outer_start));
+            }
+            try self.mapAt(outer_start);
+        }
         switch (self.hir.kindOf(node)) {
             .fn_decl => try self.emitFn(node, true),
             .class_decl => try self.emitClass(node),
@@ -185,12 +669,41 @@ pub const Emitter = struct {
 
     fn emitFn(self: *Emitter, node: NodeId, top_level: bool) !void {
         const f = hir_mod.fnDeclOf(self.hir, node);
-        if (top_level) {
-            if (self.namespace_depth == 0) try self.write("declare ");
+        if (self.collect_import_uses and self.type_interner == null and f.return_type == hir_mod.none_node_id) {
+            self.preserve_imports = true;
+        }
+        if (!top_level) {
+            if (f.flags.is_private) {
+                try self.emitMappedModifierBefore(node, "private");
+                if (f.flags.is_static) try self.emitMappedModifierBefore(node, "static");
+                if (f.name != hir_mod.none_node_id) try self.emitIdentifier(f.name);
+                try self.write(";");
+                try self.mapAt(self.hir.spanOf(node).end);
+                return;
+            }
+            if (f.flags.is_protected) try self.emitMappedModifierBefore(node, "protected");
+            if (f.flags.is_static) try self.emitMappedModifierBefore(node, "static");
+            if (f.flags.is_abstract) try self.emitMappedModifierBefore(node, "abstract");
+            if (f.flags.is_getter) try self.write("get ");
+            if (f.flags.is_setter) try self.write("set ");
+        } else {
+            if (self.namespace_depth == 0 and !self.in_export_default) try self.write("declare ");
             try self.write("function ");
         }
-        if (f.name != hir_mod.none_node_id) try self.emitIdentifier(f.name);
+        if (f.flags.is_constructor) {
+            try self.write("constructor");
+        } else if (f.name != hir_mod.none_node_id) {
+            try self.emitIdentifier(f.name);
+        }
+        if (!top_level and f.flags.is_optional) try self.write("?");
         try self.emitTypeParameters(hir_mod.fnTypeParams(self.hir, node));
+        const saved_fn_jsdoc = self.current_fn_jsdoc;
+        defer self.current_fn_jsdoc = saved_fn_jsdoc;
+        if (self.options.is_js_source) {
+            if (self.source) |src| {
+                self.current_fn_jsdoc = leadingJsDocBlockBody(src, self.hir.spanOf(node).start);
+            }
+        }
         try self.write("(");
         const params = hir_mod.fnParams(self.hir, node);
         for (params, 0..) |p, i| {
@@ -198,15 +711,674 @@ pub const Emitter = struct {
             try self.emitParameter(p);
         }
         try self.write(")");
-        if (f.return_type != hir_mod.none_node_id) {
-            try self.write(": ");
-            try self.emitTypeNode(f.return_type);
-        } else if (try self.renderInferredReturn(node, f.name)) |rendered| {
-            defer self.gpa.free(rendered);
-            try self.write(": ");
-            try self.write(rendered);
+        if (!f.flags.is_constructor and !f.flags.is_setter) {
+            if (f.return_type != hir_mod.none_node_id) {
+                try self.write(": ");
+                try self.emitTypeNode(f.return_type);
+            } else if (self.options.is_js_source and self.current_fn_jsdoc != null and extractJsDocReturnsType(self.current_fn_jsdoc.?) != null) {
+                try self.write(": ");
+                try self.write(extractJsDocReturnsType(self.current_fn_jsdoc.?).?);
+            } else if (try self.renderInferredReturn(node, f.name)) |rendered| {
+                defer self.gpa.free(rendered);
+                try self.write(": ");
+                try self.write(rendered);
+            }
         }
         try self.write(";");
+        try self.mapAt(self.hir.spanOf(node).end);
+    }
+
+    fn isAsConstExpr(self: *const Emitter, node: NodeId) bool {
+        if (node == hir_mod.none_node_id) return false;
+        const k = self.hir.kindOf(node);
+        if (k != .as_expr and k != .type_assertion) return false;
+        const a = hir_mod.asExpressionOf(self.hir, node);
+        if (a.type_node == hir_mod.none_node_id or self.hir.kindOf(a.type_node) != .type_ref) return false;
+        const r = hir_mod.typeRefOf(self.hir, a.type_node);
+        return std.mem.eql(u8, self.interner.get(r.name), "const");
+    }
+
+    fn widenLiteralType(ti: *const ts_checker.Interner, id: ts_checker.TypeId) ts_checker.TypeId {
+        if (id == 0 or id >= ti.pool.typeCount()) return id;
+        const flags = ti.pool.flagsOf(id);
+        if (flags.is_union or flags.is_intersection or !flags.is_literal or flags.is_enum_literal or flags.is_unique_symbol) {
+            return id;
+        }
+        return switch (ti.literalOf(id)) {
+            .string_lit => ts_checker.types.Primitive.string_t,
+            .number_lit => ts_checker.types.Primitive.number_t,
+            .boolean_lit => ts_checker.types.Primitive.boolean_t,
+            .bigint_lit => ts_checker.types.Primitive.bigint_t,
+            .symbol_lit => id,
+        };
+    }
+
+    fn appendEscapedDoubleQuoted(buf: *std.ArrayListUnmanaged(u8), gpa: std.mem.Allocator, s: []const u8) !void {
+        try buf.append(gpa, '"');
+        var i: usize = 0;
+        while (i < s.len) {
+            const c = s[i];
+            switch (c) {
+                '\n' => {
+                    try buf.appendSlice(gpa, "\\n");
+                    i += 1;
+                },
+                '\r' => {
+                    try buf.appendSlice(gpa, "\\r");
+                    i += 1;
+                },
+                '\t' => {
+                    try buf.appendSlice(gpa, "\\t");
+                    i += 1;
+                },
+                8 => {
+                    try buf.appendSlice(gpa, "\\b");
+                    i += 1;
+                },
+                12 => {
+                    try buf.appendSlice(gpa, "\\f");
+                    i += 1;
+                },
+                11 => {
+                    try buf.appendSlice(gpa, "\\v");
+                    i += 1;
+                },
+                0 => {
+                    try buf.appendSlice(gpa, "\\0");
+                    i += 1;
+                },
+                '"' => {
+                    try buf.appendSlice(gpa, "\\\"");
+                    i += 1;
+                },
+                else => {
+                    if (c >= 0x80) {
+                        const seq_len = std.unicode.utf8ByteSequenceLength(c) catch 0;
+                        if (seq_len > 0 and i + seq_len <= s.len) {
+                            if (std.unicode.utf8Decode(s[i .. i + seq_len])) |cp| {
+                                var hex_buf: [12]u8 = undefined;
+                                if (cp <= 0xFFFF) {
+                                    const esc = std.fmt.bufPrint(&hex_buf, "\\u{X:0>4}", .{cp}) catch unreachable;
+                                    try buf.appendSlice(gpa, esc);
+                                } else {
+                                    const adj = cp - 0x10000;
+                                    const hi: u16 = @intCast(0xD800 + (adj >> 10));
+                                    const lo: u16 = @intCast(0xDC00 + (adj & 0x3FF));
+                                    const esc = std.fmt.bufPrint(&hex_buf, "\\u{X:0>4}\\u{X:0>4}", .{ hi, lo }) catch unreachable;
+                                    try buf.appendSlice(gpa, esc);
+                                }
+                                i += seq_len;
+                                continue;
+                            } else |_| {}
+                        }
+                    }
+                    try buf.append(gpa, c);
+                    i += 1;
+                },
+            }
+        }
+        try buf.append(gpa, '"');
+    }
+
+    fn appendIndentDepth(self: *const Emitter, buf: *std.ArrayListUnmanaged(u8), depth: u32) !void {
+        var i: u32 = 0;
+        while (i < depth) : (i += 1) try buf.appendSlice(self.gpa, self.options.indent);
+    }
+
+    fn emitSimpleLiteralInitializer(self: *Emitter, init_node: NodeId) !bool {
+        if (init_node == hir_mod.none_node_id) return false;
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
+        defer buf.deinit(self.gpa);
+        switch (self.hir.kindOf(init_node)) {
+            .literal_string => {
+                const s = hir_mod.literalStringOf(self.hir, init_node);
+                try appendEscapedDoubleQuoted(&buf, self.gpa, self.interner.get(s.value));
+            },
+            .literal_number => {
+                var nbuf: [64]u8 = undefined;
+                const v = hir_mod.literalNumberOf(self.hir, init_node);
+                const formatted = ts_checker.number_literal.format(&nbuf, v) catch return false;
+                try buf.appendSlice(self.gpa, formatted);
+            },
+            .literal_bool => {
+                try buf.appendSlice(self.gpa, if (hir_mod.literalBoolOf(self.hir, init_node)) "true" else "false");
+            },
+            .literal_bigint => {
+                const b = hir_mod.literalBigIntOf(self.hir, init_node);
+                try buf.appendSlice(self.gpa, self.interner.get(b.digits));
+                try buf.append(self.gpa, 'n');
+            },
+            .unary_op => {
+                const u = hir_mod.unaryOf(self.hir, init_node);
+                if (u.op != .neg) return false;
+                switch (self.hir.kindOf(u.operand)) {
+                    .literal_number => {
+                        var nbuf: [64]u8 = undefined;
+                        const v = hir_mod.literalNumberOf(self.hir, u.operand);
+                        const formatted = ts_checker.number_literal.format(&nbuf, v) catch return false;
+                        try buf.append(self.gpa, '-');
+                        try buf.appendSlice(self.gpa, formatted);
+                    },
+                    .literal_bigint => {
+                        const b = hir_mod.literalBigIntOf(self.hir, u.operand);
+                        try buf.append(self.gpa, '-');
+                        try buf.appendSlice(self.gpa, self.interner.get(b.digits));
+                        try buf.append(self.gpa, 'n');
+                    },
+                    else => return false,
+                }
+            },
+            else => return false,
+        }
+        try self.write(" = ");
+        try self.write(buf.items);
+        return true;
+    }
+
+    fn isSimpleJsIdentifier(name: []const u8) bool {
+        if (name.len == 0) return false;
+        const c0 = name[0];
+        if (!(std.ascii.isAlphabetic(c0) or c0 == '_' or c0 == '$')) return false;
+        for (name[1..]) |c| {
+            if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '$')) return false;
+        }
+        return true;
+    }
+
+    fn lookupConstEnumTable(self: *const Emitter, name: []const u8) ?*const js_emit.ConstEnumTable {
+        if (self.local_const_enums.getPtr(name)) |tbl| return tbl;
+        if (self.options.external_const_enums) |ext| {
+            if (ext.getPtr(name)) |tbl| return tbl;
+        }
+        return null;
+    }
+
+    fn emitConstEnumInitializer(self: *Emitter, init_node: NodeId) !bool {
+        if (init_node == hir_mod.none_node_id) return false;
+        var enum_name: []const u8 = "";
+        var member_name: []const u8 = "";
+        switch (self.hir.kindOf(init_node)) {
+            .member_access => {
+                const m = hir_mod.memberOf(self.hir, init_node);
+                if (m.optional or self.hir.kindOf(m.object) != .identifier) return false;
+                enum_name = self.interner.get(hir_mod.identifierOf(self.hir, m.object).name);
+                member_name = self.interner.get(m.name);
+            },
+            .element_access => {
+                const el = hir_mod.elementOf(self.hir, init_node);
+                if (el.optional or self.hir.kindOf(el.object) != .identifier or self.hir.kindOf(el.index) != .literal_string) return false;
+                enum_name = self.interner.get(hir_mod.identifierOf(self.hir, el.object).name);
+                member_name = self.interner.get(hir_mod.literalStringOf(self.hir, el.index).value);
+            },
+            else => return false,
+        }
+        const tbl = self.lookupConstEnumTable(enum_name) orelse return false;
+        const val = tbl.get(member_name) orelse return false;
+        const canonical = tbl.firstMemberNameForValue(val) orelse member_name;
+        if (self.collect_import_uses) try self.import_uses.put(self.gpa, enum_name, {});
+        try self.write(" = ");
+        try self.write(enum_name);
+        if (isSimpleJsIdentifier(canonical)) {
+            try self.write(".");
+            try self.write(canonical);
+        } else {
+            var qbuf: std.ArrayListUnmanaged(u8) = .empty;
+            defer qbuf.deinit(self.gpa);
+            try appendEscapedDoubleQuoted(&qbuf, self.gpa, canonical);
+            try self.write("[");
+            try self.write(qbuf.items);
+            try self.write("]");
+        }
+        try self.mapAt(self.hir.spanOf(init_node).end);
+        return true;
+    }
+
+    const TypeRenderErr = error{ OutOfMemory, CyclicStructure };
+
+    fn nominalNameOf(self: *const Emitter, ti: *const ts_checker.Interner, id: ts_checker.TypeId) ?[]const u8 {
+        if (self.type_names.get(id)) |nominal| return nominal;
+        const flags = ti.pool.flagsOf(id);
+        if (!flags.is_object_type or flags.is_union or flags.is_intersection or ti.objectIsArrayType(id)) return null;
+        for (ti.objectMembers(id)) |m| {
+            if (m.decl_node == hir_mod.none_node_id or m.decl_node >= self.hir.nodeCount()) continue;
+            var cur = self.hir.parentOf(m.decl_node);
+            var hops: u32 = 0;
+            while (cur != hir_mod.none_node_id and hops < 4) : ({
+                cur = self.hir.parentOf(cur);
+                hops += 1;
+            }) {
+                switch (self.hir.kindOf(cur)) {
+                    .class_decl => {
+                        const c = hir_mod.classOf(self.hir, cur);
+                        if (c.name != hir_mod.none_node_id and self.hir.kindOf(c.name) == .identifier) {
+                            return self.interner.get(hir_mod.identifierOf(self.hir, c.name).name);
+                        }
+                        return null;
+                    },
+                    .interface_decl => {
+                        const iface = hir_mod.interfaceOf(self.hir, cur);
+                        if (iface.name != hir_mod.none_node_id and self.hir.kindOf(iface.name) == .identifier) {
+                            return self.interner.get(hir_mod.identifierOf(self.hir, iface.name).name);
+                        }
+                        return null;
+                    },
+                    .object_literal => return null,
+                    else => {},
+                }
+            }
+        }
+        return null;
+    }
+
+    fn renderTypeIdInto(
+        self: *Emitter,
+        buf: *std.ArrayListUnmanaged(u8),
+        ti: *const ts_checker.Interner,
+        raw_id: ts_checker.TypeId,
+        rec_depth: u32,
+        indent_depth: u32,
+        stack: *std.ArrayListUnmanaged(ts_checker.TypeId),
+        widen_single_literal: bool,
+        strip_undefined: bool,
+        readonly_tuple: bool,
+    ) TypeRenderErr!void {
+        if (rec_depth > 8) {
+            try buf.appendSlice(self.gpa, "any");
+            return;
+        }
+        const id = if (widen_single_literal) widenLiteralType(ti, raw_id) else raw_id;
+        if (id == 0 or id >= ti.pool.typeCount()) {
+            try buf.appendSlice(self.gpa, "any");
+            return;
+        }
+        if (self.nominalNameOf(ti, id)) |nominal| {
+            try self.noteImportUse(nominal);
+            try buf.appendSlice(self.gpa, nominal);
+            return;
+        }
+        const flags = ti.pool.flagsOf(id);
+        const tracks = flags.is_object_type or flags.is_signature or flags.is_union or flags.is_intersection or flags.is_tuple;
+        if (tracks) {
+            for (stack.items) |seen| {
+                if (seen == id) return error.CyclicStructure;
+            }
+            try stack.append(self.gpa, id);
+        }
+        defer {
+            if (tracks) _ = stack.pop();
+        }
+        if (!flags.is_union and !flags.is_intersection) {
+            if (flags.is_any) return buf.appendSlice(self.gpa, "any");
+            if (flags.is_unknown) return buf.appendSlice(self.gpa, "unknown");
+            if (flags.is_never) return buf.appendSlice(self.gpa, "never");
+            if (flags.is_void) return buf.appendSlice(self.gpa, "void");
+            if (flags.is_null) return buf.appendSlice(self.gpa, "null");
+            if (flags.is_undefined) return buf.appendSlice(self.gpa, "undefined");
+        }
+        if (flags.is_literal) {
+            if (flags.is_enum_literal) {
+                if (ti.enumLiteralInfo(id)) |info| {
+                    const enum_name = self.interner.get(info.enum_name);
+                    try self.noteImportUse(enum_name);
+                    try buf.appendSlice(self.gpa, enum_name);
+                    try buf.append(self.gpa, '.');
+                    try buf.appendSlice(self.gpa, self.interner.get(info.member_name));
+                    return;
+                }
+            }
+            switch (ti.literalOf(id)) {
+                .string_lit => |sid| try appendEscapedDoubleQuoted(buf, self.gpa, self.interner.get(sid)),
+                .number_lit => |bits| {
+                    const v: f64 = @bitCast(bits);
+                    var nbuf: [64]u8 = undefined;
+                    const formatted = ts_checker.number_literal.format(&nbuf, v) catch "NaN";
+                    try buf.appendSlice(self.gpa, formatted);
+                },
+                .boolean_lit => |b| try buf.appendSlice(self.gpa, if (b) "true" else "false"),
+                .symbol_lit => try buf.appendSlice(self.gpa, "unique symbol"),
+                .bigint_lit => |sid| {
+                    try buf.appendSlice(self.gpa, self.interner.get(sid));
+                    try buf.append(self.gpa, 'n');
+                },
+            }
+            return;
+        }
+        if (flags.is_tuple) {
+            const payload = ti.pool.tuple_payloads.items[ti.pool.payloadOf(id)];
+            const elems = ti.pool.tuple_element_pool.items[payload.elements_start .. payload.elements_start + payload.elements_len];
+            if (readonly_tuple) try buf.appendSlice(self.gpa, "readonly ");
+            try buf.append(self.gpa, '[');
+            for (elems, 0..) |el, idx| {
+                if (idx > 0) try buf.appendSlice(self.gpa, ", ");
+                if (el.is_rest) try buf.appendSlice(self.gpa, "...");
+                try self.renderTypeIdInto(buf, ti, el.type, rec_depth + 1, indent_depth, stack, false, false, false);
+                if (el.is_optional) try buf.append(self.gpa, '?');
+            }
+            try buf.append(self.gpa, ']');
+            return;
+        }
+        if (flags.is_object_type and !flags.is_union and !flags.is_intersection) {
+            if (ti.objectIsArrayType(id)) {
+                const elem = ti.objectNumberIndex(id);
+                const ef = if (elem < ti.pool.typeCount()) ti.pool.flagsOf(elem) else ts_checker.types.TypeFlags{};
+                const needs_parens = ef.is_union or ef.is_intersection or ef.is_signature;
+                if (needs_parens) try buf.append(self.gpa, '(');
+                try self.renderTypeIdInto(buf, ti, elem, rec_depth + 1, indent_depth, stack, false, false, false);
+                if (needs_parens) try buf.append(self.gpa, ')');
+                try buf.appendSlice(self.gpa, "[]");
+                return;
+            }
+            const members = ti.objectMembers(id);
+            if (readonly_tuple) {
+                var tuple_count: usize = 0;
+                var all_tuple = true;
+                var has_length = false;
+                for (members) |m| {
+                    const nm = self.interner.get(m.name);
+                    if (std.mem.eql(u8, nm, "length")) {
+                        has_length = true;
+                        continue;
+                    }
+                    const parsed = std.fmt.parseInt(usize, nm, 10) catch {
+                        all_tuple = false;
+                        break;
+                    };
+                    if (parsed != tuple_count) {
+                        all_tuple = false;
+                        break;
+                    }
+                    tuple_count += 1;
+                }
+                if (all_tuple and has_length and tuple_count > 0) {
+                    try buf.appendSlice(self.gpa, "readonly [");
+                    var idx: usize = 0;
+                    for (members) |m| {
+                        const nm = self.interner.get(m.name);
+                        if (std.mem.eql(u8, nm, "length")) continue;
+                        if (idx > 0) try buf.appendSlice(self.gpa, ", ");
+                        try self.renderTypeIdInto(buf, ti, m.type, rec_depth + 1, indent_depth, stack, false, false, false);
+                        idx += 1;
+                    }
+                    try buf.append(self.gpa, ']');
+                    return;
+                }
+            }
+            const str_idx = ti.objectStringIndex(id);
+            const num_idx = ti.objectNumberIndex(id);
+            const has_entries = members.len > 0 or str_idx != ts_checker.types.Primitive.none or num_idx != ts_checker.types.Primitive.none;
+            if (!has_entries) {
+                try buf.appendSlice(self.gpa, "{}");
+                return;
+            }
+            if (self.options.multiline_object_types) {
+                try buf.append(self.gpa, '{');
+                for (members) |m| {
+                    try buf.appendSlice(self.gpa, self.options.newline);
+                    try self.appendIndentDepth(buf, indent_depth + 1);
+                    try self.renderObjectMemberInto(buf, ti, m, rec_depth + 1, indent_depth + 1, stack);
+                    try buf.append(self.gpa, ';');
+                }
+                if (str_idx != ts_checker.types.Primitive.none) {
+                    try buf.appendSlice(self.gpa, self.options.newline);
+                    try self.appendIndentDepth(buf, indent_depth + 1);
+                    try buf.appendSlice(self.gpa, "[x: string]: ");
+                    try self.renderTypeIdInto(buf, ti, str_idx, rec_depth + 1, indent_depth + 1, stack, false, false, false);
+                    try buf.append(self.gpa, ';');
+                }
+                if (num_idx != ts_checker.types.Primitive.none) {
+                    try buf.appendSlice(self.gpa, self.options.newline);
+                    try self.appendIndentDepth(buf, indent_depth + 1);
+                    try buf.appendSlice(self.gpa, "[x: number]: ");
+                    try self.renderTypeIdInto(buf, ti, num_idx, rec_depth + 1, indent_depth + 1, stack, false, false, false);
+                    try buf.append(self.gpa, ';');
+                }
+                try buf.appendSlice(self.gpa, self.options.newline);
+                try self.appendIndentDepth(buf, indent_depth);
+                try buf.append(self.gpa, '}');
+            } else {
+                try buf.appendSlice(self.gpa, "{ ");
+                var first = true;
+                for (members) |m| {
+                    if (!first) try buf.appendSlice(self.gpa, "; ");
+                    first = false;
+                    try self.renderObjectMemberInto(buf, ti, m, rec_depth + 1, indent_depth, stack);
+                }
+                if (str_idx != ts_checker.types.Primitive.none) {
+                    if (!first) try buf.appendSlice(self.gpa, "; ");
+                    first = false;
+                    try buf.appendSlice(self.gpa, "[x: string]: ");
+                    try self.renderTypeIdInto(buf, ti, str_idx, rec_depth + 1, indent_depth, stack, false, false, false);
+                }
+                if (num_idx != ts_checker.types.Primitive.none) {
+                    if (!first) try buf.appendSlice(self.gpa, "; ");
+                    try buf.appendSlice(self.gpa, "[x: number]: ");
+                    try self.renderTypeIdInto(buf, ti, num_idx, rec_depth + 1, indent_depth, stack, false, false, false);
+                }
+                try buf.appendSlice(self.gpa, " }");
+            }
+            return;
+        }
+        if (flags.is_signature) {
+            try buf.append(self.gpa, '(');
+            const params = ti.signatureParams(id);
+            for (params, 0..) |p, pi| {
+                if (pi > 0) try buf.appendSlice(self.gpa, ", ");
+                var pbuf: [24]u8 = undefined;
+                try buf.appendSlice(self.gpa, std.fmt.bufPrint(&pbuf, "arg{d}: ", .{pi}) catch "arg: ");
+                try self.renderTypeIdInto(buf, ti, p, rec_depth + 1, indent_depth, stack, false, false, false);
+            }
+            try buf.appendSlice(self.gpa, ") => ");
+            if (ti.signatureReturn(id)) |ret| {
+                try self.renderTypeIdInto(buf, ti, ret, rec_depth + 1, indent_depth, stack, false, false, false);
+            } else {
+                try buf.appendSlice(self.gpa, "void");
+            }
+            return;
+        }
+        if (flags.is_union) {
+            const members = ti.unionMembers(id);
+            var has_true = false;
+            var has_false = false;
+            for (members) |m| {
+                const mf = ti.pool.flagsOf(m);
+                if (mf.is_literal and !mf.is_enum_literal) {
+                    switch (ti.literalOf(m)) {
+                        .boolean_lit => |bv| if (bv) {
+                            has_true = true;
+                        } else {
+                            has_false = true;
+                        },
+                        else => {},
+                    }
+                }
+            }
+            const collapse_bool = has_true and has_false;
+            var emitted_bool = false;
+            var first = true;
+            var has_null = false;
+            var has_undefined = false;
+            for (members) |m| {
+                const mf = ti.pool.flagsOf(m);
+                if (mf.is_null) {
+                    has_null = true;
+                    continue;
+                }
+                if (mf.is_undefined) {
+                    has_undefined = true;
+                    continue;
+                }
+                if (collapse_bool and mf.is_literal and !mf.is_enum_literal) {
+                    if (ti.literalOf(m) == .boolean_lit) {
+                        if (!emitted_bool) {
+                            if (!first) try buf.appendSlice(self.gpa, " | ");
+                            try buf.appendSlice(self.gpa, "boolean");
+                            first = false;
+                            emitted_bool = true;
+                        }
+                        continue;
+                    }
+                }
+                if (!first) try buf.appendSlice(self.gpa, " | ");
+                try self.renderTypeIdInto(buf, ti, m, rec_depth + 1, indent_depth, stack, false, false, false);
+                first = false;
+            }
+            if (has_null) {
+                if (!first) try buf.appendSlice(self.gpa, " | ");
+                try buf.appendSlice(self.gpa, "null");
+                first = false;
+            }
+            if (has_undefined and (!strip_undefined or first)) {
+                if (!first) try buf.appendSlice(self.gpa, " | ");
+                try buf.appendSlice(self.gpa, "undefined");
+            }
+            return;
+        }
+        if (flags.is_intersection) {
+            const members = ti.intersectionMembers(id);
+            for (members, 0..) |m, idx| {
+                if (idx > 0) try buf.appendSlice(self.gpa, " & ");
+                try self.renderTypeIdInto(buf, ti, m, rec_depth + 1, indent_depth, stack, false, false, false);
+            }
+            return;
+        }
+        if (flags.is_string) return buf.appendSlice(self.gpa, "string");
+        if (flags.is_number) return buf.appendSlice(self.gpa, "number");
+        if (flags.is_boolean) return buf.appendSlice(self.gpa, "boolean");
+        if (flags.is_bigint) return buf.appendSlice(self.gpa, "bigint");
+        if (flags.is_symbol) return buf.appendSlice(self.gpa, "symbol");
+        if (flags.is_object) return buf.appendSlice(self.gpa, "object");
+        if (flags.is_type_parameter) {
+            const tp = ti.pool.type_parameter_payloads.items[ti.pool.payloadOf(id)];
+            try buf.appendSlice(self.gpa, self.interner.get(tp.name));
+            return;
+        }
+        try buf.appendSlice(self.gpa, "any");
+    }
+
+    fn renderObjectMemberInto(
+        self: *Emitter,
+        buf: *std.ArrayListUnmanaged(u8),
+        ti: *const ts_checker.Interner,
+        m: ts_checker.types.ObjectMember,
+        rec_depth: u32,
+        indent_depth: u32,
+        stack: *std.ArrayListUnmanaged(ts_checker.TypeId),
+    ) TypeRenderErr!void {
+        const member_name = self.interner.get(m.name);
+        const is_call_sig = std.mem.eql(u8, member_name, "__call");
+        const is_construct_sig = std.mem.eql(u8, member_name, "__construct");
+        if ((is_call_sig or is_construct_sig) and ti.isSignature(m.type)) {
+            if (is_construct_sig) try buf.appendSlice(self.gpa, "new ");
+            try buf.append(self.gpa, '(');
+            const sig_params = ti.signatureParams(m.type);
+            for (sig_params, 0..) |p, pi| {
+                if (pi > 0) try buf.appendSlice(self.gpa, ", ");
+                var pbuf: [24]u8 = undefined;
+                try buf.appendSlice(self.gpa, std.fmt.bufPrint(&pbuf, "arg{d}: ", .{pi}) catch "arg: ");
+                try self.renderTypeIdInto(buf, ti, p, rec_depth + 1, indent_depth, stack, false, false, false);
+            }
+            try buf.appendSlice(self.gpa, "): ");
+            if (ti.signatureReturn(m.type)) |ret| {
+                try self.renderTypeIdInto(buf, ti, ret, rec_depth + 1, indent_depth, stack, false, false, false);
+            } else {
+                try buf.appendSlice(self.gpa, "void");
+            }
+            return;
+        }
+        if (m.is_readonly and !m.is_namespace_export) try buf.appendSlice(self.gpa, "readonly ");
+        try buf.appendSlice(self.gpa, member_name);
+        if (m.is_optional) try buf.append(self.gpa, '?');
+        if (m.is_method and ti.isSignature(m.type)) {
+            try buf.append(self.gpa, '(');
+            const sig_params = ti.signatureParams(m.type);
+            for (sig_params, 0..) |p, pi| {
+                if (pi > 0) try buf.appendSlice(self.gpa, ", ");
+                var pbuf: [24]u8 = undefined;
+                try buf.appendSlice(self.gpa, std.fmt.bufPrint(&pbuf, "arg{d}: ", .{pi}) catch "arg: ");
+                try self.renderTypeIdInto(buf, ti, p, rec_depth + 1, indent_depth, stack, false, false, false);
+            }
+            try buf.appendSlice(self.gpa, "): ");
+            if (ti.signatureReturn(m.type)) |ret| {
+                try self.renderTypeIdInto(buf, ti, ret, rec_depth + 1, indent_depth, stack, false, false, false);
+            } else {
+                try buf.appendSlice(self.gpa, "void");
+            }
+        } else {
+            try buf.appendSlice(self.gpa, ": ");
+            try self.renderTypeIdInto(buf, ti, m.type, rec_depth + 1, indent_depth, stack, false, false, false);
+        }
+    }
+
+    fn renderInferredType(
+        self: *Emitter,
+        node: NodeId,
+        name_node: NodeId,
+        type_id: ts_checker.TypeId,
+        widen_single_literal: bool,
+        strip_undefined: bool,
+        readonly_tuple: bool,
+    ) !?[]u8 {
+        const ti = self.type_interner orelse return null;
+        if (type_id == 0) return null;
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer buf.deinit(self.gpa);
+        var stack: std.ArrayListUnmanaged(ts_checker.TypeId) = .empty;
+        defer stack.deinit(self.gpa);
+        self.renderTypeIdInto(&buf, ti, type_id, 0, self.depth, &stack, widen_single_literal, strip_undefined, readonly_tuple) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.CyclicStructure => {
+                buf.deinit(self.gpa);
+                try self.reportCyclicStructure(node, name_node);
+                return null;
+            },
+        };
+        if (buf.items.len > self.options.max_inferred_type_serialization_len) {
+            try self.reportInferredTypeTooLong(node);
+            buf.deinit(self.gpa);
+            return null;
+        }
+        return try buf.toOwnedSlice(self.gpa);
+    }
+
+    fn emitInferredFunctionExprType(self: *Emitter, fn_node: NodeId) !void {
+        const f = hir_mod.fnDeclOf(self.hir, fn_node);
+        try self.emitTypeParameters(hir_mod.fnTypeParams(self.hir, fn_node));
+        try self.write("(");
+        const params = hir_mod.fnParams(self.hir, fn_node);
+        for (params, 0..) |p_node, i| {
+            if (i > 0) try self.write(", ");
+            const p = hir_mod.parameterOf(self.hir, p_node);
+            if (p.flags.is_computed_binding_key) continue;
+            if (p.flags.is_rest) try self.write("...");
+            if (p.name != hir_mod.none_node_id) {
+                if (self.hir.kindOf(p.name) == .identifier) {
+                    try self.write(self.interner.get(hir_mod.identifierOf(self.hir, p.name).name));
+                } else {
+                    try self.emitIdentifier(p.name);
+                }
+            }
+            if ((p.flags.is_optional or p.default_value != hir_mod.none_node_id) and !p.flags.is_rest) try self.write("?");
+            if (p.type_annotation != hir_mod.none_node_id) {
+                try self.write(": ");
+                try self.emitTypeNode(p.type_annotation);
+            } else if (p.default_value != hir_mod.none_node_id and self.type_interner != null) {
+                const param_t = self.inferredParameterTypeId(p_node, p);
+                if (try self.renderInferredType(p_node, p.name, param_t, true, true, false)) |rendered| {
+                    defer self.gpa.free(rendered);
+                    try self.write(": ");
+                    try self.write(rendered);
+                }
+            }
+        }
+        try self.write(") => ");
+        if (f.return_type != hir_mod.none_node_id) {
+            try self.emitTypeNode(f.return_type);
+        } else if (try self.renderInferredReturn(fn_node, f.name)) |rendered| {
+            defer self.gpa.free(rendered);
+            try self.write(rendered);
+        } else {
+            try self.write("any");
+        }
     }
 
     /// If a type interner is available and the function's HIR node
@@ -219,20 +1391,7 @@ pub const Emitter = struct {
         if (t == 0) return null;
         if (!ti.pool.flagsOf(t).is_signature) return null;
         const ret = ti.signatureReturn(t) orelse return null;
-        const rendered = ts_checker.renderType(self.gpa, ti, self.interner, ret) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.CyclicStructure => {
-                try self.reportCyclicStructure(node, name_node);
-                return null;
-            },
-        };
-        errdefer self.gpa.free(rendered);
-        if (rendered.len > self.options.max_inferred_type_serialization_len) {
-            try self.reportInferredTypeTooLong(node);
-            self.gpa.free(rendered);
-            return null;
-        }
-        return rendered;
+        return self.renderInferredType(node, name_node, ret, true, false, false);
     }
 
     fn reportCyclicStructure(self: *Emitter, node: NodeId, name_node: NodeId) !void {
@@ -263,49 +1422,246 @@ pub const Emitter = struct {
         });
     }
 
+    fn inferredParameterTypeId(self: *const Emitter, node: NodeId, p: hir_mod.ParameterPayload) ts_checker.TypeId {
+        const default_t = if (p.default_value != hir_mod.none_node_id) self.hir.typeOf(p.default_value) else 0;
+        const node_t = self.hir.typeOf(node);
+        if (node_t != 0 and !ts_checker.types.Primitive.isAnyLike(node_t) and node_t != ts_checker.types.Primitive.unknown) return node_t;
+        const name_t = if (p.name != hir_mod.none_node_id) self.hir.typeOf(p.name) else 0;
+        if (name_t != 0 and !ts_checker.types.Primitive.isAnyLike(name_t) and name_t != ts_checker.types.Primitive.unknown) return name_t;
+        if (default_t != 0) return default_t;
+        return if (node_t != 0) node_t else name_t;
+    }
+
     fn emitParameter(self: *Emitter, node: NodeId) !void {
         const p = hir_mod.parameterOf(self.hir, node);
         if (p.flags.is_computed_binding_key) return;
+        const span = self.hir.spanOf(node);
+        if (!p.flags.is_parameter_property) try self.mapAt(span.start);
         if (p.flags.is_rest) try self.write("...");
         if (p.name != hir_mod.none_node_id) try self.emitIdentifier(p.name);
-        if (p.flags.is_optional) try self.write("?");
+        const jsdoc_param = if (self.options.is_js_source and p.type_annotation == hir_mod.none_node_id and self.current_fn_jsdoc != null and p.name != hir_mod.none_node_id and self.hir.kindOf(p.name) == .identifier)
+            extractJsDocParam(self.current_fn_jsdoc.?, self.interner.get(hir_mod.identifierOf(self.hir, p.name).name))
+        else
+            null;
+        const jsdoc_optional = if (jsdoc_param) |jp| jp.optional else false;
+        if ((p.flags.is_optional or jsdoc_optional or p.default_value != hir_mod.none_node_id) and !p.flags.is_rest) try self.write("?");
         if (p.type_annotation != hir_mod.none_node_id) {
             try self.write(": ");
             try self.emitTypeNode(p.type_annotation);
+        } else if (jsdoc_param != null and jsdoc_param.?.type_text.len > 0) {
+            try self.write(": ");
+            try self.write(jsdoc_param.?.type_text);
+        } else if (p.default_value != hir_mod.none_node_id and self.type_interner != null) {
+            const param_t = self.inferredParameterTypeId(node, p);
+            if (try self.renderInferredType(node, p.name, param_t, true, true, false)) |rendered| {
+                defer self.gpa.free(rendered);
+                try self.write(": ");
+                try self.write(rendered);
+            }
+        }
+        try self.mapAt(span.end);
+    }
+
+    fn findModifierBefore(self: *const Emitter, before_pos: u32, keyword: []const u8) ?u32 {
+        const src = self.source orelse return null;
+        const limit = @min(@as(usize, before_pos), src.len);
+        const start = if (limit > 96) limit - 96 else 0;
+        var cur = limit;
+        while (cur >= start + keyword.len) {
+            const idx = std.mem.lastIndexOf(u8, src[start..cur], keyword) orelse return null;
+            const pos = start + idx;
+            const before_ok = pos == 0 or !(std.ascii.isAlphanumeric(src[pos - 1]) or src[pos - 1] == '_' or src[pos - 1] == '$');
+            const after_ok = pos + keyword.len >= src.len or !(std.ascii.isAlphanumeric(src[pos + keyword.len]) or src[pos + keyword.len] == '_' or src[pos + keyword.len] == '$');
+            if (before_ok and after_ok) {
+                // Ensure only modifier tokens / whitespace sit between keyword and before_pos.
+                const between = src[pos + keyword.len .. limit];
+                if (std.mem.indexOfAny(u8, between, ";{}\n") == null) return @intCast(pos);
+                return null;
+            }
+            if (idx == 0) return null;
+            cur = pos;
+        }
+        return null;
+    }
+
+    fn emitMappedModifierBefore(self: *Emitter, node: NodeId, keyword: []const u8) !void {
+        const span = self.hir.spanOf(node);
+        const pos = self.findModifierBefore(span.start, keyword) orelse
+            self.findKeywordInSource(span.start, span.end, keyword);
+        if (pos) |p| {
+            try self.mapAt(p);
+            try self.write(keyword);
+            try self.mapAt(p + @as(u32, @intCast(keyword.len)));
+            try self.write(" ");
+        } else {
+            try self.write(keyword);
+            try self.write(" ");
         }
     }
 
     fn emitClass(self: *Emitter, node: NodeId) !void {
         const c = hir_mod.classOf(self.hir, node);
-        if (self.namespace_depth == 0) try self.write("declare ");
+        const class_span = self.hir.spanOf(node);
+        const members = hir_mod.classMembers(self.hir, node);
+        const class_instance_t = self.hir.typeOf(node);
+        if (self.collect_import_uses and self.type_interner == null) {
+            for (members) |m| {
+                switch (self.hir.kindOf(m)) {
+                    .fn_decl, .fn_expr, .arrow_fn => {
+                        const fd = hir_mod.fnDeclOf(self.hir, m);
+                        if (!fd.flags.is_constructor and fd.return_type == hir_mod.none_node_id) {
+                            self.preserve_imports = true;
+                            break;
+                        }
+                    },
+                    .object_property => {
+                        if (hir_mod.objectPropertyOf(self.hir, m).type_annotation == hir_mod.none_node_id) {
+                            self.preserve_imports = true;
+                            break;
+                        }
+                    },
+                    else => {},
+                }
+            }
+        }
+        if (self.namespace_depth == 0 and !self.in_export_default) try self.write("declare ");
+        if (c.is_abstract) try self.write("abstract ");
         try self.write("class ");
         if (c.name != hir_mod.none_node_id) try self.emitIdentifier(c.name);
-        try self.emitTypeParameters(self.hir.childSlice(c.type_params_start, c.type_params_len));
+        const tparams = self.hir.childSlice(c.type_params_start, c.type_params_len);
+        try self.emitTypeParameters(tparams);
+        var after_header: u32 = if (tparams.len > 0)
+            self.hir.spanOf(tparams[tparams.len - 1]).end
+        else if (c.name != hir_mod.none_node_id)
+            self.hir.spanOf(c.name).end
+        else
+            class_span.start + 5;
         if (c.extends != hir_mod.none_node_id) {
+            if (self.findKeywordInSource(after_header, self.hir.spanOf(c.extends).start, "extends")) |ext_pos| {
+                try self.mapAt(ext_pos);
+            }
             try self.write(" extends ");
             try self.emitExpressionAsRef(c.extends);
+            after_header = self.hir.spanOf(c.extends).end;
+        }
+        const implements_list = self.hir.childSlice(c.implements_start, c.implements_len);
+        if (implements_list.len > 0) {
+            if (self.findKeywordInSource(after_header, self.hir.spanOf(implements_list[0]).start, "implements")) |imp_pos| {
+                try self.mapAt(imp_pos);
+            }
+            try self.write(" implements ");
+            for (implements_list, 0..) |imp_type, idx| {
+                if (idx > 0) try self.write(", ");
+                try self.emitTypeNode(imp_type);
+            }
         }
         try self.write(" {");
-        const members = hir_mod.classMembers(self.hir, node);
-        if (members.len == 0) {
+        var has_any_member = false;
+        for (members) |m| {
+            if (self.hir.kindOf(m) == .decorator) continue;
+            if (self.options.strip_internal and self.isInternalDecl(m)) continue;
+            has_any_member = true;
+            break;
+        }
+        if (!has_any_member) {
             try self.write("}");
+            try self.mapAt(class_span.end);
             return;
         }
         self.depth += 1;
+        // Emit constructor parameter properties first, matching tsc declaration order.
         for (members) |m| {
+            if (self.options.strip_internal and self.isInternalDecl(m)) continue;
+            switch (self.hir.kindOf(m)) {
+                .fn_decl, .fn_expr, .arrow_fn => {
+                    const fd = hir_mod.fnDeclOf(self.hir, m);
+                    if (!fd.flags.is_constructor) continue;
+                    for (hir_mod.fnParams(self.hir, m)) |param_node| {
+                        const p = hir_mod.parameterOf(self.hir, param_node);
+                        if (!p.flags.is_parameter_property) continue;
+                        if (self.options.strip_internal and self.hasLeadingInternalCommentAt(self.hir.spanOf(param_node).start)) continue;
+                        try self.write(self.options.newline);
+                        try self.indent();
+                        if (p.flags.is_private) {
+                            try self.write("private ");
+                        } else if (p.flags.is_protected) {
+                            try self.write("protected ");
+                        }
+                        if (p.flags.is_readonly) try self.write("readonly ");
+                        if (p.name != hir_mod.none_node_id) try self.emitIdentifier(p.name);
+                        if (!p.flags.is_private) {
+                            if (p.flags.is_optional) try self.write("?");
+                            if (p.type_annotation != hir_mod.none_node_id) {
+                                try self.write(": ");
+                                try self.emitTypeNode(p.type_annotation);
+                            } else if (p.default_value != hir_mod.none_node_id and self.type_interner != null) {
+                                const pt = self.inferredParameterTypeId(param_node, p);
+                                if (try self.renderInferredType(param_node, p.name, pt, true, true, false)) |rendered| {
+                                    defer self.gpa.free(rendered);
+                                    try self.write(": ");
+                                    try self.write(rendered);
+                                }
+                            }
+                        }
+                        try self.write(";");
+                    }
+                },
+                else => {},
+            }
+        }
+        for (members) |m| {
+            if (self.hir.kindOf(m) == .decorator) continue;
+            if (self.options.strip_internal and self.isInternalDecl(m)) continue;
             try self.write(self.options.newline);
             try self.indent();
             switch (self.hir.kindOf(m)) {
-                .fn_decl, .fn_expr, .arrow_fn => try self.emitFn(m, false),
+                .fn_decl, .fn_expr, .arrow_fn => {
+                    const fd_m = hir_mod.fnDeclOf(self.hir, m);
+                    if (!fd_m.flags.is_private and !fd_m.flags.is_protected and !fd_m.flags.is_static and !fd_m.flags.is_abstract) {
+                        try self.mapAt(self.hir.spanOf(m).start);
+                    }
+                    try self.emitFn(m, false);
+                },
                 .object_property => {
                     const op = hir_mod.objectPropertyOf(self.hir, m);
+                    const has_mod = op.visibility != .public or op.is_static or op.is_readonly;
+                    if (!has_mod) try self.mapAt(self.hir.spanOf(m).start);
+                    switch (op.visibility) {
+                        .private => try self.emitMappedModifierBefore(m, "private"),
+                        .protected => try self.emitMappedModifierBefore(m, "protected"),
+                        .public => {},
+                    }
+                    if (op.is_static) try self.emitMappedModifierBefore(m, "static");
+                    if (op.is_readonly) try self.emitMappedModifierBefore(m, "readonly");
                     try self.emitIdentifier(op.key);
-                    if (op.type_annotation != hir_mod.none_node_id) {
+                    if (op.is_optional and op.visibility != .private) try self.write("?");
+                    if (op.visibility == .private) {
+                        // TypeScript omits types and initializers for private fields in .d.ts.
+                    } else if (op.type_annotation != hir_mod.none_node_id) {
                         try self.write(": ");
                         try self.emitTypeNode(op.type_annotation);
+                    } else if (op.is_readonly and try self.emitSimpleLiteralInitializer(op.value)) {
+                        // Readonly literal property emitted as `readonly tag = "counter";`.
+                    } else if (self.type_interner) |ti| {
+                        var prop_t: ts_checker.TypeId = self.hir.typeOf(m);
+                        if (prop_t == 0 and op.key != hir_mod.none_node_id) prop_t = self.hir.typeOf(op.key);
+                        if (prop_t == 0 and !op.is_static and class_instance_t != 0 and op.key != hir_mod.none_node_id and self.hir.kindOf(op.key) == .identifier) {
+                            const key_id = hir_mod.identifierOf(self.hir, op.key).name;
+                            if (ti.objectMember(class_instance_t, key_id)) |mt| prop_t = mt;
+                        }
+                        if (prop_t == 0 and op.value != hir_mod.none_node_id) prop_t = self.hir.typeOf(op.value);
+                        if (prop_t != 0) {
+                            if (try self.renderInferredType(m, op.key, prop_t, !op.is_readonly, false, self.isAsConstExpr(op.value))) |rendered| {
+                                defer self.gpa.free(rendered);
+                                try self.write(": ");
+                                try self.write(rendered);
+                            }
+                        }
                     }
                     try self.write(";");
+                    try self.mapAt(self.hir.spanOf(m).end);
                 },
+                .index_signature => try self.emitIndexSignature(m),
                 else => {},
             }
         }
@@ -313,15 +1669,22 @@ pub const Emitter = struct {
         try self.write(self.options.newline);
         try self.indent();
         try self.write("}");
+        try self.mapAt(class_span.end);
     }
 
     fn emitInterface(self: *Emitter, node: NodeId) !void {
         const i = hir_mod.interfaceOf(self.hir, node);
+        const iface_span = self.hir.spanOf(node);
         try self.write("interface ");
         try self.emitIdentifier(i.name);
-        try self.emitTypeParameters(self.hir.childSlice(i.type_params_start, i.type_params_len));
+        const tparams = self.hir.childSlice(i.type_params_start, i.type_params_len);
+        try self.emitTypeParameters(tparams);
         const bases = hir_mod.interfaceExtends(self.hir, node);
         if (bases.len != 0) {
+            const after_name = if (tparams.len > 0) self.hir.spanOf(tparams[tparams.len - 1]).end else self.hir.spanOf(i.name).end;
+            if (self.findKeywordInSource(after_name, self.hir.spanOf(bases[0]).start, "extends")) |ext_pos| {
+                try self.mapAt(ext_pos);
+            }
             try self.write(" extends ");
             for (bases, 0..) |base, index| {
                 if (index != 0) try self.write(", ");
@@ -330,12 +1693,20 @@ pub const Emitter = struct {
         }
         try self.write(" {");
         const members = hir_mod.interfaceMembers(self.hir, node);
-        if (members.len == 0) {
+        var has_iface_member = false;
+        for (members) |m| {
+            if (self.options.strip_internal and self.isInternalDecl(m)) continue;
+            has_iface_member = true;
+            break;
+        }
+        if (!has_iface_member) {
             try self.write("}");
+            try self.mapAt(iface_span.end);
             return;
         }
         self.depth += 1;
         for (members) |m| {
+            if (self.options.strip_internal and self.isInternalDecl(m)) continue;
             try self.write(self.options.newline);
             try self.indent();
             try self.emitInterfaceMember(m);
@@ -344,19 +1715,73 @@ pub const Emitter = struct {
         try self.write(self.options.newline);
         try self.indent();
         try self.write("}");
+        try self.mapAt(iface_span.end);
+    }
+
+    fn emitIndexSignature(self: *Emitter, node: NodeId) !void {
+        const idx = hir_mod.indexSignatureOf(self.hir, node);
+        const span = self.hir.spanOf(node);
+        if (idx.is_static) try self.write("static ");
+        if (idx.is_readonly) try self.write("readonly ");
+        try self.mapAt(span.start);
+        try self.write("[");
+        const key_name = if (idx.key_name != 0) self.interner.get(idx.key_name) else "x";
+        try self.write(key_name);
+        try self.write(": ");
+        if (idx.key_type != hir_mod.none_node_id) {
+            try self.emitTypeNode(idx.key_type);
+        } else {
+            try self.write("string");
+        }
+        try self.write("]: ");
+        if (idx.value_type != hir_mod.none_node_id) {
+            try self.emitTypeNode(idx.value_type);
+        } else {
+            try self.write("any");
+        }
+        try self.write(";");
+        try self.mapAt(span.end);
     }
 
     fn emitInterfaceMember(self: *Emitter, node: NodeId) !void {
+        if (self.hir.kindOf(node) == .index_signature) {
+            try self.emitIndexSignature(node);
+            return;
+        }
         if (self.hir.kindOf(node) != .interface_member) return;
         const m = hir_mod.interfaceMemberOf(self.hir, node);
-        if (m.is_readonly) try self.write("readonly ");
+        const name_span = self.hir.spanOf(node);
+        if (m.is_readonly) {
+            if (self.source) |src| {
+                var pos = @min(@as(usize, name_span.start), src.len);
+                while (pos > 0 and (src[pos - 1] == ' ' or src[pos - 1] == '\t' or src[pos - 1] == '\r' or src[pos - 1] == '\n')) : (pos -= 1) {}
+                if (pos >= 8 and std.mem.eql(u8, src[pos - 8 .. pos], "readonly")) {
+                    try self.mapAt(@intCast(pos - 8));
+                    try self.write("readonly");
+                    try self.mapAt(@intCast(pos));
+                    try self.write(" ");
+                } else {
+                    try self.write("readonly ");
+                }
+            } else {
+                try self.write("readonly ");
+            }
+        }
+        try self.mapAt(name_span.start);
         try self.write(self.interner.get(m.name));
-        if (m.is_optional) try self.write("?");
+        try self.mapAt(name_span.end);
+        if (m.is_optional) {
+            try self.write("?");
+            try self.mapAt(name_span.end + 1);
+        }
+        var after_type = name_span.end + @as(u32, if (m.is_optional) 1 else 0);
         if (m.type_node != hir_mod.none_node_id) {
             try self.write(": ");
             try self.emitTypeNode(m.type_node);
+            after_type = self.hir.spanOf(m.type_node).end;
         }
         try self.write(";");
+        try self.mapAt(self.interfaceMemberEnd(after_type));
     }
 
     fn emitTypeAlias(self: *Emitter, node: NodeId) !void {
@@ -371,37 +1796,93 @@ pub const Emitter = struct {
             try self.write("unknown");
         }
         try self.write(";");
+        try self.mapAt(self.hir.spanOf(node).end);
     }
 
     fn emitEnum(self: *Emitter, node: NodeId) !void {
         const e = hir_mod.enumOf(self.hir, node);
+        const enum_span = self.hir.spanOf(node);
         if (self.namespace_depth == 0) try self.write("declare ");
+        if (e.is_const) try self.write("const ");
         try self.write("enum ");
         try self.emitIdentifier(e.name);
         try self.write(" {");
         const members = hir_mod.enumMembers(self.hir, node);
         if (members.len == 0) {
             try self.write("}");
+            try self.mapAt(enum_span.end);
             return;
         }
+        const const_table: ?*const js_emit.ConstEnumTable = if (e.is_const and self.hir.kindOf(e.name) == .identifier)
+            self.local_const_enums.getPtr(self.interner.get(hir_mod.identifierOf(self.hir, e.name).name))
+        else
+            null;
         self.depth += 1;
-        for (members) |m| {
+        for (members, 0..) |m, idx| {
             try self.write(self.options.newline);
             try self.indent();
             if (self.hir.kindOf(m) == .object_property) {
                 const op = hir_mod.objectPropertyOf(self.hir, m);
-                try self.emitIdentifier(op.key);
-                try self.write(",");
+                const key_span = self.hir.spanOf(op.key);
+                try self.mapAt(key_span.start);
+                const key_kind = self.hir.kindOf(op.key);
+                if (key_kind == .literal_string) {
+                    var qbuf: std.ArrayListUnmanaged(u8) = .empty;
+                    defer qbuf.deinit(self.gpa);
+                    try appendEscapedDoubleQuoted(&qbuf, self.gpa, self.interner.get(hir_mod.literalStringOf(self.hir, op.key).value));
+                    try self.write(qbuf.items);
+                    try self.mapAt(key_span.end);
+                } else if (key_kind == .identifier and !isSimpleJsIdentifier(self.interner.get(hir_mod.identifierOf(self.hir, op.key).name))) {
+                    var qbuf: std.ArrayListUnmanaged(u8) = .empty;
+                    defer qbuf.deinit(self.gpa);
+                    try appendEscapedDoubleQuoted(&qbuf, self.gpa, self.interner.get(hir_mod.identifierOf(self.hir, op.key).name));
+                    try self.write(qbuf.items);
+                    try self.mapAt(key_span.end);
+                } else {
+                    try self.emitIdentifier(op.key);
+                }
+                if (const_table) |tbl| {
+                    const key_name: ?[]const u8 = switch (self.hir.kindOf(op.key)) {
+                        .identifier => self.interner.get(hir_mod.identifierOf(self.hir, op.key).name),
+                        .literal_string => self.interner.get(hir_mod.literalStringOf(self.hir, op.key).value),
+                        else => null,
+                    };
+                    if (key_name) |kn| {
+                        if (tbl.get(kn)) |val| {
+                            try self.write(" = ");
+                            switch (val) {
+                                .number => |n| {
+                                    var nbuf: [64]u8 = undefined;
+                                    try self.write(js_emit.formatConstEnumNumber(&nbuf, n));
+                                },
+                                .string => |s| {
+                                    var sbuf: std.ArrayListUnmanaged(u8) = .empty;
+                                    defer sbuf.deinit(self.gpa);
+                                    try appendEscapedDoubleQuoted(&sbuf, self.gpa, s);
+                                    try self.write(sbuf.items);
+                                },
+                            }
+                            try self.mapAt(if (op.value != hir_mod.none_node_id) self.hir.spanOf(op.value).end else key_span.end);
+                        }
+                    }
+                } else if (op.value != hir_mod.none_node_id) {
+                    _ = try self.emitSimpleLiteralInitializer(op.value);
+                    try self.mapAt(self.hir.spanOf(op.value).end);
+                }
+                if (idx + 1 < members.len) try self.write(",");
             }
         }
         self.depth -= 1;
         try self.write(self.options.newline);
         try self.indent();
         try self.write("}");
+        try self.mapAt(enum_span.end);
     }
 
     fn emitNamespace(self: *Emitter, node: NodeId) !void {
+        if (self.collect_import_uses) self.preserve_imports = true;
         const n = hir_mod.namespaceOf(self.hir, node);
+        const ns_span = self.hir.spanOf(node);
         if (self.namespace_depth == 0) try self.write("declare ");
         try self.write("namespace ");
         if (n.raw_name) |raw| try self.write(self.interner.get(raw)) else try self.emitIdentifier(n.name);
@@ -409,6 +1890,7 @@ pub const Emitter = struct {
         const body = hir_mod.namespaceBody(self.hir, node);
         if (body.len == 0) {
             try self.write("}");
+            try self.mapAt(ns_span.end);
             return;
         }
         self.depth += 1;
@@ -423,92 +1905,652 @@ pub const Emitter = struct {
         try self.write(self.options.newline);
         try self.indent();
         try self.write("}");
+        try self.mapAt(ns_span.end);
     }
 
     fn emitVarDecl(self: *Emitter, node: NodeId) !void {
         const v = hir_mod.varDeclOf(self.hir, node);
-        const kw: []const u8 = switch (self.hir.kindOf(node)) {
+        const kind = self.hir.kindOf(node);
+        if (self.collect_import_uses and self.type_interner == null and v.type_annotation == hir_mod.none_node_id) {
+            self.preserve_imports = true;
+        }
+        const kw: []const u8 = switch (kind) {
             .var_decl => "var ",
             .let_decl => "let ",
             .const_decl => "const ",
             else => unreachable,
         };
         if (self.namespace_depth == 0) try self.write("declare ");
+        try self.mapAt(self.hir.spanOf(node).start);
         try self.write(kw);
-        if (v.name != hir_mod.none_node_id) try self.emitIdentifier(v.name);
+        if (v.name != hir_mod.none_node_id) {
+            try self.mapAt(self.hir.spanOf(v.name).start);
+            try self.emitIdentifier(v.name);
+            try self.mapAt(self.hir.spanOf(v.name).end);
+        }
         if (v.type_annotation != hir_mod.none_node_id) {
             try self.write(": ");
+            try self.mapAt(self.hir.spanOf(v.type_annotation).start);
             try self.emitTypeNode(v.type_annotation);
+        } else if (self.options.is_js_source and self.jsDocVarTypeText(node) != null) {
+            try self.write(": ");
+            try self.write(self.jsDocVarTypeText(node).?);
+        } else if (!self.options.is_js_source and kind == .const_decl and try self.emitSimpleLiteralInitializer(v.init)) {
+            // Simple const literal initializer emitted directly (`const x = 42;`).
+        } else if (!self.options.is_js_source and kind == .const_decl and try self.emitConstEnumInitializer(v.init)) {
+            // Const enum member initializer emitted directly (`const x = Dir.Up;`).
+        } else if (self.type_interner != null) {
+            const init_kind = if (v.init != hir_mod.none_node_id) self.hir.kindOf(v.init) else null;
+            if (init_kind != null and (init_kind.? == .arrow_fn or init_kind.? == .fn_expr)) {
+                try self.write(": ");
+                try self.emitInferredFunctionExprType(v.init);
+            } else {
+                var var_t: ts_checker.TypeId = if (v.name != hir_mod.none_node_id) self.hir.typeOf(v.name) else 0;
+                if (var_t == 0) var_t = self.hir.typeOf(node);
+                if (var_t == 0 and v.init != hir_mod.none_node_id) var_t = self.hir.typeOf(v.init);
+                if (var_t != 0) {
+                    const widen = self.options.is_js_source or kind != .const_decl;
+                    const is_const_ident_literal = !self.options.is_js_source and kind == .const_decl and
+                        !self.isAsConstExpr(v.init) and
+                        init_kind == .identifier and blk: {
+                        const ti = self.type_interner.?;
+                        const fl = ti.pool.flagsOf(var_t);
+                        if (!fl.is_literal or fl.is_enum_literal or fl.is_union or fl.is_intersection) break :blk false;
+                        break :blk ti.literalOf(var_t) != .symbol_lit;
+                    };
+                    if (try self.renderInferredType(node, v.name, var_t, widen, false, self.isAsConstExpr(v.init))) |rendered| {
+                        defer self.gpa.free(rendered);
+                        try self.write(if (is_const_ident_literal) " = " else ": ");
+                        try self.write(rendered);
+                    }
+                }
+            }
         }
+        const end = self.hir.spanOf(node).end;
+        const semicolon = if (self.source) |source| if (end > 0 and end <= source.len and source[end - 1] == ';') end - 1 else end else end;
+        try self.mapAt(semicolon);
         try self.write(";");
+        try self.mapAt(end);
+    }
+
+    fn jsDocVarTypeText(self: *const Emitter, node: NodeId) ?[]const u8 {
+        const src = self.source orelse return null;
+        const body = leadingJsDocBlockBody(src, self.hir.spanOf(node).start) orelse return null;
+        return extractJsDocTypeTag(body);
+    }
+
+    fn emitLeadingJsDocComments(self: *Emitter, node: NodeId) !void {
+        const src = self.source orelse return;
+        const start_u32 = self.hir.spanOf(node).start;
+        var pos = walkBackModifiers(src, @as(usize, start_u32));
+        var blocks: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer blocks.deinit(self.gpa);
+        while (pos > 0) {
+            while (pos > 0 and (src[pos - 1] == ' ' or src[pos - 1] == '\t' or src[pos - 1] == '\r' or src[pos - 1] == '\n')) : (pos -= 1) {}
+            if (pos < 5 or src[pos - 1] != '/' or src[pos - 2] != '*') break;
+            var open = pos - 2;
+            var found = false;
+            while (open >= 2) : (open -= 1) {
+                if (src[open - 2] == '/' and src[open - 1] == '*') {
+                    open -= 2;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) break;
+            if (open + 3 <= pos - 2 and src[open + 2] == '*') {
+                try blocks.append(self.gpa, src[open..pos]);
+                pos = open;
+                continue;
+            }
+            break;
+        }
+        var idx = blocks.items.len;
+        while (idx > 0) {
+            idx -= 1;
+            const blk_text = blocks.items[idx];
+            var line_it = std.mem.splitScalar(u8, blk_text, '\n');
+            var first_line = true;
+            while (line_it.next()) |raw_line| {
+                const line = std.mem.trimEnd(u8, raw_line, "\r");
+                if (!first_line) try self.write(self.options.newline);
+                first_line = false;
+                try self.write(line);
+            }
+            try self.write(self.options.newline);
+        }
+    }
+
+    fn emitJsTopLevelTypedefs(self: *Emitter, is_module: bool) !bool {
+        const src = self.source orelse return false;
+        if (std.mem.indexOf(u8, src, "@typedef") == null) return false;
+        var emitted_any = false;
+        var i: usize = 0;
+        var brace_depth: usize = 0;
+        var quote: u8 = 0;
+        var escaped = false;
+        while (i < src.len) {
+            const ch = src[i];
+            if (quote != 0) {
+                if (escaped) {
+                    escaped = false;
+                } else if (ch == '\\') {
+                    escaped = true;
+                } else if (ch == quote) {
+                    quote = 0;
+                }
+                i += 1;
+                continue;
+            }
+            if (ch == '/' and i + 1 < src.len and src[i + 1] == '/') {
+                i += 2;
+                while (i < src.len and src[i] != '\n') : (i += 1) {}
+                continue;
+            }
+            if (ch == '/' and i + 1 < src.len and src[i + 1] == '*') {
+                const start = i;
+                const is_jsdoc = i + 2 < src.len and src[i + 2] == '*' and (i + 3 >= src.len or src[i + 3] != '/');
+                i += 2;
+                while (i + 1 < src.len and !(src[i] == '*' and src[i + 1] == '/')) : (i += 1) {}
+                if (i + 1 >= src.len) break;
+                const end = i;
+                i += 2;
+                if (is_jsdoc and brace_depth == 0) {
+                    const body = src[start + 3 .. end];
+                    if (try self.emitJsTypedefFromBlock(body, is_module, emitted_any)) {
+                        emitted_any = true;
+                    }
+                }
+                continue;
+            }
+            if (ch == '\'' or ch == '"' or ch == '`') {
+                quote = ch;
+                i += 1;
+                continue;
+            }
+            if (ch == '{') {
+                brace_depth += 1;
+            } else if (ch == '}' and brace_depth > 0) {
+                brace_depth -= 1;
+            }
+            i += 1;
+        }
+        return emitted_any;
+    }
+
+    fn emitJsTypedefFromBlock(self: *Emitter, body: []const u8, is_module: bool, need_leading_newline: bool) !bool {
+        if (std.mem.indexOf(u8, body, "@typedef") == null) return false;
+        var td_name: []const u8 = "";
+        var td_type: []const u8 = "";
+        const PropItem = struct { name: []const u8, type_text: []const u8, optional: bool };
+        var props: std.ArrayListUnmanaged(PropItem) = .empty;
+        defer props.deinit(self.gpa);
+
+        var lines = std.mem.splitScalar(u8, body, '\n');
+        while (lines.next()) |raw_line| {
+            const s = stripJsDocLineStar(raw_line);
+            if (s.len == 0 or s[0] != '@') continue;
+            if (std.mem.startsWith(u8, s, "@typedef") and (s.len == 8 or std.ascii.isWhitespace(s[8]) or s[8] == '{')) {
+                var rest = std.mem.trimStart(u8, s[8..], " \t");
+                if (rest.len > 0 and rest[0] == '{') {
+                    const brace = parseBalancedBraces(rest) orelse continue;
+                    td_type = std.mem.trim(u8, brace.inner, " \t");
+                    rest = std.mem.trimStart(u8, rest[brace.end..], " \t");
+                }
+                td_name = leadingIdent(rest);
+            } else if ((std.mem.startsWith(u8, s, "@property") and (s.len == 9 or std.ascii.isWhitespace(s[9]) or s[9] == '{')) or
+                (std.mem.startsWith(u8, s, "@prop") and (s.len == 5 or std.ascii.isWhitespace(s[5]) or s[5] == '{')))
+            {
+                const skip: usize = if (std.mem.startsWith(u8, s, "@property")) 9 else 5;
+                var rest = std.mem.trimStart(u8, s[skip..], " \t");
+                var pt: []const u8 = "any";
+                var opt = false;
+                if (rest.len > 0 and rest[0] == '{') {
+                    const brace = parseBalancedBraces(rest) orelse continue;
+                    pt = std.mem.trim(u8, brace.inner, " \t");
+                    if (pt.len > 0 and pt[pt.len - 1] == '=') {
+                        opt = true;
+                        pt = std.mem.trimEnd(u8, pt[0 .. pt.len - 1], " \t");
+                    }
+                    rest = std.mem.trimStart(u8, rest[brace.end..], " \t");
+                }
+                var pname: []const u8 = "";
+                if (rest.len > 0 and rest[0] == '[') {
+                    opt = true;
+                    const close_b = std.mem.indexOfScalar(u8, rest[1..], ']') orelse continue;
+                    const inner = std.mem.trim(u8, rest[1 .. 1 + close_b], " \t");
+                    const eq = std.mem.indexOfScalar(u8, inner, '=');
+                    pname = std.mem.trim(u8, if (eq) |e| inner[0..e] else inner, " \t");
+                } else {
+                    pname = leadingIdent(rest);
+                }
+                if (pname.len > 0) {
+                    try props.append(self.gpa, .{ .name = pname, .type_text = pt, .optional = opt });
+                }
+            }
+        }
+        if (td_name.len == 0) return false;
+        if (need_leading_newline) try self.write(self.options.newline);
+        if (is_module) try self.write("export ");
+        try self.write("type ");
+        try self.write(td_name);
+        try self.write(" = ");
+        if (props.items.len > 0) {
+            try self.write("{");
+            try self.write(self.options.newline);
+            for (props.items) |prop| {
+                try self.write(self.options.indent);
+                try self.write(prop.name);
+                if (prop.optional) try self.write("?");
+                try self.write(": ");
+                try self.write(prop.type_text);
+                try self.write(";");
+                try self.write(self.options.newline);
+            }
+            try self.write("};");
+            return true;
+        }
+        if (td_type.len >= 2 and td_type[0] == '{' and td_type[td_type.len - 1] == '}') {
+            const inner = std.mem.trim(u8, td_type[1 .. td_type.len - 1], " \t\r\n");
+            if (inner.len > 0) {
+                try self.write("{");
+                try self.write(self.options.newline);
+                var field_start: usize = 0;
+                var nested: usize = 0;
+                var idx: usize = 0;
+                while (idx <= inner.len) : (idx += 1) {
+                    const at_end = idx == inner.len;
+                    const ch: u8 = if (at_end) 0 else inner[idx];
+                    if (!at_end and (ch == '{' or ch == '(' or ch == '[' or ch == '<')) {
+                        nested += 1;
+                        continue;
+                    }
+                    if (!at_end and (ch == '}' or ch == ')' or ch == ']' or ch == '>') and nested > 0) {
+                        nested -= 1;
+                        continue;
+                    }
+                    if (at_end or (nested == 0 and (ch == ',' or ch == ';'))) {
+                        const field = std.mem.trim(u8, inner[field_start..idx], " \t\r\n");
+                        if (field.len > 0) {
+                            try self.write(self.options.indent);
+                            try self.write(field);
+                            try self.write(";");
+                            try self.write(self.options.newline);
+                        }
+                        field_start = idx + 1;
+                    }
+                }
+                try self.write("};");
+                return true;
+            }
+        }
+        if (td_type.len == 0) {
+            try self.write("any;");
+        } else {
+            try self.write(td_type);
+            try self.write(";");
+        }
+        return true;
+    }
+
+    fn stripJsDocLineStar(line: []const u8) []const u8 {
+        var s = std.mem.trimStart(u8, line, " \t");
+        if (s.len > 0 and s[0] == '*') {
+            s = std.mem.trimStart(u8, s[1..], " \t");
+        }
+        return std.mem.trimEnd(u8, s, " \t\r");
+    }
+
+    fn parseBalancedBraces(rest: []const u8) ?struct { inner: []const u8, end: usize } {
+        if (rest.len == 0 or rest[0] != '{') return null;
+        var depth: usize = 0;
+        for (rest, 0..) |ch, idx| {
+            if (ch == '{') {
+                depth += 1;
+            } else if (ch == '}') {
+                depth -= 1;
+                if (depth == 0) {
+                    return .{ .inner = rest[1..idx], .end = idx + 1 };
+                }
+            }
+        }
+        return null;
+    }
+
+    fn leadingIdent(rest: []const u8) []const u8 {
+        var end: usize = 0;
+        while (end < rest.len and isAsciiIdentByte(rest[end])) : (end += 1) {}
+        return rest[0..end];
+    }
+
+    fn leadingJsDocBlockBody(src: []const u8, start_u32: u32) ?[]const u8 {
+        var pos = walkBackModifiers(src, @as(usize, start_u32));
+        while (pos > 0 and (src[pos - 1] == ' ' or src[pos - 1] == '\t' or src[pos - 1] == '\r' or src[pos - 1] == '\n')) : (pos -= 1) {}
+        if (pos < 5 or src[pos - 1] != '/' or src[pos - 2] != '*') return null;
+        var open = pos - 2;
+        while (open >= 2) : (open -= 1) {
+            if (src[open - 2] == '/' and src[open - 1] == '*') {
+                open -= 2;
+                if (open + 3 <= pos - 2 and src[open + 2] == '*') {
+                    return src[open + 3 .. pos - 2];
+                }
+                return null;
+            }
+        }
+        return null;
+    }
+
+    fn extractJsDocTypeTag(body: []const u8) ?[]const u8 {
+        var lines = std.mem.splitScalar(u8, body, '\n');
+        while (lines.next()) |raw_line| {
+            const s = stripJsDocLineStar(raw_line);
+            if (!std.mem.startsWith(u8, s, "@type") or (s.len > 5 and !std.ascii.isWhitespace(s[5]) and s[5] != '{')) continue;
+            const rest = std.mem.trimStart(u8, s[5..], " \t");
+            if (rest.len > 0 and rest[0] == '{') {
+                const brace = parseBalancedBraces(rest) orelse continue;
+                const inner = std.mem.trim(u8, brace.inner, " \t");
+                if (inner.len > 0) return inner;
+            }
+        }
+        return null;
+    }
+
+    fn extractJsDocReturnsType(body: []const u8) ?[]const u8 {
+        var lines = std.mem.splitScalar(u8, body, '\n');
+        while (lines.next()) |raw_line| {
+            const s = stripJsDocLineStar(raw_line);
+            var skip: usize = 0;
+            if (std.mem.startsWith(u8, s, "@returns") and (s.len == 8 or std.ascii.isWhitespace(s[8]) or s[8] == '{')) {
+                skip = 8;
+            } else if (std.mem.startsWith(u8, s, "@return") and (s.len == 7 or std.ascii.isWhitespace(s[7]) or s[7] == '{')) {
+                skip = 7;
+            } else continue;
+            const rest = std.mem.trimStart(u8, s[skip..], " \t");
+            if (rest.len > 0 and rest[0] == '{') {
+                const brace = parseBalancedBraces(rest) orelse continue;
+                const inner = std.mem.trim(u8, brace.inner, " \t");
+                if (inner.len > 0) return inner;
+            }
+        }
+        return null;
+    }
+
+    fn extractJsDocParam(body: []const u8, param_name: []const u8) ?struct { type_text: []const u8, optional: bool } {
+        var lines = std.mem.splitScalar(u8, body, '\n');
+        while (lines.next()) |raw_line| {
+            const s = stripJsDocLineStar(raw_line);
+            if (!std.mem.startsWith(u8, s, "@param") or (s.len > 6 and !std.ascii.isWhitespace(s[6]) and s[6] != '{')) continue;
+            var rest = std.mem.trimStart(u8, s[6..], " \t");
+            var type_text: []const u8 = "";
+            var opt = false;
+            if (rest.len > 0 and rest[0] == '{') {
+                const brace = parseBalancedBraces(rest) orelse continue;
+                type_text = std.mem.trim(u8, brace.inner, " \t");
+                if (type_text.len > 0 and type_text[type_text.len - 1] == '=') {
+                    opt = true;
+                    type_text = std.mem.trimEnd(u8, type_text[0 .. type_text.len - 1], " \t");
+                }
+                rest = std.mem.trimStart(u8, rest[brace.end..], " \t");
+            }
+            if (rest.len == 0) continue;
+            var name_text: []const u8 = "";
+            if (rest[0] == '[') {
+                opt = true;
+                const close_b = std.mem.indexOfScalar(u8, rest[1..], ']') orelse continue;
+                const inner = std.mem.trim(u8, rest[1 .. 1 + close_b], " \t");
+                const eq = std.mem.indexOfScalar(u8, inner, '=');
+                name_text = std.mem.trim(u8, if (eq) |e| inner[0..e] else inner, " \t");
+            } else {
+                name_text = leadingIdent(rest);
+            }
+            if (std.mem.eql(u8, name_text, param_name)) {
+                return .{ .type_text = type_text, .optional = opt };
+            }
+        }
+        return null;
     }
 
     fn emitImport(self: *Emitter, node: NodeId) !void {
         const imp = hir_mod.importOf(self.hir, node);
+        const node_span = self.hir.spanOf(node);
         try self.write("import ");
-        if (imp.is_type_only) try self.write("type ");
-        var any = false;
-        if (imp.default_binding != hir_mod.none_node_id) {
-            try self.emitIdentifier(imp.default_binding);
-            any = true;
+        var after_clause: u32 = node_span.start + 6;
+        if (imp.is_type_only) {
+            if (self.findKeywordInSource(after_clause, node_span.end, "type")) |tp| {
+                try self.mapAt(tp);
+                after_clause = tp + 4;
+            }
+            try self.write("type ");
         }
-        if (imp.namespace_binding != hir_mod.none_node_id) {
+        var any = false;
+        if (self.importBindingUsed(imp.default_binding)) {
+            try self.emitIdentifier(imp.default_binding);
+            after_clause = self.hir.spanOf(imp.default_binding).end;
+            any = true;
+        } else if (imp.default_binding != hir_mod.none_node_id) {
+            after_clause = self.hir.spanOf(imp.default_binding).end;
+        }
+        if (self.importBindingUsed(imp.namespace_binding)) {
             if (any) try self.write(", ");
+            if (self.findCharInSource(after_clause, node_span.end, '*')) |star_pos| {
+                try self.mapAt(star_pos);
+            }
             try self.write("* as ");
             try self.emitIdentifier(imp.namespace_binding);
+            after_clause = self.hir.spanOf(imp.namespace_binding).end;
             any = true;
+        } else if (imp.namespace_binding != hir_mod.none_node_id) {
+            after_clause = self.hir.spanOf(imp.namespace_binding).end;
         }
         const named = hir_mod.importNamed(self.hir, node);
-        if (named.len > 0) {
+        var used_named: usize = 0;
+        for (named) |specifier| {
+            if (self.hir.kindOf(specifier) == .import_specifier and self.importNameUsed(self.interner.get(hir_mod.importSpecifierOf(self.hir, specifier).local))) used_named += 1;
+        }
+        if (used_named > 0) {
             if (any) try self.write(", ");
+            if (self.findCharInSource(after_clause, node_span.end, '{')) |ob| {
+                try self.mapAt(ob);
+            }
             try self.write("{ ");
-            for (named, 0..) |spec, i| {
-                if (i > 0) try self.write(", ");
+            var emitted: usize = 0;
+            for (named) |spec| {
                 if (self.hir.kindOf(spec) != .import_specifier) continue;
                 const sp = hir_mod.importSpecifierOf(self.hir, spec);
+                if (!self.importNameUsed(self.interner.get(sp.local))) continue;
+                if (emitted > 0) try self.write(", ");
+                emitted += 1;
+                const spec_span = self.hir.spanOf(spec);
+                if (sp.is_type_only and !imp.is_type_only) {
+                    try self.mapAt(spec_span.start);
+                    try self.write("type ");
+                }
+                try self.mapAt(sp.imported_pos);
                 try self.write(self.interner.get(sp.imported));
+                try self.mapAt(self.specifierImportedEnd(sp, spec_span.end));
                 if (sp.imported != sp.local) {
                     try self.write(" as ");
+                    try self.mapAt(sp.local_pos);
                     try self.write(self.interner.get(sp.local));
+                    try self.mapAt(spec_span.end);
                 }
             }
             try self.write(" }");
+            const last_named_end = self.hir.spanOf(named[named.len - 1]).end;
+            if (self.findCharInSource(last_named_end, node_span.end, '}')) |cb| {
+                try self.mapAt(cb + 1);
+                after_clause = cb + 1;
+            } else {
+                after_clause = last_named_end;
+            }
             any = true;
+        } else if (named.len > 0) {
+            const last_named_end = self.hir.spanOf(named[named.len - 1]).end;
+            if (self.findCharInSource(last_named_end, node_span.end, '}')) |cb| {
+                after_clause = cb + 1;
+            } else {
+                after_clause = last_named_end;
+            }
         }
         if (any) try self.write(" from ");
-        try self.write("\"");
+        const mod_span = self.moduleStringSpan(imp.module_specifier_pos, after_clause, node_span.end);
+        if (mod_span) |ms| try self.mapAt(ms.start);
+        const quote: u8 = if (mod_span) |ms| ms.quote else '"';
+        try self.write(&.{quote});
         try self.write(self.interner.get(imp.raw_module orelse imp.module));
-        try self.write("\";");
+        try self.write(&.{quote});
+        if (mod_span) |ms| try self.mapAt(ms.end);
+        try self.write(";");
+        try self.mapAt(node_span.end);
     }
 
     fn emitExport(self: *Emitter, node: NodeId) !void {
         const ex = hir_mod.exportOf(self.hir, node);
-        try self.write("export ");
+        const node_span = self.hir.spanOf(node);
+        if (ex.is_export_equals) {
+            try self.write("export = ");
+            if (ex.decl != hir_mod.none_node_id and self.hir.kindOf(ex.decl) == .identifier) {
+                const id = hir_mod.identifierOf(self.hir, ex.decl);
+                const nm = self.interner.get(id.name);
+                try self.noteImportUse(nm);
+                try self.write(nm);
+            }
+            try self.write(";");
+            return;
+        }
+        if (ex.is_default and ex.decl != hir_mod.none_node_id) {
+            const dk = self.hir.kindOf(ex.decl);
+            const is_decl_or_ident = switch (dk) {
+                .fn_decl, .class_decl, .interface_decl, .type_alias_decl, .enum_decl, .namespace_decl, .var_decl, .let_decl, .const_decl, .identifier => true,
+                else => false,
+            };
+            if (!is_decl_or_ident) {
+                try self.write("declare const _default");
+                if (try self.emitSimpleLiteralInitializer(ex.decl)) {
+                    // Simple default literal (`declare const _default = 42;`).
+                } else if (self.type_interner != null) {
+                    if (dk == .arrow_fn or dk == .fn_expr) {
+                        try self.write(": ");
+                        try self.emitInferredFunctionExprType(ex.decl);
+                    } else {
+                        const dt = self.hir.typeOf(ex.decl);
+                        if (dt != 0) {
+                            if (try self.renderInferredType(ex.decl, hir_mod.none_node_id, dt, false, false, self.isAsConstExpr(ex.decl))) |rendered| {
+                                defer self.gpa.free(rendered);
+                                try self.write(": ");
+                                try self.write(rendered);
+                            }
+                        }
+                    }
+                }
+                try self.write(";");
+                try self.write(self.options.newline);
+                try self.indent();
+                try self.write("export default _default;");
+                return;
+            }
+        }
+        try self.write("export");
+        if (ex.decl != hir_mod.none_node_id and !ex.is_default) {
+            const dk = self.hir.kindOf(ex.decl);
+            if (dk == .interface_decl or dk == .type_alias_decl) {
+                try self.mapAt(node_span.start + 6);
+            }
+        }
+        try self.write(" ");
         if (ex.is_default) try self.write("default ");
         if (ex.decl != hir_mod.none_node_id) {
+            const prev_default = self.in_export_default;
+            if (ex.is_default) self.in_export_default = true;
+            defer self.in_export_default = prev_default;
             try self.emitDeclarationInline(ex.decl);
+            if (ex.is_default and self.hir.kindOf(ex.decl) == .identifier) {
+                try self.write(";");
+            }
+            return;
+        }
+        var after_export: u32 = node_span.start + 6;
+        if (ex.is_type_only) {
+            if (self.findKeywordInSource(after_export, node_span.end, "type")) |tp| {
+                try self.mapAt(tp);
+                after_export = tp + 4;
+            }
+            try self.write("type ");
+        }
+        if (ex.is_namespace) {
+            const alias = self.interner.get(ex.namespace_alias);
+            if (alias.len > 0) {
+                if (self.findCharInSource(after_export, node_span.end, '*')) |star_pos| {
+                    try self.mapAt(star_pos);
+                    after_export = star_pos + 1;
+                }
+                try self.write("* as ");
+                try self.mapAt(ex.namespace_alias_pos);
+                try self.write(alias);
+                const alias_end = ex.namespace_alias_pos + @as(u32, @intCast(alias.len));
+                try self.mapAt(alias_end);
+                after_export = alias_end;
+            } else {
+                try self.write("*");
+            }
+            try self.write(" from ");
+            const mod_span = self.moduleStringSpan(null, after_export, node_span.end);
+            if (mod_span) |ms| try self.mapAt(ms.start);
+            const quote: u8 = if (mod_span) |ms| ms.quote else '"';
+            try self.write(&.{quote});
+            try self.write(self.interner.get(ex.module));
+            try self.write(&.{quote});
+            if (mod_span) |ms| try self.mapAt(ms.end);
+            try self.write(";");
+            try self.mapAt(node_span.end);
             return;
         }
         const named = hir_mod.exportNamed(self.hir, node);
+        const open_brace = self.findCharInSource(after_export, node_span.end, '{');
+        if (open_brace) |ob| try self.mapAt(ob);
         try self.write("{ ");
         for (named, 0..) |spec, i| {
             if (i > 0) try self.write(", ");
             if (self.hir.kindOf(spec) != .import_specifier) continue;
             const sp = hir_mod.importSpecifierOf(self.hir, spec);
+            if (self.interner.get(ex.module).len == 0) try self.noteImportUse(self.interner.get(sp.imported));
+            const spec_span = self.hir.spanOf(spec);
+            if (sp.is_type_only and !ex.is_type_only) {
+                try self.mapAt(spec_span.start);
+                try self.write("type ");
+            }
+            try self.mapAt(sp.imported_pos);
             try self.write(self.interner.get(sp.imported));
+            try self.mapAt(self.specifierImportedEnd(sp, spec_span.end));
             if (sp.imported != sp.local) {
                 try self.write(" as ");
+                try self.mapAt(sp.local_pos);
                 try self.write(self.interner.get(sp.local));
+                try self.mapAt(spec_span.end);
             }
         }
         try self.write(" }");
+        var after_brace: u32 = if (open_brace) |ob| ob + 1 else after_export;
+        if (named.len > 0) {
+            after_brace = self.hir.spanOf(named[named.len - 1]).end;
+        }
+        if (self.findCharInSource(after_brace, node_span.end, '}')) |cb| {
+            try self.mapAt(cb + 1);
+            after_brace = cb + 1;
+        }
         const m = self.interner.get(ex.raw_module orelse ex.module);
         if (m.len > 0) {
-            try self.write(" from \"");
+            try self.write(" from ");
+            const mod_span = self.moduleStringSpan(null, after_brace, node_span.end);
+            if (mod_span) |ms| try self.mapAt(ms.start);
+            const quote: u8 = if (mod_span) |ms| ms.quote else '"';
+            try self.write(&.{quote});
             try self.write(m);
-            try self.write("\"");
+            try self.write(&.{quote});
+            if (mod_span) |ms| try self.mapAt(ms.end);
         }
         try self.write(";");
+        try self.mapAt(node_span.end);
     }
 
     /// Emit the inner declaration of an `export <decl>` form
@@ -523,14 +2565,19 @@ pub const Emitter = struct {
             .enum_decl => try self.emitEnum(node),
             .namespace_decl => try self.emitNamespace(node),
             .var_decl, .let_decl, .const_decl => try self.emitVarDecl(node),
+            .identifier => try self.emitIdentifier(node),
             else => {},
         }
     }
 
     fn emitIdentifier(self: *Emitter, node: NodeId) !void {
         if (self.hir.kindOf(node) != .identifier) return;
+        const span = self.hir.spanOf(node);
         const id = hir_mod.identifierOf(self.hir, node);
+        try self.noteImportUse(self.interner.get(id.name));
+        try self.mapAt(span.start);
         try self.write(self.interner.get(id.name));
+        try self.mapAt(span.end);
     }
 
     /// Emit an HIR type node back as TypeScript syntax.
@@ -557,9 +2604,14 @@ pub const Emitter = struct {
     }
 
     fn emitTypeNode(self: *Emitter, node: NodeId) anyerror!void {
+        const span = self.hir.spanOf(node);
+        try self.mapAt(span.start);
         switch (self.hir.kindOf(node)) {
             .type_ref => {
                 const r = hir_mod.typeRefOf(self.hir, node);
+                if (r.import_module == null and hir_mod.typeRefQualifier(self.hir, node).len == 0) {
+                    try self.noteImportUse(self.interner.get(r.name));
+                }
                 const qualifier = hir_mod.typeRefQualifier(self.hir, node);
                 if (r.import_module) |module| {
                     try self.write("import(");
@@ -573,7 +2625,20 @@ pub const Emitter = struct {
                     try self.emitIdentifier(q);
                     try self.write(".");
                 }
-                if (r.import_module == null or r.import_qualified) try self.write(self.interner.get(r.name));
+                if (r.import_module == null or r.import_qualified) {
+                    const name_str = self.interner.get(r.name);
+                    if (qualifier.len > 0) {
+                        const name_start = self.hir.spanOf(qualifier[qualifier.len - 1]).end + 1;
+                        try self.mapAt(name_start);
+                        try self.write(name_str);
+                        try self.mapAt(name_start + @as(u32, @intCast(name_str.len)));
+                    } else {
+                        try self.write(name_str);
+                        if (hir_mod.typeRefArgs(self.hir, node).len > 0 and r.import_module == null) {
+                            try self.mapAt(span.start + @as(u32, @intCast(name_str.len)));
+                        }
+                    }
+                }
                 const args = hir_mod.typeRefArgs(self.hir, node);
                 if (args.len > 0) {
                     try self.write("<");
@@ -665,12 +2730,30 @@ pub const Emitter = struct {
             },
             .object_type => {
                 const members = hir_mod.objectTypeMembers(self.hir, node);
-                try self.write("{ ");
-                for (members, 0..) |m, i| {
-                    if (i > 0) try self.write(" ");
-                    try self.emitInterfaceMember(m);
+                if (self.options.multiline_object_types) {
+                    if (members.len == 0) {
+                        try self.write("{}");
+                    } else {
+                        try self.write("{");
+                        self.depth += 1;
+                        for (members) |m| {
+                            try self.write(self.options.newline);
+                            try self.indent();
+                            try self.emitInterfaceMember(m);
+                        }
+                        self.depth -= 1;
+                        try self.write(self.options.newline);
+                        try self.indent();
+                        try self.write("}");
+                    }
+                } else {
+                    try self.write("{ ");
+                    for (members, 0..) |m, i| {
+                        if (i > 0) try self.write(" ");
+                        try self.emitInterfaceMember(m);
+                    }
+                    try self.write(" }");
                 }
-                try self.write(" }");
             },
             .fn_type, .constructor_type => {
                 const ft = hir_mod.fnTypeOf(self.hir, node);
@@ -694,17 +2777,23 @@ pub const Emitter = struct {
             },
             else => try self.write("unknown"),
         }
+        try self.mapAt(span.end);
     }
 
     /// `extends` clause expression — emit as a type reference.
     fn emitExpressionAsRef(self: *Emitter, node: NodeId) anyerror!void {
         switch (self.hir.kindOf(node)) {
             .identifier => try self.emitIdentifier(node),
+            .type_ref => try self.emitTypeNode(node),
             .member_access => {
                 const m = hir_mod.memberOf(self.hir, node);
+                const span = self.hir.spanOf(node);
                 try self.emitExpressionAsRef(m.object);
                 try self.write(".");
-                try self.write(self.interner.get(m.name));
+                const name_str = self.interner.get(m.name);
+                if (span.end >= name_str.len) try self.mapAt(span.end - @as(u32, @intCast(name_str.len)));
+                try self.write(name_str);
+                try self.mapAt(span.end);
             },
             else => try self.write("unknown"),
         }
@@ -995,4 +3084,495 @@ test "d.ts: exported nested namespaces retain declarations without repeated ambi
     try T.expect(std.mem.indexOf(u8, out, "export enum Kind") != null);
     try T.expect(std.mem.indexOf(u8, out, "declare function") == null);
     try T.expect(std.mem.indexOf(u8, out, "declare class") == null);
+}
+
+test "d.ts: imports follow explicit declaration types and reexports rather than initializers" {
+    for ([_]struct { source: []const u8, expected: []const u8 }{
+        .{ .source = "import { value } from './lib'; export const result: number = value;", .expected = "export declare const result: number;\n" },
+        .{ .source = "import { Value, unused } from './lib'; export type Result = Value;", .expected = "import { Value } from \"./lib\";\nexport type Result = Value;\n" },
+        .{ .source = "import * as ns from './lib'; export type Result = ns.Value;", .expected = "import * as ns from \"./lib\";\nexport type Result = ns.Value;\n" },
+        .{ .source = "import './effects'; import { value } from './lib'; export const result: number = value;", .expected = "import \"./effects\";\nexport declare const result: number;\n" },
+        .{ .source = "import { value as alias } from './lib'; export { alias };", .expected = "import { value as alias } from \"./lib\";\nexport { alias };\n" },
+    }) |fixture| {
+        const output = try emitTest(fixture.source);
+        defer T.allocator.free(output);
+        try T.expectEqualStrings(fixture.expected, output);
+    }
+}
+
+fn testDeclarationImportAllocationFailures(gpa: std.mem.Allocator, setup: *const TestSetup) !void {
+    var emitter = Emitter.init(gpa, &setup.hir, &setup.sint, .{});
+    defer emitter.deinit();
+    try emitter.emitSourceFile(setup.root);
+}
+
+test "d.ts: declaration import collection releases partial allocations" {
+    const setup = try newSetup("import { Value, unused } from './lib'; export type Result = Value;");
+    defer destroySetup(setup);
+    try T.checkAllAllocationFailures(T.allocator, testDeclarationImportAllocationFailures, .{setup});
+}
+
+fn emitDtsWithMapForTest(gpa: std.mem.Allocator, source: []const u8) !struct { dts: []u8, map_json: []u8 } {
+    var sint = try string_interner.Interner.init(gpa);
+    defer sint.deinit();
+    var hir = try Hir.init(gpa);
+    defer hir.deinit();
+    var scanner = ts_lexer.Scanner.init(gpa, source);
+    defer scanner.deinit(gpa);
+    var tokens = try scanner.tokenize(gpa);
+    defer tokens.deinit(gpa);
+    var parser = ts_parser.Parser.init(gpa, &hir, &sint, source, tokens.items);
+    defer parser.deinit();
+    const root = try parser.parseSourceFile();
+
+    var sm = SourceMap.init(gpa, "index.d.ts");
+    defer sm.deinit();
+    sm.include_sources_content = false;
+    const src_idx = try sm.addSource("../src/index.ts", source);
+
+    var em = Emitter.init(gpa, &hir, &sint, .{
+        .source_map = &sm,
+        .source_map_src_idx = src_idx,
+        .indent = "    ",
+        .multiline_object_types = true,
+    });
+    defer em.deinit();
+    em.setSource(source);
+    try em.emitSourceFile(root);
+    const dts = try em.toOwnedSlice();
+    errdefer gpa.free(dts);
+    const map_json = try sm.toJson();
+    return .{ .dts = dts, .map_json = map_json };
+}
+
+test "d.ts: imported consumer declaration map segments match TypeScript" {
+    const fn_src =
+        "import { add, box, type Item } from \"./dep\";\n" ++
+        "export const total: number = add(box.count, 2);\n" ++
+        "export function run(input: Item): number {\n" ++
+        "  return add(input.count, box.count);\n" ++
+        "}\n";
+    const fn_res = try emitDtsWithMapForTest(T.allocator, fn_src);
+    defer T.allocator.free(fn_res.dts);
+    defer T.allocator.free(fn_res.map_json);
+    try T.expectEqualStrings(
+        "import { type Item } from \"./dep\";\n" ++
+            "export declare const total: number;\n" ++
+            "export declare function run(input: Item): number;\n",
+        fn_res.dts,
+    );
+    try T.expectEqualStrings(
+        "{\"version\":3,\"file\":\"index.d.ts\",\"sourceRoot\":\"\",\"sources\":[\"../src/index.ts\"],\"names\":[],\"mappings\":\"AAAA,OAAO,EAAY,KAAK,IAAI,EAAE,MAAM,OAAO,CAAC;AAC5C,eAAO,MAAM,KAAK,EAAE,MAA0B,CAAC;AAC/C,wBAAgB,GAAG,CAAC,KAAK,EAAE,IAAI,GAAG,MAAM,CAEvC\"}",
+        fn_res.map_json,
+    );
+
+    const cls_src =
+        "import { Base, x, type Item } from './dep';\n" ++
+        "export class Child extends Base implements Item {\n" ++
+        "  count: number = x;\n" ++
+        "  read(): number {\n" ++
+        "    return this.count + this.baseCount;\n" ++
+        "  }\n" ++
+        "}\n";
+    const cls_res = try emitDtsWithMapForTest(T.allocator, cls_src);
+    defer T.allocator.free(cls_res.dts);
+    defer T.allocator.free(cls_res.map_json);
+    try T.expectEqualStrings(
+        "import { Base, type Item } from './dep';\n" ++
+            "export declare class Child extends Base implements Item {\n" ++
+            "    count: number;\n" ++
+            "    read(): number;\n" ++
+            "}\n",
+        cls_res.dts,
+    );
+    try T.expectEqualStrings(
+        "{\"version\":3,\"file\":\"index.d.ts\",\"sourceRoot\":\"\",\"sources\":[\"../src/index.ts\"],\"names\":[],\"mappings\":\"AAAA,OAAO,EAAE,IAAI,EAAK,KAAK,IAAI,EAAE,MAAM,OAAO,CAAC;AAC3C,qBAAa,KAAM,SAAQ,IAAK,YAAW,IAAI;IAC7C,KAAK,EAAE,MAAM,CAAK;IAClB,IAAI,IAAI,MAAM,CAEb;CACF\"}",
+        cls_res.map_json,
+    );
+
+    const reexp_src = "export * from './dep';\nexport * as ns from './dep';\nexport type { Item } from './dep';\n";
+    const reexp_res = try emitDtsWithMapForTest(T.allocator, reexp_src);
+    defer T.allocator.free(reexp_res.dts);
+    defer T.allocator.free(reexp_res.map_json);
+    try T.expectEqualStrings(
+        "export * from './dep';\nexport * as ns from './dep';\nexport type { Item } from './dep';\n",
+        reexp_res.dts,
+    );
+    try T.expectEqualStrings(
+        "{\"version\":3,\"file\":\"index.d.ts\",\"sourceRoot\":\"\",\"sources\":[\"../src/index.ts\"],\"names\":[],\"mappings\":\"AAAA,cAAc,OAAO,CAAC;AACtB,OAAO,KAAK,EAAE,MAAM,OAAO,CAAC;AAC5B,OAAO,KAAK,EAAE,IAAI,EAAE,MAAM,OAAO,CAAC\"}",
+        reexp_res.map_json,
+    );
+}
+
+fn testDtsMapAllocFailuresImpl(gpa: std.mem.Allocator, args: struct { setup: *const TestSetup, source: []const u8 }) !void {
+    var sm = SourceMap.init(gpa, "index.d.ts");
+    defer sm.deinit();
+    sm.include_sources_content = false;
+    const src_idx = try sm.addSource("../src/index.ts", args.source);
+    var emitter = Emitter.init(gpa, &args.setup.hir, &args.setup.sint, .{
+        .source_map = &sm,
+        .source_map_src_idx = src_idx,
+        .indent = "    ",
+        .multiline_object_types = true,
+    });
+    defer emitter.deinit();
+    emitter.setSource(args.source);
+    try emitter.emitSourceFile(args.setup.root);
+    const json = try sm.toJson();
+    gpa.free(json);
+}
+
+test "d.ts: imported consumer declaration map emission is OOM-safe" {
+    const src =
+        "import { Base, type Item, unused } from './dep';\n" ++
+        "export interface Extended extends Item { readonly tag: string; }\n" ++
+        "export class Child extends Base implements Item { count: number = 1; read(b: number = 2): number { return b; } }\n";
+    const setup = try newSetup(src);
+    defer destroySetup(setup);
+    try T.checkAllAllocationFailures(T.allocator, testDtsMapAllocFailuresImpl, .{.{ .setup = setup, .source = src }});
+}
+
+test "d.ts: lazy declaration inference for unannotated const, let, var, arrows, and default params" {
+    const out = try emitTestTyped(
+        \\export const num = 42;
+        \\export const neg = -7;
+        \\export const str = "hello";
+        \\export const flag = true;
+        \\export let mutableNum = 42;
+        \\export var varStr = "hi";
+        \\export const computed = 1 + 2;
+        \\export const arrow = (x: number, y = "a") => y;
+        \\export function greet(name = "world", count = 1) { return name; }
+    );
+    defer T.allocator.free(out);
+    try T.expectEqualStrings(
+        "export declare const num = 42;\n" ++
+            "export declare const neg = -7;\n" ++
+            "export declare const str = \"hello\";\n" ++
+            "export declare const flag = true;\n" ++
+            "export declare let mutableNum: number;\n" ++
+            "export declare var varStr: string;\n" ++
+            "export declare const computed: number;\n" ++
+            "export declare const arrow: (x: number, y?: string) => string;\n" ++
+            "export declare function greet(name?: string, count?: number): string;\n",
+        out,
+    );
+}
+
+test "d.ts: lazy declaration inference for class members, modifiers, privacy, and parameter properties" {
+    const out = try emitTestTyped(
+        \\export class Box {
+        \\  value = 0;
+        \\  readonly tag = "box";
+        \\  static kind = "v1";
+        \\  private secret = true;
+        \\  protected prot = "p";
+        \\  private helper() { return 1; }
+        \\  get current() { return this.value; }
+        \\  set current(v: number) { this.value = v; }
+        \\  static make() { return new Box(1, "x", true); }
+        \\  constructor(public x = 1, private y = "hi", readonly z = true) {}
+        \\}
+    );
+    defer T.allocator.free(out);
+    try T.expect(std.mem.indexOf(u8, out, "  x: number;\n") != null);
+    try T.expect(std.mem.indexOf(u8, out, "  private y;\n") != null);
+    try T.expect(std.mem.indexOf(u8, out, "  readonly z: boolean;\n") != null);
+    try T.expect(std.mem.indexOf(u8, out, "  value: number;\n") != null);
+    try T.expect(std.mem.indexOf(u8, out, "  readonly tag = \"box\";\n") != null);
+    try T.expect(std.mem.indexOf(u8, out, "  static kind: string;\n") != null);
+    try T.expect(std.mem.indexOf(u8, out, "  private secret;\n") != null);
+    try T.expect(std.mem.indexOf(u8, out, "  protected prot: string;\n") != null);
+    try T.expect(std.mem.indexOf(u8, out, "  private helper;\n") != null);
+    try T.expect(std.mem.indexOf(u8, out, "  get current(): number;\n") != null);
+    try T.expect(std.mem.indexOf(u8, out, "  set current(v: number);\n") != null);
+    try T.expect(std.mem.indexOf(u8, out, "  static make(): Box;\n") != null);
+    try T.expect(std.mem.indexOf(u8, out, "  constructor(x?: number, y?: string, z?: boolean);\n") != null);
+}
+
+test "d.ts: module non-exported declarations are pruned unless referenced" {
+    const out = try emitTestTyped(
+        \\interface Local { id: number; }
+        \\const unused = 99;
+        \\function helper(n: number) { return n + unused; }
+        \\export function make(): Local { return { id: helper(1) }; }
+    );
+    defer T.allocator.free(out);
+    try T.expect(std.mem.indexOf(u8, out, "interface Local") != null);
+    try T.expect(std.mem.indexOf(u8, out, "export declare function make(): Local;") != null);
+    try T.expect(std.mem.indexOf(u8, out, "export {};") != null);
+    try T.expect(std.mem.indexOf(u8, out, "unused") == null);
+    try T.expect(std.mem.indexOf(u8, out, "helper") == null);
+}
+
+test "d.ts: export default unannotated function and literal" {
+    const fn_out = try emitTestTyped("export default function (x = 1) { return x + 1; }");
+    defer T.allocator.free(fn_out);
+    try T.expectEqualStrings("export default function (x?: number): number;\n", fn_out);
+
+    const val_out = try emitTestTyped("export default 42;");
+    defer T.allocator.free(val_out);
+    try T.expectEqualStrings("declare const _default = 42;\nexport default _default;\n", val_out);
+}
+
+test "d.ts: as const literals, objects, and readonly tuples" {
+    const out = try emitTestTyped(
+        \\export const lit = "fixed" as const;
+        \\export const numLit = 7 as const;
+        \\export const objConst = { a: 1, b: "x" } as const;
+        \\export const tupConst = [1, "a"] as const;
+    );
+    defer T.allocator.free(out);
+    try T.expect(std.mem.indexOf(u8, out, "export declare const lit: \"fixed\";\n") != null);
+    try T.expect(std.mem.indexOf(u8, out, "export declare const numLit: 7;\n") != null);
+    try T.expect(std.mem.indexOf(u8, out, "readonly a: 1;") != null);
+    try T.expect(std.mem.indexOf(u8, out, "readonly b: \"x\"") != null);
+    try T.expect(std.mem.indexOf(u8, out, "export declare const tupConst: readonly [1, \"a\"];\n") != null);
+}
+
+test "d.ts: declaration maps for abstract classes, generics, optional properties, and enums match TypeScript" {
+    const src =
+        "export abstract class Base {\n" ++
+        "  abstract compute(): number;\n" ++
+        "}\n" ++
+        "export class Counter extends Base {\n" ++
+        "  private count: number;\n" ++
+        "  constructor(public label: string, initial: number = 0) {\n" ++
+        "    super();\n" ++
+        "    this.count = initial;\n" ++
+        "  }\n" ++
+        "  compute(): number { return this.count; }\n" ++
+        "  static create(label: string): Counter { return new Counter(label, 1); }\n" ++
+        "}\n";
+    const res = try emitDtsWithMapForTest(T.allocator, src);
+    defer T.allocator.free(res.dts);
+    defer T.allocator.free(res.map_json);
+    try T.expect(std.mem.indexOf(u8, res.dts, "export declare abstract class Base {") != null);
+    try T.expect(std.mem.indexOf(u8, res.map_json, "AAAA,8BAAsB,IAAI;IACxB,QAAQ,CAAC,OAAO,IAAI,MAAM,CAAC;CAC5B") != null);
+    try T.expect(std.mem.indexOf(u8, res.map_json, "IACtB,YAAmB,KAAK,EAAE,MAAM,EAAE,OAAO,GAAE,MAAU") != null);
+
+    const gen_src =
+        "export async function fetchSum(p: Promise<number>): Promise<number> { return await p; }\n" ++
+        "export function extract(obj: { a: number; b?: { c?: number } }): number { return obj.a; }\n";
+    const gen_res = try emitDtsWithMapForTest(T.allocator, gen_src);
+    defer T.allocator.free(gen_res.dts);
+    defer T.allocator.free(gen_res.map_json);
+    try T.expect(std.mem.indexOf(u8, gen_res.map_json, "OAAO,CAAC,MAAM,CAAC,GAAG,OAAO,CAAC,MAAM,CAAC") != null);
+    try T.expect(std.mem.indexOf(u8, gen_res.map_json, "IAAC,CAAC,CAAC,EAAE;QAAE,CAAC,CAAC,EAAE,MAAM") != null);
+}
+
+test "d.ts: enum literal initializers and declaration map segments match TypeScript" {
+    const src = "export enum Direction {\n  Up = 1,\n  Down = 'DOWN',\n}\n";
+    const res = try emitDtsWithMapForTest(T.allocator, src);
+    defer T.allocator.free(res.dts);
+    defer T.allocator.free(res.map_json);
+    try T.expectEqualStrings(
+        "export declare enum Direction {\n    Up = 1,\n    Down = \"DOWN\"\n}\n",
+        res.dts,
+    );
+    try T.expect(std.mem.indexOf(u8, res.map_json, "\"mappings\":\"AAAA,oBAAY,SAAS;IACnB,EAAE,IAAI;IACN,IAAI,SAAS;CACd\"") != null);
+}
+
+test "d.ts: non-ASCII literal string escaping matches TypeScript uppercase \\uXXXX" {
+    const src = "export const greeting = 'café';\n";
+    const res = try emitDtsWithMapForTest(T.allocator, src);
+    defer T.allocator.free(res.dts);
+    defer T.allocator.free(res.map_json);
+    try T.expectEqualStrings("export declare const greeting = \"caf\\u00E9\";\n", res.dts);
+    try T.expect(std.mem.indexOf(u8, res.map_json, "\"mappings\":\"AAAA,eAAO,MAAM,QAAQ,cAAS,CAAC\"") != null);
+}
+
+test "d.ts: stripInternal omits @internal declarations, members, parameter properties, and emits export {}" {
+    const src =
+        "export const visible = 1;\n" ++
+        "/** @internal */\n" ++
+        "export const hidden = 2;\n" ++
+        "// @internal\n" ++
+        "export function hiddenFn(): void {}\n" ++
+        "export interface Pub {\n" ++
+        "  ok: string;\n" ++
+        "  /** @internal */\n" ++
+        "  secret?: number;\n" ++
+        "}\n" ++
+        "export class Svc {\n" ++
+        "  constructor(/** @internal */ public h: number, public s: string) {}\n" ++
+        "  /** @internal */\n" ++
+        "  private tok: string = 'a';\n" ++
+        "  run(): number { return 1; }\n" ++
+        "}\n";
+    var sint = try string_interner.Interner.init(T.allocator);
+    defer sint.deinit();
+    var hir = try Hir.init(T.allocator);
+    defer hir.deinit();
+    var scanner = ts_lexer.Scanner.init(T.allocator, src);
+    defer scanner.deinit(T.allocator);
+    var tokens = try scanner.tokenize(T.allocator);
+    defer tokens.deinit(T.allocator);
+    var p = ts_parser.Parser.init(T.allocator, &hir, &sint, src, tokens.items);
+    defer p.deinit();
+    const root = try p.parseSourceFile();
+    var e = Emitter.init(T.allocator, &hir, &sint, .{ .indent = "    ", .strip_internal = true });
+    defer e.deinit();
+    e.setSource(src);
+    try e.emitSourceFile(root);
+    const out = try e.toOwnedSlice();
+    defer T.allocator.free(out);
+    try T.expect(std.mem.indexOf(u8, out, "export declare const visible = 1;") != null);
+    try T.expect(std.mem.indexOf(u8, out, "hidden") == null);
+    try T.expect(std.mem.indexOf(u8, out, "secret") == null);
+    try T.expect(std.mem.indexOf(u8, out, "tok") == null);
+    try T.expect(std.mem.indexOf(u8, out, "    s: string;\n") != null);
+    try T.expect(std.mem.indexOf(u8, out, "    h: number;\n") == null);
+    try T.expect(std.mem.indexOf(u8, out, "constructor(h: number, s: string);") != null);
+
+    // When every export is @internal, emit `export {};\n`.
+    const all_int = "/** @internal */\nexport const only = 1;\n";
+    var sint2 = try string_interner.Interner.init(T.allocator);
+    defer sint2.deinit();
+    var hir2 = try Hir.init(T.allocator);
+    defer hir2.deinit();
+    var scanner2 = ts_lexer.Scanner.init(T.allocator, all_int);
+    defer scanner2.deinit(T.allocator);
+    var tokens2 = try scanner2.tokenize(T.allocator);
+    defer tokens2.deinit(T.allocator);
+    var p2 = ts_parser.Parser.init(T.allocator, &hir2, &sint2, all_int, tokens2.items);
+    defer p2.deinit();
+    const root2 = try p2.parseSourceFile();
+    var e2 = Emitter.init(T.allocator, &hir2, &sint2, .{ .indent = "    ", .strip_internal = true });
+    defer e2.deinit();
+    e2.setSource(all_int);
+    try e2.emitSourceFile(root2);
+    const out2 = try e2.toOwnedSlice();
+    defer T.allocator.free(out2);
+    try T.expectEqualStrings("export {};\n", out2);
+}
+
+test "d.ts: const enum preserves const keyword and declaration map segment" {
+    const src = "export const enum Mode {\n  Off = 0,\n  On = 1,\n}\n";
+    const res = try emitDtsWithMapForTest(T.allocator, src);
+    defer T.allocator.free(res.dts);
+    defer T.allocator.free(res.map_json);
+    try T.expectEqualStrings("export declare const enum Mode {\n    Off = 0,\n    On = 1\n}\n", res.dts);
+    try T.expect(std.mem.indexOf(u8, res.map_json, "\"mappings\":\"AAAA,0BAAkB,IAAI;IACpB,GAAG,IAAI;IACP,EAAE,IAAI;CACP\"") != null);
+}
+
+test "d.ts: const enum evaluates auto/computed members, quotes string keys, and emits enum literal const initializers" {
+    const src =
+        "const enum Dir {\n" ++
+        "    Up,\n" ++
+        "    Down,\n" ++
+        "    Left = 10,\n" ++
+        "    Right,\n" ++
+        "    Neg = -2,\n" ++
+        "    Shift = 1 << 3,\n" ++
+        "    Combined = Left | Shift,\n" ++
+        "}\n" ++
+        "export const enum Color {\n" ++
+        "    Red = \"red\",\n" ++
+        "    \"Dark Blue\" = \"dark-blue\",\n" ++
+        "}\n" ++
+        "export const a = Dir.Up;\n" ++
+        "export const d = Dir.Combined;\n" ++
+        "export const e = Dir[\"Left\"];\n" ++
+        "export const g = Color[\"Dark Blue\"];\n";
+    const res = try emitDtsWithMapForTest(T.allocator, src);
+    defer T.allocator.free(res.dts);
+    defer T.allocator.free(res.map_json);
+    try T.expectEqualStrings(
+        "declare const enum Dir {\n" ++
+            "    Up = 0,\n" ++
+            "    Down = 1,\n" ++
+            "    Left = 10,\n" ++
+            "    Right = 11,\n" ++
+            "    Neg = -2,\n" ++
+            "    Shift = 8,\n" ++
+            "    Combined = 10\n" ++
+            "}\n" ++
+            "export declare const enum Color {\n" ++
+            "    Red = \"red\",\n" ++
+            "    \"Dark Blue\" = \"dark-blue\"\n" ++
+            "}\n" ++
+            "export declare const a = Dir.Up;\n" ++
+            "export declare const d = Dir.Left;\n" ++
+            "export declare const e = Dir.Left;\n" ++
+            "export declare const g = Color[\"Dark Blue\"];\n" ++
+            "export {};\n",
+        res.dts,
+    );
+    try T.expect(std.mem.indexOf(u8, res.map_json, "\"mappings\":\"AAAA,mBAAW,GAAG;IACV,EAAE,IAAA;IACF,IAAI,IAAA;IACJ,IAAI,KAAK;IACT,KAAK,KAAA;IACL,GAAG,KAAK;IACR,KAAK,IAAS;IACd,QAAQ,KAAe;CAC1B;AACD,0BAAkB,KAAK;IACnB,GAAG,QAAQ;IACX,WAAW,cAAc;CAC5B;AACD,eAAO,MAAM,CAAC,SAAS,CAAC;AACxB,eAAO,MAAM,CAAC,WAAe,CAAC;AAC9B,eAAO,MAAM,CAAC,WAAc,CAAC;AAC7B,eAAO,MAAM,CAAC,qBAAqB,CAAC\"") != null);
+}
+
+test "d.ts: export = assignment emits export = ident without trailing export {}" {
+    const out = try emitTestTyped("const c = 2;\nexport = c;\n");
+    defer T.allocator.free(out);
+    try T.expectEqualStrings("declare const c = 2;\nexport = c;\n", out);
+}
+
+test "d.ts: force_module_emit hides unexported locals and emits export {}" {
+    const s = try newSetup("const localOnly: number = 9;\n");
+    defer destroySetup(s);
+    var em = Emitter.init(T.allocator, &s.hir, &s.sint, .{ .force_module_emit = true });
+    defer em.deinit();
+    try em.emitSourceFile(s.root);
+    try T.expectEqualStrings("export {};\n", em.out.items);
+}
+
+test "d.ts: is_js_source emits JSDoc typedefs, @param, @returns, and @type declarations" {
+    const src =
+        \\/** @typedef {{ id: number, name: string }} User */
+        \\/** @param {User} u
+        \\ * @returns {string} */
+        \\export function fmt(u) { return u.name + u.id; }
+        \\/** @type {number} */
+        \\export const count = 42;
+    ;
+    const s = try newSetup(src);
+    defer destroySetup(s);
+    var em = Emitter.init(T.allocator, &s.hir, &s.sint, .{ .indent = "    ", .is_js_source = true });
+    defer em.deinit();
+    em.setSource(src);
+    try em.emitSourceFile(s.root);
+    try T.expectEqualStrings(
+        "export type User = {\n" ++
+            "    id: number;\n" ++
+            "    name: string;\n" ++
+            "};\n" ++
+            "/** @typedef {{ id: number, name: string }} User */\n" ++
+            "/** @param {User} u\n" ++
+            " * @returns {string} */\n" ++
+            "export declare function fmt(u: User): string;\n" ++
+            "/** @type {number} */\n" ++
+            "export declare const count: number;\n",
+        em.out.items,
+    );
+}
+
+test "d.ts: interfaces, object types, and classes preserve index signatures" {
+    const src =
+        \\export interface Bag {
+        \\    [k: string]: string;
+        \\    readonly [i: number]: number;
+        \\}
+        \\export type Inline = { [key: string]: boolean };
+        \\export class MapLike {
+        \\    [k: string]: number;
+        \\}
+    ;
+    const s = try newSetup(src);
+    defer destroySetup(s);
+    var em = Emitter.init(T.allocator, &s.hir, &s.sint, .{ .indent = "    " });
+    defer em.deinit();
+    em.setSource(src);
+    try em.emitSourceFile(s.root);
+    try T.expectEqualStrings(
+        "export interface Bag {\n" ++
+            "    [k: string]: string;\n" ++
+            "    readonly [i: number]: number;\n" ++
+            "}\n" ++
+            "export type Inline = { [key: string]: boolean; };\n" ++
+            "export declare class MapLike {\n" ++
+            "    [k: string]: number;\n" ++
+            "}\n",
+        em.out.items,
+    );
 }

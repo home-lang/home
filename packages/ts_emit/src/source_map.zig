@@ -43,6 +43,9 @@ pub const SourceMap = struct {
     gpa: std.mem.Allocator,
     /// File name of the generated output.
     file: []const u8,
+    /// Borrowed metadata; the owning emitter resolves and normalizes this root.
+    source_root: []const u8 = "",
+    include_sources_content: bool = true,
     sources: std.ArrayListUnmanaged([]const u8),
     sources_content: std.ArrayListUnmanaged([]const u8),
     names: std.ArrayListUnmanaged([]const u8),
@@ -84,7 +87,42 @@ pub const SourceMap = struct {
     }
 
     pub fn addMapping(self: *SourceMap, m: Mapping) !void {
+        if (self.mappings.items.len > 0) {
+            const previous = &self.mappings.items[self.mappings.items.len - 1];
+            if (previous.gen_line == m.gen_line and previous.gen_col == m.gen_col) {
+                previous.* = m;
+                return;
+            }
+        }
         try self.mappings.append(self.gpa, m);
+    }
+
+    pub fn addSourcePosition(self: *SourceMap, generated: []const u8, source: []const u8, source_offset: usize, source_index: u32) !void {
+        const gen = textPosition(generated, generated.len);
+        const src = textPosition(source, source_offset);
+        try self.addMapping(.{ .gen_line = gen.line, .gen_col = gen.col, .src_idx = source_index, .src_line = src.line, .src_col = src.col, .name_idx = null });
+    }
+
+    fn textPosition(text: []const u8, offset: usize) struct { line: u32, col: u32 } {
+        var result: struct { line: u32, col: u32 } = .{ .line = 0, .col = 0 };
+        var i: usize = 0;
+        const limit = @min(offset, text.len);
+        while (i < limit) {
+            if (text[i] == '\n' or text[i] == '\r') {
+                const cr = text[i] == '\r';
+                i += 1;
+                if (cr and i < limit and text[i] == '\n') i += 1;
+                result.line += 1;
+                result.col = 0;
+            } else {
+                const len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
+                const end = @min(i + len, limit);
+                const scalar = std.unicode.utf8Decode(text[i..end]) catch 0;
+                result.col += if (scalar > 0xffff) @as(u32, 2) else 1;
+                i = end;
+            }
+        }
+        return .{ .line = result.line, .col = result.col };
     }
 
     /// Populate a basic line-level mapping for `generated` text:
@@ -141,24 +179,31 @@ pub const SourceMap = struct {
 
         try buf.appendSlice(self.gpa, "{\"version\":3,\"file\":");
         try writeJsonString(&buf, self.gpa, self.file);
-        try buf.appendSlice(self.gpa, ",\"sourceRoot\":\"\",\"sources\":[");
+        try buf.appendSlice(self.gpa, ",\"sourceRoot\":");
+        try writeJsonString(&buf, self.gpa, self.source_root);
+        try buf.appendSlice(self.gpa, ",\"sources\":[");
         for (self.sources.items, 0..) |s, i| {
             if (i > 0) try buf.append(self.gpa, ',');
             try writeJsonString(&buf, self.gpa, s);
         }
-        try buf.appendSlice(self.gpa, "],\"sourcesContent\":[");
-        for (self.sources_content.items, 0..) |c, i| {
-            if (i > 0) try buf.append(self.gpa, ',');
-            try writeJsonString(&buf, self.gpa, c);
-        }
-        try buf.appendSlice(self.gpa, "],\"names\":[");
+        try buf.append(self.gpa, ']');
+        try buf.appendSlice(self.gpa, ",\"names\":[");
         for (self.names.items, 0..) |n, i| {
             if (i > 0) try buf.append(self.gpa, ',');
             try writeJsonString(&buf, self.gpa, n);
         }
         try buf.appendSlice(self.gpa, "],\"mappings\":\"");
         try self.encodeMappings(&buf);
-        try buf.appendSlice(self.gpa, "\"}");
+        try buf.append(self.gpa, '"');
+        if (self.include_sources_content) {
+            try buf.appendSlice(self.gpa, ",\"sourcesContent\":[");
+            for (self.sources_content.items, 0..) |c, i| {
+                if (i > 0) try buf.append(self.gpa, ',');
+                try writeJsonString(&buf, self.gpa, c);
+            }
+            try buf.append(self.gpa, ']');
+        }
+        try buf.append(self.gpa, '}');
 
         return try buf.toOwnedSlice(self.gpa);
     }
@@ -462,4 +507,35 @@ test "SourceMap: fillLineMappings round-trips via decodeVlq" {
         line_idx += 1;
     }
     try T.expectEqual(@as(u32, 4), line_idx);
+}
+
+test "SourceMap: source positions use UTF-16 columns and collapse CRLF" {
+    var sm = SourceMap.init(T.allocator, "out.js");
+    defer sm.deinit();
+    const source = "first\r\n😀éx\rlast";
+    const index = try sm.addSource("in.ts", source);
+    try sm.addSourcePosition("😀é", source, "first\r\n😀é".len, index);
+    try sm.addSourcePosition("😀é\n", source, "first\r\n😀éx\r".len, index);
+    try T.expectEqual(@as(u32, 3), sm.mappings.items[0].gen_col);
+    try T.expectEqual(@as(u32, 1), sm.mappings.items[0].src_line);
+    try T.expectEqual(@as(u32, 3), sm.mappings.items[0].src_col);
+    try T.expectEqual(@as(u32, 1), sm.mappings.items[1].gen_line);
+    try T.expectEqual(@as(u32, 0), sm.mappings.items[1].gen_col);
+    try T.expectEqual(@as(u32, 2), sm.mappings.items[1].src_line);
+    try T.expectEqual(@as(u32, 0), sm.mappings.items[1].src_col);
+}
+
+test "SourceMap: source root metadata is escaped without rewriting source names" {
+    var sm = SourceMap.init(T.allocator, "index.js");
+    defer sm.deinit();
+    sm.source_root = "https://example.test/\"source/";
+    sm.include_sources_content = false;
+    _ = try sm.addSource("sub/index.ts", "export const x = 1;");
+    const bytes = try sm.toJson();
+    defer T.allocator.free(bytes);
+    var parsed = try std.json.parseFromSlice(std.json.Value, T.allocator, bytes, .{});
+    defer parsed.deinit();
+    try T.expectEqualStrings(sm.source_root, parsed.value.object.get("sourceRoot").?.string);
+    try T.expectEqualStrings("sub/index.ts", parsed.value.object.get("sources").?.array.items[0].string);
+    try T.expect(parsed.value.object.get("sourcesContent") == null);
 }

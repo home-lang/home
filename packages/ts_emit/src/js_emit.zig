@@ -148,13 +148,132 @@ pub const JsxRuntime = enum {
     classic,
     /// Automatic runtime — `_jsx(tag, props)` for static-children
     /// and `_jsxs(tag, props)` for multiple children, imported from
-    /// `react/jsx-runtime`.
+    /// `<jsxImportSource>/jsx-runtime`.
     automatic,
     /// Same as automatic but adds dev-time source location info.
     automatic_dev,
     /// Pass through unchanged (for downstream tooling).
     preserve,
 };
+
+pub const JsxPragmaRuntime = enum {
+    classic,
+    automatic,
+};
+
+const TslibHelper = enum {
+    __assign,
+    __asyncDelegator,
+    __asyncGenerator,
+    __asyncValues,
+    __await,
+    __awaiter,
+    __decorate,
+    __esDecorate,
+    __extends,
+    __generator,
+    __importDefault,
+    __importStar,
+    __metadata,
+    __param,
+    __rest,
+    __rewriteRelativeImportExtension,
+    __runInitializers,
+    __values,
+};
+
+const TslibHelperSet = std.EnumSet(TslibHelper);
+
+pub const JsxPragmas = struct {
+    jsx_factory: ?[]const u8 = null,
+    jsx_fragment_factory: ?[]const u8 = null,
+    jsx_import_source: ?[]const u8 = null,
+    jsx_runtime: ?JsxPragmaRuntime = null,
+};
+
+/// Scan leading trivia block comments (`/** ... */` / `/* ... */`) at the top
+/// of a file for TypeScript JSX pragmas: `@jsx`, `@jsxFrag`, `@jsxImportSource`,
+/// and `@jsxRuntime`. Stops at the first non-comment token.
+pub fn parseJsxPragmas(source: []const u8) JsxPragmas {
+    var result: JsxPragmas = .{};
+    var i: usize = 0;
+    if (std.mem.startsWith(u8, source, "\xef\xbb\xbf")) i = 3;
+    if (i + 1 < source.len and source[i] == '#' and source[i + 1] == '!') {
+        while (i < source.len and source[i] != '\n') : (i += 1) {}
+    }
+    while (i < source.len) {
+        while (i < source.len and (source[i] == ' ' or source[i] == '\t' or source[i] == '\r' or source[i] == '\n')) : (i += 1) {}
+        if (i + 1 >= source.len) break;
+        if (source[i] == '/' and source[i + 1] == '/') {
+            i += 2;
+            while (i < source.len and source[i] != '\n') : (i += 1) {}
+            continue;
+        }
+        if (source[i] == '/' and source[i + 1] == '*') {
+            const body_start = i + 2;
+            const close_rel = std.mem.indexOf(u8, source[body_start..], "*/");
+            const body_end = if (close_rel) |rel| body_start + rel else source.len;
+            scanJsxPragmaCommentBody(source[body_start..body_end], &result);
+            i = if (close_rel != null) body_end + 2 else source.len;
+            continue;
+        }
+        break;
+    }
+    return result;
+}
+
+fn scanJsxPragmaCommentBody(body: []const u8, result: *JsxPragmas) void {
+    var pos: usize = 0;
+    while (pos < body.len) {
+        const nl_rel = std.mem.indexOfScalar(u8, body[pos..], '\n');
+        const line_end = if (nl_rel) |rel| pos + rel else body.len;
+        const line = std.mem.trim(u8, body[pos..line_end], " \t\r*");
+        pos = if (nl_rel != null) line_end + 1 else body.len;
+        if (line.len < 2 or line[0] != '@') continue;
+        const after_at = line[1..];
+        if (matchJsxPragmaValue(after_at, "jsxImportSource")) |val| {
+            result.jsx_import_source = val;
+        } else if (matchJsxPragmaValue(after_at, "jsxFrag")) |val| {
+            result.jsx_fragment_factory = val;
+        } else if (matchJsxPragmaValue(after_at, "jsxRuntime")) |val| {
+            if (std.ascii.eqlIgnoreCase(val, "classic")) {
+                result.jsx_runtime = .classic;
+            } else if (std.ascii.eqlIgnoreCase(val, "automatic")) {
+                result.jsx_runtime = .automatic;
+            }
+        } else if (matchJsxPragmaValue(after_at, "jsx")) |val| {
+            result.jsx_factory = val;
+        }
+    }
+}
+
+fn matchJsxPragmaValue(after_at: []const u8, name: []const u8) ?[]const u8 {
+    if (after_at.len <= name.len) return null;
+    if (!std.ascii.eqlIgnoreCase(after_at[0..name.len], name)) return null;
+    // Require whitespace (not `:` — `// @jsx: react` is a compiler option directive, not a pragma).
+    const sep = after_at[name.len];
+    if (sep != ' ' and sep != '\t') return null;
+    var val = std.mem.trimStart(u8, after_at[name.len..], " \t");
+    if (val.len == 0) return null;
+    if (std.mem.indexOfAny(u8, val, " \t\r\n")) |end| val = val[0..end];
+    if (std.mem.indexOf(u8, val, "*/")) |end| val = val[0..end];
+    val = std.mem.trimEnd(u8, val, " \t\r*");
+    if (val.len == 0) return null;
+    return val;
+}
+
+/// Resolve the effective JSX runtime for one file given its configured base
+/// runtime and parsed leading JSDoc pragmas.
+pub fn effectiveJsxRuntime(base: JsxRuntime, pragmas: JsxPragmas) JsxRuntime {
+    if (base == .preserve) return .preserve;
+    if (pragmas.jsx_runtime) |pr| {
+        return switch (pr) {
+            .classic => .classic,
+            .automatic => if (base == .automatic_dev) .automatic_dev else .automatic,
+        };
+    }
+    return base;
+}
 
 pub const Options = struct {
     /// 2-space indent matches tsc's default.
@@ -187,6 +306,11 @@ pub const Options = struct {
     /// Fragment expression for classic mode (matches tsc's
     /// `jsxFragmentFactory`, default `"React.Fragment"`).
     jsx_fragment_factory: []const u8 = "React.Fragment",
+    /// Module specifier for automatic JSX runtime (`jsxImportSource`,
+    /// default `"react"`).
+    jsx_import_source: []const u8 = "react",
+    /// Source file path for `react-jsxdev` `_jsxFileName` & `{ fileName, lineNumber, columnNumber }`.
+    jsx_file_name: ?[]const u8 = null,
     /// ES target — selects which downlevel transforms apply.
     es_target: EsTarget = .esnext,
     /// Module emit format. `esm` (default) keeps `import`/`export`;
@@ -225,6 +349,13 @@ pub const Options = struct {
     /// `import x from "y"` works against CJS modules without
     /// `.default`-property dance.
     es_module_interop: bool = true,
+    /// Preserve dynamic `import(...)` expressions even when `module_kind == .commonjs`.
+    /// Required by `module: Node16` / `Node18` / `Node20` / `NodeNext`, where CommonJS
+    /// files dynamically load ESM modules via native `import()`.
+    preserve_dynamic_import: bool = false,
+    /// Treat the source file as an external module even without `import`/`export`
+    /// syntax (e.g. `moduleDetection: "force"` or `Node16`..`NodeNext` TS files).
+    force_module_emit: bool = false,
     /// `experimentalDecorators` — when true (default), emit the
     /// legacy `__decorate(...)` shape that matches tsc with
     /// `experimentalDecorators: true`. When false, emit the Stage 3
@@ -237,8 +368,12 @@ pub const Options = struct {
     /// is also true), emit `__metadata("design:type", T)`,
     /// `__metadata("design:paramtypes", [...])`, and
     /// `__metadata("design:returntype", T)` calls inside the
-    /// `__decorate([...])` array for decorated members.
+    /// `__decorate([...])` array for decorated classes and members.
     emit_decorator_metadata: bool = false,
+    /// `strictNullChecks` — controls union type serialization under
+    /// `emitDecoratorMetadata` (`string | null` serializes to `Object`
+    /// when true and `String` when false).
+    strict_null_checks: bool = true,
     /// `importHelpers` — when true, prepend an
     /// `import { __awaiter, __decorate, __esDecorate, __extends,
     /// __generator, __param, __importDefault, __importStar, __values }
@@ -247,6 +382,14 @@ pub const Options = struct {
     /// expected as ambient globals. v0 emits the full helper set
     /// unconditionally and lets the bundler tree-shake unused names.
     import_helpers: bool = false,
+    /// `noEmitHelpers` — when true, omit inline runtime helper definitions such as
+    /// `__rewriteRelativeImportExtension` while still emitting calls to them.
+    no_emit_helpers: bool = false,
+    /// `rewriteRelativeImportExtensions` — when true, rewrite relative TypeScript
+    /// import/export specifiers (`.ts`/`.tsx`/`.mts`/`.cts`) to JavaScript output
+    /// extensions (`.js`/`.jsx`/`.mjs`/`.cjs`) in emitted JS and wrap non-literal
+    /// dynamic `import(expr)` calls with `__rewriteRelativeImportExtension(...)`.
+    rewrite_relative_import_extensions: bool = false,
     /// `downlevelIteration` — when true and `es_target` is below
     /// ES2015, lower `for-of` over a non-array iterable using the
     /// iterator protocol (`__values(source).next()` loop wrapped in
@@ -299,7 +442,636 @@ pub const Options = struct {
     /// initializers annotated as `readonly number[]` / `ReadonlyArray<number>` /
     /// `f64[]` to `new Float64Array([...])` for contiguous unboxed numeric storage.
     sound_jit_typed_array_numeric: bool = false,
+    /// True when `use_define_for_class_fields` was explicitly set by tsconfig or CLI.
+    /// When false, sub-ES2022 targets default `useDefineForClassFields` to false.
+    use_define_for_class_fields_explicit: bool = false,
+    /// Elide runtime-unused ES/require import bindings when TypeScript
+    /// compilation runs without `verbatimModuleSyntax`. Disabled by default so
+    /// standalone HIR/transpiler callers preserve unreferenced value imports.
+    elide_unused_imports: bool = false,
+    /// Preserve empty `{}` import/re-export shells for declarations whose
+    /// specifiers are all inline `type` specifiers under `verbatimModuleSyntax`.
+    verbatim_module_syntax: bool = false,
+    /// Emit `export {};` when an ES external module's statements all erase at
+    /// runtime, preserving module scope per TypeScript's emitter contract.
+    emit_empty_module_marker: bool = false,
+    /// Preserve TypeScript quote and multiline object-literal layout when
+    /// source bytes are attached via `setSource`.
+    preserve_tsc_formatting: bool = false,
+    /// Emit a `"use strict";` prologue on non-module scripts that do not
+    /// already begin with a strict directive, matching `tsc --alwaysStrict`.
+    always_strict: bool = false,
+    /// `preserveConstEnums` - when true (or when `isolated_modules` is true),
+    /// emit the runtime IIFE for `const enum` declarations instead of erasing them.
+    preserve_const_enums: bool = false,
+    /// `isolatedModules` - when true, `const enum` declarations are preserved as
+    /// runtime IIFEs and member accesses are not inlined to constant literals.
+    isolated_modules: bool = false,
+    /// Optional cross-file `const enum` member tables keyed by local imported
+    /// identifier name, supplied by multi-file program emit.
+    external_const_enums: ?*const std.StringHashMapUnmanaged(ConstEnumTable) = null,
+    /// Optional set of re-exported `const enum` imported names (for `export { X as Y } from './mod'`)
+    /// that erase at runtime when `preserveConstEnums` and `verbatimModuleSyntax` are disabled.
+    erased_const_enum_reexports: ?*const std.StringHashMapUnmanaged(void) = null,
+    /// Optional set of cross-file type-only re-export keys (`"{module}\x00{imported}"`)
+    /// that erase at runtime when `verbatimModuleSyntax` is disabled.
+    erased_type_only_reexports: ?*const std.StringHashMapUnmanaged(void) = null,
+    /// Optional set of locally imported type-only identifier names re-exported via `export { X }`
+    /// that erase at runtime when `verbatimModuleSyntax` is disabled.
+    erased_type_only_local_exports: ?*const std.StringHashMapUnmanaged(void) = null,
+    /// Optional cross-file imported symbol classifications for `emitDecoratorMetadata`,
+    /// keyed by local imported identifier name.
+    external_metadata_types: ?*const std.StringHashMapUnmanaged(ExternalMetadataTypeKind) = null,
 };
+
+pub const ExternalMetadataTypeKind = enum {
+    value,
+    type_only,
+    type_only_class,
+    numeric_enum,
+    string_enum,
+};
+
+const LocalEnumMetaKind = enum {
+    numeric,
+    string,
+    mixed,
+};
+
+const SerializedDesignType = union(enum) {
+    builtin: []const u8,
+    runtime_ident: []const u8,
+
+    fn text(self: SerializedDesignType) []const u8 {
+        return switch (self) {
+            .builtin => |s| s,
+            .runtime_ident => |s| s,
+        };
+    }
+};
+
+pub const ConstEnumValue = union(enum) {
+    number: f64,
+    string: []const u8,
+
+    pub fn eql(a: ConstEnumValue, b: ConstEnumValue) bool {
+        return switch (a) {
+            .number => |an| switch (b) {
+                .number => |bn| (an == bn) or (std.math.isNan(an) and std.math.isNan(bn)),
+                else => false,
+            },
+            .string => |as| switch (b) {
+                .string => |bs| std.mem.eql(u8, as, bs),
+                else => false,
+            },
+        };
+    }
+};
+
+pub const ConstEnumMember = struct {
+    name: []const u8,
+    value: ConstEnumValue,
+};
+
+pub const ConstEnumTable = struct {
+    members: std.ArrayListUnmanaged(ConstEnumMember) = .empty,
+
+    pub fn deinit(self: *ConstEnumTable, gpa: std.mem.Allocator) void {
+        self.members.deinit(gpa);
+    }
+
+    pub fn get(self: *const ConstEnumTable, name: []const u8) ?ConstEnumValue {
+        for (self.members.items) |m| {
+            if (std.mem.eql(u8, m.name, name)) return m.value;
+        }
+        return null;
+    }
+
+    pub fn firstMemberNameForValue(self: *const ConstEnumTable, val: ConstEnumValue) ?[]const u8 {
+        for (self.members.items) |m| {
+            if (m.value.eql(val)) return m.name;
+        }
+        return null;
+    }
+
+    pub fn put(self: *ConstEnumTable, gpa: std.mem.Allocator, name: []const u8, val: ConstEnumValue) !void {
+        for (self.members.items) |*m| {
+            if (std.mem.eql(u8, m.name, name)) {
+                m.value = val;
+                return;
+            }
+        }
+        try self.members.append(gpa, .{ .name = name, .value = val });
+    }
+};
+
+fn jsToInt32(v: f64) i32 {
+    if (!std.math.isFinite(v) or v == 0.0) return 0;
+    const truncated = @trunc(v);
+    const two32: f64 = 4294967296.0;
+    var rem = @mod(truncated, two32);
+    if (rem < 0.0) rem += two32;
+    const u: u32 = @intFromFloat(rem);
+    return @bitCast(u);
+}
+
+fn jsToUint32(v: f64) u32 {
+    return @bitCast(jsToInt32(v));
+}
+
+pub fn formatConstEnumNumber(buf: []u8, v: f64) []const u8 {
+    if (v == 0.0) return "0";
+    if (std.math.isFinite(v) and v == @trunc(v) and @abs(v) < 1e15) {
+        return std.fmt.bufPrint(buf, "{d}", .{@as(i64, @intFromFloat(v))}) catch "0";
+    }
+    return std.fmt.bufPrint(buf, "{d}", .{v}) catch "0";
+}
+
+fn enumMemberKeyName(hir: *const Hir, interner: *const string_interner.Interner, key: NodeId) ?[]const u8 {
+    return switch (hir.kindOf(key)) {
+        .identifier => interner.get(hir_mod.identifierOf(hir, key).name),
+        .literal_string => interner.get(hir_mod.literalStringOf(hir, key).value),
+        else => null,
+    };
+}
+
+pub fn evalConstEnumExpr(
+    hir: *const Hir,
+    interner: *const string_interner.Interner,
+    node: NodeId,
+    current_table: ?*const ConstEnumTable,
+    local_enums: ?*const std.StringHashMapUnmanaged(ConstEnumTable),
+    external_enums: ?*const std.StringHashMapUnmanaged(ConstEnumTable),
+    depth: u32,
+) ?ConstEnumValue {
+    if (node == hir_mod.none_node_id or depth > 32) return null;
+    return switch (hir.kindOf(node)) {
+        .literal_number => .{ .number = hir_mod.literalNumberOf(hir, node) },
+        .literal_string => .{ .string = interner.get(hir_mod.literalStringOf(hir, node).value) },
+        .as_expr, .satisfies_expr, .type_assertion, .non_null_expr => evalConstEnumExpr(
+            hir,
+            interner,
+            hir_mod.asExpressionOf(hir, node).expr,
+            current_table,
+            local_enums,
+            external_enums,
+            depth + 1,
+        ),
+        .identifier => {
+            const name = interner.get(hir_mod.identifierOf(hir, node).name);
+            if (current_table) |t| if (t.get(name)) |v| return v;
+            return null;
+        },
+        .member_access => {
+            const m = hir_mod.memberOf(hir, node);
+            if (m.optional or hir.kindOf(m.object) != .identifier) return null;
+            const enum_name = interner.get(hir_mod.identifierOf(hir, m.object).name);
+            const member_name = interner.get(m.name);
+            if (local_enums) |le| if (le.getPtr(enum_name)) |t| if (t.get(member_name)) |v| return v;
+            if (external_enums) |ee| if (ee.getPtr(enum_name)) |t| if (t.get(member_name)) |v| return v;
+            return null;
+        },
+        .element_access => {
+            const el = hir_mod.elementOf(hir, node);
+            if (el.optional or hir.kindOf(el.object) != .identifier or hir.kindOf(el.index) != .literal_string) return null;
+            const enum_name = interner.get(hir_mod.identifierOf(hir, el.object).name);
+            const member_name = interner.get(hir_mod.literalStringOf(hir, el.index).value);
+            if (local_enums) |le| if (le.getPtr(enum_name)) |t| if (t.get(member_name)) |v| return v;
+            if (external_enums) |ee| if (ee.getPtr(enum_name)) |t| if (t.get(member_name)) |v| return v;
+            return null;
+        },
+        .unary_op => {
+            const u = hir_mod.unaryOf(hir, node);
+            const inner = evalConstEnumExpr(hir, interner, u.operand, current_table, local_enums, external_enums, depth + 1) orelse return null;
+            const num = switch (inner) {
+                .number => |n| n,
+                else => return null,
+            };
+            return switch (u.op) {
+                .plus => .{ .number = num },
+                .neg => .{ .number = -num },
+                .bit_not => .{ .number = @floatFromInt(~jsToInt32(num)) },
+                else => null,
+            };
+        },
+        .binary_op => {
+            const b = hir_mod.binopOf(hir, node);
+            const lhs_v = evalConstEnumExpr(hir, interner, b.lhs, current_table, local_enums, external_enums, depth + 1) orelse return null;
+            const rhs_v = evalConstEnumExpr(hir, interner, b.rhs, current_table, local_enums, external_enums, depth + 1) orelse return null;
+            const l = switch (lhs_v) {
+                .number => |n| n,
+                else => return null,
+            };
+            const r = switch (rhs_v) {
+                .number => |n| n,
+                else => return null,
+            };
+            return switch (b.op) {
+                .add => .{ .number = l + r },
+                .sub => .{ .number = l - r },
+                .mul => .{ .number = l * r },
+                .div => .{ .number = l / r },
+                .mod => .{ .number = @rem(l, r) },
+                .pow => .{ .number = std.math.pow(f64, l, r) },
+                .bit_and => .{ .number = @floatFromInt(jsToInt32(l) & jsToInt32(r)) },
+                .bit_or => .{ .number = @floatFromInt(jsToInt32(l) | jsToInt32(r)) },
+                .bit_xor => .{ .number = @floatFromInt(jsToInt32(l) ^ jsToInt32(r)) },
+                .shl => .{ .number = @floatFromInt(jsToInt32(l) << @as(u5, @truncate(jsToUint32(r)))) },
+                .shr => .{ .number = @floatFromInt(jsToInt32(l) >> @as(u5, @truncate(jsToUint32(r)))) },
+                .shr_unsigned => .{ .number = @floatFromInt(jsToUint32(l) >> @as(u5, @truncate(jsToUint32(r)))) },
+                else => null,
+            };
+        },
+        else => null,
+    };
+}
+
+pub fn populateEnumTable(
+    gpa: std.mem.Allocator,
+    hir: *const Hir,
+    interner: *const string_interner.Interner,
+    enum_node: NodeId,
+    table: *ConstEnumTable,
+    local_enums: ?*const std.StringHashMapUnmanaged(ConstEnumTable),
+    external_enums: ?*const std.StringHashMapUnmanaged(ConstEnumTable),
+) !void {
+    const members = hir_mod.enumMembers(hir, enum_node);
+    var next_auto: ?f64 = 0.0;
+    for (members) |m| {
+        if (hir.kindOf(m) != .object_property) continue;
+        const op = hir_mod.objectPropertyOf(hir, m);
+        const key_name = enumMemberKeyName(hir, interner, op.key) orelse continue;
+        if (op.value != hir_mod.none_node_id) {
+            if (evalConstEnumExpr(hir, interner, op.value, table, local_enums, external_enums, 0)) |val| {
+                try table.put(gpa, key_name, val);
+                next_auto = switch (val) {
+                    .number => |n| n + 1.0,
+                    .string => null,
+                };
+            } else {
+                next_auto = null;
+            }
+        } else if (next_auto) |auto_val| {
+            try table.put(gpa, key_name, .{ .number = auto_val });
+            next_auto = auto_val + 1.0;
+        }
+    }
+}
+
+pub fn collectConstEnums(
+    gpa: std.mem.Allocator,
+    hir: *const Hir,
+    interner: *const string_interner.Interner,
+    root: NodeId,
+    out: *std.StringHashMapUnmanaged(ConstEnumTable),
+    external_enums: ?*const std.StringHashMapUnmanaged(ConstEnumTable),
+    exported_only: bool,
+) !void {
+    if (root == hir_mod.none_node_id or hir.kindOf(root) != .block_stmt) return;
+    for (hir_mod.blockStmts(hir, root)) |stmt| {
+        const enum_node: NodeId = switch (hir.kindOf(stmt)) {
+            .enum_decl => if (exported_only) hir_mod.none_node_id else stmt,
+            .export_decl => blk: {
+                const ex = hir_mod.exportOf(hir, stmt);
+                if (ex.is_type_only or ex.decl == hir_mod.none_node_id) break :blk hir_mod.none_node_id;
+                break :blk if (hir.kindOf(ex.decl) == .enum_decl) ex.decl else hir_mod.none_node_id;
+            },
+            else => hir_mod.none_node_id,
+        };
+        if (enum_node == hir_mod.none_node_id) continue;
+        const e = hir_mod.enumOf(hir, enum_node);
+        if (!e.is_const) continue;
+        if (hir.kindOf(e.name) != .identifier) continue;
+        const name = interner.get(hir_mod.identifierOf(hir, e.name).name);
+        const gop = try out.getOrPut(gpa, name);
+        if (!gop.found_existing) gop.value_ptr.* = .{};
+        try populateEnumTable(gpa, hir, interner, enum_node, gop.value_ptr, out, external_enums);
+    }
+}
+
+pub fn deinitConstEnumMap(gpa: std.mem.Allocator, map: *std.StringHashMapUnmanaged(ConstEnumTable)) void {
+    var it = map.valueIterator();
+    while (it.next()) |tbl| tbl.deinit(gpa);
+    map.deinit(gpa);
+}
+
+pub const ImportBinding = struct {
+    module: []const u8,
+    imported: []const u8,
+    local: []const u8,
+};
+
+pub const MetadataImportSpec = struct {
+    module: []const u8,
+    /// Null means the default export (`import Foo from "..."` / `import type Foo from "..."`).
+    imported: ?[]const u8,
+    local: []const u8,
+    is_type_only: bool,
+};
+
+pub const ExportedMetadataDeclKind = enum {
+    class_decl,
+    value_decl,
+    type_only,
+    numeric_enum,
+    string_enum,
+};
+
+pub fn collectMetadataImports(
+    gpa: std.mem.Allocator,
+    hir: *const Hir,
+    interner: *const string_interner.Interner,
+    root: NodeId,
+    out: *std.ArrayListUnmanaged(MetadataImportSpec),
+) !void {
+    if (root == hir_mod.none_node_id or hir.kindOf(root) != .block_stmt) return;
+    for (hir_mod.blockStmts(hir, root)) |stmt| {
+        if (hir.kindOf(stmt) != .import_decl) continue;
+        const imp = hir_mod.importOf(hir, stmt);
+        const mod = interner.get(imp.module);
+        if (mod.len == 0) continue;
+        if (imp.default_binding != hir_mod.none_node_id and hir.kindOf(imp.default_binding) == .identifier) {
+            try out.append(gpa, .{
+                .module = mod,
+                .imported = null,
+                .local = interner.get(hir_mod.identifierOf(hir, imp.default_binding).name),
+                .is_type_only = imp.is_type_only,
+            });
+        }
+        for (hir_mod.importNamed(hir, stmt)) |spec| {
+            if (hir.kindOf(spec) != .import_specifier) continue;
+            const sp = hir_mod.importSpecifierOf(hir, spec);
+            try out.append(gpa, .{
+                .module = mod,
+                .imported = interner.get(sp.imported),
+                .local = interner.get(sp.local),
+                .is_type_only = imp.is_type_only or sp.is_type_only,
+            });
+        }
+    }
+}
+
+fn classifyEnumDeclForMeta(hir: *const Hir, enum_node: NodeId) ExportedMetadataDeclKind {
+    var has_str = false;
+    var has_num = false;
+    for (hir_mod.enumMembers(hir, enum_node)) |m| {
+        if (hir.kindOf(m) != .object_property) continue;
+        const op = hir_mod.objectPropertyOf(hir, m);
+        if (op.value != hir_mod.none_node_id and hir.kindOf(op.value) == .literal_string) {
+            has_str = true;
+        } else {
+            has_num = true;
+        }
+    }
+    if (has_str and has_num) return .type_only;
+    if (has_str) return .string_enum;
+    return .numeric_enum;
+}
+
+fn classifyLocalDeclByName(
+    hir: *const Hir,
+    interner: *const string_interner.Interner,
+    root: NodeId,
+    target_name: []const u8,
+) ?ExportedMetadataDeclKind {
+    if (root == hir_mod.none_node_id or hir.kindOf(root) != .block_stmt) return null;
+    for (hir_mod.blockStmts(hir, root)) |raw_stmt| {
+        const stmt = if (hir.kindOf(raw_stmt) == .export_decl) blk: {
+            const ex = hir_mod.exportOf(hir, raw_stmt);
+            if (ex.decl == hir_mod.none_node_id) continue;
+            break :blk ex.decl;
+        } else raw_stmt;
+        switch (hir.kindOf(stmt)) {
+            .class_decl => {
+                const c = hir_mod.classOf(hir, stmt);
+                if (c.name != hir_mod.none_node_id and hir.kindOf(c.name) == .identifier and
+                    std.mem.eql(u8, interner.get(hir_mod.identifierOf(hir, c.name).name), target_name))
+                {
+                    return .class_decl;
+                }
+            },
+            .interface_decl => {
+                const iface = hir_mod.interfaceOf(hir, stmt);
+                if (iface.name != hir_mod.none_node_id and hir.kindOf(iface.name) == .identifier and
+                    std.mem.eql(u8, interner.get(hir_mod.identifierOf(hir, iface.name).name), target_name))
+                {
+                    return .type_only;
+                }
+            },
+            .type_alias_decl => {
+                const ta = hir_mod.typeAliasOf(hir, stmt);
+                if (ta.name != hir_mod.none_node_id and hir.kindOf(ta.name) == .identifier and
+                    std.mem.eql(u8, interner.get(hir_mod.identifierOf(hir, ta.name).name), target_name))
+                {
+                    return .type_only;
+                }
+            },
+            .enum_decl => {
+                const en = hir_mod.enumOf(hir, stmt);
+                if (en.name != hir_mod.none_node_id and hir.kindOf(en.name) == .identifier and
+                    std.mem.eql(u8, interner.get(hir_mod.identifierOf(hir, en.name).name), target_name))
+                {
+                    return classifyEnumDeclForMeta(hir, stmt);
+                }
+            },
+            .fn_decl => {
+                const f = hir_mod.fnDeclOf(hir, stmt);
+                if (f.name != hir_mod.none_node_id and hir.kindOf(f.name) == .identifier and
+                    std.mem.eql(u8, interner.get(hir_mod.identifierOf(hir, f.name).name), target_name))
+                {
+                    return .value_decl;
+                }
+            },
+            .var_decl, .let_decl, .const_decl => {
+                const v = hir_mod.varDeclOf(hir, stmt);
+                if (v.name != hir_mod.none_node_id and hir.kindOf(v.name) == .identifier and
+                    std.mem.eql(u8, interner.get(hir_mod.identifierOf(hir, v.name).name), target_name))
+                {
+                    return .value_decl;
+                }
+            },
+            else => {},
+        }
+    }
+    return null;
+}
+
+pub fn classifyExportedMetadataSymbol(
+    hir: *const Hir,
+    interner: *const string_interner.Interner,
+    root: NodeId,
+    export_name: ?[]const u8,
+) ?ExportedMetadataDeclKind {
+    if (root == hir_mod.none_node_id or hir.kindOf(root) != .block_stmt) return null;
+    for (hir_mod.blockStmts(hir, root)) |stmt| {
+        if (hir.kindOf(stmt) != .export_decl) continue;
+        const ex = hir_mod.exportOf(hir, stmt);
+        if (export_name == null) {
+            if (!ex.is_default) continue;
+            if (ex.decl != hir_mod.none_node_id) {
+                return switch (hir.kindOf(ex.decl)) {
+                    .class_decl, .class_expr => .class_decl,
+                    .interface_decl, .type_alias_decl => .type_only,
+                    .enum_decl => classifyEnumDeclForMeta(hir, ex.decl),
+                    .identifier => classifyLocalDeclByName(hir, interner, root, interner.get(hir_mod.identifierOf(hir, ex.decl).name)) orelse .value_decl,
+                    else => .value_decl,
+                };
+            }
+            continue;
+        }
+        const want = export_name.?;
+        if (ex.decl != hir_mod.none_node_id and !ex.is_default) {
+            switch (hir.kindOf(ex.decl)) {
+                .class_decl => {
+                    const c = hir_mod.classOf(hir, ex.decl);
+                    if (c.name != hir_mod.none_node_id and hir.kindOf(c.name) == .identifier and
+                        std.mem.eql(u8, interner.get(hir_mod.identifierOf(hir, c.name).name), want))
+                    {
+                        return .class_decl;
+                    }
+                },
+                .interface_decl => {
+                    const iface = hir_mod.interfaceOf(hir, ex.decl);
+                    if (iface.name != hir_mod.none_node_id and hir.kindOf(iface.name) == .identifier and
+                        std.mem.eql(u8, interner.get(hir_mod.identifierOf(hir, iface.name).name), want))
+                    {
+                        return .type_only;
+                    }
+                },
+                .type_alias_decl => {
+                    const ta = hir_mod.typeAliasOf(hir, ex.decl);
+                    if (ta.name != hir_mod.none_node_id and hir.kindOf(ta.name) == .identifier and
+                        std.mem.eql(u8, interner.get(hir_mod.identifierOf(hir, ta.name).name), want))
+                    {
+                        return .type_only;
+                    }
+                },
+                .enum_decl => {
+                    const en = hir_mod.enumOf(hir, ex.decl);
+                    if (en.name != hir_mod.none_node_id and hir.kindOf(en.name) == .identifier and
+                        std.mem.eql(u8, interner.get(hir_mod.identifierOf(hir, en.name).name), want))
+                    {
+                        return classifyEnumDeclForMeta(hir, ex.decl);
+                    }
+                },
+                .fn_decl => {
+                    const f = hir_mod.fnDeclOf(hir, ex.decl);
+                    if (f.name != hir_mod.none_node_id and hir.kindOf(f.name) == .identifier and
+                        std.mem.eql(u8, interner.get(hir_mod.identifierOf(hir, f.name).name), want))
+                    {
+                        return .value_decl;
+                    }
+                },
+                .var_decl, .let_decl, .const_decl => {
+                    const v = hir_mod.varDeclOf(hir, ex.decl);
+                    if (v.name != hir_mod.none_node_id and hir.kindOf(v.name) == .identifier and
+                        std.mem.eql(u8, interner.get(hir_mod.identifierOf(hir, v.name).name), want))
+                    {
+                        return .value_decl;
+                    }
+                },
+                else => {},
+            }
+        } else if (interner.get(ex.module).len == 0) {
+            for (hir_mod.exportNamed(hir, stmt)) |spec| {
+                if (hir.kindOf(spec) != .import_specifier) continue;
+                const sp = hir_mod.importSpecifierOf(hir, spec);
+                if (!std.mem.eql(u8, interner.get(sp.local), want)) continue;
+                if (ex.is_type_only or sp.is_type_only) return .type_only;
+                return classifyLocalDeclByName(hir, interner, root, interner.get(sp.imported)) orelse .value_decl;
+            }
+        }
+    }
+    return null;
+}
+
+pub fn collectNamedImports(
+    gpa: std.mem.Allocator,
+    hir: *const Hir,
+    interner: *const string_interner.Interner,
+    root: NodeId,
+    out: *std.ArrayListUnmanaged(ImportBinding),
+) !void {
+    if (root == hir_mod.none_node_id or hir.kindOf(root) != .block_stmt) return;
+    for (hir_mod.blockStmts(hir, root)) |stmt| {
+        if (hir.kindOf(stmt) != .import_decl) continue;
+        const imp = hir_mod.importOf(hir, stmt);
+        if (imp.is_type_only) continue;
+        const mod = interner.get(imp.module);
+        if (mod.len == 0) continue;
+        for (hir_mod.importNamed(hir, stmt)) |spec| {
+            if (hir.kindOf(spec) != .import_specifier) continue;
+            const sp = hir_mod.importSpecifierOf(hir, spec);
+            if (sp.is_type_only) continue;
+            try out.append(gpa, .{
+                .module = mod,
+                .imported = interner.get(sp.imported),
+                .local = interner.get(sp.local),
+            });
+        }
+    }
+}
+
+pub const ReexportSpec = struct {
+    module: []const u8,
+    imported: ?[]const u8,
+    exported: ?[]const u8,
+};
+
+pub fn collectReexports(
+    gpa: std.mem.Allocator,
+    hir: *const Hir,
+    interner: *const string_interner.Interner,
+    root: NodeId,
+    out: *std.ArrayListUnmanaged(ReexportSpec),
+) !void {
+    if (root == hir_mod.none_node_id or hir.kindOf(root) != .block_stmt) return;
+    for (hir_mod.blockStmts(hir, root)) |stmt| {
+        if (hir.kindOf(stmt) != .export_decl) continue;
+        const ex = hir_mod.exportOf(hir, stmt);
+        if (ex.is_type_only or ex.decl != hir_mod.none_node_id) continue;
+        const mod = interner.get(ex.module);
+        if (mod.len == 0) continue;
+        if (ex.is_namespace) {
+            if (interner.get(ex.namespace_alias).len == 0) {
+                try out.append(gpa, .{ .module = mod, .imported = null, .exported = null });
+            }
+            continue;
+        }
+        for (hir_mod.exportNamed(hir, stmt)) |spec| {
+            if (hir.kindOf(spec) != .import_specifier) continue;
+            const sp = hir_mod.importSpecifierOf(hir, spec);
+            if (sp.is_type_only) continue;
+            try out.append(gpa, .{
+                .module = mod,
+                .imported = interner.get(sp.imported),
+                .exported = interner.get(sp.local),
+            });
+        }
+    }
+}
+
+pub fn collectLocalNamedExports(
+    gpa: std.mem.Allocator,
+    hir: *const Hir,
+    interner: *const string_interner.Interner,
+    root: NodeId,
+    out: *std.ArrayListUnmanaged([]const u8),
+) !void {
+    if (root == hir_mod.none_node_id or hir.kindOf(root) != .block_stmt) return;
+    for (hir_mod.blockStmts(hir, root)) |stmt| {
+        if (hir.kindOf(stmt) != .export_decl) continue;
+        const ex = hir_mod.exportOf(hir, stmt);
+        if (ex.is_type_only or ex.is_namespace or ex.decl != hir_mod.none_node_id) continue;
+        if (interner.get(ex.module).len != 0) continue;
+        for (hir_mod.exportNamed(hir, stmt)) |spec| {
+            if (hir.kindOf(spec) != .import_specifier) continue;
+            const sp = hir_mod.importSpecifierOf(hir, spec);
+            if (sp.is_type_only) continue;
+            try out.append(gpa, interner.get(sp.imported));
+        }
+    }
+}
 
 const source_map_mod = @import("source_map.zig");
 
@@ -395,6 +1167,16 @@ pub const Printer = struct {
     hir: *const Hir,
     interner: *const string_interner.Interner,
     out: std.ArrayListUnmanaged(u8),
+    program_root: NodeId = hir_mod.none_node_id,
+    runtime_value_uses: std.StringHashMapUnmanaged(void) = .empty,
+    local_const_enums: std.StringHashMapUnmanaged(ConstEnumTable) = .empty,
+    local_interfaces: std.StringHashMapUnmanaged(void) = .empty,
+    local_type_aliases: std.StringHashMapUnmanaged(NodeId) = .empty,
+    local_enum_kinds: std.StringHashMapUnmanaged(LocalEnumMetaKind) = .empty,
+    local_type_only_imports: std.StringHashMapUnmanaged(void) = .empty,
+    local_type_only_decls: std.StringHashMapUnmanaged(void) = .empty,
+    local_value_decls: std.StringHashMapUnmanaged(void) = .empty,
+    active_type_params: std.ArrayListUnmanaged([]const u8) = .empty,
     /// Stack of function/module temp scopes for the ES-downlevel
     /// expression-context temp-hoist. On scope exit a `var _a, _b; ` decl
     /// is spliced in at `mark` so it lands at the function/module top,
@@ -430,6 +1212,12 @@ pub const Printer = struct {
     /// `_C_x_get.call(obj)` and writes through `_C_x_set.call(obj, v)`.
     current_private_accessors: ?[]const []const u8 = null,
     options: Options,
+    effective_jsx_runtime: JsxRuntime = .classic,
+    effective_jsx_factory: []const u8 = "React.createElement",
+    effective_jsx_fragment_factory: []const u8 = "React.Fragment",
+    effective_jsx_import_source: []const u8 = "react",
+    used_tslib_helpers: TslibHelperSet = .empty,
+    use_cjs_tslib_helpers: bool = false,
     depth: u32,
     /// True when the previous token-output ended with a position where
     /// inserting a newline would alter ASI semantics.
@@ -547,6 +1335,10 @@ pub const Printer = struct {
             .interner = interner,
             .out = .empty,
             .options = options,
+            .effective_jsx_runtime = options.jsx_runtime,
+            .effective_jsx_factory = options.jsx_factory,
+            .effective_jsx_fragment_factory = options.jsx_fragment_factory,
+            .effective_jsx_import_source = options.jsx_import_source,
             .depth = 0,
             .pending_break = false,
             .gen_line = 0,
@@ -574,6 +1366,15 @@ pub const Printer = struct {
     }
 
     pub fn deinit(self: *Printer) void {
+        self.runtime_value_uses.deinit(self.gpa);
+        deinitConstEnumMap(self.gpa, &self.local_const_enums);
+        self.local_interfaces.deinit(self.gpa);
+        self.local_type_aliases.deinit(self.gpa);
+        self.local_enum_kinds.deinit(self.gpa);
+        self.local_type_only_imports.deinit(self.gpa);
+        self.local_type_only_decls.deinit(self.gpa);
+        self.local_value_decls.deinit(self.gpa);
+        self.active_type_params.deinit(self.gpa);
         self.out.deinit(self.gpa);
         self.temp_scopes.deinit(self.gpa);
         self.src_line_starts.deinit(self.gpa);
@@ -880,6 +1681,225 @@ pub const Printer = struct {
         }
     }
 
+    fn shouldPreserveConstEnums(self: *const Printer) bool {
+        return self.options.preserve_const_enums or self.options.isolated_modules;
+    }
+
+    fn shouldInlineConstEnums(self: *const Printer) bool {
+        return !self.options.isolated_modules;
+    }
+
+    fn erasesEnum(self: *const Printer, node: NodeId) bool {
+        const e = hir_mod.enumOf(self.hir, node);
+        return e.is_const and !self.shouldPreserveConstEnums();
+    }
+
+    fn isErasedTypeOnlyExportSpecifier(self: *const Printer, ex_module: []const u8, imported_name: []const u8) bool {
+        if (self.options.verbatim_module_syntax) return false;
+        if (ex_module.len == 0) {
+            if (self.local_value_decls.contains(imported_name)) return false;
+            if (self.local_type_only_decls.contains(imported_name)) return true;
+            if (self.options.erased_type_only_local_exports) |set| {
+                return set.contains(imported_name);
+            }
+            return false;
+        }
+        if (self.options.erased_type_only_reexports) |set| {
+            var buf: [512]u8 = undefined;
+            if (ex_module.len + 1 + imported_name.len <= buf.len) {
+                @memcpy(buf[0..ex_module.len], ex_module);
+                buf[ex_module.len] = 0;
+                @memcpy(buf[ex_module.len + 1 .. ex_module.len + 1 + imported_name.len], imported_name);
+                return set.contains(buf[0 .. ex_module.len + 1 + imported_name.len]);
+            }
+            var it = set.keyIterator();
+            while (it.next()) |kp| {
+                const k = kp.*;
+                if (k.len == ex_module.len + 1 + imported_name.len and
+                    k[ex_module.len] == 0 and
+                    std.mem.eql(u8, k[0..ex_module.len], ex_module) and
+                    std.mem.eql(u8, k[ex_module.len + 1 ..], imported_name))
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    fn isErasedExportSpecifier(self: *const Printer, ex_module: []const u8, sp: hir_mod.ImportSpecifierPayload) bool {
+        if (sp.is_type_only) return true;
+        const imported_name = self.interner.get(sp.imported);
+        if (self.isErasedConstEnumExportSpecifier(ex_module, imported_name)) return true;
+        return self.isErasedTypeOnlyExportSpecifier(ex_module, imported_name);
+    }
+
+    fn collectLocalExportTypeInfo(self: *Printer, root: NodeId) !void {
+        if (root == hir_mod.none_node_id) return;
+        const k = self.hir.kindOf(root);
+        if (k != .source_file and k != .block_stmt) return;
+        for (hir_mod.blockStmts(self.hir, root)) |raw| {
+            var stmt = raw;
+            if (self.hir.kindOf(stmt) == .export_decl) {
+                const ex = hir_mod.exportOf(self.hir, stmt);
+                if (ex.decl == hir_mod.none_node_id) continue;
+                stmt = ex.decl;
+            }
+            switch (self.hir.kindOf(stmt)) {
+                .interface_decl => {
+                    const iface = hir_mod.interfaceOf(self.hir, stmt);
+                    if (iface.name != hir_mod.none_node_id and self.hir.kindOf(iface.name) == .identifier) {
+                        try self.local_type_only_decls.put(self.gpa, self.interner.get(hir_mod.identifierOf(self.hir, iface.name).name), {});
+                    }
+                },
+                .type_alias_decl => {
+                    const ta = hir_mod.typeAliasOf(self.hir, stmt);
+                    if (ta.name != hir_mod.none_node_id and self.hir.kindOf(ta.name) == .identifier) {
+                        try self.local_type_only_decls.put(self.gpa, self.interner.get(hir_mod.identifierOf(self.hir, ta.name).name), {});
+                    }
+                },
+                .import_decl => {
+                    const imp = hir_mod.importOf(self.hir, stmt);
+                    if (imp.is_type_only) {
+                        if (imp.default_binding != hir_mod.none_node_id and self.hir.kindOf(imp.default_binding) == .identifier) {
+                            try self.local_type_only_decls.put(self.gpa, self.interner.get(hir_mod.identifierOf(self.hir, imp.default_binding).name), {});
+                        }
+                        if (imp.namespace_binding != hir_mod.none_node_id and self.hir.kindOf(imp.namespace_binding) == .identifier) {
+                            try self.local_type_only_decls.put(self.gpa, self.interner.get(hir_mod.identifierOf(self.hir, imp.namespace_binding).name), {});
+                        }
+                    }
+                    for (hir_mod.importNamed(self.hir, stmt)) |spec| {
+                        if (self.hir.kindOf(spec) != .import_specifier) continue;
+                        const sp = hir_mod.importSpecifierOf(self.hir, spec);
+                        if (imp.is_type_only or sp.is_type_only) {
+                            try self.local_type_only_decls.put(self.gpa, self.interner.get(sp.local), {});
+                        }
+                    }
+                },
+                .var_decl, .let_decl, .const_decl => {
+                    const v = hir_mod.varDeclOf(self.hir, stmt);
+                    if (!v.is_ambient and v.name != hir_mod.none_node_id and self.hir.kindOf(v.name) == .identifier) {
+                        try self.local_value_decls.put(self.gpa, self.interner.get(hir_mod.identifierOf(self.hir, v.name).name), {});
+                    }
+                },
+                .fn_decl => {
+                    const f = hir_mod.fnDeclOf(self.hir, stmt);
+                    if (f.body != hir_mod.none_node_id and f.name != hir_mod.none_node_id and self.hir.kindOf(f.name) == .identifier) {
+                        try self.local_value_decls.put(self.gpa, self.interner.get(hir_mod.identifierOf(self.hir, f.name).name), {});
+                    }
+                },
+                .class_decl => {
+                    const c = hir_mod.classOf(self.hir, stmt);
+                    if (c.name != hir_mod.none_node_id and self.hir.kindOf(c.name) == .identifier) {
+                        try self.local_value_decls.put(self.gpa, self.interner.get(hir_mod.identifierOf(self.hir, c.name).name), {});
+                    }
+                },
+                .enum_decl => {
+                    const en = hir_mod.enumOf(self.hir, stmt);
+                    if (!self.erasesEnum(stmt) and en.name != hir_mod.none_node_id and self.hir.kindOf(en.name) == .identifier) {
+                        try self.local_value_decls.put(self.gpa, self.interner.get(hir_mod.identifierOf(self.hir, en.name).name), {});
+                    }
+                },
+                .namespace_decl => {
+                    const ns = hir_mod.namespaceOf(self.hir, stmt);
+                    if (!self.erasesNamespace(stmt) and ns.name != hir_mod.none_node_id and self.hir.kindOf(ns.name) == .identifier) {
+                        try self.local_value_decls.put(self.gpa, self.interner.get(hir_mod.identifierOf(self.hir, ns.name).name), {});
+                    }
+                },
+                else => {},
+            }
+        }
+    }
+
+    fn isErasedConstEnumExportSpecifier(self: *const Printer, ex_module: []const u8, imported_name: []const u8) bool {
+        if (self.shouldPreserveConstEnums() or self.options.verbatim_module_syntax) return false;
+        if (ex_module.len == 0) {
+            return self.local_const_enums.contains(imported_name);
+        }
+        if (self.options.erased_const_enum_reexports) |set| {
+            return set.contains(imported_name);
+        }
+        return false;
+    }
+
+    fn lookupConstEnumTable(self: *const Printer, name: []const u8) ?*const ConstEnumTable {
+        if (self.local_const_enums.getPtr(name)) |tbl| return tbl;
+        if (self.options.external_const_enums) |ext| {
+            if (ext.getPtr(name)) |tbl| return tbl;
+        }
+        return null;
+    }
+
+    const ResolvedConstEnumAccess = struct {
+        enum_name: []const u8,
+        member_name: []const u8,
+        value: ConstEnumValue,
+        is_element: bool,
+    };
+
+    fn resolveConstEnumAccess(self: *const Printer, node: NodeId) ?ResolvedConstEnumAccess {
+        if (!self.shouldInlineConstEnums() or node == hir_mod.none_node_id) return null;
+        return switch (self.hir.kindOf(node)) {
+            .member_access => {
+                const p = hir_mod.memberOf(self.hir, node);
+                if (p.optional or self.hir.kindOf(p.object) != .identifier) return null;
+                const enum_name = self.interner.get(hir_mod.identifierOf(self.hir, p.object).name);
+                const tbl = self.lookupConstEnumTable(enum_name) orelse return null;
+                const member_name = self.interner.get(p.name);
+                const val = tbl.get(member_name) orelse return null;
+                return .{ .enum_name = enum_name, .member_name = member_name, .value = val, .is_element = false };
+            },
+            .element_access => {
+                const p = hir_mod.elementOf(self.hir, node);
+                if (p.optional or self.hir.kindOf(p.object) != .identifier or self.hir.kindOf(p.index) != .literal_string) return null;
+                const enum_name = self.interner.get(hir_mod.identifierOf(self.hir, p.object).name);
+                const tbl = self.lookupConstEnumTable(enum_name) orelse return null;
+                const member_name = self.interner.get(hir_mod.literalStringOf(self.hir, p.index).value);
+                const val = tbl.get(member_name) orelse return null;
+                return .{ .enum_name = enum_name, .member_name = member_name, .value = val, .is_element = true };
+            },
+            else => null,
+        };
+    }
+
+    fn writeConstEnumValue(self: *Printer, val: ConstEnumValue) !void {
+        switch (val) {
+            .number => |n| {
+                var buf: [64]u8 = undefined;
+                try self.write(formatConstEnumNumber(&buf, n));
+            },
+            .string => |s| try self.printQuotedString(s, false),
+        }
+    }
+
+    fn emitInlinedConstEnumAccess(self: *Printer, node: NodeId, resolved: ResolvedConstEnumAccess) !void {
+        try self.writeConstEnumValue(resolved.value);
+        if (!self.options.remove_comments) {
+            try self.write(" /* ");
+            const span = self.hir.spanOf(node);
+            if (self.source) |src| {
+                if (span.start < span.end and span.end <= src.len) {
+                    const raw = std.mem.trim(u8, src[span.start..span.end], " \t\r\n");
+                    if (raw.len > 0 and std.mem.indexOf(u8, raw, "*/") == null) {
+                        try self.write(raw);
+                        try self.write(" */");
+                        return;
+                    }
+                }
+            }
+            try self.write(resolved.enum_name);
+            if (resolved.is_element) {
+                try self.write("[");
+                try self.printQuotedString(resolved.member_name, false);
+                try self.write("]");
+            } else {
+                try self.write(".");
+                try self.write(resolved.member_name);
+            }
+            try self.write(" */");
+        }
+    }
+
     // ── Expression-context temp-hoist (§4.A.31) ───────────────────────────
     // A downlevel transform deep inside an expression can need a scratch
     // variable (`(_a = x, a = _a.a)`). We allocate `_a`, `_b`, … per enclosing
@@ -1091,43 +2111,36 @@ pub const Printer = struct {
     fn mapAt(self: *Printer, src_byte_pos: u32) !void {
         const sm = self.options.source_map orelse return;
         const src = self.source orelse return;
-        const clamped: u32 = @min(src_byte_pos, @as(u32, @intCast(src.len)));
-        try self.ensureSrcLineStarts(src);
-        const starts = self.src_line_starts.items;
-        var line: u32 = self.last_src_line;
-        // Fast monotonic check (most AST nodes are emitted in ascending source order).
-        if (line < starts.len and starts[line] <= clamped and
-            (line + 1 >= starts.len or clamped < starts[line + 1]))
-        {
-            // exact hit
-        } else if (line + 1 < starts.len and starts[line + 1] <= clamped and
-            (line + 2 >= starts.len or clamped < starts[line + 2]))
-        {
-            line += 1;
-        } else {
-            // Binary search for greatest starts[mid] <= clamped.
-            var lo: usize = 0;
-            var hi: usize = starts.len;
-            while (lo + 1 < hi) {
-                const mid = lo + (hi - lo) / 2;
-                if (starts[mid] <= clamped) {
-                    lo = mid;
-                } else {
-                    hi = mid;
-                }
+        try sm.addSourcePosition(self.out.items, src, src_byte_pos, self.options.source_map_src_idx);
+    }
+
+    fn stmtEndAfterSemi(self: *const Printer, end_pos: u32) u32 {
+        const src = self.source orelse return end_pos;
+        var pos = @min(@as(usize, end_pos), src.len);
+        while (pos < src.len and (src[pos] == ' ' or src[pos] == '\t')) : (pos += 1) {}
+        if (pos < src.len and src[pos] == ';') return @intCast(pos + 1);
+        return end_pos;
+    }
+
+    fn findModifierBefore(self: *const Printer, before_pos: u32, keyword: []const u8) ?u32 {
+        const src = self.source orelse return null;
+        const limit = @min(@as(usize, before_pos), src.len);
+        const start = if (limit > 96) limit - 96 else 0;
+        var cur = limit;
+        while (cur >= start + keyword.len) {
+            const idx = std.mem.lastIndexOf(u8, src[start..cur], keyword) orelse return null;
+            const pos = start + idx;
+            const before_ok = pos == 0 or !(std.ascii.isAlphanumeric(src[pos - 1]) or src[pos - 1] == '_' or src[pos - 1] == '$');
+            const after_ok = pos + keyword.len >= src.len or !(std.ascii.isAlphanumeric(src[pos + keyword.len]) or src[pos + keyword.len] == '_' or src[pos + keyword.len] == '$');
+            if (before_ok and after_ok) {
+                const between = src[pos + keyword.len .. limit];
+                if (std.mem.indexOfAny(u8, between, ";{}\n") == null) return @intCast(pos);
+                return null;
             }
-            line = @intCast(lo);
+            if (idx == 0) return null;
+            cur = pos;
         }
-        self.last_src_line = line;
-        const col: u32 = clamped - starts[line];
-        try sm.addMapping(.{
-            .gen_line = self.gen_line,
-            .gen_col = self.gen_col,
-            .src_idx = self.options.source_map_src_idx,
-            .src_line = line,
-            .src_col = col,
-            .name_idx = null,
-        });
+        return null;
     }
 
     fn writeNewlineIndent(self: *Printer) !void {
@@ -1152,36 +2165,545 @@ pub const Printer = struct {
         if (!self.options.omit_semis) try self.write(";");
     }
 
+    fn isAsciiIdentByte(b: u8) bool {
+        return std.ascii.isAlphanumeric(b) or b == '_' or b == '$';
+    }
+
+    fn skipSourceTrivia(self: *const Printer, start: u32, limit: u32) u32 {
+        const src = self.source orelse return start;
+        const end = @min(@as(usize, limit), src.len);
+        var i = @min(@as(usize, start), end);
+        while (i < end) {
+            const c = src[i];
+            if (c == ' ' or c == '\t' or c == '\r' or c == '\n') {
+                i += 1;
+                continue;
+            }
+            if (c == '/' and i + 1 < end and src[i + 1] == '/') {
+                i += 2;
+                while (i < end and src[i] != '\n' and src[i] != '\r') : (i += 1) {}
+                continue;
+            }
+            if (c == '/' and i + 1 < end and src[i + 1] == '*') {
+                i += 2;
+                while (i + 1 < end and !(src[i] == '*' and src[i + 1] == '/')) : (i += 1) {}
+                i = @min(i + 2, end);
+                continue;
+            }
+            break;
+        }
+        return @intCast(i);
+    }
+
+    fn findCharInSource(self: *const Printer, start: u32, limit: u32, target: u8) ?u32 {
+        const src = self.source orelse return null;
+        const end = @min(@as(usize, limit), src.len);
+        var i = @min(@as(usize, start), end);
+        while (i < end) {
+            i = self.skipSourceTrivia(@intCast(i), @intCast(end));
+            if (i >= end) break;
+            const c = src[i];
+            if (c == target) return @intCast(i);
+            if (c == '"' or c == '\'') {
+                i += 1;
+                while (i < end) : (i += 1) {
+                    if (src[i] == '\\') {
+                        i += 1;
+                        continue;
+                    }
+                    if (src[i] == c) {
+                        i += 1;
+                        break;
+                    }
+                }
+                continue;
+            }
+            i += 1;
+        }
+        return null;
+    }
+
+    fn findKeywordInSource(self: *const Printer, start: u32, limit: u32, kw: []const u8) ?u32 {
+        const src = self.source orelse return null;
+        const end = @min(@as(usize, limit), src.len);
+        var i = @min(@as(usize, start), end);
+        while (i + kw.len <= end) {
+            i = self.skipSourceTrivia(@intCast(i), @intCast(end));
+            if (i + kw.len > end) break;
+            const c = src[i];
+            if (c == '"' or c == '\'') {
+                i += 1;
+                while (i < end) : (i += 1) {
+                    if (src[i] == '\\') {
+                        i += 1;
+                        continue;
+                    }
+                    if (src[i] == c) {
+                        i += 1;
+                        break;
+                    }
+                }
+                continue;
+            }
+            const prev_ok = i == 0 or !isAsciiIdentByte(src[i - 1]);
+            const next_ok = i + kw.len == end or !isAsciiIdentByte(src[i + kw.len]);
+            if (prev_ok and next_ok and std.mem.eql(u8, src[i .. i + kw.len], kw)) {
+                return @intCast(i);
+            }
+            i += 1;
+        }
+        return null;
+    }
+
+    fn findArrowBeforeBody(self: *const Printer, fn_start: u32, body_start: u32) ?u32 {
+        const src = self.source orelse return null;
+        const floor = @min(@as(usize, fn_start), src.len);
+        var i = @min(@as(usize, body_start), src.len);
+        while (i >= floor + 2) {
+            const c = src[i - 1];
+            if (c == ' ' or c == '\t' or c == '\r' or c == '\n' or c == '(') {
+                i -= 1;
+                continue;
+            }
+            if (c == '/' and i >= floor + 4 and src[i - 2] == '*') {
+                i -= 2;
+                while (i >= floor + 2 and !(src[i - 2] == '/' and src[i - 1] == '*')) : (i -= 1) {}
+                if (i >= floor + 2) i -= 2;
+                continue;
+            }
+            if (src[i - 2] == '=' and src[i - 1] == '>') return @intCast(i - 2);
+            i -= 1;
+        }
+        return null;
+    }
+
+    const ModuleStringSpan = struct { start: u32, end: u32, quote: u8 };
+
+    fn scanStringAt(src: []const u8, quote_pos: usize, limit: usize) ?ModuleStringSpan {
+        if (quote_pos >= limit or quote_pos >= src.len) return null;
+        const q = src[quote_pos];
+        if (q != '"' and q != '\'') return null;
+        var i = quote_pos + 1;
+        const end = @min(limit, src.len);
+        while (i < end) : (i += 1) {
+            if (src[i] == '\\') {
+                i += 1;
+                continue;
+            }
+            if (src[i] == q) {
+                return .{ .start = @intCast(quote_pos), .end = @intCast(i + 1), .quote = q };
+            }
+        }
+        return null;
+    }
+
+    fn moduleStringSpan(self: *const Printer, pos_hint: ?u32, search_from: u32, limit: u32) ?ModuleStringSpan {
+        const src = self.source orelse return null;
+        if (pos_hint) |pos| {
+            if (scanStringAt(src, pos, limit)) |s| return s;
+        }
+        if (self.findKeywordInSource(search_from, limit, "from")) |from_pos| {
+            const q_pos = self.skipSourceTrivia(from_pos + 4, limit);
+            if (scanStringAt(src, q_pos, limit)) |s| return s;
+        }
+        const direct_pos = self.skipSourceTrivia(search_from, limit);
+        return scanStringAt(src, direct_pos, limit);
+    }
+
+    fn specifierImportedEnd(self: *const Printer, sp: hir_mod.ImportSpecifierPayload, spec_end: u32) u32 {
+        if (sp.imported == sp.local) return spec_end;
+        if (self.source) |src| {
+            if (scanStringAt(src, sp.imported_pos, spec_end)) |s| return s.end;
+        }
+        return @min(spec_end, sp.imported_pos + @as(u32, @intCast(self.interner.get(sp.imported).len)));
+    }
+
+    fn importNameUsedAtRuntime(self: *const Printer, name: []const u8) bool {
+        return !self.options.elide_unused_imports or self.runtime_value_uses.contains(name);
+    }
+
+    fn importBindingUsedAtRuntime(self: *const Printer, binding: NodeId) bool {
+        if (binding == hir_mod.none_node_id or self.hir.kindOf(binding) != .identifier) return false;
+        return self.importNameUsedAtRuntime(self.interner.get(hir_mod.identifierOf(self.hir, binding).name));
+    }
+
+    fn collectPatternValueUses(self: *Printer, node: NodeId) anyerror!void {
+        if (node == hir_mod.none_node_id) return;
+        switch (self.hir.kindOf(node)) {
+            .object_pattern, .array_pattern => {
+                for (hir_mod.patternElements(self.hir, node)) |elem| {
+                    if (self.hir.kindOf(elem) != .parameter) continue;
+                    const param = hir_mod.parameterOf(self.hir, elem);
+                    if (param.flags.is_computed_binding_key) {
+                        if (param.default_value != hir_mod.none_node_id) try self.collectRuntimeValueUses(param.default_value);
+                        continue;
+                    }
+                    if (param.flags.is_rename_binding_key) continue;
+                    try self.collectPatternValueUses(param.name);
+                    if (param.default_value != hir_mod.none_node_id) try self.collectRuntimeValueUses(param.default_value);
+                }
+            },
+            else => {},
+        }
+    }
+
+    fn collectRuntimeValueUses(self: *Printer, node: NodeId) anyerror!void {
+        if (node == hir_mod.none_node_id) return;
+        switch (self.hir.kindOf(node)) {
+            .source_file, .block_stmt => {
+                var prev_was_decorator = false;
+                for (hir_mod.blockStmts(self.hir, node)) |stmt| {
+                    const sk = self.hir.kindOf(stmt);
+                    if (sk == .decorator) {
+                        try self.collectRuntimeValueUses(stmt);
+                        prev_was_decorator = true;
+                        continue;
+                    }
+                    if (self.options.emit_decorator_metadata and self.options.experimental_decorators) {
+                        const maybe_class: ?NodeId = if (sk == .class_decl)
+                            stmt
+                        else if (sk == .export_decl) blk: {
+                            const ex = hir_mod.exportOf(self.hir, stmt);
+                            if (!ex.is_type_only and ex.decl != hir_mod.none_node_id and self.hir.kindOf(ex.decl) == .class_decl) {
+                                break :blk ex.decl;
+                            }
+                            break :blk null;
+                        } else null;
+                        if (maybe_class) |class_node| {
+                            try self.collectClassMetadataValueUses(class_node, prev_was_decorator);
+                        }
+                    }
+                    prev_was_decorator = false;
+                    try self.collectRuntimeValueUses(stmt);
+                }
+            },
+            .import_decl, .interface_decl, .type_alias_decl, .break_stmt, .continue_stmt => {},
+            .export_decl => {
+                const ex = hir_mod.exportOf(self.hir, node);
+                if (ex.is_type_only) return;
+                if (ex.decl != hir_mod.none_node_id) {
+                    try self.collectRuntimeValueUses(ex.decl);
+                    return;
+                }
+                if (!ex.is_namespace and self.interner.get(ex.module).len == 0) {
+                    for (hir_mod.exportNamed(self.hir, node)) |spec| {
+                        if (self.hir.kindOf(spec) != .import_specifier) continue;
+                        const sp = hir_mod.importSpecifierOf(self.hir, spec);
+                        if (self.isErasedExportSpecifier("", sp)) continue;
+                        try self.runtime_value_uses.put(self.gpa, self.interner.get(sp.imported), {});
+                    }
+                }
+            },
+            .var_decl, .let_decl, .const_decl => {
+                const v = hir_mod.varDeclOf(self.hir, node);
+                if (v.is_ambient) return;
+                try self.collectPatternValueUses(v.name);
+                if (v.init != hir_mod.none_node_id) try self.collectRuntimeValueUses(v.init);
+            },
+            .fn_decl, .fn_expr, .arrow_fn => {
+                const f = hir_mod.fnDeclOf(self.hir, node);
+                if (f.body == hir_mod.none_node_id) return;
+                if (f.flags.is_computed_name) try self.collectRuntimeValueUses(f.name);
+                for (hir_mod.fnParams(self.hir, node)) |p| {
+                    if (self.hir.kindOf(p) != .parameter) continue;
+                    const param = hir_mod.parameterOf(self.hir, p);
+                    for (hir_mod.parameterDecorators(self.hir, p)) |d| {
+                        try self.collectRuntimeValueUses(hir_mod.decoratorOf(self.hir, d).expression);
+                    }
+                    if (param.flags.is_computed_binding_key) {
+                        try self.collectRuntimeValueUses(param.default_value);
+                        continue;
+                    }
+                    if (param.flags.is_rename_binding_key) continue;
+                    try self.collectPatternValueUses(param.name);
+                    if (param.default_value != hir_mod.none_node_id) try self.collectRuntimeValueUses(param.default_value);
+                }
+                try self.collectRuntimeValueUses(f.body);
+            },
+            .class_decl, .class_expr => {
+                const c = hir_mod.classOf(self.hir, node);
+                if (c.extends != hir_mod.none_node_id) {
+                    if (self.hir.kindOf(c.extends) == .type_ref) {
+                        const qual = hir_mod.typeRefQualifier(self.hir, c.extends);
+                        if (qual.len > 0) {
+                            try self.collectRuntimeValueUses(qual[0]);
+                        } else {
+                            const r = hir_mod.typeRefOf(self.hir, c.extends);
+                            try self.runtime_value_uses.put(self.gpa, self.interner.get(r.name), {});
+                        }
+                    } else {
+                        try self.collectRuntimeValueUses(c.extends);
+                    }
+                }
+                for (hir_mod.classMembers(self.hir, node)) |m| {
+                    switch (self.hir.kindOf(m)) {
+                        .decorator => try self.collectRuntimeValueUses(hir_mod.decoratorOf(self.hir, m).expression),
+                        .fn_decl, .fn_expr, .arrow_fn, .block_stmt => try self.collectRuntimeValueUses(m),
+                        .object_property => {
+                            const op = hir_mod.objectPropertyOf(self.hir, m);
+                            if (op.is_computed) try self.collectRuntimeValueUses(op.key);
+                            if (op.value != hir_mod.none_node_id) try self.collectRuntimeValueUses(op.value);
+                        },
+                        else => {},
+                    }
+                }
+            },
+            .enum_decl => {
+                if (self.erasesEnum(node)) return;
+                for (hir_mod.enumMembers(self.hir, node)) |m| {
+                    if (self.hir.kindOf(m) != .object_property) continue;
+                    const op = hir_mod.objectPropertyOf(self.hir, m);
+                    if (op.is_computed) try self.collectRuntimeValueUses(op.key);
+                    if (op.value != hir_mod.none_node_id) try self.collectRuntimeValueUses(op.value);
+                }
+            },
+            .namespace_decl => {
+                if (self.erasesNamespace(node)) return;
+                for (hir_mod.namespaceBody(self.hir, node)) |s| try self.collectRuntimeValueUses(s);
+            },
+            .decorator => try self.collectRuntimeValueUses(hir_mod.decoratorOf(self.hir, node).expression),
+            .if_stmt => {
+                const p = hir_mod.ifOf(self.hir, node);
+                try self.collectRuntimeValueUses(p.cond);
+                try self.collectRuntimeValueUses(p.then_branch);
+                try self.collectRuntimeValueUses(p.else_branch);
+            },
+            .while_stmt => {
+                const p = hir_mod.whileOf(self.hir, node);
+                try self.collectRuntimeValueUses(p.cond);
+                try self.collectRuntimeValueUses(p.body);
+            },
+            .do_while_stmt => {
+                const p = hir_mod.doWhileOf(self.hir, node);
+                try self.collectRuntimeValueUses(p.body);
+                try self.collectRuntimeValueUses(p.cond);
+            },
+            .for_stmt => {
+                const p = hir_mod.forStmtOf(self.hir, node);
+                try self.collectRuntimeValueUses(p.init);
+                try self.collectRuntimeValueUses(p.cond);
+                try self.collectRuntimeValueUses(p.update);
+                try self.collectRuntimeValueUses(p.body);
+            },
+            .for_in_stmt, .for_of_stmt => {
+                const p = hir_mod.forInOf(self.hir, node);
+                switch (self.hir.kindOf(p.target)) {
+                    .var_decl, .let_decl, .const_decl => try self.collectRuntimeValueUses(p.target),
+                    .object_pattern, .array_pattern => try self.collectPatternValueUses(p.target),
+                    else => try self.collectRuntimeValueUses(p.target),
+                }
+                try self.collectRuntimeValueUses(p.source);
+                try self.collectRuntimeValueUses(p.body);
+            },
+            .return_stmt => try self.collectRuntimeValueUses(hir_mod.returnOf(self.hir, node).value),
+            .throw_stmt => try self.collectRuntimeValueUses(hir_mod.throwOf(self.hir, node).value),
+            .try_stmt => {
+                const p = hir_mod.tryOf(self.hir, node);
+                try self.collectRuntimeValueUses(p.block);
+                try self.collectPatternValueUses(p.catch_param);
+                try self.collectRuntimeValueUses(p.catch_block);
+                try self.collectRuntimeValueUses(p.finally_block);
+            },
+            .switch_stmt => {
+                const p = hir_mod.switchOf(self.hir, node);
+                try self.collectRuntimeValueUses(p.discriminant);
+                for (hir_mod.switchCases(self.hir, node)) |c| {
+                    try self.collectRuntimeValueUses(hir_mod.switchCaseOf(self.hir, c).value);
+                    for (hir_mod.switchCaseStmts(self.hir, c)) |s| try self.collectRuntimeValueUses(s);
+                }
+            },
+            .labeled_stmt => try self.collectRuntimeValueUses(hir_mod.labeledStmtOf(self.hir, node).body),
+            .identifier => try self.runtime_value_uses.put(self.gpa, self.interner.get(hir_mod.identifierOf(self.hir, node).name), {}),
+            .binary_op => {
+                const p = hir_mod.binopOf(self.hir, node);
+                try self.collectRuntimeValueUses(p.lhs);
+                try self.collectRuntimeValueUses(p.rhs);
+            },
+            .logical_op => {
+                const p = hir_mod.logicalOf(self.hir, node);
+                try self.collectRuntimeValueUses(p.lhs);
+                try self.collectRuntimeValueUses(p.rhs);
+            },
+            .unary_op => try self.collectRuntimeValueUses(hir_mod.unaryOf(self.hir, node).operand),
+            .conditional => {
+                const p = hir_mod.conditionalOf(self.hir, node);
+                try self.collectRuntimeValueUses(p.cond);
+                try self.collectRuntimeValueUses(p.then_branch);
+                try self.collectRuntimeValueUses(p.else_branch);
+            },
+            .assignment => {
+                const p = hir_mod.assignmentOf(self.hir, node);
+                try self.collectRuntimeValueUses(p.target);
+                try self.collectRuntimeValueUses(p.value);
+            },
+            .call_expr, .new_expr => {
+                const p = hir_mod.callOf(self.hir, node);
+                try self.collectRuntimeValueUses(p.callee);
+                for (hir_mod.callArgs(self.hir, node)) |arg| try self.collectRuntimeValueUses(arg);
+            },
+            .member_access => {
+                if (self.resolveConstEnumAccess(node) != null) return;
+                try self.collectRuntimeValueUses(hir_mod.memberOf(self.hir, node).object);
+            },
+            .element_access => {
+                if (self.resolveConstEnumAccess(node) != null) return;
+                const p = hir_mod.elementOf(self.hir, node);
+                try self.collectRuntimeValueUses(p.object);
+                try self.collectRuntimeValueUses(p.index);
+            },
+            .array_literal => {
+                for (hir_mod.arrayLiteralElements(self.hir, node)) |e| try self.collectRuntimeValueUses(e);
+            },
+            .object_literal => {
+                for (hir_mod.objectLiteralProps(self.hir, node)) |p| {
+                    if (self.hir.kindOf(p) == .object_property) {
+                        const op = hir_mod.objectPropertyOf(self.hir, p);
+                        if (op.is_shorthand) {
+                            try self.collectRuntimeValueUses(op.key);
+                        } else {
+                            if (op.is_computed) try self.collectRuntimeValueUses(op.key);
+                            if (op.value != hir_mod.none_node_id) try self.collectRuntimeValueUses(op.value);
+                        }
+                    } else {
+                        try self.collectRuntimeValueUses(p);
+                    }
+                }
+            },
+            .template_literal => {
+                for (hir_mod.templateLiteralExprs(self.hir, node)) |e| try self.collectRuntimeValueUses(e);
+            },
+            .spread => try self.collectRuntimeValueUses(hir_mod.spreadOf(self.hir, node).expression),
+            .as_expr, .satisfies_expr, .type_assertion, .non_null_expr => try self.collectRuntimeValueUses(hir_mod.asExpressionOf(self.hir, node).expr),
+            .await_expr => try self.collectRuntimeValueUses(hir_mod.awaitExprOf(self.hir, node).expr),
+            .yield_expr => try self.collectRuntimeValueUses(hir_mod.yieldExprOf(self.hir, node).expr),
+            .jsx_element, .jsx_self_closing => {
+                const el = hir_mod.jsxElementOf(self.hir, node);
+                if (self.hir.kindOf(el.tag) == .identifier) {
+                    const name = self.interner.get(hir_mod.identifierOf(self.hir, el.tag).name);
+                    if (name.len > 0 and !(name[0] >= 'a' and name[0] <= 'z')) {
+                        try self.runtime_value_uses.put(self.gpa, name, {});
+                    }
+                } else {
+                    try self.collectRuntimeValueUses(el.tag);
+                }
+                if (self.effective_jsx_runtime == .classic) {
+                    const dot = std.mem.indexOfScalar(u8, self.effective_jsx_factory, '.') orelse self.effective_jsx_factory.len;
+                    if (dot > 0) try self.runtime_value_uses.put(self.gpa, self.effective_jsx_factory[0..dot], {});
+                }
+                for (hir_mod.jsxAttrs(self.hir, node)) |a| {
+                    switch (self.hir.kindOf(a)) {
+                        .jsx_attribute => try self.collectRuntimeValueUses(hir_mod.jsxAttributeOf(self.hir, a).value),
+                        .jsx_spread_attribute => try self.collectRuntimeValueUses(hir_mod.jsxSpreadAttributeOf(self.hir, a).expression),
+                        else => {},
+                    }
+                }
+                for (hir_mod.jsxChildren(self.hir, node)) |c| try self.collectRuntimeValueUses(c);
+            },
+            .jsx_fragment => {
+                if (self.effective_jsx_runtime == .classic) {
+                    const dot_fac = std.mem.indexOfScalar(u8, self.effective_jsx_factory, '.') orelse self.effective_jsx_factory.len;
+                    if (dot_fac > 0) try self.runtime_value_uses.put(self.gpa, self.effective_jsx_factory[0..dot_fac], {});
+                    const dot = std.mem.indexOfScalar(u8, self.effective_jsx_fragment_factory, '.') orelse self.effective_jsx_fragment_factory.len;
+                    if (dot > 0) try self.runtime_value_uses.put(self.gpa, self.effective_jsx_fragment_factory[0..dot], {});
+                }
+                for (hir_mod.jsxFragmentChildren(self.hir, node)) |c| try self.collectRuntimeValueUses(c);
+            },
+            .jsx_expression => try self.collectRuntimeValueUses(hir_mod.jsxExpressionOf(self.hir, node).expression),
+            else => {},
+        }
+    }
+
     /// Public entry: emit a complete source-file as JavaScript.
     pub fn printSourceFile(self: *Printer, root: NodeId) !void {
         if (self.source) |src| {
             try self.out.ensureTotalCapacity(self.gpa, src.len);
         }
+        self.program_root = root;
         const stmts = hir_mod.blockStmts(self.hir, root);
-        // `importHelpers: true` — emit a tslib import for the runtime
-        // helpers we may reference (`__awaiter`, `__decorate`, etc.).
-        // v0 emits the full set unconditionally; the bundler's
-        // tree-shaker drops unreferenced names. The import lands
-        // before any user-level statement so the helpers are in
-        // scope for the lowered code below.
-        if (self.options.import_helpers) {
-            try self.write("import { __assign, __asyncDelegator, __asyncGenerator, __asyncValues, __await, __awaiter, __decorate, __esDecorate, __extends, __generator, __metadata, __param, __importDefault, __importStar, __rest, __runInitializers, __values } from \"tslib\";");
-            try self.write(self.options.newline);
+        // Reset per-file tslib helper tracking.
+        self.used_tslib_helpers = .empty;
+        self.use_cjs_tslib_helpers = false;
+        // Resolve effective per-file JSX runtime/factories/importSource from
+        // leading JSDoc pragmas before runtime-use collection and prelude emit.
+        self.effective_jsx_runtime = self.options.jsx_runtime;
+        self.effective_jsx_factory = self.options.jsx_factory;
+        self.effective_jsx_fragment_factory = self.options.jsx_fragment_factory;
+        self.effective_jsx_import_source = self.options.jsx_import_source;
+        if (self.source) |src| {
+            const pragmas = parseJsxPragmas(src);
+            self.effective_jsx_runtime = effectiveJsxRuntime(self.options.jsx_runtime, pragmas);
+            if (pragmas.jsx_factory) |fac| self.effective_jsx_factory = fac;
+            if (pragmas.jsx_fragment_factory) |frag| self.effective_jsx_fragment_factory = frag;
+            if (pragmas.jsx_import_source) |imp_src| self.effective_jsx_import_source = imp_src;
         }
+        {
+            var it = self.local_const_enums.valueIterator();
+            while (it.next()) |tbl| tbl.deinit(self.gpa);
+            self.local_const_enums.clearRetainingCapacity();
+        }
+        try collectConstEnums(self.gpa, self.hir, self.interner, root, &self.local_const_enums, self.options.external_const_enums, false);
+        self.local_interfaces.clearRetainingCapacity();
+        self.local_type_aliases.clearRetainingCapacity();
+        self.local_enum_kinds.clearRetainingCapacity();
+        self.local_type_only_imports.clearRetainingCapacity();
+        self.local_type_only_decls.clearRetainingCapacity();
+        self.local_value_decls.clearRetainingCapacity();
+        self.active_type_params.clearRetainingCapacity();
+        if (!self.options.verbatim_module_syntax) {
+            try self.collectLocalExportTypeInfo(root);
+        }
+        if (self.options.emit_decorator_metadata and self.options.experimental_decorators) {
+            try self.collectLocalMetadataSymbols(root);
+        }
+        self.runtime_value_uses.clearRetainingCapacity();
+        if (self.options.elide_unused_imports) {
+            try self.collectRuntimeValueUses(root);
+        }
+        var is_external_module = false;
+        var has_export_equals = false;
+        var has_es_module_syntax = false;
+        var needs_cjs_import_default = false;
+        var needs_cjs_import_star = false;
+        for (stmts) |s| {
+            const k = self.hir.kindOf(s);
+            if (k == .import_decl) {
+                is_external_module = true;
+                const imp = hir_mod.importOf(self.hir, s);
+                if (!imp.is_require_equals) {
+                    has_es_module_syntax = true;
+                    if (!imp.is_type_only and self.options.module_kind == .commonjs and self.options.es_module_interop) {
+                        if (imp.default_binding != hir_mod.none_node_id and self.importBindingUsedAtRuntime(imp.default_binding)) {
+                            needs_cjs_import_default = true;
+                        }
+                        if (imp.namespace_binding != hir_mod.none_node_id and self.importBindingUsedAtRuntime(imp.namespace_binding)) {
+                            needs_cjs_import_star = true;
+                        }
+                    }
+                }
+            } else if (k == .export_decl) {
+                is_external_module = true;
+                const ex = hir_mod.exportOf(self.hir, s);
+                if (ex.is_export_equals) {
+                    has_export_equals = true;
+                } else {
+                    has_es_module_syntax = true;
+                }
+            }
+        }
+        // `importHelpers: true` — emit minimal tslib imports only for helpers
+        // actually referenced during emission, and only for external modules
+        // (or forced modules); non-module scripts must not gain `import`/`require`.
+        const can_import_helpers = self.options.import_helpers and (is_external_module or self.options.force_module_emit);
+        self.use_cjs_tslib_helpers = can_import_helpers and self.options.module_kind == .commonjs;
+        var tslib_insert_pos: usize = self.out.items.len;
+        var tslib_insert_map_idx: usize = if (self.options.source_map) |sm| sm.mappings.items.len else 0;
         // §4.A.10 — auto-import the runtime helpers when the file
-        // uses any JSX *and* the runtime mode is automatic. The
-        // imports land before any user-level statement so they're
-        // visible to the lowered JSX expressions below.
-        const needs_auto_jsx_import = (self.options.jsx_runtime == .automatic or
-            self.options.jsx_runtime == .automatic_dev) and
-            anyJsxIn(self.hir, root);
-        if (needs_auto_jsx_import) {
-            const helpers: []const u8 = if (self.options.jsx_runtime == .automatic_dev)
-                "import { jsxDEV as _jsxDEV, Fragment as _Fragment } from \"react/jsx-dev-runtime\";"
-            else
-                "import { jsx as _jsx, jsxs as _jsxs, Fragment as _Fragment } from \"react/jsx-runtime\";";
-            try self.write(helpers);
-            try self.write(self.options.newline);
+        // uses any JSX *and* the effective runtime mode is automatic.
+        // For ESM, emit `import { ... }` before user statements; for CommonJS,
+        // emit `const ... = require(...)` after `"use strict"` and `__esModule`.
+        const jsx_usage = collectJsxRuntimeUsage(self.hir, self.interner, root, self.effective_jsx_runtime);
+        if (jsx_usage.any() and self.options.module_kind != .commonjs) {
+            try self.emitAutoJsxRuntimePrelude(jsx_usage, false);
         }
         // ECMA-262 Source Text Module InitializeEnvironment initializes import
         // bindings before module code, regardless of declaration position.
@@ -1204,6 +2726,8 @@ pub const Printer = struct {
             if (self.options.commonjs_eval_deps_binding) |eval_deps_binding| {
                 try self.emitHoistedCjsPrelude(stmts[first_statement..], eval_deps_binding);
             }
+            tslib_insert_pos = self.out.items.len;
+            tslib_insert_map_idx = if (self.options.source_map) |sm| sm.mappings.items.len else 0;
             for (stmts[first_statement..]) |stmt| {
                 if (self.hir.kindOf(stmt) != .import_decl) continue;
                 const imp = hir_mod.importOf(self.hir, stmt);
@@ -1212,6 +2736,54 @@ pub const Printer = struct {
                 try self.printStatement(stmt);
                 try self.write(self.options.newline);
             }
+        }
+        const is_esm_module = self.options.module_kind == .esm and (is_external_module or self.options.force_module_emit);
+        const emit_use_strict = self.options.always_strict and !is_esm_module and !initialize_host_imports and blk: {
+            if (stmts.len == 0) break :blk false;
+            if (self.hir.kindOf(stmts[0]) == .literal_string) {
+                const s = self.hir.spanOf(stmts[0]);
+                if (self.source) |src| {
+                    if (s.end <= src.len and s.start < s.end) {
+                        const raw = src[s.start..s.end];
+                        if (std.mem.eql(u8, raw, "\"use strict\"") or std.mem.eql(u8, raw, "'use strict'")) {
+                            break :blk false;
+                        }
+                    }
+                }
+            }
+            break :blk true;
+        };
+        if (emit_use_strict) {
+            try self.write("\"use strict\";");
+            try self.write(self.options.newline);
+        }
+        if (self.options.module_kind == .commonjs and !initialize_host_imports and self.options.commonjs_module_binding == null) {
+            if (self.options.es_module_interop and !self.options.no_emit_helpers and !can_import_helpers) {
+                if (needs_cjs_import_star) {
+                    try self.emitCjsImportStarHelpers();
+                }
+                if (needs_cjs_import_default) {
+                    try self.emitCjsImportDefaultHelper();
+                }
+            }
+            if (!has_export_equals and (has_es_module_syntax or self.options.force_module_emit)) {
+                try self.write("Object.defineProperty(exports, \"__esModule\", { value: true });");
+                try self.write(self.options.newline);
+            }
+        }
+        if (self.options.module_kind == .commonjs and !initialize_host_imports) {
+            tslib_insert_pos = self.out.items.len;
+            tslib_insert_map_idx = if (self.options.source_map) |sm| sm.mappings.items.len else 0;
+        }
+        if (jsx_usage.any() and self.options.module_kind == .commonjs) {
+            try self.emitAutoJsxRuntimePrelude(jsx_usage, true);
+        }
+        if (self.options.rewrite_relative_import_extensions and
+            !self.options.no_emit_helpers and
+            !can_import_helpers and
+            anyDynamicImportNeedsRewriteHelper(self.hir, self.interner, root))
+        {
+            try self.emitRewriteRelativeImportExtensionHelper();
         }
         // §4.A.31 — open the module-level temp-hoist scope after imports so a
         // downlevel transform in a top-level statement can allocate a `_a`
@@ -1229,54 +2801,109 @@ pub const Printer = struct {
             if (initialize_host_imports and self.hir.kindOf(stmt) == .import_decl and
                 !hir_mod.importOf(self.hir, stmt).is_require_equals) continue;
             // Decorator preamble: collect a run of decorator
-            // siblings preceding a class_decl. Emit the class
-            // first, then the __decorate(...) helper call.
+            // siblings preceding a class_decl (or `export [default] class`).
+            // Emit the class first, then the decorator call(s) and export.
             if (self.hir.kindOf(stmt) == .decorator) {
                 var j = i;
                 while (j < stmts.len and self.hir.kindOf(stmts[j]) == .decorator) j += 1;
-                if (j < stmts.len and self.hir.kindOf(stmts[j]) == .class_decl) {
-                    if (emitted_any) try self.write(self.options.newline);
-                    // JSDoc anchored on the run-leading decorator.
-                    try self.emitLeadingJsDoc(stmts[i]);
-                    // §4.A.9 v13 — Stage 3 (non-legacy) class decorator
-                    // runs route through the IIFE wrapper so the static
-                    // block at the top of the class body rebinds the
-                    // class identity to the post-decorator value before
-                    // any subsequent static-field / static-block in the
-                    // same body evaluates. Legacy `__decorate` keeps the
-                    // existing flat `class Foo {}; Foo = __decorate([..], Foo);` shape.
-                    if (!self.options.experimental_decorators) {
-                        try self.emitStage3IIFEClass(stmts[i..j], stmts[j]);
-                    } else {
-                        try self.printStatement(stmts[j]);
-                        try self.write(self.options.newline);
-                        try self.emitClassDecorateCall(stmts[i..j], stmts[j]);
+                if (j < stmts.len) {
+                    const target_kind = self.hir.kindOf(stmts[j]);
+                    const target_class: ?NodeId = if (target_kind == .class_decl)
+                        stmts[j]
+                    else if (target_kind == .export_decl) blk: {
+                        const ex = hir_mod.exportOf(self.hir, stmts[j]);
+                        if (ex.decl != hir_mod.none_node_id and self.hir.kindOf(ex.decl) == .class_decl) {
+                            break :blk ex.decl;
+                        }
+                        break :blk null;
+                    } else null;
+                    if (target_class) |class_node| {
+                        if (emitted_any) try self.write(self.options.newline);
+                        // JSDoc anchored on the run-leading decorator.
+                        try self.emitLeadingJsDoc(stmts[i]);
+                        if (!self.options.experimental_decorators) {
+                            try self.emitStage3IIFEClass(stmts[i..j], class_node);
+                        } else {
+                            try self.printStatement(class_node);
+                            try self.write(self.options.newline);
+                            try self.emitClassDecorateCall(stmts[i..j], class_node);
+                        }
+                        if (target_kind == .export_decl) {
+                            const ex = hir_mod.exportOf(self.hir, stmts[j]);
+                            const c = hir_mod.classOf(self.hir, class_node);
+                            if (c.name != hir_mod.none_node_id) {
+                                try self.write(self.options.newline);
+                                try self.emitExportForBoundName(c.name, ex.is_default);
+                            }
+                        }
+                        emitted_any = true;
+                        i = j;
+                        continue;
                     }
-                    emitted_any = true;
-                    i = j;
-                    continue;
+                }
+            }
+            // Legacy classes with no class-level decorator but with constructor
+            // parameter decorators still need `C = __decorate([__param(...), ...], C);`
+            // and deferred export so the binding can be reassigned.
+            if (self.options.experimental_decorators) {
+                const target_kind = self.hir.kindOf(stmt);
+                const target_class: ?NodeId = if (target_kind == .class_decl)
+                    stmt
+                else if (target_kind == .export_decl) blk: {
+                    const ex = hir_mod.exportOf(self.hir, stmt);
+                    if (!ex.is_type_only and ex.decl != hir_mod.none_node_id and self.hir.kindOf(ex.decl) == .class_decl) {
+                        break :blk ex.decl;
+                    }
+                    break :blk null;
+                } else null;
+                if (target_class) |class_node| {
+                    const c = hir_mod.classOf(self.hir, class_node);
+                    if (c.name != hir_mod.none_node_id and self.classHasConstructorParamDecorator(class_node)) {
+                        if (emitted_any) try self.write(self.options.newline);
+                        try self.emitLeadingJsDoc(stmt);
+                        try self.printStatement(class_node);
+                        try self.write(self.options.newline);
+                        const empty: []const NodeId = &[_]NodeId{};
+                        try self.emitClassDecorateCall(empty, class_node);
+                        if (target_kind == .export_decl) {
+                            const ex = hir_mod.exportOf(self.hir, stmt);
+                            try self.write(self.options.newline);
+                            try self.emitExportForBoundName(c.name, ex.is_default);
+                        }
+                        emitted_any = true;
+                        continue;
+                    }
                 }
             }
             // §4.A.9 v13b — member-only-decorated classes (no class-
             // level decorator preamble, but at least one member is
-            // preceded by `.decorator` siblings inside the body). Under
-            // Stage 3, these also route through the IIFE wrapper (with
-            // an empty class-decorators slice → no static block) so the
-            // per-class `_<Name>_metadata` / `_<Name>_instanceExtra` /
-            // `_<Name>_<field>_init` vars stay scoped to the IIFE.
-            // Anonymous class_decls (none_node_id name) fall through to
-            // the flat path — the IIFE needs a name for its outer let.
-            if (!self.options.experimental_decorators and
-                self.hir.kindOf(stmt) == .class_decl)
-            {
-                const c = hir_mod.classOf(self.hir, stmt);
-                if (c.name != hir_mod.none_node_id and self.classHasAnyMemberDecorator(stmt)) {
-                    if (emitted_any) try self.write(self.options.newline);
-                    try self.emitLeadingJsDoc(stmt);
-                    const empty: []const NodeId = &[_]NodeId{};
-                    try self.emitStage3IIFEClass(empty, stmt);
-                    emitted_any = true;
-                    continue;
+            // preceded by `.decorator` siblings inside the body).
+            if (!self.options.experimental_decorators) {
+                const target_kind = self.hir.kindOf(stmt);
+                const target_class: ?NodeId = if (target_kind == .class_decl)
+                    stmt
+                else if (target_kind == .export_decl) blk: {
+                    const ex = hir_mod.exportOf(self.hir, stmt);
+                    if (ex.decl != hir_mod.none_node_id and self.hir.kindOf(ex.decl) == .class_decl) {
+                        break :blk ex.decl;
+                    }
+                    break :blk null;
+                } else null;
+                if (target_class) |class_node| {
+                    const c = hir_mod.classOf(self.hir, class_node);
+                    if (c.name != hir_mod.none_node_id and self.classHasAnyMemberDecorator(class_node)) {
+                        if (emitted_any) try self.write(self.options.newline);
+                        try self.emitLeadingJsDoc(stmt);
+                        const empty: []const NodeId = &[_]NodeId{};
+                        try self.emitStage3IIFEClass(empty, class_node);
+                        if (target_kind == .export_decl) {
+                            const ex = hir_mod.exportOf(self.hir, stmt);
+                            try self.write(self.options.newline);
+                            try self.emitExportForBoundName(c.name, ex.is_default);
+                        }
+                        emitted_any = true;
+                        continue;
+                    }
                 }
             }
             // Speculatively emit the separator (+ JSDoc) then the statement; if
@@ -1287,6 +2914,7 @@ pub const Printer = struct {
             const save_len = self.out.items.len;
             const save_line = self.gen_line;
             const save_col = self.gen_col;
+            const save_map_len = if (self.options.source_map) |sm| sm.mappings.items.len else 0;
             if (emitted_any) try self.write(self.options.newline);
             try self.emitLeadingJsDoc(stmt);
             const before_stmt = self.out.items.len;
@@ -1297,10 +2925,20 @@ pub const Printer = struct {
                 self.out.items.len = save_len;
                 self.gen_line = save_line;
                 self.gen_col = save_col;
+                if (self.options.source_map) |sm| sm.mappings.items.len = save_map_len;
             }
         }
         // §4.A.31 — flush any module-level temps (`var _a, _b;`) after imports.
         try self.popTempScope(self.options.newline);
+        if (can_import_helpers and self.used_tslib_helpers.count() > 0) {
+            try self.spliceTslibPrelude(tslib_insert_pos, tslib_insert_map_idx);
+        } else if (!can_import_helpers and !self.options.no_emit_helpers) {
+            try self.spliceInlineDecoratorHelpers(tslib_insert_pos, tslib_insert_map_idx);
+        }
+        if (self.options.emit_empty_module_marker and self.options.module_kind == .esm and ((is_external_module and !emitted_any) or (self.options.force_module_emit and !is_external_module))) {
+            if (emitted_any) try self.write(self.options.newline);
+            try self.write("export {};");
+        }
         // Source-map fallback: if a SourceMap is attached but no
         // per-token mappings were recorded (e.g. caller didn't supply
         // source bytes via `setSource`), populate a basic line-level
@@ -1308,7 +2946,7 @@ pub const Printer = struct {
         // and decodes to a coherent line-by-line mapping. v0 emits
         // one segment per generated line at column 0.
         if (self.options.source_map) |sm| {
-            if (sm.mappings.items.len == 0) {
+            if (sm.mappings.items.len == 0 and self.source == null) {
                 const src_line_count: ?u32 = if (self.source) |src|
                     countLines(src)
                 else
@@ -1325,7 +2963,69 @@ pub const Printer = struct {
             try self.write(self.options.newline);
             try self.write("//# sourceMappingURL=");
             try self.write(url);
-            try self.write(self.options.newline);
+        }
+    }
+
+    fn emitExportForBoundName(self: *Printer, name_node: NodeId, is_default: bool) !void {
+        if (self.options.module_kind == .commonjs) {
+            const mod_ident = self.options.commonjs_module_binding orelse "module";
+            try self.write("Object.defineProperty(");
+            try self.write(mod_ident);
+            try self.write(".exports, \"");
+            if (is_default) {
+                try self.write("default");
+            } else {
+                try self.printExpression(name_node);
+            }
+            try self.write("\", { enumerable: true, configurable: true, get: function () { return ");
+            try self.printExpression(name_node);
+            try self.write("; } });");
+        } else if (is_default) {
+            try self.write("export default ");
+            try self.printExpression(name_node);
+            try self.writeSemi();
+        } else {
+            try self.write("export { ");
+            try self.printExpression(name_node);
+            try self.write(" };");
+        }
+    }
+
+    fn writeHelper(self: *Printer, helper: TslibHelper) !void {
+        self.used_tslib_helpers.insert(helper);
+        if (self.use_cjs_tslib_helpers) {
+            try self.write("tslib_1.");
+        }
+        try self.write(@tagName(helper));
+    }
+
+    fn spliceTslibPrelude(self: *Printer, insert_pos: usize, map_start_idx: usize) !void {
+        var prelude: std.ArrayListUnmanaged(u8) = .empty;
+        defer prelude.deinit(self.gpa);
+        if (self.use_cjs_tslib_helpers) {
+            const req_fn = self.options.commonjs_import_binding orelse "require";
+            try prelude.appendSlice(self.gpa, "const tslib_1 = ");
+            try prelude.appendSlice(self.gpa, req_fn);
+            try prelude.appendSlice(self.gpa, "(\"tslib\");");
+            try prelude.appendSlice(self.gpa, self.options.newline);
+        } else {
+            try prelude.appendSlice(self.gpa, "import { ");
+            var first = true;
+            var it = self.used_tslib_helpers.iterator();
+            while (it.next()) |helper| {
+                if (!first) try prelude.appendSlice(self.gpa, ", ");
+                first = false;
+                try prelude.appendSlice(self.gpa, @tagName(helper));
+            }
+            try prelude.appendSlice(self.gpa, " } from \"tslib\";");
+            try prelude.appendSlice(self.gpa, self.options.newline);
+        }
+        try self.out.insertSlice(self.gpa, insert_pos, prelude.items);
+        self.gen_line += 1;
+        if (self.options.source_map) |sm| {
+            for (sm.mappings.items[map_start_idx..]) |*m| {
+                m.gen_line += 1;
+            }
         }
     }
 
@@ -1342,16 +3042,122 @@ pub const Printer = struct {
     ///     A full Stage 3 lowering wraps the class in an IIFE with a
     ///     static initializer block; we emit the helper call alone
     ///     to keep the v1 transform local.
+    fn spliceInlineDecoratorHelpers(self: *Printer, insert_pos: usize, map_start_idx: usize) !void {
+        const need_dec = self.used_tslib_helpers.contains(.__decorate);
+        const need_meta = self.used_tslib_helpers.contains(.__metadata);
+        const need_param = self.used_tslib_helpers.contains(.__param);
+        if (!need_dec and !need_meta and !need_param) return;
+
+        var prelude: std.ArrayListUnmanaged(u8) = .empty;
+        defer prelude.deinit(self.gpa);
+        const nl = self.options.newline;
+        const ind = self.options.indent;
+        var added_lines: u32 = 0;
+
+        if (need_dec) {
+            try prelude.appendSlice(self.gpa, "var __decorate = (this && this.__decorate) || function (decorators, target, key, desc) {");
+            try prelude.appendSlice(self.gpa, nl);
+            try prelude.appendSlice(self.gpa, ind);
+            try prelude.appendSlice(self.gpa, "var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;");
+            try prelude.appendSlice(self.gpa, nl);
+            try prelude.appendSlice(self.gpa, ind);
+            try prelude.appendSlice(self.gpa, "if (typeof Reflect === \"object\" && typeof Reflect.decorate === \"function\") r = Reflect.decorate(decorators, target, key, desc);");
+            try prelude.appendSlice(self.gpa, nl);
+            try prelude.appendSlice(self.gpa, ind);
+            try prelude.appendSlice(self.gpa, "else for (var i = decorators.length - 1; i >= 0; i--) if (d = decorators[i]) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;");
+            try prelude.appendSlice(self.gpa, nl);
+            try prelude.appendSlice(self.gpa, ind);
+            try prelude.appendSlice(self.gpa, "return c > 3 && r && Object.defineProperty(target, key, r), r;");
+            try prelude.appendSlice(self.gpa, nl);
+            try prelude.appendSlice(self.gpa, "};");
+            try prelude.appendSlice(self.gpa, nl);
+            added_lines += 6;
+        }
+        if (need_meta) {
+            try prelude.appendSlice(self.gpa, "var __metadata = (this && this.__metadata) || function (k, v) {");
+            try prelude.appendSlice(self.gpa, nl);
+            try prelude.appendSlice(self.gpa, ind);
+            try prelude.appendSlice(self.gpa, "if (typeof Reflect === \"object\" && typeof Reflect.metadata === \"function\") return Reflect.metadata(k, v);");
+            try prelude.appendSlice(self.gpa, nl);
+            try prelude.appendSlice(self.gpa, "};");
+            try prelude.appendSlice(self.gpa, nl);
+            added_lines += 3;
+        }
+        if (need_param) {
+            try prelude.appendSlice(self.gpa, "var __param = (this && this.__param) || function (paramIndex, decorator) {");
+            try prelude.appendSlice(self.gpa, nl);
+            try prelude.appendSlice(self.gpa, ind);
+            try prelude.appendSlice(self.gpa, "return function (target, key) { decorator(target, key, paramIndex); }");
+            try prelude.appendSlice(self.gpa, nl);
+            try prelude.appendSlice(self.gpa, "};");
+            try prelude.appendSlice(self.gpa, nl);
+            added_lines += 3;
+        }
+
+        try self.out.insertSlice(self.gpa, insert_pos, prelude.items);
+        self.gen_line += added_lines;
+        if (self.options.source_map) |sm| {
+            for (sm.mappings.items[map_start_idx..]) |*m| {
+                m.gen_line += added_lines;
+            }
+        }
+    }
+
     fn emitClassDecorateCall(self: *Printer, decorators: []const NodeId, class_node: NodeId) anyerror!void {
         const c = hir_mod.classOf(self.hir, class_node);
         if (c.name == hir_mod.none_node_id) return;
         if (self.options.experimental_decorators) {
+            const saved_tp_len = self.active_type_params.items.len;
+            defer self.active_type_params.items.len = saved_tp_len;
+            try self.pushTypeParams(self.hir.childSlice(c.type_params_start, c.type_params_len));
+
             try self.printExpression(c.name);
-            try self.write(" = __decorate([");
-            for (decorators, 0..) |d, i| {
-                if (i > 0) try self.write(", ");
+            try self.write(" = ");
+            try self.writeHelper(.__decorate);
+            try self.write("([");
+            var item_count: usize = 0;
+            for (decorators) |d| {
+                if (item_count > 0) try self.write(", ");
                 const dp = hir_mod.decoratorOf(self.hir, d);
                 try self.printExpression(dp.expression);
+                item_count += 1;
+            }
+            const ctor_opt = self.findClassConstructor(class_node);
+            if (ctor_opt) |ctor| {
+                const params = hir_mod.fnParams(self.hir, ctor);
+                var param_idx: usize = 0;
+                for (params) |p| {
+                    if (self.hir.kindOf(p) != .parameter) continue;
+                    if (self.isThisParameter(p)) continue;
+                    const param_decs = hir_mod.parameterDecorators(self.hir, p);
+                    for (param_decs) |pd| {
+                        if (item_count > 0) try self.write(", ");
+                        try self.writeHelper(.__param);
+                        const wrap_idx_buf = try std.fmt.allocPrint(self.gpa, "({d}, ", .{param_idx});
+                        defer self.gpa.free(wrap_idx_buf);
+                        try self.write(wrap_idx_buf);
+                        const dp = hir_mod.decoratorOf(self.hir, pd);
+                        try self.printExpression(dp.expression);
+                        try self.write(")");
+                        item_count += 1;
+                    }
+                    param_idx += 1;
+                }
+                if (self.options.emit_decorator_metadata) {
+                    if (item_count > 0) try self.write(", ");
+                    try self.writeHelper(.__metadata);
+                    try self.write("(\"design:paramtypes\", [");
+                    var emitted: usize = 0;
+                    for (params) |p| {
+                        if (self.hir.kindOf(p) != .parameter) continue;
+                        if (self.isThisParameter(p)) continue;
+                        if (emitted > 0) try self.write(", ");
+                        const pp = hir_mod.parameterOf(self.hir, p);
+                        try self.writeDesignTypeFromAnno(pp.type_annotation);
+                        emitted += 1;
+                    }
+                    try self.write("])");
+                }
             }
             try self.write("], ");
             try self.printExpression(c.name);
@@ -1377,7 +3183,8 @@ pub const Printer = struct {
             try self.writeClassNameSuffix(c.name);
             try self.write("_extra = [];");
             try self.write(self.options.newline);
-            try self.write("__esDecorate(null, _");
+            try self.writeHelper(.__esDecorate);
+            try self.write("(null, _");
             try self.writeClassNameSuffix(c.name);
             try self.write("_d, [");
             for (decorators, 0..) |d, i| {
@@ -1398,7 +3205,8 @@ pub const Printer = struct {
             try self.writeClassNameSuffix(c.name);
             try self.write("_d.value;");
             try self.write(self.options.newline);
-            try self.write("__runInitializers(");
+            try self.writeHelper(.__runInitializers);
+            try self.write("(");
             try self.printExpression(c.name);
             try self.write(", _");
             try self.writeClassNameSuffix(c.name);
@@ -1450,14 +3258,21 @@ pub const Printer = struct {
         try self.printExpression(c.name);
         try self.write(" = (() => {");
         self.depth += 1;
-        // 2. Hoisted per-class metadata var. Must live in the IIFE
-        // scope so both the static block and any post-class member
-        // decorate chain reference the same identity.
+        // 2. Hoisted per-class metadata + rebind vars. Must live in the IIFE
+        // scope so the static block does not assign to the class body's
+        // immutable inner class-name binding (ECMA-262 TypeError).
         try self.write(self.options.newline);
         try self.indent();
         try self.write("var _");
         try self.writeClassNameSuffix(c.name);
         try self.write("_metadata = typeof Symbol === \"function\" && Symbol.metadata ? Object.create(null) : void 0;");
+        if (class_decorators.len > 0) {
+            try self.write(self.options.newline);
+            try self.indent();
+            try self.write("var _");
+            try self.writeClassNameSuffix(c.name);
+            try self.write("_rebound;");
+        }
         self.stage3_metadata_declared_for = c.name;
         // 3. Set IIFE flag, emit class (printClassDecl injects the
         // static block at the top of the body when this is set), clear.
@@ -1466,8 +3281,18 @@ pub const Printer = struct {
         try self.indent();
         try self.printStatement(class_node);
         self.stage3_iife_class_decorators = null;
-        // 4. IIFE return — the static block has already rebound the
-        // local `<Name>` to the post-decorator class.
+        // 4. Rebind outer class identifier after the class body closes, then return.
+        if (class_decorators.len > 0) {
+            try self.write(self.options.newline);
+            try self.indent();
+            try self.write("if (_");
+            try self.writeClassNameSuffix(c.name);
+            try self.write("_rebound !== void 0) ");
+            try self.printExpression(c.name);
+            try self.write(" = _");
+            try self.writeClassNameSuffix(c.name);
+            try self.write("_rebound;");
+        }
         try self.write(self.options.newline);
         try self.indent();
         try self.write("return ");
@@ -1528,7 +3353,8 @@ pub const Printer = struct {
             try self.write("_extra = [];");
             try self.write(self.options.newline);
             try self.indent();
-            try self.write("__esDecorate(null, _");
+            try self.writeHelper(.__esDecorate);
+            try self.write("(null, _");
             try self.writeClassNameSuffix(class_name);
             try self.write("_d, [");
             for (class_decorators, 0..) |d, i| {
@@ -1545,15 +3371,17 @@ pub const Printer = struct {
             try self.write("_extra);");
             try self.write(self.options.newline);
             try self.indent();
-            try self.printExpression(class_name);
-            try self.write(" = _");
+            try self.write("_");
+            try self.writeClassNameSuffix(class_name);
+            try self.write("_rebound = _");
             try self.writeClassNameSuffix(class_name);
             try self.write("_d.value;");
             try self.write(self.options.newline);
             try self.indent();
-            try self.write("__runInitializers(");
-            try self.printExpression(class_name);
-            try self.write(", _");
+            try self.writeHelper(.__runInitializers);
+            try self.write("(_");
+            try self.writeClassNameSuffix(class_name);
+            try self.write("_rebound, _");
             try self.writeClassNameSuffix(class_name);
             try self.write("_extra);");
         }
@@ -1638,7 +3466,9 @@ pub const Printer = struct {
     /// for each instance.
     fn emitStage3InstanceExtraTrailer(self: *Printer) anyerror!void {
         const cn = self.stage3_instance_extra_class orelse return;
-        try self.write(" __runInitializers(this, _");
+        try self.write(" ");
+        try self.writeHelper(.__runInitializers);
+        try self.write("(this, _");
         try self.writeClassNameSuffix(cn);
         try self.write("_instanceExtra);");
     }
@@ -1683,7 +3513,8 @@ pub const Printer = struct {
         if (!self.memberHasDecorators(class_node, member_id)) return false;
         const id = hir_mod.identifierOf(self.hir, op.key);
         const key_name = self.interner.get(id.name);
-        try self.write("__runInitializers(");
+        try self.writeHelper(.__runInitializers);
+        try self.write("(");
         if (host_is_this) {
             try self.write("this");
         } else {
@@ -1751,9 +3582,17 @@ pub const Printer = struct {
                 const ls = hir_mod.labeledStmtOf(self.hir, node);
                 try self.printRawIdentifier(ls.label);
                 try self.write(":");
-                try self.printClauseBody(ls.body);
+                if (self.options.preserve_tsc_formatting) {
+                    try self.write(" ");
+                    try self.mapAt(self.hir.spanOf(ls.body).start);
+                    try self.printNonIndentStatement(ls.body);
+                } else {
+                    try self.printClauseBody(ls.body);
+                }
             },
-            .enum_decl => try self.printEnum(node),
+            .enum_decl => {
+                if (!self.erasesEnum(node)) try self.printEnum(node);
+            },
             .namespace_decl => try self.printNamespace(node),
             .import_decl => try self.printImport(node),
             .export_decl => try self.printExport(node),
@@ -1767,6 +3606,7 @@ pub const Printer = struct {
                 try self.printExpression(node);
                 if (needs_parens) try self.write(")");
                 try self.writeSemi();
+                try self.mapAt(self.stmtEndAfterSemi(self.hir.spanOf(node).end));
             },
         }
     }
@@ -1816,46 +3656,97 @@ pub const Printer = struct {
     ///
     /// No-op when `options.remove_comments` is true, when source
     /// bytes are unattached, or when no leading JSDoc is present.
+    fn isLeadingTsCheckDirectiveComment(text: []const u8) bool {
+        if (!std.mem.startsWith(u8, text, "//")) return false;
+        const rest = std.mem.trim(u8, text[2..], " \t");
+        if (std.mem.startsWith(u8, rest, "@ts-check")) {
+            return rest.len == "@ts-check".len or rest["@ts-check".len] == ' ' or rest["@ts-check".len] == '\t';
+        }
+        if (std.mem.startsWith(u8, rest, "@ts-nocheck")) {
+            return rest.len == "@ts-nocheck".len or rest["@ts-nocheck".len] == ' ' or rest["@ts-nocheck".len] == '\t';
+        }
+        if (std.mem.startsWith(u8, text, "///")) {
+            const tri = std.mem.trimStart(u8, text[3..], " \t");
+            if (std.mem.startsWith(u8, tri, "<reference") and
+                (tri.len == "<reference".len or tri["<reference".len] == ' ' or tri["<reference".len] == '\t'))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     fn emitLeadingJsDoc(self: *Printer, node: NodeId) !void {
         if (self.options.remove_comments) return;
         const src = self.source orelse return;
         const span = self.hir.spanOf(node);
         const start: usize = @intCast(span.start);
         if (start == 0 or start > src.len) return;
-        // Walk backwards over horizontal + vertical whitespace.
+
+        var comments: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer comments.deinit(self.gpa);
+
         var i: usize = start;
         while (i > 0) {
-            const c = src[i - 1];
-            if (c == ' ' or c == '\t' or c == '\r' or c == '\n') {
-                i -= 1;
+            var crossed_newline = false;
+            while (i > 0) {
+                const c = src[i - 1];
+                if (c == '\n') {
+                    crossed_newline = true;
+                    i -= 1;
+                    continue;
+                }
+                if (c == ' ' or c == '\t' or c == '\r') {
+                    i -= 1;
+                    continue;
+                }
+                break;
+            }
+            if (i == 0) break;
+            if (i >= 2 and src[i - 1] == '/' and src[i - 2] == '*') {
+                const close_end = i;
+                if (close_end < 5) break;
+                var k: usize = close_end - 2;
+                var found_open: ?usize = null;
+                while (k >= 2) : (k -= 1) {
+                    // A prior terminator belongs to a different block comment.
+                    // Crossing it can replay already-emitted TypeScript as JS.
+                    if (src[k - 1] == '*' and src[k] == '/') break;
+                    if (src[k - 2] == '/' and src[k - 1] == '*' and src[k] == '*') {
+                        const open_start = k - 2;
+                        if (open_start + 3 <= close_end and close_end - open_start >= 5) {
+                            found_open = open_start;
+                        }
+                        break;
+                    }
+                    if (k == 2) break;
+                }
+                const open_start = found_open orelse break;
+                try comments.append(self.gpa, src[open_start..close_end]);
+                i = open_start;
                 continue;
+            }
+            if (crossed_newline) {
+                var line_start = i;
+                while (line_start > 0 and src[line_start - 1] != '\n') : (line_start -= 1) {}
+                var tok = line_start;
+                while (tok < i and (src[tok] == ' ' or src[tok] == '\t')) : (tok += 1) {}
+                const candidate = src[tok..i];
+                if (isLeadingTsCheckDirectiveComment(candidate)) {
+                    try comments.append(self.gpa, candidate);
+                    i = line_start;
+                    continue;
+                }
             }
             break;
         }
-        // Need a closing `*/` immediately before the whitespace run.
-        if (i < 2) return;
-        if (!(src[i - 1] == '/' and src[i - 2] == '*')) return;
-        const close_end = i; // exclusive end of `*/`
-        // Walk back to the opening `/**`. Search for the literal
-        // "/**" with the second `*` distinct from the closing `*/`'s.
-        if (close_end < 5) return; // need at least `/** */`
-        var k: usize = close_end - 2; // index of the `*` of `*/`
-        // k must be at least 2 so that src[k-2..k+1] is a valid range.
-        while (k >= 2) : (k -= 1) {
-            // A prior terminator belongs to a different block comment.
-            // Crossing it can replay already-emitted TypeScript as JS.
-            if (src[k - 1] == '*' and src[k] == '/') return;
-            if (src[k - 2] == '/' and src[k - 1] == '*' and src[k] == '*') {
-                const open_start = k - 2;
-                if (open_start + 3 > close_end) return;
-                const comment = src[open_start..close_end];
-                if (comment.len < 5) return;
-                try self.write(comment);
-                try self.write(self.options.newline);
-                try self.indent();
-                return;
-            }
-            if (k == 2) break;
+
+        var idx = comments.items.len;
+        while (idx > 0) {
+            idx -= 1;
+            try self.write(comments.items[idx]);
+            try self.write(self.options.newline);
+            try self.indent();
         }
     }
 
@@ -1875,13 +3766,21 @@ pub const Printer = struct {
                 return;
             }
         }
+        try self.mapAt(self.hir.spanOf(node).start);
         try self.write(kw);
         try self.write(" ");
-        if (v.name != hir_mod.none_node_id) try self.printBindingName(v.name);
+        if (v.name != hir_mod.none_node_id) {
+            try self.mapAt(self.hir.spanOf(v.name).start);
+            try self.printBindingName(v.name);
+            try self.mapAt(self.hir.spanOf(v.name).end);
+        }
         // Type annotation erases at runtime. The initializer is printed at
         // `.comma` so a top-level sequence wraps (`x = (a, b)`).
         if (v.init != hir_mod.none_node_id) {
             try self.write(" = ");
+            if (self.resolveConstEnumAccess(v.init) == null) {
+                try self.mapAt(self.hir.spanOf(v.init).start);
+            }
             if (self.options.sound_jit_typed_array_numeric and
                 self.isSoundNumericTypedArrayAnnotation(v.type_annotation) and
                 self.isPureNumericLiteralArray(v.init))
@@ -1896,8 +3795,10 @@ pub const Printer = struct {
             } else {
                 try self.printExpr(v.init, .comma);
             }
+            try self.mapAt(self.hir.spanOf(v.init).end);
         }
         try self.writeSemi();
+        try self.mapAt(self.hir.spanOf(node).end);
     }
 
     fn varDeclKeyword(self: *const Printer, kind: hir_mod.NodeKind) []const u8 {
@@ -1927,12 +3828,21 @@ pub const Printer = struct {
                 return;
             }
         }
+        try self.mapAt(self.hir.spanOf(node).start);
         try self.write(self.varDeclKeyword(kind));
         try self.write(" ");
-        if (v.name != hir_mod.none_node_id) try self.printBindingName(v.name);
+        if (v.name != hir_mod.none_node_id) {
+            try self.mapAt(self.hir.spanOf(v.name).start);
+            try self.printBindingName(v.name);
+            try self.mapAt(self.hir.spanOf(v.name).end);
+        }
         if (include_init and v.init != hir_mod.none_node_id) {
             try self.write(" = ");
+            if (self.resolveConstEnumAccess(v.init) == null) {
+                try self.mapAt(self.hir.spanOf(v.init).start);
+            }
             try self.printExpr(v.init, .comma);
+            try self.mapAt(self.hir.spanOf(v.init).end);
         }
     }
 
@@ -2023,7 +3933,12 @@ pub const Printer = struct {
             if (self.hir.kindOf(elem) != .parameter) continue;
             const param = hir_mod.parameterOf(self.hir, elem);
             if (param.flags.is_computed_binding_key) continue;
-            if (param.flags.is_rest) try self.write("...");
+            if (param.flags.is_rest) {
+                const elem_span = self.hir.spanOf(elem);
+                try self.mapAt(elem_span.start);
+                try self.write("...");
+                try self.mapAt(elem_span.start + 3);
+            }
             if (param.name != hir_mod.none_node_id) try self.printBindingName(param.name);
             if (param.default_value != hir_mod.none_node_id) {
                 try self.write(" = ");
@@ -2071,7 +3986,10 @@ pub const Printer = struct {
         // one-shot flag is consumed here so nested blocks don't inherit it.
         const fn_body_scope = self.next_block_is_fn_body;
         self.next_block_is_fn_body = false;
+        const open_span = self.hir.spanOf(node);
+        if (!fn_body_scope) try self.mapAt(open_span.start);
         try self.write("{");
+        if (!fn_body_scope and open_span.end > open_span.start) try self.mapAt(open_span.start + 1);
         const stmts = hir_mod.blockStmts(self.hir, node);
         if (stmts.len == 0) {
             try self.write("}");
@@ -2080,6 +3998,25 @@ pub const Printer = struct {
         const shadow_mark = self.shadow_stack.items.len;
         defer self.popShadowScope(shadow_mark);
         try self.collectDirectBlockBindings(stmts);
+        if (self.options.preserve_tsc_formatting and self.options.es_target != .es5 and stmts.len == 1) {
+            if (self.source) |src| {
+                const single_span = self.hir.spanOf(node);
+                const s_start = @min(@as(usize, single_span.start), src.len);
+                const s_end = @min(@as(usize, single_span.end), src.len);
+                const stmt_kind = self.hir.kindOf(stmts[0]);
+                const simple_inline = stmt_kind == .return_stmt or stmt_kind == .throw_stmt or stmt_kind == .break_stmt or stmt_kind == .continue_stmt;
+                if (simple_inline and s_end > s_start and std.mem.indexOfScalar(u8, src[s_start..s_end], '\n') == null) {
+                    try self.write(" ");
+                    try self.mapAt(self.hir.spanOf(stmts[0]).start);
+                    try self.printNonIndentStatement(stmts[0]);
+                    try self.write(" ");
+                    try self.mapAt(single_span.end - 1);
+                    try self.write("}");
+                    try self.mapAt(single_span.end);
+                    return;
+                }
+            }
+        }
         self.depth += 1;
         if (fn_body_scope) try self.pushTempScope();
         for (stmts) |stmt| {
@@ -2089,7 +4026,10 @@ pub const Printer = struct {
         if (fn_body_scope) try self.popTempScopeAtBlockTop();
         self.depth -= 1;
         try self.writeNewlineIndent();
+        const block_span = self.hir.spanOf(node);
+        if (block_span.end > block_span.start) try self.mapAt(block_span.end - 1);
         try self.write("}");
+        if (block_span.end > block_span.start) try self.mapAt(block_span.end);
     }
 
     /// Print a loop/label clause body, matching Bun's `printBody`: a block
@@ -2180,7 +4120,15 @@ pub const Printer = struct {
             }
         }
         if (has_else) {
-            try self.write("else");
+            const then_end = self.hir.spanOf(p.then_branch).end;
+            const else_start = self.hir.spanOf(p.else_branch).start;
+            if (self.findKeywordInSource(then_end, else_start, "else")) |ep| {
+                try self.mapAt(ep);
+                try self.write("else");
+                try self.mapAt(ep + 4);
+            } else {
+                try self.write("else");
+            }
             const els = p.else_branch;
             if (self.hir.kindOf(els) == .block_stmt) {
                 try self.write(" ");
@@ -2188,6 +4136,7 @@ pub const Printer = struct {
             } else if (self.hir.kindOf(els) == .if_stmt) {
                 // `else if …` — the recursive printIf supplies the keyword.
                 try self.write(" ");
+                try self.mapAt(self.hir.spanOf(els).start);
                 try self.printIf(els);
             } else {
                 try self.write(self.options.newline);
@@ -2240,14 +4189,22 @@ pub const Printer = struct {
             .fn_decl, .fn_expr => try self.printFnDecl(node),
             .class_decl, .class_expr => try self.printClassDecl(node),
             .interface_decl, .type_alias_decl, .decorator => return,
+            .enum_decl => {
+                if (!self.erasesEnum(node)) try self.printEnum(node);
+            },
+            .namespace_decl => try self.printNamespace(node),
             .labeled_stmt => {
                 const ls = hir_mod.labeledStmtOf(self.hir, node);
                 try self.printExpression(ls.label);
                 try self.write(":");
-                try self.printClauseBody(ls.body);
+                if (self.options.preserve_tsc_formatting) {
+                    try self.write(" ");
+                    try self.mapAt(self.hir.spanOf(ls.body).start);
+                    try self.printNonIndentStatement(ls.body);
+                } else {
+                    try self.printClauseBody(ls.body);
+                }
             },
-            .enum_decl => try self.printEnum(node),
-            .namespace_decl => try self.printNamespace(node),
             else => {
                 // The ExpressionStatement lookahead restriction also applies
                 // to single-statement clauses and labeled bodies (ECMA-262
@@ -2257,6 +4214,7 @@ pub const Printer = struct {
                 try self.printExpression(node);
                 if (needs_parens) try self.write(")");
                 try self.writeSemi();
+                try self.mapAt(self.stmtEndAfterSemi(self.hir.spanOf(node).end));
             },
         }
     }
@@ -2319,6 +4277,7 @@ pub const Printer = struct {
         try self.printExpression(p.cond);
         try self.write(")");
         try self.writeSemi();
+        try self.mapAt(self.stmtEndAfterSemi(self.hir.spanOf(node).end));
     }
 
     fn printFor(self: *Printer, node: NodeId) !void {
@@ -2462,7 +4421,9 @@ pub const Printer = struct {
         if (self.hir.kindOf(node) == .for_of_stmt and p.is_await and !self.options.es_target.supportsNativeAsyncGenerators()) {
             const await_kw: []const u8 = if (self.in_async_downlevel) "yield " else "await ";
             try self.write("var _aiter, _astep, e_1, _r;");
-            try self.write(" try { for (_aiter = __asyncValues(");
+            try self.write(" try { for (_aiter = ");
+            try self.writeHelper(.__asyncValues);
+            try self.write("(");
             try self.printExpression(p.source);
             try self.write("); _astep = ");
             try self.write(await_kw);
@@ -2594,7 +4555,9 @@ pub const Printer = struct {
         source: NodeId,
         body: NodeId,
     ) anyerror!void {
-        try self.write("var e_1, _a; try { for (var _b = __values(");
+        try self.write("var e_1, _a; try { for (var _b = ");
+        try self.writeHelper(.__values);
+        try self.write("(");
         try self.printExpression(source);
         try self.write("), _c = _b.next(); !_c.done; _c = _b.next()) { ");
         // §4.A destructuring v8 — pattern target at ES5 + iterator-
@@ -2639,6 +4602,7 @@ pub const Printer = struct {
             }
         }
         try self.writeSemi();
+        try self.mapAt(self.hir.spanOf(node).end);
     }
 
     fn printBreakOrContinue(self: *Printer, node: NodeId, kw: []const u8) !void {
@@ -2670,6 +4634,7 @@ pub const Printer = struct {
             try self.printRawIdentifier(lab.label);
         }
         try self.writeSemi();
+        try self.mapAt(self.stmtEndAfterSemi(self.hir.spanOf(node).end));
     }
 
     fn printThrow(self: *Printer, node: NodeId) !void {
@@ -2677,26 +4642,26 @@ pub const Printer = struct {
         const t = hir_mod.throwOf(self.hir, node);
         try self.printExpression(t.value);
         try self.writeSemi();
+        try self.mapAt(self.stmtEndAfterSemi(self.hir.spanOf(node).end));
     }
 
     fn printTry(self: *Printer, node: NodeId) !void {
         const p = hir_mod.tryOf(self.hir, node);
         try self.write("try ");
         try self.printStatementInline(p.block);
+        var prev_end = self.hir.spanOf(p.block).end;
         if (p.catch_block != hir_mod.none_node_id) {
-            try self.write(" catch");
+            try self.write(" ");
+            if (self.findKeywordInSource(prev_end, self.hir.spanOf(p.catch_block).start, "catch")) |cp| {
+                try self.mapAt(cp);
+            }
+            try self.write("catch");
             if (p.catch_param != hir_mod.none_node_id) {
                 const catch_shadow_mark = self.shadow_stack.items.len;
                 defer self.popShadowScope(catch_shadow_mark);
                 try self.collectPatternBindings(p.catch_param);
                 const pk = self.hir.kindOf(p.catch_param);
                 const is_pattern = pk == .object_pattern or pk == .array_pattern;
-                // §4.A destructuring v10 — catch param destructuring.
-                // At ES5 the native `catch ({ a }) { ... }` shape would
-                // fail; lower to `catch (_e) { var a = _e.a; ... }`.
-                // At ES2015+ render the pattern verbatim via
-                // `printBindingName` (which routes patterns through
-                // their respective printers).
                 if (is_pattern and self.options.es_target == .es5) {
                     try self.write(" (_e) ");
                     try self.write("{ ");
@@ -2714,7 +4679,9 @@ pub const Printer = struct {
                     try self.write(" }");
                 } else {
                     try self.write(" (");
+                    try self.mapAt(self.hir.spanOf(p.catch_param).start);
                     try self.printBindingName(p.catch_param);
+                    try self.mapAt(self.hir.spanOf(p.catch_param).end);
                     try self.write(") ");
                     try self.printStatementInline(p.catch_block);
                 }
@@ -2722,24 +4689,38 @@ pub const Printer = struct {
                 try self.write(" ");
                 try self.printStatementInline(p.catch_block);
             }
+            prev_end = self.hir.spanOf(p.catch_block).end;
         }
         if (p.finally_block != hir_mod.none_node_id) {
-            try self.write(" finally ");
+            try self.write(" ");
+            if (self.findKeywordInSource(prev_end, self.hir.spanOf(p.finally_block).start, "finally")) |fp| {
+                try self.mapAt(fp);
+                try self.write("finally");
+                try self.mapAt(fp + 7);
+            } else {
+                try self.write("finally");
+            }
+            try self.write(" ");
             try self.printStatementInline(p.finally_block);
         }
     }
 
     fn printSwitch(self: *Printer, node: NodeId) !void {
-        // Switch traps break only — continue inside a switch still
-        // targets the enclosing loop, so leave gen_continue_label
-        // alone here.
         const prev_break = self.gen_break_label;
         self.gen_break_label = null;
         defer self.gen_break_label = prev_break;
         const p = hir_mod.switchOf(self.hir, node);
+        const switch_span = self.hir.spanOf(node);
         try self.write("switch (");
         try self.printExpression(p.discriminant);
-        try self.write(") {");
+        try self.write(") ");
+        if (self.findCharInSource(self.hir.spanOf(p.discriminant).end, switch_span.end, '{')) |ob| {
+            try self.mapAt(ob);
+            try self.write("{");
+            try self.mapAt(ob + 1);
+        } else {
+            try self.write("{");
+        }
         const shadow_mark = self.shadow_stack.items.len;
         defer self.popShadowScope(shadow_mark);
         self.depth += 1;
@@ -2750,6 +4731,7 @@ pub const Printer = struct {
         for (cases) |c| {
             try self.write(self.options.newline);
             try self.indent();
+            try self.mapAt(self.hir.spanOf(c).start);
             const cp = hir_mod.switchCaseOf(self.hir, c);
             if (cp.value == hir_mod.none_node_id) {
                 try self.write("default:");
@@ -2768,7 +4750,9 @@ pub const Printer = struct {
         }
         self.depth -= 1;
         try self.writeNewlineIndent();
+        if (switch_span.end > switch_span.start) try self.mapAt(switch_span.end - 1);
         try self.write("}");
+        if (switch_span.end > switch_span.start) try self.mapAt(switch_span.end);
     }
 
     fn printFnDecl(self: *Printer, node: NodeId) anyerror!void {
@@ -2828,7 +4812,9 @@ pub const Printer = struct {
                     try self.write(" ");
                 }
                 if (async_downlevel) {
-                    try self.write("return __awaiter(this, void 0, void 0, function* () { ");
+                    try self.write("return ");
+                    try self.writeHelper(.__awaiter);
+                    try self.write("(this, void 0, void 0, function* () { ");
                     self.in_async_downlevel = true;
                 }
                 if (f.body != hir_mod.none_node_id) {
@@ -2857,7 +4843,15 @@ pub const Printer = struct {
             if (f.flags.is_async) try self.write("async ");
             try self.write("(");
             try self.printRuntimeParams(params);
-            try self.write(") => ");
+            try self.write(") ");
+            const arrow_pos = if (f.body != hir_mod.none_node_id)
+                self.findArrowBeforeBody(self.hir.spanOf(node).start, self.hir.spanOf(f.body).start)
+            else
+                null;
+            if (arrow_pos) |ap| try self.mapAt(ap);
+            try self.write("=>");
+            if (arrow_pos) |ap| try self.mapAt(ap + 2);
+            try self.write(" ");
             try self.collectHoistedBodyBindings(f.body);
             if (f.body != hir_mod.none_node_id) {
                 if (self.hir.kindOf(f.body) == .block_stmt) {
@@ -2924,17 +4918,33 @@ pub const Printer = struct {
             !self.options.es_target.supportsNativeGenerators() and
             !downlevel_generator;
         if (!f.flags.is_method and !f.flags.is_constructor) {
-            if (f.flags.is_async and !downlevel_async and !downlevel_async_gen) try self.write("async ");
+            const fn_span = self.hir.spanOf(node);
+            if (f.flags.is_async and !downlevel_async and !downlevel_async_gen) {
+                const ap = self.findModifierBefore(fn_span.start, "async") orelse
+                    self.findKeywordInSource(fn_span.start, fn_span.end, "async");
+                if (ap) |pos| {
+                    try self.mapAt(pos);
+                    try self.write("async");
+                    try self.mapAt(pos + 5);
+                    try self.write(" ");
+                } else {
+                    try self.write("async ");
+                }
+            }
             if (generator_native_at_es5) {
                 try self.write("/* TODO: ES5 generator state-machine doesn't yet handle nested control flow with yields — keeping native function*, will fail at runtime in ES5 */ ");
             }
             try self.write("function");
-            // Match Bun's js_printer: after the generator `*` there is always a
-            // space (`function* name`, and `function* ()` when anonymous), so
-            // the name (if any) must not add a second one.
             const native_gen = f.flags.is_generator and !downlevel_generator and !downlevel_async_gen;
             if (native_gen) {
-                try self.write("*");
+                const star_limit = if (f.name != hir_mod.none_node_id) self.hir.spanOf(f.name).start else fn_span.end;
+                if (self.findCharInSource(fn_span.start, star_limit, '*')) |sp| {
+                    try self.mapAt(sp);
+                    try self.write("*");
+                    try self.mapAt(sp + 1);
+                } else {
+                    try self.write("*");
+                }
                 try self.write(" ");
             }
             if (self.fn_name_override) |override_name| {
@@ -2947,7 +4957,19 @@ pub const Printer = struct {
         } else if (f.flags.is_constructor) {
             try self.write("constructor");
         } else if (f.flags.is_method) {
-            if (f.flags.is_static) try self.write("static ");
+            if (f.flags.is_static) {
+                const m_span = self.hir.spanOf(node);
+                const sp = self.findModifierBefore(m_span.start, "static") orelse
+                    self.findKeywordInSource(m_span.start, m_span.end, "static");
+                if (sp) |pos| {
+                    try self.mapAt(pos);
+                    try self.write("static");
+                    try self.mapAt(pos + 6);
+                    try self.write(" ");
+                } else {
+                    try self.write("static ");
+                }
+            }
             // `async` (unless downleveled) — accessors are never async. Match
             // Bun's js_printer: the generator `*` binds to the `async` keyword
             // (`async* name`), so emit `async` here without its trailing space
@@ -3037,7 +5059,9 @@ pub const Printer = struct {
             try self.writeDestructuringParamShims(params);
             try self.writeNewlineIndent();
         }
-        try self.write("return __awaiter(this, void 0, void 0, function* () ");
+        try self.write("return ");
+        try self.writeHelper(.__awaiter);
+        try self.write("(this, void 0, void 0, function* () ");
         const prev = self.in_async_downlevel;
         self.in_async_downlevel = true;
         defer self.in_async_downlevel = prev;
@@ -4034,7 +6058,9 @@ pub const Printer = struct {
             try self.writeDestructuringParamShims(params);
             try self.writeNewlineIndent();
         }
-        try self.write("return __generator(this, function (_a) {");
+        try self.write("return ");
+        try self.writeHelper(.__generator);
+        try self.write("(this, function (_a) {");
         self.depth += 1;
         try self.writeNewlineIndent();
         try self.write("switch (_a.label) {");
@@ -4531,7 +6557,9 @@ pub const Printer = struct {
                     try self.write(std.fmt.bufPrint(&nbuf, "{d}", .{finally_label}) catch unreachable);
                     try self.write(", ");
                     try self.write(std.fmt.bufPrint(&nbuf, "{d}", .{exit_label}) catch unreachable);
-                    try self.write("]); var _b = __values(");
+                    try self.write("]); var _b = ");
+                    try self.writeHelper(.__values);
+                    try self.write("(");
                     try self.printExpression(fop.source);
                     try self.write("), _c = _b.next();");
                 } else {
@@ -5721,10 +7749,14 @@ pub const Printer = struct {
             try self.writeDestructuringParamShims(params);
             try self.writeNewlineIndent();
         }
-        try self.write("return __asyncGenerator(this, arguments, function () {");
+        try self.write("return ");
+        try self.writeHelper(.__asyncGenerator);
+        try self.write("(this, arguments, function () {");
         self.depth += 1;
         try self.writeNewlineIndent();
-        try self.write("return __generator(this, function (_a) {");
+        try self.write("return ");
+        try self.writeHelper(.__generator);
+        try self.write("(this, function (_a) {");
         self.depth += 1;
         try self.writeNewlineIndent();
         try self.write("switch (_a.label) {");
@@ -5756,7 +7788,11 @@ pub const Printer = struct {
                     // After delegation, case +1 re-yields the produced
                     // value via `return [4, __await(_a.sent())];`; case +2
                     // resumes.
-                    try self.write(" return [5, __asyncDelegator(__asyncValues(");
+                    try self.write(" return [5, ");
+                    try self.writeHelper(.__asyncDelegator);
+                    try self.write("(");
+                    try self.writeHelper(.__asyncValues);
+                    try self.write("(");
                     if (yp.expr != hir_mod.none_node_id) try self.printExpression(yp.expr);
                     try self.write("))];");
                     state += 1;
@@ -5765,7 +7801,9 @@ pub const Printer = struct {
                         try self.writeNewlineIndent();
                         try self.write("case ");
                         try self.write(num);
-                        try self.write(": return [4, __await(_a.sent())];");
+                        try self.write(": return [4, ");
+                        try self.writeHelper(.__await);
+                        try self.write("(_a.sent())];");
                     }
                     state += 1;
                     {
@@ -5777,7 +7815,9 @@ pub const Printer = struct {
                     }
                     continue;
                 }
-                try self.write(" return [4, __await(");
+                try self.write(" return [4, ");
+                try self.writeHelper(.__await);
+                try self.write("(");
                 if (yp.expr != hir_mod.none_node_id) {
                     // `yield await E` — unwrap the user's redundant await
                     // so we emit `__await(E)` rather than `__await(await E)`
@@ -5817,7 +7857,9 @@ pub const Printer = struct {
             } else if (k == .await_expr) {
                 // Top-level `await E;` — single resumption (no emit).
                 const ap = hir_mod.awaitExprOf(self.hir, stmt);
-                try self.write(" return [4, __await(");
+                try self.write(" return [4, ");
+                try self.writeHelper(.__await);
+                try self.write("(");
                 if (ap.expr != hir_mod.none_node_id) try self.printExpression(ap.expr);
                 try self.write(")];");
                 state += 1;
@@ -5831,7 +7873,9 @@ pub const Printer = struct {
                 if (v.init != hir_mod.none_node_id and self.hir.kindOf(v.init) == .await_expr) {
                     // `let x = await E;` — yield + bind.
                     const ap = hir_mod.awaitExprOf(self.hir, v.init);
-                    try self.write(" return [4, __await(");
+                    try self.write(" return [4, ");
+                    try self.writeHelper(.__await);
+                    try self.write("(");
                     if (ap.expr != hir_mod.none_node_id) try self.printExpression(ap.expr);
                     try self.write(")];");
                     state += 1;
@@ -5846,7 +7890,9 @@ pub const Printer = struct {
                     // `let x = yield E;` — double-yield + bind to second _a.sent()
                     // (consumer-provided value).
                     const yp = hir_mod.yieldExprOf(self.hir, v.init);
-                    try self.write(" return [4, __await(");
+                    try self.write(" return [4, ");
+                    try self.writeHelper(.__await);
+                    try self.write("(");
                     if (yp.expr != hir_mod.none_node_id) {
                         try self.printExpression(yp.expr);
                     } else {
@@ -5884,7 +7930,9 @@ pub const Printer = struct {
                 const a = hir_mod.assignmentOf(self.hir, stmt);
                 if (a.op == null and self.hir.kindOf(a.value) == .await_expr) {
                     const ap = hir_mod.awaitExprOf(self.hir, a.value);
-                    try self.write(" return [4, __await(");
+                    try self.write(" return [4, ");
+                    try self.writeHelper(.__await);
+                    try self.write("(");
                     if (ap.expr != hir_mod.none_node_id) try self.printExpression(ap.expr);
                     try self.write(")];");
                     state += 1;
@@ -5898,7 +7946,9 @@ pub const Printer = struct {
                 } else if (a.op == null and self.hir.kindOf(a.value) == .yield_expr) {
                     // `x = yield E;` — double-yield, bind second sent to target.
                     const yp = hir_mod.yieldExprOf(self.hir, a.value);
-                    try self.write(" return [4, __await(");
+                    try self.write(" return [4, ");
+                    try self.writeHelper(.__await);
+                    try self.write("(");
                     if (yp.expr != hir_mod.none_node_id) {
                         try self.printExpression(yp.expr);
                     } else {
@@ -5959,7 +8009,9 @@ pub const Printer = struct {
                     await_count == 1 and args.len >= 1 and self.hir.kindOf(args[0]) == .await_expr;
                 if (simple_single_await) {
                     const ap = hir_mod.awaitExprOf(self.hir, args[0]);
-                    try self.write(" return [4, __await(");
+                    try self.write(" return [4, ");
+                    try self.writeHelper(.__await);
+                    try self.write("(");
                     if (ap.expr != hir_mod.none_node_id) try self.printExpression(ap.expr);
                     try self.write(")];");
                     state += 1;
@@ -5982,7 +8034,9 @@ pub const Printer = struct {
                     for (args, 0..) |a, idx| {
                         if (self.hir.kindOf(a) != .await_expr) continue;
                         const ap = hir_mod.awaitExprOf(self.hir, a);
-                        try self.write(" return [4, __await(");
+                        try self.write(" return [4, ");
+                        try self.writeHelper(.__await);
+                        try self.write("(");
                         if (ap.expr != hir_mod.none_node_id) try self.printExpression(ap.expr);
                         try self.write(")];");
                         state += 1;
@@ -6098,7 +8152,9 @@ pub const Printer = struct {
                 const source_is_await = self.hir.kindOf(fop.source) == .await_expr;
                 if (source_is_await) {
                     const ap = hir_mod.awaitExprOf(self.hir, fop.source);
-                    try self.write(" return [4, __await(");
+                    try self.write(" return [4, ");
+                    try self.writeHelper(.__await);
+                    try self.write("(");
                     try self.printExpression(ap.expr);
                     try self.write(")];");
                     state += 1;
@@ -6134,7 +8190,9 @@ pub const Printer = struct {
                     try self.write(std.fmt.bufPrint(&nbuf, "{d}", .{end_label}) catch unreachable);
                     try self.write("]);");
                 }
-                try self.write(" var _aiter = __asyncValues(");
+                try self.write(" var _aiter = ");
+                try self.writeHelper(.__asyncValues);
+                try self.write("(");
                 if (source_is_await) {
                     try self.write("_src");
                 } else {
@@ -6148,7 +8206,9 @@ pub const Printer = struct {
                     try self.writeNewlineIndent();
                     try self.write("case ");
                     try self.write(num_h);
-                    try self.write(": return [4, __await(_aiter.next())];");
+                    try self.write(": return [4, ");
+                    try self.writeHelper(.__await);
+                    try self.write("(_aiter.next())];");
                 }
                 // Open bind+check case. Writes the header for the body
                 // walk; the walk itself emits stmts inline then closes
@@ -6200,11 +8260,17 @@ pub const Printer = struct {
                         const yp_n = hir_mod.yieldExprOf(self.hir, s);
                         const is_delegating = yp_n.type_node != hir_mod.none_node_id;
                         if (is_delegating) {
-                            try self.write(" return [5, __asyncDelegator(__asyncValues(");
+                            try self.write(" return [5, ");
+                            try self.writeHelper(.__asyncDelegator);
+                            try self.write("(");
+                            try self.writeHelper(.__asyncValues);
+                            try self.write("(");
                             try self.printExpression(yp_n.expr);
                             try self.write("))];");
                         } else {
-                            try self.write(" return [4, __await(");
+                            try self.write(" return [4, ");
+                            try self.writeHelper(.__await);
+                            try self.write("(");
                             if (yp_n.expr != hir_mod.none_node_id) {
                                 try self.printExpression(yp_n.expr);
                             } else {
@@ -6220,7 +8286,9 @@ pub const Printer = struct {
                             try self.write("case ");
                             try self.write(num_r1);
                             if (is_delegating) {
-                                try self.write(": return [4, __await(_a.sent())];");
+                                try self.write(": return [4, ");
+                                try self.writeHelper(.__await);
+                                try self.write("(_a.sent())];");
                             } else {
                                 try self.write(": _a.sent(); return [4];");
                             }
@@ -6286,7 +8354,9 @@ pub const Printer = struct {
                     try self.write(num_f);
                     try self.write(": if (!(_aresult && !_aresult.done && _aiter.return)) return [3, ");
                     try self.write(num_fe);
-                    try self.write("]; return [4, __await(_aiter.return.call(_aiter))];");
+                    try self.write("]; return [4, ");
+                    try self.writeHelper(.__await);
+                    try self.write("(_aiter.return.call(_aiter))];");
                 }
                 // Open cleanup-resume case.
                 state += 1;
@@ -6391,6 +8461,8 @@ pub const Printer = struct {
 
     fn printParameter(self: *Printer, node: NodeId) !void {
         const p = hir_mod.parameterOf(self.hir, node);
+        const span = self.hir.spanOf(node);
+        if (self.options.es_target != .es5) try self.mapAt(span.start);
         if (p.flags.is_rest) try self.write("...");
         if (p.name != hir_mod.none_node_id) {
             // §4.A — `printBindingName` routes identifier vs
@@ -6406,11 +8478,13 @@ pub const Printer = struct {
         // the native default emit here so the parameter list stays
         // ES5-clean; the shim is injected by `printFnBodyWithDefaults`.
         if (p.default_value != hir_mod.none_node_id and self.options.es_target != .es5) {
+            if (p.name != hir_mod.none_node_id) try self.mapAt(self.hir.spanOf(p.name).end);
             try self.write(" = ");
             // ECMA-262 Initializer consumes AssignmentExpression. A comma
             // expression must stay parenthesized inside the parameter list.
             try self.printExpr(p.default_value, .comma);
         }
+        if (self.options.es_target != .es5) try self.mapAt(span.end);
     }
 
     /// True if any parameter in `params` carries a `default_value`
@@ -6540,7 +8614,9 @@ pub const Printer = struct {
                         try self.write(slice_str);
                     } else {
                         try self.write(name_str);
-                        try self.write(" = __rest(");
+                        try self.write(" = ");
+                        try self.writeHelper(.__rest);
+                        try self.write("(");
                         try self.write(source_ident);
                         try self.write(", [");
                         var pkey_emitted: usize = 0;
@@ -6725,23 +8801,98 @@ pub const Printer = struct {
         return false;
     }
 
-    /// Emit `this.x = x;` for each constructor parameter property, the way
-    /// tsc lowers `constructor(public x) {}`. Pattern/`this` params can't be
-    /// parameter properties, so the name is always a plain identifier.
+    fn effectiveUseDefineForClassFields(self: *const Printer) bool {
+        if (self.options.use_define_for_class_fields_explicit) return self.options.use_define_for_class_fields;
+        return self.options.use_define_for_class_fields and self.options.es_target.supportsNativeClassFields();
+    }
+
+    fn writeDefinePropertyKey(self: *Printer, key: NodeId, is_computed: bool) anyerror!void {
+        if (is_computed) {
+            try self.printExpression(key);
+            return;
+        }
+        switch (self.hir.kindOf(key)) {
+            .identifier => {
+                const name = self.interner.get(hir_mod.identifierOf(self.hir, key).name);
+                try self.write("\"");
+                try self.writeEscapedJsDoubleQuoted(name);
+                try self.write("\"");
+            },
+            else => try self.printExpression(key),
+        }
+    }
+
+    fn writeMemberTargetAccess(self: *Printer, target_prefix: []const u8, key: NodeId, is_computed: bool) anyerror!void {
+        try self.write(target_prefix);
+        if (is_computed) {
+            try self.write("[");
+            try self.printExpression(key);
+            try self.write("]");
+            return;
+        }
+        if (self.hir.kindOf(key) == .identifier) {
+            try self.write(".");
+            try self.printExpression(key);
+        } else {
+            try self.write("[");
+            try self.printExpression(key);
+            try self.write("]");
+        }
+    }
+
+    /// Emit `this.x = x;` (or `Object.defineProperty(this, "x", ...)` when
+    /// downleveling explicit `useDefineForClassFields: true` below ES2022)
+    /// for each constructor parameter property.
     fn emitParameterPropertyAssignments(self: *Printer, params: []const NodeId) !void {
+        const downlevel_define = !self.options.es_target.supportsNativeClassFields() and self.effectiveUseDefineForClassFields();
         for (params) |p| {
             if (self.hir.kindOf(p) != .parameter) continue;
             const pp = hir_mod.parameterOf(self.hir, p);
             if (!pp.flags.is_parameter_property) continue;
             if (pp.name == hir_mod.none_node_id or self.hir.kindOf(pp.name) != .identifier) continue;
             const name = self.interner.get(hir_mod.identifierOf(self.hir, pp.name).name);
+            const name_span = self.hir.spanOf(pp.name);
             try self.write(self.options.newline);
             try self.indent();
-            try self.write("this.");
-            try self.write(name);
-            try self.write(" = ");
-            try self.write(name);
-            try self.writeSemi();
+            try self.mapAt(name_span.start);
+            if (downlevel_define) {
+                try self.write("Object.defineProperty(this, \"");
+                try self.writeEscapedJsDoubleQuoted(name);
+                try self.write("\", { enumerable: true, configurable: true, writable: true, value: ");
+                try self.write(name);
+                try self.write(" });");
+            } else {
+                try self.write("this.");
+                try self.write(name);
+                try self.write(" = ");
+                try self.mapAt(name_span.start);
+                try self.write(name);
+                try self.mapAt(name_span.end);
+                try self.writeSemi();
+            }
+        }
+    }
+
+    fn emitParameterPropertyAssignmentsInline(self: *Printer, params: []const NodeId, downlevel_define: bool) !void {
+        for (params) |p| {
+            if (self.hir.kindOf(p) != .parameter) continue;
+            const pp = hir_mod.parameterOf(self.hir, p);
+            if (!pp.flags.is_parameter_property) continue;
+            if (pp.name == hir_mod.none_node_id or self.hir.kindOf(pp.name) != .identifier) continue;
+            const name = self.interner.get(hir_mod.identifierOf(self.hir, pp.name).name);
+            if (downlevel_define) {
+                try self.write("Object.defineProperty(this, \"");
+                try self.writeEscapedJsDoubleQuoted(name);
+                try self.write("\", { enumerable: true, configurable: true, writable: true, value: ");
+                try self.write(name);
+                try self.write(" }); ");
+            } else {
+                try self.write("this.");
+                try self.write(name);
+                try self.write(" = ");
+                try self.write(name);
+                try self.write("; ");
+            }
         }
     }
 
@@ -6773,7 +8924,15 @@ pub const Printer = struct {
         }
         self.depth -= 1;
         try self.writeNewlineIndent();
+        if (body != hir_mod.none_node_id) {
+            const bs = self.hir.spanOf(body);
+            if (bs.end > bs.start) try self.mapAt(bs.end - 1);
+        }
         try self.write("}");
+        if (body != hir_mod.none_node_id) {
+            const bs = self.hir.spanOf(body);
+            if (bs.end > bs.start) try self.mapAt(bs.end);
+        }
     }
 
     /// True if `param` is an explicit `this: T` first-parameter
@@ -6937,24 +9096,27 @@ pub const Printer = struct {
             }
         }
         const np_instance_brand = downlevel_private and self.classHasInstancePrivateFn(node);
-        // §4.A.9 — public class fields are an ES2022 feature. At
-        // earlier ES2015–ES2021 targets we hoist `x = <init>;` into
-        // the (synthesized if absent) constructor as `this.x = <init>;`,
-        // matching tsc's downlevel shape. We also force the same lowering
-        // when `useDefineForClassFields: false` so emitted JS uses the
-        // legacy assignment semantics rather than ES2022 [[Define]].
         const sound_preinit_fields = self.options.sound_jit_preinit_class_fields and
             self.classHasAnyPublicInstanceField(node);
+        const native_fields = self.options.es_target.supportsNativeClassFields();
+        const use_define = self.effectiveUseDefineForClassFields();
+        const downlevel_assign_fields = !use_define;
+        const downlevel_define_fields = !native_fields and use_define;
+        const downlevel_public_fields = sound_preinit_fields or downlevel_assign_fields or downlevel_define_fields;
         const downlevel_fields = sound_preinit_fields or
-            ((!self.options.es_target.supportsNativeClassFields() or
-                !self.options.use_define_for_class_fields) and
-                (self.classHasPublicFieldInit(node) or self.classHasPrivateFieldInit(node)));
+            (downlevel_assign_fields and self.classHasPublicFieldInit(node)) or
+            (downlevel_define_fields and self.classHasPublicFieldAny(node)) or
+            (downlevel_private and self.classHasPrivateFieldInit(node));
         try self.write("class");
         if (c.name != hir_mod.none_node_id) {
             try self.write(" ");
             try self.printRawIdentifier(c.name);
         }
         if (c.extends != hir_mod.none_node_id) {
+            const search_start = if (c.name != hir_mod.none_node_id) self.hir.spanOf(c.name).end else self.hir.spanOf(node).start + 5;
+            if (self.findKeywordInSource(search_start, self.hir.spanOf(c.extends).start, "extends")) |ext_pos| {
+                try self.mapAt(ext_pos);
+            }
             try self.write(" extends ");
             try self.printHeritageExpression(c.extends);
         }
@@ -7000,6 +9162,7 @@ pub const Printer = struct {
             try self.write(self.options.newline);
             try self.indent();
             try self.write("}");
+            try self.mapAt(self.hir.spanOf(node).end);
             return;
         }
         // Track lexical class so `printMember` can rewrite `this.#x`
@@ -7008,6 +9171,30 @@ pub const Printer = struct {
         if (downlevel_private) self.current_class_name = hir_mod.identifierOf(self.hir, c.name).name;
         defer self.current_class_name = prev_class;
         self.depth += 1;
+        // Under native ES2022+ `useDefineForClassFields: true`, constructor
+        // parameter properties emit bare field declarations at the top of the
+        // class body so `[[DefineOwnProperty]]` shadows base-class setters
+        // before the constructor assigns `this.p = p;`.
+        if (native_fields and use_define) {
+            for (members) |m| {
+                const mk = self.hir.kindOf(m);
+                if (mk != .fn_decl and mk != .fn_expr) continue;
+                const mfd = hir_mod.fnDeclOf(self.hir, m);
+                if (!mfd.flags.is_constructor or mfd.body == hir_mod.none_node_id) continue;
+                for (hir_mod.fnParams(self.hir, m)) |p| {
+                    if (self.hir.kindOf(p) != .parameter) continue;
+                    const pp = hir_mod.parameterOf(self.hir, p);
+                    if (!pp.flags.is_parameter_property) continue;
+                    if (pp.name == hir_mod.none_node_id or self.hir.kindOf(pp.name) != .identifier) continue;
+                    const pname = self.interner.get(hir_mod.identifierOf(self.hir, pp.name).name);
+                    try self.write(self.options.newline);
+                    try self.indent();
+                    try self.write(pname);
+                    try self.writeSemi();
+                }
+                break;
+            }
+        }
         // Locate an explicit constructor (if any). We need it for
         // downlevel field hoisting (§4.A.9) and Stage 3 instance-extras
         // ctor trailer (§4.A.9 v7). If neither concern applies we still
@@ -7019,7 +9206,7 @@ pub const Printer = struct {
                 const k = self.hir.kindOf(m);
                 if (k != .fn_decl and k != .fn_expr) continue;
                 const fd = hir_mod.fnDeclOf(self.hir, m);
-                if (fd.flags.is_constructor) {
+                if (fd.flags.is_constructor and fd.body != hir_mod.none_node_id) {
                     ctor_idx = idx;
                     break;
                 }
@@ -7027,7 +9214,7 @@ pub const Printer = struct {
             if (ctor_idx == null) {
                 try self.write(self.options.newline);
                 try self.indent();
-                try self.printSynthesizedCtor(node);
+                try self.printSynthesizedCtor(node, downlevel_define_fields);
             }
         }
         var i: usize = 0;
@@ -7059,18 +9246,36 @@ pub const Printer = struct {
                 const pfd = hir_mod.fnDeclOf(self.hir, m);
                 if (!pfd.flags.is_constructor and self.privateFieldName(pfd.name) != null) continue;
             }
-            // Public field with an initializer at sub-ES2022 — has
-            // already been hoisted into the (real or synthesized) ctor.
-            // Auto-accessors (`is_accessor`) bypass this skip: their
-            // class-body lowering emits a storage slot + paired get/set
-            // that mustn't be hoisted away.
-            if (downlevel_fields and self.hir.kindOf(m) == .object_property) {
+            // Public non-private, non-accessor, non-method class fields when
+            // lowering (`useDefineForClassFields: false` or sub-ES2022 target):
+            // - Instance fields are either hoisted into the ctor or omitted (if uninitialized under `false`).
+            // - Static fields under `false` omit uninitialized ones and lower initialized ones to
+            //   `static { this.x = ...; }` (ES2022+) or post-class assignments (< ES2022).
+            // - Static fields under sub-ES2022 `true` emit post-class `Object.defineProperty(...)`.
+            if (downlevel_public_fields and self.hir.kindOf(m) == .object_property) {
                 const op = hir_mod.objectPropertyOf(self.hir, m);
-                if ((op.value != hir_mod.none_node_id or (sound_preinit_fields and !op.is_static)) and
-                    self.privateFieldName(op.key) == null and
-                    !op.is_accessor)
-                {
-                    continue;
+                if (self.privateFieldName(op.key) == null and !op.is_accessor and !op.is_method) {
+                    if (!op.is_static) {
+                        continue;
+                    }
+                    if (downlevel_assign_fields) {
+                        if (op.value == hir_mod.none_node_id) continue;
+                        if (native_fields) {
+                            try self.write(self.options.newline);
+                            try self.indent();
+                            try self.write("static { ");
+                            try self.writeMemberTargetAccess("this", op.key, op.is_computed);
+                            try self.write(" = ");
+                            const did_wrap = try self.beginFieldInitWrap(node, m, true);
+                            try self.printExpression(op.value);
+                            try self.endFieldInitWrap(did_wrap);
+                            try self.write("; }");
+                        }
+                        continue;
+                    }
+                    if (downlevel_define_fields) {
+                        continue;
+                    }
                 }
             }
             // Legacy `useDefineForClassFields: false` erases uninitialized
@@ -7090,10 +9295,12 @@ pub const Printer = struct {
             try self.indent();
             switch (self.hir.kindOf(m)) {
                 .fn_decl, .fn_expr, .arrow_fn => {
+                    const m_fd = hir_mod.fnDeclOf(self.hir, m);
+                    if (!m_fd.flags.is_static) try self.mapAt(self.hir.spanOf(m).start);
                     const is_decorated_ctor = ctor_idx != null and ctor_idx.? == i;
-                    const needs_synthetic_trailer = is_decorated_ctor and (downlevel_fields or stage3_instance);
+                    const needs_synthetic_trailer = is_decorated_ctor and (downlevel_fields or stage3_instance or np_instance_brand);
                     if (needs_synthetic_trailer) {
-                        try self.printCtorWithHoistedFields(node, m);
+                        try self.printCtorWithHoistedFields(node, m, downlevel_define_fields);
                     } else {
                         try self.printFnDecl(m);
                     }
@@ -7176,6 +9383,7 @@ pub const Printer = struct {
                         }
                         try self.printObjectMethodBody(op.value);
                     } else {
+                        try self.mapAt(self.hir.spanOf(m).start);
                         if (op.is_static) try self.write("static ");
                         if (op.is_computed) {
                             try self.printComputedPropertyName(op.key);
@@ -7195,6 +9403,7 @@ pub const Printer = struct {
                             try self.endFieldInitWrap(did_wrap);
                         }
                         try self.writeSemi();
+                        try self.mapAt(self.hir.spanOf(m).end);
                     }
                 },
                 .block_stmt => {
@@ -7210,6 +9419,39 @@ pub const Printer = struct {
         self.depth -= 1;
         try self.writeNewlineIndent();
         try self.write("}");
+        try self.mapAt(self.hir.spanOf(node).end);
+        // Sub-ES2022 lowered static public fields (assignment or Object.defineProperty).
+        if (!native_fields and c.name != hir_mod.none_node_id and (downlevel_assign_fields or downlevel_define_fields)) {
+            const cname = self.interner.get(hir_mod.identifierOf(self.hir, c.name).name);
+            for (members) |m| {
+                if (self.hir.kindOf(m) != .object_property) continue;
+                const op = hir_mod.objectPropertyOf(self.hir, m);
+                if (!op.is_static or op.is_declare or op.is_abstract or op.is_accessor or op.is_method) continue;
+                if (self.privateFieldName(op.key) != null) continue;
+                if (downlevel_assign_fields) {
+                    if (op.value == hir_mod.none_node_id) continue;
+                    try self.writeNewlineIndent();
+                    try self.writeMemberTargetAccess(cname, op.key, op.is_computed);
+                    try self.write(" = ");
+                    const did_wrap = try self.beginFieldInitWrap(node, m, true);
+                    try self.printExpression(op.value);
+                    try self.endFieldInitWrap(did_wrap);
+                    try self.write(";");
+                } else {
+                    if (op.value == hir_mod.none_node_id) continue;
+                    try self.writeNewlineIndent();
+                    try self.write("Object.defineProperty(");
+                    try self.write(cname);
+                    try self.write(", ");
+                    try self.writeDefinePropertyKey(op.key, op.is_computed);
+                    try self.write(", { enumerable: true, configurable: true, writable: true, value: ");
+                    const did_wrap = try self.beginFieldInitWrap(node, m, true);
+                    try self.printExpression(op.value);
+                    try self.endFieldInitWrap(did_wrap);
+                    try self.write(" });");
+                }
+            }
+        }
         // §4.A.8 — emit `__decorate` calls for each decorated member.
         // §4.A.9 v13c — when IIFE-wrapped, the member decorate chain
         // is emitted INSIDE the class's static block (above the class
@@ -7229,9 +9471,20 @@ pub const Printer = struct {
         for (members) |m| {
             if (self.hir.kindOf(m) != .object_property) continue;
             const op = hir_mod.objectPropertyOf(self.hir, m);
-            if (op.is_abstract or op.is_declare) continue;
-            if (op.is_static) continue;
+            if (op.is_static or op.is_declare or op.is_abstract or op.is_method) continue;
             if (op.value == hir_mod.none_node_id) continue;
+            if (self.privateFieldName(op.key) != null) continue;
+            return true;
+        }
+        return false;
+    }
+
+    fn classHasPublicFieldAny(self: *Printer, class_node: NodeId) bool {
+        const members = hir_mod.classMembers(self.hir, class_node);
+        for (members) |m| {
+            if (self.hir.kindOf(m) != .object_property) continue;
+            const op = hir_mod.objectPropertyOf(self.hir, m);
+            if (op.is_static or op.is_declare or op.is_abstract or op.is_method or op.is_accessor) continue;
             if (self.privateFieldName(op.key) != null) continue;
             return true;
         }
@@ -7287,7 +9540,7 @@ pub const Printer = struct {
     /// Emit `this.<key> = <init>; ` for every public field with an
     /// initializer on this class. Caller is responsible for being
     /// inside a constructor body and writing surrounding indentation.
-    fn writeHoistedFieldInits(self: *Printer, class_node: NodeId) !void {
+    fn writeHoistedFieldInits(self: *Printer, class_node: NodeId, use_define_prop: bool) !void {
         // §4.A.7 — brand instances for `#m in o` checks when the class has
         // instance private methods/accessors (native downlevel path).
         if (!self.options.es_target.supportsNativePrivateFields() and
@@ -7304,26 +9557,11 @@ pub const Printer = struct {
         for (members) |m| {
             if (self.hir.kindOf(m) != .object_property) continue;
             const op = hir_mod.objectPropertyOf(self.hir, m);
-            if (op.is_abstract or op.is_declare) continue;
-            if (op.is_static) continue;
-            if (op.value == hir_mod.none_node_id) {
-                if (self.options.sound_jit_preinit_class_fields and
-                    self.privateFieldName(op.key) == null and
-                    !op.is_accessor)
-                {
-                    try self.write("this.");
-                    try self.printExpression(op.key);
-                    try self.write(" = undefined; ");
-                }
-                continue;
-            }
+            if (op.is_static or op.is_declare or op.is_abstract or op.is_method) continue;
             // §4.A.7 v2 — private field initializer hoist. Below ES2022
-            // private fields lower through per-class WeakMap instances;
-            // the field's `<init>` expression needs to land in the
-            // ctor body as `_<Class>_<field>.set(this, <init>);` so
-            // instances actually get the initial value.
+            // private fields lower through per-class WeakMap instances.
             if (self.privateFieldName(op.key)) |pname| {
-                if (!self.options.es_target.supportsNativePrivateFields() and c.name != hir_mod.none_node_id) {
+                if (op.value != hir_mod.none_node_id and !self.options.es_target.supportsNativePrivateFields() and c.name != hir_mod.none_node_id) {
                     try self.writeWeakMapName(c.name, pname);
                     try self.write(".set(this, ");
                     try self.printExpression(op.value);
@@ -7331,12 +9569,9 @@ pub const Printer = struct {
                 }
                 continue;
             }
-            // Auto-accessor: hoist its `_<key>` storage assignment
-            // into the ctor (not the public-facing `<key>` name —
-            // that's the getter/setter pair). At ES2022+ the storage
-            // field is emitted natively in the class body via the
-            // `#<key>_accessor` private slot, so no hoist needed.
+            // Auto-accessor: hoist its `_<key>` storage assignment below ES2022.
             if (op.is_accessor) {
+                if (op.value == hir_mod.none_node_id) continue;
                 if (self.options.es_target.supportsNativePrivateFields()) continue;
                 if (self.hir.kindOf(op.key) != .identifier) continue;
                 const id = hir_mod.identifierOf(self.hir, op.key);
@@ -7344,50 +9579,62 @@ pub const Printer = struct {
                 try self.write("this._");
                 try self.write(key_name);
                 try self.write(" = ");
-                // §4.A.9 v12 — wrap the accessor's storage initializer
-                // with `__runInitializers` so decorator-returned init
-                // wrappers actually run for `@dec accessor x = v;`.
                 const did_wrap = try self.beginFieldInitWrap(class_node, m, true);
                 try self.printExpression(op.value);
                 try self.endFieldInitWrap(did_wrap);
                 try self.write("; ");
                 continue;
             }
-            try self.write("this.");
-            try self.printExpression(op.key);
-            try self.write(" = ");
-            // §4.A.9 v12 — wrap decorated public-field initializers
-            // with `__runInitializers` so decorator-returned init
-            // wrappers actually run. No-op for undecorated fields.
-            const did_wrap = try self.beginFieldInitWrap(class_node, m, true);
-            try self.printExpression(op.value);
-            try self.endFieldInitWrap(did_wrap);
-            try self.write("; ");
+            if (use_define_prop) {
+                try self.write("Object.defineProperty(this, ");
+                try self.writeDefinePropertyKey(op.key, op.is_computed);
+                try self.write(", { enumerable: true, configurable: true, writable: true, value: ");
+                if (op.value != hir_mod.none_node_id) {
+                    const did_wrap = try self.beginFieldInitWrap(class_node, m, true);
+                    try self.printExpression(op.value);
+                    try self.endFieldInitWrap(did_wrap);
+                } else {
+                    try self.write("void 0");
+                }
+                try self.write(" }); ");
+            } else {
+                if (op.value == hir_mod.none_node_id) {
+                    if (self.options.sound_jit_preinit_class_fields) {
+                        try self.write("this.");
+                        try self.printExpression(op.key);
+                        try self.write(" = undefined; ");
+                    }
+                    continue;
+                }
+                try self.writeMemberTargetAccess("this", op.key, op.is_computed);
+                try self.write(" = ");
+                const did_wrap = try self.beginFieldInitWrap(class_node, m, true);
+                try self.printExpression(op.value);
+                try self.endFieldInitWrap(did_wrap);
+                try self.write("; ");
+            }
         }
     }
 
     /// Synthesize a constructor for a class with no explicit ctor that
     /// nonetheless needs hoisted public-field initializers. Forwards
     /// args via `super(...args)` for derived classes.
-    fn printSynthesizedCtor(self: *Printer, class_node: NodeId) !void {
+    fn printSynthesizedCtor(self: *Printer, class_node: NodeId, use_define_prop: bool) !void {
         const c = hir_mod.classOf(self.hir, class_node);
         if (c.extends != hir_mod.none_node_id) {
             try self.write("constructor(...args) { super(...args); ");
         } else {
             try self.write("constructor() { ");
         }
-        try self.writeHoistedFieldInits(class_node);
+        try self.writeHoistedFieldInits(class_node, use_define_prop);
         try self.emitStage3InstanceExtraTrailer();
         try self.write("}");
     }
 
-    /// Emit an explicit constructor with hoisted public-field
-    /// initializers prepended to its body. For derived classes the
-    /// initializers must come *after* `super(...)`; we approximate
-    /// that here by emitting initializers *after* the user body
-    /// (precise pre/post-`super` splitting is a follow-up). For root
-    /// classes we emit initializers first, before user statements.
-    fn printCtorWithHoistedFields(self: *Printer, class_node: NodeId, ctor: NodeId) !void {
+    /// Emit an explicit constructor with parameter properties and hoisted
+    /// field initializers placed right after `super(...)` for derived classes
+    /// (or at the start of the body for root classes), matching tsc's ordering.
+    fn printCtorWithHoistedFields(self: *Printer, class_node: NodeId, ctor: NodeId, use_define_prop: bool) !void {
         const fd = hir_mod.fnDeclOf(self.hir, ctor);
         const shadow_mark = self.shadow_stack.items.len;
         defer self.popShadowScope(shadow_mark);
@@ -7400,16 +9647,33 @@ pub const Printer = struct {
         const c = hir_mod.classOf(self.hir, class_node);
         const has_extends = c.extends != hir_mod.none_node_id;
         try self.write(" ");
-        if (!has_extends) try self.writeHoistedFieldInits(class_node);
+        var stmts: []const NodeId = &.{};
         if (fd.body != hir_mod.none_node_id and self.hir.kindOf(fd.body) == .block_stmt) {
-            const stmts = hir_mod.blockStmts(self.hir, fd.body);
+            stmts = hir_mod.blockStmts(self.hir, fd.body);
             try self.collectDirectBlockBindings(stmts);
-            for (stmts) |s| {
-                try self.printNonIndentStatement(s);
-                try self.write(" ");
-            }
         }
-        if (has_extends) try self.writeHoistedFieldInits(class_node);
+        var split_pos: usize = 0;
+        if (has_extends) {
+            var found_super = false;
+            for (stmts, 0..) |s, idx| {
+                if (self.isSuperCallStatement(s)) {
+                    split_pos = idx + 1;
+                    found_super = true;
+                    break;
+                }
+            }
+            if (!found_super) split_pos = stmts.len;
+        }
+        for (stmts[0..split_pos]) |s| {
+            try self.printNonIndentStatement(s);
+            try self.write(" ");
+        }
+        try self.emitParameterPropertyAssignmentsInline(params, use_define_prop);
+        try self.writeHoistedFieldInits(class_node, use_define_prop);
+        for (stmts[split_pos..]) |s| {
+            try self.printNonIndentStatement(s);
+            try self.write(" ");
+        }
         try self.emitStage3InstanceExtraTrailer();
         try self.write("}");
     }
@@ -7545,100 +9809,116 @@ pub const Printer = struct {
                 try self.write("_instanceExtra = [];");
             }
         }
-        var i: usize = 0;
-        while (i < members.len) : (i += 1) {
-            const m = members[i];
-            if (self.hir.kindOf(m) != .decorator) continue;
-            // Collect a run of decorators...
-            var j = i;
-            while (j < members.len and self.hir.kindOf(members[j]) == .decorator) j += 1;
-            // ...followed by the actual member they decorate.
-            if (j >= members.len) {
-                i = j;
-                continue;
-            }
-            const target = members[j];
-            const decorators = members[i..j];
-            const tk = self.hir.kindOf(target);
-            // Method or property: emit
-            //   __decorate([decs], ClassName.prototype, "name", null);
-            // Static members target the constructor itself.
-            const target_name: ?NodeId = blk: {
+        const saved_tp_len = self.active_type_params.items.len;
+        defer self.active_type_params.items.len = saved_tp_len;
+        try self.pushTypeParams(self.hir.childSlice(c.type_params_start, c.type_params_len));
+
+        // TypeScript legacy decorator evaluation order: all instance members
+        // first, then all static members (then constructor/class decorators).
+        const pass_count: usize = if (self.options.experimental_decorators) 2 else 1;
+        for (0..pass_count) |pass| {
+            const want_static = (pass == 1);
+            var i: usize = 0;
+            while (i < members.len) : (i += 1) {
+                const m = members[i];
+                var j = i;
+                if (self.hir.kindOf(m) == .decorator) {
+                    // Collect a run of decorators...
+                    while (j < members.len and self.hir.kindOf(members[j]) == .decorator) j += 1;
+                    if (j >= members.len) {
+                        i = j;
+                        continue;
+                    }
+                } else if (!self.options.experimental_decorators) {
+                    continue;
+                }
+                const target = members[j];
+                const decorators = members[i..j];
+                const tk = self.hir.kindOf(target);
+                const has_param_decs = self.options.experimental_decorators and self.fnHasParamDecorator(target);
+                if (decorators.len == 0 and !has_param_decs) {
+                    i = j;
+                    continue;
+                }
+                if (self.options.experimental_decorators and self.isStaticMember(target) != want_static) {
+                    i = j;
+                    continue;
+                }
+                // Method or property: emit
+                //   __decorate([decs, __param(...), __metadata(...)], ClassName.prototype, "name", null/void 0);
+                // Static members target the constructor itself.
+                const target_name: ?NodeId = blk: {
+                    if (tk == .fn_decl or tk == .fn_expr) {
+                        const fd = hir_mod.fnDeclOf(self.hir, target);
+                        if (fd.flags.is_constructor) break :blk null; // constructors handled in emitClassDecorateCall
+                        break :blk fd.name;
+                    }
+                    if (tk == .object_property) {
+                        const op = hir_mod.objectPropertyOf(self.hir, target);
+                        break :blk op.key;
+                    }
+                    break :blk null;
+                };
+                const name_node = target_name orelse {
+                    i = j;
+                    continue;
+                };
+                if (!self.options.experimental_decorators) {
+                    try self.emitStage3MemberDecorateCall(decorators, target, name_node, c.name, any_decorated_static, any_decorated_instance);
+                    i = j;
+                    continue;
+                }
+                try self.write(self.options.newline);
+                try self.indent();
+                try self.writeHelper(.__decorate);
+                try self.write("([");
+                var item_count: usize = 0;
+                for (decorators) |d| {
+                    if (item_count > 0) try self.write(", ");
+                    const dp = hir_mod.decoratorOf(self.hir, d);
+                    try self.printExpression(dp.expression);
+                    item_count += 1;
+                }
+                // Combine parameter decorators (`__param(N, dec)`) inside the same
+                // `__decorate([...])` array before `__metadata(...)`, matching tsc.
                 if (tk == .fn_decl or tk == .fn_expr) {
-                    const fd = hir_mod.fnDeclOf(self.hir, target);
-                    if (fd.flags.is_constructor) break :blk null; // constructors don't decorate
-                    break :blk fd.name;
+                    const params = hir_mod.fnParams(self.hir, target);
+                    var param_idx: usize = 0;
+                    for (params) |p| {
+                        if (self.hir.kindOf(p) != .parameter) continue;
+                        if (self.isThisParameter(p)) continue;
+                        const param_decs = hir_mod.parameterDecorators(self.hir, p);
+                        for (param_decs) |pd| {
+                            if (item_count > 0) try self.write(", ");
+                            try self.writeHelper(.__param);
+                            const wrap_idx_buf = try std.fmt.allocPrint(self.gpa, "({d}, ", .{param_idx});
+                            defer self.gpa.free(wrap_idx_buf);
+                            try self.write(wrap_idx_buf);
+                            const dp = hir_mod.decoratorOf(self.hir, pd);
+                            try self.printExpression(dp.expression);
+                            try self.write(")");
+                            item_count += 1;
+                        }
+                        param_idx += 1;
+                    }
                 }
+                // `emitDecoratorMetadata` — append `__metadata(...)` entries
+                // inside the same array.
+                if (self.options.emit_decorator_metadata and self.options.experimental_decorators) {
+                    try self.emitMemberMetadata(class_node, target);
+                }
+                try self.write("], ");
+                try self.printExpression(c.name);
+                if (!self.isStaticMember(target)) try self.write(".prototype");
+                try self.write(", ");
+                try self.writeDecorateMemberKey(name_node, tk == .object_property and hir_mod.objectPropertyOf(self.hir, target).is_computed);
                 if (tk == .object_property) {
-                    const op = hir_mod.objectPropertyOf(self.hir, target);
-                    break :blk op.key;
+                    try self.write(", void 0);");
+                } else {
+                    try self.write(", null);");
                 }
-                break :blk null;
-            };
-            const name_node = target_name orelse {
                 i = j;
-                continue;
-            };
-            if (!self.options.experimental_decorators) {
-                try self.emitStage3MemberDecorateCall(decorators, target, name_node, c.name, any_decorated_static, any_decorated_instance);
-                i = j;
-                continue;
             }
-            try self.write(self.options.newline);
-            try self.indent();
-            try self.write("__decorate([");
-            for (decorators, 0..) |d, k| {
-                if (k > 0) try self.write(", ");
-                const dp = hir_mod.decoratorOf(self.hir, d);
-                try self.printExpression(dp.expression);
-            }
-            // `emitDecoratorMetadata` — append `__metadata(...)` entries
-            // inside the same array.
-            if (self.options.emit_decorator_metadata and self.options.experimental_decorators) {
-                try self.emitMemberMetadata(target);
-            }
-            try self.write("], ");
-            try self.printExpression(c.name);
-            if (!self.isStaticMember(target)) try self.write(".prototype");
-            try self.write(", \"");
-            if (self.hir.kindOf(name_node) == .identifier) {
-                const id = hir_mod.identifierOf(self.hir, name_node);
-                try self.write(self.interner.get(id.name));
-            }
-            try self.write("\", null);");
-            // §4.A.8 ratchet — also emit `__param(N, dec)` calls
-            // when the decorated target is a method/fn with
-            // parameter decorators.
-            if (tk == .fn_decl or tk == .fn_expr) {
-                const params = hir_mod.fnParams(self.hir, target);
-                for (params, 0..) |p, idx| {
-                    if (self.hir.kindOf(p) != .parameter) continue;
-                    const param_decs = hir_mod.parameterDecorators(self.hir, p);
-                    if (param_decs.len == 0) continue;
-                    try self.write(self.options.newline);
-                    try self.indent();
-                    try self.write("__decorate([");
-                    for (param_decs, 0..) |pd, k| {
-                        if (k > 0) try self.write(", ");
-                        const wrap_idx_buf = try std.fmt.allocPrint(self.gpa, "__param({d}, ", .{idx});
-                        defer self.gpa.free(wrap_idx_buf);
-                        try self.write(wrap_idx_buf);
-                        const dp = hir_mod.decoratorOf(self.hir, pd);
-                        try self.printExpression(dp.expression);
-                        try self.write(")");
-                    }
-                    try self.write("], ");
-                    try self.printExpression(c.name);
-                    if (!self.isStaticMember(target)) try self.write(".prototype");
-                    try self.write(", \"");
-                    if (self.hir.kindOf(name_node) == .identifier) {
-                        const fid = hir_mod.identifierOf(self.hir, name_node);
-                        try self.write(self.interner.get(fid.name));
-                    }
-                    try self.write("\", null);");
-                }
-            }
-            i = j;
         }
         // §4.A.9 v6 — after all member decorate calls, run any
         // `addInitializer` callbacks the static-member decorators
@@ -7647,7 +9927,8 @@ pub const Printer = struct {
         if (any_decorated_static and !self.options.experimental_decorators) {
             try self.write(self.options.newline);
             try self.indent();
-            try self.write("__runInitializers(");
+            try self.writeHelper(.__runInitializers);
+            try self.write("(");
             try self.printExpression(c.name);
             try self.write(", _");
             try self.writeClassNameSuffix(c.name);
@@ -7719,7 +10000,8 @@ pub const Printer = struct {
             is_instance_field = !op_for_ctor.is_accessor;
         }
         const pass_class_as_ctor = class_name != hir_mod.none_node_id and !is_instance_field;
-        try self.write("__esDecorate(");
+        try self.writeHelper(.__esDecorate);
+        try self.write("(");
         if (pass_class_as_ctor) {
             try self.printExpression(class_name);
         } else {
@@ -7878,126 +10160,489 @@ pub const Printer = struct {
         }
     }
 
+    fn writeDecorateMemberKey(self: *Printer, name_node: NodeId, is_computed: bool) anyerror!void {
+        if (is_computed) {
+            try self.printExpression(name_node);
+            return;
+        }
+        switch (self.hir.kindOf(name_node)) {
+            .identifier => {
+                const id = hir_mod.identifierOf(self.hir, name_node);
+                try self.write("\"");
+                try self.write(self.interner.get(id.name));
+                try self.write("\"");
+            },
+            .literal_string => try self.printExpression(name_node),
+            else => {
+                try self.write("\"");
+                try self.printExpression(name_node);
+                try self.write("\"");
+            },
+        }
+    }
+
+    fn isThisParameter(self: *const Printer, param_node: NodeId) bool {
+        if (self.hir.kindOf(param_node) != .parameter) return false;
+        const p = hir_mod.parameterOf(self.hir, param_node);
+        if (p.name == hir_mod.none_node_id) return false;
+        if (self.hir.kindOf(p.name) == .this_expr) return true;
+        if (self.hir.kindOf(p.name) == .identifier) {
+            const id = hir_mod.identifierOf(self.hir, p.name);
+            return std.mem.eql(u8, self.interner.get(id.name), "this");
+        }
+        return false;
+    }
+
+    fn fnHasParamDecorator(self: *const Printer, node: NodeId) bool {
+        const k = self.hir.kindOf(node);
+        if (k != .fn_decl and k != .fn_expr) return false;
+        const fd = hir_mod.fnDeclOf(self.hir, node);
+        if (fd.body == hir_mod.none_node_id) return false;
+        for (hir_mod.fnParams(self.hir, node)) |p| {
+            if (self.hir.kindOf(p) != .parameter) continue;
+            if (self.isThisParameter(p)) continue;
+            if (hir_mod.parameterDecorators(self.hir, p).len > 0) return true;
+        }
+        return false;
+    }
+
+    fn findClassConstructor(self: *const Printer, class_node: NodeId) ?NodeId {
+        const members = hir_mod.classMembers(self.hir, class_node);
+        var fallback: ?NodeId = null;
+        for (members) |m| {
+            const mk = self.hir.kindOf(m);
+            if (mk != .fn_decl and mk != .fn_expr) continue;
+            const fd = hir_mod.fnDeclOf(self.hir, m);
+            if (!fd.flags.is_constructor) continue;
+            if (fd.body != hir_mod.none_node_id) return m;
+            if (fallback == null) fallback = m;
+        }
+        return fallback;
+    }
+
+    fn classHasConstructorParamDecorator(self: *const Printer, class_node: NodeId) bool {
+        const ctor = self.findClassConstructor(class_node) orelse return false;
+        return self.fnHasParamDecorator(ctor);
+    }
+
+    fn pushTypeParams(self: *Printer, type_params: []const NodeId) !void {
+        for (type_params) |tp| {
+            if (self.hir.kindOf(tp) != .type_parameter) continue;
+            const p = hir_mod.typeParameterOf(self.hir, tp);
+            try self.active_type_params.append(self.gpa, self.interner.get(p.name));
+        }
+    }
+
+    fn isActiveTypeParam(self: *const Printer, name: []const u8) bool {
+        for (self.active_type_params.items) |tp| {
+            if (std.mem.eql(u8, tp, name)) return true;
+        }
+        return false;
+    }
+
+    fn classifyEnumMetaKind(self: *const Printer, enum_node: NodeId) LocalEnumMetaKind {
+        var has_str = false;
+        var has_num = false;
+        for (hir_mod.enumMembers(self.hir, enum_node)) |m| {
+            if (self.hir.kindOf(m) != .object_property) continue;
+            const op = hir_mod.objectPropertyOf(self.hir, m);
+            if (op.value != hir_mod.none_node_id and self.hir.kindOf(op.value) == .literal_string) {
+                has_str = true;
+            } else {
+                has_num = true;
+            }
+        }
+        if (has_str and has_num) return .mixed;
+        if (has_str) return .string;
+        return .numeric;
+    }
+
+    fn collectLocalMetadataSymbols(self: *Printer, node: NodeId) anyerror!void {
+        if (node == hir_mod.none_node_id) return;
+        switch (self.hir.kindOf(node)) {
+            .source_file, .block_stmt => {
+                for (hir_mod.blockStmts(self.hir, node)) |stmt| {
+                    try self.collectLocalMetadataSymbols(stmt);
+                }
+            },
+            .export_decl => {
+                const ex = hir_mod.exportOf(self.hir, node);
+                if (ex.decl != hir_mod.none_node_id) {
+                    try self.collectLocalMetadataSymbols(ex.decl);
+                }
+            },
+            .interface_decl => {
+                const iface = hir_mod.interfaceOf(self.hir, node);
+                if (iface.name != hir_mod.none_node_id and self.hir.kindOf(iface.name) == .identifier) {
+                    try self.local_interfaces.put(self.gpa, self.interner.get(hir_mod.identifierOf(self.hir, iface.name).name), {});
+                }
+            },
+            .type_alias_decl => {
+                const ta = hir_mod.typeAliasOf(self.hir, node);
+                if (ta.name != hir_mod.none_node_id and self.hir.kindOf(ta.name) == .identifier) {
+                    try self.local_type_aliases.put(self.gpa, self.interner.get(hir_mod.identifierOf(self.hir, ta.name).name), ta.aliased);
+                }
+            },
+            .enum_decl => {
+                const en = hir_mod.enumOf(self.hir, node);
+                if (en.name != hir_mod.none_node_id and self.hir.kindOf(en.name) == .identifier) {
+                    try self.local_enum_kinds.put(
+                        self.gpa,
+                        self.interner.get(hir_mod.identifierOf(self.hir, en.name).name),
+                        self.classifyEnumMetaKind(node),
+                    );
+                }
+            },
+            .import_decl => {
+                const imp = hir_mod.importOf(self.hir, node);
+                if (imp.is_type_only) {
+                    if (imp.default_binding != hir_mod.none_node_id and self.hir.kindOf(imp.default_binding) == .identifier) {
+                        try self.local_type_only_imports.put(self.gpa, self.interner.get(hir_mod.identifierOf(self.hir, imp.default_binding).name), {});
+                    }
+                    if (imp.namespace_binding != hir_mod.none_node_id and self.hir.kindOf(imp.namespace_binding) == .identifier) {
+                        try self.local_type_only_imports.put(self.gpa, self.interner.get(hir_mod.identifierOf(self.hir, imp.namespace_binding).name), {});
+                    }
+                }
+                for (hir_mod.importNamed(self.hir, node)) |spec| {
+                    if (self.hir.kindOf(spec) != .import_specifier) continue;
+                    const sp = hir_mod.importSpecifierOf(self.hir, spec);
+                    if (imp.is_type_only or sp.is_type_only) {
+                        try self.local_type_only_imports.put(self.gpa, self.interner.get(sp.local), {});
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+
+    fn findCompanionAccessor(self: *const Printer, class_node: NodeId, target: NodeId, want_setter: bool) ?NodeId {
+        const fd = hir_mod.fnDeclOf(self.hir, target);
+        if (fd.name == hir_mod.none_node_id or self.hir.kindOf(fd.name) != .identifier) return null;
+        const target_name = self.interner.get(hir_mod.identifierOf(self.hir, fd.name).name);
+        const target_static = fd.flags.is_static;
+        for (hir_mod.classMembers(self.hir, class_node)) |m| {
+            if (m == target) continue;
+            const mk = self.hir.kindOf(m);
+            if (mk != .fn_decl and mk != .fn_expr) continue;
+            const mfd = hir_mod.fnDeclOf(self.hir, m);
+            if (mfd.flags.is_static != target_static) continue;
+            if (want_setter and !mfd.flags.is_setter) continue;
+            if (!want_setter and !mfd.flags.is_getter) continue;
+            if (mfd.name == hir_mod.none_node_id or self.hir.kindOf(mfd.name) != .identifier) continue;
+            if (std.mem.eql(u8, self.interner.get(hir_mod.identifierOf(self.hir, mfd.name).name), target_name)) {
+                return m;
+            }
+        }
+        return null;
+    }
+
+    fn firstNonThisParamType(self: *const Printer, fn_node: NodeId) NodeId {
+        for (hir_mod.fnParams(self.hir, fn_node)) |p| {
+            if (self.hir.kindOf(p) != .parameter) continue;
+            if (self.isThisParameter(p)) continue;
+            return hir_mod.parameterOf(self.hir, p).type_annotation;
+        }
+        return hir_mod.none_node_id;
+    }
+
+    fn collectDesignTypeValueUses(self: *Printer, type_node: NodeId) anyerror!void {
+        const resolved = self.resolveDesignType(type_node, 0);
+        switch (resolved) {
+            .runtime_ident => |name| try self.runtime_value_uses.put(self.gpa, name, {}),
+            .builtin => {},
+        }
+    }
+
+    fn collectClassMetadataValueUses(self: *Printer, class_node: NodeId, has_class_decorator: bool) anyerror!void {
+        const c = hir_mod.classOf(self.hir, class_node);
+        const saved_tp_len = self.active_type_params.items.len;
+        defer self.active_type_params.items.len = saved_tp_len;
+        try self.pushTypeParams(self.hir.childSlice(c.type_params_start, c.type_params_len));
+
+        if (has_class_decorator or self.classHasConstructorParamDecorator(class_node)) {
+            if (self.findClassConstructor(class_node)) |ctor| {
+                for (hir_mod.fnParams(self.hir, ctor)) |p| {
+                    if (self.hir.kindOf(p) != .parameter) continue;
+                    if (self.isThisParameter(p)) continue;
+                    try self.collectDesignTypeValueUses(hir_mod.parameterOf(self.hir, p).type_annotation);
+                }
+            }
+        }
+
+        const members = hir_mod.classMembers(self.hir, class_node);
+        var i: usize = 0;
+        while (i < members.len) : (i += 1) {
+            var j = i;
+            if (self.hir.kindOf(members[i]) == .decorator) {
+                while (j < members.len and self.hir.kindOf(members[j]) == .decorator) j += 1;
+                if (j >= members.len) break;
+            }
+            const target = members[j];
+            const has_decs = (j > i) or self.fnHasParamDecorator(target);
+            if (!has_decs) {
+                i = j;
+                continue;
+            }
+            const tk = self.hir.kindOf(target);
+            if (tk == .fn_decl or tk == .fn_expr) {
+                const fd = hir_mod.fnDeclOf(self.hir, target);
+                if (!fd.flags.is_constructor) {
+                    const saved_fn_tp = self.active_type_params.items.len;
+                    defer self.active_type_params.items.len = saved_fn_tp;
+                    try self.pushTypeParams(hir_mod.fnTypeParams(self.hir, target));
+                    if (fd.flags.is_getter or fd.flags.is_setter) {
+                        const getter_node: ?NodeId = if (fd.flags.is_getter) target else self.findCompanionAccessor(class_node, target, false);
+                        const setter_node: ?NodeId = if (fd.flags.is_setter) target else self.findCompanionAccessor(class_node, target, true);
+                        const getter_ret = if (getter_node) |gn| hir_mod.fnDeclOf(self.hir, gn).return_type else hir_mod.none_node_id;
+                        const setter_param = if (setter_node) |sn| self.firstNonThisParamType(sn) else hir_mod.none_node_id;
+                        const design_type_node = if (getter_ret != hir_mod.none_node_id) getter_ret else setter_param;
+                        try self.collectDesignTypeValueUses(design_type_node);
+                        if (setter_node != null) {
+                            try self.collectDesignTypeValueUses(setter_param);
+                        }
+                    } else {
+                        for (hir_mod.fnParams(self.hir, target)) |p| {
+                            if (self.hir.kindOf(p) != .parameter) continue;
+                            if (self.isThisParameter(p)) continue;
+                            try self.collectDesignTypeValueUses(hir_mod.parameterOf(self.hir, p).type_annotation);
+                        }
+                        if (fd.return_type != hir_mod.none_node_id) {
+                            try self.collectDesignTypeValueUses(fd.return_type);
+                        }
+                    }
+                }
+            } else if (tk == .object_property) {
+                const op = hir_mod.objectPropertyOf(self.hir, target);
+                try self.collectDesignTypeValueUses(op.type_annotation);
+            }
+            i = j;
+        }
+    }
+
     /// Emit the trailing `, __metadata(...)` entries inside a
     /// `__decorate([...])` array for a decorated class member.
-    fn emitMemberMetadata(self: *Printer, target: NodeId) anyerror!void {
+    fn emitMemberMetadata(self: *Printer, class_node: NodeId, target: NodeId) anyerror!void {
         const tk = self.hir.kindOf(target);
         if (tk == .fn_decl or tk == .fn_expr) {
             const fd = hir_mod.fnDeclOf(self.hir, target);
             if (fd.flags.is_constructor) return;
+            const saved_tp_len = self.active_type_params.items.len;
+            defer self.active_type_params.items.len = saved_tp_len;
+            try self.pushTypeParams(hir_mod.fnTypeParams(self.hir, target));
+
             if (fd.flags.is_getter or fd.flags.is_setter) {
-                try self.write(", __metadata(\"design:type\", ");
-                if (fd.flags.is_setter) {
-                    const params = hir_mod.fnParams(self.hir, target);
-                    if (params.len > 0 and self.hir.kindOf(params[0]) == .parameter) {
-                        const pp = hir_mod.parameterOf(self.hir, params[0]);
-                        try self.writeDesignTypeFromAnno(pp.type_annotation);
-                    } else {
-                        try self.write("Object");
-                    }
-                } else {
-                    try self.writeDesignTypeFromAnno(fd.return_type);
-                }
+                const getter_node: ?NodeId = if (fd.flags.is_getter) target else self.findCompanionAccessor(class_node, target, false);
+                const setter_node: ?NodeId = if (fd.flags.is_setter) target else self.findCompanionAccessor(class_node, target, true);
+                const getter_ret = if (getter_node) |gn| hir_mod.fnDeclOf(self.hir, gn).return_type else hir_mod.none_node_id;
+                const setter_param = if (setter_node) |sn| self.firstNonThisParamType(sn) else hir_mod.none_node_id;
+                const design_type_node = if (getter_ret != hir_mod.none_node_id) getter_ret else setter_param;
+
+                try self.write(", ");
+                try self.writeHelper(.__metadata);
+                try self.write("(\"design:type\", ");
+                try self.writeDesignTypeFromAnno(design_type_node);
                 try self.write(")");
+                try self.write(", ");
+                try self.writeHelper(.__metadata);
+                try self.write("(\"design:paramtypes\", [");
+                if (setter_node != null) {
+                    try self.writeDesignTypeFromAnno(setter_param);
+                }
+                try self.write("])");
                 return;
             }
-            try self.write(", __metadata(\"design:type\", Function)");
-            try self.write(", __metadata(\"design:paramtypes\", [");
+            try self.write(", ");
+            try self.writeHelper(.__metadata);
+            try self.write("(\"design:type\", Function)");
+            try self.write(", ");
+            try self.writeHelper(.__metadata);
+            try self.write("(\"design:paramtypes\", [");
             const params = hir_mod.fnParams(self.hir, target);
             var emitted: usize = 0;
             for (params) |p| {
                 if (self.hir.kindOf(p) != .parameter) continue;
+                if (self.isThisParameter(p)) continue;
                 if (emitted > 0) try self.write(", ");
                 const pp = hir_mod.parameterOf(self.hir, p);
                 try self.writeDesignTypeFromAnno(pp.type_annotation);
                 emitted += 1;
             }
             try self.write("])");
-            try self.write(", __metadata(\"design:returntype\", ");
-            try self.writeDesignTypeFromAnno(fd.return_type);
+            try self.write(", ");
+            try self.writeHelper(.__metadata);
+            try self.write("(\"design:returntype\", ");
+            if (fd.return_type != hir_mod.none_node_id) {
+                try self.writeDesignTypeFromAnno(fd.return_type);
+            } else if (fd.flags.is_async) {
+                try self.write("Promise");
+            } else {
+                try self.write("void 0");
+            }
             try self.write(")");
             return;
         }
         if (tk == .object_property) {
             const op = hir_mod.objectPropertyOf(self.hir, target);
-            try self.write(", __metadata(\"design:type\", ");
+            try self.write(", ");
+            try self.writeHelper(.__metadata);
+            try self.write("(\"design:type\", ");
             try self.writeDesignTypeFromAnno(op.type_annotation);
             try self.write(")");
             return;
         }
     }
 
+    fn isNullishTypeNode(self: *const Printer, type_node: NodeId) bool {
+        if (type_node == hir_mod.none_node_id) return false;
+        return switch (self.hir.kindOf(type_node)) {
+            .literal_null, .literal_undefined => true,
+            .type_literal => blk: {
+                const lit = hir_mod.literalTypeOf(self.hir, type_node).literal;
+                if (lit == hir_mod.none_node_id) break :blk false;
+                const lk = self.hir.kindOf(lit);
+                break :blk lk == .literal_null or lk == .literal_undefined;
+            },
+            .type_ref => blk: {
+                const tr = hir_mod.typeRefOf(self.hir, type_node);
+                if (hir_mod.typeRefQualifier(self.hir, type_node).len > 0) break :blk false;
+                const name = self.interner.get(tr.name);
+                break :blk std.mem.eql(u8, name, "null") or
+                    std.mem.eql(u8, name, "undefined") or
+                    std.mem.eql(u8, name, "void");
+            },
+            else => false,
+        };
+    }
+
+    fn isNeverTypeNode(self: *const Printer, type_node: NodeId) bool {
+        if (type_node == hir_mod.none_node_id) return false;
+        if (self.hir.kindOf(type_node) != .type_ref) return false;
+        if (hir_mod.typeRefQualifier(self.hir, type_node).len > 0) return false;
+        return std.mem.eql(u8, self.interner.get(hir_mod.typeRefOf(self.hir, type_node).name), "never");
+    }
+
+    fn isPrimitiveDesignName(name: []const u8) bool {
+        return std.mem.eql(u8, name, "String") or
+            std.mem.eql(u8, name, "Number") or
+            std.mem.eql(u8, name, "Boolean") or
+            std.mem.eql(u8, name, "BigInt") or
+            std.mem.eql(u8, name, "Symbol");
+    }
+
+    fn resolveDesignType(self: *const Printer, type_node: NodeId, depth: u8) SerializedDesignType {
+        if (type_node == hir_mod.none_node_id or depth > 12) {
+            return .{ .builtin = "Object" };
+        }
+        const k = self.hir.kindOf(type_node);
+        switch (k) {
+            .type_ref => {
+                const tr = hir_mod.typeRefOf(self.hir, type_node);
+                const name = self.interner.get(tr.name);
+                const qual = hir_mod.typeRefQualifier(self.hir, type_node);
+                if (qual.len > 0) return .{ .builtin = "Object" };
+                if (std.mem.eql(u8, name, "string")) return .{ .builtin = "String" };
+                if (std.mem.eql(u8, name, "number")) return .{ .builtin = "Number" };
+                if (std.mem.eql(u8, name, "boolean")) return .{ .builtin = "Boolean" };
+                if (std.mem.eql(u8, name, "bigint")) return .{ .builtin = "BigInt" };
+                if (std.mem.eql(u8, name, "symbol")) return .{ .builtin = "Symbol" };
+                if (std.mem.eql(u8, name, "void") or
+                    std.mem.eql(u8, name, "undefined") or
+                    std.mem.eql(u8, name, "null") or
+                    std.mem.eql(u8, name, "never"))
+                {
+                    return .{ .builtin = "void 0" };
+                }
+                if (std.mem.eql(u8, name, "Function")) return .{ .builtin = "Function" };
+                if (std.mem.eql(u8, name, "Array")) return .{ .builtin = "Array" };
+                if (std.mem.eql(u8, name, "Promise")) return .{ .builtin = "Promise" };
+                if (std.mem.eql(u8, name, "Object") or
+                    std.mem.eql(u8, name, "object") or
+                    std.mem.eql(u8, name, "any") or
+                    std.mem.eql(u8, name, "unknown"))
+                {
+                    return .{ .builtin = "Object" };
+                }
+                if (self.isActiveTypeParam(name)) return .{ .builtin = "Object" };
+                if (self.local_interfaces.contains(name)) return .{ .builtin = "Object" };
+                if (self.local_enum_kinds.get(name)) |ek| {
+                    return switch (ek) {
+                        .numeric => .{ .builtin = "Number" },
+                        .string => .{ .builtin = "String" },
+                        .mixed => .{ .builtin = "Object" },
+                    };
+                }
+                if (self.local_type_aliases.get(name)) |aliased| {
+                    return self.resolveDesignType(aliased, depth + 1);
+                }
+                if (self.options.external_metadata_types) |ext| {
+                    if (ext.get(name)) |kind| {
+                        return switch (kind) {
+                            .value => .{ .runtime_ident = name },
+                            .type_only => .{ .builtin = "Object" },
+                            .type_only_class => .{ .builtin = "Function" },
+                            .numeric_enum => .{ .builtin = "Number" },
+                            .string_enum => .{ .builtin = "String" },
+                        };
+                    }
+                }
+                if (self.local_type_only_imports.contains(name)) return .{ .builtin = "Object" };
+                return .{ .runtime_ident = name };
+            },
+            .array_type, .tuple_type => return .{ .builtin = "Array" },
+            .fn_type, .constructor_type => return .{ .builtin = "Function" },
+            .template_literal_type, .literal_string => return .{ .builtin = "String" },
+            .literal_number => return .{ .builtin = "Number" },
+            .literal_bool => return .{ .builtin = "Boolean" },
+            .literal_bigint => return .{ .builtin = "BigInt" },
+            .literal_null, .literal_undefined => return .{ .builtin = "void 0" },
+            .type_literal => {
+                const lit = hir_mod.literalTypeOf(self.hir, type_node).literal;
+                if (lit == hir_mod.none_node_id) return .{ .builtin = "Object" };
+                return switch (self.hir.kindOf(lit)) {
+                    .literal_string => .{ .builtin = "String" },
+                    .literal_number => .{ .builtin = "Number" },
+                    .literal_bool => .{ .builtin = "Boolean" },
+                    .literal_bigint => .{ .builtin = "BigInt" },
+                    .literal_null, .literal_undefined => .{ .builtin = "void 0" },
+                    else => .{ .builtin = "Object" },
+                };
+            },
+            .union_type => {
+                const members = hir_mod.unionTypeMembers(self.hir, type_node);
+                var common_prim: ?[]const u8 = null;
+                var saw_nullish = false;
+                for (members) |m| {
+                    if (self.isNeverTypeNode(m)) continue;
+                    if (self.isNullishTypeNode(m)) {
+                        if (!self.options.strict_null_checks) continue;
+                        saw_nullish = true;
+                        continue;
+                    }
+                    const r = self.resolveDesignType(m, depth + 1);
+                    const r_text = r.text();
+                    if (!isPrimitiveDesignName(r_text)) return .{ .builtin = "Object" };
+                    if (common_prim) |cp| {
+                        if (!std.mem.eql(u8, cp, r_text)) return .{ .builtin = "Object" };
+                    } else {
+                        common_prim = r_text;
+                    }
+                }
+                if (saw_nullish) {
+                    if (common_prim == null) return .{ .builtin = "void 0" };
+                    return .{ .builtin = "Object" };
+                }
+                if (common_prim) |cp| return .{ .builtin = cp };
+                return .{ .builtin = "Object" };
+            },
+            else => return .{ .builtin = "Object" },
+        }
+    }
+
     /// Map a type-annotation HIR node to a runtime expression suitable
     /// for `__metadata("design:type", X)`.
     fn writeDesignTypeFromAnno(self: *Printer, type_node: NodeId) anyerror!void {
-        if (type_node == hir_mod.none_node_id) {
-            try self.write("Object");
-            return;
-        }
-        const k = self.hir.kindOf(type_node);
-        if (k == .type_ref) {
-            const tr = hir_mod.typeRefOf(self.hir, type_node);
-            const name = self.interner.get(tr.name);
-            const qual = hir_mod.typeRefQualifier(self.hir, type_node);
-            if (qual.len > 0) {
-                try self.write("Object");
-                return;
-            }
-            if (std.mem.eql(u8, name, "string")) {
-                try self.write("String");
-                return;
-            }
-            if (std.mem.eql(u8, name, "number")) {
-                try self.write("Number");
-                return;
-            }
-            if (std.mem.eql(u8, name, "boolean")) {
-                try self.write("Boolean");
-                return;
-            }
-            if (std.mem.eql(u8, name, "bigint")) {
-                try self.write("BigInt");
-                return;
-            }
-            if (std.mem.eql(u8, name, "symbol")) {
-                try self.write("Symbol");
-                return;
-            }
-            if (std.mem.eql(u8, name, "void") or
-                std.mem.eql(u8, name, "undefined") or
-                std.mem.eql(u8, name, "null") or
-                std.mem.eql(u8, name, "never"))
-            {
-                try self.write("void 0");
-                return;
-            }
-            if (std.mem.eql(u8, name, "Function")) {
-                try self.write("Function");
-                return;
-            }
-            if (std.mem.eql(u8, name, "Array")) {
-                try self.write("Array");
-                return;
-            }
-            if (std.mem.eql(u8, name, "Object") or
-                std.mem.eql(u8, name, "any") or
-                std.mem.eql(u8, name, "unknown"))
-            {
-                try self.write("Object");
-                return;
-            }
-            try self.write(name);
-            return;
-        }
-        if (k == .array_type or k == .tuple_type) {
-            try self.write("Array");
-            return;
-        }
-        if (k == .fn_type or k == .constructor_type) {
-            try self.write("Function");
-            return;
-        }
-        try self.write("Object");
+        const resolved = self.resolveDesignType(type_node, 0);
+        try self.write(resolved.text());
     }
 
     /// Lower a class to ES5 function-with-prototype. Pattern:
@@ -8193,7 +10838,8 @@ pub const Printer = struct {
         // module-level allocations (e.g. computed-field key temps).
         try self.pushTempScope();
         if (has_extends) {
-            try self.write("__extends(");
+            try self.writeHelper(.__extends);
+            try self.write("(");
             try self.printExpression(c.name);
             try self.write(", _super); ");
         }
@@ -8482,6 +11128,7 @@ pub const Printer = struct {
 
     fn printHeritageExpression(self: *Printer, node: NodeId) anyerror!void {
         if (self.hir.kindOf(node) == .type_ref) {
+            const span = self.hir.spanOf(node);
             const r = hir_mod.typeRefOf(self.hir, node);
             const qual = hir_mod.typeRefQualifier(self.hir, node);
             if (qual.len == 0) {
@@ -8495,7 +11142,11 @@ pub const Printer = struct {
                     try self.write(".");
                 }
             }
-            try self.write(self.interner.get(r.name));
+            const name_str = self.interner.get(r.name);
+            const name_start = if (qual.len > 0) self.hir.spanOf(qual[qual.len - 1]).end + 1 else span.start;
+            try self.mapAt(name_start);
+            try self.write(name_str);
+            try self.mapAt(name_start + @as(u32, @intCast(name_str.len)));
             return;
         }
         try self.printExpression(node);
@@ -8522,17 +11173,19 @@ pub const Printer = struct {
     }
 
     fn printEnum(self: *Printer, node: NodeId) !void {
-        // tsc lowers an enum to an IIFE that builds the member object.
-        // Numeric members get a bidirectional mapping
-        // (`E[E["A"] = 0] = "A";`), string members forward-only
-        // (`E["A"] = "x";`). (const-enum use-site inlining is a separate
-        // optimization; the object is still emitted, as with
-        // preserveConstEnums.)
         const e = hir_mod.enumOf(self.hir, node);
+        const enum_span = self.hir.spanOf(node);
+        const name_span = self.hir.spanOf(e.name);
+        const enum_name: ?[]const u8 = if (self.hir.kindOf(e.name) == .identifier)
+            self.interner.get(hir_mod.identifierOf(self.hir, e.name).name)
+        else
+            null;
         try self.write("var ");
         try self.printRawIdentifier(e.name);
         try self.write(";");
+        try self.mapAt(enum_span.end);
         try self.writeNewlineIndent();
+        try self.mapAt(enum_span.start);
         try self.write("(function (");
         try self.printRawIdentifier(e.name);
         try self.write(") {");
@@ -8543,31 +11196,46 @@ pub const Printer = struct {
         }
         self.depth += 1;
         const members = hir_mod.enumMembers(self.hir, node);
+        const const_table: ?*const ConstEnumTable = if (e.is_const) blk: {
+            if (enum_name) |nm| break :blk self.local_const_enums.getPtr(nm);
+            break :blk null;
+        } else null;
         var auto: i64 = 0;
         for (members) |m| {
             if (self.hir.kindOf(m) != .object_property) continue;
             const op = hir_mod.objectPropertyOf(self.hir, m);
+            const m_span = self.hir.spanOf(m);
             const has_value = op.value != hir_mod.none_node_id;
-            const string_member = has_value and self.hir.kindOf(op.value) == .literal_string;
+            const evaluated_const: ?ConstEnumValue = if (const_table) |tbl| blk: {
+                const key_name = enumMemberKeyName(self.hir, self.interner, op.key) orelse break :blk null;
+                break :blk tbl.get(key_name);
+            } else null;
+            const string_member = if (evaluated_const) |cv| cv == .string else (has_value and self.hir.kindOf(op.value) == .literal_string);
             try self.write(self.options.newline);
             try self.indent();
+            try self.mapAt(m_span.start);
             if (string_member) {
-                // E["A"] = "x";  (no reverse mapping for string members)
-                try self.printRawIdentifier(e.name);
+                if (enum_name) |nm| try self.write(nm) else try self.printRawIdentifier(e.name);
                 try self.write("[");
                 try self.writeEnumMemberName(op.key);
                 try self.write("] = ");
-                try self.printExpression(op.value);
+                if (evaluated_const) |cv| {
+                    try self.writeConstEnumValue(cv);
+                } else {
+                    try self.printExpression(op.value);
+                }
                 try self.writeSemi();
+                try self.mapAt(m_span.end);
             } else {
-                // E[E["A"] = <value>] = "A";
-                try self.printRawIdentifier(e.name);
+                if (enum_name) |nm| try self.write(nm) else try self.printRawIdentifier(e.name);
                 try self.write("[");
-                try self.printRawIdentifier(e.name);
+                if (enum_name) |nm| try self.write(nm) else try self.printRawIdentifier(e.name);
                 try self.write("[");
                 try self.writeEnumMemberName(op.key);
                 try self.write("] = ");
-                if (has_value) {
+                if (evaluated_const) |cv| {
+                    try self.writeConstEnumValue(cv);
+                } else if (has_value) {
                     try self.printExpression(op.value);
                     if (self.hir.kindOf(op.value) == .literal_number) {
                         auto = @as(i64, @intFromFloat(hir_mod.literalNumberOf(self.hir, op.value))) + 1;
@@ -8580,15 +11248,22 @@ pub const Printer = struct {
                 try self.write("] = ");
                 try self.writeEnumMemberName(op.key);
                 try self.writeSemi();
+                try self.mapAt(m_span.end);
             }
         }
         self.depth -= 1;
         try self.writeNewlineIndent();
+        if (enum_span.end > enum_span.start) try self.mapAt(enum_span.end - 1);
         try self.write("})(");
-        try self.printRawIdentifier(e.name);
+        try self.mapAt(name_span.start);
+        if (enum_name) |nm| try self.write(nm) else try self.printRawIdentifier(e.name);
+        try self.mapAt(name_span.end);
         try self.write(" || (");
-        try self.printRawIdentifier(e.name);
+        try self.mapAt(name_span.start);
+        if (enum_name) |nm| try self.write(nm) else try self.printRawIdentifier(e.name);
+        try self.mapAt(name_span.end);
         try self.write(" = {}));");
+        try self.mapAt(enum_span.end);
     }
 
     /// Emit one exported namespace member: the inner declaration followed
@@ -8613,11 +11288,14 @@ pub const Printer = struct {
         // Interfaces / type aliases erase — no assignment.
         if (name_node == hir_mod.none_node_id or self.hir.kindOf(name_node) != .identifier) return;
         const nm = self.interner.get(hir_mod.identifierOf(self.hir, name_node).name);
+        const name_span = self.hir.spanOf(name_node);
         try self.write(self.options.newline);
         try self.indent();
+        try self.mapAt(name_span.start);
         try self.write(ns_name);
         try self.write(".");
         try self.write(nm);
+        try self.mapAt(name_span.end);
         try self.write(" = ");
         try self.write(nm);
         try self.writeSemi();
@@ -8667,8 +11345,9 @@ pub const Printer = struct {
             }
         }
         if (nparts > 1) {
-            try self.printNamespaceLevel(parts[0..nparts], 0, "", body);
+            try self.printNamespaceLevel(node, parts[0..nparts], 0, "", body);
             try self.write(";");
+            try self.mapAt(self.hir.spanOf(node).end);
             return;
         }
         // Non-identifier name (e.g. `module "foo"`): emit via the node.
@@ -8696,21 +11375,30 @@ pub const Printer = struct {
         }
         // Single-segment identifier namespace.
         const one = [_][]const u8{full};
-        try self.printNamespaceLevel(&one, 0, "", body);
+        try self.printNamespaceLevel(node, &one, 0, "", body);
         try self.write(";");
+        try self.mapAt(self.hir.spanOf(node).end);
     }
 
     /// Emit one level of a (possibly nested) namespace IIFE. `parts` is the
     /// dotted name split into segments; `parent` is the enclosing segment's
     /// name ("" at the outermost). The body is emitted at the innermost.
-    fn printNamespaceLevel(self: *Printer, parts: []const []const u8, idx: usize, parent: []const u8, body: []const NodeId) anyerror!void {
+    fn printNamespaceLevel(self: *Printer, ns_node: NodeId, parts: []const []const u8, idx: usize, parent: []const u8, body: []const NodeId) anyerror!void {
         const name = parts[idx];
+        const ns_span = self.hir.spanOf(ns_node);
+        const name_span = self.hir.spanOf(hir_mod.namespaceOf(self.hir, ns_node).name);
         try self.write("var ");
+        if (idx == 0) try self.mapAt(name_span.start);
         try self.write(name);
+        if (idx == 0) try self.mapAt(name_span.end);
         try self.write(";");
+        if (idx == 0) try self.mapAt(ns_span.end);
         try self.writeNewlineIndent();
+        try self.mapAt(ns_span.start);
         try self.write("(function (");
+        if (idx == 0) try self.mapAt(name_span.start);
         try self.write(name);
+        if (idx == 0) try self.mapAt(name_span.end);
         try self.write(") {");
         const ns_shadow_mark = self.shadow_stack.items.len;
         defer self.popShadowScope(ns_shadow_mark);
@@ -8742,15 +11430,20 @@ pub const Printer = struct {
         } else {
             try self.write(self.options.newline);
             try self.indent();
-            try self.printNamespaceLevel(parts, idx + 1, name, body);
+            try self.printNamespaceLevel(ns_node, parts, idx + 1, name, body);
         }
         self.depth -= 1;
         try self.writeNewlineIndent();
+        if (ns_span.end > ns_span.start) try self.mapAt(ns_span.end - 1);
         try self.write("})(");
         if (idx == 0) {
+            try self.mapAt(name_span.start);
             try self.write(name);
+            try self.mapAt(name_span.end);
             try self.write(" || (");
+            try self.mapAt(name_span.start);
             try self.write(name);
+            try self.mapAt(name_span.end);
             try self.write(" = {}))");
         } else {
             // `name = parent.name || (parent.name = {})`
@@ -8769,45 +11462,79 @@ pub const Printer = struct {
 
     fn printImport(self: *Printer, node: NodeId) !void {
         const imp = hir_mod.importOf(self.hir, node);
+        const node_span = self.hir.spanOf(node);
         // Type-only imports erase entirely.
         if (imp.is_type_only) return;
         // `import name = require("m")` → `const name = require("m");`
         // (the require form, regardless of module kind).
         if (imp.is_require_equals and imp.default_binding != hir_mod.none_node_id) {
+            if (!self.importBindingUsedAtRuntime(imp.default_binding)) return;
             try self.write("const ");
             try self.printExpression(imp.default_binding);
             try self.write(" = require(\"");
-            try self.write(self.interner.get(imp.raw_module orelse imp.module));
+            try self.writeModuleSpecifierText(self.interner.get(imp.raw_module orelse imp.module));
             try self.write("\")");
             try self.writeSemi();
+            try self.mapAt(node_span.end);
             return;
         }
+        const named = hir_mod.importNamed(self.hir, node);
+        const had_source_bindings = imp.default_binding != hir_mod.none_node_id or
+            imp.namespace_binding != hir_mod.none_node_id or
+            named.len > 0;
+        const keep_default = imp.default_binding != hir_mod.none_node_id and self.importBindingUsedAtRuntime(imp.default_binding);
+        const keep_namespace = imp.namespace_binding != hir_mod.none_node_id and self.importBindingUsedAtRuntime(imp.namespace_binding);
+        var kept_named_count: usize = 0;
+        for (named) |spec| {
+            if (self.hir.kindOf(spec) != .import_specifier) continue;
+            const sp = hir_mod.importSpecifierOf(self.hir, spec);
+            if (sp.is_type_only) continue;
+            if (!self.importNameUsedAtRuntime(self.interner.get(sp.local))) continue;
+            kept_named_count += 1;
+        }
+        if (had_source_bindings and !keep_default and !keep_namespace and kept_named_count == 0 and !self.options.verbatim_module_syntax) return;
+
         if (self.options.module_kind == .commonjs) {
             try self.printImportCjs(node, imp);
             return;
         }
         try self.write("import ");
         var any_local = false;
-        if (imp.default_binding != hir_mod.none_node_id) {
+        var after_clause: u32 = node_span.start + 6;
+        if (keep_default) {
             try self.printExpression(imp.default_binding);
+            after_clause = self.hir.spanOf(imp.default_binding).end;
             any_local = true;
+        } else if (imp.default_binding != hir_mod.none_node_id) {
+            after_clause = self.hir.spanOf(imp.default_binding).end;
         }
-        if (imp.namespace_binding != hir_mod.none_node_id) {
+        if (keep_namespace) {
             if (any_local) try self.write(", ");
+            if (self.findCharInSource(after_clause, node_span.end, '*')) |star_pos| {
+                try self.mapAt(star_pos);
+            }
             try self.write("* as ");
             try self.printExpression(imp.namespace_binding);
+            after_clause = self.hir.spanOf(imp.namespace_binding).end;
             any_local = true;
+        } else if (imp.namespace_binding != hir_mod.none_node_id) {
+            after_clause = self.hir.spanOf(imp.namespace_binding).end;
         }
-        const named = hir_mod.importNamed(self.hir, node);
-        if (named.len > 0) {
+        if (kept_named_count > 0) {
             if (any_local) try self.write(", ");
+            const open_brace = self.findCharInSource(after_clause, node_span.end, '{');
+            if (open_brace) |ob| try self.mapAt(ob);
             try self.write("{ ");
-            for (named, 0..) |spec, i| {
-                if (i > 0) try self.write(", ");
+            var emitted: usize = 0;
+            for (named) |spec| {
                 if (self.hir.kindOf(spec) != .import_specifier) continue;
                 const sp = hir_mod.importSpecifierOf(self.hir, spec);
+                if (sp.is_type_only) continue;
                 const imported_name = self.interner.get(sp.imported);
                 const local_name = self.interner.get(sp.local);
+                if (!self.importNameUsedAtRuntime(local_name)) continue;
+                if (emitted > 0) try self.write(", ");
+                emitted += 1;
                 if (self.options.emit_sound_boundary_guards and self.options.rewrite_sound_imports and
                     !std.mem.eql(u8, imported_name, "default") and
                     !std.mem.startsWith(u8, imported_name, "__home_sound_"))
@@ -8817,36 +11544,343 @@ pub const Printer = struct {
                     try self.write(" as ");
                     try self.write(local_name);
                 } else {
+                    const spec_span = self.hir.spanOf(spec);
+                    try self.mapAt(sp.imported_pos);
                     try self.write(imported_name);
+                    try self.mapAt(self.specifierImportedEnd(sp, spec_span.end));
                     if (sp.imported != sp.local) {
                         try self.write(" as ");
+                        try self.mapAt(sp.local_pos);
                         try self.write(local_name);
+                        try self.mapAt(spec_span.end);
                     }
                 }
             }
             try self.write(" }");
+            const last_named_end = self.hir.spanOf(named[named.len - 1]).end;
+            if (self.findCharInSource(last_named_end, node_span.end, '}')) |cb| {
+                try self.mapAt(cb + 1);
+                after_clause = cb + 1;
+            } else {
+                after_clause = last_named_end;
+            }
             any_local = true;
+        } else if (named.len > 0 and self.options.verbatim_module_syntax) {
+            if (any_local) try self.write(", ");
+            const open_brace = self.findCharInSource(after_clause, node_span.end, '{');
+            if (open_brace) |ob| try self.mapAt(ob);
+            try self.write("{}");
+            const last_named_end = self.hir.spanOf(named[named.len - 1]).end;
+            if (self.findCharInSource(last_named_end, node_span.end, '}')) |cb| {
+                try self.mapAt(cb + 1);
+                after_clause = cb + 1;
+            } else {
+                after_clause = last_named_end;
+            }
+            any_local = true;
+        } else if (named.len > 0) {
+            const last_named_end = self.hir.spanOf(named[named.len - 1]).end;
+            if (self.findCharInSource(last_named_end, node_span.end, '}')) |cb| {
+                after_clause = cb + 1;
+            } else {
+                after_clause = last_named_end;
+            }
         }
         if (any_local) try self.write(" from ");
-        try self.write("\"");
-        try self.write(self.interner.get(imp.raw_module orelse imp.module));
-        try self.write("\"");
+        const mod_span = self.moduleStringSpan(imp.module_specifier_pos, after_clause, node_span.end);
+        if (mod_span) |ms| try self.mapAt(ms.start);
+        const quote: u8 = if (mod_span) |ms| ms.quote else '"';
+        try self.write(&.{quote});
+        try self.writeModuleSpecifierText(self.interner.get(imp.raw_module orelse imp.module));
+        try self.write(&.{quote});
+        if (mod_span) |ms| {
+            try self.mapAt(ms.end);
+            try self.writeImportAttributesClause(ms.end, node_span.end);
+        }
         try self.writeSemi();
+        try self.mapAt(node_span.end);
+    }
+
+    fn writeImportAttributesClause(self: *Printer, after_mod_end: u32, stmt_end: u32) !void {
+        const src = self.source orelse return;
+        if (after_mod_end >= stmt_end or stmt_end > src.len) return;
+        var tail = std.mem.trim(u8, src[after_mod_end..stmt_end], " \t\r\n");
+        if (tail.len > 0 and tail[tail.len - 1] == ';') {
+            tail = std.mem.trimEnd(u8, tail[0 .. tail.len - 1], " \t\r\n");
+        }
+        if (std.mem.startsWith(u8, tail, "with") or std.mem.startsWith(u8, tail, "assert")) {
+            const kw_len: usize = if (std.mem.startsWith(u8, tail, "with")) 4 else 6;
+            if (tail.len > kw_len and (tail[kw_len] == ' ' or tail[kw_len] == '\t' or tail[kw_len] == '{' or tail[kw_len] == '\n' or tail[kw_len] == '\r')) {
+                try self.write(" ");
+                try self.write(tail);
+            }
+        }
+    }
+
+    fn emitRewriteRelativeImportExtensionHelper(self: *Printer) !void {
+        const ind = self.options.indent;
+        const nl = self.options.newline;
+        try self.write("var __rewriteRelativeImportExtension = (this && this.__rewriteRelativeImportExtension) || function (path, preserveJsx) {");
+        try self.write(nl);
+        try self.write(ind);
+        try self.write("if (typeof path === \"string\" && /^\\.\\.?\\//.test(path)) {");
+        try self.write(nl);
+        try self.write(ind);
+        try self.write(ind);
+        try self.write("return path.replace(/\\.(tsx)$|((?:\\.d)?)((?:\\.[^./]+?)?)\\.([cm]?)ts$/i, function (m, tsx, d, ext, cm) {");
+        try self.write(nl);
+        try self.write(ind);
+        try self.write(ind);
+        try self.write(ind);
+        try self.write("return tsx ? preserveJsx ? \".jsx\" : \".js\" : d && (!ext || !cm) ? m : (d + ext + \".\" + cm.toLowerCase() + \"js\");");
+        try self.write(nl);
+        try self.write(ind);
+        try self.write(ind);
+        try self.write("});");
+        try self.write(nl);
+        try self.write(ind);
+        try self.write("}");
+        try self.write(nl);
+        try self.write(ind);
+        try self.write("return path;");
+        try self.write(nl);
+        try self.write("};");
+        try self.write(nl);
+    }
+
+    fn emitCjsImportDefaultHelper(self: *Printer) !void {
+        const ind = self.options.indent;
+        const nl = self.options.newline;
+        try self.write("var __importDefault = (this && this.__importDefault) || function (mod) {");
+        try self.write(nl);
+        try self.write(ind);
+        try self.write("return (mod && mod.__esModule) ? mod : { \"default\": mod };");
+        try self.write(nl);
+        try self.write("};");
+        try self.write(nl);
+    }
+
+    fn emitCjsImportStarHelpers(self: *Printer) !void {
+        const ind = self.options.indent;
+        const nl = self.options.newline;
+        try self.write("var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {");
+        try self.write(nl);
+        try self.write(ind);
+        try self.write("if (k2 === undefined) k2 = k;");
+        try self.write(nl);
+        try self.write(ind);
+        try self.write("var desc = Object.getOwnPropertyDescriptor(m, k);");
+        try self.write(nl);
+        try self.write(ind);
+        try self.write("if (!desc || (\"get\" in desc ? !m.__esModule : desc.writable || desc.configurable)) {");
+        try self.write(nl);
+        try self.write(ind);
+        try self.write("  desc = { enumerable: true, get: function() { return m[k]; } };");
+        try self.write(nl);
+        try self.write(ind);
+        try self.write("}");
+        try self.write(nl);
+        try self.write(ind);
+        try self.write("Object.defineProperty(o, k2, desc);");
+        try self.write(nl);
+        try self.write("}) : (function(o, m, k, k2) {");
+        try self.write(nl);
+        try self.write(ind);
+        try self.write("if (k2 === undefined) k2 = k;");
+        try self.write(nl);
+        try self.write(ind);
+        try self.write("o[k2] = m[k];");
+        try self.write(nl);
+        try self.write("}));");
+        try self.write(nl);
+        try self.write("var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {");
+        try self.write(nl);
+        try self.write(ind);
+        try self.write("Object.defineProperty(o, \"default\", { enumerable: true, value: v });");
+        try self.write(nl);
+        try self.write("}) : function(o, v) {");
+        try self.write(nl);
+        try self.write(ind);
+        try self.write("o[\"default\"] = v;");
+        try self.write(nl);
+        try self.write("});");
+        try self.write(nl);
+        try self.write("var __importStar = (this && this.__importStar) || (function () {");
+        try self.write(nl);
+        try self.write(ind);
+        try self.write("var ownKeys = function(o) {");
+        try self.write(nl);
+        try self.write(ind);
+        try self.write(ind);
+        try self.write("ownKeys = Object.getOwnPropertyNames || function (o) {");
+        try self.write(nl);
+        try self.write(ind);
+        try self.write(ind);
+        try self.write(ind);
+        try self.write("var ar = [];");
+        try self.write(nl);
+        try self.write(ind);
+        try self.write(ind);
+        try self.write(ind);
+        try self.write("for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) ar[ar.length] = k;");
+        try self.write(nl);
+        try self.write(ind);
+        try self.write(ind);
+        try self.write(ind);
+        try self.write("return ar;");
+        try self.write(nl);
+        try self.write(ind);
+        try self.write(ind);
+        try self.write("};");
+        try self.write(nl);
+        try self.write(ind);
+        try self.write(ind);
+        try self.write("return ownKeys(o);");
+        try self.write(nl);
+        try self.write(ind);
+        try self.write("};");
+        try self.write(nl);
+        try self.write(ind);
+        try self.write("return function (mod) {");
+        try self.write(nl);
+        try self.write(ind);
+        try self.write(ind);
+        try self.write("if (mod && mod.__esModule) return mod;");
+        try self.write(nl);
+        try self.write(ind);
+        try self.write(ind);
+        try self.write("var result = {};");
+        try self.write(nl);
+        try self.write(ind);
+        try self.write(ind);
+        try self.write("if (mod != null) for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== \"default\") __createBinding(result, mod, k[i]);");
+        try self.write(nl);
+        try self.write(ind);
+        try self.write(ind);
+        try self.write("__setModuleDefault(result, mod);");
+        try self.write(nl);
+        try self.write(ind);
+        try self.write(ind);
+        try self.write("return result;");
+        try self.write(nl);
+        try self.write(ind);
+        try self.write("};");
+        try self.write(nl);
+        try self.write("})();");
+        try self.write(nl);
+    }
+
+    fn rewriteStaticRelativeImportExtension(
+        spec: []const u8,
+        preserve_jsx: bool,
+        buf: *std.ArrayListUnmanaged(u8),
+        gpa: std.mem.Allocator,
+    ) !?[]const u8 {
+        if (!(std.mem.startsWith(u8, spec, "./") or std.mem.startsWith(u8, spec, "../"))) return null;
+        if (std.mem.endsWith(u8, spec, ".tsx")) {
+            buf.clearRetainingCapacity();
+            try buf.appendSlice(gpa, spec[0 .. spec.len - 4]);
+            try buf.appendSlice(gpa, if (preserve_jsx) ".jsx" else ".js");
+            return buf.items;
+        }
+        if (std.mem.endsWith(u8, spec, ".mts")) {
+            if (std.mem.endsWith(u8, spec, ".d.mts")) return null;
+            buf.clearRetainingCapacity();
+            try buf.appendSlice(gpa, spec[0 .. spec.len - 4]);
+            try buf.appendSlice(gpa, ".mjs");
+            return buf.items;
+        }
+        if (std.mem.endsWith(u8, spec, ".cts")) {
+            if (std.mem.endsWith(u8, spec, ".d.cts")) return null;
+            buf.clearRetainingCapacity();
+            try buf.appendSlice(gpa, spec[0 .. spec.len - 4]);
+            try buf.appendSlice(gpa, ".cjs");
+            return buf.items;
+        }
+        if (std.mem.endsWith(u8, spec, ".ts")) {
+            if (std.mem.endsWith(u8, spec, ".d.ts")) return null;
+            const stem = spec[0 .. spec.len - 3];
+            const slash = std.mem.lastIndexOfScalar(u8, stem, '/');
+            const base = if (slash) |idx| stem[idx + 1 ..] else stem;
+            if (std.mem.lastIndexOfScalar(u8, base, '.')) |dot| {
+                if (dot >= 2 and std.mem.endsWith(u8, base[0..dot], ".d")) return null;
+            }
+            buf.clearRetainingCapacity();
+            try buf.appendSlice(gpa, stem);
+            try buf.appendSlice(gpa, ".js");
+            return buf.items;
+        }
+        return null;
+    }
+
+    fn writeModuleSpecifierText(self: *Printer, spec: []const u8) !void {
+        if (self.options.rewrite_relative_import_extensions) {
+            var rewritten_buf: std.ArrayListUnmanaged(u8) = .empty;
+            defer rewritten_buf.deinit(self.gpa);
+            if (try rewriteStaticRelativeImportExtension(spec, self.options.jsx_runtime == .preserve, &rewritten_buf, self.gpa)) |rewritten| {
+                try self.write(rewritten);
+                return;
+            }
+        }
+        try self.write(spec);
+    }
+
+    fn printRewrittenDynamicImportArg(self: *Printer, arg: NodeId) !void {
+        if (self.hir.kindOf(arg) == .literal_string) {
+            const spec = self.interner.get(hir_mod.literalStringOf(self.hir, arg).value);
+            var rewritten_buf: std.ArrayListUnmanaged(u8) = .empty;
+            defer rewritten_buf.deinit(self.gpa);
+            if (try rewriteStaticRelativeImportExtension(spec, self.options.jsx_runtime == .preserve, &rewritten_buf, self.gpa)) |rewritten| {
+                const arg_span = self.hir.spanOf(arg);
+                try self.mapAt(arg_span.start);
+                var quote: u8 = '"';
+                if (self.source) |src| {
+                    if (arg_span.start < src.len and (src[arg_span.start] == '\'' or src[arg_span.start] == '"')) {
+                        quote = src[arg_span.start];
+                    }
+                }
+                try self.write(&.{quote});
+                try self.write(rewritten);
+                try self.write(&.{quote});
+                try self.mapAt(arg_span.end);
+                return;
+            }
+            try self.printExpr(arg, .comma);
+            return;
+        }
+        if (self.hir.kindOf(arg) == .template_literal and hir_mod.templateLiteralExprs(self.hir, arg).len == 0) {
+            try self.printExpr(arg, .comma);
+            return;
+        }
+        try self.writeHelper(.__rewriteRelativeImportExtension);
+        try self.write("(");
+        try self.printExpr(arg, .comma);
+        if (self.options.jsx_runtime == .preserve) {
+            try self.write(", true");
+        }
+        try self.write(")");
     }
 
     fn printStaticImport(self: *Printer, module: []const u8) !void {
         try self.write(self.options.commonjs_import_binding orelse "require");
         try self.write("(\"");
-        try self.write(module);
+        try self.writeModuleSpecifierText(module);
         try self.write("\")");
     }
 
     fn printImportCjs(self: *Printer, node: NodeId, imp: hir_mod.ImportPayload) !void {
         const module_str = self.interner.get(imp.raw_module orelse imp.module);
         const named = hir_mod.importNamed(self.hir, node);
-        const has_default = imp.default_binding != hir_mod.none_node_id;
-        const has_namespace = imp.namespace_binding != hir_mod.none_node_id;
-        const has_named = named.len > 0;
+        const has_default = imp.default_binding != hir_mod.none_node_id and self.importBindingUsedAtRuntime(imp.default_binding);
+        const has_namespace = imp.namespace_binding != hir_mod.none_node_id and self.importBindingUsedAtRuntime(imp.namespace_binding);
+        var named_count: usize = 0;
+        for (named) |spec| {
+            if (self.hir.kindOf(spec) != .import_specifier) continue;
+            const sp = hir_mod.importSpecifierOf(self.hir, spec);
+            if (sp.is_type_only or !self.importNameUsedAtRuntime(self.interner.get(sp.local))) continue;
+            named_count += 1;
+        }
+        const has_named = named_count > 0;
         // Pure side-effect import: `import "x"` → `require("x")`.
         if (!has_default and !has_namespace and !has_named) {
             try self.printStaticImport(module_str);
@@ -8909,7 +11943,8 @@ pub const Printer = struct {
             try self.printExpression(imp.default_binding);
             try self.write(" = ");
             if (self.options.es_module_interop) {
-                try self.write("__importDefault(");
+                try self.writeHelper(.__importDefault);
+                try self.write("(");
                 try self.printStaticImport(module_str);
                 try self.write(").default");
             } else {
@@ -8925,7 +11960,8 @@ pub const Printer = struct {
             try self.printExpression(imp.namespace_binding);
             try self.write(" = ");
             if (self.options.es_module_interop) {
-                try self.write("__importStar(");
+                try self.writeHelper(.__importStar);
+                try self.write("(");
                 try self.printStaticImport(module_str);
                 try self.write(")");
             } else {
@@ -8938,10 +11974,13 @@ pub const Printer = struct {
         //   `const { a, b: c } = require("y")`.
         if (has_named and !has_default) {
             try self.write("const { ");
-            for (named, 0..) |spec, i| {
-                if (i > 0) try self.write(", ");
+            var emitted: usize = 0;
+            for (named) |spec| {
                 if (self.hir.kindOf(spec) != .import_specifier) continue;
                 const sp = hir_mod.importSpecifierOf(self.hir, spec);
+                if (sp.is_type_only or !self.importNameUsedAtRuntime(self.interner.get(sp.local))) continue;
+                if (emitted > 0) try self.write(", ");
+                emitted += 1;
                 try self.write(self.interner.get(sp.imported));
                 if (sp.imported != sp.local) {
                     try self.write(": ");
@@ -8974,7 +12013,8 @@ pub const Printer = struct {
             try self.printExpression(imp.default_binding);
             try self.write(" = ");
             if (self.options.es_module_interop) {
-                try self.write("__importDefault(");
+                try self.writeHelper(.__importDefault);
+                try self.write("(");
                 try self.write(temp);
                 try self.write(").default");
             } else {
@@ -8984,10 +12024,13 @@ pub const Printer = struct {
         }
         if (has_named) {
             try self.write("const { ");
-            for (named, 0..) |spec, i| {
-                if (i > 0) try self.write(", ");
+            var emitted: usize = 0;
+            for (named) |spec| {
                 if (self.hir.kindOf(spec) != .import_specifier) continue;
                 const sp = hir_mod.importSpecifierOf(self.hir, spec);
+                if (sp.is_type_only or !self.importNameUsedAtRuntime(self.interner.get(sp.local))) continue;
+                if (emitted > 0) try self.write(", ");
+                emitted += 1;
                 try self.write(self.interner.get(sp.imported));
                 if (sp.imported != sp.local) {
                     try self.write(": ");
@@ -9002,19 +12045,108 @@ pub const Printer = struct {
             try self.write("const ");
             try self.printExpression(imp.namespace_binding);
             try self.write(" = ");
-            if (self.options.es_module_interop) try self.write("__importStar(");
+            if (self.options.es_module_interop) {
+                try self.writeHelper(.__importStar);
+                try self.write("(");
+            }
             try self.write(temp);
             if (self.options.es_module_interop) try self.write(")");
             try self.writeSemi();
         }
     }
 
+    fn isTypeOnlyExportEqualsTarget(self: *const Printer, expr: NodeId) bool {
+        if (expr == hir_mod.none_node_id or self.hir.kindOf(expr) != .identifier) return false;
+        if (self.program_root == hir_mod.none_node_id or self.hir.kindOf(self.program_root) != .block_stmt) return false;
+        const target_name = self.interner.get(hir_mod.identifierOf(self.hir, expr).name);
+        var saw_type = false;
+        var saw_value = false;
+        for (hir_mod.blockStmts(self.hir, self.program_root)) |raw_stmt| {
+            const stmt = if (self.hir.kindOf(raw_stmt) == .export_decl) blk: {
+                const ex = hir_mod.exportOf(self.hir, raw_stmt);
+                if (ex.is_export_equals or ex.decl == hir_mod.none_node_id) continue;
+                break :blk ex.decl;
+            } else raw_stmt;
+            switch (self.hir.kindOf(stmt)) {
+                .interface_decl => {
+                    const iface = hir_mod.interfaceOf(self.hir, stmt);
+                    if (iface.name != hir_mod.none_node_id and self.hir.kindOf(iface.name) == .identifier and
+                        std.mem.eql(u8, self.interner.get(hir_mod.identifierOf(self.hir, iface.name).name), target_name))
+                    {
+                        saw_type = true;
+                    }
+                },
+                .type_alias_decl => {
+                    const ta = hir_mod.typeAliasOf(self.hir, stmt);
+                    if (ta.name != hir_mod.none_node_id and self.hir.kindOf(ta.name) == .identifier and
+                        std.mem.eql(u8, self.interner.get(hir_mod.identifierOf(self.hir, ta.name).name), target_name))
+                    {
+                        saw_type = true;
+                    }
+                },
+                .var_decl, .let_decl, .const_decl => {
+                    const v = hir_mod.varDeclOf(self.hir, stmt);
+                    if (!v.is_ambient and v.name != hir_mod.none_node_id and self.hir.kindOf(v.name) == .identifier and
+                        std.mem.eql(u8, self.interner.get(hir_mod.identifierOf(self.hir, v.name).name), target_name))
+                    {
+                        saw_value = true;
+                    }
+                },
+                .fn_decl => {
+                    const f = hir_mod.fnDeclOf(self.hir, stmt);
+                    if (f.body != hir_mod.none_node_id and f.name != hir_mod.none_node_id and self.hir.kindOf(f.name) == .identifier and
+                        std.mem.eql(u8, self.interner.get(hir_mod.identifierOf(self.hir, f.name).name), target_name))
+                    {
+                        saw_value = true;
+                    }
+                },
+                .class_decl => {
+                    const c = hir_mod.classOf(self.hir, stmt);
+                    if (c.name != hir_mod.none_node_id and self.hir.kindOf(c.name) == .identifier and
+                        std.mem.eql(u8, self.interner.get(hir_mod.identifierOf(self.hir, c.name).name), target_name))
+                    {
+                        saw_value = true;
+                    }
+                },
+                .enum_decl => {
+                    const en = hir_mod.enumOf(self.hir, stmt);
+                    if (!self.erasesEnum(stmt) and en.name != hir_mod.none_node_id and self.hir.kindOf(en.name) == .identifier and
+                        std.mem.eql(u8, self.interner.get(hir_mod.identifierOf(self.hir, en.name).name), target_name))
+                    {
+                        saw_value = true;
+                    }
+                },
+                .namespace_decl => {
+                    const ns = hir_mod.namespaceOf(self.hir, stmt);
+                    if (ns.name != hir_mod.none_node_id and self.hir.kindOf(ns.name) == .identifier and
+                        std.mem.eql(u8, self.interner.get(hir_mod.identifierOf(self.hir, ns.name).name), target_name))
+                    {
+                        if (self.erasesNamespace(stmt)) saw_type = true else saw_value = true;
+                    }
+                },
+                .import_decl => {
+                    const imp = hir_mod.importOf(self.hir, stmt);
+                    const binding = if (imp.import_equals != hir_mod.none_node_id) imp.import_equals else if (imp.default_binding != hir_mod.none_node_id) imp.default_binding else imp.namespace_binding;
+                    if (binding != hir_mod.none_node_id and self.hir.kindOf(binding) == .identifier and
+                        std.mem.eql(u8, self.interner.get(hir_mod.identifierOf(self.hir, binding).name), target_name))
+                    {
+                        if (imp.is_type_only) saw_type = true else saw_value = true;
+                    }
+                },
+                else => {},
+            }
+        }
+        return saw_type and !saw_value;
+    }
+
     fn printExport(self: *Printer, node: NodeId) !void {
         const ex = hir_mod.exportOf(self.hir, node);
         if (ex.is_type_only) return;
         // `export = <expr>;` lowers to `module.exports = <expr>;`
-        // (CommonJS-style default export) regardless of module kind.
+        // (CommonJS-style default export) regardless of module kind,
+        // eliding type-only targets such as `interface T {} export = T;`.
         if (ex.is_export_equals) {
+            if (self.isTypeOnlyExportEqualsTarget(ex.decl)) return;
             try self.write(self.options.commonjs_module_binding orelse "module");
             try self.write(".exports = ");
             try self.printExpression(ex.decl);
@@ -9032,19 +12164,42 @@ pub const Printer = struct {
                 // Omit the entire signature, including any CJS assignment.
                 .fn_decl => if (hir_mod.fnDeclOf(self.hir, ex.decl).body == hir_mod.none_node_id) return,
                 .var_decl, .let_decl, .const_decl => if (hir_mod.varDeclOf(self.hir, ex.decl).is_ambient) return,
+                .enum_decl => if (self.erasesEnum(ex.decl)) return,
                 .namespace_decl => if (self.erasesNamespace(ex.decl)) return,
                 else => {},
+            }
+        }
+        const node_span = self.hir.spanOf(node);
+        const ex_mod_str = self.interner.get(ex.module);
+        var any_runtime_named = false;
+        if (ex.decl == hir_mod.none_node_id and !ex.is_namespace) {
+            const named_check = hir_mod.exportNamed(self.hir, node);
+            if (named_check.len > 0) {
+                for (named_check) |spec| {
+                    if (self.hir.kindOf(spec) != .import_specifier) continue;
+                    const sp = hir_mod.importSpecifierOf(self.hir, spec);
+                    if (!self.isErasedExportSpecifier(ex_mod_str, sp)) {
+                        any_runtime_named = true;
+                        break;
+                    }
+                }
+                if (!any_runtime_named and !self.options.verbatim_module_syntax) return;
             }
         }
         if (self.options.module_kind == .commonjs) {
             try self.printExportCjs(node, ex);
             return;
         }
-        try self.write("export ");
+        try self.write("export");
+        if (ex.decl != hir_mod.none_node_id and !ex.is_default) {
+            try self.mapAt(node_span.start + 6);
+        }
+        try self.write(" ");
         if (ex.is_default) {
             try self.write("default ");
             if (ex.decl != hir_mod.none_node_id) {
                 try self.printNonIndentStatement(ex.decl);
+                try self.mapAt(node_span.end);
             }
             return;
         }
@@ -9062,38 +12217,78 @@ pub const Printer = struct {
         }
         // `export * [as ns] from "m"` — namespace re-export.
         if (ex.is_namespace) {
-            try self.write("*");
             const alias = self.interner.get(ex.namespace_alias);
+            var after_clause: u32 = node_span.start + 6;
             if (alias.len > 0) {
-                try self.write(" as ");
+                if (self.findCharInSource(after_clause, node_span.end, '*')) |star_pos| {
+                    try self.mapAt(star_pos);
+                    after_clause = star_pos + 1;
+                }
+                try self.write("* as ");
+                try self.mapAt(ex.namespace_alias_pos);
                 try self.write(alias);
+                const alias_end = ex.namespace_alias_pos + @as(u32, @intCast(alias.len));
+                try self.mapAt(alias_end);
+                after_clause = alias_end;
+            } else {
+                try self.write("*");
             }
-            try self.write(" from \"");
-            try self.write(self.interner.get(ex.raw_module orelse ex.module));
-            try self.write("\"");
+            try self.write(" from ");
+            const mod_span = self.moduleStringSpan(null, after_clause, node_span.end);
+            if (mod_span) |ms| try self.mapAt(ms.start);
+            const quote: u8 = if (mod_span) |ms| ms.quote else '"';
+            try self.write(&.{quote});
+            try self.writeModuleSpecifierText(self.interner.get(ex.raw_module orelse ex.module));
+            try self.write(&.{quote});
+            if (mod_span) |ms| try self.mapAt(ms.end);
             try self.writeSemi();
+            try self.mapAt(node_span.end);
             return;
         }
         const named = hir_mod.exportNamed(self.hir, node);
-        try self.write("{ ");
-        for (named, 0..) |spec, i| {
-            if (i > 0) try self.write(", ");
+        const open_brace = self.findCharInSource(node_span.start + 6, node_span.end, '{');
+        if (open_brace) |ob| try self.mapAt(ob);
+        try self.write(if (any_runtime_named) "{ " else "{");
+        var emitted: usize = 0;
+        for (named) |spec| {
             if (self.hir.kindOf(spec) != .import_specifier) continue;
             const sp = hir_mod.importSpecifierOf(self.hir, spec);
+            if (self.isErasedExportSpecifier(ex_mod_str, sp)) continue;
+            if (emitted > 0) try self.write(", ");
+            emitted += 1;
+            const spec_span = self.hir.spanOf(spec);
+            try self.mapAt(sp.imported_pos);
             try self.write(self.interner.get(sp.imported));
+            try self.mapAt(self.specifierImportedEnd(sp, spec_span.end));
             if (sp.imported != sp.local) {
                 try self.write(" as ");
+                try self.mapAt(sp.local_pos);
                 try self.write(self.interner.get(sp.local));
+                try self.mapAt(spec_span.end);
             }
         }
-        try self.write(" }");
+        try self.write(if (emitted > 0) " }" else "}");
+        var after_brace: u32 = if (open_brace) |ob| ob + 1 else node_span.start + 6;
+        if (named.len > 0) {
+            after_brace = self.hir.spanOf(named[named.len - 1]).end;
+        }
+        if (self.findCharInSource(after_brace, node_span.end, '}')) |cb| {
+            try self.mapAt(cb + 1);
+            after_brace = cb + 1;
+        }
         const empty_id = self.interner.get(ex.raw_module orelse ex.module);
         if (empty_id.len > 0) {
-            try self.write(" from \"");
-            try self.write(empty_id);
-            try self.write("\"");
+            try self.write(" from ");
+            const mod_span = self.moduleStringSpan(null, after_brace, node_span.end);
+            if (mod_span) |ms| try self.mapAt(ms.start);
+            const quote: u8 = if (mod_span) |ms| ms.quote else '"';
+            try self.write(&.{quote});
+            try self.writeModuleSpecifierText(empty_id);
+            try self.write(&.{quote});
+            if (mod_span) |ms| try self.mapAt(ms.end);
         }
         try self.writeSemi();
+        try self.mapAt(node_span.end);
     }
 
     fn printCjsExportGetterStart(self: *Printer, name: []const u8) !void {
@@ -9749,6 +12944,7 @@ pub const Printer = struct {
             for (named) |spec| {
                 if (self.hir.kindOf(spec) != .import_specifier) continue;
                 const sp = hir_mod.importSpecifierOf(self.hir, spec);
+                if (self.isErasedExportSpecifier(re_export_module, sp)) continue;
                 try self.printCjsExportGetterStart(self.interner.get(sp.local));
                 try self.printStaticImport(re_export_module);
                 try self.write("[");
@@ -9761,6 +12957,7 @@ pub const Printer = struct {
         for (named) |spec| {
             if (self.hir.kindOf(spec) != .import_specifier) continue;
             const sp = hir_mod.importSpecifierOf(self.hir, spec);
+            if (self.isErasedExportSpecifier(re_export_module, sp)) continue;
             try self.printCjsExportGetterStart(self.interner.get(sp.local));
             if (self.lookupLiveImport(sp.imported)) |binding| {
                 try self.writeLiveImportRef(binding);
@@ -9795,6 +12992,12 @@ pub const Printer = struct {
         {
             self.forbid_call = false;
         }
+        const span = self.hir.spanOf(node);
+        const track_span = span.end >= span.start and
+            kind != .as_expr and kind != .satisfies_expr and
+            kind != .type_assertion and kind != .non_null_expr and
+            self.resolveConstEnumAccess(node) == null;
+        if (track_span) try self.mapAt(span.start);
         switch (kind) {
             .identifier => {
                 const id = hir_mod.identifierOf(self.hir, node);
@@ -9806,7 +13009,14 @@ pub const Printer = struct {
             },
             .literal_string => {
                 const s = hir_mod.literalStringOf(self.hir, node);
-                try self.printQuotedString(self.interner.get(s.value), true);
+                const preferred_quote: ?u8 = blk: {
+                    if (!self.options.preserve_tsc_formatting) break :blk null;
+                    const src = self.source orelse break :blk null;
+                    if (span.start >= src.len) break :blk null;
+                    const ch = src[span.start];
+                    break :blk if (ch == '\'' or ch == '"') ch else null;
+                };
+                try self.printQuotedStringWithQuote(self.interner.get(s.value), true, preferred_quote);
             },
             .template_literal => try self.printTemplateLiteral(node),
             .literal_number => {
@@ -9939,31 +13149,190 @@ pub const Printer = struct {
             },
             else => return error.UnsupportedNode,
         }
+        if (track_span) try self.mapAt(span.end);
     }
 
-    /// Lower JSX. Runtime mode is `Options.jsx_runtime`:
-    /// - `.classic`: `<jsx_factory>(tag, props, ...children)`. The
-    ///   factory is emitted verbatim (default `React.createElement`,
-    ///   matching tsc's `jsxFactory`).
-    /// - `.automatic`: `_jsx(tag, props)` or `_jsxs(tag, props)` (key
-    ///   in props if present). Caller must arrange the import of
-    ///   `_jsx` / `_jsxs` from `react/jsx-runtime`.
-    /// - `.automatic_dev`: same as `.automatic` but use `_jsxDEV`.
-    /// - `.preserve`: copy the original JSX bytes through unchanged
-    ///   (requires `setSource`); falls back to classic when source
-    ///   bytes aren't attached so callers always get valid JS.
+    fn emitAutoJsxRuntimePrelude(self: *Printer, usage: JsxRuntimeUsage, is_cjs: bool) !void {
+        const is_dev = self.effective_jsx_runtime == .automatic_dev;
+        const runtime_suffix = if (is_dev) "/jsx-dev-runtime" else "/jsx-runtime";
+        const needs_runtime_mod = usage.uses_fragment or usage.uses_jsx or usage.uses_jsxs or usage.uses_jsx_dev;
+
+        if (!is_cjs) {
+            if (usage.uses_create_element) {
+                try self.write("import { createElement as _createElement } from \"");
+                try self.writeEscapedJsDoubleQuoted(self.effective_jsx_import_source);
+                try self.write("\";");
+                try self.write(self.options.newline);
+            }
+            if (needs_runtime_mod) {
+                try self.write("import { ");
+                var first = true;
+                if (usage.uses_fragment) {
+                    try self.write("Fragment as _Fragment");
+                    first = false;
+                }
+                if (is_dev) {
+                    if (usage.uses_jsx_dev) {
+                        if (!first) try self.write(", ");
+                        try self.write("jsxDEV as _jsxDEV");
+                        first = false;
+                    }
+                } else {
+                    if (usage.uses_jsx) {
+                        if (!first) try self.write(", ");
+                        try self.write("jsx as _jsx");
+                        first = false;
+                    }
+                    if (usage.uses_jsxs) {
+                        if (!first) try self.write(", ");
+                        try self.write("jsxs as _jsxs");
+                        first = false;
+                    }
+                }
+                try self.write(" } from \"");
+                try self.writeEscapedJsDoubleQuoted(self.effective_jsx_import_source);
+                try self.write(runtime_suffix);
+                try self.write("\";");
+                try self.write(self.options.newline);
+            }
+        } else {
+            const req_fn = self.options.commonjs_import_binding orelse "require";
+            if (needs_runtime_mod) {
+                try self.write(if (is_dev) "const jsx_dev_runtime_1 = " else "const jsx_runtime_1 = ");
+                try self.write(req_fn);
+                try self.write("(\"");
+                try self.writeEscapedJsDoubleQuoted(self.effective_jsx_import_source);
+                try self.write(runtime_suffix);
+                try self.write("\");");
+                try self.write(self.options.newline);
+            }
+            if (usage.uses_create_element) {
+                try self.write("const ");
+                try self.writeCjsCreateElementIdent();
+                try self.write(" = ");
+                try self.write(req_fn);
+                try self.write("(\"");
+                try self.writeEscapedJsDoubleQuoted(self.effective_jsx_import_source);
+                try self.write("\");");
+                try self.write(self.options.newline);
+            }
+        }
+
+        if (is_dev and usage.uses_jsx_dev) {
+            if (self.options.jsx_file_name) |file_name| {
+                try self.write("const _jsxFileName = \"");
+                try self.writeEscapedJsDoubleQuoted(file_name);
+                try self.write("\";");
+                try self.write(self.options.newline);
+            }
+        }
+    }
+
+    fn writeEscapedJsDoubleQuoted(self: *Printer, text: []const u8) !void {
+        for (text) |c| {
+            switch (c) {
+                '\\' => try self.write("\\\\"),
+                '"' => try self.write("\\\""),
+                '\n' => try self.write("\\n"),
+                '\r' => try self.write("\\r"),
+                '\t' => try self.write("\\t"),
+                else => try self.write(&[_]u8{c}),
+            }
+        }
+    }
+
+    fn writeCjsCreateElementIdent(self: *Printer) !void {
+        const src = self.effective_jsx_import_source;
+        const base = if (std.mem.lastIndexOfScalar(u8, src, '/')) |slash|
+            src[slash + 1 ..]
+        else
+            src;
+        if (base.len == 0) {
+            try self.write("react_1");
+            return;
+        }
+        if (base[0] >= '0' and base[0] <= '9') {
+            try self.write("_");
+        }
+        for (base) |c| {
+            if (std.ascii.isAlphanumeric(c) or c == '_' or c == '$') {
+                try self.write(&[_]u8{c});
+            } else {
+                try self.write("_");
+            }
+        }
+        try self.write("_1");
+    }
+
+    fn writeJsxPropName(self: *Printer, name: []const u8) !void {
+        if (isSimpleJsIdentifier(name)) {
+            try self.write(name);
+            return;
+        }
+        try self.write("\"");
+        try self.writeEscapedJsDoubleQuoted(name);
+        try self.write("\"");
+    }
+
+    fn writeJsxAttrValue(self: *Printer, value_node: NodeId) anyerror!void {
+        if (value_node == hir_mod.none_node_id) {
+            try self.write("true");
+        } else if (self.hir.kindOf(value_node) == .jsx_expression) {
+            const ex = hir_mod.jsxExpressionOf(self.hir, value_node);
+            if (ex.expression == hir_mod.none_node_id) {
+                try self.write("true");
+            } else {
+                try self.printExpression(ex.expression);
+            }
+        } else {
+            try self.printExpression(value_node);
+        }
+    }
+
+    fn writeJsxDevSourceArg(self: *Printer, node: NodeId) !void {
+        const file_name = self.options.jsx_file_name orelse {
+            try self.write("{}");
+            return;
+        };
+        _ = file_name;
+        const src = self.source orelse {
+            try self.write("{}");
+            return;
+        };
+        const start = @min(@as(usize, self.hir.spanOf(node).start), src.len);
+        var line: u32 = 1;
+        var col: u32 = 1;
+        for (src[0..start]) |c| {
+            if (c == '\n') {
+                line += 1;
+                col = 1;
+            } else if (c != '\r') {
+                col += 1;
+            }
+        }
+        var buf: [96]u8 = undefined;
+        const formatted = std.fmt.bufPrint(&buf, "{{ fileName: _jsxFileName, lineNumber: {d}, columnNumber: {d} }}", .{ line, col }) catch unreachable;
+        try self.write(formatted);
+    }
+
+    /// Lower JSX. Runtime mode is `effective_jsx_runtime`:
+    /// - `.classic`: `<jsx_factory>(tag, props, ...children)`.
+    /// - `.automatic`: `_jsx(tag, props[, key])`, `_jsxs(tag, props[, key])`,
+    ///   or `_createElement(tag, props, ...children)` when `key` follows a spread.
+    /// - `.automatic_dev`: `_jsxDEV(tag, props, key, isStaticChildren, source, self)`
+    ///   (or `_createElement` when `key` follows a spread).
+    /// - `.preserve`: copy the original JSX bytes through unchanged.
     fn printJsxElement(self: *Printer, node: NodeId) anyerror!void {
-        switch (self.options.jsx_runtime) {
+        switch (self.effective_jsx_runtime) {
             .classic => try self.printJsxElementClassic(node),
             .preserve => try self.printJsxPreserve(node),
-            .automatic => try self.printJsxElementAutomatic(node, "_jsx", "_jsxs"),
-            .automatic_dev => try self.printJsxElementAutomatic(node, "_jsxDEV", "_jsxDEV"),
+            .automatic, .automatic_dev => try self.printJsxElementAutomatic(node),
         }
     }
 
     fn printJsxElementClassic(self: *Printer, node: NodeId) anyerror!void {
         const el = hir_mod.jsxElementOf(self.hir, node);
-        try self.write(self.options.jsx_factory);
+        try self.write(self.effective_jsx_factory);
         try self.write("(");
         try self.writeJsxTag(el.tag);
         try self.write(", ");
@@ -9971,6 +13340,7 @@ pub const Printer = struct {
         try self.writePropsObject(attrs);
         const children = hir_mod.jsxChildren(self.hir, node);
         for (children) |c| {
+            if (isEmptyJsxChild(self.hir, c)) continue;
             try self.write(", ");
             try self.printExpression(c);
         }
@@ -9993,66 +13363,129 @@ pub const Printer = struct {
         try self.printJsxElementClassic(node);
     }
 
-    fn printJsxElementAutomatic(self: *Printer, node: NodeId, single_name: []const u8, multi_name: []const u8) anyerror!void {
+    fn printJsxElementAutomatic(self: *Printer, node: NodeId) anyerror!void {
         const el = hir_mod.jsxElementOf(self.hir, node);
+        const attrs = hir_mod.jsxAttrs(self.hir, node);
         const children = hir_mod.jsxChildren(self.hir, node);
-        const is_dev = self.options.jsx_runtime == .automatic_dev;
-        const fn_name = if (children.len > 1) multi_name else single_name;
-        try self.write(fn_name);
-        try self.write("(");
+        const is_dev = self.effective_jsx_runtime == .automatic_dev;
+        const is_cjs = self.options.module_kind == .commonjs;
+        const attr_info = classifyAutomaticJsxAttrs(self.hir, self.interner, attrs);
+
+        // When `key` appears after a spread attribute `{...p}`, React's
+        // automatic runtime spec falls back to `createElement(tag, props, ...children)`.
+        if (attr_info.needs_create_element) {
+            if (is_cjs) {
+                try self.write("(0, ");
+                try self.writeCjsCreateElementIdent();
+                try self.write(".createElement)(");
+            } else {
+                try self.write("_createElement(");
+            }
+            try self.writeJsxTag(el.tag);
+            try self.write(", ");
+            try self.writePropsObject(attrs);
+            for (children) |c| {
+                if (isEmptyJsxChild(self.hir, c)) continue;
+                try self.write(", ");
+                try self.printExpression(c);
+            }
+            try self.write(")");
+            return;
+        }
+
+        const real_children = countRealJsxChildren(self.hir, children);
+        if (is_cjs) {
+            if (is_dev) {
+                try self.write("(0, jsx_dev_runtime_1.jsxDEV)(");
+            } else if (real_children > 1) {
+                try self.write("(0, jsx_runtime_1.jsxs)(");
+            } else {
+                try self.write("(0, jsx_runtime_1.jsx)(");
+            }
+        } else {
+            if (is_dev) {
+                try self.write("_jsxDEV(");
+            } else if (real_children > 1) {
+                try self.write("_jsxs(");
+            } else {
+                try self.write("_jsx(");
+            }
+        }
         try self.writeJsxTag(el.tag);
         try self.write(", ");
-        // Automatic runtime: props is `{ ...attrs, children: ... }`.
-        const attrs = hir_mod.jsxAttrs(self.hir, node);
-        try self.write("{ ");
-        var first = true;
-        for (attrs) |a| {
-            if (!first) try self.write(", ");
-            first = false;
-            switch (self.hir.kindOf(a)) {
-                .jsx_attribute => {
-                    const ap = hir_mod.jsxAttributeOf(self.hir, a);
-                    try self.write(self.interner.get(ap.name));
-                    try self.write(": ");
-                    if (ap.value == hir_mod.none_node_id) {
-                        try self.write("true");
-                    } else if (self.hir.kindOf(ap.value) == .jsx_expression) {
-                        const ex = hir_mod.jsxExpressionOf(self.hir, ap.value);
-                        try self.printExpression(ex.expression);
-                    } else {
-                        try self.printExpression(ap.value);
-                    }
-                },
-                .jsx_spread_attribute => {
-                    const sp = hir_mod.jsxSpreadAttributeOf(self.hir, a);
-                    try self.write("...");
-                    try self.printExpression(sp.expression);
-                },
-                else => {},
+
+        // Determine whether any prop entries (non-key attributes or children) exist.
+        var has_props = real_children > 0;
+        if (!has_props) {
+            for (attrs, 0..) |_, idx| {
+                if (attr_info.key_attr_index != null and idx == attr_info.key_attr_index.?) continue;
+                has_props = true;
+                break;
             }
         }
-        if (children.len > 0) {
-            if (!first) try self.write(", ");
-            try self.write("children: ");
-            if (children.len == 1) {
-                try self.printExpression(children[0]);
-            } else {
-                try self.write("[");
-                for (children, 0..) |c, i| {
-                    if (i > 0) try self.write(", ");
-                    try self.printExpression(c);
+        if (!has_props) {
+            try self.write("{}");
+        } else {
+            try self.write("{ ");
+            var first = true;
+            for (attrs, 0..) |a, idx| {
+                if (attr_info.key_attr_index != null and idx == attr_info.key_attr_index.?) continue;
+                if (!first) try self.write(", ");
+                first = false;
+                switch (self.hir.kindOf(a)) {
+                    .jsx_attribute => {
+                        const ap = hir_mod.jsxAttributeOf(self.hir, a);
+                        try self.writeJsxPropName(self.interner.get(ap.name));
+                        try self.write(": ");
+                        try self.writeJsxAttrValue(ap.value);
+                    },
+                    .jsx_spread_attribute => {
+                        const sp = hir_mod.jsxSpreadAttributeOf(self.hir, a);
+                        try self.write("...");
+                        try self.printExpression(sp.expression);
+                    },
+                    else => {},
                 }
-                try self.write("]");
             }
+            if (real_children > 0) {
+                if (!first) try self.write(", ");
+                try self.write("children: ");
+                if (real_children == 1) {
+                    for (children) |c| {
+                        if (isEmptyJsxChild(self.hir, c)) continue;
+                        try self.printExpression(c);
+                        break;
+                    }
+                } else {
+                    try self.write("[");
+                    var first_child = true;
+                    for (children) |c| {
+                        if (isEmptyJsxChild(self.hir, c)) continue;
+                        if (!first_child) try self.write(", ");
+                        first_child = false;
+                        try self.printExpression(c);
+                    }
+                    try self.write("]");
+                }
+            }
+            try self.write(" }");
         }
-        try self.write(" }");
-        // Dev runtime threads extra args:
-        // `_jsxDEV(tag, props, key, isStaticChildren, source, self)`.
-        // v0 emits placeholder source info `{}`.
+
         if (is_dev) {
-            try self.write(", undefined, ");
-            try self.write(if (children.len > 1) "true" else "false");
-            try self.write(", {}, this");
+            try self.write(", ");
+            if (attr_info.key_attr_index) |kidx| {
+                const ap = hir_mod.jsxAttributeOf(self.hir, attrs[kidx]);
+                try self.writeJsxAttrValue(ap.value);
+            } else {
+                try self.write("void 0");
+            }
+            try self.write(if (real_children > 1) ", true, " else ", false, ");
+            try self.writeJsxDevSourceArg(node);
+            try self.write(", this");
+        } else if (attr_info.key_attr_index) |kidx| {
+            try self.write(", ");
+            const ap = hir_mod.jsxAttributeOf(self.hir, attrs[kidx]);
+            try self.writeJsxAttrValue(ap.value);
         }
         try self.write(")");
     }
@@ -10082,16 +13515,9 @@ pub const Printer = struct {
             switch (self.hir.kindOf(a)) {
                 .jsx_attribute => {
                     const ap = hir_mod.jsxAttributeOf(self.hir, a);
-                    try self.write(self.interner.get(ap.name));
+                    try self.writeJsxPropName(self.interner.get(ap.name));
                     try self.write(": ");
-                    if (ap.value == hir_mod.none_node_id) {
-                        try self.write("true");
-                    } else if (self.hir.kindOf(ap.value) == .jsx_expression) {
-                        const ex = hir_mod.jsxExpressionOf(self.hir, ap.value);
-                        try self.printExpression(ex.expression);
-                    } else {
-                        try self.printExpression(ap.value);
-                    }
+                    try self.writeJsxAttrValue(ap.value);
                 },
                 .jsx_spread_attribute => {
                     const sp = hir_mod.jsxSpreadAttributeOf(self.hir, a);
@@ -10105,7 +13531,7 @@ pub const Printer = struct {
     }
 
     fn printJsxFragment(self: *Printer, node: NodeId) anyerror!void {
-        switch (self.options.jsx_runtime) {
+        switch (self.effective_jsx_runtime) {
             .classic => try self.printJsxFragmentClassic(node),
             .preserve => {
                 if (self.source) |src| {
@@ -10120,18 +13546,52 @@ pub const Printer = struct {
                 try self.printJsxFragmentClassic(node);
             },
             .automatic, .automatic_dev => {
-                const is_dev = self.options.jsx_runtime == .automatic_dev;
-                const fn_name: []const u8 = if (is_dev) "_jsxDEV" else "_jsxs";
-                try self.write(fn_name);
-                try self.write("(_Fragment, { children: [");
+                const is_dev = self.effective_jsx_runtime == .automatic_dev;
+                const is_cjs = self.options.module_kind == .commonjs;
                 const children = hir_mod.jsxFragmentChildren(self.hir, node);
-                for (children, 0..) |c, i| {
-                    if (i > 0) try self.write(", ");
-                    try self.printExpression(c);
+                const real_children = countRealJsxChildren(self.hir, children);
+                if (is_cjs) {
+                    if (is_dev) {
+                        try self.write("(0, jsx_dev_runtime_1.jsxDEV)(jsx_dev_runtime_1.Fragment, ");
+                    } else if (real_children > 1) {
+                        try self.write("(0, jsx_runtime_1.jsxs)(jsx_runtime_1.Fragment, ");
+                    } else {
+                        try self.write("(0, jsx_runtime_1.jsx)(jsx_runtime_1.Fragment, ");
+                    }
+                } else {
+                    if (is_dev) {
+                        try self.write("_jsxDEV(_Fragment, ");
+                    } else if (real_children > 1) {
+                        try self.write("_jsxs(_Fragment, ");
+                    } else {
+                        try self.write("_jsx(_Fragment, ");
+                    }
                 }
-                try self.write("] }");
+                if (real_children == 0) {
+                    try self.write("{}");
+                } else if (real_children == 1) {
+                    try self.write("{ children: ");
+                    for (children) |c| {
+                        if (isEmptyJsxChild(self.hir, c)) continue;
+                        try self.printExpression(c);
+                        break;
+                    }
+                    try self.write(" }");
+                } else {
+                    try self.write("{ children: [");
+                    var first_child = true;
+                    for (children) |c| {
+                        if (isEmptyJsxChild(self.hir, c)) continue;
+                        if (!first_child) try self.write(", ");
+                        first_child = false;
+                        try self.printExpression(c);
+                    }
+                    try self.write("] }");
+                }
                 if (is_dev) {
-                    try self.write(", undefined, true, {}, this");
+                    try self.write(if (real_children > 1) ", void 0, true, " else ", void 0, false, ");
+                    try self.writeJsxDevSourceArg(node);
+                    try self.write(", this");
                 }
                 try self.write(")");
             },
@@ -10139,12 +13599,13 @@ pub const Printer = struct {
     }
 
     fn printJsxFragmentClassic(self: *Printer, node: NodeId) anyerror!void {
-        try self.write(self.options.jsx_factory);
+        try self.write(self.effective_jsx_factory);
         try self.write("(");
-        try self.write(self.options.jsx_fragment_factory);
+        try self.write(self.effective_jsx_fragment_factory);
         try self.write(", null");
         const children = hir_mod.jsxFragmentChildren(self.hir, node);
         for (children) |c| {
+            if (isEmptyJsxChild(self.hir, c)) continue;
             try self.write(", ");
             try self.printExpression(c);
         }
@@ -10428,9 +13889,19 @@ pub const Printer = struct {
         const wrap = level.gte(.conditional);
         if (wrap) try self.write("(");
         try self.printExpr(p.cond, .conditional);
-        try self.write(" ? ");
+        try self.write(" ");
+        const q_pos = self.findCharInSource(self.hir.spanOf(p.cond).end, self.hir.spanOf(p.then_branch).start, '?');
+        if (q_pos) |qp| try self.mapAt(qp);
+        try self.write("?");
+        if (q_pos) |qp| try self.mapAt(qp + 1);
+        try self.write(" ");
         try self.printExpr(p.then_branch, .yield);
-        try self.write(" : ");
+        try self.write(" ");
+        const colon_pos = self.findCharInSource(self.hir.spanOf(p.then_branch).end, self.hir.spanOf(p.else_branch).start, ':');
+        if (colon_pos) |cp| try self.mapAt(cp);
+        try self.write(":");
+        if (colon_pos) |cp| try self.mapAt(cp + 1);
+        try self.write(" ");
         try self.printExpr(p.else_branch, .yield);
         if (wrap) try self.write(")");
     }
@@ -10831,6 +14302,10 @@ pub const Printer = struct {
     /// verbatim between `"` quotes, which produced INVALID JS for any string
     /// containing a `"` (e.g. `'say "hi"'` → `"say "hi""`).
     fn printQuotedString(self: *Printer, raw: []const u8, allow_template: bool) !void {
+        return self.printQuotedStringWithQuote(raw, allow_template, null);
+    }
+
+    fn printQuotedStringWithQuote(self: *Printer, raw: []const u8, allow_template: bool, preferred_quote: ?u8) !void {
         var buf: std.ArrayListUnmanaged(u8) = .empty;
         defer buf.deinit(self.gpa);
         const needs_decode = std.mem.indexOfScalar(u8, raw, '\\') != null or
@@ -10840,7 +14315,7 @@ pub const Printer = struct {
             break :blk buf.items;
         } else raw;
 
-        const q = bestQuoteChar(cooked, allow_template);
+        const q = preferred_quote orelse bestQuoteChar(cooked, allow_template);
         try self.write(&[_]u8{q});
         var i: usize = 0;
         while (i < cooked.len) {
@@ -10975,7 +14450,7 @@ pub const Printer = struct {
         // CommonJS emission retains its existing require-based lowering; ESM
         // keeps native import(). Never route dynamic requests to the static
         // accessor, which may only read already evaluated dependency records.
-        if (self.options.module_kind == .commonjs and self.hir.kindOf(p.callee) == .identifier) {
+        if (self.options.module_kind == .commonjs and !self.options.preserve_dynamic_import and self.hir.kindOf(p.callee) == .identifier) {
             const id = hir_mod.identifierOf(self.hir, p.callee);
             const name = self.interner.get(id.name);
             if (std.mem.eql(u8, name, "import")) {
@@ -10986,7 +14461,11 @@ pub const Printer = struct {
                 const args = hir_mod.callArgs(self.hir, node);
                 for (args, 0..) |a, i| {
                     if (i > 0) try self.write(", ");
-                    try self.printExpr(a, .comma);
+                    if (i == 0 and self.options.rewrite_relative_import_extensions) {
+                        try self.printRewrittenDynamicImportArg(a);
+                    } else {
+                        try self.printExpr(a, .comma);
+                    }
                 }
                 try self.write(if (self.options.commonjs_dynamic_import_binding != null) ")" else "))");
                 return;
@@ -11107,6 +14586,10 @@ pub const Printer = struct {
         // The call target binds at `.postfix`, so a looser callee is
         // parenthesized (`(a || b)()`, `(a, b)()`). Arguments are printed at
         // `.comma` so only a top-level sequence argument wraps.
+        const is_dynamic_import = self.options.rewrite_relative_import_extensions and
+            !p.optional and
+            self.hir.kindOf(p.callee) == .identifier and
+            std.mem.eql(u8, self.interner.get(hir_mod.identifierOf(self.hir, p.callee).name), "import");
         if (wrap_call) try self.write("(");
         if (self.liveNamedCallee(p.callee)) |binding| {
             try self.write("(0, ");
@@ -11119,7 +14602,11 @@ pub const Printer = struct {
         const args = hir_mod.callArgs(self.hir, node);
         for (args, 0..) |a, i| {
             if (i > 0) try self.write(", ");
-            try self.printExpr(a, .comma);
+            if (i == 0 and is_dynamic_import) {
+                try self.printRewrittenDynamicImportArg(a);
+            } else {
+                try self.printExpr(a, .comma);
+            }
         }
         try self.write(")");
         if (wrap_call) try self.write(")");
@@ -11339,6 +14826,10 @@ pub const Printer = struct {
     }
 
     fn printMember(self: *Printer, node: NodeId) !void {
+        if (self.resolveConstEnumAccess(node)) |resolved| {
+            try self.emitInlinedConstEnumAccess(node, resolved);
+            return;
+        }
         const p = hir_mod.memberOf(self.hir, node);
         if (self.options.import_meta_binding) |binding| {
             if (!p.optional and self.hir.kindOf(p.object) == .identifier and
@@ -11413,10 +14904,19 @@ pub const Printer = struct {
         // member/element/call payloads; deferred as a rare case.
         try self.printExpr(p.object, .postfix);
         try self.write(if (p.optional) "?." else ".");
-        try self.write(self.interner.get(p.name));
+        const prop_name = self.interner.get(p.name);
+        const span = self.hir.spanOf(node);
+        if (span.end >= prop_name.len) {
+            try self.mapAt(span.end - @as(u32, @intCast(prop_name.len)));
+        }
+        try self.write(prop_name);
     }
 
     fn printElement(self: *Printer, node: NodeId) !void {
+        if (self.resolveConstEnumAccess(node)) |resolved| {
+            try self.emitInlinedConstEnumAccess(node, resolved);
+            return;
+        }
         const p = hir_mod.elementOf(self.hir, node);
         if (p.optional and !self.options.es_target.supportsNullishAndOptional()) {
             try self.write("(");
@@ -11479,7 +14979,10 @@ pub const Printer = struct {
                 // hole
             } else if (self.hir.kindOf(e) == .spread) {
                 const sp = hir_mod.spreadOf(self.hir, e);
+                const sp_span = self.hir.spanOf(e);
+                try self.mapAt(sp_span.start);
                 try self.write("...");
+                try self.mapAt(sp_span.start + 3);
                 try self.printExpr(sp.expression, .comma);
             } else {
                 try self.printExpr(e, .comma);
@@ -11517,6 +15020,41 @@ pub const Printer = struct {
         {
             try self.printEs5ComputedObject(props);
             return;
+        }
+        if (self.options.preserve_tsc_formatting) {
+            if (self.source) |src| {
+                const span = self.hir.spanOf(node);
+                const s_start = @min(@as(usize, span.start), src.len);
+                const s_end = @min(@as(usize, span.end), src.len);
+                if (s_end > s_start and std.mem.indexOfScalar(u8, src[s_start..s_end], '\n') != null) {
+                    var trailing_comma = false;
+                    var k = s_end - 1;
+                    while (k > s_start) {
+                        k -= 1;
+                        const c = src[k];
+                        if (c == ' ' or c == '\t' or c == '\r' or c == '\n') continue;
+                        trailing_comma = (c == ',');
+                        break;
+                    }
+                    try self.write("{");
+                    self.depth += 1;
+                    for (props, 0..) |p, i| {
+                        if (i > 0) try self.write(",");
+                        try self.writeNewlineIndent();
+                        if (self.hir.kindOf(p) == .spread) {
+                            try self.write("...");
+                            try self.printExpr(hir_mod.spreadOf(self.hir, p).expression, .comma);
+                        } else {
+                            try self.printObjectProp(p);
+                        }
+                    }
+                    if (trailing_comma) try self.write(",");
+                    self.depth -= 1;
+                    try self.writeNewlineIndent();
+                    try self.write("}");
+                    return;
+                }
+            }
         }
         try self.write("{ ");
         for (props, 0..) |p, i| {
@@ -11638,6 +15176,8 @@ pub const Printer = struct {
     }
 
     fn printObjectKey(self: *Printer, key: NodeId) !void {
+        const span = self.hir.spanOf(key);
+        try self.mapAt(span.start);
         if (self.hir.kindOf(key) == .identifier) {
             const name = self.interner.get(hir_mod.identifierOf(self.hir, key).name);
             if (isValidPropertyIdentifier(name) or isNumericPropertyKey(name) or
@@ -11650,13 +15190,12 @@ pub const Printer = struct {
                 // escaped here even when a template is cheaper as a value.
                 try self.printQuotedString(name, false);
             }
-            return;
-        }
-        if (self.hir.kindOf(key) == .literal_string) {
+        } else if (self.hir.kindOf(key) == .literal_string) {
             try self.printQuotedString(self.interner.get(hir_mod.literalStringOf(self.hir, key).value), false);
         } else {
             try self.printExpression(key);
         }
+        try self.mapAt(span.end);
     }
 
     fn printObjectProp(self: *Printer, p: NodeId) !void {
@@ -11752,7 +15291,10 @@ pub const Printer = struct {
         }
         const fold_count = if (leading_spread) part_count else part_count - 1;
         var f: usize = 0;
-        while (f < fold_count) : (f += 1) try self.write("__assign(");
+        while (f < fold_count) : (f += 1) {
+            try self.writeHelper(.__assign);
+            try self.write("(");
+        }
         var is_base = true;
         if (leading_spread) {
             try self.write("{}");
@@ -11856,17 +15398,131 @@ fn countLines(s: []const u8) u32 {
     return n;
 }
 
-/// True if the HIR rooted at `root` (or any reachable subtree)
-/// contains a JSX-shape node. Walked by the auto-import logic to
-/// decide whether to inject the `react/jsx-runtime` imports.
-fn anyJsxIn(hir: *const Hir, root: NodeId) bool {
-    if (root == hir_mod.none_node_id) return false;
+const JsxRuntimeUsage = struct {
+    uses_jsx: bool = false,
+    uses_jsxs: bool = false,
+    uses_jsx_dev: bool = false,
+    uses_fragment: bool = false,
+    uses_create_element: bool = false,
+
+    fn any(self: JsxRuntimeUsage) bool {
+        return self.uses_jsx or self.uses_jsxs or self.uses_jsx_dev or self.uses_fragment or self.uses_create_element;
+    }
+};
+
+const AutomaticJsxAttrs = struct {
+    key_attr_index: ?usize = null,
+    needs_create_element: bool = false,
+};
+
+fn isSimpleJsIdentifier(name: []const u8) bool {
+    if (name.len == 0) return false;
+    const c0 = name[0];
+    if (!(std.ascii.isAlphabetic(c0) or c0 == '_' or c0 == '$' or c0 >= 0x80)) return false;
+    for (name[1..]) |c| {
+        if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '$' or c >= 0x80)) return false;
+    }
+    return true;
+}
+
+fn isEmptyJsxChild(hir: *const Hir, node: NodeId) bool {
+    if (hir.kindOf(node) != .jsx_expression) return false;
+    return hir_mod.jsxExpressionOf(hir, node).expression == hir_mod.none_node_id;
+}
+
+fn countRealJsxChildren(hir: *const Hir, children: []const NodeId) usize {
+    var count: usize = 0;
+    for (children) |c| {
+        if (!isEmptyJsxChild(hir, c)) count += 1;
+    }
+    return count;
+}
+
+fn classifyAutomaticJsxAttrs(
+    hir: *const Hir,
+    interner: *const string_interner.Interner,
+    attrs: []const NodeId,
+) AutomaticJsxAttrs {
+    var res: AutomaticJsxAttrs = .{};
+    var seen_spread = false;
+    for (attrs, 0..) |a, idx| {
+        switch (hir.kindOf(a)) {
+            .jsx_spread_attribute => seen_spread = true,
+            .jsx_attribute => {
+                const ap = hir_mod.jsxAttributeOf(hir, a);
+                if (std.mem.eql(u8, interner.get(ap.name), "key")) {
+                    if (seen_spread) {
+                        res.needs_create_element = true;
+                        res.key_attr_index = null;
+                    } else if (!res.needs_create_element) {
+                        res.key_attr_index = idx;
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+    return res;
+}
+
+/// Scan the HIR to determine the minimal set of automatic JSX runtime helpers
+/// needed by this file (`_jsx`, `_jsxs`, `_jsxDEV`, `_Fragment`, `_createElement`).
+fn collectJsxRuntimeUsage(
+    hir: *const Hir,
+    interner: *const string_interner.Interner,
+    root: NodeId,
+    runtime: JsxRuntime,
+) JsxRuntimeUsage {
+    var usage: JsxRuntimeUsage = .{};
+    if (root == hir_mod.none_node_id) return usage;
+    if (runtime != .automatic and runtime != .automatic_dev) return usage;
+    const is_dev = runtime == .automatic_dev;
     var i: hir_mod.NodeId = 1;
     while (i < hir.nodeCount()) : (i += 1) {
         switch (hir.kindOf(i)) {
-            .jsx_element, .jsx_self_closing, .jsx_fragment => return true,
+            .jsx_element, .jsx_self_closing => {
+                const attr_info = classifyAutomaticJsxAttrs(hir, interner, hir_mod.jsxAttrs(hir, i));
+                if (attr_info.needs_create_element) {
+                    usage.uses_create_element = true;
+                } else if (is_dev) {
+                    usage.uses_jsx_dev = true;
+                } else if (countRealJsxChildren(hir, hir_mod.jsxChildren(hir, i)) > 1) {
+                    usage.uses_jsxs = true;
+                } else {
+                    usage.uses_jsx = true;
+                }
+            },
+            .jsx_fragment => {
+                usage.uses_fragment = true;
+                if (is_dev) {
+                    usage.uses_jsx_dev = true;
+                } else if (countRealJsxChildren(hir, hir_mod.jsxFragmentChildren(hir, i)) > 1) {
+                    usage.uses_jsxs = true;
+                } else {
+                    usage.uses_jsx = true;
+                }
+            },
             else => {},
         }
+    }
+    return usage;
+}
+
+fn anyDynamicImportNeedsRewriteHelper(hir: *const Hir, interner: *const string_interner.Interner, root: NodeId) bool {
+    if (root == hir_mod.none_node_id) return false;
+    var i: hir_mod.NodeId = 1;
+    while (i < hir.nodeCount()) : (i += 1) {
+        if (hir.kindOf(i) != .call_expr) continue;
+        const p = hir_mod.callOf(hir, i);
+        if (p.is_tagged_template or p.optional) continue;
+        if (hir.kindOf(p.callee) != .identifier) continue;
+        if (!std.mem.eql(u8, interner.get(hir_mod.identifierOf(hir, p.callee).name), "import")) continue;
+        const args = hir_mod.callArgs(hir, i);
+        if (args.len == 0) continue;
+        const arg0 = args[0];
+        if (hir.kindOf(arg0) == .literal_string) continue;
+        if (hir.kindOf(arg0) == .template_literal and hir_mod.templateLiteralExprs(hir, arg0).len == 0) continue;
+        return true;
     }
     return false;
 }
@@ -12528,8 +16184,53 @@ test "emit: jsx automatic_dev emits placeholder source info args" {
     const out = try emitJsx("let v = <Foo />;", .{ .jsx_runtime = .automatic_dev });
     defer T.allocator.free(out);
     // Signature: `_jsxDEV(tag, props, key, isStaticChildren, source, self)`.
-    try T.expect(std.mem.indexOf(u8, out, "_jsxDEV(Foo, ") != null);
-    try T.expect(std.mem.indexOf(u8, out, ", undefined, false, {}, this)") != null);
+    try T.expect(std.mem.indexOf(u8, out, "_jsxDEV(Foo, {}") != null);
+    try T.expect(std.mem.indexOf(u8, out, ", void 0, false, {}, this)") != null);
+}
+
+test "emit: jsx automatic minimal helpers, key lifting, spread fallback, cjs, pragmas, and hyphenated props" {
+    // Minimal helper import (no unused _jsxs or _Fragment) and `{}` empty props.
+    const out1 = try emitJsx("export const A = () => <div data-x=\"1\">{/* c */}</div>;", .{ .jsx_runtime = .automatic });
+    defer T.allocator.free(out1);
+    try T.expect(std.mem.indexOf(u8, out1, "import { jsx as _jsx } from \"react/jsx-runtime\";") != null);
+    try T.expect(std.mem.indexOf(u8, out1, "_jsxs") == null);
+    try T.expect(std.mem.indexOf(u8, out1, "_Fragment") == null);
+    try T.expect(std.mem.indexOf(u8, out1, "\"data-x\": \"1\"") != null);
+    try T.expect(std.mem.indexOf(u8, out1, "children:") == null);
+
+    // Key lifting before spread vs createElement fallback after spread.
+    const out2 = try emitJsx("export const K1 = (p: any) => <div key=\"a\" {...p} />;\nexport const K2 = (p: any) => <div {...p} key=\"b\">hi</div>;", .{ .jsx_runtime = .automatic, .jsx_import_source = "preact" });
+    defer T.allocator.free(out2);
+    try T.expect(std.mem.indexOf(u8, out2, "import { createElement as _createElement } from \"preact\";") != null);
+    try T.expect(std.mem.indexOf(u8, out2, "import { jsx as _jsx } from \"preact/jsx-runtime\";") != null);
+    try T.expect(std.mem.indexOf(u8, out2, "_jsx(\"div\", { ...p }, \"a\")") != null);
+    try T.expect(std.mem.indexOf(u8, out2, "_createElement(\"div\", { ...p, key: \"b\" }, \"hi\")") != null);
+
+    // CommonJS automatic runtime emits require() after "use strict", not ESM import.
+    const out3 = try emitJsx("export const A = () => <><span>1</span><span>2</span></>;", .{
+        .jsx_runtime = .automatic,
+        .jsx_import_source = "preact",
+        .module_kind = .commonjs,
+    });
+    defer T.allocator.free(out3);
+    try T.expect(std.mem.indexOf(u8, out3, "import ") == null);
+    try T.expect(std.mem.indexOf(u8, out3, "const jsx_runtime_1 = require(\"preact/jsx-runtime\");") != null);
+    try T.expect(std.mem.indexOf(u8, out3, "(0, jsx_runtime_1.jsxs)(jsx_runtime_1.Fragment,") != null);
+
+    // JSDoc pragma overrides (@jsx, @jsxFrag, @jsxRuntime, @jsxImportSource).
+    const out4 = try emitJsx("/**\n * @jsxRuntime classic\n * @jsx h\n * @jsxFrag Frag\n */\nexport const A = () => <><div /></>;", .{ .jsx_runtime = .automatic });
+    defer T.allocator.free(out4);
+    try T.expect(std.mem.indexOf(u8, out4, "jsx-runtime") == null);
+    try T.expect(std.mem.indexOf(u8, out4, "h(Frag, null, h(\"div\", null))") != null);
+
+    const out5 = try emitJsx("/** @jsxImportSource @emotion/react */\nexport const A = () => <div />;", .{
+        .jsx_runtime = .automatic_dev,
+        .jsx_file_name = "/proj/src/a.tsx",
+    });
+    defer T.allocator.free(out5);
+    try T.expect(std.mem.indexOf(u8, out5, "import { jsxDEV as _jsxDEV } from \"@emotion/react/jsx-dev-runtime\";") != null);
+    try T.expect(std.mem.indexOf(u8, out5, "const _jsxFileName = \"/proj/src/a.tsx\";") != null);
+    try T.expect(std.mem.indexOf(u8, out5, "{ fileName: _jsxFileName, lineNumber: 2, columnNumber: 24 }") != null);
 }
 
 test "emit: jsx automatic_dev injects react/jsx-dev-runtime import" {
@@ -12702,12 +16403,11 @@ test "emit: for-of with downlevel_iteration is a no-op at es2015+" {
 
 test "emit: importHelpers tslib import includes __values" {
     const out = try emitWithOpts(
-        "async function f() { await g(); }",
-        .{ .es_target = .es2015, .import_helpers = true },
+        "export function f(xs: any) { for (const x of xs) { x; } }",
+        .{ .es_target = .es5, .downlevel_iteration = true, .import_helpers = true },
     );
     defer T.allocator.free(out);
-    try T.expect(std.mem.indexOf(u8, out, "__values") != null);
-    try T.expect(std.mem.indexOf(u8, out, "from \"tslib\"") != null);
+    try T.expect(std.mem.indexOf(u8, out, "import { __values } from \"tslib\";") != null);
 }
 
 test "EsTarget.supportsNativeGenerators is es2015+" {
@@ -13689,13 +17389,68 @@ test "emit: async function lowers to __awaiter wrapper at es2015" {
 
 test "emit: importHelpers prepends tslib import when async lowers at es2015" {
     const out = try emitWithOpts(
-        "async function f() { return await g(); }",
+        "export async function f() { return await g(); }",
         .{ .es_target = .es2015, .import_helpers = true },
     );
     defer T.allocator.free(out);
-    try T.expect(std.mem.indexOf(u8, out, "import { __assign, __asyncDelegator, __asyncGenerator, __asyncValues, __await, __awaiter, __decorate, __esDecorate, __extends, __generator, __metadata, __param, __importDefault, __importStar, __rest, __runInitializers, __values } from \"tslib\";") != null);
+    try T.expect(std.mem.indexOf(u8, out, "import { __awaiter } from \"tslib\";") != null);
     // Helper still gets referenced from user code.
     try T.expect(std.mem.indexOf(u8, out, "__awaiter(this, void 0, void 0, function* ()") != null);
+    // Unused helpers must not be imported.
+    try T.expect(std.mem.indexOf(u8, out, "__decorate") == null);
+}
+
+test "emit: importHelpers minimal ESM, CJS tslib_1, no-helper omission, and non-module script" {
+    // 1. No helpers needed -> no tslib import in ESM or CJS.
+    const no_esm = try emitWithOpts("export const x = 1;", .{ .import_helpers = true });
+    defer T.allocator.free(no_esm);
+    try T.expect(std.mem.indexOf(u8, no_esm, "tslib") == null);
+
+    const no_cjs = try emitWithOpts("export const x = 1;", .{ .import_helpers = true, .module_kind = .commonjs });
+    defer T.allocator.free(no_cjs);
+    try T.expect(std.mem.indexOf(u8, no_cjs, "tslib") == null);
+
+    // 2. Non-module script must not gain an ESM `import ... from "tslib"`.
+    const script_out = try emitWithOpts("async function f() { return await g(); }", .{ .es_target = .es2015, .import_helpers = true });
+    defer T.allocator.free(script_out);
+    try T.expect(std.mem.indexOf(u8, script_out, "from \"tslib\"") == null);
+
+    // 3. Multiple helpers in ESM imported in alphabetical order only for used helpers.
+    const multi_esm = try emitWithOpts(
+        "function d(c: any) { return c; }\n@d\nexport class C { async m() { return await 1; } }",
+        .{ .es_target = .es2015, .import_helpers = true, .experimental_decorators = true },
+    );
+    defer T.allocator.free(multi_esm);
+    try T.expect(std.mem.indexOf(u8, multi_esm, "import { __awaiter, __decorate } from \"tslib\";") != null);
+    try T.expect(std.mem.indexOf(u8, multi_esm, "__assign") == null);
+    try T.expect(std.mem.indexOf(u8, multi_esm, "export { C };") != null);
+
+    // 3b. ES5 object rest + spread imports `__assign` and `__rest` only.
+    const es5_rest = try emitWithOpts(
+        "export function f(o: any) { const { x, ...r } = o; return { ...r, y: x }; }",
+        .{ .es_target = .es5, .import_helpers = true },
+    );
+    defer T.allocator.free(es5_rest);
+    try T.expect(std.mem.indexOf(u8, es5_rest, "import { __assign, __rest } from \"tslib\";") != null);
+
+    // 4. CommonJS emits `const tslib_1 = require("tslib");` after `"use strict"` / `__esModule` and prefixes calls with `tslib_1.`.
+    const cjs_out = try emitWithOpts(
+        "import def from './dep.js';\nexport async function f() { return await def; }",
+        .{ .es_target = .es2015, .import_helpers = true, .module_kind = .commonjs, .es_module_interop = true, .always_strict = true },
+    );
+    defer T.allocator.free(cjs_out);
+    try T.expect(std.mem.indexOf(u8, cjs_out, "import ") == null);
+    try T.expect(std.mem.startsWith(u8, cjs_out, "\"use strict\";\nObject.defineProperty(exports, \"__esModule\", { value: true });\nconst tslib_1 = require(\"tslib\");\n"));
+    try T.expect(std.mem.indexOf(u8, cjs_out, "tslib_1.__importDefault(") != null);
+    try T.expect(std.mem.indexOf(u8, cjs_out, "tslib_1.__awaiter(") != null);
+
+    // 5. rewriteRelativeImportExtensions with importHelpers imports `__rewriteRelativeImportExtension`.
+    const rw_esm = try emitWithOpts(
+        "export const load = (p: string) => import(p);",
+        .{ .import_helpers = true, .rewrite_relative_import_extensions = true },
+    );
+    defer T.allocator.free(rw_esm);
+    try T.expect(std.mem.indexOf(u8, rw_esm, "import { __rewriteRelativeImportExtension } from \"tslib\";") != null);
 }
 
 test "emit: no tslib import when import_helpers is off" {
@@ -15964,12 +19719,11 @@ test "emit: generator with non-yield decl passes through as plain var" {
 
 test "emit: importHelpers tslib import includes __generator" {
     const out = try emitWithOpts(
-        "async function f() { await g(); }",
-        .{ .es_target = .es2015, .import_helpers = true },
+        "export function* g() { yield 1; }",
+        .{ .es_target = .es5, .import_helpers = true },
     );
     defer T.allocator.free(out);
-    try T.expect(std.mem.indexOf(u8, out, "__generator") != null);
-    try T.expect(std.mem.indexOf(u8, out, "from \"tslib\"") != null);
+    try T.expect(std.mem.indexOf(u8, out, "import { __generator } from \"tslib\";") != null);
 }
 
 test "emit: dynamic import preserved for esm" {
@@ -15998,7 +19752,7 @@ test "emit: property decorators emit __decorate against prototype" {
         \\}
     );
     defer T.allocator.free(out);
-    try T.expect(std.mem.indexOf(u8, out, "__decorate([observe], Foo.prototype, \"count\", null);") != null);
+    try T.expect(std.mem.indexOf(u8, out, "__decorate([observe], Foo.prototype, \"count\", void 0);") != null);
 }
 
 test "emit: static member decorators target constructor" {
@@ -16014,7 +19768,7 @@ test "emit: static member decorators target constructor" {
     try T.expect(std.mem.indexOf(u8, out, "static greet()") != null);
     try T.expect(std.mem.indexOf(u8, out, "static count = 0;") != null);
     try T.expect(std.mem.indexOf(u8, out, "__decorate([logged], Foo, \"greet\", null);") != null);
-    try T.expect(std.mem.indexOf(u8, out, "__decorate([observe], Foo, \"count\", null);") != null);
+    try T.expect(std.mem.indexOf(u8, out, "__decorate([observe], Foo, \"count\", void 0);") != null);
     try T.expect(std.mem.indexOf(u8, out, "__decorate([logged], Foo.prototype, \"greet\", null);") == null);
 }
 
@@ -16026,8 +19780,7 @@ test "emit: parameter decorators emit __param wrappers" {
         \\}
     );
     defer T.allocator.free(out);
-    try T.expect(std.mem.indexOf(u8, out, "__decorate([logged], Service.prototype, \"greet\", null);") != null);
-    try T.expect(std.mem.indexOf(u8, out, "__decorate([__param(0, inject)], Service.prototype, \"greet\", null);") != null);
+    try T.expect(std.mem.indexOf(u8, out, "__decorate([logged, __param(0, inject)], Service.prototype, \"greet\", null);") != null);
 }
 
 test "emit: non-jsx file with automatic mode skips the import" {
@@ -17143,8 +20896,8 @@ test "emit: stage 3 class decorator emits descriptor + class-replacement chain" 
     try T.expect(std.mem.indexOf(u8, out, "var _Foo_d = { value: this };") != null);
     try T.expect(std.mem.indexOf(u8, out, "var _Foo_extra = [];") != null);
     try T.expect(std.mem.indexOf(u8, out, "__esDecorate(null, _Foo_d, [logged], { kind: \"class\", name: \"Foo\", metadata: _Foo_metadata }, null, _Foo_extra);") != null);
-    try T.expect(std.mem.indexOf(u8, out, "Foo = _Foo_d.value;") != null);
-    try T.expect(std.mem.indexOf(u8, out, "__runInitializers(Foo, _Foo_extra);") != null);
+    try T.expect(std.mem.indexOf(u8, out, "_Foo_rebound = _Foo_d.value;") != null);
+    try T.expect(std.mem.indexOf(u8, out, "__runInitializers(_Foo_rebound, _Foo_extra);") != null);
     try T.expect(std.mem.indexOf(u8, out, "return Foo;") != null);
     try T.expect(std.mem.indexOf(u8, out, "})();") != null);
     // Stage 3 must NOT emit the legacy `__decorate` form.
@@ -17160,8 +20913,8 @@ test "emit: stage 3 multiple class decorators preserve order" {
     try T.expect(std.mem.indexOf(u8, out, "var _Bar_d = { value: this };") != null);
     try T.expect(std.mem.indexOf(u8, out, "var _Bar_extra = [];") != null);
     try T.expect(std.mem.indexOf(u8, out, "__esDecorate(null, _Bar_d, [a, b, c], { kind: \"class\", name: \"Bar\", metadata: _Bar_metadata }, null, _Bar_extra);") != null);
-    try T.expect(std.mem.indexOf(u8, out, "Bar = _Bar_d.value;") != null);
-    try T.expect(std.mem.indexOf(u8, out, "__runInitializers(Bar, _Bar_extra);") != null);
+    try T.expect(std.mem.indexOf(u8, out, "_Bar_rebound = _Bar_d.value;") != null);
+    try T.expect(std.mem.indexOf(u8, out, "__runInitializers(_Bar_rebound, _Bar_extra);") != null);
     try T.expect(std.mem.indexOf(u8, out, "return Bar;") != null);
 }
 
@@ -17170,7 +20923,7 @@ test "emit: stage 3 class decorator with call expression preserves arguments" {
     defer T.allocator.free(out);
     try T.expect(std.mem.indexOf(u8, out, "class Bar") != null);
     try T.expect(std.mem.indexOf(u8, out, "__esDecorate(null, _Bar_d, [inject(Foo)], { kind: \"class\", name: \"Bar\", metadata: _Bar_metadata }, null, _Bar_extra);") != null);
-    try T.expect(std.mem.indexOf(u8, out, "Bar = _Bar_d.value;") != null);
+    try T.expect(std.mem.indexOf(u8, out, "_Bar_rebound = _Bar_d.value;") != null);
     // Legacy form must NOT appear under stage 3.
     try T.expect(std.mem.indexOf(u8, out, "Bar = __decorate(") == null);
 }
@@ -17185,8 +20938,8 @@ test "emit: stage 3 method decorator on class method emits per-member decorate" 
     defer T.allocator.free(out);
     // Class-level decorator uses the Stage 3 descriptor + replacement chain.
     try T.expect(std.mem.indexOf(u8, out, "__esDecorate(null, _Foo_d, [logged], { kind: \"class\", name: \"Foo\", metadata: _Foo_metadata }, null, _Foo_extra);") != null);
-    try T.expect(std.mem.indexOf(u8, out, "Foo = _Foo_d.value;") != null);
-    try T.expect(std.mem.indexOf(u8, out, "__runInitializers(Foo, _Foo_extra);") != null);
+    try T.expect(std.mem.indexOf(u8, out, "_Foo_rebound = _Foo_d.value;") != null);
+    try T.expect(std.mem.indexOf(u8, out, "__runInitializers(_Foo_rebound, _Foo_extra);") != null);
     // §4.A.9 v7 — instance-decorator chain now declares
     // `_Foo_instanceExtra = []` and passes it to instance __esDecorate
     // calls; the ctor synthesizes a `__runInitializers(this, ...)` trailer.
@@ -17576,8 +21329,8 @@ test "emit: stage 3 class-only decorator does not produce legacy class assignmen
     try T.expect(std.mem.indexOf(u8, out, "var _Baz_extra = [];") != null);
     try T.expect(std.mem.indexOf(u8, out, "var _Baz_metadata = typeof Symbol === \"function\" && Symbol.metadata ? Object.create(null) : void 0;") != null);
     try T.expect(std.mem.indexOf(u8, out, "__esDecorate(null, _Baz_d, [a, b], { kind: \"class\", name: \"Baz\", metadata: _Baz_metadata }, null, _Baz_extra);") != null);
-    try T.expect(std.mem.indexOf(u8, out, "Baz = _Baz_d.value;") != null);
-    try T.expect(std.mem.indexOf(u8, out, "__runInitializers(Baz, _Baz_extra);") != null);
+    try T.expect(std.mem.indexOf(u8, out, "_Baz_rebound = _Baz_d.value;") != null);
+    try T.expect(std.mem.indexOf(u8, out, "__runInitializers(_Baz_rebound, _Baz_extra);") != null);
     try T.expect(std.mem.indexOf(u8, out, "return Baz;") != null);
     // No legacy `Name = __decorate(...)` rewiring under Stage 3.
     try T.expect(std.mem.indexOf(u8, out, "Baz = __decorate(") == null);
@@ -17884,6 +21637,48 @@ test "emit: useDefineForClassFields=false lowers field to ctor assignment at es2
     try T.expect(std.mem.indexOf(u8, out, "\n  x = 1;") == null);
 }
 
+test "emit: useDefineForClassFields declare erasure, param props, super order, static, computed, and ES2021 defineProperty" {
+    // 1. declare fields erased under both true and false; param prop field emitted under ES2022+ true.
+    const out_true = try emitWithOpts(
+        "export class A { x = 1; y?: number; declare z: string; static declare s: number; constructor(public p: number) {} }",
+        .{ .es_target = .es2022, .use_define_for_class_fields = true, .use_define_for_class_fields_explicit = true },
+    );
+    defer T.allocator.free(out_true);
+    try T.expect(std.mem.indexOf(u8, out_true, "z;") == null);
+    try T.expect(std.mem.indexOf(u8, out_true, "static s;") == null);
+    try T.expect(std.mem.indexOf(u8, out_true, "p;") != null);
+    try T.expect(std.mem.indexOf(u8, out_true, "this.p = p;") != null);
+
+    // 2. useDefineForClassFields=false omits uninitialized fields, preserves param prop before field init,
+    //    splits derived super() before field init, lowers computed keys to this[k], and uses static block.
+    const out_false = try emitWithOpts(
+        "const k = 'd'; export class Sub extends Base { val = this.tag.length; [k] = 2; uninit?: number; declare amb: string; static sc = 1; static su?: number; constructor(public tag: string) { super(); log(tag); } }",
+        .{ .es_target = .es2022, .use_define_for_class_fields = false, .use_define_for_class_fields_explicit = true },
+    );
+    defer T.allocator.free(out_false);
+    try T.expect(std.mem.indexOf(u8, out_false, "uninit") == null);
+    try T.expect(std.mem.indexOf(u8, out_false, "amb") == null);
+    try T.expect(std.mem.indexOf(u8, out_false, "su;") == null);
+    try T.expect(std.mem.indexOf(u8, out_false, "this[k] = 2;") != null);
+    try T.expect(std.mem.indexOf(u8, out_false, "static { this.sc = 1; }") != null);
+    const super_i = std.mem.indexOf(u8, out_false, "super();").?;
+    const tag_i = std.mem.indexOf(u8, out_false, "this.tag = tag;").?;
+    const val_i = std.mem.indexOf(u8, out_false, "this.val = this.tag.length;").?;
+    const log_i = std.mem.indexOf(u8, out_false, "log(tag);").?;
+    try T.expect(super_i < tag_i and tag_i < val_i and val_i < log_i);
+
+    // 3. Explicit useDefineForClassFields=true at ES2021 lowers via Object.defineProperty (including void 0).
+    const out_es2021_true = try emitWithOpts(
+        "export class A { x = 1; y?: number; static sc = 2; constructor(public p: number) {} }",
+        .{ .es_target = .es2021, .use_define_for_class_fields = true, .use_define_for_class_fields_explicit = true },
+    );
+    defer T.allocator.free(out_es2021_true);
+    try T.expect(std.mem.indexOf(u8, out_es2021_true, "Object.defineProperty(this, \"p\"") != null);
+    try T.expect(std.mem.indexOf(u8, out_es2021_true, "Object.defineProperty(this, \"x\"") != null);
+    try T.expect(std.mem.indexOf(u8, out_es2021_true, "Object.defineProperty(this, \"y\", { enumerable: true, configurable: true, writable: true, value: void 0 })") != null);
+    try T.expect(std.mem.indexOf(u8, out_es2021_true, "Object.defineProperty(A, \"sc\"") != null);
+}
+
 test "emit: public field hoisted into existing ctor at es2017" {
     const out = try emitWithOpts(
         "class Foo { x = 1; constructor(n) { this.n = n; } }",
@@ -17944,6 +21739,26 @@ test "emit: leading documentation can contain a plain block opener" {
     try T.expectEqual(@as(usize, 1), std.mem.count(u8, out, "const value = 7;"));
 }
 
+test "emit: preserves multiple leading JSDoc blocks and ts-check directive" {
+    const src =
+        "// @ts-check\n" ++
+        "/** @typedef {{ id: number }} User */\n" ++
+        "/** @param {User} u\n" ++
+        " * @returns {number} */\n" ++
+        "export function idOf(u) { return u.id; }\n";
+    const expected =
+        "// @ts-check\n" ++
+        "/** @typedef {{ id: number }} User */\n" ++
+        "/** @param {User} u\n" ++
+        " * @returns {number} */\n" ++
+        "export function idOf(u) {\n" ++
+        "  return u.id;\n" ++
+        "}";
+    const out = try emitWithOpts(src, .{ .module_kind = .esm });
+    defer T.allocator.free(out);
+    try T.expectEqualStrings(expected, out);
+}
+
 test "emit: removeComments strips JSDoc" {
     const src =
         "/** A docstring. */\n" ++
@@ -17964,7 +21779,7 @@ test "emit: emitDecoratorMetadata adds design:type for property decorators" {
     , .{ .emit_decorator_metadata = true });
     defer T.allocator.free(out);
     try T.expect(std.mem.indexOf(u8, out, "__metadata(\"design:type\", Number)") != null);
-    try T.expect(std.mem.indexOf(u8, out, "__decorate([observe, __metadata(\"design:type\", Number)], Foo.prototype, \"count\", null);") != null);
+    try T.expect(std.mem.indexOf(u8, out, "__decorate([observe, __metadata(\"design:type\", Number)], Foo.prototype, \"count\", void 0);") != null);
 }
 
 test "emit: emitDecoratorMetadata adds design:paramtypes and returntype for methods" {
@@ -18735,4 +22550,610 @@ test "emit: new callee with postfix non-null assertion preserves member chain an
     try T.expect(std.mem.indexOf(u8, out, "new window.YT.Player(el, opts)") != null);
     try T.expect(std.mem.indexOf(u8, out, "new Factory(1)") != null);
     try T.expect(std.mem.indexOf(u8, out, "new (getYT()).Player(2)") != null);
+}
+
+fn emitWithSourceMapForTest(
+    gpa: std.mem.Allocator,
+    source: []const u8,
+    base_opts: Options,
+) !struct { js: []u8, map_json: []u8 } {
+    var interner = try string_interner.Interner.init(gpa);
+    defer interner.deinit();
+    var hir = try hir_mod.Hir.init(gpa);
+    defer hir.deinit();
+    var scanner = ts_lexer.Scanner.init(gpa, source);
+    defer scanner.deinit(gpa);
+    var tokens = try scanner.tokenize(gpa);
+    defer tokens.deinit(gpa);
+    var parser = ts_parser.Parser.init(gpa, &hir, &interner, source, tokens.items);
+    defer parser.deinit();
+    const root = try parser.parseSourceFile();
+
+    var sm = source_map_mod.SourceMap.init(gpa, "index.js");
+    defer sm.deinit();
+    sm.include_sources_content = false;
+    const src_idx = try sm.addSource("../src/index.ts", source);
+
+    var opts = base_opts;
+    opts.source_map = &sm;
+    opts.source_map_src_idx = src_idx;
+    opts.source_map_url = "index.js.map";
+
+    var printer = Printer.init(gpa, &hir, &interner, opts);
+    defer printer.deinit();
+    printer.setSource(source);
+    try printer.printSourceFile(root);
+
+    const js = try printer.toOwnedSlice();
+    errdefer gpa.free(js);
+    const map_json = try sm.toJson();
+    return .{ .js = js, .map_json = map_json };
+}
+
+test "emit: imported consumer V3 source-map segments and value-import elision match TypeScript" {
+    const consumer_src =
+        "import { add, box, type Item, unused } from './dep';\n" ++
+        "export const total: number = add(box.count, 2);\n" ++
+        "export function run(input: Item): number {\n" ++
+        "  return add(input.count, box.count);\n" ++
+        "}\n";
+    const res = try emitWithSourceMapForTest(T.allocator, consumer_src, .{
+        .indent = "    ",
+        .elide_unused_imports = true,
+        .emit_empty_module_marker = true,
+    });
+    defer T.allocator.free(res.js);
+    defer T.allocator.free(res.map_json);
+
+    try T.expectEqualStrings(
+        "import { add, box } from './dep';\n" ++
+            "export const total = add(box.count, 2);\n" ++
+            "export function run(input) {\n" ++
+            "    return add(input.count, box.count);\n" ++
+            "}\n" ++
+            "//# sourceMappingURL=index.js.map",
+        res.js,
+    );
+    try T.expectEqualStrings(
+        "{\"version\":3,\"file\":\"index.js\",\"sourceRoot\":\"\",\"sources\":[\"../src/index.ts\"],\"names\":[],\"mappings\":\"AAAA,OAAO,EAAE,GAAG,EAAE,GAAG,EAAqB,MAAM,OAAO,CAAC;AACpD,MAAM,CAAC,MAAM,KAAK,GAAW,GAAG,CAAC,GAAG,CAAC,KAAK,EAAE,CAAC,CAAC,CAAC;AAC/C,MAAM,UAAU,GAAG,CAAC,KAAW;IAC7B,OAAO,GAAG,CAAC,KAAK,CAAC,KAAK,EAAE,GAAG,CAAC,KAAK,CAAC,CAAC;AACrC,CAAC\"}",
+        res.map_json,
+    );
+
+    const verbatim_res = try emitWithSourceMapForTest(
+        T.allocator,
+        "import { type Item, x, y } from './dep';\nexport const out: Item = { count: x };\n",
+        .{
+            .indent = "    ",
+            .elide_unused_imports = false,
+            .emit_empty_module_marker = true,
+        },
+    );
+    defer T.allocator.free(verbatim_res.js);
+    defer T.allocator.free(verbatim_res.map_json);
+    try T.expectEqualStrings(
+        "import { x, y } from './dep';\nexport const out = { count: x };\n//# sourceMappingURL=index.js.map",
+        verbatim_res.js,
+    );
+    try T.expectEqualStrings(
+        "{\"version\":3,\"file\":\"index.js\",\"sourceRoot\":\"\",\"sources\":[\"../src/index.ts\"],\"names\":[],\"mappings\":\"AAAA,OAAO,EAAa,CAAC,EAAE,CAAC,EAAE,MAAM,OAAO,CAAC;AACxC,MAAM,CAAC,MAAM,GAAG,GAAS,EAAE,KAAK,EAAE,CAAC,EAAE,CAAC\"}",
+        verbatim_res.map_json,
+    );
+
+    const erased_mod = try emitWithSourceMapForTest(
+        T.allocator,
+        "import { type Item } from './dep';\nexport interface Local extends Item {\n  extra: string;\n}\n",
+        .{
+            .indent = "    ",
+            .elide_unused_imports = true,
+            .emit_empty_module_marker = true,
+        },
+    );
+    defer T.allocator.free(erased_mod.js);
+    defer T.allocator.free(erased_mod.map_json);
+    try T.expectEqualStrings("export {};\n//# sourceMappingURL=index.js.map", erased_mod.js);
+    try T.expectEqualStrings(
+        "{\"version\":3,\"file\":\"index.js\",\"sourceRoot\":\"\",\"sources\":[\"../src/index.ts\"],\"names\":[],\"mappings\":\"\"}",
+        erased_mod.map_json,
+    );
+
+    const verbatim_shells = try emitWithSourceMapForTest(
+        T.allocator,
+        "import { type Item } from './dep';\nexport interface PureConsumer extends Item {\n  readonly label: string;\n}\nexport { type Item as PureItem } from './dep';\n",
+        .{
+            .indent = "    ",
+            .elide_unused_imports = false,
+            .verbatim_module_syntax = true,
+            .emit_empty_module_marker = true,
+            .preserve_tsc_formatting = true,
+        },
+    );
+    defer T.allocator.free(verbatim_shells.js);
+    defer T.allocator.free(verbatim_shells.map_json);
+    try T.expectEqualStrings(
+        "import {} from './dep';\nexport {} from './dep';\n//# sourceMappingURL=index.js.map",
+        verbatim_shells.js,
+    );
+    try T.expectEqualStrings(
+        "{\"version\":3,\"file\":\"index.js\",\"sourceRoot\":\"\",\"sources\":[\"../src/index.ts\"],\"names\":[],\"mappings\":\"AAAA,OAAO,EAAa,MAAM,OAAO,CAAC;AAIlC,OAAO,EAAyB,MAAM,OAAO,CAAC\"}",
+        verbatim_shells.map_json,
+    );
+
+    const inline_fn = try emitWithSourceMapForTest(
+        T.allocator,
+        "export function value(): number { return 1; }\n",
+        .{
+            .indent = "    ",
+            .elide_unused_imports = true,
+            .emit_empty_module_marker = true,
+            .preserve_tsc_formatting = true,
+        },
+    );
+    defer T.allocator.free(inline_fn.js);
+    defer T.allocator.free(inline_fn.map_json);
+    try T.expectEqualStrings(
+        "export function value() { return 1; }\n//# sourceMappingURL=index.js.map",
+        inline_fn.js,
+    );
+    try T.expectEqualStrings(
+        "{\"version\":3,\"file\":\"index.js\",\"sourceRoot\":\"\",\"sources\":[\"../src/index.ts\"],\"names\":[],\"mappings\":\"AAAA,MAAM,UAAU,KAAK,KAAa,OAAO,CAAC,CAAC,CAAC,CAAC\"}",
+        inline_fn.map_json,
+    );
+}
+
+fn testConsumerMapAllocFailureImpl(gpa: std.mem.Allocator, setup: *const TestSetup) !void {
+    var sm = source_map_mod.SourceMap.init(gpa, "index.js");
+    defer sm.deinit();
+    sm.include_sources_content = false;
+    const src_idx = try sm.addSource("../src/index.ts", setup.printer.source);
+
+    var printer = Printer.init(gpa, &setup.hir, &setup.interner, .{
+        .indent = "    ",
+        .source_map = &sm,
+        .source_map_src_idx = src_idx,
+        .source_map_url = "index.js.map",
+        .elide_unused_imports = true,
+        .emit_empty_module_marker = true,
+        .preserve_tsc_formatting = true,
+    });
+    defer printer.deinit();
+    if (setup.printer.source) |src| printer.setSource(src);
+    try printer.printSourceFile(setup.root);
+    const json = try sm.toJson();
+    gpa.free(json);
+}
+
+test "emit: imported consumer source-map emission is OOM-safe" {
+    const setup = try newTestSetup(
+        "import def, { x, y as aliasY, type Item, unused } from './dep';\n" ++
+            "export { aliasY as outY, type Item };\n" ++
+            "export class Child extends Base { count = x + def; read() { return this.count ? aliasY : 0; } }\n",
+    );
+    defer destroyTestSetup(setup);
+    try T.checkAllAllocationFailures(T.allocator, testConsumerMapAllocFailureImpl, .{setup});
+}
+
+test "emit: non-module script and async/generator/spread V3 source maps match TypeScript" {
+    const script_src =
+        "const base = 10;\n" ++
+        "let total = base + 5;\n" ++
+        "function add(a: number, b: number): number {\n" ++
+        "  const sum = a + b;\n" ++
+        "  return sum;\n" ++
+        "}\n" ++
+        "total = add(total, 1);\n";
+    const script_res = try emitWithSourceMapForTest(T.allocator, script_src, .{ .indent = "    ", .always_strict = true });
+    defer T.allocator.free(script_res.js);
+    defer T.allocator.free(script_res.map_json);
+    try T.expect(std.mem.startsWith(u8, script_res.js, "\"use strict\";\nconst base = 10;\n"));
+    try T.expect(std.mem.indexOf(u8, script_res.map_json, "\"mappings\":\";AAAA,MAAM,IAAI,GAAG,EAAE,CAAC;AAChB,IAAI,KAAK,GAAG,IAAI,GAAG,CAAC,CAAC;AACrB,SAAS,GAAG,CAAC,CAAS,EAAE,CAAS;IAC/B,MAAM,GAAG,GAAG,CAAC,GAAG,CAAC,CAAC;IAClB,OAAO,GAAG,CAAC;AACb,CAAC;AACD,KAAK,GAAG,GAAG,CAAC,KAAK,EAAE,CAAC,CAAC,CAAC\"") != null);
+
+    const async_src =
+        "export async function fetchSum(p: Promise<number>): Promise<number> {\n" ++
+        "  const v = await p;\n" ++
+        "  return v + 1;\n" ++
+        "}\n" ++
+        "export function* pair(a: number): Generator<number> {\n" ++
+        "  yield a;\n" ++
+        "  yield a + 1;\n" ++
+        "}\n" ++
+        "export function extract(arr: number[]): number[] {\n" ++
+        "  const [first, ...rest] = arr;\n" ++
+        "  return [first, ...rest];\n" ++
+        "}\n";
+    const async_res = try emitWithSourceMapForTest(T.allocator, async_src, .{ .indent = "    " });
+    defer T.allocator.free(async_res.js);
+    defer T.allocator.free(async_res.map_json);
+    try T.expectEqualStrings(
+        "{\"version\":3,\"file\":\"index.js\",\"sourceRoot\":\"\",\"sources\":[\"../src/index.ts\"],\"names\":[],\"mappings\":\"AAAA,MAAM,CAAC,KAAK,UAAU,QAAQ,CAAC,CAAkB;IAC/C,MAAM,CAAC,GAAG,MAAM,CAAC,CAAC;IAClB,OAAO,CAAC,GAAG,CAAC,CAAC;AACf,CAAC;AACD,MAAM,SAAS,CAAC,CAAC,IAAI,CAAC,CAAS;IAC7B,MAAM,CAAC,CAAC;IACR,MAAM,CAAC,GAAG,CAAC,CAAC;AACd,CAAC;AACD,MAAM,UAAU,OAAO,CAAC,GAAa;IACnC,MAAM,CAAC,KAAK,EAAE,GAAG,IAAI,CAAC,GAAG,GAAG,CAAC;IAC7B,OAAO,CAAC,KAAK,EAAE,GAAG,IAAI,CAAC,CAAC;AAC1B,CAAC\"}",
+        async_res.map_json,
+    );
+}
+
+test "emit: control-flow, enum, and namespace V3 source maps record per-clause and per-member segments" {
+    const cf_src =
+        "export function run(n: number, items: number[], obj: Record<string, number>): number {\n" ++
+        "  let acc = 0;\n" ++
+        "  for (const v of items) {\n" ++
+        "    acc += v;\n" ++
+        "  }\n" ++
+        "  for (const k in obj) {\n" ++
+        "    acc += obj[k];\n" ++
+        "  }\n" ++
+        "  while (acc > 100) {\n" ++
+        "    acc -= 10;\n" ++
+        "  }\n" ++
+        "  do {\n" ++
+        "    acc += 1;\n" ++
+        "  } while (acc < 0);\n" ++
+        "  switch (n) {\n" ++
+        "    case 1:\n" ++
+        "      acc += 2;\n" ++
+        "      break;\n" ++
+        "    default:\n" ++
+        "      acc += 3;\n" ++
+        "  }\n" ++
+        "  return acc;\n" ++
+        "}\n";
+    const cf_res = try emitWithSourceMapForTest(T.allocator, cf_src, .{ .indent = "    " });
+    defer T.allocator.free(cf_res.js);
+    defer T.allocator.free(cf_res.map_json);
+    try T.expectEqualStrings(
+        "{\"version\":3,\"file\":\"index.js\",\"sourceRoot\":\"\",\"sources\":[\"../src/index.ts\"],\"names\":[],\"mappings\":\"AAAA,MAAM,UAAU,GAAG,CAAC,CAAS,EAAE,KAAe,EAAE,GAA2B;IACzE,IAAI,GAAG,GAAG,CAAC,CAAC;IACZ,KAAK,MAAM,CAAC,IAAI,KAAK,EAAE,CAAC;QACtB,GAAG,IAAI,CAAC,CAAC;IACX,CAAC;IACD,KAAK,MAAM,CAAC,IAAI,GAAG,EAAE,CAAC;QACpB,GAAG,IAAI,GAAG,CAAC,CAAC,CAAC,CAAC;IAChB,CAAC;IACD,OAAO,GAAG,GAAG,GAAG,EAAE,CAAC;QACjB,GAAG,IAAI,EAAE,CAAC;IACZ,CAAC;IACD,GAAG,CAAC;QACF,GAAG,IAAI,CAAC,CAAC;IACX,CAAC,QAAQ,GAAG,GAAG,CAAC,EAAE;IAClB,QAAQ,CAAC,EAAE,CAAC;QACV,KAAK,CAAC;YACJ,GAAG,IAAI,CAAC,CAAC;YACT,MAAM;QACR;YACE,GAAG,IAAI,CAAC,CAAC;IACb,CAAC;IACD,OAAO,GAAG,CAAC;AACb,CAAC\"}",
+        cf_res.map_json,
+    );
+
+    const en_src =
+        "export enum Direction {\n" ++
+        "  Up = 1,\n" ++
+        "  Down = 'DOWN',\n" ++
+        "}\n" ++
+        "export namespace Utils {\n" ++
+        "  export const factor = 2;\n" ++
+        "}\n";
+    const en_res = try emitWithSourceMapForTest(T.allocator, en_src, .{ .indent = "    " });
+    defer T.allocator.free(en_res.js);
+    defer T.allocator.free(en_res.map_json);
+    // Enum members map to lines 1 and 2 (IACnB / IACN), not back to line 0.
+    try T.expect(std.mem.indexOf(u8, en_res.map_json, ";IACnB,") != null);
+    try T.expect(std.mem.indexOf(u8, en_res.map_json, ";IACN,") != null);
+    // Namespace IIFE footer maps closing brace and Utils identifier.
+    try T.expect(std.mem.indexOf(u8, en_res.map_json, "KAAK,KAAL,KAAK") != null);
+}
+
+test "emit: const enum erases by default, inlines constant accesses, respects removeComments, preserveConstEnums, and isolatedModules" {
+    const src =
+        "const enum Dir {\n" ++
+        "    Up,\n" ++
+        "    Down,\n" ++
+        "    Left = 10,\n" ++
+        "    Right,\n" ++
+        "    Neg = -2,\n" ++
+        "    Shift = 1 << 3,\n" ++
+        "    Combined = Left | Shift,\n" ++
+        "}\n" ++
+        "export const enum Color {\n" ++
+        "    Red = \"red\",\n" ++
+        "    \"Dark Blue\" = \"dark-blue\",\n" ++
+        "}\n" ++
+        "export const a = Dir.Up;\n" ++
+        "export const b = Dir.Right;\n" ++
+        "export const c = Dir.Neg;\n" ++
+        "export const d = Dir.Combined;\n" ++
+        "export const e = Dir[\"Left\"];\n" ++
+        "export const f = Color.Red;\n" ++
+        "export const g = Color[\"Dark Blue\"];\n";
+
+    const erased = try emitWithSourceMapForTest(T.allocator, src, .{ .indent = "    " });
+    defer T.allocator.free(erased.js);
+    defer T.allocator.free(erased.map_json);
+    try T.expectEqualStrings(
+        "export const a = 0 /* Dir.Up */;\n" ++
+            "export const b = 11 /* Dir.Right */;\n" ++
+            "export const c = -2 /* Dir.Neg */;\n" ++
+            "export const d = 10 /* Dir.Combined */;\n" ++
+            "export const e = 10 /* Dir[\"Left\"] */;\n" ++
+            "export const f = \"red\" /* Color.Red */;\n" ++
+            "export const g = \"dark-blue\" /* Color[\"Dark Blue\"] */;\n" ++
+            "//# sourceMappingURL=index.js.map",
+        erased.js,
+    );
+    try T.expectEqualStrings(
+        "{\"version\":3,\"file\":\"index.js\",\"sourceRoot\":\"\",\"sources\":[\"../src/index.ts\"],\"names\":[],\"mappings\":\"AAaA,MAAM,CAAC,MAAM,CAAC,iBAAS,CAAC;AACxB,MAAM,CAAC,MAAM,CAAC,qBAAY,CAAC;AAC3B,MAAM,CAAC,MAAM,CAAC,mBAAU,CAAC;AACzB,MAAM,CAAC,MAAM,CAAC,wBAAe,CAAC;AAC9B,MAAM,CAAC,MAAM,CAAC,uBAAc,CAAC;AAC7B,MAAM,CAAC,MAAM,CAAC,wBAAY,CAAC;AAC3B,MAAM,CAAC,MAAM,CAAC,uCAAqB,CAAC\"}",
+        erased.map_json,
+    );
+
+    const no_comments = try emitWithOpts(src, .{ .indent = "    ", .remove_comments = true });
+    defer T.allocator.free(no_comments);
+    try T.expectEqualStrings(
+        "export const a = 0;\n" ++
+            "export const b = 11;\n" ++
+            "export const c = -2;\n" ++
+            "export const d = 10;\n" ++
+            "export const e = 10;\n" ++
+            "export const f = \"red\";\n" ++
+            "export const g = \"dark-blue\";",
+        no_comments,
+    );
+
+    const preserved = try emitWithOpts(src, .{ .indent = "    ", .preserve_const_enums = true });
+    defer T.allocator.free(preserved);
+    try T.expect(std.mem.indexOf(u8, preserved, "Dir[Dir[\"Shift\"] = 8] = \"Shift\";") != null);
+    try T.expect(std.mem.indexOf(u8, preserved, "Dir[Dir[\"Combined\"] = 10] = \"Combined\";") != null);
+    try T.expect(std.mem.indexOf(u8, preserved, "export const a = 0 /* Dir.Up */;") != null);
+
+    const isolated = try emitWithOpts(src, .{ .indent = "    ", .isolated_modules = true });
+    defer T.allocator.free(isolated);
+    try T.expect(std.mem.indexOf(u8, isolated, "Dir[Dir[\"Combined\"] = 10] = \"Combined\";") != null);
+    try T.expect(std.mem.indexOf(u8, isolated, "export const a = Dir.Up;") != null);
+
+    const export_only = try emitWithOpts(
+        "export const enum Mode {\n    Fast = 0,\n    Safe = 1,\n}\n",
+        .{ .indent = "    ", .emit_empty_module_marker = true },
+    );
+    defer T.allocator.free(export_only);
+    try T.expectEqualStrings("export {};", export_only);
+}
+
+test "emit: rewriteRelativeImportExtensions rewrites static, CJS, and dynamic import specifiers" {
+    const src =
+        \\import { a } from './a.ts';
+        \\import { b } from "../b.tsx";
+        \\import { m } from './m.mts';
+        \\import { c } from './c.cts';
+        \\import { d } from './d.foo.ts';
+        \\import { e } from './upper.TS';
+        \\import { f } from './keep.d.ts';
+        \\import { g } from 'pkg/file.ts';
+        \\import "./side.ts";
+        \\export { a as a2 } from './a.ts';
+        \\export * from './m.mts';
+        \\export const dyn1 = import('./a.ts');
+        \\export const dyn2 = import(`./a.ts`);
+        \\export const all = [a, b, m, c, d, e, f, g];
+        \\
+    ;
+    const out = try emitWithOpts(src, .{
+        .indent = "    ",
+        .rewrite_relative_import_extensions = true,
+        .jsx_runtime = .automatic,
+    });
+    defer T.allocator.free(out);
+    try T.expect(std.mem.indexOf(u8, out, "import { a } from './a.js';") != null);
+    try T.expect(std.mem.indexOf(u8, out, "import { b } from \"../b.js\";") != null);
+    try T.expect(std.mem.indexOf(u8, out, "import { m } from './m.mjs';") != null);
+    try T.expect(std.mem.indexOf(u8, out, "import { c } from './c.cjs';") != null);
+    try T.expect(std.mem.indexOf(u8, out, "import { d } from './d.foo.js';") != null);
+    try T.expect(std.mem.indexOf(u8, out, "import { e } from './upper.TS';") != null);
+    try T.expect(std.mem.indexOf(u8, out, "import { f } from './keep.d.ts';") != null);
+    try T.expect(std.mem.indexOf(u8, out, "import { g } from 'pkg/file.ts';") != null);
+    try T.expect(std.mem.indexOf(u8, out, "import \"./side.js\";") != null);
+    try T.expect(std.mem.indexOf(u8, out, "export { a as a2 } from './a.js';") != null);
+    try T.expect(std.mem.indexOf(u8, out, "export * from './m.mjs';") != null);
+    try T.expect(std.mem.indexOf(u8, out, "export const dyn1 = import('./a.js');") != null);
+    try T.expect(std.mem.indexOf(u8, out, "export const dyn2 = import(`./a.ts`);") != null);
+    try T.expect(std.mem.indexOf(u8, out, "__rewriteRelativeImportExtension") == null);
+
+    const jsx_preserve = try emitWithOpts(
+        "import { Comp } from './comp.tsx';\nexport const p = import(modPath);\nexport const c = Comp;\n",
+        .{
+            .indent = "    ",
+            .rewrite_relative_import_extensions = true,
+            .jsx_runtime = .preserve,
+        },
+    );
+    defer T.allocator.free(jsx_preserve);
+    try T.expect(std.mem.indexOf(u8, jsx_preserve, "var __rewriteRelativeImportExtension = ") != null);
+    try T.expect(std.mem.indexOf(u8, jsx_preserve, "import { Comp } from './comp.jsx';") != null);
+    try T.expect(std.mem.indexOf(u8, jsx_preserve, "import(__rewriteRelativeImportExtension(modPath, true))") != null);
+
+    const no_helpers = try emitWithOpts(
+        "export const p = import(modPath);\n",
+        .{
+            .indent = "    ",
+            .rewrite_relative_import_extensions = true,
+            .no_emit_helpers = true,
+        },
+    );
+    defer T.allocator.free(no_helpers);
+    try T.expect(std.mem.indexOf(u8, no_helpers, "var __rewriteRelativeImportExtension") == null);
+    try T.expectEqualStrings("export const p = import(__rewriteRelativeImportExtension(modPath));", no_helpers);
+
+    const cjs_out = try emitWithOpts(
+        "import { a } from './a.ts';\nimport b = require('./b.cts');\nexport { a as a2 } from './a.ts';\nexport const s = a + b;\n",
+        .{
+            .indent = "    ",
+            .module_kind = .commonjs,
+            .rewrite_relative_import_extensions = true,
+        },
+    );
+    defer T.allocator.free(cjs_out);
+    try T.expect(std.mem.indexOf(u8, cjs_out, "require(\"./a.js\")") != null);
+    try T.expect(std.mem.indexOf(u8, cjs_out, "require(\"./b.cjs\")") != null);
+}
+
+test "emit: NodeNext per-file CJS preserves dynamic import, strict prologue, __esModule, and interop helpers" {
+    const cjs_dyn = try emitWithOpts(
+        "export async function load() { return await import('./esm.mjs'); }\n",
+        .{
+            .indent = "    ",
+            .module_kind = .commonjs,
+            .always_strict = true,
+            .preserve_dynamic_import = true,
+            .force_module_emit = true,
+        },
+    );
+    defer T.allocator.free(cjs_dyn);
+    try T.expect(std.mem.startsWith(u8, cjs_dyn, "\"use strict\";\nObject.defineProperty(exports, \"__esModule\", { value: true });\n"));
+    try T.expect(std.mem.indexOf(u8, cjs_dyn, "import(\"./esm.mjs\")") != null);
+    try T.expect(std.mem.indexOf(u8, cjs_dyn, "Promise.resolve(require(") == null);
+
+    const esm_plain = try emitWithOpts(
+        "const y = 2;\n",
+        .{
+            .indent = "    ",
+            .module_kind = .esm,
+            .always_strict = true,
+            .emit_empty_module_marker = true,
+            .force_module_emit = true,
+        },
+    );
+    defer T.allocator.free(esm_plain);
+    try T.expectEqualStrings("const y = 2;\nexport {};", esm_plain);
+
+    const cjs_plain = try emitWithOpts(
+        "const z = 3;\n",
+        .{
+            .indent = "    ",
+            .module_kind = .commonjs,
+            .always_strict = true,
+            .force_module_emit = true,
+        },
+    );
+    defer T.allocator.free(cjs_plain);
+    try T.expectEqualStrings("\"use strict\";\nObject.defineProperty(exports, \"__esModule\", { value: true });\nconst z = 3;", cjs_plain);
+
+    const export_eq = try emitWithOpts(
+        "const val = 10;\nexport = val;\n",
+        .{
+            .indent = "    ",
+            .module_kind = .commonjs,
+            .always_strict = true,
+            .force_module_emit = true,
+        },
+    );
+    defer T.allocator.free(export_eq);
+    try T.expect(std.mem.startsWith(u8, export_eq, "\"use strict\";\n"));
+    try T.expect(std.mem.indexOf(u8, export_eq, "__esModule") == null);
+    try T.expect(std.mem.indexOf(u8, export_eq, "module.exports = val;") != null);
+
+    const cjs_default = try emitWithOpts(
+        "import dep from './dep.cjs';\nexport const x = dep;\n",
+        .{
+            .indent = "    ",
+            .module_kind = .commonjs,
+            .always_strict = true,
+            .es_module_interop = true,
+        },
+    );
+    defer T.allocator.free(cjs_default);
+    try T.expect(std.mem.indexOf(u8, cjs_default, "var __importDefault = ") != null);
+    try T.expect(std.mem.indexOf(u8, cjs_default, "__importDefault(require(\"./dep.cjs\")).default") != null);
+
+    const esm_json_attr = try emitWithOpts(
+        "import data from './data.json' with { type: 'json' };\nexport const k = data.k;\n",
+        .{
+            .indent = "    ",
+            .module_kind = .esm,
+            .preserve_tsc_formatting = true,
+        },
+    );
+    defer T.allocator.free(esm_json_attr);
+    try T.expect(std.mem.indexOf(u8, esm_json_attr, "import data from './data.json' with { type: 'json' };") != null);
+}
+
+test "emit: emitDecoratorMetadata covers classes, param decorators, accessors, unions, enums, and inline helpers" {
+    const src =
+        \\interface IFoo { a: number; }
+        \\type StrAlias = string;
+        \\enum NumEnum { A = 1 }
+        \\enum StrEnum { A = "a" }
+        \\class Dep {}
+        \\@cdec
+        \\export class Svc<T> {
+        \\  constructor(@pdec a: Dep, b: IFoo, c: StrAlias, d: T, e: string | null, f: NumEnum, g: StrEnum) {}
+        \\  @acc get val(): number { return 1; }
+        \\  set val(v: number) {}
+        \\  async run(@pdec x: "a" | "b") { return x; }
+        \\}
+        \\export class OnlyCtorParam {
+        \\  constructor(@pdec dep: Dep) {}
+        \\}
+        \\
+    ;
+    const out = try emitWithOpts(src, .{
+        .indent = "    ",
+        .experimental_decorators = true,
+        .emit_decorator_metadata = true,
+        .strict_null_checks = true,
+    });
+    defer T.allocator.free(out);
+    try T.expect(std.mem.indexOf(u8, out, "var __decorate = ") != null);
+    try T.expect(std.mem.indexOf(u8, out, "var __metadata = ") != null);
+    try T.expect(std.mem.indexOf(u8, out, "var __param = ") != null);
+    try T.expect(std.mem.indexOf(u8, out, "__decorate([cdec, __param(0, pdec), __metadata(\"design:paramtypes\", [Dep, Object, String, Object, Object, Number, String])], Svc);") != null);
+    try T.expect(std.mem.indexOf(u8, out, "__decorate([acc, __metadata(\"design:type\", Number), __metadata(\"design:paramtypes\", [Number])], Svc.prototype, \"val\", null);") != null);
+    try T.expect(std.mem.indexOf(u8, out, "__decorate([__param(0, pdec), __metadata(\"design:type\", Function), __metadata(\"design:paramtypes\", [String]), __metadata(\"design:returntype\", Promise)], Svc.prototype, \"run\", null);") != null);
+    try T.expect(std.mem.indexOf(u8, out, "OnlyCtorParam = __decorate([__param(0, pdec), __metadata(\"design:paramtypes\", [Dep])], OnlyCtorParam);") != null);
+    try T.expect(std.mem.indexOf(u8, out, "export { OnlyCtorParam };") != null);
+
+    const non_strict = try emitWithOpts(
+        "@cdec class U { constructor(a: string | null, b: number | undefined) {} }\n",
+        .{
+            .experimental_decorators = true,
+            .emit_decorator_metadata = true,
+            .strict_null_checks = false,
+            .no_emit_helpers = true,
+        },
+    );
+    defer T.allocator.free(non_strict);
+    try T.expect(std.mem.indexOf(u8, non_strict, "var __decorate") == null);
+    try T.expect(std.mem.indexOf(u8, non_strict, "__metadata(\"design:paramtypes\", [String, Number])") != null);
+}
+
+test "js_emit: elides type-only local and external re-exports when verbatimModuleSyntax is off" {
+    const src =
+        "interface Local { x: number }\n" ++
+        "import { I, v } from './types.js';\n" ++
+        "export { Local, I, v };\n" ++
+        "export { I as R } from './types.js';\n";
+    var erased_reexports: std.StringHashMapUnmanaged(void) = .empty;
+    defer erased_reexports.deinit(T.allocator);
+    try erased_reexports.put(T.allocator, "./types.js\x00I", {});
+    var erased_locals: std.StringHashMapUnmanaged(void) = .empty;
+    defer erased_locals.deinit(T.allocator);
+    try erased_locals.put(T.allocator, "I", {});
+
+    const out = try emitWithOpts(src, .{
+        .module_kind = .esm,
+        .elide_unused_imports = true,
+        .verbatim_module_syntax = false,
+        .emit_empty_module_marker = true,
+        .erased_type_only_reexports = &erased_reexports,
+        .erased_type_only_local_exports = &erased_locals,
+    });
+    defer T.allocator.free(out);
+    try T.expectEqualStrings("import { v } from './types.js';\nexport { v };", out);
+
+    const verbatim = try emitWithOpts(src, .{
+        .module_kind = .esm,
+        .elide_unused_imports = false,
+        .verbatim_module_syntax = true,
+        .erased_type_only_reexports = &erased_reexports,
+        .erased_type_only_local_exports = &erased_locals,
+    });
+    defer T.allocator.free(verbatim);
+    try T.expect(std.mem.indexOf(u8, verbatim, "export { Local, I, v };") != null);
+    try T.expect(std.mem.indexOf(u8, verbatim, "export { I as R } from './types.js';") != null);
+}
+
+test "js_emit: export = elides type-only targets while keeping merged value+type targets" {
+    const type_only = try emitWithOpts("interface T { x: number; }\nexport = T;\n", .{ .emit_empty_module_marker = false });
+    defer T.allocator.free(type_only);
+    try T.expectEqualStrings("", type_only);
+
+    const merged = try emitWithOpts("interface T { x: number; }\nconst T = { x: 1 };\nexport = T;\n", .{ .emit_empty_module_marker = false });
+    defer T.allocator.free(merged);
+    try T.expect(std.mem.indexOf(u8, merged, "module.exports = T;") != null);
+}
+
+test "js_emit: preserves leading triple-slash reference directives unless removeComments" {
+    const src = "/// <reference path=\"./ref.d.ts\" />\nimport { x } from './dep';\nexport const y = x;\n";
+    const kept = try emitWithOpts(src, .{ .module_kind = .esm, .remove_comments = false });
+    defer T.allocator.free(kept);
+    try T.expect(std.mem.startsWith(u8, kept, "/// <reference path=\"./ref.d.ts\" />\n"));
+
+    const stripped = try emitWithOpts(src, .{ .module_kind = .esm, .remove_comments = true });
+    defer T.allocator.free(stripped);
+    try T.expect(std.mem.indexOf(u8, stripped, "/// <reference") == null);
+}
 }

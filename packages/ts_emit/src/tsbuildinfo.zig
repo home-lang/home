@@ -20,14 +20,17 @@
 //! }
 //! ```
 //!
-//! Do not treat the writer's present output as a complete upstream build
-//! state: it does not yet retain diagnostic spans or pending output.
+//! Diagnostic spans, pending output and retained declaration signatures are
+//! recorded, but the simplified Home format is not a complete upstream
+//! incremental schema. Cross-version format parity remains tracked in #1065.
 
 const std = @import("std");
 
 pub const FileInfo = struct {
     /// Hash of the source file's content (typically SHA-1, hex).
     version: []const u8,
+    /// Last successfully written declaration shape, retained across errors.
+    signature: ?[]const u8 = null,
     /// True for `lib.*.d.ts` and other globally-augmenting files.
     affects_global_scope: bool = false,
     /// True for `.d.ts` files imported as a type-only declaration.
@@ -72,10 +75,19 @@ pub const SavedDiagnostic = struct {
 pub const FileDiagnostics = struct {
     /// One-based index into `fileNames`, as in both official formats.
     file_id: usize,
-    diagnostics: []const SavedDiagnostic,
+    diagnostics: []const SavedDiagnostic = &.{},
+    /// Validated JSON diagnostic array retained from an unchanged source.
+    serialized_diagnostics: ?[]const u8 = null,
+    /// A bare file id means its semantic result has not been computed.
+    pending: bool = false,
 };
 
 pub const BuildState = struct {
+    /// Home-only cache admission identity. Official schema fields alone do
+    /// not capture Home's effective options and resolved graph metadata.
+    home_program_fingerprint: ?[]const u8 = null,
+    /// Whether the saved build opted into reusable per-file incremental state.
+    home_incremental: ?bool = null,
     roots: []const usize = &.{},
     semantic_diagnostics: []const FileDiagnostics = &.{},
     emit_diagnostics: []const FileDiagnostics = &.{},
@@ -83,6 +95,8 @@ pub const BuildState = struct {
     emit_signatures: []const usize = &.{},
     /// For diagnostics without a source-file owner (e.g. config errors).
     errors: bool = false,
+    /// Emission completed without full semantic validation.
+    check_pending: bool = false,
 };
 
 /// Emit a `.tsbuildinfo`-shaped JSON document. Caller owns the
@@ -132,6 +146,10 @@ pub fn emit(
         try buf.appendSlice(gpa, "\"version\": \"");
         try appendJsonString(gpa, &buf, fi.version);
         try buf.appendSlice(gpa, "\"");
+        if (fi.signature) |signature| {
+            try buf.appendSlice(gpa, ", \"signature\": ");
+            try appendQuoted(gpa, &buf, signature);
+        }
         if (fi.affects_global_scope) try buf.appendSlice(gpa, ", \"affectsGlobalScope\": true");
         if (fi.is_declaration) try buf.appendSlice(gpa, ", \"isDeclaration\": true");
         try buf.appendSlice(gpa, " }");
@@ -148,6 +166,14 @@ pub fn emit(
 }
 
 fn appendBuildState(gpa: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), state: BuildState) !void {
+    if (state.home_program_fingerprint) |fingerprint| {
+        try buf.appendSlice(gpa, "  \"homeProgramFingerprint\":");
+        try appendQuoted(gpa, buf, fingerprint);
+        try buf.appendSlice(gpa, ",\n");
+    }
+    if (state.home_incremental) |enabled| {
+        try buf.appendSlice(gpa, if (enabled) "  \"homeIncremental\":true,\n" else "  \"homeIncremental\":false,\n");
+    }
     try buf.appendSlice(gpa, "  \"root\":");
     try appendIndexArray(gpa, buf, state.roots);
     try buf.appendSlice(gpa, ",\n  \"semanticDiagnosticsPerFile\":");
@@ -165,6 +191,7 @@ fn appendBuildState(gpa: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), st
         try appendIndexArray(gpa, buf, state.emit_signatures);
     }
     if (state.errors) try buf.appendSlice(gpa, ",\n  \"errors\":true");
+    if (state.check_pending) try buf.appendSlice(gpa, ",\n  \"checkPending\":true");
     try buf.append(gpa, '\n');
 }
 
@@ -172,9 +199,22 @@ fn appendFileDiagnostics(gpa: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8
     try buf.append(gpa, '[');
     for (files, 0..) |file, i| {
         if (i > 0) try buf.append(gpa, ',');
+        if (file.pending) {
+            try appendIndex(gpa, buf, file.file_id);
+            continue;
+        }
         try buf.append(gpa, '[');
         try appendIndex(gpa, buf, file.file_id);
-        try buf.appendSlice(gpa, ",[");
+        try buf.append(gpa, ',');
+        if (file.serialized_diagnostics) |raw| {
+            const parsed = try std.json.parseFromSlice(std.json.Value, gpa, raw, .{});
+            defer parsed.deinit();
+            if (parsed.value != .array) return error.InvalidJson;
+            try buf.appendSlice(gpa, raw);
+            try buf.append(gpa, ']');
+            continue;
+        }
+        try buf.append(gpa, '[');
         for (file.diagnostics, 0..) |diag, j| {
             if (j > 0) try buf.append(gpa, ',');
             try appendSavedDiagnostic(gpa, buf, diag);
@@ -290,22 +330,36 @@ fn appendJsonString(gpa: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), s:
 /// Owns its allocations — callers must invoke `deinit` to release the
 /// duplicated strings and slice spines.
 pub const BuildInfo = struct {
+    home_program_fingerprint: ?[]const u8 = null,
+    /// Whether the saved build opted into reusable per-file incremental state.
+    home_incremental: ?bool = null,
     version: []const u8,
     file_names: [][]const u8,
     file_infos: []FileInfo,
     /// One-based indices into file_names for project roots.
     root_file_ids: []usize,
     options_json: []const u8,
+    semantic_diagnostics_json: ?[]const u8 = null,
+    /// Null means the record has no per-file pending list; a global pending
+    /// marker must then be treated conservatively by cache consumers.
+    pending_emit_file_ids: ?[]usize = null,
+    has_global_pending_emit: bool = false,
     has_pending_emit: bool = false,
+    check_pending: bool = false,
+    has_critical_errors: bool = false,
+    has_unchecked_files: bool = false,
     has_errors: bool = false,
 
     pub fn deinit(self: *BuildInfo, gpa: std.mem.Allocator) void {
+        if (self.home_program_fingerprint) |fingerprint| gpa.free(fingerprint);
+        if (self.semantic_diagnostics_json) |json| gpa.free(json);
         gpa.free(self.version);
         for (self.file_names) |n| gpa.free(n);
         gpa.free(self.file_names);
-        for (self.file_infos) |fi| gpa.free(fi.version);
+        for (self.file_infos) |fi| freeFileInfo(gpa, fi);
         gpa.free(self.file_infos);
         gpa.free(self.root_file_ids);
+        if (self.pending_emit_file_ids) |ids| gpa.free(ids);
         gpa.free(self.options_json);
         self.* = undefined;
     }
@@ -324,8 +378,10 @@ pub const ReadError = error{
 /// Round-trips with `emit` — index-keyed `"fileInfos"` entries are
 /// re-aligned with `"fileNames"` so callers consume parallel arrays.
 pub fn read(gpa: std.mem.Allocator, json_bytes: []const u8) ReadError!BuildInfo {
-    var parsed = std.json.parseFromSlice(std.json.Value, gpa, json_bytes, .{}) catch
-        return error.InvalidJson;
+    var parsed = std.json.parseFromSlice(std.json.Value, gpa, json_bytes, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidJson,
+    };
     defer parsed.deinit();
 
     if (parsed.value != .object) return error.InvalidJson;
@@ -355,6 +411,7 @@ pub fn read(gpa: std.mem.Allocator, json_bytes: []const u8) ReadError!BuildInfo 
     }
 
     const file_infos = try gpa.alloc(FileInfo, names_src.len);
+    errdefer gpa.free(file_infos);
     // `seen` tracks which slots have been written so the errdefer can
     // free only those (and the BuildInfo's deinit can free a fully
     // populated slice on success).
@@ -362,8 +419,7 @@ pub fn read(gpa: std.mem.Allocator, json_bytes: []const u8) ReadError!BuildInfo 
     defer gpa.free(seen);
     @memset(seen, false);
     errdefer {
-        for (file_infos, seen) |fi, s| if (s) gpa.free(fi.version);
-        gpa.free(file_infos);
+        for (file_infos, seen) |fi, s| if (s) freeFileInfo(gpa, fi);
     }
 
     switch (infos_val) {
@@ -375,7 +431,7 @@ pub fn read(gpa: std.mem.Allocator, json_bytes: []const u8) ReadError!BuildInfo 
                 if (idx >= file_infos.len) return error.InvalidFileInfoIndex;
                 const info = try readFileInfo(gpa, entry.value_ptr.*);
                 // Duplicate keys: free the prior allocation so we don't leak.
-                if (seen[idx]) gpa.free(file_infos[idx].version);
+                if (seen[idx]) freeFileInfo(gpa, file_infos[idx]);
                 file_infos[idx] = info;
                 seen[idx] = true;
             }
@@ -416,7 +472,41 @@ pub fn read(gpa: std.mem.Allocator, json_bytes: []const u8) ReadError!BuildInfo 
         root_file_ids[i] = index;
     }
 
+    const pending_ids: ?[]usize = if (root.get("affectedFilesPendingEmit")) |value| blk: {
+        if (value != .array) break :blk null;
+        const ids = try gpa.alloc(usize, value.array.items.len);
+        errdefer gpa.free(ids);
+        for (value.array.items, 0..) |entry, i| {
+            // Versioned SDK entries are either an id or [id, emit-kind].
+            const id = if (entry == .array and entry.array.items.len != 0) entry.array.items[0] else entry;
+            if (id != .integer or id.integer < 1 or id.integer > file_names.len) {
+                // Unknown historical encodings retain global pending ownership.
+                gpa.free(ids);
+                break :blk null;
+            }
+            ids[i] = @intCast(id.integer);
+        }
+        break :blk ids;
+    } else null;
+    errdefer if (pending_ids) |ids| gpa.free(ids);
+
+    const fingerprint = if (root.get("homeProgramFingerprint")) |value| blk: {
+        if (value != .string) return error.InvalidJson;
+        break :blk try gpa.dupe(u8, value.string);
+    } else null;
+    errdefer if (fingerprint) |value| gpa.free(value);
+    const home_incremental = if (root.get("homeIncremental")) |value| if (value == .bool) value.bool else return error.InvalidJson else null;
+    const semantic_json = if (root.get("semanticDiagnosticsPerFile")) |value|
+        try std.json.Stringify.valueAlloc(gpa, value, .{})
+    else
+        null;
     return BuildInfo{
+        .semantic_diagnostics_json = semantic_json,
+        .pending_emit_file_ids = pending_ids,
+        .has_global_pending_emit = buildInfoFieldIsPresent(root, "pendingEmit") or
+            buildInfoFieldIsPresent(root, "programEmitPending"),
+        .home_program_fingerprint = fingerprint,
+        .home_incremental = home_incremental,
         .version = version_dup,
         .file_names = file_names,
         .file_infos = file_infos,
@@ -425,12 +515,25 @@ pub fn read(gpa: std.mem.Allocator, json_bytes: []const u8) ReadError!BuildInfo 
         .has_pending_emit = buildInfoFieldIsPresent(root, "affectedFilesPendingEmit") or
             buildInfoFieldIsPresent(root, "pendingEmit") or
             buildInfoFieldIsPresent(root, "programEmitPending"),
+        .check_pending = buildInfoFieldIsTrue(root, "checkPending"),
+        .has_unchecked_files = blk: {
+            const entries = root.get("semanticDiagnosticsPerFile") orelse break :blk false;
+            if (entries == .array) for (entries.array.items) |entry| {
+                if (entry == .integer) break :blk true;
+            };
+            break :blk false;
+        },
+        .has_critical_errors = buildInfoFieldIsTrue(root, "errors") or hasRecordedDiagnostics(root, "emitDiagnosticsPerFile"),
         .has_errors = buildInfoFieldIsTrue(root, "errors") or
             buildInfoFieldIsTrue(root, "hasErrors") or
-            buildInfoFieldIsTrue(root, "checkPending") or
             hasRecordedDiagnostics(root, "semanticDiagnosticsPerFile") or
             hasRecordedDiagnostics(root, "emitDiagnosticsPerFile"),
     };
+}
+
+fn freeFileInfo(gpa: std.mem.Allocator, info: FileInfo) void {
+    gpa.free(info.version);
+    if (info.signature) |signature| gpa.free(signature);
 }
 
 fn readFileInfo(gpa: std.mem.Allocator, value: std.json.Value) ReadError!FileInfo {
@@ -441,8 +544,16 @@ fn readFileInfo(gpa: std.mem.Allocator, value: std.json.Value) ReadError!FileInf
     const object = value.object;
     const version = object.get("version") orelse return error.InvalidJson;
     if (version != .string) return error.InvalidJson;
+    const version_copy = try gpa.dupe(u8, version.string);
+    errdefer gpa.free(version_copy);
+    const signature = if (object.get("signature")) |v| switch (v) {
+        .string => try gpa.dupe(u8, v.string),
+        .bool => if (!v.bool) null else return error.InvalidJson,
+        else => return error.InvalidJson,
+    } else null;
     return .{
-        .version = try gpa.dupe(u8, version.string),
+        .version = version_copy,
+        .signature = signature,
         .affects_global_scope = if (object.get("affectsGlobalScope")) |v| v == .bool and v.bool else false,
         .is_declaration = if (object.get("isDeclaration")) |v| v == .bool and v.bool else false,
     };
@@ -540,6 +651,43 @@ fn appendJsonValue(gpa: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), val
 }
 
 const T = std.testing;
+
+test "tsbuildinfo: retained declaration signatures own their memory" {
+    const Check = struct {
+        fn run(gpa: std.mem.Allocator) !void {
+            const bytes = try emit(gpa, &.{"main.ts"}, &.{.{
+                .version = "changed-source",
+                .signature = "previous-declaration",
+            }}, "{}", .{ .state = .{ .errors = true, .affected_files_pending_emit = &.{1} } });
+            defer gpa.free(bytes);
+            var info = try read(gpa, bytes);
+            defer info.deinit(gpa);
+            try T.expectEqualStrings("previous-declaration", info.file_infos[0].signature.?);
+            try T.expect(info.has_errors and info.has_pending_emit);
+        }
+    };
+    try Check.run(T.allocator);
+    try T.checkAllAllocationFailures(T.allocator, Check.run, .{});
+}
+
+test "tsbuildinfo: Home cache identity round-trips and absent identity stays absent" {
+    for ([_]?[]const u8{ null, "graph-and-options-hash" }) |fingerprint| {
+        const bytes = try emit(T.allocator, &.{"main.ts"}, &.{.{ .version = "source-hash" }}, "{}", .{
+            .state = .{ .roots = &.{1}, .home_program_fingerprint = fingerprint },
+        });
+        defer T.allocator.free(bytes);
+        var info = try read(T.allocator, bytes);
+        defer info.deinit(T.allocator);
+        if (fingerprint) |expected| {
+            try T.expectEqualStrings(expected, info.home_program_fingerprint.?);
+        } else {
+            try T.expect(info.home_program_fingerprint == null);
+        }
+    }
+    try T.expectError(error.InvalidJson, read(T.allocator,
+        \\{"version":"5.6.0","fileNames":[],"fileInfos":{},"homeProgramFingerprint":42}
+    ));
+}
 
 test "tsbuildinfo: emits the basic shape" {
     const file_names = [_][]const u8{ "lib.es2024.d.ts", "src/main.ts" };
@@ -822,4 +970,70 @@ test "tsbuildinfo: declaration emit diagnostics are retained separately" {
     var info = try read(T.allocator, out);
     defer info.deinit(T.allocator);
     try T.expect(info.has_errors);
+}
+
+test "tsbuildinfo: checkPending is validation state not an invented diagnostic" {
+    const out = try emit(T.allocator, &.{"index.ts"}, &.{.{ .version = "hash" }}, "{}", .{ .state = .{ .roots = &.{1}, .check_pending = true } });
+    defer T.allocator.free(out);
+    var info = try read(T.allocator, out);
+    defer info.deinit(T.allocator);
+    try T.expect(info.check_pending);
+    try T.expect(!info.has_errors);
+    try T.expect(!info.has_pending_emit);
+}
+
+test "tsbuildinfo: noCheck retains complete cached diagnostic payload with pending validation" {
+    const raw = "[{\"start\":13,\"length\":1,\"code\":2322,\"category\":1,\"messageText\":\"Type error.\",\"relatedInformation\":[{\"code\":999,\"category\":3,\"messageText\":\"Context.\"}]}]";
+    const out = try emit(T.allocator, &.{"index.ts"}, &.{.{ .version = "hash" }}, "{}", .{ .state = .{ .check_pending = true, .semantic_diagnostics = &.{.{ .file_id = 1, .serialized_diagnostics = raw }} } });
+    defer T.allocator.free(out);
+    var info = try read(T.allocator, out);
+    defer info.deinit(T.allocator);
+    try T.expect(info.has_errors and info.check_pending);
+    try T.expect(std.mem.indexOf(u8, info.semantic_diagnostics_json.?, raw) != null);
+    try T.expect(!info.has_pending_emit);
+}
+
+test "tsbuildinfo: bare semantic ids distinguish unchecked files from clean cached results" {
+    const out = try emit(T.allocator, &.{ "unchecked.ts", "checked.ts" }, &.{ .{ .version = "a" }, .{ .version = "b" } }, "{}", .{ .state = .{ .semantic_diagnostics = &.{.{ .file_id = 1, .pending = true }} } });
+    defer T.allocator.free(out);
+    var info = try read(T.allocator, out);
+    defer info.deinit(T.allocator);
+    try T.expect(info.has_unchecked_files);
+    try T.expect(!info.has_errors and !info.has_pending_emit and !info.check_pending);
+    try T.expectEqualStrings("[1]", info.semantic_diagnostics_json.?);
+}
+
+test "tsbuildinfo: persistence mode round-trips without discarding error or pending state" {
+    for ([_]?bool{ null, false, true }) |enabled| {
+        const bytes = try emit(T.allocator, &.{"main.ts"}, &.{.{ .version = "source-hash" }}, "{}", .{
+            .state = .{ .roots = &.{1}, .home_incremental = enabled, .errors = true, .check_pending = true, .affected_files_pending_emit = &.{1} },
+        });
+        defer T.allocator.free(bytes);
+        var info = try read(T.allocator, bytes);
+        defer info.deinit(T.allocator);
+        try T.expectEqual(enabled, info.home_incremental);
+        try T.expect(info.has_errors and info.check_pending and info.has_pending_emit);
+    }
+    try T.expectError(error.InvalidJson, read(T.allocator,
+        \\{"version":"5.6.0","fileNames":[],"fileInfos":{},"homeIncremental":"false"}
+    ));
+}
+
+test "tsbuildinfo: pending emit ids retain native and classic per-file ownership" {
+    for ([_][]const u8{ "[2]", "[[2,17]]" }) |pending| {
+        const bytes = try std.fmt.allocPrint(T.allocator, "{{\"version\":\"7.0.2\",\"fileNames\":[\"a.ts\",\"b.ts\"],\"fileInfos\":[\"a\",\"b\"],\"affectedFilesPendingEmit\":{s}}}", .{pending});
+        defer T.allocator.free(bytes);
+        var info = try read(T.allocator, bytes);
+        defer info.deinit(T.allocator);
+        try T.expectEqualSlices(usize, &.{2}, info.pending_emit_file_ids.?);
+        try T.expect(info.has_pending_emit);
+        try T.expect(!info.has_global_pending_emit);
+    }
+    var global = try read(T.allocator, "{\"version\":\"7.0.2\",\"fileNames\":[\"a.ts\"],\"fileInfos\":[\"a\"],\"affectedFilesPendingEmit\":[1],\"programEmitPending\":17}");
+    defer global.deinit(T.allocator);
+    try T.expect(global.has_global_pending_emit);
+    try T.expectEqualSlices(usize, &.{1}, global.pending_emit_file_ids.?);
+    var unknown = try read(T.allocator, "{\"version\":\"7.0.2\",\"fileNames\":[\"a.ts\"],\"fileInfos\":[\"a\"],\"affectedFilesPendingEmit\":[2]}");
+    defer unknown.deinit(T.allocator);
+    try T.expect(unknown.has_pending_emit and unknown.pending_emit_file_ids == null);
 }
