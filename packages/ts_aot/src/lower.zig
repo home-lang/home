@@ -355,7 +355,7 @@ pub const LowerContext = struct {
             if (pp.type_annotation != hir_mod.none_node_id and mod.hir.kindOf(pp.type_annotation) == .array_type) {
                 const at = hir_mod.arrayTypeOf(&mod.hir, pp.type_annotation);
                 const ety = typeFromHir(&mod.hir, &mod.sint, at.element, self.sema);
-                try builder.array_elem_types.put(pv, if (ety == .f64_t) .f64_t else .i64_t);
+                try builder.array_elem_types.put(pv, if (ety == .f64_t) .f64_t else if (ety == .js_string_t) .js_string_t else .i64_t);
             }
             p_idx += 1;
         }
@@ -1228,16 +1228,20 @@ const FnBuilder = struct {
                 var items: std.ArrayListUnmanaged(ElemItem) = .empty;
                 defer items.deinit(self.allocator);
                 var has_float = false;
+                var has_str = false;
                 for (elems) |e| {
                     if (self.hir.kindOf(e) == .spread) {
                         const sp_expr = hir_mod.spreadOf(self.hir, e).expression;
                         const sv = try self.lowerExpr(sp_expr);
                         const sety = self.array_elem_types.get(sv) orelse .i64_t;
                         if (sety == .f64_t) has_float = true;
+                        if (sety == .js_string_t) has_str = true;
                         try items.append(self.allocator, .{ .val = sv, .is_spread = true, .spread_ety = sety });
                     } else {
                         const ev = try self.lowerExpr(e);
-                        if (self.f.insts.items[ev].ty == .f64_t) has_float = true;
+                        const et = self.f.insts.items[ev].ty;
+                        if (et == .f64_t) has_float = true;
+                        if (et == .js_string_t) has_str = true;
                         try items.append(self.allocator, .{ .val = ev, .is_spread = false });
                     }
                 }
@@ -1247,7 +1251,7 @@ const FnBuilder = struct {
                     .ty = .js_array_t,
                     .imm_i64 = @intCast(@max(elems.len, 8)),
                 });
-                const ety: ir.ValType = if (has_float) .f64_t else .i64_t;
+                const ety: ir.ValType = if (has_str) .js_string_t else if (has_float) .f64_t else .i64_t;
                 try self.array_elem_types.put(arr, ety);
                 for (items.items) |it| {
                     if (it.is_spread) {
@@ -2020,7 +2024,8 @@ const FnBuilder = struct {
                 const cp = hir_mod.callOf(self.hir, id);
                 const args_hir = hir_mod.callArgs(self.hir, id);
 
-                // Zero-overhead inlined higher-order packed-array methods (`map`, `filter`, `reduce`, `forEach`, `every`, `some`, `find`, `findIndex`)!
+                // Zero-overhead inlined higher-order packed-array methods (`map`, `filter`, `reduce`, `forEach`, `every`, `some`, `find`, `findIndex`)
+                // AND fast-path `arr.sort((a, b) => a - b)` / `(a, b) => b - a` without closure allocation!
                 if (self.hir.kindOf(cp.callee) == .member_access and args_hir.len >= 1) {
                     const mp = hir_mod.memberOf(self.hir, cp.callee);
                     const mname = self.sint.get(mp.name);
@@ -2029,6 +2034,20 @@ const FnBuilder = struct {
                         const recv = try self.lowerExpr(mp.object);
                         if (self.f.insts.items[recv].ty == .js_array_t) {
                             return self.lowerInlineArrayHof(recv, mname, args_hir);
+                        }
+                    }
+                    if (std.mem.eql(u8, mname, "sort") and args_hir.len == 1 and (cb_kind == .arrow_fn or cb_kind == .fn_expr)) {
+                        if (detectSortDirection(self.hir, self.sint, args_hir[0])) |desc_flag| {
+                            const recv = try self.lowerExpr(mp.object);
+                            if (self.f.insts.items[recv].ty == .js_array_t) {
+                                const ety = self.array_elem_types.get(recv) orelse .i64_t;
+                                const d_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = if (desc_flag) 1 else 0 });
+                                const sp = try self.f.emitCallArgs(&.{ recv, d_v });
+                                const sort_sym = if (ety == .js_string_t) "__home_rt_packed_arr_sort_str" else if (ety == .f64_t) "__home_rt_packed_arr_sort_f64" else "__home_rt_packed_arr_sort_i64";
+                                const res = try self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .js_array_t, .symbol = try self.f.internSymbol(sort_sym), .args_start = sp.start, .args_len = sp.len });
+                                try self.array_elem_types.put(res, ety);
+                                return res;
+                            }
                         }
                     }
                 }
@@ -2202,13 +2221,14 @@ const FnBuilder = struct {
                             if (ety == .f64_t and self.f.insts.items[target_v].ty != .f64_t) {
                                 target_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = target_v });
                             }
+                            const kind_code: i64 = if (ety == .js_string_t) 2 else if (ety == .f64_t) 1 else 0;
                             return self.f.emit(self.cur_block, .{
                                 .id = 0,
                                 .op = .packed_array_index_of,
                                 .ty = .i64_t,
                                 .a = recv,
                                 .b = target_v,
-                                .imm_i64 = if (ety == .f64_t) 1 else 0,
+                                .imm_i64 = kind_code,
                             });
                         }
                         if (std.mem.eql(u8, mname, "includes") and lowered_args.items.len >= 1) {
@@ -2217,13 +2237,14 @@ const FnBuilder = struct {
                             if (ety == .f64_t and self.f.insts.items[target_v].ty != .f64_t) {
                                 target_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = target_v });
                             }
+                            const kind_code: i64 = if (ety == .js_string_t) 2 else if (ety == .f64_t) 1 else 0;
                             const idx_v = try self.f.emit(self.cur_block, .{
                                 .id = 0,
                                 .op = .packed_array_index_of,
                                 .ty = .i64_t,
                                 .a = recv,
                                 .b = target_v,
-                                .imm_i64 = if (ety == .f64_t) 1 else 0,
+                                .imm_i64 = kind_code,
                             });
                             const z = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
                             return self.f.emit(self.cur_block, .{ .id = 0, .op = .cmp_ge, .ty = .bool_t, .a = idx_v, .b = z });
@@ -2259,14 +2280,42 @@ const FnBuilder = struct {
                                 lowered_args.items[0]
                             else
                                 try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+                            const kind_code: i64 = if (ety == .js_string_t) 2 else if (ety == .f64_t) 1 else 0;
                             return self.f.emit(self.cur_block, .{
                                 .id = 0,
                                 .op = .packed_array_join,
                                 .ty = .js_string_t,
                                 .a = recv,
                                 .b = sep_v,
-                                .imm_i64 = if (ety == .f64_t) 1 else 0,
+                                .imm_i64 = kind_code,
                             });
+                        }
+                        if (std.mem.eql(u8, mname, "sort")) {
+                            const ety = self.array_elem_types.get(recv) orelse .i64_t;
+                            if (lowered_args.items.len >= 1 and ety == .i64_t) {
+                                const sp = try self.f.emitCallArgs(&.{ recv, lowered_args.items[0] });
+                                const res = try self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .js_array_t, .symbol = try self.f.internSymbol("__home_rt_packed_arr_sort_cmp_i64"), .args_start = sp.start, .args_len = sp.len });
+                                try self.array_elem_types.put(res, ety);
+                                return res;
+                            }
+                            const d0 = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+                            const sp = try self.f.emitCallArgs(&.{ recv, d0 });
+                            const sort_sym = if (ety == .js_string_t) "__home_rt_packed_arr_sort_str" else if (ety == .f64_t) "__home_rt_packed_arr_sort_f64" else "__home_rt_packed_arr_sort_i64";
+                            const res = try self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .js_array_t, .symbol = try self.f.internSymbol(sort_sym), .args_start = sp.start, .args_len = sp.len });
+                            try self.array_elem_types.put(res, ety);
+                            return res;
+                        }
+                        if (std.mem.eql(u8, mname, "splice") and lowered_args.items.len >= 1) {
+                            const ety = self.array_elem_types.get(recv) orelse .i64_t;
+                            const start_v = lowered_args.items[0];
+                            const del_v = if (lowered_args.items.len >= 2)
+                                lowered_args.items[1]
+                            else
+                                try self.f.emit(self.cur_block, .{ .id = 0, .op = .array_len, .ty = .i64_t, .a = recv });
+                            const sp = try self.f.emitCallArgs(&.{ recv, start_v, del_v });
+                            const res = try self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .js_array_t, .symbol = try self.f.internSymbol("__home_rt_packed_arr_splice"), .args_start = sp.start, .args_len = sp.len });
+                            try self.array_elem_types.put(res, ety);
+                            return res;
                         }
                         if (std.mem.eql(u8, mname, "at") and lowered_args.items.len >= 1) {
                             const ety = self.array_elem_types.get(recv) orelse .i64_t;
@@ -2287,6 +2336,10 @@ const FnBuilder = struct {
                         }
                         if (std.mem.eql(u8, mname, "lastIndexOf") and lowered_args.items.len >= 1) {
                             const ety = self.array_elem_types.get(recv) orelse .i64_t;
+                            if (ety == .js_string_t) {
+                                const sp = try self.f.emitCallArgs(&.{ recv, lowered_args.items[0] });
+                                return self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .i64_t, .symbol = try self.f.internSymbol("__home_rt_packed_arr_last_index_of_str"), .args_start = sp.start, .args_len = sp.len });
+                            }
                             if (ety == .f64_t) {
                                 const tv = try self.toF64(lowered_args.items[0]);
                                 const sp = try self.f.emitCallArgs(&.{ recv, tv });
@@ -2410,6 +2463,12 @@ const FnBuilder = struct {
                             const all_flag = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = if (std.mem.eql(u8, mname, "replaceAll")) 1 else 0 });
                             const sp = try self.f.emitCallArgs(&.{ recv, lowered_args.items[0], lowered_args.items[1], all_flag });
                             return self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .js_string_t, .symbol = try self.f.internSymbol("__home_rt_str_replace"), .args_start = sp.start, .args_len = sp.len });
+                        }
+                        if (std.mem.eql(u8, mname, "split") and lowered_args.items.len >= 1) {
+                            const sp = try self.f.emitCallArgs(&.{ recv, lowered_args.items[0] });
+                            const res = try self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .js_array_t, .symbol = try self.f.internSymbol("__home_rt_str_split"), .args_start = sp.start, .args_len = sp.len });
+                            try self.array_elem_types.put(res, .js_string_t);
+                            return res;
                         }
                         if ((std.mem.eql(u8, mname, "padStart") or std.mem.eql(u8, mname, "padEnd")) and lowered_args.items.len >= 1) {
                             const pad_v = if (lowered_args.items.len >= 2)
@@ -2816,6 +2875,24 @@ const FnBuilder = struct {
         }
     }
 
+    fn detectSortDirection(hir: *const Hir, sint: *const StringInterner, cb_node: NodeId) ?bool {
+        const fp = hir_mod.fnDeclOf(hir, cb_node);
+        const params = hir_mod.fnParams(hir, cb_node);
+        if (params.len != 2 or fp.body == hir_mod.none_node_id) return null;
+        const p0 = identText(hir, sint, hir_mod.parameterOf(hir, params[0]).name) orelse return null;
+        const p1 = identText(hir, sint, hir_mod.parameterOf(hir, params[1]).name) orelse return null;
+        if (hir.kindOf(fp.body) == .binary_op) {
+            const bp = hir_mod.binopOf(hir, fp.body);
+            if (bp.op == .sub) {
+                const l = identText(hir, sint, bp.lhs) orelse return null;
+                const r = identText(hir, sint, bp.rhs) orelse return null;
+                if (std.mem.eql(u8, l, p0) and std.mem.eql(u8, r, p1)) return false; // ascending
+                if (std.mem.eql(u8, l, p1) and std.mem.eql(u8, r, p0)) return true; // descending
+            }
+        }
+        return null;
+    }
+
     fn isInlineArrayHof(mname: []const u8) bool {
         return std.mem.eql(u8, mname, "forEach") or
             std.mem.eql(u8, mname, "map") or
@@ -2947,7 +3024,7 @@ const FnBuilder = struct {
         } else if (is_map) {
             const mapped = try self.evalInlineCallback(cb_node, &.{ elem_v, cur_i, recv }, .nanbox_t);
             const mty = self.f.insts.items[mapped].ty;
-            try self.array_elem_types.put(out_arr, if (mty == .f64_t) .f64_t else .i64_t);
+            try self.array_elem_types.put(out_arr, if (mty == .f64_t) .f64_t else if (mty == .js_string_t) .js_string_t else .i64_t);
             _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .packed_array_push, .ty = .void_t, .a = out_arr, .b = mapped });
         } else if (is_filter) {
             const pred = try self.toBranchCond(try self.evalInlineCallback(cb_node, &.{ elem_v, cur_i, recv }, .bool_t));
