@@ -19,6 +19,7 @@ import * as perfHooks from 'node:perf_hooks';
 import * as qs from 'node:querystring';
 import * as repl from 'node:repl';
 import * as sqlite from 'node:sqlite';
+import * as testReporters from 'node:test/reporters';
 import * as timers from 'node:timers';
 import * as tls from 'node:tls';
 import * as url from 'node:url';
@@ -577,5 +578,31 @@ describe('Node.js compatibility wave 3', () => {
       },
     } as any);
     expect(exitCode).toBe(7);
+  });
+
+  test('node:test/reporters exposes tap, dot, spec, junit, and lcov', async () => {
+    async function* eventsStream() {
+      yield { type: 'test:pass', data: { name: 'adds numbers', nesting: 0 } };
+      yield { type: 'test:fail', data: { name: 'handles error', nesting: 0, details: { error: { message: 'boom' } } } };
+      yield { type: 'test:plan', data: { count: 2 } };
+    }
+    let tapOut = '';
+    for await (const chunk of testReporters.tap(eventsStream() as any)) tapOut += chunk;
+    expect(tapOut).toContain('TAP version 13');
+    expect(tapOut).toContain('ok 1 - adds numbers');
+    expect(tapOut).toContain('not ok 2 - handles error');
+    expect(tapOut).toContain('1..2');
+
+    let dotOut = '';
+    for await (const chunk of testReporters.dot(eventsStream() as any)) dotOut += chunk;
+    expect(dotOut.trim()).toBe('.X');
+
+    let junitOut = '';
+    for await (const chunk of testReporters.junit(eventsStream() as any)) junitOut += chunk;
+    expect(junitOut).toContain('<testsuites>');
+    expect(junitOut).toContain('adds numbers');
+    expect(junitOut).toContain('boom');
+    expect(typeof testReporters.spec).toBe('function');
+    expect(typeof testReporters.lcov).toBe('function');
   });
 });

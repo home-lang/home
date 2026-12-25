@@ -15960,5 +15960,98 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     builtins['node:wasi'] = wasiMod;
   }
 
+  // node:test/reporters (prefix-only module: tap, spec, dot, junit, lcov)
+  if (!builtins['node:test/reporters']) {
+    async function* tap(source) {
+      yield 'TAP version 13\n';
+      let idx = 0;
+      for await (const event of source) {
+        if (!event || typeof event !== 'object') continue;
+        const d = event.data || {};
+        if (event.type === 'test:pass') {
+          idx++;
+          yield `ok ${idx} - ${d.name || 'test'}\n`;
+        } else if (event.type === 'test:fail') {
+          idx++;
+          yield `not ok ${idx} - ${d.name || 'test'}\n`;
+        } else if (event.type === 'test:diagnostic') {
+          yield `# ${d.message || ''}\n`;
+        } else if (event.type === 'test:plan') {
+          yield `1..${d.count || idx}\n`;
+        }
+      }
+    }
+    async function* dot(source) {
+      let count = 0;
+      for await (const event of source) {
+        if (!event || typeof event !== 'object') continue;
+        if (event.type === 'test:pass') { count++; yield '.'; }
+        else if (event.type === 'test:fail') { count++; yield 'X'; }
+      }
+      if (count > 0) yield '\n';
+    }
+    function spec(source) {
+      if (source && typeof source[Symbol.asyncIterator] === 'function') {
+        return (async function* () {
+          for await (const event of source) {
+            if (!event || typeof event !== 'object') continue;
+            const d = event.data || {};
+            const pad = '  '.repeat(d.nesting || 0);
+            if (event.type === 'test:pass') yield `${pad}✔ ${d.name || 'test'}\n`;
+            else if (event.type === 'test:fail') yield `${pad}✖ ${d.name || 'test'}\n`;
+            else if (event.type === 'test:diagnostic') yield `${pad}ℹ ${d.message || ''}\n`;
+          }
+        })();
+      }
+      const tr = new Transform({
+        objectMode: true,
+        transform(event, _enc, cb) {
+          if (event && typeof event === 'object') {
+            const d = event.data || {};
+            const pad = '  '.repeat(d.nesting || 0);
+            if (event.type === 'test:pass') this.push(`${pad}✔ ${d.name || 'test'}\n`);
+            else if (event.type === 'test:fail') this.push(`${pad}✖ ${d.name || 'test'}\n`);
+            else if (event.type === 'test:diagnostic') this.push(`${pad}ℹ ${d.message || ''}\n`);
+          }
+          cb();
+        },
+      });
+      return tr;
+    }
+    async function* junit(source) {
+      const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+      yield '<?xml version="1.0" encoding="utf-8"?>\n<testsuites>\n';
+      for await (const event of source) {
+        if (!event || typeof event !== 'object') continue;
+        const d = event.data || {};
+        const name = esc(d.name || 'test');
+        const time = ((d.details && d.details.duration_ms) || 0) / 1000;
+        if (event.type === 'test:pass') {
+          yield `\t<testcase name="${name}" time="${time.toFixed(6)}" classname="test"/>\n`;
+        } else if (event.type === 'test:fail') {
+          const msg = esc((d.details && d.details.error && d.details.error.message) || 'failure');
+          yield `\t<testcase name="${name}" time="${time.toFixed(6)}" classname="test">\n\t\t<failure message="${msg}"/>\n\t</testcase>\n`;
+        }
+      }
+      yield '</testsuites>\n';
+    }
+    function lcov() {
+      return new Transform({
+        objectMode: true,
+        transform(event, _enc, cb) {
+          if (event && event.type === 'test:coverage' && event.data && event.data.summary && Array.isArray(event.data.summary.files)) {
+            let out = '';
+            for (const f of event.data.summary.files) {
+              out += `TN:\nSF:${f.path || ''}\nLF:${f.totalLineCount || 0}\nLH:${f.coveredLineCount || 0}\nend_of_record\n`;
+            }
+            if (out) this.push(out);
+          }
+          cb();
+        },
+      });
+    }
+    builtins['node:test/reporters'] = { dot, junit, spec, tap, lcov };
+  }
+
   // Done.
 };
