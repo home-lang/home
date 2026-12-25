@@ -681,6 +681,9 @@ pub const NamespacePayload = struct {
     /// `declare` and string-literal module names from source text.
     is_ambient: bool = false,
     is_string_named: bool = false,
+    /// `declare module "m";`, which types every import from "m" as `any`,
+    /// unlike the empty `declare module "m" {}`.
+    is_bodyless: bool = false,
 };
 
 pub const ImportPayload = struct {
