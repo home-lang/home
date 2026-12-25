@@ -2192,6 +2192,24 @@ pub const TypeChecker = struct {
             }
         }
 
+        // Populate full field/variant layouts for every module-local struct and
+        // enum (including non-public helper types referenced by exported structs)
+        // before building the public namespace so exported structs never embed
+        // empty stub helper types with zero fields.
+        for (program.statements) |stmt| {
+            switch (stmt) {
+                .StructDecl => |struct_decl| {
+                    const resolved = try self.importedStructType(struct_decl);
+                    try local_types.put(struct_decl.name, resolved);
+                },
+                .EnumDecl => |enum_decl| {
+                    const resolved = try self.importedEnumType(enum_decl);
+                    try local_types.put(enum_decl.name, resolved);
+                },
+                else => {},
+            }
+        }
+
         // Build a typed namespace from public declarations. Selective imports
         // additionally bind their requested names directly in the caller.
         for (program.statements) |stmt| {
