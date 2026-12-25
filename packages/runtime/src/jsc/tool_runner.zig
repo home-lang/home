@@ -1406,6 +1406,7 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
                 \\    if (a === '--cwd' && i + 1 < args.length) { rootCwd = path.resolve(rootCwd, args[++i]); continue; }
                 \\    if (a.startsWith('--cwd=')) { rootCwd = path.resolve(rootCwd, a.slice(6)); continue; }
                 \\    if (a.startsWith('-')) continue;
+                \\    if (a === 'run' && i + 1 < args.length) continue;
                 \\    scriptName = a;
                 \\  }
                 \\  if (!scriptName) { console.error('error: missing script name for workspace --filter'); process.exitCode = 1; return; }
