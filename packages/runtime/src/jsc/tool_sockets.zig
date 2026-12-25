@@ -1147,17 +1147,25 @@ fn udpRecvFrom(
 
     const un: usize = @intCast(n);
     const ta = api.JSObjectMakeTypedArray(cx, .kJSTypedArrayTypeUint8Array, un, null) orelse return api.JSValueMakeNull(cx);
+    api.JSValueProtect(cx, @ptrCast(ta));
+    defer api.JSValueUnprotect(cx, @ptrCast(ta));
     if (un > 0) {
         if (api.JSObjectGetTypedArrayBytesPtr(cx, ta, null)) |dst| {
             @memcpy(@as([*]u8, @ptrCast(dst))[0..un], buf[0..un]);
         }
     }
     const fmt = formatSockAddr(&src);
+    const addr_val = makeJsString(cx, fmt.slice());
+    if (addr_val) |v| api.JSValueProtect(cx, v);
+    defer if (addr_val) |v| api.JSValueUnprotect(cx, v);
+    const fam_val = makeJsString(cx, fmt.family);
+    if (fam_val) |v| api.JSValueProtect(cx, v);
+    defer if (fam_val) |v| api.JSValueUnprotect(cx, v);
     const items = [_]?*JSValue{
         @ptrCast(ta),
-        makeJsString(cx, fmt.slice()),
+        addr_val,
         api.JSValueMakeNumber(cx, @floatFromInt(fmt.port)),
-        makeJsString(cx, fmt.family),
+        fam_val,
     };
     return @ptrCast(api.JSObjectMakeArray(cx, items.len, &items, null) orelse return api.JSValueMakeNull(cx));
 }
@@ -1170,6 +1178,8 @@ fn setPropNum(ctx: *JSContextRef, obj: *JSObject, name: [:0]const u8, val: f64) 
 
 fn makeErrObj(ctx: *JSContextRef, err_num: c_int) ?*JSValue {
     const obj = api.JSObjectMake(ctx, null, null) orelse return api.JSValueMakeNull(ctx);
+    api.JSValueProtect(ctx, @ptrCast(obj));
+    defer api.JSValueUnprotect(ctx, @ptrCast(obj));
     const e: c.E = @enumFromInt(err_num);
     var code_buf: [32]u8 = undefined;
     const code = std.fmt.bufPrint(&code_buf, "E{s}", .{@tagName(e)}) catch "EIO";
@@ -1312,8 +1322,12 @@ fn recvFd(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: 
     }
 
     const obj = api.JSObjectMake(cx, null, null) orelse return null;
+    api.JSValueProtect(cx, @ptrCast(obj));
+    defer api.JSValueUnprotect(cx, @ptrCast(obj));
     const out_len: usize = @intCast(n);
     const arr = api.JSObjectMakeTypedArray(cx, .kJSTypedArrayTypeUint8Array, out_len, exception) orelse return null;
+    api.JSValueProtect(cx, @ptrCast(arr));
+    defer api.JSValueUnprotect(cx, @ptrCast(arr));
     if (out_len > 0) {
         const ptr = api.JSObjectGetTypedArrayBytesPtr(cx, arr, exception) orelse return null;
         @memcpy(@as([*]u8, @ptrCast(ptr))[0..out_len], data_buf[0..out_len]);
@@ -1335,6 +1349,8 @@ fn setFn(ctx: *JSContextRef, obj: *JSObject, name: [:0]const u8, cb: api.JSObjec
 
 pub fn install(ctx: *JSContextRef, global: *opaques.JSGlobalObject) void {
     const host_obj = api.JSObjectMake(ctx, null, null) orelse return;
+    api.JSValueProtect(ctx, @ptrCast(host_obj));
+    defer api.JSValueUnprotect(ctx, @ptrCast(host_obj));
     setFn(ctx, host_obj, "tcpListen", tcpListen);
     setFn(ctx, host_obj, "ipcListen", ipcListen);
     setFn(ctx, host_obj, "tcpAccept", tcpAccept);

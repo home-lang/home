@@ -145,6 +145,17 @@ const CapiCallbackRenderer = struct {
     }
 
     fn deinit(self: *CapiCallbackRenderer) void {
+        const cb_names = .{
+            "heading", "paragraph", "blockquote", "code", "list", "listItem", "hr",
+            "table", "thead", "tbody", "tr", "th", "td", "html",
+            "strong", "emphasis", "link", "image", "codespan", "strikethrough", "text",
+        };
+        inline for (cb_names) |cb_name| {
+            if (@field(self.callbacks, cb_name)) |cb| {
+                api.JSValueUnprotect(self.ctx, @ptrCast(cb));
+                @field(self.callbacks, cb_name) = null;
+            }
+        }
         for (self.stack.items) |*entry| {
             entry.buffer.deinit(self.allocator);
         }
@@ -179,7 +190,9 @@ const CapiCallbackRenderer = struct {
             "strong", "emphasis", "link", "image", "codespan", "strikethrough", "text",
         };
         inline for (cb_names) |cb_name| {
-            @field(self.callbacks, cb_name) = try self.getCallableProp(obj, cb_name);
+            const cb = try self.getCallableProp(obj, cb_name);
+            if (cb) |fn_obj| api.JSValueProtect(self.ctx, @ptrCast(fn_obj));
+            @field(self.callbacks, cb_name) = cb;
         }
     }
 
@@ -215,11 +228,14 @@ const CapiCallbackRenderer = struct {
     fn appendJsReturn(self: *CapiCallbackRenderer, res: ?*types.JSValue) md.JSError!void {
         const v = res orelse return;
         if (api.JSValueIsUndefined(self.ctx, v) or api.JSValueIsNull(self.ctx, v)) return;
+        api.JSValueProtect(self.ctx, v);
+        defer api.JSValueUnprotect(self.ctx, v);
         const text_bytes = sourceText(self.ctx, v, self.allocator) catch return error.OutOfMemory;
         try self.appendToTop(text_bytes);
     }
 
     fn popAndCallback(self: *CapiCallbackRenderer, cb_opt: ?*types.JSObject, meta: ?*types.JSObject) md.JSError!void {
+        defer if (meta) |m| api.JSValueUnprotect(self.ctx, @ptrCast(m));
         if (self.stack.items.len <= 1) return;
         var entry = self.stack.pop() orelse return;
         defer entry.buffer.deinit(self.allocator);
@@ -229,6 +245,8 @@ const CapiCallbackRenderer = struct {
             return;
         };
         const children_js = makeUtf8JsString(self.ctx, self.allocator, children) catch return error.OutOfMemory;
+        api.JSValueProtect(self.ctx, children_js);
+        defer api.JSValueUnprotect(self.ctx, children_js);
         if (meta) |m| {
             const argv = [_]?*types.JSValue{ children_js, @ptrCast(m) };
             const res = try self.invokeJsCallback(fn_obj, 2, &argv);
@@ -288,6 +306,8 @@ const CapiCallbackRenderer = struct {
     fn callTextCallback(self: *CapiCallbackRenderer, content: []const u8) md.JSError!void {
         if (self.callbacks.text) |fn_obj| {
             const text_js = makeUtf8JsString(self.ctx, self.allocator, content) catch return error.OutOfMemory;
+            api.JSValueProtect(self.ctx, text_js);
+            defer api.JSValueUnprotect(self.ctx, text_js);
             const argv = [_]?*types.JSValue{text_js};
             const res = try self.invokeJsCallback(fn_obj, 1, &argv);
             try self.appendJsReturn(res);
@@ -361,12 +381,15 @@ const CapiCallbackRenderer = struct {
         return null;
     }
 
+    /// Returns a JSValueProtect'd meta object (caller must unprotect via popAndCallback).
     fn createBlockMeta(self: *CapiCallbackRenderer, block_type: md.BlockType, data: u32, flags: u32) md.JSError!?*types.JSObject {
         const c = self.ctx;
         switch (block_type) {
             .h => {
                 const slug = self.heading_tracker.leaveHeading(self.allocator);
                 const obj = api.JSObjectMake(c, null, null) orelse return error.OutOfMemory;
+                api.JSValueProtect(c, @ptrCast(obj));
+                errdefer api.JSValueUnprotect(c, @ptrCast(obj));
                 fs.set(c, obj, "level", api.JSValueMakeNumber(c, @floatFromInt(data)));
                 if (slug) |s| {
                     const id_val = makeUtf8JsString(c, self.allocator, s) catch return error.OutOfMemory;
@@ -376,6 +399,7 @@ const CapiCallbackRenderer = struct {
             },
             .ol => {
                 const obj = api.JSObjectMake(c, null, null) orelse return error.OutOfMemory;
+                api.JSValueProtect(c, @ptrCast(obj));
                 fs.set(c, obj, "ordered", api.JSValueMakeBoolean(c, true));
                 fs.set(c, obj, "start", api.JSValueMakeNumber(c, @floatFromInt(data)));
                 fs.set(c, obj, "depth", api.JSValueMakeNumber(c, @floatFromInt(self.countListDepth())));
@@ -383,6 +407,7 @@ const CapiCallbackRenderer = struct {
             },
             .ul => {
                 const obj = api.JSObjectMake(c, null, null) orelse return error.OutOfMemory;
+                api.JSValueProtect(c, @ptrCast(obj));
                 fs.set(c, obj, "ordered", api.JSValueMakeBoolean(c, false));
                 fs.set(c, obj, "start", api.JSValueMakeUndefined(c));
                 fs.set(c, obj, "depth", api.JSValueMakeNumber(c, @floatFromInt(self.countListDepth())));
@@ -393,6 +418,8 @@ const CapiCallbackRenderer = struct {
                     const lang = extractLanguage(self.src_text, data);
                     if (lang.len > 0) {
                         const obj = api.JSObjectMake(c, null, null) orelse return error.OutOfMemory;
+                        api.JSValueProtect(c, @ptrCast(obj));
+                        errdefer api.JSValueUnprotect(c, @ptrCast(obj));
                         const lang_val = makeUtf8JsString(c, self.allocator, lang) catch return error.OutOfMemory;
                         fs.set(c, obj, "language", lang_val);
                         return obj;
@@ -402,6 +429,8 @@ const CapiCallbackRenderer = struct {
             },
             .th, .td => {
                 const obj = api.JSObjectMake(c, null, null) orelse return error.OutOfMemory;
+                api.JSValueProtect(c, @ptrCast(obj));
+                errdefer api.JSValueUnprotect(c, @ptrCast(obj));
                 const alignment = md.types.alignmentFromData(data);
                 const align_val = if (md.types.alignmentName(alignment)) |align_str|
                     makeUtf8JsString(c, self.allocator, align_str) catch return error.OutOfMemory
@@ -412,6 +441,7 @@ const CapiCallbackRenderer = struct {
             },
             .li => {
                 const obj = api.JSObjectMake(c, null, null) orelse return error.OutOfMemory;
+                api.JSValueProtect(c, @ptrCast(obj));
                 const len = self.stack.items.len;
                 const item_index = if (len > 1) self.stack.items[len - 1].child_index else 0;
                 const parent = self.parentList();
@@ -440,12 +470,17 @@ const CapiCallbackRenderer = struct {
         }
     }
 
+    /// Returns a JSValueProtect'd meta object (caller must unprotect via popAndCallback).
     fn createSpanMeta(self: *CapiCallbackRenderer, span_type: md.SpanType, detail: md.SpanDetail) md.JSError!?*types.JSObject {
         const c = self.ctx;
         switch (span_type) {
             .a => {
                 const obj = api.JSObjectMake(c, null, null) orelse return error.OutOfMemory;
+                api.JSValueProtect(c, @ptrCast(obj));
+                errdefer api.JSValueUnprotect(c, @ptrCast(obj));
                 const href_val = makeUtf8JsString(c, self.allocator, detail.href) catch return error.OutOfMemory;
+                api.JSValueProtect(c, href_val);
+                defer api.JSValueUnprotect(c, href_val);
                 const title_val = if (detail.title.len > 0)
                     makeUtf8JsString(c, self.allocator, detail.title) catch return error.OutOfMemory
                 else
@@ -456,6 +491,8 @@ const CapiCallbackRenderer = struct {
             },
             .img => {
                 const obj = api.JSObjectMake(c, null, null) orelse return error.OutOfMemory;
+                api.JSValueProtect(c, @ptrCast(obj));
+                errdefer api.JSValueUnprotect(c, @ptrCast(obj));
                 const src_val = makeUtf8JsString(c, self.allocator, detail.href) catch return error.OutOfMemory;
                 fs.set(c, obj, "src", src_val);
                 if (detail.title.len > 0) {

@@ -113,8 +113,12 @@ fn makeTimeoutError(ctx: *types.JSContextRef, timeout_ms: u64) ?*types.JSValue {
     const js_msg = api.JSStringCreateWithUTF8CString(msg_ptr) orelse return null;
     defer api.JSStringRelease(js_msg);
     const msg_val = api.JSValueMakeString(ctx, js_msg);
+    if (msg_val) |mv| api.JSValueProtect(ctx, mv);
+    defer if (msg_val) |mv| api.JSValueUnprotect(ctx, mv);
     var err_args = [_]?*types.JSValue{msg_val};
     const err_obj = api.JSObjectMakeError(ctx, 1, &err_args, null) orelse return null;
+    api.JSValueProtect(ctx, @ptrCast(err_obj));
+    defer api.JSValueUnprotect(ctx, @ptrCast(err_obj));
     setProp(ctx, err_obj, "code", makeStringVal(ctx, "ERR_SCRIPT_EXECUTION_TIMEOUT"));
     return @ptrCast(err_obj);
 }
@@ -327,15 +331,21 @@ fn vmMeasureMemory(
     const epoch = ZJSContextGetCollectionEpoch(c);
 
     const obj = api.JSObjectMake(c, null, null) orelse return api.JSValueMakeNull(c);
+    api.JSValueProtect(c, @ptrCast(obj));
+    defer api.JSValueUnprotect(c, @ptrCast(obj));
     setProp(c, obj, "heapBytes", api.JSValueMakeNumber(c, @floatFromInt(heap_bytes)));
     setProp(c, obj, "externalBytes", api.JSValueMakeNumber(c, @floatFromInt(external_bytes)));
     setProp(c, obj, "collectionEpoch", api.JSValueMakeNumber(c, @floatFromInt(epoch)));
 
     const realms_arr = api.JSObjectMakeArray(c, 0, null, null) orelse return @ptrCast(obj);
+    api.JSValueProtect(c, @ptrCast(realms_arr));
+    defer api.JSValueUnprotect(c, @ptrCast(realms_arr));
     var idx: c_uint = 0;
     var it = host.realms.iterator();
     while (it.next()) |kv| {
         const r = api.JSObjectMake(c, null, null) orelse continue;
+        api.JSValueProtect(c, @ptrCast(r));
+        defer api.JSValueUnprotect(c, @ptrCast(r));
         setProp(c, r, "id", api.JSValueMakeNumber(c, @floatFromInt(kv.key_ptr.*)));
         setProp(c, r, "name", makeStringVal(c, kv.value_ptr.name));
         setProp(c, r, "origin", makeStringVal(c, kv.value_ptr.origin));

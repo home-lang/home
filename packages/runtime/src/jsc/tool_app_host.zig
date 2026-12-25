@@ -1030,16 +1030,31 @@ pub const Host = struct {
             conn.keep_alive = requestWantsKeepAlive(proto, raw_headers);
             conn.state = .waiting_js;
 
+            const arg_method = makeJsString(self.ctx, method);
+            if (arg_method) |v| api.JSValueProtect(self.ctx, v);
+            defer if (arg_method) |v| api.JSValueUnprotect(self.ctx, v);
+            const arg_target = makeJsString(self.ctx, target);
+            if (arg_target) |v| api.JSValueProtect(self.ctx, v);
+            defer if (arg_target) |v| api.JSValueUnprotect(self.ctx, v);
+            const arg_headers = makeJsString(self.ctx, raw_headers);
+            if (arg_headers) |v| api.JSValueProtect(self.ctx, v);
+            defer if (arg_headers) |v| api.JSValueUnprotect(self.ctx, v);
+            const arg_body = if (body_bytes.len > 0) makeJsUint8Array(self.ctx, body_bytes) else api.JSValueMakeNull(self.ctx);
+            if (arg_body) |v| api.JSValueProtect(self.ctx, v);
+            defer if (arg_body) |v| api.JSValueUnprotect(self.ctx, v);
+
             const args = [_]?*JSValue{
                 api.JSValueMakeNumber(self.ctx, @floatFromInt(conn.req_id)),
-                makeJsString(self.ctx, method),
-                makeJsString(self.ctx, target),
-                makeJsString(self.ctx, raw_headers),
-                if (body_bytes.len > 0) makeJsUint8Array(self.ctx, body_bytes) else api.JSValueMakeNull(self.ctx),
+                arg_method,
+                arg_target,
+                arg_headers,
+                arg_body,
             };
             var exc: ?*JSValue = null;
             _ = api.JSObjectCallAsFunction(self.ctx, raw_handler, null, args.len, &args, &exc);
             if (exc) |thrown| {
+                api.JSValueProtect(self.ctx, thrown);
+                defer api.JSValueUnprotect(self.ctx, thrown);
                 const msg = evaluate.valueToUtf8(self.allocator, self.ctx, thrown) catch null;
                 defer if (msg) |m| self.allocator.free(m);
                 std.debug.print("home-app http handler error: {s}\n", .{msg orelse "exception"});
@@ -1097,18 +1112,36 @@ pub const Host = struct {
         conn.is_head = std.ascii.eqlIgnoreCase(method, "HEAD");
         conn.state = .waiting_js;
 
+        const arg_method = makeJsString(self.ctx, method);
+        if (arg_method) |v| api.JSValueProtect(self.ctx, v);
+        defer if (arg_method) |v| api.JSValueUnprotect(self.ctx, v);
+        const arg_url = makeJsString(self.ctx, full_url);
+        if (arg_url) |v| api.JSValueProtect(self.ctx, v);
+        defer if (arg_url) |v| api.JSValueUnprotect(self.ctx, v);
+        const arg_hdrs = makeJsString(self.ctx, hdr_json.items);
+        if (arg_hdrs) |v| api.JSValueProtect(self.ctx, v);
+        defer if (arg_hdrs) |v| api.JSValueUnprotect(self.ctx, v);
+        const arg_body = if (body_bytes.len > 0) makeJsUint8Array(self.ctx, body_bytes) else api.JSValueMakeNull(self.ctx);
+        if (arg_body) |v| api.JSValueProtect(self.ctx, v);
+        defer if (arg_body) |v| api.JSValueUnprotect(self.ctx, v);
+        const arg_ip = if (conn.remote_ip_len > 0) makeJsString(self.ctx, conn.remote_ip_buf[0..conn.remote_ip_len]) else api.JSValueMakeNull(self.ctx);
+        if (arg_ip) |v| api.JSValueProtect(self.ctx, v);
+        defer if (arg_ip) |v| api.JSValueUnprotect(self.ctx, v);
+
         const args = [_]?*JSValue{
             api.JSValueMakeNumber(self.ctx, @floatFromInt(conn.req_id)),
-            makeJsString(self.ctx, method),
-            makeJsString(self.ctx, full_url),
-            makeJsString(self.ctx, hdr_json.items),
-            if (body_bytes.len > 0) makeJsUint8Array(self.ctx, body_bytes) else api.JSValueMakeNull(self.ctx),
-            if (conn.remote_ip_len > 0) makeJsString(self.ctx, conn.remote_ip_buf[0..conn.remote_ip_len]) else api.JSValueMakeNull(self.ctx),
+            arg_method,
+            arg_url,
+            arg_hdrs,
+            arg_body,
+            arg_ip,
             api.JSValueMakeNumber(self.ctx, @floatFromInt(conn.remote_port)),
         };
         var exc: ?*JSValue = null;
         _ = api.JSObjectCallAsFunction(self.ctx, handler, null, args.len, &args, &exc);
         if (exc) |thrown| {
+            api.JSValueProtect(self.ctx, thrown);
+            defer api.JSValueUnprotect(self.ctx, thrown);
             const msg = evaluate.valueToUtf8(self.allocator, self.ctx, thrown) catch null;
             defer if (msg) |m| self.allocator.free(m);
             std.debug.print("home-app http handler error: {s}\n", .{msg orelse "exception"});
