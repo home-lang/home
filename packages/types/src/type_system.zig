@@ -3971,7 +3971,7 @@ pub const TypeChecker = struct {
         hint: ?Type,
     ) TypeError!Type {
         const is_type_only = switch (reflect.kind) {
-            .SizeOf, .AlignOf, .TypeOf, .TypeInfo => true,
+            .SizeOf, .AlignOf, .TypeOf, .TypeInfo, .OpaqueBuiltin => true,
             else => false,
         };
 
@@ -4013,6 +4013,7 @@ pub const TypeChecker = struct {
         }
 
         const operand_type = if ((is_type_only and reflect.target_type != null) or
+            reflect.kind == .OpaqueBuiltin or
             (reflect.kind == .VaStart and reflect.target.* == .NullLiteral))
             Type.Unknown
         else
@@ -4027,7 +4028,7 @@ pub const TypeChecker = struct {
             .MemSet, .MemCpy, .VaEnd, .VaCopy => Type.Void,
             .VaStart => Type{ .Struct = .{ .name = "va_list", .fields = &.{} } },
             .VaArg => explicit_type orelse Type.Unknown,
-            .TypeOf, .TypeInfo, .FieldType => Type.Unknown,
+            .TypeOf, .TypeInfo, .FieldType, .OpaqueBuiltin => Type.Unknown,
             .PtrFromInt, .PtrCast, .IntToEnum => result_hint orelse Type.Unknown,
             .IntToFloat => result_hint orelse Type.Float,
             .FloatToInt => result_hint orelse Type.Int,
@@ -5374,6 +5375,33 @@ pub const TypeChecker = struct {
             const object_type = try self.inferExpression(member.object);
             const method_name = member.member;
 
+            // External/opaque namespaces (`basics`, `std`, unresolved imports)
+            // bind Type.Unknown; walk arguments for init-tracking and return
+            // Type.Unknown instead of falling through to Void heuristics.
+            if (object_type == .Unknown) {
+                for (call.args) |arg| {
+                    if (addressOfTarget(arg)) |target_local| {
+                        _ = self.uninitialized_vars.remove(target_local);
+                    } else if (arg.* == .Identifier) {
+                        const arg_name = arg.Identifier.name;
+                        if (self.pointer_aliases.get(arg_name)) |target_local| {
+                            _ = self.uninitialized_vars.remove(target_local);
+                        } else if (self.env.get(arg_name)) |arg_local_type| {
+                            const decays = arg_local_type == .Array or
+                                arg_local_type == .Struct or
+                                arg_local_type == .Reference or
+                                arg_local_type == .MutableReference;
+                            if (decays) _ = self.uninitialized_vars.remove(arg_name);
+                        }
+                    }
+                    _ = self.inferExpression(arg) catch {};
+                }
+                for (call.named_args) |named_arg| {
+                    _ = self.inferExpression(named_arg.value) catch {};
+                }
+                return Type.Unknown;
+            }
+
             // Imported namespaces are represented as typed structs whose
             // fields are their public exports. If the selected export is a
             // function, apply the same arity and argument checks as a direct
@@ -5698,39 +5726,36 @@ pub const TypeChecker = struct {
             // Handle enum variant constructor calls like Result::Ok(value) via MemberExpr
             if (member.object.* == .Identifier) {
                 const enum_name = member.object.*.Identifier.name;
-                const enum_type = self.env.get(enum_name) orelse {
-                    // Unknown type, allow to continue
-                    return Type.Void;
-                };
-
-                if (enum_type == .Enum) {
-                    // This is an enum variant constructor like Result::Ok(value)
-                    // The type of the expression is the enum type itself
-                    // Verify the variant exists and type-check the argument
-                    const variant_name = member.member;
-                    for (enum_type.Enum.variants) |variant| {
-                        if (std.mem.eql(u8, variant.name, variant_name)) {
-                            // Type check the argument if the variant has data
-                            if (variant.data_type) |expected_data_type| {
-                                if (call.args.len == 1) {
-                                    const arg_type = try self.inferExpression(call.args[0]);
-                                    if (!arg_type.equals(expected_data_type) and !canCoerce(arg_type, expected_data_type)) {
-                                        try self.addError("Enum variant data type mismatch", call.node.loc);
-                                        return error.TypeMismatch;
+                if (self.env.get(enum_name)) |enum_type| {
+                    if (enum_type == .Enum) {
+                        // This is an enum variant constructor like Result::Ok(value)
+                        // The type of the expression is the enum type itself
+                        // Verify the variant exists and type-check the argument
+                        const variant_name = member.member;
+                        for (enum_type.Enum.variants) |variant| {
+                            if (std.mem.eql(u8, variant.name, variant_name)) {
+                                // Type check the argument if the variant has data
+                                if (variant.data_type) |expected_data_type| {
+                                    if (call.args.len == 1) {
+                                        const arg_type = try self.inferExpression(call.args[0]);
+                                        if (!arg_type.equals(expected_data_type) and !canCoerce(arg_type, expected_data_type)) {
+                                            try self.addError("Enum variant data type mismatch", call.node.loc);
+                                            return error.TypeMismatch;
+                                        }
                                     }
                                 }
+                                return enum_type;
                             }
-                            return enum_type;
                         }
+                        const message = try std.fmt.allocPrint(
+                            self.allocator,
+                            "Enum '{s}' has no variant '{s}'",
+                            .{ enum_type.Enum.name, member.member },
+                        );
+                        defer self.allocator.free(message);
+                        try self.addError(message, call.node.loc);
+                        return Type.Unknown;
                     }
-                    const message = try std.fmt.allocPrint(
-                        self.allocator,
-                        "Enum '{s}' has no variant '{s}'",
-                        .{ enum_type.Enum.name, member.member },
-                    );
-                    defer self.allocator.free(message);
-                    try self.addError(message, call.node.loc);
-                    return Type.Unknown;
                 }
             }
         }
@@ -5761,7 +5786,7 @@ pub const TypeChecker = struct {
             _ = self.inferExpression(arg) catch {};
         }
 
-        return Type.Void;
+        return Type.Unknown;
     }
 
     fn inferStaticCallExpression(self: *TypeChecker, static_call: *const ast.StaticCallExpr) TypeError!Type {
@@ -6142,11 +6167,16 @@ pub const TypeChecker = struct {
         } else if (resolved == .Optional) {
             resolved = resolved.Optional.*;
         }
+        if (resolved == .Unknown) return Type.Unknown;
 
         // For non-struct, non-enum types, return the most likely type
         // for common member accesses instead of blanket Void.
         if (resolved != .Struct and resolved != .Enum) {
             if (resolved == .Array) {
+                if (std.mem.eql(u8, member.member, "ptr")) {
+                    try self.markRawPointerType(resolved.Array.element_type);
+                    return Type{ .Reference = resolved.Array.element_type };
+                }
                 if (std.mem.eql(u8, member.member, "len") or
                     std.mem.eql(u8, member.member, "length") or
                     std.mem.eql(u8, member.member, "indexOf") or
@@ -8229,6 +8259,38 @@ test "type: forward-referenced structs, primitive const aliases, and @intToPtr o
         \\struct Node {
         \\    sample: AudioSample,
         \\    next: *Node,
+        \\}
+    ;
+    var lexer = Lexer.init(testing.allocator, src);
+    var tokens = try lexer.tokenize();
+    defer tokens.deinit(testing.allocator);
+
+    var parser = try Parser.init(testing.allocator, tokens.items);
+    defer parser.deinit();
+    const program = try parser.parse();
+    defer program.deinit(testing.allocator);
+
+    var checker = TypeChecker.init(testing.allocator, program);
+    defer checker.deinit();
+    const ok = try checker.check();
+    try testing.expect(ok);
+}
+
+test "type: opaque @import/builtins, unknown namespace calls, and slice .ptr" {
+    const testing = std.testing;
+
+    const src =
+        \\const std = @import("std")
+        \\const basics = @import("basics")
+        \\fn libc_like(buf: []u8, sz: u32, v: u32): *void {
+        \\    let p: *u8 = buf.ptr
+        \\    let _ = p
+        \\    let swapped: u32 = @byteSwap(v)
+        \\    let _ = swapped
+        \\    if std.mem.eql(u8, buf, buf) {
+        \\        return basics.malloc(sz)
+        \\    }
+        \\    return basics.malloc(0)
         \\}
     ;
     var lexer = Lexer.init(testing.allocator, src);

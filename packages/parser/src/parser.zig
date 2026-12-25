@@ -3570,6 +3570,51 @@ pub const Parser = struct {
             return ast.Stmt{ .TypeAliasDecl = type_alias_decl };
         }
 
+        // Zig-style relative module import:
+        //   const alias = @import("path/to/module.home")
+        // When the target string names an existing `.home`/`.ts`/`.d.ts` file,
+        // lower it into a real ImportDecl so its exported types and functions
+        // resolve cleanly. Virtual/builtin imports (`@import("std")`,
+        // `@import("basics")`) stay as opaque builtins (Type.Unknown).
+        if (type_name == null and self.check(.Equal) and self.current + 5 < self.tokens.len) {
+            const t_at = self.tokens[self.current + 1];
+            const t_name = self.tokens[self.current + 2];
+            const t_lp = self.tokens[self.current + 3];
+            const t_str = self.tokens[self.current + 4];
+            const t_rp = self.tokens[self.current + 5];
+            if (t_at.type == .At and
+                (t_name.type == .Import or (t_name.type == .Identifier and std.mem.eql(u8, t_name.lexeme, "import"))) and
+                t_lp.type == .LeftParen and t_str.type == .String and t_rp.type == .RightParen)
+            {
+                var lex = t_str.lexeme;
+                if (lex.len >= 2 and lex[0] == '"' and lex[lex.len - 1] == '"') {
+                    lex = lex[1 .. lex.len - 1];
+                }
+                const is_file_import = std.mem.endsWith(u8, lex, ".home") or
+                    std.mem.endsWith(u8, lex, ".ts") or
+                    std.mem.endsWith(u8, lex, ".d.ts");
+                if (is_file_import) {
+                    const probe_path = [_][]const u8{lex};
+                    if (self.module_resolver.resolve(&probe_path)) |resolved_mod| {
+                        _ = resolved_mod;
+                        // Consume `=`, `@`, `import`, `(`, `"..."`, `)`
+                        self.current += 6;
+                        const path_slice = try self.allocator.alloc([]const u8, 1);
+                        path_slice[0] = lex;
+                        const imp_decl = try ast.ImportDecl.init(
+                            self.allocator,
+                            path_slice,
+                            null,
+                            name_token.lexeme,
+                            ast.SourceLocation.fromToken(name_token),
+                        );
+                        try self.optionalSemicolon();
+                        return ast.Stmt{ .ImportDecl = imp_decl };
+                    } else |_| {}
+                }
+            }
+        }
+
         // Optional initializer
         var value: ?*ast.Expr = null;
         if (self.match(&.{.Equal})) {
@@ -3806,6 +3851,51 @@ pub const Parser = struct {
             if (self.peekTypeBindingAfterEquals()) |kind| {
                 _ = self.advance(); // consume '='
                 return try self.parseAnonymousTypeBinding(kind, name_token.lexeme);
+            }
+        }
+
+        // Zig-style relative module import:
+        //   const alias = @import("path/to/module.home")
+        // When the target string names an existing `.home`/`.ts`/`.d.ts` file,
+        // lower it into a real ImportDecl so its exported types and functions
+        // resolve cleanly. Virtual/builtin imports (`@import("std")`,
+        // `@import("basics")`) stay as opaque builtins (Type.Unknown).
+        if (type_name == null and self.check(.Equal) and self.current + 5 < self.tokens.len) {
+            const t_at = self.tokens[self.current + 1];
+            const t_name = self.tokens[self.current + 2];
+            const t_lp = self.tokens[self.current + 3];
+            const t_str = self.tokens[self.current + 4];
+            const t_rp = self.tokens[self.current + 5];
+            if (t_at.type == .At and
+                (t_name.type == .Import or (t_name.type == .Identifier and std.mem.eql(u8, t_name.lexeme, "import"))) and
+                t_lp.type == .LeftParen and t_str.type == .String and t_rp.type == .RightParen)
+            {
+                var lex = t_str.lexeme;
+                if (lex.len >= 2 and lex[0] == '"' and lex[lex.len - 1] == '"') {
+                    lex = lex[1 .. lex.len - 1];
+                }
+                const is_file_import = std.mem.endsWith(u8, lex, ".home") or
+                    std.mem.endsWith(u8, lex, ".ts") or
+                    std.mem.endsWith(u8, lex, ".d.ts");
+                if (is_file_import) {
+                    const probe_path = [_][]const u8{lex};
+                    if (self.module_resolver.resolve(&probe_path)) |resolved_mod| {
+                        _ = resolved_mod;
+                        // Consume `=`, `@`, `import`, `(`, `"..."`, `)`
+                        self.current += 6;
+                        const path_slice = try self.allocator.alloc([]const u8, 1);
+                        path_slice[0] = lex;
+                        const imp_decl = try ast.ImportDecl.init(
+                            self.allocator,
+                            path_slice,
+                            null,
+                            name_token.lexeme,
+                            ast.SourceLocation.fromToken(name_token),
+                        );
+                        try self.optionalSemicolon();
+                        return ast.Stmt{ .ImportDecl = imp_decl };
+                    } else |_| {}
+                }
             }
         }
 
@@ -8272,7 +8362,8 @@ pub const Parser = struct {
             // table so we never hit the "Unknown reflection" error for
             // these). Used by kernel code for raw memory, atomics, and
             // import intrinsics. Arguments are consumed as raw tokens
-            // and the call lowers to a Void literal at parse time.
+            // and the call lowers to ReflectExpr(.OpaqueBuiltin) so type
+            // checking binds Type.Unknown instead of NullLiteral/Void.
             if (std.mem.eql(u8, name, "import") or
                 std.mem.eql(u8, name, "asm") or
                 std.mem.eql(u8, name, "ptrFromString") or
@@ -8301,7 +8392,6 @@ pub const Parser = struct {
                 std.mem.eql(u8, name, "errorName") or std.mem.eql(u8, name, "errorReturnTrace") or
                 std.mem.eql(u8, name, "panic") or std.mem.eql(u8, name, "compileLog") or
                 std.mem.eql(u8, name, "compileError") or std.mem.eql(u8, name, "atomicRmwOp") or
-                std.mem.eql(u8, name, "floatFromInt") or std.mem.eql(u8, name, "intFromFloat") or
                 std.mem.eql(u8, name, "ptrFromAddress") or std.mem.eql(u8, name, "addressOf") or
                 std.mem.eql(u8, name, "shrWithOverflow") or std.mem.eql(u8, name, "splat") or
                 std.mem.eql(u8, name, "reduce") or std.mem.eql(u8, name, "shuffle") or
@@ -8314,10 +8404,21 @@ pub const Parser = struct {
                     if (t.type == .LeftParen) depth += 1;
                     if (t.type == .RightParen) depth -= 1;
                 }
+                const loc = ast.SourceLocation.fromToken(at_token);
+                const dummy_target = try self.allocator.create(ast.Expr);
+                dummy_target.* = ast.Expr{ .NullLiteral = ast.NullLiteral.init(loc) };
+                const reflect = try ast.ReflectExpr.init(
+                    self.allocator,
+                    .OpaqueBuiltin,
+                    dummy_target,
+                    null,
+                    null,
+                    null,
+                    null,
+                    loc,
+                );
                 const expr = try self.allocator.create(ast.Expr);
-                expr.* = ast.Expr{
-                    .NullLiteral = ast.NullLiteral.init(ast.SourceLocation.fromToken(at_token)),
-                };
+                expr.* = ast.Expr{ .ReflectExpr = reflect };
                 return expr;
             }
 
@@ -8349,8 +8450,8 @@ pub const Parser = struct {
                 if (std.mem.eql(u8, name, "floatCast")) break :blk .FloatCast;
                 if (std.mem.eql(u8, name, "ptrCast")) break :blk .PtrCast;
                 if (std.mem.eql(u8, name, "ptrToInt")) break :blk .PtrToInt;
-                if (std.mem.eql(u8, name, "intToFloat")) break :blk .IntToFloat;
-                if (std.mem.eql(u8, name, "floatToInt")) break :blk .FloatToInt;
+                if (std.mem.eql(u8, name, "intToFloat") or std.mem.eql(u8, name, "floatFromInt")) break :blk .IntToFloat;
+                if (std.mem.eql(u8, name, "floatToInt") or std.mem.eql(u8, name, "intFromFloat")) break :blk .FloatToInt;
                 if (std.mem.eql(u8, name, "enumToInt")) break :blk .EnumToInt;
                 // Zig-style alias: `@intFromEnum(variant)` returns the
                 // underlying integer tag of an enum variant. Reuses the

@@ -1382,6 +1382,8 @@ pub const ReflectExpr = struct {
         VaArg, // @va_arg(ap, T)
         VaEnd, // @va_end(ap)
         VaCopy, // @va_copy(dst, src)
+        // Opaque external/low-level builtins (@import, @byteSwap, @alignCast, etc.)
+        OpaqueBuiltin,
     };
 
     pub fn init(
