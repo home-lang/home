@@ -3043,6 +3043,7 @@ pub fn build(b: *std.Build) void {
     test_type_system_step.dependOn(&run_type_system_unit_tests.step);
     test_type_system_step.dependOn(&run_parser_tests.step);
     test_type_system_step.dependOn(&run_types_inference_tests.step);
+    test_type_system_step.dependOn(&run_types_contracts_tests.step);
 
     // HTTP Router tests
     const http_router_tests = b.addTest(.{

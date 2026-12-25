@@ -994,6 +994,18 @@ pub const FactState = struct {
             }
         }
 
+        // Floating-point zero guards: `x != 0.0`, `x > 0.0`, `x < 0.0` (and symmetric).
+        if (op == .NotEqual or op == .Greater or op == .Less) {
+            if (left.* == .Identifier and right.* == .FloatLiteral and right.FloatLiteral.value == 0.0) {
+                try self.addNonZero(left.Identifier.name);
+                return;
+            }
+            if (right.* == .Identifier and left.* == .FloatLiteral and left.FloatLiteral.value == 0.0) {
+                try self.addNonZero(right.Identifier.name);
+                return;
+            }
+        }
+
         const l_opt = try self.toAffineTerm(left);
         const r_opt = try self.toAffineTerm(right);
         if (l_opt == null or r_opt == null) return;
@@ -1255,6 +1267,15 @@ pub const FactState = struct {
 
     pub fn proveExprNonZero(self: *const FactState, expr: *const ast.Expr) std.mem.Allocator.Error!bool {
         if (self.unreachable_path) return true;
+        switch (expr.*) {
+            .FloatLiteral => |fl| return fl.value != 0.0,
+            .UnaryExpr => |un| {
+                if (un.op == .Neg and un.operand.* == .FloatLiteral) {
+                    return un.operand.FloatLiteral.value != 0.0;
+                }
+            },
+            else => {},
+        }
         if (try self.toAffineTerm(expr)) |t| {
             if (t.term == null) return t.offset != 0;
             if (t.offset == 0 and self.knowsNonZeroKey(t.term.?)) return true;
@@ -1626,6 +1647,7 @@ const Verifier = struct {
                 try state.assumeCondition(a.condition, false);
                 return false;
             },
+            .BreakStmt, .ContinueStmt => return true,
             .ReturnStmt => |ret| {
                 if (ret.value) |val| {
                     try self.verifyExpr(val, state);

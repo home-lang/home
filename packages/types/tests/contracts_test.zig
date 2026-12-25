@@ -582,3 +582,32 @@ test "NativeCodegen elides proven div-by-zero and checked-overflow guards in x86
     try std.testing.expectEqual(@as(usize, 1), cg_opt.elided_overflow_checks);
     try std.testing.expect(opt_bytes.len < base_bytes.len);
 }
+
+test "verifier discharges non-zero float division and break/continue loop guards" {
+    const allocator = std.testing.allocator;
+    const ok_prog = try parseSource(allocator,
+        \\fn float_recip(x: f64): f64 {
+        \\  let third = 1.0 / 3.0
+        \\  if (x == 0.0) { return third }
+        \\  return third / x
+        \\}
+        \\fn sum_prefix(arr: [4]u32, limit: u32): u32 {
+        \\  var acc: u32 = 0
+        \\  var i: u32 = 0
+        \\  while (i < limit) {
+        \\    let idx: u32 = i
+        \\    if (idx >= arr.len) { break }
+        \\    acc = acc + arr[idx]
+        \\    i = i + 1
+        \\  }
+        \\  return acc
+        \\}
+    );
+    defer ok_prog.deinit(allocator);
+
+    var ok_report = try home.types.contract_verifier.verifyProgram(allocator, "float_break.home", ok_prog, .{});
+    defer ok_report.deinit(allocator);
+    try std.testing.expect(ok_report.allDischarged());
+    try std.testing.expectEqual(@as(usize, 2), ok_report.summary().elided_div_checks);
+    try std.testing.expectEqual(@as(usize, 1), ok_report.summary().elided_bounds_checks);
+}
