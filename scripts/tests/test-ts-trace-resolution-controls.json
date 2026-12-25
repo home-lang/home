@@ -1,0 +1,111 @@
+{
+  "matrix": {
+    "build/solution-cli-trace-cold-and-warm#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "sdk_agrees_exactly": true
+    },
+    "build/solution-cli-trace-cold-and-warm#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "sdk_agrees_exactly": true
+    },
+    "build/solution-config-trace-and-cli-disable#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "sdk_agrees_exactly": true
+    },
+    "build/solution-config-trace-and-cli-disable#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "sdk_agrees_exactly": true
+    },
+    "config/cli-disable-trace#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "sdk_agrees_exactly": true
+    },
+    "config/show-config#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "sdk_agrees_exactly": false
+    },
+    "config/tsconfig-trace-true#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "sdk_agrees_exactly": true
+    },
+    "ordering/trace-with-list-files-only#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "sdk_agrees_exactly": true
+    },
+    "resolve/missing-module#0": {
+      "classic_exit": 2,
+      "native_exit": 1,
+      "sdk_agrees_exactly": false
+    },
+    "resolve/node-modules-package-types#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "sdk_agrees_exactly": true
+    },
+    "resolve/nodenext-js-remap#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "sdk_agrees_exactly": true
+    },
+    "resolve/paths-multi-target-fallback#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "sdk_agrees_exactly": true
+    },
+    "resolve/paths-without-baseurl#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "sdk_agrees_exactly": true
+    },
+    "resolve/positional-cli-file#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "sdk_agrees_exactly": true
+    },
+    "resolve/relative-ts#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "sdk_agrees_exactly": true
+    }
+  },
+  "watch": {
+    "watch/solution-build-trace#edit-app-add-c": {
+      "classic_has_errors": false,
+      "native_has_errors": false,
+      "sdk_agrees_exactly": true
+    },
+    "watch/solution-build-trace#edit-lib-body": {
+      "classic_has_errors": false,
+      "native_has_errors": false,
+      "sdk_agrees_exactly": true
+    },
+    "watch/solution-build-trace#initial": {
+      "classic_has_errors": false,
+      "native_has_errors": false,
+      "sdk_agrees_exactly": true
+    },
+    "watch/trace-resolution-rebuild#add-import-c": {
+      "classic_has_errors": false,
+      "native_has_errors": false,
+      "sdk_agrees_exactly": false
+    },
+    "watch/trace-resolution-rebuild#add-missing": {
+      "classic_has_errors": true,
+      "native_has_errors": true,
+      "sdk_agrees_exactly": false
+    },
+    "watch/trace-resolution-rebuild#initial": {
+      "classic_has_errors": false,
+      "native_has_errors": false,
+      "sdk_agrees_exactly": true
+    }
+  }
+}
