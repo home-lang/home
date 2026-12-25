@@ -414,6 +414,7 @@ const FnBuilder = struct {
     val_shapes: std.AutoHashMap(ir.ValueId, sema_mod.ShapeId),
     array_elem_types: std.AutoHashMap(ir.ValueId, ir.ValType),
     map_val_types: std.AutoHashMap(ir.ValueId, ir.ValType),
+    regex_ids: std.AutoHashMap(ir.ValueId, cp_mod.RegexId),
     local_fn_aliases: std.StringHashMap([]const u8),
     loop_stack: std.ArrayListUnmanaged(LoopTarget) = .empty,
     class_name: ?[]const u8,
@@ -438,6 +439,7 @@ const FnBuilder = struct {
             .val_shapes = std.AutoHashMap(ir.ValueId, sema_mod.ShapeId).init(ctx.allocator),
             .array_elem_types = std.AutoHashMap(ir.ValueId, ir.ValType).init(ctx.allocator),
             .map_val_types = std.AutoHashMap(ir.ValueId, ir.ValType).init(ctx.allocator),
+            .regex_ids = std.AutoHashMap(ir.ValueId, cp_mod.RegexId).init(ctx.allocator),
             .local_fn_aliases = std.StringHashMap([]const u8).init(ctx.allocator),
             .class_name = class_name,
         };
@@ -450,6 +452,7 @@ const FnBuilder = struct {
         self.val_shapes.deinit();
         self.array_elem_types.deinit();
         self.map_val_types.deinit();
+        self.regex_ids.deinit();
         self.local_fn_aliases.deinit();
         self.loop_stack.deinit(self.allocator);
     }
@@ -665,6 +668,7 @@ const FnBuilder = struct {
                 const val_shape = self.val_shapes.get(val);
                 const val_arr_ety = self.array_elem_types.get(val);
                 const val_map_vty = self.map_val_types.get(val);
+                const val_rx_id = self.regex_ids.get(val);
 
                 if (self.hir.kindOf(id) == .let_decl or self.hir.kindOf(id) == .var_decl) {
                     const slot_ty = self.f.insts.items[val].ty;
@@ -675,6 +679,7 @@ const FnBuilder = struct {
                     _ = self.local_fn_aliases.remove(vname);
                     if (val_arr_ety) |ety| try self.array_elem_types.put(slot, ety);
                     if (val_map_vty) |mty| try self.map_val_types.put(slot, mty);
+                    if (val_rx_id) |rid| try self.regex_ids.put(slot, rid);
                 } else {
                     try self.env.put(vname, val);
                     _ = self.mutable_locals.remove(vname);
@@ -1149,6 +1154,25 @@ const FnBuilder = struct {
                 const sid = try self.ctx.module_ir.addString(s);
                 return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_str, .ty = .js_string_t, .imm_i64 = sid });
             },
+            .literal_regex => {
+                const sp = self.hir.spanOf(id);
+                if (sp.end <= self.mod.source.len and sp.end > sp.start + 1 and self.mod.source[sp.start] == '/') {
+                    const raw = self.mod.source[sp.start..sp.end];
+                    if (std.mem.lastIndexOfScalar(u8, raw, '/')) |close_idx| {
+                        if (close_idx > 0) {
+                            const pattern = raw[1..close_idx];
+                            const flags = raw[close_idx + 1 ..];
+                            const rx_id = try self.const_pool.compileRegex(pattern, flags);
+                            const bc = self.const_pool.regexes.items[rx_id].bytecode;
+                            const bc_sid = try self.ctx.module_ir.addString(bc);
+                            const v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_str, .ty = .js_string_t, .imm_i64 = bc_sid });
+                            try self.regex_ids.put(v, rx_id);
+                            return v;
+                        }
+                    }
+                }
+                return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t });
+            },
             .template_literal => {
                 const texts = hir_mod.templateLiteralTexts(self.hir, id);
                 const exprs = hir_mod.templateLiteralExprs(self.hir, id);
@@ -1203,6 +1227,7 @@ const FnBuilder = struct {
                     if (self.local_shapes.get(name)) |sid| try self.val_shapes.put(ld, sid);
                     if (self.array_elem_types.get(slot)) |ety| try self.array_elem_types.put(ld, ety);
                     if (self.map_val_types.get(slot)) |mty| try self.map_val_types.put(ld, mty);
+                    if (self.regex_ids.get(slot)) |rid| try self.regex_ids.put(ld, rid);
                     return ld;
                 }
                 if (self.env.get(name)) |v| return v;
@@ -1697,6 +1722,23 @@ const FnBuilder = struct {
             .new_expr => {
                 const cp = hir_mod.callOf(self.hir, id);
                 const cname = identText(self.hir, self.sint, cp.callee) orelse "Object";
+                // `new RegExp("pattern", "flags")` -> build-time Thompson NFA bytecode in `.rodata`!
+                if (std.mem.eql(u8, cname, "RegExp")) {
+                    const args_hir = hir_mod.callArgs(self.hir, id);
+                    if (args_hir.len >= 1 and self.hir.kindOf(args_hir[0]) == .literal_string) {
+                        const pattern = self.sint.get(hir_mod.literalStringOf(self.hir, args_hir[0]).value);
+                        const flags = if (args_hir.len >= 2 and self.hir.kindOf(args_hir[1]) == .literal_string)
+                            self.sint.get(hir_mod.literalStringOf(self.hir, args_hir[1]).value)
+                        else
+                            "";
+                        const rx_id = try self.const_pool.compileRegex(pattern, flags);
+                        const bc = self.const_pool.regexes.items[rx_id].bytecode;
+                        const bc_sid = try self.ctx.module_ir.addString(bc);
+                        const v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_str, .ty = .js_string_t, .imm_i64 = bc_sid });
+                        try self.regex_ids.put(v, rx_id);
+                        return v;
+                    }
+                }
                 // `new Map()` / `new Set()` -> native open-addressed hash table!
                 if (std.mem.eql(u8, cname, "Map") or std.mem.eql(u8, cname, "Set")) {
                     const m = try self.f.emit(self.cur_block, .{
@@ -1837,6 +1879,56 @@ const FnBuilder = struct {
 
                 const obj = try self.lowerExpr(mp.object);
                 const obj_ty = self.f.insts.items[obj].ty;
+                // Compile-time static RegExp property folding (`.source`, `.flags`, `.ignoreCase`, `.multiline`, `.global`, `.dotAll`)
+                if (self.regex_ids.get(obj)) |rx_id| {
+                    const rx = &self.const_pool.regexes.items[rx_id];
+                    if (std.mem.eql(u8, fname, "source")) {
+                        const sid = try self.ctx.module_ir.addString(rx.pattern);
+                        return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_str, .ty = .js_string_t, .imm_i64 = sid });
+                    }
+                    if (std.mem.eql(u8, fname, "flags")) {
+                        var fbuf: [8]u8 = undefined;
+                        var flen: usize = 0;
+                        if (rx.flags.global) {
+                            fbuf[flen] = 'g';
+                            flen += 1;
+                        }
+                        if (rx.flags.ignore_case) {
+                            fbuf[flen] = 'i';
+                            flen += 1;
+                        }
+                        if (rx.flags.multiline) {
+                            fbuf[flen] = 'm';
+                            flen += 1;
+                        }
+                        if (rx.flags.dot_all) {
+                            fbuf[flen] = 's';
+                            flen += 1;
+                        }
+                        if (rx.flags.unicode) {
+                            fbuf[flen] = 'u';
+                            flen += 1;
+                        }
+                        if (rx.flags.sticky) {
+                            fbuf[flen] = 'y';
+                            flen += 1;
+                        }
+                        const sid = try self.ctx.module_ir.addString(fbuf[0..flen]);
+                        return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_str, .ty = .js_string_t, .imm_i64 = sid });
+                    }
+                    if (std.mem.eql(u8, fname, "ignoreCase")) {
+                        return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_bool, .ty = .bool_t, .imm_i64 = if (rx.flags.ignore_case) 1 else 0 });
+                    }
+                    if (std.mem.eql(u8, fname, "multiline")) {
+                        return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_bool, .ty = .bool_t, .imm_i64 = if (rx.flags.multiline) 1 else 0 });
+                    }
+                    if (std.mem.eql(u8, fname, "global")) {
+                        return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_bool, .ty = .bool_t, .imm_i64 = if (rx.flags.global) 1 else 0 });
+                    }
+                    if (std.mem.eql(u8, fname, "dotAll")) {
+                        return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_bool, .ty = .bool_t, .imm_i64 = if (rx.flags.dot_all) 1 else 0 });
+                    }
+                }
 
                 if (std.mem.eql(u8, fname, "size") and obj_ty == .raw_ptr_t and self.map_val_types.contains(obj)) {
                     const sp = try self.f.emitCallArgs(&.{obj});
@@ -2242,9 +2334,30 @@ const FnBuilder = struct {
                         }
                     }
 
-                    // 3. Map/Set, Array, & String built-in methods
+                    // 3. RegExp, Map/Set, Array, & String built-in methods
                     const recv = try self.lowerExpr(mp.object);
                     const recv_ty = self.f.insts.items[recv].ty;
+                    if (self.regex_ids.get(recv)) |rx_id| {
+                        if (std.mem.eql(u8, mname, "test") and lowered_args.items.len >= 1) {
+                            const rx = &self.const_pool.regexes.items[rx_id];
+                            var flags_bits: i64 = 0;
+                            if (rx.flags.ignore_case) flags_bits |= 1;
+                            if (rx.flags.multiline) flags_bits |= 2;
+                            if (rx.flags.dot_all) flags_bits |= 4;
+                            const anchored_zero: i64 = if (rx.anchored_start and !rx.flags.multiline) 1 else 0;
+                            const fb_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = flags_bits });
+                            const anc_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = anchored_zero });
+                            var input_v = lowered_args.items[0];
+                            const ity = self.f.insts.items[input_v].ty;
+                            if (ity != .js_string_t) {
+                                const sp_c = try self.f.emitCallArgs(&.{input_v});
+                                const csym = if (ity == .f64_t) "__home_rt_f64_to_str" else if (ity == .bool_t) "__home_rt_bool_to_str" else "__home_rt_i64_to_str";
+                                input_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .js_string_t, .symbol = try self.f.internSymbol(csym), .args_start = sp_c.start, .args_len = sp_c.len });
+                            }
+                            const sp = try self.f.emitCallArgs(&.{ recv, fb_v, anc_v, input_v });
+                            return self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .bool_t, .symbol = try self.f.internSymbol("__home_rt_regex_test"), .args_start = sp.start, .args_len = sp.len });
+                        }
+                    }
                     if (recv_ty == .raw_ptr_t and self.map_val_types.contains(recv)) {
                         if (std.mem.eql(u8, mname, "set") and lowered_args.items.len >= 2) {
                             const k = lowered_args.items[0];

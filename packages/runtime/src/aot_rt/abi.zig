@@ -1947,6 +1947,220 @@ pub export fn __home_rt_math_round(x: f64) callconv(.c) f64 {
     return @floor(x + 0.5);
 }
 
+// ============================================================================
+// Linear-Time Thompson NFA RegExp Runtime (`__home_rt_regex_test`)
+// Executes `.rodata` bytecode precompiled by `const_pool.zig` with zero heap
+// allocation and guaranteed O(N * M) time (immune to ReDoS backtracking).
+// ============================================================================
+
+const RxOp = struct {
+    const LIT: u8 = 0x01;
+    const ANY: u8 = 0x02;
+    const DIGIT: u8 = 0x03;
+    const WORD: u8 = 0x04;
+    const SPACE: u8 = 0x05;
+    const CLASS: u8 = 0x06;
+    const BOL: u8 = 0x07;
+    const EOL: u8 = 0x08;
+    const WBOUND: u8 = 0x09;
+    const JMP: u8 = 0x0A;
+    const SPLIT: u8 = 0x0B;
+    const NDIGIT: u8 = 0x13;
+    const NWORD: u8 = 0x14;
+    const NSPACE: u8 = 0x15;
+    const NWBOUND: u8 = 0x19;
+    const MATCH: u8 = 0xFF;
+};
+
+fn rxCharEq(a: u8, b: u8, icase: bool) bool {
+    if (!icase) return a == b;
+    return std.ascii.toLower(a) == std.ascii.toLower(b);
+}
+
+fn rxIsWord(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_';
+}
+
+fn rxIsSpace(c: u8) bool {
+    return c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == 0x0B or c == 0x0C;
+}
+
+fn rxClassMatches(bc: []const u8, pc: usize, ch: u8, icase: bool) struct { matched: bool, next_pc: usize } {
+    if (pc + 2 >= bc.len) return .{ .matched = false, .next_pc = bc.len };
+    const negated = bc[pc + 1] != 0;
+    const cnt: usize = bc[pc + 2];
+    const end_pc = @min(pc + 3 + cnt * 2, bc.len);
+    const c_cmp = if (icase) std.ascii.toLower(ch) else ch;
+    var hit = false;
+    var off = pc + 3;
+    while (off + 1 < end_pc) : (off += 2) {
+        const lo = if (icase) std.ascii.toLower(bc[off]) else bc[off];
+        const hi = if (icase) std.ascii.toLower(bc[off + 1]) else bc[off + 1];
+        if (c_cmp >= @min(lo, hi) and c_cmp <= @max(lo, hi)) {
+            hit = true;
+            break;
+        }
+    }
+    return .{ .matched = if (negated) !hit else hit, .next_pc = end_pc };
+}
+
+fn rxAddState(
+    bc: []const u8,
+    input: []const u8,
+    pos: usize,
+    multiline: bool,
+    list: []u16,
+    len: *usize,
+    gen: []u32,
+    cur_gen: u32,
+    start_pc: usize,
+) bool {
+    var stack: [256]usize = undefined;
+    var sp: usize = 0;
+    stack[0] = start_pc;
+    sp = 1;
+
+    while (sp > 0) {
+        sp -= 1;
+        const pc = stack[sp];
+        if (pc >= bc.len or pc >= gen.len) continue;
+        if (gen[pc] == cur_gen) continue;
+        gen[pc] = cur_gen;
+
+        const op = bc[pc];
+        switch (op) {
+            RxOp.MATCH => return true,
+            RxOp.JMP => {
+                if (pc + 3 <= bc.len) {
+                    const rel = std.mem.readInt(i16, bc[pc + 1 ..][0..2], .little);
+                    const tgt: isize = @as(isize, @intCast(pc + 3)) + rel;
+                    if (tgt >= 0 and sp < stack.len) {
+                        stack[sp] = @intCast(tgt);
+                        sp += 1;
+                    }
+                }
+            },
+            RxOp.SPLIT => {
+                if (pc + 3 <= bc.len) {
+                    const rel = std.mem.readInt(i16, bc[pc + 1 ..][0..2], .little);
+                    const alt: isize = @as(isize, @intCast(pc + 3)) + rel;
+                    if (alt >= 0 and sp < stack.len) {
+                        stack[sp] = @intCast(alt);
+                        sp += 1;
+                    }
+                    if (sp < stack.len) {
+                        stack[sp] = pc + 3;
+                        sp += 1;
+                    }
+                }
+            },
+            RxOp.BOL => {
+                const ok = (pos == 0) or (multiline and pos > 0 and input[pos - 1] == '\n');
+                if (ok and sp < stack.len) {
+                    stack[sp] = pc + 1;
+                    sp += 1;
+                }
+            },
+            RxOp.EOL => {
+                const ok = (pos == input.len) or (multiline and pos < input.len and input[pos] == '\n');
+                if (ok and sp < stack.len) {
+                    stack[sp] = pc + 1;
+                    sp += 1;
+                }
+            },
+            RxOp.WBOUND, RxOp.NWBOUND => {
+                const prev_w = pos > 0 and rxIsWord(input[pos - 1]);
+                const cur_w = pos < input.len and rxIsWord(input[pos]);
+                const is_b = prev_w != cur_w;
+                if ((if (op == RxOp.WBOUND) is_b else !is_b) and sp < stack.len) {
+                    stack[sp] = pc + 1;
+                    sp += 1;
+                }
+            },
+            else => {
+                if (len.* < list.len) {
+                    list[len.*] = @intCast(pc);
+                    len.* += 1;
+                }
+            },
+        }
+    }
+    return false;
+}
+
+/// `flags_bits`: bit 0 = ignoreCase, bit 1 = multiline, bit 2 = dotAll.
+pub export fn __home_rt_regex_test(bc_opt: ?*const SimpleStr, flags_bits: i64, anchored_zero: i64, input_opt: ?*const SimpleStr) callconv(.c) i64 {
+    const bc = (bc_opt orelse return 0).slice();
+    const MAX_STATES = 1024;
+    if (bc.len == 0 or bc.len > MAX_STATES) return 0;
+
+    const input = if (input_opt) |p| p.slice() else "";
+    const icase = (flags_bits & 1) != 0;
+    const multiline = (flags_bits & 2) != 0;
+    const dot_all = (flags_bits & 4) != 0;
+    const anchored = anchored_zero != 0;
+
+    var cur_list: [MAX_STATES]u16 = undefined;
+    var nxt_list: [MAX_STATES]u16 = undefined;
+    var gen: [MAX_STATES]u32 = @splat(0);
+    var cur_gen: u32 = 1;
+    var cur_len: usize = 0;
+
+    if (rxAddState(bc, input, 0, multiline, &cur_list, &cur_len, gen[0..bc.len], cur_gen, 0)) return 1;
+
+    for (0..input.len) |pos| {
+        const ch = input[pos];
+        cur_gen +%= 1;
+        if (cur_gen == 0) {
+            @memset(gen[0..bc.len], 0);
+            cur_gen = 1;
+        }
+        var nxt_len: usize = 0;
+
+        for (cur_list[0..cur_len]) |pc_u16| {
+            const pc: usize = pc_u16;
+            const op = bc[pc];
+            var matched = false;
+            var next_pc: usize = pc + 1;
+            switch (op) {
+                RxOp.LIT => {
+                    if (pc + 1 < bc.len) {
+                        matched = rxCharEq(ch, bc[pc + 1], icase);
+                        next_pc = pc + 2;
+                    }
+                },
+                RxOp.ANY => matched = dot_all or (ch != '\n' and ch != '\r'),
+                RxOp.DIGIT => matched = std.ascii.isDigit(ch),
+                RxOp.NDIGIT => matched = !std.ascii.isDigit(ch),
+                RxOp.WORD => matched = rxIsWord(ch),
+                RxOp.NWORD => matched = !rxIsWord(ch),
+                RxOp.SPACE => matched = rxIsSpace(ch),
+                RxOp.NSPACE => matched = !rxIsSpace(ch),
+                RxOp.CLASS => {
+                    const r = rxClassMatches(bc, pc, ch, icase);
+                    matched = r.matched;
+                    next_pc = r.next_pc;
+                },
+                else => {},
+            }
+            if (matched) {
+                if (rxAddState(bc, input, pos + 1, multiline, &nxt_list, &nxt_len, gen[0..bc.len], cur_gen, next_pc)) {
+                    return 1;
+                }
+            }
+        }
+        if (!anchored) {
+            if (rxAddState(bc, input, pos + 1, multiline, &nxt_list, &nxt_len, gen[0..bc.len], cur_gen, 0)) {
+                return 1;
+            }
+        }
+        @memcpy(cur_list[0..nxt_len], nxt_list[0..nxt_len]);
+        cur_len = nxt_len;
+        if (cur_len == 0 and anchored) return 0;
+    }
+    return 0;
+}
+
 /// Runtime-free thread-local exceptions, closures, and mutable capture cells.
 pub export fn __home_rt_throw_simple(val_bits: u64) callconv(.c) void {
     g_simple_exc_active = true;
@@ -2181,4 +2395,10 @@ test "libhome-aot-rt ABI: objects, IC, arrays, strings, operators, exceptions, p
     try testing.expectEqual(@as(i64, 1), __home_rt_map_size(smap));
     try testing.expectEqualStrings("\"a\\n\\\"b\\\"\"", __home_rt_json_stringify_str(__home_rt_str_from_lit("a\n\"b\"", 5)).?.slice());
     try testing.expectEqualStrings("[\"a\",\"c\"]", __home_rt_json_stringify_arr(parts, 2).?.slice());
+    // Thompson NFA bytecode: ^a\d+$ -> BOL, LIT 'a', DIGIT, SPLIT(+3), JMP(-6), EOL, MATCH
+    const rx_bc = [_]u8{ RxOp.BOL, RxOp.LIT, 'a', RxOp.DIGIT, RxOp.SPLIT, 3, 0, RxOp.JMP, @bitCast(@as(i8, -7)), @bitCast(@as(i8, -1)), RxOp.EOL, RxOp.MATCH };
+    const rx_str = SimpleStr{ .ptr = &rx_bc, .len = rx_bc.len };
+    try testing.expectEqual(@as(i64, 1), __home_rt_regex_test(&rx_str, 1, 1, __home_rt_str_from_lit("A42", 3)));
+    try testing.expectEqual(@as(i64, 0), __home_rt_regex_test(&rx_str, 0, 1, __home_rt_str_from_lit("A42", 3)));
+    try testing.expectEqual(@as(i64, 0), __home_rt_regex_test(&rx_str, 1, 1, __home_rt_str_from_lit("a42x", 4)));
 }
