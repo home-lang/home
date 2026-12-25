@@ -1,0 +1,553 @@
+{
+  "matrix": {
+    "filespec/ts5010-trailing-globstar-and-ts18003#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "error TS18003: No inputs were found in config file '<ROOT>/tsconfig.json'. Specified 'include' paths were '[\"src/**\"]' and 'exclude' paths were '[]'.",
+        "tsconfig.json(6,5): error TS5010: File specification cannot end in a recursive directory wildcard ('**'): 'src/**'."
+      ],
+      "native_diags": [
+        "error TS18003: No inputs were found in config file '<ROOT>/tsconfig.json'. Specified 'include' paths were '[\"src/**\"]' and 'exclude' paths were '[]'.",
+        "tsconfig.json(6,5): error TS5010: File specification cannot end in a recursive directory wildcard ('**'): 'src/**'."
+      ],
+      "classic_tsfiles": null,
+      "native_tsfiles": null,
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "filespec/ts5010-trailing-globstar-and-ts18003#1": {
+      "classic_exit": 2,
+      "native_exit": 1,
+      "classic_diags": [
+        "tsconfig.json(7,5): error TS5010: File specification cannot end in a recursive directory wildcard ('**'): 'bad/**'."
+      ],
+      "native_diags": [
+        "tsconfig.json(7,5): error TS5010: File specification cannot end in a recursive directory wildcard ('**'): 'bad/**'."
+      ],
+      "classic_tsfiles": null,
+      "native_tsfiles": null,
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "filespec/ts5065-dotdot-after-globstar-include-and-exclude#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "error TS18003: No inputs were found in config file '<ROOT>/tsconfig.json'. Specified 'include' paths were '[\"src/**/../src/a.ts\"]' and 'exclude' paths were '[]'.",
+        "tsconfig.json(6,5): error TS5065: File specification cannot contain a parent directory ('..') that appears after a recursive directory wildcard ('**'): 'src/**/../src/a.ts'."
+      ],
+      "native_diags": [
+        "error TS18003: No inputs were found in config file '<ROOT>/tsconfig.json'. Specified 'include' paths were '[\"src/**/../src/a.ts\"]' and 'exclude' paths were '[]'.",
+        "tsconfig.json(6,5): error TS5065: File specification cannot contain a parent directory ('..') that appears after a recursive directory wildcard ('**'): 'src/**/../src/a.ts'."
+      ],
+      "classic_tsfiles": null,
+      "native_tsfiles": null,
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "filespec/ts5065-dotdot-after-globstar-include-and-exclude#1": {
+      "classic_exit": 2,
+      "native_exit": 1,
+      "classic_diags": [
+        "tsconfig.json(9,5): error TS5065: File specification cannot contain a parent directory ('..') that appears after a recursive directory wildcard ('**'): 'src/**/../other'."
+      ],
+      "native_diags": [
+        "tsconfig.json(9,5): error TS5065: File specification cannot contain a parent directory ('..') that appears after a recursive directory wildcard ('**'): 'src/**/../other'."
+      ],
+      "classic_tsfiles": null,
+      "native_tsfiles": null,
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "filespec/extends-inherited-invalid-include-unlocated#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "error TS5010: File specification cannot end in a recursive directory wildcard ('**'): 'src/**'.",
+        "error TS18003: No inputs were found in config file '<ROOT>/tsconfig.json'. Specified 'include' paths were '[\"src/**\"]' and 'exclude' paths were '[]'."
+      ],
+      "native_diags": [
+        "error TS5010: File specification cannot end in a recursive directory wildcard ('**'): 'src/**'.",
+        "error TS18003: No inputs were found in config file '<ROOT>/tsconfig.json'. Specified 'include' paths were '[\"src/**\"]' and 'exclude' paths were '[]'."
+      ],
+      "classic_tsfiles": null,
+      "native_tsfiles": null,
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "filespec/glob-wildcards-dotfiles-and-files-override#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_tsfiles": null,
+      "native_tsfiles": null,
+      "classic_emitted": {
+        "dist/a.js": "export const a = 1;\n",
+        "dist/b1.js": "export const b1 = 2;\n",
+        "dist/b12.js": "export const b12 = 3;\n",
+        "dist/sub/c.js": "export const c = 4;\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "export const a = 1;\n",
+        "dist/b1.js": "export const b1 = 2;\n",
+        "dist/b12.js": "export const b12 = 3;\n",
+        "dist/sub/c.js": "export const c = 4;\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"sum\":5}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"sum\":5}",
+        "stderr": ""
+      }
+    },
+    "filespec/glob-wildcards-dotfiles-and-files-override#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_tsfiles": null,
+      "native_tsfiles": null,
+      "classic_emitted": {
+        "dist/a.js": "export const a = 1;\n",
+        "dist/b1.js": "export const b1 = 2;\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "export const a = 1;\n",
+        "dist/b1.js": "export const b1 = 2;\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"sum\":3}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"sum\":3}",
+        "stderr": ""
+      }
+    },
+    "filespec/default-excludes-declaration-dir-and-ts18002#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_tsfiles": null,
+      "native_tsfiles": null,
+      "classic_emitted": {
+        "dist/a.js": "export const a = 5;\n",
+        "out_types/a.d.ts": "export declare const a: number;\n",
+        "out_types/old.d.ts": "interface Broken { x: number } interface Broken { x: string }\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "export const a = 5;\n",
+        "out_types/a.d.ts": "export declare const a: number;\n",
+        "out_types/old.d.ts": "interface Broken { x: number } interface Broken { x: string }\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"a\":5}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"a\":5}",
+        "stderr": ""
+      }
+    },
+    "filespec/default-excludes-declaration-dir-and-ts18002#1": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "tsconfig.json(5,12): error TS18002: The 'files' list in config file '<ROOT>/tsconfig.json' is empty."
+      ],
+      "native_diags": [
+        "tsconfig.json(5,12): error TS18002: The 'files' list in config file '<ROOT>/tsconfig.json' is empty."
+      ],
+      "classic_tsfiles": null,
+      "native_tsfiles": null,
+      "classic_emitted": {
+        "dist/a.js": "export const a = 5;\n",
+        "out_types/a.d.ts": "export declare const a: number;\n",
+        "out_types/old.d.ts": "interface Broken { x: number } interface Broken { x: string }\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "export const a = 5;\n",
+        "out_types/a.d.ts": "export declare const a: number;\n",
+        "out_types/old.d.ts": "interface Broken { x: number } interface Broken { x: string }\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "filespec/missing-files-ts6053-and-empty-extends-ts18051#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "error TS6053: File '<ROOT>/src/missing.ts' not found.\n  The file is in the program because:\n    Part of 'files' list in tsconfig.json"
+      ],
+      "native_diags": [
+        "error TS6053: File '<ROOT>/src/missing.ts' not found.\n  The file is in the program because:\n    Part of 'files' list in tsconfig.json"
+      ],
+      "classic_tsfiles": null,
+      "native_tsfiles": null,
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "filespec/missing-files-ts6053-and-empty-extends-ts18051#1": {
+      "classic_exit": 2,
+      "native_exit": 1,
+      "classic_diags": [
+        "tsconfig.json(2,14): error TS18051: Compiler option 'extends' cannot be given an empty string."
+      ],
+      "native_diags": [
+        "tsconfig.json(2,14): error TS18051: Compiler option 'extends' cannot be given an empty string."
+      ],
+      "classic_tsfiles": null,
+      "native_tsfiles": null,
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "emit_layout/declaration-dir-emit-decl-only-and-maps#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_tsfiles": [
+        "TSFILE: <ROOT>/dist/types/index.d.ts",
+        "TSFILE: <ROOT>/dist/types/index.d.ts.map",
+        "TSFILE: <ROOT>/dist/types/sub/util.d.ts",
+        "TSFILE: <ROOT>/dist/types/sub/util.d.ts.map"
+      ],
+      "native_tsfiles": [
+        "TSFILE: <ROOT>/dist/types/index.d.ts",
+        "TSFILE: <ROOT>/dist/types/index.d.ts.map",
+        "TSFILE: <ROOT>/dist/types/sub/util.d.ts",
+        "TSFILE: <ROOT>/dist/types/sub/util.d.ts.map"
+      ],
+      "classic_emitted": {
+        "dist/types/index.d.ts": "export declare const v: number;\n//# sourceMappingURL=index.d.ts.map",
+        "dist/types/index.d.ts.map": "{\"version\":3,\"file\":\"index.d.ts\",\"sourceRoot\":\"\",\"sources\":[\"../../src/index.ts\"],\"names\":[],\"mappings\":\"AACA,eAAO,MAAM,CAAC,EAAE,MAAc,CAAC\"}",
+        "dist/types/sub/util.d.ts": "export declare const u: number;\n//# sourceMappingURL=util.d.ts.map",
+        "dist/types/sub/util.d.ts.map": "{\"version\":3,\"file\":\"util.d.ts\",\"sourceRoot\":\"\",\"sources\":[\"../../../src/sub/util.ts\"],\"names\":[],\"mappings\":\"AAAA,eAAO,MAAM,CAAC,EAAE,MAAU,CAAC\"}"
+      },
+      "native_emitted": {
+        "dist/types/index.d.ts": "export declare const v: number;\n//# sourceMappingURL=index.d.ts.map",
+        "dist/types/index.d.ts.map": "{\"version\":3,\"file\":\"index.d.ts\",\"sourceRoot\":\"\",\"sources\":[\"../../src/index.ts\"],\"names\":[],\"mappings\":\"AACA,eAAO,MAAM,CAAC,EAAE,MAAc,CAAC\"}",
+        "dist/types/sub/util.d.ts": "export declare const u: number;\n//# sourceMappingURL=util.d.ts.map",
+        "dist/types/sub/util.d.ts.map": "{\"version\":3,\"file\":\"util.d.ts\",\"sourceRoot\":\"\",\"sources\":[\"../../../src/sub/util.ts\"],\"names\":[],\"mappings\":\"AAAA,eAAO,MAAM,CAAC,EAAE,MAAU,CAAC\"}"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "emit_layout/cli-declaration-dir-list-emitted-and-no-emit-on-error#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_tsfiles": [
+        "TSFILE: <ROOT>/dist/js/a.js",
+        "TSFILE: <ROOT>/dist/js/a.js.map",
+        "TSFILE: <ROOT>/dist/types/a.d.ts"
+      ],
+      "native_tsfiles": [
+        "TSFILE: <ROOT>/dist/js/a.js",
+        "TSFILE: <ROOT>/dist/js/a.js.map",
+        "TSFILE: <ROOT>/dist/types/a.d.ts"
+      ],
+      "classic_emitted": {
+        "dist/js/a.js": "export const a = 9;\n//# sourceMappingURL=a.js.map",
+        "dist/js/a.js.map": "{\"version\":3,\"file\":\"a.js\",\"sourceRoot\":\"\",\"sources\":[\"../../src/a.ts\"],\"names\":[],\"mappings\":\"AAAA,MAAM,CAAC,MAAM,CAAC,GAAW,CAAC,CAAC\"}",
+        "dist/types/a.d.ts": "export declare const a: number;\n"
+      },
+      "native_emitted": {
+        "dist/js/a.js": "export const a = 9;\n//# sourceMappingURL=a.js.map",
+        "dist/js/a.js.map": "{\"version\":3,\"file\":\"a.js\",\"sourceRoot\":\"\",\"sources\":[\"../../src/a.ts\"],\"names\":[],\"mappings\":\"AAAA,MAAM,CAAC,MAAM,CAAC,GAAW,CAAC,CAAC\"}",
+        "dist/types/a.d.ts": "export declare const a: number;\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"a\":9}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"a\":9}",
+        "stderr": ""
+      }
+    },
+    "emit_layout/cli-declaration-dir-list-emitted-and-no-emit-on-error#1": {
+      "classic_exit": 1,
+      "native_exit": 1,
+      "classic_diags": [
+        "src/a.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'."
+      ],
+      "native_diags": [
+        "src/a.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'."
+      ],
+      "classic_tsfiles": [],
+      "native_tsfiles": [],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "emit_layout/positional-cli-list-emitted-files#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_tsfiles": [
+        "TSFILE: <ROOT>/dist/a.js"
+      ],
+      "native_tsfiles": [
+        "TSFILE: <ROOT>/dist/a.js"
+      ],
+      "classic_emitted": {
+        "dist/a.js": "export var a = 12;\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "export const a = 12;\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"a\":12}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"a\":12}",
+        "stderr": ""
+      }
+    },
+    "emit_layout/ts5069-declaration-dir-without-declaration#0": {
+      "classic_exit": 2,
+      "native_exit": 1,
+      "classic_diags": [
+        "tsconfig.json(3,5): error TS5069: Option 'declarationDir' cannot be specified without specifying option 'declaration' or option 'composite'."
+      ],
+      "native_diags": [
+        "tsconfig.json(3,5): error TS5069: Option 'declarationDir' cannot be specified without specifying option 'declaration' or option 'composite'."
+      ],
+      "classic_tsfiles": null,
+      "native_tsfiles": null,
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "build/composite-solution-declaration-dir-and-list-emitted-files#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_tsfiles": [
+        "TSFILE: <ROOT>/app/dist/main.d.ts",
+        "TSFILE: <ROOT>/app/dist/main.js",
+        "TSFILE: <ROOT>/app/tsconfig.tsbuildinfo",
+        "TSFILE: <ROOT>/lib/dist/lib.js",
+        "TSFILE: <ROOT>/lib/dist/types/lib.d.ts",
+        "TSFILE: <ROOT>/lib/tsconfig.tsbuildinfo"
+      ],
+      "native_tsfiles": [
+        "TSFILE: <ROOT>/app/dist/main.d.ts",
+        "TSFILE: <ROOT>/app/dist/main.js",
+        "TSFILE: <ROOT>/app/tsconfig.tsbuildinfo",
+        "TSFILE: <ROOT>/lib/dist/lib.js",
+        "TSFILE: <ROOT>/lib/dist/types/lib.d.ts",
+        "TSFILE: <ROOT>/lib/tsconfig.tsbuildinfo"
+      ],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "export declare const total: number;\n",
+        "app/dist/main.js": "import { base } from '../../lib/src/lib.js';\nexport const total = base + 3;\n",
+        "lib/dist/lib.js": "export const base = 17;\n",
+        "lib/dist/types/lib.d.ts": "export declare const base: number;\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "export declare const total: number;\n",
+        "app/dist/main.js": "import { base } from '../../lib/src/lib.js';\nexport const total = base + 3;\n",
+        "lib/dist/lib.js": "export const base = 17;\n",
+        "lib/dist/types/lib.d.ts": "export declare const base: number;\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "build/composite-solution-declaration-dir-and-list-emitted-files#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_tsfiles": [],
+      "native_tsfiles": [],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "export declare const total: number;\n",
+        "app/dist/main.js": "import { base } from '../../lib/src/lib.js';\nexport const total = base + 3;\n",
+        "lib/dist/lib.js": "export const base = 17;\n",
+        "lib/dist/types/lib.d.ts": "export declare const base: number;\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "export declare const total: number;\n",
+        "app/dist/main.js": "import { base } from '../../lib/src/lib.js';\nexport const total = base + 3;\n",
+        "lib/dist/lib.js": "export const base = 17;\n",
+        "lib/dist/types/lib.d.ts": "export declare const base: number;\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    }
+  },
+  "watch": {
+    "watch/ts5010-invalid-include-recovery#initial_ts5010_ts18003": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "error TS18003: No inputs were found in config file '<ROOT>/tsconfig.json'. Specified 'include' paths were '[\"src/**\"]' and 'exclude' paths were '[\"<ROOT>/dist\"]'.",
+        "tsconfig.json(12,5): error TS5010: File specification cannot end in a recursive directory wildcard ('**'): 'src/**'."
+      ],
+      "native_diags": [
+        "error TS18003: No inputs were found in config file '<ROOT>/tsconfig.json'. Specified 'include' paths were '[\"src/**\"]' and 'exclude' paths were '[\"<ROOT>/dist\"]'.",
+        "tsconfig.json(12,5): error TS5010: File specification cannot end in a recursive directory wildcard ('**'): 'src/**'."
+      ],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/ts5010-invalid-include-recovery#fix_include_glob": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/main.js": "export const ok = 1;\n"
+      },
+      "native_emitted": {
+        "dist/main.js": "export const ok = 1;\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"ok\":1}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"ok\":1}",
+        "stderr": ""
+      }
+    },
+    "watch/ts5065-exclude-recovery-and-declaration-dir#initial_ts5065": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "tsconfig.json(17,5): error TS5065: File specification cannot contain a parent directory ('..') that appears after a recursive directory wildcard ('**'): 'src/**/../other'."
+      ],
+      "native_diags": [
+        "tsconfig.json(17,5): error TS5065: File specification cannot contain a parent directory ('..') that appears after a recursive directory wildcard ('**'): 'src/**/../other'."
+      ],
+      "classic_emitted": {
+        "dist/js/main.js": "export const val = 2;\n",
+        "dist/js/skip.js": "export const skipped = 99;\n",
+        "dist/types/main.d.ts": "export declare const val: number;\n",
+        "dist/types/skip.d.ts": "export declare const skipped: number;\n"
+      },
+      "native_emitted": {},
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/ts5065-exclude-recovery-and-declaration-dir#fix_exclude_clean": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/js/main.js": "export const val = 2;\n",
+        "dist/js/skip.js": "export const skipped = 99;\n",
+        "dist/types/main.d.ts": "export declare const val: number;\n",
+        "dist/types/skip.d.ts": "export declare const skipped: number;\n"
+      },
+      "native_emitted": {
+        "dist/js/main.js": "export const val = 2;\n",
+        "dist/types/main.d.ts": "export declare const val: number;\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"val\":2}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"val\":2}",
+        "stderr": ""
+      }
+    },
+    "watch/build-solution-invalid-include-recovery#initial_lib_ts5010": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "lib/tsconfig.json(13,5): error TS5010: File specification cannot end in a recursive directory wildcard ('**'): 'src/**'.",
+        "error TS18003: No inputs were found in config file '<ROOT>/lib/tsconfig.json'. Specified 'include' paths were '[\"src/**\"]' and 'exclude' paths were '[\"<ROOT>/lib/dist\"]'.",
+        "app/src/main.ts(1,22): error TS2307: Cannot find module '../../lib/dist/lib.js' or its corresponding type declarations."
+      ],
+      "native_diags": [
+        "error TS18003: No inputs were found in config file '<ROOT>/lib/tsconfig.json'. Specified 'include' paths were '[\"src/**\"]' and 'exclude' paths were '[\"<ROOT>/lib/dist\"]'.",
+        "lib/tsconfig.json(13,5): error TS5010: File specification cannot end in a recursive directory wildcard ('**'): 'src/**'.",
+        "app/src/main.ts(1,22): error TS2307: Cannot find module '../../lib/dist/lib.js' or its corresponding type declarations."
+      ],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "export declare const out: number;\n",
+        "app/dist/main.js": "import { base } from '../../lib/dist/lib.js';\nexport const out = base + 4;\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "export declare const out: number;\n",
+        "app/dist/main.js": "import { base } from '../../lib/dist/lib.js';\nexport const out = base + 4;\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/build-solution-invalid-include-recovery#fix_lib_include": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "export declare const out: number;\n",
+        "app/dist/main.js": "import { base } from '../../lib/dist/lib.js';\nexport const out = base + 4;\n",
+        "lib/dist/lib.d.ts": "export declare const base: number;\n",
+        "lib/dist/lib.js": "export const base = 11;\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "export declare const out: number;\n",
+        "app/dist/main.js": "import { base } from '../../lib/dist/lib.js';\nexport const out = base + 4;\n",
+        "lib/dist/lib.d.ts": "export declare const base: number;\n",
+        "lib/dist/lib.js": "export const base = 11;\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"out\":15}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"out\":15}",
+        "stderr": ""
+      }
+    }
+  }
+}

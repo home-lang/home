@@ -1,0 +1,493 @@
+{
+  "matrix": {
+    "config/ts7-removed-options-sorted-and-chained#0": {
+      "classic_exit": 2,
+      "native_exit": 1,
+      "classic_diags": [
+        "tsconfig.json(4,5): error TS6082: Only 'amd' and 'system' modules are supported alongside --outFile.",
+        "tsconfig.json(11,5): error TS5102: Option 'keyofStringsOnly' has been removed. Please remove it from your configuration.",
+        "tsconfig.json(12,5): error TS5102: Option 'suppressExcessPropertyErrors' has been removed. Please remove it from your configuration.",
+        "tsconfig.json(13,5): error TS5102: Option 'suppressImplicitAnyIndexErrors' has been removed. Please remove it from your configuration.",
+        "tsconfig.json(14,5): error TS5102: Option 'importsNotUsedAsValues' has been removed. Please remove it from your configuration.\n  Use 'verbatimModuleSyntax' instead.",
+        "tsconfig.json(15,5): error TS5102: Option 'preserveValueImports' has been removed. Please remove it from your configuration.\n  Use 'verbatimModuleSyntax' instead.",
+        "tsconfig.json(16,5): error TS6082: Only 'amd' and 'system' modules are supported alongside --outFile."
+      ],
+      "native_diags": [
+        "tsconfig.json(3,15): error TS5108: Option 'target=ES5' has been removed. Please remove it from your configuration.",
+        "tsconfig.json(5,25): error TS5108: Option 'moduleResolution=Classic' has been removed. Please remove it from your configuration.",
+        "tsconfig.json(6,5): error TS5102: Option 'baseUrl' has been removed. Please remove it from your configuration.\n  Use '\"paths\": {\"*\": [\"./*\"]}' instead.",
+        "tsconfig.json(7,21): error TS5108: Option 'alwaysStrict=false' has been removed. Please remove it from your configuration.",
+        "tsconfig.json(8,5): error TS5102: Option 'downlevelIteration' has been removed. Please remove it from your configuration.",
+        "tsconfig.json(9,24): error TS5108: Option 'esModuleInterop=false' has been removed. Please remove it from your configuration.",
+        "tsconfig.json(10,37): error TS5108: Option 'allowSyntheticDefaultImports=false' has been removed. Please remove it from your configuration.",
+        "tsconfig.json(11,5): error TS5023: Unknown compiler option 'keyofStringsOnly'.",
+        "tsconfig.json(12,5): error TS5023: Unknown compiler option 'suppressExcessPropertyErrors'.",
+        "tsconfig.json(13,5): error TS5023: Unknown compiler option 'suppressImplicitAnyIndexErrors'.",
+        "tsconfig.json(14,5): error TS5023: Unknown compiler option 'importsNotUsedAsValues'.",
+        "tsconfig.json(15,5): error TS5023: Unknown compiler option 'preserveValueImports'.",
+        "tsconfig.json(16,5): error TS5102: Option 'outFile' has been removed. Please remove it from your configuration."
+      ],
+      "classic_pretty_summary": null,
+      "native_pretty_summary": null,
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "config/target-es3-ts6046#0": {
+      "classic_exit": 2,
+      "native_exit": 1,
+      "classic_diags": [
+        "tsconfig.json(3,15): error TS5108: Option 'target=ES3' has been removed. Please remove it from your configuration."
+      ],
+      "native_diags": [
+        "tsconfig.json(3,15): error TS6046: Argument for '--target' option must be: 'es6', 'es2015', 'es2016', 'es2017', 'es2018', 'es2019', 'es2020', 'es2021', 'es2022', 'es2023', 'es2024', 'es2025', 'esnext'.",
+        "tsconfig.json(5,25): error TS5108: Option 'moduleResolution=node10' has been removed. Please remove it from your configuration."
+      ],
+      "classic_pretty_summary": null,
+      "native_pretty_summary": null,
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "config/module-amd-umd-system-ts5108#0": {
+      "classic_exit": 2,
+      "native_exit": 1,
+      "classic_diags": [
+        "tsconfig.json(4,25): error TS5095: Option 'bundler' can only be used when 'module' is set to 'preserve' or to 'es2015' or later."
+      ],
+      "native_diags": [
+        "tsconfig.json(3,15): error TS5108: Option 'module=AMD' has been removed. Please remove it from your configuration.",
+        "tsconfig.json(4,25): error TS5095: Option 'bundler' can only be used when 'module' is set to 'preserve', 'commonjs', or 'es2015' or later."
+      ],
+      "classic_pretty_summary": null,
+      "native_pretty_summary": null,
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "config/module-amd-umd-system-ts5108#1": {
+      "classic_exit": 2,
+      "native_exit": 1,
+      "classic_diags": [
+        "tsconfig.json(3,5): error TS5071: Option '--resolveJsonModule' cannot be specified when 'module' is set to 'none', 'system', or 'umd'.",
+        "tsconfig.json(4,25): error TS5095: Option 'bundler' can only be used when 'module' is set to 'preserve' or to 'es2015' or later."
+      ],
+      "native_diags": [
+        "tsconfig.json(3,15): error TS5108: Option 'module=UMD' has been removed. Please remove it from your configuration.",
+        "tsconfig.json(4,25): error TS5095: Option 'bundler' can only be used when 'module' is set to 'preserve', 'commonjs', or 'es2015' or later."
+      ],
+      "classic_pretty_summary": null,
+      "native_pretty_summary": null,
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "config/module-amd-umd-system-ts5108#2": {
+      "classic_exit": 2,
+      "native_exit": 1,
+      "classic_diags": [
+        "tsconfig.json(3,5): error TS5071: Option '--resolveJsonModule' cannot be specified when 'module' is set to 'none', 'system', or 'umd'.",
+        "tsconfig.json(4,25): error TS5095: Option 'bundler' can only be used when 'module' is set to 'preserve' or to 'es2015' or later."
+      ],
+      "native_diags": [
+        "tsconfig.json(3,15): error TS5108: Option 'module=System' has been removed. Please remove it from your configuration.",
+        "tsconfig.json(4,25): error TS5095: Option 'bundler' can only be used when 'module' is set to 'preserve', 'commonjs', or 'es2015' or later."
+      ],
+      "classic_pretty_summary": null,
+      "native_pretty_summary": null,
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "config/baseurl-pretty-chained-suggestion#0": {
+      "classic_exit": 0,
+      "native_exit": 1,
+      "classic_diags": [],
+      "native_diags": [
+        "tsconfig.json:3:5 - error TS5102: Option 'baseUrl' has been removed. Please remove it from your configuration.\n  Use '\"paths\": {\"*\": [\"./*\"]}' instead."
+      ],
+      "classic_pretty_summary": null,
+      "native_pretty_summary": "Found 1 error in tsconfig.json:3",
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "config/ignore-deprecations-60-70#0": {
+      "classic_exit": 2,
+      "native_exit": 0,
+      "classic_diags": [
+        "tsconfig.json(9,27): error TS5103: Invalid value for '--ignoreDeprecations'."
+      ],
+      "native_diags": [],
+      "classic_pretty_summary": null,
+      "native_pretty_summary": null,
+      "classic_emitted": {
+        "dist/main.js": "export const value = 70;\n"
+      },
+      "native_emitted": {
+        "dist/main.js": "export const value = 70;\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"value\":70}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"value\":70}",
+        "stderr": ""
+      }
+    },
+    "config/ignore-deprecations-60-70#1": {
+      "classic_exit": 2,
+      "native_exit": 1,
+      "classic_diags": [
+        "tsconfig.json(9,27): error TS5103: Invalid value for '--ignoreDeprecations'."
+      ],
+      "native_diags": [
+        "tsconfig.json(3,15): error TS5108: Option 'target=ES5' has been removed. Please remove it from your configuration."
+      ],
+      "classic_pretty_summary": null,
+      "native_pretty_summary": null,
+      "classic_emitted": {
+        "dist/main.js": "export const value = 70;\n"
+      },
+      "native_emitted": {
+        "dist/main.js": "export const value = 70;\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "cli/positional-removed-options-ts5102-ts5108#0": {
+      "classic_exit": 2,
+      "native_exit": 1,
+      "classic_diags": [
+        "src/a.ts(1,1): error TS6131: Cannot compile modules using option 'outFile' unless the '--module' flag is 'amd' or 'system'."
+      ],
+      "native_diags": [
+        "error TS5102: Option 'baseUrl' has been removed. Please remove it from your configuration.",
+        "error TS5102: Option 'downlevelIteration' has been removed. Please remove it from your configuration.",
+        "error TS5102: Option 'outFile' has been removed. Please remove it from your configuration.",
+        "error TS5108: Option 'target=ES5' has been removed. Please remove it from your configuration."
+      ],
+      "classic_pretty_summary": null,
+      "native_pretty_summary": null,
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "cli/positional-removed-options-ts5102-ts5108#1": {
+      "classic_exit": 0,
+      "native_exit": 1,
+      "classic_diags": [],
+      "native_diags": [
+        "error TS5108: Option 'allowSyntheticDefaultImports=false' has been removed. Please remove it from your configuration.",
+        "error TS5108: Option 'alwaysStrict=false' has been removed. Please remove it from your configuration.",
+        "error TS5108: Option 'esModuleInterop=false' has been removed. Please remove it from your configuration.",
+        "error TS5108: Option 'moduleResolution=Classic' has been removed. Please remove it from your configuration."
+      ],
+      "classic_pretty_summary": null,
+      "native_pretty_summary": null,
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "cli/positional-target-es3-ts6046#0": {
+      "classic_exit": 2,
+      "native_exit": 1,
+      "classic_diags": [
+        "error TS5108: Option 'target=ES3' has been removed. Please remove it from your configuration."
+      ],
+      "native_diags": [
+        "error TS6046: Argument for '--target' option must be: 'es6', 'es2015', 'es2016', 'es2017', 'es2018', 'es2019', 'es2020', 'es2021', 'es2022', 'es2023', 'es2024', 'es2025', 'esnext'."
+      ],
+      "classic_pretty_summary": null,
+      "native_pretty_summary": null,
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "cli/override-removed-option-and-no-emit-on-error#0": {
+      "classic_exit": 0,
+      "native_exit": 1,
+      "classic_diags": [],
+      "native_diags": [
+        "tsconfig.json(2,3): error TS5102: Option 'downlevelIteration' has been removed. Please remove it from your configuration."
+      ],
+      "classic_pretty_summary": null,
+      "native_pretty_summary": null,
+      "classic_emitted": {
+        "dist/main.js": "export const ok = 88;\n"
+      },
+      "native_emitted": {},
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "cli/override-removed-option-and-no-emit-on-error#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_pretty_summary": null,
+      "native_pretty_summary": null,
+      "classic_emitted": {
+        "dist/main.js": "export const ok = 88;\n"
+      },
+      "native_emitted": {
+        "dist/main.js": "export const ok = 88;\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"ok\":88}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"ok\":88}",
+        "stderr": ""
+      }
+    },
+    "extends/inherited-removed-options#0": {
+      "classic_exit": 0,
+      "native_exit": 1,
+      "classic_diags": [],
+      "native_diags": [
+        "error TS5102: Option 'downlevelIteration' has been removed. Please remove it from your configuration.",
+        "error TS5108: Option 'target=ES5' has been removed. Please remove it from your configuration."
+      ],
+      "classic_pretty_summary": null,
+      "native_pretty_summary": null,
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "incremental/removed-option-recovery#0": {
+      "classic_exit": 0,
+      "native_exit": 1,
+      "classic_diags": [],
+      "native_diags": [
+        "tsconfig.json(11,5): error TS5102: Option 'downlevelIteration' has been removed. Please remove it from your configuration."
+      ],
+      "classic_pretty_summary": null,
+      "native_pretty_summary": null,
+      "classic_emitted": {
+        "dist/main.js": "export const answer = 100;\n"
+      },
+      "native_emitted": {},
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "incremental/removed-option-recovery#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_pretty_summary": null,
+      "native_pretty_summary": null,
+      "classic_emitted": {
+        "dist/main.js": "export const answer = 100;\n"
+      },
+      "native_emitted": {
+        "dist/main.js": "export const answer = 100;\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"answer\":100}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"answer\":100}",
+        "stderr": ""
+      }
+    },
+    "build/composite-solution-removed-option-recovery#0": {
+      "classic_exit": 0,
+      "native_exit": 2,
+      "classic_diags": [],
+      "native_diags": [
+        "lib/tsconfig.json(3,15): error TS5108: Option 'target=ES5' has been removed. Please remove it from your configuration.",
+        "app/src/main.ts(1,22): error TS2307: Cannot find module '../../lib/dist/lib.js' or its corresponding type declarations."
+      ],
+      "classic_pretty_summary": null,
+      "native_pretty_summary": null,
+      "classic_emitted": {
+        "app/dist/main.d.ts": "export declare const doubled: number;\n",
+        "app/dist/main.js": "import { base } from '../../lib/dist/lib.js';\nexport const doubled = base * 2;\n",
+        "lib/dist/lib.d.ts": "export declare const base: number;\n",
+        "lib/dist/lib.js": "export var base = 21;\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "export declare const doubled: number;\n",
+        "app/dist/main.js": "import { base } from '../../lib/dist/lib.js';\nexport const doubled = base * 2;\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "build/composite-solution-removed-option-recovery#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_pretty_summary": null,
+      "native_pretty_summary": null,
+      "classic_emitted": {
+        "app/dist/main.d.ts": "export declare const doubled: number;\n",
+        "app/dist/main.js": "import { base } from '../../lib/dist/lib.js';\nexport const doubled = base * 2;\n",
+        "lib/dist/lib.d.ts": "export declare const base: number;\n",
+        "lib/dist/lib.js": "export const base = 21;\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "export declare const doubled: number;\n",
+        "app/dist/main.js": "import { base } from '../../lib/dist/lib.js';\nexport const doubled = base * 2;\n",
+        "lib/dist/lib.d.ts": "export declare const base: number;\n",
+        "lib/dist/lib.js": "export const base = 21;\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"doubled\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"doubled\":42}",
+        "stderr": ""
+      }
+    }
+  },
+  "watch": {
+    "watch/baseurl-to-paths-migration#initial_baseurl_ts5102": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [
+        "tsconfig.json(9,5): error TS5102: Option 'baseUrl' has been removed. Please remove it from your configuration.\n  Use '\"paths\": {\"*\": [\"./*\"]}' instead."
+      ],
+      "classic_emitted": {
+        "dist/main.js": "export const migrated = 1;\n"
+      },
+      "native_emitted": {},
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/baseurl-to-paths-migration#migrate_to_paths": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/main.js": "export const migrated = 1;\n"
+      },
+      "native_emitted": {
+        "dist/main.js": "export const migrated = 1;\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"migrated\":1}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"migrated\":1}",
+        "stderr": ""
+      }
+    },
+    "watch/removed-target-es5-upgrade#initial_es5_downlevel": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [
+        "tsconfig.json(3,15): error TS5108: Option 'target=ES5' has been removed. Please remove it from your configuration.",
+        "tsconfig.json(9,5): error TS5102: Option 'downlevelIteration' has been removed. Please remove it from your configuration."
+      ],
+      "classic_emitted": {
+        "dist/main.js": "export var upgraded = 2;\n"
+      },
+      "native_emitted": {},
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/removed-target-es5-upgrade#upgrade_es2022_clean": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/main.js": "export const upgraded = 2;\n"
+      },
+      "native_emitted": {
+        "dist/main.js": "export const upgraded = 2;\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"upgraded\":2}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"upgraded\":2}",
+        "stderr": ""
+      }
+    },
+    "watch/build-solution-removed-option-fix#initial_esmi_false_ts5108": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [
+        "lib/tsconfig.json(7,24): error TS5108: Option 'esModuleInterop=false' has been removed. Please remove it from your configuration."
+      ],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "export declare const res: number;\n",
+        "app/dist/main.js": "import { factor } from '../../lib/dist/lib.js';\nexport const res = factor + 1;\n",
+        "lib/dist/lib.d.ts": "export declare const factor: number;\n",
+        "lib/dist/lib.js": "export const factor = 9;\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "export declare const res: number;\n",
+        "app/dist/main.js": "import { factor } from '../../lib/dist/lib.js';\nexport const res = factor + 1;\n",
+        "lib/dist/lib.d.ts": "export declare const factor: number;\n",
+        "lib/dist/lib.js": "export const factor = 9;\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/build-solution-removed-option-fix#remove_esmi_false_clean": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "export declare const res: number;\n",
+        "app/dist/main.js": "import { factor } from '../../lib/dist/lib.js';\nexport const res = factor + 1;\n",
+        "lib/dist/lib.d.ts": "export declare const factor: number;\n",
+        "lib/dist/lib.js": "export const factor = 9;\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "export declare const res: number;\n",
+        "app/dist/main.js": "import { factor } from '../../lib/dist/lib.js';\nexport const res = factor + 1;\n",
+        "lib/dist/lib.d.ts": "export declare const factor: number;\n",
+        "lib/dist/lib.js": "export const factor = 9;\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"res\":10}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"res\":10}",
+        "stderr": ""
+      }
+    }
+  }
+}
