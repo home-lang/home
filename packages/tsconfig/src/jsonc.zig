@@ -50,6 +50,7 @@ pub const Value = union(enum) {
     };
 
     pub const Object = struct {
+        location: ?SourceLocation = null,
         /// Keys and values held in parallel arrays. Order is preserved
         /// (matters for `extends` array order and for diagnostics).
         keys: [][]const u8,
@@ -156,6 +157,7 @@ const Parser = struct {
     line: u32,
     line_start: u32,
     unterminated_block_comment: bool = false,
+    recover_incomplete_objects: bool = false,
     diags: *std.ArrayListUnmanaged(Diagnostic),
     diag_arena: std.mem.Allocator,
     gpa_for_diags: std.mem.Allocator,
@@ -321,6 +323,7 @@ const Parser = struct {
 
     fn parseObject(self: *Parser) ParseError!Value {
         std.debug.assert(self.source[self.pos] == '{');
+        const location = self.currentLocation();
         self.pos += 1;
 
         var keys: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -335,6 +338,10 @@ const Parser = struct {
         while (true) {
             self.skipWhitespace();
             if (self.pos >= self.source.len) {
+                if (self.recover_incomplete_objects) {
+                    self.report("'}' expected.");
+                    break;
+                }
                 self.report("unterminated object");
                 return error.UnexpectedEof;
             }
@@ -361,9 +368,23 @@ const Parser = struct {
             }
             self.pos += 1;
 
+            const value_start = self.currentLocation();
             self.skipWhitespace();
-            const value_location = self.currentLocation();
-            const v = try self.parseValue();
+            const missing_value = self.recover_incomplete_objects and self.pos >= self.source.len;
+            const value_location = if (missing_value) value_start else self.currentLocation();
+            const v: Value = if (missing_value) blk: {
+                const end = self.pos;
+                const end_line = self.line;
+                const end_line_start = self.line_start;
+                self.pos = value_start.pos;
+                self.line = value_start.line;
+                self.line_start = value_start.pos - value_start.column;
+                self.report("Expression expected.");
+                self.pos = end;
+                self.line = end_line;
+                self.line_start = end_line_start;
+                break :blk .{ .invalid = .{ .pos = end, .line = self.line, .column = end - self.line_start } };
+            } else try self.parseValue();
             try keys.append(self.arena, key);
             try values.append(self.arena, v);
             try key_locations.append(self.arena, key_location);
@@ -384,6 +405,10 @@ const Parser = struct {
                 self.pos += 1;
                 break;
             }
+            if (self.pos >= self.source.len and self.recover_incomplete_objects) {
+                self.report("'}' expected.");
+                break;
+            }
             if (self.peek() == '"') {
                 self.report("',' expected.");
                 continue;
@@ -393,6 +418,7 @@ const Parser = struct {
         }
 
         return Value{ .object = .{
+            .location = location,
             .keys = try keys.toOwnedSlice(self.arena),
             .values = try values.toOwnedSlice(self.arena),
             .key_locations = try key_locations.toOwnedSlice(self.arena),
@@ -623,18 +649,30 @@ pub fn parse(
     arena: std.mem.Allocator,
     source: []const u8,
 ) ParseError!ParseResult {
+    return parseWithRecovery(gpa, arena, source, false);
+}
+
+/// Config editing can temporarily leave an object/value unfinished. Retain
+/// its parsed properties and diagnostics without changing strict JSON users.
+pub fn parseConfig(gpa: std.mem.Allocator, arena: std.mem.Allocator, source: []const u8) ParseError!ParseResult {
+    return parseWithRecovery(gpa, arena, source, true);
+}
+
+fn parseWithRecovery(gpa: std.mem.Allocator, arena: std.mem.Allocator, source: []const u8, recover: bool) ParseError!ParseResult {
     var diags: std.ArrayListUnmanaged(Diagnostic) = .empty;
     errdefer diags.deinit(gpa);
 
+    const start_pos: u32 = if (source.len >= 3 and source[0] == 0xEF and source[1] == 0xBB and source[2] == 0xBF) 3 else 0;
     var p = Parser{
         .arena = arena,
         .source = source,
-        .pos = 0,
+        .pos = start_pos,
         .line = 1,
-        .line_start = 0,
+        .line_start = start_pos,
         .diags = &diags,
         .diag_arena = arena,
         .gpa_for_diags = gpa,
+        .recover_incomplete_objects = recover,
     };
 
     p.skipWhitespace();
@@ -984,4 +1022,16 @@ test "jsonc: array spans retain escaped lexemes and ignore comment decoys" {
         try t.expectEqualStrings(case[3], case[0][span.start..span.end]);
         try t.expect(files.arraySpan(3) == null);
     }
+}
+
+test "jsonc: leading UTF-8 BOM is stripped with zero-based line 1 columns" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const res = try parseConfig(t.allocator, arena.allocator(), "\xEF\xBB\xBF{\"compilerOptions\":{\"strict\":true}}");
+    defer t.allocator.free(res.diagnostics);
+    try t.expectEqual(@as(usize, 0), res.diagnostics.len);
+    const root = res.value.asObject().?;
+    try t.expectEqual(@as(u32, 1), root.location.?.line);
+    try t.expectEqual(@as(u32, 0), root.location.?.column);
+    try t.expectEqual(true, root.get("compilerOptions").?.asObject().?.get("strict").?.asBool().?);
 }

@@ -78,6 +78,11 @@ pub const Related = struct {
     message: []const u8,
     /// Borrowed source and byte extent for an optional related source frame.
     source_span: ?SourceSpan = null,
+    /// Length of the source excerpt to underline (in source bytes).
+    /// 0 means single-character underline when `source` is provided.
+    span_len: u32 = 0,
+    /// Optional source text for rendering an indented excerpt in pretty mode.
+    source: ?[]const u8 = null,
 };
 
 pub const Diagnostic = struct {
@@ -130,41 +135,6 @@ pub fn formatDefault(gpa: std.mem.Allocator, d: Diagnostic) ![]u8 {
     try buf.appendSlice(gpa, d.message);
     try writeMessageChain(&buf, gpa, d.chain, 1);
     return try buf.toOwnedSlice(gpa);
-}
-
-/// Append pretty related-information locations using TypeScript's colon
-/// coordinates. Plain formatting intentionally omits these anchors.
-fn writeRelatedInfo(
-    buf: *std.ArrayListUnmanaged(u8),
-    gpa: std.mem.Allocator,
-    related: []const Related,
-    color: bool,
-) !void {
-    for (related) |r| {
-        try buf.append(gpa, '\n');
-        try buf.appendSlice(gpa, "  ");
-        if (r.file.len > 0) {
-            const location: FrameLocation = if (r.source_span) |span|
-                sourceSpanLocation(span)
-            else
-                .{ .line = r.line, .col = r.col };
-            if (color) try buf.appendSlice(gpa, "\x1b[96m");
-            try buf.appendSlice(gpa, r.file);
-            if (color) try buf.appendSlice(gpa, "\x1b[0m");
-            var nbuf: [32]u8 = undefined;
-            try buf.append(gpa, ':');
-            if (color) try buf.appendSlice(gpa, "\x1b[93m");
-            try buf.appendSlice(gpa, try std.fmt.bufPrint(&nbuf, "{d}", .{location.line}));
-            if (color) try buf.appendSlice(gpa, "\x1b[0m");
-            try buf.append(gpa, ':');
-            if (color) try buf.appendSlice(gpa, "\x1b[93m");
-            try buf.appendSlice(gpa, try std.fmt.bufPrint(&nbuf, "{d}", .{location.col}));
-            if (color) try buf.appendSlice(gpa, "\x1b[0m");
-            try buf.appendSlice(gpa, " - ");
-        }
-        try buf.appendSlice(gpa, r.message);
-        if (r.source_span) |span| try writeRelatedSourceFrame(buf, gpa, span, color);
-    }
 }
 
 fn utf16Width(bytes: []const u8) usize {
@@ -288,7 +258,6 @@ fn writeRelatedSourceFrame(
     }
     try buf.append(gpa, '\n');
 }
-
 /// Append a diagnostic's nested elaboration chain in tsc's flattened
 /// format: each entry on its own line, indented `level * 2` spaces,
 /// recursing into `children` at `level + 1`. Mirrors typescript-go's
@@ -309,17 +278,14 @@ fn writeMessageChain(
     }
 }
 
-/// Pretty format with source excerpt and squiggly underline. Used
-/// when stdout is a TTY (the CLI driver toggles via `--pretty`).
+/// Pretty format with ANSI styling, inverse line-number gutter, source
+/// excerpt (including multi-line spans with ellipsis truncation), squiggly
+/// underline, and related-information anchors, matching upstream tsc/tsgo.
 ///
-/// Output shape:
-///
-/// ```
-/// path/file.ts:line:col - error TS2304: Cannot find name 'foo'.
-///
-/// 12  let x = foo + 1;
-///             ~~~
-/// ```
+/// Located or related-bearing diagnostics end with a trailing `\n` so that
+/// line-oriented callers emitting `{s}\n` separate blocks with a blank line.
+/// Global diagnostics without excerpts or related info do not append an extra
+/// trailing `\n`, matching TSgo 7.0.2.
 pub fn formatPretty(
     gpa: std.mem.Allocator,
     d: Diagnostic,
@@ -330,59 +296,304 @@ pub fn formatPretty(
     defer buf.deinit(gpa);
 
     if (d.file.len > 0) {
-        if (color) try buf.appendSlice(gpa, "\x1b[36m"); // cyan
+        if (color) try buf.appendSlice(gpa, "\x1b[96m"); // bright cyan
         try buf.appendSlice(gpa, d.file);
         if (color) try buf.appendSlice(gpa, "\x1b[0m");
-        var nbuf: [32]u8 = undefined;
-        try buf.appendSlice(gpa, try std.fmt.bufPrint(&nbuf, ":{d}:{d} - ", .{ d.line, d.col }));
+        try buf.append(gpa, ':');
+        if (color) try buf.appendSlice(gpa, "\x1b[93m"); // bright yellow
+        var nbuf: [16]u8 = undefined;
+        try buf.appendSlice(gpa, try std.fmt.bufPrint(&nbuf, "{d}", .{d.line}));
+        if (color) try buf.appendSlice(gpa, "\x1b[0m");
+        try buf.append(gpa, ':');
+        if (color) try buf.appendSlice(gpa, "\x1b[93m"); // bright yellow
+        try buf.appendSlice(gpa, try std.fmt.bufPrint(&nbuf, "{d}", .{d.col}));
+        if (color) try buf.appendSlice(gpa, "\x1b[0m");
+        try buf.appendSlice(gpa, " - ");
     }
-    if (color) {
-        const ansi = switch (d.severity) {
-            .err => "\x1b[31m", // red
-            .warning => "\x1b[33m", // yellow
-            .suggestion => "\x1b[34m", // blue
-            .message => "\x1b[39m",
-        };
-        try buf.appendSlice(gpa, ansi);
-    }
+    const sev_ansi = severityAnsi(d.severity);
+    if (color) try buf.appendSlice(gpa, sev_ansi);
     try buf.appendSlice(gpa, d.severity.label());
     if (color) try buf.appendSlice(gpa, "\x1b[0m");
+    if (color) try buf.appendSlice(gpa, "\x1b[90m"); // gray
     try buf.append(gpa, ' ');
     try writeCode(&buf, gpa, d.code_prefix, d.code);
     try buf.appendSlice(gpa, ": ");
+    if (color) try buf.appendSlice(gpa, "\x1b[0m");
     try buf.appendSlice(gpa, d.message);
     try writeMessageChain(&buf, gpa, d.chain, 1);
-    try buf.append(gpa, '\n');
 
-    var wrote_source_frame = false;
-    if (source) |src| {
-        if (extractLine(src, d.line)) |line_text| {
-            wrote_source_frame = true;
-            try buf.append(gpa, '\n');
-            var nbuf: [16]u8 = undefined;
-            try buf.appendSlice(gpa, try std.fmt.bufPrint(&nbuf, "{d:>4}  ", .{d.line}));
-            try buf.appendSlice(gpa, line_text);
-            try buf.append(gpa, '\n');
-            // Underline.
-            try buf.appendSlice(gpa, "      ");
-            const start_col = if (d.col > 0) d.col - 1 else 0;
-            var i: u32 = 0;
-            while (i < start_col) : (i += 1) try buf.append(gpa, ' ');
-            const len = @max(@as(u32, 1), d.span_len);
-            i = 0;
-            if (color) try buf.appendSlice(gpa, "\x1b[31m");
-            while (i < len) : (i += 1) try buf.append(gpa, '~');
-            if (color) try buf.appendSlice(gpa, "\x1b[0m");
-            try buf.append(gpa, '\n');
+    if (d.file.len > 0 and d.line >= 1) {
+        if (source) |src| {
+            if (extractLine(src, d.line) != null) {
+                try buf.appendSlice(gpa, "\n\n");
+                try writeSourceExcerpt(&buf, gpa, src, d.line, d.col, d.span_len, "", sev_ansi, color);
+            }
         }
     }
 
-    // A location-less header has no source-frame separator. Related frames
-    // retain their own spacing after a primary source excerpt.
-    if (d.related.len > 0 and !wrote_source_frame) buf.items.len -= 1;
-    try writeRelatedInfo(&buf, gpa, d.related, color);
+    if (d.related.len > 0) {
+        try buf.append(gpa, '\n');
+        try writeRelatedInfoPretty(&buf, gpa, d.related, color);
+    }
 
     return try buf.toOwnedSlice(gpa);
+}
+
+/// Convert a pre-formatted plain global diagnostic line (`error TSxxxx: ...`)
+/// into upstream pretty ANSI styling when `color` is enabled. Non-matching
+/// lines or `color == false` return an owned copy unchanged.
+pub fn formatPrettyPlainLine(gpa: std.mem.Allocator, raw: []const u8, color: bool) ![]u8 {
+    if (!color) return try gpa.dupe(u8, raw);
+    const sev_spec: struct { label: []const u8, ansi: []const u8 } = blk: {
+        if (std.mem.startsWith(u8, raw, "error ")) break :blk .{ .label = "error", .ansi = "\x1b[91m" };
+        if (std.mem.startsWith(u8, raw, "warning ")) break :blk .{ .label = "warning", .ansi = "\x1b[93m" };
+        if (std.mem.startsWith(u8, raw, "suggestion ")) break :blk .{ .label = "suggestion", .ansi = "\x1b[94m" };
+        if (std.mem.startsWith(u8, raw, "message ")) break :blk .{ .label = "message", .ansi = "\x1b[94m" };
+        return try gpa.dupe(u8, raw);
+    };
+    const after_sev = raw[sev_spec.label.len..];
+    if (after_sev.len < 5) return try gpa.dupe(u8, raw);
+    if (!(std.mem.startsWith(u8, after_sev, " TS") or std.mem.startsWith(u8, after_sev, " HM"))) {
+        return try gpa.dupe(u8, raw);
+    }
+    var idx: usize = 3;
+    const digits_start = idx;
+    while (idx < after_sev.len and std.ascii.isDigit(after_sev[idx])) : (idx += 1) {}
+    if (idx == digits_start or idx + 2 > after_sev.len or !std.mem.eql(u8, after_sev[idx .. idx + 2], ": ")) {
+        return try gpa.dupe(u8, raw);
+    }
+    const code_segment = after_sev[0 .. idx + 2];
+    const rest = after_sev[idx + 2 ..];
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer buf.deinit(gpa);
+    try buf.appendSlice(gpa, sev_spec.ansi);
+    try buf.appendSlice(gpa, sev_spec.label);
+    try buf.appendSlice(gpa, "\x1b[0m\x1b[90m");
+    try buf.appendSlice(gpa, code_segment);
+    try buf.appendSlice(gpa, "\x1b[0m");
+    try buf.appendSlice(gpa, rest);
+    return try buf.toOwnedSlice(gpa);
+}
+
+fn severityAnsi(severity: Severity) []const u8 {
+    return switch (severity) {
+        .err => "\x1b[91m", // bright red
+        .warning => "\x1b[93m", // bright yellow
+        .suggestion => "\x1b[94m", // bright blue
+        .message => "\x1b[94m", // bright blue
+    };
+}
+
+fn decimalDigits(value: u32) usize {
+    var n = value;
+    var digits: usize = 1;
+    while (n >= 10) : (digits += 1) n /= 10;
+    return digits;
+}
+
+fn trimTrailingCr(line: []const u8) []const u8 {
+    if (line.len > 0 and line[line.len - 1] == '\r') return line[0 .. line.len - 1];
+    return line;
+}
+
+fn lineStartOffset(source: []const u8, line_no: u32) ?usize {
+    if (line_no == 0) return null;
+    if (line_no == 1) return 0;
+    var current_line: u32 = 1;
+    for (source, 0..) |b, i| {
+        if (b == '\n') {
+            current_line += 1;
+            if (current_line == line_no) return i + 1;
+        }
+    }
+    return null;
+}
+
+fn writeRightAlignedGutter(
+    buf: *std.ArrayListUnmanaged(u8),
+    gpa: std.mem.Allocator,
+    indent: []const u8,
+    text: []const u8,
+    gutter_width: usize,
+    color: bool,
+) !void {
+    try buf.appendSlice(gpa, indent);
+    if (color) try buf.appendSlice(gpa, "\x1b[7m");
+    var pad: usize = text.len;
+    while (pad < gutter_width) : (pad += 1) try buf.append(gpa, ' ');
+    try buf.appendSlice(gpa, text);
+    if (color) try buf.appendSlice(gpa, "\x1b[0m");
+    try buf.append(gpa, ' ');
+}
+
+fn writeBlankGutter(
+    buf: *std.ArrayListUnmanaged(u8),
+    gpa: std.mem.Allocator,
+    indent: []const u8,
+    gutter_width: usize,
+    color: bool,
+) !void {
+    try buf.appendSlice(gpa, indent);
+    if (color) try buf.appendSlice(gpa, "\x1b[7m");
+    var i: usize = 0;
+    while (i < gutter_width) : (i += 1) try buf.append(gpa, ' ');
+    if (color) try buf.appendSlice(gpa, "\x1b[0m");
+    try buf.append(gpa, ' ');
+}
+
+fn writeExcerptLine(
+    buf: *std.ArrayListUnmanaged(u8),
+    gpa: std.mem.Allocator,
+    src: []const u8,
+    ln: u32,
+    start_line: u32,
+    start_col: usize,
+    end_line: u32,
+    end_col: usize,
+    single_line_len: usize,
+    gutter_width: usize,
+    indent: []const u8,
+    squiggle_ansi: []const u8,
+    color: bool,
+) !void {
+    const raw_line = extractLine(src, ln) orelse return;
+    const clean_line = trimTrailingCr(raw_line);
+    var nbuf: [16]u8 = undefined;
+    const ln_str = try std.fmt.bufPrint(&nbuf, "{d}", .{ln});
+    try writeRightAlignedGutter(buf, gpa, indent, ln_str, gutter_width, color);
+    for (clean_line) |ch| {
+        try buf.append(gpa, if (ch == '\t') ' ' else ch);
+    }
+    try buf.append(gpa, '\n');
+
+    try writeBlankGutter(buf, gpa, indent, gutter_width, color);
+    const squig_start: usize = if (ln == start_line) start_col else 0;
+    const squig_len: usize = if (start_line == end_line)
+        @max(@as(usize, 1), single_line_len)
+    else if (ln == start_line)
+        @max(@as(usize, 1), clean_line.len -| start_col)
+    else if (ln == end_line)
+        @max(@as(usize, 1), end_col)
+    else
+        @max(@as(usize, 1), clean_line.len);
+
+    if (color) try buf.appendSlice(gpa, squiggle_ansi);
+    var i: usize = 0;
+    while (i < squig_start) : (i += 1) try buf.append(gpa, ' ');
+    i = 0;
+    while (i < squig_len) : (i += 1) try buf.append(gpa, '~');
+    if (color) try buf.appendSlice(gpa, "\x1b[0m");
+    try buf.append(gpa, '\n');
+}
+
+fn writeSourceExcerpt(
+    buf: *std.ArrayListUnmanaged(u8),
+    gpa: std.mem.Allocator,
+    src: []const u8,
+    line: u32,
+    col: u32,
+    span_len: u32,
+    indent: []const u8,
+    squiggle_ansi: []const u8,
+    color: bool,
+) !void {
+    const start_col: usize = if (col > 0) col - 1 else 0;
+    var end_line: u32 = line;
+    var end_col: usize = start_col + @max(@as(u32, 1), span_len);
+    var single_line_len: usize = @max(@as(u32, 1), span_len);
+
+    if (span_len > 0) {
+        if (lineStartOffset(src, line)) |line_off| {
+            const start_off = @min(src.len, line_off + start_col);
+            const end_off = @min(src.len, start_off + span_len);
+            var cur_line: u32 = line;
+            var cur_col: usize = start_col;
+            var i: usize = start_off;
+            while (i < end_off) : (i += 1) {
+                const b = src[i];
+                if (b == '\n') {
+                    cur_line += 1;
+                    cur_col = 0;
+                } else if (b == '\r' and i + 1 < src.len and src[i + 1] == '\n') {
+                    // Ignore CR before LF.
+                } else {
+                    cur_col += 1;
+                }
+            }
+            if (cur_line > line and cur_col == 0) {
+                cur_line -= 1;
+                cur_col = trimTrailingCr(extractLine(src, cur_line) orelse "").len;
+            }
+            end_line = cur_line;
+            end_col = cur_col;
+            if (end_line == line) {
+                single_line_len = @max(@as(usize, 1), cur_col -| start_col);
+            }
+        }
+    }
+
+    const line_count = end_line - line + 1;
+    const gutter_width = if (line_count > 5)
+        @max(@as(usize, 3), decimalDigits(end_line))
+    else
+        decimalDigits(end_line);
+
+    if (line_count > 5) {
+        try writeExcerptLine(buf, gpa, src, line, line, start_col, end_line, end_col, single_line_len, gutter_width, indent, squiggle_ansi, color);
+        try writeExcerptLine(buf, gpa, src, line + 1, line, start_col, end_line, end_col, single_line_len, gutter_width, indent, squiggle_ansi, color);
+        try writeRightAlignedGutter(buf, gpa, indent, "...", gutter_width, color);
+        try buf.append(gpa, '\n');
+        try writeExcerptLine(buf, gpa, src, end_line - 1, line, start_col, end_line, end_col, single_line_len, gutter_width, indent, squiggle_ansi, color);
+        try writeExcerptLine(buf, gpa, src, end_line, line, start_col, end_line, end_col, single_line_len, gutter_width, indent, squiggle_ansi, color);
+    } else {
+        var ln = line;
+        while (ln <= end_line) : (ln += 1) {
+            try writeExcerptLine(buf, gpa, src, ln, line, start_col, end_line, end_col, single_line_len, gutter_width, indent, squiggle_ansi, color);
+        }
+    }
+}
+
+fn writeRelatedInfoPretty(
+    buf: *std.ArrayListUnmanaged(u8),
+    gpa: std.mem.Allocator,
+    related: []const Related,
+    color: bool,
+) !void {
+    for (related) |r| {
+        try buf.appendSlice(gpa, "  ");
+        if (r.file.len > 0) {
+            const location: FrameLocation = if (r.source_span) |span|
+                sourceSpanLocation(span)
+            else
+                .{ .line = r.line, .col = r.col };
+            if (color) try buf.appendSlice(gpa, "\x1b[96m");
+            try buf.appendSlice(gpa, r.file);
+            if (color) try buf.appendSlice(gpa, "\x1b[0m");
+            try buf.append(gpa, ':');
+            if (color) try buf.appendSlice(gpa, "\x1b[93m");
+            var nbuf: [32]u8 = undefined;
+            try buf.appendSlice(gpa, try std.fmt.bufPrint(&nbuf, "{d}", .{location.line}));
+            if (color) try buf.appendSlice(gpa, "\x1b[0m");
+            try buf.append(gpa, ':');
+            if (color) try buf.appendSlice(gpa, "\x1b[93m");
+            try buf.appendSlice(gpa, try std.fmt.bufPrint(&nbuf, "{d}", .{location.col}));
+            if (color) try buf.appendSlice(gpa, "\x1b[0m");
+            try buf.appendSlice(gpa, " - ");
+        }
+        try buf.appendSlice(gpa, r.message);
+        if (r.source_span) |span| {
+            try writeRelatedSourceFrame(buf, gpa, span, color);
+        } else {
+            try buf.append(gpa, '\n');
+            if (r.file.len > 0 and r.line >= 1) {
+                if (r.source) |rsrc| {
+                    if (extractLine(rsrc, r.line) != null) {
+                        try writeSourceExcerpt(buf, gpa, rsrc, r.line, r.col, r.span_len, "    ", "\x1b[96m", color);
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn writeCode(buf: *std.ArrayListUnmanaged(u8), gpa: std.mem.Allocator, prefix: Diagnostic.CodePrefix, code: u32) !void {
@@ -409,7 +620,7 @@ fn extractLine(source: []const u8, line_no: u32) ?[]const u8 {
             line_start = i + 1;
         }
     }
-    if (current_line == line_no and line_start < source.len) {
+    if (current_line == line_no and (line_start < source.len or (line_start == source.len and source.len > 0 and source[source.len - 1] == '\n'))) {
         return source[line_start..source.len];
     }
     return null;
@@ -714,26 +925,33 @@ test "formatDefault: empty related list is byte-identical to flat output" {
 }
 
 test "formatPretty: related-info renders after the source excerpt" {
-    const src = "import X = require('m');";
+    const src = "import type { Foo } from './a';\nimport Bar = Foo;\n";
     const d: Diagnostic = .{
         .file = "b.ts",
-        .line = 1,
-        .col = 8,
+        .line = 2,
+        .col = 14,
         .code = 1380,
         .code_prefix = .TS,
         .severity = .err,
         .message = "An import alias cannot reference a declaration that was imported using 'import type'.",
-        .span_len = 1,
+        .span_len = 3,
         .related = &.{
-            .{ .file = "b.ts", .line = 1, .col = 1, .code = 1376, .message = "'X' was imported here." },
+            .{ .file = "b.ts", .line = 1, .col = 15, .code = 1376, .message = "'Foo' was imported here.", .span_len = 3, .source = src },
         },
     };
-    const out = try formatPretty(T.allocator, d, src, false);
+    const out = try formatPretty(T.allocator, d, src, true);
     defer T.allocator.free(out);
-    // The related anchor comes after the squiggly underline block.
-    const tilde = std.mem.indexOf(u8, out, "~") orelse return error.TestUnexpectedResult;
-    const related = std.mem.indexOf(u8, out, "  b.ts:1:1 - 'X' was imported here.") orelse return error.TestUnexpectedResult;
-    try T.expect(related > tilde);
+    try T.expectEqualStrings(
+        "\x1b[96mb.ts\x1b[0m:\x1b[93m2\x1b[0m:\x1b[93m14\x1b[0m - \x1b[91merror\x1b[0m\x1b[90m TS1380: \x1b[0mAn import alias cannot reference a declaration that was imported using 'import type'.\n" ++
+            "\n" ++
+            "\x1b[7m2\x1b[0m import Bar = Foo;\n" ++
+            "\x1b[7m \x1b[0m \x1b[91m             ~~~\x1b[0m\n" ++
+            "\n" ++
+            "  \x1b[96mb.ts\x1b[0m:\x1b[93m1\x1b[0m:\x1b[93m15\x1b[0m - 'Foo' was imported here.\n" ++
+            "    \x1b[7m1\x1b[0m import type { Foo } from './a';\n" ++
+            "    \x1b[7m \x1b[0m \x1b[96m              ~~~\x1b[0m\n",
+        out,
+    );
 }
 
 test "formatDefault: empty file path is omitted" {
@@ -814,18 +1032,16 @@ test "formatPretty: 5-char span produces 5 squigglies at correct column" {
     };
     const out = try formatPretty(T.allocator, d, src, false);
     defer T.allocator.free(out);
-    // Header in pretty form uses ':' separators.
-    try T.expect(std.mem.indexOf(u8, out, "demo.ts:1:15 - error TS2304: Cannot find name 'hello'.") != null);
-    // Source line present.
-    try T.expect(std.mem.indexOf(u8, out, "const value = hello + 1;") != null);
-    // Squiggly: 6-char gutter ("   1  ") + (col-1=14) spaces + 5 tildes.
-    const expected_underline = "      " ++ "              " ++ "~~~~~";
-    try T.expect(std.mem.indexOf(u8, out, expected_underline) != null);
-    // Exactly 5 tildes (no more, no less).
-    try T.expect(std.mem.indexOf(u8, out, "~~~~~~") == null);
+    try T.expectEqualStrings(
+        "demo.ts:1:15 - error TS2304: Cannot find name 'hello'.\n" ++
+            "\n" ++
+            "1 const value = hello + 1;\n" ++
+            "                ~~~~~\n",
+        out,
+    );
 }
 
-test "formatPretty: line 1 col 1 has correct gutter alignment" {
+test "formatPretty: line 1 col 1 has tight gutter alignment" {
     const src = "x;\ny;\n";
     const d: Diagnostic = .{
         .file = "a.ts",
@@ -839,27 +1055,113 @@ test "formatPretty: line 1 col 1 has correct gutter alignment" {
     };
     const out = try formatPretty(T.allocator, d, src, false);
     defer T.allocator.free(out);
-    // Gutter renders as "   1  " (4-wide right-aligned line number + 2 spaces).
-    try T.expect(std.mem.indexOf(u8, out, "   1  x;") != null);
-    // Underline gutter is 6 spaces, then a single tilde at col 1 (no leading spaces).
-    try T.expect(std.mem.indexOf(u8, out, "\n      ~\n") != null);
+    try T.expectEqualStrings(
+        "a.ts:1:1 - error TS2304: Cannot find name 'x'.\n" ++
+            "\n" ++
+            "1 x;\n" ++
+            "  ~\n",
+        out,
+    );
 }
 
-test "formatPretty: ANSI color when enabled" {
+test "formatPretty: ANSI color matches upstream tsc/tsgo SGR sequences" {
+    const src = "export const x: number = 'oops';\n";
     const d: Diagnostic = .{
-        .file = "x.ts",
+        .file = "a.ts",
         .line = 1,
-        .col = 1,
-        .code = 1,
+        .col = 14,
+        .code = 2322,
         .code_prefix = .TS,
         .severity = .err,
-        .message = "test",
+        .message = "Type 'string' is not assignable to type 'number'.",
         .span_len = 1,
     };
-    const out = try formatPretty(T.allocator, d, null, true);
+    const out = try formatPretty(T.allocator, d, src, true);
     defer T.allocator.free(out);
-    try T.expect(std.mem.indexOf(u8, out, "\x1b[31m") != null); // red for err
-    try T.expect(std.mem.indexOf(u8, out, "\x1b[36m") != null); // cyan for path
+    try T.expectEqualStrings(
+        "\x1b[96ma.ts\x1b[0m:\x1b[93m1\x1b[0m:\x1b[93m14\x1b[0m - \x1b[91merror\x1b[0m\x1b[90m TS2322: \x1b[0mType 'string' is not assignable to type 'number'.\n" ++
+            "\n" ++
+            "\x1b[7m1\x1b[0m export const x: number = 'oops';\n" ++
+            "\x1b[7m \x1b[0m \x1b[91m             ~\x1b[0m\n",
+        out,
+    );
+}
+
+test "formatPretty: tabs become single spaces and CRLF is stripped" {
+    const src = "\tconst z: number = 'bad';\r\n";
+    const d: Diagnostic = .{
+        .file = "a.ts",
+        .line = 1,
+        .col = 8,
+        .code = 2322,
+        .code_prefix = .TS,
+        .severity = .err,
+        .message = "Type 'string' is not assignable to type 'number'.",
+        .span_len = 1,
+    };
+    const out = try formatPretty(T.allocator, d, src, true);
+    defer T.allocator.free(out);
+    try T.expectEqualStrings(
+        "\x1b[96ma.ts\x1b[0m:\x1b[93m1\x1b[0m:\x1b[93m8\x1b[0m - \x1b[91merror\x1b[0m\x1b[90m TS2322: \x1b[0mType 'string' is not assignable to type 'number'.\n" ++
+            "\n" ++
+            "\x1b[7m1\x1b[0m  const z: number = 'bad';\n" ++
+            "\x1b[7m \x1b[0m \x1b[91m       ~\x1b[0m\n",
+        out,
+    );
+}
+
+test "formatPretty: multiline span over 5 lines elides middle lines with gutter ellipsis" {
+    const src =
+        \\function take(n: number) { return n; }
+        \\take({
+        \\  k1: 1,
+        \\  k2: 2,
+        \\  k3: 3,
+        \\  k4: 4,
+        \\  k5: 5,
+        \\  k6: 6,
+        \\});
+    ;
+    const start_pos = std.mem.indexOf(u8, src, "{\n  k1:").?;
+    const end_pos = std.mem.indexOf(u8, src, "});").? + 1;
+    const d: Diagnostic = .{
+        .file = "a.ts",
+        .line = 2,
+        .col = 6,
+        .code = 2345,
+        .code_prefix = .TS,
+        .severity = .err,
+        .message = "Argument mismatch.",
+        .span_len = @intCast(end_pos - start_pos),
+    };
+    const out = try formatPretty(T.allocator, d, src, true);
+    defer T.allocator.free(out);
+    try T.expectEqualStrings(
+        "\x1b[96ma.ts\x1b[0m:\x1b[93m2\x1b[0m:\x1b[93m6\x1b[0m - \x1b[91merror\x1b[0m\x1b[90m TS2345: \x1b[0mArgument mismatch.\n" ++
+            "\n" ++
+            "\x1b[7m  2\x1b[0m take({\n" ++
+            "\x1b[7m   \x1b[0m \x1b[91m     ~\x1b[0m\n" ++
+            "\x1b[7m  3\x1b[0m   k1: 1,\n" ++
+            "\x1b[7m   \x1b[0m \x1b[91m~~~~~~~~\x1b[0m\n" ++
+            "\x1b[7m...\x1b[0m \n" ++
+            "\x1b[7m  8\x1b[0m   k6: 6,\n" ++
+            "\x1b[7m   \x1b[0m \x1b[91m~~~~~~~~\x1b[0m\n" ++
+            "\x1b[7m  9\x1b[0m });\n" ++
+            "\x1b[7m   \x1b[0m \x1b[91m~\x1b[0m\n",
+        out,
+    );
+}
+
+test "formatPrettyPlainLine: styles global TS diagnostics and preserves plain lines" {
+    const colored = try formatPrettyPlainLine(T.allocator, "error TS6370: Options 'clean' and 'watch' cannot be combined.", true);
+    defer T.allocator.free(colored);
+    try T.expectEqualStrings(
+        "\x1b[91merror\x1b[0m\x1b[90m TS6370: \x1b[0mOptions 'clean' and 'watch' cannot be combined.",
+        colored,
+    );
+    const plain = try formatPrettyPlainLine(T.allocator, "error TS6370: Options 'clean' and 'watch' cannot be combined.", false);
+    defer T.allocator.free(plain);
+    try T.expectEqualStrings("error TS6370: Options 'clean' and 'watch' cannot be combined.", plain);
 }
 
 test "formatPretty: ANSI escapes only present when with_colors=true" {

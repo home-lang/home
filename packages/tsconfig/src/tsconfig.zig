@@ -160,12 +160,32 @@ pub const Jsx = enum {
     }
 };
 
+pub const NewLine = enum {
+    crlf,
+    lf,
+
+    pub fn fromString(s: []const u8) ?NewLine {
+        if (std.ascii.eqlIgnoreCase(s, "crlf")) return .crlf;
+        if (std.ascii.eqlIgnoreCase(s, "lf")) return .lf;
+        return null;
+    }
+};
+
 pub fn enumOptionValueIsValid(option: []const u8, value: []const u8) bool {
     if (std.mem.eql(u8, option, "module")) return Module.fromString(value) != null;
     if (std.mem.eql(u8, option, "moduleResolution")) return ModuleResolution.fromString(value) != null;
     if (std.mem.eql(u8, option, "target")) return Target.fromString(value) != null;
     if (std.mem.eql(u8, option, "jsx")) return Jsx.fromString(value) != null;
+    if (std.mem.eql(u8, option, "newLine")) return NewLine.fromString(value) != null;
+    if (std.mem.eql(u8, option, "moduleDetection")) return normalizeModuleDetection(value) != null;
     return true;
+}
+
+pub fn normalizeModuleDetection(value: []const u8) ?[]const u8 {
+    if (std.ascii.eqlIgnoreCase(value, "auto")) return "auto";
+    if (std.ascii.eqlIgnoreCase(value, "legacy")) return "legacy";
+    if (std.ascii.eqlIgnoreCase(value, "force")) return "force";
+    return null;
 }
 
 pub fn enumOptionAllowedValues(option: []const u8) ?[]const u8 {
@@ -173,6 +193,8 @@ pub fn enumOptionAllowedValues(option: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, option, "moduleResolution")) return "'node16', 'nodenext', 'bundler'";
     if (std.mem.eql(u8, option, "target")) return "'es6', 'es2015', 'es2016', 'es2017', 'es2018', 'es2019', 'es2020', 'es2021', 'es2022', 'es2023', 'es2024', 'es2025', 'esnext'";
     if (std.mem.eql(u8, option, "jsx")) return "'preserve', 'react-native', 'react-jsx', 'react-jsxdev', 'react'";
+    if (std.mem.eql(u8, option, "newLine")) return "'crlf', 'lf'";
+    if (std.mem.eql(u8, option, "moduleDetection")) return "'auto', 'legacy', 'force'";
     return null;
 }
 
@@ -215,6 +237,8 @@ pub const CompilerOptions = struct {
     exact_optional_property_types: ?bool = null,
     no_implicit_returns: ?bool = null,
     no_fallthrough_cases_in_switch: ?bool = null,
+    allow_unreachable_code: ?bool = null,
+    allow_unused_labels: ?bool = null,
     no_unchecked_indexed_access: ?bool = null,
     no_implicit_override: ?bool = null,
     no_property_access_from_index_signature: ?bool = null,
@@ -239,6 +263,9 @@ pub const CompilerOptions = struct {
     resolve_json_module: ?bool = null,
     resolve_package_json_exports: ?bool = null,
     resolve_package_json_imports: ?bool = null,
+    no_unchecked_side_effect_imports: ?bool = null,
+    preserve_symlinks: ?bool = null,
+    allow_arbitrary_extensions: ?bool = null,
     custom_conditions: ?[][]const u8 = null,
     allow_importing_ts_extensions: ?bool = null,
     rewrite_relative_import_extensions: ?bool = null,
@@ -256,11 +283,13 @@ pub const CompilerOptions = struct {
     no_lib: ?bool = null,
     no_resolve: ?bool = null,
     jsx: ?Jsx = null,
+    new_line: ?NewLine = null,
     jsx_factory: ?[]const u8 = null,
     jsx_fragment_factory: ?[]const u8 = null,
     jsx_import_source: ?[]const u8 = null,
     react_namespace: ?[]const u8 = null,
     out_dir: ?[]const u8 = null,
+    out_file: ?[]const u8 = null,
     root_dir: ?[]const u8 = null,
     declaration: ?bool = null,
     declaration_dir: ?[]const u8 = null,
@@ -268,15 +297,25 @@ pub const CompilerOptions = struct {
     emit_declaration_only: ?bool = null,
     map_root: ?[]const u8 = null,
     source_root: ?[]const u8 = null,
+    generate_trace: ?[]const u8 = null,
     composite: ?bool = null,
     incremental: ?bool = null,
     ts_buildinfo_file: ?[]const u8 = null,
     assume_changes_only_affect_direct_dependencies: ?bool = null,
     disable_size_limit: ?bool = null,
     remove_comments: ?bool = null,
+    emit_bom: ?bool = null,
+    strip_internal: ?bool = null,
     no_emit: ?bool = null,
+    no_check: ?bool = null,
     no_emit_on_error: ?bool = null,
     pretty: ?bool = null,
+    preserve_watch_output: ?bool = null,
+    list_emitted_files: ?bool = null,
+    list_files: ?bool = null,
+    explain_files: ?bool = null,
+    diagnostics: ?bool = null,
+    extended_diagnostics: ?bool = null,
     import_helpers: ?bool = null,
     no_emit_helpers: ?bool = null,
     down_level_iteration: ?bool = null,
@@ -511,6 +550,9 @@ pub const OptionParseDiagnostic = struct {
     /// Index of an invalid list element.  The conformance renderer uses this
     /// to anchor TS5024 to the element rather than the containing array.
     element_index: ?usize = null,
+    file_path: []const u8 = "",
+    source: []const u8 = "",
+    location: ?jsonc.SourceLocation = null,
 };
 
 /// Syntax diagnostics produced by the JSONC parser that TypeScript
@@ -543,27 +585,37 @@ pub const TsConfig = struct {
     /// The path this config came from (set by the loader; empty when
     /// parsed via `parseString`).
     file_path: []const u8,
+    /// Directory of the config file that declared `compiler_options.paths`,
+    /// mirroring TypeScript's internal `pathsBasePath`. Kept outside
+    /// `CompilerOptions` so inherited `paths` resolves relative to its
+    /// declaring config without synthesizing removed `baseUrl` (TS5102).
+    paths_base_path: ?[]const u8 = null,
     /// Compiler options.
     compiler_options: CompilerOptions,
     /// Home-only options from the root-level `home` object.
     home_options: HomeOptions,
     /// `extends`: paths of other tsconfig files this one inherits from.
     extends: [][]const u8,
+    extends_locations: []const ?jsonc.SourceLocation = &.{},
     /// Whether the raw config contained an `extends` property. This is
     /// distinct from `extends.len`: `extends: []` still suppresses the
     /// empty-`files` diagnostic in tsc.
     has_extends: bool,
     /// `files`: explicit file list. `null` if not present.
     files: ?[][]const u8,
+    files_location: ?jsonc.SourceLocation = null,
     /// `include`: glob patterns. `null` if not present (default
     /// `["**/*"]` if neither `files` nor `include` is set).
     include: ?[][]const u8,
     files_source: ?FileSpecMetadata = null,
     include_source: ?FileSpecMetadata = null,
+    include_locations: []const ?jsonc.SourceLocation = &.{},
     /// `exclude`: glob patterns. `null` if not present.
     exclude: ?[][]const u8,
+    exclude_locations: []const ?jsonc.SourceLocation = &.{},
     /// `references`: project-references entries. Phase 9 fills in.
     references: [][]const u8,
+    reference_locations: []const ?jsonc.SourceLocation = &.{},
     /// Unknown keys seen inside top-level `typeAcquisition`. TypeScript
     /// validates that object with its own option table rather than
     /// treating these as generic unknown root keys.
@@ -586,6 +638,9 @@ pub const TsConfig = struct {
     /// covers TS1012 ("Unexpected token.") for extra top-level JSON
     /// expressions after the config object.
     json_parse_diagnostics: []JsonParseDiagnostic = &.{},
+    inherited_parse_diagnostics: []const ValidationDiagnostic = &.{},
+    invalid_compiler_options_location: ?jsonc.SourceLocation = null,
+    invalid_compiler_options_value: ?jsonc.SourceLocation = null,
     /// True when the config file's JSON root was present but was not an
     /// object (e.g. a top-level array, string, number, boolean, or
     /// `null`). tsc's `convertConfigFileToObject` reports TS5092 and
@@ -701,6 +756,14 @@ pub const TsConfig = struct {
             });
         }
 
+        try diags.appendSlice(gpa, self.inherited_parse_diagnostics);
+        if (self.invalid_compiler_options_location) |location| {
+            try diags.append(gpa, .{ .code = 5024, .message = "Compiler option 'compilerOptions' requires a value of type object.", .field = "compilerOptions", .location = location });
+        }
+        if (self.invalid_compiler_options_value) |location| {
+            try diags.append(gpa, .{ .code = 1328, .message = "Property value can only be string literal, numeric literal, 'true', 'false', 'null', object literal or array literal.", .field = "", .location = location });
+        }
+
         // TS1012: JSON parser recovery for extra top-level expressions
         // after the config object. TypeScript keeps the first config
         // object and reports the unexpected token.
@@ -709,6 +772,7 @@ pub const TsConfig = struct {
                 .code = parse_diag.code,
                 .message = parse_diag.message,
                 .field = "",
+                .location = .{ .pos = parse_diag.pos, .line = parse_diag.line, .column = parse_diag.column },
             });
         }
 
@@ -722,48 +786,66 @@ pub const TsConfig = struct {
                     try appendInvalidJsonPropertyValueDiagnostic(gpa, &diags, opt_diag.option);
                 },
                 5024 => {
+                    const fallback = self.compilerOptionLocationEntry(opt_diag.option);
                     const msg = try std.fmt.allocPrint(gpa, "Compiler option '{s}' requires a value of type {s}.", .{ opt_diag.option, opt_diag.expected_type });
                     try diags.append(gpa, .{
+                        .file_path = if (opt_diag.file_path.len > 0) opt_diag.file_path else if (fallback) |loc| loc.file_path else "",
+                        .source = if (opt_diag.source.len > 0) opt_diag.source else if (fallback) |loc| loc.source else "",
                         .code = 5024,
                         .message = msg,
                         .owns_message = true,
                         .field = opt_diag.option,
+                        .location = opt_diag.location orelse if (fallback) |loc| loc.value else null,
                     });
                 },
                 5064 => {
                     const msg = try std.fmt.allocPrint(gpa, "Substitution '{s}' for pattern '{s}' has incorrect type, expected 'string', got '{s}'.", .{ opt_diag.substitution, opt_diag.pattern, opt_diag.got_type });
                     try diags.append(gpa, .{
+                        .file_path = opt_diag.file_path,
+                        .source = opt_diag.source,
                         .code = 5064,
                         .message = msg,
                         .owns_message = true,
                         .field = "paths",
+                        .location = opt_diag.location,
                     });
                 },
                 5063 => {
                     const msg = try std.fmt.allocPrint(gpa, "Substitutions for pattern '{s}' should be an array.", .{opt_diag.pattern});
                     try diags.append(gpa, .{
+                        .file_path = opt_diag.file_path,
+                        .source = opt_diag.source,
                         .code = 5063,
                         .message = msg,
                         .owns_message = true,
                         .field = "paths",
+                        .location = opt_diag.location,
                     });
                 },
                 6046 => {
+                    const fallback = self.compilerOptionLocationEntry(opt_diag.option);
                     const msg = try std.fmt.allocPrint(gpa, "Argument for '--{s}' option must be: {s}.", .{ opt_diag.option, opt_diag.expected_type });
                     try diags.append(gpa, .{
+                        .file_path = if (opt_diag.file_path.len > 0) opt_diag.file_path else if (fallback) |loc| loc.file_path else "",
+                        .source = if (opt_diag.source.len > 0) opt_diag.source else if (fallback) |loc| loc.source else "",
                         .code = 6046,
                         .message = msg,
                         .owns_message = true,
                         .field = opt_diag.option,
+                        .location = opt_diag.location orelse if (fallback) |loc| loc.value else null,
                     });
                 },
                 6266 => {
+                    const fallback = self.compilerOptionLocationEntry(opt_diag.option);
                     const msg = try std.fmt.allocPrint(gpa, "Option '{s}' can only be specified on command line.", .{opt_diag.option});
                     try diags.append(gpa, .{
+                        .file_path = if (opt_diag.file_path.len > 0) opt_diag.file_path else if (fallback) |loc| loc.file_path else "",
+                        .source = if (opt_diag.source.len > 0) opt_diag.source else if (fallback) |loc| loc.source else "",
                         .code = 6266,
                         .message = msg,
                         .owns_message = true,
                         .field = opt_diag.option,
+                        .location = opt_diag.location orelse if (fallback) |loc| loc.key else null,
                     });
                 },
                 else => {},
@@ -776,16 +858,20 @@ pub const TsConfig = struct {
         // a recognized TypeScript compiler option name.
         for (co.extra.items) |entry| {
             if (isKnownCompilerOptionName(entry.key)) continue;
+            const loc_entry = self.compilerOptionLocationEntry(entry.key);
             const suggestion = compilerOptionSuggestion(entry.key);
             const msg = if (suggestion) |suggested|
                 try std.fmt.allocPrint(gpa, "Unknown compiler option '{s}'. Did you mean '{s}'?", .{ entry.key, suggested })
             else
                 try std.fmt.allocPrint(gpa, "Unknown compiler option '{s}'.", .{entry.key});
             try diags.append(gpa, .{
+                .file_path = if (loc_entry) |loc| loc.file_path else "",
+                .source = if (loc_entry) |loc| loc.source else "",
                 .code = if (suggestion != null) 5025 else 5023,
                 .message = msg,
                 .owns_message = true,
                 .field = entry.key,
+                .location = if (loc_entry) |loc| loc.key else null,
             });
             if (containsInvalidJsonValue(entry.value)) {
                 try appendInvalidJsonPropertyValueDiagnostic(gpa, &diags, entry.key);
@@ -806,12 +892,13 @@ pub const TsConfig = struct {
         // TS18051: `extends` accepts a path or path array, but each
         // path must be non-empty. TypeScript reports one diagnostic per
         // empty string element.
-        for (self.extends) |path| {
+        for (self.extends, 0..) |path, ext_idx| {
             if (path.len == 0) {
                 try diags.append(gpa, .{
                     .code = 18051,
                     .message = "Compiler option 'extends' cannot be given an empty string.",
                     .field = "extends",
+                    .location = if (ext_idx < self.extends_locations.len) self.extends_locations[ext_idx] else null,
                 });
             }
         }
@@ -825,6 +912,7 @@ pub const TsConfig = struct {
                     .message = msg,
                     .owns_message = true,
                     .field = "files",
+                    .location = self.files_location,
                 });
             }
         }
@@ -859,7 +947,10 @@ pub const TsConfig = struct {
         }
 
         if (co.ignore_deprecations) |ignore_deprecations| {
-            if (!std.mem.eql(u8, ignore_deprecations, "5.0") and !std.mem.eql(u8, ignore_deprecations, "6.0")) {
+            if (!std.mem.eql(u8, ignore_deprecations, "5.0") and
+                !std.mem.eql(u8, ignore_deprecations, "6.0") and
+                !std.mem.eql(u8, ignore_deprecations, "7.0"))
+            {
                 try diags.append(gpa, .{
                     .code = 5103,
                     .message = "Invalid value for '--ignoreDeprecations'.",
@@ -931,11 +1022,14 @@ pub const TsConfig = struct {
         if (co.inline_source_map == true and co.source_map == true) {
             try appendTs5053(gpa, &diags, "sourceMap", "sourceMap", "inlineSourceMap");
         }
+        if (co.inline_source_map == true and (co.map_root orelse @as([]const u8, "")).len != 0) {
+            try appendTs5053(gpa, &diags, "mapRoot", "mapRoot", "inlineSourceMap");
+        }
         if (co.source_map != true and co.inline_source_map != true) {
             if (co.inline_sources == true) {
                 try appendTs5051(gpa, &diags, "inlineSources", "inlineSources");
             }
-            if (co.source_root != null) {
+            if ((co.source_root orelse @as([]const u8, "")).len != 0) {
                 try appendTs5051(gpa, &diags, "sourceRoot", "sourceRoot");
             }
         }
@@ -982,7 +1076,7 @@ pub const TsConfig = struct {
         if (co.isolated_declarations == true and !emit_declarations) {
             try appendTs5069(gpa, &diags, "isolatedDeclarations", "isolatedDeclarations", "declaration", "composite");
         }
-        if (co.map_root != null and !(co.source_map == true or co.declaration_map == true)) {
+        if ((co.map_root orelse @as([]const u8, "")).len != 0 and !(co.source_map == true or co.declaration_map == true)) {
             try appendTs5069(gpa, &diags, "mapRoot", "mapRoot", "sourceMap", "declarationMap");
         }
         if (co.declaration_dir != null and !emit_declarations) {
@@ -1047,16 +1141,24 @@ pub const TsConfig = struct {
         var located: std.ArrayListUnmanaged(ValidationDiagnostic) = .empty;
         errdefer located.deinit(gpa);
         for (diags.items) |diagnostic| {
-            if ((diagnostic.code == 5052 or diagnostic.code == 5069) and diagnostic.location == null) {
+            const source_map_conflict = (diagnostic.code == 5053 and (std.mem.eql(u8, diagnostic.field, "sourceMap") or std.mem.eql(u8, diagnostic.field, "allowJs"))) or
+                diagnostic.code == 5051 or
+                ((diagnostic.code == 5053 or diagnostic.code == 5069) and std.mem.eql(u8, diagnostic.field, "mapRoot"));
+            if ((diagnostic.code == 5052 or diagnostic.code == 5069 or diagnostic.code == 5095 or diagnostic.code == 5096 or source_map_conflict) and diagnostic.location == null) {
                 var found = false;
                 for (self.compiler_option_locations) |location| {
                     if (!std.mem.eql(u8, location.name, diagnostic.field) and
                         !std.mem.eql(u8, location.name, diagnostic.related_field)) continue;
                     var copy = diagnostic;
-                    copy.location = location.key;
+                    copy.location = if (diagnostic.code == 5095 or diagnostic.code == 5096) location.value else location.key;
+                    // All entries share one message allocation; the first
+                    // returned entry remains its sole owner.
+                    if (found) copy.owns_message = false;
                     try located.append(gpa, copy);
                     found = true;
-                    break;
+                    // Native 7 reports the first matching conflict key;
+                    // classic 5 reports both. Keep the native CLI policy.
+                    if (source_map_conflict) break;
                 }
                 if (found) continue;
                 var fallback = diagnostic;
@@ -1066,9 +1168,29 @@ pub const TsConfig = struct {
             }
             try located.append(gpa, diagnostic);
         }
+        if (self.json_parse_diagnostics.len != 0 or self.inherited_parse_diagnostics.len != 0) {
+            std.sort.insertion(ValidationDiagnostic, located.items, {}, struct {
+                fn less(_: void, a: ValidationDiagnostic, b: ValidationDiagnostic) bool {
+                    const file_order = std.mem.order(u8, a.file_path, b.file_path);
+                    if (file_order != .eq) return file_order == .lt;
+                    const left = a.location orelse return b.location != null;
+                    const right = b.location orelse return false;
+                    if (left.pos != right.pos) return left.pos < right.pos;
+                    if (a.code == 1109 and b.code != 1109) return true;
+                    return !std.mem.eql(u8, a.message, "'}' expected.") and std.mem.eql(u8, b.message, "'}' expected.");
+                }
+            }.less);
+        }
         const result = try located.toOwnedSlice(gpa);
         diags.deinit(gpa);
         return result;
+    }
+
+    pub fn compilerOptionLocationEntry(self: TsConfig, name: []const u8) ?CompilerOptionLocation {
+        for (self.compiler_option_locations) |location| {
+            if (std.mem.eql(u8, location.name, name)) return location;
+        }
+        return null;
     }
 
     pub fn compilerOptionValueLocation(self: TsConfig, name: []const u8) ?jsonc.SourceLocation {
@@ -1090,12 +1212,16 @@ pub const CompilerOptionLocation = struct {
     name: []const u8,
     key: jsonc.SourceLocation,
     value: jsonc.SourceLocation,
+    file_path: []const u8 = "",
+    source: []const u8 = "",
 };
 
 /// Diagnostic emitted by `TsConfig.validate` for cross-field issues
 /// that the parser accepts (each field is individually well-formed)
 /// but `tsc` would reject during option-resolution.
 pub const ValidationDiagnostic = struct {
+    file_path: []const u8 = "",
+    source: []const u8 = "",
     code: u32,
     message: []const u8,
     owns_message: bool = false,
@@ -1281,6 +1407,13 @@ pub fn isKnownCompilerOptionName(name: []const u8) bool {
     return false;
 }
 
+pub fn isKnownCompilerOptionNameIgnoreCase(name: []const u8) bool {
+    for (known_compiler_option_names) |candidate| {
+        if (std.ascii.eqlIgnoreCase(name, candidate)) return true;
+    }
+    return false;
+}
+
 fn isCommandLineOnlyCompilerOptionName(name: []const u8) bool {
     const command_line_only = [_][]const u8{
         "help",
@@ -1335,14 +1468,53 @@ fn appendRemovedOptionDiagnostics(
         const suggestion: []const u8 = if (cfg.file_path.len > 0) "\"paths\": {\"*\": [\"./*\"]}" else "";
         try appendRemovedOption(gpa, diags, cfg, "baseUrl", "", suggestion);
     }
-    // outFile is not a typed field — it rides in `extra`.
-    for (co.extra.items) |entry| {
-        if (std.mem.eql(u8, entry.key, "outFile")) {
-            try appendRemovedOption(gpa, diags, cfg, "outFile", "", "");
+    // outFile rides in `extra` when parsed from JSON and `co.out_file` when set via CLI.
+    var has_out_file = co.out_file != null;
+    if (!has_out_file) {
+        for (co.extra.items) |entry| {
+            if (std.mem.eql(u8, entry.key, "outFile")) {
+                has_out_file = true;
+                break;
+            }
         }
+    }
+    if (has_out_file) {
+        try appendRemovedOption(gpa, diags, cfg, "outFile", "", "");
     }
     if (co.target) |target_value| {
         if (target_value == .es5) try appendRemovedOption(gpa, diags, cfg, "target", "ES5", "");
+        if (target_value == .es3) {
+            try diags.append(gpa, .{
+                .code = 6046,
+                .message = "Argument for '--target' option must be: 'es6', 'es2015', 'es2016', 'es2017', 'es2018', 'es2019', 'es2020', 'es2021', 'es2022', 'es2023', 'es2024', 'es2025', 'esnext'.",
+                .field = "target",
+                .location = cfg.compilerOptionValueLocation("target"),
+            });
+        }
+    }
+    if (co.keyof_strings_only != null) {
+        try diags.append(gpa, .{
+            .code = 5023,
+            .message = "Unknown compiler option 'keyofStringsOnly'.",
+            .field = "keyofStringsOnly",
+            .location = cfg.compilerOptionKeyLocation("keyofStringsOnly"),
+        });
+    }
+    if (co.suppress_excess_property_errors != null) {
+        try diags.append(gpa, .{
+            .code = 5023,
+            .message = "Unknown compiler option 'suppressExcessPropertyErrors'.",
+            .field = "suppressExcessPropertyErrors",
+            .location = cfg.compilerOptionKeyLocation("suppressExcessPropertyErrors"),
+        });
+    }
+    if (co.suppress_implicit_any_index_errors != null) {
+        try diags.append(gpa, .{
+            .code = 5023,
+            .message = "Unknown compiler option 'suppressImplicitAnyIndexErrors'.",
+            .field = "suppressImplicitAnyIndexErrors",
+            .location = cfg.compilerOptionKeyLocation("suppressImplicitAnyIndexErrors"),
+        });
     }
     if (co.module) |m| {
         switch (m) {
@@ -1410,24 +1582,34 @@ fn appendFileSpecDiagnostics(
     cfg: TsConfig,
 ) !void {
     if (cfg.include) |include| {
-        for (include) |spec| {
+        for (include, 0..) |spec, idx| {
+            const loc = if (idx < cfg.include_locations.len) cfg.include_locations[idx] else null;
             if (invalidTrailingRecursion(spec)) {
                 const msg = try std.fmt.allocPrint(gpa, "File specification cannot end in a recursive directory wildcard ('**'): '{s}'.", .{spec});
-                try diags.append(gpa, .{ .code = 5010, .message = msg, .owns_message = true, .field = "include" });
+                try diags.append(gpa, .{ .code = 5010, .message = msg, .owns_message = true, .field = "include", .location = loc });
             } else if (invalidDotDotAfterRecursiveWildcard(spec)) {
                 const msg = try std.fmt.allocPrint(gpa, "File specification cannot contain a parent directory ('..') that appears after a recursive directory wildcard ('**'): '{s}'.", .{spec});
-                try diags.append(gpa, .{ .code = 5065, .message = msg, .owns_message = true, .field = "include" });
+                try diags.append(gpa, .{ .code = 5065, .message = msg, .owns_message = true, .field = "include", .location = loc });
             }
         }
     }
     if (cfg.exclude) |exclude| {
-        for (exclude) |spec| {
+        for (exclude, 0..) |spec, idx| {
+            const loc = if (idx < cfg.exclude_locations.len) cfg.exclude_locations[idx] else null;
             if (invalidDotDotAfterRecursiveWildcard(spec)) {
                 const msg = try std.fmt.allocPrint(gpa, "File specification cannot contain a parent directory ('..') that appears after a recursive directory wildcard ('**'): '{s}'.", .{spec});
-                try diags.append(gpa, .{ .code = 5065, .message = msg, .owns_message = true, .field = "exclude" });
+                try diags.append(gpa, .{ .code = 5065, .message = msg, .owns_message = true, .field = "exclude", .location = loc });
             }
         }
     }
+}
+
+pub fn isInvalidIncludeSpec(spec: []const u8) bool {
+    return invalidTrailingRecursion(spec) or invalidDotDotAfterRecursiveWildcard(spec);
+}
+
+pub fn isInvalidExcludeSpec(spec: []const u8) bool {
+    return invalidDotDotAfterRecursiveWildcard(spec);
 }
 
 /// Matches `**`, `/**`, `**/`, and `/**/`, but not `a**b`. Mirrors
@@ -1496,6 +1678,7 @@ fn appendTs5053(
         .message = msg,
         .owns_message = true,
         .field = field,
+        .related_field = conflicting,
     });
 }
 
@@ -1533,7 +1716,7 @@ fn validatePaths(
             if (!hasZeroOrOneAsteriskCharacter(subst)) {
                 try appendTs5062(gpa, diags, subst, pattern);
             }
-            if (!has_base_url and !pathIsRelative(subst) and !pathIsAbsolute(subst)) {
+            if (!has_base_url and !pathIsRelative(subst) and !pathIsAbsolute(subst) and !startsWithConfigDir(subst)) {
                 try appendTs5090(gpa, diags);
             }
         }
@@ -1973,12 +2156,12 @@ pub fn parseString(
     arena: std.mem.Allocator,
     source: []const u8,
 ) LoadError!TsConfig {
-    const doc = try jsonc.parse(gpa, arena, source);
+    const doc = try jsonc.parseConfig(gpa, arena, source);
     defer gpa.free(doc.diagnostics);
     const json_parse_diagnostics = try arena.alloc(JsonParseDiagnostic, doc.diagnostics.len);
     for (doc.diagnostics, 0..) |diag, i| {
         json_parse_diagnostics[i] = .{
-            .code = if (std.mem.eql(u8, diag.message, "',' expected.")) 1005 else 1012,
+            .code = if (std.mem.eql(u8, diag.message, "',' expected.") or std.mem.eql(u8, diag.message, "'}' expected.")) 1005 else if (std.mem.eql(u8, diag.message, "Expression expected.")) 1109 else 1012,
             .pos = diag.pos,
             .line = diag.line,
             .column = diag.column,
@@ -2028,88 +2211,124 @@ pub fn parseString(
     // recover the usable entries, matching TypeScript's config parser instead
     // of rejecting the entire config file.
     if (root.get("extends")) |ext_v| {
+        const ext_loc = root.valueLocation("extends");
         cfg.has_extends = true;
         switch (ext_v) {
             .string => |s| {
                 const arr = try arena.alloc([]const u8, 1);
+                const locs = try arena.alloc(?jsonc.SourceLocation, 1);
                 arr[0] = s;
+                locs[0] = ext_loc;
                 cfg.extends = arr;
+                cfg.extends_locations = locs;
             },
             .array => |arr| {
                 const out = try arena.alloc([]const u8, arr.items.len);
+                const locs = try arena.alloc(?jsonc.SourceLocation, arr.items.len);
                 var count: usize = 0;
                 for (arr.items, 0..) |item, index| {
+                    const elem_loc = if (ext_loc) |al| arrayElementLocation(source, al, index) else null;
                     if (item.asString()) |value| {
                         out[count] = value;
+                        locs[count] = elem_loc;
                         count += 1;
                     } else {
-                        try recordOptionElementTypeMismatch(
+                        try recordLocatedOptionElementTypeMismatch(
                             arena,
                             &config_diags,
                             "extends",
                             "string",
                             index,
+                            elem_loc,
                         );
                     }
                 }
                 cfg.extends = out[0..count];
+                cfg.extends_locations = locs[0..count];
             },
-            else => try recordOptionTypeMismatch(
+            else => try recordLocatedOptionTypeMismatch(
                 arena,
                 &config_diags,
                 "extends",
                 "string or Array",
+                ext_loc,
             ),
         }
     }
 
     if (root.get("files")) |v| {
+        const files_loc = root.valueLocation("files");
         if (v == .null_) {
             // Root file lists treat null as absent, so an extended value is
             // still inherited.
         } else if (v.asArray() != null) {
             var spans: []const jsonc.Span = &.{};
-            cfg.files = try parseStringArray(arena, v, "files", &config_diags, &spans);
+            cfg.files_location = files_loc;
+            cfg.files = try parseLocatedStringArrayWithSpans(arena, source, files_loc, v, "files", &config_diags, &spans);
             cfg.files_source = .{ .source = source, .spans = spans };
         } else {
-            try recordOptionTypeMismatch(arena, &config_diags, "files", "Array");
+            try recordLocatedOptionTypeMismatch(arena, &config_diags, "files", "Array", files_loc);
         }
     }
     if (root.get("include")) |v| {
+        const include_loc = root.valueLocation("include");
         if (v == .null_) {
             // See `files` above.
         } else if (v.asArray() != null) {
             var spans: []const jsonc.Span = &.{};
-            cfg.include = try parseStringArray(arena, v, "include", &config_diags, &spans);
+            const parsed = try parseLocatedStringArrayWithLocations(arena, source, include_loc, v, "include", &config_diags, &spans);
+            cfg.include = parsed.items;
+            cfg.include_locations = parsed.locations;
             cfg.include_source = .{ .source = source, .spans = spans };
         } else {
-            try recordOptionTypeMismatch(arena, &config_diags, "include", "Array");
+            try recordLocatedOptionTypeMismatch(arena, &config_diags, "include", "Array", include_loc);
         }
     }
     if (root.get("exclude")) |v| {
+        const exclude_loc = root.valueLocation("exclude");
         if (v == .null_) {
             // See `files` above.
         } else if (v.asArray() != null) {
-            cfg.exclude = try parseStringArray(arena, v, "exclude", &config_diags, null);
+            const parsed = try parseLocatedStringArrayWithLocations(arena, source, exclude_loc, v, "exclude", &config_diags, null);
+            cfg.exclude = parsed.items;
+            cfg.exclude_locations = parsed.locations;
         } else {
-            try recordOptionTypeMismatch(arena, &config_diags, "exclude", "Array");
+            try recordLocatedOptionTypeMismatch(arena, &config_diags, "exclude", "Array", exclude_loc);
         }
     }
     if (root.get("references")) |v| {
-        if (v.asArray()) |refs| {
+        const refs_loc = root.valueLocation("references");
+        if (v == .null_) {
+            // Null is treated as absent.
+        } else if (v.asArray()) |refs| {
             const out = try arena.alloc([]const u8, refs.len);
+            const locations = try arena.alloc(?jsonc.SourceLocation, refs.len);
             var n: usize = 0;
-            for (refs) |r| {
+            for (refs, 0..) |r, index| {
                 if (r.asObject()) |o| {
                     if (o.get("path")) |p| {
                         if (p.asString()) |s| {
                             out[n] = s;
+                            locations[n] = o.location;
                             n += 1;
                         }
                     }
+                } else {
+                    const elem_loc = if (refs_loc) |al| arrayElementLocation(source, al, index) else null;
+                    try recordLocatedOptionElementTypeMismatch(
+                        arena,
+                        &config_diags,
+                        "references",
+                        "object",
+                        index,
+                        elem_loc,
+                    );
                 }
             }
             cfg.references = out[0..n];
+            cfg.reference_locations = locations[0..n];
+        } else {
+            try recordLocatedOptionTypeMismatch(arena, &config_diags, "references", "Array", refs_loc);
         }
     }
     if (root.get("typeAcquisition")) |ta_v| {
@@ -2146,6 +2365,9 @@ pub fn parseString(
             );
             try config_diags.appendSlice(arena, opt_diags.items);
             cfg.compiler_option_unsets = try option_unsets.toOwnedSlice(arena);
+        } else {
+            cfg.invalid_compiler_options_location = root.valueLocation("compilerOptions");
+            if (co_v == .invalid) cfg.invalid_compiler_options_value = .{ .pos = co_v.invalid.pos, .line = co_v.invalid.line, .column = co_v.invalid.column };
         }
     }
     if (root.get("home")) |home_v| {
@@ -2172,6 +2394,23 @@ pub fn parseString(
     cfg.option_parse_diagnostics = try config_diags.toOwnedSlice(arena);
 
     return cfg;
+}
+
+test "tsconfig: incomplete compilerOptions retains syntax and value diagnostics in source order" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const cfg = try parseString(std.testing.allocator, arena.allocator(), "{\"compilerOptions\": ");
+    const diagnostics = try cfg.validate(std.testing.allocator);
+    defer freeValidationDiagnostics(std.testing.allocator, diagnostics);
+    try std.testing.expectEqual(@as(usize, 4), diagnostics.len);
+    for ([_]u32{ 1109, 5024, 1328, 1005 }, [_]u32{ 19, 19, 20, 20 }, diagnostics) |code, position, diagnostic| {
+        try std.testing.expectEqual(code, diagnostic.code);
+        try std.testing.expectEqual(position, diagnostic.location.?.pos);
+    }
+    const retained = try parseString(std.testing.allocator, arena.allocator(), "{\"compilerOptions\": {\"noEmitOnError\": true}");
+    try std.testing.expectEqual(@as(?bool, true), retained.compiler_options.no_emit_on_error);
+    try std.testing.expectEqual(@as(usize, 1), retained.json_parse_diagnostics.len);
+    try std.testing.expectEqualStrings("'}' expected.", retained.json_parse_diagnostics[0].message);
 }
 
 test "tsconfig: trivia-only sources are valid empty configs" {
@@ -2259,6 +2498,64 @@ fn parseStringArray(
     diags: *std.ArrayListUnmanaged(OptionParseDiagnostic),
     source_spans: ?*[]const jsonc.Span,
 ) ![][]const u8 {
+    return parseLocatedStringArrayWithSpans(arena, "", null, v, option, diags, source_spans);
+}
+
+const LocatedStringArray = struct {
+    items: [][]const u8,
+    locations: []const ?jsonc.SourceLocation,
+};
+
+fn parseLocatedStringArrayWithLocations(
+    arena: std.mem.Allocator,
+    source: []const u8,
+    array_loc: ?jsonc.SourceLocation,
+    v: jsonc.Value,
+    option: []const u8,
+    diags: *std.ArrayListUnmanaged(OptionParseDiagnostic),
+    source_spans: ?*[]const jsonc.Span,
+) !LocatedStringArray {
+    if (source_spans) |spans| spans.* = &.{};
+    const arr = v.asArray() orelse return .{ .items = &.{}, .locations = &.{} };
+    const out = try arena.alloc([]const u8, arr.len);
+    const locs = try arena.alloc(?jsonc.SourceLocation, arr.len);
+    const spans: ?[]jsonc.Span = if (source_spans != null) try arena.alloc(jsonc.Span, arr.len) else null;
+    var n: usize = 0;
+    for (arr, 0..) |item, index| {
+        const elem_loc = if (array_loc) |al| arrayElementLocation(source, al, index) else null;
+        if (item.asString()) |s| {
+            out[n] = s;
+            locs[n] = elem_loc;
+            if (spans) |locations| locations[n] = v.arraySpan(index).?;
+            n += 1;
+        } else if (item != .null_) {
+            try recordLocatedOptionElementTypeMismatch(arena, diags, option, "string", index, elem_loc);
+        }
+    }
+    if (source_spans) |locations| locations.* = spans.?[0..n];
+    return .{ .items = out[0..n], .locations = locs[0..n] };
+}
+
+fn parseLocatedStringArray(
+    arena: std.mem.Allocator,
+    source: []const u8,
+    array_loc: ?jsonc.SourceLocation,
+    v: jsonc.Value,
+    option: []const u8,
+    diags: *std.ArrayListUnmanaged(OptionParseDiagnostic),
+) ![][]const u8 {
+    return parseLocatedStringArrayWithSpans(arena, source, array_loc, v, option, diags, null);
+}
+
+fn parseLocatedStringArrayWithSpans(
+    arena: std.mem.Allocator,
+    source: []const u8,
+    array_loc: ?jsonc.SourceLocation,
+    v: jsonc.Value,
+    option: []const u8,
+    diags: *std.ArrayListUnmanaged(OptionParseDiagnostic),
+    source_spans: ?*[]const jsonc.Span,
+) ![][]const u8 {
     if (source_spans) |spans| spans.* = &.{};
     const arr = v.asArray() orelse return &.{};
     const out = try arena.alloc([]const u8, arr.len);
@@ -2275,11 +2572,157 @@ fn parseStringArray(
             // Null list elements convert to undefined and are filtered out
             // without an error. Other element types produce TS5024 at the
             // element and are filtered from the resulting list.
-            try recordOptionElementTypeMismatch(arena, diags, option, "string", index);
+            const elem_loc = if (array_loc) |al| arrayElementLocation(source, al, index) else null;
+            try recordLocatedOptionElementTypeMismatch(arena, diags, option, "string", index, elem_loc);
         }
     }
     if (source_spans) |locations| locations.* = spans.?[0..n];
     return out[0..n];
+}
+
+const JsonLocationCursor = struct {
+    source: []const u8,
+    pos: u32,
+    line: u32,
+    line_start: u32,
+
+    fn advance(self: *JsonLocationCursor) u8 {
+        if (self.pos >= self.source.len) return 0;
+        const c = self.source[self.pos];
+        self.pos += 1;
+        if (c == '\n') {
+            self.line += 1;
+            self.line_start = self.pos;
+        }
+        return c;
+    }
+
+    fn peek(self: *const JsonLocationCursor) u8 {
+        return if (self.pos < self.source.len) self.source[self.pos] else 0;
+    }
+
+    fn peekAt(self: *const JsonLocationCursor, offset: u32) u8 {
+        const p = self.pos + offset;
+        return if (p < self.source.len) self.source[p] else 0;
+    }
+
+    fn location(self: *const JsonLocationCursor) jsonc.SourceLocation {
+        return .{ .pos = self.pos, .line = self.line, .column = self.pos - self.line_start };
+    }
+
+    fn skipTrivia(self: *JsonLocationCursor) void {
+        while (self.pos < self.source.len) {
+            switch (self.peek()) {
+                ' ', '\t', '\r', '\n' => _ = self.advance(),
+                '/' => {
+                    if (self.peekAt(1) == '/') {
+                        _ = self.advance();
+                        _ = self.advance();
+                        while (self.pos < self.source.len and self.peek() != '\n') _ = self.advance();
+                    } else if (self.peekAt(1) == '*') {
+                        _ = self.advance();
+                        _ = self.advance();
+                        while (self.pos + 1 < self.source.len) {
+                            if (self.peek() == '*' and self.peekAt(1) == '/') {
+                                _ = self.advance();
+                                _ = self.advance();
+                                break;
+                            }
+                            _ = self.advance();
+                        }
+                    } else return;
+                },
+                else => return,
+            }
+        }
+    }
+
+    fn skipValue(self: *JsonLocationCursor) bool {
+        self.skipTrivia();
+        if (self.pos >= self.source.len) return false;
+        switch (self.peek()) {
+            '"', '\'' => {
+                const quote = self.advance();
+                while (self.pos < self.source.len) {
+                    const c = self.advance();
+                    if (c == '\\') {
+                        _ = self.advance();
+                        continue;
+                    }
+                    if (c == quote) break;
+                }
+                return true;
+            },
+            '{', '[' => {
+                var depth: u32 = 1;
+                _ = self.advance();
+                while (self.pos < self.source.len and depth > 0) {
+                    self.skipTrivia();
+                    if (self.pos >= self.source.len) break;
+                    switch (self.peek()) {
+                        '"', '\'' => {
+                            const quote = self.advance();
+                            while (self.pos < self.source.len) {
+                                const c = self.advance();
+                                if (c == '\\') {
+                                    _ = self.advance();
+                                    continue;
+                                }
+                                if (c == quote) break;
+                            }
+                        },
+                        '{', '[' => {
+                            depth += 1;
+                            _ = self.advance();
+                        },
+                        '}', ']' => {
+                            depth -= 1;
+                            _ = self.advance();
+                        },
+                        else => _ = self.advance(),
+                    }
+                }
+                return true;
+            },
+            else => {
+                var consumed = false;
+                while (self.pos < self.source.len) {
+                    const c = self.peek();
+                    if (c == ',' or c == ']' or c == '}' or c == ' ' or c == '\t' or c == '\r' or c == '\n') break;
+                    if (c == '/' and (self.peekAt(1) == '/' or self.peekAt(1) == '*')) break;
+                    consumed = true;
+                    _ = self.advance();
+                }
+                return consumed;
+            },
+        }
+    }
+};
+
+fn arrayElementLocation(
+    source: []const u8,
+    array_loc: jsonc.SourceLocation,
+    wanted_index: usize,
+) ?jsonc.SourceLocation {
+    if (array_loc.pos >= source.len or source[array_loc.pos] != '[') return null;
+    if (array_loc.pos < array_loc.column) return null;
+    var cursor = JsonLocationCursor{
+        .source = source,
+        .pos = array_loc.pos,
+        .line = array_loc.line,
+        .line_start = array_loc.pos - array_loc.column,
+    };
+    _ = cursor.advance(); // '['
+    var idx: usize = 0;
+    while (true) {
+        cursor.skipTrivia();
+        if (cursor.pos >= source.len or cursor.peek() == ']') return null;
+        if (idx == wanted_index) return cursor.location();
+        if (!cursor.skipValue()) return null;
+        cursor.skipTrivia();
+        if (cursor.peek() == ',') _ = cursor.advance();
+        idx += 1;
+    }
 }
 
 fn collectUnknownTypeAcquisitionOptions(arena: std.mem.Allocator, obj: jsonc.Value.Object) ![][]const u8 {
@@ -2369,10 +2812,21 @@ fn recordOptionTypeMismatch(
     option: []const u8,
     expected_type: []const u8,
 ) !void {
+    return recordLocatedOptionTypeMismatch(arena, diags, option, expected_type, null);
+}
+
+fn recordLocatedOptionTypeMismatch(
+    arena: std.mem.Allocator,
+    diags: *std.ArrayListUnmanaged(OptionParseDiagnostic),
+    option: []const u8,
+    expected_type: []const u8,
+    location: ?jsonc.SourceLocation,
+) !void {
     try diags.append(arena, .{
         .code = 5024,
         .option = option,
         .expected_type = expected_type,
+        .location = location,
     });
 }
 
@@ -2383,11 +2837,23 @@ fn recordOptionElementTypeMismatch(
     expected_type: []const u8,
     element_index: usize,
 ) !void {
+    return recordLocatedOptionElementTypeMismatch(arena, diags, option, expected_type, element_index, null);
+}
+
+fn recordLocatedOptionElementTypeMismatch(
+    arena: std.mem.Allocator,
+    diags: *std.ArrayListUnmanaged(OptionParseDiagnostic),
+    option: []const u8,
+    expected_type: []const u8,
+    element_index: usize,
+    location: ?jsonc.SourceLocation,
+) !void {
     try diags.append(arena, .{
         .code = 5024,
         .option = option,
         .expected_type = expected_type,
         .element_index = element_index,
+        .location = location,
     });
 }
 
@@ -2474,6 +2940,8 @@ fn fillCompilerOptions(
             .{ .name = "exactOptionalPropertyTypes", .field = "exact_optional_property_types" },
             .{ .name = "noImplicitReturns", .field = "no_implicit_returns" },
             .{ .name = "noFallthroughCasesInSwitch", .field = "no_fallthrough_cases_in_switch" },
+            .{ .name = "allowUnreachableCode", .field = "allow_unreachable_code" },
+            .{ .name = "allowUnusedLabels", .field = "allow_unused_labels" },
             .{ .name = "noUncheckedIndexedAccess", .field = "no_unchecked_indexed_access" },
             .{ .name = "noImplicitOverride", .field = "no_implicit_override" },
             .{ .name = "noPropertyAccessFromIndexSignature", .field = "no_property_access_from_index_signature" },
@@ -2490,6 +2958,9 @@ fn fillCompilerOptions(
             .{ .name = "resolveJsonModule", .field = "resolve_json_module" },
             .{ .name = "resolvePackageJsonExports", .field = "resolve_package_json_exports" },
             .{ .name = "resolvePackageJsonImports", .field = "resolve_package_json_imports" },
+            .{ .name = "noUncheckedSideEffectImports", .field = "no_unchecked_side_effect_imports" },
+            .{ .name = "preserveSymlinks", .field = "preserve_symlinks" },
+            .{ .name = "allowArbitraryExtensions", .field = "allow_arbitrary_extensions" },
             .{ .name = "allowImportingTsExtensions", .field = "allow_importing_ts_extensions" },
             .{ .name = "rewriteRelativeImportExtensions", .field = "rewrite_relative_import_extensions" },
             .{ .name = "esModuleInterop", .field = "es_module_interop" },
@@ -2506,9 +2977,18 @@ fn fillCompilerOptions(
             .{ .name = "assumeChangesOnlyAffectDirectDependencies", .field = "assume_changes_only_affect_direct_dependencies" },
             .{ .name = "disableSizeLimit", .field = "disable_size_limit" },
             .{ .name = "removeComments", .field = "remove_comments" },
+            .{ .name = "emitBOM", .field = "emit_bom" },
+            .{ .name = "stripInternal", .field = "strip_internal" },
             .{ .name = "noEmit", .field = "no_emit" },
+            .{ .name = "noCheck", .field = "no_check" },
             .{ .name = "noEmitOnError", .field = "no_emit_on_error" },
             .{ .name = "pretty", .field = "pretty" },
+            .{ .name = "preserveWatchOutput", .field = "preserve_watch_output" },
+            .{ .name = "listEmittedFiles", .field = "list_emitted_files" },
+            .{ .name = "listFiles", .field = "list_files" },
+            .{ .name = "explainFiles", .field = "explain_files" },
+            .{ .name = "diagnostics", .field = "diagnostics" },
+            .{ .name = "extendedDiagnostics", .field = "extended_diagnostics" },
             .{ .name = "importHelpers", .field = "import_helpers" },
             .{ .name = "noEmitHelpers", .field = "no_emit_helpers" },
             .{ .name = "downlevelIteration", .field = "down_level_iteration" },
@@ -2547,11 +3027,11 @@ fn fillCompilerOptions(
             .{ .name = "tsBuildInfoFile", .field = "ts_buildinfo_file" },
             .{ .name = "mapRoot", .field = "map_root" },
             .{ .name = "sourceRoot", .field = "source_root" },
+            .{ .name = "generateTrace", .field = "generate_trace" },
             .{ .name = "jsxFactory", .field = "jsx_factory" },
             .{ .name = "jsxFragmentFactory", .field = "jsx_fragment_factory" },
             .{ .name = "jsxImportSource", .field = "jsx_import_source" },
             .{ .name = "reactNamespace", .field = "react_namespace" },
-            .{ .name = "moduleDetection", .field = "module_detection" },
             .{ .name = "ignoreDeprecations", .field = "ignore_deprecations" },
         };
         inline for (str_table) |entry| {
@@ -2675,6 +3155,36 @@ fn fillCompilerOptions(
             }
             continue;
         }
+        if (std.mem.eql(u8, key, "newLine")) {
+            if (value == .null_) {
+                try unsets.append(arena, key);
+            } else if (value.asString()) |s| {
+                co.new_line = NewLine.fromString(s) orelse {
+                    try recordInvalidEnumOption(arena, diags, "newLine");
+                    try unsets.append(arena, key);
+                    continue;
+                };
+            } else {
+                try recordOptionTypeMismatch(arena, diags, "newLine", "string");
+                try unsets.append(arena, key);
+            }
+            continue;
+        }
+        if (std.mem.eql(u8, key, "moduleDetection")) {
+            if (value == .null_) {
+                try unsets.append(arena, key);
+            } else if (value.asString()) |s| {
+                co.module_detection = normalizeModuleDetection(s) orelse {
+                    try recordInvalidEnumOption(arena, diags, "moduleDetection");
+                    try unsets.append(arena, key);
+                    continue;
+                };
+            } else {
+                try recordOptionTypeMismatch(arena, diags, "moduleDetection", "string");
+                try unsets.append(arena, key);
+            }
+            continue;
+        }
 
         // `paths`.
         if (std.mem.eql(u8, key, "paths")) {
@@ -2745,6 +3255,10 @@ pub fn merge(arena: std.mem.Allocator, base: TsConfig, child: TsConfig) !TsConfi
     merged.bindFileSpecSources(base.file_path);
     var child_sources = child;
     child_sources.bindFileSpecSources(child.file_path);
+    if (child.compiler_options_key_location != null) {
+        merged.invalid_compiler_options_location = child.invalid_compiler_options_location;
+        merged.invalid_compiler_options_value = child.invalid_compiler_options_value;
+    }
     // Compiler options: child overrides base on every set field. A known
     // option that converted to undefined also overrides: TypeScript merges
     // these objects with `assign`, so `{ allowJs: null }` clears an inherited
@@ -2765,6 +3279,11 @@ pub fn merge(arena: std.mem.Allocator, base: TsConfig, child: TsConfig) !TsConfi
                 try combined_unsets.append(arena, option_name);
             }
         }
+    }
+    if (child.compiler_options.paths != null or compilerOptionUnsetName(child.compiler_option_unsets, "paths") != null) {
+        merged.paths_base_path = child.paths_base_path;
+    } else {
+        merged.paths_base_path = base.paths_base_path;
     }
     merged.compiler_option_unsets = try combined_unsets.toOwnedSlice(arena);
     // For `extra`, append child's entries (last-writer-wins on key
@@ -2804,14 +3323,37 @@ pub fn merge(arena: std.mem.Allocator, base: TsConfig, child: TsConfig) !TsConfi
     if (child.files) |f| {
         merged.files = f;
         merged.files_source = child_sources.files_source;
+        merged.files_location = child.files_location;
+    } else if (base.files != null) {
+        merged.files_location = null;
     }
     if (child.include) |f| {
         merged.include = f;
         merged.include_source = child_sources.include_source;
+        merged.include_locations = child.include_locations;
+    } else if (base.include != null) {
+        merged.include_locations = &.{};
     }
-    if (child.exclude) |f| merged.exclude = f;
-    if (child.references.len > 0) merged.references = child.references;
-    if (child.extends.len > 0) merged.extends = child.extends;
+    if (child.exclude) |f| {
+        merged.exclude = f;
+        merged.exclude_locations = child.exclude_locations;
+    } else if (base.exclude != null) {
+        merged.exclude_locations = &.{};
+    }
+    if (child.references.len > 0) {
+        merged.references = child.references;
+        merged.reference_locations = child.reference_locations;
+    }
+    if (child.extends.len > 0) {
+        merged.extends = child.extends;
+        merged.extends_locations = child.extends_locations;
+    }
+    if (child.option_parse_diagnostics.len > 0 or base.option_parse_diagnostics.len > 0) {
+        const combined_opt_diags = try arena.alloc(OptionParseDiagnostic, base.option_parse_diagnostics.len + child.option_parse_diagnostics.len);
+        @memcpy(combined_opt_diags[0..base.option_parse_diagnostics.len], base.option_parse_diagnostics);
+        @memcpy(combined_opt_diags[base.option_parse_diagnostics.len..], child.option_parse_diagnostics);
+        merged.option_parse_diagnostics = combined_opt_diags;
+    }
     if (child.unknown_type_acquisition_options.len > 0) {
         merged.unknown_type_acquisition_options = child.unknown_type_acquisition_options;
     }
@@ -3153,6 +3695,23 @@ test "tsconfig: traceResolution boolean" {
     try t.expectEqual(@as(?bool, true), cfg.compiler_options.trace_resolution);
 }
 
+test "tsconfig: diagnostics and extendedDiagnostics booleans" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const cfg = try parseString(t.allocator, arena.allocator(),
+        \\{ "compilerOptions": { "diagnostics": true, "extendedDiagnostics": false } }
+    );
+    try t.expectEqual(@as(?bool, true), cfg.compiler_options.diagnostics);
+    try t.expectEqual(@as(?bool, false), cfg.compiler_options.extended_diagnostics);
+    const bad = try parseString(t.allocator, arena.allocator(),
+        \\{ "compilerOptions": { "diagnostics": "yes" } }
+    );
+    const diags = try bad.validate(t.allocator);
+    defer freeValidationDiagnostics(t.allocator, diags);
+    try t.expectEqual(@as(usize, 1), diags.len);
+    try t.expectEqual(@as(u32, 5024), diags[0].code);
+}
+
 test "tsconfig: unknown keys preserved in extra" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -3230,6 +3789,8 @@ test "tsconfig: newly-added bool fields parse" {
         \\  "compilerOptions": {
         \\    "noImplicitReturns": true,
         \\    "noFallthroughCasesInSwitch": true,
+        \\    "allowUnreachableCode": false,
+        \\    "allowUnusedLabels": false,
         \\    "allowSyntheticDefaultImports": true,
         \\    "forceConsistentCasingInFileNames": true,
         \\    "skipLibCheck": true,
@@ -3242,6 +3803,8 @@ test "tsconfig: newly-added bool fields parse" {
     const co = cfg.compiler_options;
     try t.expectEqual(@as(?bool, true), co.no_implicit_returns);
     try t.expectEqual(@as(?bool, true), co.no_fallthrough_cases_in_switch);
+    try t.expectEqual(@as(?bool, false), co.allow_unreachable_code);
+    try t.expectEqual(@as(?bool, false), co.allow_unused_labels);
     try t.expectEqual(@as(?bool, true), co.allow_synthetic_default_imports);
     try t.expectEqual(@as(?bool, true), co.force_consistent_casing_in_file_names);
     try t.expectEqual(@as(?bool, true), co.skip_lib_check);
@@ -3991,6 +4554,8 @@ test "tsconfig.validate: mutually exclusive options report TS5053" {
     try t.expectEqual(@as(u32, 5053), diags[0].code);
     try t.expectEqualStrings("Option 'sourceMap' cannot be specified with option 'inlineSourceMap'.", diags[0].message);
     try t.expectEqual(@as(u32, 5053), diags[1].code);
+    try t.expectEqualDeep(cfg.compilerOptionKeyLocation("sourceMap"), diags[0].location);
+    try t.expectEqualDeep(cfg.compilerOptionKeyLocation("allowJs"), diags[1].location);
     try t.expectEqualStrings("Option 'allowJs' cannot be specified with option 'isolatedDeclarations'.", diags[1].message);
     try t.expectEqual(@as(u32, 5069), diags[2].code);
     try t.expectEqualStrings("Option 'isolatedDeclarations' cannot be specified without specifying option 'declaration' or option 'composite'.", diags[2].message);
@@ -4075,6 +4640,14 @@ test "tsconfig.validate: ignoreDeprecations accepts supported values" {
     defer freeValidationDiagnostics(t.allocator, current_diags);
     try t.expectEqual(@as(usize, 0), current_diags.len);
     try t.expectEqualStrings("5.0", current.compiler_options.ignore_deprecations.?);
+
+    const ts7 = try parseString(t.allocator, arena.allocator(),
+        \\{ "compilerOptions": { "ignoreDeprecations": "7.0" } }
+    );
+    const ts7_diags = try ts7.validate(t.allocator);
+    defer freeValidationDiagnostics(t.allocator, ts7_diags);
+    try t.expectEqual(@as(usize, 0), ts7_diags.len);
+    try t.expectEqualStrings("7.0", ts7.compiler_options.ignore_deprecations.?);
 
     const next = try parseString(t.allocator, arena.allocator(),
         \\{ "compilerOptions": { "ignoreDeprecations": "6.0" } }
@@ -4195,6 +4768,7 @@ test "tsconfig.validate: allowImportingTsExtensions reports TS5096 without no-em
     try t.expectEqual(@as(usize, 1), diags.len);
     try t.expectEqual(@as(u32, 5096), diags[0].code);
     try t.expectEqualStrings("allowImportingTsExtensions", diags[0].field);
+    try t.expect(diags[0].location != null);
     try t.expectEqualStrings("Option 'allowImportingTsExtensions' can only be used when one of 'noEmit', 'emitDeclarationOnly', or 'rewriteRelativeImportExtensions' is set.", diags[0].message);
 }
 
@@ -4622,9 +5196,10 @@ test "tsconfig.parse: pretty is a typed compiler option" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const cfg = try parseString(t.allocator, arena.allocator(),
-        \\{ "compilerOptions": { "pretty": false } }
+        \\{ "compilerOptions": { "pretty": false, "preserveWatchOutput": true } }
     );
     try t.expectEqual(@as(?bool, false), cfg.compiler_options.pretty);
+    try t.expectEqual(@as(?bool, true), cfg.compiler_options.preserve_watch_output);
 }
 
 test "tsconfig.parse: maxNodeModuleJsDepth is numeric and supports explicit unsets" {
@@ -5473,5 +6048,329 @@ test "tsconfig.merge: file spec sources retain their declaring owner" {
             const replaced = try merge(a, base, synthetic);
             try t.expect(replaced.fileSpecSource(kind, 0) == null);
         }
+    }
+}
+
+test "project reference diagnostics retain object locations through child configuration merge" {
+    const T = std.testing;
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const parent = try parseString(T.allocator, arena.allocator(), "{\"compilerOptions\":{\"composite\":true}}");
+    const child = try parseString(T.allocator, arena.allocator(), "{\n  \"references\": [\n    { /* a comment with { */ \"path\": \"../lib\" }\n  ]\n}");
+    try T.expectEqual(@as(usize, 1), child.reference_locations.len);
+    const location = child.reference_locations[0].?;
+    try T.expectEqual(@as(u32, 3), location.line);
+    try T.expectEqual(@as(u32, 4), location.column);
+    const merged = try merge(arena.allocator(), parent, child);
+    try T.expectEqual(location, merged.reference_locations[0].?);
+}
+
+test "tsconfig: noCheck preserves absence and explicit false through inheritance" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const empty = try parseString(t.allocator, a, "{}");
+    const enabled = try parseString(t.allocator, a, "{\"compilerOptions\":{\"noCheck\":true}}");
+    const disabled = try parseString(t.allocator, a, "{\"compilerOptions\":{\"noCheck\":false}}");
+    try t.expectEqual(@as(?bool, null), empty.compiler_options.no_check);
+    try t.expectEqual(@as(?bool, false), disabled.compiler_options.no_check);
+    try t.expectEqual(@as(?bool, true), (try merge(a, enabled, empty)).compiler_options.no_check);
+    try t.expectEqual(@as(?bool, false), (try merge(a, enabled, disabled)).compiler_options.no_check);
+}
+
+test "tsconfig.validate: empty source map roots are unset and inline mapRoot conflicts are located" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var cfg = try parseString(std.testing.allocator, arena.allocator(), "{\"compilerOptions\":{\"sourceRoot\":\"\",\"mapRoot\":\"\"}}");
+    const valid = try cfg.validate(std.testing.allocator);
+    defer freeValidationDiagnostics(std.testing.allocator, valid);
+    try std.testing.expectEqual(@as(usize, 0), valid.len);
+    cfg = try parseString(std.testing.allocator, arena.allocator(), "{\"compilerOptions\":{\"mapRoot\":\"maps\",\"inlineSourceMap\":true,\"declaration\":true,\"declarationMap\":true}}");
+    const invalid = try cfg.validate(std.testing.allocator);
+    defer freeValidationDiagnostics(std.testing.allocator, invalid);
+    try std.testing.expectEqual(@as(usize, 1), invalid.len);
+    try std.testing.expectEqual(@as(u32, 5053), invalid[0].code);
+    try std.testing.expectEqualDeep(cfg.compilerOptionKeyLocation("mapRoot"), invalid[0].location);
+}
+
+test "tsconfig.validate: locates malformed extends and references diagnostics and preserves them through merge" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const base = try parseString(t.allocator, arena.allocator(), "{\"compilerOptions\":{\"declaration\":true}}");
+    const child_src =
+        \\{
+        \\  "extends": [
+        \\    "./ok.json",
+        \\    456
+        \\  ],
+        \\  "references": [
+        \\    { "path": "./lib" },
+        \\    123
+        \\  ]
+        \\}
+    ;
+    const child = try parseString(t.allocator, arena.allocator(), child_src);
+    try t.expectEqual(@as(usize, 1), child.extends.len);
+    try t.expectEqual(@as(u32, 3), child.extends_locations[0].?.line);
+    try t.expectEqual(@as(u32, 4), child.extends_locations[0].?.column);
+    const merged = try merge(arena.allocator(), base, child);
+    const diags = try merged.validate(t.allocator);
+    defer freeValidationDiagnostics(t.allocator, diags);
+    try t.expectEqual(@as(usize, 2), diags.len);
+    try t.expectEqual(@as(u32, 5024), diags[0].code);
+    try t.expectEqualStrings("Compiler option 'extends' requires a value of type string.", diags[0].message);
+    try t.expectEqual(@as(u32, 4), diags[0].location.?.line);
+    try t.expectEqual(@as(u32, 4), diags[0].location.?.column);
+    try t.expectEqual(@as(u32, 5024), diags[1].code);
+    try t.expectEqualStrings("Compiler option 'references' requires a value of type object.", diags[1].message);
+    try t.expectEqual(@as(u32, 8), diags[1].location.?.line);
+    try t.expectEqual(@as(u32, 4), diags[1].location.?.column);
+
+    const non_array_refs = try parseString(t.allocator, arena.allocator(), "{\n  \"references\": \"./lib\"\n}");
+    const ref_diags = try non_array_refs.validate(t.allocator);
+    defer freeValidationDiagnostics(t.allocator, ref_diags);
+    try t.expectEqual(@as(usize, 1), ref_diags.len);
+    try t.expectEqual(@as(u32, 5024), ref_diags[0].code);
+    try t.expectEqualStrings("Compiler option 'references' requires a value of type Array.", ref_diags[0].message);
+    try t.expectEqual(@as(u32, 2), ref_diags[0].location.?.line);
+    try t.expectEqual(@as(u32, 16), ref_diags[0].location.?.column);
+}
+
+test "tsconfig: newLine option parses case-insensitively, inherits, and validates enum values" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const base = try parseString(t.allocator, arena.allocator(), "\xEF\xBB\xBF{\"compilerOptions\":{\"newLine\":\"CRLF\"}}");
+    try t.expectEqual(@as(?NewLine, .crlf), base.compiler_options.new_line);
+    const child = try parseString(t.allocator, arena.allocator(), "{\"compilerOptions\":{\"strict\":true}}");
+    const merged = try merge(arena.allocator(), base, child);
+    try t.expectEqual(@as(?NewLine, .crlf), merged.compiler_options.new_line);
+
+    const invalid = try parseString(t.allocator, arena.allocator(), "{\"compilerOptions\":{\"newLine\":\"cr\"}}");
+    const diags = try invalid.validate(t.allocator);
+    defer freeValidationDiagnostics(t.allocator, diags);
+    try t.expectEqual(@as(usize, 1), diags.len);
+    try t.expectEqual(@as(u32, 6046), diags[0].code);
+}
+
+test "tsconfig: emitBOM and stripInternal parse and inherit across extends" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const base = try parseString(t.allocator, arena.allocator(), "{\"compilerOptions\":{\"emitBOM\":true,\"stripInternal\":true}}");
+    try t.expectEqual(@as(?bool, true), base.compiler_options.emit_bom);
+    try t.expectEqual(@as(?bool, true), base.compiler_options.strip_internal);
+    const child = try parseString(t.allocator, arena.allocator(), "{\"compilerOptions\":{\"emitBOM\":false}}");
+    const merged = try merge(arena.allocator(), base, child);
+    try t.expectEqual(@as(?bool, false), merged.compiler_options.emit_bom);
+    try t.expectEqual(@as(?bool, true), merged.compiler_options.strip_internal);
+}
+
+test "tsconfig: allowArbitraryExtensions, noUncheckedSideEffectImports, and preserveSymlinks parse and inherit" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const base = try parseString(
+        t.allocator,
+        arena.allocator(),
+        "{\"compilerOptions\":{\"allowArbitraryExtensions\":true,\"noUncheckedSideEffectImports\":false,\"preserveSymlinks\":true}}",
+    );
+    try t.expectEqual(@as(?bool, true), base.compiler_options.allow_arbitrary_extensions);
+    try t.expectEqual(@as(?bool, false), base.compiler_options.no_unchecked_side_effect_imports);
+    try t.expectEqual(@as(?bool, true), base.compiler_options.preserve_symlinks);
+    const child = try parseString(t.allocator, arena.allocator(), "{\"compilerOptions\":{\"preserveSymlinks\":false}}");
+    const merged = try merge(arena.allocator(), base, child);
+    try t.expectEqual(@as(?bool, true), merged.compiler_options.allow_arbitrary_extensions);
+    try t.expectEqual(@as(?bool, false), merged.compiler_options.no_unchecked_side_effect_imports);
+    try t.expectEqual(@as(?bool, false), merged.compiler_options.preserve_symlinks);
+}
+
+pub const config_dir_template = "${configDir}";
+
+pub fn startsWithConfigDir(path: []const u8) bool {
+    if (!std.mem.startsWith(u8, path, config_dir_template)) return false;
+    if (path.len == config_dir_template.len) return true;
+    const next = path[config_dir_template.len];
+    return next == '/' or next == '\\';
+}
+
+fn expandConfigDirRelative(arena: std.mem.Allocator, value: []const u8) ![]const u8 {
+    if (!startsWithConfigDir(value)) return value;
+    const rest = value[config_dir_template.len..];
+    if (rest.len == 0) return ".";
+    const trimmed = std.mem.trimStart(u8, rest, "/\\");
+    if (trimmed.len == 0) return ".";
+    return std.fmt.allocPrint(arena, "./{s}", .{trimmed});
+}
+
+fn expandConfigDirAbsolute(arena: std.mem.Allocator, value: []const u8, config_dir: []const u8) ![]const u8 {
+    if (!startsWithConfigDir(value)) return value;
+    const base = std.mem.trimEnd(u8, config_dir, "/\\");
+    const rest = value[config_dir_template.len..];
+    if (rest.len == 0) return if (base.len == 0) "/" else try arena.dupe(u8, base);
+    const trimmed = std.mem.trimStart(u8, rest, "/\\");
+    if (trimmed.len == 0) return if (base.len == 0) "/" else try arena.dupe(u8, base);
+    if (base.len == 0) return std.fmt.allocPrint(arena, "/{s}", .{trimmed});
+    return std.fmt.allocPrint(arena, "{s}/{s}", .{ base, trimmed });
+}
+
+fn expandConfigDirSlice(
+    arena: std.mem.Allocator,
+    items: []const []const u8,
+    config_dir: []const u8,
+    absolute: bool,
+) ![][]const u8 {
+    var changed = false;
+    for (items) |item| {
+        if (startsWithConfigDir(item)) {
+            changed = true;
+            break;
+        }
+    }
+    if (!changed) return @constCast(items);
+    const out = try arena.alloc([]const u8, items.len);
+    for (items, 0..) |item, idx| {
+        out[idx] = if (absolute)
+            try expandConfigDirAbsolute(arena, item, config_dir)
+        else
+            try expandConfigDirRelative(arena, item);
+    }
+    return out;
+}
+
+/// Expand TypeScript 5.5+ `${configDir}` template variables against the
+/// extending root config's absolute directory (`config_dir`).
+pub fn expandConfigDir(arena: std.mem.Allocator, cfg: *TsConfig, config_dir: []const u8) !void {
+    inline for (.{ "out_dir", "declaration_dir", "root_dir", "ts_buildinfo_file" }) |field_name| {
+        if (@field(cfg.compiler_options, field_name)) |value| {
+            @field(cfg.compiler_options, field_name) = try expandConfigDirRelative(arena, value);
+        }
+    }
+    if (cfg.compiler_options.root_dirs) |dirs| {
+        cfg.compiler_options.root_dirs = try expandConfigDirSlice(arena, dirs, config_dir, false);
+    }
+    if (cfg.compiler_options.type_roots) |dirs| {
+        cfg.compiler_options.type_roots = try expandConfigDirSlice(arena, dirs, config_dir, false);
+    }
+    if (cfg.compiler_options.paths) |paths| {
+        var any_changed = false;
+        for (paths.substitutions) |subs| {
+            for (subs) |sub| {
+                if (startsWithConfigDir(sub)) {
+                    any_changed = true;
+                    break;
+                }
+            }
+            if (any_changed) break;
+        }
+        if (any_changed) {
+            const new_subs = try arena.alloc([]const []const u8, paths.substitutions.len);
+            for (paths.substitutions, 0..) |subs, i| {
+                new_subs[i] = try expandConfigDirSlice(arena, subs, config_dir, true);
+            }
+            cfg.compiler_options.paths = .{
+                .patterns = paths.patterns,
+                .substitutions = new_subs,
+            };
+        }
+    }
+    if (cfg.include) |specs| cfg.include = try expandConfigDirSlice(arena, specs, config_dir, true);
+    if (cfg.exclude) |specs| cfg.exclude = try expandConfigDirSlice(arena, specs, config_dir, true);
+    if (cfg.files) |specs| cfg.files = try expandConfigDirSlice(arena, specs, config_dir, true);
+}
+
+test "tsconfig: moduleDetection normalizes case and validates enum values with TS6046" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const ok = try parseString(t.allocator, arena.allocator(), "{\"compilerOptions\":{\"moduleDetection\":\"FORCE\"}}");
+    try t.expectEqualStrings("force", ok.compiler_options.module_detection.?);
+
+    const bad = try parseString(t.allocator, arena.allocator(), "{\"compilerOptions\":{\"moduleDetection\":\"bogus\"}}");
+    const diags = try bad.validate(t.allocator);
+    defer freeValidationDiagnostics(t.allocator, diags);
+    try t.expectEqual(@as(usize, 1), diags.len);
+    try t.expectEqual(@as(u32, 6046), diags[0].code);
+}
+
+test "tsconfig: expandConfigDir expands template paths and merge preserves paths_base_path" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var base = try parseString(t.allocator, arena.allocator(),
+        \\{"compilerOptions":{"rootDir":"${configDir}/src","outDir":"${configDir}/dist","typeRoots":["${configDir}/types"],"paths":{"@app/*":["${configDir}/src/*"]}},"include":["${configDir}/src/**/*"],"exclude":["${configDir}/src/skip.ts"]}
+    );
+    base.paths_base_path = "/repo/configs";
+    const child = try parseString(t.allocator, arena.allocator(), "{\"compilerOptions\":{\"strict\":true}}");
+    var merged = try merge(arena.allocator(), base, child);
+    try t.expectEqualStrings("/repo/configs", merged.paths_base_path.?);
+    try t.expectEqual(@as(?[]const u8, null), merged.compiler_options.base_url);
+
+    try expandConfigDir(arena.allocator(), &merged, "/repo");
+    try t.expectEqualStrings("./src", merged.compiler_options.root_dir.?);
+    try t.expectEqualStrings("./dist", merged.compiler_options.out_dir.?);
+    try t.expectEqualStrings("./types", merged.compiler_options.type_roots.?[0]);
+    try t.expectEqualStrings("/repo/src/*", merged.compiler_options.paths.?.substitutions[0][0]);
+    try t.expectEqualStrings("/repo/src/**/*", merged.include.?[0]);
+    try t.expectEqualStrings("/repo/src/skip.ts", merged.exclude.?[0]);
+
+    var child_with_paths = try parseString(t.allocator, arena.allocator(), "{\"compilerOptions\":{\"paths\":{\"@c/*\":[\"./c/*\"]}}}");
+    child_with_paths.paths_base_path = "/repo";
+    const replaced = try merge(arena.allocator(), base, child_with_paths);
+    try t.expectEqualStrings("/repo", replaced.paths_base_path.?);
+}
+
+test "tsconfig.validate: target es3 reports TS6046 and legacy flags report TS5023 with source anchors" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const cfg = try parseString(t.allocator, arena.allocator(),
+        \\{
+        \\  "compilerOptions": {
+        \\    "target": "es3",
+        \\    "keyofStringsOnly": true,
+        \\    "suppressExcessPropertyErrors": true,
+        \\    "suppressImplicitAnyIndexErrors": true,
+        \\    "downlevelIteration": true
+        \\  }
+        \\}
+    );
+    const diags = try cfg.validate(t.allocator);
+    defer freeValidationDiagnostics(t.allocator, diags);
+    try t.expectEqual(@as(usize, 5), diags.len);
+    try t.expectEqual(@as(usize, 1), countCode(diags, 6046));
+    try t.expectEqual(@as(usize, 3), countCode(diags, 5023));
+    try t.expectEqual(@as(usize, 1), countCode(diags, 5102));
+    try t.expectEqual(@as(u32, 3), findCode(diags, 6046).?.location.?.line);
+    try t.expectEqual(@as(u32, 7), findCode(diags, 5102).?.location.?.line);
+}
+
+test "tsconfig.validate: TS5010 and TS5065 carry element locations locally and clear when inherited" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const base = try parseString(t.allocator, arena.allocator(),
+        \\{
+        \\  "include": [
+        \\    "src/**",
+        \\    "src/**/../other"
+        \\  ],
+        \\  "exclude": [
+        \\    "dist/**/../bad"
+        \\  ]
+        \\}
+    );
+    const local_diags = try base.validate(t.allocator);
+    defer freeValidationDiagnostics(t.allocator, local_diags);
+    try t.expectEqual(@as(usize, 1), countCode(local_diags, 5010));
+    try t.expectEqual(@as(usize, 2), countCode(local_diags, 5065));
+    try t.expectEqual(@as(u32, 3), findCode(local_diags, 5010).?.location.?.line);
+    try t.expectEqual(@as(u32, 4), local_diags[1].location.?.line);
+    try t.expectEqual(@as(u32, 7), local_diags[2].location.?.line);
+    try t.expect(isInvalidIncludeSpec("src/**"));
+    try t.expect(isInvalidIncludeSpec("src/**/../other"));
+    try t.expect(!isInvalidIncludeSpec("src/**/*"));
+    try t.expect(!isInvalidExcludeSpec("src/**"));
+    try t.expect(isInvalidExcludeSpec("dist/**/../bad"));
+
+    const child = try parseString(t.allocator, arena.allocator(), "{}");
+    const merged = try merge(arena.allocator(), base, child);
+    const inherited_diags = try merged.validate(t.allocator);
+    defer freeValidationDiagnostics(t.allocator, inherited_diags);
+    for (inherited_diags) |d| {
+        try t.expect(d.location == null);
     }
 }
