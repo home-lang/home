@@ -816,6 +816,42 @@ test "end-to-end AOT pipeline differential parity vs Node.js across fusion, NaN,
         \\  signAcc += pick * (si >= 0 ? 10 : 1);
         \\}
         \\console.log("w7_misc", Object.is(NaN, NaN) ? 1 : 0, Object.is(posZ, negZ) ? 1 : 0, Object.is("hi", "hi") ? 1 : 0, Object.hasOwn(extObj, "tag") ? 1 : 0, Object.hasOwn(extObj, "nope") ? 1 : 0, frozen.a, typeof (void 0), (123456).toExponential(2), (3.14159).toPrecision(4), Math.floor(Math.floor(3.9)), signAcc);
+        \\
+        \\// Wave 8 parity: Error/TypeError/RangeError + instanceof + catch(e).name/message, ES2025 Set algebra,
+        \\// Map([[k,v]]) & copy constructors, Object.entries/fromEntries, renamed/nested/rest destructuring + swap,
+        \\// Thompson NFA str.split(rx, limit), float JSON.parse arrays, Number.isSafeInteger, BIC/ORN/EON/TST/CSETM!
+        \\let errName = "";
+        \\let errMsg = "";
+        \\let errIsa = 0;
+        \\try {
+        \\  throw new TypeError("bad arg");
+        \\} catch (e) {
+        \\  errName = e.name;
+        \\  errMsg = e.message;
+        \\  errIsa = (e instanceof Error ? 1 : 0) * 10 + (e instanceof TypeError ? 1 : 0) * 2 + (e instanceof RangeError ? 1 : 0);
+        \\}
+        \\const setA = new Set([1, 2, 3]);
+        \\const setB = new Set([3, 4, 5]);
+        \\const setSub = new Set([1, 2]);
+        \\const setDisj = new Set([8, 9]);
+        \\const setCopy = new Set(setA);
+        \\const initMap = new Map([["x", 11], ["y", 22]]);
+        \\const copyMap = new Map(initMap);
+        \\console.log("w8_err_set", errName, errMsg, errIsa, [...setA.union(setB)].join(","), [...setA.intersection(setB)].join(","), [...setA.difference(setB)].join(","), [...setA.symmetricDifference(setB)].join(","), setSub.isSubsetOf(setA) ? 1 : 0, setA.isSupersetOf(setSub) ? 1 : 0, setA.isDisjointFrom(setDisj) ? 1 : 0, setCopy.size, copyMap.get("x") + copyMap.get("y"));
+        \\
+        \\const richObj = { a: 10, b: 20, c: 30, inner: { u: 7, v: 8 } };
+        \\const { a: renA, inner: { u: inU, v: inV }, missing = 99, ...restRich } = richObj;
+        \\let swA = 100;
+        \\let swB = 200;
+        \\[swA, swB] = [swB, swA];
+        \\let oeOut = "";
+        \\for (const [ok, ov] of Object.entries({ tag: "hi", count: 5 })) oeOut += ok + ":" + ov + ";";
+        \\const fromEnt = Object.fromEntries([["p", 3], ["q", 4]]);
+        \\const rxParts = "a1b22c333d".split(/\d+/);
+        \\const limParts = "one,two,three,four".split(",", 2);
+        \\const fJson = JSON.parse("[1.5, -2.25, 4.0]");
+        \\let bitTest = (10 & ~6) + (10 | ~6) + (10 ^ ~6) + (((10 & 6) !== 0) ? 1 : 0) + (!(3 < 2) ? 10 : 0);
+        \\console.log("w8_dest_rx", renA, inU, inV, missing, restRich.b, restRich.c, swA, swB, oeOut, fromEnt.p + fromEnt.q, rxParts.join("-"), limParts.join("|"), fJson[0] + fJson[1] + fJson[2], Number.isSafeInteger(42) ? 1 : 0, Number.isSafeInteger(1.5) ? 1 : 0, bitTest, Number(" 12.5 "));
     ;
 
     const helper_path = dir ++ "/helper.ts";
