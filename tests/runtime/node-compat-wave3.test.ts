@@ -2,7 +2,9 @@ import { describe, expect, test } from 'bun:test';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import * as dc from 'node:diagnostics_channel';
 import * as events from 'node:events';
+import * as moduleApi from 'node:module';
 import * as net from 'node:net';
+import * as path from 'node:path';
 import * as sqlite from 'node:sqlite';
 
 describe('Node.js compatibility wave 3', () => {
@@ -173,5 +175,49 @@ describe('Node.js compatibility wave 3', () => {
 
     db.close();
     expect(db.isOpen).toBe(false);
+  });
+
+  test('node:module exposes SourceMap, findPackageJSON, compileCache, sourceMapsSupport, and stripTypeScriptTypes', () => {
+    expect(moduleApi.constants.compileCacheStatus.ENABLED).toBe(1);
+    expect(moduleApi.constants.compileCacheStatus.ALREADY_ENABLED).toBe(2);
+
+    const pkgPath = moduleApi.findPackageJSON('./tests/runtime/node-compat-wave3.test.ts', process.cwd());
+    expect(pkgPath).toBe(path.join(process.cwd(), 'package.json'));
+
+    const sm = new moduleApi.SourceMap({
+      version: 3,
+      file: 'out.js',
+      sources: ['in.ts'],
+      names: ['foo'],
+      mappings: 'AAAA,SAASA',
+    });
+    expect(sm.payload.file).toBe('out.js');
+    expect(sm.findEntry(0, 0)).toEqual({
+      generatedLine: 0,
+      generatedColumn: 0,
+      originalSource: 'in.ts',
+      originalLine: 0,
+      originalColumn: 0,
+      name: undefined,
+    });
+    expect(sm.findEntry(0, 9).name).toBe('foo');
+    expect(sm.findOrigin(1, 10)).toEqual({
+      name: 'foo',
+      fileName: 'in.ts',
+      lineNumber: 1,
+      columnNumber: 10,
+    });
+
+    moduleApi.setSourceMapsSupport(true, { nodeModules: true });
+    expect(moduleApi.getSourceMapsSupport().enabled).toBe(true);
+    expect(moduleApi.getSourceMapsSupport().nodeModules).toBe(true);
+    moduleApi.setSourceMapsSupport(false, { nodeModules: false });
+
+    expect(typeof moduleApi.syncBuiltinESMExports).toBe('function');
+    moduleApi.syncBuiltinESMExports();
+
+    const stripped = moduleApi.stripTypeScriptTypes('const x: number = 42;');
+    expect(stripped).toContain('42');
+    expect(stripped).not.toContain(': number');
   });
 });

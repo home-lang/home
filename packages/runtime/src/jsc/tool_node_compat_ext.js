@@ -10199,12 +10199,305 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       modMod.Module._initPaths = modMod._initPaths;
       modMod.Module.globalPaths = modMod.globalPaths;
     }
+
+    // Node 22+ module.constants.compileCacheStatus, compileCache, findPackageJSON, SourceMap, syncBuiltinESMExports, stripTypeScriptTypes
+    const compileCacheStatus = Object.freeze(Object.assign(Object.create(null), {
+      FAILED: 0,
+      ENABLED: 1,
+      ALREADY_ENABLED: 2,
+      DISABLED: 3,
+    }));
+    if (!modMod.constants) {
+      modMod.constants = Object.freeze({ compileCacheStatus });
+    } else if (!modMod.constants.compileCacheStatus) {
+      try { modMod.constants.compileCacheStatus = compileCacheStatus; } catch {
+        modMod.constants = Object.freeze(Object.assign({}, modMod.constants, { compileCacheStatus }));
+      }
+    }
+
+    let compileCacheDir = undefined;
+    if (typeof modMod.enableCompileCache !== 'function') {
+      modMod.enableCompileCache = function enableCompileCache(cacheDir) {
+        if (typeof cacheDir === 'object' && cacheDir !== null) cacheDir = cacheDir.directory;
+        if (compileCacheDir !== undefined) {
+          return { status: compileCacheStatus.ALREADY_ENABLED, directory: compileCacheDir };
+        }
+        const pathApi = builtins.path;
+        const osApi = builtins.os;
+        const dir = typeof cacheDir === 'string' && cacheDir.length > 0
+          ? (pathApi ? pathApi.resolve(cacheDir) : cacheDir)
+          : (osApi && pathApi ? pathApi.join(osApi.tmpdir(), 'home-compile-cache') : '/tmp/home-compile-cache');
+        compileCacheDir = dir;
+        return { status: compileCacheStatus.ENABLED, directory: compileCacheDir };
+      };
+    }
+    if (typeof modMod.getCompileCacheDir !== 'function') {
+      modMod.getCompileCacheDir = function getCompileCacheDir() { return compileCacheDir; };
+    }
+    if (typeof modMod.flushCompileCache !== 'function') {
+      modMod.flushCompileCache = function flushCompileCache() {};
+    }
+
+    if (typeof modMod.syncBuiltinESMExports !== 'function') {
+      modMod.syncBuiltinESMExports = function syncBuiltinESMExports() {
+        for (const name of standardBuiltins) {
+          const bare = builtins[name];
+          const prefixed = builtins['node:' + name];
+          if (bare && prefixed && bare !== prefixed && typeof bare === 'object' && typeof prefixed === 'object') {
+            for (const key of Object.keys(bare)) {
+              try { prefixed[key] = bare[key]; } catch {}
+            }
+          }
+        }
+      };
+    }
+
+    if (typeof modMod.findPackageJSON !== 'function') {
+      modMod.findPackageJSON = function findPackageJSON(specifier, base) {
+        if (typeof specifier !== 'string' && !(specifier instanceof URL)) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "specifier" argument must be of type string or an instance of URL.', TypeError);
+        }
+        const fsApi = builtins.fs;
+        const pathApi = builtins.path;
+        const urlApi = builtins.url;
+        if (!fsApi || !pathApi) return undefined;
+        const toFsPath = (v) => {
+          if (v instanceof URL) return urlApi && urlApi.fileURLToPath ? urlApi.fileURLToPath(v) : v.pathname;
+          if (typeof v === 'string' && v.startsWith('file://')) return urlApi && urlApi.fileURLToPath ? urlApi.fileURLToPath(v) : v.slice(7);
+          return String(v);
+        };
+        const basePath = base !== undefined ? toFsPath(base) : (globalThis.process && typeof globalThis.process.cwd === 'function' ? globalThis.process.cwd() : '/');
+        const baseDir = fsApi.existsSync(basePath) && fsApi.statSync(basePath).isDirectory() ? basePath : pathApi.dirname(basePath);
+        const specStr = specifier instanceof URL ? toFsPath(specifier) : specifier;
+        let startPath;
+        if (specStr.startsWith('file://')) {
+          startPath = toFsPath(specStr);
+        } else if (specStr.startsWith('.') || pathApi.isAbsolute(specStr)) {
+          startPath = pathApi.resolve(baseDir, specStr);
+        } else {
+          // Bare package specifier: search upward for node_modules/<specStr>/package.json
+          const parts = specStr.startsWith('@') ? specStr.split('/').slice(0, 2).join('/') : specStr.split('/')[0];
+          let dir = baseDir;
+          for (;;) {
+            const candidate = pathApi.join(dir, 'node_modules', parts, 'package.json');
+            if (fsApi.existsSync(candidate)) return candidate;
+            const parent = pathApi.dirname(dir);
+            if (parent === dir) return undefined;
+            dir = parent;
+          }
+        }
+        let dir = startPath;
+        if (fsApi.existsSync(dir)) {
+          try { if (!fsApi.statSync(dir).isDirectory()) dir = pathApi.dirname(dir); } catch { dir = pathApi.dirname(dir); }
+        } else {
+          dir = pathApi.dirname(dir);
+        }
+        for (;;) {
+          const candidate = pathApi.join(dir, 'package.json');
+          if (fsApi.existsSync(candidate)) return candidate;
+          const parent = pathApi.dirname(dir);
+          if (parent === dir) return undefined;
+          dir = parent;
+        }
+      };
+    }
+
+    if (typeof modMod.SourceMap !== 'function') {
+      const VLQ_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+      const VLQ_LOOKUP = new Int8Array(128).fill(-1);
+      for (let i = 0; i < VLQ_CHARS.length; i++) VLQ_LOOKUP[VLQ_CHARS.charCodeAt(i)] = i;
+
+      function decodeSourceMapMappings(payload) {
+        const entries = [];
+        const mappings = typeof payload.mappings === 'string' ? payload.mappings : '';
+        const sources = Array.isArray(payload.sources) ? payload.sources : [];
+        const names = Array.isArray(payload.names) ? payload.names : [];
+        let genLine = 0;
+        let genCol = 0;
+        let srcIdx = 0;
+        let origLine = 0;
+        let origCol = 0;
+        let nameIdx = 0;
+        let i = 0;
+        const len = mappings.length;
+        const readVLQ = () => {
+          let result = 0;
+          let shift = 0;
+          while (i < len) {
+            const code = mappings.charCodeAt(i++);
+            const digit = code < 128 ? VLQ_LOOKUP[code] : -1;
+            if (digit === -1) break;
+            result |= (digit & 31) << shift;
+            shift += 5;
+            if ((digit & 32) === 0) break;
+          }
+          const neg = (result & 1) === 1;
+          const val = result >>> 1;
+          return neg ? -val : val;
+        };
+        while (i < len) {
+          const ch = mappings.charCodeAt(i);
+          if (ch === 59) { // ';'
+            genLine++;
+            genCol = 0;
+            i++;
+            continue;
+          }
+          if (ch === 44) { // ','
+            i++;
+            continue;
+          }
+          genCol += readVLQ();
+          let originalSource;
+          let originalLine;
+          let originalColumn;
+          let name;
+          if (i < len && mappings.charCodeAt(i) !== 44 && mappings.charCodeAt(i) !== 59) {
+            srcIdx += readVLQ();
+            origLine += readVLQ();
+            origCol += readVLQ();
+            originalSource = sources[srcIdx];
+            originalLine = origLine;
+            originalColumn = origCol;
+            if (i < len && mappings.charCodeAt(i) !== 44 && mappings.charCodeAt(i) !== 59) {
+              nameIdx += readVLQ();
+              name = names[nameIdx];
+            }
+          }
+          entries.push({
+            generatedLine: genLine,
+            generatedColumn: genCol,
+            originalSource,
+            originalLine,
+            originalColumn,
+            name,
+          });
+        }
+        return entries;
+      }
+
+      const kSmPayload = Symbol('kSmPayload');
+      const kSmEntries = Symbol('kSmEntries');
+      const kSmLineLengths = Symbol('kSmLineLengths');
+      class SourceMap {
+        constructor(payload, options) {
+          if (!payload || typeof payload !== 'object') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "payload" argument must be of type object.', TypeError);
+          }
+          this[kSmPayload] = Object.assign({}, payload);
+          this[kSmEntries] = decodeSourceMapMappings(payload);
+          this[kSmLineLengths] = options && Array.isArray(options.lineLengths) ? options.lineLengths.slice() : undefined;
+        }
+        get payload() { return Object.assign({}, this[kSmPayload]); }
+        get lineLengths() { return this[kSmLineLengths]; }
+        findEntry(lineOffset, columnOffset) {
+          if (typeof lineOffset !== 'number' || typeof columnOffset !== 'number') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "lineOffset" and "columnOffset" arguments must be of type number.', TypeError);
+          }
+          const entries = this[kSmEntries];
+          let best = null;
+          for (let i = 0; i < entries.length; i++) {
+            const e = entries[i];
+            if (e.generatedLine > lineOffset) break;
+            if (e.generatedLine === lineOffset) {
+              if (e.generatedColumn <= columnOffset) best = e;
+              else break;
+            }
+          }
+          return best ? Object.assign({}, best) : {};
+        }
+        findOrigin(lineNumber, columnNumber) {
+          if (typeof lineNumber !== 'number' || typeof columnNumber !== 'number') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "lineNumber" and "columnNumber" arguments must be of type number.', TypeError);
+          }
+          const entry = this.findEntry(lineNumber - 1, columnNumber - 1);
+          if (!entry || entry.originalSource === undefined) return {};
+          return {
+            name: entry.name,
+            fileName: entry.originalSource,
+            lineNumber: entry.originalLine + 1,
+            columnNumber: entry.originalColumn + 1,
+          };
+        }
+      }
+      modMod.SourceMap = SourceMap;
+    }
+
+    const smSupport = { enabled: false, nodeModules: false, generatedCode: false };
+    if (typeof modMod.getSourceMapsSupport !== 'function') {
+      modMod.getSourceMapsSupport = function getSourceMapsSupport() {
+        return Object.assign(Object.create(null), smSupport);
+      };
+    }
+    if (typeof modMod.setSourceMapsSupport !== 'function') {
+      modMod.setSourceMapsSupport = function setSourceMapsSupport(enabled, options) {
+        if (typeof enabled !== 'boolean') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "enabled" argument must be of type boolean.', TypeError);
+        }
+        smSupport.enabled = enabled;
+        if (options && typeof options === 'object') {
+          if (typeof options.nodeModules === 'boolean') smSupport.nodeModules = options.nodeModules;
+          if (typeof options.generatedCode === 'boolean') smSupport.generatedCode = options.generatedCode;
+        }
+      };
+    }
+    if (typeof modMod.findSourceMap !== 'function') {
+      modMod.findSourceMap = function findSourceMap(filePath) {
+        if (typeof filePath !== 'string') return undefined;
+        const fsApi = builtins.fs;
+        const pathApi = builtins.path;
+        if (!fsApi || !pathApi) return undefined;
+        const clean = filePath.startsWith('file://') && builtins.url && builtins.url.fileURLToPath
+          ? builtins.url.fileURLToPath(filePath)
+          : filePath;
+        if (!fsApi.existsSync(clean)) return undefined;
+        try {
+          const src = fsApi.readFileSync(clean, 'utf8');
+          const m = /\/\/[#@]\s*sourceMappingURL=([^\s]+)\s*$/m.exec(src);
+          if (!m) return undefined;
+          const ref = m[1];
+          let payload;
+          if (ref.startsWith('data:')) {
+            const b64Idx = ref.indexOf('base64,');
+            if (b64Idx !== -1) payload = JSON.parse(Buffer.from(ref.slice(b64Idx + 7), 'base64').toString('utf8'));
+          } else {
+            const mapPath = pathApi.resolve(pathApi.dirname(clean), ref);
+            if (fsApi.existsSync(mapPath)) payload = JSON.parse(fsApi.readFileSync(mapPath, 'utf8'));
+          }
+          return payload ? new modMod.SourceMap(payload) : undefined;
+        } catch {
+          return undefined;
+        }
+      };
+    }
+    if (typeof modMod.stripTypeScriptTypes !== 'function') {
+      modMod.stripTypeScriptTypes = function stripTypeScriptTypes(code, options) {
+        if (typeof code !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "code" argument must be of type string.', TypeError);
+        }
+        const mode = options && options.mode !== undefined ? options.mode : 'strip';
+        if (mode !== 'strip' && mode !== 'transform') {
+          throw nodeErr('ERR_INVALID_ARG_VALUE', `The option "options.mode" must be 'strip' or 'transform'. Received '${mode}'`, TypeError);
+        }
+        if (globalThis.Bun && typeof globalThis.Bun.Transpiler === 'function') {
+          const transpiler = new globalThis.Bun.Transpiler({ loader: 'ts' });
+          return transpiler.transformSync(code);
+        }
+        return code;
+      };
+    }
+
+    const syncModProps = [
+      'builtinModules', 'isBuiltin', '_nodeModulePaths', '_initPaths', 'globalPaths',
+      'constants', 'enableCompileCache', 'getCompileCacheDir', 'flushCompileCache',
+      'syncBuiltinESMExports', 'findPackageJSON', 'SourceMap', 'findSourceMap',
+      'getSourceMapsSupport', 'setSourceMapsSupport', 'stripTypeScriptTypes',
+    ];
+    if (modMod.Module) {
+      for (const p of syncModProps) modMod.Module[p] = modMod[p];
+    }
     if (builtins['node:module'] && builtins['node:module'] !== modMod) {
-      builtins['node:module'].builtinModules = modMod.builtinModules;
-      builtins['node:module'].isBuiltin = modMod.isBuiltin;
-      builtins['node:module']._nodeModulePaths = modMod._nodeModulePaths;
-      builtins['node:module']._initPaths = modMod._initPaths;
-      builtins['node:module'].globalPaths = modMod.globalPaths;
+      for (const p of syncModProps) builtins['node:module'][p] = modMod[p];
     }
   }
 
