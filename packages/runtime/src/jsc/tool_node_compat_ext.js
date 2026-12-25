@@ -1330,8 +1330,47 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     function isPartialMatch(actual, expected, seen = new WeakSet()) {
       if (Object.is(actual, expected)) return true;
       if (typeof actual !== 'object' || actual === null || typeof expected !== 'object' || expected === null) return false;
+      if (expected instanceof Date) return actual instanceof Date && Object.is(actual.getTime(), expected.getTime());
+      if (expected instanceof RegExp) return actual instanceof RegExp && actual.source === expected.source && actual.flags === expected.flags;
+      if (ArrayBuffer.isView(expected)) {
+        if (!ArrayBuffer.isView(actual) || actual.constructor !== expected.constructor || actual.byteLength !== expected.byteLength) return false;
+        const a = new Uint8Array(actual.buffer, actual.byteOffset, actual.byteLength);
+        const b = new Uint8Array(expected.buffer, expected.byteOffset, expected.byteLength);
+        for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+        return true;
+      }
       if (seen.has(expected)) return true;
       seen.add(expected);
+      if (expected instanceof Set) {
+        if (!(actual instanceof Set)) return false;
+        for (const item of expected) {
+          let found = false;
+          for (const candidate of actual) {
+            if (isPartialMatch(candidate, item, seen)) { found = true; break; }
+          }
+          if (!found) return false;
+        }
+        return true;
+      }
+      if (expected instanceof Map) {
+        if (!(actual instanceof Map)) return false;
+        for (const [k, v] of expected) {
+          if (actual.has(k)) {
+            if (!isPartialMatch(actual.get(k), v, seen)) return false;
+          } else {
+            let found = false;
+            for (const [ak, av] of actual) {
+              if (isPartialMatch(ak, k, seen) && isPartialMatch(av, v, seen)) { found = true; break; }
+            }
+            if (!found) return false;
+          }
+        }
+        return true;
+      }
+      if (expected instanceof Error) {
+        if (!(actual instanceof Error)) return false;
+        if (actual.name !== expected.name || actual.message !== expected.message) return false;
+      }
       if (Array.isArray(expected)) {
         if (!Array.isArray(actual)) return false;
         let ai = 0;
@@ -1356,6 +1395,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
     };
     if (assertMod.strict) assertMod.strict.partialDeepStrictEqual = assertMod.partialDeepStrictEqual;
+    if (builtins.util && typeof builtins.util.isPartialDeepStrictEqual !== 'function') {
+      builtins.util.isPartialDeepStrictEqual = (actual, expected) => isPartialMatch(actual, expected);
+      if (builtins['node:util'] && builtins['node:util'] !== builtins.util) {
+        builtins['node:util'].isPartialDeepStrictEqual = builtins.util.isPartialDeepStrictEqual;
+      }
+    }
   }
 
   // ---- 8. Buffer strict Node error codes & fs URL/flush support ----

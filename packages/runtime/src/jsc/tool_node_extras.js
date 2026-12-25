@@ -297,6 +297,18 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     throw err;
   }
 
+  function validateErrorSpecArg(error) {
+    if (error === undefined || error === null) return;
+    if (typeof error === 'function' || error instanceof RegExp) return;
+    if (typeof error === 'object') {
+      if (!(error instanceof Error) && Object.keys(error).length === 0) {
+        argError('ERR_INVALID_ARG_VALUE', "The argument 'error' may not be an empty object");
+      }
+      return;
+    }
+    argError('ERR_INVALID_ARG_TYPE', 'The "error" argument must be of type function, object, or RegExp.');
+  }
+
   function matchesErrorSpec(actual, expected) {
     if (expected === undefined || expected === null) return true;
     if (expected instanceof RegExp) {
@@ -313,16 +325,26 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     }
     if (typeof expected === 'function') {
       if (expected.prototype !== undefined && actual instanceof expected) return true;
-      if (Error.isPrototypeOf(expected)) return false;
+      if (expected === Error || Error.isPrototypeOf(expected)) return false;
       return expected(actual) === true;
     }
     if (typeof expected === 'object') {
       if (actual === null || (typeof actual !== 'object' && typeof actual !== 'function')) return false;
-      for (const key of Object.keys(expected)) {
+      if (expected instanceof Error) {
+        if (!(actual instanceof expected.constructor) && actual.name !== expected.name) return false;
+        if (actual.name !== expected.name) return false;
+        if (actual.message !== expected.message) return false;
+      }
+      const keys = Object.keys(expected);
+      for (let i = 0; i < keys.length; i++) {
+        const key = keys[i];
         const expVal = expected[key];
+        if (!(key in actual) && actual[key] === undefined) return false;
         const actVal = actual[key];
         if (expVal instanceof RegExp) {
           if (typeof actVal !== 'string' || !expVal.test(actVal)) return false;
+        } else if (key === 'cause' && expVal !== null && typeof expVal === 'object' && actVal !== null && typeof actVal === 'object' && (actVal instanceof Error || expVal instanceof Error)) {
+          if (!matchesErrorSpec(actVal, expVal)) return false;
         } else if (!isDeepStrictEqual(actVal, expVal)) {
           return false;
         }
@@ -361,6 +383,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   assert.throws = function throws(fn, error, message) {
     if (typeof fn !== 'function') argError('ERR_INVALID_ARG_TYPE', 'The "fn" argument must be of type function');
     if (typeof error === 'string') { message = error; error = undefined; }
+    validateErrorSpecArg(error);
     let caught = false, thrown;
     try { fn(); } catch (e) { caught = true; thrown = e; }
     if (!caught) failAssert(undefined, error, 'throws', message || 'Missing expected exception');
@@ -372,6 +395,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   assert.doesNotThrow = function doesNotThrow(fn, error, message) {
     if (typeof fn !== 'function') argError('ERR_INVALID_ARG_TYPE', 'The "fn" argument must be of type function');
     if (typeof error === 'string') { message = error; error = undefined; }
+    if (error !== undefined && !(error instanceof RegExp) && typeof error !== 'function') {
+      argError('ERR_INVALID_ARG_TYPE', 'The "error" argument must be of type function or an instance of RegExp.');
+    }
     try { fn(); } catch (e) {
       if (error === undefined || matchesErrorSpec(e, error)) {
         failAssert(e, undefined, 'doesNotThrow', message || `Got unwanted exception: ${e && e.message ? e.message : String(e)}`);
@@ -381,9 +407,18 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   };
   assert.rejects = async function rejects(asyncFn, error, message) {
     if (typeof error === 'string') { message = error; error = undefined; }
-    let promise = typeof asyncFn === 'function' ? asyncFn() : asyncFn;
+    validateErrorSpecArg(error);
+    if (typeof asyncFn !== 'function' && (asyncFn === null || (typeof asyncFn !== 'object' && typeof asyncFn !== 'function') || typeof asyncFn.then !== 'function')) {
+      argError('ERR_INVALID_ARG_TYPE', 'The "asyncFn" argument must be of type function or an instance of Promise.');
+    }
     let caught = false, thrown;
-    try { await promise; } catch (e) { caught = true; thrown = e; }
+    try {
+      const promise = typeof asyncFn === 'function' ? asyncFn() : asyncFn;
+      if (promise === null || (typeof promise !== 'object' && typeof promise !== 'function') || typeof promise.then !== 'function') {
+        argError('ERR_INVALID_RETURN_VALUE', 'Expected instance of Promise to be returned from the "asyncFn" function.');
+      }
+      await promise;
+    } catch (e) { caught = true; thrown = e; }
     if (!caught) failAssert(undefined, error, 'rejects', message || 'Missing expected rejection');
     if (error !== undefined && !matchesErrorSpec(thrown, error)) {
       if (message instanceof Error) throw message;
@@ -392,8 +427,16 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   };
   assert.doesNotReject = async function doesNotReject(asyncFn, error, message) {
     if (typeof error === 'string') { message = error; error = undefined; }
-    let promise = typeof asyncFn === 'function' ? asyncFn() : asyncFn;
-    try { await promise; } catch (e) {
+    if (error !== undefined && !(error instanceof RegExp) && typeof error !== 'function') {
+      argError('ERR_INVALID_ARG_TYPE', 'The "error" argument must be of type function or an instance of RegExp.');
+    }
+    if (typeof asyncFn !== 'function' && (asyncFn === null || (typeof asyncFn !== 'object' && typeof asyncFn !== 'function') || typeof asyncFn.then !== 'function')) {
+      argError('ERR_INVALID_ARG_TYPE', 'The "asyncFn" argument must be of type function or an instance of Promise.');
+    }
+    try {
+      const promise = typeof asyncFn === 'function' ? asyncFn() : asyncFn;
+      await promise;
+    } catch (e) {
       if (error === undefined || matchesErrorSpec(e, error)) {
         failAssert(e, undefined, 'doesNotReject', message || `Got unwanted rejection: ${e && e.message ? e.message : String(e)}`);
       }

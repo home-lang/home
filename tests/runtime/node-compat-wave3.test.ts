@@ -467,4 +467,24 @@ describe('Node.js compatibility wave 3', () => {
     eld.enable();
     eld.disable();
   });
+
+  test('assert.throws/rejects Error-instance, nested cause, empty-object, and partialDeepStrictEqual parity', async () => {
+    // Error instance must match constructor, name, and message
+    assertMod.throws(() => { throw new TypeError('bad input'); }, new TypeError('bad input'));
+    expect(() => assertMod.throws(() => { throw new RangeError('bad input'); }, new TypeError('bad input'))).toThrow();
+    expect(() => assertMod.throws(() => { throw new TypeError('different'); }, new TypeError('bad input'))).toThrow();
+    // Empty validation object throws ERR_INVALID_ARG_VALUE
+    let emptyCode = '';
+    try { assertMod.throws(() => { throw new Error('x'); }, {}); } catch (e: any) { emptyCode = e.code; }
+    expect(emptyCode).toBe('ERR_INVALID_ARG_VALUE');
+    // Nested error cause matching
+    const rootErr = Object.assign(new Error('root'), { code: 'ERR_ROOT' });
+    assertMod.throws(() => { throw new Error('outer', { cause: rootErr }); }, { message: 'outer', cause: { code: 'ERR_ROOT' } });
+    await assertMod.rejects(async () => { throw new TypeError('async bad'); }, new TypeError('async bad'));
+    // partialDeepStrictEqual for Map, Set, Date, RegExp
+    assertMod.partialDeepStrictEqual(
+      { s: new Set([1, 2, 3]), m: new Map([['a', 1], ['b', 2]]), d: new Date(1000), r: /abc/i, extra: true },
+      { s: new Set([2]), m: new Map([['a', 1]]), d: new Date(1000), r: /abc/i },
+    );
+  });
 });
