@@ -79,6 +79,8 @@ pub const NullSafetyTracker = struct {
     checked_vars: std.StringHashMap(bool),
     /// Function signatures with nullability
     functions: std.StringHashMap(FunctionSignature),
+    /// Parameter slices allocated and owned by this tracker (e.g. builtins)
+    owned_param_slices: std.ArrayList([]Nullability),
     /// Errors found
     errors: std.ArrayList(NullSafetyError),
     /// Warnings
@@ -92,6 +94,7 @@ pub const NullSafetyTracker = struct {
             .var_nullability = std.StringHashMap(Nullability).init(allocator),
             .checked_vars = std.StringHashMap(bool).init(allocator),
             .functions = std.StringHashMap(FunctionSignature).init(allocator),
+            .owned_param_slices = std.ArrayList([]Nullability).empty,
             .errors = std.ArrayList(NullSafetyError).empty,
             .warnings = std.ArrayList(NullSafetyWarning).empty,
             .scope_depth = 0,
@@ -105,6 +108,10 @@ pub const NullSafetyTracker = struct {
         for (self.warnings.items) |warn| {
             self.allocator.free(warn.message);
         }
+        for (self.owned_param_slices.items) |slice| {
+            self.allocator.free(slice);
+        }
+        self.owned_param_slices.deinit(self.allocator);
         self.var_nullability.deinit();
         self.checked_vars.deinit();
         self.functions.deinit();
@@ -124,9 +131,14 @@ pub const NullSafetyTracker = struct {
         return self.errors.items;
     }
 
-    /// Set nullability for a variable
+    /// Set nullability for a variable. Any transition away from NonNull
+    /// invalidates prior null-check evidence so subsequent dereferences are
+    /// re-checked.
     pub fn setNullability(self: *NullSafetyTracker, var_name: []const u8, nullability: Nullability) !void {
         try self.var_nullability.put(var_name, nullability);
+        if (nullability != .NonNull) {
+            _ = self.checked_vars.remove(var_name);
+        }
     }
 
     /// Get nullability for a variable
@@ -434,7 +446,9 @@ pub const BuiltinNullableFunctions = struct {
         // String operations
         {
             const params = try allocator.alloc(Nullability, 1);
+            errdefer allocator.free(params);
             params[0] = .NonNull; // Requires non-null string
+            try tracker.owned_param_slices.append(allocator, params);
 
             try tracker.registerFunction(FunctionSignature.init(
                 "string_length",
@@ -447,7 +461,9 @@ pub const BuiltinNullableFunctions = struct {
         // Optional operations
         {
             const params = try allocator.alloc(Nullability, 1);
+            errdefer allocator.free(params);
             params[0] = .Nullable; // Accepts nullable value
+            try tracker.owned_param_slices.append(allocator, params);
 
             try tracker.registerFunction(FunctionSignature.init(
                 "is_null",
@@ -460,8 +476,10 @@ pub const BuiltinNullableFunctions = struct {
         // Safe unwrap
         {
             const params = try allocator.alloc(Nullability, 2);
+            errdefer allocator.free(params);
             params[0] = .Nullable; // Nullable value
             params[1] = .NonNull; // Non-null default
+            try tracker.owned_param_slices.append(allocator, params);
 
             try tracker.registerFunction(FunctionSignature.init(
                 "unwrap_or",
@@ -565,4 +583,28 @@ test "null-safe constructors" {
 
     const default_result = NullSafeConstructors.orDefault(i32, null, 100);
     try std.testing.expect(default_result == 100);
+}
+
+test "reassignment to null invalidates prior null check" {
+    var tracker = NullSafetyTracker.init(std.testing.allocator);
+    defer tracker.deinit();
+
+    const loc = ast.SourceLocation{ .line = 10, .column = 1 };
+    try tracker.setNullability("ptr", .Nullable);
+    try tracker.recordNullCheck("ptr");
+    try tracker.checkDereference("ptr", loc);
+    try std.testing.expect(!tracker.hasErrors());
+
+    // Reassign ptr to Null — prior null check must no longer suppress deref error.
+    try tracker.checkAssignment("ptr", .Nullable, .Null, loc);
+    try tracker.checkDereference("ptr", loc);
+    try std.testing.expect(tracker.hasErrors());
+}
+
+test "builtin nullable functions clean up without leaks" {
+    var tracker = NullSafetyTracker.init(std.testing.allocator);
+    defer tracker.deinit();
+
+    try BuiltinNullableFunctions.register(&tracker);
+    try std.testing.expect(tracker.functions.get("string_length") != null);
 }

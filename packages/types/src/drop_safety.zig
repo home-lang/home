@@ -317,23 +317,29 @@ pub const DropSafetyTracker = struct {
         }
     }
 
+    /// Remove the innermost pending drop entry for `var_name` so moving or
+    /// leaking a shadowed inner binding does not strip an outer binding's drop.
+    fn removeInnermostPendingDrop(self: *DropSafetyTracker, var_name: []const u8) void {
+        var scope_idx = self.scope_drops.items.len;
+        while (scope_idx > 0) {
+            scope_idx -= 1;
+            const current_scope = &self.scope_drops.items[scope_idx];
+            var i: usize = current_scope.items.len;
+            while (i > 0) {
+                i -= 1;
+                if (std.mem.eql(u8, current_scope.items[i], var_name)) {
+                    _ = current_scope.orderedRemove(i);
+                    return;
+                }
+            }
+        }
+    }
+
     /// Mark variable as moved (drop responsibility transferred)
     pub fn markMoved(self: *DropSafetyTracker, var_name: []const u8) !void {
         if (!self.var_states.contains(var_name)) return;
         try self.var_states.put(var_name, .Moved);
-
-        // The moved value may have been declared in an outer scope, so remove
-        // it from whichever scope owns its pending drop.
-        for (self.scope_drops.items) |*current_scope| {
-            var i: usize = 0;
-            while (i < current_scope.items.len) {
-                if (std.mem.eql(u8, current_scope.items[i], var_name)) {
-                    _ = current_scope.orderedRemove(i);
-                    break;
-                }
-                i += 1;
-            }
-        }
+        self.removeInnermostPendingDrop(var_name);
     }
 
     /// Mark variable as leaked (intentionally not dropped)
@@ -343,6 +349,7 @@ pub const DropSafetyTracker = struct {
         loc: ast.SourceLocation,
     ) !void {
         try self.var_states.put(var_name, .Leaked);
+        self.removeInnermostPendingDrop(var_name);
 
         try self.addWarning(.{
             .message = try std.fmt.allocPrint(
@@ -657,4 +664,39 @@ test "use after drop" {
     try tracker.checkAccessDuringDrop("s", loc);
 
     try std.testing.expect(tracker.hasErrors());
+}
+
+test "leaked variable does not trigger spurious double-drop on scope exit" {
+    var tracker = DropSafetyTracker.init(std.testing.allocator);
+    defer tracker.deinit();
+
+    const loc = ast.SourceLocation{ .line = 1, .column = 1 };
+    try tracker.enterScope();
+    try tracker.registerType("String", .Simple);
+    try tracker.registerVariable("leaked", "String");
+    try tracker.markLeaked("leaked", loc);
+    try tracker.exitScope(loc);
+
+    try std.testing.expect(!tracker.hasErrors());
+    try std.testing.expect(tracker.getDropOrder().len == 0);
+}
+
+test "moving shadowed inner variable preserves outer variable drop" {
+    var tracker = DropSafetyTracker.init(std.testing.allocator);
+    defer tracker.deinit();
+
+    const loc = ast.SourceLocation{ .line = 1, .column = 1 };
+    try tracker.registerType("String", .Simple);
+
+    try tracker.enterScope();
+    try tracker.registerVariable("x", "String");
+
+    try tracker.enterScope();
+    try tracker.registerVariable("x", "String");
+    try tracker.markMoved("x");
+    try tracker.exitScope(loc);
+
+    // Outer binding must still be pending in the outer scope.
+    try std.testing.expect(tracker.scope_drops.items.len == 1);
+    try std.testing.expect(tracker.scope_drops.items[0].items.len == 1);
 }

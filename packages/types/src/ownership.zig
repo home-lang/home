@@ -120,6 +120,10 @@ pub const OwnershipTracker = struct {
         while (it.next()) |entry| {
             const info = entry.value_ptr;
 
+            // A moved variable remains moved when inner scopes exit; only
+            // borrowed states transition back to Owned once their borrows end.
+            if (info.state == .Moved) continue;
+
             // Remove borrows from the current scope
             var i: usize = 0;
             while (i < info.borrows.items.len) {
@@ -351,3 +355,21 @@ pub const OwnershipTracker = struct {
         return self.errors.items.len > 0;
     }
 };
+
+test "exitScope preserves Moved state and rejects use-after-move" {
+    var tracker = OwnershipTracker.init(std.testing.allocator);
+    defer tracker.deinit();
+
+    const loc1 = ast.SourceLocation{ .line = 1, .column = 1 };
+    const loc2 = ast.SourceLocation{ .line = 2, .column = 1 };
+    const loc3 = ast.SourceLocation{ .line = 5, .column = 1 };
+
+    try tracker.define("s", Type.String, loc1);
+    try tracker.move("s", loc2);
+
+    tracker.enterScope();
+    tracker.exitScope();
+
+    try std.testing.expectError(error.UseAfterMove, tracker.checkUse("s", loc3));
+    try std.testing.expect(tracker.hasErrors());
+}
