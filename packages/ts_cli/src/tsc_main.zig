@@ -6838,6 +6838,9 @@ const CheckerResolverAdapter = struct {
             .alternate_result = r.alternate_result,
             .package_id = r.package_id,
             .project_reference_output = r.project_reference_output,
+            .blocked_by_exports_null = r.blocked_by_exports_null,
+            .package_json_map = r.package_json_map,
+            .package_imports_pattern = r.package_imports_pattern,
         };
     }
 
@@ -17139,6 +17142,21 @@ test "tsc_main: allowUnreachableCode and allowUnusedLabels from tsconfig are enf
     try expectProjectCodes(.{ .files = &files, .codes = &.{} });
     try expectProjectCodes(.{ .options = "\"allowUnreachableCode\":false", .files = &files, .codes = &.{7027} });
     try expectProjectCodes(.{ .options = "\"allowUnusedLabels\":false", .files = &files, .codes = &.{7028} });
+}
+
+test "tsc_main: package.json map facts reach the checker" {
+    const base = "\"module\":\"nodenext\",\"moduleResolution\":\"nodenext\"";
+    // Only a specifier that itself carries the extension through `*` is unsafe.
+    try expectProjectCodes(.{
+        .options = base ++ ",\"rewriteRelativeImportExtensions\":true",
+        .files = &.{
+            .{ "/proj/package.json", "{\"name\":\"pkg\",\"type\":\"module\",\"imports\":{\"#foo.ts\":\"./foo.ts\",\"#internal/*\":\"./internal/*\"}}" },
+            .{ "/proj/foo.ts", "export {};" },
+            .{ "/proj/internal/foo.ts", "export {};" },
+            .{ "/proj/index.ts", "import {} from '#foo.ts';\nimport {} from '#internal/foo.ts';" },
+        },
+        .codes = &.{2877},
+    });
 }
 
 test "tsc_main: a type-only import stays restricted through export default" {
