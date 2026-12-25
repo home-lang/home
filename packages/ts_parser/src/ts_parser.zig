@@ -3565,7 +3565,10 @@ pub const Parser = struct {
                 // upstream TS2457 ("Type alias name cannot be '...'.").
                 // Mirrors `reservedNamesInAliases.ts`.
                 const next = self.peekAt(1);
+                // Every other contextual keyword (`type asserts = 1`) is a
+                // legal alias name.
                 if ((next.kind == .identifier or
+                    next.kind.isContextualKeyword() or
                     (next.kind.isKeyword() and next.flags.has_escape) or
                     self.tokenAtLexemeIsReservedTypeAliasName(self.cursor + 1)) and
                     (!next.flags.preceded_by_newline or self.ambient_depth > 0))
@@ -9001,7 +9004,7 @@ pub const Parser = struct {
             const name_tok = if (peek_kind == .identifier or
                 (peek_kind.isKeyword() and self.peek().flags.has_escape))
                 try self.expectIdentifierLike()
-            else if (self.tokenLexemeIsReservedTypeAliasName())
+            else if (peek_kind.isContextualKeyword() or self.tokenLexemeIsReservedTypeAliasName())
                 self.advance()
             else
                 try self.expect(.identifier, "type alias name");
@@ -9009,6 +9012,8 @@ pub const Parser = struct {
                 try self.reportCodeAt(name_tok.span.start, name_tok.line, 1142, "Line break not permitted here.");
             }
             try self.reportTypeAliasOnlyInTsIfNeeded(name_tok);
+            try self.reportInvalidYieldName(name_tok, true);
+            try self.reportAwaitBindingIfReserved(name_tok);
             // TS2457 — `Type alias name cannot be '<reserved>'.` fires for
             // primitive-type keywords used as type alias names. Mirrors
             // `reservedNamesInAliases.ts` lines 2-7.
@@ -12378,8 +12383,12 @@ pub const Parser = struct {
     fn parseReturnTypeAnnotation(self: *Parser, params: []const NodeId) ParseError!NodeId {
         const start_cursor = self.cursor;
         const start_span_start = self.peek().span.start;
+        // `asserts is T` is a predicate over a parameter named `asserts`;
+        // upstream tries `<ident> is T` before `asserts <ident>`.
+        const names_asserts_param = self.peekAt(1).kind == .kw_is and
+            !self.peekAt(1).flags.preceded_by_newline;
         // `asserts <ident>` ...
-        if (self.peek().kind == .kw_asserts and
+        if (self.peek().kind == .kw_asserts and !names_asserts_param and
             (self.peekAt(1).kind == .identifier or self.peekAt(1).kind.isContextualKeyword() or self.peekAt(1).kind == .kw_this) and
             !self.peekAt(1).flags.preceded_by_newline)
         {
@@ -32267,6 +32276,22 @@ test "parser: contextual predicate parameter names retain targets and ordinary r
     try T.expect(s.hir.kindOf(hir_mod.fnDeclOf(&s.hir, declarations[2]).return_type) != .type_predicate_type);
 }
 
+test "parser: `asserts is T` is a predicate over a parameter named asserts" {
+    var s = try newTestSetup(
+        \\function k(asserts: any): asserts is string { return true; }
+        \\const g = (asserts: any): asserts is string => true;
+        \\type F = (asserts: any) => asserts is string;
+    );
+    defer destroyTestSetup(s);
+    const root = try s.parser.parseSourceFile();
+    try T.expectEqual(@as(usize, 0), s.parser.diagnostics.items.len);
+    const fn_p = hir_mod.fnDeclOf(&s.hir, hir_mod.blockStmts(&s.hir, root)[0]);
+    const pred = hir_mod.typePredicateOf(&s.hir, fn_p.return_type);
+    try T.expect(!pred.is_asserts);
+    try T.expectEqual(@as(u16, 0), pred.param_index);
+    try T.expect(pred.target_type != hir_mod.none_node_id);
+}
+
 test "parser: non-assertion `x is T` is still a type predicate (is_asserts=false)" {
     var s = try newTestSetup("function isStr(x: unknown): x is string { return true; }");
     defer destroyTestSetup(s);
@@ -37891,6 +37916,31 @@ test "parser: TS2207 stays clean for a plain export type" {
         _ = s.parser.parseSourceFile() catch {};
         try T.expectEqual(@as(u32, 0), countDiag(s, 2207));
     }
+}
+
+test "parser: contextual keywords are legal type alias names" {
+    var s = try newTestSetup(
+        \\type asserts = 1;
+        \\type is = 2;
+        \\type of<T> = T;
+        \\type type = 3;
+        \\export type from = asserts | is;
+        \\declare type get = 4;
+    );
+    defer destroyTestSetup(s);
+    const root = try s.parser.parseSourceFile();
+    try T.expectEqual(@as(usize, 0), s.parser.diagnostics.items.len);
+    const stmts = hir_mod.blockStmts(&s.hir, root);
+    try T.expectEqual(@as(usize, 6), stmts.len);
+    try T.expectEqual(hir_mod.NodeKind.type_alias_decl, s.hir.kindOf(stmts[0]));
+}
+
+test "parser: TS1262 fires for a type alias named await in a module" {
+    var s = try newTestSetup("export {};\ntype await = 1;");
+    defer destroyTestSetup(s);
+    _ = try s.parser.parseSourceFile();
+    try T.expectEqual(@as(usize, 1), s.parser.diagnostics.items.len);
+    try T.expectEqual(@as(u32, 1262), s.parser.diagnostics.items[0].code);
 }
 
 test "parser: intrinsic remains a legal type alias name" {
