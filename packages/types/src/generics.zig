@@ -45,6 +45,7 @@ pub const GenericHandler = struct {
         while (it.next()) |entry| {
             self.allocator.free(entry.key_ptr.*);
             self.allocator.free(entry.value_ptr.monomorphic_name);
+            self.allocator.free(entry.value_ptr.type_args);
         }
         self.monomorphizations.deinit();
 
@@ -117,7 +118,7 @@ pub const GenericHandler = struct {
         // Check built-in trait implementations for primitive types that the trait
         // system may not have registered explicitly.
         const builtin_satisfied = switch (typ) {
-            .Int, .I8, .I16, .I32, .I64, .U8, .U16, .U32, .U64 => blk: {
+            .Int, .I8, .I16, .I32, .I64, .I128, .U8, .U16, .U32, .U64, .U128 => blk: {
                 const int_traits = [_][]const u8{ "Copy", "Clone", "Eq", "Ord", "Debug", "Display", "Hash", "Default", "Comparable", "Hashable", "Numeric", "Add", "Sub", "Mul", "Div" };
                 for (int_traits) |t| {
                     if (std.mem.eql(u8, trait_name, t)) break :blk true;
@@ -161,22 +162,28 @@ pub const GenericHandler = struct {
         // Generate monomorphic name: func_T1_T2_...
         const mono_name = try self.generateMonomorphicName(generic_fn.name, type_args);
 
-        // Check if already monomorphized
+        // Check if already monomorphized (free temporary name on cache hit)
         if (self.monomorphizations.get(mono_name)) |existing| {
+            self.allocator.free(mono_name);
             return existing.monomorphic_name;
         }
+        errdefer self.allocator.free(mono_name);
 
         // Create monomorphized AST by cloning and substituting types
         const mono_fn = try self.createMonomorphizedFunction(generic_fn, type_args, mono_name);
+        const duped_args = try self.allocator.dupe(Type, type_args);
+        errdefer self.allocator.free(duped_args);
 
         const info = MonomorphizationInfo{
             .generic_name = generic_fn.name,
-            .type_args = try self.allocator.dupe(Type, type_args),
+            .type_args = duped_args,
             .monomorphic_name = mono_name,
             .concrete_item = .{ .Function = mono_fn },
         };
 
-        try self.monomorphizations.put(try self.allocator.dupe(u8, mono_name), info);
+        const key = try self.allocator.dupe(u8, mono_name);
+        errdefer self.allocator.free(key);
+        try self.monomorphizations.put(key, info);
 
         _ = loc;
         return mono_name;
@@ -202,18 +209,43 @@ pub const GenericHandler = struct {
     }
 
     fn appendTypeName(self: *GenericHandler, buf: *std.ArrayList(u8), typ: Type) !void {
-        _ = self;
         switch (typ) {
             .Int => try buf.appendSlice("int"),
+            .I8 => try buf.appendSlice("i8"),
+            .I16 => try buf.appendSlice("i16"),
             .I32 => try buf.appendSlice("i32"),
             .I64 => try buf.appendSlice("i64"),
+            .I128 => try buf.appendSlice("i128"),
+            .U8 => try buf.appendSlice("u8"),
+            .U16 => try buf.appendSlice("u16"),
+            .U32 => try buf.appendSlice("u32"),
+            .U64 => try buf.appendSlice("u64"),
+            .U128 => try buf.appendSlice("u128"),
             .Float => try buf.appendSlice("float"),
             .F32 => try buf.appendSlice("f32"),
             .F64 => try buf.appendSlice("f64"),
             .Bool => try buf.appendSlice("bool"),
             .String => try buf.appendSlice("string"),
+            .Void => try buf.appendSlice("void"),
+            .Never => try buf.appendSlice("never"),
             .Struct => |s| try buf.appendSlice(s.name),
             .Enum => |e| try buf.appendSlice(e.name),
+            .Array => |a| {
+                try buf.appendSlice("arr_");
+                try self.appendTypeName(buf, a.element_type.*);
+            },
+            .Optional => |o| {
+                try buf.appendSlice("opt_");
+                try self.appendTypeName(buf, o.*);
+            },
+            .Reference => |r| {
+                try buf.appendSlice("ref_");
+                try self.appendTypeName(buf, r.*);
+            },
+            .MutableReference => |r| {
+                try buf.appendSlice("mutref_");
+                try self.appendTypeName(buf, r.*);
+            },
             else => try buf.appendSlice("T"),
         }
     }
@@ -441,6 +473,7 @@ pub const GenericHandler = struct {
                 const err_type = try self.substituteType(res.err_type.*, type_params, type_args);
 
                 const ok_ptr = try self.allocator.create(Type);
+                errdefer self.allocator.destroy(ok_ptr);
                 ok_ptr.* = ok_type;
                 const err_ptr = try self.allocator.create(Type);
                 err_ptr.* = err_type;
@@ -448,6 +481,20 @@ pub const GenericHandler = struct {
                 break :blk Type{
                     .Result = .{ .ok_type = ok_ptr, .err_type = err_ptr },
                 };
+            },
+
+            .Reference => |r| blk: {
+                const inner = try self.substituteType(r.*, type_params, type_args);
+                const inner_ptr = try self.allocator.create(Type);
+                inner_ptr.* = inner;
+                break :blk Type{ .Reference = inner_ptr };
+            },
+
+            .MutableReference => |r| blk: {
+                const inner = try self.substituteType(r.*, type_params, type_args);
+                const inner_ptr = try self.allocator.create(Type);
+                inner_ptr.* = inner;
+                break :blk Type{ .MutableReference = inner_ptr };
             },
 
             else => typ,

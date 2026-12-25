@@ -28,7 +28,9 @@ pub fn Capability(comptime Resource: type, comptime Permissions: type) type {
         }
 
         pub fn hasPermission(self: *const Self, permission: Permissions) bool {
-            return !self.revoked and self.permissions.contains(permission);
+            return !self.revoked and
+                self.generation == self.resource.getGeneration() and
+                self.permissions.contains(permission);
         }
 
         pub fn checkValid(self: *const Self) !void {
@@ -326,10 +328,17 @@ pub const FileResource = struct {
     generation: u64,
     allocator: Basics.Allocator,
 
-    pub usingnamespace CapableResource(@This());
+    pub fn getGeneration(self: *const FileResource) u64 {
+        return self.generation;
+    }
+
+    pub fn incrementGeneration(self: *FileResource) void {
+        self.generation +%= 1;
+    }
 
     pub fn init(allocator: Basics.Allocator, path: []const u8) !*FileResource {
         const resource = try allocator.create(FileResource);
+        errdefer allocator.destroy(resource);
         resource.* = .{
             .path = try allocator.dupe(u8, path),
             .generation = 0,
@@ -349,7 +358,13 @@ pub const ProcessResource = struct {
     pid: u32,
     generation: u64,
 
-    pub usingnamespace CapableResource(@This());
+    pub fn getGeneration(self: *const ProcessResource) u64 {
+        return self.generation;
+    }
+
+    pub fn incrementGeneration(self: *ProcessResource) void {
+        self.generation +%= 1;
+    }
 
     pub fn init(pid: u32) ProcessResource {
         return .{
@@ -364,7 +379,13 @@ pub const MemoryResource = struct {
     size: usize,
     generation: u64,
 
-    pub usingnamespace CapableResource(@This());
+    pub fn getGeneration(self: *const MemoryResource) u64 {
+        return self.generation;
+    }
+
+    pub fn incrementGeneration(self: *MemoryResource) void {
+        self.generation +%= 1;
+    }
 
     pub fn init(base_addr: usize, size: usize) MemoryResource {
         return .{
@@ -379,7 +400,13 @@ pub const DeviceResource = struct {
     device_id: u32,
     generation: u64,
 
-    pub usingnamespace CapableResource(@This());
+    pub fn getGeneration(self: *const DeviceResource) u64 {
+        return self.generation;
+    }
+
+    pub fn incrementGeneration(self: *DeviceResource) void {
+        self.generation +%= 1;
+    }
 
     pub fn init(device_id: u32) DeviceResource {
         return .{
@@ -526,12 +553,14 @@ test "capability revocation" {
 }
 
 test "capability derivation" {
-    const allocator = Basics.testing.allocator;
-
     var proc = ProcessResource.init(1234);
     const full_cap = Capability(*ProcessResource, ProcessPermissions).init(&proc, ProcessPermissions.full());
 
     const read_only = try full_cap.derive(ProcessPermissions.readOnly());
     try Basics.testing.expect(read_only.hasPermission(ProcessPermissions.readOnly()));
     try Basics.testing.expect(!read_only.hasPermission(ProcessPermissions.full()));
+
+    // Incrementing resource generation must invalidate existing capabilities.
+    proc.incrementGeneration();
+    try Basics.testing.expect(!read_only.hasPermission(ProcessPermissions.readOnly()));
 }
