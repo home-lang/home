@@ -889,7 +889,12 @@ fn foldAndSimplify(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptS
                     }
                 },
                 .math_sqrt, .math_floor, .math_ceil, .math_trunc, .math_round, .math_sin, .math_cos, .math_tan, .math_exp, .math_log, .math_log2, .math_log10, .math_fround, .math_cbrt, .math_expm1, .math_log1p => {
-                    if (src.op == .const_f64) {
+                    if ((inst.op == .math_floor or inst.op == .math_ceil or inst.op == .math_trunc or inst.op == .math_round or inst.op == .math_fround) and src.op == inst.op) {
+                        // Idempotent rounding ops: `floor(floor(x)) === floor(x)` (IEEE-754 exact for all values including NaN/±0/±Inf)!
+                        try recordRemap(allocator, &remap, n, inst.id, inst.a);
+                        inst.dead = true;
+                        stats.algebraic_simplified += 1;
+                    } else if (src.op == .const_f64) {
                         inst.imm_f64 = switch (inst.op) {
                             .math_sqrt => @sqrt(src.imm_f64),
                             .math_floor => @floor(src.imm_f64),
@@ -1113,6 +1118,13 @@ fn foldAndSimplify(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptS
         }
 
         // 2. Algebraic identities (single constant or self-identity)
+        if (inst.a == inst.b and (inst.op == .math_min or inst.op == .math_max)) {
+            // `min(x, x) === x` and `max(x, x) === x` (exact for both i64 and IEEE-754 f64 including NaN/±0)!
+            try recordRemap(allocator, &remap, n, inst.id, inst.a);
+            inst.dead = true;
+            stats.algebraic_simplified += 1;
+            continue;
+        }
         if (inst.a == inst.b and lhs.ty != .f64_t) {
             switch (inst.op) {
                 .sub_i64, .bit_xor => {
@@ -1536,8 +1548,10 @@ fn simplifyCfg(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptStats
         }
     }
 
-    // 3. Linear block merging: if live block A ends with unconditional `br B` and B has exactly
-    // 1 predecessor (A) and is not bb0 or a catch pad, merge B into A!
+    // 2.5. Diamond Branch-to-`select` If-Conversion:
+    // If block A ends in `br_if(cond, T, E)` where T and E each have 1 pred, hold only pure constants +
+    // a single `store_local(slot, v)` to the SAME slot, and both jump to M, replace the diamond with
+    // branchless `select(cond, v_t, v_e)` + `store_local(slot, sel)` + `br M`!
     const pred_count = try allocator.alloc(u32, nb);
     defer allocator.free(pred_count);
     @memset(pred_count, 0);
@@ -1554,6 +1568,113 @@ fn simplifyCfg(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptStats
             if (ins.catch_block) |cb| pred_count[cb] += 1;
         }
     }
+
+    const ArmInfo = struct {
+        slot: ir.ValueId,
+        val: ir.ValueId,
+        merge_bb: ir.BlockId,
+        store_id: ir.ValueId,
+        br_id: ir.ValueId,
+    };
+    const inspectArm = struct {
+        fn run(func: *const ir.FunctionIr, bid: ir.BlockId) ?ArmInfo {
+            const blk = &func.blocks.items[bid];
+            if (blk.is_dead or blk.is_catch_pad) return null;
+            var store_id: ir.ValueId = ir.NONE_VAL;
+            var br_id: ir.ValueId = ir.NONE_VAL;
+            var const_cnt: usize = 0;
+            for (blk.insts.items) |iid| {
+                const ins = func.insts.items[iid];
+                if (ins.dead) continue;
+                switch (ins.op) {
+                    .const_i64, .const_f64, .const_bool => {
+                        const_cnt += 1;
+                        if (const_cnt > 2) return null;
+                    },
+                    .store_local => {
+                        if (store_id != ir.NONE_VAL or br_id != ir.NONE_VAL) return null;
+                        store_id = iid;
+                    },
+                    .br => {
+                        if (br_id != ir.NONE_VAL) return null;
+                        br_id = iid;
+                    },
+                    else => return null,
+                }
+            }
+            if (store_id == ir.NONE_VAL or br_id == ir.NONE_VAL) return null;
+            const st = func.insts.items[store_id];
+            const br = func.insts.items[br_id];
+            return .{ .slot = st.a, .val = st.b, .merge_bb = br.target_block, .store_id = store_id, .br_id = br_id };
+        }
+    }.run;
+
+    for (f.blocks.items, 0..) |*blk_a, aid| {
+        if (blk_a.is_dead) continue;
+        var last_live: ?ir.ValueId = null;
+        var scan_i = blk_a.insts.items.len;
+        while (scan_i > 0) {
+            scan_i -= 1;
+            const cid = blk_a.insts.items[scan_i];
+            if (!f.insts.items[cid].dead) {
+                last_live = cid;
+                break;
+            }
+        }
+        const term_id = last_live orelse continue;
+        const term = f.insts.items[term_id];
+        if (term.op != .br_if or term.a == ir.NONE_VAL) continue;
+        const t_bb = term.target_block;
+        const e_bb = term.else_block;
+        if (t_bb == e_bb or t_bb == 0 or e_bb == 0 or t_bb == aid or e_bb == aid) continue;
+        if (pred_count[t_bb] != 1 or pred_count[e_bb] != 1) continue;
+
+        const t_arm = inspectArm(f, t_bb) orelse continue;
+        const e_arm = inspectArm(f, e_bb) orelse continue;
+        if (t_arm.slot != e_arm.slot or t_arm.merge_bb != e_arm.merge_bb) continue;
+        const slot_ty = f.insts.items[t_arm.slot].ty;
+        if (slot_ty != .i64_t and slot_ty != .f64_t and slot_ty != .bool_t and slot_ty != .js_string_t) continue;
+        if (f.insts.items[t_arm.val].ty != slot_ty or f.insts.items[e_arm.val].ty != slot_ty) continue;
+
+        // Convert diamond to branchless `select`!
+        f.insts.items[term_id].dead = true;
+        // Hoist any pure constants from both arms to the top of block A (after params) so `cmp` stays adjacent to `select`!
+        var hoist_pos: usize = 0;
+        while (hoist_pos < blk_a.insts.items.len and f.insts.items[blk_a.insts.items[hoist_pos]].op == .param) : (hoist_pos += 1) {}
+        for ([_]ir.BlockId{ t_bb, e_bb }) |arm_bid| {
+            for (f.blocks.items[arm_bid].insts.items) |ciid| {
+                const ci = f.insts.items[ciid];
+                if (!ci.dead and (ci.op == .const_i64 or ci.op == .const_f64 or ci.op == .const_bool)) {
+                    try blk_a.insts.insert(f.allocator, hoist_pos, ciid);
+                    hoist_pos += 1;
+                }
+            }
+        }
+        const sel_id: ir.ValueId = @intCast(f.insts.items.len);
+        try f.insts.append(f.allocator, .{ .id = sel_id, .op = .select, .ty = slot_ty, .a = term.a, .b = t_arm.val, .c = e_arm.val });
+        try blk_a.insts.append(f.allocator, sel_id);
+        const st_id: ir.ValueId = @intCast(f.insts.items.len);
+        try f.insts.append(f.allocator, .{ .id = st_id, .op = .store_local, .ty = .void_t, .a = t_arm.slot, .b = sel_id });
+        try blk_a.insts.append(f.allocator, st_id);
+        const br_id: ir.ValueId = @intCast(f.insts.items.len);
+        try f.insts.append(f.allocator, .{ .id = br_id, .op = .br, .ty = .void_t, .target_block = t_arm.merge_bb });
+        try blk_a.insts.append(f.allocator, br_id);
+
+        f.insts.items[t_arm.store_id].dead = true;
+        f.insts.items[t_arm.br_id].dead = true;
+        f.insts.items[e_arm.store_id].dead = true;
+        f.insts.items[e_arm.br_id].dead = true;
+        f.blocks.items[t_bb].is_dead = true;
+        f.blocks.items[e_bb].is_dead = true;
+        pred_count[t_bb] = 0;
+        pred_count[e_bb] = 0;
+        if (pred_count[t_arm.merge_bb] > 0) pred_count[t_arm.merge_bb] -= 1;
+        stats.branches_folded += 1;
+        stats.blocks_pruned += 2;
+    }
+
+    // 3. Linear block merging: if live block A ends with unconditional `br B` and B has exactly
+    // 1 predecessor (A) and is not bb0 or a catch pad, merge B into A!
 
     for (f.blocks.items, 0..) |*blk_a, aid| {
         if (blk_a.is_dead) continue;
