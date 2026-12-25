@@ -1369,7 +1369,8 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
         std.mem.startsWith(u8, command, "--filter=") or
         std.mem.eql(u8, command, "--workspaces");
 
-    if (is_implicit_filter or std.mem.eql(u8, command, "run")) {
+    const is_reduced_profile = std.mem.eql(u8, command, "run-profile");
+    if (is_implicit_filter or std.mem.eql(u8, command, "run") or is_reduced_profile) {
         var raw_run_args: std.ArrayListUnmanaged([]const u8) = .empty;
         defer raw_run_args.deinit(allocator);
         if (is_implicit_filter) try raw_run_args.append(allocator, command);
@@ -1617,7 +1618,7 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             try argv.append(allocator, raw_run_args.items[arg_idx]);
         }
 
-        const code = try runSource(allocator, "Home.startModule(process.argv[1]);", entry_path, argv.items, false, true, conditions.items, false);
+        const code = try runSource(allocator, "Home.startModule(process.argv[1]);", entry_path, argv.items, false, true, conditions.items, !is_reduced_profile);
         if (code != 0) std.process.exit(code);
         return;
     }

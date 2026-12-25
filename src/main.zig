@@ -6597,7 +6597,7 @@ pub fn main(init: std.process.Init) !void {
             try tool_runner.runUnifiedCli(init);
             return;
         }
-        if (std.mem.eql(u8, command, "run") and args.len >= 3) {
+        if ((std.mem.eql(u8, command, "run") or std.mem.eql(u8, command, "run-profile")) and args.len >= 3) {
             var target_is_home = false;
             for (args[2..]) |a| {
                 if (isHomeSourceFile(a)) {

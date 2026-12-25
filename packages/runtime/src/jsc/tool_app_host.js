@@ -1422,14 +1422,26 @@
   // -------------------------------------------------------------------------
 
   function readFileZeroCopy(filePath) {
-    const st = fs.statSync(filePath);
+    let st;
+    try {
+      st = fs.statSync(filePath);
+    } catch (err) {
+      if (err && typeof err === 'object') {
+        err.syscall = err.code === 'EISDIR' ? 'read' : 'open';
+        if (!err.path) err.path = filePath;
+      }
+      throw err;
+    }
+    if (st && typeof st.isDirectory === 'function' && st.isDirectory()) {
+      throw makeErrnoError('EISDIR', 'read', filePath);
+    }
     const size = Number(st.size) || 0;
     const buf = BufferCtor.allocUnsafe(size);
     if (size === 0) return buf;
     let off = 0;
     while (off < size) {
       const n = fsReadInto(filePath, off, buf, off, size - off);
-      if (typeof n === 'string') throw makeErrnoError(n, 'open', filePath);
+      if (typeof n === 'string') throw makeErrnoError(n, n === 'EISDIR' ? 'read' : 'open', filePath);
       if (n < 0) throw makeErrnoError('EIO', 'read', filePath);
       if (n === 0) break;
       off += n;
@@ -3529,27 +3541,35 @@
         configurable: true,
       },
     });
+    function getBunFileState(file) {
+      const s = bunFileState.get(file);
+      if (!s) throw new TypeError('Invalid BunFile receiver');
+      return s;
+    }
+    function readBunFileText(file) {
+      const s = decodeUtf8(readFileZeroCopy(getBunFileState(file).path));
+      return s.charCodeAt(0) === 0xfeff ? s.slice(1) : s;
+    }
     BunFile.prototype.exists = async function exists() {
-      const s = bunFileState.get(this);
-      if (!s) return false;
+      const s = getBunFileState(this);
       try { return fs.statSync(s.path).isFile(); } catch { return false; }
     };
     BunFile.prototype.bytes = async function bytes() {
-      return readFileZeroCopy(bunFileState.get(this).path);
+      const b = readFileZeroCopy(getBunFileState(this).path);
+      return new Uint8Array(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength));
     };
     BunFile.prototype.arrayBuffer = async function arrayBuffer() {
-      const b = readFileZeroCopy(bunFileState.get(this).path);
+      const b = readFileZeroCopy(getBunFileState(this).path);
       return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
     };
     BunFile.prototype.text = async function text() {
-      const s = decodeUtf8(readFileZeroCopy(bunFileState.get(this).path));
-      return s.charCodeAt(0) === 0xfeff ? s.slice(1) : s;
+      return readBunFileText(this);
     };
     BunFile.prototype.json = async function json() {
-      return JSON.parse(await this.text());
+      return JSON.parse(readBunFileText(this));
     };
     BunFile.prototype.stream = function stream() {
-      return makeFileBackingStream(bunFileState.get(this).path, false);
+      return makeFileBackingStream(getBunFileState(this).path, false);
     };
     bunApi.file = function bunFile(targetPath) {
       const p = normalizeBunFilePath(targetPath);
