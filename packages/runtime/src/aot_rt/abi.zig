@@ -163,6 +163,22 @@ pub export fn __home_rt_get_prop_ic(
     return obj.getProperty(key).bits();
 }
 
+fn jsFloatToI32(n: f64) i32 {
+    if (!std.math.isFinite(n) or n == 0.0) return 0;
+    const trunc = @trunc(n);
+    const mod_val = @rem(trunc, 4294967296.0);
+    var iv: i64 = @intFromFloat(mod_val);
+    if (iv >= 2147483648) iv -= 4294967296 else if (iv < -2147483648) iv += 4294967296;
+    return @intCast(iv);
+}
+
+fn jsFloatToI64(n: f64) i64 {
+    if (!std.math.isFinite(n) or n == 0.0) return 0;
+    if (n >= 9223372036854774784.0) return std.math.maxInt(i64);
+    if (n <= -9223372036854775808.0) return std.math.minInt(i64);
+    return @intFromFloat(@trunc(n));
+}
+
 pub export fn __home_rt_set_prop_ic(
     rt: *AotRuntime,
     obj_bits: u64,
@@ -182,8 +198,8 @@ pub export fn __home_rt_set_prop_ic(
             const val = Value.fromBits(val_bits);
             const raw: u64 = switch (slot.kind) {
                 .nanbox, .aot_obj => val_bits,
-                .i32_val => @as(u32, @bitCast(@as(i32, @intFromFloat(val.toNumber())))),
-                .i64_val => @bitCast(@as(i64, @intFromFloat(val.toNumber()))),
+                .i32_val => @as(u32, @bitCast(jsFloatToI32(val.toNumber()))),
+                .i64_val => @bitCast(jsFloatToI64(val.toNumber())),
                 .f64_val => @bitCast(val.toNumber()),
                 .bool_val => @intFromBool(val.toBoolean()),
             };
@@ -207,8 +223,8 @@ pub export fn __home_rt_set_prop_ic(
         }
         const raw: u64 = switch (f.kind) {
             .nanbox, .aot_obj => val_bits,
-            .i32_val => @as(u32, @bitCast(@as(i32, @intFromFloat(val.toNumber())))),
-            .i64_val => @bitCast(@as(i64, @intFromFloat(val.toNumber()))),
+            .i32_val => @as(u32, @bitCast(jsFloatToI32(val.toNumber()))),
+            .i64_val => @bitCast(jsFloatToI64(val.toNumber())),
             .f64_val => @bitCast(val.toNumber()),
             .bool_val => @intFromBool(val.toBoolean()),
         };
@@ -245,8 +261,23 @@ pub export fn __home_rt_array_push(rt: *AotRuntime, arr_bits: u64, val_bits: u64
         const new_buf = rt.allocator.alloc(Value, new_cap) catch return Value.fromI64(arr.len).bits();
         if (arr.data) |old| {
             @memcpy(new_buf[0..arr.len], old[0..arr.len]);
+            // Replace the old backing slice entry in aux_value_allocs and free it immediately
+            // so repeated array growth never leaks O(N) dead backing buffers.
+            var replaced = false;
+            for (rt.heap.aux_value_allocs.items) |*slot| {
+                if (slot.ptr == old) {
+                    rt.allocator.free(slot.*);
+                    slot.* = new_buf;
+                    replaced = true;
+                    break;
+                }
+            }
+            if (!replaced) {
+                rt.heap.aux_value_allocs.append(rt.allocator, new_buf) catch {};
+            }
+        } else {
+            rt.heap.aux_value_allocs.append(rt.allocator, new_buf) catch {};
         }
-        rt.heap.aux_value_allocs.append(rt.allocator, new_buf) catch {};
         arr.data = new_buf.ptr;
         arr.cap = new_cap;
     }
@@ -535,14 +566,13 @@ const BumpNursery = struct {
     end: usize = 0,
     slabs: ?*Slab = null,
 
-    fn alloc(self: *BumpNursery, bytes: usize) ?[*]align(8) u8 {
+    fn allocUninit(self: *BumpNursery, bytes: usize) ?[*]align(8) u8 {
         const aligned = std.mem.alignForward(usize, @max(bytes, 8), 8);
         if (self.cur) |p| {
             const addr = @intFromPtr(p);
             if (addr + aligned <= self.end) {
                 const next_addr = addr + aligned;
                 self.cur = @ptrFromInt(next_addr);
-                @memset(p[0..aligned], 0);
                 return p;
             }
         }
@@ -556,14 +586,37 @@ const BumpNursery = struct {
         self.slabs = node;
         self.cur = @ptrFromInt(@intFromPtr(raw.ptr) + aligned);
         self.end = @intFromPtr(raw.ptr) + raw.len;
-        @memset(raw[0..aligned], 0);
         return raw.ptr;
+    }
+
+    fn alloc(self: *BumpNursery, bytes: usize) ?[*]align(8) u8 {
+        const aligned = std.mem.alignForward(usize, @max(bytes, 8), 8);
+        const p = self.allocUninit(aligned) orelse return null;
+        @memset(p[0..aligned], 0);
+        return p;
     }
 };
 
 threadlocal var g_nursery: BumpNursery = .{};
 threadlocal var g_simple_exc_active: bool = false;
 threadlocal var g_simple_exc_bits: u64 = Value.undefinedVal().bits();
+
+fn formatF64Into(buf: []u8, v: f64, newline: bool) ?[]const u8 {
+    if (std.math.isNan(v)) return if (newline) "NaN\n" else "NaN";
+    if (std.math.isPositiveInf(v)) return if (newline) "Infinity\n" else "Infinity";
+    if (std.math.isNegativeInf(v)) return if (newline) "-Infinity\n" else "-Infinity";
+    if (@floor(v) == v and @abs(v) < 9007199254740992.0) {
+        const iv: i64 = @intFromFloat(v);
+        return if (newline)
+            std.fmt.bufPrint(buf, "{d}\n", .{iv}) catch null
+        else
+            std.fmt.bufPrint(buf, "{d}", .{iv}) catch null;
+    }
+    return if (newline)
+        std.fmt.bufPrint(buf, "{d}\n", .{v}) catch null
+    else
+        std.fmt.bufPrint(buf, "{d}", .{v}) catch null;
+}
 
 /// Direct runtime-free stdout print helpers for unboxed AOT-compiled `console.log`.
 pub export fn __home_rt_console_log_i64(n: i64) callconv(.c) void {
@@ -574,17 +627,79 @@ pub export fn __home_rt_console_log_i64(n: i64) callconv(.c) void {
 
 pub export fn __home_rt_console_log_f64(v: f64) callconv(.c) void {
     var buf: [64]u8 = undefined;
-    const txt = if (std.math.isNan(v))
-        "NaN\n"
-    else if (std.math.isPositiveInf(v))
-        "Infinity\n"
-    else if (std.math.isNegativeInf(v))
-        "-Infinity\n"
-    else if (@floor(v) == v and @abs(v) < 9007199254740992.0)
-        std.fmt.bufPrint(&buf, "{d}\n", .{@as(i64, @intFromFloat(v))}) catch return
-    else
-        std.fmt.bufPrint(&buf, "{d}\n", .{v}) catch return;
+    const txt = formatF64Into(&buf, v, true) orelse return;
     _ = std.c.write(1, txt.ptr, txt.len);
+}
+
+pub export fn __home_rt_console_write_i64(n: i64) callconv(.c) void {
+    var buf: [32]u8 = undefined;
+    const txt = std.fmt.bufPrint(&buf, "{d}", .{n}) catch return;
+    _ = std.c.write(1, txt.ptr, txt.len);
+}
+
+pub export fn __home_rt_console_write_f64(v: f64) callconv(.c) void {
+    var buf: [64]u8 = undefined;
+    const txt = formatF64Into(&buf, v, false) orelse return;
+    _ = std.c.write(1, txt.ptr, txt.len);
+}
+
+pub export fn __home_rt_console_write_str(s: ?*const SimpleStr) callconv(.c) void {
+    const str = s orelse {
+        const u = "undefined";
+        _ = std.c.write(1, u.ptr, u.len);
+        return;
+    };
+    const bytes = str.slice();
+    if (bytes.len > 0) _ = std.c.write(1, bytes.ptr, bytes.len);
+}
+
+pub export fn __home_rt_console_write_val(val_bits: u64) callconv(.c) void {
+    const v = Value.fromBits(val_bits);
+    if (v.isNumber()) {
+        __home_rt_console_write_f64(v.asNumber());
+        return;
+    }
+    switch (v.tag() orelse .undefined) {
+        .undefined => {
+            const s = "undefined";
+            _ = std.c.write(1, s.ptr, s.len);
+            return;
+        },
+        .null => {
+            const s = "null";
+            _ = std.c.write(1, s.ptr, s.len);
+            return;
+        },
+        .boolean => {
+            const s = if (v.asBool()) "true" else "false";
+            _ = std.c.write(1, s.ptr, s.len);
+            return;
+        },
+        .closure => {
+            const s = "[Function]";
+            _ = std.c.write(1, s.ptr, s.len);
+            return;
+        },
+        .string => {
+            const sc = v.asPtr(StrCell);
+            if (sc.len > 0) _ = std.c.write(1, sc.ptr, sc.len);
+            return;
+        },
+        else => {},
+    }
+    const txt = formatValueAlloc(std.heap.c_allocator, v) catch return;
+    defer std.heap.c_allocator.free(txt);
+    if (txt.len > 0) _ = std.c.write(1, txt.ptr, txt.len);
+}
+
+pub export fn __home_rt_console_write_space() callconv(.c) void {
+    const sp = " ";
+    _ = std.c.write(1, sp.ptr, 1);
+}
+
+pub export fn __home_rt_console_write_nl() callconv(.c) void {
+    const nl = "\n";
+    _ = std.c.write(1, nl.ptr, 1);
 }
 
 pub export fn __home_rt_console_log_str(s: ?*const SimpleStr) callconv(.c) void {
@@ -666,7 +781,7 @@ pub export fn __home_rt_obj_alloc_simple(slot_count: u32) callconv(.c) ?*anyopaq
 
 /// Zero-copy string wrapper pointing into `.rodata` or bump-allocated byte slice.
 pub export fn __home_rt_str_from_lit(ptr: [*]const u8, len: u64) callconv(.c) ?*SimpleStr {
-    const mem = g_nursery.alloc(@sizeOf(SimpleStr)) orelse return null;
+    const mem = g_nursery.allocUninit(@sizeOf(SimpleStr)) orelse return null;
     const s: *SimpleStr = @ptrCast(mem);
     s.* = .{ .ptr = ptr, .len = len };
     return s;
@@ -677,12 +792,45 @@ pub export fn __home_rt_str_len(s: ?*const SimpleStr) callconv(.c) i64 {
     return @intCast(str.len);
 }
 
-/// Single-allocation fused SimpleStr concatenation (header + bytes in one bump alloc!).
+/// Fast content equality for AOT `SimpleStr` values (pointer eq -> len eq -> memcmp).
+pub export fn __home_rt_str_eq(a: ?*const SimpleStr, b: ?*const SimpleStr) callconv(.c) i64 {
+    if (a == b) return 1;
+    const sa = (a orelse return 0).slice();
+    const sb = (b orelse return 0).slice();
+    return if (std.mem.eql(u8, sa, sb)) 1 else 0;
+}
+
+pub export fn __home_rt_str_char_code_at(s: ?*const SimpleStr, idx: i64) callconv(.c) i64 {
+    const str = s orelse return -1;
+    if (idx < 0 or @as(u64, @intCast(idx)) >= str.len) return -1;
+    return str.ptr[@intCast(idx)];
+}
+
+pub export fn __home_rt_str_index_of(hay_opt: ?*const SimpleStr, needle_opt: ?*const SimpleStr) callconv(.c) i64 {
+    const hay = (hay_opt orelse return -1).slice();
+    const needle = (needle_opt orelse return -1).slice();
+    if (std.mem.indexOf(u8, hay, needle)) |pos| return @intCast(pos);
+    return -1;
+}
+
+pub export fn __home_rt_str_slice(s_opt: ?*const SimpleStr, start_raw: i64, end_raw: i64) callconv(.c) ?*SimpleStr {
+    const src = (s_opt orelse return __home_rt_str_from_lit("", 0)).slice();
+    const len_i: i64 = @intCast(src.len);
+    const s_clamped: usize = @intCast(std.math.clamp(if (start_raw < 0) len_i + start_raw else start_raw, 0, len_i));
+    const e_clamped: usize = @intCast(std.math.clamp(if (end_raw < 0) len_i + end_raw else end_raw, 0, len_i));
+    if (e_clamped <= s_clamped) return __home_rt_str_from_lit("", 0);
+    // Zero-copy slice into the immutable backing bytes!
+    return __home_rt_str_from_lit(src.ptr + s_clamped, e_clamped - s_clamped);
+}
+
+/// Single-allocation fused SimpleStr concatenation (header + bytes in one bump alloc, zero redundant memset!).
 pub export fn __home_rt_str_concat_simple(a: ?*const SimpleStr, b: ?*const SimpleStr) callconv(.c) ?*SimpleStr {
     const sa = if (a) |p| p.slice() else "undefined";
     const sb = if (b) |p| p.slice() else "undefined";
+    if (sa.len == 0 and b != null) return @constCast(b.?);
+    if (sb.len == 0 and a != null) return @constCast(a.?);
     const total_len = sa.len + sb.len;
-    const mem = g_nursery.alloc(@sizeOf(SimpleStr) + total_len) orelse return null;
+    const mem = g_nursery.allocUninit(@sizeOf(SimpleStr) + total_len) orelse return null;
     const out: *SimpleStr = @ptrCast(mem);
     const dst: [*]u8 = @as([*]u8, @ptrCast(mem)) + @sizeOf(SimpleStr);
     @memcpy(dst[0..sa.len], sa);
@@ -694,7 +842,7 @@ pub export fn __home_rt_str_concat_simple(a: ?*const SimpleStr, b: ?*const Simpl
 pub export fn __home_rt_i64_to_str(n: i64) callconv(.c) ?*SimpleStr {
     var buf: [32]u8 = undefined;
     const txt = std.fmt.bufPrint(&buf, "{d}", .{n}) catch return null;
-    const mem = g_nursery.alloc(@sizeOf(SimpleStr) + txt.len) orelse return null;
+    const mem = g_nursery.allocUninit(@sizeOf(SimpleStr) + txt.len) orelse return null;
     const out: *SimpleStr = @ptrCast(mem);
     const dst: [*]u8 = @as([*]u8, @ptrCast(mem)) + @sizeOf(SimpleStr);
     @memcpy(dst[0..txt.len], txt);
@@ -704,17 +852,8 @@ pub export fn __home_rt_i64_to_str(n: i64) callconv(.c) ?*SimpleStr {
 
 pub export fn __home_rt_f64_to_str(v: f64) callconv(.c) ?*SimpleStr {
     var buf: [64]u8 = undefined;
-    const txt = if (std.math.isNan(v))
-        "NaN"
-    else if (std.math.isPositiveInf(v))
-        "Infinity"
-    else if (std.math.isNegativeInf(v))
-        "-Infinity"
-    else if (@floor(v) == v and @abs(v) < 9007199254740992.0)
-        std.fmt.bufPrint(&buf, "{d}", .{@as(i64, @intFromFloat(v))}) catch return null
-    else
-        std.fmt.bufPrint(&buf, "{d}", .{v}) catch return null;
-    const mem = g_nursery.alloc(@sizeOf(SimpleStr) + txt.len) orelse return null;
+    const txt = formatF64Into(&buf, v, false) orelse return null;
+    const mem = g_nursery.allocUninit(@sizeOf(SimpleStr) + txt.len) orelse return null;
     const out: *SimpleStr = @ptrCast(mem);
     const dst: [*]u8 = @as([*]u8, @ptrCast(mem)) + @sizeOf(SimpleStr);
     @memcpy(dst[0..txt.len], txt);
@@ -744,12 +883,27 @@ pub export fn __home_rt_typeof_simple(kind: u64) callconv(.c) *const SimpleStr {
 /// Unboxed packed 64-bit array (`i64` / `f64`) runtime helpers.
 pub export fn __home_rt_packed_arr_new(initial_cap: u64) callconv(.c) ?*PackedArray {
     const cap = @max(initial_cap, 8);
-    const hdr_mem = g_nursery.alloc(@sizeOf(PackedArray)) orelse return null;
+    const hdr_mem = g_nursery.allocUninit(@sizeOf(PackedArray)) orelse return null;
     const arr: *PackedArray = @ptrCast(hdr_mem);
     // Use calloc so large allocations receive OS demand-paged zero pages without eager memset faults.
     const raw = std.c.calloc(@intCast(cap), @sizeOf(u64)) orelse return null;
     arr.* = .{ .data = @ptrCast(@alignCast(raw)), .len = 0, .cap = cap };
     return arr;
+}
+
+/// Allocate a zero-initialized packed array with explicit initial `len` (for `new Array(n)`).
+pub export fn __home_rt_packed_arr_new_sized(initial_len: i64) callconv(.c) ?*PackedArray {
+    const len_u: u64 = if (initial_len > 0) @intCast(initial_len) else 0;
+    const arr = __home_rt_packed_arr_new(@max(len_u, 8)) orelse return null;
+    arr.len = len_u;
+    return arr;
+}
+
+pub export fn __home_rt_packed_arr_pop(arr_opt: ?*PackedArray) callconv(.c) u64 {
+    const arr = arr_opt orelse return 0;
+    if (arr.len == 0) return 0;
+    arr.len -= 1;
+    return arr.data.?[@intCast(arr.len)];
 }
 
 pub export fn __home_rt_packed_arr_push(arr_opt: ?*PackedArray, bits: u64) callconv(.c) u64 {
@@ -789,6 +943,10 @@ pub export fn __home_rt_packed_arr_set(arr_opt: ?*PackedArray, idx: i64, bits: u
         arr.data = new_ptr;
         arr.cap = new_cap;
     }
+    // Zero any uninitialized gap between old `arr.len` and `uidx` (e.g. after realloc growth or pop).
+    if (uidx > arr.len) {
+        @memset(arr.data.?[@intCast(arr.len)..@intCast(uidx)], 0);
+    }
     arr.data.?[@intCast(uidx)] = bits;
     if (uidx + 1 > arr.len) arr.len = uidx + 1;
     return bits;
@@ -797,6 +955,48 @@ pub export fn __home_rt_packed_arr_set(arr_opt: ?*PackedArray, idx: i64, bits: u
 pub export fn __home_rt_packed_arr_len(arr_opt: ?*const PackedArray) callconv(.c) i64 {
     const arr = arr_opt orelse return 0;
     return @intCast(arr.len);
+}
+
+/// Thin libm / ECMAScript math wrappers (dead-stripped by linker when unused!).
+pub export fn __home_rt_math_pow(base: f64, exp: f64) callconv(.c) f64 {
+    return std.math.pow(f64, base, exp);
+}
+
+pub export fn __home_rt_math_sin(x: f64) callconv(.c) f64 {
+    return @sin(x);
+}
+
+pub export fn __home_rt_math_cos(x: f64) callconv(.c) f64 {
+    return @cos(x);
+}
+
+pub export fn __home_rt_math_tan(x: f64) callconv(.c) f64 {
+    return @tan(x);
+}
+
+pub export fn __home_rt_math_exp(x: f64) callconv(.c) f64 {
+    return @exp(x);
+}
+
+pub export fn __home_rt_math_log(x: f64) callconv(.c) f64 {
+    return @log(x);
+}
+
+pub export fn __home_rt_math_log2(x: f64) callconv(.c) f64 {
+    return @log2(x);
+}
+
+pub export fn __home_rt_math_log10(x: f64) callconv(.c) f64 {
+    return @log10(x);
+}
+
+/// ECMAScript `Math.round(x)`: ties round toward +Infinity (`floor(x + 0.5)` for non-edge floats).
+pub export fn __home_rt_math_round(x: f64) callconv(.c) f64 {
+    if (!std.math.isFinite(x) or x == 0.0) return x;
+    if (x >= -0.5 and x < 0.0) return -0.0;
+    if (x == 0.49999999999999994) return 0.0; // largest f64 < 0.5 avoids +0.5 rounding up to 1.0
+    if (@abs(x) >= 4503599627370496.0) return x; // already exact integer (2^52)
+    return @floor(x + 0.5);
 }
 
 /// Runtime-free thread-local exceptions, closures, and mutable capture cells.
@@ -817,14 +1017,14 @@ pub export fn __home_rt_take_exc_simple() callconv(.c) u64 {
 }
 
 pub export fn __home_rt_cell_new_simple(init_bits: u64) callconv(.c) ?*u64 {
-    const mem = g_nursery.alloc(@sizeOf(u64)) orelse return null;
+    const mem = g_nursery.allocUninit(@sizeOf(u64)) orelse return null;
     const cell: *u64 = @ptrCast(mem);
     cell.* = init_bits;
     return cell;
 }
 
 pub export fn __home_rt_closure_new_simple(fn_ptr: *const anyopaque, env_ptr: ?*const anyopaque) callconv(.c) ?*SimpleClosure {
-    const mem = g_nursery.alloc(@sizeOf(SimpleClosure)) orelse return null;
+    const mem = g_nursery.allocUninit(@sizeOf(SimpleClosure)) orelse return null;
     const clo: *SimpleClosure = @ptrCast(mem);
     clo.* = .{ .fn_ptr = fn_ptr, .env = env_ptr };
     return clo;
@@ -940,4 +1140,37 @@ test "libhome-aot-rt ABI: objects, IC, arrays, strings, operators, exceptions, p
     try testing.expectEqual(@as(u8, 1), __home_rt_has_exception(rt));
     const exc = Value.fromBits(__home_rt_take_exception(rt));
     try testing.expect(std.mem.indexOf(u8, exc.asPtr(StrCell).slice(), "ERR_FEATURE_REMOVED") != null);
+
+    // 6. Safe NaN/Inf/undefined stores to unboxed i32/i64 fields (no @intFromFloat UB trap!)
+    _ = __home_rt_set_prop_ic(rt, obj, "count", 5, Value.undefinedVal().bits(), &ic);
+    try testing.expectEqual(@as(f64, 0.0), Value.fromBits(__home_rt_get_prop_ic(rt, obj, "count", 5, &ic)).asNumber());
+    _ = __home_rt_set_prop_ic(rt, obj, "count", 5, Value.fromNumber(std.math.inf(f64)).bits(), &ic);
+    try testing.expectEqual(@as(f64, 0.0), Value.fromBits(__home_rt_get_prop_ic(rt, obj, "count", 5, &ic)).asNumber());
+
+    // 7. String helpers (eq, charCodeAt, indexOf, slice) + PackedArray pop/gap-zeroing + Math.round
+    const s1 = __home_rt_str_from_lit("hello world", 11);
+    const s2 = __home_rt_str_concat_simple(__home_rt_str_from_lit("hello ", 6), __home_rt_str_from_lit("world", 5));
+    try testing.expectEqual(@as(i64, 1), __home_rt_str_eq(s1, s2));
+    try testing.expectEqual(@as(i64, 'h'), __home_rt_str_char_code_at(s1, 0));
+    try testing.expectEqual(@as(i64, 6), __home_rt_str_index_of(s1, __home_rt_str_from_lit("world", 5)));
+    const sliced = __home_rt_str_slice(s1, 6, 11);
+    try testing.expectEqualStrings("world", sliced.?.slice());
+    const neg_slice = __home_rt_str_slice(s1, -5, 11);
+    try testing.expectEqualStrings("world", neg_slice.?.slice());
+
+    const pa = __home_rt_packed_arr_new(2);
+    _ = __home_rt_packed_arr_push(pa, 11);
+    _ = __home_rt_packed_arr_push(pa, 22);
+    try testing.expectEqual(@as(u64, 22), __home_rt_packed_arr_pop(pa));
+    try testing.expectEqual(@as(i64, 1), __home_rt_packed_arr_len(pa));
+    // Sparse write past current len MUST zero intermediate slots!
+    _ = __home_rt_packed_arr_set(pa, 3, 99);
+    try testing.expectEqual(@as(u64, 0), __home_rt_packed_arr_get(pa, 1));
+    try testing.expectEqual(@as(u64, 0), __home_rt_packed_arr_get(pa, 2));
+    try testing.expectEqual(@as(u64, 99), __home_rt_packed_arr_get(pa, 3));
+
+    try testing.expectEqual(@as(f64, 4.0), __home_rt_math_round(3.5));
+    try testing.expectEqual(@as(f64, -3.0), __home_rt_math_round(-3.5));
+    try testing.expectEqual(@as(f64, 0.0), __home_rt_math_round(0.49999999999999994));
+    try testing.expectEqual(@as(f64, 8.0), __home_rt_math_pow(2.0, 3.0));
 }

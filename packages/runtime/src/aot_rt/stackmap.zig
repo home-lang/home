@@ -168,7 +168,9 @@ pub const AotHeap = struct {
         const aligned = std.mem.alignForward(usize, @max(size_bytes, @sizeOf(GcHeader)), 8);
         if (self.bump + aligned > self.from_space.len) {
             self.collect();
-            if (self.bump + aligned > self.from_space.len) {
+            // Proactively grow semispace when post-GC occupancy exceeds 50% (or allocation still doesn't fit)
+            // so live heaps never thrash in O(N^2) back-to-back collections.
+            if (self.bump + aligned > self.from_space.len or self.bump > self.from_space.len / 2) {
                 try self.growSpaces(@max(self.from_space.len * 2, self.bump + aligned * 2));
             }
         }

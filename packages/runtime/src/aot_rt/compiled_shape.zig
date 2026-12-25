@@ -268,6 +268,22 @@ pub const AotObjectHeader = extern struct {
         return Value.undefinedVal();
     }
 
+fn safeFloatToI32(n: f64) i32 {
+    if (!std.math.isFinite(n) or n == 0.0) return 0;
+    const trunc = @trunc(n);
+    const mod_val = @rem(trunc, 4294967296.0);
+    var iv: i64 = @intFromFloat(mod_val);
+    if (iv >= 2147483648) iv -= 4294967296 else if (iv < -2147483648) iv += 4294967296;
+    return @intCast(iv);
+}
+
+fn safeFloatToI64(n: f64) i64 {
+    if (!std.math.isFinite(n) or n == 0.0) return 0;
+    if (n >= 9223372036854774784.0) return std.math.maxInt(i64);
+    if (n <= -9223372036854775808.0) return std.math.minInt(i64);
+    return @intFromFloat(@trunc(n));
+}
+
     /// Write a property by name, promoting to `OverflowMap` if adding a dynamic key to a non-sealed object.
     pub fn setProperty(self: *AotObjectHeader, allocator: std.mem.Allocator, name: []const u8, val: Value) !bool {
         if ((self.flags & ObjectFlags.frozen) != 0 or self.shape.isFrozen()) return false;
@@ -279,8 +295,8 @@ pub const AotObjectHeader = extern struct {
             }
             const raw: u64 = switch (f.kind) {
                 .nanbox, .aot_obj => val.bits(),
-                .i32_val => @as(u32, @bitCast(@as(i32, @intFromFloat(val.toNumber())))),
-                .i64_val => @bitCast(@as(i64, @intFromFloat(val.toNumber()))),
+                .i32_val => @as(u32, @bitCast(safeFloatToI32(val.toNumber()))),
+                .i64_val => @bitCast(safeFloatToI64(val.toNumber())),
                 .f64_val => @bitCast(val.toNumber()),
                 .bool_val => @intFromBool(val.toBoolean()),
             };
@@ -343,6 +359,14 @@ pub const AotObjectHeader = extern struct {
     /// Append this object's JSON directly into `out` in O(F) with zero key-list allocation,
     /// zero per-field re-hashing, and zero intermediate nested-object buffers.
     pub fn stringifyJsonInto(self: *const AotObjectHeader, allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8)) std.mem.Allocator.Error!void {
+        try self.stringifyJsonDepth(allocator, out, 0);
+    }
+
+    fn stringifyJsonDepth(self: *const AotObjectHeader, allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), depth: u32) std.mem.Allocator.Error!void {
+        if (depth >= 64) {
+            try out.appendSlice(allocator, "null");
+            return;
+        }
         try out.append(allocator, '{');
         var first = true;
         const ov_opt = self.overflow;
@@ -364,7 +388,7 @@ pub const AotObjectHeader = extern struct {
             first = false;
             try appendJsonString(allocator, out, f.name.slice());
             try out.append(allocator, ':');
-            try appendJsonValue(allocator, out, v);
+            try appendJsonValue(allocator, out, v, depth + 1);
         }
         if (ov_opt) |ov| {
             for (ov.entries.items) |e| {
@@ -374,7 +398,7 @@ pub const AotObjectHeader = extern struct {
                 first = false;
                 try appendJsonString(allocator, out, e.key);
                 try out.append(allocator, ':');
-                try appendJsonValue(allocator, out, e.value);
+                try appendJsonValue(allocator, out, e.value, depth + 1);
             }
         }
         try out.append(allocator, '}');
@@ -404,8 +428,16 @@ pub const AotObjectHeader = extern struct {
     }
 };
 
+const JsonArrayCell = extern struct {
+    gc: GcHeader,
+    len: u32,
+    cap: u32,
+    data: ?[*]Value,
+};
+
 fn appendJsonString(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), s: []const u8) !void {
     try out.append(allocator, '"');
+    const hex = "0123456789abcdef";
     for (s) |c| {
         switch (c) {
             '"' => try out.appendSlice(allocator, "\\\""),
@@ -413,13 +445,19 @@ fn appendJsonString(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u
             '\n' => try out.appendSlice(allocator, "\\n"),
             '\r' => try out.appendSlice(allocator, "\\r"),
             '\t' => try out.appendSlice(allocator, "\\t"),
+            0x08 => try out.appendSlice(allocator, "\\b"),
+            0x0C => try out.appendSlice(allocator, "\\f"),
+            0x00...0x07, 0x0B, 0x0E...0x1F => {
+                var esc = [6]u8{ '\\', 'u', '0', '0', hex[c >> 4], hex[c & 0x0f] };
+                try out.appendSlice(allocator, &esc);
+            },
             else => try out.append(allocator, c),
         }
     }
     try out.append(allocator, '"');
 }
 
-fn appendJsonValue(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), v: Value) !void {
+fn appendJsonValue(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), v: Value, depth: u32) std.mem.Allocator.Error!void {
     if (v.isNumber()) {
         const n = v.asNumber();
         if (std.math.isNan(n) or std.math.isInf(n)) {
@@ -440,8 +478,21 @@ fn appendJsonValue(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8
         .null, .undefined => try out.appendSlice(allocator, "null"),
         .boolean => try out.appendSlice(allocator, if (v.asBool()) "true" else "false"),
         .string => try appendJsonString(allocator, out, v.asPtr(StrCell).slice()),
-        .object => try v.asPtr(AotObjectHeader).stringifyJsonInto(allocator, out),
-        .closure, .array => try out.appendSlice(allocator, "null"),
+        .object => try v.asPtr(AotObjectHeader).stringifyJsonDepth(allocator, out, depth),
+        .array => {
+            if (depth >= 64) {
+                try out.appendSlice(allocator, "null");
+                return;
+            }
+            const arr = v.asPtr(JsonArrayCell);
+            try out.append(allocator, '[');
+            for (0..arr.len) |i| {
+                if (i > 0) try out.append(allocator, ',');
+                try appendJsonValue(allocator, out, arr.data.?[i], depth + 1);
+            }
+            try out.append(allocator, ']');
+        },
+        .closure => try out.appendSlice(allocator, "null"),
     }
 }
 
@@ -504,8 +555,23 @@ test "CompiledShape + AotObject fixed-offset access, unboxed_bitmap GC skipping,
     try testing.expectEqual(@as(usize, 4), keys.len);
     try testing.expectEqualStrings("extra", keys[3]);
 
-    // 4. JSON.stringify produces valid JS JSON across mixed unboxed + string + overflow slots.
+    // 4. JSON.stringify produces valid JS JSON across mixed unboxed + string + overflow + array + control chars.
     const json = try obj.stringifyJson(allocator);
     defer allocator.free(json);
     try testing.expectEqualStrings("{\"x\":42,\"label\":\"vec2\",\"score\":3.5,\"extra\":true}", json);
+
+    var arr_elems = [_]Value{ Value.fromI64(1), Value.fromI64(2) };
+    var arr_cell = JsonArrayCell{
+        .gc = GcHeader.init(.array, @sizeOf(JsonArrayCell), true),
+        .len = 2,
+        .cap = 2,
+        .data = &arr_elems,
+    };
+    var ctrl_str = StrCell.initStatic("a\x01\x08b");
+    try testing.expect(try obj.setProperty(allocator, "nums", Value.fromArrayPtr(&arr_cell)));
+    try testing.expect(try obj.setProperty(allocator, "ctrl", Value.fromStringPtr(&ctrl_str)));
+    const json2 = try obj.stringifyJson(allocator);
+    defer allocator.free(json2);
+    try testing.expect(std.mem.indexOf(u8, json2, "\"nums\":[1,2]") != null);
+    try testing.expect(std.mem.indexOf(u8, json2, "\"ctrl\":\"a\\u0001\\bb\"") != null);
 }
