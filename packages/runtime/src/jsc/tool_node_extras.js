@@ -723,7 +723,31 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     }
     return pairs.join(s);
   }
-  const querystringApi = { parse: qsParse, stringify: qsStringify, escape: qsEscape, unescape: qsUnescape, decode: qsParse, encode: qsStringify };
+  function qsUnescapeBuffer(s, decodeSpaces) {
+    const str = String(s);
+    const out = Buffer.allocUnsafe(str.length);
+    let outLen = 0;
+    const hexVal = (c) => (c >= 48 && c <= 57 ? c - 48 : (c >= 65 && c <= 70 ? c - 55 : (c >= 97 && c <= 102 ? c - 87 : -1)));
+    for (let i = 0; i < str.length; i++) {
+      const c = str.charCodeAt(i);
+      if (decodeSpaces && c === 43) { // '+'
+        out[outLen++] = 32;
+      } else if (c === 37 && i + 2 < str.length) { // '%'
+        const hi = hexVal(str.charCodeAt(i + 1));
+        const lo = hexVal(str.charCodeAt(i + 2));
+        if (hi !== -1 && lo !== -1) {
+          out[outLen++] = (hi << 4) | lo;
+          i += 2;
+          continue;
+        }
+        out[outLen++] = c & 0xff;
+      } else {
+        out[outLen++] = c & 0xff;
+      }
+    }
+    return out.subarray(0, outLen);
+  }
+  const querystringApi = { parse: qsParse, stringify: qsStringify, escape: qsEscape, unescape: qsUnescape, unescapeBuffer: qsUnescapeBuffer, decode: qsParse, encode: qsStringify };
   builtins.querystring = querystringApi;
   builtins['node:querystring'] = querystringApi;
 
@@ -5882,11 +5906,65 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     cryptoApi.Decipheriv = function Decipheriv(cipher, key, iv, options) { return cryptoApi.createDecipheriv(cipher, key, iv, options); };
   }
 
-  // ---- http WebSocket/CloseEvent/MessageEvent re-exports ----
+  // ---- http header validators & WebSocket/CloseEvent/MessageEvent re-exports ----
   if (builtins.http) {
     if (!builtins.http.WebSocket && typeof globalThis.WebSocket === 'function') builtins.http.WebSocket = globalThis.WebSocket;
     if (!builtins.http.CloseEvent && typeof globalThis.CloseEvent === 'function') builtins.http.CloseEvent = globalThis.CloseEvent;
     if (!builtins.http.MessageEvent && typeof globalThis.MessageEvent === 'function') builtins.http.MessageEvent = globalThis.MessageEvent;
+    if (typeof builtins.http.isValidHeaderName !== 'function') {
+      builtins.http.isValidHeaderName = function isValidHeaderName(name) {
+        return typeof name === 'string' && name.length > 0 && /^[\^`!#$%&'*+\-.0-9A-Za-z_|~]+$/.test(name);
+      };
+    }
+    if (typeof builtins.http.isValidHeaderValue !== 'function') {
+      builtins.http.isValidHeaderValue = function isValidHeaderValue(val) {
+        if (typeof val !== 'string') return false;
+        for (let i = 0; i < val.length; i++) {
+          const c = val.charCodeAt(i);
+          if ((c < 0x20 && c !== 0x09) || c === 0x7f || c > 0xff) return false;
+        }
+        return true;
+      };
+    }
+    if (typeof builtins.http.maxHeaderSize !== 'number') {
+      builtins.http.maxHeaderSize = 16384;
+    }
+    if (typeof builtins.http.setMaxIdleHTTPParsers !== 'function') {
+      builtins.http.setMaxIdleHTTPParsers = function setMaxIdleHTTPParsers(max) {
+        if (typeof max !== 'number' || !Number.isInteger(max) || max < 1) {
+          argError('ERR_OUT_OF_RANGE', 'The value of "max" is out of range.', true);
+        }
+      };
+    }
+  }
+
+  // ---- buffer.isLatin1 & util.transferableAbortController / transferableAbortSignal ----
+  if (builtins.buffer && typeof builtins.buffer.isLatin1 !== 'function') {
+    builtins.buffer.isLatin1 = function isLatin1(input) {
+      if (typeof input !== 'string') {
+        argError('ERR_INVALID_ARG_TYPE', 'The "input" argument must be of type string.');
+      }
+      for (let i = 0; i < input.length; i++) {
+        if (input.charCodeAt(i) > 0xff) return false;
+      }
+      return true;
+    };
+    if (builtins['node:buffer'] && builtins['node:buffer'] !== builtins.buffer) {
+      builtins['node:buffer'].isLatin1 = builtins.buffer.isLatin1;
+    }
+  }
+  if (typeof utilApi.transferableAbortController !== 'function') {
+    utilApi.transferableAbortController = function transferableAbortController() {
+      return new globalThis.AbortController();
+    };
+  }
+  if (typeof utilApi.transferableAbortSignal !== 'function') {
+    utilApi.transferableAbortSignal = function transferableAbortSignal(signal) {
+      if (!signal || typeof signal !== 'object' || typeof signal.aborted !== 'boolean') {
+        argError('ERR_INVALID_ARG_TYPE', 'The "signal" argument must be an instance of AbortSignal.');
+      }
+      return signal;
+    };
   }
 
   return { isDeepStrictEqual, isDeepEqual, inspectValue, format, formatWithOptions };

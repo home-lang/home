@@ -1,12 +1,17 @@
 import { describe, expect, test } from 'bun:test';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import * as bufferMod from 'node:buffer';
 import * as crypto from 'node:crypto';
 import * as dc from 'node:diagnostics_channel';
 import * as events from 'node:events';
+import * as http from 'node:http';
 import * as moduleApi from 'node:module';
 import * as net from 'node:net';
 import * as path from 'node:path';
+import * as qs from 'node:querystring';
 import * as sqlite from 'node:sqlite';
+import * as util from 'node:util';
+import * as zlib from 'node:zlib';
 
 describe('Node.js compatibility wave 3', () => {
   test('net.BlockList supports IPv4/IPv6 addresses, ranges, CIDR subnets, IPv4-mapped IPv6, and JSON serialization', () => {
@@ -254,5 +259,44 @@ describe('Node.js compatibility wave 3', () => {
 
     expect(crypto.getFips()).toBe(0);
     expect(typeof crypto.secureHeapUsed().total).toBe('number');
+  });
+
+  test('node:zlib Zstd streams and http/buffer/querystring/util helpers', async () => {
+    expect(zlib.constants.ZSTD_COMPRESS).toBe(10);
+    expect(zlib.constants.ZSTD_DECOMPRESS).toBe(11);
+    expect(zlib.constants.ZSTD_CLEVEL_DEFAULT).toBe(3);
+
+    const payload = 'home-lang zstd streaming test '.repeat(20);
+    const compressed = await new Promise<Buffer>((resolve, reject) => {
+      const chunks: Buffer[] = [];
+      const zc = zlib.createZstdCompress();
+      zc.on('data', (c: Buffer) => chunks.push(c));
+      zc.on('end', () => resolve(Buffer.concat(chunks)));
+      zc.on('error', reject);
+      zc.end(payload);
+    });
+    const roundTrip = await new Promise<string>((resolve, reject) => {
+      const chunks: Buffer[] = [];
+      const zd = zlib.createZstdDecompress();
+      zd.on('data', (c: Buffer) => chunks.push(c));
+      zd.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+      zd.on('error', reject);
+      zd.end(compressed);
+    });
+    expect(roundTrip).toBe(payload);
+
+    expect(http.isValidHeaderName('X-Custom-Header')).toBe(true);
+    expect(http.isValidHeaderName('Bad Header')).toBe(false);
+    expect(http.isValidHeaderValue('ok-value')).toBe(true);
+    expect(http.isValidHeaderValue('bad\r\nvalue')).toBe(false);
+    expect(http.maxHeaderSize).toBe(16384);
+
+    expect(bufferMod.isLatin1('caf\u00e9')).toBe(true);
+    expect(bufferMod.isLatin1('hello \u2603')).toBe(false);
+    expect(qs.unescapeBuffer('hello+world%21', true).toString('utf8')).toBe('hello world!');
+
+    const ac = util.transferableAbortController();
+    expect(ac instanceof AbortController).toBe(true);
+    expect(util.transferableAbortSignal(ac.signal)).toBe(ac.signal);
   });
 });

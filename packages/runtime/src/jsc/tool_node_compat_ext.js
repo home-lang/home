@@ -776,6 +776,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     const DeflateRaw = makeZlibCtor('DeflateRaw', zlib.deflateRawSync, false);
     const InflateRaw = makeZlibCtor('InflateRaw', zlib.inflateRawSync, true);
     const Unzip = makeZlibCtor('Unzip', zlib.unzipSync, true);
+    const ZstdCompress = typeof zlib.zstdCompressSync === 'function' ? makeZlibCtor('ZstdCompress', zlib.zstdCompressSync, false) : null;
+    const ZstdDecompress = typeof zlib.zstdDecompressSync === 'function' ? makeZlibCtor('ZstdDecompress', zlib.zstdDecompressSync, true) : null;
 
     zlib.ZlibBase = ZlibBase;
     zlib.Zlib = ZlibBase;
@@ -793,6 +795,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     zlib.createDeflateRaw = (o) => new DeflateRaw(o);
     zlib.createInflateRaw = (o) => new InflateRaw(o);
     zlib.createUnzip = (o) => new Unzip(o);
+    if (ZstdCompress) {
+      zlib.ZstdCompress = ZstdCompress;
+      zlib.createZstdCompress = (o) => new ZstdCompress(o);
+    }
+    if (ZstdDecompress) {
+      zlib.ZstdDecompress = ZstdDecompress;
+      zlib.createZstdDecompress = (o) => new ZstdDecompress(o);
+    }
 
     const zlibConstants = Object.freeze(Object.assign({
       Z_NO_FLUSH: 0, Z_PARTIAL_FLUSH: 1, Z_SYNC_FLUSH: 2, Z_FULL_FLUSH: 3, Z_FINISH: 4, Z_BLOCK: 5,
@@ -805,7 +815,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       Z_MIN_MEMLEVEL: 1, Z_MAX_MEMLEVEL: 9, Z_DEFAULT_MEMLEVEL: 8,
       Z_MIN_LEVEL: -1, Z_MAX_LEVEL: 9, Z_DEFAULT_LEVEL: -1,
       DEFLATE: 1, INFLATE: 2, GZIP: 3, GUNZIP: 4, DEFLATERAW: 5, INFLATERAW: 6, UNZIP: 7,
-      BROTLI_DECODE: 8, BROTLI_ENCODE: 9,
+      BROTLI_DECODE: 8, BROTLI_ENCODE: 9, ZSTD_COMPRESS: 10, ZSTD_DECOMPRESS: 11,
+      ZSTD_e_continue: 0, ZSTD_e_flush: 1, ZSTD_e_end: 2,
+      ZSTD_fast: 1, ZSTD_dfast: 2, ZSTD_greedy: 3, ZSTD_lazy: 4, ZSTD_lazy2: 5,
+      ZSTD_btlazy2: 6, ZSTD_btopt: 7, ZSTD_btultra: 8, ZSTD_btultra2: 9,
+      ZSTD_c_compressionLevel: 100, ZSTD_c_windowLog: 101, ZSTD_c_hashLog: 102,
+      ZSTD_c_chainLog: 103, ZSTD_c_searchLog: 104, ZSTD_c_minMatch: 105,
+      ZSTD_c_targetLength: 106, ZSTD_c_strategy: 107,
+      ZSTD_c_contentSizeFlag: 200, ZSTD_c_checksumFlag: 201, ZSTD_c_dictIDFlag: 202,
+      ZSTD_c_nbWorkers: 400, ZSTD_c_jobSize: 401, ZSTD_c_overlapLog: 402,
+      ZSTD_d_windowLogMax: 100, ZSTD_CLEVEL_DEFAULT: 3, ZSTD_error_no_error: 0,
       BROTLI_OPERATION_PROCESS: 0, BROTLI_OPERATION_FLUSH: 1, BROTLI_OPERATION_FINISH: 2, BROTLI_OPERATION_EMIT_METADATA: 3,
       BROTLI_PARAM_MODE: 0, BROTLI_PARAM_QUALITY: 1, BROTLI_PARAM_LGWIN: 2, BROTLI_PARAM_LGBLOCK: 3,
       BROTLI_PARAM_DISABLE_LITERAL_CONTEXT_MODELING: 4, BROTLI_PARAM_SIZE_HINT: 5,
