@@ -1,9 +1,10 @@
 """Shared exit-status contract for TypeScript CLI compatibility suites.
 
-TypeScript 5.x/6.x (classic tsc) and `home-tsc` (since #950) exit 2
+TypeScript 5.x/6.x (classic tsc) exits 2
 (`DiagnosticsPresent_OutputsGenerated`) when whole-program `--noEmit`
 reports diagnostics without `--listFilesOnly` or blocked emit. TypeScript
-7.x native preview (`tsgo`) exits 1 (`DiagnosticsPresent_OutputsSkipped`).
+7.x (`tsgo`) and `home-tsc`, which follows it since 06655455c, exit 1
+(`DiagnosticsPresent_OutputsSkipped`).
 
 Every diagnostic position, code, message, and emitted artifact still has
 to match identically between the reference compiler and `home-tsc`.
@@ -34,9 +35,9 @@ def compiler_major(executable: str | Path) -> int | None:
 
 def no_emit_error_exit(engine: str, *, ref_major: int | None = None) -> int:
     """Exact expected exit code for `--noEmit` runs that report diagnostics."""
-    if engine in ("home", "classic"):
+    if engine == "classic":
         return 2
-    if engine == "native":
+    if engine in ("home", "native"):
         return 1
     if ref_major is not None and ref_major >= 7:
         return 1

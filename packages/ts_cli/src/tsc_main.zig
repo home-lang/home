@@ -5552,6 +5552,16 @@ fn sourceFileMayBeEmittedByProject(f: *const ts_program.File) bool {
     return f.present and !f.is_declaration;
 }
 
+/// tsgo marks a `--noEmit` run as skipped (exit 1) only when it withholds an
+/// output; a program with nothing to write still exits 2 on diagnostics.
+fn noEmitSkipsOutput(program: *const ts_program.Program, emit_js: bool, emit_dts: bool) bool {
+    if (!emit_js and !emit_dts) return false;
+    for (program.files.items) |f| {
+        if (sourceFileMayBeEmittedByProject(f) and f.redirect_target == null) return true;
+    }
+    return false;
+}
+
 fn compositeProjectFileListMessage(
     gpa: std.mem.Allocator,
     file_path: []const u8,
@@ -8383,10 +8393,7 @@ fn runCompilation(environ: *const std.process.Environ.Map, args: []const [:0]con
     // this loop only handles JS / .d.ts emission. The streaming
     // any-errors flag flows into the final exit-code decision.
     const any_errors = any_errors_streaming;
-    // TypeScript's whole-program `--noEmit` path calls `emitBuildInfo`, whose
-    // result is not marked emitSkipped merely because ordinary JS/d.ts output
-    // was disabled. Diagnostics therefore exit 2 unless an actual emit block
-    // was reported (the `--listFilesOnly` path exits separately above).
+    // The `--listFilesOnly` path exits separately above.
     var dts_emit_skipped = false;
     const emit_start_ns = monotonicNowNanos();
     if (!(no_emit_on_error and any_errors)) {
@@ -8439,7 +8446,7 @@ fn runCompilation(environ: *const std.process.Environ.Map, args: []const [:0]con
         reportWatchErrorStatus(stream_error_count, pretty);
     } else {
         reportErrorSummary(
-            pretty,
+            summary_pretty,
             stream_error_count,
             stream_files_with_errors,
             stream_first_error_file,
@@ -8756,7 +8763,7 @@ fn runCompilation(environ: *const std.process.Environ.Map, args: []const [:0]con
         const status = if (reported_command_line_errors)
             ts_cli.ExitCode.config_error
         else
-            ts_cli.diagnosticsExitCode((compile_opts.no_emit and program.files.items.len > 0) or no_emit_on_error or dts_emit_skipped or output_collision_count != 0 or suppress_project_buildinfo_write);
+            ts_cli.diagnosticsExitCode((compile_opts.no_emit and noEmitSkipsOutput(&program, emit_js, emit_dts)) or no_emit_on_error or dts_emit_skipped or output_collision_count != 0 or suppress_project_buildinfo_write);
         std.process.exit(@backingInt(status));
     }
     // In non-debug one-shot CLI runs, let the OS reclaim process memory in O(1)
