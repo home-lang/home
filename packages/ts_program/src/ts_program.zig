@@ -12597,6 +12597,8 @@ pub const ModuleExportFacts = struct {
     type_only_pos: ?u32 = null,
     type_only_path: []const u8 = "",
     type_only_import: bool = false,
+    /// A value declaration stands behind the type-only path.
+    type_only_value: bool = false,
     export_assignment_type_only: bool = false,
     default_export_member_readonly: bool = false,
     generic_function: bool = false,
@@ -13432,6 +13434,7 @@ fn evaluateModuleExportFacts(
         }
     }
     facts.direct_export = has_direct_export;
+    facts.type_only_value = resolved_origins.type_only_value != null;
     // Provenance comes from the complete origin worklist, not from which
     // dependency happened to publish its provisional facts first.
     if (resolved_origins.value != null) {
@@ -14798,6 +14801,7 @@ const SourceExportResolver = struct {
             .runtime_value = facts.exported_value,
             .type_only_export = facts.type_only_pos != null,
             .type_only_import = facts.type_only_import,
+            .type_only_value = facts.type_only_value,
             .generic_function = facts.generic_function,
             .call_only_function = facts.call_only_function,
             .module_is_external = facts.module_is_external,

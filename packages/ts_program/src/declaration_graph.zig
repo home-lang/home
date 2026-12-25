@@ -1112,6 +1112,7 @@ fn collectAmbientModules(
                 .call_only_function = if (value) |found| found.call_only_function else false,
                 .type_only_export = if (resolved.restriction) |restriction| restriction.kind == .export_type else false,
                 .type_only_import = if (resolved.restriction) |restriction| restriction.kind == .import_type else false,
+                .type_only_value = resolved.type_only_value != null,
                 .export_path = if (resolved.restriction) |restriction| restriction.path else "",
                 .export_pos = if (resolved.restriction) |restriction| restriction.position else 0,
                 .namespace_module_path = if (merged != null) host.path else if (resolved.namespace) |namespace| if (namespace.kind == .namespace) namespace.path else "" else "",

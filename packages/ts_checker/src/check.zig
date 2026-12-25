@@ -460,6 +460,9 @@ pub const ExternalResolver = struct {
         /// The restriction originates at an `import type` declaration in
         /// the alias chain (TS1361), rather than an `export type` (TS1362).
         type_only_import: bool = false,
+        /// A value stands behind the type-only path. Separates "is a type"
+        /// (TS1205) from "resolves to a type-only declaration" (TS1448).
+        type_only_value: bool = false,
         /// When `type_only_export` is true: the resolved module's path and
         /// the byte offset of the type-only export declaration within it.
         /// Anchors the TS1377 "'{0}' was exported here" cross-file
@@ -11836,8 +11839,13 @@ pub const Checker = struct {
                 try self.checkExportFromModuleResolution(node, ex);
                 try self.checkCircularTypeOnlyNamedAliases(node);
                 try self.checkAmbientConstEnumReExports(node, ex);
-                try self.checkJsTypeOnlyReExports(node, ex);
-                try self.checkNamedExportFromSpecifiers(node, ex);
+                if (self.external_resolver != null and !self.sourceHasVirtualFilenameSections()) {
+                    if (self.pathIsJsLike(self.importer_path)) try self.checkJsTypeOnlyReExports(node, ex);
+                    try self.checkProgramReExports(node, ex);
+                } else {
+                    try self.checkJsTypeOnlyReExports(node, ex);
+                    try self.checkNamedExportFromSpecifiers(node, ex);
+                }
                 try self.checkNamedExportLocals(node, ex);
                 try self.checkDefaultExportIdentifierUseBeforeDeclaration(node, ex);
                 try self.checkDefaultExportExpressionPrivateName(node, ex);
@@ -20450,8 +20458,8 @@ pub const Checker = struct {
         const name_text = self.string_interner.get(name);
         const msg = try std.fmt.allocPrint(
             self.diag_arena.allocator(),
-            "'{s}' resolves to a type-only declaration and must be re-exported using a type-only re-export when 'verbatimModuleSyntax' is enabled.",
-            .{name_text},
+            "'{s}' resolves to a type-only declaration and must be re-exported using a type-only re-export when '{s}' is enabled.",
+            .{ name_text, self.isolatedModulesLikeFlagName() },
         );
         try self.diagnostics.append(self.gpa, .{
             .node = node,
@@ -67601,85 +67609,136 @@ pub const Checker = struct {
                 // Fixes builtin-corpus `09-import` (`import { foo } from "./bar"`).
                 continue;
             }
-            if (external_status == .missing) {
-                if (external_info) |info| {
-                    const requested = try self.importSpecifierDiagnosticName(sp);
-                    if (info.local_exported_as.len != 0) {
-                        const msg = try std.fmt.allocPrint(
-                            self.diag_arena.allocator(),
-                            "Module '\"{s}\"' declares '{s}' locally, but it is exported as '{s}'.",
-                            .{ spec, requested, info.local_exported_as },
-                        );
-                        try self.diagnostics.append(self.gpa, .{
-                            .node = spec_node,
-                            .code = TsCodes.module_declares_locally_exported_as,
-                            .message = msg,
-                        });
-                        continue;
-                    }
-                    if (info.declares_local) {
-                        const msg = try std.fmt.allocPrint(
-                            self.diag_arena.allocator(),
-                            "Module '\"{s}\"' declares '{s}' locally, but it is not exported.",
-                            .{ spec, requested },
-                        );
-                        try self.diagnostics.append(self.gpa, .{
-                            .node = spec_node,
-                            .code = TsCodes.module_declares_locally_not_exported,
-                            .message = msg,
-                        });
-                        continue;
-                    }
-                    if (info.ambient_module and self.programAmbientModuleHasDefaultExport(spec)) {
-                        const message = try std.fmt.allocPrint(self.diag_arena.allocator(), "Module '\"{s}\"' has no exported member '{s}'. Did you mean to use 'import {s} from \"{s}\"' instead?", .{ spec, requested, requested, spec });
-                        try self.report(spec_node, TsCodes.no_exported_member_default_import_suggestion, message);
-                        continue;
-                    }
-                }
-            }
-            const ambient_module_name = if (external_status == .missing)
-                if (external_info) |info|
-                    if (info.ambient_module and info.ambient_module_exports_known) info.module_name else null
-                else
-                    null
-            else
-                null;
-            if (ambient_module_name == null) {
-                if (self.closestNonImportDeclarationName(sp.imported)) |suggestion| {
-                    const requested = try self.importSpecifierDiagnosticName(sp);
-                    const suggested = self.string_interner.get(suggestion);
-                    const msg = try std.fmt.allocPrint(
-                        self.diag_arena.allocator(),
-                        "\"{s}\" has no exported member named '{s}'. Did you mean '{s}'?",
-                        .{ spec, requested, suggested },
-                    );
-                    try self.diagnostics.append(self.gpa, .{
-                        .node = spec_node,
-                        .code = TsCodes.no_exported_member_suggestion,
-                        .message = msg,
-                    });
-                    continue;
-                }
-            }
-            const requested = try self.importSpecifierDiagnosticName(sp);
-            const msg = if (ambient_module_name) |module_name|
-                try std.fmt.allocPrint(
-                    self.diag_arena.allocator(),
-                    "Module '{s}' has no exported member '{s}'.",
-                    .{ module_name, requested },
-                )
-            else
-                try std.fmt.allocPrint(
-                    self.diag_arena.allocator(),
-                    "Module '\"{s}\"' has no exported member '{s}'.",
-                    .{ spec, requested },
-                );
-            try self.diagnostics.append(self.gpa, .{
-                .node = spec_node,
-                .code = TsCodes.no_exported_member,
-                .message = msg,
-            });
+            try self.reportMissingModuleExport(node, spec, spec_node, sp, external_info);
         }
+    }
+
+    /// tsgo's `errorNoModuleMemberSymbol`: a similarly spelled export first,
+    /// then the module's default export, then what the module declares locally.
+    fn reportMissingModuleExport(
+        self: *Checker,
+        node: NodeId,
+        spec: []const u8,
+        spec_node: NodeId,
+        sp: hir_mod.ImportSpecifierPayload,
+        external_info: ?ExternalResolver.ModuleExport,
+    ) CheckError!void {
+        const alloc = self.diag_arena.allocator();
+        const requested = try self.importSpecifierDiagnosticName(sp);
+        const info: ExternalResolver.ModuleExport = external_info orelse .{ .module_name = "", .exported_type = false };
+        const ambient = info.ambient_module and info.ambient_module_exports_known;
+        var code: u32 = TsCodes.no_exported_member;
+        const message = if (ambient and self.programAmbientModuleHasDefaultExport(spec)) blk: {
+            code = TsCodes.no_exported_member_default_import_suggestion;
+            break :blk try std.fmt.allocPrint(alloc, "Module '\"{s}\"' has no exported member '{s}'. Did you mean to use 'import {s} from \"{s}\"' instead?", .{ spec, requested, requested, spec });
+        } else if (ambient)
+            try std.fmt.allocPrint(alloc, "Module '{s}' has no exported member '{s}'.", .{ info.module_name, requested })
+        else if (self.closestExternalExportedName(node, spec, sp.imported)) |suggested| blk: {
+            code = TsCodes.no_exported_member_suggestion;
+            break :blk try std.fmt.allocPrint(alloc, "'\"{s}\"' has no exported member named '{s}'. Did you mean '{s}'?", .{ spec, requested, suggested });
+        } else if (self.externalModuleHasDefaultExport(node, spec)) blk: {
+            code = TsCodes.no_exported_member_default_import_suggestion;
+            break :blk try std.fmt.allocPrint(alloc, "Module '\"{s}\"' has no exported member '{s}'. Did you mean to use 'import {s} from \"{s}\"' instead?", .{ spec, requested, requested, spec });
+        } else if (info.local_exported_as.len != 0) blk: {
+            code = TsCodes.module_declares_locally_exported_as;
+            break :blk try std.fmt.allocPrint(alloc, "Module '\"{s}\"' declares '{s}' locally, but it is exported as '{s}'.", .{ spec, requested, info.local_exported_as });
+        } else if (info.declares_local) blk: {
+            code = TsCodes.module_declares_locally_not_exported;
+            break :blk try std.fmt.allocPrint(alloc, "Module '\"{s}\"' declares '{s}' locally, but it is not exported.", .{ spec, requested });
+        } else try std.fmt.allocPrint(alloc, "Module '\"{s}\"' has no exported member '{s}'.", .{ spec, requested });
+        try self.diagnostics.append(self.gpa, .{
+            .node = spec_node,
+            .pos = if (sp.imported_pos != 0) sp.imported_pos else null,
+            .code = code,
+            .message = message,
+        });
+    }
+
+    fn externalModuleHasDefaultExport(self: *Checker, node: NodeId, spec: []const u8) bool {
+        const name = self.string_interner.intern("default") catch return false;
+        return switch (self.externalModuleNamedExportRuntimeStatus(node, spec, name)) {
+            .unknown, .missing => false,
+            else => true,
+        };
+    }
+
+    /// Specifiers of `export { … }` and `export { … } from "m"` in a Program
+    /// file, as tsgo's `checkAliasSymbol` sees them. Virtual `@filename:`
+    /// sections resolve through their own source scan.
+    fn checkProgramReExports(self: *Checker, node: NodeId, ex: hir_mod.ExportPayload) CheckError!void {
+        if (ex.named_len == 0 or ex.is_namespace) return;
+        const spec = self.string_interner.get(ex.module);
+        const check_types = self.isolatedModulesLikeEnabled(node) and !self.pathIsJsLike(self.importer_path);
+        for (hir_mod.exportNamed(self.hir, node)) |spec_node| {
+            if (self.hir.kindOf(spec_node) != .import_specifier) continue;
+            const sp = hir_mod.importSpecifierOf(self.hir, spec_node);
+            const type_only = ex.is_type_only or sp.is_type_only;
+            if (spec.len == 0) {
+                if (check_types and !type_only) try self.checkLocalTypeReExport(node, spec_node, sp.imported);
+                continue;
+            }
+            if (std.mem.endsWith(u8, spec, ".json")) continue;
+            if (try self.programCommonJsModuleExportsName(node, spec, sp.imported)) continue;
+            const info = self.externalModuleExportInfo(node, spec, sp.imported) orelse continue;
+            switch (moduleExportRuntimeStatus(info)) {
+                .value, .unknown, .ambient_const_enum => {},
+                .type_only_decl, .type_only_alias => if (check_types and !type_only)
+                    try self.reportTypeReExport(spec_node, sp.imported, info.type_only_value),
+                .missing => {
+                    if (info.module_is_external == false and !info.ambient_module) continue;
+                    if (std.mem.eql(u8, self.string_interner.get(sp.imported), "default")) continue;
+                    if (!std.mem.startsWith(u8, spec, ".") and self.programAmbientModuleInterfaceExportsName(spec, sp.imported)) continue;
+                    try self.reportMissingModuleExport(node, spec, spec_node, sp, info);
+                },
+            }
+        }
+    }
+
+    /// `export { name }` of a local type, or of an import that has no value.
+    /// A type-only import in this same file may be re-exported under
+    /// `isolatedModules`, because a transpiler can see it needs no emit.
+    fn checkLocalTypeReExport(self: *Checker, node: NodeId, spec_node: NodeId, name: hir_mod.StringId) CheckError!void {
+        if (self.localRuntimeDeclarationExistsInSection(node, name)) return;
+        const root = self.rootBlockFor(node);
+        if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return;
+        for (self.rootImportDeclsFor(root)) |stmt| {
+            if (self.hir.kindOf(stmt) != .import_decl) continue;
+            const imp = hir_mod.importOf(self.hir, stmt);
+            var type_only = imp.is_type_only;
+            const imported = if (self.identifierNodeNamed(imp.namespace_binding, name)) {
+                if (type_only and self.effectiveVerbatimModuleSyntax()) try self.reportTypeReExport(spec_node, name, true);
+                return;
+            } else if (self.identifierNodeNamed(imp.default_binding, name)) blk: {
+                if (imp.import_equals != hir_mod.none_node_id or self.importDeclIsRequireAssignment(stmt)) return;
+                break :blk self.string_interner.intern("default") catch return error.OutOfMemory;
+            } else for (hir_mod.importNamed(self.hir, stmt)) |import_spec| {
+                if (self.hir.kindOf(import_spec) != .import_specifier) continue;
+                const sp = hir_mod.importSpecifierOf(self.hir, import_spec);
+                if (sp.local != name) continue;
+                type_only = type_only or sp.is_type_only;
+                break sp.imported;
+            } else continue;
+            if (type_only and !self.effectiveVerbatimModuleSyntax()) return;
+            const info = self.externalModuleExportInfo(stmt, self.string_interner.get(imp.module), imported) orelse return;
+            switch (moduleExportRuntimeStatus(info)) {
+                .value => if (type_only) try self.reportTypeReExport(spec_node, name, true),
+                .type_only_decl, .type_only_alias => try self.reportTypeReExport(spec_node, name, info.type_only_value),
+                .ambient_const_enum, .missing, .unknown => {},
+            }
+            return;
+        }
+        if (try self.localExportNameRuntimeStatusInSection(node, name) == .type_only_decl)
+            try self.reportTypeReExport(spec_node, name, false);
+    }
+
+    fn identifierNodeNamed(self: *Checker, node: NodeId, name: hir_mod.StringId) bool {
+        return node != hir_mod.none_node_id and self.hir.kindOf(node) == .identifier and
+            hir_mod.identifierOf(self.hir, node).name == name;
+    }
+
+    fn reportTypeReExport(self: *Checker, spec_node: NodeId, name: hir_mod.StringId, has_value: bool) CheckError!void {
+        if (has_value) return self.reportTypeOnlyReExportRequired(spec_node, name);
+        try self.reportVerbatimTypeReExportRequired(spec_node);
     }
 
     fn importSpecifierDiagnosticName(self: *Checker, sp: hir_mod.ImportSpecifierPayload) CheckError![]const u8 {
@@ -68304,6 +68363,39 @@ pub const Checker = struct {
     /// that tsc prefers when a near match exists. Returns null if
     /// the module isn't a virtual section or no suggestion clears
     /// the spelling-distance threshold.
+    /// The resolved module's export closest in spelling to `typo_name`.
+    /// Port of tsgo's `getSpellingSuggestion` over the module's export table.
+    fn closestExternalExportedName(
+        self: *Checker,
+        node: NodeId,
+        spec: []const u8,
+        typo_name: hir_mod.StringId,
+    ) ?[]const u8 {
+        const typo = self.string_interner.get(typo_name);
+        const resolver = self.external_resolver orelse return null;
+        const containing = if (self.importer_path.len > 0)
+            self.importer_path
+        else
+            self.virtualSectionFilenameForNode(node) orelse return null;
+        const names = resolver.moduleExportNames(spec, containing) orelse return null;
+        const max_length_difference = @max(@as(usize, 2), (typo.len * 34) / 100);
+        var best: ?[]const u8 = null;
+        var best_distance = @as(f64, @floatFromInt((typo.len * 4) / 10)) + 0.9;
+        for (names) |candidate| {
+            if (candidate.len == 0 or std.mem.eql(u8, candidate, typo)) continue;
+            const length_difference = @max(candidate.len, typo.len) - @min(candidate.len, typo.len);
+            if (length_difference > max_length_difference) continue;
+            if (candidate.len < 3 and !std.ascii.eqlIgnoreCase(candidate, typo)) continue;
+            const distance = spellingSuggestionDistance(typo, candidate);
+            if (distance > best_distance) continue;
+            if (distance < best_distance or best == null or std.mem.order(u8, candidate, best.?) == .lt) {
+                best = candidate;
+                best_distance = distance;
+            }
+        }
+        return best;
+    }
+
     fn closestVirtualRelativeExportedName(
         self: *Checker,
         node: NodeId,
@@ -68349,7 +68441,7 @@ pub const Checker = struct {
             }
         }
         // Same `min(floor(len * 0.4), 4)` budget as
-        // `closestNonImportDeclarationName`; keeps suggestion gates
+        // TS2551's; keeps suggestion gates
         // aligned with tsc's `getSpellingSuggestion`.
         const threshold: usize = @min((typo.len * 4) / 10, @as(usize, 4));
         if (best_name != 0 and best_dist <= threshold and best_dist > 0) return best_name;
@@ -72864,35 +72956,6 @@ pub const Checker = struct {
             }
         }
         return false;
-    }
-
-    fn closestNonImportDeclarationName(self: *Checker, typo_name: hir_mod.StringId) ?hir_mod.StringId {
-        const typo = self.string_interner.get(typo_name);
-        var best_name: hir_mod.StringId = 0;
-        var best_dist: usize = std.math.maxInt(usize);
-        var i: hir_mod.NodeId = 1;
-        while (i < self.hir.nodeCount()) : (i += 1) {
-            if (self.nodeHasAncestorKind(i, .import_decl) or self.hir.kindOf(i) == .import_decl) continue;
-            const decl_name = self.declarationName(i) orelse continue;
-            const cand = self.string_interner.get(decl_name);
-            const dist = levenshtein(typo, cand);
-            if (dist < best_dist) {
-                best_dist = dist;
-                best_name = decl_name;
-            }
-        }
-        // Threshold mirrors tsc's `getSpellingSuggestion`:
-        // `min(floor(name.length * 0.4), 4)`. The earlier
-        // `max(2, typo.len / 4)` was too lax ÃÂ¢ÃÂÃÂ for 1-char typos
-        // like `A` it allowed distance-2 suggestions ('a3', '_'),
-        // which the upstream baselines never produce. With the
-        // tighter gate, 1-2 char typos require distance 0 (no
-        // suggestion), 3-4 char typos allow distance 1, etc. This
-        // brings TS2724 emit shape in line with module-named
-        // export baselines under conformance.
-        const threshold: usize = @min((typo.len * 4) / 10, @as(usize, 4));
-        if (best_dist <= threshold and best_name != 0) return best_name;
-        return null;
     }
 
     /// Lower an interface declaration into an interned object type

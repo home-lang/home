@@ -6928,6 +6928,7 @@ const CheckerResolverAdapter = struct {
                 .cannot_be_named = cannot_be_named,
                 .type_only_export = type_only_pos != null,
                 .type_only_import = facts.type_only_import,
+                .type_only_value = facts.type_only_value,
                 .export_path = export_path,
                 .export_pos = type_only_pos orelse 0,
                 .export_assignment_type_only = facts.export_assignment_type_only,
@@ -7012,6 +7013,7 @@ const CheckerResolverAdapter = struct {
                 .ambient_const_enum = facts.ambient_const_enum,
                 .type_only_export = type_only_pos != null,
                 .type_only_import = facts.type_only_import,
+                .type_only_value = facts.type_only_value,
                 .export_path = if (type_only_pos != null) (arena.dupe(u8, if (facts.type_only_path.len != 0) facts.type_only_path else resolved.path) catch return null) else "",
                 .export_pos = type_only_pos orelse 0,
                 .generic_function = facts.generic_function,
@@ -17082,6 +17084,26 @@ test "tsc_main: export type star does not restrict a name also exported as a val
     });
 }
 
+test "tsc_main: a misspelled import suggests the module's own export" {
+    try expectProjectCodes(.{
+        .options = "\"module\":\"esnext\",\"moduleResolution\":\"bundler\"",
+        .files = &.{
+            .{ "/proj/a.ts", "export function assertNever() {}" },
+            .{ "/proj/b.ts", "import { assertNevar } from './a';" },
+        },
+        .codes = &.{2724},
+    });
+    // A similar name in the importing file is not an export of the module.
+    try expectProjectCodes(.{
+        .options = "\"module\":\"esnext\",\"moduleResolution\":\"bundler\"",
+        .files = &.{
+            .{ "/proj/a.ts", "export const unrelated = 1;" },
+            .{ "/proj/b.ts", "import { assertNevar } from './a';\nexport const assertNever = 1;" },
+        },
+        .codes = &.{2305},
+    });
+}
+
 test "tsc_main: a type-only enum or namespace used as a value names the import" {
     try expectProjectCodes(.{
         .options = "\"module\":\"esnext\",\"moduleResolution\":\"bundler\"",
@@ -17177,6 +17199,18 @@ test "tsc_main: a type-only import stays restricted through export default" {
     });
 }
 
+test "tsc_main: a re-export of a missing name is reported like an import" {
+    const base = "\"module\":\"esnext\",\"moduleResolution\":\"bundler\"";
+    try expectProjectCodes(.{ .options = base, .files = &.{
+        .{ "/proj/a.ts", "const hid = 1; const vis = 2; export { vis as visible }; export const readFile = 1;" },
+        .{ "/proj/b.ts", "export { hid, vis, other, readFiel, readFile } from './a';\nexport type { gone } from './a';" },
+    }, .codes = &.{ 2305, 2305, 2459, 2460, 2724 } });
+    try expectProjectCodes(.{ .options = base, .files = &.{
+        .{ "/proj/a.ts", "export default 1;" },
+        .{ "/proj/b.ts", "export { missing } from './a';\nimport { absent } from './a';\nexport { default as d } from './a';" },
+    }, .codes = &.{ 2614, 2614 } });
+}
+
 test "tsc_main: a shorthand ambient module provides every name" {
     const base = "\"module\":\"esnext\",\"moduleResolution\":\"bundler\"";
     try expectProjectCodes(.{ .options = base, .files = &.{
@@ -17198,6 +17232,22 @@ test "tsc_main: resolution-mode selects the entry point names come from" {
             "export type { R as R2 } from 'pkg' with { 'resolution-mode': 'require' };\n" ++
             "export type { R as R3 } from 'pkg' with { 'resolution-mode': 'import' };" },
     }, .codes = &.{2305} });
+}
+
+test "tsc_main: isolatedModules requires export type for re-exported types" {
+    const base = "\"module\":\"esnext\",\"moduleResolution\":\"bundler\"";
+    const files = [_][2][]const u8{
+        .{ "/proj/a.ts", "export type T = 1; export class C {}\nexport type { C as TC };" },
+        .{ "/proj/b.ts", "export { T, C, TC } from './a';\n" ++
+            "import { T as U } from './a'; export { U };\n" ++
+            "import type { C as V } from './a'; export { V };\n" ++
+            "interface Local {} export { Local };\n" ++
+            "export { type T as Fine } from './a';" },
+    };
+    try expectProjectCodes(.{ .options = base, .files = &files, .codes = &.{} });
+    try expectProjectCodes(.{ .options = base ++ ",\"isolatedModules\":true", .files = &files, .codes = &.{ 1205, 1205, 1205, 1448 } });
+    // `import { T as U }` itself is also an error here (TS1484).
+    try expectProjectCodes(.{ .options = base ++ ",\"verbatimModuleSyntax\":true", .files = &files, .codes = &.{ 1205, 1205, 1205, 1448, 1448, 1484 } });
 }
 
 test "tsc_main: an imported type merges with a local value of the same name" {
