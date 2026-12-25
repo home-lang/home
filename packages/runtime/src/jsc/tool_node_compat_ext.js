@@ -15016,5 +15016,94 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     if (builtins['node:url']) builtins['node:url'].URLPattern = globalThis.URLPattern;
   }
 
+  // Node 24+ assert.Assert class, repl.Recoverable, domain.createDomain, async_hooks.asyncWrapProviders, worker_threads.markAsUncloneable
+  if (builtins.assert && typeof builtins.assert.Assert !== 'function') {
+    const assertBase = builtins.assert;
+    const assertStrictBase = builtins['assert/strict'] || builtins['node:assert/strict'] || assertBase.strict || assertBase;
+    class Assert {
+      constructor(options = {}) {
+        const opts = options && typeof options === 'object' ? options : {};
+        const strictMode = opts.strict !== false;
+        const src = strictMode ? assertStrictBase : assertBase;
+        this.ok = src.ok;
+        this.fail = src.fail;
+        this.equal = strictMode ? src.strictEqual : src.equal;
+        this.notEqual = strictMode ? src.notStrictEqual : src.notEqual;
+        this.deepEqual = strictMode ? src.deepStrictEqual : src.deepEqual;
+        this.notDeepEqual = strictMode ? src.notDeepStrictEqual : src.notDeepEqual;
+        this.strictEqual = src.strictEqual;
+        this.notStrictEqual = src.notStrictEqual;
+        this.deepStrictEqual = src.deepStrictEqual;
+        this.notDeepStrictEqual = src.notDeepStrictEqual;
+        this.partialDeepStrictEqual = src.partialDeepStrictEqual || assertBase.partialDeepStrictEqual;
+        this.throws = src.throws;
+        this.doesNotThrow = src.doesNotThrow;
+        this.rejects = src.rejects;
+        this.doesNotReject = src.doesNotReject;
+        this.ifError = src.ifError;
+        this.match = src.match;
+        this.doesNotMatch = src.doesNotMatch;
+      }
+    }
+    builtins.assert.Assert = Assert;
+    if (builtins['node:assert']) builtins['node:assert'].Assert = Assert;
+    if (builtins['assert/strict']) builtins['assert/strict'].Assert = Assert;
+    if (builtins['node:assert/strict']) builtins['node:assert/strict'].Assert = Assert;
+  }
+
+  if (builtins.repl && typeof builtins.repl.Recoverable !== 'function') {
+    class Recoverable extends SyntaxError {
+      constructor(err) {
+        super(err && err.message ? err.message : String(err));
+        this.err = err;
+      }
+    }
+    builtins.repl.Recoverable = Recoverable;
+    if (builtins['node:repl']) builtins['node:repl'].Recoverable = Recoverable;
+  }
+
+  if (builtins.domain && typeof builtins.domain.createDomain !== 'function' && typeof builtins.domain.create === 'function') {
+    builtins.domain.createDomain = builtins.domain.create;
+    if (builtins['node:domain']) builtins['node:domain'].createDomain = builtins.domain.create;
+  }
+
+  if (builtins.async_hooks && !builtins.async_hooks.asyncWrapProviders) {
+    const asyncWrapProviders = Object.freeze(Object.assign(Object.create(null), {
+      NONE: 0, DIRHANDLE: 1, DNSCHANNEL: 2, ELDHISTOGRAM: 3, FILEHANDLE: 4, FILEHANDLECLOSEREQ: 5,
+      BLOBREADER: 6, FSEVENTWRAP: 7, FSREQCALLBACK: 8, FSREQPROMISE: 9, GETADDRINFOREQWRAP: 10,
+      GETNAMEINFOREQWRAP: 11, HEAPSNAPSHOT: 12, HTTP2SESSION: 13, HTTP2STREAM: 14, HTTP2PING: 15,
+      HTTP2SETTINGS: 16, HTTPINCOMINGMESSAGE: 17, HTTPCLIENTREQUEST: 18, JSSTREAM: 19, JSUDPWRAP: 20,
+      MESSAGEPORT: 21, PIPECONNECTWRAP: 22, PIPESERVERWRAP: 23, PIPEWRAP: 24, PROCESSWRAP: 25,
+      PROMISE: 26, QUERYWRAP: 27, QUIC_ENDPOINT: 28, QUIC_LOGSTREAM: 29, QUIC_PACKET: 30,
+      QUIC_SESSION: 31, QUIC_STREAM: 32, SHUTDOWNWRAP: 33, SIGNALWRAP: 34, STATWATCHER: 35,
+      STREAMPIPE: 36, TCPCONNECTWRAP: 37, TCPSERVERWRAP: 38, TCPWRAP: 39, TTYWRAP: 40,
+      UDPSENDWRAP: 41, UDPWRAP: 42, SIGINTWATCHDOG: 43, WORKER: 44, WORKERHEAPSNAPSHOT: 45,
+      WRITEWRAP: 46, ZLIB: 47, CHECKPRIMEREQUEST: 48, PBKDF2REQUEST: 49, KEYPAIRGENREQUEST: 50,
+      KEYGENREQUEST: 51, KEYEXPORTREQUEST: 52, CIPHERREQUEST: 53, DERIVEBITSREQUEST: 54,
+      HASHREQUEST: 55, RANDOMBYTESREQUEST: 56, RANDOMPRIMEREQUEST: 57, SCRYPTREQUEST: 58,
+      SIGNREQUEST: 59, TLSWRAP: 60, VERIFYREQUEST: 61,
+    }));
+    builtins.async_hooks.asyncWrapProviders = asyncWrapProviders;
+    if (builtins['node:async_hooks']) builtins['node:async_hooks'].asyncWrapProviders = asyncWrapProviders;
+  }
+
+  if (builtins.worker_threads) {
+    const wt = builtins.worker_threads;
+    if (!('isInternalThread' in wt)) wt.isInternalThread = false;
+    if (typeof wt.markAsUncloneable !== 'function') {
+      const uncloneableSet = new WeakSet();
+      wt.markAsUncloneable = function markAsUncloneable(object) {
+        if (object !== null && (typeof object === 'object' || typeof object === 'function')) {
+          uncloneableSet.add(object);
+        }
+      };
+      wt._isMarkedUncloneable = (obj) => Boolean(obj && uncloneableSet.has(obj));
+    }
+    if (builtins['node:worker_threads'] && builtins['node:worker_threads'] !== wt) {
+      builtins['node:worker_threads'].isInternalThread = wt.isInternalThread;
+      builtins['node:worker_threads'].markAsUncloneable = wt.markAsUncloneable;
+    }
+  }
+
   // Done.
 };

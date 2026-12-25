@@ -1,9 +1,12 @@
 import { describe, expect, test } from 'bun:test';
+import * as assertMod from 'node:assert';
+import * as asyncHooks from 'node:async_hooks';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import * as bufferMod from 'node:buffer';
 import * as constants from 'node:constants';
 import * as crypto from 'node:crypto';
 import * as dc from 'node:diagnostics_channel';
+import * as domain from 'node:domain';
 import * as events from 'node:events';
 import * as http from 'node:http';
 import * as moduleApi from 'node:module';
@@ -11,11 +14,13 @@ import * as net from 'node:net';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import * as qs from 'node:querystring';
+import * as repl from 'node:repl';
 import * as sqlite from 'node:sqlite';
 import * as tls from 'node:tls';
 import * as url from 'node:url';
 import * as util from 'node:util';
 import * as v8 from 'node:v8';
+import * as workerThreads from 'node:worker_threads';
 import * as zlib from 'node:zlib';
 
 describe('Node.js compatibility wave 3', () => {
@@ -380,5 +385,27 @@ describe('Node.js compatibility wave 3', () => {
     expect(apiMatch?.pathname.groups.ver).toBe('2');
     expect(apiMatch?.pathname.groups['0']).toBe('items/list');
     expect(apiPat.test('https://v1.example.com/api/abc/items')).toBe(false);
+  });
+
+  test('assert.Assert, repl.Recoverable, domain.createDomain, asyncWrapProviders, and worker_threads helpers', () => {
+    const strictA = new assertMod.Assert({ strict: true });
+    strictA.equal(42, 42);
+    expect(() => strictA.equal(42 as unknown as string, '42')).toThrow();
+
+    const innerErr = new SyntaxError('Unexpected end of input');
+    const rec = new repl.Recoverable(innerErr);
+    expect(rec instanceof SyntaxError).toBe(true);
+    expect(rec.err).toBe(innerErr);
+
+    expect(typeof domain.createDomain).toBe('function');
+    const dom = domain.createDomain();
+    expect(dom instanceof domain.Domain).toBe(true);
+
+    expect(typeof asyncHooks.asyncWrapProviders.PROMISE).toBe('number');
+    expect(typeof asyncHooks.asyncWrapProviders.TCPWRAP).toBe('number');
+
+    expect(workerThreads.isInternalThread).toBe(false);
+    const obj = { secret: 1 };
+    expect(() => workerThreads.markAsUncloneable(obj)).not.toThrow();
   });
 });
