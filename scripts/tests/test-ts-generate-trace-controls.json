@@ -1,0 +1,1068 @@
+{
+  "matrix": {
+    "ordinary/nested-dir-and-emit#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_traces": {
+        "out/traces": {
+          "exists": true,
+          "has_trace": true,
+          "trace_valid": true,
+          "has_types": true,
+          "types_valid": true,
+          "has_legend": false,
+          "legend_valid": null,
+          "legend_count": 0,
+          "has_check_event": true,
+          "has_emit_event": true,
+          "event_count_gt_0": true,
+          "type_count_gt_0": true
+        }
+      },
+      "native_traces": {
+        "out/traces": {
+          "exists": true,
+          "has_trace": true,
+          "trace_valid": true,
+          "has_types": true,
+          "types_valid": true,
+          "has_legend": true,
+          "legend_valid": true,
+          "legend_count": 4,
+          "has_check_event": true,
+          "has_emit_event": true,
+          "event_count_gt_0": true,
+          "type_count_gt_0": true
+        }
+      },
+      "classic_emitted": [
+        "dist/a.js",
+        "dist/b.js"
+      ],
+      "native_emitted": [
+        "dist/a.js",
+        "dist/b.js"
+      ],
+      "classic_show_config_generate_trace": null,
+      "native_show_config_generate_trace": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"y\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"y\":42}",
+        "stderr": ""
+      }
+    },
+    "ordinary/no-emit#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_traces": {
+        "trace": {
+          "exists": true,
+          "has_trace": true,
+          "trace_valid": true,
+          "has_types": true,
+          "types_valid": true,
+          "has_legend": false,
+          "legend_valid": null,
+          "legend_count": 0,
+          "has_check_event": true,
+          "has_emit_event": true,
+          "event_count_gt_0": true,
+          "type_count_gt_0": true
+        }
+      },
+      "native_traces": {
+        "trace": {
+          "exists": true,
+          "has_trace": true,
+          "trace_valid": true,
+          "has_types": true,
+          "types_valid": true,
+          "has_legend": true,
+          "legend_valid": true,
+          "legend_count": 4,
+          "has_check_event": true,
+          "has_emit_event": true,
+          "event_count_gt_0": true,
+          "type_count_gt_0": true
+        }
+      },
+      "classic_emitted": [],
+      "native_emitted": [],
+      "classic_show_config_generate_trace": null,
+      "native_show_config_generate_trace": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "ordinary/no-check#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_traces": {
+        "trace": {
+          "exists": true,
+          "has_trace": true,
+          "trace_valid": true,
+          "has_types": true,
+          "types_valid": true,
+          "has_legend": false,
+          "legend_valid": null,
+          "legend_count": 0,
+          "has_check_event": true,
+          "has_emit_event": true,
+          "event_count_gt_0": true,
+          "type_count_gt_0": true
+        }
+      },
+      "native_traces": {
+        "trace": {
+          "exists": true,
+          "has_trace": true,
+          "trace_valid": true,
+          "has_types": true,
+          "types_valid": true,
+          "has_legend": true,
+          "legend_valid": true,
+          "legend_count": 4,
+          "has_check_event": false,
+          "has_emit_event": true,
+          "event_count_gt_0": true,
+          "type_count_gt_0": true
+        }
+      },
+      "classic_emitted": [
+        "dist/a.js",
+        "dist/b.js"
+      ],
+      "native_emitted": [
+        "dist/a.js",
+        "dist/b.js"
+      ],
+      "classic_show_config_generate_trace": null,
+      "native_show_config_generate_trace": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"y\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"y\":42}",
+        "stderr": ""
+      }
+    },
+    "ordinary/type-error-still-traces#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/a.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'."
+      ],
+      "native_diags": [
+        "src/a.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'."
+      ],
+      "classic_traces": {
+        "trace": {
+          "exists": true,
+          "has_trace": true,
+          "trace_valid": true,
+          "has_types": true,
+          "types_valid": true,
+          "has_legend": false,
+          "legend_valid": null,
+          "legend_count": 0,
+          "has_check_event": true,
+          "has_emit_event": true,
+          "event_count_gt_0": true,
+          "type_count_gt_0": true
+        }
+      },
+      "native_traces": {
+        "trace": {
+          "exists": true,
+          "has_trace": true,
+          "trace_valid": true,
+          "has_types": true,
+          "types_valid": true,
+          "has_legend": true,
+          "legend_valid": true,
+          "legend_count": 4,
+          "has_check_event": true,
+          "has_emit_event": true,
+          "event_count_gt_0": true,
+          "type_count_gt_0": true
+        }
+      },
+      "classic_emitted": [
+        "dist/a.js"
+      ],
+      "native_emitted": [
+        "dist/a.js"
+      ],
+      "classic_show_config_generate_trace": null,
+      "native_show_config_generate_trace": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "ordinary/positional-file#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_traces": {
+        "trace": {
+          "exists": true,
+          "has_trace": true,
+          "trace_valid": true,
+          "has_types": true,
+          "types_valid": true,
+          "has_legend": false,
+          "legend_valid": null,
+          "legend_count": 0,
+          "has_check_event": true,
+          "has_emit_event": true,
+          "event_count_gt_0": true,
+          "type_count_gt_0": true
+        }
+      },
+      "native_traces": {
+        "trace": {
+          "exists": true,
+          "has_trace": true,
+          "trace_valid": true,
+          "has_types": true,
+          "types_valid": true,
+          "has_legend": true,
+          "legend_valid": false,
+          "legend_count": 4,
+          "has_check_event": true,
+          "has_emit_event": true,
+          "event_count_gt_0": true,
+          "type_count_gt_0": true
+        }
+      },
+      "classic_emitted": [],
+      "native_emitted": [],
+      "classic_show_config_generate_trace": null,
+      "native_show_config_generate_trace": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "ordinary/list-files-only#0": {
+      "classic_exit": 1,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_traces": {
+        "trace": {
+          "exists": true,
+          "has_trace": true,
+          "trace_valid": false,
+          "has_types": false,
+          "types_valid": null,
+          "has_legend": false,
+          "legend_valid": null,
+          "legend_count": 0,
+          "has_check_event": false,
+          "has_emit_event": false,
+          "event_count_gt_0": false,
+          "type_count_gt_0": false
+        }
+      },
+      "native_traces": {
+        "trace": {
+          "exists": true,
+          "has_trace": true,
+          "trace_valid": true,
+          "has_types": false,
+          "types_valid": null,
+          "has_legend": true,
+          "legend_valid": false,
+          "legend_count": 0,
+          "has_check_event": false,
+          "has_emit_event": false,
+          "event_count_gt_0": true,
+          "type_count_gt_0": false
+        }
+      },
+      "classic_emitted": [],
+      "native_emitted": [],
+      "classic_show_config_generate_trace": null,
+      "native_show_config_generate_trace": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "config/tsconfig-generate-trace#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_traces": {
+        "trace": {
+          "exists": true,
+          "has_trace": true,
+          "trace_valid": true,
+          "has_types": true,
+          "types_valid": true,
+          "has_legend": false,
+          "legend_valid": null,
+          "legend_count": 0,
+          "has_check_event": true,
+          "has_emit_event": true,
+          "event_count_gt_0": true,
+          "type_count_gt_0": true
+        }
+      },
+      "native_traces": {
+        "trace": {
+          "exists": true,
+          "has_trace": true,
+          "trace_valid": true,
+          "has_types": true,
+          "types_valid": true,
+          "has_legend": true,
+          "legend_valid": true,
+          "legend_count": 4,
+          "has_check_event": true,
+          "has_emit_event": true,
+          "event_count_gt_0": true,
+          "type_count_gt_0": true
+        }
+      },
+      "classic_emitted": [
+        "dist/a.js",
+        "dist/b.js"
+      ],
+      "native_emitted": [
+        "dist/a.js",
+        "dist/b.js"
+      ],
+      "classic_show_config_generate_trace": null,
+      "native_show_config_generate_trace": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"y\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"y\":42}",
+        "stderr": ""
+      }
+    },
+    "config/cli-overrides-tsconfig#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_traces": {
+        "cli_trace": {
+          "exists": true,
+          "has_trace": true,
+          "trace_valid": true,
+          "has_types": true,
+          "types_valid": true,
+          "has_legend": false,
+          "legend_valid": null,
+          "legend_count": 0,
+          "has_check_event": true,
+          "has_emit_event": true,
+          "event_count_gt_0": true,
+          "type_count_gt_0": true
+        },
+        "cfg_trace": {
+          "exists": false
+        }
+      },
+      "native_traces": {
+        "cli_trace": {
+          "exists": true,
+          "has_trace": true,
+          "trace_valid": true,
+          "has_types": true,
+          "types_valid": true,
+          "has_legend": true,
+          "legend_valid": true,
+          "legend_count": 4,
+          "has_check_event": true,
+          "has_emit_event": true,
+          "event_count_gt_0": true,
+          "type_count_gt_0": true
+        },
+        "cfg_trace": {
+          "exists": false
+        }
+      },
+      "classic_emitted": [
+        "dist/a.js",
+        "dist/b.js"
+      ],
+      "native_emitted": [
+        "dist/a.js",
+        "dist/b.js"
+      ],
+      "classic_show_config_generate_trace": null,
+      "native_show_config_generate_trace": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "config/show-config-no-trace#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_traces": {
+        "trace": {
+          "exists": false
+        }
+      },
+      "native_traces": {
+        "trace": {
+          "exists": false
+        }
+      },
+      "classic_emitted": [],
+      "native_emitted": [],
+      "classic_show_config_generate_trace": "./trace",
+      "native_show_config_generate_trace": "./trace",
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "flags/case-insensitive-flag#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_traces": {
+        "trace": {
+          "exists": true,
+          "has_trace": true,
+          "trace_valid": true,
+          "has_types": true,
+          "types_valid": true,
+          "has_legend": false,
+          "legend_valid": null,
+          "legend_count": 0,
+          "has_check_event": true,
+          "has_emit_event": true,
+          "event_count_gt_0": true,
+          "type_count_gt_0": true
+        }
+      },
+      "native_traces": {
+        "trace": {
+          "exists": true,
+          "has_trace": true,
+          "trace_valid": true,
+          "has_types": true,
+          "types_valid": true,
+          "has_legend": true,
+          "legend_valid": true,
+          "legend_count": 4,
+          "has_check_event": true,
+          "has_emit_event": true,
+          "event_count_gt_0": true,
+          "type_count_gt_0": true
+        }
+      },
+      "classic_emitted": [],
+      "native_emitted": [],
+      "classic_show_config_generate_trace": null,
+      "native_show_config_generate_trace": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "flags/missing-arg-ts6044#0": {
+      "classic_exit": 1,
+      "native_exit": 1,
+      "classic_diags": [
+        "error TS6044: Compiler option 'generateTrace' expects an argument."
+      ],
+      "native_diags": [
+        "error TS6044: Compiler option 'generateTrace' expects an argument."
+      ],
+      "classic_traces": {
+        "trace": {
+          "exists": false
+        }
+      },
+      "native_traces": {
+        "trace": {
+          "exists": false
+        }
+      },
+      "classic_emitted": [],
+      "native_emitted": [],
+      "classic_show_config_generate_trace": null,
+      "native_show_config_generate_trace": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "flags/missing-arg-ts6044#1": {
+      "classic_exit": 1,
+      "native_exit": 1,
+      "classic_diags": [
+        "error TS5073: Build option 'generateTrace' requires a value of type string."
+      ],
+      "native_diags": [
+        "error TS5073: Build option 'generateTrace' requires a value of type string."
+      ],
+      "classic_traces": {
+        "trace": {
+          "exists": false
+        }
+      },
+      "native_traces": {
+        "trace": {
+          "exists": false
+        }
+      },
+      "classic_emitted": [],
+      "native_emitted": [],
+      "classic_show_config_generate_trace": null,
+      "native_show_config_generate_trace": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "incremental/cold-edit-warm#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_traces": {
+        "trace1": {
+          "exists": true,
+          "has_trace": true,
+          "trace_valid": true,
+          "has_types": true,
+          "types_valid": true,
+          "has_legend": false,
+          "legend_valid": null,
+          "legend_count": 0,
+          "has_check_event": true,
+          "has_emit_event": true,
+          "event_count_gt_0": true,
+          "type_count_gt_0": true
+        }
+      },
+      "native_traces": {
+        "trace1": {
+          "exists": true,
+          "has_trace": true,
+          "trace_valid": true,
+          "has_types": true,
+          "types_valid": true,
+          "has_legend": true,
+          "legend_valid": true,
+          "legend_count": 4,
+          "has_check_event": true,
+          "has_emit_event": true,
+          "event_count_gt_0": true,
+          "type_count_gt_0": true
+        }
+      },
+      "classic_emitted": [
+        "dist/a.js",
+        "dist/b.js",
+        "tsconfig.tsbuildinfo"
+      ],
+      "native_emitted": [
+        "dist/a.js",
+        "dist/b.js",
+        "tsconfig.tsbuildinfo"
+      ],
+      "classic_show_config_generate_trace": null,
+      "native_show_config_generate_trace": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"y\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"y\":42}",
+        "stderr": ""
+      }
+    },
+    "incremental/cold-edit-warm#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_traces": {
+        "trace2": {
+          "exists": true,
+          "has_trace": true,
+          "trace_valid": true,
+          "has_types": true,
+          "types_valid": true,
+          "has_legend": false,
+          "legend_valid": null,
+          "legend_count": 0,
+          "has_check_event": true,
+          "has_emit_event": true,
+          "event_count_gt_0": true,
+          "type_count_gt_0": true
+        }
+      },
+      "native_traces": {
+        "trace2": {
+          "exists": true,
+          "has_trace": true,
+          "trace_valid": true,
+          "has_types": true,
+          "types_valid": true,
+          "has_legend": true,
+          "legend_valid": true,
+          "legend_count": 4,
+          "has_check_event": true,
+          "has_emit_event": true,
+          "event_count_gt_0": true,
+          "type_count_gt_0": true
+        }
+      },
+      "classic_emitted": [
+        "dist/a.js",
+        "dist/b.js",
+        "tsconfig.tsbuildinfo"
+      ],
+      "native_emitted": [
+        "dist/a.js",
+        "dist/b.js",
+        "tsconfig.tsbuildinfo"
+      ],
+      "classic_show_config_generate_trace": null,
+      "native_show_config_generate_trace": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"y\":100}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"y\":100}",
+        "stderr": ""
+      }
+    },
+    "incremental/cold-edit-warm#2": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_traces": {
+        "trace3": {
+          "exists": true,
+          "has_trace": true,
+          "trace_valid": true,
+          "has_types": true,
+          "types_valid": true,
+          "has_legend": false,
+          "legend_valid": null,
+          "legend_count": 0,
+          "has_check_event": false,
+          "has_emit_event": false,
+          "event_count_gt_0": true,
+          "type_count_gt_0": true
+        }
+      },
+      "native_traces": {
+        "trace3": {
+          "exists": true,
+          "has_trace": true,
+          "trace_valid": true,
+          "has_types": true,
+          "types_valid": true,
+          "has_legend": true,
+          "legend_valid": true,
+          "legend_count": 4,
+          "has_check_event": false,
+          "has_emit_event": false,
+          "event_count_gt_0": true,
+          "type_count_gt_0": true
+        }
+      },
+      "classic_emitted": [
+        "dist/a.js",
+        "dist/b.js",
+        "tsconfig.tsbuildinfo"
+      ],
+      "native_emitted": [
+        "dist/a.js",
+        "dist/b.js",
+        "tsconfig.tsbuildinfo"
+      ],
+      "classic_show_config_generate_trace": null,
+      "native_show_config_generate_trace": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"y\":100}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"y\":100}",
+        "stderr": ""
+      }
+    },
+    "build/solution-composite-trace#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_traces": {
+        "trace": {
+          "exists": true,
+          "has_trace": true,
+          "trace_valid": true,
+          "has_types": true,
+          "types_valid": true,
+          "has_legend": true,
+          "legend_valid": true,
+          "legend_count": 2,
+          "has_check_event": true,
+          "has_emit_event": true,
+          "event_count_gt_0": true,
+          "type_count_gt_0": true
+        }
+      },
+      "native_traces": {
+        "trace": {
+          "exists": false
+        }
+      },
+      "classic_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "app/tsconfig.tsbuildinfo",
+        "lib/dist/index.d.ts",
+        "lib/dist/index.js",
+        "lib/tsconfig.tsbuildinfo"
+      ],
+      "native_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "app/tsconfig.tsbuildinfo",
+        "lib/dist/index.d.ts",
+        "lib/dist/index.js",
+        "lib/tsconfig.tsbuildinfo"
+      ],
+      "classic_show_config_generate_trace": null,
+      "native_show_config_generate_trace": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"value\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"value\":42}",
+        "stderr": ""
+      }
+    },
+    "build/solution-composite-trace#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_traces": {
+        "trace_force": {
+          "exists": true,
+          "has_trace": true,
+          "trace_valid": true,
+          "has_types": true,
+          "types_valid": true,
+          "has_legend": true,
+          "legend_valid": true,
+          "legend_count": 2,
+          "has_check_event": true,
+          "has_emit_event": true,
+          "event_count_gt_0": true,
+          "type_count_gt_0": true
+        }
+      },
+      "native_traces": {
+        "trace_force": {
+          "exists": false
+        }
+      },
+      "classic_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "app/tsconfig.tsbuildinfo",
+        "lib/dist/index.d.ts",
+        "lib/dist/index.js",
+        "lib/tsconfig.tsbuildinfo"
+      ],
+      "native_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "app/tsconfig.tsbuildinfo",
+        "lib/dist/index.d.ts",
+        "lib/dist/index.js",
+        "lib/tsconfig.tsbuildinfo"
+      ],
+      "classic_show_config_generate_trace": null,
+      "native_show_config_generate_trace": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"value\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"value\":42}",
+        "stderr": ""
+      }
+    }
+  },
+  "watch": {
+    "watch/ordinary-generate-trace-edit#initial": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_trace": {
+        "exists": true,
+        "has_trace": true,
+        "trace_valid": true,
+        "has_types": true,
+        "types_valid": true,
+        "has_legend": false,
+        "legend_valid": null,
+        "legend_count": 0,
+        "has_check_event": true,
+        "has_emit_event": true,
+        "event_count_gt_0": true,
+        "type_count_gt_0": true
+      },
+      "native_trace": {
+        "exists": false
+      },
+      "classic_emitted": [
+        "dist/a.js",
+        "dist/b.js"
+      ],
+      "native_emitted": [
+        "dist/a.js",
+        "dist/b.js"
+      ],
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"y\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"y\":42}",
+        "stderr": ""
+      }
+    },
+    "watch/ordinary-generate-trace-edit#edit_source": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_trace": {
+        "exists": true,
+        "has_trace": true,
+        "trace_valid": true,
+        "has_types": true,
+        "types_valid": true,
+        "has_legend": false,
+        "legend_valid": null,
+        "legend_count": 0,
+        "has_check_event": true,
+        "has_emit_event": true,
+        "event_count_gt_0": true,
+        "type_count_gt_0": true
+      },
+      "native_trace": {
+        "exists": false
+      },
+      "classic_emitted": [
+        "dist/a.js",
+        "dist/b.js"
+      ],
+      "native_emitted": [
+        "dist/a.js",
+        "dist/b.js"
+      ],
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"y\":101}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"y\":101}",
+        "stderr": ""
+      }
+    },
+    "watch/tsconfig-generate-trace-edit#initial": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_trace": {
+        "exists": true,
+        "has_trace": true,
+        "trace_valid": true,
+        "has_types": true,
+        "types_valid": true,
+        "has_legend": false,
+        "legend_valid": null,
+        "legend_count": 0,
+        "has_check_event": true,
+        "has_emit_event": true,
+        "event_count_gt_0": true,
+        "type_count_gt_0": true
+      },
+      "native_trace": {
+        "exists": false
+      },
+      "classic_emitted": [
+        "dist/a.js",
+        "dist/b.js"
+      ],
+      "native_emitted": [
+        "dist/a.js",
+        "dist/b.js"
+      ],
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"y\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"y\":42}",
+        "stderr": ""
+      }
+    },
+    "watch/tsconfig-generate-trace-edit#edit_b": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_trace": {
+        "exists": true,
+        "has_trace": true,
+        "trace_valid": true,
+        "has_types": true,
+        "types_valid": true,
+        "has_legend": false,
+        "legend_valid": null,
+        "legend_count": 0,
+        "has_check_event": true,
+        "has_emit_event": true,
+        "event_count_gt_0": true,
+        "type_count_gt_0": true
+      },
+      "native_trace": {
+        "exists": false
+      },
+      "classic_emitted": [
+        "dist/a.js",
+        "dist/b.js"
+      ],
+      "native_emitted": [
+        "dist/a.js",
+        "dist/b.js"
+      ],
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"y\":52}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"y\":52}",
+        "stderr": ""
+      }
+    },
+    "watch/error-and-recover-trace#introduce_error": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [
+        "src/a.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'."
+      ],
+      "classic_trace": {
+        "exists": true,
+        "has_trace": true,
+        "trace_valid": true,
+        "has_types": true,
+        "types_valid": true,
+        "has_legend": false,
+        "legend_valid": null,
+        "legend_count": 0,
+        "has_check_event": true,
+        "has_emit_event": true,
+        "event_count_gt_0": true,
+        "type_count_gt_0": true
+      },
+      "native_trace": {
+        "exists": false
+      },
+      "classic_emitted": [
+        "dist/a.js",
+        "dist/b.js"
+      ],
+      "native_emitted": [
+        "dist/a.js",
+        "dist/b.js"
+      ],
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/error-and-recover-trace#recover": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_trace": {
+        "exists": true,
+        "has_trace": true,
+        "trace_valid": true,
+        "has_types": true,
+        "types_valid": true,
+        "has_legend": false,
+        "legend_valid": null,
+        "legend_count": 0,
+        "has_check_event": true,
+        "has_emit_event": true,
+        "event_count_gt_0": true,
+        "type_count_gt_0": true
+      },
+      "native_trace": {
+        "exists": false
+      },
+      "classic_emitted": [
+        "dist/a.js",
+        "dist/b.js"
+      ],
+      "native_emitted": [
+        "dist/a.js",
+        "dist/b.js"
+      ],
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"y\":7}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"y\":7}",
+        "stderr": ""
+      }
+    }
+  }
+}

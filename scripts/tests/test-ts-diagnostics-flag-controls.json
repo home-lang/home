@@ -1,0 +1,324 @@
+{
+  "matrix": {
+    "basic/both-flags-extended-wins#0": {
+      "classic_block_kinds": [
+        "extended"
+      ],
+      "classic_exit": 0,
+      "classic_order_ok": true,
+      "native_block_kinds": [
+        "standard"
+      ],
+      "native_exit": 0,
+      "native_order_ok": true,
+      "sdk_agrees_on_block_kinds": false
+    },
+    "basic/diagnostics-noemit#0": {
+      "classic_block_kinds": [
+        "standard"
+      ],
+      "classic_exit": 0,
+      "classic_order_ok": true,
+      "native_block_kinds": [
+        "standard"
+      ],
+      "native_exit": 0,
+      "native_order_ok": true,
+      "sdk_agrees_on_block_kinds": true
+    },
+    "basic/extended-diagnostics-noemit#0": {
+      "classic_block_kinds": [
+        "extended"
+      ],
+      "classic_exit": 0,
+      "classic_order_ok": true,
+      "native_block_kinds": [
+        "standard"
+      ],
+      "native_exit": 0,
+      "native_order_ok": true,
+      "sdk_agrees_on_block_kinds": false
+    },
+    "basic/ts-and-dts-line-counts#0": {
+      "classic_block_kinds": [
+        "standard"
+      ],
+      "classic_exit": 0,
+      "classic_order_ok": true,
+      "native_block_kinds": [
+        "standard"
+      ],
+      "native_exit": 0,
+      "native_order_ok": true,
+      "sdk_agrees_on_block_kinds": true
+    },
+    "basic/ts-and-dts-line-counts#1": {
+      "classic_block_kinds": [
+        "extended"
+      ],
+      "classic_exit": 0,
+      "classic_order_ok": true,
+      "native_block_kinds": [
+        "standard"
+      ],
+      "native_exit": 0,
+      "native_order_ok": true,
+      "sdk_agrees_on_block_kinds": false
+    },
+    "build/config-true-and-cli-false#0": {
+      "classic_block_kinds": [
+        "standard"
+      ],
+      "classic_exit": 0,
+      "classic_order_ok": true,
+      "native_block_kinds": [
+        "standard"
+      ],
+      "native_exit": 0,
+      "native_order_ok": true,
+      "sdk_agrees_on_block_kinds": true
+    },
+    "build/config-true-and-cli-false#1": {
+      "classic_block_kinds": [],
+      "classic_exit": 0,
+      "classic_order_ok": true,
+      "native_block_kinds": [],
+      "native_exit": 0,
+      "native_order_ok": true,
+      "sdk_agrees_on_block_kinds": true
+    },
+    "build/solution-diagnostics-cold-warm#0": {
+      "classic_block_kinds": [
+        "standard",
+        "standard"
+      ],
+      "classic_exit": 0,
+      "classic_order_ok": true,
+      "native_block_kinds": [
+        "standard",
+        "standard",
+        "aggregate"
+      ],
+      "native_exit": 0,
+      "native_order_ok": true,
+      "sdk_agrees_on_block_kinds": false
+    },
+    "build/solution-diagnostics-cold-warm#1": {
+      "classic_block_kinds": [],
+      "classic_exit": 0,
+      "classic_order_ok": true,
+      "native_block_kinds": [
+        "standard"
+      ],
+      "native_exit": 0,
+      "native_order_ok": true,
+      "sdk_agrees_on_block_kinds": false
+    },
+    "build/solution-extended-diagnostics#0": {
+      "classic_block_kinds": [
+        "extended",
+        "extended",
+        "aggregate"
+      ],
+      "classic_exit": 0,
+      "classic_order_ok": true,
+      "native_block_kinds": [
+        "standard",
+        "standard",
+        "aggregate"
+      ],
+      "native_exit": 0,
+      "native_order_ok": true,
+      "sdk_agrees_on_block_kinds": false
+    },
+    "config/invalid-type-ts5024#0": {
+      "classic_block_kinds": [],
+      "classic_exit": 2,
+      "classic_order_ok": true,
+      "native_block_kinds": [],
+      "native_exit": 1,
+      "native_order_ok": true,
+      "sdk_agrees_on_block_kinds": true
+    },
+    "config/show-config#0": {
+      "classic_block_kinds": [],
+      "classic_exit": 0,
+      "classic_order_ok": true,
+      "native_block_kinds": [],
+      "native_exit": 0,
+      "native_order_ok": true,
+      "sdk_agrees_on_block_kinds": true
+    },
+    "config/tsconfig-true-and-cli-false#0": {
+      "classic_block_kinds": [
+        "extended"
+      ],
+      "classic_exit": 0,
+      "classic_order_ok": true,
+      "native_block_kinds": [
+        "standard"
+      ],
+      "native_exit": 0,
+      "native_order_ok": true,
+      "sdk_agrees_on_block_kinds": false
+    },
+    "config/tsconfig-true-and-cli-false#1": {
+      "classic_block_kinds": [],
+      "classic_exit": 0,
+      "classic_order_ok": true,
+      "native_block_kinds": [],
+      "native_exit": 0,
+      "native_order_ok": true,
+      "sdk_agrees_on_block_kinds": true
+    },
+    "incremental/cold-and-warm#0": {
+      "classic_block_kinds": [
+        "standard"
+      ],
+      "classic_exit": 0,
+      "classic_order_ok": true,
+      "native_block_kinds": [
+        "standard"
+      ],
+      "native_exit": 0,
+      "native_order_ok": true,
+      "sdk_agrees_on_block_kinds": true
+    },
+    "incremental/cold-and-warm#1": {
+      "classic_block_kinds": [
+        "standard"
+      ],
+      "classic_exit": 0,
+      "classic_order_ok": true,
+      "native_block_kinds": [
+        "standard"
+      ],
+      "native_exit": 0,
+      "native_order_ok": true,
+      "sdk_agrees_on_block_kinds": true
+    },
+    "ordering/emit-listemitted-explain#0": {
+      "classic_block_kinds": [
+        "standard"
+      ],
+      "classic_exit": 0,
+      "classic_order_ok": true,
+      "native_block_kinds": [
+        "standard"
+      ],
+      "native_exit": 0,
+      "native_order_ok": true,
+      "sdk_agrees_on_block_kinds": true
+    },
+    "ordering/list-files-only#0": {
+      "classic_block_kinds": [
+        "standard"
+      ],
+      "classic_exit": 0,
+      "classic_order_ok": true,
+      "native_block_kinds": [
+        "standard"
+      ],
+      "native_exit": 0,
+      "native_order_ok": true,
+      "sdk_agrees_on_block_kinds": true
+    },
+    "ordering/with-type-error#0": {
+      "classic_block_kinds": [
+        "standard"
+      ],
+      "classic_exit": 2,
+      "classic_order_ok": true,
+      "native_block_kinds": [
+        "standard"
+      ],
+      "native_exit": 1,
+      "native_order_ok": true,
+      "sdk_agrees_on_block_kinds": true
+    },
+    "positional/root-file#0": {
+      "classic_block_kinds": [
+        "standard"
+      ],
+      "classic_exit": 0,
+      "classic_order_ok": true,
+      "native_block_kinds": [
+        "standard"
+      ],
+      "native_exit": 0,
+      "native_order_ok": true,
+      "sdk_agrees_on_block_kinds": true
+    }
+  },
+  "watch": {
+    "watch/build-diagnostics#edit_lib_rebuild": {
+      "classic_after_sentinel": false,
+      "classic_before_sentinel": true,
+      "classic_block_kinds": [
+        "standard"
+      ],
+      "classic_has_errors": false,
+      "native_block_kinds": [
+        "standard",
+        "standard",
+        "aggregate"
+      ],
+      "native_has_errors": false
+    },
+    "watch/build-diagnostics#initial": {
+      "classic_after_sentinel": false,
+      "classic_before_sentinel": true,
+      "classic_block_kinds": [
+        "standard",
+        "standard"
+      ],
+      "classic_has_errors": false,
+      "native_block_kinds": [
+        "standard",
+        "standard",
+        "aggregate"
+      ],
+      "native_has_errors": false
+    },
+    "watch/ordinary-diagnostics#edit_rebuild": {
+      "classic_after_sentinel": true,
+      "classic_before_sentinel": false,
+      "classic_block_kinds": [
+        "standard"
+      ],
+      "classic_has_errors": false,
+      "native_block_kinds": [],
+      "native_has_errors": false
+    },
+    "watch/ordinary-diagnostics#initial": {
+      "classic_after_sentinel": true,
+      "classic_before_sentinel": false,
+      "classic_block_kinds": [
+        "standard"
+      ],
+      "classic_has_errors": false,
+      "native_block_kinds": [],
+      "native_has_errors": false
+    },
+    "watch/ordinary-extended-diagnostics#edit_rebuild": {
+      "classic_after_sentinel": true,
+      "classic_before_sentinel": false,
+      "classic_block_kinds": [
+        "extended"
+      ],
+      "classic_has_errors": false,
+      "native_block_kinds": [],
+      "native_has_errors": false
+    },
+    "watch/ordinary-extended-diagnostics#initial": {
+      "classic_after_sentinel": true,
+      "classic_before_sentinel": false,
+      "classic_block_kinds": [
+        "extended"
+      ],
+      "classic_has_errors": false,
+      "native_block_kinds": [],
+      "native_has_errors": false
+    }
+  }
+}
