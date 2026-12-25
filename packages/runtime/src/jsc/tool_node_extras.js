@@ -729,25 +729,63 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
 
   // ---- node:diagnostics_channel ----
   const channels = new Map();
+  const kDcSubscribers = Symbol('kDcSubscribers');
+  const kDcStores = Symbol('kDcStores');
   class Channel {
     constructor(name) {
+      if (typeof name !== 'string' && typeof name !== 'symbol') {
+        argError('ERR_INVALID_ARG_TYPE', 'The "channel" argument must be of type string or symbol.');
+      }
       this.name = name;
-      this._subscribers = [];
+      this[kDcSubscribers] = [];
+      this[kDcStores] = new Map();
     }
-    get hasSubscribers() { return this._subscribers.length > 0; }
+    get hasSubscribers() { return this[kDcSubscribers].length > 0 || this[kDcStores].size > 0; }
     subscribe(onMessage) {
       if (typeof onMessage !== 'function') argError('ERR_INVALID_ARG_TYPE', 'subscriber must be a function');
-      this._subscribers.push(onMessage);
+      this[kDcSubscribers].push(onMessage);
     }
     unsubscribe(onMessage) {
-      const idx = this._subscribers.indexOf(onMessage);
+      const subs = this[kDcSubscribers];
+      const idx = subs.indexOf(onMessage);
       if (idx === -1) return false;
-      this._subscribers.splice(idx, 1);
+      subs.splice(idx, 1);
       return true;
     }
+    bindStore(store, transform) {
+      if (!store || typeof store.run !== 'function') {
+        argError('ERR_INVALID_ARG_TYPE', 'The "store" argument must be an instance of AsyncLocalStorage.');
+      }
+      if (transform !== undefined && typeof transform !== 'function') {
+        argError('ERR_INVALID_ARG_TYPE', 'The "transform" argument must be of type function.');
+      }
+      this[kDcStores].set(store, transform || null);
+    }
+    unbindStore(store) {
+      return this[kDcStores].delete(store);
+    }
     publish(message) {
-      const snap = this._subscribers.slice();
+      const snap = this[kDcSubscribers].slice();
       for (let i = 0; i < snap.length; i++) snap[i](message, this.name);
+    }
+    runStores(context, fn, thisArg, ...args) {
+      const entries = Array.from(this[kDcStores].entries());
+      const runBody = () => {
+        if (this[kDcSubscribers].length > 0) this.publish(context);
+        return fn.apply(thisArg, args);
+      };
+      if (entries.length === 0) return runBody();
+      let runner = runBody;
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const store = entries[i][0];
+        const transform = entries[i][1];
+        const next = runner;
+        runner = () => {
+          const val = transform ? transform(context) : context;
+          return store.run(val, next);
+        };
+      }
+      return runner();
     }
   }
   function getChannel(name) {
@@ -755,65 +793,145 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     if (!ch) { ch = new Channel(name); channels.set(name, ch); }
     return ch;
   }
+  class TracingChannel {
+    constructor(nameOrChannels) {
+      if (typeof nameOrChannels === 'string') {
+        this.start = getChannel(`tracing:${nameOrChannels}:start`);
+        this.end = getChannel(`tracing:${nameOrChannels}:end`);
+        this.asyncStart = getChannel(`tracing:${nameOrChannels}:asyncStart`);
+        this.asyncEnd = getChannel(`tracing:${nameOrChannels}:asyncEnd`);
+        this.error = getChannel(`tracing:${nameOrChannels}:error`);
+      } else if (nameOrChannels && typeof nameOrChannels === 'object') {
+        const names = ['start', 'end', 'asyncStart', 'asyncEnd', 'error'];
+        for (let i = 0; i < names.length; i++) {
+          const k = names[i];
+          if (!(nameOrChannels[k] instanceof Channel)) {
+            argError('ERR_INVALID_ARG_TYPE', `The "nameOrChannels.${k}" property must be an instance of Channel.`);
+          }
+          this[k] = nameOrChannels[k];
+        }
+      } else {
+        argError('ERR_INVALID_ARG_TYPE', 'The "nameOrChannels" argument must be of type string or an instance of TracingChannelCollection.');
+      }
+    }
+    get hasSubscribers() {
+      return this.start.hasSubscribers || this.end.hasSubscribers ||
+        this.asyncStart.hasSubscribers || this.asyncEnd.hasSubscribers ||
+        this.error.hasSubscribers;
+    }
+    subscribe(subs) {
+      if (!subs || typeof subs !== 'object') return;
+      if (subs.start) this.start.subscribe(subs.start);
+      if (subs.end) this.end.subscribe(subs.end);
+      if (subs.asyncStart) this.asyncStart.subscribe(subs.asyncStart);
+      if (subs.asyncEnd) this.asyncEnd.subscribe(subs.asyncEnd);
+      if (subs.error) this.error.subscribe(subs.error);
+    }
+    unsubscribe(subs) {
+      if (!subs || typeof subs !== 'object') return true;
+      let ok = true;
+      if (subs.start) ok = this.start.unsubscribe(subs.start) && ok;
+      if (subs.end) ok = this.end.unsubscribe(subs.end) && ok;
+      if (subs.asyncStart) ok = this.asyncStart.unsubscribe(subs.asyncStart) && ok;
+      if (subs.asyncEnd) ok = this.asyncEnd.unsubscribe(subs.asyncEnd) && ok;
+      if (subs.error) ok = this.error.unsubscribe(subs.error) && ok;
+      return ok;
+    }
+    traceSync(fn, context = {}, thisArg, ...args) {
+      if (!this.hasSubscribers) return fn.apply(thisArg, args);
+      const { start, end, error } = this;
+      return start.runStores(context, () => {
+        try {
+          const res = fn.apply(thisArg, args);
+          context.result = res;
+          return res;
+        } catch (err) {
+          context.error = err;
+          error.publish(context);
+          throw err;
+        } finally {
+          end.publish(context);
+        }
+      });
+    }
+    tracePromise(fn, context = {}, thisArg, ...args) {
+      if (!this.hasSubscribers) return fn.apply(thisArg, args);
+      const { start, end, asyncStart, asyncEnd, error } = this;
+      function reject(err) {
+        context.error = err;
+        error.publish(context);
+        asyncStart.runStores(context, () => {});
+        asyncEnd.publish(context);
+        return Promise.reject(err);
+      }
+      function resolve(res) {
+        context.result = res;
+        asyncStart.runStores(context, () => {});
+        asyncEnd.publish(context);
+        return res;
+      }
+      return start.runStores(context, () => {
+        let p;
+        try {
+          p = fn.apply(thisArg, args);
+          if (p instanceof Promise || (p && typeof p.then === 'function')) {
+            p = Promise.resolve(p).then(resolve, reject);
+          } else {
+            context.result = p;
+          }
+          return p;
+        } catch (err) {
+          context.error = err;
+          error.publish(context);
+          throw err;
+        } finally {
+          end.publish(context);
+        }
+      });
+    }
+    traceCallback(fn, position = -1, context = {}, thisArg, ...args) {
+      if (!this.hasSubscribers) return fn.apply(thisArg, args);
+      const { start, end, asyncStart, asyncEnd, error } = this;
+      const cbPos = position < 0 ? args.length + position : position;
+      const origCb = args[cbPos];
+      if (typeof origCb !== 'function') {
+        argError('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.');
+      }
+      args[cbPos] = function wrappedCallback(err, res) {
+        if (err) {
+          context.error = err;
+          error.publish(context);
+        } else {
+          context.result = res;
+        }
+        return asyncStart.runStores(context, () => {
+          try {
+            return origCb.apply(this, arguments);
+          } finally {
+            asyncEnd.publish(context);
+          }
+        });
+      };
+      return start.runStores(context, () => {
+        try {
+          return fn.apply(thisArg, args);
+        } catch (err) {
+          context.error = err;
+          error.publish(context);
+          throw err;
+        } finally {
+          end.publish(context);
+        }
+      });
+    }
+  }
   const diagnosticsChannelApi = {
     Channel,
     channel: getChannel,
     hasSubscribers(name) { const ch = channels.get(name); return ch ? ch.hasSubscribers : false; },
     subscribe(name, onMessage) { getChannel(name).subscribe(onMessage); },
     unsubscribe(name, onMessage) { const ch = channels.get(name); return ch ? ch.unsubscribe(onMessage) : false; },
-    tracingChannel(nameOrChannels) {
-      const base = typeof nameOrChannels === 'string' ? nameOrChannels : null;
-      const start = base ? getChannel(`tracing:${base}:start`) : nameOrChannels.start;
-      const end = base ? getChannel(`tracing:${base}:end`) : nameOrChannels.end;
-      const asyncStart = base ? getChannel(`tracing:${base}:asyncStart`) : nameOrChannels.asyncStart;
-      const asyncEnd = base ? getChannel(`tracing:${base}:asyncEnd`) : nameOrChannels.asyncEnd;
-      const error = base ? getChannel(`tracing:${base}:error`) : nameOrChannels.error;
-      return {
-        start, end, asyncStart, asyncEnd, error,
-        get hasSubscribers() { return start.hasSubscribers || end.hasSubscribers || asyncStart.hasSubscribers || asyncEnd.hasSubscribers || error.hasSubscribers; },
-        subscribe(subs) {
-          if (subs.start) start.subscribe(subs.start);
-          if (subs.end) end.subscribe(subs.end);
-          if (subs.asyncStart) asyncStart.subscribe(subs.asyncStart);
-          if (subs.asyncEnd) asyncEnd.subscribe(subs.asyncEnd);
-          if (subs.error) error.subscribe(subs.error);
-        },
-        unsubscribe(subs) {
-          let ok = true;
-          if (subs.start) ok = start.unsubscribe(subs.start) && ok;
-          if (subs.end) ok = end.unsubscribe(subs.end) && ok;
-          if (subs.asyncStart) ok = asyncStart.unsubscribe(subs.asyncStart) && ok;
-          if (subs.asyncEnd) ok = asyncEnd.unsubscribe(subs.asyncEnd) && ok;
-          if (subs.error) ok = error.unsubscribe(subs.error) && ok;
-          return ok;
-        },
-        traceSync(fn, context = {}, thisArg, ...args) {
-          start.publish(context);
-          try {
-            const res = fn.apply(thisArg, args);
-            context.result = res;
-            return res;
-          } catch (err) {
-            context.error = err;
-            error.publish(context);
-            throw err;
-          } finally {
-            end.publish(context);
-          }
-        },
-        tracePromise(fn, context = {}, thisArg, ...args) {
-          start.publish(context);
-          let p;
-          try { p = fn.apply(thisArg, args); }
-          catch (err) { context.error = err; error.publish(context); end.publish(context); throw err; }
-          end.publish(context);
-          return Promise.resolve(p).then(
-            res => { context.result = res; asyncStart.publish(context); asyncEnd.publish(context); return res; },
-            err => { context.error = err; error.publish(context); asyncStart.publish(context); asyncEnd.publish(context); throw err; },
-          );
-        },
-      };
-    },
+    tracingChannel(nameOrChannels) { return new TracingChannel(nameOrChannels); },
   };
   builtins.diagnostics_channel = diagnosticsChannelApi;
   builtins['node:diagnostics_channel'] = diagnosticsChannelApi;

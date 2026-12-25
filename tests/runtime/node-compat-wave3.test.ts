@@ -1,4 +1,6 @@
 import { describe, expect, test } from 'bun:test';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import * as dc from 'node:diagnostics_channel';
 import * as net from 'node:net';
 
 describe('Node.js compatibility wave 3', () => {
@@ -51,5 +53,57 @@ describe('Node.js compatibility wave 3', () => {
     expect(() => bl.addRange('10.0.0.10', '10.0.0.1')).toThrow();
     expect(() => bl.addSubnet('192.168.0.1', 33)).toThrow();
     expect(() => bl.addAddress('not-an-ip')).toThrow();
+  });
+
+  test('node:diagnostics_channel supports bindStore, unbindStore, runStores, and TracingChannel.traceCallback', async () => {
+    const als = new AsyncLocalStorage<{ reqId: number }>();
+    const ch = dc.channel('wave3-store-test');
+    expect(ch.hasSubscribers).toBe(false);
+
+    const seen: Array<[string, number | undefined]> = [];
+    ch.bindStore(als, (ctx: { id: number }) => ({ reqId: ctx.id }));
+    expect(ch.hasSubscribers).toBe(true);
+    const sub = () => seen.push(['sub', als.getStore()?.reqId]);
+    ch.subscribe(sub);
+
+    const res = ch.runStores({ id: 77 }, (mult: number) => {
+      seen.push(['fn', als.getStore()?.reqId]);
+      return (als.getStore()?.reqId || 0) * mult;
+    }, null, 2);
+    expect(res).toBe(154);
+    expect(seen).toEqual([['sub', 77], ['fn', 77]]);
+
+    ch.unsubscribe(sub);
+    expect(ch.unbindStore(als)).toBe(true);
+    expect(ch.unbindStore(als)).toBe(false);
+    expect(ch.hasSubscribers).toBe(false);
+
+    // TracingChannel.traceCallback + store propagation
+    const tc = dc.tracingChannel('wave3-cb');
+    const order: string[] = [];
+    tc.start.bindStore(als, (ctx: { id: number }) => ({ reqId: ctx.id }));
+    tc.subscribe({
+      start: () => order.push(`start:${als.getStore()?.reqId}`),
+      end: () => order.push('end'),
+      asyncStart: (m: { result?: number }) => order.push(`asyncStart:${m.result}`),
+      asyncEnd: () => order.push('asyncEnd'),
+      error: (m: { error?: Error }) => order.push(`error:${m.error?.message}`),
+    });
+
+    tc.traceCallback(
+      (a: number, cb: (err: Error | null, v: number) => void) => {
+        order.push(`body:${als.getStore()?.reqId}`);
+        cb(null, a * 3);
+      },
+      -1,
+      { id: 9 },
+      null,
+      14,
+      (_err: Error | null, v: number) => {
+        order.push(`cb:${v}`);
+      },
+    );
+    expect(order).toEqual(['start:9', 'body:9', 'asyncStart:42', 'cb:42', 'asyncEnd', 'end']);
+    tc.start.unbindStore(als);
   });
 });
