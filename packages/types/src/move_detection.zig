@@ -116,6 +116,10 @@ pub const MoveTracker = struct {
     /// Initialize a variable
     pub fn initialize(self: *MoveTracker, var_name: []const u8) !void {
         try self.var_states.put(var_name, .Initialized);
+        _ = self.move_history.remove(var_name);
+        if (self.field_states.getPtr(var_name)) |fields| {
+            fields.clearRetainingCapacity();
+        }
     }
 
     /// Get move state for a variable
@@ -339,27 +343,27 @@ pub const MoveTracker = struct {
         }
     }
 
-    /// Merge move states from different control flow paths
+    /// Merge move states from different control flow paths (commutative/symmetric).
     pub fn mergePaths(
         self: *MoveTracker,
         var_name: []const u8,
         state1: MoveState,
         state2: MoveState,
     ) !void {
-        const merged = switch (state1) {
-            .Initialized => switch (state2) {
-                .Initialized => MoveState.Initialized,
-                .FullyMoved => MoveState.ConditionallyMoved,
-                .ConditionallyMoved => MoveState.ConditionallyMoved,
-                else => state2,
-            },
-            .FullyMoved => switch (state2) {
-                .Initialized => MoveState.ConditionallyMoved,
-                .FullyMoved => MoveState.FullyMoved,
-                else => MoveState.FullyMoved,
-            },
-            .ConditionallyMoved => MoveState.ConditionallyMoved,
-            else => state1,
+        const merged: MoveState = blk: {
+            if (state1 == state2) break :blk state1;
+            if (state1 == .Uninitialized or state2 == .Uninitialized) {
+                // If uninitialized on either branch, it is not definitely initialized
+                break :blk .Uninitialized;
+            }
+            if (state1 == .ConditionallyMoved or state2 == .ConditionallyMoved) {
+                break :blk .ConditionallyMoved;
+            }
+            if (state1 == .PartiallyMoved or state2 == .PartiallyMoved) {
+                break :blk .PartiallyMoved;
+            }
+            // Remaining distinct pair is {Initialized, FullyMoved}
+            break :blk .ConditionallyMoved;
         };
 
         try self.var_states.put(var_name, merged);
@@ -382,10 +386,12 @@ pub const MoveTracker = struct {
     }
 
     fn addError(self: *MoveTracker, err: MoveError) !void {
+        errdefer self.allocator.free(err.message);
         try self.errors.append(self.allocator, err);
     }
 
     fn addWarning(self: *MoveTracker, warning: MoveWarning) !void {
+        errdefer self.allocator.free(warning.message);
         try self.warnings.append(self.allocator, warning);
     }
 
@@ -429,13 +435,36 @@ pub const BuiltinMoveSemantics = struct {
         try tracker.registerType("U16", .Copy);
         try tracker.registerType("U32", .Copy);
         try tracker.registerType("U64", .Copy);
+        try tracker.registerType("U128", .Copy);
+        try tracker.registerType("Usize", .Copy);
         try tracker.registerType("I8", .Copy);
         try tracker.registerType("I16", .Copy);
         try tracker.registerType("I32", .Copy);
         try tracker.registerType("I64", .Copy);
+        try tracker.registerType("I128", .Copy);
+        try tracker.registerType("Isize", .Copy);
         try tracker.registerType("F32", .Copy);
         try tracker.registerType("F64", .Copy);
         try tracker.registerType("Bool", .Copy);
+        try tracker.registerType("Char", .Copy);
+        try tracker.registerType("Void", .Copy);
+        try tracker.registerType("u8", .Copy);
+        try tracker.registerType("u16", .Copy);
+        try tracker.registerType("u32", .Copy);
+        try tracker.registerType("u64", .Copy);
+        try tracker.registerType("u128", .Copy);
+        try tracker.registerType("usize", .Copy);
+        try tracker.registerType("i8", .Copy);
+        try tracker.registerType("i16", .Copy);
+        try tracker.registerType("i32", .Copy);
+        try tracker.registerType("i64", .Copy);
+        try tracker.registerType("i128", .Copy);
+        try tracker.registerType("isize", .Copy);
+        try tracker.registerType("f32", .Copy);
+        try tracker.registerType("f64", .Copy);
+        try tracker.registerType("bool", .Copy);
+        try tracker.registerType("char", .Copy);
+        try tracker.registerType("void", .Copy);
 
         // String is Move-only (owns heap data)
         try tracker.registerType("String", .Move);
@@ -605,4 +634,17 @@ test "non-movable type rejects moveValue" {
 
     try tracker.moveValue("p", "q", "Pinned", loc);
     try std.testing.expect(tracker.hasErrors());
+}
+
+test "mergePaths is symmetric across branch orderings" {
+    var tracker = MoveTracker.init(std.testing.allocator);
+    defer tracker.deinit();
+
+    try tracker.mergePaths("a", .FullyMoved, .Uninitialized);
+    try tracker.mergePaths("b", .Uninitialized, .FullyMoved);
+    try std.testing.expectEqual(tracker.getState("a"), tracker.getState("b"));
+
+    try tracker.mergePaths("c", .FullyMoved, .ConditionallyMoved);
+    try tracker.mergePaths("d", .ConditionallyMoved, .FullyMoved);
+    try std.testing.expectEqual(tracker.getState("c"), tracker.getState("d"));
 }
