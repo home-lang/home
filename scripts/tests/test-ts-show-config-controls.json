@@ -1,0 +1,1141 @@
+{
+  "matrix": {
+    "core/basic-project": {
+      "classic": {
+        "case": "core/basic-project",
+        "step": 0,
+        "engine": "classic",
+        "args": [
+          "--showConfig"
+        ],
+        "exit": 0,
+        "normalized_stdout": "{\n    \"compilerOptions\": {\n        \"target\": \"esnext\",\n        \"module\": \"esnext\",\n        \"strict\": true,\n        \"rootDir\": \"./src\",\n        \"outDir\": \"./dist\",\n        \"sourceMap\": true,\n        \"declaration\": true,\n        \"declarationMap\": true,\n        \"moduleResolution\": \"classic\",\n        \"useDefineForClassFields\": true,\n        \"noImplicitAny\": true,\n        \"noImplicitThis\": true,\n        \"strictNullChecks\": true,\n        \"strictFunctionTypes\": true,\n        \"strictBindCallApply\": true,\n        \"strictPropertyInitialization\": true,\n        \"strictBuiltinIteratorReturn\": true,\n        \"alwaysStrict\": true,\n        \"useUnknownInCatchVariables\": true\n    },\n    \"files\": [\n        \"./src/a.ts\",\n        \"./src/b.ts\"\n    ],\n    \"include\": [\n        \"src/**/*\"\n    ],\n    \"exclude\": [\n        \"<ROOT>/dist\"\n    ]\n}\n",
+        "normalized_stderr": "",
+        "parsed_json": {
+          "compilerOptions": {
+            "target": "esnext",
+            "module": "esnext",
+            "strict": true,
+            "rootDir": "./src",
+            "outDir": "./dist",
+            "sourceMap": true,
+            "declaration": true,
+            "declarationMap": true,
+            "moduleResolution": "classic",
+            "useDefineForClassFields": true,
+            "noImplicitAny": true,
+            "noImplicitThis": true,
+            "strictNullChecks": true,
+            "strictFunctionTypes": true,
+            "strictBindCallApply": true,
+            "strictPropertyInitialization": true,
+            "strictBuiltinIteratorReturn": true,
+            "alwaysStrict": true,
+            "useUnknownInCatchVariables": true
+          },
+          "files": [
+            "./src/a.ts",
+            "./src/b.ts"
+          ],
+          "include": [
+            "src/**/*"
+          ],
+          "exclude": [
+            "<ROOT>/dist"
+          ]
+        },
+        "four_space_formatted": true,
+        "emitted_count": 0
+      },
+      "native": {
+        "case": "core/basic-project",
+        "step": 0,
+        "engine": "native",
+        "args": [
+          "--showConfig"
+        ],
+        "exit": 0,
+        "normalized_stdout": "{\n    \"compilerOptions\": {\n        \"declaration\": true,\n        \"declarationMap\": true,\n        \"module\": \"esnext\",\n        \"outDir\": \"./dist\",\n        \"rootDir\": \"./src\",\n        \"strict\": true,\n        \"sourceMap\": true,\n        \"target\": \"esnext\"\n    },\n    \"files\": [\n        \"./src/a.ts\",\n        \"./src/b.ts\"\n    ],\n    \"include\": [\n        \"src/**/*\"\n    ],\n    \"exclude\": [\n        \"<ROOT>/dist\"\n    ]\n}",
+        "normalized_stderr": "",
+        "parsed_json": {
+          "compilerOptions": {
+            "declaration": true,
+            "declarationMap": true,
+            "module": "esnext",
+            "outDir": "./dist",
+            "rootDir": "./src",
+            "strict": true,
+            "sourceMap": true,
+            "target": "esnext"
+          },
+          "files": [
+            "./src/a.ts",
+            "./src/b.ts"
+          ],
+          "include": [
+            "src/**/*"
+          ],
+          "exclude": [
+            "<ROOT>/dist"
+          ]
+        },
+        "four_space_formatted": true,
+        "emitted_count": 0
+      }
+    },
+    "extends/extends-and-emit-opts": {
+      "classic": {
+        "case": "extends/extends-and-emit-opts",
+        "step": 0,
+        "engine": "classic",
+        "args": [
+          "--showConfig"
+        ],
+        "exit": 0,
+        "normalized_stdout": "{\n    \"compilerOptions\": {\n        \"target\": \"es2022\",\n        \"module\": \"nodenext\",\n        \"moduleResolution\": \"nodenext\",\n        \"strict\": true,\n        \"newLine\": \"crlf\",\n        \"emitBOM\": false,\n        \"stripInternal\": true,\n        \"removeComments\": true,\n        \"inlineSources\": true,\n        \"sourceRoot\": \"https://example.test/src\",\n        \"mapRoot\": \"https://example.test/maps\",\n        \"verbatimModuleSyntax\": true,\n        \"isolatedModules\": true,\n        \"lib\": [\n            \"es2022\",\n            \"dom\"\n        ],\n        \"rootDir\": \"./src\",\n        \"outDir\": \"./dist\",\n        \"declaration\": true,\n        \"sourceMap\": true,\n        \"moduleDetection\": \"force\",\n        \"esModuleInterop\": true,\n        \"allowSyntheticDefaultImports\": true,\n        \"resolvePackageJsonExports\": true,\n        \"resolvePackageJsonImports\": true,\n        \"preserveConstEnums\": true,\n        \"useDefineForClassFields\": true,\n        \"noImplicitAny\": true,\n        \"noImplicitThis\": true,\n        \"strictNullChecks\": true,\n        \"strictFunctionTypes\": true,\n        \"strictBindCallApply\": true,\n        \"strictPropertyInitialization\": true,\n        \"strictBuiltinIteratorReturn\": true,\n        \"alwaysStrict\": true,\n        \"useUnknownInCatchVariables\": true\n    },\n    \"files\": [\n        \"./src/index.ts\"\n    ],\n    \"include\": [\n        \"src/**/*\"\n    ],\n    \"exclude\": [\n        \"dist\",\n        \"tmp\"\n    ]\n}\n",
+        "normalized_stderr": "",
+        "parsed_json": {
+          "compilerOptions": {
+            "target": "es2022",
+            "module": "nodenext",
+            "moduleResolution": "nodenext",
+            "strict": true,
+            "newLine": "crlf",
+            "emitBOM": false,
+            "stripInternal": true,
+            "removeComments": true,
+            "inlineSources": true,
+            "sourceRoot": "https://example.test/src",
+            "mapRoot": "https://example.test/maps",
+            "verbatimModuleSyntax": true,
+            "isolatedModules": true,
+            "lib": [
+              "es2022",
+              "dom"
+            ],
+            "rootDir": "./src",
+            "outDir": "./dist",
+            "declaration": true,
+            "sourceMap": true,
+            "moduleDetection": "force",
+            "esModuleInterop": true,
+            "allowSyntheticDefaultImports": true,
+            "resolvePackageJsonExports": true,
+            "resolvePackageJsonImports": true,
+            "preserveConstEnums": true,
+            "useDefineForClassFields": true,
+            "noImplicitAny": true,
+            "noImplicitThis": true,
+            "strictNullChecks": true,
+            "strictFunctionTypes": true,
+            "strictBindCallApply": true,
+            "strictPropertyInitialization": true,
+            "strictBuiltinIteratorReturn": true,
+            "alwaysStrict": true,
+            "useUnknownInCatchVariables": true
+          },
+          "files": [
+            "./src/index.ts"
+          ],
+          "include": [
+            "src/**/*"
+          ],
+          "exclude": [
+            "dist",
+            "tmp"
+          ]
+        },
+        "four_space_formatted": true,
+        "emitted_count": 0
+      },
+      "native": {
+        "case": "extends/extends-and-emit-opts",
+        "step": 0,
+        "engine": "native",
+        "args": [
+          "--showConfig"
+        ],
+        "exit": 0,
+        "normalized_stdout": "{\n    \"compilerOptions\": {\n        \"emitBOM\": false,\n        \"declaration\": true,\n        \"isolatedModules\": true,\n        \"inlineSources\": true,\n        \"lib\": [\n            \"es2022\",\n            \"dom\"\n        ],\n        \"mapRoot\": \"https://example.test/maps\",\n        \"module\": \"nodenext\",\n        \"moduleResolution\": \"nodenext\",\n        \"newLine\": \"crlf\",\n        \"outDir\": \"./dist\",\n        \"removeComments\": true,\n        \"rootDir\": \"./src\",\n        \"strict\": true,\n        \"stripInternal\": true,\n        \"sourceMap\": true,\n        \"sourceRoot\": \"https://example.test/src\",\n        \"target\": \"es2022\",\n        \"verbatimModuleSyntax\": true,\n        \"moduleDetection\": \"force\",\n        \"preserveConstEnums\": true\n    },\n    \"files\": [\n        \"./src/index.ts\"\n    ],\n    \"include\": [\n        \"src/**/*\"\n    ],\n    \"exclude\": [\n        \"dist\",\n        \"tmp\"\n    ]\n}",
+        "normalized_stderr": "",
+        "parsed_json": {
+          "compilerOptions": {
+            "emitBOM": false,
+            "declaration": true,
+            "isolatedModules": true,
+            "inlineSources": true,
+            "lib": [
+              "es2022",
+              "dom"
+            ],
+            "mapRoot": "https://example.test/maps",
+            "module": "nodenext",
+            "moduleResolution": "nodenext",
+            "newLine": "crlf",
+            "outDir": "./dist",
+            "removeComments": true,
+            "rootDir": "./src",
+            "strict": true,
+            "stripInternal": true,
+            "sourceMap": true,
+            "sourceRoot": "https://example.test/src",
+            "target": "es2022",
+            "verbatimModuleSyntax": true,
+            "moduleDetection": "force",
+            "preserveConstEnums": true
+          },
+          "files": [
+            "./src/index.ts"
+          ],
+          "include": [
+            "src/**/*"
+          ],
+          "exclude": [
+            "dist",
+            "tmp"
+          ]
+        },
+        "four_space_formatted": true,
+        "emitted_count": 0
+      }
+    },
+    "cli/cli-overrides": {
+      "classic": {
+        "case": "cli/cli-overrides",
+        "step": 0,
+        "engine": "classic",
+        "args": [
+          "--showConfig",
+          "--target",
+          "ES2022",
+          "--module",
+          "commonjs",
+          "--strict",
+          "false",
+          "--outDir",
+          "custom-out",
+          "--noEmit",
+          "--newLine",
+          "crlf",
+          "--emitBOM",
+          "--stripInternal"
+        ],
+        "exit": 0,
+        "normalized_stdout": "{\n    \"compilerOptions\": {\n        \"target\": \"es2022\",\n        \"module\": \"commonjs\",\n        \"strict\": false,\n        \"outDir\": \"./custom-out\",\n        \"declaration\": true,\n        \"noEmit\": true,\n        \"newLine\": \"crlf\",\n        \"emitBOM\": true,\n        \"stripInternal\": true,\n        \"useDefineForClassFields\": true\n    },\n    \"files\": [\n        \"./src/index.ts\"\n    ],\n    \"exclude\": [\n        \"<ROOT>/custom-out\"\n    ]\n}\n",
+        "normalized_stderr": "",
+        "parsed_json": {
+          "compilerOptions": {
+            "target": "es2022",
+            "module": "commonjs",
+            "strict": false,
+            "outDir": "./custom-out",
+            "declaration": true,
+            "noEmit": true,
+            "newLine": "crlf",
+            "emitBOM": true,
+            "stripInternal": true,
+            "useDefineForClassFields": true
+          },
+          "files": [
+            "./src/index.ts"
+          ],
+          "exclude": [
+            "<ROOT>/custom-out"
+          ]
+        },
+        "four_space_formatted": true,
+        "emitted_count": 0
+      },
+      "native": {
+        "case": "cli/cli-overrides",
+        "step": 0,
+        "engine": "native",
+        "args": [
+          "--showConfig",
+          "--target",
+          "ES2022",
+          "--module",
+          "commonjs",
+          "--strict",
+          "false",
+          "--outDir",
+          "custom-out",
+          "--noEmit",
+          "--newLine",
+          "crlf",
+          "--emitBOM",
+          "--stripInternal"
+        ],
+        "exit": 0,
+        "normalized_stdout": "{\n    \"compilerOptions\": {\n        \"emitBOM\": true,\n        \"declaration\": true,\n        \"module\": \"commonjs\",\n        \"newLine\": \"crlf\",\n        \"noEmit\": true,\n        \"outDir\": \"./custom-out\",\n        \"strict\": false,\n        \"stripInternal\": true,\n        \"target\": \"es2022\"\n    },\n    \"files\": [\n        \"./src/index.ts\"\n    ],\n    \"exclude\": [\n        \"<ROOT>/custom-out\"\n    ]\n}",
+        "normalized_stderr": "",
+        "parsed_json": {
+          "compilerOptions": {
+            "emitBOM": true,
+            "declaration": true,
+            "module": "commonjs",
+            "newLine": "crlf",
+            "noEmit": true,
+            "outDir": "./custom-out",
+            "strict": false,
+            "stripInternal": true,
+            "target": "es2022"
+          },
+          "files": [
+            "./src/index.ts"
+          ],
+          "exclude": [
+            "<ROOT>/custom-out"
+          ]
+        },
+        "four_space_formatted": true,
+        "emitted_count": 0
+      }
+    },
+    "references/solution-references": {
+      "classic": {
+        "case": "references/solution-references",
+        "step": 0,
+        "engine": "classic",
+        "args": [
+          "--showConfig"
+        ],
+        "exit": 0,
+        "normalized_stdout": "{\n    \"compilerOptions\": {},\n    \"references\": [\n        {\n            \"path\": \"./lib\"\n        },\n        {\n            \"path\": \"./app\"\n        }\n    ]\n}\n",
+        "normalized_stderr": "",
+        "parsed_json": {
+          "compilerOptions": {},
+          "references": [
+            {
+              "path": "./lib"
+            },
+            {
+              "path": "./app"
+            }
+          ]
+        },
+        "four_space_formatted": true,
+        "emitted_count": 0
+      },
+      "native": {
+        "case": "references/solution-references",
+        "step": 0,
+        "engine": "native",
+        "args": [
+          "--showConfig"
+        ],
+        "exit": 0,
+        "normalized_stdout": "{\n    \"compilerOptions\": {},\n    \"references\": [\n        {\n            \"path\": \"./lib\"\n        },\n        {\n            \"path\": \"./app\"\n        }\n    ]\n}",
+        "normalized_stderr": "",
+        "parsed_json": {
+          "compilerOptions": {},
+          "references": [
+            {
+              "path": "./lib"
+            },
+            {
+              "path": "./app"
+            }
+          ]
+        },
+        "four_space_formatted": true,
+        "emitted_count": 0
+      }
+    },
+    "composite/composite-incremental": {
+      "classic": {
+        "case": "composite/composite-incremental",
+        "step": 0,
+        "engine": "classic",
+        "args": [
+          "--showConfig"
+        ],
+        "exit": 0,
+        "normalized_stdout": "{\n    \"compilerOptions\": {\n        \"target\": \"esnext\",\n        \"module\": \"esnext\",\n        \"composite\": true,\n        \"incremental\": true,\n        \"tsBuildInfoFile\": \"./cache/app.tsbuildinfo\",\n        \"rootDir\": \"./src\",\n        \"outDir\": \"./dist\",\n        \"declarationDir\": \"./types\",\n        \"emitDeclarationOnly\": true,\n        \"noCheck\": true,\n        \"noEmitOnError\": true,\n        \"preserveWatchOutput\": true,\n        \"moduleResolution\": \"classic\",\n        \"declaration\": true,\n        \"useDefineForClassFields\": true\n    },\n    \"files\": [\n        \"./src/index.ts\"\n    ],\n    \"include\": [\n        \"src/**/*\"\n    ],\n    \"exclude\": [\n        \"<ROOT>/dist\",\n        \"<ROOT>/types\"\n    ]\n}\n",
+        "normalized_stderr": "",
+        "parsed_json": {
+          "compilerOptions": {
+            "target": "esnext",
+            "module": "esnext",
+            "composite": true,
+            "incremental": true,
+            "tsBuildInfoFile": "./cache/app.tsbuildinfo",
+            "rootDir": "./src",
+            "outDir": "./dist",
+            "declarationDir": "./types",
+            "emitDeclarationOnly": true,
+            "noCheck": true,
+            "noEmitOnError": true,
+            "preserveWatchOutput": true,
+            "moduleResolution": "classic",
+            "declaration": true,
+            "useDefineForClassFields": true
+          },
+          "files": [
+            "./src/index.ts"
+          ],
+          "include": [
+            "src/**/*"
+          ],
+          "exclude": [
+            "<ROOT>/dist",
+            "<ROOT>/types"
+          ]
+        },
+        "four_space_formatted": true,
+        "emitted_count": 0
+      },
+      "native": {
+        "case": "composite/composite-incremental",
+        "step": 0,
+        "engine": "native",
+        "args": [
+          "--showConfig"
+        ],
+        "exit": 0,
+        "normalized_stdout": "{\n    \"compilerOptions\": {\n        \"composite\": true,\n        \"emitDeclarationOnly\": true,\n        \"declarationDir\": \"./types\",\n        \"incremental\": true,\n        \"module\": \"esnext\",\n        \"noCheck\": true,\n        \"noEmitOnError\": true,\n        \"outDir\": \"./dist\",\n        \"rootDir\": \"./src\",\n        \"target\": \"esnext\",\n        \"tsBuildInfoFile\": \"./cache/app.tsbuildinfo\",\n        \"declaration\": true\n    },\n    \"files\": [\n        \"./src/index.ts\"\n    ],\n    \"include\": [\n        \"src/**/*\"\n    ],\n    \"exclude\": [\n        \"<ROOT>/dist\",\n        \"<ROOT>/types\"\n    ]\n}",
+        "normalized_stderr": "",
+        "parsed_json": {
+          "compilerOptions": {
+            "composite": true,
+            "emitDeclarationOnly": true,
+            "declarationDir": "./types",
+            "incremental": true,
+            "module": "esnext",
+            "noCheck": true,
+            "noEmitOnError": true,
+            "outDir": "./dist",
+            "rootDir": "./src",
+            "target": "esnext",
+            "tsBuildInfoFile": "./cache/app.tsbuildinfo",
+            "declaration": true
+          },
+          "files": [
+            "./src/index.ts"
+          ],
+          "include": [
+            "src/**/*"
+          ],
+          "exclude": [
+            "<ROOT>/dist",
+            "<ROOT>/types"
+          ]
+        },
+        "four_space_formatted": true,
+        "emitted_count": 0
+      }
+    },
+    "options/jsx-and-paths": {
+      "classic": {
+        "case": "options/jsx-and-paths",
+        "step": 0,
+        "engine": "classic",
+        "args": [
+          "--showConfig"
+        ],
+        "exit": 0,
+        "normalized_stdout": "{\n    \"compilerOptions\": {\n        \"target\": \"es2022\",\n        \"module\": \"esnext\",\n        \"moduleResolution\": \"bundler\",\n        \"jsx\": \"react-jsx\",\n        \"jsxImportSource\": \"preact\",\n        \"strict\": true,\n        \"noImplicitAny\": false,\n        \"noUnusedLocals\": true,\n        \"exactOptionalPropertyTypes\": true,\n        \"noUncheckedIndexedAccess\": true,\n        \"paths\": {\n            \"@/*\": [\n                \"src/*\"\n            ]\n        },\n        \"rootDirs\": [\n            \"./src\",\n            \"./gen\"\n        ],\n        \"customConditions\": [\n            \"development\"\n        ],\n        \"allowSyntheticDefaultImports\": true,\n        \"resolvePackageJsonExports\": true,\n        \"resolvePackageJsonImports\": true,\n        \"resolveJsonModule\": true,\n        \"useDefineForClassFields\": true,\n        \"noImplicitThis\": true,\n        \"strictNullChecks\": true,\n        \"strictFunctionTypes\": true,\n        \"strictBindCallApply\": true,\n        \"strictPropertyInitialization\": true,\n        \"strictBuiltinIteratorReturn\": true,\n        \"alwaysStrict\": true,\n        \"useUnknownInCatchVariables\": true\n    },\n    \"files\": [\n        \"./src/index.tsx\"\n    ]\n}\n",
+        "normalized_stderr": "",
+        "parsed_json": {
+          "compilerOptions": {
+            "target": "es2022",
+            "module": "esnext",
+            "moduleResolution": "bundler",
+            "jsx": "react-jsx",
+            "jsxImportSource": "preact",
+            "strict": true,
+            "noImplicitAny": false,
+            "noUnusedLocals": true,
+            "exactOptionalPropertyTypes": true,
+            "noUncheckedIndexedAccess": true,
+            "paths": {
+              "@/*": [
+                "src/*"
+              ]
+            },
+            "rootDirs": [
+              "./src",
+              "./gen"
+            ],
+            "customConditions": [
+              "development"
+            ],
+            "allowSyntheticDefaultImports": true,
+            "resolvePackageJsonExports": true,
+            "resolvePackageJsonImports": true,
+            "resolveJsonModule": true,
+            "useDefineForClassFields": true,
+            "noImplicitThis": true,
+            "strictNullChecks": true,
+            "strictFunctionTypes": true,
+            "strictBindCallApply": true,
+            "strictPropertyInitialization": true,
+            "strictBuiltinIteratorReturn": true,
+            "alwaysStrict": true,
+            "useUnknownInCatchVariables": true
+          },
+          "files": [
+            "./src/index.tsx"
+          ]
+        },
+        "four_space_formatted": true,
+        "emitted_count": 0
+      },
+      "native": {
+        "case": "options/jsx-and-paths",
+        "step": 0,
+        "engine": "native",
+        "args": [
+          "--showConfig"
+        ],
+        "exit": 0,
+        "normalized_stdout": "{\n    \"compilerOptions\": {\n        \"customConditions\": [\n            \"development\"\n        ],\n        \"exactOptionalPropertyTypes\": true,\n        \"jsx\": \"react-jsx\",\n        \"jsxImportSource\": \"preact\",\n        \"module\": \"esnext\",\n        \"moduleResolution\": \"bundler\",\n        \"noImplicitAny\": false,\n        \"noUncheckedIndexedAccess\": true,\n        \"noUnusedLocals\": true,\n        \"paths\": {\n            \"@/*\": [\n                \"src/*\"\n            ]\n        },\n        \"rootDirs\": [\n            \"./src\",\n            \"./gen\"\n        ],\n        \"strict\": true,\n        \"target\": \"es2022\"\n    },\n    \"files\": [\n        \"./src/index.tsx\"\n    ]\n}",
+        "normalized_stderr": "",
+        "parsed_json": {
+          "compilerOptions": {
+            "customConditions": [
+              "development"
+            ],
+            "exactOptionalPropertyTypes": true,
+            "jsx": "react-jsx",
+            "jsxImportSource": "preact",
+            "module": "esnext",
+            "moduleResolution": "bundler",
+            "noImplicitAny": false,
+            "noUncheckedIndexedAccess": true,
+            "noUnusedLocals": true,
+            "paths": {
+              "@/*": [
+                "src/*"
+              ]
+            },
+            "rootDirs": [
+              "./src",
+              "./gen"
+            ],
+            "strict": true,
+            "target": "es2022"
+          },
+          "files": [
+            "./src/index.tsx"
+          ]
+        },
+        "four_space_formatted": true,
+        "emitted_count": 0
+      }
+    },
+    "options/js-and-resolution-arrays": {
+      "classic": {
+        "case": "options/js-and-resolution-arrays",
+        "step": 0,
+        "engine": "classic",
+        "args": [
+          "--showConfig"
+        ],
+        "exit": 0,
+        "normalized_stdout": "{\n    \"compilerOptions\": {\n        \"target\": \"es2022\",\n        \"module\": \"esnext\",\n        \"moduleResolution\": \"bundler\",\n        \"allowJs\": true,\n        \"checkJs\": true,\n        \"maxNodeModuleJsDepth\": 2,\n        \"typeRoots\": [\n            \"./typings\",\n            \"./node_modules/@types\"\n        ],\n        \"types\": [\n            \"node\"\n        ],\n        \"moduleSuffixes\": [\n            \".ios\",\n            \"\"\n        ],\n        \"resolveJsonModule\": true,\n        \"allowImportingTsExtensions\": true,\n        \"noEmit\": true,\n        \"allowSyntheticDefaultImports\": true,\n        \"resolvePackageJsonExports\": true,\n        \"resolvePackageJsonImports\": true,\n        \"useDefineForClassFields\": true\n    },\n    \"files\": [\n        \"./src/app.ts\",\n        \"./src/util.js\"\n    ],\n    \"include\": [\n        \"src/**/*\"\n    ]\n}\n",
+        "normalized_stderr": "",
+        "parsed_json": {
+          "compilerOptions": {
+            "target": "es2022",
+            "module": "esnext",
+            "moduleResolution": "bundler",
+            "allowJs": true,
+            "checkJs": true,
+            "maxNodeModuleJsDepth": 2,
+            "typeRoots": [
+              "./typings",
+              "./node_modules/@types"
+            ],
+            "types": [
+              "node"
+            ],
+            "moduleSuffixes": [
+              ".ios",
+              ""
+            ],
+            "resolveJsonModule": true,
+            "allowImportingTsExtensions": true,
+            "noEmit": true,
+            "allowSyntheticDefaultImports": true,
+            "resolvePackageJsonExports": true,
+            "resolvePackageJsonImports": true,
+            "useDefineForClassFields": true
+          },
+          "files": [
+            "./src/app.ts",
+            "./src/util.js"
+          ],
+          "include": [
+            "src/**/*"
+          ]
+        },
+        "four_space_formatted": true,
+        "emitted_count": 0
+      },
+      "native": {
+        "case": "options/js-and-resolution-arrays",
+        "step": 0,
+        "engine": "native",
+        "args": [
+          "--showConfig"
+        ],
+        "exit": 0,
+        "normalized_stdout": "{\n    \"compilerOptions\": {\n        \"allowJs\": true,\n        \"allowImportingTsExtensions\": true,\n        \"checkJs\": true,\n        \"module\": \"esnext\",\n        \"moduleResolution\": \"bundler\",\n        \"moduleSuffixes\": [\n            \".ios\",\n            \"\"\n        ],\n        \"noEmit\": true,\n        \"resolveJsonModule\": true,\n        \"target\": \"es2022\",\n        \"typeRoots\": [\n            \"./typings\",\n            \"./node_modules/@types\"\n        ],\n        \"types\": [\n            \"node\"\n        ],\n        \"maxNodeModuleJsDepth\": 2\n    },\n    \"files\": [\n        \"./src/app.ts\",\n        \"./src/util.js\"\n    ],\n    \"include\": [\n        \"src/**/*\"\n    ]\n}",
+        "normalized_stderr": "",
+        "parsed_json": {
+          "compilerOptions": {
+            "allowJs": true,
+            "allowImportingTsExtensions": true,
+            "checkJs": true,
+            "module": "esnext",
+            "moduleResolution": "bundler",
+            "moduleSuffixes": [
+              ".ios",
+              ""
+            ],
+            "noEmit": true,
+            "resolveJsonModule": true,
+            "target": "es2022",
+            "typeRoots": [
+              "./typings",
+              "./node_modules/@types"
+            ],
+            "types": [
+              "node"
+            ],
+            "maxNodeModuleJsDepth": 2
+          },
+          "files": [
+            "./src/app.ts",
+            "./src/util.js"
+          ],
+          "include": [
+            "src/**/*"
+          ]
+        },
+        "four_space_formatted": true,
+        "emitted_count": 0
+      }
+    },
+    "subdir/subdir-parent-include": {
+      "classic": {
+        "case": "subdir/subdir-parent-include",
+        "step": 0,
+        "engine": "classic",
+        "args": [
+          "-p",
+          "configs/tsconfig.app.json",
+          "--showConfig"
+        ],
+        "exit": 0,
+        "normalized_stdout": "{\n    \"compilerOptions\": {\n        \"target\": \"esnext\",\n        \"module\": \"esnext\",\n        \"strict\": true,\n        \"rootDir\": \"../src\",\n        \"outDir\": \"../dist\",\n        \"moduleResolution\": \"classic\",\n        \"useDefineForClassFields\": true,\n        \"noImplicitAny\": true,\n        \"noImplicitThis\": true,\n        \"strictNullChecks\": true,\n        \"strictFunctionTypes\": true,\n        \"strictBindCallApply\": true,\n        \"strictPropertyInitialization\": true,\n        \"strictBuiltinIteratorReturn\": true,\n        \"alwaysStrict\": true,\n        \"useUnknownInCatchVariables\": true\n    },\n    \"files\": [\n        \"../src/index.ts\",\n        \"../src/nested/helper.ts\"\n    ],\n    \"include\": [\n        \"../src/**/*\"\n    ],\n    \"exclude\": [\n        \"<ROOT>/dist\"\n    ]\n}\n",
+        "normalized_stderr": "",
+        "parsed_json": {
+          "compilerOptions": {
+            "target": "esnext",
+            "module": "esnext",
+            "strict": true,
+            "rootDir": "../src",
+            "outDir": "../dist",
+            "moduleResolution": "classic",
+            "useDefineForClassFields": true,
+            "noImplicitAny": true,
+            "noImplicitThis": true,
+            "strictNullChecks": true,
+            "strictFunctionTypes": true,
+            "strictBindCallApply": true,
+            "strictPropertyInitialization": true,
+            "strictBuiltinIteratorReturn": true,
+            "alwaysStrict": true,
+            "useUnknownInCatchVariables": true
+          },
+          "files": [
+            "../src/index.ts",
+            "../src/nested/helper.ts"
+          ],
+          "include": [
+            "../src/**/*"
+          ],
+          "exclude": [
+            "<ROOT>/dist"
+          ]
+        },
+        "four_space_formatted": true,
+        "emitted_count": 0
+      },
+      "native": {
+        "case": "subdir/subdir-parent-include",
+        "step": 0,
+        "engine": "native",
+        "args": [
+          "-p",
+          "configs/tsconfig.app.json",
+          "--showConfig"
+        ],
+        "exit": 0,
+        "normalized_stdout": "{\n    \"compilerOptions\": {\n        \"module\": \"esnext\",\n        \"outDir\": \"../dist\",\n        \"rootDir\": \"../src\",\n        \"strict\": true,\n        \"target\": \"esnext\"\n    },\n    \"files\": [\n        \"../src/index.ts\",\n        \"../src/nested/helper.ts\"\n    ],\n    \"include\": [\n        \"../src/**/*\"\n    ],\n    \"exclude\": [\n        \"<ROOT>/dist\"\n    ]\n}",
+        "normalized_stderr": "",
+        "parsed_json": {
+          "compilerOptions": {
+            "module": "esnext",
+            "outDir": "../dist",
+            "rootDir": "../src",
+            "strict": true,
+            "target": "esnext"
+          },
+          "files": [
+            "../src/index.ts",
+            "../src/nested/helper.ts"
+          ],
+          "include": [
+            "../src/**/*"
+          ],
+          "exclude": [
+            "<ROOT>/dist"
+          ]
+        },
+        "four_space_formatted": true,
+        "emitted_count": 0
+      }
+    },
+    "subdir/subdir-extends-parent": {
+      "classic": {
+        "case": "subdir/subdir-extends-parent",
+        "step": 0,
+        "engine": "classic",
+        "args": [
+          "-p",
+          "configs/tsconfig.app.json",
+          "--showConfig"
+        ],
+        "exit": 0,
+        "normalized_stdout": "{\n    \"compilerOptions\": {\n        \"target\": \"es2022\",\n        \"module\": \"esnext\",\n        \"strict\": true,\n        \"declaration\": true,\n        \"sourceMap\": true,\n        \"rootDir\": \"../src\",\n        \"outDir\": \"../dist\",\n        \"stripInternal\": true,\n        \"moduleResolution\": \"classic\",\n        \"useDefineForClassFields\": true,\n        \"noImplicitAny\": true,\n        \"noImplicitThis\": true,\n        \"strictNullChecks\": true,\n        \"strictFunctionTypes\": true,\n        \"strictBindCallApply\": true,\n        \"strictPropertyInitialization\": true,\n        \"strictBuiltinIteratorReturn\": true,\n        \"alwaysStrict\": true,\n        \"useUnknownInCatchVariables\": true\n    },\n    \"files\": [\n        \"../src/main.ts\"\n    ],\n    \"include\": [\n        \"../src/**/*\"\n    ],\n    \"exclude\": [\n        \"<ROOT>/dist\"\n    ]\n}\n",
+        "normalized_stderr": "",
+        "parsed_json": {
+          "compilerOptions": {
+            "target": "es2022",
+            "module": "esnext",
+            "strict": true,
+            "declaration": true,
+            "sourceMap": true,
+            "rootDir": "../src",
+            "outDir": "../dist",
+            "stripInternal": true,
+            "moduleResolution": "classic",
+            "useDefineForClassFields": true,
+            "noImplicitAny": true,
+            "noImplicitThis": true,
+            "strictNullChecks": true,
+            "strictFunctionTypes": true,
+            "strictBindCallApply": true,
+            "strictPropertyInitialization": true,
+            "strictBuiltinIteratorReturn": true,
+            "alwaysStrict": true,
+            "useUnknownInCatchVariables": true
+          },
+          "files": [
+            "../src/main.ts"
+          ],
+          "include": [
+            "../src/**/*"
+          ],
+          "exclude": [
+            "<ROOT>/dist"
+          ]
+        },
+        "four_space_formatted": true,
+        "emitted_count": 0
+      },
+      "native": {
+        "case": "subdir/subdir-extends-parent",
+        "step": 0,
+        "engine": "native",
+        "args": [
+          "-p",
+          "configs/tsconfig.app.json",
+          "--showConfig"
+        ],
+        "exit": 0,
+        "normalized_stdout": "{\n    \"compilerOptions\": {\n        \"declaration\": true,\n        \"module\": \"esnext\",\n        \"outDir\": \"../dist\",\n        \"rootDir\": \"../src\",\n        \"strict\": true,\n        \"stripInternal\": true,\n        \"sourceMap\": true,\n        \"target\": \"es2022\"\n    },\n    \"files\": [\n        \"../src/main.ts\"\n    ],\n    \"include\": [\n        \"../src/**/*\"\n    ],\n    \"exclude\": [\n        \"<ROOT>/dist\"\n    ]\n}",
+        "normalized_stderr": "",
+        "parsed_json": {
+          "compilerOptions": {
+            "declaration": true,
+            "module": "esnext",
+            "outDir": "../dist",
+            "rootDir": "../src",
+            "strict": true,
+            "stripInternal": true,
+            "sourceMap": true,
+            "target": "es2022"
+          },
+          "files": [
+            "../src/main.ts"
+          ],
+          "include": [
+            "../src/**/*"
+          ],
+          "exclude": [
+            "<ROOT>/dist"
+          ]
+        },
+        "four_space_formatted": true,
+        "emitted_count": 0
+      }
+    },
+    "cli/response-file-showConfig": {
+      "classic": {
+        "case": "cli/response-file-showConfig",
+        "step": 0,
+        "engine": "classic",
+        "args": [
+          "@args.rsp"
+        ],
+        "exit": 0,
+        "normalized_stdout": "{\n    \"compilerOptions\": {\n        \"target\": \"es2022\",\n        \"module\": \"esnext\",\n        \"rootDir\": \"./src\",\n        \"outDir\": \"./dist\",\n        \"declaration\": true,\n        \"sourceMap\": true,\n        \"moduleResolution\": \"classic\",\n        \"useDefineForClassFields\": true\n    },\n    \"files\": [\n        \"./src/index.ts\"\n    ],\n    \"include\": [\n        \"src/**/*\"\n    ],\n    \"exclude\": [\n        \"<ROOT>/dist\"\n    ]\n}\n",
+        "normalized_stderr": "",
+        "parsed_json": {
+          "compilerOptions": {
+            "target": "es2022",
+            "module": "esnext",
+            "rootDir": "./src",
+            "outDir": "./dist",
+            "declaration": true,
+            "sourceMap": true,
+            "moduleResolution": "classic",
+            "useDefineForClassFields": true
+          },
+          "files": [
+            "./src/index.ts"
+          ],
+          "include": [
+            "src/**/*"
+          ],
+          "exclude": [
+            "<ROOT>/dist"
+          ]
+        },
+        "four_space_formatted": true,
+        "emitted_count": 0
+      },
+      "native": {
+        "case": "cli/response-file-showConfig",
+        "step": 0,
+        "engine": "native",
+        "args": [
+          "@args.rsp"
+        ],
+        "exit": 0,
+        "normalized_stdout": "{\n    \"compilerOptions\": {\n        \"declaration\": true,\n        \"module\": \"esnext\",\n        \"outDir\": \"./dist\",\n        \"rootDir\": \"./src\",\n        \"sourceMap\": true,\n        \"target\": \"es2022\"\n    },\n    \"files\": [\n        \"./src/index.ts\"\n    ],\n    \"include\": [\n        \"src/**/*\"\n    ],\n    \"exclude\": [\n        \"<ROOT>/dist\"\n    ]\n}",
+        "normalized_stderr": "",
+        "parsed_json": {
+          "compilerOptions": {
+            "declaration": true,
+            "module": "esnext",
+            "outDir": "./dist",
+            "rootDir": "./src",
+            "sourceMap": true,
+            "target": "es2022"
+          },
+          "files": [
+            "./src/index.ts"
+          ],
+          "include": [
+            "src/**/*"
+          ],
+          "exclude": [
+            "<ROOT>/dist"
+          ]
+        },
+        "four_space_formatted": true,
+        "emitted_count": 0
+      }
+    },
+    "jsonc/bom-and-jsonc-showConfig": {
+      "classic": {
+        "case": "jsonc/bom-and-jsonc-showConfig",
+        "step": 0,
+        "engine": "classic",
+        "args": [
+          "--showConfig"
+        ],
+        "exit": 0,
+        "normalized_stdout": "{\n    \"compilerOptions\": {\n        \"target\": \"es2022\",\n        \"module\": \"esnext\",\n        \"strict\": true,\n        \"outDir\": \"./dist\",\n        \"moduleResolution\": \"classic\",\n        \"useDefineForClassFields\": true,\n        \"noImplicitAny\": true,\n        \"noImplicitThis\": true,\n        \"strictNullChecks\": true,\n        \"strictFunctionTypes\": true,\n        \"strictBindCallApply\": true,\n        \"strictPropertyInitialization\": true,\n        \"strictBuiltinIteratorReturn\": true,\n        \"alwaysStrict\": true,\n        \"useUnknownInCatchVariables\": true\n    },\n    \"files\": [\n        \"./src/index.ts\"\n    ],\n    \"include\": [\n        \"src/**/*\"\n    ],\n    \"exclude\": [\n        \"<ROOT>/dist\"\n    ]\n}\n",
+        "normalized_stderr": "",
+        "parsed_json": {
+          "compilerOptions": {
+            "target": "es2022",
+            "module": "esnext",
+            "strict": true,
+            "outDir": "./dist",
+            "moduleResolution": "classic",
+            "useDefineForClassFields": true,
+            "noImplicitAny": true,
+            "noImplicitThis": true,
+            "strictNullChecks": true,
+            "strictFunctionTypes": true,
+            "strictBindCallApply": true,
+            "strictPropertyInitialization": true,
+            "strictBuiltinIteratorReturn": true,
+            "alwaysStrict": true,
+            "useUnknownInCatchVariables": true
+          },
+          "files": [
+            "./src/index.ts"
+          ],
+          "include": [
+            "src/**/*"
+          ],
+          "exclude": [
+            "<ROOT>/dist"
+          ]
+        },
+        "four_space_formatted": true,
+        "emitted_count": 0
+      },
+      "native": {
+        "case": "jsonc/bom-and-jsonc-showConfig",
+        "step": 0,
+        "engine": "native",
+        "args": [
+          "--showConfig"
+        ],
+        "exit": 0,
+        "normalized_stdout": "{\n    \"compilerOptions\": {\n        \"module\": \"esnext\",\n        \"outDir\": \"./dist\",\n        \"strict\": true,\n        \"target\": \"es2022\"\n    },\n    \"files\": [\n        \"./src/index.ts\"\n    ],\n    \"include\": [\n        \"src/**/*\"\n    ],\n    \"exclude\": [\n        \"<ROOT>/dist\"\n    ]\n}",
+        "normalized_stderr": "",
+        "parsed_json": {
+          "compilerOptions": {
+            "module": "esnext",
+            "outDir": "./dist",
+            "strict": true,
+            "target": "es2022"
+          },
+          "files": [
+            "./src/index.ts"
+          ],
+          "include": [
+            "src/**/*"
+          ],
+          "exclude": [
+            "<ROOT>/dist"
+          ]
+        },
+        "four_space_formatted": true,
+        "emitted_count": 0
+      }
+    },
+    "cli/no-config-cli-files": {
+      "classic": {
+        "case": "cli/no-config-cli-files",
+        "step": 0,
+        "engine": "classic",
+        "args": [
+          "--showConfig",
+          "--target",
+          "ES2022",
+          "--strict",
+          "src/index.ts"
+        ],
+        "exit": 0,
+        "normalized_stdout": "{\n    \"compilerOptions\": {\n        \"target\": \"es2022\",\n        \"strict\": true,\n        \"module\": \"es6\",\n        \"moduleResolution\": \"classic\",\n        \"useDefineForClassFields\": true,\n        \"noImplicitAny\": true,\n        \"noImplicitThis\": true,\n        \"strictNullChecks\": true,\n        \"strictFunctionTypes\": true,\n        \"strictBindCallApply\": true,\n        \"strictPropertyInitialization\": true,\n        \"strictBuiltinIteratorReturn\": true,\n        \"alwaysStrict\": true,\n        \"useUnknownInCatchVariables\": true\n    },\n    \"files\": [\n        \"./src/index.ts\"\n    ]\n}\n",
+        "normalized_stderr": "",
+        "parsed_json": {
+          "compilerOptions": {
+            "target": "es2022",
+            "strict": true,
+            "module": "es6",
+            "moduleResolution": "classic",
+            "useDefineForClassFields": true,
+            "noImplicitAny": true,
+            "noImplicitThis": true,
+            "strictNullChecks": true,
+            "strictFunctionTypes": true,
+            "strictBindCallApply": true,
+            "strictPropertyInitialization": true,
+            "strictBuiltinIteratorReturn": true,
+            "alwaysStrict": true,
+            "useUnknownInCatchVariables": true
+          },
+          "files": [
+            "./src/index.ts"
+          ]
+        },
+        "four_space_formatted": true,
+        "emitted_count": 0
+      },
+      "native": {
+        "case": "cli/no-config-cli-files",
+        "step": 0,
+        "engine": "native",
+        "args": [
+          "--showConfig",
+          "--target",
+          "ES2022",
+          "--strict",
+          "src/index.ts"
+        ],
+        "exit": 0,
+        "normalized_stdout": "{\n    \"compilerOptions\": {\n        \"strict\": true,\n        \"target\": \"es2022\"\n    },\n    \"files\": [\n        \"./src/index.ts\"\n    ]\n}",
+        "normalized_stderr": "",
+        "parsed_json": {
+          "compilerOptions": {
+            "strict": true,
+            "target": "es2022"
+          },
+          "files": [
+            "./src/index.ts"
+          ]
+        },
+        "four_space_formatted": true,
+        "emitted_count": 0
+      }
+    },
+    "errors/no-config-cwd": {
+      "classic": {
+        "case": "errors/no-config-cwd",
+        "step": 0,
+        "engine": "classic",
+        "args": [
+          "--showConfig"
+        ],
+        "exit": 1,
+        "normalized_stdout": "error TS5081: Cannot find a tsconfig.json file at the current directory: <ROOT>.\n",
+        "normalized_stderr": "",
+        "parsed_json": null,
+        "four_space_formatted": false,
+        "emitted_count": 0
+      },
+      "native": {
+        "case": "errors/no-config-cwd",
+        "step": 0,
+        "engine": "native",
+        "args": [
+          "--showConfig"
+        ],
+        "exit": 1,
+        "normalized_stdout": "error TS5081: Cannot find a tsconfig.json file at the current directory: <ROOT>.\n",
+        "normalized_stderr": "",
+        "parsed_json": null,
+        "four_space_formatted": false,
+        "emitted_count": 0
+      }
+    },
+    "errors/missing-project": {
+      "classic": {
+        "case": "errors/missing-project",
+        "step": 0,
+        "engine": "classic",
+        "args": [
+          "-p",
+          "missing.json",
+          "--showConfig"
+        ],
+        "exit": 1,
+        "normalized_stdout": "error TS5058: The specified path does not exist: 'missing.json'.\n",
+        "normalized_stderr": "",
+        "parsed_json": null,
+        "four_space_formatted": false,
+        "emitted_count": 0
+      },
+      "native": {
+        "case": "errors/missing-project",
+        "step": 0,
+        "engine": "native",
+        "args": [
+          "-p",
+          "missing.json",
+          "--showConfig"
+        ],
+        "exit": 1,
+        "normalized_stdout": "error TS5058: The specified path does not exist: '<ROOT>/missing.json'.\n",
+        "normalized_stderr": "",
+        "parsed_json": null,
+        "four_space_formatted": false,
+        "emitted_count": 0
+      }
+    },
+    "errors/build-with-showConfig": {
+      "classic": {
+        "case": "errors/build-with-showConfig",
+        "step": 0,
+        "engine": "classic",
+        "args": [
+          "--build",
+          "--showConfig"
+        ],
+        "exit": 1,
+        "normalized_stdout": "error TS5094: Compiler option '--showConfig' may not be used with '--build'.\n",
+        "normalized_stderr": "",
+        "parsed_json": null,
+        "four_space_formatted": false,
+        "emitted_count": 0
+      },
+      "native": {
+        "case": "errors/build-with-showConfig",
+        "step": 0,
+        "engine": "native",
+        "args": [
+          "--build",
+          "--showConfig"
+        ],
+        "exit": 1,
+        "normalized_stdout": "error TS5094: Compiler option '--showConfig' may not be used with '--build'.\n",
+        "normalized_stderr": "",
+        "parsed_json": null,
+        "four_space_formatted": false,
+        "emitted_count": 0
+      }
+    },
+    "edge/no-inputs": {
+      "classic": {
+        "case": "edge/no-inputs",
+        "step": 0,
+        "engine": "classic",
+        "args": [
+          "--showConfig"
+        ],
+        "exit": 1,
+        "normalized_stdout": "error TS18003: No inputs were found in config file '<ROOT>/tsconfig.json'. Specified 'include' paths were '[\"none/**/*\"]' and 'exclude' paths were '[]'.\n",
+        "normalized_stderr": "",
+        "parsed_json": null,
+        "four_space_formatted": false,
+        "emitted_count": 0
+      },
+      "native": {
+        "case": "edge/no-inputs",
+        "step": 0,
+        "engine": "native",
+        "args": [
+          "--showConfig"
+        ],
+        "exit": 0,
+        "normalized_stdout": "{\n    \"compilerOptions\": {\n        \"strict\": true\n    },\n    \"include\": [\n        \"none/**/*\"\n    ]\n}",
+        "normalized_stderr": "",
+        "parsed_json": {
+          "compilerOptions": {
+            "strict": true
+          },
+          "include": [
+            "none/**/*"
+          ]
+        },
+        "four_space_formatted": true,
+        "emitted_count": 0
+      }
+    }
+  },
+  "compilers": {
+    "classic": {
+      "path": "/opt/homebrew/lib/node_modules/typescript/bin/tsc",
+      "sha256": "8d5fa5bd883fec0979fc2004f1fe1d99aef40570155d550eadc0b03b55513bf0",
+      "version": "Version 5.7.3\n",
+      "implementation_sha256": "66c4607764c07c9abdc75add38ff4fec3ec6d8434ca36dfd2d1906ce59e926b0"
+    },
+    "native": {
+      "path": "/Users/glennmichaeltorregosa/.bun/install/cache/@typescript/typescript-darwin-arm64@7.0.2@@@1/lib/tsc",
+      "sha256": "a82f731365ad69d5c4c15f5e18fba4584bf3b7b839960172a76c3462b5114bf2",
+      "version": "Version 7.0.2\n"
+    }
+  }
+}
