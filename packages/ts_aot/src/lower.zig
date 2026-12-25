@@ -85,6 +85,10 @@ pub const LowerContext = struct {
     fn_return_shapes: std.StringHashMap(sema_mod.ShapeId),
     enum_members: std.StringHashMap(EnumConstVal),
     module_globals: std.StringHashMap(ModuleGlobalInfo),
+    class_static_fields: std.StringHashMap(ModuleGlobalInfo),
+    class_static_methods: std.StringHashMap([]const u8),
+    class_getters: std.StringHashMap([]const u8),
+    class_setters: std.StringHashMap([]const u8),
     next_global_slot: i64 = 0,
     dyn_shapes: std.ArrayListUnmanaged(sema_mod.InferredShape) = .empty,
     field_shapes: std.AutoHashMap(u64, sema_mod.ShapeId),
@@ -112,6 +116,10 @@ pub const LowerContext = struct {
             .fn_return_shapes = std.StringHashMap(sema_mod.ShapeId).init(allocator),
             .enum_members = std.StringHashMap(EnumConstVal).init(allocator),
             .module_globals = std.StringHashMap(ModuleGlobalInfo).init(allocator),
+            .class_static_fields = std.StringHashMap(ModuleGlobalInfo).init(allocator),
+            .class_static_methods = std.StringHashMap([]const u8).init(allocator),
+            .class_getters = std.StringHashMap([]const u8).init(allocator),
+            .class_setters = std.StringHashMap([]const u8).init(allocator),
             .field_shapes = std.AutoHashMap(u64, sema_mod.ShapeId).init(allocator),
             .field_arr_types = std.AutoHashMap(u64, ir.ValType).init(allocator),
         };
@@ -123,6 +131,10 @@ pub const LowerContext = struct {
             ctx.fn_return_shapes.deinit();
             ctx.enum_members.deinit();
             ctx.module_globals.deinit();
+            ctx.class_static_fields.deinit();
+            ctx.class_static_methods.deinit();
+            ctx.class_getters.deinit();
+            ctx.class_setters.deinit();
             for (ctx.dyn_shapes.items) |*ds| ds.deinit(allocator);
             ctx.dyn_shapes.deinit(allocator);
             ctx.field_shapes.deinit();
@@ -191,27 +203,78 @@ pub const LowerContext = struct {
                                 if (fp.flags.is_constructor) {
                                     try ctx.class_has_ctor.put(cname, true);
                                 } else if (identText(&mod.hir, &mod.sint, fp.name)) |mname| {
-                                    const sym = try std.fmt.allocPrint(allocator, "{s}__{s}", .{ cname, mname });
+                                    const sym = if (fp.flags.is_getter)
+                                        try std.fmt.allocPrint(allocator, "{s}__get_{s}", .{ cname, mname })
+                                    else if (fp.flags.is_setter)
+                                        try std.fmt.allocPrint(allocator, "{s}__set_{s}", .{ cname, mname })
+                                    else if (fp.flags.is_static)
+                                        try std.fmt.allocPrint(allocator, "{s}__static_{s}", .{ cname, mname })
+                                    else
+                                        try std.fmt.allocPrint(allocator, "{s}__{s}", .{ cname, mname });
                                     try ctx.owned_keys.append(allocator, sym);
-                                    const rty = inferFnReturnType(&mod.hir, &mod.sint, member, sema);
+                                    const rty = if (fp.flags.is_setter) .void_t else inferFnReturnType(&mod.hir, &mod.sint, member, sema);
                                     try ctx.fn_return_types.put(sym, rty);
-                                    if (inferFnReturnShape(&mod.hir, &mod.sint, member, sema)) |rs| {
-                                        try ctx.fn_return_shapes.put(sym, rs);
+                                    if (!fp.flags.is_setter) {
+                                        if (inferFnReturnShape(&mod.hir, &mod.sint, member, sema)) |rs| {
+                                            try ctx.fn_return_shapes.put(sym, rs);
+                                        }
+                                    }
+                                    const prop_key = try std.fmt.allocPrint(allocator, "{s}.{s}", .{ cname, mname });
+                                    try ctx.owned_keys.append(allocator, prop_key);
+                                    if (fp.flags.is_getter) {
+                                        try ctx.class_getters.put(prop_key, sym);
+                                    } else if (fp.flags.is_setter) {
+                                        try ctx.class_setters.put(prop_key, sym);
+                                    } else if (fp.flags.is_static) {
+                                        try ctx.class_static_methods.put(prop_key, sym);
                                     }
                                 }
                             } else if (mk == .object_property) {
                                 const op = hir_mod.objectPropertyOf(&mod.hir, member);
-                                if (op.is_method) {
+                                if (op.is_static and !op.is_method) {
+                                    if (identText(&mod.hir, &mod.sint, op.key)) |kname| {
+                                        const prop_key = try std.fmt.allocPrint(allocator, "{s}.{s}", .{ cname, kname });
+                                        try ctx.owned_keys.append(allocator, prop_key);
+                                        const fake_vp = hir_mod.VarDeclPayload{
+                                            .name = op.key,
+                                            .type_annotation = op.type_annotation,
+                                            .init = op.value,
+                                        };
+                                        const ginfo = inferModuleGlobalInfo(mod, fake_vp, sema, &ctx.fn_return_types, &ctx.fn_return_shapes, ctx.next_global_slot);
+                                        ctx.next_global_slot += 1;
+                                        try ctx.class_static_fields.put(prop_key, ginfo);
+                                    }
+                                } else if (op.is_method) {
                                     if (identText(&mod.hir, &mod.sint, op.key)) |kname| {
                                         if (std.mem.eql(u8, kname, "constructor")) {
                                             try ctx.class_has_ctor.put(cname, true);
                                         } else if (op.value != hir_mod.none_node_id and (mod.hir.kindOf(op.value) == .fn_decl or mod.hir.kindOf(op.value) == .fn_expr)) {
-                                            const sym = try std.fmt.allocPrint(allocator, "{s}__{s}", .{ cname, kname });
+                                            const fp = hir_mod.fnDeclOf(&mod.hir, op.value);
+                                            const is_st = op.is_static or fp.flags.is_static;
+                                            const sym = if (fp.flags.is_getter)
+                                                try std.fmt.allocPrint(allocator, "{s}__get_{s}", .{ cname, kname })
+                                            else if (fp.flags.is_setter)
+                                                try std.fmt.allocPrint(allocator, "{s}__set_{s}", .{ cname, kname })
+                                            else if (is_st)
+                                                try std.fmt.allocPrint(allocator, "{s}__static_{s}", .{ cname, kname })
+                                            else
+                                                try std.fmt.allocPrint(allocator, "{s}__{s}", .{ cname, kname });
                                             try ctx.owned_keys.append(allocator, sym);
-                                            const rty = inferFnReturnType(&mod.hir, &mod.sint, op.value, sema);
+                                            const rty = if (fp.flags.is_setter) .void_t else inferFnReturnType(&mod.hir, &mod.sint, op.value, sema);
                                             try ctx.fn_return_types.put(sym, rty);
-                                            if (inferFnReturnShape(&mod.hir, &mod.sint, op.value, sema)) |rs| {
-                                                try ctx.fn_return_shapes.put(sym, rs);
+                                            if (!fp.flags.is_setter) {
+                                                if (inferFnReturnShape(&mod.hir, &mod.sint, op.value, sema)) |rs| {
+                                                    try ctx.fn_return_shapes.put(sym, rs);
+                                                }
+                                            }
+                                            const prop_key = try std.fmt.allocPrint(allocator, "{s}.{s}", .{ cname, kname });
+                                            try ctx.owned_keys.append(allocator, prop_key);
+                                            if (fp.flags.is_getter) {
+                                                try ctx.class_getters.put(prop_key, sym);
+                                            } else if (fp.flags.is_setter) {
+                                                try ctx.class_setters.put(prop_key, sym);
+                                            } else if (is_st) {
+                                                try ctx.class_static_methods.put(prop_key, sym);
                                             }
                                         }
                                     }
@@ -317,20 +380,39 @@ pub const LowerContext = struct {
                         if (mk == .object_property) {
                             const op = hir_mod.objectPropertyOf(&mod.hir, member);
                             if (op.is_method and op.value != hir_mod.none_node_id and (mod.hir.kindOf(op.value) == .fn_decl or mod.hir.kindOf(op.value) == .fn_expr)) {
+                                const fp = hir_mod.fnDeclOf(&mod.hir, op.value);
                                 const raw_mname = identText(&mod.hir, &mod.sint, op.key) orelse continue;
-                                const mname = if (std.mem.eql(u8, raw_mname, "constructor")) "ctor" else raw_mname;
-                                const sym = try std.fmt.allocPrint(self.allocator, "{s}__{s}", .{ cname, mname });
+                                const is_st = op.is_static or fp.flags.is_static;
+                                const sym = if (std.mem.eql(u8, raw_mname, "constructor"))
+                                    try std.fmt.allocPrint(self.allocator, "{s}__ctor", .{cname})
+                                else if (fp.flags.is_getter)
+                                    try std.fmt.allocPrint(self.allocator, "{s}__get_{s}", .{ cname, raw_mname })
+                                else if (fp.flags.is_setter)
+                                    try std.fmt.allocPrint(self.allocator, "{s}__set_{s}", .{ cname, raw_mname })
+                                else if (is_st)
+                                    try std.fmt.allocPrint(self.allocator, "{s}__static_{s}", .{ cname, raw_mname })
+                                else
+                                    try std.fmt.allocPrint(self.allocator, "{s}__{s}", .{ cname, raw_mname });
                                 defer self.allocator.free(sym);
-                                var f = try self.lowerFunction(mod, sym, op.value, cname);
+                                var f = try self.lowerFunction(mod, sym, op.value, if (is_st) null else cname);
                                 errdefer f.deinit();
                                 try self.module_ir.functions.append(self.allocator, f);
                             }
                         } else if (mk == .fn_decl or mk == .fn_expr) {
                             const fp = hir_mod.fnDeclOf(&mod.hir, member);
-                            const mname = if (fp.flags.is_constructor) "ctor" else (identText(&mod.hir, &mod.sint, fp.name) orelse continue);
-                            const sym = try std.fmt.allocPrint(self.allocator, "{s}__{s}", .{ cname, mname });
+                            const raw_mname = if (fp.flags.is_constructor) "ctor" else (identText(&mod.hir, &mod.sint, fp.name) orelse continue);
+                            const sym = if (fp.flags.is_constructor)
+                                try std.fmt.allocPrint(self.allocator, "{s}__ctor", .{cname})
+                            else if (fp.flags.is_getter)
+                                try std.fmt.allocPrint(self.allocator, "{s}__get_{s}", .{ cname, raw_mname })
+                            else if (fp.flags.is_setter)
+                                try std.fmt.allocPrint(self.allocator, "{s}__set_{s}", .{ cname, raw_mname })
+                            else if (fp.flags.is_static)
+                                try std.fmt.allocPrint(self.allocator, "{s}__static_{s}", .{ cname, raw_mname })
+                            else
+                                try std.fmt.allocPrint(self.allocator, "{s}__{s}", .{ cname, raw_mname });
                             defer self.allocator.free(sym);
-                            var f = try self.lowerFunction(mod, sym, member, cname);
+                            var f = try self.lowerFunction(mod, sym, member, if (fp.flags.is_static) null else cname);
                             errdefer f.deinit();
                             try self.module_ir.functions.append(self.allocator, f);
                         }
@@ -369,6 +451,26 @@ pub const LowerContext = struct {
         }
 
         var had_top_stmt = false;
+        // Initialize static class fields in declaration order before top-level statements run.
+        for (stmts) |raw_s| {
+            const s = unwrapExport(&mod.hir, raw_s);
+            if (s == hir_mod.none_node_id or mod.hir.kindOf(s) != .class_decl) continue;
+            const cp = hir_mod.classOf(&mod.hir, s);
+            const cname = identText(&mod.hir, &mod.sint, cp.name) orelse continue;
+            for (hir_mod.classMembers(&mod.hir, s)) |member| {
+                if (mod.hir.kindOf(member) != .object_property) continue;
+                const op = hir_mod.objectPropertyOf(&mod.hir, member);
+                if (!op.is_static or op.is_method or op.value == hir_mod.none_node_id) continue;
+                const kname = identText(&mod.hir, &mod.sint, op.key) orelse continue;
+                const pkey = try std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ cname, kname });
+                defer self.allocator.free(pkey);
+                if (self.class_static_fields.get(pkey)) |ginfo| {
+                    had_top_stmt = true;
+                    const iv = try builder.lowerExpr(op.value);
+                    try builder.emitGlobalStore(ginfo, iv);
+                }
+            }
+        }
         for (stmts) |raw_s| {
             const s = unwrapExport(&mod.hir, raw_s);
             if (s == hir_mod.none_node_id) continue;
@@ -1997,6 +2099,43 @@ const FnBuilder = struct {
             },
             .binary_op => {
                 const bp = hir_mod.binopOf(self.hir, id);
+                if (bp.op == .instanceof) {
+                    const lhs = try self.lowerExpr(bp.lhs);
+                    const lty = self.f.insts.items[lhs].ty;
+                    if (identText(self.hir, self.sint, bp.rhs)) |rhs_name| {
+                        if (std.mem.eql(u8, rhs_name, "Array")) {
+                            return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_bool, .ty = .bool_t, .imm_i64 = if (lty == .js_array_t) 1 else 0 });
+                        }
+                        if (std.mem.eql(u8, rhs_name, "Map")) {
+                            const ok = lty == .raw_ptr_t and self.map_val_types.contains(lhs) and !self.set_vals.contains(lhs);
+                            return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_bool, .ty = .bool_t, .imm_i64 = if (ok) 1 else 0 });
+                        }
+                        if (std.mem.eql(u8, rhs_name, "Set")) {
+                            const ok = lty == .raw_ptr_t and self.set_vals.contains(lhs);
+                            return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_bool, .ty = .bool_t, .imm_i64 = if (ok) 1 else 0 });
+                        }
+                        if (std.mem.eql(u8, rhs_name, "RegExp")) {
+                            return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_bool, .ty = .bool_t, .imm_i64 = if (self.regex_ids.contains(lhs)) 1 else 0 });
+                        }
+                        if (self.sema.class_to_shape.get(rhs_name)) |target_sid| {
+                            var match = false;
+                            if (self.shapeOfValue(bp.lhs, lhs)) |obj_sid| {
+                                var cur_sid: ?sema_mod.ShapeId = obj_sid;
+                                var depth: usize = 0;
+                                while (cur_sid) |cs| : (depth += 1) {
+                                    if (depth >= 32) break;
+                                    if (cs == target_sid) {
+                                        match = true;
+                                        break;
+                                    }
+                                    cur_sid = if (self.ctx.getShape(cs)) |sh| sh.parent_shape else null;
+                                }
+                            }
+                            return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_bool, .ty = .bool_t, .imm_i64 = if (match) 1 else 0 });
+                        }
+                    }
+                    return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_bool, .ty = .bool_t, .imm_i64 = 0 });
+                }
                 var lhs = try self.lowerExpr(bp.lhs);
                 var rhs = try self.lowerExpr(bp.rhs);
                 if (bp.op == .comma) return rhs;
@@ -2278,6 +2417,13 @@ const FnBuilder = struct {
 
                 // Compile-time Math.*, Number.*, and TypeScript Enum constants (zero runtime cost!)
                 if (objBindingName(self.hir, self.sint, mp.object)) |oname| {
+                    if (self.ctx.class_static_fields.count() > 0) {
+                        const skey = try std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ oname, fname });
+                        defer self.allocator.free(skey);
+                        if (self.ctx.class_static_fields.get(skey)) |ginfo| {
+                            return self.emitGlobalLoad(ginfo);
+                        }
+                    }
                     if (self.ctx.enum_members.count() > 0) {
                         const ekey = try std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ oname, fname });
                         defer self.allocator.free(ekey);
@@ -2415,6 +2561,22 @@ const FnBuilder = struct {
                     }
                 }
                 if (self.shapeOfValue(mp.object, obj)) |sid| {
+                    // Check class getters along the inheritance chain first!
+                    if (try self.resolveAccessorSymbol(sid, fname, false)) |get_sym| {
+                        const sp = try self.f.emitCallArgs(&.{obj});
+                        const rty = self.ctx.fn_return_types.get(get_sym) orelse .i64_t;
+                        const call_v = try self.f.emit(self.cur_block, .{
+                            .id = 0,
+                            .op = .call_static,
+                            .ty = rty,
+                            .symbol = try self.f.internSymbol(get_sym),
+                            .args_start = sp.start,
+                            .args_len = sp.len,
+                            .catch_block = self.active_catch_block,
+                        });
+                        if (self.ctx.fn_return_shapes.get(get_sym)) |rsid| try self.val_shapes.put(call_v, rsid);
+                        return call_v;
+                    }
                     if (self.ctx.getShape(sid)) |shape| {
                         if (shape.findFieldSlot(fname)) |slot| {
                             const fty = fieldKindToValType(shape.findFieldKind(fname) orelse .i64_val);
@@ -2550,67 +2712,7 @@ const FnBuilder = struct {
                     });
                 } else raw_rhs;
                 const expr_res = prev_val orelse rhs;
-
-                if (self.hir.kindOf(ap.target) == .identifier) {
-                    if (identText(self.hir, self.sint, ap.target)) |vname| {
-                        if (self.mutable_locals.get(vname)) |slot| {
-                            var store_v = rhs;
-                            if (self.f.insts.items[slot].ty == .f64_t and self.f.insts.items[store_v].ty == .i64_t) {
-                                store_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = store_v });
-                            }
-                            _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = slot, .b = store_v });
-                        } else if (!self.env.contains(vname) and self.ctx.module_globals.contains(vname)) {
-                            try self.emitGlobalStore(self.ctx.module_globals.get(vname).?, rhs);
-                        } else {
-                            try self.env.put(vname, rhs);
-                        }
-                    }
-                    return expr_res;
-                }
-                if (self.hir.kindOf(ap.target) == .element_access) {
-                    const ep = hir_mod.elementOf(self.hir, ap.target);
-                    const arr = try self.lowerExpr(ep.object);
-                    const idx = try self.lowerExpr(ep.index);
-                    _ = try self.f.emit(self.cur_block, .{
-                        .id = 0,
-                        .op = .set_packed_elem,
-                        .ty = .void_t,
-                        .a = arr,
-                        .b = idx,
-                        .c = rhs,
-                    });
-                    return expr_res;
-                }
-                if (self.hir.kindOf(ap.target) == .member_access) {
-                    const mp = hir_mod.memberOf(self.hir, ap.target);
-                    const obj = try self.lowerExpr(mp.object);
-                    const fname = self.sint.get(mp.name);
-                    if (self.shapeOfValue(mp.object, obj)) |sid| {
-                        if (sid > 0 and sid <= self.sema.shapes.items.len) {
-                            if (self.sema.shapes.items[sid - 1].findFieldSlot(fname)) |slot| {
-                                _ = try self.f.emit(self.cur_block, .{
-                                    .id = 0,
-                                    .op = .store_field,
-                                    .ty = .void_t,
-                                    .a = obj,
-                                    .b = rhs,
-                                    .shape_id = sid,
-                                    .slot_index = slot,
-                                });
-                                return expr_res;
-                            }
-                        }
-                    }
-                    const str_id = try self.const_pool.internString(fname);
-                    _ = try self.f.emit(self.cur_block, .{
-                        .id = 0,
-                        .op = .set_prop_ic,
-                        .ty = .void_t,
-                        .a = obj,
-                        .b = rhs,
-                        .imm_i64 = str_id,
-                    });
-                }
+                try self.storeAssignTarget(ap.target, rhs);
                 return expr_res;
             },
             .call_expr => {
@@ -2863,6 +2965,26 @@ const FnBuilder = struct {
                         if (std.mem.eql(u8, oname, "JSON") and std.mem.eql(u8, mname, "stringify") and lowered_args.items.len >= 1) {
                             const av = lowered_args.items[0];
                             return self.lowerJsonStringifyVal(av, self.shapeOfValue(args_hir[0], av), self.array_elem_types.get(av), 0);
+                        }
+                        // Static class method call: `ClassName.method(...)`!
+                        if (self.ctx.class_static_methods.count() > 0) {
+                            const skey = try std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ oname, mname });
+                            defer self.allocator.free(skey);
+                            if (self.ctx.class_static_methods.get(skey)) |static_sym| {
+                                const sp = try self.f.emitCallArgs(lowered_args.items);
+                                const rty = self.ctx.fn_return_types.get(static_sym) orelse .i64_t;
+                                const call_v = try self.f.emit(self.cur_block, .{
+                                    .id = 0,
+                                    .op = .call_static,
+                                    .ty = rty,
+                                    .symbol = try self.f.internSymbol(static_sym),
+                                    .args_start = sp.start,
+                                    .args_len = sp.len,
+                                    .catch_block = self.active_catch_block,
+                                });
+                                if (self.ctx.fn_return_shapes.get(static_sym)) |rsid| try self.val_shapes.put(call_v, rsid);
+                                return call_v;
+                            }
                         }
                         // 2b. `super.method(...)` dispatch to parent class method!
                         if (std.mem.eql(u8, oname, "super")) {
@@ -4059,9 +4181,33 @@ const FnBuilder = struct {
         }
         if (self.hir.kindOf(target) == .member_access) {
             const mp = hir_mod.memberOf(self.hir, target);
-            const obj = try self.lowerExpr(mp.object);
             const fname = self.sint.get(mp.name);
+            if (objBindingName(self.hir, self.sint, mp.object)) |oname| {
+                if (self.ctx.class_static_fields.count() > 0) {
+                    const skey = try std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ oname, fname });
+                    defer self.allocator.free(skey);
+                    if (self.ctx.class_static_fields.get(skey)) |ginfo| {
+                        try self.emitGlobalStore(ginfo, rhs);
+                        return;
+                    }
+                }
+            }
+            const obj = try self.lowerExpr(mp.object);
             if (self.shapeOfValue(mp.object, obj)) |sid| {
+                // Dispatch class setters (`set prop(v)`) along inheritance chain!
+                if (try self.resolveAccessorSymbol(sid, fname, true)) |set_sym| {
+                    const sp = try self.f.emitCallArgs(&.{ obj, rhs });
+                    _ = try self.f.emit(self.cur_block, .{
+                        .id = 0,
+                        .op = .call_static,
+                        .ty = .void_t,
+                        .symbol = try self.f.internSymbol(set_sym),
+                        .args_start = sp.start,
+                        .args_len = sp.len,
+                        .catch_block = self.active_catch_block,
+                    });
+                    return;
+                }
                 if (self.ctx.getShape(sid)) |shape| {
                     if (shape.findFieldSlot(fname)) |slot| {
                         _ = try self.f.emit(self.cur_block, .{
@@ -4201,6 +4347,22 @@ const FnBuilder = struct {
         };
     }
 
+    fn resolveAccessorSymbol(self: *FnBuilder, start_sid: sema_mod.ShapeId, prop_name: []const u8, is_setter: bool) !?[]const u8 {
+        const table = if (is_setter) &self.ctx.class_setters else &self.ctx.class_getters;
+        if (table.count() == 0) return null;
+        var cur_sid: ?sema_mod.ShapeId = start_sid;
+        var depth: usize = 0;
+        while (cur_sid) |sid| : (depth += 1) {
+            if (depth >= 32) break;
+            const sh = self.ctx.getShape(sid) orelse break;
+            const key = try std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ sh.name, prop_name });
+            defer self.allocator.free(key);
+            if (table.get(key)) |sym| return sym;
+            cur_sid = sh.parent_shape;
+        }
+        return null;
+    }
+
     fn initClassFieldDefaults(self: *FnBuilder, obj: ir.ValueId, sid: sema_mod.ShapeId, depth: usize) anyerror!void {
         if (depth >= 32 or sid == 0 or sid > self.sema.shapes.items.len) return;
         const shape = &self.sema.shapes.items[sid - 1];
@@ -4211,7 +4373,7 @@ const FnBuilder = struct {
             for (hir_mod.classMembers(&cref.mod.hir, cref.node)) |member| {
                 if (cref.mod.hir.kindOf(member) != .object_property) continue;
                 const op = hir_mod.objectPropertyOf(&cref.mod.hir, member);
-                if (op.is_method or op.value == hir_mod.none_node_id) continue;
+                if (op.is_method or op.is_static or op.value == hir_mod.none_node_id) continue;
                 const fname = identText(&cref.mod.hir, &cref.mod.sint, op.key) orelse continue;
                 const slot = shape.findFieldSlot(fname) orelse continue;
                 const init_v: ?ir.ValueId = if (cref.mod == self.mod)

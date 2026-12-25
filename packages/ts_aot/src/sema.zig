@@ -218,6 +218,7 @@ pub const ProgramSema = struct {
                 for (hir_mod.classMembers(&mod.hir, stmt)) |member| {
                     if (mod.hir.kindOf(member) == .object_property) {
                         const op = hir_mod.objectPropertyOf(&mod.hir, member);
+                        if (op.is_static) continue;
                         if (op.key == hir_mod.none_node_id or mod.hir.kindOf(op.key) != .identifier) continue;
                         const mname = mod.sint.get(hir_mod.identifierOf(&mod.hir, op.key).name);
                         if (op.is_method) {
