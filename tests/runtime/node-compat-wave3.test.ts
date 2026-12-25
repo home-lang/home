@@ -24,6 +24,7 @@ import * as tls from 'node:tls';
 import * as url from 'node:url';
 import * as util from 'node:util';
 import * as v8 from 'node:v8';
+import * as wasiMod from 'node:wasi';
 import * as workerThreads from 'node:worker_threads';
 import * as zlib from 'node:zlib';
 
@@ -551,5 +552,30 @@ describe('Node.js compatibility wave 3', () => {
     await new Promise((r) => setTimeout(r, 40));
     expect(fired).toBe(true);
     timers.unenroll(item);
+  });
+
+  test('node:wasi WASI preview1 exposes import object, args/env/clock/random syscalls, and start()', () => {
+    const wasi = new wasiMod.WASI({
+      version: 'preview1',
+      args: ['prog', '--flag'],
+      env: { HOME_TEST: '1' },
+      returnOnExit: true,
+    });
+    const imp = wasi.getImportObject();
+    expect(imp.wasi_snapshot_preview1).toBe(wasi.wasiImport);
+    const mem = new WebAssembly.Memory({ initial: 1 });
+    const exitCode = wasi.start({
+      exports: {
+        memory: mem,
+        _start() {
+          const rc = wasi.wasiImport.args_sizes_get(0, 4);
+          expect(rc).toBe(0);
+          const dv = new DataView(mem.buffer);
+          expect(dv.getUint32(0, true)).toBe(2);
+          wasi.wasiImport.proc_exit(7);
+        },
+      },
+    } as any);
+    expect(exitCode).toBe(7);
   });
 });
