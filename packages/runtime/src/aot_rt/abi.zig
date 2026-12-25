@@ -845,6 +845,106 @@ pub export fn __home_rt_str_trim(s_opt: ?*const SimpleStr) callconv(.c) ?*Simple
     return __home_rt_str_from_lit(trimmed.ptr, trimmed.len);
 }
 
+pub export fn __home_rt_str_trim_start(s_opt: ?*const SimpleStr) callconv(.c) ?*SimpleStr {
+    const src = (s_opt orelse return __home_rt_str_from_lit("", 0)).slice();
+    const trimmed = std.mem.trimStart(u8, src, " \t\n\r\x0B\x0C");
+    return __home_rt_str_from_lit(trimmed.ptr, trimmed.len);
+}
+
+pub export fn __home_rt_str_trim_end(s_opt: ?*const SimpleStr) callconv(.c) ?*SimpleStr {
+    const src = (s_opt orelse return __home_rt_str_from_lit("", 0)).slice();
+    const trimmed = std.mem.trimEnd(u8, src, " \t\n\r\x0B\x0C");
+    return __home_rt_str_from_lit(trimmed.ptr, trimmed.len);
+}
+
+pub export fn __home_rt_str_last_index_of(hay_opt: ?*const SimpleStr, needle_opt: ?*const SimpleStr) callconv(.c) i64 {
+    const hay = (hay_opt orelse return -1).slice();
+    const needle = (needle_opt orelse return -1).slice();
+    if (std.mem.lastIndexOf(u8, hay, needle)) |pos| return @intCast(pos);
+    return -1;
+}
+
+pub export fn __home_rt_str_replace(
+    s_opt: ?*const SimpleStr,
+    from_opt: ?*const SimpleStr,
+    to_opt: ?*const SimpleStr,
+    replace_all: i64,
+) callconv(.c) ?*SimpleStr {
+    const src = (s_opt orelse return __home_rt_str_from_lit("", 0)).slice();
+    const from = (from_opt orelse return @constCast(s_opt.?)).slice();
+    const to = (to_opt orelse return __home_rt_str_from_lit("", 0)).slice();
+    if (from.len == 0) {
+        if (replace_all == 0) {
+            return __home_rt_str_concat_simple(to_opt, s_opt);
+        }
+        return @constCast(s_opt.?);
+    }
+    if (replace_all == 0) {
+        const pos = std.mem.indexOf(u8, src, from) orelse return @constCast(s_opt.?);
+        const total = src.len - from.len + to.len;
+        const mem = g_nursery.allocUninit(@sizeOf(SimpleStr) + total) orelse return null;
+        const out: *SimpleStr = @ptrCast(mem);
+        const dst: [*]u8 = @as([*]u8, @ptrCast(mem)) + @sizeOf(SimpleStr);
+        @memcpy(dst[0..pos], src[0..pos]);
+        @memcpy(dst[pos .. pos + to.len], to);
+        @memcpy(dst[pos + to.len .. total], src[pos + from.len ..]);
+        out.* = .{ .ptr = dst, .len = total };
+        return out;
+    }
+    var count: usize = 0;
+    var scan: usize = 0;
+    while (std.mem.indexOfPos(u8, src, scan, from)) |pos| {
+        count += 1;
+        scan = pos + from.len;
+    }
+    if (count == 0) return @constCast(s_opt.?);
+    const total = src.len - count * from.len + count * to.len;
+    const mem = g_nursery.allocUninit(@sizeOf(SimpleStr) + total) orelse return null;
+    const out: *SimpleStr = @ptrCast(mem);
+    const dst: [*]u8 = @as([*]u8, @ptrCast(mem)) + @sizeOf(SimpleStr);
+    var src_off: usize = 0;
+    var dst_off: usize = 0;
+    while (std.mem.indexOfPos(u8, src, src_off, from)) |pos| {
+        const chunk = pos - src_off;
+        @memcpy(dst[dst_off .. dst_off + chunk], src[src_off..pos]);
+        dst_off += chunk;
+        @memcpy(dst[dst_off .. dst_off + to.len], to);
+        dst_off += to.len;
+        src_off = pos + from.len;
+    }
+    const tail = src.len - src_off;
+    @memcpy(dst[dst_off .. dst_off + tail], src[src_off..]);
+    out.* = .{ .ptr = dst, .len = total };
+    return out;
+}
+
+pub export fn __home_rt_str_pad(
+    s_opt: ?*const SimpleStr,
+    target_len_raw: i64,
+    pad_opt: ?*const SimpleStr,
+    is_start: i64,
+) callconv(.c) ?*SimpleStr {
+    const src = (s_opt orelse return __home_rt_str_from_lit("", 0)).slice();
+    if (target_len_raw <= 0) return @constCast(s_opt.?);
+    const target_len: usize = @intCast(target_len_raw);
+    if (target_len <= src.len) return @constCast(s_opt.?);
+    const pad = if (pad_opt) |p| p.slice() else " ";
+    if (pad.len == 0) return @constCast(s_opt.?);
+    const need = target_len - src.len;
+    const mem = g_nursery.allocUninit(@sizeOf(SimpleStr) + target_len) orelse return null;
+    const out: *SimpleStr = @ptrCast(mem);
+    const dst: [*]u8 = @as([*]u8, @ptrCast(mem)) + @sizeOf(SimpleStr);
+    if (is_start != 0) {
+        for (0..need) |i| dst[i] = pad[i % pad.len];
+        @memcpy(dst[need..target_len], src);
+    } else {
+        @memcpy(dst[0..src.len], src);
+        for (0..need) |i| dst[src.len + i] = pad[i % pad.len];
+    }
+    out.* = .{ .ptr = dst, .len = target_len };
+    return out;
+}
+
 pub export fn __home_rt_str_to_upper(s_opt: ?*const SimpleStr) callconv(.c) ?*SimpleStr {
     const src = (s_opt orelse return __home_rt_str_from_lit("", 0)).slice();
     if (src.len == 0) return __home_rt_str_from_lit("", 0);
@@ -942,6 +1042,75 @@ pub export fn __home_rt_str_to_f64(s_opt: ?*const SimpleStr) callconv(.c) f64 {
         return @floatFromInt(iv);
     }
     return std.fmt.parseFloat(f64, s) catch std.math.nan(f64);
+}
+
+fn digitVal(c: u8) ?u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'z') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'Z') return c - 'A' + 10;
+    return null;
+}
+
+/// ECMAScript `parseInt(str, radix)` (radix 0 auto-detects `0x` hex vs base 10).
+pub export fn __home_rt_parse_int(s_opt: ?*const SimpleStr, radix_raw: i64) callconv(.c) f64 {
+    const raw = (s_opt orelse return std.math.nan(f64)).slice();
+    var s = std.mem.trimStart(u8, raw, " \t\n\r\x0B\x0C");
+    if (s.len == 0) return std.math.nan(f64);
+    var neg = false;
+    if (s[0] == '-') {
+        neg = true;
+        s = s[1..];
+    } else if (s[0] == '+') {
+        s = s[1..];
+    }
+    var radix: u8 = 10;
+    var strip_prefix = true;
+    if (radix_raw != 0) {
+        if (radix_raw < 2 or radix_raw > 36) return std.math.nan(f64);
+        radix = @intCast(radix_raw);
+        strip_prefix = (radix == 16);
+    }
+    if (strip_prefix and s.len >= 2 and s[0] == '0' and (s[1] == 'x' or s[1] == 'X')) {
+        radix = 16;
+        s = s[2..];
+    }
+    var acc: f64 = 0.0;
+    var digits: usize = 0;
+    for (s) |c| {
+        const d = digitVal(c) orelse break;
+        if (d >= radix) break;
+        acc = acc * @as(f64, @floatFromInt(radix)) + @as(f64, @floatFromInt(d));
+        digits += 1;
+    }
+    if (digits == 0) return std.math.nan(f64);
+    return if (neg) -acc else acc;
+}
+
+/// ECMAScript `parseFloat(str)`: parses longest valid floating-point prefix.
+pub export fn __home_rt_parse_float(s_opt: ?*const SimpleStr) callconv(.c) f64 {
+    const raw = (s_opt orelse return std.math.nan(f64)).slice();
+    const s = std.mem.trimStart(u8, raw, " \t\n\r\x0B\x0C");
+    if (s.len == 0) return std.math.nan(f64);
+    if (std.mem.startsWith(u8, s, "Infinity") or std.mem.startsWith(u8, s, "+Infinity")) return std.math.inf(f64);
+    if (std.mem.startsWith(u8, s, "-Infinity")) return -std.math.inf(f64);
+    var i: usize = 0;
+    if (i < s.len and (s[i] == '+' or s[i] == '-')) i += 1;
+    var saw_digit = false;
+    while (i < s.len and std.ascii.isDigit(s[i])) : (i += 1) saw_digit = true;
+    if (i < s.len and s[i] == '.') {
+        i += 1;
+        while (i < s.len and std.ascii.isDigit(s[i])) : (i += 1) saw_digit = true;
+    }
+    if (!saw_digit) return std.math.nan(f64);
+    var end = i;
+    if (i < s.len and (s[i] == 'e' or s[i] == 'E')) {
+        var j = i + 1;
+        if (j < s.len and (s[j] == '+' or s[j] == '-')) j += 1;
+        var exp_digits = false;
+        while (j < s.len and std.ascii.isDigit(s[j])) : (j += 1) exp_digits = true;
+        if (exp_digits) end = j;
+    }
+    return std.fmt.parseFloat(f64, s[0..end]) catch std.math.nan(f64);
 }
 
 const TYPEOF_NUMBER = SimpleStr{ .ptr = "number", .len = 6 };
@@ -1133,6 +1302,77 @@ pub export fn __home_rt_packed_arr_join(arr_opt: ?*const PackedArray, sep_opt: ?
     return out;
 }
 
+pub export fn __home_rt_packed_arr_concat(a_opt: ?*const PackedArray, b_opt: ?*const PackedArray) callconv(.c) ?*PackedArray {
+    const la: usize = if (a_opt) |a| @intCast(a.len) else 0;
+    const lb: usize = if (b_opt) |b| @intCast(b.len) else 0;
+    const out = __home_rt_packed_arr_new(@max(la + lb, 8)) orelse return null;
+    if (a_opt) |a| {
+        if (la > 0) @memcpy(out.data.?[0..la], a.data.?[0..la]);
+    }
+    if (b_opt) |b| {
+        if (lb > 0) @memcpy(out.data.?[la .. la + lb], b.data.?[0..lb]);
+    }
+    out.len = la + lb;
+    return out;
+}
+
+pub export fn __home_rt_packed_arr_last_index_of_i64(arr_opt: ?*const PackedArray, target: i64) callconv(.c) i64 {
+    const arr = arr_opt orelse return -1;
+    const ptr = arr.data orelse return -1;
+    const bits: u64 = @bitCast(target);
+    var i: usize = @intCast(arr.len);
+    while (i > 0) {
+        i -= 1;
+        if (ptr[i] == bits) return @intCast(i);
+    }
+    return -1;
+}
+
+pub export fn __home_rt_packed_arr_last_index_of_f64(arr_opt: ?*const PackedArray, needle: f64) callconv(.c) i64 {
+    if (std.math.isNan(needle)) return -1;
+    const arr = arr_opt orelse return -1;
+    const ptr = arr.data orelse return -1;
+    var i: usize = @intCast(arr.len);
+    while (i > 0) {
+        i -= 1;
+        if (@as(f64, @bitCast(ptr[i])) == needle) return @intCast(i);
+    }
+    return -1;
+}
+
+pub export fn __home_rt_packed_arr_shift_i64(arr_opt: ?*PackedArray) callconv(.c) i64 {
+    const arr = arr_opt orelse return 0;
+    if (arr.len == 0) return 0;
+    const ptr = arr.data orelse return 0;
+    const first = ptr[0];
+    const n: usize = @intCast(arr.len);
+    for (1..n) |i| ptr[i - 1] = ptr[i];
+    arr.len -= 1;
+    return @bitCast(first);
+}
+
+pub export fn __home_rt_packed_arr_shift_f64(arr_opt: ?*PackedArray) callconv(.c) f64 {
+    return @bitCast(__home_rt_packed_arr_shift_i64(arr_opt));
+}
+
+pub export fn __home_rt_packed_arr_unshift_i64(arr_opt: ?*PackedArray, val: i64) callconv(.c) i64 {
+    const arr = arr_opt orelse return 0;
+    // Grow capacity via push(0) first, then shift right by 1 and write slot 0.
+    _ = __home_rt_packed_arr_push(arr, 0);
+    const ptr = arr.data orelse return @intCast(arr.len);
+    var i: usize = @intCast(arr.len);
+    while (i > 1) {
+        i -= 1;
+        ptr[i] = ptr[i - 1];
+    }
+    ptr[0] = @bitCast(val);
+    return @intCast(arr.len);
+}
+
+pub export fn __home_rt_packed_arr_unshift_f64(arr_opt: ?*PackedArray, val: f64) callconv(.c) i64 {
+    return __home_rt_packed_arr_unshift_i64(arr_opt, @bitCast(val));
+}
+
 /// Thin libm / ECMAScript math wrappers (dead-stripped by linker when unused!).
 pub export fn __home_rt_math_pow(base: f64, exp: f64) callconv(.c) f64 {
     return std.math.pow(f64, base, exp);
@@ -1176,6 +1416,46 @@ pub export fn __home_rt_math_expm1(x: f64) callconv(.c) f64 {
 
 pub export fn __home_rt_math_log1p(x: f64) callconv(.c) f64 {
     return std.math.log1p(x);
+}
+
+pub export fn __home_rt_math_atan2(y: f64, x: f64) callconv(.c) f64 {
+    return std.math.atan2(y, x);
+}
+
+pub export fn __home_rt_math_asin(x: f64) callconv(.c) f64 {
+    return std.math.asin(x);
+}
+
+pub export fn __home_rt_math_acos(x: f64) callconv(.c) f64 {
+    return std.math.acos(x);
+}
+
+pub export fn __home_rt_math_atan(x: f64) callconv(.c) f64 {
+    return std.math.atan(x);
+}
+
+pub export fn __home_rt_math_sinh(x: f64) callconv(.c) f64 {
+    return std.math.sinh(x);
+}
+
+pub export fn __home_rt_math_cosh(x: f64) callconv(.c) f64 {
+    return std.math.cosh(x);
+}
+
+pub export fn __home_rt_math_tanh(x: f64) callconv(.c) f64 {
+    return std.math.tanh(x);
+}
+
+pub export fn __home_rt_date_now() callconv(.c) i64 {
+    var ts: std.c.timespec = undefined;
+    if (std.c.clock_gettime(.REALTIME, &ts) != 0) return 0;
+    return @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), 1_000_000);
+}
+
+pub export fn __home_rt_perf_now() callconv(.c) f64 {
+    var ts: std.c.timespec = undefined;
+    if (std.c.clock_gettime(.MONOTONIC, &ts) != 0) return 0.0;
+    return @as(f64, @floatFromInt(ts.sec)) * 1000.0 + @as(f64, @floatFromInt(ts.nsec)) / 1_000_000.0;
 }
 
 /// ECMAScript `Math.round(x)`: ties round toward +Infinity (`floor(x + 0.5)` for non-edge floats).
@@ -1386,4 +1666,16 @@ test "libhome-aot-rt ABI: objects, IC, arrays, strings, operators, exceptions, p
     try testing.expectEqualStrings("20-30", __home_rt_packed_arr_join(pslice, __home_rt_str_from_lit("-", 1), 0).?.slice());
     _ = __home_rt_packed_arr_reverse(parr);
     try testing.expectEqualStrings("30,20,10", __home_rt_packed_arr_join(parr, null, 0).?.slice());
+
+    try testing.expectEqual(@as(f64, 255.0), __home_rt_parse_int(__home_rt_str_from_lit("  0xffpx", 8), 0));
+    try testing.expectEqual(@as(f64, 42.0), __home_rt_parse_int(__home_rt_str_from_lit("101010", 6), 2));
+    try testing.expectEqual(@as(f64, -3.25), __home_rt_parse_float(__home_rt_str_from_lit(" -3.25abc", 9)));
+    try testing.expectEqualStrings("foo-baz-bar", __home_rt_str_replace(__home_rt_str_from_lit("foo-bar-bar", 11), __home_rt_str_from_lit("bar", 3), __home_rt_str_from_lit("baz", 3), 0).?.slice());
+    try testing.expectEqualStrings("foo-baz-baz", __home_rt_str_replace(__home_rt_str_from_lit("foo-bar-bar", 11), __home_rt_str_from_lit("bar", 3), __home_rt_str_from_lit("baz", 3), 1).?.slice());
+    try testing.expectEqualStrings("007", __home_rt_str_pad(__home_rt_str_from_lit("7", 1), 3, __home_rt_str_from_lit("0", 1), 1).?.slice());
+    try testing.expectEqualStrings("7..", __home_rt_str_pad(__home_rt_str_from_lit("7", 1), 3, __home_rt_str_from_lit(".", 1), 0).?.slice());
+    try testing.expectEqual(@as(i64, 30), __home_rt_packed_arr_shift_i64(parr));
+    try testing.expectEqual(@as(i64, 3), __home_rt_packed_arr_unshift_i64(parr, 99));
+    try testing.expectEqual(@as(i64, 2), __home_rt_packed_arr_last_index_of_i64(parr, 10));
+    try testing.expect(__home_rt_date_now() > 1_700_000_000_000);
 }
