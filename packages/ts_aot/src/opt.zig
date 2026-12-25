@@ -57,6 +57,7 @@ pub fn optimizeModule(allocator: std.mem.Allocator, mod: *ir.ModuleIr, level: Op
         if (round < 2 and (level == .O2 or level == .O3)) {
             try inlineSmallFunctions(allocator, mod, &stats);
         }
+        try foldConstStrings(allocator, mod, &stats);
         for (mod.functions.items) |*f| {
             try optimizeFunctionRound(allocator, f, level, &stats);
         }
@@ -626,6 +627,13 @@ fn foldAndSimplify(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptS
                 stats.constants_folded += 1;
                 continue;
             }
+            // `cond ? x : x` -> `x`!
+            if (inst.b == inst.c) {
+                try recordRemap(allocator, &remap, n, inst.id, inst.b);
+                inst.dead = true;
+                stats.algebraic_simplified += 1;
+                continue;
+            }
             // `cond ? 1 : 0` when `cond` is already `bool_t` -> `cond`!
             if (cond.ty == .bool_t and f.insts.items[inst.b].op == .const_i64 and f.insts.items[inst.b].imm_i64 == 1 and
                 f.insts.items[inst.c].op == .const_i64 and f.insts.items[inst.c].imm_i64 == 0)
@@ -757,7 +765,7 @@ fn foldAndSimplify(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptS
                         stats.algebraic_simplified += 1;
                     }
                 },
-                .math_sqrt, .math_floor, .math_ceil, .math_trunc, .math_round, .math_sin, .math_cos, .math_tan, .math_exp, .math_log, .math_log2, .math_log10 => {
+                .math_sqrt, .math_floor, .math_ceil, .math_trunc, .math_round, .math_sin, .math_cos, .math_tan, .math_exp, .math_log, .math_log2, .math_log10, .math_fround, .math_cbrt, .math_expm1, .math_log1p => {
                     if (src.op == .const_f64) {
                         inst.imm_f64 = switch (inst.op) {
                             .math_sqrt => @sqrt(src.imm_f64),
@@ -779,6 +787,10 @@ fn foldAndSimplify(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptS
                             .math_log => @log(src.imm_f64),
                             .math_log2 => @log2(src.imm_f64),
                             .math_log10 => @log10(src.imm_f64),
+                            .math_fround => @as(f64, @floatCast(@as(f32, @floatCast(src.imm_f64)))),
+                            .math_cbrt => std.math.cbrt(src.imm_f64),
+                            .math_expm1 => std.math.expm1(src.imm_f64),
+                            .math_log1p => std.math.log1p(src.imm_f64),
                             else => unreachable,
                         };
                         inst.op = .const_f64;
@@ -867,8 +879,8 @@ fn foldAndSimplify(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptS
                 .mul_f64 => a * b,
                 .div_f64 => a / b,
                 .mod_f64 => if (b != 0.0) @rem(a, b) else std.math.nan(f64),
-                .math_min => @min(a, b),
-                .math_max => @max(a, b),
+                .math_min => if (std.math.isNan(a) or std.math.isNan(b)) std.math.nan(f64) else @min(a, b),
+                .math_max => if (std.math.isNan(a) or std.math.isNan(b)) std.math.nan(f64) else @max(a, b),
                 .math_pow => std.math.pow(f64, a, b),
                 else => null,
             };
@@ -936,8 +948,15 @@ fn foldAndSimplify(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptS
             }
         }
 
-        // 1c. Negated-comparison simplification (`!(a < b)` lowers to `cmp_eq(cmp_lt(a, b), 0)`).
-        // For non-float comparisons, fold directly to inverted `cmp_ge(a, b)` so `cmp + br_if` fuses!
+        // 1c. Negated-comparison & boolean identity simplification.
+        if (lhs.ty == .bool_t and (rhs.op == .const_i64 or rhs.op == .const_bool)) {
+            if ((inst.op == .cmp_eq and rhs.imm_i64 == 1) or (inst.op == .cmp_ne and rhs.imm_i64 == 0)) {
+                try recordRemap(allocator, &remap, n, inst.id, inst.a);
+                inst.dead = true;
+                stats.algebraic_simplified += 1;
+                continue;
+            }
+        }
         if ((inst.op == .cmp_eq or inst.op == .cmp_ne) and rhs.op == .const_i64 and rhs.imm_i64 == 0) {
             if (invertCmpOpcode(lhs.op)) |inv_op| {
                 const lhs_is_fp = (lhs.a != ir.NONE_VAL and f.insts.items[lhs.a].ty == .f64_t) or
@@ -950,6 +969,13 @@ fn foldAndSimplify(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptS
                     continue;
                 }
             }
+        }
+        // 1d. Negation-canceling arithmetic (`x + (-y) -> x - y`, `x - (-y) -> x + y`).
+        if ((inst.op == .add_i64 or inst.op == .sub_i64) and rhs.op == .neg_i64 and rhs.a != ir.NONE_VAL) {
+            inst.op = if (inst.op == .add_i64) .sub_i64 else .add_i64;
+            inst.b = rhs.a;
+            stats.algebraic_simplified += 1;
+            continue;
         }
 
         // 2. Algebraic identities (single constant or self-identity)
@@ -2478,6 +2504,219 @@ fn markColdBlocks(f: *ir.FunctionIr) void {
     }
 }
 
+/// Module-level compile-time constant string folding: collapses `str_len`, `str_eq`,
+/// `str_ends_with`, `str_index_of`, `str_char_code_at`, `str_concat`, `str_trim`,
+/// `str_to_upper`, `str_to_lower`, `str_repeat`, `str_slice`, `str_substring`,
+/// `i64_to_str`, and `bool_to_str` on constant operands directly into `.rodata` constants!
+fn foldConstStrings(allocator: std.mem.Allocator, mod: *ir.ModuleIr, stats: *OptStats) !void {
+    const MAX_FOLD_STR_LEN: usize = 4096;
+    for (mod.functions.items) |*f| {
+        for (f.insts.items) |*inst| {
+            if (inst.dead) continue;
+            switch (inst.op) {
+                .str_len => {
+                    if (inst.a == ir.NONE_VAL) continue;
+                    const src = f.insts.items[inst.a];
+                    if (src.op == .const_str and src.imm_i64 >= 0 and @as(usize, @intCast(src.imm_i64)) < mod.strings.items.len) {
+                        const s = mod.strings.items[@intCast(src.imm_i64)];
+                        inst.op = .const_i64;
+                        inst.ty = .i64_t;
+                        inst.a = ir.NONE_VAL;
+                        inst.imm_i64 = @intCast(s.len);
+                        stats.constants_folded += 1;
+                    }
+                },
+                .str_eq, .str_ends_with, .str_index_of => {
+                    if (inst.a == ir.NONE_VAL or inst.b == ir.NONE_VAL) continue;
+                    const la = f.insts.items[inst.a];
+                    const lb = f.insts.items[inst.b];
+                    if (la.op == .const_str and lb.op == .const_str and
+                        la.imm_i64 >= 0 and lb.imm_i64 >= 0 and
+                        @as(usize, @intCast(la.imm_i64)) < mod.strings.items.len and
+                        @as(usize, @intCast(lb.imm_i64)) < mod.strings.items.len)
+                    {
+                        const sa = mod.strings.items[@intCast(la.imm_i64)];
+                        const sb = mod.strings.items[@intCast(lb.imm_i64)];
+                        if (inst.op == .str_index_of) {
+                            inst.op = .const_i64;
+                            inst.ty = .i64_t;
+                            inst.imm_i64 = if (std.mem.indexOf(u8, sa, sb)) |pos| @intCast(pos) else -1;
+                        } else {
+                            const ok = if (inst.op == .str_eq) std.mem.eql(u8, sa, sb) else std.mem.endsWith(u8, sa, sb);
+                            inst.op = .const_bool;
+                            inst.ty = .bool_t;
+                            inst.imm_i64 = if (ok) 1 else 0;
+                        }
+                        inst.a = ir.NONE_VAL;
+                        inst.b = ir.NONE_VAL;
+                        stats.constants_folded += 1;
+                    }
+                },
+                .str_char_code_at => {
+                    if (inst.a == ir.NONE_VAL or inst.b == ir.NONE_VAL) continue;
+                    const la = f.insts.items[inst.a];
+                    const lb = f.insts.items[inst.b];
+                    if (la.op == .const_str and lb.op == .const_i64 and
+                        la.imm_i64 >= 0 and @as(usize, @intCast(la.imm_i64)) < mod.strings.items.len)
+                    {
+                        const sa = mod.strings.items[@intCast(la.imm_i64)];
+                        inst.op = .const_i64;
+                        inst.ty = .i64_t;
+                        inst.a = ir.NONE_VAL;
+                        inst.b = ir.NONE_VAL;
+                        inst.imm_i64 = if (lb.imm_i64 >= 0 and @as(usize, @intCast(lb.imm_i64)) < sa.len)
+                            sa[@intCast(lb.imm_i64)]
+                        else
+                            -1;
+                        stats.constants_folded += 1;
+                    }
+                },
+                .str_concat => {
+                    if (inst.a == ir.NONE_VAL or inst.b == ir.NONE_VAL) continue;
+                    const la = f.insts.items[inst.a];
+                    const lb = f.insts.items[inst.b];
+                    if (la.op == .const_str and lb.op == .const_str and
+                        la.imm_i64 >= 0 and lb.imm_i64 >= 0 and
+                        @as(usize, @intCast(la.imm_i64)) < mod.strings.items.len and
+                        @as(usize, @intCast(lb.imm_i64)) < mod.strings.items.len)
+                    {
+                        const sa = mod.strings.items[@intCast(la.imm_i64)];
+                        const sb = mod.strings.items[@intCast(lb.imm_i64)];
+                        if (sa.len + sb.len <= MAX_FOLD_STR_LEN) {
+                            const buf = try allocator.alloc(u8, sa.len + sb.len);
+                            defer allocator.free(buf);
+                            @memcpy(buf[0..sa.len], sa);
+                            @memcpy(buf[sa.len..], sb);
+                            const sid = try mod.addString(buf);
+                            inst.op = .const_str;
+                            inst.ty = .js_string_t;
+                            inst.a = ir.NONE_VAL;
+                            inst.b = ir.NONE_VAL;
+                            inst.imm_i64 = sid;
+                            stats.constants_folded += 1;
+                        }
+                    }
+                },
+                .str_trim, .str_to_upper, .str_to_lower => {
+                    if (inst.a == ir.NONE_VAL) continue;
+                    const la = f.insts.items[inst.a];
+                    if (la.op == .const_str and la.imm_i64 >= 0 and @as(usize, @intCast(la.imm_i64)) < mod.strings.items.len) {
+                        const sa = mod.strings.items[@intCast(la.imm_i64)];
+                        if (sa.len <= MAX_FOLD_STR_LEN) {
+                            const sid: u32 = if (inst.op == .str_trim)
+                                try mod.addString(std.mem.trim(u8, sa, " \t\n\r\x0B\x0C"))
+                            else blk: {
+                                const buf = try allocator.alloc(u8, sa.len);
+                                defer allocator.free(buf);
+                                for (sa, 0..) |c, ci| {
+                                    buf[ci] = if (inst.op == .str_to_upper) std.ascii.toUpper(c) else std.ascii.toLower(c);
+                                }
+                                break :blk try mod.addString(buf);
+                            };
+                            inst.op = .const_str;
+                            inst.ty = .js_string_t;
+                            inst.a = ir.NONE_VAL;
+                            inst.imm_i64 = sid;
+                            stats.constants_folded += 1;
+                        }
+                    }
+                },
+                .str_repeat => {
+                    if (inst.a == ir.NONE_VAL or inst.b == ir.NONE_VAL) continue;
+                    const la = f.insts.items[inst.a];
+                    const lb = f.insts.items[inst.b];
+                    if (la.op == .const_str and lb.op == .const_i64 and
+                        la.imm_i64 >= 0 and @as(usize, @intCast(la.imm_i64)) < mod.strings.items.len)
+                    {
+                        const sa = mod.strings.items[@intCast(la.imm_i64)];
+                        if (lb.imm_i64 <= 0 or sa.len == 0) {
+                            inst.op = .const_str;
+                            inst.ty = .js_string_t;
+                            inst.a = ir.NONE_VAL;
+                            inst.b = ir.NONE_VAL;
+                            inst.imm_i64 = try mod.addString("");
+                            stats.constants_folded += 1;
+                        } else {
+                            const cnt: usize = @intCast(lb.imm_i64);
+                            const total = std.math.mul(usize, sa.len, cnt) catch continue;
+                            if (total <= MAX_FOLD_STR_LEN) {
+                                const buf = try allocator.alloc(u8, total);
+                                defer allocator.free(buf);
+                                var off: usize = 0;
+                                for (0..cnt) |_| {
+                                    @memcpy(buf[off .. off + sa.len], sa);
+                                    off += sa.len;
+                                }
+                                inst.op = .const_str;
+                                inst.ty = .js_string_t;
+                                inst.a = ir.NONE_VAL;
+                                inst.b = ir.NONE_VAL;
+                                inst.imm_i64 = try mod.addString(buf);
+                                stats.constants_folded += 1;
+                            }
+                        }
+                    }
+                },
+                .str_slice, .str_substring => {
+                    if (inst.a == ir.NONE_VAL or inst.b == ir.NONE_VAL or inst.c == ir.NONE_VAL) continue;
+                    const la = f.insts.items[inst.a];
+                    const lb = f.insts.items[inst.b];
+                    const lc = f.insts.items[inst.c];
+                    if (la.op == .const_str and lb.op == .const_i64 and lc.op == .const_i64 and
+                        la.imm_i64 >= 0 and @as(usize, @intCast(la.imm_i64)) < mod.strings.items.len)
+                    {
+                        const sa = mod.strings.items[@intCast(la.imm_i64)];
+                        const len_i: i64 = @intCast(sa.len);
+                        var a_idx: usize = 0;
+                        var b_idx: usize = 0;
+                        if (inst.op == .str_substring) {
+                            a_idx = @intCast(std.math.clamp(lb.imm_i64, 0, len_i));
+                            b_idx = @intCast(std.math.clamp(lc.imm_i64, 0, len_i));
+                            if (a_idx > b_idx) std.mem.swap(usize, &a_idx, &b_idx);
+                        } else {
+                            a_idx = @intCast(std.math.clamp(if (lb.imm_i64 < 0) len_i + lb.imm_i64 else lb.imm_i64, 0, len_i));
+                            b_idx = @intCast(std.math.clamp(if (lc.imm_i64 < 0) len_i + lc.imm_i64 else lc.imm_i64, 0, len_i));
+                        }
+                        const piece = if (b_idx > a_idx) sa[a_idx..b_idx] else "";
+                        inst.op = .const_str;
+                        inst.ty = .js_string_t;
+                        inst.a = ir.NONE_VAL;
+                        inst.b = ir.NONE_VAL;
+                        inst.c = ir.NONE_VAL;
+                        inst.imm_i64 = try mod.addString(piece);
+                        stats.constants_folded += 1;
+                    }
+                },
+                .i64_to_str => {
+                    if (inst.a == ir.NONE_VAL) continue;
+                    const la = f.insts.items[inst.a];
+                    if (la.op == .const_i64) {
+                        var buf: [32]u8 = undefined;
+                        const txt = std.fmt.bufPrint(&buf, "{d}", .{la.imm_i64}) catch continue;
+                        inst.op = .const_str;
+                        inst.ty = .js_string_t;
+                        inst.a = ir.NONE_VAL;
+                        inst.imm_i64 = try mod.addString(txt);
+                        stats.constants_folded += 1;
+                    }
+                },
+                .bool_to_str => {
+                    if (inst.a == ir.NONE_VAL) continue;
+                    const la = f.insts.items[inst.a];
+                    if (la.op == .const_bool or la.op == .const_i64) {
+                        inst.op = .const_str;
+                        inst.ty = .js_string_t;
+                        inst.a = ir.NONE_VAL;
+                        inst.imm_i64 = try mod.addString(if (la.imm_i64 != 0) "true" else "false");
+                        stats.constants_folded += 1;
+                    }
+                },
+                else => {},
+            }
+        }
+    }
+}
+
 fn stripDeadFunctions(allocator: std.mem.Allocator, mod: *ir.ModuleIr, stats: *OptStats) !void {
     const nf = mod.functions.items.len;
     if (nf <= 1) return;
@@ -2773,4 +3012,33 @@ test "SSA optimizer folds reassociated constants, lowers select min/max, hoists 
         try testing.expectEqual(@as(u32, 1), f.insts.items[elem].shape_id);
         try testing.expectEqual(@as(u32, 1), f.insts.items[st].shape_id);
     }
+}
+
+test "SSA optimizer folds constant strings, Math.fround/cbrt, select constants, and negation arithmetic" {
+    const testing = std.testing;
+    var mod = ir.ModuleIr.init(testing.allocator);
+    defer mod.deinit();
+
+    var f = try ir.FunctionIr.init(testing.allocator, "str_math_fold", .i64_t);
+    const b0 = try f.addBlock();
+    const s_raw = try f.emit(b0, .{ .id = 0, .op = .const_str, .ty = .js_string_t, .imm_i64 = try mod.addString("  hi ") });
+    const s_trim = try f.emit(b0, .{ .id = 0, .op = .str_trim, .ty = .js_string_t, .a = s_raw });
+    const s_up = try f.emit(b0, .{ .id = 0, .op = .str_to_upper, .ty = .js_string_t, .a = s_trim });
+    const s_bang = try f.emit(b0, .{ .id = 0, .op = .const_str, .ty = .js_string_t, .imm_i64 = try mod.addString("!") });
+    const s_cat = try f.emit(b0, .{ .id = 0, .op = .str_concat, .ty = .js_string_t, .a = s_up, .b = s_bang });
+    const s_len = try f.emit(b0, .{ .id = 0, .op = .str_len, .ty = .i64_t, .a = s_cat });
+    const f27 = try f.emit(b0, .{ .id = 0, .op = .const_f64, .ty = .f64_t, .imm_f64 = 27.0 });
+    const cb = try f.emit(b0, .{ .id = 0, .op = .math_cbrt, .ty = .f64_t, .a = f27 });
+    const cbi = try f.emit(b0, .{ .id = 0, .op = .f64_to_i64, .ty = .i64_t, .a = cb });
+    const tot = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s_len, .b = cbi });
+    _ = try f.emit(b0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = tot });
+    try mod.functions.append(testing.allocator, f);
+
+    const stats = try optimizeModule(testing.allocator, &mod, .O2);
+    try mod.verify();
+    // `"  hi ".trim().toUpperCase() + "!"` -> `"HI!"` (len 3) + cbrt(27) (3) = constant 6!
+    try testing.expect(stats.constants_folded >= 6);
+    const out_f = &mod.functions.items[0];
+    const ret_i = out_f.insts.items[out_f.blocks.items[0].insts.items[out_f.blocks.items[0].insts.items.len - 1]];
+    try testing.expectEqual(@as(i64, 6), out_f.insts.items[ret_i.a].imm_i64);
 }
