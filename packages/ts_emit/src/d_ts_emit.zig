@@ -386,7 +386,38 @@ pub const Emitter = struct {
         }
     }
 
+    /// `global { }` has no keyword before its name.
+    fn isGlobalAugmentation(self: *const Emitter, node: NodeId) bool {
+        if (self.hir.kindOf(node) != .namespace_decl) return false;
+        const name = hir_mod.namespaceOf(self.hir, node).name;
+        return name != hir_mod.none_node_id and self.hir.spanOf(name).start == self.hir.spanOf(node).start;
+    }
+
+    /// `declare module "m"` or `declare global`. These declare no name in the
+    /// file that writes them and always belong in the output.
+    fn isAmbientModuleBlock(self: *const Emitter, node: NodeId) bool {
+        if (self.hir.kindOf(node) != .namespace_decl) return false;
+        return hir_mod.namespaceOf(self.hir, node).is_string_named or self.isGlobalAugmentation(node);
+    }
+
+    /// `export ...`, including `export import X = N`.
+    fn isExport(self: *const Emitter, node: NodeId) bool {
+        return switch (self.hir.kindOf(node)) {
+            .export_decl => true,
+            .import_decl => hir_mod.importOf(self.hir, node).is_export,
+            else => false,
+        };
+    }
+
+    /// `import X = N` or `import X = require("m")`, not an ES import.
+    fn isImportAlias(self: *const Emitter, node: NodeId) bool {
+        if (self.hir.kindOf(node) != .import_decl) return false;
+        const imp = hir_mod.importOf(self.hir, node);
+        return imp.import_equals != hir_mod.none_node_id or imp.is_require_equals;
+    }
+
     fn declaredNameOf(self: *const Emitter, node: NodeId) ?[]const u8 {
+        if (self.isAmbientModuleBlock(node)) return null;
         const name_node: NodeId = switch (self.hir.kindOf(node)) {
             .fn_decl => hir_mod.fnDeclOf(self.hir, node).name,
             .class_decl => hir_mod.classOf(self.hir, node).name,
@@ -400,7 +431,7 @@ pub const Emitter = struct {
         if (name_node == hir_mod.none_node_id or self.hir.kindOf(name_node) != .identifier) return null;
         const name = self.interner.get(hir_mod.identifierOf(self.hir, name_node).name);
         // `namespace A.B` declares `A`.
-        if (self.hir.kindOf(node) == .namespace_decl and !hir_mod.namespaceOf(self.hir, node).is_string_named) {
+        if (self.hir.kindOf(node) == .namespace_decl) {
             return name[0 .. std.mem.indexOfScalar(u8, name, '.') orelse name.len];
         }
         return name;
@@ -421,7 +452,7 @@ pub const Emitter = struct {
         for (stmts) |node| {
             has_namespace = has_namespace or self.hir.kindOf(node) == .namespace_decl;
             has_import = has_import or self.hir.kindOf(node) == .import_decl;
-            has_export = has_export or self.hir.kindOf(node) == .export_decl;
+            has_export = has_export or self.isExport(node);
         }
         if ((has_export or has_namespace) and !self.collect_import_uses) {
             // Visit the exported declaration surface (and transitively any
@@ -439,7 +470,8 @@ pub const Emitter = struct {
             try collector.populateTypeNames(stmts);
             for (stmts) |node| {
                 // Without a module marker every top-level declaration is public.
-                if (self.hir.kindOf(node) != .export_decl and (has_export or self.declaredNameOf(node) == null)) continue;
+                if (!self.isExport(node) and !self.isAmbientModuleBlock(node) and
+                    (has_export or self.declaredNameOf(node) == null)) continue;
                 if (self.options.strip_internal and self.isInternalDecl(node)) continue;
                 try collector.emitDeclaration(node);
             }
@@ -449,10 +481,10 @@ pub const Emitter = struct {
             while (has_export and changed) {
                 changed = false;
                 for (stmts) |node| {
-                    const k = self.hir.kindOf(node);
-                    if (k == .export_decl or k == .import_decl) continue;
-                    if (visited_locals.contains(node)) continue;
-                    const nm = self.declaredNameOf(node) orelse continue;
+                    if (self.isExport(node) or visited_locals.contains(node)) continue;
+                    // An alias reaches the namespace it names; an ES import reaches nothing here.
+                    if (self.hir.kindOf(node) == .import_decl and !self.isImportAlias(node)) continue;
+                    const nm = self.memberNameOf(node) orelse continue;
                     if (!collector.import_uses.contains(nm)) continue;
                     try visited_locals.put(self.gpa, node, {});
                     try collector.emitDeclaration(node);
@@ -475,18 +507,23 @@ pub const Emitter = struct {
         }
         var first = true;
         var emitted_local = false;
+        var emitted_module_syntax = false;
         var has_explicit_module_export = false;
         if (self.options.is_js_source and !self.collect_import_uses) {
             if (try self.emitJsTopLevelTypedefs(has_export)) {
                 first = false;
+                emitted_module_syntax = true;
             }
         }
         for (stmts) |s| {
             if (!self.shouldEmit(s)) continue;
             const k = self.hir.kindOf(s);
-            if (has_export and k != .export_decl and k != .import_decl) {
+            if (k == .export_decl or k == .import_decl) {
+                emitted_module_syntax = true;
+            } else if (!self.isAmbientModuleBlock(s)) {
                 emitted_local = true;
-            } else if (k == .export_decl) {
+            }
+            if (k == .export_decl) {
                 const ex = hir_mod.exportOf(self.hir, s);
                 if (ex.is_default or ex.is_export_equals or ex.decl == hir_mod.none_node_id) {
                     has_explicit_module_export = true;
@@ -499,7 +536,8 @@ pub const Emitter = struct {
             }
             try self.emitDeclaration(s);
         }
-        if (has_export and (first or (emitted_local and !has_explicit_module_export))) {
+        // The marker keeps the output a module, and its locals unexported.
+        if (has_export and (!emitted_module_syntax or (emitted_local and !has_explicit_module_export))) {
             if (!first) try self.write(self.options.newline);
             first = false;
             try self.write("export {};");
@@ -628,7 +666,7 @@ pub const Emitter = struct {
             .var_decl,
             .let_decl,
             .const_decl,
-            => !self.filter_locals or self.kept_locals.contains(node),
+            => !self.filter_locals or self.kept_locals.contains(node) or self.isAmbientModuleBlock(node),
             .export_decl => true,
             .import_decl => self.importHasUsedBinding(node),
             else => false,
@@ -649,6 +687,7 @@ pub const Emitter = struct {
 
     fn importHasUsedBinding(self: *const Emitter, node: NodeId) bool {
         const imp = hir_mod.importOf(self.hir, node);
+        if (imp.is_export) return true;
         const named = hir_mod.importNamed(self.hir, node);
         if (imp.default_binding == hir_mod.none_node_id and imp.namespace_binding == hir_mod.none_node_id and named.len == 0) return true;
         if (self.importBindingUsed(imp.default_binding) or self.importBindingUsed(imp.namespace_binding)) return true;
@@ -1932,16 +1971,24 @@ pub const Emitter = struct {
     }
 
     fn emitNamespace(self: *Emitter, node: NodeId) anyerror!void {
-        if (self.collect_import_uses) self.preserve_imports = true;
         const n = hir_mod.namespaceOf(self.hir, node);
         const ns_span = self.hir.spanOf(node);
+        const is_global = self.isGlobalAugmentation(node);
         if (self.namespace_depth == 0) try self.write("declare ");
-        try self.write("namespace ");
-        if (n.raw_name) |raw| try self.write(self.interner.get(raw)) else try self.emitIdentifier(n.name);
+        if (n.is_string_named) {
+            try self.write("module ");
+            try self.emitAmbientModuleName(n);
+        } else {
+            if (!is_global) try self.write("namespace ");
+            try self.emitIdentifier(n.name);
+        }
+        if (n.is_bodyless) {
+            try self.write(";");
+            try self.mapAt(ns_span.end);
+            return;
+        }
         try self.write(" {");
         const body = hir_mod.namespaceBody(self.hir, node);
-        // `global { }` has no keyword before its name.
-        const is_global = n.name != hir_mod.none_node_id and self.hir.spanOf(n.name).start == ns_span.start;
         const is_ambient = n.is_ambient or is_global;
         const saved_ambient = self.in_ambient_namespace;
         defer self.in_ambient_namespace = saved_ambient;
@@ -2004,6 +2051,18 @@ pub const Emitter = struct {
         try self.mapAt(ns_span.end);
     }
 
+    /// The name of `declare module "m"`, in the quotes it was written with.
+    fn emitAmbientModuleName(self: *Emitter, n: hir_mod.NamespacePayload) !void {
+        const span = self.hir.spanOf(n.name);
+        const written = if (self.source) |src| scanStringAt(src, span.start, src.len) else null;
+        const quote: u8 = if (written) |w| w.quote else '"';
+        try self.mapAt(span.start);
+        try self.write(&.{quote});
+        try self.write(self.interner.get(n.raw_name orelse hir_mod.identifierOf(self.hir, n.name).name));
+        try self.write(&.{quote});
+        try self.mapAt(span.end);
+    }
+
     /// Record which members of a namespace body belong in the output: the
     /// exported ones, and those an exported one reaches. In an ambient body
     /// every declaration is exported. Names the body does not declare are
@@ -2019,8 +2078,7 @@ pub const Emitter = struct {
             const exported = switch (self.hir.kindOf(s)) {
                 .export_decl => true,
                 // Only an alias (`import X = Y`) is dropped when unused.
-                .import_decl => hir_mod.importOf(self.hir, s).is_export or
-                    hir_mod.importOf(self.hir, s).import_equals == hir_mod.none_node_id,
+                .import_decl => self.isExport(s) or !self.isImportAlias(s),
                 else => is_ambient or self.isExportedDeclaratorTail(body, i),
             };
             if (exported) try self.collectNamespaceMember(s);
@@ -2495,13 +2553,20 @@ pub const Emitter = struct {
     fn emitImport(self: *Emitter, node: NodeId) !void {
         const imp = hir_mod.importOf(self.hir, node);
         const node_span = self.hir.spanOf(node);
-        if (imp.import_equals != hir_mod.none_node_id) {
+        if (imp.import_equals != hir_mod.none_node_id or imp.is_require_equals) {
             if (imp.is_export) try self.write("export ");
             try self.write("import ");
             if (imp.is_type_only) try self.write("type ");
             try self.emitIdentifier(imp.default_binding);
             try self.write(" = ");
-            try self.emitTypeNode(imp.import_equals);
+            if (imp.is_require_equals) {
+                const name_end = self.hir.spanOf(imp.default_binding).end;
+                if (self.findKeywordInSource(name_end, node_span.end, "require")) |pos| try self.mapAt(pos);
+                try self.write("require(");
+                const after_module = try self.emitModuleSpecifier(imp, name_end, node_span.end);
+                try self.write(")");
+                if (self.findCharInSource(after_module, node_span.end, ')')) |pos| try self.mapAt(pos + 1);
+            } else try self.emitTypeNode(imp.import_equals);
             try self.write(";");
             try self.mapAt(node_span.end);
             return;
@@ -2586,15 +2651,22 @@ pub const Emitter = struct {
             }
         }
         if (any) try self.write(" from ");
-        const mod_span = self.moduleStringSpan(imp.module_specifier_pos, after_clause, node_span.end);
+        _ = try self.emitModuleSpecifier(imp, after_clause, node_span.end);
+        try self.write(";");
+        try self.mapAt(node_span.end);
+    }
+
+    /// Write the quoted module name of an import, found between `search_from`
+    /// and `limit`, and return the source position after it.
+    fn emitModuleSpecifier(self: *Emitter, imp: hir_mod.ImportPayload, search_from: u32, limit: u32) !u32 {
+        const mod_span = self.moduleStringSpan(imp.module_specifier_pos, search_from, limit);
         if (mod_span) |ms| try self.mapAt(ms.start);
         const quote: u8 = if (mod_span) |ms| ms.quote else '"';
         try self.write(&.{quote});
         try self.write(self.interner.get(imp.raw_module orelse imp.module));
         try self.write(&.{quote});
         if (mod_span) |ms| try self.mapAt(ms.end);
-        try self.write(";");
-        try self.mapAt(node_span.end);
+        return if (mod_span) |ms| ms.end else search_from;
     }
 
     fn emitExport(self: *Emitter, node: NodeId) !void {
@@ -3537,6 +3609,126 @@ test "d.ts: namespaces print export modifiers only next to non-exported members"
         },
     }) |fixture| {
         const output = try emitTest(fixture.source);
+        defer T.allocator.free(output);
+        try T.expectEqualStrings(fixture.expected, output);
+    }
+}
+
+test "d.ts: global and module augmentations are kept" {
+    // Expected text is what TypeScript 5.9.3 writes.
+    for ([_]struct { source: []const u8, expected: []const u8 }{
+        .{
+            .source = "export {}; declare global { interface Window { foo: 1 } }",
+            .expected = "export {};\ndeclare global {\n    interface Window {\n        foo: 1;\n    }\n}\n",
+        },
+        .{
+            .source = "import { A, B } from \"./u1\"; interface L { l: 1 } interface M { m: 1 } declare global { interface Window { foo: A; l: L } export type G = 1; var q: number; } export const z: number = 1;",
+            .expected = "import { A } from \"./u1\";\ninterface L {\n    l: 1;\n}\ndeclare global {\n    interface Window {\n        foo: A;\n        l: L;\n    }\n    export type G = 1;\n    var q: number;\n}\nexport declare const z: number;\nexport {};\n",
+        },
+        .{
+            .source = "import type { A } from \"./u1\"; declare module \"./u1\" { interface Extra { e: 1 } } export type Z = 1;",
+            .expected = "declare module \"./u1\" {\n    interface Extra {\n        e: 1;\n    }\n}\nexport type Z = 1;\n",
+        },
+        .{
+            .source = "import type { A } from \"./u1\"; interface L { l: 1 } interface M { m: 1 } declare module \"./u1\" { interface Extra { e: L } export interface F { f: 1 } } export type Z = 1;",
+            .expected = "interface L {\n    l: 1;\n}\ndeclare module \"./u1\" {\n    interface Extra {\n        e: L;\n    }\n    interface F {\n        f: 1;\n    }\n}\nexport type Z = 1;\nexport {};\n",
+        },
+        .{
+            .source = "declare module \"a\" { global { interface W { w: 1 } } export {}; }",
+            .expected = "declare module \"a\" {\n    global {\n        interface W {\n            w: 1;\n        }\n    }\n    export {};\n}\n",
+        },
+    }) |fixture| {
+        const output = try emitTestSource(fixture.source);
+        defer T.allocator.free(output);
+        try T.expectEqualStrings(fixture.expected, output);
+    }
+}
+
+test "d.ts: ambient modules keep their quoted names" {
+    // Expected text is what TypeScript 5.9.3 writes.
+    for ([_]struct { source: []const u8, expected: []const u8 }{
+        .{
+            .source = "declare module \"foo\" { export interface A { a: 1 } interface B { b: 1 } export function f(): B; }",
+            .expected = "declare module \"foo\" {\n    interface A {\n        a: 1;\n    }\n    interface B {\n        b: 1;\n    }\n    function f(): B;\n}\n",
+        },
+        .{
+            .source = "declare module 'foo' { const x: number; export = x; } declare module \"bar\"; declare module \"*.css\" { const s: string; export default s; }",
+            .expected = "declare module 'foo' {\n    const x: number;\n    export = x;\n}\ndeclare module \"bar\";\ndeclare module \"*.css\" {\n    const s: string;\n    export default s;\n}\n",
+        },
+        .{
+            .source = "declare module \"foo\" { import { A } from \"bar\"; import x = require(\"bar\"); export { A }; export * from \"bar\"; } declare module \"bar\" { export interface A { a: 1 } }",
+            .expected = "declare module \"foo\" {\n    import { A } from \"bar\";\n    export { A };\n    export * from \"bar\";\n}\ndeclare module \"bar\" {\n    interface A {\n        a: 1;\n    }\n}\n",
+        },
+        .{
+            .source = "declare module Foo { interface A { a: 1 } } module Bar { export interface B { b: 1 } }",
+            .expected = "declare namespace Foo {\n    interface A {\n        a: 1;\n    }\n}\ndeclare namespace Bar {\n    interface B {\n        b: 1;\n    }\n}\n",
+        },
+        .{
+            .source = "declare module \"a\\u0062\" { } declare module \"bare\" {}",
+            .expected = "declare module \"a\\u0062\" { }\ndeclare module \"bare\" { }\n",
+        },
+    }) |fixture| {
+        const output = try emitTestSource(fixture.source);
+        defer T.allocator.free(output);
+        try T.expectEqualStrings(fixture.expected, output);
+    }
+}
+
+test "d.ts: import aliases keep the namespaces they name" {
+    // Expected text is what TypeScript 5.9.3 writes.
+    for ([_]struct { source: []const u8, expected: []const u8 }{
+        .{
+            .source = "namespace I { export interface U { u: 1 } } import X = I; export type R = X.U;",
+            .expected = "declare namespace I {\n    interface U {\n        u: 1;\n    }\n}\nimport X = I;\nexport type R = X.U;\nexport {};\n",
+        },
+        .{
+            .source = "namespace I { export namespace J { export interface U { u: 1 } } } namespace K { export type T = 1 } import X = I.J; import Y = K; export type R = X.U;",
+            .expected = "declare namespace I {\n    namespace J {\n        interface U {\n            u: 1;\n        }\n    }\n}\nimport X = I.J;\nexport type R = X.U;\nexport {};\n",
+        },
+        .{
+            .source = "namespace I { export interface U { u: 1 } } export import X = I;",
+            .expected = "declare namespace I {\n    interface U {\n        u: 1;\n    }\n}\nexport import X = I;\nexport {};\n",
+        },
+        .{
+            .source = "namespace I { export interface U { u: 1 } } import X = I;",
+            .expected = "declare namespace I {\n    interface U {\n        u: 1;\n    }\n}\nimport X = I;\n",
+        },
+        .{
+            .source = "namespace I { export interface U { u: 1 } } import X = I; export const z: number = 1;",
+            .expected = "export declare const z: number;\n",
+        },
+    }) |fixture| {
+        const output = try emitTestSource(fixture.source);
+        defer T.allocator.free(output);
+        try T.expectEqualStrings(fixture.expected, output);
+    }
+}
+
+test "d.ts: import require declarations are printed as written" {
+    // Expected text is what TypeScript 5.9.3 writes.
+    for ([_]struct { source: []const u8, expected: []const u8 }{
+        .{
+            .source = "import x = require(\"./m\"); export let y: x;",
+            .expected = "import x = require(\"./m\");\nexport declare let y: x;\n",
+        },
+        .{
+            .source = "import x = require('./m'); export let y: number = 1;",
+            .expected = "export declare let y: number;\n",
+        },
+        .{
+            .source = "export import x = require(\"./m\");",
+            .expected = "export import x = require(\"./m\");\n",
+        },
+        .{
+            .source = "import type x = require(\"./m\"); export let y: x;",
+            .expected = "import type x = require(\"./m\");\nexport declare let y: x;\n",
+        },
+        .{
+            .source = "import x = require(\"./m\"); export = x;",
+            .expected = "import x = require(\"./m\");\nexport = x;\n",
+        },
+    }) |fixture| {
+        const output = try emitTestSource(fixture.source);
         defer T.allocator.free(output);
         try T.expectEqualStrings(fixture.expected, output);
     }

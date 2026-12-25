@@ -9360,6 +9360,7 @@ pub const Parser = struct {
                 true,
             );
             self.hir.namespace_payloads.items[self.hir.payloads.items[node]].raw_name = raw_name;
+            self.hir.namespace_payloads.items[self.hir.payloads.items[node]].is_bodyless = true;
             return node;
         }
         const ns_body_open = try self.expect(.open_brace, "'{' to open namespace body");
@@ -10317,10 +10318,11 @@ pub const Parser = struct {
             // node so the checker can surface TS1269 when the alias
             // target resolves to a type / type-only namespace under
             // isolatedModules-like flags.
-            if (self.hir.kindOf(import_node) == .import_decl and
-                hir_mod.importOf(self.hir, import_node).import_equals != hir_mod.none_node_id)
-            {
-                self.hir.markImportExported(import_node);
+            if (self.hir.kindOf(import_node) == .import_decl) {
+                const imp = hir_mod.importOf(self.hir, import_node);
+                if (imp.import_equals != hir_mod.none_node_id or imp.is_require_equals) {
+                    self.hir.markImportExported(import_node);
+                }
             }
             return import_node;
         }
