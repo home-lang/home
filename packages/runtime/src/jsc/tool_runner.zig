@@ -1011,7 +1011,7 @@ fn runSourceImpl(
         var exception: ?*tool_runtime.opaques.JSValue = null;
         _ = tool_runtime.extern_fns.JSObjectCallAsFunction(ctx, function, null, 0, null, &exception);
         if (exception) |thrown| {
-            const message = try tool_runtime.evaluate.valueToUtf8(allocator, ctx, thrown);
+            const message = try tool_runtime.evaluate.formatExceptionUtf8(allocator, ctx, thrown);
             defer allocator.free(message);
             std.debug.print("home-tool ({s}): {s}\n", .{ build_options.js_engine, message });
             return 1;

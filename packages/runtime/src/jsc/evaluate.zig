@@ -127,9 +127,40 @@ pub fn valueToUtf8(allocator: std.mem.Allocator, ctx: *JSContextRef, value: *JSV
     return allocator.dupe(u8, buf[0..end]);
 }
 
+pub fn formatExceptionUtf8(allocator: std.mem.Allocator, ctx: *JSContextRef, value: *JSValue) ![]u8 {
+    return exceptionMessageUtf8(allocator, ctx, value);
+}
+
 fn exceptionMessageUtf8(allocator: std.mem.Allocator, ctx: *JSContextRef, value: *JSValue) ![]u8 {
     if (comptime !js_c_api_enabled) {
         return allocator.dupe(u8, "JSC exception unavailable in default build");
+    }
+
+    // Prefer `error.stack` when the thrown value is an object with a non-empty
+    // string stack so uncaught exceptions report source-mapped stack traces (#1147).
+    if (extern_fns.JSValueIsObject(ctx, value)) {
+        if (extern_fns.JSValueToObject(ctx, value, null)) |obj| {
+            const stack_key = extern_fns.JSStringCreateWithUTF8CString("stack");
+            if (stack_key) |key| {
+                defer extern_fns.JSStringRelease(key);
+                var prop_exc: ?*JSValue = null;
+                if (extern_fns.JSObjectGetProperty(ctx, obj, key, &prop_exc)) |stack_val| {
+                    if (prop_exc == null and extern_fns.JSValueIsString(ctx, stack_val)) {
+                        if (extern_fns.JSValueToStringCopy(ctx, stack_val, null)) |stack_str| {
+                            defer extern_fns.JSStringRelease(stack_str);
+                            const cap = extern_fns.JSStringGetLength(stack_str) * 4 + 1;
+                            if (cap > 1) {
+                                const buf = try allocator.alloc(u8, cap);
+                                defer allocator.free(buf);
+                                const written = extern_fns.JSStringGetUTF8CString(stack_str, buf.ptr, buf.len);
+                                const end = if (written > 0) written - 1 else 0;
+                                if (end > 0) return allocator.dupe(u8, buf[0..end]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     const string = extern_fns.JSValueToStringCopy(ctx, value, null) orelse

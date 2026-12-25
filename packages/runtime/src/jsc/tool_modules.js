@@ -12,6 +12,8 @@
   delete globalThis.__home_tool_tsconfig_override;
   const builtins = globalThis.__home_tool_builtins || Object.create(null);
   delete globalThis.__home_tool_builtins;
+  const registerSourceMap = globalThis.__home_register_source_map;
+  delete globalThis.__home_register_source_map;
   function isCompatMode() {
     return Boolean(builtins && Object.prototype.hasOwnProperty.call(builtins, 'node:http'));
   }
@@ -447,6 +449,17 @@
       // encoded file URL keeps path line breaks out of the directive; the
       // suffix distinguishes generated positions from original TS locations.
       const factorySource = `(function(${payload.metaBinding}, module, ${payload.importBinding || '__home_unused_import'}, ${payload.dynamicImportBinding || '__home_unused_dynamic_import'}, ${payload.evalDepsBinding || '__home_unused_eval_deps'}) { return ${!payload.esModule && record.asynchronous ? 'async ' : ''}function(exports, require, ${payload.moduleBinding || 'module'}, __filename, __dirname) {\n${strict}${source}\n}; })\n//# sourceURL=${metadata.url}?home-emitted`;
+      if (typeof registerSourceMap === 'function') {
+        const lineOffset = payload.esModule ? 3 : 1;
+        registerSourceMap(
+          `${metadata.url}?home-emitted`,
+          payload.path,
+          metadata.url,
+          lineOffset,
+          payload.sourceMap || '',
+          payload.originalSource || '',
+        );
+      }
       // Zig-js retains the directive without a new evaluation boundary, so
       // its enclosing evaluation budget remains shared across module loads.
       const factory = rawEvaluate ? rawEvaluate(factorySource, `${metadata.url}?home-emitted`) : (0, eval)(factorySource);
@@ -1010,8 +1023,13 @@
     let settledPromise = null;
     const root = graph(String(specifier), '', true);
     if (!root.asynchronous) {
-      evaluateSync(root, true);
-      state = 'fulfilled';
+      try {
+        evaluateSync(root, true);
+        state = 'fulfilled';
+      } catch (error) {
+        state = 'rejected';
+        failure = error;
+      }
       settledPromise = Promise.resolve();
     }
     else {

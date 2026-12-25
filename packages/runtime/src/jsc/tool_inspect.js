@@ -43,13 +43,304 @@ globalThis.__home_tool_inspect_factory = function(deps) {
   const CUSTOM_INSPECT = Symbol.for('nodejs.util.inspect.custom');
   const BUN_CUSTOM_INSPECT = Symbol.for('Bun.inspect.custom');
 
+  // =========================================================================
+  // 0. V3 VLQ Source-Map Registry, Error.stack & Error.prepareStackTrace (#1147)
+  // =========================================================================
+  const VLQ_TABLE = new Int8Array(128).fill(-1);
+  {
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    for (let i = 0; i < alphabet.length; i++) VLQ_TABLE[alphabet.charCodeAt(i)] = i;
+  }
+
+  function decodeVlqMappings(mappings) {
+    const lines = [];
+    if (!mappings || typeof mappings !== 'string') return lines;
+    let curLine = [];
+    let genCol = 0;
+    let srcIdx = 0;
+    let srcLine = 0;
+    let srcCol = 0;
+    let i = 0;
+    const len = mappings.length;
+
+    function readVlq() {
+      let result = 0;
+      let shift = 0;
+      while (i < len) {
+        const ch = mappings.charCodeAt(i++);
+        const digit = ch < 128 ? VLQ_TABLE[ch] : -1;
+        if (digit < 0) return 0;
+        const cont = digit & 32;
+        result += (digit & 31) << shift;
+        shift += 5;
+        if (!cont) break;
+      }
+      const neg = (result & 1) === 1;
+      const val = result >>> 1;
+      return neg ? -val : val;
+    }
+
+    while (i < len) {
+      const c = mappings.charCodeAt(i);
+      if (c === 59) { // ';'
+        lines.push(curLine);
+        curLine = [];
+        genCol = 0;
+        i++;
+        continue;
+      }
+      if (c === 44) { // ','
+        i++;
+        continue;
+      }
+      genCol += readVlq();
+      if (i < len && mappings.charCodeAt(i) !== 44 && mappings.charCodeAt(i) !== 59) {
+        srcIdx += readVlq();
+        srcLine += readVlq();
+        srcCol += readVlq();
+        if (i < len && mappings.charCodeAt(i) !== 44 && mappings.charCodeAt(i) !== 59) {
+          readVlq(); // optional nameIdx
+        }
+        curLine.push([genCol, srcLine, srcCol]);
+      }
+    }
+    lines.push(curLine);
+    return lines;
+  }
+
+  const sourceMapByEmittedUrl = new Map();
+  const sourceByOriginalPath = new Map();
+
+  function registerSourceMap(emittedUrl, originalPath, originalUrl, lineOffset, vlqMappings, originalSource) {
+    const entry = {
+      emittedUrl: StringCtor(emittedUrl || ''),
+      originalPath: StringCtor(originalPath || ''),
+      originalUrl: StringCtor(originalUrl || ''),
+      lineOffset: typeof lineOffset === 'number' ? lineOffset : 0,
+      mappings: typeof vlqMappings === 'string' ? vlqMappings : '',
+      decoded: null,
+      source: typeof originalSource === 'string' ? originalSource : '',
+      lines: null,
+    };
+    if (entry.emittedUrl) sourceMapByEmittedUrl.set(entry.emittedUrl, entry);
+    if (entry.originalPath) sourceByOriginalPath.set(entry.originalPath, entry);
+    if (entry.originalUrl) sourceByOriginalPath.set(entry.originalUrl, entry);
+  }
+
+  globalThis.__home_register_source_map = registerSourceMap;
+
+  function lookupMappedPosition(rawFile, genLine1, genCol1) {
+    const entry = sourceMapByEmittedUrl.get(rawFile);
+    if (!entry) {
+      const stripped = rawFile.replace(/\?home-emitted$/, '');
+      if (stripped !== rawFile) {
+        const byOrig = sourceByOriginalPath.get(stripped);
+        return {
+          file: byOrig ? byOrig.originalPath : stripped,
+          line: genLine1,
+          column: genCol1,
+        };
+      }
+      return null;
+    }
+    if (!entry.decoded) entry.decoded = decodeVlqMappings(entry.mappings);
+    const targetLine = genLine1 - 1 - entry.lineOffset;
+    const targetCol = Math.max(0, genCol1 - 1);
+    const decoded = entry.decoded;
+
+    let best = null;
+    if (targetLine >= 0 && targetLine < decoded.length) {
+      const segs = decoded[targetLine];
+      for (let i = 0; i < segs.length; i++) {
+        if (segs[i][0] <= targetCol) best = segs[i];
+        else break;
+      }
+      if (!best && segs.length > 0) best = segs[0];
+    }
+    if (!best && decoded.length > 0) {
+      const start = Math.min(Math.max(0, targetLine), decoded.length - 1);
+      for (let l = start; l >= 0; l--) {
+        if (decoded[l].length > 0) {
+          best = decoded[l][decoded[l].length - 1];
+          break;
+        }
+      }
+    }
+    if (best) {
+      return {
+        file: entry.originalPath || entry.originalUrl || rawFile.replace(/\?home-emitted$/, ''),
+        line: best[1] + 1,
+        column: best[2] + 1,
+      };
+    }
+    return {
+      file: entry.originalPath || entry.originalUrl || rawFile.replace(/\?home-emitted$/, ''),
+      line: Math.max(1, genLine1 - entry.lineOffset),
+      column: genCol1,
+    };
+  }
+
+  function parseRawStackFrame(line) {
+    // V8/zig-js format: "    at fnName (file:line:col)" or "    at file:line:col"
+    let m = /^(\s*at\s+)(.+?)\s+\((.+):(\d+):(\d+)\)\s*$/.exec(line);
+    if (m) {
+      return {
+        prefix: m[1],
+        fnName: m[2],
+        file: m[3],
+        line: ParseInt(m[4], 10),
+        column: ParseInt(m[5], 10),
+        hasParens: true,
+      };
+    }
+    m = /^(\s*at\s+)(.+):(\d+):(\d+)\s*$/.exec(line);
+    if (m) {
+      return {
+        prefix: m[1],
+        fnName: null,
+        file: m[2],
+        line: ParseInt(m[3], 10),
+        column: ParseInt(m[4], 10),
+        hasParens: false,
+      };
+    }
+    return null;
+  }
+
+  function mapParsedFrame(parsed) {
+    const mapped = lookupMappedPosition(parsed.file, parsed.line, parsed.column);
+    if (!mapped) return parsed;
+    return {
+      prefix: parsed.prefix,
+      fnName: parsed.fnName,
+      file: mapped.file,
+      line: mapped.line,
+      column: mapped.column,
+      hasParens: parsed.hasParens,
+    };
+  }
+
+  function formatMappedFrame(frame) {
+    const loc = `${frame.file}:${frame.line}:${frame.column}`;
+    if (frame.fnName && frame.fnName !== '<anonymous>' && frame.fnName !== '<global>') {
+      return `${frame.prefix}${frame.fnName} (${loc})`;
+    }
+    if (frame.hasParens && frame.fnName) {
+      return `${frame.prefix}${frame.fnName} (${loc})`;
+    }
+    return `${frame.prefix}${loc}`;
+  }
+
+  function mapStackFrameLine(line) {
+    const str = StringCtor(line);
+    const parsed = parseRawStackFrame(str);
+    if (!parsed) {
+      return str.replace(/\?home-emitted(?=:\d+:\d+|\)|\s|$)/g, '');
+    }
+    const mapped = mapParsedFrame(parsed);
+    return formatMappedFrame(mapped);
+  }
+
+  function getSourceExcerptLines(fileOrUrl, lineNum, colNum) {
+    const entry = sourceByOriginalPath.get(fileOrUrl) || sourceMapByEmittedUrl.get(fileOrUrl);
+    if (!entry || !entry.source) return null;
+    if (!entry.lines) entry.lines = entry.source.split(/\r?\n/);
+    if (lineNum < 1 || lineNum > entry.lines.length) return null;
+    const startLine = Math.max(1, lineNum - 3);
+    const out = [];
+    const width = StringCtor(lineNum).length;
+    for (let l = startLine; l <= lineNum; l++) {
+      out.push(`${StringCtor(l).padStart(width, ' ')} | ${entry.lines[l - 1]}`);
+    }
+    const caretCol = Math.max(1, colNum || 1);
+    out.push(`${' '.repeat(width)}   ${' '.repeat(caretCol - 1)}^`);
+    return out;
+  }
+
   // Hooks for source-map frame mapping and source excerpts (#1147).
   const errorFormatterHooks = {
-    mapFrame(line) {
-      return StringCtor(line).replace(/\?home-emitted(?=:\d+:\d+|\)|\s|$)/g, '');
-    },
-    sourceLines: null,
+    mapFrame: mapStackFrameLine,
+    sourceLines: getSourceExcerptLines,
   };
+
+  function makeCallSite(frame) {
+    const fnName = frame.fnName && frame.fnName !== '<anonymous>' && frame.fnName !== '<global>' ? frame.fnName : null;
+    const isTop = frame.fnName === '<global>' || frame.fnName === '<anonymous>' || !frame.fnName;
+    const loc = `${frame.file}:${frame.line}:${frame.column}`;
+    return {
+      getThis() { return undefined; },
+      getTypeName() { return null; },
+      getFunction() { return undefined; },
+      getFunctionName() { return fnName; },
+      getMethodName() { return null; },
+      getFileName() { return frame.file; },
+      getLineNumber() { return frame.line; },
+      getColumnNumber() { return frame.column; },
+      getEvalOrigin() { return undefined; },
+      isToplevel() { return isTop; },
+      isEval() { return false; },
+      isNative() { return frame.file === '[native code]'; },
+      isConstructor() { return false; },
+      isAsync() { return false; },
+      isPromiseAll() { return false; },
+      getPromiseIndex() { return null; },
+      toString() { return fnName ? `${fnName} (${loc})` : loc; },
+    };
+  }
+
+  // Wrap Error.prototype.stack so error.stack, Error.prepareStackTrace,
+  // console.trace, and uncaught error formatting all report original source
+  // positions instead of emitted positions (#1147).
+  (function installErrorStackSourceMaps() {
+    const desc = ObjectGetOwnPropertyDescriptor(Error.prototype, 'stack');
+    if (!desc || typeof desc.get !== 'function' || !desc.configurable) return;
+    const origGet = desc.get;
+    const origSet = desc.set;
+    const customStacks = new WeakMap();
+    let inPrepare = false;
+
+    Object.defineProperty(Error.prototype, 'stack', {
+      configurable: true,
+      enumerable: false,
+      get() {
+        if (this && typeof this === 'object' && customStacks.has(this)) {
+          return customStacks.get(this);
+        }
+        const raw = origGet.call(this);
+        if (typeof raw !== 'string') return raw;
+        const rawLines = raw.split('\n');
+        const mappedLines = [rawLines[0]];
+        const callSites = [];
+        for (let i = 1; i < rawLines.length; i++) {
+          const parsed = parseRawStackFrame(rawLines[i]);
+          if (parsed) {
+            const mapped = mapParsedFrame(parsed);
+            mappedLines.push(formatMappedFrame(mapped));
+            callSites.push(makeCallSite(mapped));
+          } else {
+            mappedLines.push(rawLines[i].replace(/\?home-emitted(?=:\d+:\d+|\)|\s|$)/g, ''));
+          }
+        }
+        if (!inPrepare && typeof Error.prepareStackTrace === 'function') {
+          inPrepare = true;
+          try {
+            return Error.prepareStackTrace(this, callSites);
+          } finally {
+            inPrepare = false;
+          }
+        }
+        return mappedLines.join('\n');
+      },
+      set(val) {
+        if (this && typeof this === 'object') {
+          customStacks.set(this, val);
+        }
+        if (typeof origSet === 'function') {
+          try { origSet.call(this, val); } catch {}
+        }
+      },
+    });
+  })();
 
   const utilInspectStyles = {
     special: 'cyan',
@@ -757,9 +1048,24 @@ globalThis.__home_tool_inspect_factory = function(deps) {
   }
 
   function formatBunError(err, opts, depth, seen, indentStr, nextIndent) {
-    const header = err.stack
-      ? formatErrorFrames(err.stack, indentStr)
+    const rawStack = err.stack;
+    const header = rawStack
+      ? formatErrorFrames(rawStack, indentStr)
       : `${err.name || 'Error'}${err.message ? ': ' + err.message : ''}`;
+    let excerpt = '';
+    if (typeof rawStack === 'string' && typeof errorFormatterHooks.sourceLines === 'function') {
+      const stackLines = rawStack.split('\n');
+      for (let i = 1; i < stackLines.length; i++) {
+        const parsed = parseRawStackFrame(stackLines[i]);
+        if (!parsed) continue;
+        const mapped = mapParsedFrame(parsed);
+        const lines = errorFormatterHooks.sourceLines(mapped.file, mapped.line, mapped.column);
+        if (lines && lines.length > 0) {
+          excerpt = lines.map(l => indentStr + l).join('\n') + '\n';
+          break;
+        }
+      }
+    }
     const extraKeys = Object.keys(err).filter(k => k !== 'name' && k !== 'message' && k !== 'stack' && k !== 'cause');
     const extras = [];
     for (let i = 0; i < extraKeys.length; i++) {
@@ -767,7 +1073,7 @@ globalThis.__home_tool_inspect_factory = function(deps) {
       const keyStr = isValidIdentifierKey(k) ? k : formatBunString(k, 10000);
       extras.push(`${nextIndent}${keyStr}: ${bunInspectInternal(err[k], opts, depth + 1, seen)},`);
     }
-    let out = header;
+    let out = excerpt + header;
     if (extras.length > 0) {
       out += '\n' + extras.join('\n');
     }
@@ -1388,9 +1694,18 @@ globalThis.__home_tool_inspect_factory = function(deps) {
       trace(...args) {
         const msg = args.length ? formatConsoleArgs(args) : '';
         const err = new Error(msg);
-        err.name = 'Trace';
-        const stack = err.stack ? formatErrorFrames(err.stack, '') : `Trace${msg ? ': ' + msg : ''}`;
-        rawStderrWrite(prefixLine(stack));
+        const header = `Trace${msg ? ': ' + msg : ''}`;
+        if (typeof err.stack === 'string') {
+          const lines = err.stack.split('\n');
+          const frames = [];
+          for (let i = 1; i < lines.length; i++) {
+            if (i === 1 && /^\s*at\s+trace\b/.test(lines[i])) continue;
+            frames.push(errorFormatterHooks.mapFrame ? errorFormatterHooks.mapFrame(lines[i]) : lines[i]);
+          }
+          rawStderrWrite(prefixLine(frames.length > 0 ? `${header}\n${frames.join('\n')}` : header));
+        } else {
+          rawStderrWrite(prefixLine(header));
+        }
       },
       group(...args) {
         if (args.length > 0) writeStdout(...args);
