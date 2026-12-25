@@ -63946,7 +63946,7 @@ pub const Checker = struct {
     }
 
     fn reportResolutionModeRequiresTypeOnly(self: *Checker, node: NodeId) CheckError!bool {
-        const attr_pos = self.nodeValidResolutionModeOverridePos(node) orelse return false;
+        const attr_pos = (self.nodeValidResolutionModeOverride(node) orelse return false).pos;
         try self.diagnostics.append(self.gpa, .{
             .node = node,
             .pos = attr_pos,
@@ -63956,7 +63956,7 @@ pub const Checker = struct {
         return true;
     }
 
-    fn nodeValidResolutionModeOverridePos(self: *Checker, node: NodeId) ?u32 {
+    fn nodeValidResolutionModeOverride(self: *Checker, node: NodeId) ?struct { pos: u32, mode: []const u8 } {
         const src = self.source orelse return null;
         const sp = self.hir.spanOf(node);
         if (sp.start >= sp.end or sp.end > src.len) return null;
@@ -63995,7 +63995,7 @@ pub const Checker = struct {
         if (!first_key_is_string or !std.mem.eql(u8, first_key, "resolution-mode")) return null;
         if (!first_value_is_string) return null;
         if (!std.mem.eql(u8, first_value, "import") and !std.mem.eql(u8, first_value, "require")) return null;
-        return @intCast(sp.start + attr_at + 1);
+        return .{ .pos = @intCast(sp.start + attr_at + 1), .mode = first_value };
     }
 
     fn asciiTrimLeftLen(text: []const u8) usize {
@@ -67714,6 +67714,16 @@ pub const Checker = struct {
         else
             "/__root__.ts";
         const name_text = self.string_interner.get(name);
+        // tsgo's `getModeForUsageLocation`: only a wholly type-only import or
+        // export may override how its specifier resolves.
+        const type_only = switch (self.hir.kindOf(node)) {
+            .import_decl => hir_mod.importOf(self.hir, node).is_type_only,
+            .export_decl => hir_mod.exportOf(self.hir, node).is_type_only,
+            else => false,
+        };
+        if (type_only) if (self.nodeValidResolutionModeOverride(node)) |override| {
+            if (resolver.moduleExportWithMode(spec, containing, name_text, override.mode)) |info| return info;
+        };
         return resolver.moduleExport(spec, containing, name_text);
     }
 

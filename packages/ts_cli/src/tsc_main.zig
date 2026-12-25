@@ -17189,6 +17189,17 @@ test "tsc_main: a shorthand ambient module provides every name" {
     }, .codes = &.{ 2305, 2305 } });
 }
 
+test "tsc_main: resolution-mode selects the entry point names come from" {
+    try expectProjectCodes(.{ .options = "\"module\":\"nodenext\"", .files = &.{
+        .{ "/proj/node_modules/pkg/package.json", "{\"name\":\"pkg\",\"exports\":{\"import\":\"./i.mjs\",\"require\":\"./r.cjs\"}}" },
+        .{ "/proj/node_modules/pkg/i.d.mts", "export interface I {}" },
+        .{ "/proj/node_modules/pkg/r.d.cts", "export interface R {}" },
+        .{ "/proj/a.mts", "import type { R } from 'pkg' with { 'resolution-mode': 'require' };\n" ++
+            "export type { R as R2 } from 'pkg' with { 'resolution-mode': 'require' };\n" ++
+            "export type { R as R3 } from 'pkg' with { 'resolution-mode': 'import' };" },
+    }, .codes = &.{2305} });
+}
+
 test "tsc_main: an imported type merges with a local value of the same name" {
     try expectProjectCodes(.{ .options = "\"module\":\"esnext\",\"moduleResolution\":\"bundler\"", .files = &.{
         .{ "/proj/a.ts", "interface A {}\nexport type { A };" },
