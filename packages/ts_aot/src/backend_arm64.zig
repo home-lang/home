@@ -251,14 +251,35 @@ pub const Arm64SsaBackend = struct {
             .print_f64,
             .print_str,
             .print_val,
+            .print_i64_raw,
+            .print_f64_raw,
+            .print_str_raw,
+            .print_val_raw,
+            .print_space,
+            .print_nl,
             .alloc_aot_obj,
             .const_str,
             .str_concat,
+            .str_eq,
+            .str_char_code_at,
+            .str_index_of,
+            .str_slice,
             .typeof_val,
             .alloc_packed_array,
+            .alloc_packed_array_sized,
             .packed_array_push,
+            .packed_array_pop,
             .set_packed_elem,
             .alloc_closure,
+            .math_round,
+            .math_pow,
+            .math_sin,
+            .math_cos,
+            .math_tan,
+            .math_exp,
+            .math_log,
+            .math_log2,
+            .math_log10,
             .throw_exc,
             .catch_exc,
             => true,
@@ -1684,6 +1705,20 @@ pub const Arm64SsaBackend = struct {
                 try self.emitRaw32(base | (@as(u32, db) << 16) | (@as(u32, da) << 5) | @as(u32, dst_d));
                 try self.storeFpRegToVal(plan, inst.id, dst_d);
             },
+            .mod_f64 => {
+                if (plan.locs[inst.id] == .none) return;
+                const dst_d = destFpReg(plan, inst.id, FP_TMP_A);
+                const da = try self.loadValToFpReg(plan, inst.a, FP_TMP_A);
+                const db = try self.loadValToFpReg(plan, inst.b, FP_TMP_B);
+                // Inline IEEE-754 remainder: `da - trunc(da / db) * db` in 3 hardware FP instructions!
+                // fdiv d29, da, db
+                try self.emitRaw32(0x1E601800 | (@as(u32, db) << 16) | (@as(u32, da) << 5) | 29);
+                // frintz d29, d29
+                try self.emitRaw32(0x1E65C000 | (@as(u32, 29) << 5) | 29);
+                // fmsub dst_d, d29, db, da (= da - d29 * db)
+                try self.emitRaw32(0x1F408000 | (@as(u32, db) << 16) | (@as(u32, da) << 10) | (@as(u32, 29) << 5) | @as(u32, dst_d));
+                try self.storeFpRegToVal(plan, inst.id, dst_d);
+            },
             .neg_f64 => {
                 if (plan.locs[inst.id] == .none) return;
                 const da = try self.loadValToFpReg(plan, inst.a, FP_TMP_A);
@@ -2107,6 +2142,15 @@ pub const Arm64SsaBackend = struct {
                 try self.emitCallSymbol("__home_rt_str_concat_simple");
                 try self.storeRegToVal(plan, inst.id, .x0);
             },
+            .str_eq => {
+                if (plan.locs[inst.id] == .none) return;
+                const ra = try self.loadValToReg(plan, inst.a, .x16);
+                const rb = try self.loadValToReg(plan, inst.b, .x17);
+                if (ra != .x0) try self.asm_buf.movRegReg(.x0, ra);
+                if (rb != .x1) try self.asm_buf.movRegReg(.x1, rb);
+                try self.emitCallSymbol("__home_rt_str_eq");
+                try self.storeRegToVal(plan, inst.id, .x0);
+            },
             .typeof_val => {
                 if (plan.locs[inst.id] == .none) return;
                 try self.asm_buf.movRegImm64(.x0, inst.imm_i64);
@@ -2148,8 +2192,8 @@ pub const Arm64SsaBackend = struct {
                 try self.emitCallSymbol("__home_rt_take_exc_simple");
                 try self.storeRegToVal(plan, inst.id, .x0);
             },
-            .print_i64, .print_f64, .print_str, .print_val => {
-                if (inst.op == .print_f64) {
+            .print_i64, .print_f64, .print_str, .print_val, .print_i64_raw, .print_f64_raw, .print_str_raw, .print_val_raw => {
+                if (inst.op == .print_f64 or inst.op == .print_f64_raw) {
                     const da = try self.loadValToFpReg(plan, inst.a, 0);
                     try self.emitFmovFpToFp(0, da);
                 } else {
@@ -2160,10 +2204,16 @@ pub const Arm64SsaBackend = struct {
                     .print_i64 => "__home_rt_console_log_i64",
                     .print_f64 => "__home_rt_console_log_f64",
                     .print_str => "__home_rt_console_log_str",
-                    else => "__home_rt_console_log_val",
+                    .print_val => "__home_rt_console_log_val",
+                    .print_i64_raw => "__home_rt_console_write_i64",
+                    .print_f64_raw => "__home_rt_console_write_f64",
+                    .print_str_raw => "__home_rt_console_write_str",
+                    else => "__home_rt_console_write_val",
                 };
                 try self.emitCallSymbol(sym);
             },
+            .print_space => try self.emitCallSymbol("__home_rt_console_write_space"),
+            .print_nl => try self.emitCallSymbol("__home_rt_console_write_nl"),
             .call_static => {
                 const args = f.argSlice(inst);
                 const gpr_regs = [_]arm64.Assembler.Register{ .x0, .x1, .x2, .x3, .x4, .x5, .x6, .x7 };

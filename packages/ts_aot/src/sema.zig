@@ -214,7 +214,10 @@ pub const ProgramSema = struct {
                         if (op.is_method) {
                             try shape.methods.append(self.allocator, try self.allocator.dupe(u8, mname));
                         } else {
-                            const fkind = inferFieldKindFromHir(&mod.hir, &mod.sint, op.value);
+                            var fkind = inferFieldKindFromHir(&mod.hir, &mod.sint, op.value);
+                            if (fkind == .nanbox and op.type_annotation != hir_mod.none_node_id) {
+                                fkind = inferFieldKindFromHir(&mod.hir, &mod.sint, op.type_annotation);
+                            }
                             try shape.fields.append(self.allocator, .{
                                 .name = try self.allocator.dupe(u8, mname),
                                 .kind = fkind,
