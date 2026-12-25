@@ -59,10 +59,31 @@ pub const AotRuntime = struct {
     features: fm.RuntimeFeatureMask,
     current_exception: ?Value = null,
     microtasks: std.ArrayListUnmanaged(Microtask) = .empty,
+    microtask_head: usize = 0,
+    draining_microtasks: bool = false,
     promises: std.ArrayListUnmanaged(*PromiseCell) = .empty,
     pc_table: []const PcLocation = &.{},
     /// Optional captured stdout buffer for deterministic in-process testing.
     test_stdout: ?*std.ArrayListUnmanaged(u8) = null,
+
+    fn visitRuntimeRoots(ctx: ?*anyopaque, heap: *AotHeap, to_bump: *usize) void {
+        const self: *AotRuntime = @ptrCast(@alignCast(ctx orelse return));
+        if (self.current_exception) |*exc| {
+            heap.visitRootSlot(exc, to_bump);
+        }
+        if (self.microtask_head < self.microtasks.items.len) {
+            for (self.microtasks.items[self.microtask_head..]) |*mt| {
+                var v = Value.fromBits(mt.value_bits);
+                heap.visitRootSlot(&v, to_bump);
+                mt.value_bits = v.bits();
+            }
+        }
+        for (self.promises.items) |p| {
+            var v = Value.fromBits(p.result_bits);
+            heap.visitRootSlot(&v, to_bump);
+            p.result_bits = v.bits();
+        }
+    }
 
     pub fn create(allocator: std.mem.Allocator, features: fm.RuntimeFeatureMask) !*AotRuntime {
         const rt = try allocator.create(AotRuntime);
@@ -72,6 +93,8 @@ pub const AotRuntime = struct {
             .heap = try AotHeap.init(allocator, 256 * 1024),
             .features = features,
         };
+        rt.heap.extra_root_ctx = rt;
+        rt.heap.extra_root_fn = visitRuntimeRoots;
         return rt;
     }
 
@@ -91,9 +114,24 @@ pub const AotRuntime = struct {
             buf.appendSlice(self.allocator, bytes) catch {};
             return;
         }
-        _ = std.c.write(1, bytes.ptr, bytes.len);
+        writeAllFd(1, bytes);
     }
 };
+
+fn writeAllFd(fd: c_int, bytes: []const u8) void {
+    var off: usize = 0;
+    while (off < bytes.len) {
+        const n = std.c.write(fd, bytes.ptr + off, bytes.len - off);
+        if (n > 0) {
+            off += @intCast(n);
+            continue;
+        }
+        if (n < 0 and std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
+        break;
+    }
+}
+
+pub export fn __home_rt_noop() callconv(.c) void {}
 
 // ============================================================================
 // Exported C ABI (`__home_rt_*`) called by AArch64 / x86-64 AOT machine code
@@ -257,7 +295,8 @@ pub export fn __home_rt_array_push(rt: *AotRuntime, arr_bits: u64, val_bits: u64
     if (v.tag() != .array) return Value.fromI64(0).bits();
     const arr = v.asPtr(sm.ArrayCell);
     if (arr.len >= arr.cap) {
-        const new_cap = @max(arr.cap * 2, 8);
+        const doubled = std.math.mul(u32, arr.cap, 2) catch return Value.fromI64(arr.len).bits();
+        const new_cap = @max(doubled, 8);
         const new_buf = rt.allocator.alloc(Value, new_cap) catch return Value.fromI64(arr.len).bits();
         if (arr.data) |old| {
             @memcpy(new_buf[0..arr.len], old[0..arr.len]);
@@ -404,7 +443,14 @@ pub export fn __home_rt_eq(a_bits: u64, b_bits: u64) callconv(.c) u64 {
 }
 
 pub export fn __home_rt_lt(a_bits: u64, b_bits: u64) callconv(.c) u64 {
-    return Value.fromBool(Value.fromBits(a_bits).toNumber() < Value.fromBits(b_bits).toNumber()).bits();
+    const va = Value.fromBits(a_bits);
+    const vb = Value.fromBits(b_bits);
+    if (va.tag() == .string and vb.tag() == .string) {
+        const sa = va.asPtr(StrCell).slice();
+        const sb = vb.asPtr(StrCell).slice();
+        return Value.fromBool(std.mem.order(u8, sa, sb) == .lt).bits();
+    }
+    return Value.fromBool(va.toNumber() < vb.toNumber()).bits();
 }
 
 pub export fn __home_rt_to_boolean(val_bits: u64) callconv(.c) u8 {
@@ -495,12 +541,25 @@ pub export fn __home_rt_await_attach(
 }
 
 pub export fn __home_rt_run_microtasks(rt: *AotRuntime) callconv(.c) void {
-    var cursor: usize = 0;
-    while (cursor < rt.microtasks.items.len) : (cursor += 1) {
-        const task = rt.microtasks.items[cursor];
+    if (rt.draining_microtasks) return;
+    rt.draining_microtasks = true;
+    defer rt.draining_microtasks = false;
+    while (rt.microtask_head < rt.microtasks.items.len) {
+        const task = rt.microtasks.items[rt.microtask_head];
+        rt.microtask_head += 1;
         task.resume_fn(rt, task.state_ptr, task.value_bits, task.is_throw);
+        // Periodically compact drained prefix so long chains stay O(1) memory.
+        if (rt.microtask_head >= 64 and rt.microtask_head * 2 >= rt.microtasks.items.len) {
+            const rem = rt.microtasks.items.len - rt.microtask_head;
+            if (rem > 0) {
+                std.mem.copyForwards(Microtask, rt.microtasks.items[0..rem], rt.microtasks.items[rt.microtask_head..]);
+            }
+            rt.microtasks.items.len = rem;
+            rt.microtask_head = 0;
+        }
     }
     rt.microtasks.clearRetainingCapacity();
+    rt.microtask_head = 0;
 }
 
 pub export fn __home_rt_gc_collect(rt: *AotRuntime) callconv(.c) void {
@@ -567,16 +626,20 @@ const BumpNursery = struct {
     slabs: ?*Slab = null,
 
     fn allocUninit(self: *BumpNursery, bytes: usize) ?[*]align(8) u8 {
-        const aligned = std.mem.alignForward(usize, @max(bytes, 8), 8);
+        const base_sz = @max(bytes, 8);
+        if (base_sz > std.math.maxInt(usize) - 8) return null;
+        const aligned = std.mem.alignForward(usize, base_sz, 8);
         if (self.cur) |p| {
             const addr = @intFromPtr(p);
-            if (addr + aligned <= self.end) {
-                const next_addr = addr + aligned;
+            const next_addr = std.math.add(usize, addr, aligned) catch return null;
+            if (next_addr <= self.end) {
                 self.cur = @ptrFromInt(next_addr);
                 return p;
             }
         }
-        const slab_cap = std.mem.alignForward(usize, @max(aligned * 2, 256 * 1024), 4096);
+        const doubled = std.math.mul(usize, aligned, 2) catch aligned;
+        if (doubled > std.math.maxInt(usize) - 4096) return null;
+        const slab_cap = std.mem.alignForward(usize, @max(doubled, 256 * 1024), 4096);
         const raw = std.heap.c_allocator.alignedAlloc(u8, .@"8", slab_cap) catch return null;
         const node = std.heap.c_allocator.create(Slab) catch {
             std.heap.c_allocator.free(raw);
@@ -590,7 +653,9 @@ const BumpNursery = struct {
     }
 
     fn alloc(self: *BumpNursery, bytes: usize) ?[*]align(8) u8 {
-        const aligned = std.mem.alignForward(usize, @max(bytes, 8), 8);
+        const base_sz = @max(bytes, 8);
+        if (base_sz > std.math.maxInt(usize) - 8) return null;
+        const aligned = std.mem.alignForward(usize, base_sz, 8);
         const p = self.allocUninit(aligned) orelse return null;
         @memset(p[0..aligned], 0);
         return p;
@@ -602,55 +667,41 @@ threadlocal var g_simple_exc_active: bool = false;
 threadlocal var g_simple_exc_bits: u64 = Value.undefinedVal().bits();
 
 fn formatF64Into(buf: []u8, v: f64, newline: bool) ?[]const u8 {
-    if (std.math.isNan(v)) return if (newline) "NaN\n" else "NaN";
-    if (std.math.isPositiveInf(v)) return if (newline) "Infinity\n" else "Infinity";
-    if (std.math.isNegativeInf(v)) return if (newline) "-Infinity\n" else "-Infinity";
-    if (@floor(v) == v and @abs(v) < 9007199254740992.0) {
-        const iv: i64 = @intFromFloat(v);
-        return if (newline)
-            std.fmt.bufPrint(buf, "{d}\n", .{iv}) catch null
-        else
-            std.fmt.bufPrint(buf, "{d}", .{iv}) catch null;
-    }
-    return if (newline)
-        std.fmt.bufPrint(buf, "{d}\n", .{v}) catch null
-    else
-        std.fmt.bufPrint(buf, "{d}", .{v}) catch null;
+    return cs.formatJsF64Into(buf, v, newline);
 }
 
 /// Direct runtime-free stdout print helpers for unboxed AOT-compiled `console.log`.
 pub export fn __home_rt_console_log_i64(n: i64) callconv(.c) void {
     var buf: [32]u8 = undefined;
     const txt = std.fmt.bufPrint(&buf, "{d}\n", .{n}) catch return;
-    _ = std.c.write(1, txt.ptr, txt.len);
+    writeAllFd(1, txt);
 }
 
 pub export fn __home_rt_console_log_f64(v: f64) callconv(.c) void {
     var buf: [64]u8 = undefined;
     const txt = formatF64Into(&buf, v, true) orelse return;
-    _ = std.c.write(1, txt.ptr, txt.len);
+    writeAllFd(1, txt);
 }
 
 pub export fn __home_rt_console_write_i64(n: i64) callconv(.c) void {
     var buf: [32]u8 = undefined;
     const txt = std.fmt.bufPrint(&buf, "{d}", .{n}) catch return;
-    _ = std.c.write(1, txt.ptr, txt.len);
+    writeAllFd(1, txt);
 }
 
 pub export fn __home_rt_console_write_f64(v: f64) callconv(.c) void {
     var buf: [64]u8 = undefined;
     const txt = formatF64Into(&buf, v, false) orelse return;
-    _ = std.c.write(1, txt.ptr, txt.len);
+    writeAllFd(1, txt);
 }
 
 pub export fn __home_rt_console_write_str(s: ?*const SimpleStr) callconv(.c) void {
     const str = s orelse {
-        const u = "undefined";
-        _ = std.c.write(1, u.ptr, u.len);
+        writeAllFd(1, "undefined");
         return;
     };
     const bytes = str.slice();
-    if (bytes.len > 0) _ = std.c.write(1, bytes.ptr, bytes.len);
+    if (bytes.len > 0) writeAllFd(1, bytes);
 }
 
 pub export fn __home_rt_console_write_val(val_bits: u64) callconv(.c) void {
@@ -910,8 +961,11 @@ pub export fn __home_rt_str_replace(
         scan = pos + from.len;
     }
     if (count == 0) return @constCast(s_opt.?);
-    const total = src.len - count * from.len + count * to.len;
-    const mem = g_nursery.allocUninit(@sizeOf(SimpleStr) + total) orelse return null;
+    const removed_bytes = std.math.mul(usize, count, from.len) catch return null;
+    const added_bytes = std.math.mul(usize, count, to.len) catch return null;
+    const total = std.math.add(usize, src.len - removed_bytes, added_bytes) catch return null;
+    const alloc_sz = std.math.add(usize, @sizeOf(SimpleStr), total) catch return null;
+    const mem = g_nursery.allocUninit(alloc_sz) orelse return null;
     const out: *SimpleStr = @ptrCast(mem);
     const dst: [*]u8 = @as([*]u8, @ptrCast(mem)) + @sizeOf(SimpleStr);
     var src_off: usize = 0;
@@ -1117,6 +1171,7 @@ pub export fn __home_rt_parse_int(s_opt: ?*const SimpleStr, radix_raw: i64) call
         digits += 1;
     }
     if (digits == 0) return std.math.nan(f64);
+    if (acc == 0.0) return 0.0; // ECMA-262: parseInt("-0") === +0
     return if (neg) -acc else acc;
 }
 
@@ -1195,9 +1250,13 @@ pub export fn __home_rt_packed_arr_pop(arr_opt: ?*PackedArray) callconv(.c) u64 
 pub export fn __home_rt_packed_arr_push(arr_opt: ?*PackedArray, bits: u64) callconv(.c) u64 {
     const arr = arr_opt orelse return 0;
     if (arr.len >= arr.cap) {
-        // 2x growth for small arrays, 1.5x growth above 64K elements; use realloc for in-place VM growth!
-        const new_cap = if (arr.cap >= 65536) arr.cap + (arr.cap >> 1) else @max(arr.cap * 2, 16);
-        const new_bytes = @as(usize, @intCast(new_cap)) * @sizeOf(u64);
+        // 2x growth for small arrays, 1.5x growth above 64K elements; checked arithmetic prevents wraparound!
+        const new_cap = if (arr.cap >= 65536)
+            (std.math.add(u64, arr.cap, arr.cap >> 1) catch return arr.len)
+        else
+            @max(std.math.mul(u64, arr.cap, 2) catch return arr.len, 16);
+        const cap_u = std.math.cast(usize, new_cap) orelse return arr.len;
+        const new_bytes = std.math.mul(usize, cap_u, @sizeOf(u64)) catch return arr.len;
         const raw = std.c.realloc(if (arr.data) |p| @ptrCast(p) else null, new_bytes) orelse return arr.len;
         arr.data = @ptrCast(@alignCast(raw));
         arr.cap = new_cap;
@@ -1217,10 +1276,16 @@ pub export fn __home_rt_packed_arr_set(arr_opt: ?*PackedArray, idx: i64, bits: u
     const arr = arr_opt orelse return bits;
     if (idx < 0) return bits;
     const uidx: u64 = @intCast(idx);
+    const needed = std.math.add(u64, uidx, 1) catch return bits;
     if (uidx >= arr.cap) {
         const old_cap = arr.cap;
-        const new_cap = @max(uidx + 1, if (old_cap >= 65536) old_cap + (old_cap >> 1) else @max(old_cap * 2, 16));
-        const new_bytes = @as(usize, @intCast(new_cap)) * @sizeOf(u64);
+        const grown = if (old_cap >= 65536)
+            (std.math.add(u64, old_cap, old_cap >> 1) catch needed)
+        else
+            @max(std.math.mul(u64, old_cap, 2) catch needed, 16);
+        const new_cap = @max(needed, grown);
+        const cap_u = std.math.cast(usize, new_cap) orelse return bits;
+        const new_bytes = std.math.mul(usize, cap_u, @sizeOf(u64)) catch return bits;
         const raw = std.c.realloc(if (arr.data) |p| @ptrCast(p) else null, new_bytes) orelse return bits;
         const new_ptr: [*]u64 = @ptrCast(@alignCast(raw));
         if (new_cap > old_cap) {
@@ -1410,17 +1475,49 @@ pub export fn __home_rt_packed_arr_sort_str(arr_opt: ?*PackedArray, desc: i64) c
     return arr;
 }
 
+fn callClosure2I64Naked() callconv(.naked) void {
+    const builtin = @import("builtin");
+    if (builtin.cpu.arch == .aarch64) {
+        asm volatile (
+            \\mov x15, x2
+            \\br x3
+        );
+    } else if (builtin.cpu.arch == .x86_64) {
+        if (builtin.os.tag == .windows) {
+            asm volatile (
+                \\mov %r8, %r11
+                \\jmp *%r9
+            );
+        } else {
+            asm volatile (
+                \\mov %rdx, %r11
+                \\jmp *%rcx
+            );
+        }
+    } else {
+        @compileError("unsupported arch for closure trampoline");
+    }
+}
+
+fn callClosure2I64(a: i64, b: i64, env: usize, fn_addr: usize) i64 {
+    const TrampFn = *const fn (i64, i64, usize, usize) callconv(.c) i64;
+    const tramp: TrampFn = @ptrCast(&callClosure2I64Naked);
+    return tramp(a, b, env, fn_addr);
+}
+
 pub export fn __home_rt_packed_arr_sort_cmp_i64(arr_opt: ?*PackedArray, clo_opt: ?*const SimpleClosure) callconv(.c) ?*PackedArray {
     const arr = arr_opt orelse return null;
     const clo = clo_opt orelse return __home_rt_packed_arr_sort_i64(arr, 0);
-    const fn_raw = clo.fn_ptr;
     const ptr = arr.data orelse return arr;
     const slice = ptr[0..@intCast(arr.len)];
-    const CmpFn = *const fn (i64, i64) callconv(.c) i64;
-    const cmp_fn: CmpFn = @ptrCast(@alignCast(fn_raw));
-    std.mem.sort(u64, slice, cmp_fn, struct {
-        fn lessThan(cf: CmpFn, a_bits: u64, b_bits: u64) bool {
-            return cf(@bitCast(a_bits), @bitCast(b_bits)) < 0;
+    const Ctx = struct { fn_addr: usize, env_addr: usize };
+    const ctx = Ctx{
+        .fn_addr = @intFromPtr(clo.fn_ptr),
+        .env_addr = if (clo.env) |e| @intFromPtr(e) else 0,
+    };
+    std.mem.sort(u64, slice, ctx, struct {
+        fn lessThan(c: Ctx, a_bits: u64, b_bits: u64) bool {
+            return callClosure2I64(@bitCast(a_bits), @bitCast(b_bits), c.env_addr, c.fn_addr) < 0;
         }
     }.lessThan);
     return arr;
@@ -1500,8 +1597,9 @@ pub export fn __home_rt_packed_arr_shift_f64(arr_opt: ?*PackedArray) callconv(.c
 
 pub export fn __home_rt_packed_arr_unshift_i64(arr_opt: ?*PackedArray, val: i64) callconv(.c) i64 {
     const arr = arr_opt orelse return 0;
-    // Grow capacity via push(0) first, then shift right by 1 and write slot 0.
-    _ = __home_rt_packed_arr_push(arr, 0);
+    const old_len = arr.len;
+    // Grow capacity via push(0) first; abort without shifting if push failed on OOM!
+    if (__home_rt_packed_arr_push(arr, 0) == old_len) return @intCast(old_len);
     const ptr = arr.data orelse return @intCast(arr.len);
     var i: usize = @intCast(arr.len);
     while (i > 1) {
@@ -1518,6 +1616,9 @@ pub export fn __home_rt_packed_arr_unshift_f64(arr_opt: ?*PackedArray, val: f64)
 
 /// Thin libm / ECMAScript math wrappers (dead-stripped by linker when unused!).
 pub export fn __home_rt_math_pow(base: f64, exp: f64) callconv(.c) f64 {
+    if (exp == 0.0) return 1.0;
+    if (std.math.isNan(exp)) return std.math.nan(f64);
+    if (@abs(base) == 1.0 and std.math.isInf(exp)) return std.math.nan(f64);
     return std.math.pow(f64, base, exp);
 }
 
@@ -1601,7 +1702,7 @@ pub export fn __home_rt_perf_now() callconv(.c) f64 {
     return @as(f64, @floatFromInt(ts.sec)) * 1000.0 + @as(f64, @floatFromInt(ts.nsec)) / 1_000_000.0;
 }
 
-var g_rng_state: u64 = 0;
+threadlocal var g_rng_state: u64 = 0;
 
 /// Fast xorshift64* PRNG returning uniform IEEE-754 double in `[0.0, 1.0)`.
 pub export fn __home_rt_math_random() callconv(.c) f64 {
@@ -1622,166 +1723,235 @@ pub export fn __home_rt_math_random() callconv(.c) f64 {
 }
 
 // ============================================================================
-// Native AOT Open-Addressed Hash Map & Set (`new Map()`, `new Set()`)
+// Native AOT Insertion-Ordered Hash Map & Set (`new Map()`, `new Set()`)
+// Dense entry array + open-addressed index table -> O(1) ops & O(N) zero-sort iter!
 // ============================================================================
 
 const SimpleMapEntry = extern struct {
-    state: u8, // 0 = empty, 1 = occupied, 2 = tombstone
     key: u64,
     val: u64,
-    order: u64,
+    alive: u8,
 };
 
 pub const SimpleMap = extern struct {
     entries: ?[*]SimpleMapEntry,
-    cap: u64,
+    entry_len: u64,
+    entry_cap: u64,
+    buckets: ?[*]i32, // -1 = empty, -2 = tombstone, >= 0 = index into `entries`
+    bucket_cap: u64,
     len: u64,
     used: u64,
-    next_order: u64,
 };
+
+fn canonicalizeMapKey(key: u64, is_str: bool) u64 {
+    if (is_str) return key;
+    // SameValueZero: -0.0 === +0.0, and all NaN payloads match each other!
+    if (key == 0x8000_0000_0000_0000) return 0;
+    const f: f64 = @bitCast(key);
+    if (std.math.isNan(f)) return 0x7FF8_0000_0000_0000;
+    return key;
+}
 
 fn simpleMapHashKey(key: u64, is_str: bool) u64 {
     if (is_str) {
         if (key == 0) return 0x9E3779B97F4A7C15;
         const s: *const SimpleStr = @ptrFromInt(@as(usize, @intCast(key)));
-        var h: u64 = 0xcbf29ce484222325;
-        for (s.slice()) |b| {
-            h ^= b;
-            h *%= 0x100000001b3;
-        }
-        return h;
+        return std.hash.Wyhash.hash(0, s.slice());
     }
-    var x = key;
+    var x = canonicalizeMapKey(key, false);
     x = (x ^ (x >> 30)) *% 0xbf58476d1ce4e5b9;
     x = (x ^ (x >> 27)) *% 0x94d049bb133111eb;
     return x ^ (x >> 31);
 }
 
 fn simpleMapKeysEq(a: u64, b: u64, is_str: bool) bool {
+    if (!is_str) return canonicalizeMapKey(a, false) == canonicalizeMapKey(b, false);
     if (a == b) return true;
-    if (!is_str or a == 0 or b == 0) return false;
+    if (a == 0 or b == 0) return false;
     const sa: *const SimpleStr = @ptrFromInt(@as(usize, @intCast(a)));
     const sb: *const SimpleStr = @ptrFromInt(@as(usize, @intCast(b)));
     return std.mem.eql(u8, sa.slice(), sb.slice());
 }
 
-fn simpleMapRehash(m: *SimpleMap, new_cap: u64, is_str: bool) void {
-    const raw = std.c.calloc(@intCast(new_cap), @sizeOf(SimpleMapEntry)) orelse return;
-    const next: [*]SimpleMapEntry = @ptrCast(@alignCast(raw));
-    const mask = new_cap - 1;
-    if (m.entries) |old| {
-        const old_cap: usize = @intCast(m.cap);
-        for (0..old_cap) |i| {
-            if (old[i].state == 1) {
-                var idx: usize = @intCast(simpleMapHashKey(old[i].key, is_str) & mask);
-                while (next[idx].state == 1) idx = @intCast((idx + 1) & mask);
-                next[idx] = old[i];
+fn simpleMapRehash(m: *SimpleMap, new_bucket_cap: u64, is_str: bool) bool {
+    const cap_u = std.math.cast(usize, new_bucket_cap) orelse return false;
+    const bytes = std.math.mul(usize, cap_u, @sizeOf(i32)) catch return false;
+    const raw = std.c.malloc(bytes) orelse return false;
+    const next_b: [*]i32 = @ptrCast(@alignCast(raw));
+    @memset(next_b[0..cap_u], -1);
+
+    // Compact dead entries in `entries` during rehash so `entry_len` stays bounded!
+    const mask = new_bucket_cap - 1;
+    if (m.entries) |ents| {
+        var write_i: usize = 0;
+        const old_len: usize = @intCast(m.entry_len);
+        for (0..old_len) |i| {
+            if (ents[i].alive != 0) {
+                if (write_i != i) ents[write_i] = ents[i];
+                var bidx: usize = @intCast(simpleMapHashKey(ents[write_i].key, is_str) & mask);
+                while (next_b[bidx] >= 0) bidx = @intCast((bidx + 1) & mask);
+                next_b[bidx] = @intCast(write_i);
+                write_i += 1;
             }
         }
-        std.c.free(@ptrCast(old));
+        m.entry_len = write_i;
+        m.len = write_i;
     }
-    m.entries = next;
-    m.cap = new_cap;
+    if (m.buckets) |old_b| std.c.free(@ptrCast(old_b));
+    m.buckets = next_b;
+    m.bucket_cap = new_bucket_cap;
     m.used = m.len;
+    return true;
+}
+
+fn simpleMapGrowEntries(m: *SimpleMap) bool {
+    const new_cap = @max(std.math.mul(u64, m.entry_cap, 2) catch return false, 16);
+    const cap_u = std.math.cast(usize, new_cap) orelse return false;
+    const bytes = std.math.mul(usize, cap_u, @sizeOf(SimpleMapEntry)) catch return false;
+    const raw = std.c.realloc(if (m.entries) |p| @ptrCast(p) else null, bytes) orelse return false;
+    m.entries = @ptrCast(@alignCast(raw));
+    m.entry_cap = new_cap;
+    return true;
 }
 
 pub export fn __home_rt_map_new() callconv(.c) ?*SimpleMap {
     const mem = g_nursery.allocUninit(@sizeOf(SimpleMap)) orelse return null;
     const m: *SimpleMap = @ptrCast(mem);
-    const init_cap: u64 = 16;
-    const raw = std.c.calloc(@intCast(init_cap), @sizeOf(SimpleMapEntry)) orelse return null;
-    m.* = .{ .entries = @ptrCast(@alignCast(raw)), .cap = init_cap, .len = 0, .used = 0, .next_order = 0 };
+    const init_bcap: usize = 16;
+    const init_ecap: usize = 16;
+    const braw = std.c.malloc(init_bcap * @sizeOf(i32)) orelse return null;
+    const eraw = std.c.malloc(init_ecap * @sizeOf(SimpleMapEntry)) orelse {
+        std.c.free(braw);
+        return null;
+    };
+    const buckets: [*]i32 = @ptrCast(@alignCast(braw));
+    @memset(buckets[0..init_bcap], -1);
+    m.* = .{
+        .entries = @ptrCast(@alignCast(eraw)),
+        .entry_len = 0,
+        .entry_cap = init_ecap,
+        .buckets = buckets,
+        .bucket_cap = init_bcap,
+        .len = 0,
+        .used = 0,
+    };
     return m;
 }
 
 pub export fn __home_rt_map_set(m_opt: ?*SimpleMap, key: u64, val: u64, is_str_i: i64) callconv(.c) ?*SimpleMap {
     const m = m_opt orelse return null;
     const is_str = (is_str_i != 0);
-    if ((m.used + 1) * 10 >= m.cap * 7) {
-        const next_cap = if (m.len * 2 >= m.cap) m.cap * 2 else m.cap;
-        simpleMapRehash(m, @max(next_cap, 16), is_str);
+    if ((m.used + 1) * 10 >= m.bucket_cap * 7) {
+        const next_cap = if (m.len * 2 >= m.bucket_cap) m.bucket_cap * 2 else m.bucket_cap;
+        if (!simpleMapRehash(m, @max(next_cap, 16), is_str)) return m;
     }
+    const buckets = m.buckets orelse return m;
     const entries = m.entries orelse return m;
-    const mask = m.cap - 1;
-    var idx: usize = @intCast(simpleMapHashKey(key, is_str) & mask);
+    const mask = m.bucket_cap - 1;
+    var bidx: usize = @intCast(simpleMapHashKey(key, is_str) & mask);
     var first_tomb: ?usize = null;
-    while (true) {
-        const st = entries[idx].state;
-        if (st == 0) {
-            const dst = first_tomb orelse idx;
+    var probed: u64 = 0;
+    while (probed < m.bucket_cap) : (probed += 1) {
+        const slot = buckets[bidx];
+        if (slot == -1) {
+            if (m.entry_len >= m.entry_cap) {
+                if (!simpleMapGrowEntries(m)) return m;
+            }
+            const ents2 = m.entries orelse return m;
+            const eidx: usize = @intCast(m.entry_len);
+            ents2[eidx] = .{ .key = key, .val = val, .alive = 1 };
+            m.entry_len += 1;
+            const dst_b = first_tomb orelse bidx;
             if (first_tomb == null) m.used += 1;
-            m.next_order += 1;
-            entries[dst] = .{ .state = 1, .key = key, .val = val, .order = m.next_order };
+            buckets[dst_b] = @intCast(eidx);
             m.len += 1;
             return m;
         }
-        if (st == 1 and simpleMapKeysEq(entries[idx].key, key, is_str)) {
-            entries[idx].val = val;
-            return m;
+        if (slot >= 0) {
+            const eidx: usize = @intCast(slot);
+            if (simpleMapKeysEq(entries[eidx].key, key, is_str)) {
+                entries[eidx].val = val;
+                return m;
+            }
+        } else if (first_tomb == null) {
+            first_tomb = bidx;
         }
-        if (st == 2 and first_tomb == null) first_tomb = idx;
-        idx = @intCast((idx + 1) & mask);
+        bidx = @intCast((bidx + 1) & mask);
     }
+    return m;
 }
 
 pub export fn __home_rt_map_get(m_opt: ?*const SimpleMap, key: u64, is_str_i: i64) callconv(.c) u64 {
     const m = m_opt orelse return 0;
+    const buckets = m.buckets orelse return 0;
     const entries = m.entries orelse return 0;
     const is_str = (is_str_i != 0);
-    const mask = m.cap - 1;
-    var idx: usize = @intCast(simpleMapHashKey(key, is_str) & mask);
+    const mask = m.bucket_cap - 1;
+    var bidx: usize = @intCast(simpleMapHashKey(key, is_str) & mask);
     var probed: u64 = 0;
-    while (probed < m.cap) : (probed += 1) {
-        const st = entries[idx].state;
-        if (st == 0) return 0;
-        if (st == 1 and simpleMapKeysEq(entries[idx].key, key, is_str)) return entries[idx].val;
-        idx = @intCast((idx + 1) & mask);
+    while (probed < m.bucket_cap) : (probed += 1) {
+        const slot = buckets[bidx];
+        if (slot == -1) return 0;
+        if (slot >= 0) {
+            const eidx: usize = @intCast(slot);
+            if (simpleMapKeysEq(entries[eidx].key, key, is_str)) return entries[eidx].val;
+        }
+        bidx = @intCast((bidx + 1) & mask);
     }
     return 0;
 }
 
 pub export fn __home_rt_map_has(m_opt: ?*const SimpleMap, key: u64, is_str_i: i64) callconv(.c) i64 {
     const m = m_opt orelse return 0;
+    const buckets = m.buckets orelse return 0;
     const entries = m.entries orelse return 0;
     const is_str = (is_str_i != 0);
-    const mask = m.cap - 1;
-    var idx: usize = @intCast(simpleMapHashKey(key, is_str) & mask);
+    const mask = m.bucket_cap - 1;
+    var bidx: usize = @intCast(simpleMapHashKey(key, is_str) & mask);
     var probed: u64 = 0;
-    while (probed < m.cap) : (probed += 1) {
-        const st = entries[idx].state;
-        if (st == 0) return 0;
-        if (st == 1 and simpleMapKeysEq(entries[idx].key, key, is_str)) return 1;
-        idx = @intCast((idx + 1) & mask);
+    while (probed < m.bucket_cap) : (probed += 1) {
+        const slot = buckets[bidx];
+        if (slot == -1) return 0;
+        if (slot >= 0) {
+            const eidx: usize = @intCast(slot);
+            if (simpleMapKeysEq(entries[eidx].key, key, is_str)) return 1;
+        }
+        bidx = @intCast((bidx + 1) & mask);
     }
     return 0;
 }
 
 pub export fn __home_rt_map_delete(m_opt: ?*SimpleMap, key: u64, is_str_i: i64) callconv(.c) i64 {
     const m = m_opt orelse return 0;
+    const buckets = m.buckets orelse return 0;
     const entries = m.entries orelse return 0;
     const is_str = (is_str_i != 0);
-    const mask = m.cap - 1;
-    var idx: usize = @intCast(simpleMapHashKey(key, is_str) & mask);
+    const mask = m.bucket_cap - 1;
+    var bidx: usize = @intCast(simpleMapHashKey(key, is_str) & mask);
     var probed: u64 = 0;
-    while (probed < m.cap) : (probed += 1) {
-        const st = entries[idx].state;
-        if (st == 0) return 0;
-        if (st == 1 and simpleMapKeysEq(entries[idx].key, key, is_str)) {
-            entries[idx].state = 2;
-            m.len -= 1;
-            return 1;
+    while (probed < m.bucket_cap) : (probed += 1) {
+        const slot = buckets[bidx];
+        if (slot == -1) return 0;
+        if (slot >= 0) {
+            const eidx: usize = @intCast(slot);
+            if (simpleMapKeysEq(entries[eidx].key, key, is_str)) {
+                entries[eidx].alive = 0;
+                buckets[bidx] = -2;
+                m.len -= 1;
+                return 1;
+            }
         }
-        idx = @intCast((idx + 1) & mask);
+        bidx = @intCast((bidx + 1) & mask);
     }
     return 0;
 }
 
 pub export fn __home_rt_map_clear(m_opt: ?*SimpleMap) callconv(.c) void {
     const m = m_opt orelse return;
-    if (m.entries) |entries| {
-        const bytes: [*]u8 = @ptrCast(entries);
-        @memset(bytes[0 .. @as(usize, @intCast(m.cap)) * @sizeOf(SimpleMapEntry)], 0);
+    if (m.buckets) |buckets| {
+        @memset(buckets[0..@intCast(m.bucket_cap)], -1);
     }
+    m.entry_len = 0;
     m.len = 0;
     m.used = 0;
 }
@@ -1791,34 +1961,18 @@ pub export fn __home_rt_map_size(m_opt: ?*const SimpleMap) callconv(.c) i64 {
     return @intCast(m.len);
 }
 
+/// O(N) zero-sort ordered iteration directly from dense insertion-ordered `entries`!
 fn mapCollectOrdered(m_opt: ?*const SimpleMap, take_vals: bool) ?*PackedArray {
     const m = m_opt orelse return __home_rt_packed_arr_new(0);
     const n: usize = @intCast(m.len);
     const out = __home_rt_packed_arr_new(@intCast(@max(n, 4))) orelse return null;
     if (n == 0) return out;
     const entries = m.entries orelse return out;
-    const cap: usize = @intCast(m.cap);
-    const tmp_raw = std.c.malloc(n * @sizeOf(SimpleMapEntry)) orelse return out;
-    defer std.c.free(tmp_raw);
-    const tmp: [*]SimpleMapEntry = @ptrCast(@alignCast(tmp_raw));
-    var count: usize = 0;
-    for (0..cap) |i| {
-        if (entries[i].state == 1 and count < n) {
-            tmp[count] = entries[i];
-            count += 1;
+    const total: usize = @intCast(m.entry_len);
+    for (0..total) |i| {
+        if (entries[i].alive != 0) {
+            _ = __home_rt_packed_arr_push(out, if (take_vals) entries[i].val else entries[i].key);
         }
-    }
-    // Insertion-sort by insertion `order` (exact ECMAScript Map/Set iteration order!)
-    for (1..count) |i| {
-        const key_e = tmp[i];
-        var j = i;
-        while (j > 0 and tmp[j - 1].order > key_e.order) : (j -= 1) {
-            tmp[j] = tmp[j - 1];
-        }
-        tmp[j] = key_e;
-    }
-    for (0..count) |i| {
-        _ = __home_rt_packed_arr_push(out, if (take_vals) tmp[i].val else tmp[i].key);
     }
     return out;
 }
@@ -2085,8 +2239,8 @@ fn jsonParseStrAt(s: []const u8, pos: *usize) ?*SimpleStr {
     jsonSkipWs(s, pos);
     if (pos.* >= s.len or s[pos.*] != '"') return null;
     pos.* += 1;
-    var tmp: [2048]u8 = undefined;
-    var out_len: usize = 0;
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer buf.deinit(std.heap.c_allocator);
     while (pos.* < s.len) {
         const c = s[pos.*];
         pos.* += 1;
@@ -2100,13 +2254,22 @@ fn jsonParseStrAt(s: []const u8, pos: *usize) ?*SimpleStr {
                 const h2 = jsonHexVal(s[pos.* + 2]) orelse 0;
                 const h3 = jsonHexVal(s[pos.* + 3]) orelse 0;
                 pos.* += 4;
-                const cp: u21 = (h0 << 12) | (h1 << 8) | (h2 << 4) | h3;
+                var cp: u21 = (h0 << 12) | (h1 << 8) | (h2 << 4) | h3;
+                // Combine UTF-16 surrogate pair (`\uD800..\uDBFF` followed by `\uDC00..\uDFFF`)!
+                if (cp >= 0xD800 and cp <= 0xDBFF and pos.* + 6 <= s.len and s[pos.*] == '\\' and s[pos.* + 1] == 'u') {
+                    const l0 = jsonHexVal(s[pos.* + 2]) orelse 0;
+                    const l1 = jsonHexVal(s[pos.* + 3]) orelse 0;
+                    const l2 = jsonHexVal(s[pos.* + 4]) orelse 0;
+                    const l3 = jsonHexVal(s[pos.* + 5]) orelse 0;
+                    const lo: u21 = (l0 << 12) | (l1 << 8) | (l2 << 4) | l3;
+                    if (lo >= 0xDC00 and lo <= 0xDFFF) {
+                        pos.* += 6;
+                        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                    }
+                }
                 var ubuf: [4]u8 = undefined;
                 const un = std.unicode.utf8Encode(cp, &ubuf) catch 0;
-                if (out_len + un <= tmp.len) {
-                    @memcpy(tmp[out_len .. out_len + un], ubuf[0..un]);
-                    out_len += un;
-                }
+                if (un > 0) buf.appendSlice(std.heap.c_allocator, ubuf[0..un]) catch return null;
                 continue;
             }
             const mapped: u8 = switch (e) {
@@ -2117,19 +2280,16 @@ fn jsonParseStrAt(s: []const u8, pos: *usize) ?*SimpleStr {
                 'f' => 0x0C,
                 else => e,
             };
-            if (out_len < tmp.len) {
-                tmp[out_len] = mapped;
-                out_len += 1;
-            }
-        } else if (out_len < tmp.len) {
-            tmp[out_len] = c;
-            out_len += 1;
+            buf.append(std.heap.c_allocator, mapped) catch return null;
+        } else {
+            buf.append(std.heap.c_allocator, c) catch return null;
         }
     }
+    const out_len = buf.items.len;
     const mem = g_nursery.allocUninit(@sizeOf(SimpleStr) + out_len) orelse return null;
     const out: *SimpleStr = @ptrCast(mem);
     const dst: [*]u8 = @as([*]u8, @ptrCast(mem)) + @sizeOf(SimpleStr);
-    if (out_len > 0) @memcpy(dst[0..out_len], tmp[0..out_len]);
+    if (out_len > 0) @memcpy(dst[0..out_len], buf.items);
     out.* = .{ .ptr = dst, .len = out_len };
     return out;
 }
@@ -2165,7 +2325,10 @@ pub export fn __home_rt_json_parse_arr_i64(s_opt: ?*const SimpleStr) callconv(.c
         if (pos > start) {
             const iv: i64 = std.fmt.parseInt(i64, s[start..pos], 10) catch blk: {
                 const fv = std.fmt.parseFloat(f64, s[start..pos]) catch 0.0;
-                break :blk if (std.math.isFinite(fv)) @intFromFloat(fv) else 0;
+                if (!std.math.isFinite(fv)) break :blk 0;
+                if (fv >= 9223372036854774784.0) break :blk std.math.maxInt(i64);
+                if (fv <= -9223372036854775808.0) break :blk std.math.minInt(i64);
+                break :blk @intFromFloat(@trunc(fv));
             };
             _ = __home_rt_packed_arr_push(out, @bitCast(iv));
         }
@@ -2418,13 +2581,14 @@ fn rxClassMatches(bc: []const u8, pc: usize, ch: u8, icase: bool) struct { match
     const negated = bc[pc + 1] != 0;
     const cnt: usize = bc[pc + 2];
     const end_pc = @min(pc + 3 + cnt * 2, bc.len);
-    const c_cmp = if (icase) std.ascii.toLower(ch) else ch;
+    const ch_lo = if (icase) std.ascii.toLower(ch) else ch;
+    const ch_hi = if (icase) std.ascii.toUpper(ch) else ch;
     var hit = false;
     var off = pc + 3;
     while (off + 1 < end_pc) : (off += 2) {
-        const lo = if (icase) std.ascii.toLower(bc[off]) else bc[off];
-        const hi = if (icase) std.ascii.toLower(bc[off + 1]) else bc[off + 1];
-        if (c_cmp >= @min(lo, hi) and c_cmp <= @max(lo, hi)) {
+        const lo = bc[off];
+        const hi = bc[off + 1];
+        if ((ch >= lo and ch <= hi) or (icase and ((ch_lo >= lo and ch_lo <= hi) or (ch_hi >= lo and ch_hi <= hi)))) {
             hit = true;
             break;
         }
@@ -2589,19 +2753,28 @@ pub export fn __home_rt_regex_test(bc_opt: ?*const SimpleStr, flags_bits: i64, a
     return 0;
 }
 
+threadlocal var g_rx_gen: [1024]u32 = @splat(0);
+threadlocal var g_rx_cur_gen: u32 = 0;
+
 /// Anchored Thompson NFA match starting at `start_pos`: returns greedy longest match end offset or `null`.
+/// Reuses a thread-local generation counter so repeated scans avoid 4KB zero-memset per starting byte!
 fn rxMatchAt(bc: []const u8, input: []const u8, start_pos: usize, icase: bool, multiline: bool, dot_all: bool) ?usize {
     const MAX_STATES = 1024;
     if (bc.len == 0 or bc.len > MAX_STATES) return null;
 
     var cur_list: [MAX_STATES]u16 = undefined;
     var nxt_list: [MAX_STATES]u16 = undefined;
-    var gen: [MAX_STATES]u32 = @splat(0);
-    var cur_gen: u32 = 1;
+    const gen = g_rx_gen[0..bc.len];
+    g_rx_cur_gen +%= 1;
+    if (g_rx_cur_gen == 0) {
+        @memset(&g_rx_gen, 0);
+        g_rx_cur_gen = 1;
+    }
+    var cur_gen: u32 = g_rx_cur_gen;
     var cur_len: usize = 0;
     var best_end: ?usize = null;
 
-    if (rxAddState(bc, input, start_pos, multiline, &cur_list, &cur_len, gen[0..bc.len], cur_gen, 0)) {
+    if (rxAddState(bc, input, start_pos, multiline, &cur_list, &cur_len, gen, cur_gen, 0)) {
         best_end = start_pos;
     }
 
@@ -2610,9 +2783,10 @@ fn rxMatchAt(bc: []const u8, input: []const u8, start_pos: usize, icase: bool, m
         const ch = input[pos];
         cur_gen +%= 1;
         if (cur_gen == 0) {
-            @memset(gen[0..bc.len], 0);
+            @memset(&g_rx_gen, 0);
             cur_gen = 1;
         }
+        g_rx_cur_gen = cur_gen;
         var nxt_len: usize = 0;
         var hit = false;
         for (cur_list[0..cur_len]) |pc_u16| {
@@ -2684,23 +2858,22 @@ pub export fn __home_rt_regex_replace(
     const dot_all = (flags_bits & 4) != 0;
     const do_all = (replace_all != 0);
 
-    // Two-pass zero-realloc assembly: collect match spans on stack (up to 128) or compute total length cleanly.
+    // Dynamic match-span collection (no 128-match truncation limit!).
     const Span = struct { s: usize, e: usize };
-    var spans: [128]Span = undefined;
-    var scount: usize = 0;
+    var spans: std.ArrayListUnmanaged(Span) = .empty;
+    defer spans.deinit(std.heap.c_allocator);
     const limit: usize = if (anchored_zero != 0) 0 else input.len;
     var pos: usize = 0;
-    while (pos <= limit and scount < spans.len) {
+    while (pos <= limit) {
         if (rxMatchAt(bc, input, pos, icase, multiline, dot_all)) |end_p| {
-            spans[scount] = .{ .s = pos, .e = end_p };
-            scount += 1;
+            spans.append(std.heap.c_allocator, .{ .s = pos, .e = end_p }) catch break;
             if (!do_all) break;
             pos = if (end_p > pos) end_p else pos + 1;
         } else {
             pos += 1;
         }
     }
-    if (scount == 0) {
+    if (spans.items.len == 0) {
         const mem = g_nursery.allocUninit(@sizeOf(SimpleStr) + input.len) orelse return null;
         const out: *SimpleStr = @ptrCast(mem);
         const dst: [*]u8 = @as([*]u8, @ptrCast(mem)) + @sizeOf(SimpleStr);
@@ -2710,18 +2883,18 @@ pub export fn __home_rt_regex_replace(
     }
     var total: usize = 0;
     var prev: usize = 0;
-    for (spans[0..scount]) |sp| {
-        total += (sp.s - prev) + rep.len;
+    for (spans.items) |sp| {
+        total = std.math.add(usize, total, (sp.s - prev) + rep.len) catch return null;
         prev = sp.e;
     }
-    total += input.len - prev;
+    total = std.math.add(usize, total, input.len - prev) catch return null;
 
     const mem = g_nursery.allocUninit(@sizeOf(SimpleStr) + total) orelse return null;
     const out: *SimpleStr = @ptrCast(mem);
     const dst: [*]u8 = @as([*]u8, @ptrCast(mem)) + @sizeOf(SimpleStr);
     var off: usize = 0;
     prev = 0;
-    for (spans[0..scount]) |sp| {
+    for (spans.items) |sp| {
         const pre_len = sp.s - prev;
         if (pre_len > 0) {
             @memcpy(dst[off .. off + pre_len], input[prev..sp.s]);
@@ -2818,27 +2991,48 @@ pub export fn __home_rt_regex_split(
     return out;
 }
 
-/// Runtime-free module-level mutable global slots (shared across `main()`, `__mod_init_*`, and all functions/methods).
+/// Runtime-free module-level mutable global slots (fast inline [1024]u64 + dynamic overflow past 1024).
 var g_module_globals: [1024]u64 = @splat(0);
+var g_module_globals_ext: ?[*]u64 = null;
+var g_module_globals_ext_cap: usize = 0;
+
+fn moduleGlobalSlotPtr(slot: i64, create: bool) ?*u64 {
+    if (slot < 0) return null;
+    const idx: usize = @intCast(slot);
+    if (idx < g_module_globals.len) return &g_module_globals[idx];
+    const ext_idx = idx - g_module_globals.len;
+    if (ext_idx >= g_module_globals_ext_cap) {
+        if (!create) return null;
+        const needed = ext_idx + 1;
+        const new_cap = @max(needed, @max(g_module_globals_ext_cap * 2, 1024));
+        const bytes = std.math.mul(usize, new_cap, @sizeOf(u64)) catch return null;
+        const raw = std.c.realloc(if (g_module_globals_ext) |p| @ptrCast(p) else null, bytes) orelse return null;
+        const ptr: [*]u64 = @ptrCast(@alignCast(raw));
+        @memset(ptr[g_module_globals_ext_cap..new_cap], 0);
+        g_module_globals_ext = ptr;
+        g_module_globals_ext_cap = new_cap;
+    }
+    return &(g_module_globals_ext.?[ext_idx]);
+}
 
 pub export fn __home_rt_global_get(slot: i64) callconv(.c) u64 {
-    if (slot < 0 or slot >= @as(i64, @intCast(g_module_globals.len))) return 0;
-    return g_module_globals[@intCast(slot)];
+    const p = moduleGlobalSlotPtr(slot, false) orelse return 0;
+    return p.*;
 }
 
 pub export fn __home_rt_global_set(slot: i64, val: u64) callconv(.c) void {
-    if (slot < 0 or slot >= @as(i64, @intCast(g_module_globals.len))) return;
-    g_module_globals[@intCast(slot)] = val;
+    const p = moduleGlobalSlotPtr(slot, true) orelse return;
+    p.* = val;
 }
 
 pub export fn __home_rt_global_get_f64(slot: i64) callconv(.c) f64 {
-    if (slot < 0 or slot >= @as(i64, @intCast(g_module_globals.len))) return 0.0;
-    return @bitCast(g_module_globals[@intCast(slot)]);
+    const p = moduleGlobalSlotPtr(slot, false) orelse return 0.0;
+    return @bitCast(p.*);
 }
 
 pub export fn __home_rt_global_set_f64(slot: i64, val: f64) callconv(.c) void {
-    if (slot < 0 or slot >= @as(i64, @intCast(g_module_globals.len))) return;
-    g_module_globals[@intCast(slot)] = @bitCast(val);
+    const p = moduleGlobalSlotPtr(slot, true) orelse return;
+    p.* = @bitCast(val);
 }
 
 /// Runtime-free thread-local exceptions, closures, and mutable capture cells.
@@ -2882,16 +3076,16 @@ pub export fn __home_rt_feature_removed(rt: *AotRuntime, feature_id: u32) callco
 }
 
 pub fn formatValueAlloc(allocator: std.mem.Allocator, v: Value) ![]u8 {
+    var ancestors: std.ArrayListUnmanaged(usize) = .empty;
+    defer ancestors.deinit(allocator);
+    return formatValueAllocDepth(allocator, v, &ancestors);
+}
+
+fn formatValueAllocDepth(allocator: std.mem.Allocator, v: Value, ancestors: *std.ArrayListUnmanaged(usize)) ![]u8 {
     if (v.isNumber()) {
-        const n = v.asNumber();
-        if (std.math.isNan(n)) return allocator.dupe(u8, "NaN");
-        if (std.math.isPositiveInf(n)) return allocator.dupe(u8, "Infinity");
-        if (std.math.isNegativeInf(n)) return allocator.dupe(u8, "-Infinity");
-        if (@floor(n) == n and @abs(n) < 9007199254740991.0) {
-            const iv: i64 = @intFromFloat(n);
-            return std.fmt.allocPrint(allocator, "{d}", .{iv});
-        }
-        return std.fmt.allocPrint(allocator, "{d}", .{n});
+        var buf: [64]u8 = undefined;
+        const txt = cs.formatJsF64Into(&buf, v.asNumber(), false) orelse "0";
+        return allocator.dupe(u8, txt);
     }
     return switch (v.tag() orelse .undefined) {
         .undefined => allocator.dupe(u8, "undefined"),
@@ -2902,12 +3096,18 @@ pub fn formatValueAlloc(allocator: std.mem.Allocator, v: Value) ![]u8 {
         .closure => allocator.dupe(u8, "[Function]"),
         .array => blk: {
             const arr = v.asPtr(sm.ArrayCell);
+            const addr = @intFromPtr(arr);
+            for (ancestors.items) |a| {
+                if (a == addr) break :blk allocator.dupe(u8, "[Circular]");
+            }
+            try ancestors.append(allocator, addr);
+            defer _ = ancestors.pop();
             var out: std.ArrayListUnmanaged(u8) = .empty;
             errdefer out.deinit(allocator);
             try out.append(allocator, '[');
             for (0..arr.len) |i| {
                 if (i > 0) try out.appendSlice(allocator, ", ");
-                const elem = try formatValueAlloc(allocator, arr.data.?[i]);
+                const elem = try formatValueAllocDepth(allocator, arr.data.?[i], ancestors);
                 defer allocator.free(elem);
                 try out.appendSlice(allocator, elem);
             }
@@ -3122,4 +3322,93 @@ test "libhome-aot-rt ABI: objects, IC, arrays, strings, operators, exceptions, p
     const jp_farr = __home_rt_json_parse_arr_f64(__home_rt_str_from_lit("[1.5, -2.25]", 12)).?;
     try testing.expectEqual(@as(u64, 2), jp_farr.len);
     try testing.expectEqual(@as(f64, -2.25), @as(f64, @bitCast(jp_farr.data.?[1])));
+}
+
+
+test "Wave 8C runtime safety & spec regressions: ECMA float format, JSON surrogates/long strings, SimpleMap SameValueZero/O(N), GC rooting, looseEquals" {
+    const testing = std.testing;
+
+    // 1. ECMA-262 float formatting across full IEEE-754 range (never overflows 64B buffer!)
+    try testing.expectEqualStrings("1e+100", __home_rt_f64_to_str(1e100).?.slice());
+    try testing.expectEqualStrings("1e+21", __home_rt_f64_to_str(1e21).?.slice());
+    try testing.expectEqualStrings("1e-7", __home_rt_f64_to_str(1e-7).?.slice());
+    try testing.expectEqualStrings("0", __home_rt_f64_to_str(-0.0).?.slice());
+    try testing.expectEqualStrings("1.7976931348623157e+308", __home_rt_f64_to_str(std.math.floatMax(f64)).?.slice());
+    try testing.expectEqualStrings("5e-324", __home_rt_f64_to_str(std.math.floatTrueMin(f64)).?.slice());
+
+    // 2. JSON.parse: >2048-byte strings, UTF-16 surrogate pairs, and large-float array elements without UB
+    var long_json_buf: [3002]u8 = undefined;
+    long_json_buf[0] = '"';
+    @memset(long_json_buf[1..3001], 'z');
+    long_json_buf[3001] = '"';
+    const parsed_long = __home_rt_json_parse_str(__home_rt_str_from_lit(&long_json_buf, long_json_buf.len)).?;
+    try testing.expectEqual(@as(usize, 3000), parsed_long.len);
+
+    const emoji_json = "\"\\uD83D\\uDE00\"";
+    const parsed_emoji = __home_rt_json_parse_str(__home_rt_str_from_lit(emoji_json.ptr, emoji_json.len)).?;
+    try testing.expectEqualStrings("\xF0\x9F\x98\x80", parsed_emoji.slice());
+
+    const big_arr = __home_rt_json_parse_arr_i64(__home_rt_str_from_lit("[1e30, -1e30]", 13)).?;
+    try testing.expectEqual(@as(u64, 2), big_arr.len);
+    try testing.expectEqual(std.math.maxInt(i64), @as(i64, @bitCast(big_arr.data.?[0])));
+    try testing.expectEqual(std.math.minInt(i64), @as(i64, @bitCast(big_arr.data.?[1])));
+
+    // 3. SimpleMap SameValueZero (-0.0 === +0.0, NaN === NaN) and O(N) ordered iteration
+    const m = __home_rt_map_new().?;
+    const neg_zero_bits: u64 = @bitCast(@as(f64, -0.0));
+    const pos_zero_bits: u64 = @bitCast(@as(f64, 0.0));
+    _ = __home_rt_map_set(m, neg_zero_bits, 111, 0);
+    try testing.expectEqual(@as(i64, 1), __home_rt_map_has(m, pos_zero_bits, 0));
+    try testing.expectEqual(@as(u64, 111), __home_rt_map_get(m, pos_zero_bits, 0));
+    const nan1: u64 = 0x7FF8_0000_0000_0001;
+    const nan2: u64 = 0x7FF8_0000_0000_0002;
+    _ = __home_rt_map_set(m, nan1, 222, 0);
+    try testing.expectEqual(@as(u64, 222), __home_rt_map_get(m, nan2, 0));
+
+    const m2 = __home_rt_map_new().?;
+    for (0..300) |i| _ = __home_rt_map_set(m2, @intCast(i + 1), @intCast((i + 1) * 10), 0);
+    _ = __home_rt_map_delete(m2, 5, 0);
+    _ = __home_rt_map_set(m2, 5, 500, 0);
+    const ks = __home_rt_map_keys(m2).?;
+    try testing.expectEqual(@as(u64, 300), ks.len);
+    try testing.expectEqual(@as(u64, 1), ks.data.?[0]);
+    try testing.expectEqual(@as(u64, 5), ks.data.?[299]); // re-inserted at end!
+
+    // 4. RegExp replace >128 matches (no 128-match silent truncation!)
+    const lit_a = [_]u8{ RxOp.LIT, 'a', RxOp.MATCH };
+    const lit_a_s = SimpleStr{ .ptr = &lit_a, .len = lit_a.len };
+    var many_a: [200]u8 = @splat('a');
+    const rep_res = __home_rt_regex_replace(&lit_a_s, 0, 0, __home_rt_str_from_lit(&many_a, many_a.len), __home_rt_str_from_lit("b", 1), 1).?;
+    try testing.expectEqual(@as(usize, 200), rep_res.len);
+    try testing.expectEqual(@as(u8, 'b'), rep_res.slice()[199]);
+
+    // 5. Dynamic module globals > 1024, Math.pow(1, NaN), parseInt("-0"), looseEquals, string <
+    __home_rt_global_set(2500, 987654);
+    try testing.expectEqual(@as(u64, 987654), __home_rt_global_get(2500));
+    try testing.expect(std.math.isNan(__home_rt_math_pow(1.0, std.math.nan(f64))));
+    try testing.expect(std.math.isNan(__home_rt_math_pow(-1.0, std.math.inf(f64))));
+    const pneg0 = __home_rt_parse_int(__home_rt_str_from_lit("-0", 2), 10);
+    try testing.expect(pneg0 == 0.0 and !std.math.signbit(pneg0));
+    try testing.expect(!Value.looseEquals(Value.nullVal(), Value.fromI64(0)));
+    try testing.expect(!Value.looseEquals(Value.nullVal(), Value.fromBool(false)));
+    try testing.expect(Value.looseEquals(Value.nullVal(), Value.undefinedVal()));
+
+    var rt = try AotRuntime.create(testing.allocator, fm.RuntimeFeatureMask.minimal());
+    defer rt.destroy();
+    const sa = __home_rt_str_new(rt, "apple", 5);
+    const sb = __home_rt_str_new(rt, "banana", 6);
+    try testing.expect(Value.fromBits(__home_rt_lt(sa, sb)).asBool());
+    try testing.expect(!Value.fromBits(__home_rt_lt(sb, sa)).asBool());
+
+    // 6. AotRuntime roots current_exception across moving GC collect & formatValueAlloc handles circular arrays!
+    __home_rt_throw(rt, sa);
+    __home_rt_gc_collect(rt);
+    const caught = Value.fromBits(__home_rt_take_exception(rt));
+    try testing.expectEqualStrings("apple", caught.asPtr(StrCell).slice());
+
+    const cyc = __home_rt_alloc_array(rt, 2);
+    _ = __home_rt_array_push(rt, cyc, cyc);
+    const fmt = try formatValueAlloc(testing.allocator, Value.fromBits(cyc));
+    defer testing.allocator.free(fmt);
+    try testing.expectEqualStrings("[[Circular]]", fmt);
 }
