@@ -936,6 +936,13 @@ fn forwardedAmbientNamespace(
     return .{ .source_module = specifier, .source_name = source_name };
 }
 
+fn isShorthandAmbientModule(c: *const driver.Compilation, node: hir.NodeId) bool {
+    const namespace = hir.namespaceOf(&c.hir, node);
+    if (namespace.body_len != 0) return false;
+    const rest = std.mem.trimStart(u8, c.source[c.hir.spanOf(namespace.name).end..], " \t\r\n");
+    return rest.len == 0 or rest[0] != '{';
+}
+
 fn collectAmbientModules(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
@@ -976,7 +983,10 @@ fn collectAmbientModules(
         const host = sources[owners[0].source];
         const public_names = try builder.query.exportNamesForModule(specifier, host.path);
         // Export-name closure is independent of resolving each alias target.
-        const complete = public_names.complete;
+        // `declare module "m";` has no body: every import from it is `any`.
+        const complete = public_names.complete and for (owners) |owner| {
+            if (isShorthandAmbientModule(sources[owner.source].compilation, owner.node)) break false;
+        } else true;
         var names: std.StringHashMapUnmanaged(void) = .empty;
         for (public_names.names) |name| try names.put(arena, name, {});
         for (owners) |owner| {

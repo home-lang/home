@@ -64502,6 +64502,7 @@ pub const Checker = struct {
         if (spec.len == 0) return;
         try self.checkImportingTsExtensionSpecifier(node, spec, ex.is_type_only);
         if (!std.mem.startsWith(u8, spec, ".")) {
+            if (self.programAmbientModuleExists(spec)) return;
             if (try self.checkVirtualBareModuleImport(node, spec)) return;
             if (try self.virtualClassicBareModuleExists(node, spec)) return;
             if (self.referenceLibProvidesBareModule(spec)) return;

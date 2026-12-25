@@ -17177,6 +17177,18 @@ test "tsc_main: a type-only import stays restricted through export default" {
     });
 }
 
+test "tsc_main: a shorthand ambient module provides every name" {
+    const base = "\"module\":\"esnext\",\"moduleResolution\":\"bundler\"";
+    try expectProjectCodes(.{ .options = base, .files = &.{
+        .{ "/proj/foo.d.ts", "declare module 'foo';" },
+        .{ "/proj/a.ts", "/// <reference path='./foo.d.ts' />\nimport { A } from 'foo';\nvoid A;\nexport { B } from 'foo';\nexport * from 'foo';" },
+    }, .codes = &.{} });
+    try expectProjectCodes(.{ .options = base, .files = &.{
+        .{ "/proj/foo.d.ts", "declare module 'foo' {}" },
+        .{ "/proj/a.ts", "/// <reference path='./foo.d.ts' />\nimport { A } from 'foo';\nvoid A;\nexport { B } from 'foo';" },
+    }, .codes = &.{ 2305, 2305 } });
+}
+
 test "tsc_main: an imported type merges with a local value of the same name" {
     try expectProjectCodes(.{ .options = "\"module\":\"esnext\",\"moduleResolution\":\"bundler\"", .files = &.{
         .{ "/proj/a.ts", "interface A {}\nexport type { A };" },
