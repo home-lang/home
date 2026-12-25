@@ -351,6 +351,230 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
     };
   }
 
+  // Bun.Archive (POSIX USTAR / PAX / GNU LongName TAR + optional gzip)
+  const textEncArchive = new TextEncoder();
+  const textDecArchive = new TextDecoder();
+  function tarWriteOctal(buf, offset, length, value) {
+    const str = Math.max(0, Math.floor(value)).toString(8).padStart(length - 1, '0');
+    const start = str.length > length - 1 ? str.length - (length - 1) : 0;
+    for (let i = 0; i < length - 1; i++) buf[offset + i] = str.charCodeAt(start + i);
+    buf[offset + length - 1] = 0;
+  }
+  function tarReadOctal(buf, offset, length) {
+    let s = '';
+    for (let i = 0; i < length; i++) {
+      const b = buf[offset + i];
+      if (b === 0) break;
+      s += String.fromCharCode(b);
+    }
+    const trimmed = s.trim();
+    return trimmed ? parseInt(trimmed, 8) : 0;
+  }
+  function tarReadString(buf, offset, length) {
+    let end = offset;
+    const max = offset + length;
+    while (end < max && buf[end] !== 0) end++;
+    return textDecArchive.decode(buf.subarray(offset, end));
+  }
+  function tarMakeHeader(name, size, typeFlag, mode, mtimeSec) {
+    const hdr = new Uint8Array(512);
+    const nameBytes = textEncArchive.encode(name);
+    if (nameBytes.length <= 100) {
+      hdr.set(nameBytes, 0);
+    } else {
+      const slash = name.lastIndexOf('/', 155);
+      if (slash > 0 && name.length - slash - 1 <= 100) {
+        hdr.set(textEncArchive.encode(name.slice(slash + 1)), 0);
+        hdr.set(textEncArchive.encode(name.slice(0, slash)), 345);
+      } else {
+        hdr.set(nameBytes.subarray(0, 100), 0);
+      }
+    }
+    tarWriteOctal(hdr, 100, 8, mode !== undefined ? mode : (typeFlag === 53 ? 0o755 : 0o644));
+    tarWriteOctal(hdr, 108, 8, 0);
+    tarWriteOctal(hdr, 116, 8, 0);
+    tarWriteOctal(hdr, 124, 12, size);
+    tarWriteOctal(hdr, 136, 12, mtimeSec !== undefined ? mtimeSec : Math.floor(Date.now() / 1000));
+    for (let i = 148; i < 156; i++) hdr[i] = 32;
+    hdr[156] = typeFlag;
+    hdr.set(textEncArchive.encode('ustar\0'), 257);
+    hdr.set(textEncArchive.encode('00'), 263);
+    let sum = 0;
+    for (let i = 0; i < 512; i++) sum += hdr[i];
+    const chk = sum.toString(8).padStart(6, '0');
+    for (let i = 0; i < 6; i++) hdr[148 + i] = chk.charCodeAt(i);
+    hdr[154] = 0;
+    hdr[155] = 32;
+    return hdr;
+  }
+  function tarEncodeEntries(entries) {
+    const chunks = [];
+    let total = 0;
+    const push = (u8) => { chunks.push(u8); total += u8.byteLength; };
+    for (const [rawName, data] of entries) {
+      const name = String(rawName).replace(/^\/+/, '');
+      const nameBytes = textEncArchive.encode(name);
+      if (nameBytes.length > 100) {
+        const rec = `path=${name}\n`;
+        const recLenBase = textEncArchive.encode(rec).length;
+        let lenStr = String(recLenBase + 2);
+        while (lenStr.length + 1 + recLenBase !== Number(lenStr)) {
+          lenStr = String(lenStr.length + 1 + recLenBase);
+        }
+        const paxData = textEncArchive.encode(`${lenStr} ${rec}`);
+        push(tarMakeHeader('PaxHeader/' + name.slice(-80), paxData.byteLength, 120, 0o644));
+        push(paxData);
+        const padPax = (512 - (paxData.byteLength % 512)) % 512;
+        if (padPax) push(new Uint8Array(padPax));
+      }
+      push(tarMakeHeader(name, data.byteLength, 48, 0o644));
+      if (data.byteLength > 0) {
+        push(data);
+        const pad = (512 - (data.byteLength % 512)) % 512;
+        if (pad) push(new Uint8Array(pad));
+      }
+    }
+    // 1024 bytes EOF zero blocks + pad to 10240-byte blocking factor if smaller
+    push(new Uint8Array(1024));
+    const rem = total % 10240;
+    if (rem !== 0) push(new Uint8Array(10240 - rem));
+    const out = new Uint8Array(total);
+    let pos = 0;
+    for (const c of chunks) { out.set(c, pos); pos += c.byteLength; }
+    return out;
+  }
+  function tarDecodeEntries(rawBytes) {
+    let data = rawBytes;
+    if (data.byteLength >= 2 && data[0] === 0x1f && data[1] === 0x8b && zlibApi && typeof zlibApi.gunzipSync === 'function') {
+      data = new Uint8Array(zlibApi.gunzipSync(data));
+    }
+    const entries = [];
+    let offset = 0;
+    let nextLongName = null;
+    let paxPath = null;
+    while (offset + 512 <= data.byteLength) {
+      const hdr = data.subarray(offset, offset + 512);
+      let allZero = true;
+      for (let i = 0; i < 512; i++) { if (hdr[i] !== 0) { allZero = false; break; } }
+      if (allZero) break;
+      offset += 512;
+      const typeFlag = hdr[156];
+      const size = tarReadOctal(hdr, 124, 12);
+      const mtime = tarReadOctal(hdr, 136, 12);
+      const content = data.slice(offset, Math.min(data.byteLength, offset + size));
+      offset += Math.ceil(size / 512) * 512;
+      if (typeFlag === 76) { // GNU LongName 'L'
+        nextLongName = tarReadString(content, 0, content.byteLength);
+        continue;
+      }
+      if (typeFlag === 120 || typeFlag === 103) { // PAX extended header 'x' / 'g'
+        const txt = textDecArchive.decode(content);
+        let p = 0;
+        while (p < txt.length) {
+          const sp = txt.indexOf(' ', p);
+          if (sp < 0) break;
+          const recLen = parseInt(txt.slice(p, sp), 10);
+          if (!recLen || recLen <= 0) break;
+          const line = txt.slice(sp + 1, p + recLen - 1);
+          if (line.startsWith('path=')) paxPath = line.slice(5);
+          p += recLen;
+        }
+        continue;
+      }
+      let name = tarReadString(hdr, 0, 100);
+      const prefix = tarReadString(hdr, 345, 155);
+      if (prefix) name = `${prefix}/${name}`;
+      if (nextLongName !== null) { name = nextLongName; nextLongName = null; }
+      if (paxPath !== null) { name = paxPath; paxPath = null; }
+      const isDir = typeFlag === 53 || name.endsWith('/');
+      if (!isDir && (typeFlag === 0 || typeFlag === 48)) {
+        entries.push({ name: name.replace(/^\.\//, ''), data: content, mtimeMs: mtime * 1000 });
+      }
+    }
+    return entries;
+  }
+  async function toArchiveBytes(val) {
+    if (typeof val === 'string') return textEncArchive.encode(val);
+    if (val instanceof Uint8Array) return new Uint8Array(val.buffer, val.byteOffset, val.byteLength).slice();
+    if (val instanceof ArrayBuffer) return new Uint8Array(val).slice();
+    if (ArrayBuffer.isView(val)) return new Uint8Array(val.buffer, val.byteOffset, val.byteLength).slice();
+    if (val && typeof val.arrayBuffer === 'function') return new Uint8Array(await val.arrayBuffer());
+    throw new TypeError('Unsupported Bun.Archive entry value');
+  }
+  bunApi.Archive = class Archive {
+    constructor(input, options) {
+      this._input = input;
+      this._options = (options && typeof options === 'object') ? options : {};
+    }
+    async _materialize() {
+      const inp = this._input;
+      let raw;
+      if (inp instanceof Uint8Array || inp instanceof ArrayBuffer || ArrayBuffer.isView(inp) || (inp && typeof inp.arrayBuffer === 'function')) {
+        raw = await toArchiveBytes(inp);
+      } else if (inp && typeof inp === 'object') {
+        const list = [];
+        const iter = inp instanceof Map ? inp.entries() : Object.entries(inp);
+        for (const [name, value] of iter) {
+          list.push([name, await toArchiveBytes(value)]);
+        }
+        raw = tarEncodeEntries(list);
+      } else {
+        throw new TypeError('Bun.Archive expects an entries object or binary archive data');
+      }
+      const compress = this._options.compress;
+      if (compress === 'gzip' || (compress && typeof compress === 'object')) {
+        if (!(raw.byteLength >= 2 && raw[0] === 0x1f && raw[1] === 0x8b)) {
+          raw = new Uint8Array(zlibApi.gzipSync(raw));
+        }
+      }
+      return raw;
+    }
+    async bytes() {
+      return await this._materialize();
+    }
+    async blob() {
+      const b = await this._materialize();
+      return new Blob([b]);
+    }
+    async files(pattern) {
+      const raw = await this._materialize();
+      const entries = tarDecodeEntries(raw);
+      const map = new Map();
+      const matcher = typeof pattern === 'string' && typeof bunApi.Glob === 'function' ? new bunApi.Glob(pattern) : null;
+      for (const entry of entries) {
+        if (matcher && !matcher.match(entry.name)) continue;
+        map.set(entry.name, new File([entry.data], entry.name, { lastModified: entry.mtimeMs || Date.now() }));
+      }
+      return map;
+    }
+    async extract(targetDir, options) {
+      const raw = await this._materialize();
+      const entries = tarDecodeEntries(raw);
+      const base = posixPath.resolve(String(targetDir));
+      fs.mkdirSync(base, { recursive: true });
+      const pattern = options && typeof options === 'object' ? options.glob : undefined;
+      const matcher = typeof pattern === 'string' && typeof bunApi.Glob === 'function' ? new bunApi.Glob(pattern) : null;
+      let count = 0;
+      for (const entry of entries) {
+        if (matcher && !matcher.match(entry.name)) continue;
+        const clean = entry.name.replace(/^\/+/, '');
+        const dest = posixPath.resolve(base, clean);
+        if (dest !== base && !dest.startsWith(base + posixPath.sep)) {
+          throw new Error(`Refusing to extract path outside target directory: ${entry.name}`);
+        }
+        fs.mkdirSync(posixPath.dirname(dest), { recursive: true });
+        fs.writeFileSync(dest, entry.data);
+        count++;
+      }
+      return count;
+    }
+    static async write(targetPath, input, options) {
+      const archive = input instanceof Archive ? input : new Archive(input, options);
+      const bytes = await archive.bytes();
+      fs.writeFileSync(String(targetPath), bytes);
+    }
+  };
+
   // Timing helpers
   bunApi.sleep = function sleep(ms) {
     const delay = ms instanceof Date ? Math.max(0, ms.getTime() - Date.now()) : Math.max(0, Number(ms) || 0);

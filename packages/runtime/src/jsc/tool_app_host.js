@@ -47,6 +47,7 @@
   const osNetIfaces = globalThis.__home_app_os_network_interfaces;
   const processPpid = globalThis.__home_app_process_ppid;
   const processExecPath = globalThis.__home_app_process_exec_path;
+  const processExecve = globalThis.__home_app_process_execve;
   const bufIndexOfNative = globalThis.__home_app_buf_index_of;
   const bufToStringNative = globalThis.__home_app_buf_to_string;
   const bufFromStringNative = globalThis.__home_app_buf_from_string;
@@ -68,7 +69,7 @@
     '__home_app_fs_fd_open', '__home_app_fs_fd_pread', '__home_app_fs_fd_pwrite',
     '__home_app_fs_fd_fstat', '__home_app_fs_fd_fsync', '__home_app_fs_fd_ftruncate',
     '__home_app_os_loadavg', '__home_app_os_sysinfo', '__home_app_os_network_interfaces',
-    '__home_app_process_ppid', '__home_app_process_exec_path', '__home_app_buf_index_of',
+    '__home_app_process_ppid', '__home_app_process_exec_path', '__home_app_process_execve', '__home_app_buf_index_of',
     '__home_app_buf_to_string', '__home_app_buf_from_string',
     '__home_app_gc', '__home_app_set_event_tick', '__home_app_quiesce_test_loop', '__home_app_full_mode',
   ];
@@ -3401,6 +3402,68 @@
     const nativeExecPath = processExecPath();
     if (nativeExecPath && (fullAppMode || !process.execPath)) {
       try { Object.defineProperty(process, 'execPath', { value: nativeExecPath, writable: true, enumerable: true, configurable: true }); } catch {}
+    }
+    if (typeof processExecve === 'function') {
+      process.execve = function execve(file, args, env) {
+        if (typeof file !== 'string' || file.length === 0) {
+          const err = new TypeError('The "file" argument must be a non-empty string');
+          err.code = 'ERR_INVALID_ARG_TYPE';
+          throw err;
+        }
+        const argvList = Array.isArray(args) ? args.map(String) : [file];
+        const envObj = (env && typeof env === 'object') ? env : (process.env || {});
+        const envList = [];
+        for (const k of Object.keys(envObj)) {
+          const v = envObj[k];
+          if (v !== undefined) envList.push(`${k}=${String(v)}`);
+        }
+        const errCode = processExecve(file, JSON.stringify(argvList), JSON.stringify(envList));
+        throw makeErrnoError(errCode || 'EIO', 'execve', file);
+      };
+    }
+    const ipcSockPath = process.env && process.env.HOME_IPC_SOCKET;
+    if (ipcSockPath) {
+      delete process.env.HOME_IPC_SOCKET;
+      const netMod = builtins['node:net'] || builtins.net;
+      if (netMod && typeof netMod.createConnection === 'function') {
+        const sock = netMod.createConnection(ipcSockPath);
+        process.connected = true;
+        let recvBuf = '';
+        sock.on('data', (chunk) => {
+          recvBuf += BufferCtor.from(chunk).toString('utf8');
+          let nl;
+          while ((nl = recvBuf.indexOf('\n')) !== -1) {
+            const line = recvBuf.slice(0, nl);
+            recvBuf = recvBuf.slice(nl + 1);
+            if (!line) continue;
+            try { process.emit('message', JSON.parse(line)); } catch {}
+          }
+        });
+        sock.on('close', () => {
+          if (process.connected) {
+            process.connected = false;
+            process.emit('disconnect');
+          }
+        });
+        process.send = function send(message, sendHandle, options, callback) {
+          const cb = typeof sendHandle === 'function' ? sendHandle
+            : (typeof options === 'function' ? options : (typeof callback === 'function' ? callback : null));
+          if (!process.connected) {
+            const err = new Error('Channel closed');
+            err.code = 'ERR_IPC_CHANNEL_CLOSED';
+            if (cb) { queueMicrotask(() => cb(err)); return false; }
+            throw err;
+          }
+          sock.write(JSON.stringify(message) + '\n', cb || undefined);
+          return true;
+        };
+        process.disconnect = function disconnect() {
+          if (!process.connected) return;
+          process.connected = false;
+          try { sock.end(); } catch {}
+          process.emit('disconnect');
+        };
+      }
     }
     if (typeof process.kill !== 'function' || fullAppMode) {
       process.kill = function kill(pid, signal) {

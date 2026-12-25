@@ -33,6 +33,7 @@ const JSGlobalObject = types.JSGlobalObject;
 
 extern "c" fn socket(domain: c_uint, sock_type: c_uint, protocol: c_uint) c_int;
 extern "c" fn execvp(file: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_int;
+extern "c" fn execve(path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8) c_int;
 extern "c" fn getloadavg(loadavg: [*]f64, nelem: c_int) c_int;
 extern "c" fn gethostname(name: [*]u8, namelen: usize) c_int;
 extern "c" fn symlink(target: [*:0]const u8, linkpath: [*:0]const u8) c_int;
@@ -797,6 +798,7 @@ pub const Host = struct {
         callback.registerCallback(self.ctx, global, "__home_app_os_network_interfaces", osNetworkInterfacesNative);
         callback.registerCallback(self.ctx, global, "__home_app_process_ppid", processPpidNative);
         callback.registerCallback(self.ctx, global, "__home_app_process_exec_path", processExecPathNative);
+        callback.registerCallback(self.ctx, global, "__home_app_process_execve", processExecveNative);
         callback.registerCallback(self.ctx, global, "__home_app_buf_index_of", bufIndexOfNative);
         callback.registerCallback(self.ctx, global, "__home_app_buf_to_string", bufToStringNative);
         callback.registerCallback(self.ctx, global, "__home_app_buf_from_string", bufFromStringNative);
@@ -3013,6 +3015,58 @@ fn processExecPathNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, _: u
         if (n > 0) return makeJsString(cx, buf[0..@intCast(n)]);
     }
     return makeJsString(cx, "");
+}
+
+fn processExecveNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    if (argc < 3) return makeJsString(cx, "EINVAL");
+    const allocator = std.heap.smp_allocator;
+    const file_z = valueToUtf8Z(allocator, cx, argv[0]) orelse return makeJsString(cx, "EINVAL");
+    defer allocator.free(file_z);
+    const args_json = valueToUtf8(allocator, cx, argv[1]) orelse return makeJsString(cx, "EINVAL");
+    defer allocator.free(args_json);
+    const env_json = valueToUtf8(allocator, cx, argv[2]) orelse return makeJsString(cx, "EINVAL");
+    defer allocator.free(env_json);
+
+    const parsed_args = std.json.parseFromSlice([]const []const u8, allocator, args_json, .{}) catch return makeJsString(cx, "EINVAL");
+    defer parsed_args.deinit();
+    const parsed_env = std.json.parseFromSlice([]const []const u8, allocator, env_json, .{}) catch return makeJsString(cx, "EINVAL");
+    defer parsed_env.deinit();
+
+    var argv_ptrs = allocator.alloc(?[*:0]const u8, parsed_args.value.len + 1) catch return makeJsString(cx, "ENOMEM");
+    defer allocator.free(argv_ptrs);
+    var owned_args = allocator.alloc([:0]u8, parsed_args.value.len) catch return makeJsString(cx, "ENOMEM");
+    var args_filled: usize = 0;
+    defer {
+        for (owned_args[0..args_filled]) |s| allocator.free(s);
+        allocator.free(owned_args);
+    }
+    for (parsed_args.value, 0..) |a, idx| {
+        const z = allocator.dupeSentinel(u8, a, 0) catch return makeJsString(cx, "ENOMEM");
+        owned_args[idx] = z;
+        argv_ptrs[idx] = z.ptr;
+        args_filled = idx + 1;
+    }
+    argv_ptrs[parsed_args.value.len] = null;
+
+    var envp_ptrs = allocator.alloc(?[*:0]const u8, parsed_env.value.len + 1) catch return makeJsString(cx, "ENOMEM");
+    defer allocator.free(envp_ptrs);
+    var owned_env = allocator.alloc([:0]u8, parsed_env.value.len) catch return makeJsString(cx, "ENOMEM");
+    var env_filled: usize = 0;
+    defer {
+        for (owned_env[0..env_filled]) |s| allocator.free(s);
+        allocator.free(owned_env);
+    }
+    for (parsed_env.value, 0..) |e, idx| {
+        const z = allocator.dupeSentinel(u8, e, 0) catch return makeJsString(cx, "ENOMEM");
+        owned_env[idx] = z;
+        envp_ptrs[idx] = z.ptr;
+        env_filled = idx + 1;
+    }
+    envp_ptrs[parsed_env.value.len] = null;
+
+    const rc = execve(file_z.ptr, @ptrCast(argv_ptrs.ptr), @ptrCast(envp_ptrs.ptr));
+    return makeJsString(cx, errnoName(std.posix.errno(rc)));
 }
 
 fn bufIndexOfNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {

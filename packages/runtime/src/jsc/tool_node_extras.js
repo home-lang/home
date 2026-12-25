@@ -4712,10 +4712,92 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       };
     }
     if (typeof childProcess.fork !== 'function') {
+      let forkSeq = 0;
       childProcess.fork = function fork(modulePath, args, opts) {
         const a = Array.isArray(args) ? args : [];
-        const o = Array.isArray(args) ? (opts || {}) : (args || {});
-        return childProcess.spawn(globalThis.process.execPath, [String(modulePath), ...a], o);
+        const o = Array.isArray(args) ? Object.assign({}, opts || {}) : Object.assign({}, args || {});
+        const netMod = builtins['node:net'] || builtins.net;
+        const osMod = builtins['node:os'] || builtins.os;
+        const fsMod = builtins['node:fs'] || builtins.fs;
+        const pathMod = builtins['node:path'] || builtins.path;
+        let ipcServer = null;
+        let ipcSocket = null;
+        let ipcSockPath = null;
+        const pendingOut = [];
+        let ipcConnected = false;
+        let recvBuf = '';
+
+        if (netMod && typeof netMod.createServer === 'function' && osMod && pathMod) {
+          ipcSockPath = pathMod.join(osMod.tmpdir(), `home-ipc-${process.pid}-${Date.now()}-${++forkSeq}.sock`);
+          try { if (fsMod) fsMod.unlinkSync(ipcSockPath); } catch {}
+          ipcConnected = true;
+          o.env = Object.assign({}, o.env || process.env, { HOME_IPC_SOCKET: ipcSockPath });
+        }
+
+        const child = childProcess.spawn(globalThis.process.execPath, [String(modulePath), ...a], o);
+
+        if (ipcSockPath && netMod) {
+          const cleanupSock = () => {
+            if (ipcServer) { try { ipcServer.close(); } catch {} ipcServer = null; }
+            if (ipcSockPath) { try { if (fsMod) fsMod.unlinkSync(ipcSockPath); } catch {} ipcSockPath = null; }
+          };
+          ipcServer = netMod.createServer((sock) => {
+            ipcSocket = sock;
+            while (pendingOut.length > 0) {
+              const item = pendingOut.shift();
+              try { sock.write(item.payload, item.cb); } catch (err) { if (item.cb) item.cb(err); }
+            }
+            sock.on('data', (chunk) => {
+              recvBuf += Buffer.from(chunk).toString('utf8');
+              let nl;
+              while ((nl = recvBuf.indexOf('\n')) !== -1) {
+                const line = recvBuf.slice(0, nl);
+                recvBuf = recvBuf.slice(nl + 1);
+                if (!line) continue;
+                try { child.emit('message', JSON.parse(line)); } catch {}
+              }
+            });
+            sock.on('close', () => {
+              if (ipcConnected) {
+                ipcConnected = false;
+                child.emit('disconnect');
+              }
+              cleanupSock();
+            });
+          });
+          ipcServer.listen(ipcSockPath);
+          child.on('exit', cleanupSock);
+          Object.defineProperty(child, 'connected', {
+            get() { return ipcConnected; },
+            enumerable: true,
+            configurable: true,
+          });
+          child.send = function send(message, sendHandle, options, callback) {
+            const cb = typeof sendHandle === 'function' ? sendHandle
+              : (typeof options === 'function' ? options : (typeof callback === 'function' ? callback : null));
+            if (!ipcConnected) {
+              const err = new Error('Channel closed');
+              err.code = 'ERR_IPC_CHANNEL_CLOSED';
+              if (cb) { queueMicrotask(() => cb(err)); return false; }
+              throw err;
+            }
+            const payload = JSON.stringify(message) + '\n';
+            if (ipcSocket) {
+              try { ipcSocket.write(payload, cb || undefined); } catch (err) { if (cb) cb(err); return false; }
+            } else {
+              pendingOut.push({ payload, cb });
+            }
+            return true;
+          };
+          child.disconnect = function disconnect() {
+            if (!ipcConnected) return;
+            ipcConnected = false;
+            if (ipcSocket) { try { ipcSocket.end(); } catch {} ipcSocket = null; }
+            cleanupSock();
+            child.emit('disconnect');
+          };
+        }
+        return child;
       };
     }
   }
@@ -5021,6 +5103,70 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     };
     builtins.worker_threads = workerThreadsMod;
     builtins['node:worker_threads'] = workerThreadsMod;
+  }
+
+  // ---- globalThis.navigator, globalThis.reportError, and process IPC properties (#1154) ----
+  if (typeof globalThis.navigator === 'undefined') {
+    const osMod = builtins['node:os'] || builtins.os;
+    const plat = process.platform === 'darwin' ? 'MacIntel'
+      : (process.platform === 'win32' ? 'Win32' : `Linux ${process.arch === 'arm64' ? 'aarch64' : 'x86_64'}`);
+    const cpuCount = (osMod && typeof osMod.cpus === 'function') ? Math.max(1, osMod.cpus().length) : 1;
+    class Navigator {}
+    Object.defineProperties(Navigator.prototype, {
+      hardwareConcurrency: { get() { return cpuCount; }, enumerable: true, configurable: true },
+      userAgent: { get() { return 'Home/1.0 (Bun/1.4.3 compatible)'; }, enumerable: true, configurable: true },
+      platform: { get() { return plat; }, enumerable: true, configurable: true },
+      onLine: { get() { return true; }, enumerable: true, configurable: true },
+      language: { get() { return process.env.LANG ? process.env.LANG.split('.')[0].replace('_', '-') : 'en-US'; }, enumerable: true, configurable: true },
+      languages: { get() { return Object.freeze([this.language]); }, enumerable: true, configurable: true },
+      [Symbol.toStringTag]: { value: 'Navigator', configurable: true },
+    });
+    globalThis.Navigator = Navigator;
+    Object.defineProperty(globalThis, 'navigator', {
+      value: new Navigator(),
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  }
+
+  if (typeof globalThis.reportError !== 'function') {
+    globalThis.reportError = function reportError(error) {
+      if (typeof globalThis.dispatchEvent === 'function' && typeof globalThis.ErrorEvent === 'function') {
+        const evt = new globalThis.ErrorEvent('error', {
+          error,
+          message: error instanceof Error ? error.message : String(error),
+          cancelable: true,
+        });
+        const notCanceled = globalThis.dispatchEvent(evt);
+        if (!notCanceled) return;
+      }
+      if (process && typeof process.listenerCount === 'function' && process.listenerCount('uncaughtException') > 0) {
+        process.emit('uncaughtException', error, 'uncaughtException');
+        return;
+      }
+      if (typeof console !== 'undefined' && typeof console.error === 'function') {
+        console.error(error);
+      }
+    };
+  }
+
+  if (typeof process === 'object' && process) {
+    let ipcConnectedState = false;
+    if (!('connected' in process)) {
+      Object.defineProperty(process, 'connected', {
+        get() { return ipcConnectedState; },
+        set(v) { ipcConnectedState = Boolean(v); },
+        enumerable: true,
+        configurable: true,
+      });
+    }
+    if (!('send' in process)) {
+      Object.defineProperty(process, 'send', { value: undefined, writable: true, enumerable: true, configurable: true });
+    }
+    if (!('disconnect' in process)) {
+      Object.defineProperty(process, 'disconnect', { value: undefined, writable: true, enumerable: true, configurable: true });
+    }
   }
 
   return { isDeepStrictEqual, isDeepEqual, inspectValue, format, formatWithOptions };
