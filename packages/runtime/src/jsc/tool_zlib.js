@@ -156,5 +156,49 @@ globalThis.__home_tool_zlib_factory = function(nativeGzip, Buffer, Transform, sc
   function createGzip(options) {
     return new Gzip(options);
   }
-  return { gzipSync, gunzipSync, deflateSync, inflateSync, deflateRawSync, inflateRawSync, deflateRaw, Gzip, createGzip };
+  function zstdCompressSync(input, options) {
+    const value = bytes(input, 'ZstdCompress');
+    let level = 3;
+    if (options && typeof options === 'object') {
+      if (typeof options.level === 'number' && Number.isFinite(options.level)) {
+        level = Math.trunc(options.level);
+      } else if (options.params && typeof options.params[100] === 'number' && Number.isFinite(options.params[100])) {
+        level = Math.trunc(options.params[100]);
+      } else if (options.params && typeof options.params[101] === 'number' && Number.isFinite(options.params[101])) {
+        level = Math.trunc(options.params[101]);
+      }
+    }
+    const result = nativeGzip(6, value, level);
+    if (typeof result === 'string') fail(result, 'Zstd compression failed', result === 'ERR_BUFFER_TOO_LARGE' ? RangeError : undefined);
+    if (!(result instanceof Uint8Array)) fail('ERR_HOME_COMPRESSION', 'Native zstd compression did not return bytes');
+    return Buffer.from(result);
+  }
+  function zstdDecompressSync(input) {
+    const value = bytes(input, 'ZstdDecompress');
+    const result = nativeGzip(7, value);
+    if (typeof result === 'string') fail(result, 'Zstd decompression failed', result === 'ERR_BUFFER_TOO_LARGE' ? RangeError : undefined);
+    if (!(result instanceof Uint8Array)) fail('ERR_HOME_COMPRESSION', 'Native zstd decompression did not return bytes');
+    return Buffer.from(result);
+  }
+  function zstdCompress(input, options, callback) {
+    if (typeof options === 'function') { callback = options; options = undefined; }
+    if (typeof callback !== 'function') fail('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function', TypeError);
+    scheduleImmediate(() => {
+      try { callback(null, zstdCompressSync(input, options)); }
+      catch (err) { callback(err); }
+    });
+  }
+  function zstdDecompress(input, options, callback) {
+    if (typeof options === 'function') { callback = options; options = undefined; }
+    if (typeof callback !== 'function') fail('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function', TypeError);
+    scheduleImmediate(() => {
+      try { callback(null, zstdDecompressSync(input, options)); }
+      catch (err) { callback(err); }
+    });
+  }
+  return {
+    gzipSync, gunzipSync, deflateSync, inflateSync, deflateRawSync, inflateRawSync, deflateRaw,
+    zstdCompressSync, zstdDecompressSync, zstdCompress, zstdDecompress,
+    Gzip, createGzip,
+  };
 };

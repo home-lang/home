@@ -1,10 +1,146 @@
 //! Bounded RFC 1950/1951/1952 data operations for the repository-tool host.
 const std = @import("std");
+const builtin = @import("builtin");
 const api = @import("extern_fns.zig");
 const types = @import("opaques.zig");
 const callback = @import("callback.zig");
 
 pub const max_bytes = 2 * 1024 * 1024;
+const zstd_max_bytes = 32 * 1024 * 1024;
+
+const ZstdFns = struct {
+    compress: *const fn ([*]u8, usize, [*]const u8, usize, c_int) callconv(.c) usize,
+    compressBound: *const fn (usize) callconv(.c) usize,
+    decompress: *const fn ([*]u8, usize, [*]const u8, usize) callconv(.c) usize,
+    getFrameContentSize: *const fn ([*]const u8, usize) callconv(.c) u64,
+    isError: *const fn (usize) callconv(.c) c_uint,
+};
+
+var g_zstd_loaded: bool = false;
+var g_zstd_fns: ?ZstdFns = null;
+
+fn loadLibZstd() ?ZstdFns {
+    if (g_zstd_loaded) return g_zstd_fns;
+    g_zstd_loaded = true;
+    const candidates: []const []const u8 = switch (builtin.os.tag) {
+        .macos => &.{
+            "/opt/homebrew/lib/libzstd.dylib",
+            "/usr/local/lib/libzstd.dylib",
+            "libzstd.1.dylib",
+            "libzstd.dylib",
+        },
+        .linux => &.{
+            "libzstd.so.1",
+            "libzstd.so",
+            "/usr/lib/x86_64-linux-gnu/libzstd.so.1",
+            "/usr/lib/aarch64-linux-gnu/libzstd.so.1",
+        },
+        .windows => &.{ "libzstd.dll", "zstd.dll" },
+        else => &.{},
+    };
+    for (candidates) |path| {
+        var lib = std.DynLib.open(path) catch continue;
+        const c_fn = lib.lookup(@TypeOf(@as(ZstdFns, undefined).compress), "ZSTD_compress") orelse continue;
+        const cb_fn = lib.lookup(@TypeOf(@as(ZstdFns, undefined).compressBound), "ZSTD_compressBound") orelse continue;
+        const d_fn = lib.lookup(@TypeOf(@as(ZstdFns, undefined).decompress), "ZSTD_decompress") orelse continue;
+        const g_fn = lib.lookup(@TypeOf(@as(ZstdFns, undefined).getFrameContentSize), "ZSTD_getFrameContentSize") orelse continue;
+        const e_fn = lib.lookup(@TypeOf(@as(ZstdFns, undefined).isError), "ZSTD_isError") orelse continue;
+        g_zstd_fns = .{
+            .compress = c_fn,
+            .compressBound = cb_fn,
+            .decompress = d_fn,
+            .getFrameContentSize = g_fn,
+            .isError = e_fn,
+        };
+        return g_zstd_fns;
+    }
+    return null;
+}
+
+pub fn zstdCompress(allocator: std.mem.Allocator, input: []const u8, level: c_int) ![]u8 {
+    if (input.len > zstd_max_bytes) return error.LimitExceeded;
+    if (loadLibZstd()) |fns| {
+        const bound = fns.compressBound(input.len);
+        const dst = try allocator.alloc(u8, @max(bound, 64));
+        errdefer allocator.free(dst);
+        const src_ptr: [*]const u8 = if (input.len > 0) input.ptr else @ptrCast(&[_]u8{0});
+        const written = fns.compress(dst.ptr, dst.len, src_ptr, input.len, level);
+        if (fns.isError(written) != 0) return error.BadHeader;
+        return try allocator.realloc(dst, written);
+    }
+    // RFC 8878 fallback frame encoder (Raw/RLE blocks, readable by any zstd decoder).
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, &.{ 0x28, 0xb5, 0x2f, 0xfd });
+    if (input.len <= 255) {
+        try out.append(allocator, 0x20); // Single_Segment, 1-byte FCS
+        try out.append(allocator, @intCast(input.len));
+    } else if (input.len <= 65535 + 256) {
+        try out.append(allocator, 0x60); // Single_Segment, 2-byte FCS
+        var len_buf: [2]u8 = undefined;
+        std.mem.writeInt(u16, &len_buf, @intCast(input.len - 256), .little);
+        try out.appendSlice(allocator, &len_buf);
+    } else {
+        try out.append(allocator, 0xa0); // Single_Segment, 4-byte FCS
+        var len_buf: [4]u8 = undefined;
+        std.mem.writeInt(u32, &len_buf, @intCast(input.len), .little);
+        try out.appendSlice(allocator, &len_buf);
+    }
+    if (input.len == 0) {
+        try out.appendSlice(allocator, &.{ 0x01, 0x00, 0x00 }); // Last empty Raw block
+        return try out.toOwnedSlice(allocator);
+    }
+    const max_block: usize = 128 * 1024;
+    var offset: usize = 0;
+    while (offset < input.len) {
+        const chunk_len = @min(max_block, input.len - offset);
+        const chunk = input[offset .. offset + chunk_len];
+        const is_last: u32 = if (offset + chunk_len == input.len) 1 else 0;
+        const is_rle = chunk_len >= 4 and std.mem.allEqual(u8, chunk, chunk[0]);
+        const block_type: u32 = if (is_rle) 1 else 0;
+        const hdr: u32 = (@as(u32, @intCast(chunk_len)) << 3) | (block_type << 1) | is_last;
+        try out.appendSlice(allocator, &.{ @truncate(hdr), @truncate(hdr >> 8), @truncate(hdr >> 16) });
+        if (is_rle) {
+            try out.append(allocator, chunk[0]);
+        } else {
+            try out.appendSlice(allocator, chunk);
+        }
+        offset += chunk_len;
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
+pub fn zstdDecompress(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
+    if (input.len < 4) return error.TruncatedInput;
+    if (!std.mem.eql(u8, input[0..4], &.{ 0x28, 0xb5, 0x2f, 0xfd })) return error.BadHeader;
+    if (loadLibZstd()) |fns| {
+        const content_size = fns.getFrameContentSize(input.ptr, input.len);
+        const ZSTD_CONTENTSIZE_UNKNOWN: u64 = std.math.maxInt(u64);
+        const ZSTD_CONTENTSIZE_ERROR: u64 = std.math.maxInt(u64) - 1;
+        if (content_size == ZSTD_CONTENTSIZE_ERROR) return error.BadHeader;
+        if (content_size != ZSTD_CONTENTSIZE_UNKNOWN) {
+            if (content_size > zstd_max_bytes) return error.LimitExceeded;
+            const out_len: usize = @intCast(content_size);
+            const dst = try allocator.alloc(u8, @max(out_len, 1));
+            errdefer allocator.free(dst);
+            const written = fns.decompress(dst.ptr, out_len, input.ptr, input.len);
+            if (fns.isError(written) != 0) return error.BadHeader;
+            if (written == 0) {
+                allocator.free(dst);
+                return try allocator.alloc(u8, 0);
+            }
+            return try allocator.realloc(dst, written);
+        }
+    }
+    var source: std.Io.Reader = .fixed(input);
+    const window = try allocator.alloc(u8, std.compress.zstd.default_window_len + std.compress.zstd.block_size_max);
+    defer allocator.free(window);
+    var decoder: std.compress.zstd.Decompress = .init(&source, window, .{ .verify_checksum = true });
+    return decoder.reader.allocRemaining(allocator, .limited(zstd_max_bytes)) catch |err| {
+        if (err == error.StreamTooLong) return error.LimitExceeded;
+        return error.BadHeader;
+    };
+}
 
 pub fn compress(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
     return compressFramedBounded(allocator, input, .gzip, max_bytes);
@@ -195,18 +331,29 @@ fn operation(
     if ((count != 2 and count != 3) or args[0] == null or args[1] == null or api.JSValueGetTypedArrayType(c, args[1], exception) != .kJSTypedArrayTypeUint8Array)
         return failure(c, error.BadInput);
     const mode = api.JSValueToNumber(c, args[0], exception);
-    if (mode != 0 and mode != 1 and mode != 2 and mode != 3 and mode != 4 and mode != 5) return failure(c, error.BadInput);
+    if (mode != 0 and mode != 1 and mode != 2 and mode != 3 and mode != 4 and mode != 5 and mode != 6 and mode != 7) return failure(c, error.BadInput);
     var output_limit: usize = max_bytes;
+    var zstd_level: c_int = 3;
     if (count == 3) {
-        if ((mode != 2 and mode != 4) or args[2] == null or !api.JSValueIsNumber(c, args[2])) return failure(c, error.BadInput);
-        const limit = api.JSValueToNumber(c, args[2], exception);
-        if (!std.math.isFinite(limit) or limit < 1 or limit > max_bytes or @floor(limit) != limit)
-            return failure(c, error.BadInput);
-        output_limit = @intFromFloat(limit);
+        if (mode == 6) {
+            if (args[2] != null and api.JSValueIsNumber(c, args[2])) {
+                const lvl = api.JSValueToNumber(c, args[2], exception);
+                if (std.math.isFinite(lvl)) {
+                    zstd_level = @intFromFloat(@max(-131072.0, @min(lvl, 22.0)));
+                }
+            }
+        } else {
+            if ((mode != 2 and mode != 4) or args[2] == null or !api.JSValueIsNumber(c, args[2])) return failure(c, error.BadInput);
+            const limit = api.JSValueToNumber(c, args[2], exception);
+            if (!std.math.isFinite(limit) or limit < 1 or limit > max_bytes or @floor(limit) != limit)
+                return failure(c, error.BadInput);
+            output_limit = @intFromFloat(limit);
+        }
     }
     const object = api.JSValueToObject(c, args[1], exception) orelse return null;
     const length = api.JSObjectGetTypedArrayByteLength(c, object, exception);
-    if (length > max_bytes + max_bytes / 8 + 1024) return failure(c, error.LimitExceeded);
+    const input_max: usize = if (mode == 6 or mode == 7) zstd_max_bytes else max_bytes + max_bytes / 8 + 1024;
+    if (length > input_max) return failure(c, error.LimitExceeded);
     const allocator = std.heap.smp_allocator;
     const raw = if (length != 0) api.JSObjectGetTypedArrayBytesPtr(c, object, exception) orelse return null else null;
     const borrowed: []const u8 = if (raw) |p| @as([*]const u8, @ptrCast(p))[0..length] else &.{};
@@ -224,8 +371,12 @@ fn operation(
         deflateRaw(allocator, input)
     else if (mode == 4)
         inflateRawBounded(allocator, input, output_limit)
+    else if (mode == 5)
+        deflate(allocator, input)
+    else if (mode == 6)
+        zstdCompress(allocator, input, zstd_level)
     else
-        deflate(allocator, input)) catch |err| return failure(c, err);
+        zstdDecompress(allocator, input)) catch |err| return failure(c, err);
     defer allocator.free(output);
     const result = api.JSObjectMakeTypedArray(c, .kJSTypedArrayTypeUint8Array, output.len, exception) orelse return null;
     if (output.len != 0) {
