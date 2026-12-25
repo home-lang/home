@@ -1936,6 +1936,26 @@
     return result.bytesWritten;
   }
   const bunApi = { write, spawn: spawnFactory(nativeChild, timers), markdown: markdownApi, Glob: globFactory(nativeGlob), YAML: { parse: Home.parseYAML }, file: fileFactory(fsOperation, bufferApi.Buffer) };
+  if (typeof globalThis.Event === 'function') {
+    const NativeEvent = globalThis.Event;
+    const Event = function Event(type, eventInitDict) {
+      if (!new.target) throw new TypeError("Class constructor Event cannot be invoked without 'new'");
+      const inst = eventInitDict === undefined ? new NativeEvent(type) : new NativeEvent(type, eventInitDict);
+      if (new.target !== Event && new.target.prototype && Object.getPrototypeOf(inst) !== new.target.prototype) {
+        Object.setPrototypeOf(inst, new.target.prototype);
+      }
+      return inst;
+    };
+    Event.prototype = NativeEvent.prototype;
+    Object.defineProperty(Event.prototype, 'constructor', { value: Event, writable: true, enumerable: false, configurable: true });
+    for (const phaseKey of ['NONE', 'CAPTURING_PHASE', 'AT_TARGET', 'BUBBLING_PHASE']) {
+      if (phaseKey in NativeEvent) {
+        const d = Object.getOwnPropertyDescriptor(NativeEvent, phaseKey);
+        if (d) Object.defineProperty(Event, phaseKey, d);
+      }
+    }
+    globalThis.Event = Event;
+  }
   Object.defineProperty(bunApi, 'env', { value: process.env, enumerable: true });
   Object.defineProperty(bunApi, 'argv', { value: process.argv, writable: true, enumerable: true, configurable: false });
   const inspectFactory = globalThis.__home_tool_inspect_factory;

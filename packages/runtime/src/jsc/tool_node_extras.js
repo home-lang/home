@@ -4020,75 +4020,87 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
 
   // ---- Web Streams (WritableStream, TransformStream, TextEncoderStream, TextDecoderStream) ----
   if (typeof globalThis.WritableStream !== 'function') {
+    const wsState = new WeakMap();
+    function getWsState(ws) {
+      const s = wsState.get(ws);
+      if (!s) throw new TypeError('Invalid WritableStream receiver');
+      return s;
+    }
+    function errorWs(s, e) {
+      if (s.errored || s.closed) return;
+      s.errored = true;
+      s.storedError = e;
+      if (s.rejectClosed) {
+        const rej = s.rejectClosed;
+        s.rejectClosed = null;
+        rej(e);
+      }
+    }
     class WritableStream {
       constructor(underlyingSink = {}) {
-        this._sink = underlyingSink;
-        this._locked = false;
-        this._closed = false;
-        this._aborted = false;
-        this._errored = false;
-        this._storedError = undefined;
-        this._controller = { error: (e) => this._error(e) };
-        if (typeof underlyingSink.start === 'function') underlyingSink.start(this._controller);
+        const s = {
+          sink: underlyingSink,
+          locked: false,
+          closed: false,
+          aborted: false,
+          errored: false,
+          storedError: undefined,
+          resolveClosed: null,
+          rejectClosed: null,
+          controller: null,
+        };
+        s.controller = { error: (e) => errorWs(s, e) };
+        wsState.set(this, s);
+        if (typeof underlyingSink.start === 'function') underlyingSink.start(s.controller);
       }
-      _error(e) {
-        if (this._errored || this._closed) return;
-        this._errored = true;
-        this._storedError = e;
-        if (this._rejectClosed) {
-          const rej = this._rejectClosed;
-          this._rejectClosed = null;
-          rej(e);
-        }
-      }
-      get locked() { return this._locked; }
+      get locked() { return getWsState(this).locked; }
       getWriter() {
-        if (this._locked) throw new TypeError('WritableStream is locked');
-        this._locked = true;
-        const self = this;
+        const s = getWsState(this);
+        if (s.locked) throw new TypeError('WritableStream is locked');
+        s.locked = true;
         const closedPromise = new Promise((resolve, reject) => {
-          if (self._closed) { resolve(undefined); return; }
-          if (self._errored) { reject(self._storedError); return; }
-          self._resolveClosed = resolve;
-          self._rejectClosed = reject;
+          if (s.closed) { resolve(undefined); return; }
+          if (s.errored) { reject(s.storedError); return; }
+          s.resolveClosed = resolve;
+          s.rejectClosed = reject;
         });
         closedPromise.catch(() => {});
         const writer = {
-          get ready() { return self._errored ? Promise.reject(self._storedError) : Promise.resolve(undefined); },
+          get ready() { return s.errored ? Promise.reject(s.storedError) : Promise.resolve(undefined); },
           closed: closedPromise,
           async write(chunk) {
-            if (self._errored) throw self._storedError;
-            if (self._closed) throw new TypeError('Stream is closed');
-            if (typeof self._sink.write === 'function') {
+            if (s.errored) throw s.storedError;
+            if (s.closed) throw new TypeError('Stream is closed');
+            if (typeof s.sink.write === 'function') {
               try {
-                await self._sink.write(chunk, self._controller);
+                await s.sink.write(chunk, s.controller);
               } catch (e) {
-                self._error(e);
+                errorWs(s, e);
                 throw e;
               }
             }
           },
           async close() {
-            if (self._errored) throw self._storedError;
-            if (self._closed) return;
-            self._closed = true;
-            if (typeof self._sink.close === 'function') {
+            if (s.errored) throw s.storedError;
+            if (s.closed) return;
+            s.closed = true;
+            if (typeof s.sink.close === 'function') {
               try {
-                await self._sink.close();
+                await s.sink.close();
               } catch (e) {
-                self._closed = false;
-                self._error(e);
+                s.closed = false;
+                errorWs(s, e);
                 throw e;
               }
             }
-            if (self._resolveClosed) self._resolveClosed(undefined);
+            if (s.resolveClosed) s.resolveClosed(undefined);
           },
           async abort(reason) {
-            self._aborted = true;
-            if (typeof self._sink.abort === 'function') await self._sink.abort(reason);
-            self._error(reason);
+            s.aborted = true;
+            if (typeof s.sink.abort === 'function') await s.sink.abort(reason);
+            errorWs(s, reason);
           },
-          releaseLock() { self._locked = false; },
+          releaseLock() { s.locked = false; },
         };
         return writer;
       }
@@ -4098,13 +4110,19 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     globalThis.WritableStream = WritableStream;
   }
   if (typeof globalThis.TransformStream !== 'function' && typeof globalThis.ReadableStream === 'function') {
+    const tsState = new WeakMap();
+    function getTsState(ts) {
+      const s = tsState.get(ts);
+      if (!s) throw new TypeError('Invalid TransformStream receiver');
+      return s;
+    }
     class TransformStream {
       constructor(transformer = {}) {
         let ctrl;
-        this.readable = new globalThis.ReadableStream({
+        const readable = new globalThis.ReadableStream({
           start(controller) { ctrl = controller; },
         });
-        this.writable = new globalThis.WritableStream({
+        const writable = new globalThis.WritableStream({
           async write(chunk) {
             try {
               if (typeof transformer.transform === 'function') await transformer.transform(chunk, ctrl);
@@ -4127,8 +4145,11 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
             ctrl.error(reason);
           },
         });
+        tsState.set(this, { readable, writable });
         if (typeof transformer.start === 'function') transformer.start(ctrl);
       }
+      get readable() { return getTsState(this).readable; }
+      get writable() { return getTsState(this).writable; }
     }
     globalThis.TransformStream = TransformStream;
   }
@@ -4142,13 +4163,13 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
             if (bytes.byteLength > 0) controller.enqueue(bytes);
           },
         });
-        this._encoding = 'utf-8';
       }
-      get encoding() { return this._encoding; }
+      get encoding() { return 'utf-8'; }
     }
     globalThis.TextEncoderStream = TextEncoderStream;
   }
   if (typeof globalThis.TextDecoderStream !== 'function' && typeof globalThis.TransformStream === 'function' && typeof globalThis.TextDecoder === 'function') {
+    const tdsState = new WeakMap();
     class TextDecoderStream extends globalThis.TransformStream {
       constructor(label = 'utf-8', options = {}) {
         const decoder = new globalThis.TextDecoder(label, options);
@@ -4162,11 +4183,11 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
             if (tail.length > 0) controller.enqueue(tail);
           },
         });
-        this._decoder = decoder;
+        tdsState.set(this, decoder);
       }
-      get encoding() { return this._decoder.encoding; }
-      get fatal() { return this._decoder.fatal; }
-      get ignoreBOM() { return this._decoder.ignoreBOM; }
+      get encoding() { return tdsState.get(this).encoding; }
+      get fatal() { return tdsState.get(this).fatal; }
+      get ignoreBOM() { return tdsState.get(this).ignoreBOM; }
     }
     globalThis.TextDecoderStream = TextDecoderStream;
   }
@@ -4225,50 +4246,68 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   // ---- Web BroadcastChannel (in-process & worker-scoped) ----
   if (typeof globalThis.BroadcastChannel !== 'function' && typeof globalThis.EventTarget === 'function') {
     const bcRegistry = new Map();
+    const bcState = new WeakMap();
+    function getBcState(ch) {
+      const s = bcState.get(ch);
+      if (!s) throw new TypeError('Invalid BroadcastChannel receiver');
+      return s;
+    }
     class BroadcastChannel extends globalThis.EventTarget {
       constructor(name) {
         super();
-        this.name = String(name);
-        this._closed = false;
-        this.onmessage = null;
-        this.onmessageerror = null;
-        if (!bcRegistry.has(this.name)) bcRegistry.set(this.name, new Set());
-        bcRegistry.get(this.name).add(this);
+        const s = {
+          name: String(name),
+          closed: false,
+          onmessage: null,
+          onmessageerror: null,
+        };
+        bcState.set(this, s);
+        if (!bcRegistry.has(s.name)) bcRegistry.set(s.name, new Set());
+        bcRegistry.get(s.name).add(this);
       }
+      get name() { return getBcState(this).name; }
+      get onmessage() { return getBcState(this).onmessage; }
+      set onmessage(fn) { getBcState(this).onmessage = typeof fn === 'function' ? fn : null; }
+      get onmessageerror() { return getBcState(this).onmessageerror; }
+      set onmessageerror(fn) { getBcState(this).onmessageerror = typeof fn === 'function' ? fn : null; }
       ref() { return this; }
       unref() { return this; }
       postMessage(data) {
-        if (this._closed) throw Object.assign(new Error('Channel is closed'), { name: 'InvalidStateError' });
-        const peers = bcRegistry.get(this.name);
+        const s = getBcState(this);
+        if (s.closed) throw Object.assign(new Error('Channel is closed'), { name: 'InvalidStateError' });
+        const peers = bcRegistry.get(s.name);
         if (!peers) return;
         const snapshot = Array.from(peers);
         const cloned = typeof globalThis.structuredClone === 'function' ? globalThis.structuredClone(data) : data;
         for (const peer of snapshot) {
-          if (peer === this || peer._closed) continue;
+          const ps = bcState.get(peer);
+          if (peer === this || !ps || ps.closed) continue;
           queueMicrotask(() => {
-            if (peer._closed) return;
+            if (ps.closed) return;
             const ev = typeof globalThis.MessageEvent === 'function'
               ? new globalThis.MessageEvent('message', { data: cloned, origin: '', source: null })
               : Object.assign(new Event('message'), { data: cloned, origin: '', source: null });
             try { Object.defineProperty(ev, 'target', { value: peer, configurable: true }); } catch {}
             try { Object.defineProperty(ev, 'currentTarget', { value: peer, configurable: true }); } catch {}
-            if (typeof peer.onmessage === 'function') peer.onmessage(ev);
-            if (!peer._closed) peer.dispatchEvent(ev);
+            if (typeof ps.onmessage === 'function') ps.onmessage(ev);
+            if (!ps.closed) peer.dispatchEvent(ev);
           });
         }
       }
       close() {
-        if (this._closed) return;
-        this._closed = true;
-        const peers = bcRegistry.get(this.name);
+        const s = getBcState(this);
+        if (s.closed) return;
+        s.closed = true;
+        const peers = bcRegistry.get(s.name);
         if (peers) {
           peers.delete(this);
-          if (peers.size === 0) bcRegistry.delete(this.name);
+          if (peers.size === 0) bcRegistry.delete(s.name);
         }
       }
       [Symbol.for('nodejs.util.inspect.custom')](_depth, opts) {
-        const nameRepr = `'${String(this.name).replace(/'/g, "\\'")}'`;
-        const activeRepr = String(!this._closed);
+        const s = getBcState(this);
+        const nameRepr = `'${String(s.name).replace(/'/g, "\\'")}'`;
+        const activeRepr = String(!s.closed);
         const single = `BroadcastChannel { name: ${nameRepr}, active: ${activeRepr} }`;
         const breakLen = opts && typeof opts.breakLength === 'number' ? opts.breakLength : 80;
         if (single.length > breakLen) {
@@ -4285,58 +4324,78 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
 
   // ---- Web MessageChannel / MessagePort ----
   if (typeof globalThis.MessageChannel !== 'function' && typeof globalThis.EventTarget === 'function') {
+    const mpState = new WeakMap();
+    const mcState = new WeakMap();
+    function getMpState(port) {
+      const s = mpState.get(port);
+      if (!s) throw new TypeError('Invalid MessagePort receiver');
+      return s;
+    }
+    function deliverMessage(port, s, data) {
+      if (s.closed) return;
+      queueMicrotask(() => {
+        if (s.closed) return;
+        const ev = typeof globalThis.MessageEvent === 'function'
+          ? new globalThis.MessageEvent('message', { data })
+          : Object.assign(new Event('message'), { data });
+        port.dispatchEvent(ev);
+        if (typeof s.onmessage === 'function') s.onmessage(ev);
+      });
+    }
     class MessagePort extends globalThis.EventTarget {
       constructor() {
         super();
-        this._peer = null;
-        this._closed = false;
-        this._started = false;
-        this._queue = [];
-        this._onmessage = null;
-        this.onmessageerror = null;
-      }
-      get onmessage() { return this._onmessage; }
-      set onmessage(fn) {
-        this._onmessage = typeof fn === 'function' ? fn : null;
-        if (this._onmessage) this.start();
-      }
-      start() {
-        if (this._started) return;
-        this._started = true;
-        const pending = this._queue.splice(0);
-        for (const data of pending) this._deliver(data);
-      }
-      _deliver(data) {
-        if (this._closed) return;
-        queueMicrotask(() => {
-          if (this._closed) return;
-          const ev = typeof globalThis.MessageEvent === 'function'
-            ? new globalThis.MessageEvent('message', { data })
-            : Object.assign(new Event('message'), { data });
-          this.dispatchEvent(ev);
-          if (typeof this._onmessage === 'function') this._onmessage(ev);
+        mpState.set(this, {
+          peer: null,
+          closed: false,
+          started: false,
+          queue: [],
+          onmessage: null,
+          onmessageerror: null,
         });
       }
+      get onmessage() { return getMpState(this).onmessage; }
+      set onmessage(fn) {
+        const s = getMpState(this);
+        s.onmessage = typeof fn === 'function' ? fn : null;
+        if (s.onmessage) this.start();
+      }
+      get onmessageerror() { return getMpState(this).onmessageerror; }
+      set onmessageerror(fn) { getMpState(this).onmessageerror = typeof fn === 'function' ? fn : null; }
+      start() {
+        const s = getMpState(this);
+        if (s.started) return;
+        s.started = true;
+        const pending = s.queue.splice(0);
+        for (const data of pending) deliverMessage(this, s, data);
+      }
       postMessage(data) {
-        if (this._closed || !this._peer || this._peer._closed) return;
+        const s = getMpState(this);
+        if (s.closed || !s.peer) return;
+        const peerState = mpState.get(s.peer);
+        if (!peerState || peerState.closed) return;
         const cloned = typeof globalThis.structuredClone === 'function' ? globalThis.structuredClone(data) : data;
-        if (this._peer._started) this._peer._deliver(cloned);
-        else this._peer._queue.push(cloned);
+        if (peerState.started) deliverMessage(s.peer, peerState, cloned);
+        else peerState.queue.push(cloned);
       }
       close() {
-        this._closed = true;
-        this._queue.length = 0;
+        const s = getMpState(this);
+        s.closed = true;
+        s.queue.length = 0;
       }
       ref() {}
       unref() {}
     }
     class MessageChannel {
       constructor() {
-        this.port1 = new MessagePort();
-        this.port2 = new MessagePort();
-        this.port1._peer = this.port2;
-        this.port2._peer = this.port1;
+        const port1 = new MessagePort();
+        const port2 = new MessagePort();
+        mpState.get(port1).peer = port2;
+        mpState.get(port2).peer = port1;
+        mcState.set(this, { port1, port2 });
       }
+      get port1() { return mcState.get(this).port1; }
+      get port2() { return mcState.get(this).port2; }
     }
     globalThis.MessagePort = MessagePort;
     globalThis.MessageChannel = MessageChannel;

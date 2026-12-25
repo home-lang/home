@@ -62,6 +62,9 @@ globalThis.__home_tool_file_factory = function(fsOperation, Buffer) {
   function FileSource(path) {
     files.set(this, { path, observed: false, metadata: null });
   }
+  if (typeof globalThis.Blob === 'function' && globalThis.Blob.prototype) {
+    Object.setPrototypeOf(FileSource.prototype, globalThis.Blob.prototype);
+  }
   FileSource.prototype.exists = async function() {
     const metadata = inspect(stateFor(this));
     return metadata !== null && metadata.kind === 'file';
