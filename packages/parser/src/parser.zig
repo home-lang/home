@@ -150,6 +150,9 @@ pub const Parser = struct {
     suppress_pipe_or: u32,
     /// Macro system for expanding macro invocations
     macro_system: MacroSystem,
+    /// Nested type declarations hoisted out of struct bodies so they are
+    /// registered at module scope (both unqualified and as `Outer.Inner`).
+    pending_hoisted_stmts: std.ArrayList(ast.Stmt),
 
     /// Maximum allowed recursion depth to prevent stack overflow
     const MAX_RECURSION_DEPTH: usize = 256;
@@ -185,6 +188,7 @@ pub const Parser = struct {
             .suppress_else_in_expr = 0,
             .suppress_pipe_or = 0,
             .macro_system = macro_system,
+            .pending_hoisted_stmts = std.ArrayList(ast.Stmt).empty,
         };
     }
 
@@ -198,6 +202,10 @@ pub const Parser = struct {
             self.allocator.free(err_info.message);
         }
         self.errors.deinit(self.allocator);
+        for (self.pending_hoisted_stmts.items) |stmt| {
+            ast.deinitStmt(stmt, self.allocator);
+        }
+        self.pending_hoisted_stmts.deinit(self.allocator);
         self.module_resolver.deinit();
         self.symbol_table.deinit();
         self.macro_system.deinit();
@@ -919,6 +927,10 @@ pub const Parser = struct {
             const before = self.current;
             if (self.declaration()) |stmt| {
                 try statements.append(self.allocator, stmt);
+                if (self.pending_hoisted_stmts.items.len > 0) {
+                    try statements.appendSlice(self.allocator, self.pending_hoisted_stmts.items);
+                    self.pending_hoisted_stmts.clearRetainingCapacity();
+                }
                 self.panic_mode = false; // Successfully parsed, exit panic mode
             } else |err| {
                 // Out of memory is fatal — surface immediately.
@@ -1959,9 +1971,40 @@ pub const Parser = struct {
             //   `const NAME[: T] = expr`
             //   `const NAME = struct { ... }` / `enum { ... }` / `union { ... }`
             //   `pub const ...` (modifier already consumed above)
-            // We skip-parse for now (see comment above), then continue
-            // to the next member.
+            // Nested type bindings (`const Comparison = enum { ... }`) are parsed
+            // and hoisted alongside an `Outer.Inner` alias so both `Comparison`
+            // and `DeviceTrigger.Comparison` resolve in type annotations.
             if (self.match(&.{.Const})) {
+                const after_const = self.current;
+                if (self.check(.Identifier) and self.peekNext().type == .Equal) {
+                    const nested_tok = self.advance();
+                    if (self.peekTypeBindingAfterEquals()) |kind| {
+                        _ = self.advance(); // consume '='
+                        const hoisted = try self.parseAnonymousTypeBinding(kind, nested_tok.lexeme);
+                        if (member_is_pub) {
+                            switch (hoisted) {
+                                .StructDecl => |sd| sd.is_public = true,
+                                .EnumDecl => |ed| ed.is_public = true,
+                                .UnionDecl => |ud| ud.is_public = true,
+                                else => {},
+                            }
+                        }
+                        try self.pending_hoisted_stmts.append(self.allocator, hoisted);
+                        const qual_name = try std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ name, nested_tok.lexeme });
+                        errdefer self.allocator.free(qual_name);
+                        const qual_alias = try ast.TypeAliasDecl.init(
+                            self.allocator,
+                            qual_name,
+                            nested_tok.lexeme,
+                            ast.SourceLocation.fromToken(nested_tok),
+                        );
+                        qual_alias.name_owned = true;
+                        qual_alias.is_public = member_is_pub;
+                        try self.pending_hoisted_stmts.append(self.allocator, ast.Stmt{ .TypeAliasDecl = qual_alias });
+                        continue;
+                    }
+                }
+                self.current = after_const;
                 try self.skipNestedConstDecl();
                 continue;
             }

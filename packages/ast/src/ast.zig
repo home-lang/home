@@ -2381,6 +2381,7 @@ pub const UnionDecl = struct {
 pub const TypeAliasDecl = struct {
     node: Node,
     name: []const u8,
+    name_owned: bool = false,
     /// Function-type aliases (and tuple/array forms) produce a freshly
     /// allocated string here; primitive aliases reuse the token lexeme
     /// (which lives in the lexer's source buffer). The discriminator
@@ -2612,6 +2613,7 @@ pub const Program = struct {
                 allocator.destroy(decl);
             },
             .TypeAliasDecl => |decl| {
+                if (decl.name_owned) allocator.free(decl.name);
                 if (decl.target_type_owned) allocator.free(decl.target_type);
                 deinitAttributes(decl.attributes, allocator);
                 allocator.destroy(decl);

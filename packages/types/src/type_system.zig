@@ -1261,8 +1261,30 @@ pub const TypeChecker = struct {
                         .variants = &.{},
                     } });
                 },
+                .UnionDecl => |union_decl| {
+                    try self.env.define(union_decl.name, Type{ .Union = .{
+                        .name = union_decl.name,
+                        .variants = &.{},
+                    } });
+                },
                 .TraitDecl => |trait_decl| try self.trait_declarations.put(trait_decl.name, trait_decl),
                 else => {},
+            }
+        }
+
+        // Resolve type aliases that point to structs/enums/unions (including
+        // nested `Outer.Inner` aliases hoisted from struct bodies) before
+        // populating struct fields so cross-struct references like
+        // `DeviceTrigger.Comparison` resolve during Phase 1b.
+        for (self.program.statements) |stmt| {
+            if (stmt == .TypeAliasDecl) {
+                const alias_decl = stmt.TypeAliasDecl;
+                if (self.env.get(alias_decl.name) == null) {
+                    const alias_type = try self.parseTypeName(alias_decl.target_type);
+                    if (alias_type != .Unknown) {
+                        try self.env.define(alias_decl.name, alias_type);
+                    }
+                }
             }
         }
 
@@ -1355,7 +1377,39 @@ pub const TypeChecker = struct {
                     };
                     try self.env.define(enum_decl.name, enum_type);
                 },
+                .UnionDecl => |union_decl| {
+                    var variants = std.ArrayList(Type.UnionType.Variant).empty;
+                    defer variants.deinit(self.allocator);
+                    for (union_decl.variants) |variant| {
+                        var data_type: ?Type = null;
+                        if (variant.type_name) |type_name| {
+                            data_type = try self.parseTypeName(type_name);
+                        }
+                        try variants.append(self.allocator, .{
+                            .name = variant.name,
+                            .data_type = data_type,
+                        });
+                    }
+                    const variants_slice = try variants.toOwnedSlice(self.allocator);
+                    try self.env.trackAllocation(variants_slice);
+                    try self.env.define(union_decl.name, Type{ .Union = .{
+                        .name = union_decl.name,
+                        .variants = variants_slice,
+                    } });
+                },
                 else => {},
+            }
+        }
+
+        // Refresh type aliases pointing to structs/enums/unions now that full
+        // layouts, variants, and methods are populated.
+        for (self.program.statements) |stmt| {
+            if (stmt == .TypeAliasDecl) {
+                const alias_decl = stmt.TypeAliasDecl;
+                const alias_type = try self.parseTypeName(alias_decl.target_type);
+                if (alias_type != .Unknown) {
+                    try self.env.define(alias_decl.name, alias_type);
+                }
             }
         }
 
@@ -3205,10 +3259,12 @@ pub const TypeChecker = struct {
                     });
                 }
 
+                const variants_slice = try variants.toOwnedSlice(self.allocator);
+                try self.env.trackAllocation(variants_slice);
                 const union_type = Type{
                     .Union = .{
                         .name = union_decl.name,
-                        .variants = try variants.toOwnedSlice(self.allocator),
+                        .variants = variants_slice,
                     },
                 };
 
@@ -8292,6 +8348,41 @@ test "type: opaque @import/builtins, unknown namespace calls, and slice .ptr" {
         \\    }
         \\    return basics.malloc(0)
         \\}
+    ;
+    var lexer = Lexer.init(testing.allocator, src);
+    var tokens = try lexer.tokenize();
+    defer tokens.deinit(testing.allocator);
+
+    var parser = try Parser.init(testing.allocator, tokens.items);
+    defer parser.deinit();
+    const program = try parser.parse();
+    defer program.deinit(testing.allocator);
+
+    var checker = TypeChecker.init(testing.allocator, program);
+    defer checker.deinit();
+    const ok = try checker.check();
+    try testing.expect(ok);
+}
+
+test "type: nested struct type declarations and forward-referenced unions" {
+    const testing = std.testing;
+
+    const src =
+        \\pub const DeviceTrigger = struct {
+        \\    comparison: Comparison,
+        \\    pub const Comparison = enum {
+        \\        Equals,
+        \\        GreaterThan,
+        \\    };
+        \\};
+        \\pub const SensorTrigger = struct {
+        \\    comparison: DeviceTrigger.Comparison,
+        \\    payload: Payload,
+        \\};
+        \\pub const Payload = union {
+        \\    num: u32,
+        \\    flag: bool,
+        \\};
     ;
     var lexer = Lexer.init(testing.allocator, src);
     var tokens = try lexer.tokenize();
