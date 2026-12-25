@@ -605,4 +605,16 @@ describe('Node.js compatibility wave 3', () => {
     expect(typeof testReporters.spec).toBe('function');
     expect(typeof testReporters.lcov).toBe('function');
   });
+
+  test('util.getCallSites returns structured call site frames', () => {
+    function helperFrame() {
+      return util.getCallSites(3);
+    }
+    const sites = helperFrame();
+    expect(Array.isArray(sites)).toBe(true);
+    expect(sites.length).toBeGreaterThan(0);
+    expect(sites[0].functionName).toContain('helperFrame');
+    expect(typeof sites[0].lineNumber).toBe('number');
+    expect(typeof sites[0].columnNumber).toBe('number');
+  });
 });

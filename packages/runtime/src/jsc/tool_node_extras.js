@@ -1319,7 +1319,79 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   strict.CallTracker = CallTracker;
 
   if (typeof utilApi.getCallSites !== 'function') {
-    utilApi.getCallSites = function getCallSites() { return []; };
+    utilApi.getCallSites = function getCallSites(frameCountOrOpts, maybeOpts) {
+      let frameCount = 10;
+      let opts = maybeOpts;
+      if (typeof frameCountOrOpts === 'object' && frameCountOrOpts !== null) {
+        opts = frameCountOrOpts;
+      } else if (frameCountOrOpts !== undefined) {
+        if (typeof frameCountOrOpts !== 'number') {
+          argError('ERR_INVALID_ARG_TYPE', 'The "frameCount" argument must be of type number.');
+        }
+        if (!Number.isInteger(frameCountOrOpts) || frameCountOrOpts < 1 || frameCountOrOpts > 200) {
+          argError('ERR_OUT_OF_RANGE', 'The value of "frameCount" is out of range. It must be >= 1 and <= 200.', true);
+        }
+        frameCount = frameCountOrOpts;
+      }
+      if (opts !== undefined && (typeof opts !== 'object' || opts === null)) {
+        argError('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.');
+      }
+      const err = new Error();
+      const stack = typeof err.stack === 'string' ? err.stack : '';
+      const lines = stack.split('\n');
+      const frames = [];
+      let skippedSelf = false;
+      for (let i = 0; i < lines.length && frames.length < frameCount; i++) {
+        const line = lines[i].trim();
+        if (!line || line === 'Error' || line.startsWith('Error:')) continue;
+        let fnName = '';
+        let scriptName = '';
+        let lineNumber = 0;
+        let columnNumber = 0;
+        // V8 format: "at fn (script:line:col)" or "at script:line:col"
+        const v8WithFn = /^at\s+(.+?)\s+\((.+):(\d+):(\d+)\)$/.exec(line);
+        const v8NoFn = !v8WithFn && /^at\s+(.+):(\d+):(\d+)$/.exec(line);
+        // JSC / zig-js format: "fn@script:line:col" or "@script:line:col"
+        const jscMatch = !v8WithFn && !v8NoFn && /^(.*?)@(.*):(\d+):(\d+)$/.exec(line);
+        if (v8WithFn) {
+          fnName = v8WithFn[1];
+          scriptName = v8WithFn[2];
+          lineNumber = Number(v8WithFn[3]);
+          columnNumber = Number(v8WithFn[4]);
+        } else if (v8NoFn) {
+          scriptName = v8NoFn[1];
+          lineNumber = Number(v8NoFn[2]);
+          columnNumber = Number(v8NoFn[3]);
+        } else if (jscMatch) {
+          fnName = jscMatch[1] || '';
+          scriptName = jscMatch[2] || '';
+          lineNumber = Number(jscMatch[3]);
+          columnNumber = Number(jscMatch[4]);
+        } else {
+          continue;
+        }
+        if (!skippedSelf && (fnName === 'getCallSites' || fnName.endsWith('.getCallSites'))) {
+          skippedSelf = true;
+          continue;
+        }
+        const entry = Object.create(null);
+        entry.functionName = fnName;
+        entry.scriptId = '0';
+        entry.scriptName = scriptName;
+        entry.lineNumber = lineNumber;
+        entry.columnNumber = columnNumber;
+        entry.column = columnNumber;
+        frames.push(entry);
+      }
+      return frames;
+    };
+  }
+  if (typeof utilApi.markPromiseAsHandled !== 'function') {
+    utilApi.markPromiseAsHandled = function markPromiseAsHandled(promise) {
+      if (promise && typeof promise.then === 'function') {
+        promise.then(undefined, () => {});
+      }
+    };
   }
   if (typeof utilApi.deprecate !== 'function') {
     const warnedCodes = new Set();
