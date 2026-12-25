@@ -297,3 +297,201 @@ test "linker_driver caches module .o by SHA-256 and links a real executable with
     defer testing.allocator.free(run.stderr);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, run.term);
 }
+
+test "end-to-end AOT pipeline differential parity vs Node.js across fusion, NaN, scoping, classes, templates, for..of, Math, strings, closures, and multi-file init" {
+    if (builtin.cpu.arch != .aarch64 or builtin.os.tag != .macos) return error.SkipZigTest;
+
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const mg = @import("module_graph.zig");
+    const sema_mod = @import("sema.zig");
+    const cp_mod = @import("const_pool.zig");
+    const lower_mod = @import("lower.zig");
+
+    var threaded = std.Io.Threaded.init(alloc, .{ .environ = std.testing.environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    // Ensure libhome-aot-rt.a is available for linking.
+    Io.Dir.cwd().access(io, "zig-out/lib/libhome-aot-rt.a", .{}) catch return error.SkipZigTest;
+
+    const dir = "/tmp/home_aot_diff_parity_e2e";
+    {
+        const rm = std.process.run(alloc, io, .{ .argv = &.{ "rm", "-rf", dir } }) catch null;
+        if (rm) |r| {
+            alloc.free(r.stdout);
+            alloc.free(r.stderr);
+        }
+    }
+    try Io.Dir.cwd().createDirPath(io, dir);
+    defer {
+        const rm = std.process.run(alloc, io, .{ .argv = &.{ "rm", "-rf", dir } }) catch null;
+        if (rm) |r| {
+            alloc.free(r.stdout);
+            alloc.free(r.stderr);
+        }
+    }
+
+    const helper_src =
+        \\console.log("init-helper");
+        \\export function square(n: number): number {
+        \\  return n * n;
+        \\}
+    ;
+    const entry_src =
+        \\import { square } from "./helper";
+        \\
+        \\class Box {
+        \\  val = 10;
+        \\  scale = 2.5;
+        \\}
+        \\
+        \\function hypotSq(a: number, b: number): number {
+        \\  return a * a + b * b;
+        \\}
+        \\
+        \\function shiftSum(a: number, b: number): number {
+        \\  return (a << 2) + (b << 3);
+        \\}
+        \\
+        \\function fact(n: number): number {
+        \\  if (n <= 1) return 1;
+        \\  return n * fact(n - 1);
+        \\}
+        \\
+        \\function scopingDemo(): number {
+        \\  let x: number = 10;
+        \\  {
+        \\    let x: number = 20;
+        \\    const y: number = x + 5;
+        \\    console.log("inner", x, y);
+        \\  }
+        \\  {
+        \\    const x: number = 99;
+        \\    console.log("const-shadow", x);
+        \\  }
+        \\  let e: number = 7;
+        \\  try {
+        \\    throw 42;
+        \\  } catch (e) {
+        \\    console.log("caught", e);
+        \\  }
+        \\  return x + e;
+        \\}
+        \\
+        \\function apply(cb: any, x: number): number {
+        \\  return cb(x);
+        \\}
+        \\
+        \\function addDef(a: number, b: number = 10): number {
+        \\  return a + b;
+        \\}
+        \\
+        \\function sumForOf(arr: number[]): number {
+        \\  let s: number = 0;
+        \\  for (const v of arr) {
+        \\    s += v;
+        \\  }
+        \\  return s;
+        \\}
+        \\
+        \\function nanDemo(x: number): number {
+        \\  const nan = 0.0 / 0.0;
+        \\  let bits: number = 0;
+        \\  if (nan < x) bits += 1;
+        \\  if (nan <= x) bits += 2;
+        \\  if (nan > x) bits += 4;
+        \\  if (nan >= x) bits += 8;
+        \\  if (nan === nan) bits += 16;
+        \\  if (nan !== nan) bits += 32;
+        \\  if (nan) bits += 64;
+        \\  const negZero = -0.0;
+        \\  if (negZero) bits += 128;
+        \\  return bits;
+        \\}
+        \\
+        \\console.log("hypotSq", hypotSq(3, 4), "shiftSum", shiftSum(3, 5));
+        \\console.log("fact", fact(10));
+        \\console.log("scoping", scopingDemo());
+        \\const b = new Box();
+        \\console.log("box", b.val, b.scale);
+        \\const nums = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100];
+        \\const last = nums.pop();
+        \\console.log("forOf", sumForOf(nums), "popped", last, "len", nums.length);
+        \\const sized = new Array(4).fill(5);
+        \\sized[2] = 77;
+        \\console.log("sized", sized.length, sized[0], sized[2]);
+        \\const s1 = "hello " + "world";
+        \\const s2 = `hello ${"world"}`;
+        \\console.log("strEq", s1 === s2 ? 1 : 0, s1 !== s2 ? 1 : 0, s1.charCodeAt(0), s1.indexOf("world"), s1.slice(6, 11));
+        \\console.log("strPred", s1.startsWith("hello") ? 1 : 0, s1.includes("orl") ? 1 : 0);
+        \\console.log("floatOps", (3.7 | 0), (-4.8 | 0), 5.5 % 2.0);
+        \\console.log("math", 2 ** 3, 3 ** 2, Math.hypot(3, 4), Math.round(3.5), Math.round(-3.5), Math.sign(-9), Math.min(9, 2, 7), Math.max(1, 8, 3));
+        \\console.log("nanBits", nanDemo(1.5));
+        \\console.log("defaults", addDef(5), addDef(5, 3));
+        \\console.log("closures", apply((n: number) => n * 3, 14), apply(square, 7));
+        \\const z0 = 0;
+        \\console.log("nullish", z0 ?? 99);
+        \\const fTern = 1 > 2 ? 10 : 2.5;
+        \\console.log("mixedTern", fTern);
+    ;
+
+    const helper_path = dir ++ "/helper.ts";
+    const entry_path = dir ++ "/entry.ts";
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = helper_path, .data = helper_src });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = entry_path, .data = entry_src });
+
+    // 1. Run with Node.js (needs .ts specifier for ESM import in Node)
+    const node_entry_src = try std.mem.replaceOwned(u8, alloc, entry_src, "\"./helper\"", "\"./helper.ts\"");
+    defer alloc.free(node_entry_src);
+    const node_entry_path = dir ++ "/node_entry.mts";
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = node_entry_path, .data = node_entry_src });
+
+    const node_run = try std.process.run(alloc, io, .{ .argv = &.{ "node", node_entry_path } });
+    defer alloc.free(node_run.stdout);
+    defer alloc.free(node_run.stderr);
+    if (node_run.term != .exited or node_run.term.exited != 0) {
+        std.debug.print("node failed: {s}\n", .{node_run.stderr});
+    }
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, node_run.term);
+
+    // 2. Compile with our full AOT pipeline and execute natively!
+    var graph = try mg.ModuleGraph.loadFromEntry(alloc, io, entry_path);
+    defer graph.deinit();
+    var sema = try sema_mod.ProgramSema.analyze(alloc, &graph);
+    defer sema.deinit();
+    var pool = cp_mod.ConstPool.init(alloc);
+    defer pool.deinit();
+    var mod_ir = try lower_mod.LowerContext.lowerGraph(alloc, &graph, &sema, &pool);
+    defer mod_ir.deinit();
+    _ = try opt_mod.optimizeModule(alloc, &mod_ir, .O2);
+    try mod_ir.verify();
+
+    var combined: std.ArrayListUnmanaged(u8) = .empty;
+    defer combined.deinit(alloc);
+    for (graph.init_order.items) |mid| {
+        const m = &graph.modules.items[mid];
+        try combined.appendSlice(alloc, m.path);
+        try combined.append(alloc, 0);
+        try combined.appendSlice(alloc, m.source);
+        try combined.append(alloc, 0);
+    }
+
+    const opts = LinkOptions{
+        .cache_dir = dir ++ "/cache",
+        .runtime_archive = "zig-out/lib/libhome-aot-rt.a",
+    };
+    var cached = try emitCachedObject(alloc, io, &mod_ir, combined.items, entry_path, opts);
+    defer cached.deinit(alloc);
+
+    const exe_out = dir ++ "/parity_bin";
+    try linkExecutable(alloc, io, &.{cached.obj_path}, exe_out, opts);
+
+    const aot_run = try std.process.run(alloc, io, .{ .argv = &.{exe_out} });
+    defer alloc.free(aot_run.stdout);
+    defer alloc.free(aot_run.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, aot_run.term);
+
+    // Byte-for-byte stdout differential parity against Node.js!
+    try testing.expectEqualStrings(node_run.stdout, aot_run.stdout);
+}

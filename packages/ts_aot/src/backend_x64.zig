@@ -273,6 +273,7 @@ pub const X64SsaBackend = struct {
             .alloc_packed_array_sized,
             .packed_array_push,
             .packed_array_pop,
+            .packed_array_fill,
             .get_packed_elem,
             .set_packed_elem,
             .alloc_closure,
@@ -1259,6 +1260,16 @@ pub const X64SsaBackend = struct {
                 const ra = try self.loadValToReg(plan, inst.a, a0);
                 if (ra != a0) try self.asm_buf.movRegReg(a0, ra);
                 _ = try self.emitCallSymbol("__home_rt_packed_arr_new_sized");
+                try self.storeRegToVal(plan, inst.id, .rax);
+            },
+            .packed_array_fill => {
+                const a0 = self.argReg(0);
+                const a1 = self.argReg(1);
+                const ra = try self.loadValToReg(plan, inst.a, a0);
+                if (ra != a0) try self.asm_buf.movRegReg(a0, ra);
+                const rb = try self.loadValToReg(plan, inst.b, a1);
+                if (rb != a1) try self.asm_buf.movRegReg(a1, rb);
+                _ = try self.emitCallSymbol("__home_rt_packed_arr_fill");
                 try self.storeRegToVal(plan, inst.id, .rax);
             },
             .packed_array_pop => {

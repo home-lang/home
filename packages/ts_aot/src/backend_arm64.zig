@@ -269,6 +269,7 @@ pub const Arm64SsaBackend = struct {
             .alloc_packed_array_sized,
             .packed_array_push,
             .packed_array_pop,
+            .packed_array_fill,
             .set_packed_elem,
             .alloc_closure,
             .math_round,
@@ -1937,6 +1938,14 @@ pub const Arm64SsaBackend = struct {
                 const rn = try self.loadValToReg(plan, inst.a, .x0);
                 if (rn != .x0) try self.asm_buf.movRegReg(.x0, rn);
                 try self.emitCallSymbol("__home_rt_packed_arr_new_sized");
+                try self.storeRegToVal(plan, inst.id, .x0);
+            },
+            .packed_array_fill => {
+                const ra = try self.loadValToReg(plan, inst.a, .x16);
+                const rb = try self.loadValToReg(plan, inst.b, .x17);
+                if (ra != .x0) try self.asm_buf.movRegReg(.x0, ra);
+                if (rb != .x1) try self.asm_buf.movRegReg(.x1, rb);
+                try self.emitCallSymbol("__home_rt_packed_arr_fill");
                 try self.storeRegToVal(plan, inst.id, .x0);
             },
             .packed_array_pop => {

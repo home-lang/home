@@ -957,6 +957,15 @@ pub export fn __home_rt_packed_arr_len(arr_opt: ?*const PackedArray) callconv(.c
     return @intCast(arr.len);
 }
 
+pub export fn __home_rt_packed_arr_fill(arr_opt: ?*PackedArray, bits: u64) callconv(.c) ?*PackedArray {
+    const arr = arr_opt orelse return null;
+    if (arr.data) |d| {
+        const len: usize = @intCast(arr.len);
+        @memset(d[0..len], bits);
+    }
+    return arr;
+}
+
 /// Thin libm / ECMAScript math wrappers (dead-stripped by linker when unused!).
 pub export fn __home_rt_math_pow(base: f64, exp: f64) callconv(.c) f64 {
     return std.math.pow(f64, base, exp);

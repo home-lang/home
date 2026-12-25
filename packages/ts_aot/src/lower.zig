@@ -985,6 +985,16 @@ const FnBuilder = struct {
                     return ld;
                 }
                 if (self.env.get(name)) |v| return v;
+                // Built-in global numeric/primitive constants
+                if (std.mem.eql(u8, name, "NaN")) {
+                    return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_f64, .ty = .f64_t, .imm_f64 = std.math.nan(f64) });
+                }
+                if (std.mem.eql(u8, name, "Infinity")) {
+                    return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_f64, .ty = .f64_t, .imm_f64 = std.math.inf(f64) });
+                }
+                if (std.mem.eql(u8, name, "undefined")) {
+                    return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t });
+                }
                 // First-class top-level function value passed as callback!
                 if (self.ctx.fn_return_types.contains(name)) {
                     return self.f.emit(self.cur_block, .{
@@ -1317,7 +1327,8 @@ const FnBuilder = struct {
                     if (lty == .f64_t) lhs = try self.f.emit(self.cur_block, .{ .id = 0, .op = .f64_to_i64, .ty = .i64_t, .a = lhs });
                     if (rty == .f64_t) rhs = try self.f.emit(self.cur_block, .{ .id = 0, .op = .f64_to_i64, .ty = .i64_t, .a = rhs });
                 }
-                const is_float = !is_bitwise and (lty == .f64_t or rty == .f64_t);
+                const div_by_zero_i64 = (bp.op == .div and self.f.insts.items[rhs].op == .const_i64 and self.f.insts.items[rhs].imm_i64 == 0);
+                const is_float = (!is_bitwise and (lty == .f64_t or rty == .f64_t)) or div_by_zero_i64;
                 if (is_float) {
                     if (lty != .f64_t) {
                         lhs = try self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = lhs });
@@ -1486,6 +1497,15 @@ const FnBuilder = struct {
                         }
                         if (std.mem.eql(u8, fname, "MIN_SAFE_INTEGER")) {
                             return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = -9007199254740991 });
+                        }
+                        if (std.mem.eql(u8, fname, "NaN")) {
+                            return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_f64, .ty = .f64_t, .imm_f64 = std.math.nan(f64) });
+                        }
+                        if (std.mem.eql(u8, fname, "POSITIVE_INFINITY")) {
+                            return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_f64, .ty = .f64_t, .imm_f64 = std.math.inf(f64) });
+                        }
+                        if (std.mem.eql(u8, fname, "NEGATIVE_INFINITY")) {
+                            return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_f64, .ty = .f64_t, .imm_f64 = -std.math.inf(f64) });
                         }
                     }
                 }
@@ -1693,6 +1713,15 @@ const FnBuilder = struct {
                         if (std.mem.eql(u8, mname, "pop")) {
                             const ety = self.array_elem_types.get(recv) orelse .i64_t;
                             return self.f.emit(self.cur_block, .{ .id = 0, .op = .packed_array_pop, .ty = ety, .a = recv });
+                        }
+                        if (std.mem.eql(u8, mname, "fill") and lowered_args.items.len >= 1) {
+                            const fv = lowered_args.items[0];
+                            if (self.f.insts.items[fv].ty == .f64_t) {
+                                try self.array_elem_types.put(recv, .f64_t);
+                            }
+                            const res = try self.f.emit(self.cur_block, .{ .id = 0, .op = .packed_array_fill, .ty = .js_array_t, .a = recv, .b = fv });
+                            if (self.array_elem_types.get(recv)) |ety| try self.array_elem_types.put(res, ety);
+                            return res;
                         }
                     } else if (recv_ty == .js_string_t) {
                         if (std.mem.eql(u8, mname, "charCodeAt") and lowered_args.items.len >= 1) {
