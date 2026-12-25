@@ -909,6 +909,35 @@ pub const X64SsaBackend = struct {
                 const work: x64.Register = if (dst_conflicts_b) .rax else dst;
 
                 const ra = try self.loadValToReg(plan, inst.a, work);
+
+                // Non-destructive 3-operand `LEA` fast paths (eliminates `mov work, ra` AND 3-cycle `imul`!).
+                if (rb_loc == .inline_const) {
+                    const imm = rb_loc.inline_const;
+                    if (inst.op == .add_i64 and ra != work and fitsI32(imm)) {
+                        try self.asm_buf.leaRegMem(work, ra, @intCast(imm));
+                        try self.storeRegToVal(plan, inst.id, work);
+                        return;
+                    }
+                    if (inst.op == .sub_i64 and ra != work and imm > std.math.minInt(i32) and imm <= std.math.maxInt(i32)) {
+                        try self.asm_buf.leaRegMem(work, ra, @intCast(-imm));
+                        try self.storeRegToVal(plan, inst.id, work);
+                        return;
+                    }
+                    if (inst.op == .mul_i64 and ra != .rsp and (imm == 3 or imm == 5 or imm == 9)) {
+                        const scale: x64.Assembler.SibScale = if (imm == 3) .two else if (imm == 5) .four else .eight;
+                        try self.asm_buf.leaRegMemSib(work, ra, ra, scale, 0);
+                        try self.storeRegToVal(plan, inst.id, work);
+                        return;
+                    }
+                } else if (inst.op == .add_i64 and ra != work) {
+                    const rb = try self.loadValToReg(plan, inst.b, .r10);
+                    if (rb != .rsp) {
+                        try self.asm_buf.leaRegMemSib(work, ra, rb, .one, 0);
+                        try self.storeRegToVal(plan, inst.id, work);
+                        return;
+                    }
+                }
+
                 if (ra != work) try self.asm_buf.movRegReg(work, ra);
 
                 // Immediate fast paths.
@@ -923,6 +952,14 @@ pub const X64SsaBackend = struct {
                         try self.asm_buf.subRegImm32(work, @intCast(imm));
                         try self.storeRegToVal(plan, inst.id, work);
                         return;
+                    }
+                    if (inst.op == .mul_i64 and imm > 0 and ((@as(u64, @intCast(imm)) & (@as(u64, @intCast(imm)) - 1)) == 0)) {
+                        const k: u8 = @intCast(@ctz(@as(u64, @intCast(imm))));
+                        if (k >= 1 and k <= 63) {
+                            try self.asm_buf.shlRegImm8(work, k);
+                            try self.storeRegToVal(plan, inst.id, work);
+                            return;
+                        }
                     }
                     if (inst.op == .mul_i64 and fitsI32(imm)) {
                         try self.asm_buf.imulRegImm32(work, @intCast(imm));

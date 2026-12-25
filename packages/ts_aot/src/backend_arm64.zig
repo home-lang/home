@@ -511,16 +511,18 @@ pub const Arm64SsaBackend = struct {
                     const prev = f.insts.items[pid];
                     if (use_count[pid] == 1 and !crosses_block[pid] and (inst.op == .br_if or inst.op == .select) and inst.a == pid and isCmpOp(prev.op)) {
                         fused_cmp[pid] = true;
-                        // Fuse integer `cmp_eq(x, 0)` / `cmp_ne(x, 0)` + `br_if` directly into single-insn `cbz`/`cbnz`!
-                        if (inst.op == .br_if and (prev.op == .cmp_eq or prev.op == .cmp_ne) and !isFpCmp(f, prev) and
+                        // Fuse integer `cmp_eq(x, 0)` / `cmp_ne(x, 0)` -> `cbz`/`cbnz`, and signed `cmp_lt(x, 0)` / `cmp_ge(x, 0)` -> `tbnz`/`tbz #63`!
+                        if (inst.op == .br_if and !isFpCmp(f, prev) and
                             prev.a != ir.NONE_VAL and prev.b != ir.NONE_VAL and
                             (f.insts.items[prev.b].op == .const_i64 or f.insts.items[prev.b].op == .const_bool) and
-                            f.insts.items[prev.b].imm_i64 == 0)
+                            f.insts.items[prev.b].imm_i64 == 0 and
+                            (prev.op == .cmp_eq or prev.op == .cmp_ne or
+                                (n <= 1024 and (prev.op == .cmp_lt or prev.op == .cmp_ge) and f.insts.items[prev.a].ty == .i64_t)))
                         {
                             fused_cbz[pid] = true;
                             // Further fuse single-use `bit_and(x, 1 << k)` + `cmp_eq/ne(..., 0)` + `br_if` -> single `tbz`/`tbnz`!
                             // Bound function size so intra-function delta always fits in TBZ's signed 14-bit (±32 KB) range.
-                            if (n <= 1024 and prev.a < n and use_count[prev.a] == 1 and !crosses_block[prev.a] and def_block[prev.a] == bid) {
+                            if (n <= 1024 and (prev.op == .cmp_eq or prev.op == .cmp_ne) and prev.a < n and use_count[prev.a] == 1 and !crosses_block[prev.a] and def_block[prev.a] == bid) {
                                 const cand = f.insts.items[prev.a];
                                 if (cand.op == .bit_and and cand.a != ir.NONE_VAL and cand.b != ir.NONE_VAL and
                                     f.insts.items[cand.b].op == .const_i64 and f.insts.items[cand.b].imm_i64 > 0)
@@ -2686,9 +2688,33 @@ pub const Arm64SsaBackend = struct {
                 try self.asm_buf.b(0);
             },
             .br_if => {
-                // Fused integer `cmp_eq(x, 0)` / `cmp_ne(x, 0)` -> single `cbz`/`cbnz` (or `tbz`/`tbnz` for `(x & (1 << k)) == 0`!)
+                // Fused integer `cmp_eq/ne(x, 0)` -> `cbz`/`cbnz`, `(x & (1 << k)) == 0` -> `tbz`/`tbnz`,
+                // and signed `cmp_lt/ge(x, 0)` -> single-instruction sign-bit `tbnz`/`tbz #63`!
                 if (inst.a != ir.NONE_VAL and plan.fused_cbz[inst.a]) {
                     const cmp_i = f.insts.items[inst.a];
+                    if (cmp_i.op == .cmp_lt or cmp_i.op == .cmp_ge) {
+                        const ra = try self.loadValToReg(plan, cmp_i.a, .x16);
+                        // Bit 63 == 0 means x >= 0; bit 63 == 1 means x < 0.
+                        const zero_target = if (cmp_i.op == .cmp_ge) inst.target_block else inst.else_block;
+                        const nonzero_target = if (cmp_i.op == .cmp_ge) inst.else_block else inst.target_block;
+                        if (next_bid != null and next_bid.? == nonzero_target) {
+                            const pos = self.asm_buf.getPosition();
+                            try branches.append(self.allocator, .{ .pos = pos, .target_bb = zero_target, .kind = .tbz, .reg = ra, .bit_pos = 63 });
+                            try self.emitRaw32(0xB6F80000);
+                        } else if (next_bid != null and next_bid.? == zero_target) {
+                            const pos = self.asm_buf.getPosition();
+                            try branches.append(self.allocator, .{ .pos = pos, .target_bb = nonzero_target, .kind = .tbnz, .reg = ra, .bit_pos = 63 });
+                            try self.emitRaw32(0xB7F80000);
+                        } else {
+                            const z_pos = self.asm_buf.getPosition();
+                            try branches.append(self.allocator, .{ .pos = z_pos, .target_bb = zero_target, .kind = .tbz, .reg = ra, .bit_pos = 63 });
+                            try self.emitRaw32(0xB6F80000);
+                            const nz_pos = self.asm_buf.getPosition();
+                            try branches.append(self.allocator, .{ .pos = nz_pos, .target_bb = nonzero_target, .kind = .uncond });
+                            try self.asm_buf.b(0);
+                        }
+                        return;
+                    }
                     const zero_target = if (cmp_i.op == .cmp_eq) inst.target_block else inst.else_block;
                     const nonzero_target = if (cmp_i.op == .cmp_eq) inst.else_block else inst.target_block;
                     if (plan.fused_tbz[cmp_i.a]) {
