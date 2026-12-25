@@ -5955,21 +5955,205 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       };
     }
   }
-  if (typeof globalThis.ReadableStreamBYOBReader !== 'function') {
-    globalThis.ReadableStreamBYOBReader = class ReadableStreamBYOBReader {
+  if (typeof globalThis.ReadableStream === 'function' && !globalThis.ReadableStream.__home_byte_stream_wrapped) {
+    const NativeRS = globalThis.ReadableStream;
+    const kIsByteStream = Symbol('kIsByteStream');
+    const kBytePullPending = Symbol('kBytePullPending');
+    const kByobInner = Symbol('kByobInner');
+    const kByobLeftover = Symbol('kByobLeftover');
+
+    class ReadableStreamBYOBRequest {
+      constructor(view, respondFn, respondWithNewViewFn) {
+        this._view = view;
+        this._respond = respondFn;
+        this._respondWithNewView = respondWithNewViewFn;
+      }
+      get view() { return this._view; }
+      respond(bytesWritten) {
+        if (typeof bytesWritten !== 'number' || !Number.isInteger(bytesWritten) || bytesWritten < 0) {
+          throw new RangeError('bytesWritten must be a non-negative integer');
+        }
+        const v = this._view;
+        this._view = null;
+        this._respond(bytesWritten, v);
+      }
+      respondWithNewView(view) {
+        if (!ArrayBuffer.isView(view)) throw new TypeError('view must be an ArrayBufferView');
+        this._view = null;
+        this._respondWithNewView(view);
+      }
+    }
+
+    class ReadableByteStreamController {
+      constructor(innerCtrl, byobState) {
+        this._inner = innerCtrl;
+        this._byobState = byobState;
+      }
+      get byobRequest() { return this._byobState.currentRequest; }
+      get desiredSize() { return this._inner.desiredSize; }
+      enqueue(chunk) {
+        if (!ArrayBuffer.isView(chunk)) {
+          throw new TypeError('ReadableByteStreamController.enqueue requires an ArrayBufferView');
+        }
+        const copy = new Uint8Array(chunk.byteLength);
+        copy.set(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+        this._inner.enqueue(copy);
+      }
+      close() {
+        this._byobState.closed = true;
+        this._inner.close();
+      }
+      error(e) {
+        this._byobState.closed = true;
+        this._inner.error(e);
+      }
+    }
+
+    class ReadableStreamBYOBReader {
       constructor(stream) {
-        if (!stream || typeof stream.getReader !== 'function') throw new TypeError('Invalid ReadableStream');
-        this._inner = stream.getReader();
+        if (!stream || typeof stream.getReader !== 'function') {
+          throw new TypeError('ReadableStreamBYOBReader requires a ReadableStream');
+        }
+        if (!stream[kIsByteStream]) {
+          throw new TypeError('Cannot create a BYOB reader for a non-byte ReadableStream');
+        }
+        this[kByobInner] = NativeRS.prototype.getReader.call(stream);
+        this[kByobLeftover] = null;
+        this._stream = stream;
       }
-      get closed() { return this._inner.closed; }
+      get closed() { return this[kByobInner].closed; }
       async read(view) {
-        const r = await this._inner.read();
-        if (r.done) return { done: true, value: view ? new Uint8Array(view.buffer, view.byteOffset, 0) : undefined };
-        return r;
+        if (!ArrayBuffer.isView(view)) {
+          throw new TypeError('The "view" argument must be an instance of ArrayBufferView.');
+        }
+        if (view.byteLength === 0) {
+          throw new TypeError('The "view" argument must have a non-zero byteLength.');
+        }
+        const ViewCtor = view.constructor;
+        const dst = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+        let chunk = this[kByobLeftover];
+        this[kByobLeftover] = null;
+        if (!chunk || chunk.byteLength === 0) {
+          const r = await this[kByobInner].read();
+          if (r.done) {
+            return {
+              done: true,
+              value: ViewCtor === DataView
+                ? new DataView(view.buffer, view.byteOffset, 0)
+                : new ViewCtor(view.buffer, view.byteOffset, 0),
+            };
+          }
+          const raw = r.value;
+          chunk = raw instanceof Uint8Array
+            ? raw
+            : (ArrayBuffer.isView(raw) ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength) : new Uint8Array(raw));
+        }
+        const elemSize = ViewCtor.BYTES_PER_ELEMENT || 1;
+        const avail = Math.min(dst.byteLength, chunk.byteLength);
+        const toCopy = avail - (avail % elemSize);
+        if (toCopy > 0) {
+          dst.set(chunk.subarray(0, toCopy), 0);
+        }
+        if (toCopy < chunk.byteLength) {
+          this[kByobLeftover] = chunk.subarray(toCopy);
+        }
+        const outView = ViewCtor === DataView
+          ? new DataView(view.buffer, view.byteOffset, toCopy)
+          : new ViewCtor(view.buffer, view.byteOffset, toCopy / elemSize);
+        return { done: false, value: outView };
       }
-      cancel(reason) { return this._inner.cancel(reason); }
-      releaseLock() { return this._inner.releaseLock(); }
+      cancel(reason) {
+        this[kByobLeftover] = null;
+        return this[kByobInner].cancel(reason);
+      }
+      releaseLock() {
+        this[kByobLeftover] = null;
+        return this[kByobInner].releaseLock();
+      }
+    }
+
+    function WrappedReadableStream(underlyingSource, strategy) {
+      if (!(this instanceof WrappedReadableStream)) {
+        throw new TypeError("Class constructor ReadableStream cannot be invoked without 'new'");
+      }
+      if (underlyingSource && typeof underlyingSource === 'object' && underlyingSource.type === 'bytes') {
+        if (strategy && typeof strategy === 'object' && strategy.size !== undefined) {
+          throw new RangeError('A byte stream queuing strategy cannot have a size() function');
+        }
+        const byobState = { currentRequest: null, closed: false };
+        let byteCtrl = null;
+        const autoSize = underlyingSource.autoAllocateChunkSize;
+        if (autoSize !== undefined && (!Number.isInteger(autoSize) || autoSize <= 0)) {
+          throw new RangeError('autoAllocateChunkSize must be a positive integer');
+        }
+        const innerStrategy = strategy && typeof strategy === 'object' && strategy.highWaterMark !== undefined
+          ? { highWaterMark: Number(strategy.highWaterMark) }
+          : undefined;
+        const rs = new NativeRS({
+          start(c) {
+            byteCtrl = new ReadableByteStreamController(c, byobState);
+            if (typeof underlyingSource.start === 'function') return underlyingSource.start(byteCtrl);
+          },
+          pull(c) {
+            if (!byteCtrl) byteCtrl = new ReadableByteStreamController(c, byobState);
+            if (autoSize) {
+              const alloc = new Uint8Array(autoSize);
+              byobState.currentRequest = new ReadableStreamBYOBRequest(
+                alloc,
+                (bytesWritten, v) => {
+                  byobState.currentRequest = null;
+                  if (bytesWritten > 0) c.enqueue(v.slice(0, bytesWritten));
+                },
+                (newView) => {
+                  byobState.currentRequest = null;
+                  const b = new Uint8Array(newView.buffer, newView.byteOffset, newView.byteLength);
+                  if (b.byteLength > 0) c.enqueue(b.slice());
+                },
+              );
+            }
+            if (typeof underlyingSource.pull === 'function') return underlyingSource.pull(byteCtrl);
+          },
+          cancel(reason) {
+            byobState.closed = true;
+            if (typeof underlyingSource.cancel === 'function') return underlyingSource.cancel(reason);
+          },
+        }, innerStrategy);
+        rs[kIsByteStream] = true;
+        return rs;
+      }
+      return arguments.length === 0 ? new NativeRS() : (arguments.length === 1 ? new NativeRS(underlyingSource) : new NativeRS(underlyingSource, strategy));
+    }
+    WrappedReadableStream.prototype = NativeRS.prototype;
+    Object.setPrototypeOf(WrappedReadableStream, NativeRS);
+    const origGetReader = NativeRS.prototype.getReader;
+    NativeRS.prototype.getReader = function getReader(options) {
+      if (options && typeof options === 'object' && options.mode === 'byob') {
+        return new ReadableStreamBYOBReader(this);
+      }
+      return origGetReader.apply(this, arguments);
     };
+    Object.defineProperty(WrappedReadableStream, '__home_byte_stream_wrapped', { value: true });
+
+    globalThis.ReadableStream = WrappedReadableStream;
+    globalThis.ReadableStreamBYOBReader = ReadableStreamBYOBReader;
+    globalThis.ReadableStreamBYOBRequest = ReadableStreamBYOBRequest;
+    globalThis.ReadableByteStreamController = ReadableByteStreamController;
+    if (builtins['stream/web']) {
+      Object.assign(builtins['stream/web'], {
+        ReadableStream: WrappedReadableStream,
+        ReadableStreamBYOBReader,
+        ReadableStreamBYOBRequest,
+        ReadableByteStreamController,
+      });
+    }
+    if (builtins['node:stream/web'] && builtins['node:stream/web'] !== builtins['stream/web']) {
+      Object.assign(builtins['node:stream/web'], {
+        ReadableStream: WrappedReadableStream,
+        ReadableStreamBYOBReader,
+        ReadableStreamBYOBRequest,
+        ReadableByteStreamController,
+      });
+    }
   }
   if (typeof globalThis.PerformanceEntry !== 'function') {
     globalThis.PerformanceEntry = class PerformanceEntry {

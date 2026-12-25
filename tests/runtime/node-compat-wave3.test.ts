@@ -505,4 +505,24 @@ describe('Node.js compatibility wave 3', () => {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  test('ReadableStream type: "bytes" and ReadableStreamBYOBReader slice chunks accurately', async () => {
+    const rs = new ReadableStream({
+      type: 'bytes',
+      start(controller) {
+        controller.enqueue(new Uint8Array([10, 20, 30, 40]));
+        controller.close();
+      },
+    });
+    const reader = rs.getReader({ mode: 'byob' });
+    const r1 = await reader.read(new Uint8Array(2));
+    expect(r1.done).toBe(false);
+    expect(Array.from(r1.value!)).toEqual([10, 20]);
+    const r2 = await reader.read(new Uint8Array(4));
+    expect(r2.done).toBe(false);
+    expect(Array.from(r2.value!)).toEqual([30, 40]);
+    const r3 = await reader.read(new Uint8Array(2));
+    expect(r3.done).toBe(true);
+    expect(r3.value!.byteLength).toBe(0);
+  });
 });
