@@ -51,14 +51,15 @@ pub const PrecompiledRegex = struct {
     /// Execute the precompiled Thompson NFA bytecode in guaranteed linear time O(N * M)
     /// (immune to catastrophic ReDoS backtracking).
     pub fn testMatch(self: *const PrecompiledRegex, input: []const u8) bool {
+        const anchored_zero = self.flags.sticky or (self.anchored_start and !self.flags.multiline);
         if (self.literal_prefix.len > 0) {
-            if (self.anchored_start and !self.flags.multiline) {
+            if (anchored_zero) {
                 if (!startsWithCase(input, self.literal_prefix, self.flags.ignore_case)) return false;
             } else {
                 if (findSubstringCase(input, self.literal_prefix, self.flags.ignore_case) == null) return false;
             }
         }
-        return matchNfa(self.bytecode, input, self.flags, self.anchored_start and !self.flags.multiline);
+        return matchNfa(self.bytecode, input, self.flags, anchored_zero);
     }
 };
 
@@ -97,10 +98,10 @@ const RegexCompiler = struct {
         try self.bc.appendSlice(self.allocator, &bytes);
     }
 
-    fn patchI16(self: *RegexCompiler, offset_pos: usize, target: usize) void {
+    fn patchI16(self: *RegexCompiler, offset_pos: usize, target: usize) !void {
         const rel: i32 = @as(i32, @intCast(target)) - @as(i32, @intCast(offset_pos + 2));
-        const clamped: i16 = std.math.cast(i16, rel) orelse std.math.maxInt(i16);
-        std.mem.writeInt(i16, self.bc.items[offset_pos..][0..2], clamped, .little);
+        const val: i16 = std.math.cast(i16, rel) orelse return error.RegexTooLarge;
+        std.mem.writeInt(i16, self.bc.items[offset_pos..][0..2], val, .little);
     }
 
     fn parseAlt(self: *RegexCompiler) anyerror!void {
@@ -111,7 +112,7 @@ const RegexCompiler = struct {
         while (true) {
             const branch_start = self.bc.items.len;
             if (split_patch) |sp| {
-                self.patchI16(sp, branch_start);
+                try self.patchI16(sp, branch_start);
                 split_patch = null;
             }
             // Reserve a SPLIT if there is another `|` at this nesting level (we'll know after scanning, or insert).
@@ -139,7 +140,7 @@ const RegexCompiler = struct {
             }
         }
         const end_pos = self.bc.items.len;
-        for (jmps.items) |jp| self.patchI16(jp, end_pos);
+        for (jmps.items) |jp| try self.patchI16(jp, end_pos);
     }
 
     fn parseSeq(self: *RegexCompiler) anyerror!void {
@@ -177,8 +178,8 @@ const RegexCompiler = struct {
                     try self.bc.append(self.allocator, RxOp.JMP);
                     const jp = self.bc.items.len;
                     try self.emitI16(0);
-                    self.patchI16(jp, l0);
-                    self.patchI16(sp, self.bc.items.len);
+                    try self.patchI16(jp, l0);
+                    try self.patchI16(sp, self.bc.items.len);
                 },
                 '+' => {
                     // L0: <atom>; SPLIT L_end; JMP L0; L_end:
@@ -190,8 +191,8 @@ const RegexCompiler = struct {
                     try self.bc.append(self.allocator, RxOp.JMP);
                     const jp = self.bc.items.len;
                     try self.emitI16(0);
-                    self.patchI16(jp, l0);
-                    self.patchI16(sp, self.bc.items.len);
+                    try self.patchI16(jp, l0);
+                    try self.patchI16(sp, self.bc.items.len);
                 },
                 '?' => {
                     // SPLIT L_end; <atom>; L_end:
@@ -199,7 +200,7 @@ const RegexCompiler = struct {
                     const sp = self.bc.items.len;
                     try self.emitI16(0);
                     try self.bc.appendSlice(self.allocator, atom.bc.items);
-                    self.patchI16(sp, self.bc.items.len);
+                    try self.patchI16(sp, self.bc.items.len);
                 },
                 else => unreachable,
             }
@@ -208,19 +209,23 @@ const RegexCompiler = struct {
         if (q == '{') {
             if (self.tryParseBraces()) |range| {
                 if (self.pos < self.src.len and self.src[self.pos] == '?') self.pos += 1;
-                const min_c = @min(range.min, 32);
+                if (range.min > 64) return error.RegexQuantifierTooLarge;
+                if (range.max) |max_raw| {
+                    if (max_raw > 64) return error.RegexQuantifierTooLarge;
+                }
+                const min_c = range.min;
                 for (0..min_c) |_| {
                     try self.bc.appendSlice(self.allocator, atom.bc.items);
                 }
                 if (range.max) |max_raw| {
-                    const max_c = @min(max_raw, 32);
+                    const max_c = max_raw;
                     if (max_c > min_c) {
                         for (0..(max_c - min_c)) |_| {
                             try self.bc.append(self.allocator, RxOp.SPLIT);
                             const sp = self.bc.items.len;
                             try self.emitI16(0);
                             try self.bc.appendSlice(self.allocator, atom.bc.items);
-                            self.patchI16(sp, self.bc.items.len);
+                            try self.patchI16(sp, self.bc.items.len);
                         }
                     }
                 } else {
@@ -233,8 +238,8 @@ const RegexCompiler = struct {
                     try self.bc.append(self.allocator, RxOp.JMP);
                     const jp = self.bc.items.len;
                     try self.emitI16(0);
-                    self.patchI16(jp, l0);
-                    self.patchI16(sp, self.bc.items.len);
+                    try self.patchI16(jp, l0);
+                    try self.patchI16(sp, self.bc.items.len);
                 }
                 return;
             }
@@ -355,15 +360,31 @@ const RegexCompiler = struct {
                 self.pos += 1;
                 switch (esc) {
                     'd' => try ranges.append(self.allocator, .{ '0', '9' }),
+                    'D' => {
+                        try ranges.append(self.allocator, .{ 0, '0' - 1 });
+                        try ranges.append(self.allocator, .{ '9' + 1, 255 });
+                    },
                     'w' => {
                         try ranges.append(self.allocator, .{ '0', '9' });
                         try ranges.append(self.allocator, .{ 'A', 'Z' });
                         try ranges.append(self.allocator, .{ 'a', 'z' });
                         try ranges.append(self.allocator, .{ '_', '_' });
                     },
+                    'W' => {
+                        try ranges.append(self.allocator, .{ 0, '0' - 1 });
+                        try ranges.append(self.allocator, .{ '9' + 1, 'A' - 1 });
+                        try ranges.append(self.allocator, .{ 'Z' + 1, '_' - 1 });
+                        try ranges.append(self.allocator, .{ '_' + 1, 'a' - 1 });
+                        try ranges.append(self.allocator, .{ 'z' + 1, 255 });
+                    },
                     's' => {
                         try ranges.append(self.allocator, .{ ' ', ' ' });
                         try ranges.append(self.allocator, .{ '\t', '\r' });
+                    },
+                    'S' => {
+                        try ranges.append(self.allocator, .{ 0, '\t' - 1 });
+                        try ranges.append(self.allocator, .{ '\r' + 1, ' ' - 1 });
+                        try ranges.append(self.allocator, .{ ' ' + 1, 255 });
                     },
                     'n' => try ranges.append(self.allocator, .{ '\n', '\n' }),
                     'r' => try ranges.append(self.allocator, .{ '\r', '\r' }),
@@ -556,13 +577,14 @@ fn classMatches(bc: []const u8, pc: usize, ch: u8, icase: bool) struct { matched
     const negated = bc[pc + 1] != 0;
     const cnt: usize = bc[pc + 2];
     const end_pc = @min(pc + 3 + cnt * 2, bc.len);
-    const c_cmp = if (icase) std.ascii.toLower(ch) else ch;
+    const ch_lo = if (icase) std.ascii.toLower(ch) else ch;
+    const ch_hi = if (icase) std.ascii.toUpper(ch) else ch;
     var hit = false;
     var off = pc + 3;
     while (off + 1 < end_pc) : (off += 2) {
-        const lo = if (icase) std.ascii.toLower(bc[off]) else bc[off];
-        const hi = if (icase) std.ascii.toLower(bc[off + 1]) else bc[off + 1];
-        if (c_cmp >= @min(lo, hi) and c_cmp <= @max(lo, hi)) {
+        const lo = bc[off];
+        const hi = bc[off + 1];
+        if ((ch >= lo and ch <= hi) or (icase and ((ch_lo >= lo and ch_lo <= hi) or (ch_hi >= lo and ch_hi <= hi)))) {
             hit = true;
             break;
         }
@@ -745,6 +767,25 @@ test "ConstPool deduplicates strings into .rodata and precompiles static RegExps
     // Quantifiers, character classes, alternation, shorthands, and s/m flags:
     const rx_email = try pool.compileRegex("^[a-z0-9._-]+@[a-z0-9.-]+\\.[a-z]{2,4}$", "i");
     try testing.expect(pool.regexes.items[rx_email].testMatch("Chris.Dev_1@Home-Lang.org"));
+
+    // Case-insensitive range /[Z-a]/i must match Z/z/[/\/]/^/_/`/a/A, NOT 'b' or 'm'!
+    const rx_za = try pool.compileRegex("^[Z-a]$", "i");
+    try testing.expect(pool.regexes.items[rx_za].testMatch("Z"));
+    try testing.expect(pool.regexes.items[rx_za].testMatch("a"));
+    try testing.expect(pool.regexes.items[rx_za].testMatch("_"));
+    try testing.expect(!pool.regexes.items[rx_za].testMatch("m"));
+
+    // \D inside character class & sticky flag:
+    const rx_nd = try pool.compileRegex("^[\\D]+$", "");
+    try testing.expect(pool.regexes.items[rx_nd].testMatch("abc"));
+    try testing.expect(!pool.regexes.items[rx_nd].testMatch("a1c"));
+
+    const rx_sticky = try pool.compileRegex("foo", "y");
+    try testing.expect(pool.regexes.items[rx_sticky].testMatch("foobar"));
+    try testing.expect(!pool.regexes.items[rx_sticky].testMatch("barfoo"));
+
+    // Quantifiers > 64 fail closed instead of silently clamping to 32.
+    try testing.expectError(error.RegexQuantifierTooLarge, pool.compileRegex("a{100}", ""));
     try testing.expect(!pool.regexes.items[rx_email].testMatch("bad@a.c"));
 
     const rx_alt = try pool.compileRegex("\\b(cat|dog|fox)\\s+\\d+\\b", "");

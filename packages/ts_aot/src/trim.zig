@@ -67,46 +67,181 @@ fn isIdentChar(c: u8) bool {
     return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_' or c == '$';
 }
 
-/// Comment- and string-aware identifier-boundary scanner so `// fetch()`, `"Intl."`, or
-/// `prefetch()` never trigger false subsystem retention in `--trim`.
+/// Comment-, string-, regex-, and template-expression-aware identifier scanner so
+/// `// fetch()`, `"Intl."`, or `prefetch()` never trigger false retention while
+/// `${fetch(url)}`, `globalThis.fetch`, `fetch (url)`, and `/regex/` ARE detected!
 fn sourceMentionsIdent(src: []const u8, ident: []const u8, require_suffix: ?u8) bool {
     var i: usize = 0;
+    var tpl_depth: usize = 0;
+    var brace_stack: [32]usize = @splat(0);
+    var prev_non_ws: u8 = 0;
     while (i < src.len) {
-        if (src[i] == '/' and i + 1 < src.len and src[i + 1] == '/') {
+        const c = src[i];
+        if (c == '/' and i + 1 < src.len and src[i + 1] == '/') {
             i += 2;
             while (i < src.len and src[i] != '\n') : (i += 1) {}
             continue;
         }
-        if (src[i] == '/' and i + 1 < src.len and src[i + 1] == '*') {
+        if (c == '/' and i + 1 < src.len and src[i + 1] == '*') {
             i += 2;
             while (i + 1 < src.len and !(src[i] == '*' and src[i + 1] == '/')) : (i += 1) {}
             i = @min(i + 2, src.len);
             continue;
         }
-        if (src[i] == '"' or src[i] == '\'' or src[i] == '`') {
-            const q = src[i];
+        // Skip regex literals (`/pattern/flags`) after expression-start punctuation so quotes inside `/don't/` don't eat code!
+        if (c == '/' and (prev_non_ws == 0 or std.mem.indexOfScalar(u8, "=(,[!&|?:;{}~+-*%^<>", prev_non_ws) != null)) {
+            i += 1;
+            var in_cc = false;
+            while (i < src.len and src[i] != '\n') : (i += 1) {
+                if (src[i] == '\\') {
+                    i += 1;
+                    continue;
+                }
+                if (src[i] == '[') in_cc = true else if (src[i] == ']') in_cc = false else if (src[i] == '/' and !in_cc) {
+                    i += 1;
+                    while (i < src.len and isIdentChar(src[i])) : (i += 1) {}
+                    break;
+                }
+            }
+            prev_non_ws = ')';
+            continue;
+        }
+        if (c == '"' or c == '\'') {
             i += 1;
             while (i < src.len) : (i += 1) {
                 if (src[i] == '\\') {
                     i += 1;
                     continue;
                 }
-                if (src[i] == q) {
+                if (src[i] == c) {
                     i += 1;
                     break;
                 }
             }
+            prev_non_ws = '"';
             continue;
         }
+        if (c == '`') {
+            // Skip template literal text chunks, but descend into `${ ... }` interpolation expressions!
+            i += 1;
+            while (i < src.len) {
+                if (src[i] == '\\') {
+                    i = @min(i + 2, src.len);
+                    continue;
+                }
+                if (src[i] == '$' and i + 1 < src.len and src[i + 1] == '{') {
+                    if (tpl_depth < brace_stack.len) {
+                        brace_stack[tpl_depth] = 1;
+                        tpl_depth += 1;
+                    }
+                    i += 2;
+                    prev_non_ws = '{';
+                    break;
+                }
+                if (src[i] == '`') {
+                    i += 1;
+                    prev_non_ws = '`';
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if (tpl_depth > 0) {
+            if (c == '{') {
+                brace_stack[tpl_depth - 1] += 1;
+                prev_non_ws = '{';
+                i += 1;
+                continue;
+            }
+            if (c == '}') {
+                brace_stack[tpl_depth - 1] -= 1;
+                if (brace_stack[tpl_depth - 1] == 0) {
+                    tpl_depth -= 1;
+                    // Resume scanning template literal text until next `${` or closing `` ` ``!
+                    i += 1;
+                    while (i < src.len) {
+                        if (src[i] == '\\') {
+                            i = @min(i + 2, src.len);
+                            continue;
+                        }
+                        if (src[i] == '$' and i + 1 < src.len and src[i + 1] == '{') {
+                            if (tpl_depth < brace_stack.len) {
+                                brace_stack[tpl_depth] = 1;
+                                tpl_depth += 1;
+                            }
+                            i += 2;
+                            prev_non_ws = '{';
+                            break;
+                        }
+                        if (src[i] == '`') {
+                            i += 1;
+                            prev_non_ws = '`';
+                            break;
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+            }
+        }
         if (i + ident.len <= src.len and std.mem.eql(u8, src[i .. i + ident.len], ident)) {
-            const left_ok = (i == 0 or (!isIdentChar(src[i - 1]) and src[i - 1] != '.'));
+            const left_is_global_dot = (i >= 11 and std.mem.eql(u8, src[i - 11 .. i], "globalThis.") and
+                (i == 11 or !isIdentChar(src[i - 12])));
+            const left_ok = (i == 0 or (!isIdentChar(src[i - 1]) and (src[i - 1] != '.' or left_is_global_dot)));
             const after = i + ident.len;
-            const right_ok = if (require_suffix) |suf|
-                (after < src.len and src[after] == suf)
-            else
-                (after == src.len or !isIdentChar(src[after]));
+            var right_ok = (after == src.len or !isIdentChar(src[after]));
+            if (require_suffix) |suf| {
+                // Allow optional whitespace before `(` or `.` (e.g. `fetch (url)`) or identifier boundary for values.
+                var k = after;
+                while (k < src.len and (src[k] == ' ' or src[k] == '\t')) : (k += 1) {}
+                right_ok = (k < src.len and src[k] == suf);
+            }
             if (left_ok and right_ok) return true;
         }
+        if (c != ' ' and c != '\t' and c != '\r' and c != '\n') prev_non_ws = c;
+        i += 1;
+    }
+    return false;
+}
+
+fn sourceHasRegexLiteral(src: []const u8) bool {
+    var i: usize = 0;
+    var prev_non_ws: u8 = 0;
+    while (i < src.len) {
+        const c = src[i];
+        if (c == '/' and i + 1 < src.len and src[i + 1] == '/') {
+            i += 2;
+            while (i < src.len and src[i] != '\n') : (i += 1) {}
+            continue;
+        }
+        if (c == '/' and i + 1 < src.len and src[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < src.len and !(src[i] == '*' and src[i + 1] == '/')) : (i += 1) {}
+            i = @min(i + 2, src.len);
+            continue;
+        }
+        if (c == '"' or c == '\'' or c == '`') {
+            i += 1;
+            while (i < src.len) : (i += 1) {
+                if (src[i] == '\\') {
+                    i += 1;
+                    continue;
+                }
+                if (src[i] == c) {
+                    i += 1;
+                    break;
+                }
+            }
+            prev_non_ws = '"';
+            continue;
+        }
+        if (c == '/' and i + 1 < src.len and src[i + 1] != '/' and src[i + 1] != '*' and
+            (prev_non_ws == 0 or std.mem.indexOfScalar(u8, "=(,[!&|?:;{}~+-*%^<>", prev_non_ws) != null))
+        {
+            return true;
+        }
+        if (c != ' ' and c != '\t' and c != '\r' and c != '\n') prev_non_ws = c;
         i += 1;
     }
     return false;
@@ -141,7 +276,7 @@ pub fn computeTrimPlan(
         if (sourceMentionsIdent(mod.source, "Intl", '.')) mask.enable(.intl);
         if (sourceMentionsIdent(mod.source, "Temporal", '.')) mask.enable(.temporal);
         if (sourceMentionsIdent(mod.source, "WebAssembly", null)) mask.enable(.wasm);
-        if (sourceMentionsIdent(mod.source, "RegExp", null)) mask.enable(.regex);
+        if (sourceMentionsIdent(mod.source, "RegExp", null) or sourceHasRegexLiteral(mod.source)) mask.enable(.regex);
         if (sourceMentionsIdent(mod.source, "setTimeout", '(') or sourceMentionsIdent(mod.source, "setInterval", '(')) {
             mask.enable(.timers);
         }
@@ -230,4 +365,19 @@ test "computeTrimPlan strips unused subsystems, enforces --no-eval, honors --kee
     const cplan = try computeTrimPlan(&comment_graph, &comment_sema, .auto, .disabled, &.{});
     try testing.expect(!cplan.mask.has(.fetch));
     try testing.expect(!cplan.mask.has(.intl));
+
+    // Template literal interpolation `${fetch(url)}`, regex literal `/don't/`, and `globalThis.fetch` MUST be retained!
+    var tpl_graph = try mg.ModuleGraph.loadFromMemory(
+        testing.allocator,
+        "tpl.ts",
+        \\const r = /don't/;
+        \\const s = `${fetch("https://example.com")}`;
+        \\console.log(r, s);
+    );
+    defer tpl_graph.deinit();
+    var tpl_sema = try sema_mod.ProgramSema.analyze(testing.allocator, &tpl_graph);
+    defer tpl_sema.deinit();
+    const tplan = try computeTrimPlan(&tpl_graph, &tpl_sema, .auto, .disabled, &.{});
+    try testing.expect(tplan.mask.has(.fetch));
+    try testing.expect(tplan.mask.has(.regex));
 }
