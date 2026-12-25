@@ -1,0 +1,1265 @@
+{
+  "matrix": {
+    "extends-self-and-chain-cycles/self-project": {
+      "normalized_stdout": "error TS18000: Circularity detected while resolving configuration: <ROOT>/tsconfig.json -> <ROOT>/tsconfig.json\n",
+      "exit": 2,
+      "changed": [
+        "dist/index.js",
+        "dist/tsconfig.tsbuildinfo"
+      ],
+      "build_info": {
+        "dist/tsconfig.tsbuildinfo": {
+          "roots": [
+            "index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [],
+          "missing_emit_signatures": [],
+          "signature_present": {
+            "index.ts": false
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      },
+      "outputs": {
+        "dist/index.js": "export const x = 1;\n"
+      }
+    },
+    "extends-self-and-chain-cycles/self-build": {
+      "normalized_stdout": "error TS18000: Circularity detected while resolving configuration: <ROOT>/tsconfig.json -> <ROOT>/tsconfig.json\n",
+      "changed": [
+        "dist/index.js",
+        "dist/tsconfig.tsbuildinfo"
+      ],
+      "build_info": {
+        "dist/tsconfig.tsbuildinfo": {
+          "roots": [
+            "index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [],
+          "missing_emit_signatures": [],
+          "signature_present": {
+            "index.ts": false
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      },
+      "outputs": {
+        "dist/index.js": "export const x = 1;\n"
+      }
+    },
+    "extends-self-and-chain-cycles/self-build-verbose": {
+      "normalized_stdout": "Projects in this build: \n    * tsconfig.json\n\nProject 'tsconfig.json' is out of date because output file 'dist/tsconfig.tsbuildinfo' does not exist\n\nBuilding project '<ROOT>/tsconfig.json'...\n\nerror TS18000: Circularity detected while resolving configuration: <ROOT>/tsconfig.json -> <ROOT>/tsconfig.json\n",
+      "changed": [
+        "dist/index.js",
+        "dist/tsconfig.tsbuildinfo"
+      ],
+      "build_info": {
+        "dist/tsconfig.tsbuildinfo": {
+          "roots": [
+            "index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [],
+          "missing_emit_signatures": [],
+          "signature_present": {
+            "index.ts": false
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      },
+      "outputs": {
+        "dist/index.js": "export const x = 1;\n"
+      }
+    },
+    "extends-self-and-chain-cycles/self-build-dry": {
+      "normalized_stdout": "A non-dry build would build project '<ROOT>/tsconfig.json'\n\n",
+      "exit": 0
+    },
+    "extends-self-and-chain-cycles/chain-project": {
+      "normalized_stdout": "error TS18000: Circularity detected while resolving configuration: <ROOT>/tsconfig.json -> <ROOT>/a.json -> <ROOT>/b.json -> <ROOT>/a.json\n",
+      "exit": 2,
+      "changed": [
+        "dist/index.d.ts",
+        "dist/index.js",
+        "dist/tsconfig.tsbuildinfo"
+      ],
+      "build_info": {
+        "dist/tsconfig.tsbuildinfo": {
+          "roots": [
+            "index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [],
+          "missing_emit_signatures": [],
+          "signature_present": {
+            "index.ts": true
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      },
+      "outputs": {
+        "dist/index.d.ts": "export declare const x: number;\n",
+        "dist/index.js": "export const x = 1;\n"
+      }
+    },
+    "extends-self-and-chain-cycles/chain-warm-project": {
+      "normalized_stdout": "error TS18000: Circularity detected while resolving configuration: <ROOT>/tsconfig.json -> <ROOT>/a.json -> <ROOT>/b.json -> <ROOT>/a.json\n",
+      "exit": 2,
+      "build_info": {
+        "dist/tsconfig.tsbuildinfo": {
+          "roots": [
+            "index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [],
+          "missing_emit_signatures": [],
+          "signature_present": {
+            "index.ts": true
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      },
+      "outputs": {
+        "dist/index.d.ts": "export declare const x: number;\n",
+        "dist/index.js": "export const x = 1;\n"
+      }
+    },
+    "extends-self-and-chain-cycles/chain-build": {
+      "normalized_stdout": "error TS18000: Circularity detected while resolving configuration: <ROOT>/tsconfig.json -> <ROOT>/a.json -> <ROOT>/b.json -> <ROOT>/a.json\n",
+      "changed": [
+        "dist/index.d.ts",
+        "dist/index.js",
+        "dist/tsconfig.tsbuildinfo"
+      ],
+      "build_info": {
+        "dist/tsconfig.tsbuildinfo": {
+          "roots": [
+            "index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [],
+          "missing_emit_signatures": [],
+          "signature_present": {
+            "index.ts": true
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      },
+      "outputs": {
+        "dist/index.d.ts": "export declare const x: number;\n",
+        "dist/index.js": "export const x = 1;\n"
+      }
+    },
+    "extends-self-and-chain-cycles/chain-warm-build": {
+      "normalized_stdout": "error TS18000: Circularity detected while resolving configuration: <ROOT>/tsconfig.json -> <ROOT>/a.json -> <ROOT>/b.json -> <ROOT>/a.json\n",
+      "build_info": {
+        "dist/tsconfig.tsbuildinfo": {
+          "roots": [
+            "index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [],
+          "missing_emit_signatures": [],
+          "signature_present": {
+            "index.ts": true
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      },
+      "outputs": {
+        "dist/index.d.ts": "export declare const x: number;\n",
+        "dist/index.js": "export const x = 1;\n"
+      }
+    },
+    "extends-self-and-chain-cycles/chain-recover-build": {
+      "changed": [
+        "dist/index.d.ts",
+        "dist/index.d.ts.map",
+        "dist/tsconfig.tsbuildinfo"
+      ]
+    },
+    "extends-self-and-chain-cycles/emit-cycle-project": {
+      "normalized_stdout": "error TS18000: Circularity detected while resolving configuration: <ROOT>/tsconfig.json -> <ROOT>/tsconfig.json\n"
+    },
+    "extends-self-and-chain-cycles/emit-cycle-build": {
+      "normalized_stdout": "error TS18000: Circularity detected while resolving configuration: <ROOT>/tsconfig.json -> <ROOT>/tsconfig.json\n",
+      "exit": 1
+    },
+    "extends-array-and-missing/array-cycle-project": {
+      "normalized_stdout": "error TS18000: Circularity detected while resolving configuration: <ROOT>/tsconfig.json -> <ROOT>/a.json -> <ROOT>/b.json -> <ROOT>/a.json\n"
+    },
+    "extends-array-and-missing/array-cycle-build": {
+      "normalized_stdout": "error TS18000: Circularity detected while resolving configuration: <ROOT>/tsconfig.json -> <ROOT>/a.json -> <ROOT>/b.json -> <ROOT>/a.json\n",
+      "exit": 1
+    },
+    "extends-array-and-missing/array-cycle-dry": {
+      "normalized_stdout": "A non-dry build would build project '<ROOT>/tsconfig.json'\n\n",
+      "exit": 0
+    },
+    "extends-array-and-missing/missing-rel-project": {
+      "exit": 2,
+      "changed": [
+        "dist/index.js",
+        "dist/tsconfig.tsbuildinfo"
+      ],
+      "build_info": {
+        "dist/tsconfig.tsbuildinfo": {
+          "roots": [
+            "index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [],
+          "missing_emit_signatures": [],
+          "signature_present": {
+            "index.ts": false
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      },
+      "outputs": {
+        "dist/index.js": "export const x = 1;\n"
+      }
+    },
+    "extends-array-and-missing/missing-rel-build": {
+      "changed": [
+        "dist/index.js",
+        "dist/tsconfig.tsbuildinfo"
+      ],
+      "build_info": {
+        "dist/tsconfig.tsbuildinfo": {
+          "roots": [
+            "index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [],
+          "missing_emit_signatures": [],
+          "signature_present": {
+            "index.ts": false
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      },
+      "outputs": {
+        "dist/index.js": "export const x = 1;\n"
+      }
+    },
+    "extends-array-and-missing/missing-rel-dry": {
+      "normalized_stdout": "A non-dry build would build project '<ROOT>/tsconfig.json'\n\n",
+      "exit": 0
+    },
+    "extends-array-and-missing/nested-missing-project": {
+      "exit": 2,
+      "changed": [
+        "dist/index.js",
+        "dist/tsconfig.tsbuildinfo"
+      ],
+      "build_info": {
+        "dist/tsconfig.tsbuildinfo": {
+          "roots": [
+            "index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [],
+          "missing_emit_signatures": [],
+          "signature_present": {
+            "index.ts": false
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      },
+      "outputs": {
+        "dist/index.js": "export const x = 1;\n"
+      }
+    },
+    "extends-array-and-missing/nested-missing-build": {
+      "changed": [
+        "dist/index.js",
+        "dist/tsconfig.tsbuildinfo"
+      ],
+      "build_info": {
+        "dist/tsconfig.tsbuildinfo": {
+          "roots": [
+            "index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [],
+          "missing_emit_signatures": [],
+          "signature_present": {
+            "index.ts": false
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      },
+      "outputs": {
+        "dist/index.js": "export const x = 1;\n"
+      }
+    },
+    "extends-array-and-missing/noext-build": {
+      "exit": 1
+    },
+    "extends-array-and-missing/pkg-project": {
+      "exit": 2,
+      "changed": [
+        "dist/index.js",
+        "dist/pkg.tsbuildinfo"
+      ],
+      "build_info": {
+        "dist/pkg.tsbuildinfo": {
+          "roots": [
+            "index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [],
+          "missing_emit_signatures": [],
+          "signature_present": {
+            "index.ts": false
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      },
+      "outputs": {
+        "dist/index.js": "export const x = 1;\n"
+      }
+    },
+    "extends-array-and-missing/pkg-build": {
+      "changed": [
+        "dist/index.js",
+        "dist/pkg.tsbuildinfo"
+      ],
+      "build_info": {
+        "dist/pkg.tsbuildinfo": {
+          "roots": [
+            "index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [],
+          "missing_emit_signatures": [],
+          "signature_present": {
+            "index.ts": false
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      },
+      "outputs": {
+        "dist/index.js": "export const x = 1;\n"
+      }
+    },
+    "extends-array-and-missing/array-pkg-build": {
+      "exit": 1
+    },
+    "extends-array-and-missing/nested-pkg-build": {
+      "exit": 1
+    },
+    "extends-and-references-types/ext-num-project": {
+      "exit": 2,
+      "changed": [
+        "dist/ext-num.tsbuildinfo",
+        "dist/index.js"
+      ],
+      "build_info": {
+        "dist/ext-num.tsbuildinfo": {
+          "roots": [
+            "index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [],
+          "missing_emit_signatures": [],
+          "signature_present": {
+            "index.ts": false
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      },
+      "outputs": {
+        "dist/index.js": "export const x = 1;\n"
+      }
+    },
+    "extends-and-references-types/ext-num-build": {
+      "changed": [
+        "dist/ext-num.tsbuildinfo",
+        "dist/index.js"
+      ],
+      "build_info": {
+        "dist/ext-num.tsbuildinfo": {
+          "roots": [
+            "index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [],
+          "missing_emit_signatures": [],
+          "signature_present": {
+            "index.ts": false
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      },
+      "outputs": {
+        "dist/index.js": "export const x = 1;\n"
+      }
+    },
+    "extends-and-references-types/ext-arr-num-build": {
+      "exit": 1
+    },
+    "extends-and-references-types/ref-not-array-project": {
+      "exit": 2,
+      "changed": [
+        "dist/index.js",
+        "dist/not-array.tsbuildinfo"
+      ],
+      "build_info": {
+        "dist/not-array.tsbuildinfo": {
+          "roots": [
+            "index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [],
+          "missing_emit_signatures": [],
+          "signature_present": {
+            "index.ts": false
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      },
+      "outputs": {
+        "dist/index.js": "export const x = 1;\n"
+      }
+    },
+    "extends-and-references-types/ref-not-array-build": {
+      "changed": [
+        "dist/index.js",
+        "dist/not-array.tsbuildinfo"
+      ],
+      "build_info": {
+        "dist/not-array.tsbuildinfo": {
+          "roots": [
+            "index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [],
+          "missing_emit_signatures": [],
+          "signature_present": {
+            "index.ts": false
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      },
+      "outputs": {
+        "dist/index.js": "export const x = 1;\n"
+      }
+    },
+    "extends-and-references-types/ref-elem-num-project": {
+      "exit": 2,
+      "changed": [
+        "dist/elem-num.tsbuildinfo",
+        "dist/index.js"
+      ],
+      "build_info": {
+        "dist/elem-num.tsbuildinfo": {
+          "roots": [
+            "index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [],
+          "missing_emit_signatures": [],
+          "signature_present": {
+            "index.ts": false
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      },
+      "outputs": {
+        "dist/index.js": "export const x = 1;\n"
+      }
+    },
+    "extends-and-references-types/ref-elem-num-build": {
+      "changed": [
+        "dist/elem-num.tsbuildinfo",
+        "dist/index.js"
+      ],
+      "build_info": {
+        "dist/elem-num.tsbuildinfo": {
+          "roots": [
+            "index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [],
+          "missing_emit_signatures": [],
+          "signature_present": {
+            "index.ts": false
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      },
+      "outputs": {
+        "dist/index.js": "export const x = 1;\n"
+      }
+    },
+    "extends-and-references-types/ref-num-path-project": {
+      "exit": 0,
+      "changed": [
+        "dist/index.js",
+        "dist/num-path.tsbuildinfo"
+      ],
+      "build_info": {
+        "dist/num-path.tsbuildinfo": {
+          "roots": [
+            "index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [],
+          "missing_emit_signatures": [],
+          "signature_present": {
+            "index.ts": false
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      },
+      "outputs": {
+        "dist/index.js": "export const x = 1;\n"
+      }
+    },
+    "extends-and-references-types/ref-num-path-build": {
+      "exit": 0,
+      "changed": [
+        "dist/index.js",
+        "dist/num-path.tsbuildinfo"
+      ],
+      "build_info": {
+        "dist/num-path.tsbuildinfo": {
+          "roots": [
+            "index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [],
+          "missing_emit_signatures": [],
+          "signature_present": {
+            "index.ts": false
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      },
+      "outputs": {
+        "dist/index.js": "export const x = 1;\n"
+      }
+    },
+    "reference-cycles/self-project": {
+      "normalized_stdout": "tsconfig.json(14,5): error TS6377: Cannot write file '<ROOT>/dist/tsconfig.tsbuildinfo' because it will overwrite '.tsbuildinfo' file generated by referenced project '<ROOT>'\n",
+      "exit": 1,
+      "changed": [],
+      "build_info": {}
+    },
+    "reference-cycles/sibling-2cycle-project-app": {
+      "changed": [
+        "app/dist/index.d.ts",
+        "app/dist/index.js",
+        "app/dist/tsconfig.tsbuildinfo"
+      ],
+      "build_info": {
+        "app/dist/tsconfig.tsbuildinfo": {
+          "roots": [
+            "app/index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [],
+          "missing_emit_signatures": [],
+          "signature_present": {
+            "app/index.ts": true
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      },
+      "outputs": {
+        "app/dist/index.d.ts": "export declare const a: number;\n",
+        "app/dist/index.js": "export const a = 1;\n"
+      }
+    },
+    "reference-missing-and-configs/missing-root-build-dir": {
+      "normalized_stdout": "error TS5083: Cannot read file '<ROOT>/missing-dir/tsconfig.json'.\n"
+    },
+    "reference-missing-and-configs/missing-root-build-json": {
+      "normalized_stdout": "error TS5083: Cannot read file '<ROOT>/missing.json'.\n"
+    },
+    "reference-missing-and-configs/missing-root-dry": {
+      "normalized_stdout": "error TS5083: Cannot read file '<ROOT>/missing-dir/tsconfig.json'.\n"
+    },
+    "reference-missing-and-configs/missing-root-clean": {
+      "normalized_stdout": "error TS5083: Cannot read file '<ROOT>/missing-dir/tsconfig.json'.\n",
+      "exit": 0
+    },
+    "reference-missing-and-configs/missing-root-project-dir": {
+      "normalized_stdout": "error TS5058: The specified path does not exist: 'missing-dir'.\n"
+    },
+    "reference-missing-and-configs/missing-root-project-json": {
+      "normalized_stdout": "error TS5058: The specified path does not exist: 'missing.json'.\n"
+    },
+    "reference-missing-and-configs/existing-dir-no-tsconfig-project": {
+      "normalized_stdout": "error TS5057: Cannot find a tsconfig.json file at the specified directory: 'existing-dir'.\n"
+    },
+    "reference-missing-and-configs/solution-missing-ref-build": {
+      "normalized_stdout": "error TS5083: Cannot read file '<ROOT>/missing/tsconfig.json'.\n",
+      "exit": 2
+    },
+    "reference-missing-and-configs/solution-missing-ref-verbose": {
+      "normalized_stdout": "Projects in this build: \n    * missing/tsconfig.json\n    * spare/tsconfig.json\n    * tsconfig.json\n\nerror TS5083: Cannot read file '<ROOT>/missing/tsconfig.json'.\nProject 'spare/tsconfig.json' is out of date because output file 'spare/dist/tsconfig.tsbuildinfo' does not exist\n\nBuilding project '<ROOT>/spare/tsconfig.json'...\n\n",
+      "exit": 2
+    },
+    "reference-missing-and-configs/solution-missing-ref-dry": {
+      "normalized_stdout": "error TS5083: Cannot read file '<ROOT>/missing/tsconfig.json'.\nA non-dry build would build project '<ROOT>/spare/tsconfig.json'\n\n",
+      "exit": 2
+    },
+    "reference-missing-and-configs/solution-missing-ref-clean": {
+      "normalized_stdout": "error TS5083: Cannot read file '<ROOT>/missing/tsconfig.json'.\n",
+      "exit": 0
+    },
+    "reference-missing-and-configs/consumer-missing-ref-build": {
+      "normalized_stdout": "error TS5083: Cannot read file '<ROOT>/missing/tsconfig.json'.\napp/tsconfig.json(14,5): error TS6053: File '<ROOT>/missing' not found.\n",
+      "exit": 2,
+      "build_info": {
+        "app/dist/tsconfig.tsbuildinfo": {
+          "roots": [
+            "app/index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [
+            "app/index.ts"
+          ],
+          "missing_emit_signatures": [
+            "app/index.ts"
+          ],
+          "signature_present": {
+            "app/index.ts": false
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        },
+        "spare/dist/tsconfig.tsbuildinfo": {
+          "roots": [
+            "spare/index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [],
+          "missing_emit_signatures": [],
+          "signature_present": {
+            "spare/index.ts": true
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      }
+    },
+    "reference-missing-and-configs/consumer-missing-ref-project": {
+      "build_info": {
+        "app/dist/tsconfig.tsbuildinfo": {
+          "roots": [
+            "app/index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [
+            "app/index.ts"
+          ],
+          "missing_emit_signatures": [
+            "app/index.ts"
+          ],
+          "signature_present": {
+            "app/index.ts": false
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      }
+    },
+    "reference-missing-and-configs/custom-json-missing-build": {
+      "normalized_stdout": "error TS5083: Cannot read file '<ROOT>/sub/missing.custom.json'.\napp-custom.json(14,5): error TS6053: File '<ROOT>/sub/missing.custom.json' not found.\n",
+      "build_info": {
+        "dist/app-custom.tsbuildinfo": {
+          "roots": [
+            "index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [
+            "index.ts"
+          ],
+          "missing_emit_signatures": [
+            "index.ts"
+          ],
+          "signature_present": {
+            "index.ts": false
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      }
+    },
+    "reference-missing-and-configs/custom-json-missing-project": {
+      "build_info": {
+        "dist/app-custom.tsbuildinfo": {
+          "roots": [
+            "index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [
+            "index.ts"
+          ],
+          "missing_emit_signatures": [
+            "index.ts"
+          ],
+          "signature_present": {
+            "index.ts": false
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      }
+    },
+    "reference-settings-and-collisions/consumer-noncomp-project": {
+      "build_info": {
+        "app/dist/tsconfig.tsbuildinfo": {
+          "roots": [
+            "app/index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [
+            "app/index.ts"
+          ],
+          "missing_emit_signatures": [
+            "app/index.ts"
+          ],
+          "signature_present": {
+            "app/index.ts": false
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      }
+    },
+    "reference-settings-and-collisions/consumer-noncomp-cold-build": {
+      "exit": 2,
+      "build_info": {
+        "app/dist/tsconfig.tsbuildinfo": {
+          "roots": [
+            "app/index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [
+            "app/index.ts"
+          ],
+          "missing_emit_signatures": [
+            "app/index.ts"
+          ],
+          "signature_present": {
+            "app/index.ts": false
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        },
+        "lib/dist/tsconfig.tsbuildinfo": {
+          "schema": "nonincremental",
+          "check_pending": false
+        }
+      }
+    },
+    "reference-settings-and-collisions/consumer-noncomp-warm-build": {
+      "build_info": {
+        "app/dist/tsconfig.tsbuildinfo": {
+          "roots": [
+            "app/index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [
+            "app/index.ts"
+          ],
+          "missing_emit_signatures": [
+            "app/index.ts"
+          ],
+          "signature_present": {
+            "app/index.ts": false
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        },
+        "lib/dist/tsconfig.tsbuildinfo": {
+          "schema": "nonincremental",
+          "check_pending": false
+        }
+      }
+    },
+    "reference-settings-and-collisions/consumer-noemit-build": {
+      "exit": 2,
+      "build_info": {
+        "app/dist/tsconfig.tsbuildinfo": {
+          "roots": [
+            "app/index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [
+            "app/index.ts"
+          ],
+          "missing_emit_signatures": [
+            "app/index.ts"
+          ],
+          "signature_present": {
+            "app/index.ts": false
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        },
+        "lib/dist/tsconfig.tsbuildinfo": {
+          "roots": [
+            "lib/index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [
+            "lib/index.ts"
+          ],
+          "missing_emit_signatures": [
+            "lib/index.ts"
+          ],
+          "signature_present": {
+            "lib/index.ts": false
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      }
+    },
+    "reference-settings-and-collisions/consumer-noemit-project": {
+      "build_info": {
+        "app/dist/tsconfig.tsbuildinfo": {
+          "roots": [
+            "app/index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [
+            "app/index.ts"
+          ],
+          "missing_emit_signatures": [
+            "app/index.ts"
+          ],
+          "signature_present": {
+            "app/index.ts": false
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      }
+    },
+    "reference-settings-and-collisions/transitive-noemit-build": {
+      "exit": 2,
+      "build_info": {
+        "app/dist/tsconfig.tsbuildinfo": {
+          "roots": [
+            "app/index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [
+            "app/index.ts"
+          ],
+          "missing_emit_signatures": [
+            "app/index.ts"
+          ],
+          "signature_present": {
+            "app/index.ts": false
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        },
+        "leaf/dist/tsconfig.tsbuildinfo": {
+          "roots": [
+            "leaf/index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [
+            "leaf/index.ts"
+          ],
+          "missing_emit_signatures": [
+            "leaf/index.ts"
+          ],
+          "signature_present": {
+            "leaf/index.ts": false
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        },
+        "mid/dist/tsconfig.tsbuildinfo": {
+          "roots": [
+            "mid/index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [
+            "mid/index.ts"
+          ],
+          "missing_emit_signatures": [
+            "mid/index.ts"
+          ],
+          "signature_present": {
+            "mid/index.ts": false
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      }
+    },
+    "reference-settings-and-collisions/transitive-noemit-project": {
+      "build_info": {
+        "app/dist/tsconfig.tsbuildinfo": {
+          "roots": [
+            "app/index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [
+            "app/index.ts"
+          ],
+          "missing_emit_signatures": [
+            "app/index.ts"
+          ],
+          "signature_present": {
+            "app/index.ts": false
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      }
+    },
+    "reference-settings-and-collisions/decl-false-build": {
+      "exit": 2,
+      "build_info": {
+        "app/dist/tsconfig.tsbuildinfo": {
+          "roots": [
+            "app/index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [],
+          "missing_emit_signatures": [],
+          "signature_present": {
+            "app/index.ts": true
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        },
+        "lib/dist/tsconfig.tsbuildinfo": {
+          "roots": [
+            "lib/index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [
+            "lib/index.ts"
+          ],
+          "missing_emit_signatures": [
+            "lib/index.ts"
+          ],
+          "signature_present": {
+            "lib/index.ts": false
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      }
+    },
+    "reference-settings-and-collisions/decl-false-project-lib": {
+      "build_info": {
+        "lib/dist/tsconfig.tsbuildinfo": {
+          "roots": [
+            "lib/index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [
+            "lib/index.ts"
+          ],
+          "missing_emit_signatures": [
+            "lib/index.ts"
+          ],
+          "signature_present": {
+            "lib/index.ts": false
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      }
+    },
+    "reference-settings-and-collisions/buildinfo-collision-build": {
+      "exit": 2
+    },
+    "reference-settings-and-collisions/buildinfo-collision-verbose": {
+      "normalized_stdout": "Projects in this build: \n    * lib/tsconfig.json\n    * app/tsconfig.json\n    * tsconfig.json\n\nProject 'lib/tsconfig.json' is out of date because output file 'shared.tsbuildinfo' does not exist\n\nBuilding project '<ROOT>/lib/tsconfig.json'...\n\nProject 'app/tsconfig.json' is out of date because buildinfo file 'shared.tsbuildinfo' indicates that file 'lib/index.ts' was root file of compilation but not any more.\n\nBuilding project '<ROOT>/app/tsconfig.json'...\n\napp/tsconfig.json(15,5): error TS6377: Cannot write file '<ROOT>/shared.tsbuildinfo' because it will overwrite '.tsbuildinfo' file generated by referenced project '<ROOT>/lib'\n",
+      "exit": 2
+    },
+    "container-and-empty-configs/container-malformed-build": {
+      "exit": 2
+    },
+    "container-and-empty-configs/container-badopt-build": {
+      "exit": 2
+    },
+    "container-and-empty-configs/container-extcycle-build": {
+      "normalized_stdout": "error TS18000: Circularity detected while resolving configuration: <ROOT>/extcycle.json -> <ROOT>/extcycle.json\n",
+      "exit": 2
+    },
+    "container-and-empty-configs/container-extmissing-build": {
+      "exit": 2
+    },
+    "container-and-empty-configs/empty-files-build": {
+      "changed": [],
+      "build_info": {}
+    },
+    "container-and-empty-configs/empty-files-project": {
+      "exit": 2
+    },
+    "container-and-empty-configs/no-inputs-build": {
+      "changed": [],
+      "build_info": {}
+    },
+    "container-and-empty-configs/no-inputs-project": {
+      "exit": 2
+    },
+    "container-and-empty-configs/ref-malformed-lib-build": {
+      "outputs": {
+        "app/dist/index.d.ts": "export declare const a: number;\n",
+        "app/dist/index.js": "export const a = 1;\n",
+        "lib/index.d.ts": "export declare const l: number;\n",
+        "lib/index.js": "\"use strict\";\nObject.defineProperty(exports, \"__esModule\", { value: true });\nexports.l = void 0;\nexports.l = 1;\n"
+      }
+    },
+    "container-and-empty-configs/ref-malformed-lib-dry": {
+      "normalized_stdout": "A non-dry build would build project '<ROOT>/lib/tsconfig.json'\n\nA non-dry build would build project '<ROOT>/app/tsconfig.json'\n\n",
+      "exit": 0
+    }
+  },
+  "watch": {
+    "project-watch-extends-graph/initial": {
+      "normalized_stdout": "Starting compilation in watch mode...\nerror TS18000: Circularity detected while resolving configuration: <ROOT>/tsconfig.json -> <ROOT>/base.json -> <ROOT>/tsconfig.json\nFound 1 error. Watching for file changes.\n",
+      "changed": [
+        "dist/index.d.ts",
+        "dist/index.js",
+        "dist/tsconfig.tsbuildinfo"
+      ],
+      "build_info": {
+        "dist/tsconfig.tsbuildinfo": {
+          "roots": [
+            "index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [],
+          "missing_emit_signatures": [],
+          "signature_present": {
+            "index.ts": true
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      },
+      "outputs": {
+        "dist/index.d.ts": "export declare const x: number;\n",
+        "dist/index.js": "export const x = 1;\n"
+      }
+    },
+    "project-watch-extends-graph/recover-initial": {
+      "changed": [
+        "dist/index.js",
+        "dist/index.js.map",
+        "dist/tsconfig.tsbuildinfo"
+      ]
+    },
+    "project-watch-extends-graph/live-cycle": {
+      "normalized_stdout": "File change detected. Starting incremental compilation...\nerror TS18000: Circularity detected while resolving configuration: <ROOT>/tsconfig.json -> <ROOT>/base.json -> <ROOT>/a.json -> <ROOT>/base.json\nFound 1 error. Watching for file changes.\n",
+      "changed": []
+    },
+    "project-watch-extends-graph/source-while-cyclic": {
+      "normalized_stdout": "File change detected. Starting incremental compilation...\nerror TS18000: Circularity detected while resolving configuration: <ROOT>/tsconfig.json -> <ROOT>/base.json -> <ROOT>/a.json -> <ROOT>/base.json\nFound 1 error. Watching for file changes.\n",
+      "changed": [
+        "dist/index.d.ts",
+        "dist/index.js",
+        "dist/index.js.map",
+        "dist/tsconfig.tsbuildinfo"
+      ],
+      "build_info": {
+        "dist/tsconfig.tsbuildinfo": {
+          "roots": [
+            "index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [],
+          "missing_emit_signatures": [],
+          "signature_present": {
+            "index.ts": true
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      },
+      "outputs": {
+        "dist/index.d.ts": "export declare const x: number;\n",
+        "dist/index.js": "export const x = 2;\n//# sourceMappingURL=index.js.map",
+        "dist/index.js.map": "{\"version\":3,\"file\":\"index.js\",\"sourceRoot\":\"\",\"sources\":[\"../index.ts\"],\"names\":[],\"mappings\":\"AAAA,MAAM,CAAC,MAAM,CAAC,GAAW,CAAC,CAAC\"}"
+      }
+    },
+    "project-watch-extends-graph/missing-rel-json": {
+      "build_info": {
+        "dist/tsconfig.tsbuildinfo": {
+          "roots": [
+            "index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [],
+          "missing_emit_signatures": [],
+          "signature_present": {
+            "index.ts": true
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      },
+      "outputs": {
+        "dist/index.d.ts": "export declare const x: number;\n",
+        "dist/index.js": "export const x = 2;\n//# sourceMappingURL=index.js.map",
+        "dist/index.js.map": "{\"version\":3,\"file\":\"index.js\",\"sourceRoot\":\"\",\"sources\":[\"../index.ts\"],\"names\":[],\"mappings\":\"AAAA,MAAM,CAAC,MAAM,CAAC,GAAW,CAAC,CAAC\"}"
+      }
+    },
+    "project-watch-extends-graph/missing-pkg": {
+      "build_info": {
+        "dist/tsconfig.tsbuildinfo": {
+          "roots": [
+            "index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [],
+          "missing_emit_signatures": [],
+          "signature_present": {
+            "index.ts": true
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      },
+      "outputs": {
+        "dist/index.d.ts": "export declare const x: number;\n",
+        "dist/index.js": "export const x = 2;\n//# sourceMappingURL=index.js.map",
+        "dist/index.js.map": "{\"version\":3,\"file\":\"index.js\",\"sourceRoot\":\"\",\"sources\":[\"../index.ts\"],\"names\":[],\"mappings\":\"AAAA,MAAM,CAAC,MAAM,CAAC,GAAW,CAAC,CAAC\"}"
+      }
+    },
+    "project-watch-extends-graph/recover-all": {
+      "changed": []
+    },
+    "build-watch-reference-validation/initial": {
+      "normalized_stdout": "Starting compilation in watch mode...\napp/index.ts(1,19): error TS6305: Output file '<ROOT>/lib/dist/index.d.ts' has not been built from source file '<ROOT>/lib/index.ts'.\napp/tsconfig.json(14,5): error TS6306: Referenced project '<ROOT>/lib' must have setting \"composite\": true.\nFound 2 errors. Watching for file changes.\n",
+      "build_info": {
+        "app/dist/tsconfig.tsbuildinfo": {
+          "roots": [
+            "app/index.ts"
+          ],
+          "diagnostics": [
+            [
+              "app/index.ts",
+              6305,
+              18,
+              14
+            ]
+          ],
+          "pending": [
+            "app/index.ts"
+          ],
+          "missing_emit_signatures": [
+            "app/index.ts"
+          ],
+          "signature_present": {
+            "app/index.ts": false
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        },
+        "lib/dist/tsconfig.tsbuildinfo": {
+          "schema": "nonincremental",
+          "check_pending": false
+        },
+        "noemit_lib/dist/tsconfig.tsbuildinfo": {
+          "roots": [
+            "noemit_lib/index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [
+            "noemit_lib/index.ts"
+          ],
+          "missing_emit_signatures": [
+            "noemit_lib/index.ts"
+          ],
+          "signature_present": {
+            "noemit_lib/index.ts": false
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      }
+    },
+    "build-watch-reference-validation/extends-cycle-in-project": {
+      "normalized_stdout": "File change detected. Starting incremental compilation...\nerror TS18000: Circularity detected while resolving configuration: <ROOT>/app/tsconfig.json -> <ROOT>/app/app-base.json -> <ROOT>/app/tsconfig.json\nFound 1 error. Watching for file changes.\n"
+    }
+  }
+}
