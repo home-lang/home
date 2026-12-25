@@ -1,0 +1,562 @@
+{
+  "matrix": {
+    "locals/module-vars-fn-class-type-iface-enum#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/a.ts(1,7): error TS6133: 'topConst' is declared but its value is never read.",
+        "src/a.ts(2,5): error TS6133: 'topLet' is declared but its value is never read.",
+        "src/a.ts(3,7): error TS6133: '_topUnderscore' is declared but its value is never read.",
+        "src/a.ts(4,10): error TS6133: 'unusedFn' is declared but its value is never read.",
+        "src/a.ts(5,7): error TS6196: 'UnusedClass' is declared but never used.",
+        "src/a.ts(6,6): error TS6196: 'UnusedType' is declared but never used.",
+        "src/a.ts(7,11): error TS6196: 'UnusedIface' is declared but never used.",
+        "src/a.ts(8,6): error TS6196: 'UnusedEnum' is declared but never used.",
+        "src/a.ts(10,11): error TS6133: 'innerUnused' is declared but its value is never read.",
+        "src/a.ts(11,11): error TS6133: '_innerUnder' is declared but its value is never read."
+      ],
+      "native_diags": [
+        "src/a.ts(1,7): error TS6133: 'topConst' is declared but its value is never read.",
+        "src/a.ts(2,5): error TS6133: 'topLet' is declared but its value is never read.",
+        "src/a.ts(3,7): error TS6133: '_topUnderscore' is declared but its value is never read.",
+        "src/a.ts(4,10): error TS6133: 'unusedFn' is declared but its value is never read.",
+        "src/a.ts(5,7): error TS6196: 'UnusedClass' is declared but never used.",
+        "src/a.ts(6,6): error TS6196: 'UnusedType' is declared but never used.",
+        "src/a.ts(7,11): error TS6196: 'UnusedIface' is declared but never used.",
+        "src/a.ts(8,6): error TS6196: 'UnusedEnum' is declared but never used.",
+        "src/a.ts(10,11): error TS6133: 'innerUnused' is declared but its value is never read.",
+        "src/a.ts(11,11): error TS6133: '_innerUnder' is declared but its value is never read."
+      ],
+      "classic_emitted": {
+        "dist/a.js": "const topConst = 1;\nlet topLet = 2;\nconst _topUnderscore = 3;\nfunction unusedFn() { return 1; }\nclass UnusedClass {\n}\nvar UnusedEnum;\n(function (UnusedEnum) {\n    UnusedEnum[UnusedEnum[\"A\"] = 1] = \"A\";\n})(UnusedEnum || (UnusedEnum = {}));\nexport function main() {\n    const innerUnused = 10;\n    const _innerUnder = 20;\n    return 42;\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "const topConst = 1;\nlet topLet = 2;\nconst _topUnderscore = 3;\nfunction unusedFn() { return 1; }\nclass UnusedClass {\n}\nvar UnusedEnum;\n(function (UnusedEnum) {\n    UnusedEnum[UnusedEnum[\"A\"] = 1] = \"A\";\n})(UnusedEnum || (UnusedEnum = {}));\nexport function main() {\n    const innerUnused = 10;\n    const _innerUnder = 20;\n    return 42;\n}\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "locals/used-via-closure-template-type-and-export#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/a.js": "class Base {\n    kind = 'base';\n}\nclass Impl extends Base {\n    label = 'ok';\n}\nfunction identity(x) { return x; }\nconst prefix = 'hi';\nconst reExported = 'yes';\nexport { reExported };\nexport function run() {\n    const inst = identity(new Impl());\n    const make = () => `${prefix}:${inst.label}`;\n    return make();\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "class Base {\n    kind = 'base';\n}\nclass Impl extends Base {\n    label = 'ok';\n}\nfunction identity(x) { return x; }\nconst prefix = 'hi';\nconst reExported = 'yes';\nexport { reExported };\nexport function run() {\n    const inst = identity(new Impl());\n    const make = () => `${prefix}:${inst.label}`;\n    return make();\n}\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"msg\":\"hi:ok\",\"tag\":\"yes\"}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"msg\":\"hi:ok\",\"tag\":\"yes\"}",
+        "stderr": ""
+      }
+    },
+    "locals/script-globals-exempt#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/script.ts(3,11): error TS6133: 'innerUnused' is declared but its value is never read."
+      ],
+      "native_diags": [
+        "src/script.ts(3,11): error TS6133: 'innerUnused' is declared but its value is never read."
+      ],
+      "classic_emitted": {
+        "dist/script.js": "\"use strict\";\nconst globalConst = 1;\nfunction globalFn() {\n    const innerUnused = 2;\n}\n"
+      },
+      "native_emitted": {
+        "dist/script.js": "\"use strict\";\nconst globalConst = 1;\nfunction globalFn() {\n    const innerUnused = 2;\n}\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "imports/unused-default-ns-named-type-and-all#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/a.ts(1,1): error TS6133: 'def' is declared but its value is never read.",
+        "src/a.ts(2,1): error TS6133: 'ns' is declared but its value is never read.",
+        "src/a.ts(3,13): error TS6133: 'b' is declared but its value is never read.",
+        "src/a.ts(4,1): error TS6133: 'T' is declared but its value is never read.",
+        "src/b.ts(1,1): error TS6192: All imports in import declaration are unused."
+      ],
+      "native_diags": [
+        "src/a.ts(1,8): error TS6133: 'def' is declared but its value is never read.",
+        "src/a.ts(2,13): error TS6133: 'ns' is declared but its value is never read.",
+        "src/a.ts(3,13): error TS6133: 'b' is declared but its value is never read.",
+        "src/a.ts(4,15): error TS6196: 'T' is declared but never used.",
+        "src/b.ts(1,1): error TS6192: All imports in import declaration are unused."
+      ],
+      "classic_emitted": {
+        "dist/a.js": "import { a } from './dep.js';\nexport const used = a;\n",
+        "dist/b.js": "export const x = 1;\n",
+        "dist/dep.js": "export default function def() { return 1; }\nexport const a = 1;\nexport const b = 2;\nexport const _u = 3;\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "import { a } from './dep.js';\nexport const used = a;\n",
+        "dist/b.js": "export const x = 1;\n",
+        "dist/dep.js": "export default function def() { return 1; }\nexport const a = 1;\nexport const b = 2;\nexport const _u = 3;\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "params/unused-params-type-params-and-underscore#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/a.ts(1,20): error TS6133: 'T' is declared but its value is never read.",
+        "src/a.ts(1,32): error TS6133: 'b' is declared but its value is never read."
+      ],
+      "native_diags": [
+        "src/a.ts(1,20): error TS6196: 'T' is declared but never used.",
+        "src/a.ts(1,32): error TS6133: 'b' is declared but its value is never read."
+      ],
+      "classic_emitted": {
+        "dist/a.js": "export function fn(a, b, _c) {\n    return a;\n}\nexport function clean(x, _ignored) {\n    return x;\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "export function fn(a, b, _c) {\n    return a;\n}\nexport function clean(x, _ignored) {\n    return x;\n}\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":7}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":7}",
+        "stderr": ""
+      }
+    },
+    "params/constructor-param-properties-and-private-members#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/a.ts(2,13): error TS6133: 'unusedPriv' is declared but its value is never read.",
+        "src/a.ts(4,5): error TS6133: '#unusedHash' is declared but its value is never read.",
+        "src/a.ts(5,25): error TS6138: Property 'unusedProp' is declared but its value is never read.",
+        "src/a.ts(5,53): error TS6138: Property '_unusedUnder' is declared but its value is never read.",
+        "src/a.ts(5,124): error TS6133: 'unusedArg' is declared but its value is never read.",
+        "src/a.ts(6,13): error TS6133: 'unusedMethod' is declared but its value is never read.",
+        "src/a.ts(7,5): error TS6133: '#unusedHashMethod' is declared but its value is never read."
+      ],
+      "native_diags": [
+        "src/a.ts(2,13): error TS6133: 'unusedPriv' is declared but its value is never read.",
+        "src/a.ts(4,5): error TS6133: '#unusedHash' is declared but its value is never read.",
+        "src/a.ts(5,25): error TS6138: Property 'unusedProp' is declared but its value is never read.",
+        "src/a.ts(5,53): error TS6138: Property '_unusedUnder' is declared but its value is never read.",
+        "src/a.ts(5,124): error TS6133: 'unusedArg' is declared but its value is never read.",
+        "src/a.ts(6,13): error TS6133: 'unusedMethod' is declared but its value is never read.",
+        "src/a.ts(7,5): error TS6133: '#unusedHashMethod' is declared but its value is never read."
+      ],
+      "classic_emitted": {
+        "dist/a.js": "export class Box {\n    unusedProp;\n    _unusedUnder;\n    pubProp;\n    roProp;\n    unusedPriv = 1;\n    usedField = 9;\n    #unusedHash = 2;\n    constructor(unusedProp, _unusedUnder, pubProp, roProp, unusedArg, _okArg) {\n        this.unusedProp = unusedProp;\n        this._unusedUnder = _unusedUnder;\n        this.pubProp = pubProp;\n        this.roProp = roProp;\n    }\n    unusedMethod() { }\n    #unusedHashMethod() { }\n    getUsed() { return this.usedField; }\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "export class Box {\n    unusedProp;\n    _unusedUnder;\n    pubProp;\n    roProp;\n    unusedPriv = 1;\n    usedField = 9;\n    #unusedHash = 2;\n    constructor(unusedProp, _unusedUnder, pubProp, roProp, unusedArg, _okArg) {\n        this.unusedProp = unusedProp;\n        this._unusedUnder = _unusedUnder;\n        this.pubProp = pubProp;\n        this.roProp = roProp;\n    }\n    unusedMethod() { }\n    #unusedHashMethod() { }\n    getUsed() { return this.usedField; }\n}\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"pub\":3,\"ro\":4,\"used\":9}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"pub\":3,\"ro\":4,\"used\":9}",
+        "stderr": ""
+      }
+    },
+    "params/only-no-unused-parameters#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/a.ts(3,56): error TS6133: 'unusedArg' is declared but its value is never read.",
+        "src/a.ts(5,30): error TS6133: 'b' is declared but its value is never read."
+      ],
+      "native_diags": [
+        "src/a.ts(3,56): error TS6133: 'unusedArg' is declared but its value is never read.",
+        "src/a.ts(5,30): error TS6133: 'b' is declared but its value is never read."
+      ],
+      "classic_emitted": {
+        "dist/a.js": "const topUnused = 1;\nexport class C {\n    p;\n    pub;\n    constructor(p, pub, unusedArg, _ok) {\n        this.p = p;\n        this.pub = pub;\n    }\n}\nexport function f(a, b, _c) {\n    const localUnused = 2;\n    return a;\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "const topUnused = 1;\nexport class C {\n    p;\n    pub;\n    constructor(p, pub, unusedArg, _ok) {\n        this.p = p;\n        this.pub = pub;\n    }\n}\nexport function f(a, b, _c) {\n    const localUnused = 2;\n    return a;\n}\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "destructuring/all-unused-partial-rest-and-underscore#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/a.ts(2,12): error TS6133: 'd1' is declared but its value is never read.",
+        "src/a.ts(2,16): error TS6133: 'd2' is declared but its value is never read.",
+        "src/a.ts(3,11): error TS6198: All destructured elements are unused.",
+        "src/a.ts(5,16): error TS6133: 'c' is declared but its value is never read.",
+        "src/a.ts(6,15): error TS6133: 'y' is declared but its value is never read."
+      ],
+      "native_diags": [
+        "src/a.ts(2,11): error TS6198: All destructured elements are unused.",
+        "src/a.ts(3,11): error TS6198: All destructured elements are unused.",
+        "src/a.ts(5,16): error TS6133: 'c' is declared but its value is never read.",
+        "src/a.ts(6,15): error TS6133: 'y' is declared but its value is never read."
+      ],
+      "classic_emitted": {
+        "dist/a.js": "export function f(obj, arr) {\n    const [d1, d2] = arr;\n    const { p1, _p2 } = { p1: 1, _p2: 2 };\n    const { a, ...rest } = obj;\n    const { b, c } = obj;\n    const [x, y] = arr;\n    const [_u1, u2] = arr;\n    return { rest, b, x, u2 };\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "export function f(obj, arr) {\n    const [d1, d2] = arr;\n    const { p1, _p2 } = { p1: 1, _p2: 2 };\n    const { a, ...rest } = obj;\n    const { b, c } = obj;\n    const [x, y] = arr;\n    const [_u1, u2] = arr;\n    return { rest, b, x, u2 };\n}\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"rest\":{\"b\":2,\"c\":3},\"b\":2,\"x\":10,\"u2\":20}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"rest\":{\"b\":2,\"c\":3},\"b\":2,\"x\":10,\"u2\":20}",
+        "stderr": ""
+      }
+    },
+    "controlflow/nested-if-for-try-unused-locals#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/a.ts(4,15): error TS6133: 'branchUnused' is declared but its value is never read.",
+        "src/a.ts(10,15): error TS6133: 'tryUnused' is declared but its value is never read."
+      ],
+      "native_diags": [
+        "src/a.ts(4,15): error TS6133: 'branchUnused' is declared but its value is never read.",
+        "src/a.ts(10,15): error TS6133: 'tryUnused' is declared but its value is never read."
+      ],
+      "classic_emitted": {
+        "dist/a.js": "export function sum(items) {\n    let total = 0;\n    if (items.length > 0) {\n        const branchUnused = 99;\n        for (const item of items) {\n            total += item;\n        }\n    }\n    try {\n        const tryUnused = 1;\n    }\n    catch (_e) { }\n    return total;\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "export function sum(items) {\n    let total = 0;\n    if (items.length > 0) {\n        const branchUnused = 99;\n        for (const item of items) {\n            total += item;\n        }\n    }\n    try {\n        const tryUnused = 1;\n    }\n    catch (_e) { }\n    return total;\n}\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"sum\":6}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"sum\":6}",
+        "stderr": ""
+      }
+    },
+    "cli/toggle-unused-flags-and-showconfig#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/a.js": "const unusedTop = 1;\nexport function f(a, unusedParam) {\n    return a;\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "const unusedTop = 1;\nexport function f(a, unusedParam) {\n    return a;\n}\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":5}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":5}",
+        "stderr": ""
+      }
+    },
+    "cli/toggle-unused-flags-and-showconfig#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/a.js": "const unusedTop = 1;\nexport function f(a, unusedParam) {\n    return a;\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "const unusedTop = 1;\nexport function f(a, unusedParam) {\n    return a;\n}\n"
+      },
+      "classic_show_config_subset": {
+        "noUnusedLocals": true,
+        "noUnusedParameters": false
+      },
+      "native_show_config_subset": {
+        "noUnusedLocals": true,
+        "noUnusedParameters": false
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "incremental/fix-unused-local-and-rebuild#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/a.ts(1,7): error TS6133: 'deadConst' is declared but its value is never read.",
+        "src/a.ts(2,32): error TS6133: 'b' is declared but its value is never read."
+      ],
+      "native_diags": [
+        "src/a.ts(1,7): error TS6133: 'deadConst' is declared but its value is never read.",
+        "src/a.ts(2,32): error TS6133: 'b' is declared but its value is never read."
+      ],
+      "classic_emitted": {
+        "dist/a.js": "const deadConst = 0;\nexport function add(a, b) {\n    return a;\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "const deadConst = 0;\nexport function add(a, b) {\n    return a;\n}\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "incremental/fix-unused-local-and-rebuild#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/a.js": "export function add(a, b) {\n    return a + b;\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "export function add(a, b) {\n    return a + b;\n}\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"sum\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"sum\":42}",
+        "stderr": ""
+      }
+    },
+    "build/composite-solution-unused-check#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "export declare const val: number;\n",
+        "app/dist/main.js": "import { make } from '../../lib/dist/lib.js';\nconst item = make(1);\nexport const val = item.id;\n",
+        "lib/dist/lib.d.ts": "export interface Item {\n    id: number;\n}\nexport declare function make(id: number): Item;\n",
+        "lib/dist/lib.js": "export function make(id) { return { id }; }\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "export declare const val: number;\n",
+        "app/dist/main.js": "import { make } from '../../lib/dist/lib.js';\nconst item = make(1);\nexport const val = item.id;\n",
+        "lib/dist/lib.d.ts": "export interface Item {\n    id: number;\n}\nexport declare function make(id: number): Item;\n",
+        "lib/dist/lib.js": "export function make(id) { return { id }; }\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"val\":1}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"val\":1}",
+        "stderr": ""
+      }
+    },
+    "build/composite-solution-unused-check#1": {
+      "classic_exit": 1,
+      "native_exit": 2,
+      "classic_diags": [
+        "app/src/main.ts(1,21): error TS6133: 'Item' is declared but its value is never read.",
+        "app/src/main.ts(2,7): error TS6133: 'unusedLocal' is declared but its value is never read."
+      ],
+      "native_diags": [
+        "app/src/main.ts(1,21): error TS6133: 'Item' is declared but its value is never read.",
+        "app/src/main.ts(2,7): error TS6133: 'unusedLocal' is declared but its value is never read."
+      ],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "export declare const val: number;\n",
+        "app/dist/main.js": "import { make } from '../../lib/dist/lib.js';\nconst unusedLocal = 1;\nexport const val = make(2).id;\n",
+        "lib/dist/lib.d.ts": "export interface Item {\n    id: number;\n}\nexport declare function make(id: number): Item;\n",
+        "lib/dist/lib.js": "export function make(id) { return { id }; }\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "export declare const val: number;\n",
+        "app/dist/main.js": "import { make } from '../../lib/dist/lib.js';\nconst unusedLocal = 1;\nexport const val = make(2).id;\n",
+        "lib/dist/lib.d.ts": "export interface Item {\n    id: number;\n}\nexport declare function make(id: number): Item;\n",
+        "lib/dist/lib.js": "export function make(id) { return { id }; }\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    }
+  },
+  "watch": {
+    "watch/unused-local-and-param-recovery#initial_unused_errors": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "src/a.ts(1,1): error TS6133: 'Foo' is declared but its value is never read.",
+        "src/a.ts(2,7): error TS6133: 'unusedTop' is declared but its value is never read.",
+        "src/a.ts(3,30): error TS6133: 'b' is declared but its value is never read."
+      ],
+      "native_diags": [
+        "src/a.ts(1,15): error TS6196: 'Foo' is declared but never used.",
+        "src/a.ts(2,7): error TS6133: 'unusedTop' is declared but its value is never read.",
+        "src/a.ts(3,30): error TS6133: 'b' is declared but its value is never read."
+      ],
+      "classic_emitted": {
+        "dist/a.js": "const unusedTop = 1;\nexport function f(a, b) { return a; }\n",
+        "dist/dep.js": "export {};\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "const unusedTop = 1;\nexport function f(a, b) { return a; }\n",
+        "dist/dep.js": "export {};\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/unused-local-and-param-recovery#fix_all_unused": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/a.js": "export function f(a, _b) { return { a }; }\n",
+        "dist/dep.js": "export {};\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "export function f(a, _b) { return { a }; }\n",
+        "dist/dep.js": "export {};\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"a\":9}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"a\":9}",
+        "stderr": ""
+      }
+    },
+    "watch/ctor-param-prop-ts6138-fix#initial_ts6138": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "src/a.ts(2,25): error TS6138: Property 'secret' is declared but its value is never read."
+      ],
+      "native_diags": [
+        "src/a.ts(2,25): error TS6138: Property 'secret' is declared but its value is never read."
+      ],
+      "classic_emitted": {
+        "dist/a.js": "export class Holder {\n    secret;\n    pub;\n    constructor(secret, pub) {\n        this.secret = secret;\n        this.pub = pub;\n    }\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "export class Holder {\n    secret;\n    pub;\n    constructor(secret, pub) {\n        this.secret = secret;\n        this.pub = pub;\n    }\n}\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/ctor-param-prop-ts6138-fix#read_private_prop": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/a.js": "export class Holder {\n    secret;\n    pub;\n    constructor(secret, pub) {\n        this.secret = secret;\n        this.pub = pub;\n    }\n    reveal() { return this.secret + this.pub; }\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "export class Holder {\n    secret;\n    pub;\n    constructor(secret, pub) {\n        this.secret = secret;\n        this.pub = pub;\n    }\n    reveal() { return this.secret + this.pub; }\n}\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"total\":9}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"total\":9}",
+        "stderr": ""
+      }
+    },
+    "watch/build-solution-unused-edit#initial_clean_build": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "export declare const out: number;\n",
+        "app/dist/main.js": "import { double } from '../../lib/dist/lib.js';\nexport const out = double(21);\n",
+        "lib/dist/lib.d.ts": "export declare function double(n: number): number;\n",
+        "lib/dist/lib.js": "export function double(n) { return n * 2; }\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "export declare const out: number;\n",
+        "app/dist/main.js": "import { double } from '../../lib/dist/lib.js';\nexport const out = double(21);\n",
+        "lib/dist/lib.d.ts": "export declare function double(n: number): number;\n",
+        "lib/dist/lib.js": "export function double(n) { return n * 2; }\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/build-solution-unused-edit#introduce_unused_in_app": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "app/src/main.ts(2,6): error TS6196: 'Dead' is declared but never used.",
+        "app/src/main.ts(3,8): error TS6133: 'x' is declared but its value is never read.",
+        "app/src/main.ts(3,11): error TS6133: 'y' is declared but its value is never read."
+      ],
+      "native_diags": [
+        "app/src/main.ts(2,6): error TS6196: 'Dead' is declared but never used.",
+        "app/src/main.ts(3,7): error TS6198: All destructured elements are unused."
+      ],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "export declare const out: number;\n",
+        "app/dist/main.js": "import { double } from '../../lib/dist/lib.js';\nconst [x, y] = [1, 2];\nexport const out = double(21);\n",
+        "lib/dist/lib.d.ts": "export declare function double(n: number): number;\n",
+        "lib/dist/lib.js": "export function double(n) { return n * 2; }\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "export declare const out: number;\n",
+        "app/dist/main.js": "import { double } from '../../lib/dist/lib.js';\nconst [x, y] = [1, 2];\nexport const out = double(21);\n",
+        "lib/dist/lib.d.ts": "export declare function double(n: number): number;\n",
+        "lib/dist/lib.js": "export function double(n) { return n * 2; }\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    }
+  }
+}

@@ -1,0 +1,536 @@
+{
+  "matrix": {
+    "returns/implicit-returns-union-async-arrow#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/a.ts(1,17): error TS7030: Not all code paths return a value.",
+        "src/a.ts(10,43): error TS7030: Not all code paths return a value.",
+        "src/a.ts(19,46): error TS7030: Not all code paths return a value.",
+        "src/a.ts(22,27): error TS7030: Not all code paths return a value.",
+        "src/a.ts(25,43): error TS7030: Not all code paths return a value."
+      ],
+      "native_diags": [
+        "src/a.ts(1,17): error TS7030: Not all code paths return a value.",
+        "src/a.ts(10,43): error TS7030: Not all code paths return a value.",
+        "src/a.ts(19,46): error TS7030: Not all code paths return a value.",
+        "src/a.ts(22,27): error TS7030: Not all code paths return a value.",
+        "src/a.ts(25,43): error TS7030: Not all code paths return a value."
+      ],
+      "classic_emitted": {
+        "dist/a.js": "export function unannotated(x) {\n    if (x > 0)\n        return 1;\n}\nexport function explicitVoid(x) {\n    if (x > 0)\n        return;\n}\nexport function explicitAny(x) {\n    if (x > 0)\n        return 1;\n}\nexport function explicitUndef(x) {\n    if (x > 0)\n        return x;\n}\nexport function onlyImplicitVoid(x) {\n    if (x > 0) {\n        const y = x;\n        void y;\n    }\n}\nexport async function asyncMaybe(x) {\n    if (x > 0)\n        return x;\n}\nexport const arrowMaybe = (x) => {\n    if (x > 0)\n        return 1;\n};\nexport const arrowExplicit = (x) => {\n    if (x > 0)\n        return 1;\n};\nexport function alwaysReturns(x) {\n    if (x > 0) {\n        return x;\n    }\n    else {\n        return -x;\n    }\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "export function unannotated(x) {\n    if (x > 0)\n        return 1;\n}\nexport function explicitVoid(x) {\n    if (x > 0)\n        return;\n}\nexport function explicitAny(x) {\n    if (x > 0)\n        return 1;\n}\nexport function explicitUndef(x) {\n    if (x > 0)\n        return x;\n}\nexport function onlyImplicitVoid(x) {\n    if (x > 0) {\n        const y = x;\n        void y;\n    }\n}\nexport async function asyncMaybe(x) {\n    if (x > 0)\n        return x;\n}\nexport const arrowMaybe = (x) => {\n    if (x > 0)\n        return 1;\n};\nexport const arrowExplicit = (x) => {\n    if (x > 0)\n        return 1;\n};\nexport function alwaysReturns(x) {\n    if (x > 0) {\n        return x;\n    }\n    else {\n        return -x;\n    }\n}\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "returns/union-return-clean-when-flag-off#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/a.js": "export function maybe(x) {\n    if (x > 0)\n        return x;\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "export function maybe(x) {\n    if (x > 0)\n        return x;\n}\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"pos\":5,\"neg\":null}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"pos\":5,\"neg\":null}",
+        "stderr": ""
+      }
+    },
+    "returns/ts2366-and-ts2355-preserved#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/a.ts(1,31): error TS2355: A function whose declared type is neither 'undefined', 'void', nor 'any' must return a value.",
+        "src/a.ts(2,43): error TS2366: Function lacks ending return statement and return type does not include 'undefined'."
+      ],
+      "native_diags": [
+        "src/a.ts(1,31): error TS2355: A function whose declared type is neither 'undefined', 'void', nor 'any' must return a value.",
+        "src/a.ts(2,43): error TS2366: Function lacks ending return statement and return type does not include 'undefined'."
+      ],
+      "classic_emitted": {
+        "dist/a.js": "export function emptyUndef() { }\nexport function missingReturn(x) {\n    if (x > 0)\n        return x;\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "export function emptyUndef() { }\nexport function missingReturn(x) {\n    if (x > 0)\n        return x;\n}\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "switch/fallthrough-cases-and-exemptions#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/a.ts(4,9): error TS7029: Fallthrough case in switch.",
+        "src/a.ts(10,9): error TS7029: Fallthrough case in switch."
+      ],
+      "native_diags": [
+        "src/a.ts(4,9): error TS7029: Fallthrough case in switch.",
+        "src/a.ts(10,9): error TS7029: Fallthrough case in switch."
+      ],
+      "classic_emitted": {
+        "dist/a.js": "export function classify(x) {\n    let r = 0;\n    switch (x) {\n        case 1:\n            r = 1;\n        case 2:\n        case 3:\n            r = 3;\n            break;\n        case 4:\n            if (x > 10)\n                return 4;\n        case 5:\n            throw new Error('five');\n        default:\n            r = 9;\n    }\n    return r;\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "export function classify(x) {\n    let r = 0;\n    switch (x) {\n        case 1:\n            r = 1;\n        case 2:\n        case 3:\n            r = 3;\n            break;\n        case 4:\n            if (x > 10)\n                return 4;\n        case 5:\n            throw new Error('five');\n        default:\n            r = 9;\n    }\n    return r;\n}\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"c1\":3,\"c2\":3,\"c9\":9}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"c1\":3,\"c2\":3,\"c9\":9}",
+        "stderr": ""
+      }
+    },
+    "switch/default-disabled-clean#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/a.js": "export function fall(x) {\n    let r = 0;\n    switch (x) {\n        case 1:\n            r += 1;\n        case 2:\n            r += 2;\n            break;\n    }\n    return r;\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "export function fall(x) {\n    let r = 0;\n    switch (x) {\n        case 1:\n            r += 1;\n        case 2:\n            r += 2;\n            break;\n    }\n    return r;\n}\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":3}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":3}",
+        "stderr": ""
+      }
+    },
+    "unreachable/return-throw-break-ifelse-arrow#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/a.ts(3,5): error TS7027: Unreachable code detected.",
+        "src/a.ts(8,5): error TS7027: Unreachable code detected.",
+        "src/a.ts(13,9): error TS7027: Unreachable code detected.",
+        "src/a.ts(24,5): error TS7027: Unreachable code detected.",
+        "src/a.ts(32,5): error TS7027: Unreachable code detected."
+      ],
+      "native_diags": [
+        "src/a.ts(3,5): error TS7027: Unreachable code detected.",
+        "src/a.ts(8,5): error TS7027: Unreachable code detected.",
+        "src/a.ts(13,9): error TS7027: Unreachable code detected.",
+        "src/a.ts(24,5): error TS7027: Unreachable code detected.",
+        "src/a.ts(32,5): error TS7027: Unreachable code detected."
+      ],
+      "classic_emitted": {
+        "dist/a.js": "export function afterReturn() {\n    return 1;\n    const dead = 2;\n    return dead;\n}\nexport function afterThrow() {\n    throw new Error('boom');\n    return 1;\n}\nexport function afterBreak() {\n    for (let i = 0; i < 3; i++) {\n        break;\n        const x = i;\n        void x;\n    }\n    return 0;\n}\nexport function afterIfElse(b) {\n    if (b) {\n        return 1;\n    }\n    else {\n        throw new Error('x');\n    }\n    return 2;\n}\nexport function hoistedFn() {\n    return helper();\n    function helper() { return 7; }\n}\nexport const arrowDead = () => {\n    return 1;\n    return 2;\n};\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "export function afterReturn() {\n    return 1;\n    const dead = 2;\n    return dead;\n}\nexport function afterThrow() {\n    throw new Error('boom');\n    return 1;\n}\nexport function afterBreak() {\n    for (let i = 0; i < 3; i++) {\n        break;\n        const x = i;\n        void x;\n    }\n    return 0;\n}\nexport function afterIfElse(b) {\n    if (b) {\n        return 1;\n    }\n    else {\n        throw new Error('x');\n    }\n    return 2;\n}\nexport function hoistedFn() {\n    return helper();\n    function helper() { return 7; }\n}\nexport const arrowDead = () => {\n    return 1;\n    return 2;\n};\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "unreachable/allowed-when-true#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/a.js": "export function run() {\n    return 42;\n    return 99;\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "export function run() {\n    return 42;\n    return 99;\n}\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":42}",
+        "stderr": ""
+      }
+    },
+    "labels/unused-nested-and-block-labels#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/a.ts(4,9): error TS7028: Unused label.",
+        "src/a.ts(9,5): error TS7028: Unused label.",
+        "src/a.ts(19,5): error TS7028: Unused label."
+      ],
+      "native_diags": [
+        "src/a.ts(4,9): error TS7028: Unused label.",
+        "src/a.ts(9,5): error TS7028: Unused label.",
+        "src/a.ts(19,5): error TS7028: Unused label."
+      ],
+      "classic_emitted": {
+        "dist/a.js": "export function run() {\n    let count = 0;\n    outer: for (let i = 0; i < 2; i++) {\n        inner: for (let j = 0; j < 2; j++) {\n            count += 1;\n            if (j === 0)\n                continue outer;\n        }\n    }\n    unusedBlock: {\n        count += 10;\n    }\n    usedBlock: {\n        count += 100;\n        break usedBlock;\n    }\n    return count;\n}\nexport const arrowLabel = () => {\n    deadLbl: {\n        const a = 1;\n        void a;\n    }\n    return 1;\n};\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "export function run() {\n    let count = 0;\n    outer: for (let i = 0; i < 2; i++) {\n        inner: for (let j = 0; j < 2; j++) {\n            count += 1;\n            if (j === 0)\n                continue outer;\n        }\n    }\n    unusedBlock: {\n        count += 10;\n    }\n    usedBlock: {\n        count += 100;\n        break usedBlock;\n    }\n    return count;\n}\nexport const arrowLabel = () => {\n    deadLbl: {\n        const a = 1;\n        void a;\n    }\n    return 1;\n};\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"count\":112}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"count\":112}",
+        "stderr": ""
+      }
+    },
+    "labels/allowed-when-true#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/a.js": "export function run() {\n    ignoredLbl: {\n        return 5;\n    }\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "export function run() {\n    ignoredLbl: {\n        return 5;\n    }\n}\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":5}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":5}",
+        "stderr": ""
+      }
+    },
+    "cli/overrides-and-showconfig#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/a.js": "export function all(x) {\n    unused: {\n        switch (x) {\n            case 1:\n                x += 1;\n            case 2:\n                return x;\n                return 0;\n        }\n    }\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "export function all(x) {\n    unused: {\n        switch (x) {\n            case 1:\n                x += 1;\n            case 2:\n                return x;\n                return 0;\n        }\n    }\n}\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":2}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":2}",
+        "stderr": ""
+      }
+    },
+    "cli/overrides-and-showconfig#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/a.js": "export function all(x) {\n    unused: {\n        switch (x) {\n            case 1:\n                x += 1;\n            case 2:\n                return x;\n                return 0;\n        }\n    }\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "export function all(x) {\n    unused: {\n        switch (x) {\n            case 1:\n                x += 1;\n            case 2:\n                return x;\n                return 0;\n        }\n    }\n}\n"
+      },
+      "classic_show_config_subset": {
+        "noImplicitReturns": true,
+        "noFallthroughCasesInSwitch": true,
+        "allowUnreachableCode": false,
+        "allowUnusedLabels": false
+      },
+      "native_show_config_subset": {
+        "noImplicitReturns": true,
+        "noFallthroughCasesInSwitch": true,
+        "allowUnreachableCode": false,
+        "allowUnusedLabels": false
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "incremental/fix-control-flow-and-rebuild#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/a.ts(1,38): error TS7030: Not all code paths return a value.",
+        "src/a.ts(2,5): error TS7028: Unused label.",
+        "src/a.ts(4,13): error TS7029: Fallthrough case in switch.",
+        "src/a.ts(8,17): error TS7027: Unreachable code detected."
+      ],
+      "native_diags": [
+        "src/a.ts(1,38): error TS7030: Not all code paths return a value.",
+        "src/a.ts(2,5): error TS7028: Unused label.",
+        "src/a.ts(4,13): error TS7029: Fallthrough case in switch.",
+        "src/a.ts(8,17): error TS7027: Unreachable code detected."
+      ],
+      "classic_emitted": {
+        "dist/a.js": "export function evalCode(x) {\n    dead: {\n        switch (x) {\n            case 1:\n                x += 1;\n            case 2:\n                return x;\n                return 99;\n        }\n    }\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "export function evalCode(x) {\n    dead: {\n        switch (x) {\n            case 1:\n                x += 1;\n            case 2:\n                return x;\n                return 99;\n        }\n    }\n}\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "incremental/fix-control-flow-and-rebuild#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/a.js": "export function evalCode(x) {\n    switch (x) {\n        case 1:\n            return 10;\n        default:\n            return 20;\n    }\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "export function evalCode(x) {\n    switch (x) {\n        case 1:\n            return 10;\n        default:\n            return 20;\n    }\n}\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"a\":10,\"b\":20}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"a\":10,\"b\":20}",
+        "stderr": ""
+      }
+    },
+    "build/composite-solution-control-flow#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "export declare const out: number;\n",
+        "app/dist/main.js": "import { step } from '../../lib/dist/lib.js';\nexport const out = step(41);\n",
+        "lib/dist/lib.d.ts": "export declare function step(n: number): number;\n",
+        "lib/dist/lib.js": "export function step(n) { return n + 1; }\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "export declare const out: number;\n",
+        "app/dist/main.js": "import { step } from '../../lib/dist/lib.js';\nexport const out = step(41);\n",
+        "lib/dist/lib.d.ts": "export declare function step(n: number): number;\n",
+        "lib/dist/lib.js": "export function step(n) { return n + 1; }\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"out\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"out\":42}",
+        "stderr": ""
+      }
+    },
+    "build/composite-solution-control-flow#1": {
+      "classic_exit": 1,
+      "native_exit": 2,
+      "classic_diags": [
+        "app/src/main.ts(2,33): error TS7030: Not all code paths return a value.",
+        "app/src/main.ts(3,5): error TS7028: Unused label.",
+        "app/src/main.ts(5,13): error TS7029: Fallthrough case in switch.",
+        "app/src/main.ts(9,17): error TS7027: Unreachable code detected."
+      ],
+      "native_diags": [
+        "app/src/main.ts(2,33): error TS7030: Not all code paths return a value.",
+        "app/src/main.ts(3,5): error TS7028: Unused label.",
+        "app/src/main.ts(5,13): error TS7029: Fallthrough case in switch.",
+        "app/src/main.ts(9,17): error TS7027: Unreachable code detected."
+      ],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "export declare function run(x: number): number | undefined;\nexport declare const out: number;\n",
+        "app/dist/main.js": "import { step } from '../../lib/dist/lib.js';\nexport function run(x) {\n    deadLbl: {\n        switch (x) {\n            case 1:\n                x = step(x);\n            case 2:\n                return x;\n                return 0;\n        }\n    }\n}\nexport const out = run(1) ?? 0;\n",
+        "lib/dist/lib.d.ts": "export declare function step(n: number): number;\n",
+        "lib/dist/lib.js": "export function step(n) { return n + 1; }\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "export declare function run(x: number): number | undefined;\nexport declare const out: number;\n",
+        "app/dist/main.js": "import { step } from '../../lib/dist/lib.js';\nexport function run(x) {\n    deadLbl: {\n        switch (x) {\n            case 1:\n                x = step(x);\n            case 2:\n                return x;\n                return 0;\n        }\n    }\n}\nexport const out = run(1) ?? 0;\n",
+        "lib/dist/lib.d.ts": "export declare function step(n: number): number;\n",
+        "lib/dist/lib.js": "export function step(n) { return n + 1; }\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    }
+  },
+  "watch": {
+    "watch/implicit-return-and-fallthrough-recovery#initial_errors": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "src/a.ts(1,34): error TS7030: Not all code paths return a value.",
+        "src/a.ts(3,9): error TS7029: Fallthrough case in switch."
+      ],
+      "native_diags": [
+        "src/a.ts(1,34): error TS7030: Not all code paths return a value.",
+        "src/a.ts(3,9): error TS7029: Fallthrough case in switch."
+      ],
+      "classic_emitted": {
+        "dist/a.js": "export function pick(x) {\n    switch (x) {\n        case 1:\n            x += 1;\n        case 2:\n            return x;\n    }\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "export function pick(x) {\n    switch (x) {\n        case 1:\n            x += 1;\n        case 2:\n            return x;\n    }\n}\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/implicit-return-and-fallthrough-recovery#fix_all": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/a.js": "export function pick(x) {\n    switch (x) {\n        case 1:\n            return x + 1;\n        case 2:\n            return x;\n        default:\n            return undefined;\n    }\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "export function pick(x) {\n    switch (x) {\n        case 1:\n            return x + 1;\n        case 2:\n            return x;\n        default:\n            return undefined;\n    }\n}\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"v1\":2,\"v9\":null}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"v1\":2,\"v9\":null}",
+        "stderr": ""
+      }
+    },
+    "watch/unreachable-and-unused-label-recovery#initial_unreachable_and_label": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "src/a.ts(2,5): error TS7028: Unused label.",
+        "src/a.ts(4,9): error TS7027: Unreachable code detected."
+      ],
+      "native_diags": [
+        "src/a.ts(2,5): error TS7028: Unused label.",
+        "src/a.ts(4,9): error TS7027: Unreachable code detected."
+      ],
+      "classic_emitted": {
+        "dist/a.js": "export function compute() {\n    deadLbl: {\n        return 10;\n        return 20;\n    }\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "export function compute() {\n    deadLbl: {\n        return 10;\n        return 20;\n    }\n}\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/unreachable-and-unused-label-recovery#fix_unreachable_and_label": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/a.js": "export function compute() {\n    liveLbl: {\n        if (Math.random() < 0)\n            break liveLbl;\n        return 10;\n    }\n    return 20;\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "export function compute() {\n    liveLbl: {\n        if (Math.random() < 0)\n            break liveLbl;\n        return 10;\n    }\n    return 20;\n}\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":10}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":10}",
+        "stderr": ""
+      }
+    },
+    "watch/build-solution-control-flow-edit#initial_clean_build": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "export declare const out: number;\n",
+        "app/dist/main.js": "import { inc } from '../../lib/dist/lib.js';\nexport const out = inc(9);\n",
+        "lib/dist/lib.d.ts": "export declare function inc(n: number): number;\n",
+        "lib/dist/lib.js": "export function inc(n) { return n + 1; }\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "export declare const out: number;\n",
+        "app/dist/main.js": "import { inc } from '../../lib/dist/lib.js';\nexport const out = inc(9);\n",
+        "lib/dist/lib.d.ts": "export declare function inc(n: number): number;\n",
+        "lib/dist/lib.js": "export function inc(n) { return n + 1; }\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/build-solution-control-flow-edit#introduce_control_flow_errors": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "app/src/main.ts(2,33): error TS7030: Not all code paths return a value.",
+        "app/src/main.ts(3,5): error TS7028: Unused label.",
+        "app/src/main.ts(6,13): error TS7027: Unreachable code detected."
+      ],
+      "native_diags": [
+        "app/src/main.ts(2,33): error TS7030: Not all code paths return a value.",
+        "app/src/main.ts(3,5): error TS7028: Unused label.",
+        "app/src/main.ts(6,13): error TS7027: Unreachable code detected."
+      ],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "export declare function run(x: number): number | undefined;\nexport declare const out: number;\n",
+        "app/dist/main.js": "import { inc } from '../../lib/dist/lib.js';\nexport function run(x) {\n    unusedLbl: {\n        if (x > 0) {\n            return inc(x);\n            return 0;\n        }\n    }\n}\nexport const out = run(9) ?? 0;\n",
+        "lib/dist/lib.d.ts": "export declare function inc(n: number): number;\n",
+        "lib/dist/lib.js": "export function inc(n) { return n + 1; }\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "export declare function run(x: number): number | undefined;\nexport declare const out: number;\n",
+        "app/dist/main.js": "import { inc } from '../../lib/dist/lib.js';\nexport function run(x) {\n    unusedLbl: {\n        if (x > 0) {\n            return inc(x);\n            return 0;\n        }\n    }\n}\nexport const out = run(9) ?? 0;\n",
+        "lib/dist/lib.d.ts": "export declare function inc(n: number): number;\n",
+        "lib/dist/lib.js": "export function inc(n) { return n + 1; }\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    }
+  }
+}
