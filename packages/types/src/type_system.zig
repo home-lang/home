@@ -283,6 +283,8 @@ pub const Type = union(enum) {
         name: []const u8,
         /// Variant definitions
         variants: []const Variant,
+        /// Methods defined on the enum (`enum Foo { ... fn bar(self) ... }`)
+        methods: []const StructType.Field = &.{},
 
         /// A single variant in an enum.
         pub const Variant = struct {
@@ -1317,10 +1319,27 @@ pub const TypeChecker = struct {
                     // slice in env.bindings but the tracker keeps the
                     // pointer reachable for cleanup.
                     try self.env.trackAllocation(variants_slice);
+                    const base_enum_type = Type{
+                        .Enum = .{
+                            .name = enum_decl.name,
+                            .variants = variants_slice,
+                        },
+                    };
+                    var methods = std.ArrayList(Type.StructType.Field).empty;
+                    defer methods.deinit(self.allocator);
+                    for (enum_decl.methods) |method| {
+                        try methods.append(self.allocator, .{
+                            .name = method.name,
+                            .type = try self.methodTypeFromDecl(method, base_enum_type, false),
+                        });
+                    }
+                    const methods_slice = try methods.toOwnedSlice(self.allocator);
+                    try self.env.trackAllocation(methods_slice);
                     const enum_type = Type{
                         .Enum = .{
                             .name = enum_decl.name,
                             .variants = variants_slice,
+                            .methods = methods_slice,
                         },
                     };
                     try self.env.define(enum_decl.name, enum_type);
@@ -2453,9 +2472,26 @@ pub const TypeChecker = struct {
         }
         const owned_variants = try variants.toOwnedSlice(self.allocator);
         try self.env.trackAllocation(owned_variants);
-        return Type{ .Enum = .{
-            .name = try self.ownString(declaration.name),
+        const owned_name = try self.ownString(declaration.name);
+        const base_enum_type = Type{ .Enum = .{
+            .name = owned_name,
             .variants = owned_variants,
+        } };
+        var methods = std.ArrayList(Type.StructType.Field).empty;
+        defer methods.deinit(self.allocator);
+        for (declaration.methods) |method| {
+            if (!method.is_public and !method.is_exported) continue;
+            try methods.append(self.allocator, .{
+                .name = try self.ownString(method.name),
+                .type = try self.methodTypeFromDecl(method, base_enum_type, true),
+            });
+        }
+        const owned_methods = try methods.toOwnedSlice(self.allocator);
+        try self.env.trackAllocation(owned_methods);
+        return Type{ .Enum = .{
+            .name = owned_name,
+            .variants = owned_variants,
+            .methods = owned_methods,
         } };
     }
 
@@ -2940,15 +2976,35 @@ pub const TypeChecker = struct {
                 // Track the allocated slice for proper cleanup
                 try self.env.trackAllocation(variants_slice);
 
-                const enum_type = Type{
+                const base_enum_type = Type{
                     .Enum = .{
                         .name = enum_decl.name,
                         .variants = variants_slice,
                     },
                 };
+                var methods = std.ArrayList(Type.StructType.Field).empty;
+                defer methods.deinit(self.allocator);
+                for (enum_decl.methods) |method| {
+                    try methods.append(self.allocator, .{
+                        .name = method.name,
+                        .type = try self.methodTypeFromDecl(method, base_enum_type, true),
+                    });
+                }
+                const methods_slice = try methods.toOwnedSlice(self.allocator);
+                try self.env.trackAllocation(methods_slice);
+                const enum_type = Type{
+                    .Enum = .{
+                        .name = enum_decl.name,
+                        .variants = variants_slice,
+                        .methods = methods_slice,
+                    },
+                };
 
-                // Register enum type in environment
+                // Register enum type in environment and check any method bodies.
                 try self.env.define(enum_decl.name, enum_type);
+                for (enum_decl.methods) |method| {
+                    try self.checkFunctionDecl(method, enum_type);
+                }
             },
             .TypeAliasDecl => |type_alias| {
                 // Resolve the target type
@@ -5407,6 +5463,76 @@ pub const TypeChecker = struct {
                 }
             }
 
+            // Handle Enum methods (`enum Foo { ... fn bar(self) ... }`)
+            const enum_receiver: ?Type.EnumType = switch (object_type) {
+                .Enum => |e| e,
+                .Reference => |r| if (r.* == .Enum) r.Enum else null,
+                .MutableReference => |r| if (r.* == .Enum) r.Enum else null,
+                else => null,
+            };
+            if (enum_receiver) |enum_ty| {
+                for (enum_ty.methods) |method| {
+                    if (!std.mem.eql(u8, method.name, method_name)) continue;
+                    const function = method.type.Function;
+                    if (function.requires_unsafe) {
+                        try self.requireUnsafe("call to unsafe or external function", call.node.loc);
+                    }
+                    const required = function.required_params orelse function.params.len;
+                    const provided = call.args.len + call.named_args.len;
+                    if (provided < required or provided > function.params.len) {
+                        try self.addError("Wrong number of arguments", call.node.loc);
+                        return error.WrongNumberOfArguments;
+                    }
+                    for (call.args, 0..) |argument, index| {
+                        const actual = try self.inferExpressionWithHint(argument, function.params[index]);
+                        try self.checkExpressionAgainst(argument, function.params[index], actual);
+                    }
+                    for (call.named_args) |named_argument| {
+                        _ = try self.inferExpression(named_argument.value);
+                    }
+                    return callResultType(function);
+                }
+            }
+
+            // Handle Option<T> (?T) built-in methods
+            if (object_type == .Optional) {
+                if (std.mem.eql(u8, method_name, "is_some") or std.mem.eql(u8, method_name, "is_none")) {
+                    return Type.Bool;
+                }
+                if (std.mem.eql(u8, method_name, "unwrap") or std.mem.eql(u8, method_name, "expect")) {
+                    for (call.args) |arg| _ = try self.inferExpression(arg);
+                    return object_type.Optional.*;
+                }
+                if (std.mem.eql(u8, method_name, "unwrap_or")) {
+                    if (call.args.len >= 1) {
+                        const actual = try self.inferExpressionWithHint(call.args[0], object_type.Optional.*);
+                        try self.checkExpressionAgainst(call.args[0], object_type.Optional.*, actual);
+                    }
+                    return object_type.Optional.*;
+                }
+            }
+
+            // Handle Result<T, E> built-in methods
+            if (object_type == .Result) {
+                if (std.mem.eql(u8, method_name, "is_ok") or std.mem.eql(u8, method_name, "is_err")) {
+                    return Type.Bool;
+                }
+                if (std.mem.eql(u8, method_name, "unwrap") or std.mem.eql(u8, method_name, "expect")) {
+                    for (call.args) |arg| _ = try self.inferExpression(arg);
+                    return object_type.Result.ok_type.*;
+                }
+                if (std.mem.eql(u8, method_name, "unwrap_or")) {
+                    if (call.args.len >= 1) {
+                        const actual = try self.inferExpressionWithHint(call.args[0], object_type.Result.ok_type.*);
+                        try self.checkExpressionAgainst(call.args[0], object_type.Result.ok_type.*, actual);
+                    }
+                    return object_type.Result.ok_type.*;
+                }
+                if (std.mem.eql(u8, method_name, "unwrap_err")) {
+                    return object_type.Result.err_type.*;
+                }
+            }
+
             // Handle String methods
             if (object_type == .String) {
                 // String methods that return bool
@@ -5917,13 +6043,18 @@ pub const TypeChecker = struct {
             return Type.Unknown;
         };
 
-        // Handle enum variant access (e.g., Platform::MACOS)
+        // Handle enum variant or method access (e.g., Platform::MACOS, class.get_name)
         if (object_type == .Enum) {
             // Check if the member is a valid variant
             for (object_type.Enum.variants) |variant| {
                 if (std.mem.eql(u8, variant.name, member_name)) {
                     // Return the enum type itself for variant access
                     return object_type;
+                }
+            }
+            for (object_type.Enum.methods) |method| {
+                if (std.mem.eql(u8, method.name, member_name)) {
+                    return method.type;
                 }
             }
             const err_msg = try std.fmt.allocPrint(
@@ -5995,9 +6126,18 @@ pub const TypeChecker = struct {
 
         // Continue with the resolved type below.
         const object_type_resolved = resolved;
-        // Enum access was handled above; reaching this point means the member
-        // was not a valid variant.
+        // Pointer-to-enum method/variant access (e.g. `ptr_to_enum.method`).
         if (object_type_resolved == .Enum) {
+            for (object_type_resolved.Enum.variants) |variant| {
+                if (std.mem.eql(u8, variant.name, member_name)) {
+                    return object_type_resolved;
+                }
+            }
+            for (object_type_resolved.Enum.methods) |method| {
+                if (std.mem.eql(u8, method.name, member_name)) {
+                    return method.type;
+                }
+            }
             try self.addError("Invalid enum member access", member.node.loc);
             return error.TypeMismatch;
         }
@@ -6569,6 +6709,12 @@ pub const TypeChecker = struct {
         if (std.mem.eql(u8, name, "@va_list") or std.mem.eql(u8, name, "va_list")) {
             return Type{ .Struct = .{ .name = "va_list", .fields = &.{} } };
         }
+        if (std.mem.eql(u8, name, "anyopaque")) return Type.Void;
+        if (std.mem.eql(u8, name, "anytype") or std.mem.eql(u8, name, "type")) {
+            return Type{ .Struct = .{ .name = name, .fields = &.{} } };
+        }
+        if (std.mem.eql(u8, name, "comptime_int")) return Type.Int;
+        if (std.mem.eql(u8, name, "comptime_float")) return Type.Float;
         // Allow capitalized versions for Rust-like style
         if (std.mem.eql(u8, name, "Int")) return Type.Int;
         if (std.mem.eql(u8, name, "Float")) return Type.Float;
@@ -7934,6 +8080,48 @@ test "type: built-in Some/None/Ok/Err constructors and hint-aware struct literal
         \\        tag: None,
         \\        buf: undefined,
         \\    }
+        \\}
+    ;
+    var lexer = Lexer.init(testing.allocator, src);
+    var tokens = try lexer.tokenize();
+    defer tokens.deinit(testing.allocator);
+
+    var parser = try Parser.init(testing.allocator, tokens.items);
+    defer parser.deinit();
+    const program = try parser.parse();
+    defer program.deinit(testing.allocator);
+
+    var checker = TypeChecker.init(testing.allocator, program);
+    defer checker.deinit();
+    const ok = try checker.check();
+    try testing.expect(ok);
+}
+
+test "type: enum methods, Option/Result methods, anyopaque/anytype, and sibling drop-safety" {
+    const testing = std.testing;
+
+    const src =
+        \\enum SoundClass {
+        \\    ALARM,
+        \\    SPEECH,
+        \\    fn is_safety_critical(self): bool {
+        \\        return self == .ALARM
+        \\    }
+        \\}
+        \\fn use_all(sc: SoundClass, opt: ?u32, res: Result<u32, i32>, ctx: *anyopaque): u32 {
+        \\    let _ = ctx
+        \\    if sc.is_safety_critical() and opt.is_some() {
+        \\        let msg: string = "alarm"
+        \\        let _ = msg
+        \\        return opt.unwrap()
+        \\    } else {
+        \\        let msg: string = "normal"
+        \\        let _ = msg
+        \\    }
+        \\    if res.is_ok() {
+        \\        return res.unwrap_or(0)
+        \\    }
+        \\    return opt.unwrap_or(1)
         \\}
     ;
     var lexer = Lexer.init(testing.allocator, src);

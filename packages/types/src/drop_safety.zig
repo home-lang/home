@@ -182,6 +182,22 @@ pub const DropSafetyTracker = struct {
             i -= 1;
             const var_name = scope_list.items[i];
             try self.dropVariable(var_name, loc);
+            // If an enclosing outer scope still owns a shadowed variable with
+            // the same name, restore its live state so exiting the outer scope
+            // does not report a spurious double-drop.
+            var shadowed_in_outer = false;
+            for (self.scope_drops.items) |outer_scope| {
+                for (outer_scope.items) |outer_name| {
+                    if (std.mem.eql(u8, outer_name, var_name)) {
+                        shadowed_in_outer = true;
+                        break;
+                    }
+                }
+                if (shadowed_in_outer) break;
+            }
+            if (shadowed_in_outer) {
+                try self.var_states.put(var_name, .Alive);
+            }
         }
 
         self.scope_depth -= 1;
@@ -203,6 +219,12 @@ pub const DropSafetyTracker = struct {
         }
         if (self.scope_drops.items.len > 0) {
             const current_scope = &self.scope_drops.items[self.scope_drops.items.len - 1];
+            // Deduplicate re-bindings of the same name within one drop scope
+            // (e.g. sibling `if`/`else` branches sharing the function scope)
+            // so `exitScope` never attempts to drop the same name twice.
+            for (current_scope.items) |existing| {
+                if (std.mem.eql(u8, existing, var_name)) return;
+            }
             try current_scope.append(self.allocator, var_name);
         }
     }
