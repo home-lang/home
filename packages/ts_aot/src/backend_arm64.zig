@@ -134,6 +134,7 @@ pub const Arm64SsaBackend = struct {
                 .local_fn => self.fn_offsets.get(pa.symbol) orelse pa.pos,
             };
             const delta: i64 = @as(i64, @intCast(target_pos)) - @as(i64, @intCast(pa.pos));
+            if (delta < -(1 << 20) or delta >= (1 << 20)) return error.AdrOffsetOutOfRange;
             const u_delta: u32 = @bitCast(@as(i32, @intCast(delta)));
             const immlo: u32 = (u_delta & 0x3) << 29;
             const immhi: u32 = ((u_delta >> 2) & 0x7FFFF) << 5;
@@ -240,6 +241,7 @@ pub const Arm64SsaBackend = struct {
         used_callee_fp_count: usize,
         has_calls: bool,
         spill_bytes: u32,
+        total_frame_bytes: u32,
         gc_reg_bitmap: u32,
         gc_slot_bitmap: u64,
         emit_order: []ir.BlockId,
@@ -529,13 +531,13 @@ pub const Arm64SsaBackend = struct {
                             (f.insts.items[prev.b].op == .const_i64 or f.insts.items[prev.b].op == .const_bool) and
                             f.insts.items[prev.b].imm_i64 == 0 and
                             (prev.op == .cmp_eq or prev.op == .cmp_ne or
-                                (n <= 1024 and (prev.op == .cmp_lt or prev.op == .cmp_ge) and f.insts.items[prev.a].ty == .i64_t)))
+                                (n <= 256 and (prev.op == .cmp_lt or prev.op == .cmp_ge) and f.insts.items[prev.a].ty == .i64_t)))
                         {
                             fused_cbz[pid] = true;
                             if (prev.a < n and def_pos[iid] > last_use_pos[prev.a]) last_use_pos[prev.a] = def_pos[iid];
                             // Further fuse single-use `bit_and(x, 1 << k)` + `cmp_eq/ne(..., 0)` + `br_if` -> single `tbz`/`tbnz`!
-                            // Bound function size so intra-function delta always fits in TBZ's signed 14-bit (±32 KB) range.
-                            if (n <= 1024 and (prev.op == .cmp_eq or prev.op == .cmp_ne) and prev.a < n and use_count[prev.a] == 1 and !crosses_block[prev.a] and def_block[prev.a] == bid) {
+                            // Bound function size so intra-function delta fits in TBZ's signed 14-bit (±32 KB) range.
+                            if (n <= 256 and (prev.op == .cmp_eq or prev.op == .cmp_ne) and prev.a < n and use_count[prev.a] == 1 and !crosses_block[prev.a] and def_block[prev.a] == bid) {
                                 const cand = f.insts.items[prev.a];
                                 if (cand.op == .bit_and and cand.a != ir.NONE_VAL and cand.a < n and !fused_shift[cand.a] and cand.b != ir.NONE_VAL and
                                     f.insts.items[cand.b].op == .const_i64 and f.insts.items[cand.b].imm_i64 > 0)
@@ -685,11 +687,25 @@ pub const Arm64SsaBackend = struct {
             }
         }
 
+        // Reserve `x15` (hidden closure env register) out of SCRATCH_REGS whenever this function reads it!
+        var has_closure_env = false;
+        var max_outgoing_stack_slots: usize = 0;
+        for (f.insts.items) |inst| {
+            if (inst.dead) continue;
+            if (inst.op == .load_closure_env) has_closure_env = true;
+            if (inst.op == .call_static or inst.op == .call_closure) {
+                const ov = countOutgoingStackArgs(f, f.argSlice(inst));
+                if (ov > max_outgoing_stack_slots) max_outgoing_stack_slots = ov;
+            }
+        }
+        const scratch_limit: usize = if (has_closure_env) SCRATCH_REGS.len - 1 else SCRATCH_REGS.len;
+
         var next_leaf_scratch: usize = 0;
         var next_callee: usize = 0;
         var next_leaf_fp: usize = 0;
         var next_callee_fp: usize = 0;
-        var next_spill: i32 = 0;
+        // Reserve outgoing stack-argument area `[sp + 0 .. outgoing_bytes)` at the bottom of the frame.
+        var next_spill: i32 = @intCast(std.mem.alignForward(usize, max_outgoing_stack_slots * 8, 16));
 
         // Reserve frame space for non-eliminated `alloc_stack_obj` instances!
         for (f.insts.items) |inst| {
@@ -716,7 +732,7 @@ pub const Arm64SsaBackend = struct {
                     next_spill += 8;
                 }
             } else {
-                if (!has_calls and next_leaf_scratch < SCRATCH_REGS.len) {
+                if (!has_calls and next_leaf_scratch < scratch_limit) {
                     locs[inst.id] = .{ .reg = SCRATCH_REGS[next_leaf_scratch] };
                     next_leaf_scratch += 1;
                 } else if (next_callee < CALLEE_REGS.len) {
@@ -929,7 +945,7 @@ pub const Arm64SsaBackend = struct {
                         next_spill += 8;
                     }
                 } else {
-                    if (!has_calls and next_leaf_scratch < SCRATCH_REGS.len) {
+                    if (!has_calls and next_leaf_scratch < scratch_limit) {
                         locs[iid] = .{ .reg = SCRATCH_REGS[next_leaf_scratch] };
                         next_leaf_scratch += 1;
                     } else if (next_callee < CALLEE_REGS.len) {
@@ -974,7 +990,7 @@ pub const Arm64SsaBackend = struct {
                     }
                 } else {
                     var assigned = false;
-                    for (next_leaf_scratch..SCRATCH_REGS.len) |si| {
+                    for (next_leaf_scratch..scratch_limit) |si| {
                         if (scratch_free_at[si] <= def_pos[iid]) {
                             locs[iid] = .{ .reg = SCRATCH_REGS[si] };
                             scratch_free_at[si] = last_use_pos[iid];
@@ -1020,6 +1036,9 @@ pub const Arm64SsaBackend = struct {
             std.mem.alignForward(u32, @intCast(next_spill), 16)
         else
             0;
+        const callee_pairs: u32 = @intCast((next_callee + 1) / 2);
+        const fp_pairs: u32 = @intCast((next_callee_fp + 1) / 2);
+        const total_frame_bytes: u32 = (if (has_calls) @as(u32, 16) else 0) + callee_pairs * 16 + fp_pairs * 16 + spill_bytes;
 
         return .{
             .locs = locs,
@@ -1036,10 +1055,40 @@ pub const Arm64SsaBackend = struct {
             .used_callee_fp_count = next_callee_fp,
             .has_calls = has_calls,
             .spill_bytes = spill_bytes,
+            .total_frame_bytes = total_frame_bytes,
             .gc_reg_bitmap = gc_reg_bitmap,
             .gc_slot_bitmap = gc_slot_bitmap,
             .emit_order = emit_order,
         };
+    }
+
+    fn countOutgoingStackArgs(f: *const ir.FunctionIr, args: []const ir.ValueId) usize {
+        var gpr_idx: usize = 0;
+        var fp_idx: usize = 0;
+        var stack_cnt: usize = 0;
+        for (args) |av| {
+            if (f.insts.items[av].ty == .f64_t) {
+                if (fp_idx < 8) fp_idx += 1 else stack_cnt += 1;
+            } else {
+                if (gpr_idx < 8) gpr_idx += 1 else stack_cnt += 1;
+            }
+        }
+        return stack_cnt;
+    }
+
+    fn stackParamSlotIndex(f: *const ir.FunctionIr, param_idx: usize) usize {
+        var gpr_idx: usize = 0;
+        var fp_idx: usize = 0;
+        var stack_idx: usize = 0;
+        const limit = @min(param_idx, f.param_types.items.len);
+        for (f.param_types.items[0..limit]) |pt| {
+            if (pt == .f64_t) {
+                if (fp_idx < 8) fp_idx += 1 else stack_idx += 1;
+            } else {
+                if (gpr_idx < 8) gpr_idx += 1 else stack_idx += 1;
+            }
+        }
+        return stack_idx;
     }
 
     fn encodeArm64FmovImm8(bits_u: u64) ?u8 {
@@ -1092,14 +1141,58 @@ pub const Arm64SsaBackend = struct {
         try self.emitRaw32(0x6CC103E0 | (@as(u32, d2) << 10) | @as(u32, d1));
     }
 
+    fn emitFpLdrBase(self: *Arm64SsaBackend, d: u5, base: arm64.Assembler.Register, off: i32) !void {
+        if (off >= 0 and off <= 32760 and @rem(off, 8) == 0) {
+            const imm12: u32 = @intCast(@divExact(off, 8));
+            try self.emitRaw32(0xFD400000 | (imm12 << 10) | (@as(u32, @intFromEnum(base)) << 5) | @as(u32, d));
+        } else {
+            const addr_tmp: arm64.Assembler.Register = if (base == .x17) .x16 else .x17;
+            try self.asm_buf.movRegImm64(addr_tmp, off);
+            try self.asm_buf.addRegReg(addr_tmp, base, addr_tmp);
+            try self.emitRaw32(0xFD400000 | (@as(u32, @intFromEnum(addr_tmp)) << 5) | @as(u32, d));
+        }
+    }
+
+    fn emitFpStrBase(self: *Arm64SsaBackend, d: u5, base: arm64.Assembler.Register, off: i32) !void {
+        if (off >= 0 and off <= 32760 and @rem(off, 8) == 0) {
+            const imm12: u32 = @intCast(@divExact(off, 8));
+            try self.emitRaw32(0xFD000000 | (imm12 << 10) | (@as(u32, @intFromEnum(base)) << 5) | @as(u32, d));
+        } else {
+            const addr_tmp: arm64.Assembler.Register = if (base == .x17) .x16 else .x17;
+            try self.asm_buf.movRegImm64(addr_tmp, off);
+            try self.asm_buf.addRegReg(addr_tmp, base, addr_tmp);
+            try self.emitRaw32(0xFD000000 | (@as(u32, @intFromEnum(addr_tmp)) << 5) | @as(u32, d));
+        }
+    }
+
+    fn emitGprLdrBase(self: *Arm64SsaBackend, dst: arm64.Assembler.Register, base: arm64.Assembler.Register, off: i32) !void {
+        if (off >= 0 and off <= 32760 and @rem(off, 8) == 0) {
+            try self.asm_buf.ldrRegMem(dst, base, off);
+        } else {
+            const addr_tmp: arm64.Assembler.Register = if (base == .x17) .x16 else .x17;
+            try self.asm_buf.movRegImm64(addr_tmp, off);
+            try self.asm_buf.addRegReg(addr_tmp, base, addr_tmp);
+            try self.asm_buf.ldrRegMem(dst, addr_tmp, 0);
+        }
+    }
+
+    fn emitGprStrBase(self: *Arm64SsaBackend, src: arm64.Assembler.Register, base: arm64.Assembler.Register, off: i32) !void {
+        if (off >= 0 and off <= 32760 and @rem(off, 8) == 0) {
+            try self.asm_buf.strRegMem(src, base, off);
+        } else {
+            const addr_tmp: arm64.Assembler.Register = if (src == .x17 or base == .x17) .x16 else .x17;
+            try self.asm_buf.movRegImm64(addr_tmp, off);
+            try self.asm_buf.addRegReg(addr_tmp, base, addr_tmp);
+            try self.asm_buf.strRegMem(src, addr_tmp, 0);
+        }
+    }
+
     fn emitFpLdrSp(self: *Arm64SsaBackend, d: u5, off: i32) !void {
-        const imm12: u32 = @intCast(@divExact(off, 8));
-        try self.emitRaw32(0xFD4003E0 | (imm12 << 10) | @as(u32, d));
+        try self.emitFpLdrBase(d, .sp, off);
     }
 
     fn emitFpStrSp(self: *Arm64SsaBackend, d: u5, off: i32) !void {
-        const imm12: u32 = @intCast(@divExact(off, 8));
-        try self.emitRaw32(0xFD0003E0 | (imm12 << 10) | @as(u32, d));
+        try self.emitFpStrBase(d, .sp, off);
     }
 
     fn emitFmovFpToFp(self: *Arm64SsaBackend, dst: u5, src: u5) !void {
@@ -1393,22 +1486,31 @@ pub const Arm64SsaBackend = struct {
             }
         }
 
-        // Patch all intra-function branches (b, b.cond, cbz, cbnz).
+        // Patch all intra-function branches (b, b.cond, cbz, cbnz, tbz, tbnz) with checked range validation.
         for (branches.items) |br| {
             const target_pos = block_offsets[br.target_bb];
+            const delta_words: i64 = @divExact(@as(i64, @intCast(target_pos)) - @as(i64, @intCast(br.pos)), 4);
             switch (br.kind) {
-                .uncond => try self.asm_buf.patchB(br.pos, target_pos),
-                .cond => try self.asm_buf.patchBcond(br.pos, br.cond, target_pos),
+                .uncond => {
+                    if (delta_words < -(1 << 25) or delta_words >= (1 << 25)) return error.BranchOffsetOutOfRange;
+                    try self.asm_buf.patchB(br.pos, target_pos);
+                },
+                .cond => {
+                    if (delta_words < -(1 << 18) or delta_words >= (1 << 18)) return error.BranchOffsetOutOfRange;
+                    try self.asm_buf.patchBcond(br.pos, br.cond, target_pos);
+                },
                 .cbz, .cbnz => {
-                    const delta_words: i32 = @intCast(@divExact(@as(i64, @intCast(target_pos)) - @as(i64, @intCast(br.pos)), 4));
-                    const imm19: u32 = (@as(u32, @bitCast(delta_words)) & 0x7FFFF) << 5;
+                    if (delta_words < -(1 << 18) or delta_words >= (1 << 18)) return error.BranchOffsetOutOfRange;
+                    const dw32: i32 = @intCast(delta_words);
+                    const imm19: u32 = (@as(u32, @bitCast(dw32)) & 0x7FFFF) << 5;
                     const base: u32 = if (br.kind == .cbz) 0xB4000000 else 0xB5000000;
                     const enc: u32 = base | imm19 | @as(u32, @intFromEnum(br.reg));
                     std.mem.writeInt(u32, self.asm_buf.code.items[br.pos..][0..4], enc, .little);
                 },
                 .tbz, .tbnz => {
-                    const delta_words: i32 = @intCast(@divExact(@as(i64, @intCast(target_pos)) - @as(i64, @intCast(br.pos)), 4));
-                    const imm14: u32 = (@as(u32, @bitCast(delta_words)) & 0x3FFF) << 5;
+                    if (delta_words < -(1 << 13) or delta_words >= (1 << 13)) return error.BranchOffsetOutOfRange;
+                    const dw32: i32 = @intCast(delta_words);
+                    const imm14: u32 = (@as(u32, @bitCast(dw32)) & 0x3FFF) << 5;
                     const b5: u32 = @as(u32, br.bit_pos >> 5) << 31;
                     const b40: u32 = @as(u32, br.bit_pos & 0x1F) << 19;
                     const base: u32 = if (br.kind == .tbz) 0x36000000 else 0x37000000;
@@ -1439,7 +1541,7 @@ pub const Arm64SsaBackend = struct {
                 break :blk scratch;
             },
             .spill => |off| blk: {
-                try self.asm_buf.ldrRegMem(scratch, .sp, off);
+                try self.emitGprLdrBase(scratch, .sp, off);
                 break :blk scratch;
             },
             .inline_const => |imm| blk: {
@@ -1489,7 +1591,7 @@ pub const Arm64SsaBackend = struct {
                 if (r != src) try self.asm_buf.movRegReg(r, src);
             },
             .fp_reg => |d| try self.emitFmovGprToFp(d, src),
-            .spill => |off| try self.asm_buf.strRegMem(src, .sp, off),
+            .spill => |off| try self.emitGprStrBase(src, .sp, off),
             .none, .inline_const => {},
         }
     }
@@ -1536,6 +1638,51 @@ pub const Arm64SsaBackend = struct {
         return count;
     }
 
+    fn emitCallArgsArm64(self: *Arm64SsaBackend, f: *const ir.FunctionIr, plan: *const RegPlan, args: []const ir.ValueId) !void {
+        // Pass 1: store overflow args (>8 GPR / >8 FP) into pre-allocated `[sp + stack_idx*8]`.
+        var gpr_idx: usize = 0;
+        var fp_idx: usize = 0;
+        var stack_idx: i32 = 0;
+        for (args) |av| {
+            if (f.insts.items[av].ty == .f64_t) {
+                if (fp_idx < 8) {
+                    fp_idx += 1;
+                } else {
+                    const da = try self.loadValToFpReg(plan, av, FP_TMP_A);
+                    try self.emitFpStrSp(da, stack_idx * 8);
+                    stack_idx += 1;
+                }
+            } else {
+                if (gpr_idx < 8) {
+                    gpr_idx += 1;
+                } else {
+                    const ar = try self.loadValToReg(plan, av, .x16);
+                    try self.emitGprStrBase(ar, .sp, stack_idx * 8);
+                    stack_idx += 1;
+                }
+            }
+        }
+        // Pass 2: load register args into x0..x7 / d0..d7.
+        const gpr_regs = [_]arm64.Assembler.Register{ .x0, .x1, .x2, .x3, .x4, .x5, .x6, .x7 };
+        gpr_idx = 0;
+        fp_idx = 0;
+        for (args) |av| {
+            if (f.insts.items[av].ty == .f64_t) {
+                if (fp_idx < 8) {
+                    const da = try self.loadValToFpReg(plan, av, @intCast(fp_idx));
+                    try self.emitFmovFpToFp(@intCast(fp_idx), da);
+                    fp_idx += 1;
+                }
+            } else {
+                if (gpr_idx < gpr_regs.len) {
+                    const ar = try self.loadValToReg(plan, av, gpr_regs[gpr_idx]);
+                    if (ar != gpr_regs[gpr_idx]) try self.asm_buf.movRegReg(gpr_regs[gpr_idx], ar);
+                    gpr_idx += 1;
+                }
+            }
+        }
+    }
+
     fn emitInst(
         self: *Arm64SsaBackend,
         f: *const ir.FunctionIr,
@@ -1552,11 +1699,23 @@ pub const Arm64SsaBackend = struct {
                 if (plan.locs[inst.id] == .none) return;
                 const p_idx: usize = @intCast(inst.imm_i64);
                 if (inst.ty == .f64_t) {
-                    const fp_arg: u5 = @intCast(@min(abiIndexForParam(f, p_idx, true), 7));
-                    try self.storeFpRegToVal(plan, inst.id, fp_arg);
+                    const fp_i = abiIndexForParam(f, p_idx, true);
+                    if (fp_i < 8) {
+                        try self.storeFpRegToVal(plan, inst.id, @intCast(fp_i));
+                    } else {
+                        const stack_off: i32 = @intCast(plan.total_frame_bytes + @as(u32, @intCast(stackParamSlotIndex(f, p_idx) * 8)));
+                        try self.emitFpLdrSp(FP_TMP_A, stack_off);
+                        try self.storeFpRegToVal(plan, inst.id, FP_TMP_A);
+                    }
                 } else {
-                    const gpr_arg: i64 = @intCast(@min(abiIndexForParam(f, p_idx, false), 7));
-                    try self.storeRegToVal(plan, inst.id, paramAbiReg(gpr_arg));
+                    const gpr_i = abiIndexForParam(f, p_idx, false);
+                    if (gpr_i < 8) {
+                        try self.storeRegToVal(plan, inst.id, paramAbiReg(@intCast(gpr_i)));
+                    } else {
+                        const stack_off: i32 = @intCast(plan.total_frame_bytes + @as(u32, @intCast(stackParamSlotIndex(f, p_idx) * 8)));
+                        try self.emitGprLdrBase(.x16, .sp, stack_off);
+                        try self.storeRegToVal(plan, inst.id, .x16);
+                    }
                 }
             },
             .const_i64, .const_bool => {}, // inlined at uses
@@ -2242,12 +2401,11 @@ pub const Arm64SsaBackend = struct {
                 const off: i32 = @intCast(aot_rt.AotObjectHeader.SLOTS_OFFSET + @as(usize, inst.slot_index) * 8);
                 if (inst.ty == .f64_t) {
                     const dst_d = destFpReg(plan, inst.id, FP_TMP_A);
-                    const imm12: u32 = @intCast(@divExact(off, 8));
-                    try self.emitRaw32(0xFD400000 | (imm12 << 10) | (@as(u32, @intFromEnum(ra)) << 5) | @as(u32, dst_d));
+                    try self.emitFpLdrBase(dst_d, ra, off);
                     try self.storeFpRegToVal(plan, inst.id, dst_d);
                 } else {
                     const dst = destReg(plan, inst.id, .x16);
-                    try self.asm_buf.ldrRegMem(dst, ra, off);
+                    try self.emitGprLdrBase(dst, ra, off);
                     try self.storeRegToVal(plan, inst.id, dst);
                 }
             },
@@ -2256,11 +2414,10 @@ pub const Arm64SsaBackend = struct {
                 const off: i32 = @intCast(aot_rt.AotObjectHeader.SLOTS_OFFSET + @as(usize, inst.slot_index) * 8);
                 if (f.insts.items[inst.b].ty == .f64_t) {
                     const db = try self.loadValToFpReg(plan, inst.b, FP_TMP_B);
-                    const imm12: u32 = @intCast(@divExact(off, 8));
-                    try self.emitRaw32(0xFD000000 | (imm12 << 10) | (@as(u32, @intFromEnum(ra)) << 5) | @as(u32, db));
+                    try self.emitFpStrBase(db, ra, off);
                 } else {
                     const rb = try self.loadValToReg(plan, inst.b, .x17);
-                    try self.asm_buf.strRegMem(rb, ra, off);
+                    try self.emitGprStrBase(rb, ra, off);
                 }
             },
             .alloc_packed_array => {
@@ -2658,31 +2815,19 @@ pub const Arm64SsaBackend = struct {
                 try self.storeRegToVal(plan, inst.id, .x0);
             },
             .call_closure => {
-                // Load args FIRST into x0..x7/d0..d7 (never touches x9..x15 or x19..x28),
+                // Spill overflow args (>8 GPR / >8 FP) to `[sp + k*8]`, load register args into x0..x7/d0..d7,
                 // THEN load fn_ptr -> x17 and env_ptr -> x15 from SimpleClosure { fn_ptr, env_ptr }!
-                const args = f.argSlice(inst);
-                const gpr_regs = [_]arm64.Assembler.Register{ .x0, .x1, .x2, .x3, .x4, .x5, .x6, .x7 };
-                var gpr_idx: usize = 0;
-                var fp_idx: usize = 0;
-                for (args) |av| {
-                    if (f.insts.items[av].ty == .f64_t) {
-                        if (fp_idx < 8) {
-                            const da = try self.loadValToFpReg(plan, av, @intCast(fp_idx));
-                            try self.emitFmovFpToFp(@intCast(fp_idx), da);
-                            fp_idx += 1;
-                        }
-                    } else {
-                        if (gpr_idx < gpr_regs.len) {
-                            const ar = try self.loadValToReg(plan, av, gpr_regs[gpr_idx]);
-                            if (ar != gpr_regs[gpr_idx]) try self.asm_buf.movRegReg(gpr_regs[gpr_idx], ar);
-                            gpr_idx += 1;
-                        }
-                    }
-                }
+                try self.emitCallArgsArm64(f, plan, f.argSlice(inst));
                 const clo_r = try self.loadValToReg(plan, inst.a, .x16);
                 try self.asm_buf.ldrRegMem(.x17, clo_r, 0); // SimpleClosure.fn_ptr at +0
                 try self.asm_buf.ldrRegMem(.x15, clo_r, 8); // SimpleClosure.env_ptr at +8 (passed in hidden reg x15)
                 try self.emitRaw32(0xD63F0220); // blr x17
+                try self.stackmaps.append(self.allocator, .{
+                    .return_pc = @intCast(self.asm_buf.getPosition()),
+                    .frame_size = plan.total_frame_bytes,
+                    .reg_bitmap = plan.gc_reg_bitmap,
+                    .stack_slot_bitmap = plan.gc_slot_bitmap,
+                });
                 if (inst.ty != .void_t) {
                     if (inst.ty == .f64_t) {
                         try self.storeFpRegToVal(plan, inst.id, 0);
@@ -2770,25 +2915,7 @@ pub const Arm64SsaBackend = struct {
             .print_space => try self.emitCallSymbol("__home_rt_console_write_space"),
             .print_nl => try self.emitCallSymbol("__home_rt_console_write_nl"),
             .call_static => {
-                const args = f.argSlice(inst);
-                const gpr_regs = [_]arm64.Assembler.Register{ .x0, .x1, .x2, .x3, .x4, .x5, .x6, .x7 };
-                var gpr_idx: usize = 0;
-                var fp_idx: usize = 0;
-                for (args) |av| {
-                    if (f.insts.items[av].ty == .f64_t) {
-                        if (fp_idx < 8) {
-                            const da = try self.loadValToFpReg(plan, av, @intCast(fp_idx));
-                            try self.emitFmovFpToFp(@intCast(fp_idx), da);
-                            fp_idx += 1;
-                        }
-                    } else {
-                        if (gpr_idx < gpr_regs.len) {
-                            const ar = try self.loadValToReg(plan, av, gpr_regs[gpr_idx]);
-                            if (ar != gpr_regs[gpr_idx]) try self.asm_buf.movRegReg(gpr_regs[gpr_idx], ar);
-                            gpr_idx += 1;
-                        }
-                    }
-                }
+                try self.emitCallArgsArm64(f, plan, f.argSlice(inst));
                 // Base-case call-site guard peeling: if `x0 < K` returns `x0`, skip `bl` completely!
                 if (inst.shape_id > 0) {
                     const guard_op: ir.Opcode = @enumFromInt(@as(u8, @intCast(inst.shape_id - 1)));
@@ -2799,7 +2926,7 @@ pub const Arm64SsaBackend = struct {
                 // Precise `.home_stackmaps` safepoint with BOTH callee-saved reg bitmap and spill bitmap!
                 try self.stackmaps.append(self.allocator, .{
                     .return_pc = @intCast(self.asm_buf.getPosition()),
-                    .frame_size = plan.spill_bytes,
+                    .frame_size = plan.total_frame_bytes,
                     .reg_bitmap = plan.gc_reg_bitmap,
                     .stack_slot_bitmap = plan.gc_slot_bitmap,
                 });
@@ -3393,6 +3520,107 @@ test "ARM64 BIC/ORN/EON, TST, and CSET/CSETM/CSINC/CSINV/CSNEG/CSEL-XZR execute 
     defer be.deinit();
     var out = try be.emitModuleObject(io, &mod, obj_path, "bic_csel.ts");
     defer out.deinit(testing.allocator);
+
+    const cc = try std.process.run(testing.allocator, io, .{ .argv = &.{ "cc", obj_path, "-o", exe_path } });
+    defer testing.allocator.free(cc.stdout);
+    defer testing.allocator.free(cc.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, cc.term);
+
+    const sign = try std.process.run(testing.allocator, io, .{ .argv = &.{ "codesign", "--sign", "-", "--force", exe_path } });
+    defer testing.allocator.free(sign.stdout);
+    defer testing.allocator.free(sign.stderr);
+
+    const run = try std.process.run(testing.allocator, io, .{ .argv = &.{exe_path} });
+    defer testing.allocator.free(run.stdout);
+    defer testing.allocator.free(run.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, run.term);
+}
+
+
+test "Arm64SsaBackend passes >8 stack args accurately and preserves leaf closure env in x15" {
+    const builtin = @import("builtin");
+    if (builtin.cpu.arch != .aarch64 or builtin.os.tag != .macos) return;
+    const testing = std.testing;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{ .environ = std.testing.environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var mod = ir.ModuleIr.init(testing.allocator);
+    defer mod.deinit();
+
+    // 10-GPR-arg function: sum(p0..p9) where p8, p9 are passed on the stack!
+    {
+        var f = try ir.FunctionIr.init(testing.allocator, "sum10", .i64_t);
+        for (0..10) |_| try f.param_types.append(testing.allocator, .i64_t);
+        const bb0 = try f.addBlock();
+        var acc = try f.emit(bb0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 0 });
+        for (1..10) |i| {
+            const pi = try f.emit(bb0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = @intCast(i) });
+            acc = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = acc, .b = pi });
+        }
+        _ = try f.emit(bb0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = acc });
+        try mod.functions.append(testing.allocator, f);
+    }
+
+    // Leaf closure with 8 locals (more than SCRATCH_REGS.len=7!) that reads `load_closure_env` after alloc_locals!
+    {
+        var f = try ir.FunctionIr.init(testing.allocator, "leafManyLocals", .i64_t);
+        const bb0 = try f.addBlock();
+        var locals: [8]ir.ValueId = undefined;
+        for (0..8) |i| {
+            locals[i] = try f.emit(bb0, .{ .id = 0, .op = .alloc_local, .ty = .i64_t });
+        }
+        const env = try f.emit(bb0, .{ .id = 0, .op = .load_closure_env, .ty = .i64_t });
+        var sum = env;
+        for (0..8) |i| {
+            const ld = try f.emit(bb0, .{ .id = 0, .op = .load_local, .ty = .i64_t, .a = locals[i] });
+            sum = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = sum, .b = ld });
+        }
+        _ = try f.emit(bb0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = sum });
+        try mod.functions.append(testing.allocator, f);
+    }
+
+    // main: calls sum10(1..10) == 55 and checks result == 55!
+    {
+        var f = try ir.FunctionIr.init(testing.allocator, "main", .i64_t);
+        const bb0 = try f.addBlock();
+        var args: [10]ir.ValueId = undefined;
+        for (0..10) |i| {
+            args[i] = try f.emit(bb0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = @intCast(i + 1) });
+        }
+        const span = try f.emitCallArgs(&args);
+        const res = try f.emit(bb0, .{
+            .id = 0,
+            .op = .call_static,
+            .ty = .i64_t,
+            .symbol = try f.internSymbol("sum10"),
+            .args_start = span.start,
+            .args_len = span.len,
+        });
+        const exp = try f.emit(bb0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 55 });
+        const diff = try f.emit(bb0, .{ .id = 0, .op = .sub_i64, .ty = .i64_t, .a = res, .b = exp });
+        _ = try f.emit(bb0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = diff });
+        try mod.functions.append(testing.allocator, f);
+    }
+
+    try mod.verify();
+    const obj_path = "/tmp/home_aot_arm64_p0_test.o";
+    const exe_path = "/tmp/home_aot_arm64_p0_test";
+    defer Io.Dir.cwd().deleteFile(io, obj_path) catch {};
+    defer Io.Dir.cwd().deleteFile(io, exe_path) catch {};
+
+    var be = Arm64SsaBackend.init(testing.allocator, .macho);
+    defer be.deinit();
+    var out = try be.emitModuleObject(io, &mod, obj_path, "p0_arm64.ts");
+    defer out.deinit(testing.allocator);
+
+    // Also verify leafManyLocals never allocated x15 to any alloc_local!
+    const leaf_plan = try be.buildRegPlan(&mod.functions.items[1]);
+    var leaf_plan_mut = leaf_plan;
+    defer leaf_plan_mut.deinit(testing.allocator);
+    for (leaf_plan_mut.locs) |loc| {
+        if (loc == .reg) try testing.expect(loc.reg != .x15);
+    }
 
     const cc = try std.process.run(testing.allocator, io, .{ .argv = &.{ "cc", obj_path, "-o", exe_path } });
     defer testing.allocator.free(cc.stdout);
