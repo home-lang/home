@@ -1,0 +1,612 @@
+{
+  "matrix": {
+    "paths/extends-nested-fallback#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/real/util.d.ts": "export declare function add(a: number, b: number): number;\n",
+        "dist/real/util.js": "export function add(a, b) { return a + b; }\n",
+        "dist/src/app.d.ts": "export declare const total: number;\n",
+        "dist/src/app.js": "import { add } from '@lib/util';\nexport const total = add(40, 2);\n"
+      },
+      "native_emitted": {
+        "dist/real/util.d.ts": "export declare function add(a: number, b: number): number;\n",
+        "dist/real/util.js": "export function add(a, b) { return a + b; }\n",
+        "dist/src/app.d.ts": "export declare const total: number;\n",
+        "dist/src/app.js": "import { add } from '@lib/util';\nexport const total = add(40, 2);\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_exists_map": null,
+      "native_exists_map": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "paths/extends-showconfig-no-baseurl#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_show_config_subset": {
+        "baseUrl": null,
+        "paths": {
+          "@lib/*": [
+            "../real/*"
+          ]
+        }
+      },
+      "native_show_config_subset": {
+        "baseUrl": null,
+        "paths": {
+          "@lib/*": [
+            "../real/*"
+          ]
+        }
+      },
+      "classic_exists_map": null,
+      "native_exists_map": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "paths/child-replaces-base#0": {
+      "classic_exit": 2,
+      "native_exit": 1,
+      "classic_diags": [
+        "src/app.ts(1,19): error TS2307: Cannot find module '@base/x' or its corresponding type declarations."
+      ],
+      "native_diags": [
+        "src/app.ts(1,19): error TS2307: Cannot find module '@base/x' or its corresponding type declarations."
+      ],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_exists_map": null,
+      "native_exists_map": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "paths/multi-hop-extends#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/grand-lib/val.d.ts": "export declare const answer: number;\n",
+        "dist/grand-lib/val.js": "export const answer = 42;\n",
+        "dist/src/app.d.ts": "export declare const out: number;\n",
+        "dist/src/app.js": "import { answer } from '@grand/val';\nexport const out = answer;\n"
+      },
+      "native_emitted": {
+        "dist/grand-lib/val.d.ts": "export declare const answer: number;\n",
+        "dist/grand-lib/val.js": "export const answer = 42;\n",
+        "dist/src/app.d.ts": "export declare const out: number;\n",
+        "dist/src/app.js": "import { answer } from '@grand/val';\nexport const out = answer;\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_exists_map": null,
+      "native_exists_map": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "configdir/direct-root-compile-and-showconfig#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_show_config_subset": {
+        "rootDir": "./src",
+        "outDir": "./dist",
+        "paths": {
+          "@app/*": [
+            "<ROOT>/src/*"
+          ]
+        },
+        "@include": [
+          "<ROOT>/src/**/*"
+        ]
+      },
+      "native_show_config_subset": {
+        "rootDir": "./src",
+        "outDir": "./dist",
+        "paths": {
+          "@app/*": [
+            "<ROOT>/src/*"
+          ]
+        },
+        "@include": [
+          "<ROOT>/src/**/*"
+        ]
+      },
+      "classic_exists_map": null,
+      "native_exists_map": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "configdir/direct-root-compile-and-showconfig#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/main.d.ts": "export declare const total: number;\n",
+        "dist/main.js": "import { sum } from './util.js';\nexport const total = sum({ a: 40, b: 2 });\n",
+        "dist/types.d.ts": "export interface Pair {\n    a: number;\n    b: number;\n}\n",
+        "dist/types.js": "export {};\n",
+        "dist/util.d.ts": "import type { Pair } from '@app/types';\nexport declare function sum(p: Pair): number;\n",
+        "dist/util.js": "export function sum(p) { return p.a + p.b; }\n"
+      },
+      "native_emitted": {
+        "dist/main.d.ts": "export declare const total: number;\n",
+        "dist/main.js": "import { sum } from './util.js';\nexport const total = sum({ a: 40, b: 2 });\n",
+        "dist/types.d.ts": "export interface Pair {\n    a: number;\n    b: number;\n}\n",
+        "dist/types.js": "export {};\n",
+        "dist/util.d.ts": "import type { Pair } from '@app/types';\nexport declare function sum(p: Pair): number;\n",
+        "dist/util.js": "export function sum(p) { return p.a + p.b; }\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_exists_map": null,
+      "native_exists_map": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"total\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"total\":42}",
+        "stderr": ""
+      }
+    },
+    "configdir/extends-all-options-showconfig#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_show_config_subset": {
+        "baseUrl": null,
+        "rootDir": "./src",
+        "outDir": "./dist",
+        "declarationDir": "./types",
+        "tsBuildInfoFile": "./.cache/build.tsbuildinfo",
+        "typeRoots": [
+          "./custom-types"
+        ],
+        "rootDirs": [
+          "./src",
+          "./generated"
+        ],
+        "paths": {
+          "@app/*": [
+            "<ROOT>/src/*"
+          ]
+        },
+        "@include": [
+          "<ROOT>/src/**/*"
+        ],
+        "@exclude": [
+          "<ROOT>/src/ignored.ts"
+        ]
+      },
+      "native_show_config_subset": {
+        "baseUrl": null,
+        "rootDir": "./src",
+        "outDir": "./dist",
+        "declarationDir": "./types",
+        "tsBuildInfoFile": "./.cache/build.tsbuildinfo",
+        "typeRoots": [
+          "./custom-types"
+        ],
+        "rootDirs": [
+          "./src",
+          "./generated"
+        ],
+        "paths": {
+          "@app/*": [
+            "<ROOT>/src/*"
+          ]
+        },
+        "@include": [
+          "<ROOT>/src/**/*"
+        ],
+        "@exclude": [
+          "<ROOT>/src/ignored.ts"
+        ]
+      },
+      "classic_exists_map": null,
+      "native_exists_map": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "configdir/extends-compile-and-exclude#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/main.js": "import { unbox } from './util.js';\nexport const total = unbox({ value: 40 });\n",
+        "dist/types.js": "export {};\n",
+        "dist/util.js": "export function unbox(b) { return b.value + 2; }\n",
+        "types/main.d.ts": "export declare const total: number;\n",
+        "types/types.d.ts": "export interface Box {\n    value: number;\n}\n",
+        "types/util.d.ts": "import type { Box } from '@app/types';\nexport declare function unbox(b: Box): number;\n"
+      },
+      "native_emitted": {
+        "dist/main.js": "import { unbox } from './util.js';\nexport const total = unbox({ value: 40 });\n",
+        "dist/types.js": "export {};\n",
+        "dist/util.js": "export function unbox(b) { return b.value + 2; }\n",
+        "types/main.d.ts": "export declare const total: number;\n",
+        "types/types.d.ts": "export interface Box {\n    value: number;\n}\n",
+        "types/util.d.ts": "import type { Box } from '@app/types';\nexport declare function unbox(b: Box): number;\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_exists_map": null,
+      "native_exists_map": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"total\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"total\":42}",
+        "stderr": ""
+      }
+    },
+    "configdir/three-level-extends#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_show_config_subset": {
+        "rootDir": "./src",
+        "outDir": "./dist",
+        "paths": {
+          "@app/*": [
+            "<ROOT>/src/*"
+          ]
+        },
+        "@include": [
+          "<ROOT>/src/**/*"
+        ]
+      },
+      "native_show_config_subset": {
+        "rootDir": "./src",
+        "outDir": "./dist",
+        "paths": {
+          "@app/*": [
+            "<ROOT>/src/*"
+          ]
+        },
+        "@include": [
+          "<ROOT>/src/**/*"
+        ]
+      },
+      "classic_exists_map": null,
+      "native_exists_map": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "configdir/three-level-extends#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/main.d.ts": "import type { Num } from '@app/types';\nexport declare const out: Num;\n",
+        "dist/main.js": "export const out = 42;\n",
+        "dist/types.d.ts": "export type Num = number;\n",
+        "dist/types.js": "export {};\n"
+      },
+      "native_emitted": {
+        "dist/main.d.ts": "import type { Num } from '@app/types';\nexport declare const out: Num;\n",
+        "dist/main.js": "export const out = 42;\n",
+        "dist/types.d.ts": "export type Num = number;\n",
+        "dist/types.js": "export {};\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_exists_map": null,
+      "native_exists_map": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"out\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"out\":42}",
+        "stderr": ""
+      }
+    },
+    "configdir/typeroots-and-files#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/app.js": "export const n = CFG_GLOBAL + 1;\n"
+      },
+      "native_emitted": {
+        "dist/app.js": "export const n = CFG_GLOBAL + 1;\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_exists_map": null,
+      "native_exists_map": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"n\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"n\":42}",
+        "stderr": ""
+      }
+    },
+    "incremental/configdir-buildinfo-and-edit#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/main.js": "import { getVal } from './util.js';\nexport const v = getVal();\n",
+        "dist/types.js": "export {};\n",
+        "dist/util.js": "export function getVal() { return 41; }\n"
+      },
+      "native_emitted": {
+        "dist/main.js": "import { getVal } from './util.js';\nexport const v = getVal();\n",
+        "dist/types.js": "export {};\n",
+        "dist/util.js": "export function getVal() { return 41; }\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_exists_map": {
+        ".cache/build.tsbuildinfo": true
+      },
+      "native_exists_map": {
+        ".cache/build.tsbuildinfo": true
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":41}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":41}",
+        "stderr": ""
+      }
+    },
+    "incremental/configdir-buildinfo-and-edit#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/main.js": "import { getVal } from './util.js';\nexport const v = getVal();\n",
+        "dist/types.js": "export {};\n",
+        "dist/util.js": "export function getVal() { return 42; }\n"
+      },
+      "native_emitted": {
+        "dist/main.js": "import { getVal } from './util.js';\nexport const v = getVal();\n",
+        "dist/types.js": "export {};\n",
+        "dist/util.js": "export function getVal() { return 42; }\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_exists_map": {
+        ".cache/build.tsbuildinfo": true
+      },
+      "native_exists_map": {
+        ".cache/build.tsbuildinfo": true
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":42}",
+        "stderr": ""
+      }
+    },
+    "build/solution-shared-configdir-base#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "app/dist/bonus.d.ts": "export interface Bonus {\n    delta: number;\n}\n",
+        "app/dist/bonus.js": "export {};\n",
+        "app/dist/main.d.ts": "import type { Bonus } from '@pkg/bonus';\nexport declare function run(b: Bonus): number;\n",
+        "app/dist/main.js": "import { scale } from '../../lib/dist/index.js';\nexport function run(b) { return scale(20) + b.delta; }\n",
+        "lib/dist/index.d.ts": "export declare function scale(n: number): number;\n",
+        "lib/dist/index.js": "const DEFAULT_SCALE = { factor: 2 };\nexport function scale(n) { return n * DEFAULT_SCALE.factor; }\n",
+        "lib/dist/types.d.ts": "export interface Scale {\n    factor: number;\n}\n",
+        "lib/dist/types.js": "export {};\n"
+      },
+      "native_emitted": {
+        "app/dist/bonus.d.ts": "export interface Bonus {\n    delta: number;\n}\n",
+        "app/dist/bonus.js": "export {};\n",
+        "app/dist/main.d.ts": "import type { Bonus } from '@pkg/bonus';\nexport declare function run(b: Bonus): number;\n",
+        "app/dist/main.js": "import { scale } from '../../lib/dist/index.js';\nexport function run(b) { return scale(20) + b.delta; }\n",
+        "lib/dist/index.d.ts": "export declare function scale(n: number): number;\n",
+        "lib/dist/index.js": "const DEFAULT_SCALE = { factor: 2 };\nexport function scale(n) { return n * DEFAULT_SCALE.factor; }\n",
+        "lib/dist/types.d.ts": "export interface Scale {\n    factor: number;\n}\n",
+        "lib/dist/types.js": "export {};\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_exists_map": null,
+      "native_exists_map": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"out\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"out\":42}",
+        "stderr": ""
+      }
+    },
+    "build/solution-shared-configdir-base#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "app/dist/bonus.d.ts": "export interface Bonus {\n    delta: number;\n}\n",
+        "app/dist/bonus.js": "export {};\n",
+        "app/dist/main.d.ts": "import type { Bonus } from '@pkg/bonus';\nexport declare function run(b: Bonus): number;\n",
+        "app/dist/main.js": "import { scale } from '../../lib/dist/index.js';\nexport function run(b) { return scale(20) + b.delta; }\n",
+        "lib/dist/index.d.ts": "export declare function scale(n: number): number;\n",
+        "lib/dist/index.js": "const DEFAULT_SCALE = { factor: 2 };\nexport function scale(n) { return n * DEFAULT_SCALE.factor; }\n",
+        "lib/dist/types.d.ts": "export interface Scale {\n    factor: number;\n}\n",
+        "lib/dist/types.js": "export {};\n"
+      },
+      "native_emitted": {
+        "app/dist/bonus.d.ts": "export interface Bonus {\n    delta: number;\n}\n",
+        "app/dist/bonus.js": "export {};\n",
+        "app/dist/main.d.ts": "import type { Bonus } from '@pkg/bonus';\nexport declare function run(b: Bonus): number;\n",
+        "app/dist/main.js": "import { scale } from '../../lib/dist/index.js';\nexport function run(b) { return scale(20) + b.delta; }\n",
+        "lib/dist/index.d.ts": "export declare function scale(n: number): number;\n",
+        "lib/dist/index.js": "const DEFAULT_SCALE = { factor: 2 };\nexport function scale(n) { return n * DEFAULT_SCALE.factor; }\n",
+        "lib/dist/types.d.ts": "export interface Scale {\n    factor: number;\n}\n",
+        "lib/dist/types.js": "export {};\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_exists_map": null,
+      "native_exists_map": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"out\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"out\":42}",
+        "stderr": ""
+      }
+    }
+  },
+  "watch": {
+    "watch/edit-inherited-paths-target#initial_type_error": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "src/app.ts(2,14): error TS2322: Type 'string' is not assignable to type 'number'."
+      ],
+      "native_diags": [
+        "src/app.ts(2,14): error TS2322: Type 'string' is not assignable to type 'number'."
+      ],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/edit-inherited-paths-target#fix_inherited_target": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/edit-base-config-paths#initial_missing_module": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "src/app.ts(1,21): error TS2307: Cannot find module '@lib/util' or its corresponding type declarations."
+      ],
+      "native_diags": [
+        "src/app.ts(1,21): error TS2307: Cannot find module '@lib/util' or its corresponding type declarations."
+      ],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/edit-base-config-paths#fix_base_paths": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/edit-configdir-source#initial_emit": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/main.js": "import { val } from './util.js';\nexport const n = val;\n",
+        "dist/types.js": "export {};\n",
+        "dist/util.js": "export const val = 41;\n"
+      },
+      "native_emitted": {
+        "dist/main.js": "import { val } from './util.js';\nexport const n = val;\n",
+        "dist/types.js": "export {};\n",
+        "dist/util.js": "export const val = 41;\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"n\":41}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"n\":41}",
+        "stderr": ""
+      }
+    },
+    "watch/edit-configdir-source#update_source": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/main.js": "import { val } from './util.js';\nexport const n = val;\n",
+        "dist/types.js": "export {};\n",
+        "dist/util.js": "export const val = 42;\n"
+      },
+      "native_emitted": {
+        "dist/main.js": "import { val } from './util.js';\nexport const n = val;\n",
+        "dist/types.js": "export {};\n",
+        "dist/util.js": "export const val = 42;\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"n\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"n\":42}",
+        "stderr": ""
+      }
+    }
+  }
+}

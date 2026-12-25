@@ -1,0 +1,474 @@
+{
+  "matrix": {
+    "typeroots/relative-with-types#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/app.js": "export const n = MY_GLOBAL + 1;\n"
+      },
+      "native_emitted": {
+        "dist/app.js": "export const n = MY_GLOBAL + 1;\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_list_files": null,
+      "native_list_files": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"n\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"n\":42}",
+        "stderr": ""
+      }
+    },
+    "typeroots/priority-ordering#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_list_files": null,
+      "native_list_files": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "typeroots/excludes-default-at-types#0": {
+      "classic_exit": 2,
+      "native_exit": 1,
+      "classic_diags": [
+        "error TS2688: Cannot find type definition file for 'hidden'."
+      ],
+      "native_diags": [
+        "error TS2688: Cannot find type definition file for 'hidden'."
+      ],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_list_files": null,
+      "native_list_files": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "typeroots/custom-and-at-types#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_list_files": null,
+      "native_list_files": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "typeroots/extends-rebase#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_list_files": null,
+      "native_list_files": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "typeroots/package-json-types-entry#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_list_files": null,
+      "native_list_files": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "typeroots/triple-slash-and-fallback#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_list_files": null,
+      "native_list_files": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "typeroots/triple-slash-and-fallback#1": {
+      "classic_exit": 2,
+      "native_exit": 1,
+      "classic_diags": [
+        "src/app.ts(1,23): error TS2688: Cannot find type definition file for 'missingpkg'."
+      ],
+      "native_diags": [
+        "src/app.ts(1,23): error TS2688: Cannot find type definition file for 'missingpkg'."
+      ],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_list_files": null,
+      "native_list_files": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "typeroots/list-files#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_list_files": [
+        "<ROOT>/custom-types/myglobal/index.d.ts",
+        "<ROOT>/src/app.ts"
+      ],
+      "native_list_files": [
+        "<ROOT>/custom-types/myglobal/index.d.ts",
+        "<ROOT>/src/app.ts"
+      ],
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "cli/typeroots-and-types-override#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_show_config_subset": {
+        "typeRoots": [
+          "./types-a",
+          "./types-b"
+        ],
+        "types": [
+          "a",
+          "b"
+        ]
+      },
+      "native_show_config_subset": {
+        "typeRoots": [
+          "./types-a",
+          "./types-b"
+        ],
+        "types": [
+          "a",
+          "b"
+        ]
+      },
+      "classic_list_files": null,
+      "native_list_files": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "cli/typeroots-and-types-override#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/app.js": "export const sum = A_VAL + B_VAL;\n"
+      },
+      "native_emitted": {
+        "dist/app.js": "export const sum = A_VAL + B_VAL;\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_list_files": null,
+      "native_list_files": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"sum\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"sum\":42}",
+        "stderr": ""
+      }
+    },
+    "cli/types-empty-suppresses-globals#0": {
+      "classic_exit": 1,
+      "native_exit": 2,
+      "classic_diags": [
+        "error TS6044: Compiler option 'types' expects an argument."
+      ],
+      "native_diags": [
+        "src/app.ts(1,26): error TS2304: Cannot find name 'MY_GLOBAL'."
+      ],
+      "classic_emitted": {},
+      "native_emitted": {
+        "dist/app.js": "export const n = MY_GLOBAL + 1;\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_list_files": null,
+      "native_list_files": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "typeroots/types-empty-array-config#0": {
+      "classic_exit": 2,
+      "native_exit": 1,
+      "classic_diags": [
+        "src/app.ts(1,26): error TS2304: Cannot find name 'MY_GLOBAL'."
+      ],
+      "native_diags": [
+        "src/app.ts(1,26): error TS2304: Cannot find name 'MY_GLOBAL'."
+      ],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_list_files": null,
+      "native_list_files": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "incremental/typeroots-config-change#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "error TS2688: Cannot find type definition file for 'hidden'."
+      ],
+      "native_diags": [
+        "error TS2688: Cannot find type definition file for 'hidden'."
+      ],
+      "classic_emitted": {
+        "dist/app.js": "export const n = HIDDEN_GLOBAL + 1;\n"
+      },
+      "native_emitted": {
+        "dist/app.js": "export const n = HIDDEN_GLOBAL + 1;\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_list_files": null,
+      "native_list_files": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "incremental/typeroots-config-change#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/app.js": "export const n = HIDDEN_GLOBAL + 1;\n"
+      },
+      "native_emitted": {
+        "dist/app.js": "export const n = HIDDEN_GLOBAL + 1;\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_list_files": null,
+      "native_list_files": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"n\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"n\":42}",
+        "stderr": ""
+      }
+    },
+    "build/solution-custom-typeroots#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "export declare const total: number;\n",
+        "app/dist/main.js": "import { readOffset } from '../../lib/dist/index.js';\nexport const total = readOffset(40) + (typeof APP_BONUS === 'number' ? APP_BONUS : 2);\n",
+        "lib/dist/index.d.ts": "export declare function readOffset(fallback: number): number;\n",
+        "lib/dist/index.js": "export function readOffset(fallback) { return typeof LIB_OFFSET === 'number' ? LIB_OFFSET : fallback; }\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "export declare const total: number;\n",
+        "app/dist/main.js": "import { readOffset } from '../../lib/dist/index.js';\nexport const total = readOffset(40) + (typeof APP_BONUS === 'number' ? APP_BONUS : 2);\n",
+        "lib/dist/index.d.ts": "export declare function readOffset(fallback: number): number;\n",
+        "lib/dist/index.js": "export function readOffset(fallback) { return typeof LIB_OFFSET === 'number' ? LIB_OFFSET : fallback; }\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_list_files": null,
+      "native_list_files": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"total\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"total\":42}",
+        "stderr": ""
+      }
+    },
+    "build/solution-custom-typeroots#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "export declare const total: number;\n",
+        "app/dist/main.js": "import { readOffset } from '../../lib/dist/index.js';\nexport const total = readOffset(40) + (typeof APP_BONUS === 'number' ? APP_BONUS : 2);\n",
+        "lib/dist/index.d.ts": "export declare function readOffset(fallback: number): number;\n",
+        "lib/dist/index.js": "export function readOffset(fallback) { return typeof LIB_OFFSET === 'number' ? LIB_OFFSET : fallback; }\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "export declare const total: number;\n",
+        "app/dist/main.js": "import { readOffset } from '../../lib/dist/index.js';\nexport const total = readOffset(40) + (typeof APP_BONUS === 'number' ? APP_BONUS : 2);\n",
+        "lib/dist/index.d.ts": "export declare function readOffset(fallback: number): number;\n",
+        "lib/dist/index.js": "export function readOffset(fallback) { return typeof LIB_OFFSET === 'number' ? LIB_OFFSET : fallback; }\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_list_files": null,
+      "native_list_files": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"total\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"total\":42}",
+        "stderr": ""
+      }
+    }
+  },
+  "watch": {
+    "watch/edit-custom-type-declaration#initial_type_error": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "src/app.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'."
+      ],
+      "native_diags": [
+        "src/app.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'."
+      ],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/edit-custom-type-declaration#fix_type_decl": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [
+        "src/app.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'."
+      ],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/toggle-typeroots-in-tsconfig#initial_missing_ts2688": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "error TS2688: Cannot find type definition file for 'hidden'."
+      ],
+      "native_diags": [
+        "error TS2688: Cannot find type definition file for 'hidden'."
+      ],
+      "classic_emitted": {
+        "dist/app.js": "export const n = HIDDEN_GLOBAL + 1;\n"
+      },
+      "native_emitted": {
+        "dist/app.js": "export const n = HIDDEN_GLOBAL + 1;\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/toggle-typeroots-in-tsconfig#add_at_types_root": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/app.js": "export const n = HIDDEN_GLOBAL + 1;\n"
+      },
+      "native_emitted": {
+        "dist/app.js": "export const n = HIDDEN_GLOBAL + 1;\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"n\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"n\":42}",
+        "stderr": ""
+      }
+    },
+    "watch/toggle-types-in-tsconfig#initial_empty_types": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "src/app.ts(1,26): error TS2304: Cannot find name 'MY_GLOBAL'."
+      ],
+      "native_diags": [
+        "src/app.ts(1,26): error TS2304: Cannot find name 'MY_GLOBAL'."
+      ],
+      "classic_emitted": {
+        "dist/app.js": "export const n = MY_GLOBAL + 1;\n"
+      },
+      "native_emitted": {
+        "dist/app.js": "export const n = MY_GLOBAL + 1;\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/toggle-types-in-tsconfig#enable_myglobal": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [
+        "src/app.ts(1,26): error TS2304: Cannot find name 'MY_GLOBAL'."
+      ],
+      "classic_emitted": {
+        "dist/app.js": "export const n = MY_GLOBAL + 1;\n"
+      },
+      "native_emitted": {
+        "dist/app.js": "export const n = MY_GLOBAL + 1;\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"n\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"n\":42}",
+        "stderr": ""
+      }
+    }
+  }
+}
