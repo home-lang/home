@@ -21,6 +21,9 @@ pub const Stat = struct {
     mtime: i128,
     /// File size in bytes.
     size: u64,
+    /// Filesystem inode / file identifier (0 when unavailable or synthetic).
+    /// Distinguishes atomic rename-over saves even if mtime and size collide.
+    inode: u64 = 0,
 };
 
 pub const ChangeKind = enum { added, modified, removed };
@@ -75,6 +78,80 @@ pub const Observation = struct {
             const slot = watcher.tracked.getPtr(update.path) orelse continue;
             if (std.meta.eql(slot.*, update.previous)) slot.* = update.value;
         }
+    }
+
+    /// True when any modified path transitioned from a non-empty baseline to a
+    /// zero-byte file, typical of an in-flight `O_TRUNC` editor save before
+    /// the replacement bytes are written.
+    pub fn hasTransientTruncation(self: *const Observation) bool {
+        for (self.updates.items) |update| {
+            const prev = update.previous orelse continue;
+            const cur = update.value orelse continue;
+            if (prev.size > 0 and cur.size == 0) return true;
+        }
+        return false;
+    }
+
+    /// True when two observations carry the exact same pending `(path, value)`
+    /// stat snapshots (order-independent), indicating the filesystem has been
+    /// quiet across consecutive polls.
+    pub fn matchesStats(self: *const Observation, other: *const Observation) bool {
+        if (self.updates.items.len != other.updates.items.len) return false;
+        for (self.updates.items) |a| {
+            var found = false;
+            for (other.updates.items) |b| {
+                if (std.mem.eql(u8, a.path, b.path)) {
+                    if (!std.meta.eql(a.value, b.value)) return false;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) return false;
+        }
+        return true;
+    }
+};
+
+/// Bounded debounce / settle policy for polling watch loops.
+pub const SettlePolicy = struct {
+    /// Consecutive identical non-truncated polls required before dispatching.
+    quiet_polls: u32 = 2,
+    /// Maximum polls to hold an in-flight 0-byte `O_TRUNC` before compiling
+    /// a genuinely emptied file.
+    truncation_grace_polls: u32 = 5,
+    /// Hard upper bound on settle polls so continuous writes never starve builds.
+    max_settle_polls: u32 = 7,
+};
+
+/// Pure step-driven settle state machine for coalescing multi-file burst saves
+/// and transient 0-byte `O_TRUNC` saves.
+pub const SettleState = struct {
+    policy: SettlePolicy = .{},
+    total_polls: u32 = 0,
+    quiet_streak: u32 = 0,
+    truncation_polls: u32 = 0,
+
+    pub fn init(policy: SettlePolicy) SettleState {
+        return .{ .policy = policy };
+    }
+
+    /// Advance one settle poll after the initial non-empty observation.
+    /// Returns true once the change batch is settled and ready to compile.
+    pub fn advance(self: *SettleState, same_as_previous: bool, has_transient_truncation: bool) bool {
+        self.total_polls += 1;
+        if (has_transient_truncation) {
+            self.quiet_streak = 0;
+            self.truncation_polls += 1;
+            return self.truncation_polls >= self.policy.truncation_grace_polls or
+                self.total_polls >= self.policy.max_settle_polls;
+        }
+        if (same_as_previous) {
+            self.quiet_streak += 1;
+        } else {
+            self.quiet_streak = 0;
+        }
+        return self.quiet_streak >= self.policy.quiet_polls or
+            self.total_polls >= self.policy.max_settle_polls;
     }
 };
 
@@ -179,7 +256,7 @@ pub const Watcher = struct {
             const cur = try self.fs.stat(path);
             if (cur) |c| {
                 if (prev) |p| {
-                    if (c.mtime == p.mtime and c.size == p.size) continue;
+                    if (c.mtime == p.mtime and c.size == p.size and c.inode == p.inode) continue;
                 }
                 try self.appendChange(&observation.changes, path, if (prev == null) .added else .modified);
                 const owned_path = observation.changes.changes.items[observation.changes.changes.items.len - 1].path;
@@ -260,6 +337,7 @@ pub const RealStatFs = struct {
         return .{
             .mtime = s.mtime.nanoseconds,
             .size = s.size,
+            .inode = s.inode,
         };
     }
 };
@@ -285,13 +363,17 @@ pub const VirtualWatchFs = struct {
     }
 
     pub fn add(self: *VirtualWatchFs, path: []const u8, mtime: i128, size: u64) !void {
+        try self.addWithInode(path, mtime, size, 0);
+    }
+
+    pub fn addWithInode(self: *VirtualWatchFs, path: []const u8, mtime: i128, size: u64, inode: u64) !void {
         if (self.files.getPtr(path)) |existing| {
-            existing.* = .{ .mtime = mtime, .size = size };
+            existing.* = .{ .mtime = mtime, .size = size, .inode = inode };
             return;
         }
         const key = try self.gpa.dupe(u8, path);
         errdefer self.gpa.free(key);
-        try self.files.put(self.gpa, key, .{ .mtime = mtime, .size = size });
+        try self.files.put(self.gpa, key, .{ .mtime = mtime, .size = size, .inode = inode });
     }
 
     pub fn remove(self: *VirtualWatchFs, path: []const u8) void {
@@ -479,4 +561,74 @@ test "Watcher: multiple files with mixed changes" {
     }
     try T.expect(saw_modified);
     try T.expect(saw_removed);
+}
+
+test "Watcher: inode change with identical mtime and size surfaces as modified" {
+    var vfs = VirtualWatchFs.init(T.allocator);
+    defer vfs.deinit();
+    try vfs.addWithInode("/a.ts", 1000, 42, 101);
+    var w = Watcher.init(T.allocator, vfs.fs());
+    defer w.deinit();
+    try w.track("/a.ts");
+
+    // Atomic rename replacement with identical mtime & size but new inode.
+    try vfs.addWithInode("/a.ts", 1000, 42, 202);
+    var cs = try w.tick();
+    defer cs.deinit(T.allocator);
+    try T.expectEqual(@as(usize, 1), cs.changes.items.len);
+    try T.expectEqual(ChangeKind.modified, cs.changes.items[0].kind);
+}
+
+test "Observation: hasTransientTruncation and matchesStats" {
+    var vfs = VirtualWatchFs.init(T.allocator);
+    defer vfs.deinit();
+    try vfs.add("/a.ts", 1000, 100);
+    var w = Watcher.init(T.allocator, vfs.fs());
+    defer w.deinit();
+    try w.track("/a.ts");
+    try w.track("/new.ts");
+
+    // Newly created 0-byte file is NOT a transient truncation of non-empty data.
+    try vfs.add("/new.ts", 1001, 0);
+    var obs_new = try w.observe();
+    defer obs_new.deinit();
+    try T.expect(!obs_new.hasTransientTruncation());
+
+    // Truncating previously non-empty /a.ts to 0 bytes IS transient truncation.
+    try vfs.add("/a.ts", 2000, 0);
+    var obs_trunc_1 = try w.observe();
+    defer obs_trunc_1.deinit();
+    var obs_trunc_2 = try w.observe();
+    defer obs_trunc_2.deinit();
+    try T.expect(obs_trunc_1.hasTransientTruncation());
+    try T.expect(obs_trunc_1.matchesStats(&obs_trunc_2));
+
+    // Once replacement bytes land, truncation clears and stats differ from truncated snapshot.
+    try vfs.add("/a.ts", 2001, 120);
+    var obs_written = try w.observe();
+    defer obs_written.deinit();
+    try T.expect(!obs_written.hasTransientTruncation());
+    try T.expect(!obs_trunc_1.matchesStats(&obs_written));
+}
+
+test "SettleState: coalesces burst edits, waits out O_TRUNC recovery, and releases permanent 0-byte files" {
+    // 1. Burst save: change on poll 1 resets quiet streak; 2 quiet polls fire.
+    var burst = SettleState.init(.{ .quiet_polls = 2, .truncation_grace_polls = 5, .max_settle_polls = 7 });
+    try T.expect(!burst.advance(false, false)); // another file changed
+    try T.expect(!burst.advance(true, false)); // quiet #1
+    try T.expect(burst.advance(true, false)); // quiet #2 -> settled
+
+    // 2. Transient O_TRUNC held for 2 polls, then recovered and settled.
+    var otrunc = SettleState.init(.{ .quiet_polls = 2, .truncation_grace_polls = 5, .max_settle_polls = 7 });
+    try T.expect(!otrunc.advance(true, true)); // still 0 bytes (#1)
+    try T.expect(!otrunc.advance(true, true)); // still 0 bytes (#2)
+    try T.expect(!otrunc.advance(false, false)); // bytes landed!
+    try T.expect(!otrunc.advance(true, false)); // quiet #1
+    try T.expect(otrunc.advance(true, false)); // quiet #2 -> settled
+
+    // 3. Permanent 0-byte truncation releases once grace window expires.
+    var perm = SettleState.init(.{ .quiet_polls = 2, .truncation_grace_polls = 3, .max_settle_polls = 7 });
+    try T.expect(!perm.advance(true, true));
+    try T.expect(!perm.advance(true, true));
+    try T.expect(perm.advance(true, true));
 }

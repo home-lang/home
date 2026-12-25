@@ -33,6 +33,9 @@ pub const ExternalResolver = ts_checker.ExternalResolver;
 pub const source_owners = @import("source_owners.zig");
 pub const source_edit = ts_parser.source_edit;
 pub const StringInterner = string_interner.Interner;
+pub const JsxPragmas = ts_emit.JsxPragmas;
+pub const parseJsxPragmas = ts_emit.parseJsxPragmas;
+pub const effectiveJsxRuntime = ts_emit.effectiveJsxRuntime;
 pub const ScriptObjectExpando = ts_checker.ScriptObjectExpando;
 pub const interface_merge = ts_checker.interface_merge;
 pub const ProgramGlobalBinding = ts_checker.ProgramGlobalBinding;
@@ -127,7 +130,7 @@ pub const Diagnostic = struct {
 
 /// Free a `gpa`-owned related-info array (each entry's `message` and
 /// optional `file`, plus the array itself).
-fn freeDiagnosticRelated(gpa: std.mem.Allocator, related: []const RelatedInfo) void {
+pub fn freeDiagnosticRelated(gpa: std.mem.Allocator, related: []const RelatedInfo) void {
     for (related) |r| {
         gpa.free(r.message);
         if (r.file) |f| gpa.free(f);
@@ -158,8 +161,13 @@ fn dupeCheckerRelated(
         const file_dupe: ?[]const u8 = if (r.file) |f| try gpa.dupe(u8, f) else null;
         errdefer if (file_dupe) |f| gpa.free(f);
         // A cross-file anchor carries its own byte pos (into another
-        // file). A same-file anchor resolves the node's span start.
-        const anchor_pos: u32 = r.pos orelse hir.spanOf(r.node).start;
+        // file). A same-file anchor resolves the node's span start and length.
+        const anchor_span = hir.spanOf(r.node);
+        const anchor_pos: u32 = r.pos orelse anchor_span.start;
+        const anchor_span_len: u32 = if (r.pos == null and anchor_span.end > anchor_span.start)
+            anchor_span.end - anchor_span.start
+        else
+            0;
         out[i] = .{
             .code = r.code,
             .code_prefix = switch (r.code_prefix) {
@@ -168,7 +176,7 @@ fn dupeCheckerRelated(
             },
             .message = msg,
             .pos = anchor_pos,
-            .span_len = 0,
+            .span_len = anchor_span_len,
             .file = file_dupe,
         };
         filled = i + 1;
@@ -178,7 +186,7 @@ fn dupeCheckerRelated(
 
 /// Recursively free a `gpa`-owned diagnostic chain (each entry's
 /// `message` plus its `children` array).
-fn freeDiagnosticChain(gpa: std.mem.Allocator, chain: []const DiagnosticChainEntry) void {
+pub fn freeDiagnosticChain(gpa: std.mem.Allocator, chain: []const DiagnosticChainEntry) void {
     for (chain) |entry| {
         gpa.free(entry.message);
         freeDiagnosticChain(gpa, entry.children);
@@ -268,8 +276,9 @@ pub const Compilation = struct {
     /// Checked declaration/signature metadata. Its TypeIds and source nodes
     /// belong to this compilation, and survive the temporary Checker.
     checked_types: ts_checker.CheckedTypes = .{},
-    /// Set only after semantic checking and metadata capture complete. A
-    /// bind-only or early scanner-recovery result is not a typed source owner.
+    /// Set after type metadata capture completes, including declaration
+    /// inference under noCheck. Bind-only, JS-only unchecked and early
+    /// scanner-recovery results are not typed source owners.
     checked_types_ready: bool = false,
     /// Preparation owns all parser state needed by the later checker. The
     /// parser itself is gone before a prepared compilation is published.
@@ -278,7 +287,7 @@ pub const Compilation = struct {
     jsx_comma_recovery_spans: std.ArrayListUnmanaged(hir_mod.Span) = .empty,
     /// Checking is one-shot. After a failed check only deinit is permitted;
     /// changed source/parser options require a newly prepared compilation.
-    check_state: enum { unavailable, bound, checking, checked } = .unavailable,
+    check_state: enum { unavailable, bound, checking, checked, unchecked } = .unavailable,
     /// Emitted JavaScript text.
     js: []u8,
     /// All diagnostics from every phase, in source order.
@@ -332,6 +341,39 @@ pub const Compilation = struct {
     }
 };
 
+pub const StrictOptionOverrides = struct {
+    no_implicit_any: ?bool = null,
+    no_implicit_this: ?bool = null,
+    no_unused_parameters: ?bool = null,
+    no_unused_locals: ?bool = null,
+    strict_function_types: ?bool = null,
+    strict_bind_call_apply: ?bool = null,
+    strict_builtin_iterator_return: ?bool = null,
+    strict_null_checks: ?bool = null,
+    strict_property_initialization: ?bool = null,
+    no_unchecked_indexed_access: ?bool = null,
+    no_unchecked_side_effect_imports: ?bool = null,
+    allow_arbitrary_extensions: ?bool = null,
+    exact_optional_property_types: ?bool = null,
+    erasable_syntax_only: ?bool = null,
+    isolated_declarations: ?bool = null,
+    allow_synthetic_default_imports: ?bool = null,
+    no_implicit_override: ?bool = null,
+    no_property_access_from_index_signature: ?bool = null,
+    use_unknown_in_catch_variables: ?bool = null,
+    no_implicit_returns: ?bool = null,
+    no_fallthrough_cases_in_switch: ?bool = null,
+    allow_unreachable_code: ?bool = null,
+    allow_unused_labels: ?bool = null,
+    always_strict: ?bool = null,
+
+    pub fn apply(self: StrictOptionOverrides, options: *tsconfig_mod.CompilerOptions) void {
+        inline for (comptime std.meta.fieldNames(StrictOptionOverrides)) |field| {
+            if (@field(self, field)) |value| @field(options, field) = value;
+        }
+    }
+};
+
 pub const CompileOptions = struct {
     /// Runtime hosts erase types without checking comment annotations. The
     /// checked compiler retains JSDoc diagnostics by default.
@@ -350,8 +392,13 @@ pub const CompileOptions = struct {
     /// Type-check only. Used by `--noEmit` and conformance surveys
     /// that are checking diagnostics rather than JS output.
     no_emit: bool = false,
+    /// Skip semantic validation; declaration emission may still require inference.
+    no_check: bool = false,
+    declaration_emit: bool = false,
     no_lib: bool = false,
     no_resolve: bool = false,
+    /// Optional explicit `--rootDir` passed on the CLI (including without a tsconfig.json).
+    root_dir: ?[]const u8 = null,
     resolve_json_module: ?bool = null,
     /// Stop after lexing, parsing, and binding. Internal module-graph queries
     /// use this when they need immutable symbol/export metadata but no
@@ -360,6 +407,11 @@ pub const CompileOptions = struct {
     /// Keep the first source file for each resolver package ID and turn
     /// later physical copies into redirects. tsgo defaults this on.
     deduplicate_packages: bool = true,
+    /// Compiler option `forceConsistentCasingInFileNames` (defaults on in TS 5/7).
+    force_consistent_casing_in_file_names: bool = true,
+    /// Host filesystem case sensitivity propagated by Program/CLI so triple-slash
+    /// reference existence checks match case-insensitively on macOS/Windows.
+    use_case_sensitive_file_names: bool = true,
     /// Treat the source as `.tsx` — enables JSX parsing.
     is_tsx: bool = false,
     /// True when the effective compiler options include `jsx`.
@@ -394,6 +446,8 @@ pub const CompileOptions = struct {
     rewrite_relative_import_extensions: bool = false,
     /// Effective `allowImportingTsExtensions` option.
     allow_importing_ts_extensions: bool = false,
+    /// Explicit CLI/config `moduleDetection` (`"auto"`, `"legacy"`, `"force"`).
+    module_detection: ?[]const u8 = null,
     /// True when the parser should apply ES2015+ contextual-reserved
     /// word rules such as rejecting `yield` as a binding/function name.
     syntax_target_es2015: bool = false,
@@ -403,11 +457,18 @@ pub const CompileOptions = struct {
     /// CLI `--strict` override. When null, defer to tsconfig or the
     /// native TypeScript 7 default (`true`).
     strict: ?bool = null,
-    strict_overrides: tsconfig_mod.StrictOptionOverrides = .{},
     /// CLI override; null defers to tsconfig or the TypeScript default.
     verbatim_module_syntax: ?bool = null,
     /// CLI override; null defers to tsconfig or the TypeScript default.
     isolated_modules: ?bool = null,
+    /// Explicit CLI/config override for `experimentalDecorators`.
+    experimental_decorators: ?bool = null,
+    /// Explicit CLI/config override for `emitDecoratorMetadata`.
+    emit_decorator_metadata: ?bool = null,
+    /// Per-flag CLI strictness and checking overrides. Non-null fields take
+    /// precedence over both tsconfig and `--strict` defaults in project and
+    /// direct-CLI compilations alike.
+    strict_overrides: StrictOptionOverrides = .{},
     /// Direct checker strictness override for callers that already
     /// resolved file-scoped options (for example TS conformance
     /// `// @strict: true` directives).
@@ -472,6 +533,8 @@ pub const CompileOptions = struct {
     /// this to make qualified type refs like `X.Y` see global
     /// namespace augmentations declared elsewhere.
     ambient_global_namespace_roots: []const []const u8 = &.{},
+    /// True when any sibling file in the program declares `JSX.IntrinsicElements`.
+    program_has_jsx_intrinsic_elements: bool = false,
     /// Program-level JS namespace-object expandos discovered in
     /// sibling script files.
     script_object_expandos: []const ScriptObjectExpando = &.{},
@@ -721,8 +784,10 @@ fn reportDeprecatedOptionDirectives(
         try appendGlobalOptionDiagnostic(gpa, c, 5052, "Option '{s}' cannot be specified without specifying option '{s}'.", .{ "checkJs", "allowJs" });
     }
     const emit_decorator_metadata = directiveBool(source, "emitDecoratorMetadata") orelse
+        options.emit_decorator_metadata orelse
         if (options.pub_tsconfig) |cfg| cfg.compiler_options.emit_decorator_metadata orelse false else false;
     const experimental_decorators = directiveBool(source, "experimentalDecorators") orelse
+        options.experimental_decorators orelse
         if (options.pub_tsconfig) |cfg| cfg.compiler_options.experimental_decorators orelse false else false;
     if (emit_decorator_metadata and !experimental_decorators) {
         try c.diagnostics.append(gpa, .{
@@ -932,30 +997,40 @@ fn extractReferenceDirectives(
         // A directive carries exactly one of path/types/lib; take the
         // first attribute that parses to a quoted value.
         for (attrs) |attr| {
-            const attr_rel = std.mem.indexOf(u8, line[ref_rel..], attr.name) orelse continue;
-            var idx = ref_rel + attr_rel + attr.name.len;
-            while (idx < line.len and (line[idx] == ' ' or line[idx] == '\t')) : (idx += 1) {}
-            if (idx >= line.len or line[idx] != '=') continue;
-            idx += 1;
-            while (idx < line.len and (line[idx] == ' ' or line[idx] == '\t')) : (idx += 1) {}
-            if (idx >= line.len or (line[idx] != '\'' and line[idx] != '"')) continue;
-            const quote = line[idx];
-            idx += 1;
-            const val_start = idx;
-            while (idx < line.len and line[idx] != quote) : (idx += 1) {}
-            if (idx >= line.len) continue;
-            const value = line[val_start..idx];
-            if (value.len == 0) continue;
-            try c.references.append(gpa, .{
-                .kind = attr.kind,
-                .name = try gpa.dupe(u8, value),
-                .pos = @intCast(offset + leading + val_start),
-                .resolution_mode = if (attr.kind == .types)
-                    referenceResolutionMode(line[ref_rel..])
-                else
-                    null,
-            });
-            break;
+            var search_pos: usize = ref_rel + "<reference".len;
+            while (std.mem.indexOfPos(u8, line, search_pos, attr.name)) |attr_pos| {
+                if (attr_pos > 0 and line[attr_pos - 1] != ' ' and line[attr_pos - 1] != '\t') {
+                    search_pos = attr_pos + attr.name.len;
+                    continue;
+                }
+                var idx = attr_pos + attr.name.len;
+                while (idx < line.len and (line[idx] == ' ' or line[idx] == '\t')) : (idx += 1) {}
+                if (idx >= line.len or line[idx] != '=') {
+                    search_pos = attr_pos + attr.name.len;
+                    continue;
+                }
+                idx += 1;
+                while (idx < line.len and (line[idx] == ' ' or line[idx] == '\t')) : (idx += 1) {}
+                if (idx >= line.len or (line[idx] != '\'' and line[idx] != '"')) break;
+                const quote = line[idx];
+                idx += 1;
+                const val_start = idx;
+                while (idx < line.len and line[idx] != quote) : (idx += 1) {}
+                if (idx >= line.len) break;
+                const value = line[val_start..idx];
+                if (value.len == 0) break;
+                try c.references.append(gpa, .{
+                    .kind = attr.kind,
+                    .name = try gpa.dupe(u8, value),
+                    .pos = @intCast(offset + leading + val_start),
+                    .resolution_mode = if (attr.kind == .types)
+                        referenceResolutionMode(line[ref_rel..])
+                    else
+                        null,
+                });
+                break;
+            }
+            if (c.references.items.len > 0 and c.references.items[c.references.items.len - 1].pos >= offset) break;
         }
     }
 }
@@ -1081,7 +1156,10 @@ fn knownReferencePathExists(
     };
     defer gpa.free(candidate);
     for (options.known_reference_paths) |known| {
-        if (std.mem.eql(u8, known, candidate)) return true;
+        if (if (options.use_case_sensitive_file_names)
+            std.mem.eql(u8, known, candidate)
+        else
+            std.ascii.eqlIgnoreCase(known, candidate)) return true;
     }
     return false;
 }
@@ -1837,7 +1915,10 @@ fn jsxFragmentFactoryScopeRequired(source: []const u8, options: CompileOptions) 
     if (compilerOptionDirectiveValue(source, "jsx")) |mode| {
         return std.mem.eql(u8, mode, "react");
     }
-    return options.emit.jsx_runtime == .classic or jsxFragmentFactoryCompilerOptionPresent(source, options);
+    const pragmas = ts_emit.parseJsxPragmas(source);
+    const effective_rt = ts_emit.effectiveJsxRuntime(options.emit.jsx_runtime, pragmas);
+    if (effective_rt == .automatic or effective_rt == .automatic_dev) return false;
+    return effective_rt == .classic or jsxFragmentFactoryCompilerOptionPresent(source, options);
 }
 
 fn sourceMentionsIdentifierOutsideComments(source: []const u8, name: []const u8) bool {
@@ -1894,24 +1975,27 @@ fn appendJsxDirectiveDiagnostics(
     options: CompileOptions,
 ) CompileError!void {
     if (!options.is_tsx or !hasJsxSyntax(source)) return;
+    const pragmas = ts_emit.parseJsxPragmas(source);
     const has_fragment = hasJsxFragmentSyntax(source);
-    const has_jsx_frag_pragma = directiveValue(source, "jsxFrag") != null or directiveValue(source, "jsxfrag") != null;
-    const jsx_mode = directiveValue(source, "jsx");
-    const jsx_import_source = directiveValue(source, "jsxImportSource");
-    const automatic_runtime = if (jsx_mode) |mode|
-        std.mem.startsWith(u8, mode, "react-jsx")
-    else
-        options.emit.jsx_runtime == .automatic or options.emit.jsx_runtime == .automatic_dev;
+    const has_jsx_frag_pragma = pragmas.jsx_fragment_factory != null or
+        directiveValue(source, "jsxFrag") != null or
+        directiveValue(source, "jsxfrag") != null;
+    const jsx_option_mode = if (sourceHasJsxCompilerOptionDirective(source)) compilerOptionDirectiveValue(source, "jsx") else null;
+    const jsx_import_source = pragmas.jsx_import_source orelse compilerOptionDirectiveValue(source, "jsxImportSource");
+    const effective_rt: ts_emit.JsxRuntime = if (jsx_option_mode) |mode| blk: {
+        if (std.mem.startsWith(u8, mode, "react-jsxdev")) break :blk .automatic_dev;
+        if (std.mem.startsWith(u8, mode, "react-jsx")) break :blk .automatic;
+        if (std.mem.eql(u8, mode, "preserve") or std.mem.eql(u8, mode, "react-native")) break :blk .preserve;
+        break :blk .classic;
+    } else ts_emit.effectiveJsxRuntime(options.emit.jsx_runtime, pragmas);
+    const automatic_runtime = effective_rt == .automatic or effective_rt == .automatic_dev;
     if (automatic_runtime) {
         const config_import_source: ?[]const u8 = if (options.pub_tsconfig) |cfg|
             cfg.compiler_options.jsx_import_source
         else
             null;
-        const import_source = jsx_import_source orelse config_import_source orelse "react";
-        const automatic_dev = if (jsx_mode) |mode|
-            std.mem.startsWith(u8, mode, "react-jsxdev")
-        else
-            options.emit.jsx_runtime == .automatic_dev;
+        const import_source = jsx_import_source orelse config_import_source orelse options.emit.jsx_import_source;
+        const automatic_dev = effective_rt == .automatic_dev;
         const suffix = if (automatic_dev) "jsx-dev-runtime" else "jsx-runtime";
         const runtime = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ import_source, suffix });
         defer gpa.free(runtime);
@@ -1932,7 +2016,8 @@ fn appendJsxDirectiveDiagnostics(
         }
     }
 
-    if (jsx_mode) |mode| {
+    const jsx_pragma_factory = pragmas.jsx_factory orelse if (jsx_option_mode == null) directiveValue(source, "jsx") else null;
+    if (jsx_pragma_factory) |mode| {
         if (!std.mem.eql(u8, mode, "preserve") and
             !std.mem.eql(u8, mode, "react") and
             !std.mem.startsWith(u8, mode, "react-jsx") and
@@ -1953,11 +2038,21 @@ fn jsxClassicRuntime(source: []const u8, options: CompileOptions) bool {
     if (compilerOptionDirectiveValue(source, "jsx")) |mode| {
         return std.mem.eql(u8, mode, "react");
     }
+    const pragmas = ts_emit.parseJsxPragmas(source);
     if (options.pub_tsconfig) |cfg| {
-        if (cfg.compiler_options.jsx) |jsx| return jsx == .react;
+        if (cfg.compiler_options.jsx) |jsx| {
+            const base: ts_emit.JsxRuntime = switch (jsx) {
+                .react => .classic,
+                .react_jsx => .automatic,
+                .react_jsxdev => .automatic_dev,
+                .preserve, .react_native => .preserve,
+            };
+            return ts_emit.effectiveJsxRuntime(base, pragmas) == .classic;
+        }
         return false;
     }
-    return options.jsx_option_present and options.emit.jsx_runtime == .classic;
+    if (!options.jsx_option_present) return false;
+    return ts_emit.effectiveJsxRuntime(options.emit.jsx_runtime, pragmas) == .classic;
 }
 
 /// Apply tsconfig.compilerOptions to a CompileOptions. Useful when
@@ -1965,6 +2060,8 @@ fn jsxClassicRuntime(source: []const u8, options: CompileOptions) bool {
 pub fn optionsFromConfig(cfg: *const tsconfig_mod.TsConfig) CompileOptions {
     var opts: CompileOptions = .{};
     opts.pub_tsconfig = cfg;
+    opts.no_check = cfg.compiler_options.no_check orelse false;
+    opts.declaration_emit = cfg.compiler_options.declaration == true or cfg.compiler_options.composite == true;
     opts.home_options = cfg.home_options;
     if (cfg.compiler_options.jsx) |jsx| {
         applyJsxOption(&opts, jsx);
@@ -1974,6 +2071,9 @@ pub fn optionsFromConfig(cfg: *const tsconfig_mod.TsConfig) CompileOptions {
     }
     if (cfg.compiler_options.jsx_fragment_factory) |frag| {
         opts.emit.jsx_fragment_factory = frag;
+    }
+    if (cfg.compiler_options.jsx_import_source) |imp_src| {
+        opts.emit.jsx_import_source = imp_src;
     }
     if (cfg.compiler_options.target) |t| {
         applyTargetOption(&opts, t);
@@ -1990,11 +2090,46 @@ pub fn optionsFromConfig(cfg: *const tsconfig_mod.TsConfig) CompileOptions {
     if (cfg.compiler_options.import_helpers) |on| {
         opts.emit.import_helpers = on;
     }
+    if (cfg.compiler_options.no_emit_helpers) |on| {
+        opts.emit.no_emit_helpers = on;
+    }
     if (cfg.compiler_options.experimental_decorators) |on| {
+        opts.experimental_decorators = on;
         opts.emit.experimental_decorators = on;
+    }
+    if (cfg.compiler_options.emit_decorator_metadata) |on| {
+        opts.emit_decorator_metadata = on;
+        opts.emit.emit_decorator_metadata = on;
     }
     if (cfg.compiler_options.use_define_for_class_fields) |on| {
         opts.emit.use_define_for_class_fields = on;
+        opts.emit.use_define_for_class_fields_explicit = true;
+    }
+    if (cfg.compiler_options.remove_comments) |on| {
+        opts.emit.remove_comments = on;
+    }
+    if (cfg.compiler_options.preserve_const_enums) |on| {
+        opts.emit.preserve_const_enums = on;
+    }
+    if (cfg.compiler_options.isolated_modules) |on| {
+        opts.isolated_modules = on;
+        opts.emit.isolated_modules = on;
+    }
+    if (cfg.compiler_options.allow_importing_ts_extensions) |on| {
+        opts.allow_importing_ts_extensions = on;
+    }
+    if (cfg.compiler_options.module_detection) |md| {
+        opts.module_detection = md;
+    }
+    if (cfg.compiler_options.rewrite_relative_import_extensions) |on| {
+        opts.rewrite_relative_import_extensions = on;
+        opts.emit.rewrite_relative_import_extensions = on;
+    }
+    if (cfg.compiler_options.always_strict) |on| {
+        opts.always_strict = on;
+    }
+    if (cfg.compiler_options.react_namespace) |ns| {
+        opts.react_namespace = ns;
     }
     if (cfg.compiler_options.skip_lib_check) |on| {
         opts.skip_lib_check = on;
@@ -2009,6 +2144,7 @@ pub fn optionsFromConfig(cfg: *const tsconfig_mod.TsConfig) CompileOptions {
     opts.no_emit = cfg.compiler_options.no_emit orelse false;
     opts.no_lib = cfg.compiler_options.no_lib orelse false;
     opts.no_resolve = cfg.compiler_options.no_resolve orelse false;
+    opts.force_consistent_casing_in_file_names = cfg.compiler_options.force_consistent_casing_in_file_names orelse true;
     if (cfg.compiler_options.types) |names| {
         opts.compiler_type_reference_names = names;
     }
@@ -2101,19 +2237,27 @@ fn effectiveStrictFlags(options: CompileOptions) StrictFlags {
         .no_unchecked_indexed_access = co.no_unchecked_indexed_access orelse false,
         .exact_optional_property_types = co.exact_optional_property_types orelse false,
         .isolated_modules = co.isolated_modules orelse false,
+        .erasable_syntax_only = co.erasable_syntax_only orelse false,
         .verbatim_module_syntax = co.verbatim_module_syntax orelse false,
         .allow_synthetic_default_imports = co.allow_synthetic_default_imports orelse true,
+        .no_unchecked_side_effect_imports = co.no_unchecked_side_effect_imports orelse true,
+        .allow_arbitrary_extensions = co.allow_arbitrary_extensions orelse false,
         .isolated_declarations = co.isolated_declarations orelse false,
-        .declaration = (co.declaration orelse false) or (co.composite orelse false),
+        .declaration = options.declaration_emit or (co.declaration orelse false) or (co.composite orelse false),
         .resolve_json_module = effectiveResolveJsonModule(options),
         .no_implicit_override = co.no_implicit_override orelse false,
+        .no_property_access_from_index_signature = co.no_property_access_from_index_signature orelse false,
         .no_implicit_returns = co.no_implicit_returns orelse false,
         .no_fallthrough_cases_in_switch = co.no_fallthrough_cases_in_switch orelse false,
+        .allow_unreachable_code = co.allow_unreachable_code,
+        .allow_unused_labels = co.allow_unused_labels,
         .always_strict = co.always_strict orelse true,
     };
     if (options.verbatim_module_syntax) |value| flags.verbatim_module_syntax = value;
     if (options.isolated_modules) |value| flags.isolated_modules = value;
     if (options.always_strict) flags.always_strict = true;
+    if (options.strict_overrides.no_unchecked_side_effect_imports) |value| flags.no_unchecked_side_effect_imports = value;
+    if (options.strict_overrides.allow_arbitrary_extensions) |value| flags.allow_arbitrary_extensions = value;
     return flags;
 }
 
@@ -2681,9 +2825,149 @@ pub fn prepareSource(
     c.type_engine = ts_checker.Engine.init(gpa, &c.type_interner) catch return error.OutOfMemory;
     errdefer c.type_engine.deinit();
     c.check_state = .bound;
+    if (options.no_check) discardNoCheckDiagnostics(c);
     sortDiagnosticsBySourceOrder(c.diagnostics.items);
     deduplicateSortedDiagnostics(gpa, &c.diagnostics);
     return c;
+}
+
+fn noCheckNeedsTypeInformation(options: CompileOptions) bool {
+    if (options.declaration_emit) return true;
+    if (options.strict_flags) |co| if (co.declaration) return true;
+    if (options.pub_tsconfig) |cfg| return cfg.compiler_options.declaration == true or cfg.compiler_options.composite == true;
+    return false;
+}
+
+/// Declaration serialization diagnostics remain critical under noCheck.
+/// Their checker implementation is shared with the inference needed for d.ts.
+fn isDeclarationEmitDiagnostic(code: u32) bool {
+    return switch (code) {
+        2527, 2742, 4002...4103, 4106...4108, 7056, 9005...9039 => true,
+        else => false,
+    };
+}
+
+fn discardNoCheckDiagnostics(c: *Compilation) void {
+    var kept: usize = 0;
+    c.has_errors = false;
+    for (c.diagnostics.items) |diagnostic| {
+        if (diagnostic.isSyntactic() or diagnostic.is_global or diagnostic.phase == .emit) {
+            c.diagnostics.items[kept] = diagnostic;
+            kept += 1;
+            if (diagnostic.category == .error_) c.has_errors = true;
+        } else {
+            c.gpa.free(diagnostic.message);
+            freeDiagnosticChain(c.gpa, diagnostic.chain);
+            freeDiagnosticRelated(c.gpa, diagnostic.related);
+        }
+    }
+    c.diagnostics.items.len = kept;
+}
+
+/// Return true for Node ESM/CJS dual-mode module kinds (`node16`..`nodenext`).
+pub fn isNodeModuleKind(kind: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(kind, "node16") or
+        std.ascii.eqlIgnoreCase(kind, "node18") or
+        std.ascii.eqlIgnoreCase(kind, "node20") or
+        std.ascii.eqlIgnoreCase(kind, "nodenext");
+}
+
+fn endsWithIgnoreCase(haystack: []const u8, suffix: []const u8) bool {
+    if (haystack.len < suffix.len) return false;
+    return std.ascii.eqlIgnoreCase(haystack[haystack.len - suffix.len ..], suffix);
+}
+
+/// Resolve per-file JavaScript emit options, including Node16/Node18/Node20/NodeNext
+/// dual ESM/CJS module format selection (`.mts`/`.mjs` always ESM, `.cts`/`.cjs`
+/// always CJS, `.ts`/`.tsx`/`.js`/`.jsx` determined by nearest `package.json`
+/// `"type": "module"`).
+pub fn resolveFileEmitOptions(
+    base_emit: ts_emit.Options,
+    options: CompileOptions,
+    file_path: []const u8,
+    package_type_module: bool,
+) ts_emit.Options {
+    var emit_opts = base_emit;
+    if (file_path.len > 0 and emit_opts.jsx_file_name == null) {
+        emit_opts.jsx_file_name = file_path;
+    }
+    if (options.isolated_modules == true) emit_opts.isolated_modules = true;
+    if (options.rewrite_relative_import_extensions) emit_opts.rewrite_relative_import_extensions = true;
+    if (options.strict_flags) |flags| {
+        emit_opts.strict_null_checks = flags.strict_null_checks;
+    } else if (options.strict_overrides.strict_null_checks) |snc| {
+        emit_opts.strict_null_checks = snc;
+    } else if (options.pub_tsconfig) |cfg| {
+        const strict_on = options.strict orelse (cfg.compiler_options.strict orelse true);
+        emit_opts.strict_null_checks = cfg.compiler_options.strict_null_checks orelse strict_on;
+    } else if (options.strict) |strict_on| {
+        emit_opts.strict_null_checks = strict_on;
+    }
+    const effective_md = options.module_detection orelse
+        if (options.pub_tsconfig) |cfg| cfg.compiler_options.module_detection else null;
+    const is_js_file = endsWithIgnoreCase(file_path, ".js") or
+        endsWithIgnoreCase(file_path, ".jsx") or
+        endsWithIgnoreCase(file_path, ".mjs") or
+        endsWithIgnoreCase(file_path, ".cjs");
+    if (effective_md) |md| {
+        if (std.ascii.eqlIgnoreCase(md, "force") and !is_js_file) {
+            emit_opts.force_module_emit = true;
+        }
+    }
+    if (std.ascii.eqlIgnoreCase(options.module_kind, "preserve")) {
+        emit_opts.emit_empty_module_marker = false;
+        emit_opts.preserve_dynamic_import = true;
+        emit_opts.es_module_interop = true;
+    }
+    if (isNodeModuleKind(options.module_kind)) {
+        if (endsWithIgnoreCase(file_path, ".mts") or endsWithIgnoreCase(file_path, ".mjs") or endsWithIgnoreCase(file_path, ".d.mts")) {
+            emit_opts.module_kind = .esm;
+        } else if (endsWithIgnoreCase(file_path, ".cts") or endsWithIgnoreCase(file_path, ".cjs") or endsWithIgnoreCase(file_path, ".d.cts")) {
+            emit_opts.module_kind = .commonjs;
+        } else {
+            emit_opts.module_kind = if (package_type_module) .esm else .commonjs;
+        }
+        emit_opts.preserve_dynamic_import = true;
+        emit_opts.es_module_interop = true;
+        const legacy_detection = if (effective_md) |md| std.ascii.eqlIgnoreCase(md, "legacy") else false;
+        if (!legacy_detection and !is_js_file) {
+            emit_opts.force_module_emit = true;
+        }
+    }
+    return emit_opts;
+}
+
+fn emitPreparedJavaScript(c: *Compilation, options: CompileOptions) CompileError!void {
+    const gpa = c.gpa;
+    const source = c.source;
+    // ------ Emit ------
+    if (options.no_emit) {
+        c.js = try gpa.dupe(u8, "");
+    } else {
+        const emit_opts = resolveFileEmitOptions(options.emit, options, options.importer_path, options.package_type_module);
+        var printer = ts_emit.Printer.init(gpa, &c.hir, &c.interner, emit_opts);
+        defer printer.deinit();
+        // The printer needs the source text to render span-based literals
+        // verbatim (regex `/…/flags`, numeric literals) rather than falling
+        // back to placeholders.
+        printer.setSource(source);
+        if (c.root != hir_mod.none_node_id) {
+            printer.printSourceFile(c.root) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    if (!options.continue_on_error) return error.EmitError;
+                    try c.diagnostics.append(gpa, .{
+                        .phase = .emit,
+                        .pos = 0,
+                        .line = 0,
+                        .message = try gpa.dupe(u8, "emit error"),
+                    });
+                    c.has_errors = true;
+                },
+            };
+        }
+        c.js = printer.toOwnedSlice() catch return error.OutOfMemory;
+    }
 }
 
 /// Finish a prepared source in place, preserving its HIR, tokens and binder
@@ -2691,7 +2975,7 @@ pub fn prepareSource(
 /// an incremental recheck API. On failure the caller must destroy the result.
 /// Scanner recovery without a usable root remains an untyped result.
 pub fn checkPreparedSource(c: *Compilation, options: CompileOptions) CompileError!void {
-    if (c.check_state == .checked) return;
+    if (c.check_state == .checked or c.check_state == .unchecked) return;
     const can_check = c.check_state == .bound;
     std.debug.assert((can_check or c.check_state == .unavailable) and !options.bind_only);
     c.check_state = .checking;
@@ -2705,7 +2989,11 @@ pub fn checkPreparedSource(c: *Compilation, options: CompileOptions) CompileErro
     const effective_import_helpers = options.emit.import_helpers or (directiveBool(directive_source, "importHelpers") orelse false);
     const effective_experimental_decorators = legacyDecoratorsEnabled(directive_source, options);
     // Missing-reference checks depend on the completed program, not parsing.
-    if (source_has_references) {
+    const effective_no_resolve = if (options.pub_tsconfig) |cfg|
+        cfg.compiler_options.no_resolve orelse options.no_resolve
+    else
+        options.no_resolve;
+    if (source_has_references and !effective_no_resolve) {
         try reportMissingReferencePathDiagnostics(gpa, c, source, options);
         try reportMissingReferenceTypesDiagnostics(gpa, c, source, options);
     }
@@ -2713,9 +3001,19 @@ pub fn checkPreparedSource(c: *Compilation, options: CompileOptions) CompileErro
     if (!can_check) {
         sortDiagnosticsBySourceOrder(c.diagnostics.items);
         deduplicateSortedDiagnostics(gpa, &c.diagnostics);
-        c.check_state = .checked;
+        c.check_state = if (options.no_check) .unchecked else .checked;
         return;
     }
+    if (options.no_check and !noCheckNeedsTypeInformation(options)) {
+        discardNoCheckDiagnostics(c);
+        try emitPreparedJavaScript(c, options);
+        sortDiagnosticsBySourceOrder(c.diagnostics.items);
+        deduplicateSortedDiagnostics(gpa, &c.diagnostics);
+        c.check_state = .unchecked;
+        return;
+    }
+    // Declaration emit still needs Home's checked metadata. This inference
+    // pass does not establish semantic validation when noCheck is enabled.
     // ------ Type check ------
     var checker = ts_checker.Checker.init(gpa, &c.hir, &c.type_interner, &c.interner, &c.type_engine);
     defer checker.deinit();
@@ -2735,13 +3033,14 @@ pub fn checkPreparedSource(c: *Compilation, options: CompileOptions) CompileErro
     checker.setJsxCommaRecoverySpans(c.jsx_comma_recovery_spans.items);
     checker.setJsxOptionPresent(jsxOptionPresent(directive_source, options));
     checker.setJsxPreserveOption(options.jsx_preserve_option);
-    checker.setJsxFactoryName(compilerOptionDirectiveValue(directive_source, "jsxFactory") orelse options.emit.jsx_factory);
+    const jsx_pragmas = ts_emit.parseJsxPragmas(directive_source);
+    checker.setJsxFactoryName(jsx_pragmas.jsx_factory orelse compilerOptionDirectiveValue(directive_source, "jsxFactory") orelse options.emit.jsx_factory);
     checker.setJsxNamespaceName(classicJsxScopeName(directive_source, options));
     checker.setJsxFragmentFactoryContext(
         jsxTransformEnabled(directive_source, options),
         jsxFactoryCompilerOptionPresent(directive_source, options),
         jsxFragmentFactoryCompilerOptionPresent(directive_source, options),
-        compilerOptionDirectiveValue(directive_source, "jsxFragmentFactory") orelse options.emit.jsx_fragment_factory,
+        jsx_pragmas.jsx_fragment_factory orelse compilerOptionDirectiveValue(directive_source, "jsxFragmentFactory") orelse options.emit.jsx_fragment_factory,
         jsxFragmentFactoryScopeRequired(directive_source, options),
     );
     checker.setJsxClassicRuntime(jsxClassicRuntime(directive_source, options));
@@ -2771,6 +3070,9 @@ pub fn checkPreparedSource(c: *Compilation, options: CompileOptions) CompileErro
     checker.setAllowImportingTsExtensionsEnabled(options.allow_importing_ts_extensions or
         if (options.pub_tsconfig) |cfg| cfg.compiler_options.allow_importing_ts_extensions orelse false else false);
     checker.setRewriteRelativeImportExtensionsEnabled(options.rewrite_relative_import_extensions);
+    if (explicitLegacyDecoratorsOption(directive_source, options)) |on| {
+        checker.setExperimentalDecoratorsEnabled(on);
+    }
     if (options.external_resolver) |er| checker.setExternalResolver(er);
     checker.setResolvedLibrarySelection(options.resolved_library_selection);
     if (options.script_object_expandos.len > 0) {
@@ -2793,6 +3095,9 @@ pub fn checkPreparedSource(c: *Compilation, options: CompileOptions) CompileErro
     }
     if (options.ambient_global_namespace_roots.len > 0) {
         checker.setAmbientGlobalNamespaceRoots(options.ambient_global_namespace_roots);
+    }
+    if (options.program_has_jsx_intrinsic_elements) {
+        checker.setProgramHasJsxIntrinsicElements(true);
     }
     if (options.module_interface_augmentations.len > 0) {
         checker.setModuleInterfaceAugmentations(options.module_interface_augmentations);
@@ -2868,6 +3173,7 @@ pub fn checkPreparedSource(c: *Compilation, options: CompileOptions) CompileErro
         // metadata survives the driver pass. Lexer/parser/binder diagnostics
         // were recorded before this boundary and remain visible.
         if (suppress_declaration_semantic_diagnostics) continue;
+        if (options.no_check and !isDeclarationEmitDiagnostic(d.code)) continue;
         var diag_pos = d.pos orelse c.hir.spanOf(d.node).start;
         var diagnostic_message = d.message;
         if (d.code == ts_checker.check.TsCodes.ts_only_decl_in_js and
@@ -2901,7 +3207,7 @@ pub fn checkPreparedSource(c: *Compilation, options: CompileOptions) CompileErro
         // them when `include_suggestions` set the corresponding flag.
         const is_suggestion = d.category == .suggestion;
         if (is_suggestion and !options.include_suggestions) continue;
-        const diag_span_len = diagnosticSpanLen(&c.hir, d.node, diag_pos, d.code, d.return_relation_owner != hir_mod.none_node_id);
+        const diag_span_len = diagnosticSpanLen(&c.hir, c.tokens.items, d.node, diag_pos, d.code, d.return_relation_owner != hir_mod.none_node_id);
 
         // TS2300 (parser) vs TS2451 (checker) coalesce: tsc emits ONLY
         // TS2451 for `let`/`const` destructuring duplicate-binding
@@ -2925,7 +3231,7 @@ pub fn checkPreparedSource(c: *Compilation, options: CompileOptions) CompileErro
         }
 
         try c.diagnostics.append(gpa, .{
-            .phase = .bind,
+            .phase = if (isDeclarationEmitDiagnostic(d.code)) .emit else .bind,
             .pos = diag_pos,
             .line = 0,
             .span_len = diag_span_len,
@@ -2949,7 +3255,7 @@ pub fn checkPreparedSource(c: *Compilation, options: CompileOptions) CompileErro
         if (d.category == .error_) c.has_errors = true;
     }
 
-    if (effective_import_helpers and !effective_experimental_decorators and
+    if (!options.no_check and effective_import_helpers and !effective_experimental_decorators and
         !options.suppress_import_helper_diagnostics)
     {
         try appendMissingImportedHelperDiagnostics(
@@ -2966,33 +3272,8 @@ pub fn checkPreparedSource(c: *Compilation, options: CompileOptions) CompileErro
         );
     }
 
-    // ------ Emit ------
-    if (options.no_emit) {
-        c.js = try gpa.dupe(u8, "");
-    } else {
-        var printer = ts_emit.Printer.init(gpa, &c.hir, &c.interner, options.emit);
-        defer printer.deinit();
-        // The printer needs the source text to render span-based literals
-        // verbatim (regex `/…/flags`, numeric literals) rather than falling
-        // back to placeholders.
-        printer.setSource(source);
-        if (c.root != hir_mod.none_node_id) {
-            printer.printSourceFile(c.root) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => {
-                    if (!options.continue_on_error) return error.EmitError;
-                    try c.diagnostics.append(gpa, .{
-                        .phase = .emit,
-                        .pos = 0,
-                        .line = 0,
-                        .message = try gpa.dupe(u8, "emit error"),
-                    });
-                    c.has_errors = true;
-                },
-            };
-        }
-        c.js = printer.toOwnedSlice() catch return error.OutOfMemory;
-    }
+    if (options.no_check) discardNoCheckDiagnostics(c);
+    try emitPreparedJavaScript(c, options);
 
     // Diagnostics were appended in phase order (lex -> parse -> bind ->
     // check -> emit). Upstream tsc emits in source order — top-to-bottom
@@ -3004,10 +3285,18 @@ pub fn checkPreparedSource(c: *Compilation, options: CompileOptions) CompileErro
 
     try checker.takeCheckedTypes(&c.checked_types);
     c.checked_types_ready = c.root != hir_mod.none_node_id;
-    c.check_state = .checked;
+    c.check_state = if (options.no_check) .unchecked else .checked;
 }
 
-fn diagnosticSpanLen(hir: *const Hir, node: NodeId, pos: u32, code: u32, is_return_relation: bool) u32 {
+fn diagnosticSpanLen(hir: *const Hir, tokens: []const Token, node: NodeId, pos: u32, code: u32, is_return_relation: bool) u32 {
+    // TS6305 owns the module string token, not the enclosing import's
+    // semicolon or import attributes. Preserve the scanner's raw span so
+    // escaped and non-ASCII specifiers keep their original source extent.
+    if (code == ts_checker.check.TsCodes.project_reference_output_not_built) {
+        for (tokens) |token| {
+            if (token.span.start == pos and token.kind == .string_literal) return token.span.end - token.span.start;
+        }
+    }
     if (node == hir_mod.none_node_id) return 0;
     // Assignment errors own the left-hand side. A return relation against
     // that assignment owns the complete returned expression instead.
@@ -3022,6 +3311,17 @@ fn diagnosticSpanLen(hir: *const Hir, node: NodeId, pos: u32, code: u32, is_retu
     if (span.end <= span.start) return 0;
     if (pos < span.start or pos >= span.end) return 0;
     return span.end - pos;
+}
+
+test "driver: missing reference output spans the quoted module token" {
+    const source = "import { value } from \"../lib/index\";";
+    const compilation = try compileSource(std.testing.allocator, source, .{});
+    defer {
+        compilation.deinit();
+        std.testing.allocator.destroy(compilation);
+    }
+    const start: u32 = 22;
+    try std.testing.expectEqual(@as(u32, 14), diagnosticSpanLen(&compilation.hir, compilation.tokens.items, compilation.root, start, ts_checker.check.TsCodes.project_reference_output_not_built));
 }
 
 /// TypeScript's `sortAndDeduplicateDiagnostics` drops exact duplicates after
@@ -3164,12 +3464,17 @@ fn sortDiagnosticsBySourceOrder(diags: []Diagnostic) void {
     std.mem.sort(Diagnostic, diags, {}, lessThan);
 }
 
-fn legacyDecoratorsEnabled(source: []const u8, options: CompileOptions) bool {
+fn explicitLegacyDecoratorsOption(source: []const u8, options: CompileOptions) ?bool {
     if (directiveBool(source, "experimentalDecorators")) |on| return on;
+    if (options.experimental_decorators) |on| return on;
     if (options.pub_tsconfig) |cfg| {
         if (cfg.compiler_options.experimental_decorators) |on| return on;
     }
-    return false;
+    return null;
+}
+
+fn legacyDecoratorsEnabled(source: []const u8, options: CompileOptions) bool {
+    return explicitLegacyDecoratorsOption(source, options) orelse false;
 }
 
 fn appendMissingImportedHelperDiagnostics(
@@ -9758,5 +10063,158 @@ test "driver: module and moduleResolution compatibility mirrors tsgo" {
         for (c.diagnostics.items) |d| {
             try T.expect(d.code != 5095 and d.code != 5109 and d.code != 5110);
         }
+    }
+}
+
+test "driver: noCheck JavaScript emit bypasses semantic metadata and grammar errors" {
+    inline for (.{ "export const x: number = \"bad\";", "export const x: number;", "const x = 1; const x = 2;", "// @ts-expect-error\nexport const x = 1;" }) |source| {
+        const compilation = try compileSource(T.allocator, source, .{ .no_check = true });
+        defer {
+            compilation.deinit();
+            T.allocator.destroy(compilation);
+        }
+        try T.expectEqual(.unchecked, compilation.check_state);
+        try T.expect(!compilation.checked_types_ready);
+        try T.expect(!compilation.has_errors);
+        try T.expectEqual(@as(usize, 0), compilation.diagnostics.items.len);
+        try T.expect(compilation.js.len > 0);
+    }
+}
+
+test "driver: noCheck retains syntax errors and does not claim checked success" {
+    const compilation = try compileSource(T.allocator, "export const x: number = ;", .{ .no_check = true });
+    defer {
+        compilation.deinit();
+        T.allocator.destroy(compilation);
+    }
+    try T.expect(compilation.has_errors);
+    try T.expectEqual(.unchecked, compilation.check_state);
+    try T.expect(!compilation.checked_types_ready);
+    for (compilation.diagnostics.items) |diagnostic| try T.expect(diagnostic.isSyntactic());
+}
+
+test "driver: noCheck declaration inference retains metadata and critical emit diagnostics" {
+    const inferred = try compileSource(T.allocator, "export function value() { return 1; }", .{ .no_check = true, .declaration_emit = true });
+    defer {
+        inferred.deinit();
+        T.allocator.destroy(inferred);
+    }
+    try T.expect(inferred.checked_types_ready);
+    try T.expectEqual(.unchecked, inferred.check_state);
+    try T.expect(!inferred.has_errors);
+    const isolated = try compileSource(T.allocator, "export const x = 1 + 2;", .{ .no_check = true, .declaration_emit = true, .strict_flags = .{ .declaration = true, .isolated_declarations = true } });
+    defer {
+        isolated.deinit();
+        T.allocator.destroy(isolated);
+    }
+    try T.expect(isolated.has_errors);
+    try T.expectEqual(.unchecked, isolated.check_state);
+    for (isolated.diagnostics.items) |diagnostic| try T.expect(diagnostic.phase == .emit);
+}
+
+test "driver: declaration emit classification excludes nearby semantic diagnostic codes" {
+    try T.expect(isDeclarationEmitDiagnostic(4025));
+    try T.expect(isDeclarationEmitDiagnostic(4106));
+    try T.expect(isDeclarationEmitDiagnostic(9010));
+    try T.expect(!isDeclarationEmitDiagnostic(4104));
+    try T.expect(!isDeclarationEmitDiagnostic(4105));
+    try T.expect(!isDeclarationEmitDiagnostic(2322));
+}
+
+test "driver: resolveFileEmitOptions selects per-file ESM/CJS under NodeNext and Node16" {
+    const base_opts: CompileOptions = .{ .module_kind = "nodenext" };
+    const mts_in_cjs = resolveFileEmitOptions(base_opts.emit, base_opts, "src/a.mts", false);
+    try T.expectEqual(.esm, mts_in_cjs.module_kind);
+    try T.expect(mts_in_cjs.preserve_dynamic_import);
+    try T.expect(mts_in_cjs.force_module_emit);
+
+    const cts_in_esm = resolveFileEmitOptions(base_opts.emit, base_opts, "src/b.cts", true);
+    try T.expectEqual(.commonjs, cts_in_esm.module_kind);
+    try T.expect(cts_in_esm.preserve_dynamic_import);
+    try T.expect(cts_in_esm.es_module_interop);
+    try T.expect(cts_in_esm.force_module_emit);
+
+    const ts_in_esm = resolveFileEmitOptions(base_opts.emit, base_opts, "src/c.ts", true);
+    try T.expectEqual(.esm, ts_in_esm.module_kind);
+
+    const ts_in_cjs = resolveFileEmitOptions(base_opts.emit, base_opts, "src/c.ts", false);
+    try T.expectEqual(.commonjs, ts_in_cjs.module_kind);
+
+    const cjs_js = resolveFileEmitOptions(base_opts.emit, base_opts, "src/d.cjs", true);
+    try T.expectEqual(.commonjs, cjs_js.module_kind);
+    try T.expect(!cjs_js.force_module_emit);
+}
+
+test "driver: noUncheckedSideEffectImports false suppresses TS2882 for unresolved side-effect imports" {
+    const src = "// @filename: a.ts\nimport './missing.css';\nimport 'missing-pkg';\nexport const ok = 1;\n";
+    const enabled = try compileSource(T.allocator, src, .{ .strict_overrides = .{ .no_unchecked_side_effect_imports = true } });
+    defer {
+        enabled.deinit();
+        T.allocator.destroy(enabled);
+    }
+    var ts2882_enabled: usize = 0;
+    for (enabled.diagnostics.items) |d| {
+        if (d.code == 2882) ts2882_enabled += 1;
+    }
+    try T.expectEqual(@as(usize, 2), ts2882_enabled);
+
+    const disabled = try compileSource(T.allocator, src, .{ .strict_overrides = .{ .no_unchecked_side_effect_imports = false } });
+    defer {
+        disabled.deinit();
+        T.allocator.destroy(disabled);
+    }
+    try T.expectEqual(@as(usize, 0), disabled.diagnostics.items.len);
+}
+
+test "driver: resolveFileEmitOptions honors module:preserve and moduleDetection:force" {
+    const base_emit: ts_emit.Options = .{ .emit_empty_module_marker = true };
+    const force_es = resolveFileEmitOptions(base_emit, .{ .module_kind = "esnext", .module_detection = "force" }, "src/a.ts", false);
+    try T.expect(force_es.force_module_emit);
+    try T.expect(force_es.emit_empty_module_marker);
+
+    const preserve_force = resolveFileEmitOptions(base_emit, .{ .module_kind = "preserve", .module_detection = "force" }, "src/a.ts", false);
+    try T.expect(preserve_force.force_module_emit);
+    try T.expect(!preserve_force.emit_empty_module_marker);
+    try T.expect(preserve_force.preserve_dynamic_import);
+}
+
+test "driver: optionsFromConfig propagates forceConsistentCasingInFileNames with default true" {
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+
+    var default_cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), "{}");
+    try T.expect(optionsFromConfig(&default_cfg).force_consistent_casing_in_file_names);
+
+    var disabled_cfg = try tsconfig_mod.parseString(
+        T.allocator,
+        arena.allocator(),
+        "{\"compilerOptions\":{\"forceConsistentCasingInFileNames\":false}}",
+    );
+    try T.expect(!optionsFromConfig(&disabled_cfg).force_consistent_casing_in_file_names);
+
+    var enabled_cfg = try tsconfig_mod.parseString(
+        T.allocator,
+        arena.allocator(),
+        "{\"compilerOptions\":{\"forceConsistentCasingInFileNames\":true}}",
+    );
+    try T.expect(optionsFromConfig(&enabled_cfg).force_consistent_casing_in_file_names);
+}
+
+test "driver: noResolve skips TS6053 path diagnostics and no-default-lib is not parsed as lib" {
+    const src =
+        \\/// <reference no-default-lib="true"/>
+        \\/// <reference path="./missing.d.ts" />
+        \\export const x: number = 1;
+    ;
+    const c = try compileSource(T.allocator, src, .{ .no_resolve = true, .no_emit = true });
+    defer {
+        c.deinit();
+        T.allocator.destroy(c);
+    }
+    try T.expectEqual(@as(usize, 1), c.references.items.len);
+    try T.expectEqual(ReferenceDirective.Kind.path, c.references.items[0].kind);
+    for (c.diagnostics.items) |d| {
+        try T.expect(d.code != 6053);
+        try T.expect(d.code != 2726);
     }
 }

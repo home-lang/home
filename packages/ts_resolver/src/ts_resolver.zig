@@ -35,6 +35,48 @@ pub const FileNameContext = @import("filename_case").Context;
 pub const native_file_names = @import("native_file_names.zig");
 pub const root_inputs = @import("root_inputs.zig");
 
+/// Owned by the calling solution revision. Consumers resolve a referenced
+/// project's source imports through its published declaration boundary.
+pub const ProjectReferenceRedirect = struct {
+    source: []const u8,
+    output: []const u8,
+    /// Optional index into `Config.project_reference_configs` identifying
+    /// the referenced project whose compiler options (`paths`, `base_url`,
+    /// `paths_base_path`, `config_file_path`) apply when resolving imports
+    /// inside this redirect's emitted declaration `output`.
+    config_index: ?usize = null,
+};
+
+/// Compiler path-resolution options belonging to a referenced composite
+/// project, used when resolving imports written inside its emitted `.d.ts`.
+pub const ProjectReferenceConfig = struct {
+    base_url: []const u8 = "",
+    paths_base_path: []const u8 = "",
+    config_file_path: []const u8 = "",
+    paths: []const Config.PathEntry = &.{},
+};
+
+test "project reference imports use declarations and retain missing-output diagnostics" {
+    const gpa = std.testing.allocator;
+    var fs = VirtualFs.init(gpa);
+    defer fs.deinit();
+    try fs.addFile("/solution/lib/index.ts", "export const value: number = 1;");
+    const redirects = [_]ProjectReferenceRedirect{.{ .source = "/solution/lib/index.ts", .output = "/solution/lib/dist/index.d.ts" }};
+    var resolver = Resolver.init(gpa, fs.fs(), .{ .project_reference_redirects = &redirects });
+    defer resolver.deinit();
+    const missing = try resolver.resolve("../lib/index", "/solution/app/index.ts");
+    try std.testing.expect(missing.missing_project_reference_output);
+    try std.testing.expectEqualStrings(redirects[0].source, missing.path);
+    try std.testing.expectEqualStrings(redirects[0].output, missing.project_reference_output.?);
+    try fs.addFile(redirects[0].output, "export declare const value: number;");
+    resolver.invalidateCaches();
+    const published = try resolver.resolve("../lib/index", "/solution/app/index.ts");
+    try std.testing.expect(published.is_declaration);
+    try std.testing.expect(!published.missing_project_reference_output);
+    try std.testing.expect(published.project_reference_output == null);
+    try std.testing.expectEqualStrings(redirects[0].output, published.path);
+}
+
 /// Module resolution strategy. Maps to the `compilerOptions.moduleResolution`
 /// option. Defaults follow tsc's rules in `getEmitModuleResolutionKind`.
 pub const Strategy = enum {
@@ -76,6 +118,9 @@ pub const Config = struct {
     explicit_strategy: bool = false,
     /// `compilerOptions.baseUrl`. Empty means unset.
     base_url: []const u8 = "",
+    /// Directory of the config that declared `compilerOptions.paths`
+    /// (TypeScript's internal `pathsBasePath`) when `baseUrl` is unset.
+    paths_base_path: []const u8 = "",
     /// `compilerOptions.paths` — list of `(pattern, [target...])`.
     paths: []const PathEntry = &.{},
     /// `compilerOptions.moduleSuffixes`, probed before each extension.
@@ -85,6 +130,15 @@ pub const Config = struct {
     /// matters: tsc inserts these *after* `node` and `default` is
     /// always tried last.
     conditions: []const []const u8 = &.{ "import", "node" },
+    /// `compilerOptions.customConditions`, preserved across importer-specific
+    /// condition switches (`bundler` / `node16` import vs require modes).
+    custom_conditions: []const []const u8 = &.{},
+    /// `compilerOptions.resolvePackageJsonExports`. Null defers to strategy
+    /// defaults (`true` for `node16`/`nodenext`/`bundler`, `false` otherwise).
+    resolve_package_json_exports: ?bool = null,
+    /// `compilerOptions.resolvePackageJsonImports`. Null defers to strategy
+    /// defaults (`true` for `node16`/`nodenext`/`bundler`, `false` otherwise).
+    resolve_package_json_imports: ?bool = null,
     /// Effective `compilerOptions.module`, when a caller has one.
     /// Bundler resolution uses this together with the importer
     /// extension to pick `import` vs `require` conditions.
@@ -95,6 +149,9 @@ pub const Config = struct {
     allow_ts_extensions: bool = false,
     /// True when `compilerOptions.resolveJsonModule` is on.
     resolve_json: bool = true,
+    /// True when `compilerOptions.preserveSymlinks` is on; skips realpath
+    /// canonicalization so symlinked modules resolve relative to their logical path.
+    preserve_symlinks: bool = false,
     /// Output directory options used by modern package self-name
     /// resolution to map an `exports` target such as
     /// `./types/index.d.ts` or `./dist/index.js` back to the source
@@ -110,6 +167,11 @@ pub const Config = struct {
     /// compiler options borrowed from that referenced project. When set
     /// and tracing is active, resolution emits TS6215.
     project_reference_redirect_config: []const u8 = "",
+    /// Optional current working directory used to render absolute paths in
+    /// `--traceResolution` banners when callers pass relative CLI file paths.
+    trace_cwd: []const u8 = "",
+    project_reference_redirects: []const ProjectReferenceRedirect = &.{},
+    project_reference_configs: []const ProjectReferenceConfig = &.{},
     /// True when source-to-output fallback should be surfaced as TS6305
     /// metadata for project-reference consumers. Plain package self-name
     /// fallback leaves this false so same-project imports remain clean.
@@ -125,6 +187,11 @@ pub const Config = struct {
     /// bare module resolutions get one declaration-only retry under this
     /// directory's immediate `node_modules`, matching tsc's TS6140 path.
     typings_location: []const u8 = "",
+    /// Host filesystem case sensitivity (`true` on Linux/default VFS, `false`
+    /// on macOS/Windows). When `false`, directory-primed relative probes match
+    /// basenames case-insensitively while still returning the requested path
+    /// spelling so the program layer can deduplicate or emit TS1149/TS1261.
+    use_case_sensitive_file_names: bool = true,
 
     pub const PathEntry = struct {
         pattern: []const u8,
@@ -177,6 +244,7 @@ pub const Resolution = struct {
     /// it to report TS6305 instead of treating the source as a normal
     /// implementation-file resolution.
     project_reference_output: ?[]const u8 = null,
+    missing_project_reference_output: bool = false,
     /// True when the package exports object contains an active
     /// `import`/`require` condition mapped to null. TypeScript treats
     /// that as a hard module-resolution failure even if the `types`
@@ -512,11 +580,28 @@ pub const Resolver = struct {
         const sink = self.trace orelse return "";
         var buf: std.ArrayListUnmanaged(u8) = .empty;
         const a = sink.arena.allocator();
-        for (self.config.conditions, 0..) |condition, i| {
-            if (i != 0) buf.appendSlice(a, ", ") catch return "";
+        var emitted: usize = 0;
+        for (self.config.conditions) |condition| {
+            if (emitted != 0) buf.appendSlice(a, ", ") catch return "";
             buf.append(a, '\'') catch return "";
             buf.appendSlice(a, condition) catch return "";
             buf.append(a, '\'') catch return "";
+            emitted += 1;
+        }
+        for (self.config.custom_conditions) |condition| {
+            var seen = false;
+            for (self.config.conditions) |base| {
+                if (std.mem.eql(u8, base, condition)) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (seen) continue;
+            if (emitted != 0) buf.appendSlice(a, ", ") catch return "";
+            buf.append(a, '\'') catch return "";
+            buf.appendSlice(a, condition) catch return "";
+            buf.append(a, '\'') catch return "";
+            emitted += 1;
         }
         return buf.items;
     }
@@ -562,18 +647,6 @@ pub const Resolver = struct {
         // Fresh per-resolution: any TS2209/TS2210 ambiguity is recorded
         // during this call and read by the caller immediately after.
         self.ambiguous_root = null;
-        // Once-per-program resolution-kind banner (tsc emits this before
-        // the first module resolution). TS6087 when explicit, TS6088 when
-        // defaulted.
-        if (self.trace != null and !self.resolution_kind_traced) {
-            self.resolution_kind_traced = true;
-            const kind = strategyName(self.config.strategy);
-            if (self.config.explicit_strategy) {
-                self.traceMsg(6087, "Explicitly specified module resolution kind: '{s}'.", .{kind});
-            } else {
-                self.traceMsg(6088, "Module resolution kind is not specified, using '{s}'.", .{kind});
-            }
-        }
         const saved_conditions = self.config.conditions;
         if (self.activeConditionsForResolution(containing_file)) |conditions| {
             self.config.conditions = conditions;
@@ -826,6 +899,11 @@ pub const Resolver = struct {
         return self.resolveTypeReferenceDirective(directive, containing_file);
     }
 
+    fn traceDisplayPath(self: *Resolver, path: []const u8) []const u8 {
+        if (self.config.trace_cwd.len == 0 or std.fs.path.isAbsolute(path)) return path;
+        return std.fs.path.resolve(self.arena.allocator(), &.{ self.config.trace_cwd, path }) catch path;
+    }
+
     /// `resolveImpl` plus the TS6086/6089/6090 banner traces. Separated
     /// so `resolve` can apply the memo around it.
     fn resolveTraced(
@@ -834,16 +912,51 @@ pub const Resolver = struct {
         containing_file: []const u8,
     ) ResolveError!Resolution {
         if (self.trace != null) {
-            self.traceMsg(6086, "======== Resolving module '{s}' from '{s}'. ========", .{ specifier, containing_file });
+            self.traceMsg(6086, "======== Resolving module '{s}' from '{s}'. ========", .{ specifier, self.traceDisplayPath(containing_file) });
+            const kind = strategyName(self.config.strategy);
+            if (self.config.explicit_strategy) {
+                self.traceMsg(6087, "Explicitly specified module resolution kind: '{s}'.", .{kind});
+            } else {
+                self.traceMsg(6088, "Module resolution kind is not specified, using '{s}'.", .{kind});
+            }
+            self.resolution_kind_traced = true;
             self.traceResolutionUsingProjectReference();
         }
-        const result = self.resolveImpl(specifier, containing_file);
+        var traced_path: []const u8 = "";
+        const result: ResolveError!Resolution = if (self.resolveImpl(specifier, containing_file)) |resolved| blk: {
+            var redirected = resolved;
+            if (!self.config.preserve_symlinks and isAbsolute(redirected.path) and
+                std.mem.indexOf(u8, redirected.path, "/node_modules/") != null)
+            {
+                const rp = try self.realPath(redirected.path);
+                if (!std.mem.eql(u8, rp, redirected.path)) {
+                    redirected.path = rp;
+                }
+            }
+            traced_path = redirected.path;
+            for (self.config.project_reference_redirects) |reference| {
+                if (!self.pathsMatch(redirected.path, reference.source) and
+                    !self.pathsMatch(resolved.path, reference.source)) continue;
+                if (try self.fileExistsTraced(reference.output)) {
+                    redirected.path = try self.arena.allocator().dupe(u8, reference.output);
+                    redirected.is_declaration = true;
+                    redirected.project_reference_output = null;
+                } else {
+                    redirected.path = try self.arena.allocator().dupe(u8, reference.source);
+                    redirected.project_reference_output = try self.arena.allocator().dupe(u8, reference.output);
+                    redirected.missing_project_reference_output = true;
+                }
+                break;
+            }
+            break :blk redirected;
+        } else |err| err;
         if (result) |r| {
             if (self.trace != null) {
+                const display_resolved = self.traceDisplayPath(if (traced_path.len != 0) traced_path else r.path);
                 if (r.package_id) |package_id| {
-                    self.traceMsg(6218, "======== Module name '{s}' was successfully resolved to '{s}' with Package ID '{s}'. ========", .{ specifier, r.path, package_id });
+                    self.traceMsg(6218, "======== Module name '{s}' was successfully resolved to '{s}' with Package ID '{s}'. ========", .{ specifier, display_resolved, package_id });
                 } else {
-                    self.traceMsg(6089, "======== Module name '{s}' was successfully resolved to '{s}'. ========", .{ specifier, r.path });
+                    self.traceMsg(6089, "======== Module name '{s}' was successfully resolved to '{s}'. ========", .{ specifier, display_resolved });
                 }
             }
         } else |_| {
@@ -977,7 +1090,7 @@ pub const Resolver = struct {
         // Bare specifier — paths mapping → `#imports` → self-name → node_modules → typeRoots.
         const resolution_mode = if (self.hasCondition("import")) "ESM" else "CJS";
         self.traceMsg(6402, "Resolving in {s} mode with conditions {s}.", .{ resolution_mode, self.conditionsText() });
-        if (try self.tryPathsMapping(specifier)) |r| return r;
+        if (try self.tryPathsMapping(specifier, containing_file)) |r| return r;
         if (self.config.strategy == .classic) {
             const dir = dirname(containing_file);
             const joined = try self.joinPath(dir, specifier);
@@ -990,22 +1103,21 @@ pub const Resolver = struct {
         // then `loadModuleFromSelfNameReference`). The legacy `node10` and
         // `classic` strategies skip both — they only ever consult
         // node_modules / `main` (no `exports`-scoped indirection).
-        if (self.exportsResolutionEnabled()) {
-            // `#`-prefixed private subpath imports resolve against the
-            // nearest enclosing `package.json` `imports` map.
-            if (specifier.len > 0 and specifier[0] == '#') {
-                if (std.mem.eql(u8, specifier, "#") or
-                    (std.mem.startsWith(u8, specifier, "#/") and !self.importsPatternRootEnabled()))
-                {
-                    self.traceMsg(6272, "Invalid import specifier '{s}' has no possible resolutions.", .{specifier});
-                    return error.NotFound;
-                }
-                if (try self.tryImportsMapping(specifier, containing_file)) |r| return r;
-                // A `#`-prefixed specifier never resolves through
-                // node_modules; if the imports map didn't cover it, it's
-                // unresolved (tsc treats `#`-specifiers as scope-private).
+        // `#`-prefixed private subpath imports are gated by `resolvePackageJsonImports`.
+        if (self.importsResolutionEnabled() and specifier.len > 0 and specifier[0] == '#') {
+            if (std.mem.eql(u8, specifier, "#") or
+                (std.mem.startsWith(u8, specifier, "#/") and !self.importsPatternRootEnabled()))
+            {
+                self.traceMsg(6272, "Invalid import specifier '{s}' has no possible resolutions.", .{specifier});
                 return error.NotFound;
             }
+            if (try self.tryImportsMapping(specifier, containing_file)) |r| return r;
+            // A `#`-prefixed specifier never resolves through
+            // node_modules; if the imports map didn't cover it, it's
+            // unresolved (tsc treats `#`-specifiers as scope-private).
+            return error.NotFound;
+        }
+        if (self.exportsResolutionEnabled()) {
             // Self-name: `import "<own-name>/sub"` from inside a package
             // whose `package.json` declares a matching `name` + `exports`.
             if (try self.trySelfNameReference(specifier, containing_file)) |r| return r;
@@ -1271,9 +1383,12 @@ pub const Resolver = struct {
         return r;
     }
 
-    /// True when `cond` is among the configured `exports` conditions.
+    /// True when `cond` is among the configured `exports`/`imports` conditions.
     fn hasCondition(self: *Resolver, cond: []const u8) bool {
         for (self.config.conditions) |c| {
+            if (std.mem.eql(u8, c, cond)) return true;
+        }
+        for (self.config.custom_conditions) |c| {
             if (std.mem.eql(u8, c, cond)) return true;
         }
         return false;
@@ -1285,15 +1400,22 @@ pub const Resolver = struct {
         return self.arena.allocator();
     }
 
-    /// True when the configured strategy honors `package.json`
-    /// `exports` (and `imports`) maps. tsc only consults `exports`
-    /// under the modern resolvers — `node16`, `nodenext`, and
-    /// `bundler`. The legacy `node10` (a.k.a. `node`) strategy
-    /// IGNORES `exports` and resolves through `main`/`types` only;
-    /// `classic` doesn't even look at `package.json`.
+    /// True when the configured strategy and options honor `package.json`
+    /// `exports` maps. tsc only consults `exports` under the modern resolvers
+    /// (`node16`, `nodenext`, `bundler`) unless disabled via
+    /// `resolvePackageJsonExports: false`.
     fn exportsResolutionEnabled(self: *Resolver) bool {
         return switch (self.config.strategy) {
-            .node16, .nodenext, .bundler => true,
+            .node16, .nodenext, .bundler => self.config.resolve_package_json_exports orelse true,
+            .classic, .node10 => false,
+        };
+    }
+
+    /// True when the configured strategy and options honor `package.json`
+    /// `imports` maps (`#subpath`).
+    fn importsResolutionEnabled(self: *Resolver) bool {
+        return switch (self.config.strategy) {
+            .node16, .nodenext, .bundler => self.config.resolve_package_json_imports orelse true,
             .classic, .node10 => false,
         };
     }
@@ -1369,22 +1491,38 @@ pub const Resolver = struct {
 
     fn primeRelativeFileDirectory(self: *Resolver, base: []const u8) void {
         const directory = dirname(base);
-        if (self.relative_file_directories.contains(directory)) return;
+        const dir_key = self.relativeLookupKey(directory) catch return;
+        if (self.relative_file_directories.contains(dir_key)) return;
         const entries = self.fs.readDir(self.gpa, directory) catch return;
         defer FileSystem.freeDirEntries(self.gpa, entries);
 
-        const stored_directory = self.ar().dupe(u8, directory) catch return;
-        self.relative_file_directories.put(self.gpa, stored_directory, {}) catch return;
+        self.relative_file_directories.put(self.gpa, dir_key, {}) catch return;
         for (entries) |entry| {
             if (entry.is_dir) continue;
             const path = self.joinPath(directory, entry.name) catch continue;
-            self.relative_files.put(self.gpa, path, {}) catch return;
+            const file_key = self.relativeLookupKey(path) catch continue;
+            self.relative_files.put(self.gpa, file_key, {}) catch return;
         }
     }
 
+    fn relativeLookupKey(self: *Resolver, path: []const u8) error{OutOfMemory}![]const u8 {
+        if (self.config.use_case_sensitive_file_names) return self.ar().dupe(u8, path);
+        const lowered = try self.ar().alloc(u8, path.len);
+        for (path, 0..) |ch, idx| lowered[idx] = std.ascii.toLower(ch);
+        return lowered;
+    }
+
     fn relativeDirectoryFileExists(self: *const Resolver, path: []const u8) ?bool {
-        if (!self.relative_file_directories.contains(dirname(path))) return null;
-        return self.relative_files.contains(path);
+        if (self.config.use_case_sensitive_file_names) {
+            if (!self.relative_file_directories.contains(dirname(path))) return null;
+            return self.relative_files.contains(path);
+        }
+        var lower_buf: [4096]u8 = undefined;
+        if (path.len > lower_buf.len) return null;
+        for (path, 0..) |ch, idx| lower_buf[idx] = std.ascii.toLower(ch);
+        const lower_path = lower_buf[0..path.len];
+        if (!self.relative_file_directories.contains(dirname(lower_path))) return null;
+        return self.relative_files.contains(lower_path);
     }
 
     fn traceFileExists(self: *Resolver, path: []const u8, exists: bool) void {
@@ -1782,6 +1920,7 @@ pub const Resolver = struct {
     }
 
     fn realPath(self: *Resolver, path: []const u8) ResolveError![]const u8 {
+        if (self.config.preserve_symlinks) return try self.ar().dupe(u8, path);
         const rp = self.fs.realpath(self.ar(), path) catch try self.ar().dupe(u8, path);
         self.traceMsg(6130, "Resolving real path for '{s}', result '{s}'.", .{ path, rp });
         return rp;
@@ -1798,17 +1937,82 @@ pub const Resolver = struct {
         return self.ar().dupe(u8, v.string) catch error.OutOfMemory;
     }
 
-    fn tryPathsMapping(self: *Resolver, specifier: []const u8) ResolveError!?Resolution {
-        if (self.trace != null and self.config.paths.len > 0) {
+    fn pathsMatch(self: *Resolver, a: []const u8, b: []const u8) bool {
+        if (std.mem.eql(u8, a, b)) return true;
+        if (!self.config.use_case_sensitive_file_names and std.ascii.eqlIgnoreCase(a, b)) return true;
+        const base_a = std.fs.path.basename(a);
+        const base_b = std.fs.path.basename(b);
+        const bases_equal = if (self.config.use_case_sensitive_file_names)
+            std.mem.eql(u8, base_a, base_b)
+        else
+            std.ascii.eqlIgnoreCase(base_a, base_b);
+        if (!bases_equal) return false;
+        const ra = self.fs.realpath(self.ar(), a) catch a;
+        const rb = self.fs.realpath(self.ar(), b) catch b;
+        return if (self.config.use_case_sensitive_file_names)
+            std.mem.eql(u8, ra, rb)
+        else
+            std.ascii.eqlIgnoreCase(ra, rb);
+    }
+
+    fn referencedProjectConfigForContainingFile(self: *Resolver, containing_file: []const u8) ?ProjectReferenceConfig {
+        if (self.config.project_reference_configs.len == 0 or
+            self.config.project_reference_redirects.len == 0 or
+            containing_file.len == 0) return null;
+        for (self.config.project_reference_redirects) |reference| {
+            const idx = reference.config_index orelse continue;
+            if (idx >= self.config.project_reference_configs.len) continue;
+            if (self.pathsMatch(containing_file, reference.output)) {
+                return self.config.project_reference_configs[idx];
+            }
+        }
+        return null;
+    }
+
+    fn tryPathsMapping(self: *Resolver, specifier: []const u8, containing_file: []const u8) ResolveError!?Resolution {
+        if (self.referencedProjectConfigForContainingFile(containing_file)) |ref_cfg| {
+            return self.tryPathsMappingWith(
+                specifier,
+                ref_cfg.paths,
+                ref_cfg.base_url,
+                ref_cfg.paths_base_path,
+                ref_cfg.config_file_path,
+            );
+        }
+        return self.tryPathsMappingWith(
+            specifier,
+            self.config.paths,
+            self.config.base_url,
+            self.config.paths_base_path,
+            self.config.config_file_path,
+        );
+    }
+
+    fn tryPathsMappingWith(
+        self: *Resolver,
+        specifier: []const u8,
+        paths: []const Config.PathEntry,
+        base_url: []const u8,
+        paths_base_path: []const u8,
+        config_file_path: []const u8,
+    ) ResolveError!?Resolution {
+        if (self.trace != null and paths.len > 0) {
             self.traceMsg(6091, "'paths' option is specified, looking for a pattern to match module name '{s}'.", .{specifier});
         }
-        for (self.config.paths) |entry| {
+        for (paths) |entry| {
             if (matchPattern(entry.pattern, specifier)) |substitution| {
                 self.traceMsg(6092, "Module name '{s}', matched pattern '{s}'.", .{ specifier, entry.pattern });
                 for (entry.targets) |target| {
                     const expanded = try expandTarget(self.ar(), target, substitution);
-                    const root = self.config.base_url;
-                    const full = if (root.len == 0)
+                    const root = if (base_url.len != 0)
+                        base_url
+                    else if (paths_base_path.len != 0)
+                        paths_base_path
+                    else if (config_file_path.len != 0)
+                        (std.fs.path.dirname(config_file_path) orelse "")
+                    else
+                        "";
+                    const full = if (root.len == 0 or isAbsolute(expanded))
                         expanded
                     else
                         try self.joinPath(root, expanded);
@@ -2069,8 +2273,9 @@ pub const Resolver = struct {
 
     fn tryTypeRoots(self: *Resolver, specifier: []const u8) ResolveError!?Resolution {
         if (self.config.type_roots.len == 0) return null;
-        for (self.config.type_roots) |root| {
-            if (root.len == 0) continue;
+        for (self.config.type_roots) |raw_root| {
+            if (raw_root.len == 0) continue;
+            const root = try self.configuredRootDir(raw_root);
             if (std.mem.endsWith(u8, root, "/node_modules/@types") or
                 std.mem.eql(u8, root, "node_modules/@types"))
             {
@@ -2094,8 +2299,9 @@ pub const Resolver = struct {
         const sink = self.trace orelse return "";
         var buf: std.ArrayListUnmanaged(u8) = .empty;
         const a = sink.arena.allocator();
-        for (self.config.type_roots, 0..) |root, i| {
+        for (self.config.type_roots, 0..) |raw_root, i| {
             if (i != 0) buf.appendSlice(a, ", ") catch return "";
+            const root = self.configuredRootDir(raw_root) catch raw_root;
             buf.appendSlice(a, root) catch return "";
         }
         return buf.items;
@@ -2103,9 +2309,10 @@ pub const Resolver = struct {
 
     fn tryTypeReferenceRoot(
         self: *Resolver,
-        root: []const u8,
+        raw_root: []const u8,
         directive: []const u8,
     ) ResolveError!?Resolution {
+        const root = try self.configuredRootDir(raw_root);
         if (std.mem.endsWith(u8, root, "/node_modules/@types") or
             std.mem.eql(u8, root, "node_modules/@types"))
         {
@@ -2423,12 +2630,14 @@ pub const Resolver = struct {
         if (node == .null) return true;
         if (node != .object) return false;
         const obj = node.object;
-        for (self.config.conditions) |cond| {
-            if (std.mem.eql(u8, cond, "types")) continue;
-            if (obj.get(cond)) |v| {
-                if (v == .null) return true;
-                if (self.conditionalNodeHasActiveNull(v)) return true;
-            }
+        var it = obj.iterator();
+        while (it.next()) |entry| {
+            const cond = entry.key_ptr.*;
+            if (std.mem.eql(u8, cond, "types") or std.mem.eql(u8, cond, "default")) continue;
+            if (!self.hasCondition(cond)) continue;
+            const v = entry.value_ptr.*;
+            if (v == .null) return true;
+            if (self.conditionalNodeHasActiveNull(v)) return true;
         }
         if (obj.get("default")) |v| {
             if (v == .null) return true;
@@ -2677,23 +2886,25 @@ pub const Resolver = struct {
             }
             self.traceMsg(6415, "Failed to resolve under condition '{s}'.", .{"types"});
         }
-        for (self.config.conditions) |cond| {
-            if (std.mem.eql(u8, cond, "types")) continue;
-            if (obj.get(cond)) |v| {
-                self.traceMsg(6403, "Matched '{s}' condition '{s}'.", .{ kind, cond });
-                if (try self.resolveConditional(v, kind, scope_dir, specifier)) |inner| {
-                    switch (inner) {
-                        .matched => {
-                            self.traceMsg(6414, "Resolved under condition '{s}'.", .{cond});
-                            return inner;
-                        },
-                        .matched_null => return inner,
-                        .invalid_target => saw_invalid_target = true,
-                        .not_matched => {},
-                    }
+        var cond_it = obj.iterator();
+        while (cond_it.next()) |entry| {
+            const cond = entry.key_ptr.*;
+            if (std.mem.eql(u8, cond, "types") or std.mem.eql(u8, cond, "default")) continue;
+            if (!self.hasCondition(cond)) continue;
+            const v = entry.value_ptr.*;
+            self.traceMsg(6403, "Matched '{s}' condition '{s}'.", .{ kind, cond });
+            if (try self.resolveConditional(v, kind, scope_dir, specifier)) |inner| {
+                switch (inner) {
+                    .matched => {
+                        self.traceMsg(6414, "Resolved under condition '{s}'.", .{cond});
+                        return inner;
+                    },
+                    .matched_null => return inner,
+                    .invalid_target => saw_invalid_target = true,
+                    .not_matched => {},
                 }
-                self.traceMsg(6415, "Failed to resolve under condition '{s}'.", .{cond});
             }
+            self.traceMsg(6415, "Failed to resolve under condition '{s}'.", .{cond});
         }
         if (obj.get("default")) |v| {
             self.traceMsg(6403, "Matched '{s}' condition '{s}'.", .{ kind, "default" });
@@ -3201,6 +3412,7 @@ pub const VirtualFs = struct {
     files: std.StringHashMapUnmanaged([]const u8),
     dirs: std.StringHashMapUnmanaged(void),
     realpaths: std.StringHashMapUnmanaged([]const u8),
+    case_insensitive: bool = false,
 
     pub fn init(gpa: std.mem.Allocator) VirtualFs {
         return .{ .gpa = gpa, .files = .empty, .dirs = .empty, .realpaths = .empty };
@@ -3280,23 +3492,41 @@ pub const VirtualFs = struct {
 
     fn vfsFileExists(p: *anyopaque, path: []const u8) bool {
         const self: *VirtualFs = @ptrCast(@alignCast(p));
-        return self.files.contains(path);
+        if (self.files.contains(path)) return true;
+        if (!self.case_insensitive) return false;
+        var it = self.files.keyIterator();
+        while (it.next()) |key| {
+            if (std.ascii.eqlIgnoreCase(key.*, path)) return true;
+        }
+        return false;
     }
 
     fn vfsDirExists(p: *anyopaque, path: []const u8) bool {
         const self: *VirtualFs = @ptrCast(@alignCast(p));
-        return self.dirs.contains(path);
+        if (self.dirs.contains(path)) return true;
+        if (!self.case_insensitive) return false;
+        var it = self.dirs.keyIterator();
+        while (it.next()) |key| {
+            if (std.ascii.eqlIgnoreCase(key.*, path)) return true;
+        }
+        return false;
     }
 
     fn vfsReadFile(p: *anyopaque, gpa: std.mem.Allocator, path: []const u8) anyerror![]u8 {
         const self: *VirtualFs = @ptrCast(@alignCast(p));
-        const v = self.files.get(path) orelse return error.FileNotFound;
-        return gpa.dupe(u8, v);
+        if (self.files.get(path)) |v| return gpa.dupe(u8, v);
+        if (self.case_insensitive) {
+            var it = self.files.iterator();
+            while (it.next()) |entry| {
+                if (std.ascii.eqlIgnoreCase(entry.key_ptr.*, path)) return gpa.dupe(u8, entry.value_ptr.*);
+            }
+        }
+        return error.FileNotFound;
     }
 
     fn vfsReadDir(p: *anyopaque, gpa: std.mem.Allocator, path: []const u8) anyerror![]FileSystem.DirEntry {
         const self: *VirtualFs = @ptrCast(@alignCast(p));
-        if (!self.dirs.contains(path)) return error.FileNotFound;
+        if (!vfsDirExists(p, path)) return error.FileNotFound;
         var out: std.ArrayListUnmanaged(FileSystem.DirEntry) = .empty;
         errdefer {
             for (out.items) |entry| gpa.free(entry.name);
@@ -3311,14 +3541,14 @@ pub const VirtualFs = struct {
 
         var dit = self.dirs.iterator();
         while (dit.next()) |entry| {
-            const child = immediateChildName(path, entry.key_ptr.*) orelse continue;
+            const child = immediateChildNameCase(path, entry.key_ptr.*, self.case_insensitive) orelse continue;
             if (seen.contains(child)) continue;
             try appendVfsDirEntry(gpa, &out, &seen, child, true);
         }
 
         var fit = self.files.iterator();
         while (fit.next()) |entry| {
-            const child = immediateChildName(path, entry.key_ptr.*) orelse continue;
+            const child = immediateChildNameCase(path, entry.key_ptr.*, self.case_insensitive) orelse continue;
             if (seen.contains(child)) continue;
             try appendVfsDirEntry(gpa, &out, &seen, child, false);
         }
@@ -3352,12 +3582,20 @@ fn appendVfsDirEntry(
     };
 }
 
-fn immediateChildName(parent: []const u8, candidate: []const u8) ?[]const u8 {
-    if (std.mem.eql(u8, parent, candidate)) return null;
+fn immediateChildNameCase(parent: []const u8, candidate: []const u8, case_insensitive: bool) ?[]const u8 {
+    if (case_insensitive) {
+        if (std.ascii.eqlIgnoreCase(parent, candidate)) return null;
+    } else if (std.mem.eql(u8, parent, candidate)) {
+        return null;
+    }
     const rest = if (parent.len == 0 or std.mem.eql(u8, parent, "/"))
         trimLeadingSlashes(candidate)
     else blk: {
-        if (!std.mem.startsWith(u8, candidate, parent)) return null;
+        const matches = if (case_insensitive)
+            std.ascii.startsWithIgnoreCase(candidate, parent)
+        else
+            std.mem.startsWith(u8, candidate, parent);
+        if (!matches) return null;
         if (candidate.len <= parent.len or candidate[parent.len] != '/') return null;
         break :blk candidate[parent.len + 1 ..];
     };
@@ -6377,4 +6615,296 @@ test "Resolver: oversized cache keys (>512 bytes) use heap fallback cleanly (#85
     try T.expectEqualStrings(dep_path, first.path);
     const second = try r.resolve("./dep", main_path);
     try T.expectEqualStrings(dep_path, second.path);
+}
+
+test "Resolver: TS6086 banner precedes TS6087/TS6088 and paths without baseUrl resolves against config dir" {
+    var vfs = VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    try vfs.addFile("/proj/src/lib/a.ts", "export const a = 1;");
+    try vfs.addFile("/proj/src/main.ts", "import { a } from '@lib/a';");
+
+    const targets = [_][]const u8{"./src/lib/*"};
+    const entries = [_]Config.PathEntry{.{ .pattern = "@lib/*", .targets = &targets }};
+    var sink = TraceSink.init(T.allocator);
+    defer sink.deinit();
+    var r = Resolver.init(T.allocator, vfs.fs(), .{
+        .strategy = .bundler,
+        .explicit_strategy = true,
+        .paths = &entries,
+        .config_file_path = "/proj/tsconfig.json",
+    });
+    defer r.deinit();
+    r.trace = &sink;
+
+    const res = try r.resolve("@lib/a", "/proj/src/main.ts");
+    try T.expectEqualStrings("/proj/src/lib/a.ts", res.path);
+    try T.expect(sink.entries.items.len >= 2);
+    try T.expectEqual(@as(u32, 6086), sink.entries.items[0].code);
+    try T.expectEqual(@as(u32, 6087), sink.entries.items[1].code);
+}
+
+test "Resolver: customConditions participates in exports, #imports, key order, and trace" {
+    var vfs = VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    try vfs.addFile("/proj/package.json",
+        \\{
+        \\  "name": "app",
+        \\  "imports": {
+        \\    "#env": {
+        \\      "my-custom": "./src/env-custom.ts",
+        \\      "import": "./src/env-import.ts",
+        \\      "default": "./src/env-default.ts"
+        \\    }
+        \\  }
+        \\}
+    );
+    try vfs.addFile("/proj/node_modules/pkg/package.json",
+        \\{
+        \\  "name": "pkg",
+        \\  "exports": {
+        \\    ".": {
+        \\      "my-custom": "./custom.d.ts",
+        \\      "import": "./import.d.ts",
+        \\      "default": "./default.d.ts"
+        \\    }
+        \\  }
+        \\}
+    );
+    try vfs.addFile("/proj/node_modules/pkg/custom.d.ts", "export declare const x: 'custom';");
+    try vfs.addFile("/proj/node_modules/pkg/import.d.ts", "export declare const x: 'import';");
+    try vfs.addFile("/proj/node_modules/pkg/default.d.ts", "export declare const x: 'default';");
+    try vfs.addFile("/proj/src/env-custom.ts", "export const e = 'custom';");
+    try vfs.addFile("/proj/src/env-import.ts", "export const e = 'import';");
+    try vfs.addFile("/proj/src/env-default.ts", "export const e = 'default';");
+    try vfs.addFile("/proj/src/main.ts", "");
+
+    var sink = TraceSink.init(T.allocator);
+    defer sink.deinit();
+    var r = Resolver.init(T.allocator, vfs.fs(), .{
+        .strategy = .bundler,
+        .module_kind = "esnext",
+        .custom_conditions = &.{"my-custom"},
+    });
+    defer r.deinit();
+    r.trace = &sink;
+
+    const pkg = try r.resolve("pkg", "/proj/src/main.ts");
+    try T.expectEqualStrings("/proj/node_modules/pkg/custom.d.ts", pkg.path);
+    const imp = try r.resolve("#env", "/proj/src/main.ts");
+    try T.expectEqualStrings("/proj/src/env-custom.ts", imp.path);
+
+    var saw_custom_in_6402 = false;
+    for (sink.entries.items) |entry| {
+        if (entry.code == 6402 and std.mem.indexOf(u8, entry.text, "'my-custom'") != null) {
+            saw_custom_in_6402 = true;
+            break;
+        }
+    }
+    try T.expect(saw_custom_in_6402);
+}
+
+test "Resolver: resolvePackageJsonExports and resolvePackageJsonImports toggle independently" {
+    var vfs = VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    try vfs.addFile("/proj/package.json",
+        \\{
+        \\  "name": "app",
+        \\  "imports": { "#env": "./src/env.ts" }
+        \\}
+    );
+    try vfs.addFile("/proj/node_modules/pkg/package.json",
+        \\{
+        \\  "name": "pkg",
+        \\  "types": "./legacy.d.ts",
+        \\  "exports": { ".": "./modern.d.ts" }
+        \\}
+    );
+    try vfs.addFile("/proj/node_modules/pkg/legacy.d.ts", "export declare const k: 'legacy';");
+    try vfs.addFile("/proj/node_modules/pkg/modern.d.ts", "export declare const k: 'modern';");
+    try vfs.addFile("/proj/node_modules/pkg/internal.d.ts", "export declare const s: number;");
+    try vfs.addFile("/proj/src/env.ts", "export const e = 1;");
+    try vfs.addFile("/proj/src/main.ts", "");
+
+    // Disable exports only -> pkg uses types + deep subpath, while #env still resolves.
+    var no_exports = Resolver.init(T.allocator, vfs.fs(), .{
+        .strategy = .bundler,
+        .resolve_package_json_exports = false,
+    });
+    defer no_exports.deinit();
+    try T.expectEqualStrings("/proj/node_modules/pkg/legacy.d.ts", (try no_exports.resolve("pkg", "/proj/src/main.ts")).path);
+    try T.expectEqualStrings("/proj/node_modules/pkg/internal.d.ts", (try no_exports.resolve("pkg/internal", "/proj/src/main.ts")).path);
+    try T.expectEqualStrings("/proj/src/env.ts", (try no_exports.resolve("#env", "/proj/src/main.ts")).path);
+
+    // Disable imports only -> #env fails while pkg still uses exports.
+    var no_imports = Resolver.init(T.allocator, vfs.fs(), .{
+        .strategy = .bundler,
+        .resolve_package_json_imports = false,
+    });
+    defer no_imports.deinit();
+    try T.expectEqualStrings("/proj/node_modules/pkg/modern.d.ts", (try no_imports.resolve("pkg", "/proj/src/main.ts")).path);
+    try T.expectError(error.NotFound, no_imports.resolve("#env", "/proj/src/main.ts"));
+}
+
+test "Resolver: moduleSuffixes tries extensions before falling back across suffixes like tsc" {
+    var vfs = VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    try vfs.addFile("/proj/src/foo.ios.d.ts", "export declare const p: 'ios';");
+    try vfs.addFile("/proj/src/foo.ts", "export const p = 'web';");
+    try vfs.addFile("/proj/src/main.ts", "");
+
+    var r = Resolver.init(T.allocator, vfs.fs(), .{
+        .strategy = .bundler,
+        .module_suffixes = &.{ ".ios", "" },
+    });
+    defer r.deinit();
+    try T.expectEqualStrings("/proj/src/foo.ts", (try r.resolve("./foo", "/proj/src/main.ts")).path);
+}
+
+test "Resolver: preserveSymlinks controls realpath canonicalization of resolved modules" {
+    var vfs = VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    try vfs.addFile("/app/src/index.ts", "");
+    try vfs.addFile("/app/src/linked.ts", "export const x = 1;");
+    try vfs.addRealPath("/app/src/linked.ts", "/shared/helper.ts");
+    try vfs.addFile("/app/node_modules/linked-pkg/package.json", "{\"name\":\"linked-pkg\",\"types\":\"index.d.ts\"}");
+    try vfs.addFile("/app/node_modules/linked-pkg/index.d.ts", "export declare const x: number;");
+    try vfs.addRealPath("/app/node_modules/linked-pkg/index.d.ts", "/external/linked-pkg/index.d.ts");
+
+    var follow = Resolver.init(T.allocator, vfs.fs(), .{ .strategy = .bundler, .preserve_symlinks = false });
+    defer follow.deinit();
+    try T.expectEqualStrings("/external/linked-pkg/index.d.ts", (try follow.resolve("linked-pkg", "/app/src/index.ts")).path);
+    // Project-local relative symlinks stay under rootDir even when preserveSymlinks is false.
+    try T.expectEqualStrings("/app/src/linked.ts", (try follow.resolve("./linked", "/app/src/index.ts")).path);
+
+    var preserve = Resolver.init(T.allocator, vfs.fs(), .{ .strategy = .bundler, .preserve_symlinks = true });
+    defer preserve.deinit();
+    try T.expectEqualStrings("/app/node_modules/linked-pkg/index.d.ts", (try preserve.resolve("linked-pkg", "/app/src/index.ts")).path);
+}
+
+test "Resolver: case-insensitive host preserves requested spelling for relative imports" {
+    var vfs = VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    vfs.case_insensitive = true;
+    try vfs.addFile("/proj/src/foo.ts", "export const x = 1;");
+    try vfs.addFile("/proj/src/sub/bar.ts", "export const y = 2;");
+    try vfs.addFile("/proj/src/app.ts", "");
+
+    var insensitive = Resolver.init(T.allocator, vfs.fs(), .{
+        .strategy = .bundler,
+        .use_case_sensitive_file_names = false,
+    });
+    defer insensitive.deinit();
+    try T.expectEqualStrings("/proj/src/Foo.ts", (try insensitive.resolve("./Foo", "/proj/src/app.ts")).path);
+    try T.expectEqualStrings("/proj/src/Sub/Bar.ts", (try insensitive.resolve("./Sub/Bar", "/proj/src/app.ts")).path);
+
+    vfs.case_insensitive = false;
+    var sensitive = Resolver.init(T.allocator, vfs.fs(), .{
+        .strategy = .bundler,
+        .use_case_sensitive_file_names = true,
+    });
+    defer sensitive.deinit();
+    try T.expectError(error.NotFound, sensitive.resolve("./Foo", "/proj/src/app.ts"));
+}
+
+test "Resolver: relative typeRoots resolve against config_file_path with priority and skip node_modules for inferred types" {
+    var vfs = VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    try vfs.addFile("/proj/types-a/shared/index.d.ts", "declare const A: number;");
+    try vfs.addFile("/proj/types-b/shared/index.d.ts", "declare const B: string;");
+    try vfs.addFile("/proj/types-a/custompkg/package.json", "{\"name\":\"custompkg\",\"types\":\"entry.d.ts\"}");
+    try vfs.addFile("/proj/types-a/custompkg/entry.d.ts", "declare const ENTRY: number;");
+    try vfs.addFile("/proj/node_modules/@types/hidden/index.d.ts", "declare const HIDDEN: number;");
+    try vfs.addFile("/proj/src/app.ts", "");
+
+    const roots = [_][]const u8{ "./types-a", "./types-b" };
+    var r = Resolver.init(T.allocator, vfs.fs(), .{
+        .strategy = .bundler,
+        .config_file_path = "/proj/tsconfig.json",
+        .type_roots = &roots,
+    });
+    defer r.deinit();
+
+    // First root wins on priority; package.json types entry works.
+    try T.expectEqualStrings(
+        "/proj/types-a/shared/index.d.ts",
+        (try r.resolveTypeReferenceDirective("shared", "/proj/__inferred type names__.ts")).path,
+    );
+    try T.expectEqualStrings(
+        "/proj/types-a/custompkg/entry.d.ts",
+        (try r.resolveTypeReferenceDirective("custompkg", "/proj/__inferred type names__.ts")).path,
+    );
+    // Explicit typeRoots excludes default node_modules/@types for compilerOptions.types...
+    try T.expectError(
+        error.NotFound,
+        r.resolveTypeReferenceDirective("hidden", "/proj/__inferred type names__.ts"),
+    );
+    // ...while triple-slash directives from source files still fall back to node_modules/@types.
+    try T.expectEqualStrings(
+        "/proj/node_modules/@types/hidden/index.d.ts",
+        (try r.resolveTypeReferenceDirective("hidden", "/proj/src/app.ts")).path,
+    );
+}
+
+test "Resolver: paths_base_path resolves inherited paths without baseUrl and supports absolute configDir targets" {
+    var vfs = VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    try vfs.addFile("/repo/real/util.ts", "export const u = 42;");
+    try vfs.addFile("/repo/src/local.ts", "export const l = 7;");
+    try vfs.addFile("/repo/src/app.ts", "");
+
+    const lib_targets = [_][]const u8{ "../fallback/*", "../real/*" };
+    const abs_targets = [_][]const u8{"/repo/src/*"};
+    const paths = [_]Config.PathEntry{
+        .{ .pattern = "@lib/*", .targets = &lib_targets },
+        .{ .pattern = "@app/*", .targets = &abs_targets },
+    };
+    var r = Resolver.init(T.allocator, vfs.fs(), .{
+        .strategy = .bundler,
+        .config_file_path = "/repo/tsconfig.json",
+        .paths_base_path = "/repo/configs",
+        .paths = &paths,
+    });
+    defer r.deinit();
+    try T.expectEqualStrings("/repo/real/util.ts", (try r.resolve("@lib/util", "/repo/src/app.ts")).path);
+    try T.expectEqualStrings("/repo/src/local.ts", (try r.resolve("@app/local", "/repo/src/app.ts")).path);
+}
+
+test "Resolver: referenced project output .d.ts resolves paths using owning project config and redirects to output .d.ts" {
+    var vfs = VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    try vfs.addFile("/sol/lib/src/types.ts", "export interface Scale { factor: number; }");
+    try vfs.addFile("/sol/lib/dist/types.d.ts", "export interface Scale { factor: number; }");
+    try vfs.addFile("/sol/lib/src/index.ts", "import type { Scale } from '@pkg/types'; export function scale(n: number, s: Scale): number { return n * s.factor; }");
+    try vfs.addFile("/sol/lib/dist/index.d.ts", "import type { Scale } from '@pkg/types'; export declare function scale(n: number, s: Scale): number;");
+    try vfs.addFile("/sol/app/src/types.ts", "export interface Scale { wrong: string; }");
+    try vfs.addFile("/sol/app/src/main.ts", "");
+
+    const lib_targets = [_][]const u8{"/sol/lib/src/*"};
+    const lib_paths = [_]Config.PathEntry{.{ .pattern = "@pkg/*", .targets = &lib_targets }};
+    const app_targets = [_][]const u8{"/sol/app/src/*"};
+    const app_paths = [_]Config.PathEntry{.{ .pattern = "@pkg/*", .targets = &app_targets }};
+    const ref_configs = [_]ProjectReferenceConfig{.{
+        .config_file_path = "/sol/lib/tsconfig.json",
+        .paths = &lib_paths,
+    }};
+    const redirects = [_]ProjectReferenceRedirect{
+        .{ .source = "/sol/lib/src/types.ts", .output = "/sol/lib/dist/types.d.ts", .config_index = 0 },
+        .{ .source = "/sol/lib/src/index.ts", .output = "/sol/lib/dist/index.d.ts", .config_index = 0 },
+    };
+
+    var r = Resolver.init(T.allocator, vfs.fs(), .{
+        .strategy = .bundler,
+        .config_file_path = "/sol/app/tsconfig.json",
+        .paths = &app_paths,
+        .project_reference_redirects = &redirects,
+        .project_reference_configs = &ref_configs,
+    });
+    defer r.deinit();
+
+    // App source uses app's @pkg/* mapping.
+    try T.expectEqualStrings("/sol/app/src/types.ts", (try r.resolve("@pkg/types", "/sol/app/src/main.ts")).path);
+    // Lib's emitted .d.ts uses lib's @pkg/* mapping and redirects to lib/dist/types.d.ts!
+    const from_lib = try r.resolve("@pkg/types", "/sol/lib/dist/index.d.ts");
+    try T.expect(from_lib.is_declaration);
+    try T.expectEqualStrings("/sol/lib/dist/types.d.ts", from_lib.path);
 }
