@@ -254,6 +254,11 @@ pub const X64SsaBackend = struct {
         };
     }
 
+    fn isInstCallLike(inst: ir.Inst) bool {
+        if (inst.op == .set_packed_elem and inst.shape_id == 1) return false;
+        return isCallLike(inst.op);
+    }
+
     fn isCallLike(op: ir.Opcode) bool {
         return switch (op) {
             .call_static,
@@ -296,7 +301,6 @@ pub const X64SsaBackend = struct {
             .packed_array_reverse,
             .packed_array_slice,
             .packed_array_join,
-            .get_packed_elem,
             .set_packed_elem,
             .alloc_closure,
             .math_round,
@@ -409,7 +413,7 @@ pub const X64SsaBackend = struct {
                 def_block[iid] = bid;
                 def_pos[iid] = pos;
                 last_use_pos[iid] = pos;
-                if (isCallLike(inst.op)) {
+                if (isInstCallLike(inst)) {
                     has_calls = true;
                     try call_positions.append(self.allocator, pos);
                 }
@@ -968,6 +972,34 @@ pub const X64SsaBackend = struct {
                 if (plan.locs[inst.id] == .none) return;
                 const ra = try self.loadValToReg(plan, inst.a, .rax);
                 if (ra != .rax) try self.asm_buf.movRegReg(.rax, ra);
+                // Signed power-of-2 div/mod strength reduction (4 single-cycle ALU insns vs ~40-cycle `idiv`!):
+                const rb_loc = if (inst.b != ir.NONE_VAL and inst.b < plan.locs.len) plan.locs[inst.b] else ValLoc.none;
+                if (rb_loc == .inline_const) {
+                    const imm = rb_loc.inline_const;
+                    if (imm >= 2) {
+                        const u: u64 = @intCast(imm);
+                        if ((u & (u - 1)) == 0) {
+                            const k: u6 = @intCast(@ctz(u));
+                            if (k >= 1 and k <= 62) {
+                                // cqo; shr rdx, (64 - k); add rax, rdx
+                                try self.asm_buf.cqo();
+                                try self.asm_buf.shrRegImm8(.rdx, @intCast(64 - @as(u8, k)));
+                                try self.asm_buf.addRegReg(.rax, .rdx);
+                                if (inst.op == .div_i64) {
+                                    // sar rax, k (48 C1 F8 k)
+                                    try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x48, 0xC1, 0xF8, k });
+                                } else {
+                                    // mod = ((x + bias) & (2^k - 1)) - bias
+                                    try self.asm_buf.movRegImm64(.r10, @bitCast(u - 1));
+                                    try self.asm_buf.andRegReg(.rax, .r10);
+                                    try self.asm_buf.subRegReg(.rax, .rdx);
+                                }
+                                try self.storeRegToVal(plan, inst.id, .rax);
+                                return;
+                            }
+                        }
+                    }
+                }
                 const rb = try self.loadValToReg(plan, inst.b, .r10);
                 try self.asm_buf.cqo();
                 try self.asm_buf.idivReg(rb);
@@ -1086,8 +1118,19 @@ pub const X64SsaBackend = struct {
                     return;
                 }
                 const ra = try self.loadValToReg(plan, inst.a, .rax);
-                const rb = try self.loadValToReg(plan, inst.b, .r10);
-                try self.asm_buf.cmpRegReg(ra, rb);
+                const rb_loc = if (inst.b != ir.NONE_VAL and inst.b < plan.locs.len) plan.locs[inst.b] else ValLoc.none;
+                if (rb_loc == .inline_const and rb_loc.inline_const == 0 and (inst.op == .cmp_eq or inst.op == .cmp_ne)) {
+                    // 3-byte `test ra, ra` instead of loading 0 + `cmp ra, r10`!
+                    try self.asm_buf.testRegReg(ra, ra);
+                } else if (rb_loc == .inline_const and rb_loc.inline_const >= -128 and rb_loc.inline_const <= 127) {
+                    // 4-byte `cmp ra, imm8`: REX.W + 83 /7 ib
+                    const rex: u8 = if (ra.needsRexPrefix()) 0x49 else 0x48;
+                    const imm8: u8 = @bitCast(@as(i8, @intCast(rb_loc.inline_const)));
+                    try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ rex, 0x83, 0xF8 | ra.encodeModRM(), imm8 });
+                } else {
+                    const rb = try self.loadValToReg(plan, inst.b, .r10);
+                    try self.asm_buf.cmpRegReg(ra, rb);
+                }
                 if (plan.fused_cmp[inst.id] or plan.locs[inst.id] == .none) return;
                 try self.asm_buf.xorRegReg(.rax, .rax);
                 switch (inst.op) {
@@ -1645,23 +1688,48 @@ pub const X64SsaBackend = struct {
             },
             .get_packed_elem => {
                 if (plan.locs[inst.id] == .none) return;
-                const a0 = self.argReg(0);
-                const a1 = self.argReg(1);
-                const ra = try self.loadValToReg(plan, inst.a, a0);
-                if (ra != a0) try self.asm_buf.movRegReg(a0, ra);
-                const rb = try self.loadValToReg(plan, inst.b, a1);
-                if (rb != a1) try self.asm_buf.movRegReg(a1, rb);
-                try self.asm_buf.code.append(self.asm_buf.allocator, 0xE8);
-                const rel_pos = self.asm_buf.code.items.len;
-                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0, 0, 0, 0 });
-                try self.pending_calls.append(self.allocator, .{
-                    .rel32_pos = rel_pos,
-                    .next_ip = self.asm_buf.code.items.len,
-                    .symbol = try self.allocator.dupe(u8, "__home_rt_packed_arr_get"),
-                });
+                const ra = try self.loadValToReg(plan, inst.a, .rax);
+                const rb = try self.loadValToReg(plan, inst.b, .rcx);
+                if (rb != .rcx) try self.asm_buf.movRegReg(.rcx, rb);
+                if (inst.shape_id == 1) {
+                    // Counted-loop BCE (`0 <= rcx < arr.len` proven): 2-insn unchecked load, 0 branches, 0 calls!
+                    try self.asm_buf.movRegMem(.r10, ra, 0); // r10 = data
+                    // mov rax, [r10 + rcx*8] (49 8B 04 CA)
+                    try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x49, 0x8B, 0x04, 0xCA });
+                    try self.storeRegToVal(plan, inst.id, .rax);
+                    return;
+                }
+                // Inline bounds-checked fast path (zero C call overhead on x86-64 too!):
+                try self.asm_buf.movRegMem(.r10, ra, 8); // r10 = len
+                try self.asm_buf.cmpRegReg(.rcx, .r10);
+                // jae +10 (73 0A) -> oob (xor eax, eax)
+                const br_oob = self.asm_buf.code.items.len;
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x73, 0x00 });
+                const body_start = self.asm_buf.code.items.len;
+                try self.asm_buf.movRegMem(.r10, ra, 0); // r10 = data
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x49, 0x8B, 0x04, 0xCA }); // mov rax, [r10 + rcx*8]
+                const br_done = self.asm_buf.code.items.len;
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0xEB, 0x00 }); // jmp short done
+                const oob_pos = self.asm_buf.code.items.len;
+                self.asm_buf.code.items[br_oob + 1] = @intCast(oob_pos - body_start);
+                try self.asm_buf.xorRegReg(.rax, .rax);
+                const done_pos = self.asm_buf.code.items.len;
+                self.asm_buf.code.items[br_done + 1] = @intCast(done_pos - (br_done + 2));
                 try self.storeRegToVal(plan, inst.id, .rax);
             },
             .set_packed_elem => {
+                if (inst.shape_id == 1) {
+                    // Counted-loop BCE (`0 <= rcx < arr.len` proven): 2-insn unchecked store, 0 branches, 0 calls!
+                    const ra = try self.loadValToReg(plan, inst.a, .r10);
+                    try self.asm_buf.movRegMem(.r10, ra, 0); // r10 = data
+                    const rb = try self.loadValToReg(plan, inst.b, .rcx);
+                    if (rb != .rcx) try self.asm_buf.movRegReg(.rcx, rb);
+                    const rc = try self.loadValToReg(plan, inst.c, .rax);
+                    if (rc != .rax) try self.asm_buf.movRegReg(.rax, rc);
+                    // mov [r10 + rcx*8], rax (49 89 04 CA)
+                    try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x49, 0x89, 0x04, 0xCA });
+                    return;
+                }
                 const a0 = self.argReg(0);
                 const a1 = self.argReg(1);
                 const a2 = self.argReg(2);

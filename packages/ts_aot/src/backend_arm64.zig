@@ -1982,12 +1982,26 @@ pub const Arm64SsaBackend = struct {
                 } else {
                     const ra = try self.loadValToReg(plan, inst.a, .x16);
                     if (inst.b != ir.NONE_VAL) {
-                        if (plan.locs[inst.b] == .inline_const and plan.locs[inst.b].inline_const >= 0 and plan.locs[inst.b].inline_const <= 4095) {
-                            try self.asm_buf.cmpRegImm(ra, @intCast(plan.locs[inst.b].inline_const));
-                        } else if (plan.locs[inst.b] == .inline_const and plan.locs[inst.b].inline_const < 0 and plan.locs[inst.b].inline_const >= -4095) {
-                            // cmn ra, #(-imm) == adds xzr, ra, #(-imm) (1 instruction for negative comparisons!)
-                            const mag: u32 = @intCast(-plan.locs[inst.b].inline_const);
-                            try self.emitRaw32(0xB100001F | (mag << 10) | (@as(u32, @intFromEnum(ra)) << 5));
+                        if (plan.locs[inst.b] == .inline_const) {
+                            const imm = plan.locs[inst.b].inline_const;
+                            if (imm >= 0 and imm <= 4095) {
+                                try self.asm_buf.cmpRegImm(ra, @intCast(imm));
+                            } else if (imm < 0 and imm >= -4095) {
+                                // cmn ra, #(-imm) == adds xzr, ra, #(-imm) (1 insn)
+                                const mag: u32 = @intCast(-imm);
+                                try self.emitRaw32(0xB100001F | (mag << 10) | (@as(u32, @intFromEnum(ra)) << 5));
+                            } else if (imm > 0 and (imm & 0xFFF) == 0 and (imm >> 12) <= 4095) {
+                                // cmp ra, #(imm >> 12), lsl #12 (1 insn for 4096..16773120 multiples!)
+                                const hi: u32 = @intCast(imm >> 12);
+                                try self.emitRaw32(0xF140001F | (hi << 10) | (@as(u32, @intFromEnum(ra)) << 5));
+                            } else if (imm < 0 and ((-imm) & 0xFFF) == 0 and ((-imm) >> 12) <= 4095) {
+                                // cmn ra, #((-imm) >> 12), lsl #12 (1 insn)
+                                const hi: u32 = @intCast((-imm) >> 12);
+                                try self.emitRaw32(0xB140001F | (hi << 10) | (@as(u32, @intFromEnum(ra)) << 5));
+                            } else {
+                                const rb = try self.loadValToReg(plan, inst.b, .x17);
+                                try self.asm_buf.cmpRegReg(ra, rb);
+                            }
                         } else {
                             const rb = try self.loadValToReg(plan, inst.b, .x17);
                             try self.asm_buf.cmpRegReg(ra, rb);
