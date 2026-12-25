@@ -4,6 +4,7 @@ const std = @import("std");
 const build_options = @import("build_options");
 const _tool_runtime_mod = @import("tool_runtime");
 const tool_runtime = if (@hasDecl(_tool_runtime_mod, "tool_runtime")) _tool_runtime_mod.tool_runtime else _tool_runtime_mod;
+const tool_dotenv = @import("tool_dotenv.zig");
 
 const RunCheckCliOverrides = struct {
     check: ?bool = null,
@@ -1047,6 +1048,9 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
     _ = iterator.next();
     var conditions: std.ArrayListUnmanaged([]const u8) = .empty;
     defer conditions.deinit(allocator);
+    var env_files: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer env_files.deinit(allocator);
+    var top_no_env_file = false;
     var check_cli: RunCheckCliOverrides = .{};
     var top_no_config = false;
     var top_config_path: ?[]const u8 = null;
@@ -1056,6 +1060,12 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             try conditions.append(allocator, iterator.next() orelse usage());
         } else if (std.mem.startsWith(u8, command, "--conditions=")) {
             try conditions.append(allocator, command["--conditions=".len..]);
+        } else if (std.mem.eql(u8, command, "--env-file")) {
+            try env_files.append(allocator, iterator.next() orelse usage());
+        } else if (std.mem.startsWith(u8, command, "--env-file=")) {
+            try env_files.append(allocator, command["--env-file=".len..]);
+        } else if (std.mem.eql(u8, command, "--no-env-file")) {
+            top_no_env_file = true;
         } else if (std.mem.eql(u8, command, "--no-config")) {
             top_no_config = true;
         } else if (std.mem.eql(u8, command, "-c") or std.mem.eql(u8, command, "--config")) {
@@ -1069,7 +1079,6 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
         } else if (std.mem.startsWith(u8, command, "--tsconfig-override=")) {
             g_tsconfig_override = command["--tsconfig-override=".len..];
         } else if (std.mem.eql(u8, command, "--smol") or
-            std.mem.eql(u8, command, "--no-env-file") or
             std.mem.eql(u8, command, "--no-warnings") or
             std.mem.eql(u8, command, "--expose-gc") or
             std.mem.eql(u8, command, "--no-deprecation") or
@@ -1094,11 +1103,17 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
         const flag = iterator.next();
         if (is_explicit_eval and flag != null and !std.mem.eql(u8, flag.?, "--print")) usage();
         const should_print = print_flag_cmd or (flag != null and std.mem.eql(u8, flag.?, "--print"));
+        const eval_cwd = try std.process.currentPathAlloc(g_io, allocator);
+        defer allocator.free(eval_cwd);
+        try tool_dotenv.loadAndApply(allocator, eval_cwd, .{
+            .env_files = env_files.items,
+            .no_env_file = top_no_env_file,
+            .no_config = top_no_config,
+            .config_path = top_config_path,
+        });
         const uses_module_eval = !should_print and hasEvalModuleSyntax(input);
         if (uses_module_eval) {
-            const cwd = try std.process.currentPathAlloc(g_io, allocator);
-            defer allocator.free(cwd);
-            const virtual_path = try std.fs.path.join(allocator, &.{ cwd, "[eval].ts" });
+            const virtual_path = try std.fs.path.join(allocator, &.{ eval_cwd, "[eval].ts" });
             defer allocator.free(virtual_path);
             const src_json = try std.json.Stringify.valueAlloc(allocator, input, .{});
             defer allocator.free(src_json);
@@ -1375,6 +1390,32 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
         }
 
         if (has_workspace_filter) {
+            // Package scripts must not inherit default .env* files; only
+            // explicit --env-file arguments apply. Collect any --env-file
+            // flags that appeared after `run` as well.
+            var wf_i: usize = 0;
+            while (wf_i < raw_run_args.items.len) : (wf_i += 1) {
+                const a = raw_run_args.items[wf_i];
+                if (std.mem.eql(u8, a, "--")) break;
+                if (std.mem.eql(u8, a, "--env-file")) {
+                    wf_i += 1;
+                    if (wf_i < raw_run_args.items.len) {
+                        try env_files.append(allocator, raw_run_args.items[wf_i]);
+                    }
+                } else if (std.mem.startsWith(u8, a, "--env-file=")) {
+                    try env_files.append(allocator, a["--env-file=".len..]);
+                }
+            }
+            if (env_files.items.len > 0) {
+                const wf_cwd = try std.process.currentPathAlloc(g_io, allocator);
+                defer allocator.free(wf_cwd);
+                try tool_dotenv.loadAndApply(allocator, wf_cwd, .{
+                    .env_files = env_files.items,
+                    .skip_default_files = true,
+                    .no_config = top_no_config,
+                    .config_path = top_config_path,
+                });
+            }
             var wf_argv: std.ArrayListUnmanaged([]const u8) = .empty;
             defer wf_argv.deinit(allocator);
             try wf_argv.append(allocator, "home");
@@ -1405,6 +1446,8 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
                 \\    if (a === '--if-present') { ifPresent = true; continue; }
                 \\    if (a === '--cwd' && i + 1 < args.length) { rootCwd = path.resolve(rootCwd, args[++i]); continue; }
                 \\    if (a.startsWith('--cwd=')) { rootCwd = path.resolve(rootCwd, a.slice(6)); continue; }
+                \\    if (a === '--env-file' && i + 1 < args.length) { i++; continue; }
+                \\    if (a.startsWith('--env-file=') || a === '--no-env-file') continue;
                 \\    if (a.startsWith('-')) continue;
                 \\    if (a === 'run' && i + 1 < args.length) continue;
                 \\    scriptName = a;
@@ -1505,6 +1548,7 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             return;
         }
 
+        var run_no_env_file = top_no_env_file;
         var arg_idx: usize = 0;
         var path = if (arg_idx < raw_run_args.items.len) blk: {
             const p = raw_run_args.items[arg_idx];
@@ -1528,6 +1572,23 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
                 if (arg_idx >= raw_run_args.items.len) usage();
                 path = raw_run_args.items[arg_idx];
                 arg_idx += 1;
+            } else if (std.mem.eql(u8, path, "--env-file")) {
+                if (arg_idx >= raw_run_args.items.len) usage();
+                try env_files.append(allocator, raw_run_args.items[arg_idx]);
+                arg_idx += 1;
+                if (arg_idx >= raw_run_args.items.len) usage();
+                path = raw_run_args.items[arg_idx];
+                arg_idx += 1;
+            } else if (std.mem.startsWith(u8, path, "--env-file=")) {
+                try env_files.append(allocator, path["--env-file=".len..]);
+                if (arg_idx >= raw_run_args.items.len) usage();
+                path = raw_run_args.items[arg_idx];
+                arg_idx += 1;
+            } else if (std.mem.eql(u8, path, "--no-env-file")) {
+                run_no_env_file = true;
+                if (arg_idx >= raw_run_args.items.len) usage();
+                path = raw_run_args.items[arg_idx];
+                arg_idx += 1;
             } else if (std.mem.eql(u8, path, "--")) {
                 if (arg_idx >= raw_run_args.items.len) usage();
                 path = raw_run_args.items[arg_idx];
@@ -1541,6 +1602,12 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
         // relatively. Entry guards compare argv[1] with the module filename.
         const entry_path = try std.fs.path.resolve(allocator, &.{ cwd, path });
         defer allocator.free(entry_path);
+        try tool_dotenv.loadAndApply(allocator, cwd, .{
+            .env_files = env_files.items,
+            .no_env_file = run_no_env_file,
+            .no_config = top_no_config,
+            .config_path = top_config_path,
+        });
         try maybeTypeCheckEntry(allocator, entry_path, check_cli, &init.minimal.environ, init.environ_map);
         var argv: std.ArrayListUnmanaged([]const u8) = .empty;
         defer argv.deinit(allocator);
@@ -1568,6 +1635,7 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
         var pass_with_no_tests = false;
         var no_config = top_no_config;
         var config_path: ?[]const u8 = top_config_path;
+        var test_no_env_file = top_no_env_file;
         var timeout_ms: u64 = 0;
         var rerun_each: u32 = 1;
         var name_pattern: ?[]const u8 = null;
@@ -1584,6 +1652,12 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
                 run_todo = true;
             } else if (std.mem.eql(u8, arg, "--pass-with-no-tests")) {
                 pass_with_no_tests = true;
+            } else if (std.mem.eql(u8, arg, "--env-file")) {
+                if (iterator.next()) |v| try env_files.append(allocator, v);
+            } else if (std.mem.startsWith(u8, arg, "--env-file=")) {
+                try env_files.append(allocator, arg["--env-file=".len..]);
+            } else if (std.mem.eql(u8, arg, "--no-env-file")) {
+                test_no_env_file = true;
             } else if (std.mem.eql(u8, arg, "--no-config")) {
                 no_config = true;
             } else if (std.mem.eql(u8, arg, "-c") or std.mem.eql(u8, arg, "--config")) {
@@ -1874,6 +1948,15 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
         ;
         try opts_buf.appendSlice(allocator, test_driver_body);
 
+        try tool_dotenv.loadAndApply(allocator, cwd, .{
+            .env_files = env_files.items,
+            .no_env_file = test_no_env_file,
+            .no_config = no_config,
+            .config_path = config_path,
+            .forced_suffix = .@"test",
+            .default_node_env_test = true,
+        });
+
         const tz_env = std.c.getenv("TZ");
         g_test_default_utc = tz_env == null or std.mem.span(tz_env.?).len == 0;
         defer g_test_default_utc = false;
@@ -1898,6 +1981,12 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
         defer allocator.free(cwd);
         const entry_path = try std.fs.path.resolve(allocator, &.{ cwd, command });
         defer allocator.free(entry_path);
+        try tool_dotenv.loadAndApply(allocator, cwd, .{
+            .env_files = env_files.items,
+            .no_env_file = top_no_env_file,
+            .no_config = top_no_config,
+            .config_path = top_config_path,
+        });
         try maybeTypeCheckEntry(allocator, entry_path, check_cli, &init.minimal.environ, init.environ_map);
         var argv: std.ArrayListUnmanaged([]const u8) = .empty;
         defer argv.deinit(allocator);
