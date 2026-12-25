@@ -1770,9 +1770,23 @@ const FnBuilder = struct {
             },
             .assignment => {
                 const ap = hir_mod.assignmentOf(self.hir, id);
+                // Detect synthesized postfix `x++` / `x--` (ts_parser desugars `x++` into `x += 1` with `ap.value` span = "++"/"--" AFTER `ap.target`).
+                const is_postfix_update: bool = blk: {
+                    if (ap.op != .add and ap.op != .sub) break :blk false;
+                    if (self.hir.kindOf(ap.value) != .literal_number) break :blk false;
+                    const vsp = self.hir.spanOf(ap.value);
+                    const tsp = self.hir.spanOf(ap.target);
+                    if (vsp.end <= self.mod.source.len and vsp.end >= vsp.start and vsp.end - vsp.start == 2 and vsp.start >= tsp.end) {
+                        const tok = self.mod.source[vsp.start..vsp.end];
+                        break :blk std.mem.eql(u8, tok, "++") or std.mem.eql(u8, tok, "--");
+                    }
+                    break :blk false;
+                };
+                var prev_val: ?ir.ValueId = null;
                 const raw_rhs = try self.lowerExpr(ap.value);
                 const rhs: ir.ValueId = if (ap.op) |compound_op| blk: {
                     var cur = try self.lowerExpr(ap.target);
+                    if (is_postfix_update) prev_val = cur;
                     var r = raw_rhs;
                     if (compound_op == .add and (self.f.insts.items[cur].ty == .js_string_t or self.f.insts.items[r].ty == .js_string_t)) {
                         break :blk try self.f.emit(self.cur_block, .{ .id = 0, .op = .str_concat, .ty = .js_string_t, .a = cur, .b = r });
@@ -1832,6 +1846,7 @@ const FnBuilder = struct {
                         .b = r,
                     });
                 } else raw_rhs;
+                const expr_res = prev_val orelse rhs;
 
                 if (self.hir.kindOf(ap.target) == .identifier) {
                     if (identText(self.hir, self.sint, ap.target)) |vname| {
@@ -1845,7 +1860,7 @@ const FnBuilder = struct {
                             try self.env.put(vname, rhs);
                         }
                     }
-                    return rhs;
+                    return expr_res;
                 }
                 if (self.hir.kindOf(ap.target) == .element_access) {
                     const ep = hir_mod.elementOf(self.hir, ap.target);
@@ -1859,7 +1874,7 @@ const FnBuilder = struct {
                         .b = idx,
                         .c = rhs,
                     });
-                    return rhs;
+                    return expr_res;
                 }
                 if (self.hir.kindOf(ap.target) == .member_access) {
                     const mp = hir_mod.memberOf(self.hir, ap.target);
@@ -1877,7 +1892,7 @@ const FnBuilder = struct {
                                     .shape_id = sid,
                                     .slot_index = slot,
                                 });
-                                return rhs;
+                                return expr_res;
                             }
                         }
                     }
@@ -1891,7 +1906,7 @@ const FnBuilder = struct {
                         .imm_i64 = str_id,
                     });
                 }
-                return rhs;
+                return expr_res;
             },
             .call_expr => {
                 const cp = hir_mod.callOf(self.hir, id);
