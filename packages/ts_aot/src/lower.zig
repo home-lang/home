@@ -2559,6 +2559,8 @@ const FnBuilder = struct {
                                 store_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = store_v });
                             }
                             _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = slot, .b = store_v });
+                        } else if (!self.env.contains(vname) and self.ctx.module_globals.contains(vname)) {
+                            try self.emitGlobalStore(self.ctx.module_globals.get(vname).?, rhs);
                         } else {
                             try self.env.put(vname, rhs);
                         }
