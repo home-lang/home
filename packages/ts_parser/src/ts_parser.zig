@@ -4365,7 +4365,11 @@ pub const Parser = struct {
             // Detect for-in / for-of immediately.
             if (self.peek().kind == .kw_in or self.peek().kind == .kw_of) {
                 const kind_tok = self.advance(); // in/of
-                if (!is_using_decl and (binding_start.kind == .kw_in or binding_start.kind == .kw_of)) {
+                // `of` names a variable unless the header is exactly
+                // `for (var of X)`; `in` is reserved and never names one.
+                const names_no_variable = binding_start.kind == .kw_in or
+                    (binding_start.kind == .kw_of and self.peek().kind == .close_paren);
+                if (!is_using_decl and names_no_variable) {
                     const empty_pos = if (binding_start.span.start > 0) binding_start.span.start - 1 else binding_start.span.start;
                     try self.reportCodeAt(empty_pos, binding_start.line, 1123, "Variable declaration list cannot be empty.");
                     if (self.peek().kind == .close_paren) {
@@ -38801,4 +38805,18 @@ test "parser: allow_top_level_await parses parenthesised await without import or
         _ = try s.parser.parseSourceFile();
         try T.expectEqual(@as(usize, 0), s.parser.diagnostics.items.len);
     }
+}
+
+test "parser: a for header may declare a variable named of" {
+    for ([_][]const u8{ "for (var of of of) {}", "for (var of in of) {}", "for (var of;;) break;" }) |source| {
+        var s = try newTestSetup(source);
+        defer destroyTestSetup(s);
+        _ = try s.parser.parseSourceFile();
+        try T.expectEqual(@as(usize, 0), s.parser.diagnostics.items.len);
+    }
+    var empty = try newTestSetup("for (var of of) {}");
+    defer destroyTestSetup(empty);
+    _ = try empty.parser.parseSourceFile();
+    try T.expect(empty.parser.diagnostics.items.len > 0);
+    try T.expectEqual(@as(u32, 1123), empty.parser.diagnostics.items[0].code);
 }
