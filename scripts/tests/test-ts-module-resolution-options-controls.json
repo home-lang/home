@@ -1,0 +1,487 @@
+{
+  "matrix": {
+    "suffixes/priority-and-fallback#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [
+        "dist/bar.native.js",
+        "dist/baz.js",
+        "dist/foo.ios.js",
+        "dist/index.js"
+      ],
+      "native_emitted": [
+        "dist/bar.native.js",
+        "dist/baz.js",
+        "dist/foo.ios.js",
+        "dist/index.js"
+      ],
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_trace_hits": null,
+      "native_trace_hits": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"platform\":\"ios\",\"kind\":\"native-bar\",\"shared\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"platform\":\"ios\",\"kind\":\"native-bar\",\"shared\":42}",
+        "stderr": ""
+      }
+    },
+    "suffixes/no-empty-fallback-ts2307#0": {
+      "classic_exit": 2,
+      "native_exit": 1,
+      "classic_diags": [
+        "src/index.ts(2,24): error TS2307: Cannot find module './baz' or its corresponding type declarations."
+      ],
+      "native_diags": [
+        "src/index.ts(2,24): error TS2307: Cannot find module './baz' or its corresponding type declarations."
+      ],
+      "classic_emitted": [],
+      "native_emitted": [],
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_trace_hits": null,
+      "native_trace_hits": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "suffixes/ext-before-suffix-precedence#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [
+        "src/foo.ios.d.ts"
+      ],
+      "native_emitted": [
+        "src/foo.ios.d.ts"
+      ],
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_trace_hits": null,
+      "native_trace_hits": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "suffixes/cli-override-and-showconfig#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [],
+      "native_emitted": [],
+      "classic_show_config_subset": {
+        "moduleSuffixes": [
+          ".ios",
+          ".native",
+          ""
+        ]
+      },
+      "native_show_config_subset": {
+        "moduleSuffixes": [
+          ".ios",
+          ".native"
+        ]
+      },
+      "classic_trace_hits": null,
+      "native_trace_hits": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "suffixes/cli-override-and-showconfig#1": {
+      "classic_exit": 0,
+      "native_exit": 1,
+      "classic_diags": [],
+      "native_diags": [
+        "src/index.ts(2,24): error TS2307: Cannot find module './baz' or its corresponding type declarations."
+      ],
+      "classic_emitted": [],
+      "native_emitted": [],
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_trace_hits": null,
+      "native_trace_hits": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "conditions/exports-and-imports#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [
+        "dist/env-custom.js",
+        "dist/index.js"
+      ],
+      "native_emitted": [
+        "dist/env-custom.js",
+        "dist/index.js"
+      ],
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_trace_hits": null,
+      "native_trace_hits": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"env\":\"custom-env\"}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"env\":\"custom-env\"}",
+        "stderr": ""
+      }
+    },
+    "conditions/cli-override-and-trace#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [],
+      "native_emitted": [],
+      "classic_show_config_subset": {
+        "customConditions": [
+          "my-custom"
+        ]
+      },
+      "native_show_config_subset": {
+        "customConditions": [
+          "my-custom"
+        ]
+      },
+      "classic_trace_hits": null,
+      "native_trace_hits": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "conditions/cli-override-and-trace#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [],
+      "native_emitted": [],
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_trace_hits": {
+        "'my-custom'": true
+      },
+      "native_trace_hits": {
+        "'my-custom'": true
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "conditions/package-json-key-order#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [],
+      "native_emitted": [],
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_trace_hits": null,
+      "native_trace_hits": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "exports/disable-exports-false#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [],
+      "native_emitted": [],
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_trace_hits": null,
+      "native_trace_hits": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "exports/cli-disable-exports#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [],
+      "native_emitted": [],
+      "classic_show_config_subset": {
+        "resolvePackageJsonExports": false
+      },
+      "native_show_config_subset": {
+        "resolvePackageJsonExports": false
+      },
+      "classic_trace_hits": null,
+      "native_trace_hits": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "exports/cli-disable-exports#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [],
+      "native_emitted": [],
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_trace_hits": null,
+      "native_trace_hits": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "imports/disable-imports-false#0": {
+      "classic_exit": 2,
+      "native_exit": 1,
+      "classic_diags": [
+        "src/index.ts(2,21): error TS2307: Cannot find module '#env' or its corresponding type declarations."
+      ],
+      "native_diags": [
+        "src/index.ts(2,21): error TS2307: Cannot find module '#env' or its corresponding type declarations."
+      ],
+      "classic_emitted": [],
+      "native_emitted": [],
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_trace_hits": null,
+      "native_trace_hits": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "imports/cli-disable-imports#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [],
+      "native_emitted": [],
+      "classic_show_config_subset": {
+        "resolvePackageJsonImports": false
+      },
+      "native_show_config_subset": {
+        "resolvePackageJsonImports": false
+      },
+      "classic_trace_hits": null,
+      "native_trace_hits": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "imports/cli-disable-imports#1": {
+      "classic_exit": 2,
+      "native_exit": 1,
+      "classic_diags": [
+        "src/index.ts(1,21): error TS2307: Cannot find module '#env' or its corresponding type declarations."
+      ],
+      "native_diags": [
+        "src/index.ts(1,21): error TS2307: Cannot find module '#env' or its corresponding type declarations."
+      ],
+      "classic_emitted": [],
+      "native_emitted": [],
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_trace_hits": null,
+      "native_trace_hits": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "incremental/suffixes-change-invalidates#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [
+        "dist/foo.ios.js",
+        "dist/index.js",
+        "tsconfig.tsbuildinfo"
+      ],
+      "native_emitted": [
+        "dist/foo.ios.js",
+        "dist/index.js",
+        "tsconfig.tsbuildinfo"
+      ],
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_trace_hits": null,
+      "native_trace_hits": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "incremental/suffixes-change-invalidates#1": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/index.ts(2,14): error TS2322: Type '\"android\"' is not assignable to type '\"ios\"'."
+      ],
+      "native_diags": [
+        "src/index.ts(2,14): error TS2322: Type '\"android\"' is not assignable to type '\"ios\"'."
+      ],
+      "classic_emitted": [
+        "dist/foo.android.js",
+        "dist/foo.ios.js",
+        "dist/index.js",
+        "tsconfig.tsbuildinfo"
+      ],
+      "native_emitted": [
+        "dist/foo.android.js",
+        "dist/foo.ios.js",
+        "dist/index.js",
+        "tsconfig.tsbuildinfo"
+      ],
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_trace_hits": null,
+      "native_trace_hits": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "build/solution-suffixes-and-conditions#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "app/tsconfig.tsbuildinfo",
+        "lib/dist/index.d.ts",
+        "lib/dist/index.js",
+        "lib/dist/plat.d.ts",
+        "lib/dist/plat.ios.d.ts",
+        "lib/dist/plat.ios.js",
+        "lib/dist/plat.js",
+        "lib/tsconfig.tsbuildinfo"
+      ],
+      "native_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "app/tsconfig.tsbuildinfo",
+        "lib/dist/index.d.ts",
+        "lib/dist/index.js",
+        "lib/dist/plat.d.ts",
+        "lib/dist/plat.ios.d.ts",
+        "lib/dist/plat.ios.js",
+        "lib/dist/plat.js",
+        "lib/tsconfig.tsbuildinfo"
+      ],
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_trace_hits": null,
+      "native_trace_hits": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "build/solution-suffixes-and-conditions#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "app/tsconfig.tsbuildinfo",
+        "lib/dist/index.d.ts",
+        "lib/dist/index.js",
+        "lib/dist/plat.d.ts",
+        "lib/dist/plat.ios.d.ts",
+        "lib/dist/plat.ios.js",
+        "lib/dist/plat.js",
+        "lib/tsconfig.tsbuildinfo"
+      ],
+      "native_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "app/tsconfig.tsbuildinfo",
+        "lib/dist/index.d.ts",
+        "lib/dist/index.js",
+        "lib/dist/plat.d.ts",
+        "lib/dist/plat.ios.d.ts",
+        "lib/dist/plat.ios.js",
+        "lib/dist/plat.js",
+        "lib/tsconfig.tsbuildinfo"
+      ],
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_trace_hits": null,
+      "native_trace_hits": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    }
+  },
+  "watch": {
+    "watch/tsconfig-switch-module-suffixes#initial_ios": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": []
+    },
+    "watch/tsconfig-switch-module-suffixes#switch_android_error": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "src/index.ts(2,14): error TS2322: Type '\"android\"' is not assignable to type '\"ios\"'."
+      ],
+      "native_diags": [
+        "src/index.ts(2,14): error TS2322: Type '\"android\"' is not assignable to type '\"ios\"'."
+      ]
+    },
+    "watch/tsconfig-switch-module-suffixes#recover_android_type": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": []
+    },
+    "watch/tsconfig-toggle-custom-conditions#initial_custom": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": []
+    },
+    "watch/tsconfig-toggle-custom-conditions#remove_custom_error": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "src/index.ts(3,14): error TS2322: Type '\"import-pkg\"' is not assignable to type '\"custom-pkg\"'.",
+        "src/index.ts(4,14): error TS2322: Type '\"default-env\"' is not assignable to type '\"custom-env\"'."
+      ],
+      "native_diags": [
+        "src/index.ts(3,14): error TS2322: Type '\"import-pkg\"' is not assignable to type '\"custom-pkg\"'.",
+        "src/index.ts(4,14): error TS2322: Type '\"default-env\"' is not assignable to type '\"custom-env\"'."
+      ]
+    },
+    "watch/tsconfig-toggle-custom-conditions#restore_custom_clean": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": []
+    },
+    "watch/tsconfig-toggle-package-json-imports#initial_enabled": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": []
+    },
+    "watch/tsconfig-toggle-package-json-imports#disable_imports_ts2307": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "src/index.ts(1,21): error TS2307: Cannot find module '#env' or its corresponding type declarations."
+      ],
+      "native_diags": [
+        "src/index.ts(1,21): error TS2307: Cannot find module '#env' or its corresponding type declarations."
+      ]
+    },
+    "watch/tsconfig-toggle-package-json-imports#reenable_imports_clean": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": []
+    }
+  }
+}

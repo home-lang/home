@@ -1,0 +1,388 @@
+{
+  "matrix": {
+    "arbitrary/default-ts6263#0": {
+      "classic_exit": 2,
+      "native_exit": 1,
+      "classic_diags": [
+        "src/index.ts(1,20): error TS6263: Module './app.css' was resolved to '<ROOT>/src/app.d.css.ts', but '--allowArbitraryExtensions' is not set."
+      ],
+      "native_diags": [
+        "src/index.ts(1,20): error TS6263: Module './app.css' was resolved to '<ROOT>/src/app.d.css.ts', but '--allowArbitraryExtensions' is not set."
+      ],
+      "classic_emitted": [],
+      "native_emitted": [],
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_list_files_hit": null,
+      "native_list_files_hit": null
+    },
+    "arbitrary/tsconfig-enabled-and-emit#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [
+        "dist/index.d.ts",
+        "dist/index.js"
+      ],
+      "native_emitted": [
+        "dist/index.d.ts",
+        "dist/index.js"
+      ],
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_list_files_hit": null,
+      "native_list_files_hit": null
+    },
+    "arbitrary/cli-override-and-showconfig#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [],
+      "native_emitted": [],
+      "classic_show_config_subset": {
+        "allowArbitraryExtensions": true
+      },
+      "native_show_config_subset": {
+        "allowArbitraryExtensions": true
+      },
+      "classic_list_files_hit": null,
+      "native_list_files_hit": null
+    },
+    "arbitrary/cli-override-and-showconfig#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [],
+      "native_emitted": [],
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_list_files_hit": null,
+      "native_list_files_hit": null
+    },
+    "side-effect/tsconfig-false-silences#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [
+        "dist/index.js"
+      ],
+      "native_emitted": [
+        "dist/index.js"
+      ],
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_list_files_hit": null,
+      "native_list_files_hit": null
+    },
+    "side-effect/tsconfig-true-reports#0": {
+      "classic_exit": 2,
+      "native_exit": 1,
+      "classic_diags": [
+        "src/index.ts(1,8): error TS2307: Cannot find module './missing.css' or its corresponding type declarations.",
+        "src/index.ts(2,8): error TS2307: Cannot find module 'missing-pkg' or its corresponding type declarations."
+      ],
+      "native_diags": [
+        "src/index.ts(1,8): error TS2882: Cannot find module or type declarations for side-effect import of './missing.css'.",
+        "src/index.ts(2,8): error TS2882: Cannot find module or type declarations for side-effect import of 'missing-pkg'."
+      ],
+      "classic_emitted": [],
+      "native_emitted": [],
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_list_files_hit": null,
+      "native_list_files_hit": null
+    },
+    "side-effect/cli-false-overrides-and-showconfig#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [],
+      "native_emitted": [],
+      "classic_show_config_subset": {
+        "noUncheckedSideEffectImports": false
+      },
+      "native_show_config_subset": {
+        "noUncheckedSideEffectImports": false
+      },
+      "classic_list_files_hit": null,
+      "native_list_files_hit": null
+    },
+    "side-effect/cli-false-overrides-and-showconfig#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [],
+      "native_emitted": [],
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_list_files_hit": null,
+      "native_list_files_hit": null
+    },
+    "symlinks/default-follows-realpath#0": {
+      "classic_exit": 2,
+      "native_exit": 1,
+      "classic_diags": [
+        "src/index.ts(2,14): error TS2322: Type '\"external-real\"' is not assignable to type '\"app-logical\"'."
+      ],
+      "native_diags": [
+        "src/index.ts(2,14): error TS2322: Type '\"external-real\"' is not assignable to type '\"app-logical\"'."
+      ],
+      "classic_emitted": [],
+      "native_emitted": [],
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_list_files_hit": null,
+      "native_list_files_hit": null
+    },
+    "symlinks/tsconfig-preserve-true#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [],
+      "native_emitted": [],
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_list_files_hit": null,
+      "native_list_files_hit": null
+    },
+    "symlinks/cli-preserve-and-showconfig#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [],
+      "native_emitted": [],
+      "classic_show_config_subset": {
+        "preserveSymlinks": true
+      },
+      "native_show_config_subset": {
+        "preserveSymlinks": true
+      },
+      "classic_list_files_hit": null,
+      "native_list_files_hit": null
+    },
+    "symlinks/cli-preserve-and-showconfig#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [],
+      "native_emitted": [],
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_list_files_hit": null,
+      "native_list_files_hit": null
+    },
+    "symlinks/list-files-real-vs-preserved#0": {
+      "classic_exit": 2,
+      "native_exit": 1,
+      "classic_diags": [
+        "src/index.ts(2,14): error TS2322: Type '\"external-real\"' is not assignable to type '\"app-logical\"'."
+      ],
+      "native_diags": [
+        "src/index.ts(2,14): error TS2322: Type '\"external-real\"' is not assignable to type '\"app-logical\"'."
+      ],
+      "classic_emitted": [],
+      "native_emitted": [],
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_list_files_hit": true,
+      "native_list_files_hit": true
+    },
+    "symlinks/list-files-real-vs-preserved#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [],
+      "native_emitted": [],
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_list_files_hit": true,
+      "native_list_files_hit": true
+    },
+    "incremental/side-effect-toggle-invalidates#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [
+        "dist/index.js",
+        "tsconfig.tsbuildinfo"
+      ],
+      "native_emitted": [
+        "dist/index.js",
+        "tsconfig.tsbuildinfo"
+      ],
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_list_files_hit": null,
+      "native_list_files_hit": null
+    },
+    "incremental/side-effect-toggle-invalidates#1": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/index.ts(1,8): error TS2307: Cannot find module './missing.css' or its corresponding type declarations.",
+        "src/index.ts(2,8): error TS2307: Cannot find module 'missing-pkg' or its corresponding type declarations."
+      ],
+      "native_diags": [
+        "src/index.ts(1,8): error TS2882: Cannot find module or type declarations for side-effect import of './missing.css'.",
+        "src/index.ts(2,8): error TS2882: Cannot find module or type declarations for side-effect import of 'missing-pkg'."
+      ],
+      "classic_emitted": [
+        "dist/index.js",
+        "tsconfig.tsbuildinfo"
+      ],
+      "native_emitted": [
+        "dist/index.js",
+        "tsconfig.tsbuildinfo"
+      ],
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_list_files_hit": null,
+      "native_list_files_hit": null
+    },
+    "build/solution-composite-flags#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "app/tsconfig.tsbuildinfo",
+        "lib/dist/index.d.ts",
+        "lib/dist/index.js",
+        "lib/tsconfig.tsbuildinfo"
+      ],
+      "native_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "app/tsconfig.tsbuildinfo",
+        "lib/dist/index.d.ts",
+        "lib/dist/index.js",
+        "lib/tsconfig.tsbuildinfo"
+      ],
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_list_files_hit": null,
+      "native_list_files_hit": null
+    },
+    "build/solution-composite-flags#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "app/tsconfig.tsbuildinfo",
+        "lib/dist/index.d.ts",
+        "lib/dist/index.js",
+        "lib/tsconfig.tsbuildinfo"
+      ],
+      "native_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "app/tsconfig.tsbuildinfo",
+        "lib/dist/index.d.ts",
+        "lib/dist/index.js",
+        "lib/tsconfig.tsbuildinfo"
+      ],
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_list_files_hit": null,
+      "native_list_files_hit": null
+    }
+  },
+  "watch": {
+    "watch/arbitrary-ext-edit-and-recover#initial_clean": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": []
+    },
+    "watch/arbitrary-ext-edit-and-recover#break_css_dts_type": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "src/index.ts(2,14): error TS2322: Type 'number' is not assignable to type 'string'."
+      ],
+      "native_diags": [
+        "src/index.ts(2,14): error TS2322: Type 'number' is not assignable to type 'string'."
+      ]
+    },
+    "watch/arbitrary-ext-edit-and-recover#recover_css_dts_type": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": []
+    },
+    "watch/toggle-no-unchecked-side-effect#initial_error": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "src/index.ts(1,8): error TS2307: Cannot find module './missing.css' or its corresponding type declarations.",
+        "src/index.ts(2,8): error TS2307: Cannot find module 'missing-pkg' or its corresponding type declarations."
+      ],
+      "native_diags": [
+        "src/index.ts(1,8): error TS2882: Cannot find module or type declarations for side-effect import of './missing.css'.",
+        "src/index.ts(2,8): error TS2882: Cannot find module or type declarations for side-effect import of 'missing-pkg'."
+      ]
+    },
+    "watch/toggle-no-unchecked-side-effect#disable_clean": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": []
+    },
+    "watch/toggle-no-unchecked-side-effect#reenable_error": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "src/index.ts(1,8): error TS2307: Cannot find module './missing.css' or its corresponding type declarations.",
+        "src/index.ts(2,8): error TS2307: Cannot find module 'missing-pkg' or its corresponding type declarations."
+      ],
+      "native_diags": [
+        "src/index.ts(1,8): error TS2882: Cannot find module or type declarations for side-effect import of './missing.css'.",
+        "src/index.ts(2,8): error TS2882: Cannot find module or type declarations for side-effect import of 'missing-pkg'."
+      ]
+    },
+    "watch/toggle-preserve-symlinks#initial_real_error": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "src/index.ts(2,14): error TS2322: Type '\"external-real\"' is not assignable to type '\"app-logical\"'."
+      ],
+      "native_diags": [
+        "src/index.ts(2,14): error TS2322: Type '\"external-real\"' is not assignable to type '\"app-logical\"'."
+      ]
+    },
+    "watch/toggle-preserve-symlinks#enable_preserve_clean": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "src/index.ts(2,14): error TS2322: Type '\"external-real\"' is not assignable to type '\"app-logical\"'."
+      ],
+      "native_diags": []
+    },
+    "watch/toggle-preserve-symlinks#disable_preserve_error": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "src/index.ts(2,14): error TS2322: Type '\"external-real\"' is not assignable to type '\"app-logical\"'."
+      ],
+      "native_diags": [
+        "src/index.ts(2,14): error TS2322: Type '\"external-real\"' is not assignable to type '\"app-logical\"'."
+      ]
+    }
+  }
+}
