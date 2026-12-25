@@ -733,9 +733,24 @@ fn foldAndSimplify(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptS
                 stats.branches_folded += 1;
                 continue;
             }
+            // Eliminate redundant `!cond` (`cmp_eq(bool, 0)` / `cmp_ne(bool, 0)`) feeding `br_if`!
+            if ((c.op == .cmp_eq or c.op == .cmp_ne) and c.a != ir.NONE_VAL and c.b != ir.NONE_VAL and
+                f.insts.items[c.a].ty == .bool_t and
+                (f.insts.items[c.b].op == .const_i64 or f.insts.items[c.b].op == .const_bool) and
+                f.insts.items[c.b].imm_i64 == 0)
+            {
+                inst.a = c.a;
+                if (c.op == .cmp_eq) {
+                    const tmp_bb = inst.target_block;
+                    inst.target_block = inst.else_block;
+                    inst.else_block = tmp_bb;
+                }
+                stats.algebraic_simplified += 1;
+                continue;
+            }
         }
 
-        // Branchless `select` simplification (including min/max & bool-identity recognition!).
+        // Branchless `select` simplification (including min/max, negated-bool swap & bool-identity recognition!).
         if (inst.op == .select and inst.a != ir.NONE_VAL and inst.b != ir.NONE_VAL and inst.c != ir.NONE_VAL) {
             if (inst.b == inst.c) {
                 try recordRemap(allocator, &remap, n, inst.id, inst.b);
@@ -750,10 +765,18 @@ fn foldAndSimplify(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptS
                 stats.constants_folded += 1;
                 continue;
             }
-            // `cond ? x : x` -> `x`!
-            if (inst.b == inst.c) {
-                try recordRemap(allocator, &remap, n, inst.id, inst.b);
-                inst.dead = true;
+            // `!bool ? a : b` (`select(cmp_eq(b, 0), a, b)`) -> `select(b, b_arm, a_arm)`!
+            if ((cond.op == .cmp_eq or cond.op == .cmp_ne) and cond.a != ir.NONE_VAL and cond.b != ir.NONE_VAL and
+                f.insts.items[cond.a].ty == .bool_t and
+                (f.insts.items[cond.b].op == .const_i64 or f.insts.items[cond.b].op == .const_bool) and
+                f.insts.items[cond.b].imm_i64 == 0)
+            {
+                inst.a = cond.a;
+                if (cond.op == .cmp_eq) {
+                    const tmp_v = inst.b;
+                    inst.b = inst.c;
+                    inst.c = tmp_v;
+                }
                 stats.algebraic_simplified += 1;
                 continue;
             }
@@ -1109,12 +1132,26 @@ fn foldAndSimplify(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptS
             stats.constants_folded += 1;
             continue;
         }
-        // 1d. Negation-canceling arithmetic (`x + (-y) -> x - y`, `x - (-y) -> x + y`).
+        // 1d. Negation-canceling arithmetic (`x + (-y) -> x - y`, `x - (-y) -> x + y`)
+        // and De Morgan negated integer comparison (`!(a < b) -> a >= b`, `!(a == b) -> a != b`).
         if ((inst.op == .add_i64 or inst.op == .sub_i64) and rhs.op == .neg_i64 and rhs.a != ir.NONE_VAL) {
             inst.op = if (inst.op == .add_i64) .sub_i64 else .add_i64;
             inst.b = rhs.a;
             stats.algebraic_simplified += 1;
             continue;
+        }
+        if (inst.op == .cmp_eq and (rhs.op == .const_i64 or rhs.op == .const_bool) and rhs.imm_i64 == 0) {
+            if (invertCmpOpcode(lhs.op)) |inv_op| {
+                if (lhs.a != ir.NONE_VAL and lhs.b != ir.NONE_VAL and
+                    f.insts.items[lhs.a].ty != .f64_t and f.insts.items[lhs.b].ty != .f64_t)
+                {
+                    inst.op = inv_op;
+                    inst.a = lhs.a;
+                    inst.b = lhs.b;
+                    stats.algebraic_simplified += 1;
+                    continue;
+                }
+            }
         }
 
         // 2. Algebraic identities (single constant or self-identity)
@@ -1970,13 +2007,18 @@ fn hoistLoopInvariants(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *
         if (ext_preds != 1) continue;
         const pre_bid = preheader_opt.?;
 
-        // Check if body mutates arrays, fields, or performs calls.
+        // Check if body mutates arrays, fields, local slots, or performs calls.
         var has_calls = false;
         var has_field_stores = false;
+        const stored_in_body = try allocator.alloc(bool, n_insts);
+        defer allocator.free(stored_in_body);
+        @memset(stored_in_body, false);
         for (body_blk.insts.items) |iid| {
             const ins = f.insts.items[iid];
             if (ins.dead) continue;
-            if (ins.op == .call_static or ins.op == .call_closure or ins.op == .call_rt or
+            if (ins.op == .store_local and ins.a != ir.NONE_VAL and ins.a < n_insts) {
+                stored_in_body[ins.a] = true;
+            } else if (ins.op == .call_static or ins.op == .call_closure or ins.op == .call_rt or
                 ins.op == .array_push or ins.op == .packed_array_push or ins.op == .packed_array_pop)
             {
                 has_calls = true;
@@ -1986,7 +2028,7 @@ fn hoistLoopInvariants(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *
             }
         }
 
-        // Hoist pure instructions + immutable `str_len` + invariant `array_len`/`load_field` into `pre_bid`!
+        // Hoist pure instructions + immutable `str_len` + invariant `array_len`/`load_field`/`load_local` into `pre_bid`!
         var hoisted: std.ArrayListUnmanaged(ir.InstId) = .empty;
         defer hoisted.deinit(allocator);
         var kept: std.ArrayListUnmanaged(ir.InstId) = .empty;
@@ -1994,8 +2036,10 @@ fn hoistLoopInvariants(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *
 
         for (body_blk.insts.items) |iid| {
             const ins = f.insts.items[iid];
+            const is_inv_local = (ins.op == .load_local and ins.a != ir.NONE_VAL and ins.a < n_insts and
+                def_block[ins.a] != body_bid and !stored_in_body[ins.a]);
             const can_hoist = !ins.dead and (isCsePure(ins.op) or ins.op == .const_f64 or ins.op == .str_len or
-                (!has_calls and ins.op == .array_len) or (!has_field_stores and ins.op == .load_field));
+                is_inv_local or (!has_calls and ins.op == .array_len) or (!has_field_stores and ins.op == .load_field));
             if (can_hoist) {
                 const a_ok = (ins.a == ir.NONE_VAL or def_block[ins.a] != body_bid);
                 const b_ok = (ins.b == ir.NONE_VAL or def_block[ins.b] != body_bid);
@@ -3036,6 +3080,28 @@ fn foldConstStrings(allocator: std.mem.Allocator, mod: *ir.ModuleIr, stats: *Opt
                         stats.constants_folded += 1;
                     }
                 },
+                .str_to_f64 => {
+                    if (inst.a == ir.NONE_VAL) continue;
+                    const la = f.insts.items[inst.a];
+                    if (la.op == .const_str and la.imm_i64 >= 0 and @as(usize, @intCast(la.imm_i64)) < mod.strings.items.len) {
+                        const raw = std.mem.trim(u8, mod.strings.items[@intCast(la.imm_i64)], " \t\n\r\x0B\x0C");
+                        const parsed: ?f64 = if (raw.len == 0)
+                            0.0
+                        else if (std.mem.eql(u8, raw, "Infinity") or std.mem.eql(u8, raw, "+Infinity"))
+                            std.math.inf(f64)
+                        else if (std.mem.eql(u8, raw, "-Infinity"))
+                            -std.math.inf(f64)
+                        else
+                            std.fmt.parseFloat(f64, raw) catch null;
+                        if (parsed) |fv| {
+                            inst.op = .const_f64;
+                            inst.ty = .f64_t;
+                            inst.a = ir.NONE_VAL;
+                            inst.imm_f64 = fv;
+                            stats.constants_folded += 1;
+                        }
+                    }
+                },
                 else => {},
             }
         }
@@ -3366,4 +3432,94 @@ test "SSA optimizer folds constant strings, Math.fround/cbrt, select constants, 
     const out_f = &mod.functions.items[0];
     const ret_i = out_f.insts.items[out_f.blocks.items[0].insts.items[out_f.blocks.items[0].insts.items.len - 1]];
     try testing.expectEqual(@as(i64, 6), out_f.insts.items[ret_i.a].imm_i64);
+}
+
+test "SSA optimizer simplifies negated comparisons/selects, folds str_to_f64, and hoists invariant load_local" {
+    const testing = std.testing;
+    var mod = ir.ModuleIr.init(testing.allocator);
+    defer mod.deinit();
+
+    // 1. De Morgan `!(a < b)` -> `a >= b` + `str_to_f64("12.5")` -> `12.5`
+    {
+        var f = try ir.FunctionIr.init(testing.allocator, "neg_cmp_and_str_f64", .i64_t);
+        try f.param_types.appendSlice(testing.allocator, &.{ .i64_t, .i64_t });
+        const b0 = try f.addBlock();
+        const a = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 0 });
+        const b = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 1 });
+        const lt = try f.emit(b0, .{ .id = 0, .op = .cmp_lt, .ty = .bool_t, .a = a, .b = b });
+        const z = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+        const not_lt = try f.emit(b0, .{ .id = 0, .op = .cmp_eq, .ty = .bool_t, .a = lt, .b = z });
+        const k10 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 10 });
+        const k20 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 20 });
+        const sel = try f.emit(b0, .{ .id = 0, .op = .select, .ty = .i64_t, .a = not_lt, .b = k10, .c = k20 });
+        const sf = try f.emit(b0, .{ .id = 0, .op = .const_str, .ty = .js_string_t, .imm_i64 = try mod.addString(" 12.5 ") });
+        const fv = try f.emit(b0, .{ .id = 0, .op = .str_to_f64, .ty = .f64_t, .a = sf });
+        const fi = try f.emit(b0, .{ .id = 0, .op = .f64_to_i64, .ty = .i64_t, .a = fv });
+        const tot = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = sel, .b = fi });
+        _ = try f.emit(b0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = tot });
+        try mod.functions.append(testing.allocator, f);
+
+        const stats = try optimizeModule(testing.allocator, &mod, .O2);
+        try mod.verify();
+        const out_f = &mod.functions.items[0];
+        // `not_lt` folded via select-swap (or De Morgan) and `str_to_f64(" 12.5 ")` folded to 12!
+        try testing.expect(stats.constants_folded >= 2);
+        try testing.expect(out_f.insts.items[not_lt].dead or out_f.insts.items[not_lt].op == .cmp_ge);
+        try testing.expectEqual(ir.Opcode.const_i64, out_f.insts.items[fi].op);
+        try testing.expectEqual(@as(i64, 12), out_f.insts.items[fi].imm_i64);
+    }
+
+    // 2. LICM hoists loop-invariant `load_local` out of self-loop!
+    {
+        var f = try ir.FunctionIr.init(testing.allocator, "licm_local", .i64_t);
+        defer f.deinit();
+        try f.param_types.appendSlice(testing.allocator, &.{ .i64_t, .i64_t });
+        const b0 = try f.addBlock();
+        const pre = try f.addBlock();
+        const body = try f.addBlock();
+        const exit = try f.addBlock();
+
+        const n_p = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 0 });
+        const k_p = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 1 });
+        const factor = try f.emit(b0, .{ .id = 0, .op = .alloc_local, .ty = .i64_t });
+        const acc = try f.emit(b0, .{ .id = 0, .op = .alloc_local, .ty = .i64_t });
+        const idx = try f.emit(b0, .{ .id = 0, .op = .alloc_local, .ty = .i64_t });
+        const z = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+        _ = try f.emit(b0, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = factor, .b = k_p });
+        _ = try f.emit(b0, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = acc, .b = z });
+        _ = try f.emit(b0, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = idx, .b = z });
+        const c_pos = try f.emit(b0, .{ .id = 0, .op = .cmp_gt, .ty = .bool_t, .a = n_p, .b = z });
+        _ = try f.emit(b0, .{ .id = 0, .op = .br_if, .ty = .void_t, .a = c_pos, .target_block = pre, .else_block = exit });
+
+        // Second store to `factor` in `pre` prevents entry single-store mem2reg, testing LICM `load_local` hoisting!
+        const k2 = try f.emit(pre, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 2 });
+        const f2 = try f.emit(pre, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = k_p, .b = k2 });
+        _ = try f.emit(pre, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = factor, .b = f2 });
+        _ = try f.emit(pre, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = body });
+
+        const lf = try f.emit(body, .{ .id = 0, .op = .load_local, .ty = .i64_t, .a = factor });
+        const la = try f.emit(body, .{ .id = 0, .op = .load_local, .ty = .i64_t, .a = acc });
+        const na = try f.emit(body, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = la, .b = lf });
+        _ = try f.emit(body, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = acc, .b = na });
+        const li = try f.emit(body, .{ .id = 0, .op = .load_local, .ty = .i64_t, .a = idx });
+        const k1 = try f.emit(body, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 1 });
+        const ni = try f.emit(body, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = li, .b = k1 });
+        _ = try f.emit(body, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = idx, .b = ni });
+        const more = try f.emit(body, .{ .id = 0, .op = .cmp_lt, .ty = .bool_t, .a = ni, .b = n_p });
+        _ = try f.emit(body, .{ .id = 0, .op = .br_if, .ty = .void_t, .a = more, .target_block = body, .else_block = exit });
+
+        const res = try f.emit(exit, .{ .id = 0, .op = .load_local, .ty = .i64_t, .a = acc });
+        _ = try f.emit(exit, .{ .id = 0, .op = .ret, .ty = .void_t, .a = res });
+
+        var stats = OptStats{};
+        try optimizeFunction(testing.allocator, &f, .O2, &stats);
+        try ir.verifyFunction(&f);
+        try testing.expect(stats.licm_hoisted >= 1);
+        // `lf` must no longer reside in `body`!
+        var still_in_body = false;
+        for (f.blocks.items[body].insts.items) |biid| {
+            if (biid == lf and !f.insts.items[biid].dead) still_in_body = true;
+        }
+        try testing.expect(!still_in_body);
+    }
 }
