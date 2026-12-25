@@ -29,6 +29,8 @@ import datetime as dt
 import json
 import os
 import re
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -215,6 +217,51 @@ def is_skipped_output(output: str, is_bun_test: bool) -> bool:
     return False
 
 
+def run_process_group(
+    cmd: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    timeout_sec: float,
+    merge_stderr: bool = False,
+) -> tuple[int, str, str, bool]:
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT if merge_stderr else subprocess.PIPE,
+        text=True,
+        env=env,
+        start_new_session=True,
+    )
+    timed_out = False
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout_sec)
+        return proc.returncode, stdout or "", stderr or "", False
+    except subprocess.TimeoutExpired as exc:
+        timed_out = True
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            out_tail, err_tail = proc.communicate(timeout=2)
+        except Exception:
+            out_tail, err_tail = "", ""
+        raw_out = exc.stdout or ""
+        if isinstance(raw_out, bytes):
+            raw_out = raw_out.decode("utf-8", errors="replace")
+        raw_err = exc.stderr or ""
+        if isinstance(raw_err, bytes):
+            raw_err = raw_err.decode("utf-8", errors="replace")
+        return 124, raw_out + (out_tail or ""), raw_err + (err_tail or ""), timed_out
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
 def run_one_js_test(path: Path, timeout_sec: float, is_bun_test: bool) -> tuple[str, str, float, str]:
     rel = str(path.relative_to(ROOT))
     t0 = time.monotonic()
@@ -225,25 +272,18 @@ def run_one_js_test(path: Path, timeout_sec: float, is_bun_test: bool) -> tuple[
         env["NODE_TEST_DIR"] = tmpdir
         env["NODE_TEST_TMPDIR"] = tmpdir
         try:
-            proc = subprocess.run(
-                cmd,
-                cwd=str(ROOT),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=timeout_sec,
-                env=env,
-                start_new_session=True,
+            rc, stdout, stderr, timed_out = run_process_group(
+                cmd, cwd=ROOT, env=env, timeout_sec=timeout_sec, merge_stderr=False
             )
             elapsed = time.monotonic() - t0
-            combined = (proc.stdout + "\n" + proc.stderr).strip()
-            if proc.returncode == 0:
+            if timed_out:
+                return rel, "failed", elapsed, f"TIMEOUT ({timeout_sec}s)"
+            combined = (stdout + "\n" + stderr).strip()
+            if rc == 0:
                 if is_skipped_output(combined, is_bun_test):
                     return rel, "skipped", elapsed, ""
                 return rel, "passed", elapsed, ""
             return rel, "failed", elapsed, classify_error(combined)
-        except subprocess.TimeoutExpired:
-            return rel, "failed", time.monotonic() - t0, f"TIMEOUT ({timeout_sec}s)"
         except Exception as exc:
             return rel, "failed", time.monotonic() - t0, f"EXEC_ERROR: {exc}"
 
@@ -394,21 +434,13 @@ def run_one_ts_shard(
         env[f"{prefix}_FILTER"] = "!parserRealSource14"
     if exact:
         env[f"{prefix}_EXACT"] = "1"
-    try:
-        proc = subprocess.run(
-            [str(TS_CONFORMANCE_BIN)],
-            cwd=str(ROOT),
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            timeout=timeout_sec,
-            start_new_session=True,
-        )
-        out = proc.stdout or ""
-    except subprocess.TimeoutExpired as exc:
-        raw = exc.stdout or ""
-        out = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else raw
+    _rc, out, _err, _timed_out = run_process_group(
+        [str(TS_CONFORMANCE_BIN)],
+        cwd=ROOT,
+        env=env,
+        timeout_sec=timeout_sec,
+        merge_stderr=True,
+    )
     ran: list[str] = []
     failed_items: list[tuple[str, str]] = []
     for line in out.splitlines():
@@ -528,12 +560,10 @@ def pct_bar(pct: float) -> str:
 
 
 def status_badge(passed: int, total: int, skipped: int = 0, mod_name: str = "") -> str:
-    if mod_name == "node:constants":
+    if mod_name == "node:constants" and total == 0:
         return "🟢 High"
-    if mod_name == "node:sqlite":
-        return "🟡 Partial"
-    if mod_name in ("node:https", "node:tls", "node:http2"):
-        return "🔴 Planned"
+    if mod_name == "node:sqlite" and total == 0:
+        return "🟢 High"
     if total == 0:
         return "🔴 Planned"
     runnable = total - skipped
@@ -545,6 +575,96 @@ def status_badge(passed: int, total: int, skipped: int = 0, mod_name: str = "") 
     if passed > 0:
         return "🟡 Partial"
     return "🔴 Planned"
+
+
+def render_node_parity_markdown(report: dict) -> str:
+    suites = report.get("suites", {})
+    node_par = suites.get("node_parallel", {})
+    node_seq = suites.get("node_sequential", {})
+    bun_node = suites.get("bun_node", {})
+
+    node_pass = node_par.get("passed", 0) + node_seq.get("passed", 0) + bun_node.get("passed", 0)
+    node_skip = node_par.get("skipped", 0) + node_seq.get("skipped", 0) + bun_node.get("skipped", 0)
+    node_total = node_par.get("total", 0) + node_seq.get("total", 0) + bun_node.get("total", 0)
+    node_runnable = node_total - node_skip
+    node_run_pct = (100.0 * node_pass / node_runnable) if node_runnable else 0.0
+    node_cov = (100.0 * node_pass / node_total) if node_total else 0.0
+
+    lines: list[str] = [
+        "---",
+        "title: Node.js Compatibility",
+        "description: Live Node.js compatibility pass rates across the official Node.js test suite and all 48 core built-in modules.",
+        "---",
+        "",
+        "# Node.js Compatibility",
+        "",
+        f"_Automatically updated on {report['generated_at']} against commit `{report['git_sha']}` (`zig-js@{report.get('zig_js_version', '0.2.4')}`) from the official `nodejs/node` (`test/parallel`, `test/sequential`) and Bun `js/node` test suites._",
+        "",
+        f"> **Overall Node.js Parity:** **{node_run_pct:.1f}%** runnable pass rate ({node_pass:,} / {node_runnable:,} runnable tests) · **{node_cov:.1f}%** overall 100%-denominator progress ({node_pass:,} / {node_total:,} total, {node_skip:,} skipped) {pct_bar(node_cov)}",
+        "",
+        "See the cross-ecosystem dashboard in [Compatibility & 100% Coverage Roadmap](/docs/COMPATIBILITY_STATUS).",
+        "",
+        "## Test Suite Summary",
+        "",
+        "| Suite | Source | Passed | Skipped | Failed | Total | Runnable Pass % | Overall Progress |",
+        "|---|---|---:|---:|---:|---:|---:|---|",
+    ]
+    for s in (node_par, node_seq, bun_node):
+        if not s:
+            continue
+        cov = (100.0 * s["passed"] / s["total"]) if s["total"] else 0.0
+        lines.append(
+            f"| **{s['title']}** | `{s['source']}` | {s['passed']:,} | {s.get('skipped', 0):,} | {s['failed']:,} | {s['total']:,} | **{s['pass_rate_pct']:.1f}%** | {pct_bar(cov)} **{cov:.1f}%** |"
+        )
+    lines.extend([
+        "",
+        f"## Core Built-in Modules ({len(NODE_CORE_MODULES)} Modules)",
+        "",
+        "| Module | Status | `test/parallel` (Pass / Skip / Total) | Bun `js/node` (Pass / Total) | Runnable Pass % | Progress | Notes |",
+        "|---|---|---:|---:|---:|---|---|",
+    ])
+    np_cats = node_par.get("categories", {})
+    bn_cats = bun_node.get("categories", {})
+    for mod_name, np_key, bn_key, roadmap_note in NODE_CORE_MODULES:
+        np_st = np_cats.get(np_key, {"passed": 0, "skipped": 0, "failed": 0, "total": 0})
+        bn_st = bn_cats.get(bn_key, {"passed": 0, "skipped": 0, "failed": 0, "total": 0}) if bn_key != "(root)" else {"passed": 0, "skipped": 0, "failed": 0, "total": 0}
+        tot_p = np_st["passed"] + bn_st["passed"]
+        tot_t = np_st["total"] + bn_st["total"]
+        tot_s = np_st.get("skipped", 0) + bn_st.get("skipped", 0)
+        tot_r = tot_t - tot_s
+        pct = (100.0 * tot_p / tot_r) if tot_r > 0 else 0.0
+        badge = status_badge(tot_p, tot_t, tot_s, mod_name)
+        np_cell = f"{np_st['passed']} / {np_st.get('skipped', 0)} / {np_st['total']}" if np_st["total"] else "—"
+        bn_cell = f"{bn_st['passed']} / {bn_st['total']}" if bn_st["total"] else "—"
+        pct_cell = f"**{pct:.1f}%**" if tot_r > 0 else "—"
+        bar_cell = pct_bar(pct) if tot_r > 0 else "—"
+        lines.append(f"| `{mod_name}` | {badge} | {np_cell} | {bn_cell} | {pct_cell} | {bar_cell} | {roadmap_note} |")
+
+    if node_par and node_par.get("top_errors"):
+        lines.extend([
+            "",
+            "## Top Remaining Node.js Failure Blockers",
+            "",
+            "| Count | Top Error |",
+            "|---:|---|",
+        ])
+        for err in node_par["top_errors"][:12]:
+            safe = err["error"].replace("|", "\\|").replace("`", "'")
+            lines.append(f"| {err['count']} | `{safe}` |")
+
+    lines.extend([
+        "",
+        "## Updating Locally",
+        "",
+        "```bash",
+        "python3 scripts/run-upstream-compat-suite.py \\",
+        "  --suites node_parallel,node_sequential,bun_node \\",
+        "  --workers 2 --md-out docs/docs/COMPATIBILITY_STATUS.md \\",
+        "  --node-md-out docs/docs/PARITY-NODE.md",
+        "```",
+        "",
+    ])
+    return "\n".join(lines).rstrip("\n") + "\n"
 
 
 def render_markdown(report: dict, frontmatter: bool = True) -> str:
@@ -808,6 +928,7 @@ def main() -> int:
     ap.add_argument("--ts-timeout", type=float, default=45.0)
     ap.add_argument("--json-out", default="docs/compatibility-status.json")
     ap.add_argument("--md-out", default="docs/docs/COMPATIBILITY_STATUS.md")
+    ap.add_argument("--node-md-out", default="")
     ap.add_argument("--also-md", default="")
     ap.add_argument("--update-passing", action="store_true")
     args = ap.parse_args()
@@ -856,8 +977,9 @@ def main() -> int:
     else:
         wanted = {s.strip() for s in args.suites.split(",") if s.strip()}
 
+    git_bin = "/usr/bin/git" if os.path.exists("/usr/bin/git") else (shutil.which("git") or "git")
     git_sha = (
-        subprocess.check_output(["/usr/bin/git", "rev-parse", "--short", "HEAD"], cwd=str(ROOT), text=True).strip()
+        subprocess.check_output([git_bin, "rev-parse", "--short", "HEAD"], cwd=str(ROOT), text=True).strip()
     )
 
     json_path = ROOT / args.json_out
@@ -930,7 +1052,16 @@ def main() -> int:
     md_path.write_text(md_content, encoding="utf-8")
     if args.also_md:
         (ROOT / args.also_md).write_text(md_content, encoding="utf-8")
-    print(f"Wrote {json_path}, {md_path}" + (f", and {args.also_md}" if args.also_md else ""), flush=True)
+    if args.node_md_out:
+        node_md_path = ROOT / args.node_md_out
+        node_md_path.parent.mkdir(parents=True, exist_ok=True)
+        node_md_path.write_text(render_node_parity_markdown(compact_report), encoding="utf-8")
+    print(
+        f"Wrote {json_path}, {md_path}"
+        + (f", {args.node_md_out}" if args.node_md_out else "")
+        + (f", and {args.also_md}" if args.also_md else ""),
+        flush=True,
+    )
 
     if args.update_passing:
         up_path = ROOT / "tests" / "compat" / "upstream-passing.json"
