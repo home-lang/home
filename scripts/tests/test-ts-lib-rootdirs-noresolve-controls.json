@@ -1,0 +1,578 @@
+{
+  "matrix": {
+    "rootdirs/virtual-merged-subdirs#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/generated/views/strings.d.ts": "export declare const label: string;\n",
+        "dist/generated/views/strings.js": "export const label = 'home';\n",
+        "dist/src/views/page.d.ts": "export declare const title: string;\n",
+        "dist/src/views/page.js": "import { label } from './strings';\nexport const title = label;\n"
+      },
+      "native_emitted": {
+        "dist/generated/views/strings.d.ts": "export declare const label: string;\n",
+        "dist/generated/views/strings.js": "export const label = 'home';\n",
+        "dist/src/views/page.d.ts": "export declare const title: string;\n",
+        "dist/src/views/page.js": "import { label } from './strings';\nexport const title = label;\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "rootdirs/extends-configdir-and-dts-import#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/src/use.d.ts": "import { type ApiItem } from './api';\nexport declare function run(id: number): ApiItem;\n",
+        "dist/src/use.js": "import { makeItem } from './api';\nexport function run(id) { return makeItem(id); }\n"
+      },
+      "native_emitted": {
+        "dist/src/use.d.ts": "import { type ApiItem } from './api';\nexport declare function run(id: number): ApiItem;\n",
+        "dist/src/use.js": "import { makeItem } from './api';\nexport function run(id) { return makeItem(id); }\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "skiplib/false-reports-and-true-suppresses-dts#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/bad.d.ts(2,22): error TS2717: Subsequent property declarations must have the same type.  Property 'x' must be of type 'number', but here has type 'string'."
+      ],
+      "native_diags": [
+        "src/bad.d.ts(2,22): error TS2717: Subsequent property declarations must have the same type.  Property 'x' must be of type 'number', but here has type 'string'."
+      ],
+      "classic_emitted": {
+        "dist/main.js": "export const a = { x: 1 };\n"
+      },
+      "native_emitted": {
+        "dist/main.js": "export const a = { x: 1 };\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"x\":1}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"x\":1}",
+        "stderr": ""
+      }
+    },
+    "skiplib/false-reports-and-true-suppresses-dts#1": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/main.ts(3,14): error TS2322: Type 'string' is not assignable to type 'number'."
+      ],
+      "native_diags": [
+        "src/main.ts(3,14): error TS2322: Type 'string' is not assignable to type 'number'."
+      ],
+      "classic_emitted": {
+        "dist/main.js": "export const a = { x: 1 };\nexport const err = 'bad';\n"
+      },
+      "native_emitted": {
+        "dist/main.js": "export const a = { x: 1 };\nexport const err = 'bad';\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"x\":1,\"err\":\"bad\"}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"x\":1,\"err\":\"bad\"}",
+        "stderr": ""
+      }
+    },
+    "skiplib/skip-default-lib-check-and-no-default-lib#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "error TS2318: Cannot find global type 'Array'.",
+        "error TS2318: Cannot find global type 'Boolean'.",
+        "error TS2318: Cannot find global type 'CallableFunction'.",
+        "error TS2318: Cannot find global type 'Function'.",
+        "error TS2318: Cannot find global type 'IArguments'.",
+        "error TS2318: Cannot find global type 'NewableFunction'.",
+        "error TS2318: Cannot find global type 'Number'.",
+        "error TS2318: Cannot find global type 'Object'.",
+        "error TS2318: Cannot find global type 'RegExp'.",
+        "error TS2318: Cannot find global type 'String'."
+      ],
+      "native_diags": [
+        "src/fakelib.d.ts(3,17): error TS2717: Subsequent property declarations must have the same type.  Property 'x' must be of type 'number', but here has type 'string'."
+      ],
+      "classic_emitted": {
+        "dist/main.js": "export const x = 7;\n"
+      },
+      "native_emitted": {
+        "dist/main.js": "export const x = 7;\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"x\":7}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"x\":7}",
+        "stderr": ""
+      }
+    },
+    "noresolve/ignores-import-and-ref-path#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/main.ts(2,19): error TS2307: Cannot find module './dep' or its corresponding type declarations.",
+        "src/main.ts(3,22): error TS2304: Cannot find name 'REF_VAL'."
+      ],
+      "native_diags": [
+        "src/main.ts(2,19): error TS2307: Cannot find module './dep' or its corresponding type declarations.",
+        "src/main.ts(3,22): error TS2304: Cannot find name 'REF_VAL'."
+      ],
+      "classic_emitted": {
+        "dist/main.js": "/// <reference path=\"./ref.d.ts\" />\nimport { x } from './dep';\nexport const y = x + REF_VAL;\n"
+      },
+      "native_emitted": {
+        "dist/main.js": "/// <reference path=\"./ref.d.ts\" />\nimport { x } from './dep';\nexport const y = x + REF_VAL;\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "noresolve/explicit-files-compile-cleanly#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/dep.js": "export const x = 10;\n",
+        "dist/main.js": "import { x } from './dep.js';\nexport const y = x + 1;\n"
+      },
+      "native_emitted": {
+        "dist/dep.js": "export const x = 10;\n",
+        "dist/main.js": "import { x } from './dep.js';\nexport const y = x + 1;\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"y\":11}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"y\":11}",
+        "stderr": ""
+      }
+    },
+    "nolib/ts2318-and-custom-minlib#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "error TS2318: Cannot find global type 'Array'.",
+        "error TS2318: Cannot find global type 'Boolean'.",
+        "error TS2318: Cannot find global type 'CallableFunction'.",
+        "error TS2318: Cannot find global type 'Function'.",
+        "error TS2318: Cannot find global type 'IArguments'.",
+        "error TS2318: Cannot find global type 'NewableFunction'.",
+        "error TS2318: Cannot find global type 'Number'.",
+        "error TS2318: Cannot find global type 'Object'.",
+        "error TS2318: Cannot find global type 'RegExp'.",
+        "error TS2318: Cannot find global type 'String'."
+      ],
+      "native_diags": [
+        "error TS2318: Cannot find global type 'Array'.",
+        "error TS2318: Cannot find global type 'Boolean'.",
+        "error TS2318: Cannot find global type 'CallableFunction'.",
+        "error TS2318: Cannot find global type 'Function'.",
+        "error TS2318: Cannot find global type 'IArguments'.",
+        "error TS2318: Cannot find global type 'NewableFunction'.",
+        "error TS2318: Cannot find global type 'Number'.",
+        "error TS2318: Cannot find global type 'Object'.",
+        "error TS2318: Cannot find global type 'RegExp'.",
+        "error TS2318: Cannot find global type 'String'."
+      ],
+      "classic_emitted": {
+        "dist/main.js": "export const xs = [1, 2];\nexport const n = xs.length;\n"
+      },
+      "native_emitted": {
+        "dist/main.js": "export const xs = [1, 2];\nexport const n = xs.length;\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "nolib/ts2318-and-custom-minlib#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/main.js": "export const xs = [1, 2];\nexport const n = xs.length;\n"
+      },
+      "native_emitted": {
+        "dist/main.js": "export const xs = [1, 2];\nexport const n = xs.length;\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"n\":2}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"n\":2}",
+        "stderr": ""
+      }
+    },
+    "lib/es2020-ts2550-and-cli-es2022-override#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/main.ts(1,28): error TS2550: Property 'at' does not exist on type 'number[]'. Do you need to change your target library? Try changing the 'lib' compiler option to 'es2022' or later.",
+        "src/main.ts(2,25): error TS2550: Property 'hasOwn' does not exist on type 'ObjectConstructor'. Do you need to change your target library? Try changing the 'lib' compiler option to 'es2022' or later."
+      ],
+      "native_diags": [
+        "src/main.ts(1,28): error TS2550: Property 'at' does not exist on type 'number[]'. Do you need to change your target library? Try changing the 'lib' compiler option to 'es2022' or later.",
+        "src/main.ts(2,25): error TS2550: Property 'hasOwn' does not exist on type 'ObjectConstructor'. Do you need to change your target library? Try changing the 'lib' compiler option to 'es2022' or later."
+      ],
+      "classic_emitted": {
+        "dist/main.js": "export const x = [1, 2, 3].at(-1);\nexport const y = Object.hasOwn({ a: 1 }, 'a');\n"
+      },
+      "native_emitted": {
+        "dist/main.js": "export const x = [1, 2, 3].at(-1);\nexport const y = Object.hasOwn({ a: 1 }, 'a');\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"x\":3,\"y\":true}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"x\":3,\"y\":true}",
+        "stderr": ""
+      }
+    },
+    "lib/es2020-ts2550-and-cli-es2022-override#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/main.js": "export const x = [1, 2, 3].at(-1);\nexport const y = Object.hasOwn({ a: 1 }, 'a');\n"
+      },
+      "native_emitted": {
+        "dist/main.js": "export const x = [1, 2, 3].at(-1);\nexport const y = Object.hasOwn({ a: 1 }, 'a');\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"x\":3,\"y\":true}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"x\":3,\"y\":true}",
+        "stderr": ""
+      }
+    },
+    "cli/overrides-and-showconfig#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/main.js": "export const a = { x: 9 };\n"
+      },
+      "native_emitted": {
+        "dist/main.js": "export const a = { x: 9 };\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"x\":9}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"x\":9}",
+        "stderr": ""
+      }
+    },
+    "cli/overrides-and-showconfig#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/main.js": "export const a = { x: 9 };\n"
+      },
+      "native_emitted": {
+        "dist/main.js": "export const a = { x: 9 };\n"
+      },
+      "classic_show_config_subset": {
+        "skipLibCheck": true,
+        "noResolve": true,
+        "lib": [
+          "es2020",
+          "dom"
+        ]
+      },
+      "native_show_config_subset": {
+        "skipLibCheck": true,
+        "noResolve": true,
+        "lib": [
+          "es2020",
+          "dom"
+        ]
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "incremental/update-lib-and-rebuild#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/main.ts(1,34): error TS2550: Property 'at' does not exist on type 'number[]'. Do you need to change your target library? Try changing the 'lib' compiler option to 'es2022' or later."
+      ],
+      "native_diags": [
+        "src/main.ts(1,34): error TS2550: Property 'at' does not exist on type 'number[]'. Do you need to change your target library? Try changing the 'lib' compiler option to 'es2022' or later."
+      ],
+      "classic_emitted": {
+        "dist/main.js": "export const last = [10, 20, 30].at(-1);\n"
+      },
+      "native_emitted": {
+        "dist/main.js": "export const last = [10, 20, 30].at(-1);\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "incremental/update-lib-and-rebuild#1": {
+      "classic_exit": 0,
+      "native_exit": 2,
+      "classic_diags": [],
+      "native_diags": [
+        "src/main.ts(1,34): error TS2550: Property 'at' does not exist on type 'number[]'. Do you need to change your target library? Try changing the 'lib' compiler option to 'es2022' or later."
+      ],
+      "classic_emitted": {
+        "dist/main.js": "export const last = [10, 20, 30].at(-1);\n"
+      },
+      "native_emitted": {
+        "dist/main.js": "export const last = [10, 20, 30].at(-1);\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"last\":30}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"last\":30}",
+        "stderr": ""
+      }
+    },
+    "build/composite-solution-lib-and-skiplib#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "export declare const tail: number | undefined;\nexport declare const has: boolean;\n",
+        "app/dist/main.js": "import { nums } from '../../lib/dist/lib.js';\nexport const tail = nums.at(-1);\nexport const has = Object.hasOwn({ tail }, 'tail');\n",
+        "lib/dist/lib.d.ts": "export declare const nums: number[];\n",
+        "lib/dist/lib.js": "export const nums = [4, 8, 15];\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "export declare const tail: number | undefined;\nexport declare const has: boolean;\n",
+        "app/dist/main.js": "import { nums } from '../../lib/dist/lib.js';\nexport const tail = nums.at(-1);\nexport const has = Object.hasOwn({ tail }, 'tail');\n",
+        "lib/dist/lib.d.ts": "export declare const nums: number[];\n",
+        "lib/dist/lib.js": "export const nums = [4, 8, 15];\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"tail\":15,\"has\":true}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"tail\":15,\"has\":true}",
+        "stderr": ""
+      }
+    }
+  },
+  "watch": {
+    "watch/lib-es2020-to-es2022-config-edit#initial_es2020_ts2550": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "src/main.ts(1,31): error TS2550: Property 'at' does not exist on type 'number[]'. Do you need to change your target library? Try changing the 'lib' compiler option to 'es2022' or later.",
+        "src/main.ts(2,27): error TS2550: Property 'hasOwn' does not exist on type 'ObjectConstructor'. Do you need to change your target library? Try changing the 'lib' compiler option to 'es2022' or later."
+      ],
+      "native_diags": [
+        "src/main.ts(1,31): error TS2550: Property 'at' does not exist on type 'number[]'. Do you need to change your target library? Try changing the 'lib' compiler option to 'es2022' or later.",
+        "src/main.ts(2,27): error TS2550: Property 'hasOwn' does not exist on type 'ObjectConstructor'. Do you need to change your target library? Try changing the 'lib' compiler option to 'es2022' or later."
+      ],
+      "classic_emitted": {
+        "dist/main.js": "export const last = [1, 2, 3].at(-1);\nexport const own = Object.hasOwn({ a: 1 }, 'a');\n"
+      },
+      "native_emitted": {
+        "dist/main.js": "export const last = [1, 2, 3].at(-1);\nexport const own = Object.hasOwn({ a: 1 }, 'a');\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/lib-es2020-to-es2022-config-edit#config_upgrade_es2022": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [
+        "src/main.ts(1,31): error TS2550: Property 'at' does not exist on type 'number[]'. Do you need to change your target library? Try changing the 'lib' compiler option to 'es2022' or later.",
+        "src/main.ts(2,27): error TS2550: Property 'hasOwn' does not exist on type 'ObjectConstructor'. Do you need to change your target library? Try changing the 'lib' compiler option to 'es2022' or later."
+      ],
+      "classic_emitted": {
+        "dist/main.js": "export const last = [1, 2, 3].at(-1);\nexport const own = Object.hasOwn({ a: 1 }, 'a');\n"
+      },
+      "native_emitted": {
+        "dist/main.js": "export const last = [1, 2, 3].at(-1);\nexport const own = Object.hasOwn({ a: 1 }, 'a');\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"last\":3,\"own\":true}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"last\":3,\"own\":true}",
+        "stderr": ""
+      }
+    },
+    "watch/noresolve-config-recovery#initial_noresolve_errors": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "src/main.ts(2,19): error TS2307: Cannot find module './dep.js' or its corresponding type declarations.",
+        "src/main.ts(3,32): error TS2304: Cannot find name 'REF_VAL'.",
+        "src/main.ts(3,55): error TS2304: Cannot find name 'REF_VAL'."
+      ],
+      "native_diags": [
+        "src/main.ts(2,19): error TS2307: Cannot find module './dep.js' or its corresponding type declarations.",
+        "src/main.ts(3,32): error TS2304: Cannot find name 'REF_VAL'.",
+        "src/main.ts(3,55): error TS2304: Cannot find name 'REF_VAL'."
+      ],
+      "classic_emitted": {
+        "dist/main.js": "/// <reference path=\"./ref.d.ts\" />\nimport { x } from './dep.js';\nexport const out = x + (typeof REF_VAL === 'number' ? REF_VAL : 1);\n"
+      },
+      "native_emitted": {
+        "dist/main.js": "/// <reference path=\"./ref.d.ts\" />\nimport { x } from './dep.js';\nexport const out = x + (typeof REF_VAL === 'number' ? REF_VAL : 1);\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/noresolve-config-recovery#disable_noresolve_clean": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/dep.js": "export const x = 5;\n",
+        "dist/main.js": "/// <reference path=\"./ref.d.ts\" />\nimport { x } from './dep.js';\nexport const out = x + (typeof REF_VAL === 'number' ? REF_VAL : 1);\n"
+      },
+      "native_emitted": {
+        "dist/dep.js": "export const x = 5;\n",
+        "dist/main.js": "/// <reference path=\"./ref.d.ts\" />\nimport { x } from './dep.js';\nexport const out = x + (typeof REF_VAL === 'number' ? REF_VAL : 1);\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"out\":6}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"out\":6}",
+        "stderr": ""
+      }
+    },
+    "watch/build-solution-lib-upgrade#initial_app_ts2550": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "app/src/main.ts(2,26): error TS2550: Property 'at' does not exist on type 'number[]'. Do you need to change your target library? Try changing the 'lib' compiler option to 'es2022' or later."
+      ],
+      "native_diags": [
+        "app/src/main.ts(2,26): error TS2550: Property 'at' does not exist on type 'number[]'. Do you need to change your target library? Try changing the 'lib' compiler option to 'es2022' or later."
+      ],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "export declare const tail: any;\n",
+        "app/dist/main.js": "import { nums } from '../../lib/dist/lib.js';\nexport const tail = nums.at(-1);\n",
+        "lib/dist/lib.d.ts": "export declare const nums: number[];\n",
+        "lib/dist/lib.js": "export const nums = [7, 14];\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "export declare const tail: any;\n",
+        "app/dist/main.js": "import { nums } from '../../lib/dist/lib.js';\nexport const tail = nums.at(-1);\n",
+        "lib/dist/lib.d.ts": "export declare const nums: number[];\n",
+        "lib/dist/lib.js": "export const nums = [7, 14];\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/build-solution-lib-upgrade#upgrade_app_lib_es2022": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [
+        "app/src/main.ts(2,26): error TS2550: Property 'at' does not exist on type 'number[]'. Do you need to change your target library? Try changing the 'lib' compiler option to 'es2022' or later."
+      ],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "export declare const tail: number | undefined;\n",
+        "app/dist/main.js": "import { nums } from '../../lib/dist/lib.js';\nexport const tail = nums.at(-1);\n",
+        "lib/dist/lib.d.ts": "export declare const nums: number[];\n",
+        "lib/dist/lib.js": "export const nums = [7, 14];\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "export declare const tail: any;\n",
+        "app/dist/main.js": "import { nums } from '../../lib/dist/lib.js';\nexport const tail = nums.at(-1);\n",
+        "lib/dist/lib.d.ts": "export declare const nums: number[];\n",
+        "lib/dist/lib.js": "export const nums = [7, 14];\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"tail\":14}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"tail\":14}",
+        "stderr": ""
+      }
+    }
+  }
+}

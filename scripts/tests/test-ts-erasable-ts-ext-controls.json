@@ -1,0 +1,506 @@
+{
+  "matrix": {
+    "erasable/enum-namespace-paramprop-assertion#0": {
+      "classic_exit": 2,
+      "native_exit": 1,
+      "classic_diags": [
+        "tsconfig.json(9,5): error TS5023: Unknown compiler option 'erasableSyntaxOnly'."
+      ],
+      "native_diags": [
+        "src/main.ts(1,6): error TS1294: This syntax is not allowed when 'erasableSyntaxOnly' is enabled.",
+        "src/main.ts(2,12): error TS1294: This syntax is not allowed when 'erasableSyntaxOnly' is enabled.",
+        "src/main.ts(5,11): error TS1294: This syntax is not allowed when 'erasableSyntaxOnly' is enabled.",
+        "src/main.ts(7,11): error TS1294: This syntax is not allowed when 'erasableSyntaxOnly' is enabled.",
+        "src/main.ts(7,39): error TS1294: This syntax is not allowed when 'erasableSyntaxOnly' is enabled.",
+        "src/main.ts(11,15): error TS1294: This syntax is not allowed when 'erasableSyntaxOnly' is enabled.",
+        "src/main.ts(11,33): error TS1294: This syntax is not allowed when 'erasableSyntaxOnly' is enabled.",
+        "src/main.ts(11,52): error TS1294: This syntax is not allowed when 'erasableSyntaxOnly' is enabled.",
+        "src/main.ts(11,74): error TS1294: This syntax is not allowed when 'erasableSyntaxOnly' is enabled.",
+        "src/main.ts(15,15): error TS1294: This syntax is not allowed when 'erasableSyntaxOnly' is enabled."
+      ],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "erasable/commonjs-import-export-equals#0": {
+      "classic_exit": 2,
+      "native_exit": 1,
+      "classic_diags": [
+        "tsconfig.json(6,5): error TS5023: Unknown compiler option 'erasableSyntaxOnly'."
+      ],
+      "native_diags": [
+        "src/exp_eq.ts(2,1): error TS1294: This syntax is not allowed when 'erasableSyntaxOnly' is enabled.",
+        "src/main.ts(1,1): error TS1294: This syntax is not allowed when 'erasableSyntaxOnly' is enabled.",
+        "src/main.ts(2,1): error TS1294: This syntax is not allowed when 'erasableSyntaxOnly' is enabled.",
+        "src/main.ts(4,1): error TS1294: This syntax is not allowed when 'erasableSyntaxOnly' is enabled.",
+        "src/main.ts(5,1): error TS1294: This syntax is not allowed when 'erasableSyntaxOnly' is enabled."
+      ],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "erasable/esm-import-require-ts1202-and-ts1294#0": {
+      "classic_exit": 2,
+      "native_exit": 1,
+      "classic_diags": [
+        "src/main.ts(1,1): error TS1202: Import assignment cannot be used when targeting ECMAScript modules. Consider using 'import * as ns from \"mod\"', 'import {a} from \"mod\"', 'import d from \"mod\"', or another module format instead.",
+        "tsconfig.json(9,5): error TS5023: Unknown compiler option 'erasableSyntaxOnly'."
+      ],
+      "native_diags": [
+        "src/main.ts(1,1): error TS1202: Import assignment cannot be used when targeting ECMAScript modules. Consider using 'import * as ns from \"mod\"', 'import {a} from \"mod\"', 'import d from \"mod\"', or another module format instead.",
+        "src/main.ts(1,1): error TS1294: This syntax is not allowed when 'erasableSyntaxOnly' is enabled.",
+        "src/main.ts(2,1): error TS1294: This syntax is not allowed when 'erasableSyntaxOnly' is enabled."
+      ],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "erasable/clean-emit-and-no-emit-on-error#0": {
+      "classic_exit": 2,
+      "native_exit": 0,
+      "classic_diags": [
+        "tsconfig.json(9,5): error TS5023: Unknown compiler option 'erasableSyntaxOnly'."
+      ],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/main.d.ts": "export declare class Box {\n    value: number;\n    constructor(value: number);\n}\nexport declare const item: {\n    id: number;\n    tag: string;\n};\nexport declare const num: number;\n",
+        "dist/main.js": "export class Box {\n    value;\n    constructor(value) { this.value = value; }\n}\nexport const item = { id: 7, tag: 'ok' };\nexport const num = item.id;\n",
+        "dist/types.d.ts": "export interface Item {\n    id: number;\n    tag: string;\n}\n",
+        "dist/types.js": "export {};\n"
+      },
+      "native_emitted": {
+        "dist/main.d.ts": "export declare class Box {\n    value: number;\n    constructor(value: number);\n}\nexport declare const item: {\n    id: number;\n    tag: string;\n};\nexport declare const num: number;\n",
+        "dist/main.js": "export class Box {\n    value;\n    constructor(value) { this.value = value; }\n}\nexport const item = { id: 7, tag: 'ok' };\nexport const num = item.id;\n",
+        "dist/types.d.ts": "export interface Item {\n    id: number;\n    tag: string;\n}\n",
+        "dist/types.js": "export {};\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":7,\"tag\":\"ok\"}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":7,\"tag\":\"ok\"}",
+        "stderr": ""
+      }
+    },
+    "erasable/clean-emit-and-no-emit-on-error#1": {
+      "classic_exit": 2,
+      "native_exit": 1,
+      "classic_diags": [
+        "tsconfig.json(9,5): error TS5023: Unknown compiler option 'erasableSyntaxOnly'."
+      ],
+      "native_diags": [
+        "src/main.ts(1,13): error TS1294: This syntax is not allowed when 'erasableSyntaxOnly' is enabled."
+      ],
+      "classic_emitted": {
+        "dist/main.d.ts": "export declare enum Bad {\n    A = 1\n}\nexport declare const x = Bad.A;\n",
+        "dist/main.js": "export var Bad;\n(function (Bad) {\n    Bad[Bad[\"A\"] = 1] = \"A\";\n})(Bad || (Bad = {}));\nexport const x = Bad.A;\n",
+        "dist/types.d.ts": "export interface Item {\n    id: number;\n    tag: string;\n}\n",
+        "dist/types.js": "export {};\n"
+      },
+      "native_emitted": {},
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "erasable/cli-override-and-showconfig#0": {
+      "classic_exit": 1,
+      "native_exit": 0,
+      "classic_diags": [
+        "error TS5023: Unknown compiler option '--erasableSyntaxOnly'."
+      ],
+      "native_diags": [],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_show_config_subset": null,
+      "native_show_config_subset": {
+        "erasableSyntaxOnly": true
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "erasable/cli-override-and-showconfig#1": {
+      "classic_exit": 1,
+      "native_exit": 2,
+      "classic_diags": [
+        "error TS5023: Unknown compiler option '--erasableSyntaxOnly'."
+      ],
+      "native_diags": [
+        "src/main.ts(1,13): error TS1294: This syntax is not allowed when 'erasableSyntaxOnly' is enabled."
+      ],
+      "classic_emitted": {},
+      "native_emitted": {
+        "dist/main.js": "export var Flag;\n(function (Flag) {\n    Flag[Flag[\"On\"] = 1] = \"On\";\n})(Flag || (Flag = {}));\nexport const value = Flag.On;\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 1,
+        "stdout": "",
+        "stderr": "node:internal/modules/esm/resolve:274\n    throw new ERR_MODULE_NOT_FOUND(\n          ^\n\nError [ERR_MODULE_NOT_FOUND]: Cannot find module '/private/var/folders/sq/p6y46h2x6ddgq6w1yyxhd_9h0000gn/T/g54-classic-erasable-cli-wdc9sp0y/dist/main.js' imported from /private/var/folders/sq/p6y46h2x6ddgq6w1yyxhd_9h0000gn/T/g54-classic-erasable-cli-wdc9sp0y/[eval1]\n    at finalizeResolution (node:internal/modules/esm/resolve:274:11)\n    at moduleResolve (node:internal/modules/esm/resolve:859:10)\n    at defaultResolve (node:internal/modules/esm/resolve:983:11)\n    at ModuleLoader.defaultResolve (node:internal/modules/esm/loader:801:12)\n    at #cachedDefaultResolve (node:internal/modules/esm/loader:725:25)\n    at ModuleLoader.resolve (node:internal/modules/esm/loader:708:38)\n    at ModuleLoader.getModuleJobForImport (node:internal/modules/esm/loader:309:38)\n    at #link (node:internal/modules/esm/module_job:208:49) {\n  code: 'ERR_MODULE_NOT_FOUND',\n  url: 'file:///private/var/folders/sq/p6y46h2x6ddgq6w1yyxhd_9h0000gn/T/g54-classic-erasable-cli-wdc9sp0y/dist/main.js'\n}\n\nNode.js v24.4.1"
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"value\":1}",
+        "stderr": ""
+      }
+    },
+    "ts_ext/ts5097-imports-reexports-and-cli#0": {
+      "classic_exit": 2,
+      "native_exit": 1,
+      "classic_diags": [
+        "src/main.ts(1,19): error TS5097: An import path can only end with a '.ts' extension when 'allowImportingTsExtensions' is enabled.",
+        "src/main.ts(4,22): error TS5097: An import path can only end with a '.tsx' extension when 'allowImportingTsExtensions' is enabled.",
+        "src/main.ts(5,15): error TS5097: An import path can only end with a '.ts' extension when 'allowImportingTsExtensions' is enabled.",
+        "src/main.ts(6,21): error TS5097: An import path can only end with a '.ts' extension when 'allowImportingTsExtensions' is enabled.",
+        "src/main.ts(7,34): error TS5097: An import path can only end with a '.ts' extension when 'allowImportingTsExtensions' is enabled."
+      ],
+      "native_diags": [
+        "src/main.ts(1,19): error TS5097: An import path can only end with a '.ts' extension when 'allowImportingTsExtensions' is enabled.",
+        "src/main.ts(4,22): error TS5097: An import path can only end with a '.tsx' extension when 'allowImportingTsExtensions' is enabled.",
+        "src/main.ts(5,15): error TS5097: An import path can only end with a '.ts' extension when 'allowImportingTsExtensions' is enabled.",
+        "src/main.ts(6,21): error TS5097: An import path can only end with a '.ts' extension when 'allowImportingTsExtensions' is enabled.",
+        "src/main.ts(7,34): error TS5097: An import path can only end with a '.ts' extension when 'allowImportingTsExtensions' is enabled."
+      ],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "ts_ext/ts5097-imports-reexports-and-cli#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "ts_ext/ts5096-config-anchor-and-emit-decl-only#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "tsconfig.json(9,35): error TS5096: Option 'allowImportingTsExtensions' can only be used when either 'noEmit' or 'emitDeclarationOnly' is set."
+      ],
+      "native_diags": [
+        "tsconfig.json(9,35): error TS5096: Option 'allowImportingTsExtensions' can only be used when one of 'noEmit', 'emitDeclarationOnly', or 'rewriteRelativeImportExtensions' is set."
+      ],
+      "classic_emitted": {
+        "dist/dep.js": "export const x = 9;\n",
+        "dist/main.js": "import { x } from \"./dep.ts\";\nexport const y = x + 1;\n"
+      },
+      "native_emitted": {
+        "dist/dep.js": "export const x = 9;\n",
+        "dist/main.js": "import { x } from \"./dep.ts\";\nexport const y = x + 1;\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "ts_ext/ts5096-config-anchor-and-emit-decl-only#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/dep.d.ts": "export declare const x: number;\n",
+        "dist/dep.js": "export const x = 9;\n",
+        "dist/main.d.ts": "export declare const y: number;\n",
+        "dist/main.js": "import { x } from \"./dep.ts\";\nexport const y = x + 1;\n"
+      },
+      "native_emitted": {
+        "dist/dep.d.ts": "export declare const x: number;\n",
+        "dist/dep.js": "export const x = 9;\n",
+        "dist/main.d.ts": "export declare const y: number;\n",
+        "dist/main.js": "import { x } from \"./dep.ts\";\nexport const y = x + 1;\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "ts_ext/rewrite-relative-import-extensions-and-node#0": {
+      "classic_exit": 2,
+      "native_exit": 0,
+      "classic_diags": [
+        "tsconfig.json(11,5): error TS5023: Unknown compiler option 'erasableSyntaxOnly'."
+      ],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/dep.js": "export const base = 20;\n",
+        "dist/main.js": "import { base } from \"./reexport.js\";\nexport const total = base + 22;\n",
+        "dist/reexport.js": "export { base } from \"./dep.js\";\n"
+      },
+      "native_emitted": {
+        "dist/dep.js": "export const base = 20;\n",
+        "dist/main.js": "import { base } from \"./reexport.js\";\nexport const total = base + 22;\n",
+        "dist/reexport.js": "export { base } from \"./dep.js\";\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"total\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"total\":42}",
+        "stderr": ""
+      }
+    },
+    "extends/inherited-erasable-and-ts-ext#0": {
+      "classic_exit": 2,
+      "native_exit": 1,
+      "classic_diags": [
+        "tsconfig.base.json(9,5): error TS5023: Unknown compiler option 'erasableSyntaxOnly'."
+      ],
+      "native_diags": [
+        "src/main.ts(2,6): error TS1294: This syntax is not allowed when 'erasableSyntaxOnly' is enabled."
+      ],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "incremental/tsbuildinfo-erasable-recovery#0": {
+      "classic_exit": 2,
+      "native_exit": 1,
+      "classic_diags": [
+        "tsconfig.json(11,5): error TS5023: Unknown compiler option 'erasableSyntaxOnly'."
+      ],
+      "native_diags": [
+        "src/main.ts(1,13): error TS1294: This syntax is not allowed when 'erasableSyntaxOnly' is enabled."
+      ],
+      "classic_emitted": {
+        "dist/main.js": "export var Mode;\n(function (Mode) {\n    Mode[Mode[\"Fast\"] = 1] = \"Fast\";\n})(Mode || (Mode = {}));\nexport const m = Mode.Fast;\n"
+      },
+      "native_emitted": {},
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "incremental/tsbuildinfo-erasable-recovery#1": {
+      "classic_exit": 2,
+      "native_exit": 0,
+      "classic_diags": [
+        "tsconfig.json(11,5): error TS5023: Unknown compiler option 'erasableSyntaxOnly'."
+      ],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/main.js": "export const Mode = { Fast: 1 };\nexport const m = Mode.Fast;\n"
+      },
+      "native_emitted": {
+        "dist/main.js": "export const Mode = { Fast: 1 };\nexport const m = Mode.Fast;\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"m\":1}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"m\":1}",
+        "stderr": ""
+      }
+    },
+    "build/composite-solution-erasable-and-ts-ext#0": {
+      "classic_exit": 1,
+      "native_exit": 0,
+      "classic_diags": [
+        "lib/tsconfig.json(9,5): error TS5023: Unknown compiler option 'erasableSyntaxOnly'.",
+        "app/tsconfig.json(9,5): error TS5023: Unknown compiler option 'erasableSyntaxOnly'."
+      ],
+      "native_diags": [],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "export declare const answer: number;\n",
+        "app/dist/main.js": "import { base } from '../../lib/dist/lib.js';\nexport const answer = base + 1;\n",
+        "lib/dist/helper.d.ts": "export declare const step: number;\n",
+        "lib/dist/helper.js": "export const step = 4;\n",
+        "lib/dist/lib.d.ts": "export declare const base: number;\n",
+        "lib/dist/lib.js": "import { step } from \"./helper.js\";\nexport const base = step * 3;\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "export declare const answer: number;\n",
+        "app/dist/main.js": "import { base } from '../../lib/dist/lib.js';\nexport const answer = base + 1;\n",
+        "lib/dist/helper.d.ts": "export declare const step: number;\n",
+        "lib/dist/helper.js": "export const step = 4;\n",
+        "lib/dist/lib.d.ts": "export declare const base: number;\n",
+        "lib/dist/lib.js": "import { step } from './helper.js';\nexport const base = step * 3;\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"answer\":13}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"answer\":13}",
+        "stderr": ""
+      }
+    }
+  },
+  "watch": {
+    "watch/erasable-edit-recovery#initial_ts1294": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "tsconfig.json(9,5): error TS5023: Unknown compiler option 'erasableSyntaxOnly'."
+      ],
+      "native_diags": [
+        "src/main.ts(1,13): error TS1294: This syntax is not allowed when 'erasableSyntaxOnly' is enabled."
+      ],
+      "classic_emitted": {
+        "dist/main.js": "export var Mode;\n(function (Mode) {\n    Mode[Mode[\"Fast\"] = 1] = \"Fast\";\n})(Mode || (Mode = {}));\nexport const m = Mode.Fast;\n"
+      },
+      "native_emitted": {},
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/erasable-edit-recovery#recover_erasable": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "tsconfig.json(9,5): error TS5023: Unknown compiler option 'erasableSyntaxOnly'."
+      ],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/main.js": "export const Mode = { Fast: 1 };\nexport const m = Mode.Fast;\n"
+      },
+      "native_emitted": {
+        "dist/main.js": "export const Mode = { Fast: 1 };\nexport const m = Mode.Fast;\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"m\":1}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"m\":1}",
+        "stderr": ""
+      }
+    },
+    "watch/ts-ext-config-toggle#initial_ts5097": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "src/main.ts(1,19): error TS5097: An import path can only end with a '.ts' extension when 'allowImportingTsExtensions' is enabled."
+      ],
+      "native_diags": [
+        "src/main.ts(1,19): error TS5097: An import path can only end with a '.ts' extension when 'allowImportingTsExtensions' is enabled."
+      ],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/ts-ext-config-toggle#enable_allow_and_rewrite": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/dep.js": "export const x = 15;\n",
+        "dist/main.js": "export { x } from \"./dep.js\";\n"
+      },
+      "native_emitted": {
+        "dist/dep.js": "export const x = 15;\n",
+        "dist/main.js": "export { x } from './dep.js';\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"x\":15}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"x\":15}",
+        "stderr": ""
+      }
+    },
+    "watch/build-solution-erasable-recovery#initial_param_prop_ts1294": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "lib/tsconfig.json(9,5): error TS5023: Unknown compiler option 'erasableSyntaxOnly'.",
+        "app/tsconfig.json(9,5): error TS5023: Unknown compiler option 'erasableSyntaxOnly'."
+      ],
+      "native_diags": [
+        "lib/src/lib.ts(1,36): error TS1294: This syntax is not allowed when 'erasableSyntaxOnly' is enabled."
+      ],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "export declare const total: number;\n",
+        "app/dist/main.js": "import { Counter } from '../../lib/dist/lib.js';\nexport const total = new Counter(8).count + 1;\n",
+        "lib/dist/lib.d.ts": "export declare class Counter {\n    count: number;\n    constructor(count: number);\n}\n",
+        "lib/dist/lib.js": "export class Counter {\n    count;\n    constructor(count) {\n        this.count = count;\n    }\n}\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "export declare const total: number;\n",
+        "app/dist/main.js": "import { Counter } from '../../lib/dist/lib.js';\nexport const total = new Counter(8).count + 1;\n",
+        "lib/dist/lib.d.ts": "export declare class Counter {\n    count: number;\n    constructor(count: number);\n}\n",
+        "lib/dist/lib.js": "export class Counter {\n    count;\n    constructor(count) {\n        this.count = count;\n    }\n}\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/build-solution-erasable-recovery#recover_explicit_field": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "lib/tsconfig.json(9,5): error TS5023: Unknown compiler option 'erasableSyntaxOnly'.",
+        "app/tsconfig.json(9,5): error TS5023: Unknown compiler option 'erasableSyntaxOnly'."
+      ],
+      "native_diags": [],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "export declare const total: number;\n",
+        "app/dist/main.js": "import { Counter } from '../../lib/dist/lib.js';\nexport const total = new Counter(8).count + 1;\n",
+        "lib/dist/lib.d.ts": "export declare class Counter {\n    count: number;\n    constructor(count: number);\n}\n",
+        "lib/dist/lib.js": "export class Counter {\n    count;\n    constructor(count) { this.count = count; }\n}\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "export declare const total: number;\n",
+        "app/dist/main.js": "import { Counter } from '../../lib/dist/lib.js';\nexport const total = new Counter(8).count + 1;\n",
+        "lib/dist/lib.d.ts": "export declare class Counter {\n    count: number;\n    constructor(count: number);\n}\n",
+        "lib/dist/lib.js": "export class Counter {\n    count;\n    constructor(count) { this.count = count; }\n}\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"total\":9}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"total\":9}",
+        "stderr": ""
+      }
+    }
+  }
+}
