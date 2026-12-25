@@ -1,0 +1,121 @@
+{
+  "matrix": {
+    "build/solution-rewrite-ext#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "sdk_agrees_exactly": false
+    },
+    "build/solution-rewrite-ext#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "sdk_agrees_exactly": false
+    },
+    "cjs/import-equals-require#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "sdk_agrees_exactly": true
+    },
+    "config/cli-override-false#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "sdk_agrees_exactly": true
+    },
+    "config/cli-override-true-positional#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "sdk_agrees_exactly": false
+    },
+    "config/show-config#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "sdk_agrees_exactly": false
+    },
+    "esm/double-quote-and-parent-relative#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "sdk_agrees_exactly": true
+    },
+    "esm/dynamic-import-jsx-preserve-helper#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "sdk_agrees_exactly": false
+    },
+    "esm/dynamic-import-literal-and-template#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "sdk_agrees_exactly": false
+    },
+    "esm/dynamic-import-no-emit-helpers#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "sdk_agrees_exactly": true
+    },
+    "esm/dynamic-import-runtime-helper#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "sdk_agrees_exactly": true
+    },
+    "esm/static-imports-and-reexports#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "sdk_agrees_exactly": false
+    },
+    "extensions/jsx-preserve-tsx-specifier#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "sdk_agrees_exactly": false
+    },
+    "extensions/tsx-mts-cts-case-and-non-relative#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "sdk_agrees_exactly": false
+    },
+    "incremental/edit-rebuild-preserves-rewrite#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "sdk_agrees_exactly": false
+    },
+    "incremental/edit-rebuild-preserves-rewrite#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "sdk_agrees_exactly": false
+    },
+    "sourcemap/tsx-to-js-mapping#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "sdk_agrees_exactly": false
+    }
+  },
+  "watch": {
+    "watch/rewrite-static-and-dynamic#add-dynamic-expr": {
+      "classic_has_errors": false,
+      "native_has_errors": false,
+      "sdk_agrees_exactly": false
+    },
+    "watch/rewrite-static-and-dynamic#initial": {
+      "classic_has_errors": false,
+      "native_has_errors": false,
+      "sdk_agrees_exactly": false
+    },
+    "watch/rewrite-static-and-dynamic#switch-to-static-dynamic": {
+      "classic_has_errors": false,
+      "native_has_errors": false,
+      "sdk_agrees_exactly": false
+    },
+    "watch/solution-build-rewrite#edit-app": {
+      "classic_has_errors": false,
+      "native_has_errors": false,
+      "sdk_agrees_exactly": false
+    },
+    "watch/solution-build-rewrite#edit-lib-body": {
+      "classic_has_errors": false,
+      "native_has_errors": false,
+      "sdk_agrees_exactly": false
+    },
+    "watch/solution-build-rewrite#initial": {
+      "classic_has_errors": false,
+      "native_has_errors": false,
+      "sdk_agrees_exactly": false
+    }
+  }
+}

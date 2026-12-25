@@ -1,0 +1,530 @@
+{
+  "matrix": {
+    "default/include-app-before-foo#0": {
+      "classic_exit": 2,
+      "native_exit": 1,
+      "classic_diags": [
+        "src/app.ts(1,19): error TS1261: Already included file name '<ROOT>/src/Foo.ts' differs from file name '<ROOT>/src/foo.ts' only in casing."
+      ],
+      "native_diags": [
+        "src/app.ts(1,19): error TS1261: Already included file name '<ROOT>/src/Foo.ts' differs from file name '<ROOT>/src/foo.ts' only in casing."
+      ],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_list_files": null,
+      "native_list_files": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "default/include-foo-before-zapp#0": {
+      "classic_exit": 2,
+      "native_exit": 1,
+      "classic_diags": [
+        "src/zapp.ts(1,19): error TS1149: File name '<ROOT>/src/Foo.ts' differs from already included file name '<ROOT>/src/foo.ts' only in casing."
+      ],
+      "native_diags": [
+        "src/zapp.ts(1,19): error TS1149: File name '<ROOT>/src/Foo.ts' differs from already included file name '<ROOT>/src/foo.ts' only in casing."
+      ],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_list_files": null,
+      "native_list_files": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "default/two-imports-differing-casing#0": {
+      "classic_exit": 2,
+      "native_exit": 1,
+      "classic_diags": [
+        "src/b.ts(1,19): error TS1149: File name '<ROOT>/src/Foo.ts' differs from already included file name '<ROOT>/src/foo.ts' only in casing."
+      ],
+      "native_diags": [
+        "src/b.ts(1,19): error TS1149: File name '<ROOT>/src/Foo.ts' differs from already included file name '<ROOT>/src/foo.ts' only in casing."
+      ],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_list_files": null,
+      "native_list_files": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "default/single-import-wrong-disk-casing#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/Foo.js": "export const x = 41;\n",
+        "dist/app.js": "import { x } from \"./Foo.js\";\nexport const y = x + 1;\n"
+      },
+      "native_emitted": {
+        "dist/Foo.js": "export const x = 41;\n",
+        "dist/app.js": "import { x } from \"./Foo.js\";\nexport const y = x + 1;\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_list_files": null,
+      "native_list_files": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"y\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"y\":42}",
+        "stderr": ""
+      }
+    },
+    "default/directory-casing-mismatch#0": {
+      "classic_exit": 2,
+      "native_exit": 1,
+      "classic_diags": [
+        "src/app.ts(1,19): error TS1261: Already included file name '<ROOT>/src/Sub/foo.ts' differs from file name '<ROOT>/src/sub/foo.ts' only in casing."
+      ],
+      "native_diags": [
+        "src/app.ts(1,19): error TS1261: Already included file name '<ROOT>/src/Sub/foo.ts' differs from file name '<ROOT>/src/sub/foo.ts' only in casing."
+      ],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_list_files": null,
+      "native_list_files": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "default/triple-slash-ref-casing#0": {
+      "classic_exit": 2,
+      "native_exit": 1,
+      "classic_diags": [
+        "src/app.ts(1,22): error TS1261: Already included file name '<ROOT>/src/Foo.ts' differs from file name '<ROOT>/src/foo.ts' only in casing.",
+        "src/zapp.ts(1,22): error TS1149: File name '<ROOT>/src/FOO.ts' differs from already included file name '<ROOT>/src/Foo.ts' only in casing."
+      ],
+      "native_diags": [
+        "src/app.ts(1,22): error TS1261: Already included file name '<ROOT>/src/Foo.ts' differs from file name '<ROOT>/src/foo.ts' only in casing.",
+        "src/zapp.ts(1,22): error TS1149: File name '<ROOT>/src/FOO.ts' differs from already included file name '<ROOT>/src/Foo.ts' only in casing."
+      ],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_list_files": null,
+      "native_list_files": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "default/type-reexport-and-dynamic-import#0": {
+      "classic_exit": 2,
+      "native_exit": 1,
+      "classic_diags": [
+        "src/zdyn.ts(1,34): error TS1149: File name '<ROOT>/src/FoO.ts' differs from already included file name '<ROOT>/src/foo.ts' only in casing.",
+        "src/zreexport.ts(1,19): error TS1149: File name '<ROOT>/src/FOO.ts' differs from already included file name '<ROOT>/src/foo.ts' only in casing.",
+        "src/ztype.ts(1,26): error TS1149: File name '<ROOT>/src/Foo.ts' differs from already included file name '<ROOT>/src/foo.ts' only in casing."
+      ],
+      "native_diags": [
+        "src/zdyn.ts(1,34): error TS1149: File name '<ROOT>/src/FoO.ts' differs from already included file name '<ROOT>/src/foo.ts' only in casing.",
+        "src/zreexport.ts(1,19): error TS1149: File name '<ROOT>/src/FOO.ts' differs from already included file name '<ROOT>/src/foo.ts' only in casing.",
+        "src/ztype.ts(1,26): error TS1149: File name '<ROOT>/src/Foo.ts' differs from already included file name '<ROOT>/src/foo.ts' only in casing."
+      ],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_list_files": null,
+      "native_list_files": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "default/three-way-casing-and-no-emit-on-error#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/a.ts(1,19): error TS1261: Already included file name '<ROOT>/src/Foo.ts' differs from file name '<ROOT>/src/foo.ts' only in casing.",
+        "src/z.ts(1,19): error TS1149: File name '<ROOT>/src/FOO.ts' differs from already included file name '<ROOT>/src/Foo.ts' only in casing."
+      ],
+      "native_diags": [
+        "src/a.ts(1,19): error TS1261: Already included file name '<ROOT>/src/Foo.ts' differs from file name '<ROOT>/src/foo.ts' only in casing.",
+        "src/z.ts(1,19): error TS1149: File name '<ROOT>/src/FOO.ts' differs from already included file name '<ROOT>/src/Foo.ts' only in casing."
+      ],
+      "classic_emitted": {
+        "dist/Foo.js": "export const x = 1;\n",
+        "dist/a.js": "import { x } from \"./Foo\";\nexport const a = x;\n",
+        "dist/z.js": "import { x } from \"./FOO\";\nexport const z = x;\n"
+      },
+      "native_emitted": {
+        "dist/Foo.js": "export const x = 1;\n",
+        "dist/a.js": "import { x } from \"./Foo\";\nexport const a = x;\n",
+        "dist/z.js": "import { x } from \"./FOO\";\nexport const z = x;\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_list_files": null,
+      "native_list_files": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "default/three-way-casing-and-no-emit-on-error#1": {
+      "classic_exit": 1,
+      "native_exit": 1,
+      "classic_diags": [
+        "src/a.ts(1,19): error TS1261: Already included file name '<ROOT>/src/Foo.ts' differs from file name '<ROOT>/src/foo.ts' only in casing.",
+        "src/z.ts(1,19): error TS1149: File name '<ROOT>/src/FOO.ts' differs from already included file name '<ROOT>/src/Foo.ts' only in casing."
+      ],
+      "native_diags": [
+        "src/a.ts(1,19): error TS1261: Already included file name '<ROOT>/src/Foo.ts' differs from file name '<ROOT>/src/foo.ts' only in casing.",
+        "src/z.ts(1,19): error TS1149: File name '<ROOT>/src/FOO.ts' differs from already included file name '<ROOT>/src/Foo.ts' only in casing."
+      ],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_list_files": null,
+      "native_list_files": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "disabled/emit-and-type-check#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/Foo.js": "export const x = 41;\n",
+        "dist/app.js": "import { x } from \"./Foo.js\";\nexport const y = x + 1;\n"
+      },
+      "native_emitted": {
+        "dist/Foo.js": "export const x = 41;\n",
+        "dist/app.js": "import { x } from \"./Foo.js\";\nexport const y = x + 1;\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_list_files": null,
+      "native_list_files": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"y\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"y\":42}",
+        "stderr": ""
+      }
+    },
+    "disabled/list-files-and-type-error#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_list_files": [
+        "<ROOT>/src/Foo.ts",
+        "<ROOT>/src/app.ts"
+      ],
+      "native_list_files": [
+        "<ROOT>/src/Foo.ts",
+        "<ROOT>/src/app.ts"
+      ],
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "disabled/list-files-and-type-error#1": {
+      "classic_exit": 2,
+      "native_exit": 1,
+      "classic_diags": [
+        "src/app.ts(2,14): error TS2322: Type 'number' is not assignable to type 'string'."
+      ],
+      "native_diags": [
+        "src/app.ts(2,14): error TS2322: Type 'number' is not assignable to type 'string'."
+      ],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_list_files": null,
+      "native_list_files": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "disabled/cli-override-and-showconfig#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_show_config_subset": {
+        "forceConsistentCasingInFileNames": false
+      },
+      "native_show_config_subset": {
+        "forceConsistentCasingInFileNames": false
+      },
+      "classic_list_files": null,
+      "native_list_files": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "disabled/cli-override-and-showconfig#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_list_files": null,
+      "native_list_files": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "incremental/fix-casing-recovery#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/zapp.ts(1,19): error TS1149: File name '<ROOT>/src/Foo.ts' differs from already included file name '<ROOT>/src/foo.ts' only in casing."
+      ],
+      "native_diags": [
+        "src/zapp.ts(1,19): error TS1149: File name '<ROOT>/src/Foo.ts' differs from already included file name '<ROOT>/src/foo.ts' only in casing."
+      ],
+      "classic_emitted": {
+        "dist/foo.js": "export const x = 41;\n",
+        "dist/zapp.js": "import { x } from \"./Foo.js\";\nexport const y = x + 1;\n"
+      },
+      "native_emitted": {
+        "dist/foo.js": "export const x = 41;\n",
+        "dist/zapp.js": "import { x } from \"./Foo.js\";\nexport const y = x + 1;\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_list_files": null,
+      "native_list_files": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "incremental/fix-casing-recovery#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/foo.js": "export const x = 41;\n",
+        "dist/zapp.js": "import { x } from \"./foo.js\";\nexport const y = x + 1;\n"
+      },
+      "native_emitted": {
+        "dist/foo.js": "export const x = 41;\n",
+        "dist/zapp.js": "import { x } from \"./foo.js\";\nexport const y = x + 1;\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_list_files": null,
+      "native_list_files": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"y\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"y\":42}",
+        "stderr": ""
+      }
+    },
+    "build/solution-casing-disabled#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "export declare const answer: number;\n",
+        "app/dist/main.js": "import { calc } from '../../lib/dist/index.js';\nexport const answer = calc(2);\n",
+        "lib/dist/foo.d.ts": "export declare const base: number;\n",
+        "lib/dist/foo.js": "export const base = 40;\n",
+        "lib/dist/index.d.ts": "export declare function calc(n: number): number;\n",
+        "lib/dist/index.js": "import { base } from './Foo.js';\nexport function calc(n) { return base + n; }\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "export declare const answer: number;\n",
+        "app/dist/main.js": "import { calc } from '../../lib/dist/index.js';\nexport const answer = calc(2);\n",
+        "lib/dist/foo.d.ts": "export declare const base: number;\n",
+        "lib/dist/foo.js": "export const base = 40;\n",
+        "lib/dist/index.d.ts": "export declare function calc(n: number): number;\n",
+        "lib/dist/index.js": "import { base } from './Foo.js';\nexport function calc(n) { return base + n; }\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_list_files": null,
+      "native_list_files": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"answer\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"answer\":42}",
+        "stderr": ""
+      }
+    },
+    "build/solution-casing-disabled#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "export declare const answer: number;\n",
+        "app/dist/main.js": "import { calc } from '../../lib/dist/index.js';\nexport const answer = calc(2);\n",
+        "lib/dist/foo.d.ts": "export declare const base: number;\n",
+        "lib/dist/foo.js": "export const base = 40;\n",
+        "lib/dist/index.d.ts": "export declare function calc(n: number): number;\n",
+        "lib/dist/index.js": "import { base } from './Foo.js';\nexport function calc(n) { return base + n; }\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "export declare const answer: number;\n",
+        "app/dist/main.js": "import { calc } from '../../lib/dist/index.js';\nexport const answer = calc(2);\n",
+        "lib/dist/foo.d.ts": "export declare const base: number;\n",
+        "lib/dist/foo.js": "export const base = 40;\n",
+        "lib/dist/index.d.ts": "export declare function calc(n: number): number;\n",
+        "lib/dist/index.js": "import { base } from './Foo.js';\nexport function calc(n) { return base + n; }\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_list_files": null,
+      "native_list_files": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"answer\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"answer\":42}",
+        "stderr": ""
+      }
+    }
+  },
+  "watch": {
+    "watch/fix-import-casing-ts1149#initial_ts1149": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "src/zapp.ts(1,19): error TS1149: File name '<ROOT>/src/Foo.ts' differs from already included file name '<ROOT>/src/foo.ts' only in casing."
+      ],
+      "native_diags": [
+        "src/zapp.ts(1,19): error TS1149: File name '<ROOT>/src/Foo.ts' differs from already included file name '<ROOT>/src/foo.ts' only in casing."
+      ],
+      "classic_emitted": {
+        "dist/foo.js": "export const x = 41;\n",
+        "dist/zapp.js": "import { x } from \"./Foo.js\";\nexport const y = x + 1;\n"
+      },
+      "native_emitted": {
+        "dist/foo.js": "export const x = 41;\n",
+        "dist/zapp.js": "import { x } from \"./Foo.js\";\nexport const y = x + 1;\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/fix-import-casing-ts1149#fixed_casing": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/foo.js": "export const x = 41;\n",
+        "dist/zapp.js": "import { x } from \"./foo.js\";\nexport const y = x + 1;\n"
+      },
+      "native_emitted": {
+        "dist/foo.js": "export const x = 41;\n",
+        "dist/zapp.js": "import { x } from \"./foo.js\";\nexport const y = x + 1;\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"y\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"y\":42}",
+        "stderr": ""
+      }
+    },
+    "watch/toggle-flag-in-tsconfig#initial_strict": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "src/zapp.ts(1,19): error TS1149: File name '<ROOT>/src/Foo.ts' differs from already included file name '<ROOT>/src/foo.ts' only in casing."
+      ],
+      "native_diags": [
+        "src/zapp.ts(1,19): error TS1149: File name '<ROOT>/src/Foo.ts' differs from already included file name '<ROOT>/src/foo.ts' only in casing."
+      ],
+      "classic_emitted": {
+        "dist/foo.js": "export const x = 41;\n",
+        "dist/zapp.js": "import { x } from \"./Foo.js\";\nexport const y = x + 1;\n"
+      },
+      "native_emitted": {
+        "dist/foo.js": "export const x = 41;\n",
+        "dist/zapp.js": "import { x } from \"./Foo.js\";\nexport const y = x + 1;\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/toggle-flag-in-tsconfig#toggle_false": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/foo.js": "export const x = 41;\n",
+        "dist/zapp.js": "import { x } from \"./Foo.js\";\nexport const y = x + 1;\n"
+      },
+      "native_emitted": {
+        "dist/foo.js": "export const x = 41;\n",
+        "dist/zapp.js": "import { x } from \"./Foo.js\";\nexport const y = x + 1;\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"y\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"y\":42}",
+        "stderr": ""
+      }
+    },
+    "watch/fix-ts1261-app-before-foo#initial_ts1261": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "src/app.ts(1,19): error TS1261: Already included file name '<ROOT>/src/Foo.ts' differs from file name '<ROOT>/src/foo.ts' only in casing."
+      ],
+      "native_diags": [
+        "src/app.ts(1,19): error TS1261: Already included file name '<ROOT>/src/Foo.ts' differs from file name '<ROOT>/src/foo.ts' only in casing."
+      ],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/fix-ts1261-app-before-foo#fixed_ts1261": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_node_check": null,
+      "native_node_check": null
+    }
+  }
+}
