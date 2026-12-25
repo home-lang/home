@@ -777,6 +777,45 @@ test "end-to-end AOT pipeline differential parity vs Node.js across fusion, NaN,
         \\  if ((k & 8) !== 0) bitScore += 10;
         \\}
         \\console.log("w6_opt", clampVal(-5, 0, 10), clampVal(5, 0, 10), clampVal(25, 0, 10), bitScore);
+        \\
+        \\// Wave 7 parity: spread call args (Math.min/max, arr.push, ...rest), for..of [k,v] Map/array destructuring,
+        \\// inline Map/Set.forEach, typed & static JSON.parse, Object.is/hasOwn/freeze, 3-arg fill & copyWithin,
+        \\// void op, Unicode codePointAt/fromCodePoint, toExponential/toPrecision, diamond if-conv, and sign-bit TBZ #63!
+        \\const spNums = [42, -7, 19, 88, 3];
+        \\const pushDst = [0];
+        \\pushDst.push(1, ...[2, 3], 4);
+        \\let mapIterOut = "";
+        \\for (const [mk, mv] of gMap) mapIterOut += mk + "=" + mv + ";";
+        \\let mapFeSum = 0;
+        \\gMap.forEach((v: number) => { mapFeSum += v; });
+        \\let setFeSum = 0;
+        \\uniqSet.forEach((v: number) => { setFeSum += v; });
+        \\let pairSum = 0;
+        \\for (const [pa, pb] of [[10, 1], [20, 2], [30, 3]]) pairSum += pa * 10 + pb;
+        \\console.log("w7_spread", Math.min(...spNums), Math.max(50, ...spNums), Math.min(...[2.5, -1.25, 4.0]), pushDst.join(","), sumRest(100, ...[5, 6, 7], 2), mapIterOut, mapFeSum, setFeSum, pairSum);
+        \\
+        \\const dynJsonArr = "[10, -2, 35]";
+        \\const parsedNums: number[] = JSON.parse(dynJsonArr);
+        \\const parsedStrs = JSON.parse("[\"hi\",\"bye\"]");
+        \\const parsedText = JSON.parse("\"a\\nb\"") as string;
+        \\const parsedNum = JSON.parse(" -42.5 ") as number;
+        \\const fillArr = [1, 2, 3, 4, 5];
+        \\fillArr.fill(9, 1, 4);
+        \\const cwArr = [1, 2, 3, 4, 5];
+        \\cwArr.copyWithin(0, 3, 5);
+        \\const emoji = String.fromCodePoint(65, 0x1F600);
+        \\console.log("w7_json", parsedNums.join(","), parsedStrs.join("|"), parsedText.length, parsedNum, JSON.parse("true") ? 1 : 0, fillArr.join(","), cwArr.join(","), emoji.codePointAt(1));
+        \\
+        \\const negZ = -0.0;
+        \\const posZ = 0.0;
+        \\const frozen = Object.freeze(baseObj);
+        \\let signAcc = 0;
+        \\for (let si = -3; si <= 3; si++) {
+        \\  let pick = 0;
+        \\  if (si < 0) { pick = -1; } else { pick = 1; }
+        \\  signAcc += pick * (si >= 0 ? 10 : 1);
+        \\}
+        \\console.log("w7_misc", Object.is(NaN, NaN) ? 1 : 0, Object.is(posZ, negZ) ? 1 : 0, Object.is("hi", "hi") ? 1 : 0, Object.hasOwn(extObj, "tag") ? 1 : 0, Object.hasOwn(extObj, "nope") ? 1 : 0, frozen.a, typeof (void 0), (123456).toExponential(2), (3.14159).toPrecision(4), Math.floor(Math.floor(3.9)), signAcc);
     ;
 
     const helper_path = dir ++ "/helper.ts";

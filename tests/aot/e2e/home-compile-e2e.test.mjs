@@ -676,3 +676,60 @@ console.log("w6_opt", clampVal(-5, 0, 10), clampVal(5, 0, 10), clampVal(25, 0, 1
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('home compile AOT matches Node.js on Wave 7 features (spread call args, for..of [k,v] Map/array, Map/Set.forEach, JSON.parse, Object.is/hasOwn, fill/copyWithin, Unicode, toExponential/toPrecision, if-conv, sign-bit TBZ)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'home-compile-wave7-'))
+  try {
+    const src = `function sumRest(base: number, ...nums: number[]): number {
+  let total = base;
+  for (const n of nums) total += n;
+  return total;
+}
+
+const spNums = [42, -7, 19, 88, 3];
+const pushDst = [0];
+pushDst.push(1, ...[2, 3], 4);
+
+const m = new Map<string, number>();
+m.set("a", 10).set("b", 20);
+let mapIter = "";
+for (const [k, v] of m) mapIter += k + "=" + v + ";";
+let feSum = 0;
+m.forEach((v: number) => { feSum += v; });
+let pairSum = 0;
+for (const [pa, pb] of [[10, 1], [20, 2]]) pairSum += pa * 10 + pb;
+
+const parsedNums: number[] = JSON.parse("[10, -2, 35]");
+const parsedStrs = JSON.parse("[\\"hi\\",\\"bye\\"]");
+const fillArr = [1, 2, 3, 4, 5];
+fillArr.fill(9, 1, 4);
+const cwArr = [1, 2, 3, 4, 5];
+cwArr.copyWithin(0, 3, 5);
+const emoji = String.fromCodePoint(65, 0x1F600);
+const obj = { a: 7, tag: "ok" };
+
+let signAcc = 0;
+for (let si = -3; si <= 3; si++) {
+  let pick = 0;
+  if (si < 0) { pick = -1; } else { pick = 1; }
+  signAcc += pick * (si >= 0 ? 10 : 1);
+}
+
+console.log("w7_spread", Math.min(...spNums), Math.max(50, ...spNums), pushDst.join(","), sumRest(100, ...[5, 6], 2), mapIter, feSum, pairSum);
+console.log("w7_json", parsedNums.join(","), parsedStrs.join("|"), fillArr.join(","), cwArr.join(","), emoji.codePointAt(1));
+console.log("w7_misc", Object.is(NaN, NaN) ? 1 : 0, Object.is(0.0, -0.0) ? 1 : 0, Object.hasOwn(obj, "tag") ? 1 : 0, typeof (void 0), (123456).toExponential(2), (3.14159).toPrecision(4), signAcc);
+`
+    const tsFile = join(dir, 'wave7.ts')
+    const outBin = join(dir, 'wave7_aot')
+    writeFileSync(tsFile, src)
+
+    const nodeOut = runCmd(process.execPath, [tsFile], dir)
+    assert.equal(nodeOut.status, 0, nodeOut.stderr)
+
+    const { run } = compileAndRunAot(tsFile, outBin, ['--no-eval'])
+    assert.equal(run.stdout, nodeOut.stdout, 'Wave 7 AOT output must match Node.js byte-for-byte')
+  }
+  finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
