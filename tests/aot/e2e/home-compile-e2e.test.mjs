@@ -274,3 +274,76 @@ console.log(ctrlDemo(2));
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('home compile AOT matches Node.js on fusion, NaN comparisons, block shadowing, class defaults, templates, for..of, strings, Math.*, closures, and multi-file cache invalidation', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'home-compile-parity-'))
+  try {
+    const depFile = join(dir, 'dep.ts')
+    const entryFile = join(dir, 'main.ts')
+    writeFileSync(depFile, `export function mult(n: number): number {\n  return n * 3;\n}\n`)
+    writeFileSync(
+      entryFile,
+      `import { mult } from "./dep";
+
+class Box {
+  val = 10;
+  scale = 2.5;
+}
+
+function hypotSq(a: number, b: number): number {
+  return a * a + b * b;
+}
+
+function fact(n: number): number {
+  if (n <= 1) return 1;
+  return n * fact(n - 1);
+}
+
+function apply(cb: any, x: number): number {
+  return cb(x);
+}
+
+function scopeTest(): number {
+  let x = 10;
+  {
+    let x = 25;
+    console.log("inner", x);
+  }
+  return x;
+}
+
+const b = new Box();
+const arr = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+let total = 0;
+for (const v of arr) total += v;
+const nan = 0.0 / 0.0;
+const nanLt = nan < 1.0 ? 1 : 0;
+const nanNeq = nan !== nan ? 1 : 0;
+const msg = \`total=\${total}\`;
+console.log("hypotSq", hypotSq(3, 4), "fact", fact(8), "box", b.val, b.scale);
+console.log("scope", scopeTest(), "nan", nanLt, nanNeq, "bits", (3.7 | 0), 5.5 % 2.0);
+console.log("str", msg === "total=55" ? 1 : 0, msg.startsWith("total") ? 1 : 0, msg.slice(0, 5));
+console.log("math", 2 ** 3, Math.hypot(3, 4), Math.round(3.5), apply(mult, 14));
+`,
+    )
+
+    const outBin = join(dir, 'parity_aot')
+    const { run: run1 } = compileAndRunAot(entryFile, outBin, ['--no-eval'])
+    const expected1 = [
+      'hypotSq 25 fact 40320 box 10 2.5',
+      'inner 25',
+      'scope 10 nan 0 1 bits 3 1.5',
+      'str 1 1 total',
+      'math 8 5 4 42',
+    ].join('\n')
+    assert.equal(run1.stdout.trim(), expected1)
+
+    // Editing ONLY the imported module MUST invalidate the .home-cache/aot/ object cache!
+    writeFileSync(depFile, `export function mult(n: number): number {\n  return n * 5;\n}\n`)
+    const { run: run2 } = compileAndRunAot(entryFile, outBin, ['--no-eval'])
+    assert.ok(run2.stdout.includes('math 8 5 4 70'), `expected updated dep output 70, got:\n${run2.stdout}`)
+  }
+  finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
