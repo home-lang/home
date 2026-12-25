@@ -3,6 +3,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import * as dc from 'node:diagnostics_channel';
 import * as events from 'node:events';
 import * as net from 'node:net';
+import * as sqlite from 'node:sqlite';
 
 describe('Node.js compatibility wave 3', () => {
   test('net.BlockList supports IPv4/IPv6 addresses, ranges, CIDR subnets, IPv4-mapped IPv6, and JSON serialization', () => {
@@ -128,5 +129,49 @@ describe('Node.js compatibility wave 3', () => {
     expect(seen).toEqual(['async-ctx-1', 123]);
     expect(ee.emitDestroy()).toBe(ee);
     expect(typeof events.EventEmitter.init).toBe('function');
+  });
+
+  test('node:sqlite supports DatabaseSync, StatementSync, iterate, returnArrays, readBigInts, and constants', () => {
+    expect(sqlite.constants.SQLITE_CHANGESET_ABORT).toBe(2);
+    expect(sqlite.constants.SQLITE_OK).toBe(0);
+
+    const db = new sqlite.DatabaseSync(':memory:', { open: false });
+    expect(db.isOpen).toBe(false);
+    db.open();
+    expect(db.isOpen).toBe(true);
+    expect(db.isTransaction).toBe(false);
+    expect(db.location()).toBeNull();
+
+    db.exec('CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)');
+    const ins = db.prepare('INSERT INTO items (label) VALUES (?)');
+    expect(ins instanceof sqlite.StatementSync).toBe(true);
+    expect(ins.sourceSQL).toBe('INSERT INTO items (label) VALUES (?)');
+    const r1 = ins.run('alpha');
+    expect(r1.changes).toBe(1);
+    expect(r1.lastInsertRowid).toBe(1);
+    ins.run('beta');
+
+    const sel = db.prepare('SELECT id, label FROM items WHERE id = ?');
+    const row = sel.get(1);
+    expect(Object.getPrototypeOf(row)).toBeNull();
+    expect(row).toEqual(Object.assign(Object.create(null), { id: 1, label: 'alpha' }));
+    expect(sel.get(999)).toBeUndefined();
+
+    const allStmt = db.prepare('SELECT id, label FROM items ORDER BY id');
+    expect([...allStmt.iterate()].length).toBe(2);
+
+    sel.setReturnArrays(true);
+    expect(sel.get(1)).toEqual([1, 'alpha']);
+    sel.setReadBigInts(true);
+    expect(sel.get(1)).toEqual([1n, 'alpha']);
+
+    const tag = db.createTagStore(10);
+    expect(tag.get`SELECT label FROM items WHERE id = ${2}`).toEqual(Object.assign(Object.create(null), { label: 'beta' }));
+    expect(tag.size).toBe(1);
+    tag.clear();
+    expect(tag.size).toBe(0);
+
+    db.close();
+    expect(db.isOpen).toBe(false);
   });
 });
