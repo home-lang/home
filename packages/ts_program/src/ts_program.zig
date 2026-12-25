@@ -21463,16 +21463,16 @@ fn expectReturnedImportedHomomorphicReadContracts(source_utilities: bool, mode: 
             };
             var count: usize = 0;
             try p.compileAllStreaming(options, &count, Callback.receive);
-            try T.expectEqual(@as(usize, 2), count);
+            try T.expectEqual(@as(usize, 1), count);
         },
     }
     const compilation = p.fileById(consumer_id).compilation.?;
     try expectCompilationLacksDiagnosticCode(compilation, 7006);
     try expectCompilationLacksDiagnosticCode(compilation, 2339);
     try expectCompilationLacksDiagnosticCode(compilation, 2344);
-    try T.expectEqual(@as(usize, 2), compilation.diagnostics.items.len);
+    // `value` is `any` here, so TypeScript reports no TS2731 for `${value}`.
+    try T.expectEqual(@as(usize, 1), compilation.diagnostics.items.len);
     try T.expectEqual(@as(u32, 2322), compilation.diagnostics.items[0].code);
-    try T.expectEqual(@as(u32, 2731), compilation.diagnostics.items[1].code);
     if (source_utilities) {
         for (p.files.items) |file| if (file.id != consumer_id) try T.expectEqual(@as(usize, 0), file.compilation.?.diagnostics.items.len);
         try T.expectEqual(@as(u32, @intCast(std.mem.indexOf(u8, consumer, "wrong: never").?)), compilation.diagnostics.items[0].pos);
