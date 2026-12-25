@@ -1179,6 +1179,16 @@
     specifier = String(specifier);
     if (typeof factory !== 'function') throw new TypeError('mock.module() requires a factory function');
     const disposeSym = typeof Symbol === 'function' && Symbol.dispose ? Symbol.dispose : Symbol.for('nodejs.dispose');
+    if (specifier.startsWith('file://')) {
+      try {
+        const urlApi = builtins['node:url'];
+        if (urlApi && typeof urlApi.fileURLToPath === 'function') {
+          specifier = urlApi.fileURLToPath(specifier);
+        } else {
+          specifier = decodeURIComponent(specifier.slice('file://'.length));
+        }
+      } catch {}
+    }
 
     if (isBuiltin(specifier)) {
       const bare = specifier.startsWith('node:') ? specifier.slice(5) : specifier;
@@ -1201,8 +1211,15 @@
       return handle;
     }
 
-    const resolved = resolveNative(specifier, String(parentPath || ''), true, true) ||
-      resolveNative(specifier, String(parentPath || ''), true, false);
+    let resolved = null;
+    try {
+      resolved = resolveNative(specifier, String(parentPath || ''), true, true);
+    } catch {}
+    if (!resolved) {
+      try {
+        resolved = resolveNative(specifier, String(parentPath || ''), true, false);
+      } catch {}
+    }
 
     if (resolved && resolved.path) {
       const modPath = resolved.path;
