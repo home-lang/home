@@ -163,21 +163,37 @@ pub const OverflowMap = struct {
     pub fn put(self: *OverflowMap, key: []const u8, val: Value) !void {
         if (self.index) |*idx| {
             if (idx.get(key)) |slot| {
+                if (self.entries.items[slot].deleted) {
+                    // ECMA-262: re-inserting a deleted key appends at end to preserve insertion order.
+                    const old_key = self.entries.items[slot].key;
+                    const new_slot: u32 = @intCast(self.entries.items.len);
+                    try self.entries.append(self.allocator, .{ .key = old_key, .value = val, .deleted = false });
+                    errdefer _ = self.entries.pop();
+                    try idx.put(self.allocator, old_key, new_slot);
+                    // Clear old key pointer so destroy() doesn't double-free it!
+                    self.entries.items[slot].key = &.{};
+                    return;
+                }
                 self.entries.items[slot].value = val;
-                self.entries.items[slot].deleted = false;
                 return;
             }
             const dup = try self.allocator.dupe(u8, key);
             errdefer self.allocator.free(dup);
             const new_slot: u32 = @intCast(self.entries.items.len);
             try self.entries.append(self.allocator, .{ .key = dup, .value = val });
+            errdefer _ = self.entries.pop();
             try idx.put(self.allocator, dup, new_slot);
             return;
         }
-        for (self.entries.items) |*e| {
-            if (std.mem.eql(u8, e.key, key)) {
+        for (self.entries.items, 0..) |*e, ei| {
+            if (!e.deleted and std.mem.eql(u8, e.key, key)) {
                 e.value = val;
-                e.deleted = false;
+                return;
+            }
+            if (e.deleted and e.key.len > 0 and std.mem.eql(u8, e.key, key)) {
+                const reused_key = e.key;
+                try self.entries.append(self.allocator, .{ .key = reused_key, .value = val, .deleted = false });
+                self.entries.items[ei].key = &.{};
                 return;
             }
         }
@@ -186,30 +202,59 @@ pub const OverflowMap = struct {
         try self.entries.append(self.allocator, .{ .key = dup, .value = val });
         if (self.entries.items.len > 8) {
             var idx: std.StringHashMapUnmanaged(u32) = .empty;
+            errdefer idx.deinit(self.allocator);
             try idx.ensureTotalCapacity(self.allocator, @intCast(self.entries.items.len * 2));
             for (self.entries.items, 0..) |e, i| {
-                idx.putAssumeCapacity(e.key, @intCast(i));
+                if (!e.deleted) idx.putAssumeCapacity(e.key, @intCast(i));
             }
             self.index = idx;
         }
     }
 
     pub fn deleteKey(self: *OverflowMap, key: []const u8) bool {
+        var did_delete = false;
         if (self.index) |*idx| {
-            const slot = idx.get(key) orelse return false;
-            if (!self.entries.items[slot].deleted) {
-                self.entries.items[slot].deleted = true;
-                return true;
+            if (idx.get(key)) |slot| {
+                if (!self.entries.items[slot].deleted) {
+                    self.entries.items[slot].deleted = true;
+                    did_delete = true;
+                }
             }
-            return false;
-        }
-        for (self.entries.items) |*e| {
-            if (!e.deleted and std.mem.eql(u8, e.key, key)) {
-                e.deleted = true;
-                return true;
+        } else {
+            for (self.entries.items) |*e| {
+                if (!e.deleted and std.mem.eql(u8, e.key, key)) {
+                    e.deleted = true;
+                    did_delete = true;
+                    break;
+                }
             }
         }
-        return false;
+        if (did_delete) {
+            // Compact tombstones when dead ratio exceeds 50% (prevents unbounded tombstone leaks).
+            var dead_cnt: usize = 0;
+            for (self.entries.items) |e| {
+                if (e.deleted) dead_cnt += 1;
+            }
+            if (dead_cnt >= 8 and dead_cnt * 2 >= self.entries.items.len) {
+                var write_i: usize = 0;
+                for (self.entries.items) |e| {
+                    if (e.deleted) {
+                        if (e.key.len > 0) self.allocator.free(e.key);
+                    } else {
+                        self.entries.items[write_i] = e;
+                        write_i += 1;
+                    }
+                }
+                self.entries.items.len = write_i;
+                if (self.index) |*idx| {
+                    idx.clearRetainingCapacity();
+                    for (self.entries.items, 0..) |e, i| {
+                        idx.put(self.allocator, e.key, @intCast(i)) catch {};
+                    }
+                }
+            }
+        }
+        return did_delete;
     }
 };
 
@@ -414,12 +459,14 @@ fn safeFloatToI64(n: f64) i64 {
         return out.toOwnedSlice(allocator);
     }
 
-    /// Visit every GC-traced `Value` pointer slot in this object (skipping unboxed scalar slots!).
+    /// Visit every GC-traced `Value` pointer slot in this object (skipping unboxed scalar slots and deleted slots!).
     pub fn visitGcSlots(self: *AotObjectHeader, ctx: anytype, comptime visitor: fn (@TypeOf(ctx), *Value) void) void {
         const slots = self.slotsPtr();
+        const del_mask: u64 = if (self.overflow) |ov| ov.deleted_inline_mask else 0;
         for (0..self.shape.slot_count) |i| {
             const idx: u16 = @intCast(i);
             if (self.shape.isSlotUnboxed(idx)) continue;
+            if (idx < 64 and (del_mask & (@as(u64, 1) << @intCast(idx))) != 0) continue;
             visitor(ctx, @ptrCast(&slots[i]));
         }
         if (self.overflow) |ov| {
@@ -459,19 +506,118 @@ fn appendJsonString(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u
     try out.append(allocator, '"');
 }
 
+/// Exact ECMA-262 Number::toString(10) formatter for any IEEE-754 f64 (max 25 bytes, never overflows!).
+pub fn formatJsF64Into(buf: []u8, v: f64, newline: bool) ?[]const u8 {
+    if (std.math.isNan(v)) return if (newline) "NaN\n" else "NaN";
+    if (std.math.isPositiveInf(v)) return if (newline) "Infinity\n" else "Infinity";
+    if (std.math.isNegativeInf(v)) return if (newline) "-Infinity\n" else "-Infinity";
+    if (v == 0.0) return if (newline) "0\n" else "0";
+
+    const neg = std.math.signbit(v);
+    const abs_v = @abs(v);
+
+    // Format shortest scientific representation via Zig's Ryu/Dragonbox `{e}` (always <= 26 bytes!).
+    var sci_buf: [48]u8 = undefined;
+    const sci = std.fmt.bufPrint(&sci_buf, "{e}", .{abs_v}) catch return null;
+    const e_pos = std.mem.indexOfScalar(u8, sci, 'e') orelse return null;
+    const mant = sci[0..e_pos];
+    const exp: i32 = std.fmt.parseInt(i32, sci[e_pos + 1 ..], 10) catch return null;
+
+    // Extract significand digits without '.' and strip trailing zeros.
+    var digits: [32]u8 = undefined;
+    var k: usize = 0;
+    for (mant) |c| {
+        if (c >= '0' and c <= '9' and k < digits.len) {
+            digits[k] = c;
+            k += 1;
+        }
+    }
+    while (k > 1 and digits[k - 1] == '0') : (k -= 1) {}
+    if (k == 0) return if (newline) "0\n" else "0";
+
+    const n: i32 = exp + 1; // digits before decimal point
+    var pos: usize = 0;
+    const pushChar = struct {
+        fn f(b: []u8, p: *usize, ch: u8) bool {
+            if (p.* >= b.len) return false;
+            b[p.*] = ch;
+            p.* += 1;
+            return true;
+        }
+    }.f;
+
+    if (neg) {
+        if (!pushChar(buf, &pos, '-')) return null;
+    }
+    if (@as(i32, @intCast(k)) <= n and n <= 21) {
+        for (digits[0..k]) |d| {
+            if (!pushChar(buf, &pos, d)) return null;
+        }
+        var z: i32 = n - @as(i32, @intCast(k));
+        while (z > 0) : (z -= 1) {
+            if (!pushChar(buf, &pos, '0')) return null;
+        }
+    } else if (n > 0 and n <= 21) {
+        const nu: usize = @intCast(n);
+        for (digits[0..nu]) |d| {
+            if (!pushChar(buf, &pos, d)) return null;
+        }
+        if (!pushChar(buf, &pos, '.')) return null;
+        for (digits[nu..k]) |d| {
+            if (!pushChar(buf, &pos, d)) return null;
+        }
+    } else if (n > -6 and n <= 0) {
+        if (!pushChar(buf, &pos, '0')) return null;
+        if (!pushChar(buf, &pos, '.')) return null;
+        var z: i32 = -n;
+        while (z > 0) : (z -= 1) {
+            if (!pushChar(buf, &pos, '0')) return null;
+        }
+        for (digits[0..k]) |d| {
+            if (!pushChar(buf, &pos, d)) return null;
+        }
+    } else {
+        if (!pushChar(buf, &pos, digits[0])) return null;
+        if (k > 1) {
+            if (!pushChar(buf, &pos, '.')) return null;
+            for (digits[1..k]) |d| {
+                if (!pushChar(buf, &pos, d)) return null;
+            }
+        }
+        if (!pushChar(buf, &pos, 'e')) return null;
+        if (!pushChar(buf, &pos, if (exp >= 0) '+' else '-')) return null;
+        var abs_exp: u32 = if (exp >= 0) @intCast(exp) else @intCast(-exp);
+        var ebuf: [12]u8 = undefined;
+        var elen: usize = 0;
+        if (abs_exp == 0) {
+            ebuf[0] = '0';
+            elen = 1;
+        } else {
+            while (abs_exp > 0) : (abs_exp /= 10) {
+                ebuf[elen] = @intCast('0' + (abs_exp % 10));
+                elen += 1;
+            }
+        }
+        var ei = elen;
+        while (ei > 0) {
+            ei -= 1;
+            if (!pushChar(buf, &pos, ebuf[ei])) return null;
+        }
+    }
+    if (newline) {
+        if (!pushChar(buf, &pos, '\n')) return null;
+    }
+    return buf[0..pos];
+}
+
 fn appendJsonValue(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), v: Value, depth: u32) std.mem.Allocator.Error!void {
     if (v.isNumber()) {
         const n = v.asNumber();
         if (std.math.isNan(n) or std.math.isInf(n)) {
             try out.appendSlice(allocator, "null");
-        } else if (@floor(n) == n and @abs(n) < 9007199254740991.0) {
-            const iv: i64 = @intFromFloat(n);
-            var buf: [32]u8 = undefined;
-            const txt = std.fmt.bufPrint(&buf, "{d}", .{iv}) catch "0";
-            try out.appendSlice(allocator, txt);
         } else {
             var buf: [64]u8 = undefined;
-            const txt = std.fmt.bufPrint(&buf, "{d}", .{n}) catch "0";
+            const txt = formatJsF64Into(&buf, n, false) orelse "0";
             try out.appendSlice(allocator, txt);
         }
         return;

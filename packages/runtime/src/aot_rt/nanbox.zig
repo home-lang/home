@@ -34,8 +34,7 @@ pub const Value = enum(u64) {
     }
 
     inline fn boxed(t: Tag, raw_payload: u64) Value {
-        std.debug.assert((raw_payload & ~PAYLOAD_MASK) == 0);
-        return fromBits(BOX_MASK | (@as(u64, @intFromEnum(t)) << TAG_SHIFT) | raw_payload);
+        return fromBits(BOX_MASK | (@as(u64, @intFromEnum(t)) << TAG_SHIFT) | (raw_payload & PAYLOAD_MASK));
     }
 
     pub inline fn fromNumber(n: f64) Value {
@@ -179,6 +178,10 @@ pub const Value = enum(u64) {
         if ((ta == .null and tb == .undefined) or (ta == .undefined and tb == .null)) {
             return true;
         }
+        // ECMA-262 §7.2.14: null and undefined ONLY loosely equal each other (never 0, false, or "").
+        if (ta == .null or ta == .undefined or tb == .null or tb == .undefined) {
+            return false;
+        }
         if (a.isNumber() or b.isNumber() or ta == .boolean or tb == .boolean) {
             return a.toNumber() == b.toNumber();
         }
@@ -188,6 +191,7 @@ pub const Value = enum(u64) {
 
 /// GC cell kind tag stored in the low 4 bits of `GcHeader.flags`.
 pub const CellKind = enum(u4) {
+    free = 0,
     aot_object = 1,
     string = 2,
     array = 3,

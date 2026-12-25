@@ -109,6 +109,9 @@ pub const AotHeap = struct {
     /// True once any object in this heap may have allocated a dynamic OverflowMap.
     /// Allows `collect()` and `deinit()` to skip scanning all objects when false.
     has_overflow_maps: bool = false,
+    /// Optional runtime root-visitor hook (roots `AotRuntime.current_exception`, `microtasks`, `promises`).
+    extra_root_ctx: ?*anyopaque = null,
+    extra_root_fn: ?*const fn (?*anyopaque, *AotHeap, *usize) void = null,
 
     pub fn init(allocator: std.mem.Allocator, nursery_bytes: usize) !AotHeap {
         const cap = std.mem.alignForward(usize, @max(nursery_bytes, 64 * 1024), 4096);
@@ -136,9 +139,9 @@ pub const AotHeap = struct {
     fn destroyOverflowMapsInFromSpace(self: *AotHeap) void {
         if (!self.has_overflow_maps) return;
         var off: usize = 0;
-        while (off + @sizeOf(GcHeader) <= self.bump) {
+        while (off + 16 <= self.bump) {
             const hdr: *const GcHeader = @ptrCast(@alignCast(self.from_space.ptr + off));
-            const sz = std.mem.alignForward(usize, @max(hdr.sizeBytes(), @sizeOf(GcHeader)), 8);
+            const sz = std.mem.alignForward(usize, @max(hdr.sizeBytes(), 16), 8);
             if (hdr.kind() == .aot_object and !hdr.isForwarded()) {
                 const obj: *AotObjectHeader = @ptrCast(@alignCast(self.from_space.ptr + off));
                 if (obj.overflow) |ov| {
@@ -165,7 +168,8 @@ pub const AotHeap = struct {
     }
 
     pub fn allocRawUninit(self: *AotHeap, size_bytes: usize) ![]align(8) u8 {
-        const aligned = std.mem.alignForward(usize, @max(size_bytes, @sizeOf(GcHeader)), 8);
+        // Minimum cell size is 16 bytes so Cheney forwarding pointers at offset +8 never corrupt adjacent cells!
+        const aligned = std.mem.alignForward(usize, @max(size_bytes, 16), 8);
         if (self.bump + aligned > self.from_space.len) {
             self.collect();
             // Proactively grow semispace when post-GC occupancy exceeds 50% (or allocation still doesn't fit)
@@ -248,22 +252,31 @@ pub const AotHeap = struct {
 
     fn growSpaces(self: *AotHeap, new_cap: usize) !void {
         const cap = std.mem.alignForward(usize, new_cap, 4096);
+        // Allocate BOTH new semispaces up-front so OOM never leaves from_space.len > to_space.len!
         const new_to = try self.allocator.alignedAlloc(u8, .@"8", cap);
+        errdefer self.allocator.free(new_to);
+        const new_other = try self.allocator.alignedAlloc(u8, .@"8", cap);
         self.allocator.free(self.to_space);
         self.to_space = new_to;
         self.collect();
-        const new_other = try self.allocator.alignedAlloc(u8, .@"8", cap);
         self.allocator.free(self.to_space);
         self.to_space = new_other;
+    }
+
+    pub fn visitRootSlot(self: *AotHeap, slot: *Value, to_bump: *usize) void {
+        self.evacuateSlot(slot, to_bump);
     }
 
     /// Perform a precise Cheney semispace copying collection using `.home_stackmaps`!
     pub fn collect(self: *AotHeap) void {
         var to_bump: usize = 0;
 
-        // 1. Visit pinned global/handle roots.
+        // 1. Visit pinned global/handle roots and runtime roots (exceptions, microtasks, promises).
         for (self.pinned_roots.items) |root_slot| {
             self.evacuateSlot(root_slot, &to_bump);
+        }
+        if (self.extra_root_fn) |rf| {
+            rf(self.extra_root_ctx, self, &to_bump);
         }
 
         // 2. Walk active AOT stack frames using `.home_stackmaps` bitmaps.
@@ -291,7 +304,7 @@ pub const AotHeap = struct {
         var scan: usize = 0;
         while (scan < to_bump) {
             const hdr: *GcHeader = @ptrCast(@alignCast(self.to_space.ptr + scan));
-            const sz = std.mem.alignForward(usize, @max(hdr.sizeBytes(), @sizeOf(GcHeader)), 8);
+            const sz = std.mem.alignForward(usize, @max(hdr.sizeBytes(), 16), 8);
             const Ctx = struct {
                 heap: *AotHeap,
                 to_bump: *usize,
@@ -320,7 +333,7 @@ pub const AotHeap = struct {
                         for (0..clo.env_len) |i| self.evacuateSlot(&env[i], &to_bump);
                     }
                 },
-                .string, .promise, .async_state => {},
+                .free, .string, .promise, .async_state => {},
             }
             scan += sz;
         }
@@ -354,7 +367,7 @@ pub const AotHeap = struct {
             return;
         }
 
-        const sz = std.mem.alignForward(usize, @max(hdr.sizeBytes(), @sizeOf(GcHeader)), 8);
+        const sz = std.mem.alignForward(usize, @max(hdr.sizeBytes(), 16), 8);
         if (to_bump.* + sz > self.to_space.len) return;
         const dst = self.to_space[to_bump.* .. to_bump.* + sz];
         const src: [*]const u8 = @ptrFromInt(addr);
@@ -364,10 +377,8 @@ pub const AotHeap = struct {
 
         // Mark forwarded and write forwarding address into old cell (+8).
         hdr.setForwarded(true);
-        if (sz >= 16) {
-            const fwd_ptr_loc: *usize = @ptrFromInt(addr + 8);
-            fwd_ptr_loc.* = new_addr;
-        }
+        const fwd_ptr_loc: *usize = @ptrFromInt(addr + 8);
+        fwd_ptr_loc.* = new_addr;
         slot.* = retagPtr(val.tag().?, new_addr);
     }
 
