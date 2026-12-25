@@ -1,0 +1,561 @@
+{
+  "description": "Pinned installed-SDK differences: classic TypeScript 5.7.3 versus native TSgo 7.0.2. Each entry overrides only the named live-native comparison fields for classic. Home never uses these allowances. Initial controls were captured before implementation; cold/retained supplemental controls use the same verified installations. Raw control evidence remains under .tmp/goal-1065-incremental.",
+  "versions": {
+    "classic": "Version 5.7.3",
+    "native": "Version 7.0.2"
+  },
+  "matrix": {
+    "composite-project/error-off": {
+      "normalized_stdout": "index.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\ntsconfig.json(3,3): error TS6379: Composite projects may not disable incremental compilation.\n",
+      "build_info": {
+        "dist/tsconfig.tsbuildinfo": {
+          "roots": [
+            "index.ts"
+          ],
+          "diagnostics": [
+            [
+              "index.ts",
+              2322,
+              13,
+              1
+            ]
+          ],
+          "pending": [
+            "index.ts"
+          ],
+          "missing_emit_signatures": [],
+          "signature_present": {
+            "index.ts": true
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      }
+    },
+    "composite-project/error-on": {
+      "changed": []
+    },
+    "composite-build/error-off": {
+      "normalized_stdout": "index.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\ntsconfig.json(3,3): error TS6379: Composite projects may not disable incremental compilation.\n",
+      "build_info": {
+        "dist/tsconfig.tsbuildinfo": {
+          "roots": [
+            "index.ts"
+          ],
+          "diagnostics": [
+            [
+              "index.ts",
+              2322,
+              13,
+              1
+            ]
+          ],
+          "pending": [
+            "index.ts"
+          ],
+          "missing_emit_signatures": [],
+          "signature_present": {
+            "index.ts": true
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      }
+    },
+    "composite-build/error-on": {
+      "changed": []
+    },
+    "composite-build/force-off": {
+      "build_info": {
+        "dist/tsconfig.tsbuildinfo": {
+          "roots": [
+            "index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [
+            "index.ts"
+          ],
+          "missing_emit_signatures": [
+            "index.ts"
+          ],
+          "signature_present": {
+            "index.ts": false
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      }
+    },
+    "noemit-project/error-off": {
+      "exit": 2
+    },
+    "noemit-project/error-on": {
+      "exit": 2
+    },
+    "noemit-build/off": {
+      "changed": [],
+      "build_info": {
+        "dist/tsconfig.tsbuildinfo": {
+          "roots": [
+            "index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [
+            "index.ts"
+          ],
+          "missing_emit_signatures": [],
+          "signature_present": {
+            "index.ts": false
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      }
+    },
+    "noemit-build/off-current": {
+      "changed": [],
+      "build_info": {
+        "dist/tsconfig.tsbuildinfo": {
+          "roots": [
+            "index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [
+            "index.ts"
+          ],
+          "missing_emit_signatures": [],
+          "signature_present": {
+            "index.ts": false
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      }
+    },
+    "nocheck-build/error-on": {
+      "changed": [],
+      "build_info": {
+        "dist/tsconfig.tsbuildinfo": {
+          "schema": "nonincremental",
+          "check_pending": true
+        }
+      }
+    },
+    "direct-default/on": {
+      "normalized_stdout": "error TS5074: Option '--incremental' can only be specified using tsconfig, emitting to single file or when option '--tsBuildInfoFile' is specified.\n"
+    },
+    "direct-default/alias": {
+      "normalized_stdout": "error TS5074: Option '--incremental' can only be specified using tsconfig, emitting to single file or when option '--tsBuildInfoFile' is specified.\n"
+    },
+    "emit-error-build/error-off": {
+      "exit": 1
+    },
+    "emit-error-build/error-on": {
+      "exit": 1
+    },
+    "retained-build/on-nocheck": {
+      "changed": [],
+      "build_info": {
+        "dist/tsconfig.tsbuildinfo": {
+          "schema": "nonincremental",
+          "check_pending": true
+        }
+      }
+    },
+    "retained-build/checked": {
+      "build_info": {
+        "dist/tsconfig.tsbuildinfo": {
+          "roots": [
+            "index.ts"
+          ],
+          "diagnostics": [
+            [
+              "index.ts",
+              2322,
+              13,
+              1
+            ]
+          ],
+          "pending": [
+            "index.ts"
+          ],
+          "missing_emit_signatures": [],
+          "signature_present": {
+            "index.ts": false
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      }
+    },
+    "cold-plain-build/on": {
+      "changed": [],
+      "build_info": {
+        "dist/tsconfig.tsbuildinfo": {
+          "schema": "nonincremental",
+          "check_pending": false
+        }
+      }
+    },
+    "cold-plain-build/current": {
+      "build_info": {
+        "dist/tsconfig.tsbuildinfo": {
+          "schema": "nonincremental",
+          "check_pending": false
+        }
+      }
+    },
+    "cold-incremental-build/on": {
+      "changed": [],
+      "build_info": {
+        "dist/tsconfig.tsbuildinfo": {
+          "schema": "nonincremental",
+          "check_pending": false
+        }
+      }
+    },
+    "cold-incremental-build/current": {
+      "build_info": {
+        "dist/tsconfig.tsbuildinfo": {
+          "schema": "nonincremental",
+          "check_pending": false
+        }
+      }
+    },
+    "cold-composite-project/off": {
+      "build_info": {
+        "dist/tsconfig.tsbuildinfo": {
+          "roots": [
+            "index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [
+            "index.ts"
+          ],
+          "missing_emit_signatures": [
+            "index.ts"
+          ],
+          "signature_present": {
+            "index.ts": false
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      }
+    },
+    "cold-composite-project/off-current": {
+      "build_info": {
+        "dist/tsconfig.tsbuildinfo": {
+          "roots": [
+            "index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [
+            "index.ts"
+          ],
+          "missing_emit_signatures": [
+            "index.ts"
+          ],
+          "signature_present": {
+            "index.ts": false
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      }
+    },
+    "cold-composite-project/error": {
+      "normalized_stdout": "index.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\ntsconfig.json(3,3): error TS6379: Composite projects may not disable incremental compilation.\n",
+      "build_info": {
+        "dist/tsconfig.tsbuildinfo": {
+          "roots": [
+            "index.ts"
+          ],
+          "diagnostics": [
+            [
+              "index.ts",
+              2322,
+              13,
+              1
+            ]
+          ],
+          "pending": [
+            "index.ts"
+          ],
+          "missing_emit_signatures": [],
+          "signature_present": {
+            "index.ts": true
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      }
+    },
+    "cold-composite-build/off": {
+      "build_info": {
+        "dist/tsconfig.tsbuildinfo": {
+          "roots": [
+            "index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [
+            "index.ts"
+          ],
+          "missing_emit_signatures": [
+            "index.ts"
+          ],
+          "signature_present": {
+            "index.ts": false
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      }
+    },
+    "cold-composite-build/off-current": {
+      "build_info": {
+        "dist/tsconfig.tsbuildinfo": {
+          "roots": [
+            "index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [
+            "index.ts"
+          ],
+          "missing_emit_signatures": [
+            "index.ts"
+          ],
+          "signature_present": {
+            "index.ts": false
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      }
+    },
+    "cold-composite-build/error": {
+      "normalized_stdout": "index.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\ntsconfig.json(3,3): error TS6379: Composite projects may not disable incremental compilation.\n",
+      "build_info": {
+        "dist/tsconfig.tsbuildinfo": {
+          "roots": [
+            "index.ts"
+          ],
+          "diagnostics": [
+            [
+              "index.ts",
+              2322,
+              13,
+              1
+            ]
+          ],
+          "pending": [
+            "index.ts"
+          ],
+          "missing_emit_signatures": [],
+          "signature_present": {
+            "index.ts": true
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      }
+    },
+    "direct-unblocked/on": {
+      "normalized_stdout": "error TS5074: Option '--incremental' can only be specified using tsconfig, emitting to single file or when option '--tsBuildInfoFile' is specified.\n"
+    },
+    "direct-unblocked/alias": {
+      "normalized_stdout": "error TS5074: Option '--incremental' can only be specified using tsconfig, emitting to single file or when option '--tsBuildInfoFile' is specified.\n"
+    },
+    "references/force-off": {
+      "build_info": {
+        "app/dist/tsconfig.tsbuildinfo": {
+          "roots": [
+            "app/index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [
+            "app/index.ts"
+          ],
+          "missing_emit_signatures": [
+            "app/index.ts"
+          ],
+          "signature_present": {
+            "app/index.ts": false
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        },
+        "lib/dist/tsconfig.tsbuildinfo": {
+          "roots": [
+            "lib/index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [
+            "lib/index.ts"
+          ],
+          "missing_emit_signatures": [
+            "lib/index.ts"
+          ],
+          "signature_present": {
+            "lib/index.ts": false
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      }
+    }
+  },
+  "watch": {
+    "project-config/initial": {
+      "normalized_stdout": "Starting compilation in watch mode...\nFound 0 errors. Watching for file changes.\n"
+    },
+    "project-config/base-on": {
+      "changed": [
+        "base.json"
+      ],
+      "build_info": {}
+    },
+    "build-config/base-on": {
+      "changed": [
+        "base.json",
+        "lib/dist/tsconfig.tsbuildinfo"
+      ],
+      "build_info": {
+        "lib/dist/tsconfig.tsbuildinfo": {
+          "schema": "nonincremental",
+          "check_pending": false
+        }
+      }
+    },
+    "build-config/restart-on": {
+      "changed": [],
+      "build_info": {
+        "lib/dist/tsconfig.tsbuildinfo": {
+          "schema": "nonincremental",
+          "check_pending": false
+        }
+      }
+    },
+    "build-config/restart-off": {
+      "build_info": {
+        "lib/dist/tsconfig.tsbuildinfo": {
+          "schema": "nonincremental",
+          "check_pending": false
+        }
+      }
+    },
+    "build-off/base-off": {
+      "changed": [
+        "base.json"
+      ]
+    },
+    "build-off/restart-on": {
+      "changed": [],
+      "build_info": {
+        "lib/dist/tsconfig.tsbuildinfo": {
+          "schema": "nonincremental",
+          "check_pending": false
+        }
+      }
+    },
+    "build-off/restart-off": {
+      "build_info": {
+        "lib/dist/tsconfig.tsbuildinfo": {
+          "schema": "nonincremental",
+          "check_pending": false
+        }
+      }
+    },
+    "build-composite/initial": {
+      "build_info": {
+        "lib/dist/tsconfig.tsbuildinfo": {
+          "roots": [
+            "lib/index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [
+            "lib/index.ts"
+          ],
+          "missing_emit_signatures": [
+            "lib/index.ts"
+          ],
+          "signature_present": {
+            "lib/index.ts": false
+          },
+          "check_pending": false,
+          "semantic_pending": [],
+          "emit_diagnostics": []
+        }
+      }
+    },
+    "build-composite/base-off": {
+      "normalized_stdout": "File change detected. Starting incremental compilation...\nlib/index.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\nlib/tsconfig.json(3,3): error TS6379: Composite projects may not disable incremental compilation.\nFound 2 errors. Watching for file changes.\n",
+      "changed": [
+        "base.json"
+      ]
+    },
+    "build-nocheck/base-on": {
+      "changed": [
+        "base.json",
+        "lib/dist/tsconfig.tsbuildinfo"
+      ],
+      "build_info": {
+        "lib/dist/tsconfig.tsbuildinfo": {
+          "schema": "nonincremental",
+          "check_pending": true
+        }
+      }
+    },
+    "build-nocheck/base-off": {
+      "build_info": {
+        "lib/dist/tsconfig.tsbuildinfo": {
+          "roots": [
+            "lib/index.ts"
+          ],
+          "diagnostics": [],
+          "pending": [],
+          "missing_emit_signatures": [],
+          "signature_present": {
+            "lib/index.ts": true
+          },
+          "check_pending": true,
+          "semantic_pending": [
+            "lib/index.ts"
+          ],
+          "emit_diagnostics": []
+        }
+      }
+    },
+    "build-nocheck/restart-on": {
+      "changed": [],
+      "build_info": {
+        "lib/dist/tsconfig.tsbuildinfo": {
+          "schema": "nonincremental",
+          "check_pending": true
+        }
+      }
+    },
+    "build-nocheck/restart-off": {
+      "build_info": {
+        "lib/dist/tsconfig.tsbuildinfo": {
+          "schema": "nonincremental",
+          "check_pending": true
+        }
+      }
+    }
+  }
+}
