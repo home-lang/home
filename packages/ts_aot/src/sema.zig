@@ -41,7 +41,7 @@ pub const InferredShape = struct {
     pub fn unboxedBitmap(self: *const InferredShape) u64 {
         var mask: u64 = 0;
         for (self.fields.items) |f| {
-            if (f.slot_index < 64 and f.kind != .nanbox and f.kind != .aot_obj) {
+            if (f.slot_index < 64 and (f.kind == .i32_val or f.kind == .i64_val or f.kind == .f64_val or f.kind == .bool_val)) {
                 mask |= (@as(u64, 1) << @intCast(f.slot_index));
             }
         }
@@ -493,12 +493,17 @@ fn inferFieldKindFromHir(hir: *const Hir, sint: *const StringInterner, init_node
             break :blk .f64_val;
         },
         .literal_bool => .bool_val,
+        .literal_string, .template_literal => .js_string,
+        .array_literal, .array_type => .js_array,
+        .object_literal, .new_expr => .aot_obj,
         .type_ref => blk: {
             const tn = sint.get(hir_mod.typeRefOf(hir, init_node).name);
             if (std.mem.eql(u8, tn, "i32") or std.mem.eql(u8, tn, "u32")) break :blk .i32_val;
             if (std.mem.eql(u8, tn, "i64") or std.mem.eql(u8, tn, "u64") or std.mem.eql(u8, tn, "number")) break :blk .i64_val;
             if (std.mem.eql(u8, tn, "f64") or std.mem.eql(u8, tn, "f32")) break :blk .f64_val;
             if (std.mem.eql(u8, tn, "boolean")) break :blk .bool_val;
+            if (std.mem.eql(u8, tn, "string")) break :blk .js_string;
+            if (std.mem.eql(u8, tn, "Array")) break :blk .js_array;
             break :blk .nanbox;
         },
         else => .nanbox,

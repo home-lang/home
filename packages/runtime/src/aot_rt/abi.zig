@@ -143,7 +143,7 @@ pub export fn __home_rt_get_prop_ic(
         if (slot.cached_shape == obj.shape and obj.overflow == null) {
             const raw = obj.readRawSlot(slot.slot_index);
             return switch (slot.kind) {
-                .nanbox, .aot_obj => raw,
+                .nanbox, .aot_obj, .js_string, .js_array => raw,
                 .i32_val => Value.fromI32(@bitCast(@as(u32, @truncate(raw)))).bits(),
                 .i64_val => Value.fromI64(@bitCast(raw)).bits(),
                 .f64_val => Value.fromNumber(@bitCast(raw)).bits(),
@@ -197,7 +197,7 @@ pub export fn __home_rt_set_prop_ic(
         if (slot.cached_shape == obj.shape and obj.overflow == null) {
             const val = Value.fromBits(val_bits);
             const raw: u64 = switch (slot.kind) {
-                .nanbox, .aot_obj => val_bits,
+                .nanbox, .aot_obj, .js_string, .js_array => val_bits,
                 .i32_val => @as(u32, @bitCast(jsFloatToI32(val.toNumber()))),
                 .i64_val => @bitCast(jsFloatToI64(val.toNumber())),
                 .f64_val => @bitCast(val.toNumber()),
@@ -222,7 +222,7 @@ pub export fn __home_rt_set_prop_ic(
             }
         }
         const raw: u64 = switch (f.kind) {
-            .nanbox, .aot_obj => val_bits,
+            .nanbox, .aot_obj, .js_string, .js_array => val_bits,
             .i32_val => @as(u32, @bitCast(jsFloatToI32(val.toNumber()))),
             .i64_val => @bitCast(jsFloatToI64(val.toNumber())),
             .f64_val => @bitCast(val.toNumber()),

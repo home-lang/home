@@ -418,13 +418,39 @@ const FnBuilder = struct {
 
     /// Convert an arbitrary SSA value to an exact ECMAScript truthy `bool_t` branch condition.
     /// For `f64_t`, `Math.abs(v) > 0.0` is false for +0.0, -0.0, and NaN, and true for all other values!
+    /// For `js_string_t`, `v.length > 0` matches JS truthiness (`Boolean("") === false`).
     fn toBranchCond(self: *FnBuilder, v: ir.ValueId) !ir.ValueId {
-        if (self.f.insts.items[v].ty == .f64_t) {
+        const ty = self.f.insts.items[v].ty;
+        if (ty == .f64_t) {
             const av = try self.f.emit(self.cur_block, .{ .id = 0, .op = .math_abs, .ty = .f64_t, .a = v });
             const zf = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_f64, .ty = .f64_t, .imm_f64 = 0.0 });
             return self.f.emit(self.cur_block, .{ .id = 0, .op = .cmp_gt, .ty = .bool_t, .a = av, .b = zf });
         }
+        if (ty == .js_string_t) {
+            const slen = try self.f.emit(self.cur_block, .{ .id = 0, .op = .str_len, .ty = .i64_t, .a = v });
+            const zi = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+            return self.f.emit(self.cur_block, .{ .id = 0, .op = .cmp_gt, .ty = .bool_t, .a = slen, .b = zi });
+        }
         return v;
+    }
+
+    fn bindLocalValue(self: *FnBuilder, vname: []const u8, val: ir.ValueId, is_mutable: bool) !void {
+        const val_shape = self.val_shapes.get(val);
+        const val_arr_ety = self.array_elem_types.get(val);
+        if (is_mutable) {
+            const slot_ty = self.f.insts.items[val].ty;
+            const slot = try self.f.emit(self.cur_block, .{ .id = 0, .op = .alloc_local, .ty = slot_ty });
+            _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = slot, .b = val });
+            try self.mutable_locals.put(vname, slot);
+            _ = self.env.remove(vname);
+            _ = self.local_fn_aliases.remove(vname);
+            if (val_arr_ety) |ety| try self.array_elem_types.put(slot, ety);
+        } else {
+            try self.env.put(vname, val);
+            _ = self.mutable_locals.remove(vname);
+            _ = self.local_fn_aliases.remove(vname);
+        }
+        if (val_shape) |sid| try self.local_shapes.put(vname, sid);
     }
 
     fn lowerStmt(self: *FnBuilder, id: NodeId) anyerror!void {
@@ -437,6 +463,84 @@ const FnBuilder = struct {
             },
             .let_decl, .const_decl, .var_decl => {
                 const vp = hir_mod.varDeclOf(self.hir, id);
+                const is_mut = (self.hir.kindOf(id) == .let_decl or self.hir.kindOf(id) == .var_decl);
+
+                // Array destructuring: `const [a, b, ...rest] = arr` (works on packed arrays & strings!)
+                if (vp.name != hir_mod.none_node_id and self.hir.kindOf(vp.name) == .array_pattern) {
+                    const rhs = try self.lowerExpr(vp.init);
+                    const rhs_ty = self.f.insts.items[rhs].ty;
+                    const ety = self.array_elem_types.get(rhs) orelse .i64_t;
+                    const elems = hir_mod.patternElements(self.hir, vp.name);
+                    for (elems, 0..) |elem_id, ei| {
+                        if (elem_id == hir_mod.none_node_id or self.hir.kindOf(elem_id) != .parameter) continue;
+                        const pp = hir_mod.parameterOf(self.hir, elem_id);
+                        const ename = identText(self.hir, self.sint, pp.name) orelse continue;
+                        const idx_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = @intCast(ei) });
+                        if (pp.flags.is_rest) {
+                            const len_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .array_len, .ty = .i64_t, .a = rhs });
+                            const sliced = try self.f.emit(self.cur_block, .{ .id = 0, .op = .packed_array_slice, .ty = .js_array_t, .a = rhs, .b = idx_v, .c = len_v });
+                            try self.array_elem_types.put(sliced, ety);
+                            try self.bindLocalValue(ename, sliced, is_mut);
+                        } else if (rhs_ty == .js_string_t) {
+                            const end_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = @intCast(ei + 1) });
+                            const ch = try self.f.emit(self.cur_block, .{ .id = 0, .op = .str_substring, .ty = .js_string_t, .a = rhs, .b = idx_v, .c = end_v });
+                            try self.bindLocalValue(ename, ch, is_mut);
+                        } else {
+                            var ev = try self.f.emit(self.cur_block, .{ .id = 0, .op = .get_packed_elem, .ty = ety, .a = rhs, .b = idx_v });
+                            if (pp.default_value != hir_mod.none_node_id) {
+                                const len_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .array_len, .ty = .i64_t, .a = rhs });
+                                const in_bounds = try self.f.emit(self.cur_block, .{ .id = 0, .op = .cmp_lt, .ty = .bool_t, .a = idx_v, .b = len_v });
+                                var def_v = try self.lowerExpr(pp.default_value);
+                                if (ety == .f64_t and self.f.insts.items[def_v].ty == .i64_t) {
+                                    def_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = def_v });
+                                }
+                                ev = try self.f.emit(self.cur_block, .{ .id = 0, .op = .select, .ty = ety, .a = in_bounds, .b = ev, .c = def_v });
+                            }
+                            try self.bindLocalValue(ename, ev, is_mut);
+                        }
+                    }
+                    return;
+                }
+
+                // Object destructuring: `const { x, y } = obj`
+                if (vp.name != hir_mod.none_node_id and self.hir.kindOf(vp.name) == .object_pattern) {
+                    const rhs = try self.lowerExpr(vp.init);
+                    const sid_opt = self.shapeOfValue(vp.init, rhs);
+                    const elems = hir_mod.patternElements(self.hir, vp.name);
+                    for (elems) |elem_id| {
+                        if (elem_id == hir_mod.none_node_id or self.hir.kindOf(elem_id) != .parameter) continue;
+                        const pp = hir_mod.parameterOf(self.hir, elem_id);
+                        const pname = identText(self.hir, self.sint, pp.name) orelse continue;
+                        if (sid_opt) |sid| {
+                            if (sid > 0 and sid <= self.sema.shapes.items.len) {
+                                const shape = &self.sema.shapes.items[sid - 1];
+                                if (shape.findFieldSlot(pname)) |slot| {
+                                    const fty = fieldKindToValType(shape.findFieldKind(pname) orelse .i64_val);
+                                    const fv = try self.f.emit(self.cur_block, .{
+                                        .id = 0,
+                                        .op = .load_field,
+                                        .ty = fty,
+                                        .a = rhs,
+                                        .shape_id = sid,
+                                        .slot_index = slot,
+                                    });
+                                    try self.bindLocalValue(pname, fv, is_mut);
+                                    continue;
+                                }
+                            }
+                        }
+                        if (pp.default_value != hir_mod.none_node_id) {
+                            const dv = try self.lowerExpr(pp.default_value);
+                            try self.bindLocalValue(pname, dv, is_mut);
+                        } else {
+                            const str_id = try self.const_pool.internString(pname);
+                            const fv = try self.f.emit(self.cur_block, .{ .id = 0, .op = .get_prop_ic, .ty = .nanbox_t, .a = rhs, .imm_i64 = str_id });
+                            try self.bindLocalValue(pname, fv, is_mut);
+                        }
+                    }
+                    return;
+                }
+
                 const vname = identText(self.hir, self.sint, vp.name) orelse return;
 
                 // Direct non-capturing arrow function binding: `const f = (x) => ...`
@@ -677,14 +781,20 @@ const FnBuilder = struct {
                 self.cur_block = exit_bb;
             },
             .for_of_stmt => {
-                // Lower `for (const/let x of arr)` over packed arrays to a bottom-tested indexed loop
-                // (automatically eligible for 8-wide NEON/SSE2 SIMD vectorization for sum reductions!).
+                // Lower `for (const/let x of arrOrStr)` over packed arrays AND strings to a bottom-tested indexed loop
+                // (packed array sum loops remain automatically eligible for 8-wide NEON/SSE2 SIMD vectorization!).
                 var for_snap = try self.saveScope();
                 defer self.restoreScope(&for_snap);
                 const fop = hir_mod.forInOf(self.hir, id);
                 const arr_v = try self.lowerExpr(fop.source);
-                const ety = self.array_elem_types.get(arr_v) orelse .i64_t;
-                const len_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .array_len, .ty = .i64_t, .a = arr_v });
+                const is_str_iter = (self.f.insts.items[arr_v].ty == .js_string_t);
+                const ety: ir.ValType = if (is_str_iter) .js_string_t else (self.array_elem_types.get(arr_v) orelse .i64_t);
+                const len_v = try self.f.emit(self.cur_block, .{
+                    .id = 0,
+                    .op = if (is_str_iter) .str_len else .array_len,
+                    .ty = .i64_t,
+                    .a = arr_v,
+                });
                 const z0 = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
                 const idx_slot = try self.f.emit(self.cur_block, .{ .id = 0, .op = .alloc_local, .ty = .i64_t, .imm_i64 = 1 });
                 _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = idx_slot, .b = z0 });
@@ -714,7 +824,11 @@ const FnBuilder = struct {
                 try self.loop_stack.append(self.allocator, .{ .break_bb = exit_bb, .continue_bb = cont_bb });
                 self.cur_block = body_bb;
                 const cur_i = try self.f.emit(self.cur_block, .{ .id = 0, .op = .load_local, .ty = .i64_t, .a = idx_slot });
-                const elem_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .get_packed_elem, .ty = ety, .a = arr_v, .b = cur_i });
+                const elem_v: ir.ValueId = if (is_str_iter) blk: {
+                    const one_c = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 1 });
+                    const end_i = try self.f.emit(self.cur_block, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = cur_i, .b = one_c });
+                    break :blk try self.f.emit(self.cur_block, .{ .id = 0, .op = .str_substring, .ty = .js_string_t, .a = arr_v, .b = cur_i, .c = end_i });
+                } else try self.f.emit(self.cur_block, .{ .id = 0, .op = .get_packed_elem, .ty = ety, .a = arr_v, .b = cur_i });
                 if (elem_name) |ename| {
                     if (is_mutable_target) {
                         const eslot = try self.f.emit(self.cur_block, .{ .id = 0, .op = .alloc_local, .ty = ety, .imm_i64 = 1 });
@@ -776,12 +890,24 @@ const FnBuilder = struct {
                     if (cp.value == hir_mod.none_node_id) default_bb = case_bbs[ci];
                 }
 
-                // Dispatch chain
+                // Dispatch chain (string cases use content equality `str_eq`, mixed int/float promotes to `f64`).
+                const disc_ty = self.f.insts.items[disc].ty;
                 for (cases, 0..) |cid, ci| {
                     const cp = hir_mod.switchCaseOf(self.hir, cid);
                     if (cp.value == hir_mod.none_node_id) continue;
-                    const cv = try self.lowerExpr(cp.value);
-                    const eq = try self.f.emit(self.cur_block, .{ .id = 0, .op = .cmp_eq, .ty = .bool_t, .a = disc, .b = cv });
+                    var lhs_c = disc;
+                    var cv = try self.lowerExpr(cp.value);
+                    const cv_ty = self.f.insts.items[cv].ty;
+                    const eq: ir.ValueId = if (disc_ty == .js_string_t and cv_ty == .js_string_t)
+                        try self.f.emit(self.cur_block, .{ .id = 0, .op = .str_eq, .ty = .bool_t, .a = lhs_c, .b = cv })
+                    else blk: {
+                        if (disc_ty == .f64_t and cv_ty == .i64_t) {
+                            cv = try self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = cv });
+                        } else if (cv_ty == .f64_t and disc_ty == .i64_t) {
+                            lhs_c = try self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = lhs_c });
+                        }
+                        break :blk try self.f.emit(self.cur_block, .{ .id = 0, .op = .cmp_eq, .ty = .bool_t, .a = lhs_c, .b = cv });
+                    };
                     const next_test = try self.f.addBlock();
                     _ = try self.f.emit(self.cur_block, .{
                         .id = 0,
@@ -1009,13 +1135,22 @@ const FnBuilder = struct {
             .array_literal => {
                 const al = hir_mod.arrayLiteralOf(self.hir, id);
                 const elems = self.hir.childSlice(al.elements_start, al.elements_len);
-                var elem_vals: std.ArrayListUnmanaged(ir.ValueId) = .empty;
-                defer elem_vals.deinit(self.allocator);
+                const ElemItem = struct { val: ir.ValueId, is_spread: bool, spread_ety: ir.ValType = .i64_t };
+                var items: std.ArrayListUnmanaged(ElemItem) = .empty;
+                defer items.deinit(self.allocator);
                 var has_float = false;
                 for (elems) |e| {
-                    const ev = try self.lowerExpr(e);
-                    if (self.f.insts.items[ev].ty == .f64_t) has_float = true;
-                    try elem_vals.append(self.allocator, ev);
+                    if (self.hir.kindOf(e) == .spread) {
+                        const sp_expr = hir_mod.spreadOf(self.hir, e).expression;
+                        const sv = try self.lowerExpr(sp_expr);
+                        const sety = self.array_elem_types.get(sv) orelse .i64_t;
+                        if (sety == .f64_t) has_float = true;
+                        try items.append(self.allocator, .{ .val = sv, .is_spread = true, .spread_ety = sety });
+                    } else {
+                        const ev = try self.lowerExpr(e);
+                        if (self.f.insts.items[ev].ty == .f64_t) has_float = true;
+                        try items.append(self.allocator, .{ .val = ev, .is_spread = false });
+                    }
                 }
                 const arr = try self.f.emit(self.cur_block, .{
                     .id = 0,
@@ -1025,12 +1160,38 @@ const FnBuilder = struct {
                 });
                 const ety: ir.ValType = if (has_float) .f64_t else .i64_t;
                 try self.array_elem_types.put(arr, ety);
-                for (elem_vals.items) |ev_in| {
-                    var ev = ev_in;
-                    if (ety == .f64_t and self.f.insts.items[ev].ty == .i64_t) {
-                        ev = try self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = ev });
+                for (items.items) |it| {
+                    if (it.is_spread) {
+                        // Inline copy loop for `...spread_arr` into `arr`!
+                        const slen = try self.f.emit(self.cur_block, .{ .id = 0, .op = .array_len, .ty = .i64_t, .a = it.val });
+                        const z0 = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+                        const si_slot = try self.f.emit(self.cur_block, .{ .id = 0, .op = .alloc_local, .ty = .i64_t, .imm_i64 = 1 });
+                        _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = si_slot, .b = z0 });
+                        const s_body = try self.f.addBlock();
+                        const s_done = try self.f.addBlock();
+                        const s_guard = try self.f.emit(self.cur_block, .{ .id = 0, .op = .cmp_lt, .ty = .bool_t, .a = z0, .b = slen });
+                        _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br_if, .ty = .void_t, .a = s_guard, .target_block = s_body, .else_block = s_done });
+
+                        self.cur_block = s_body;
+                        const si = try self.f.emit(self.cur_block, .{ .id = 0, .op = .load_local, .ty = .i64_t, .a = si_slot });
+                        var sev = try self.f.emit(self.cur_block, .{ .id = 0, .op = .get_packed_elem, .ty = it.spread_ety, .a = it.val, .b = si });
+                        if (ety == .f64_t and it.spread_ety == .i64_t) {
+                            sev = try self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = sev });
+                        }
+                        _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .packed_array_push, .ty = .void_t, .a = arr, .b = sev });
+                        const k1 = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 1 });
+                        const si_next = try self.f.emit(self.cur_block, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = si, .b = k1 });
+                        _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = si_slot, .b = si_next });
+                        const s_more = try self.f.emit(self.cur_block, .{ .id = 0, .op = .cmp_lt, .ty = .bool_t, .a = si_next, .b = slen });
+                        _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br_if, .ty = .void_t, .a = s_more, .target_block = s_body, .else_block = s_done });
+                        self.cur_block = s_done;
+                    } else {
+                        var ev = it.val;
+                        if (ety == .f64_t and self.f.insts.items[ev].ty == .i64_t) {
+                            ev = try self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = ev });
+                        }
+                        _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .packed_array_push, .ty = .void_t, .a = arr, .b = ev });
                     }
-                    _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .packed_array_push, .ty = .void_t, .a = arr, .b = ev });
                 }
                 return arr;
             },
@@ -1038,6 +1199,18 @@ const FnBuilder = struct {
                 const ep = hir_mod.elementOf(self.hir, id);
                 const arr = try self.lowerExpr(ep.object);
                 const idx = try self.lowerExpr(ep.index);
+                if (self.f.insts.items[arr].ty == .js_string_t) {
+                    const c1 = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 1 });
+                    const end_idx = try self.f.emit(self.cur_block, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = idx, .b = c1 });
+                    return self.f.emit(self.cur_block, .{
+                        .id = 0,
+                        .op = .str_substring,
+                        .ty = .js_string_t,
+                        .a = arr,
+                        .b = idx,
+                        .c = end_idx,
+                    });
+                }
                 const ety = self.array_elem_types.get(arr) orelse .i64_t;
                 return self.f.emit(self.cur_block, .{
                     .id = 0,
@@ -1207,6 +1380,33 @@ const FnBuilder = struct {
                     } else {
                         try self.env.put(vname, new_val);
                     }
+                } else if (self.hir.kindOf(up.operand) == .member_access) {
+                    const mp = hir_mod.memberOf(self.hir, up.operand);
+                    const obj = try self.lowerExpr(mp.object);
+                    const fname = self.sint.get(mp.name);
+                    if (self.shapeOfValue(mp.object, obj)) |sid| {
+                        if (sid > 0 and sid <= self.sema.shapes.items.len) {
+                            if (self.sema.shapes.items[sid - 1].findFieldSlot(fname)) |slot| {
+                                _ = try self.f.emit(self.cur_block, .{
+                                    .id = 0,
+                                    .op = .store_field,
+                                    .ty = .void_t,
+                                    .a = obj,
+                                    .b = new_val,
+                                    .shape_id = sid,
+                                    .slot_index = slot,
+                                });
+                            }
+                        }
+                    } else {
+                        const str_id = try self.const_pool.internString(fname);
+                        _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .set_prop_ic, .ty = .void_t, .a = obj, .b = new_val, .imm_i64 = str_id });
+                    }
+                } else if (self.hir.kindOf(up.operand) == .element_access) {
+                    const ep = hir_mod.elementOf(self.hir, up.operand);
+                    const arr = try self.lowerExpr(ep.object);
+                    const idx = try self.lowerExpr(ep.index);
+                    _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .set_packed_elem, .ty = .void_t, .a = arr, .b = idx, .c = new_val });
                 }
                 return if (up.op == .post_inc or up.op == .post_dec) old_val else new_val;
             },
@@ -1506,11 +1706,7 @@ const FnBuilder = struct {
                     if (sid > 0 and sid <= self.sema.shapes.items.len) {
                         const shape = &self.sema.shapes.items[sid - 1];
                         if (shape.findFieldSlot(fname)) |slot| {
-                            const fty: ir.ValType = switch (shape.findFieldKind(fname) orelse .i64_val) {
-                                .f64_val => .f64_t,
-                                .bool_val => .bool_t,
-                                else => .i64_t,
-                            };
+                            const fty = fieldKindToValType(shape.findFieldKind(fname) orelse .i64_val);
                             return self.f.emit(self.cur_block, .{
                                 .id = 0,
                                 .op = .load_field,
@@ -1775,11 +1971,14 @@ const FnBuilder = struct {
                     const recv_ty = self.f.insts.items[recv].ty;
                     if (recv_ty == .js_array_t) {
                         if (std.mem.eql(u8, mname, "push") and lowered_args.items.len >= 1) {
-                            var pv = lowered_args.items[0];
-                            if ((self.array_elem_types.get(recv) orelse .i64_t) == .f64_t and self.f.insts.items[pv].ty == .i64_t) {
-                                pv = try self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = pv });
+                            const ety = self.array_elem_types.get(recv) orelse .i64_t;
+                            for (lowered_args.items) |raw_pv| {
+                                var pv = raw_pv;
+                                if (ety == .f64_t and self.f.insts.items[pv].ty == .i64_t) {
+                                    pv = try self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = pv });
+                                }
+                                _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .packed_array_push, .ty = .void_t, .a = recv, .b = pv });
                             }
-                            _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .packed_array_push, .ty = .void_t, .a = recv, .b = pv });
                             return self.f.emit(self.cur_block, .{ .id = 0, .op = .array_len, .ty = .i64_t, .a = recv });
                         }
                         if (std.mem.eql(u8, mname, "pop")) {
@@ -1868,6 +2067,12 @@ const FnBuilder = struct {
                             });
                         }
                     } else if (recv_ty == .js_string_t) {
+                        if (std.mem.eql(u8, mname, "charAt") and lowered_args.items.len >= 1) {
+                            const idx_v = lowered_args.items[0];
+                            const c1 = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 1 });
+                            const end_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = idx_v, .b = c1 });
+                            return self.f.emit(self.cur_block, .{ .id = 0, .op = .str_substring, .ty = .js_string_t, .a = recv, .b = idx_v, .c = end_v });
+                        }
                         if (std.mem.eql(u8, mname, "charCodeAt") and lowered_args.items.len >= 1) {
                             return self.f.emit(self.cur_block, .{ .id = 0, .op = .str_char_code_at, .ty = .i64_t, .a = recv, .b = lowered_args.items[0] });
                         }
@@ -2441,6 +2646,17 @@ fn inferFnReturnType(hir: *const Hir, sint: *const StringInterner, fn_id: NodeId
     }
     if (subtreeHasFloat(hir, sint, fp.body)) return .f64_t;
     return .i64_t;
+}
+
+fn fieldKindToValType(kind: aot_rt.compiled_shape.FieldKind) ir.ValType {
+    return switch (kind) {
+        .f64_val => .f64_t,
+        .bool_val => .bool_t,
+        .js_string => .js_string_t,
+        .js_array => .js_array_t,
+        .aot_obj => .aot_obj_t,
+        else => .i64_t,
+    };
 }
 
 fn inferFnReturnShape(hir: *const Hir, sint: *const StringInterner, fn_id: NodeId, sema: *const sema_mod.ProgramSema) ?sema_mod.ShapeId {

@@ -22,6 +22,8 @@ pub const FieldKind = enum(u8) {
     f64_val = 3,
     bool_val = 4,
     aot_obj = 5,
+    js_string = 6,
+    js_array = 7,
 };
 
 pub const StaticAtom = extern struct {
@@ -255,7 +257,7 @@ pub const AotObjectHeader = extern struct {
             }
             const raw = self.readRawSlot(f.slot_index);
             return switch (f.kind) {
-                .nanbox, .aot_obj => Value.fromBits(raw),
+                .nanbox, .aot_obj, .js_string, .js_array => Value.fromBits(raw),
                 .i32_val => Value.fromI32(@bitCast(@as(u32, @truncate(raw)))),
                 .i64_val => Value.fromI64(@bitCast(raw)),
                 .f64_val => Value.fromNumber(@bitCast(raw)),
@@ -294,7 +296,7 @@ fn safeFloatToI64(n: f64) i64 {
                 }
             }
             const raw: u64 = switch (f.kind) {
-                .nanbox, .aot_obj => val.bits(),
+                .nanbox, .aot_obj, .js_string, .js_array => val.bits(),
                 .i32_val => @as(u32, @bitCast(safeFloatToI32(val.toNumber()))),
                 .i64_val => @bitCast(safeFloatToI64(val.toNumber())),
                 .f64_val => @bitCast(val.toNumber()),
@@ -377,7 +379,7 @@ fn safeFloatToI64(n: f64) i64 {
             }
             const raw = self.readRawSlot(f.slot_index);
             const v: Value = switch (f.kind) {
-                .nanbox, .aot_obj => Value.fromBits(raw),
+                .nanbox, .aot_obj, .js_string, .js_array => Value.fromBits(raw),
                 .i32_val => Value.fromI32(@bitCast(@as(u32, @truncate(raw)))),
                 .i64_val => Value.fromI64(@bitCast(raw)),
                 .f64_val => Value.fromNumber(@bitCast(raw)),
