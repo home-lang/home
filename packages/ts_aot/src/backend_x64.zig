@@ -79,6 +79,8 @@ const RegPlan = struct {
     fused_cmp: []bool,
     fused_shift: []bool,
     fused_tst: []bool,
+    fused_ror: []bool,
+    fused_sext: []bool,
     tail_call: []bool,
     tail_ret: []bool,
     use_count: []u32,
@@ -98,6 +100,8 @@ const RegPlan = struct {
         allocator.free(self.fused_cmp);
         allocator.free(self.fused_shift);
         allocator.free(self.fused_tst);
+        allocator.free(self.fused_ror);
+        allocator.free(self.fused_sext);
         allocator.free(self.tail_call);
         allocator.free(self.tail_ret);
         allocator.free(self.use_count);
@@ -460,6 +464,14 @@ pub const X64SsaBackend = struct {
         errdefer self.allocator.free(fused_tst);
         @memset(fused_tst, false);
 
+        const fused_ror = try self.allocator.alloc(bool, n);
+        errdefer self.allocator.free(fused_ror);
+        @memset(fused_ror, false);
+
+        const fused_sext = try self.allocator.alloc(bool, n);
+        errdefer self.allocator.free(fused_sext);
+        @memset(fused_sext, false);
+
         const tail_call = try self.allocator.alloc(bool, n);
         errdefer self.allocator.free(tail_call);
         @memset(tail_call, false);
@@ -590,6 +602,75 @@ pub const X64SsaBackend = struct {
                         (cmp_i.b != ir.NONE_VAL and f.insts.items[cmp_i.b].ty == .f64_t);
                     if (isCmpOp(cmp_i.op) and !is_fp and use_count[cmp_id] == 1) {
                         fused_cmp[cmp_id] = true;
+                    }
+                }
+                // Fuse 64-bit rotate-right `(x >>> k) | (x << (64 - k))` -> single `ROR r64, imm8`!
+                if (inst.op == .bit_or and inst.a != ir.NONE_VAL and inst.a < n and inst.b != ir.NONE_VAL and inst.b < n and
+                    inst.a != inst.b and use_count[inst.a] == 1 and use_count[inst.b] == 1 and
+                    !crosses_block[inst.a] and !crosses_block[inst.b] and def_block[inst.a] == bid and def_block[inst.b] == bid)
+                {
+                    const sa = f.insts.items[inst.a];
+                    const sb = f.insts.items[inst.b];
+                    if (((sa.op == .ushr and sb.op == .shl) or (sa.op == .shl and sb.op == .ushr)) and
+                        sa.a != ir.NONE_VAL and sa.a < n and sa.a == sb.a and
+                        sa.b != ir.NONE_VAL and sb.b != ir.NONE_VAL and
+                        f.insts.items[sa.b].op == .const_i64 and f.insts.items[sb.b].op == .const_i64)
+                    {
+                        const ka = f.insts.items[sa.b].imm_i64;
+                        const kb = f.insts.items[sb.b].imm_i64;
+                        if (ka >= 1 and ka <= 63 and kb >= 1 and kb <= 63 and ka + kb == 64) {
+                            var clean_r = true;
+                            var seen: u8 = 0;
+                            var kr = bi;
+                            while (kr > 0) {
+                                kr -= 1;
+                                const mid = blk.insts.items[kr];
+                                if (mid == inst.a or mid == inst.b) {
+                                    seen += 1;
+                                    if (seen == 2) break;
+                                    continue;
+                                }
+                                const mi = f.insts.items[mid];
+                                if (!mi.dead and (mi.op == .store_local or mi.op == .call_static or mi.op == .call_rt or mi.op == .call_closure)) {
+                                    clean_r = false;
+                                    break;
+                                }
+                            }
+                            if (clean_r and seen == 2) {
+                                fused_ror[inst.a] = true;
+                                fused_ror[inst.b] = true;
+                                if (def_pos[iid] > last_use_pos[sa.a]) last_use_pos[sa.a] = def_pos[iid];
+                            }
+                        }
+                    }
+                }
+                // Fuse sign-extension `(x << 32|48|56) >> 32|48|56` -> single `MOVSXD`/`MOVSX`!
+                if (inst.op == .shr and inst.a != ir.NONE_VAL and inst.a < n and inst.b != ir.NONE_VAL and
+                    f.insts.items[inst.b].op == .const_i64 and use_count[inst.a] == 1 and
+                    !crosses_block[inst.a] and def_block[inst.a] == bid)
+                {
+                    const amt = f.insts.items[inst.b].imm_i64;
+                    const shl_i = f.insts.items[inst.a];
+                    if ((amt == 32 or amt == 48 or amt == 56) and shl_i.op == .shl and
+                        shl_i.a != ir.NONE_VAL and shl_i.a < n and shl_i.b != ir.NONE_VAL and
+                        f.insts.items[shl_i.b].op == .const_i64 and f.insts.items[shl_i.b].imm_i64 == amt)
+                    {
+                        var clean_sx = true;
+                        var ksx = bi;
+                        while (ksx > 0) {
+                            ksx -= 1;
+                            const mid = blk.insts.items[ksx];
+                            if (mid == inst.a) break;
+                            const mi = f.insts.items[mid];
+                            if (!mi.dead and (mi.op == .store_local or mi.op == .call_static or mi.op == .call_rt or mi.op == .call_closure)) {
+                                clean_sx = false;
+                                break;
+                            }
+                        }
+                        if (clean_sx) {
+                            fused_sext[inst.a] = true;
+                            if (def_pos[iid] > last_use_pos[shl_i.a]) last_use_pos[shl_i.a] = def_pos[iid];
+                        }
                     }
                 }
                 if (inst.op == .add_i64) {
@@ -940,7 +1021,7 @@ pub const X64SsaBackend = struct {
             while (idx < blk.insts.items.len) : (idx += 1) {
                 const iid = blk.insts.items[idx];
                 const inst = f.insts.items[iid];
-                if (inst.dead or inst.ty == .void_t or fused_cmp[iid] or fused_shift[iid] or fused_tst[iid]) continue;
+                if (inst.dead or inst.ty == .void_t or fused_cmp[iid] or fused_shift[iid] or fused_tst[iid] or fused_ror[iid] or fused_sext[iid]) continue;
                 if (locs[iid] != .none or crosses_block[iid]) continue;
 
                 var next_live: ?ir.ValueId = null;
@@ -978,7 +1059,7 @@ pub const X64SsaBackend = struct {
             const blk = &f.blocks.items[bid];
             for (blk.insts.items) |iid| {
                 const inst = f.insts.items[iid];
-                if (inst.dead or inst.ty == .void_t or fused_cmp[iid] or fused_shift[iid] or fused_tst[iid]) continue;
+                if (inst.dead or inst.ty == .void_t or fused_cmp[iid] or fused_shift[iid] or fused_tst[iid] or fused_ror[iid] or fused_sext[iid]) continue;
                 if (locs[iid] != .none or use_count[iid] == 0) continue;
 
                 var crosses_call = false;
@@ -1041,7 +1122,7 @@ pub const X64SsaBackend = struct {
             var xmm_tmp_free: [XMM_POOL_SYSV.len]u32 = @splat(0);
             for (blk.insts.items) |iid| {
                 const inst = f.insts.items[iid];
-                if (inst.dead or inst.ty == .void_t or fused_cmp[iid] or fused_shift[iid] or fused_tst[iid]) continue;
+                if (inst.dead or inst.ty == .void_t or fused_cmp[iid] or fused_shift[iid] or fused_tst[iid] or fused_ror[iid] or fused_sext[iid]) continue;
                 if (locs[iid] != .none or use_count[iid] == 0) continue;
 
                 if (inst.ty == .f64_t) {
@@ -1146,6 +1227,8 @@ pub const X64SsaBackend = struct {
             .fused_cmp = fused_cmp,
             .fused_shift = fused_shift,
             .fused_tst = fused_tst,
+            .fused_ror = fused_ror,
+            .fused_sext = fused_sext,
             .tail_call = tail_call,
             .tail_ret = tail_ret,
             .use_count = use_count,
@@ -1615,7 +1698,7 @@ pub const X64SsaBackend = struct {
         block_emitted: []const bool,
         branches: *std.ArrayListUnmanaged(PendingBranch),
     ) !void {
-        if (plan.fused_shift[inst.id] or plan.fused_tst[inst.id]) return;
+        if (plan.fused_shift[inst.id] or plan.fused_tst[inst.id] or plan.fused_ror[inst.id] or plan.fused_sext[inst.id]) return;
         switch (inst.op) {
             .param => {
                 if (plan.locs[inst.id] == .none) return;
@@ -1730,6 +1813,40 @@ pub const X64SsaBackend = struct {
             .add_i64, .sub_i64, .mul_i64, .bit_and, .bit_or, .bit_xor, .shl, .shr => {
                 if (plan.locs[inst.id] == .none) return;
                 const dst: x64.Register = if (plan.locs[inst.id] == .reg) plan.locs[inst.id].reg else .rax;
+                // Fused 64-bit rotate-right `(x >>> k) | (x << (64 - k))` -> single `ROR r64, imm8`!
+                if (inst.op == .bit_or and inst.a != ir.NONE_VAL and inst.b != ir.NONE_VAL and plan.fused_ror[inst.a] and plan.fused_ror[inst.b]) {
+                    const sa = f.insts.items[inst.a];
+                    const sb = f.insts.items[inst.b];
+                    const ushr_i = if (sa.op == .ushr) sa else sb;
+                    const k: u8 = @intCast(f.insts.items[ushr_i.b].imm_i64);
+                    const rx = try self.loadValToReg(plan, ushr_i.a, dst);
+                    if (rx != dst) try self.asm_buf.movRegReg(dst, rx);
+                    const rex: u8 = if (dst.needsRexPrefix()) 0x49 else 0x48;
+                    if (k == 1) {
+                        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ rex, 0xD1, 0xC8 | dst.encodeModRM() });
+                    } else {
+                        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ rex, 0xC1, 0xC8 | dst.encodeModRM(), k });
+                    }
+                    try self.storeRegToVal(plan, inst.id, dst);
+                    return;
+                }
+                // Fused sign-extension `(x << 32|48|56) >> 32|48|56` -> single `MOVSXD`/`MOVSX`!
+                if (inst.op == .shr and inst.a != ir.NONE_VAL and plan.fused_sext[inst.a]) {
+                    const shl_i = f.insts.items[inst.a];
+                    const amt = f.insts.items[inst.b].imm_i64;
+                    const rx = try self.loadValToReg(plan, shl_i.a, .rax);
+                    const rex: u8 = 0x48 | (if (dst.needsRexPrefix()) @as(u8, 0x04) else 0) | (if (rx.needsRexPrefix()) @as(u8, 0x01) else 0);
+                    const modrm: u8 = 0xC0 | (@as(u8, dst.encodeModRM()) << 3) | rx.encodeModRM();
+                    if (amt == 32) {
+                        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ rex, 0x63, modrm }); // movsxd dst, rx32
+                    } else if (amt == 48) {
+                        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ rex, 0x0F, 0xBF, modrm }); // movsx dst, rx16
+                    } else {
+                        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ rex, 0x0F, 0xBE, modrm }); // movsx dst, rx8
+                    }
+                    try self.storeRegToVal(plan, inst.id, dst);
+                    return;
+                }
                 // Fused 3-operand scaled `LEA dst, [ra + rb*scale]` for `add_i64(a, shl(b, 1|2|3))`!
                 if (inst.op == .add_i64 and ((inst.b != ir.NONE_VAL and plan.fused_shift[inst.b]) or (inst.a != ir.NONE_VAL and plan.fused_shift[inst.a]))) {
                     const b_is_s = (inst.b != ir.NONE_VAL and plan.fused_shift[inst.b]);
@@ -1892,7 +2009,7 @@ pub const X64SsaBackend = struct {
                 }
 
                 const rb = try self.loadValToReg(plan, inst.b, .r10);
-                if (plan.fused_shift[inst.id] or plan.fused_tst[inst.id]) return;
+                if (plan.fused_shift[inst.id] or plan.fused_tst[inst.id] or plan.fused_ror[inst.id] or plan.fused_sext[inst.id]) return;
         switch (inst.op) {
                     .add_i64 => try self.asm_buf.addRegReg(work, rb),
                     .sub_i64 => try self.asm_buf.subRegReg(work, rb),
@@ -2036,7 +2153,7 @@ pub const X64SsaBackend = struct {
                     // movq xmm0, rax; movq xmm1, r10
                     try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x66, 0x48, 0x0F, 0x6E, 0xC0, 0x66, 0x49, 0x0F, 0x6E, 0xCA });
                     try self.asm_buf.xorRegReg(.rax, .rax);
-                    if (plan.fused_shift[inst.id] or plan.fused_tst[inst.id]) return;
+                    if (plan.fused_shift[inst.id] or plan.fused_tst[inst.id] or plan.fused_ror[inst.id] or plan.fused_sext[inst.id]) return;
         switch (inst.op) {
                         .cmp_gt => {
                             // ucomisd xmm0, xmm1; seta al (CF=0 && ZF=0 -> false on NaN!)
@@ -2099,7 +2216,7 @@ pub const X64SsaBackend = struct {
                 }
                 if (plan.fused_cmp[inst.id] or plan.locs[inst.id] == .none) return;
                 try self.asm_buf.xorRegReg(.rax, .rax);
-                if (plan.fused_shift[inst.id] or plan.fused_tst[inst.id]) return;
+                if (plan.fused_shift[inst.id] or plan.fused_tst[inst.id] or plan.fused_ror[inst.id] or plan.fused_sext[inst.id]) return;
         switch (inst.op) {
                     .cmp_eq => try self.asm_buf.seteReg(.rax),
                     .cmp_ne => try self.asm_buf.setneReg(.rax),
@@ -2176,7 +2293,13 @@ pub const X64SsaBackend = struct {
                 const ra = try self.loadValToReg(plan, inst.a, dst);
                 if (ra != dst) try self.asm_buf.movRegReg(dst, ra);
                 if (plan.locs[inst.b] == .inline_const and plan.locs[inst.b].inline_const >= 0 and plan.locs[inst.b].inline_const <= 63) {
-                    try self.asm_buf.shrRegImm8(dst, @intCast(plan.locs[inst.b].inline_const));
+                    const amt = plan.locs[inst.b].inline_const;
+                    if (amt == 1) {
+                        const rex: u8 = if (dst.needsRexPrefix()) 0x49 else 0x48;
+                        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ rex, 0xD1, 0xE8 | dst.encodeModRM() });
+                    } else {
+                        try self.asm_buf.shrRegImm8(dst, @intCast(amt));
+                    }
                 } else {
                     const rb = try self.loadValToReg(plan, inst.b, .rcx);
                     if (rb != .rcx) try self.asm_buf.movRegReg(.rcx, rb);
@@ -3252,4 +3375,38 @@ test "X64SsaBackend Wave 11B: native XMM regalloc, leaf zero-prologue, TCO jmp, 
     const f2 = code[off2..];
     try testing.expect(std.mem.indexOf(u8, f2, &.{ 0x41, 0x0F, 0x44, 0xC2 }) != null); // branchless cmovz eax, r10d!
     try testing.expect(std.mem.indexOf(u8, f2, &.{ 0x48, 0x83, 0xE0, 0x07 }) != null); // compact 4B `and rax, 7`!
+}
+
+test "X64SsaBackend emits fused ROR, MOVSXD/MOVSX sign-extension, and 3-byte SHR-by-1" {
+    const testing = std.testing;
+    var mod = ir.ModuleIr.init(testing.allocator);
+    defer mod.deinit();
+
+    var f = try ir.FunctionIr.init(testing.allocator, "rorAndSext", .i64_t);
+    try f.param_types.appendSlice(testing.allocator, &.{ .i64_t, .i64_t });
+    const b0 = try f.addBlock();
+    const x = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 0 });
+    const y = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 1 });
+    const k8 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 8 });
+    const k56 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 56 });
+    const r_hi = try f.emit(b0, .{ .id = 0, .op = .ushr, .ty = .i64_t, .a = x, .b = k8 });
+    const r_lo = try f.emit(b0, .{ .id = 0, .op = .shl, .ty = .i64_t, .a = x, .b = k56 });
+    const ror_v = try f.emit(b0, .{ .id = 0, .op = .bit_or, .ty = .i64_t, .a = r_hi, .b = r_lo }); // ROR r64, 8!
+    const k32 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 32 });
+    const sh32 = try f.emit(b0, .{ .id = 0, .op = .shl, .ty = .i64_t, .a = y, .b = k32 });
+    const sx32 = try f.emit(b0, .{ .id = 0, .op = .shr, .ty = .i64_t, .a = sh32, .b = k32 }); // MOVSXD (0x63)!
+    const k1 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 1 });
+    const half = try f.emit(b0, .{ .id = 0, .op = .ushr, .ty = .i64_t, .a = sx32, .b = k1 }); // 3-byte SHR r64, 1 (0xD1)!
+    const tot = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = ror_v, .b = half });
+    _ = try f.emit(b0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = tot });
+    try mod.functions.append(testing.allocator, f);
+    try mod.verify();
+
+    var be = X64SsaBackend.init(testing.allocator, .sysv, .elf);
+    defer be.deinit();
+    try be.emitFunction(&mod.functions.items[0], &mod);
+    const code = be.asm_buf.code.items;
+    try testing.expect(std.mem.indexOfScalar(u8, code, 0xC1) != null); // ror r64, 8
+    try testing.expect(std.mem.indexOfScalar(u8, code, 0x63) != null); // movsxd
+    try testing.expect(std.mem.indexOfScalar(u8, code, 0xD1) != null); // shr r64, 1
 }
