@@ -17,7 +17,12 @@ pub const SecurityContext = struct {
         const user = parts.next() orelse return error.InvalidContext;
         const role = parts.next() orelse return error.InvalidContext;
         const type_label = parts.next() orelse return error.InvalidContext;
-        const level = parts.next() orelse "s0"; // Default level
+        if (user.len == 0 or role.len == 0 or type_label.len == 0) {
+            return error.InvalidContext;
+        }
+        // Preserve full MLS/MCS level including categories after ':' (e.g. "s0-s0:c0.c1023")
+        const rest = parts.rest();
+        const level = if (rest.len > 0) rest else "s0";
 
         return create(allocator, user, role, type_label, level);
     }
@@ -122,48 +127,56 @@ pub const Level = struct {
         self.categories.deinit();
     }
 
-    /// Parse level string (e.g., "s0", "s0:c0.c3", "s0-s1:c0.c1023")
+    /// Parse level string (e.g., "s0", "s0:c0.c3", "s0:c42", "s0-s1:c0.c1023")
     pub fn parse(allocator: std.mem.Allocator, level_str: []const u8) !Level {
         var level = Level.init(allocator);
+        errdefer level.deinit();
 
-        // Extract sensitivity (e.g., "s0" -> 0)
-        if (level_str.len > 0 and level_str[0] == 's') {
-            if (level_str.len > 1) {
-                level.sensitivity = level_str[1] - '0';
-            }
+        // Fail closed: require valid 's<digits>' sensitivity prefix
+        if (level_str.len < 2 or level_str[0] != 's') {
+            return error.InvalidLevel;
+        }
+        var pos: usize = 1;
+        while (pos < level_str.len and std.ascii.isDigit(level_str[pos])) : (pos += 1) {}
+        if (pos == 1) return error.InvalidLevel;
+        level.sensitivity = try std.fmt.parseInt(u8, level_str[1..pos], 10);
+
+        // Optional MLS range upper bound (e.g. "-s1")
+        if (pos < level_str.len and level_str[pos] == '-') {
+            pos += 1;
+            if (pos >= level_str.len or level_str[pos] != 's') return error.InvalidLevel;
+            pos += 1;
+            const hi_start = pos;
+            while (pos < level_str.len and std.ascii.isDigit(level_str[pos])) : (pos += 1) {}
+            if (pos == hi_start) return error.InvalidLevel;
+            _ = try std.fmt.parseInt(u8, level_str[hi_start..pos], 10);
         }
 
-        // Parse categories (c0.c3 format means categories 0 through 3)
-        // Format: s0:c0.c3 or s0:c0,c1,c5 or s0-s1:c0.c1023
-        if (std.mem.indexOf(u8, level_str, ":c")) |cat_start| {
-            const cat_str = level_str[cat_start + 2 ..];
+        // Only end-of-string or ':' category separator may follow
+        if (pos < level_str.len) {
+            if (level_str[pos] != ':') return error.InvalidLevel;
+            const cat_list = level_str[pos + 1 ..];
+            if (cat_list.len == 0) return error.InvalidLevel;
+            var cat_parts = std.mem.splitScalar(u8, cat_list, ',');
+            while (cat_parts.next()) |raw_part| {
+                const part = std.mem.trim(u8, raw_part, " \t");
+                if (part.len < 2 or part[0] != 'c') return error.InvalidLevel;
 
-            // Check for range format (c0.c3)
-            if (std.mem.indexOf(u8, cat_str, ".c")) |range_sep| {
-                const start_str = cat_str[0..range_sep];
-                const end_str = cat_str[range_sep + 2 ..];
+                if (std.mem.indexOf(u8, part, ".c")) |range_sep| {
+                    const start_cat = try std.fmt.parseInt(u16, part[1..range_sep], 10);
+                    const end_cat = try std.fmt.parseInt(u16, part[range_sep + 2 ..], 10);
+                    if (end_cat < start_cat) return error.InvalidLevel;
 
-                // Find end of range (might have comma after)
-                const end_idx = std.mem.indexOfScalar(u8, end_str, ',') orelse end_str.len;
-                const end_val = end_str[0..end_idx];
-
-                const start_cat = std.fmt.parseInt(u16, start_str, 10) catch 0;
-                const end_cat = std.fmt.parseInt(u16, end_val, 10) catch start_cat;
-
-                // Add all categories in range
-                var cat = start_cat;
-                while (cat <= end_cat) : (cat += 1) {
-                    try level.categories.put(cat, {});
-                }
-            } else {
-                // Parse comma-separated categories (c0,c1,c5)
-                var cat_parts = std.mem.splitScalar(u8, cat_str, ',');
-                while (cat_parts.next()) |part| {
-                    if (part.len > 0 and part[0] == 'c') {
-                        if (std.fmt.parseInt(u16, part[1..], 10)) |cat| {
-                            try level.categories.put(cat, {});
-                        } else |_| {}
+                    // Guard u16 overflow when end_cat == 65535
+                    var cat: u16 = start_cat;
+                    while (true) {
+                        try level.categories.put(cat, {});
+                        if (cat == end_cat) break;
+                        cat += 1;
                     }
+                } else {
+                    const cat = try std.fmt.parseInt(u16, part[1..], 10);
+                    try level.categories.put(cat, {});
                 }
             }
         }

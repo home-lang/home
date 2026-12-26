@@ -58,14 +58,17 @@ pub const System = struct {
 
     pub fn init(allocator: std.mem.Allocator, config: Config) !*System {
         const system = try allocator.create(System);
+        errdefer allocator.destroy(system);
 
         const sys_policy = try Policy.init(allocator);
         errdefer sys_policy.deinit();
+        sys_policy.default_decision = if (config.default_deny) .deny else .allow;
 
         const sys_audit = if (config.audit_enabled)
             try AuditLog.init(allocator)
         else
             null;
+        errdefer if (sys_audit) |log| log.deinit();
 
         system.* = .{
             .allocator = allocator,
@@ -96,19 +99,27 @@ pub const System = struct {
         lockMutex(&self.mutex);
         defer self.mutex.unlock();
 
-        const decision = try enforcement.evaluate(
+        if (self.config.mode == .disabled) {
+            return AccessDecision.allow("MAC disabled");
+        }
+
+        const raw_decision = try enforcement.evaluate(
             self.policy,
             subject,
             object,
             operation,
         );
 
-        // Audit the decision
+        // Audit the underlying policy decision (including would-be denials in permissive mode)
         if (self.audit) |log| {
-            try log.logAccess(subject, object, operation, decision);
+            try log.logAccess(subject, object, operation, raw_decision);
         }
 
-        return decision;
+        if (self.config.mode == .permissive and !raw_decision.allowed) {
+            return AccessDecision.allowWithAudit("Permissive mode: would have been denied");
+        }
+
+        return raw_decision;
     }
 
     /// Set enforcement mode
@@ -199,7 +210,9 @@ test "MAC system loads a policy from the supplied directory" {
     defer system.deinit();
     try system.loadPolicy(io, tmp.dir, "rules.policy");
     try std.testing.expectEqual(@as(usize, 1), system.policy.count());
-    try std.testing.expectEqual(audit.EventType.policy_loaded, system.audit.?.getRecent(1)[0].event_type);
+    const recent = try system.audit.?.getRecentOwned(allocator, 1);
+    defer AuditLog.freeEntries(allocator, recent);
+    try std.testing.expectEqual(audit.EventType.policy_loaded, recent[0].event_type);
 
     var subject = try SecurityContext.parse(allocator, "user_u:user_r:user_t:s0");
     defer subject.deinit(allocator);

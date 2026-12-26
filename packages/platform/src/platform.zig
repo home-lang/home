@@ -295,7 +295,8 @@ pub const ArchFeatures = struct {
     pub fn cacheLineSize() usize {
         return switch (Arch.current()) {
             .x86, .x86_64 => 64,
-            .arm, .aarch64 => 64,
+            .arm => 64,
+            .aarch64 => if (OS.current() == .macos) 128 else 64,
             .riscv32, .riscv64 => 64,
             else => 64,
         };
@@ -331,20 +332,41 @@ pub const ArchFeatures = struct {
 // ============================================================================
 
 pub const PlatformConstants = struct {
-    // System call numbers differ between platforms
-    pub const SYSCALL_EXIT = selectByArch(usize, .{
-        .default = 0,
-        .x86_64 = 60, // exit on Linux x86_64
-        .aarch64 = 93, // exit on Linux aarch64
-        .riscv64 = 93, // exit on Linux riscv64
-    });
+    // System call numbers differ by BOTH OS and CPU architecture.
+    // Returns null on unsupported OS/arch combinations rather than 0 (which is SYS_read on Linux x86_64).
+    pub const SYSCALL_EXIT: ?usize = switch (OS.current()) {
+        .linux => switch (Arch.current()) {
+            .x86 => 1,
+            .x86_64 => 60,
+            .arm => 1,
+            .aarch64, .riscv32, .riscv64 => 93,
+            else => null,
+        },
+        .macos => switch (Arch.current()) {
+            .x86_64 => 0x2000001, // BSD class (2 << 24) | SYS_exit (1)
+            .aarch64 => 1, // SYS_exit in x16 on Apple Silicon
+            else => null,
+        },
+        .freebsd, .openbsd, .netbsd => 1,
+        else => null,
+    };
 
-    pub const SYSCALL_WRITE = selectByArch(usize, .{
-        .default = 0,
-        .x86_64 = 1, // write on Linux x86_64
-        .aarch64 = 64, // write on Linux aarch64
-        .riscv64 = 64, // write on Linux riscv64
-    });
+    pub const SYSCALL_WRITE: ?usize = switch (OS.current()) {
+        .linux => switch (Arch.current()) {
+            .x86 => 4,
+            .x86_64 => 1,
+            .arm => 4,
+            .aarch64, .riscv32, .riscv64 => 64,
+            else => null,
+        },
+        .macos => switch (Arch.current()) {
+            .x86_64 => 0x2000004, // BSD class (2 << 24) | SYS_write (4)
+            .aarch64 => 4, // SYS_write in x16 on Apple Silicon
+            else => null,
+        },
+        .freebsd, .openbsd, .netbsd => 4,
+        else => null,
+    };
 
     // Signal numbers differ
     pub const SIGINT = selectByOS(i32, .{
@@ -570,9 +592,11 @@ test "feature detection" {
 test "platform constants" {
     const testing = std.testing;
 
-    // Syscall numbers should be non-zero
-    try testing.expect(PlatformConstants.SYSCALL_EXIT >= 0);
-    try testing.expect(PlatformConstants.SYSCALL_WRITE >= 0);
+    // Syscall numbers should be defined on Unix targets
+    if (OS.current().isUnix()) {
+        try testing.expect(PlatformConstants.SYSCALL_EXIT != null);
+        try testing.expect(PlatformConstants.SYSCALL_WRITE != null);
+    }
 
     // Signal numbers should be valid
     try testing.expect(PlatformConstants.SIGINT > 0);

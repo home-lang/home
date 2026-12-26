@@ -142,7 +142,7 @@ pub const ProcessCapabilities = struct {
 
     /// Grant full capabilities (root-like)
     pub fn grantAll(self: *ProcessCapabilities) !void {
-        inline for (@typeInfo(Capability).Enum.fields) |field| {
+        inline for (@typeInfo(Capability).@"enum".fields) |field| {
             const cap: Capability = @enumFromInt(field.value);
             try self.permitted.add(cap);
             try self.effective.add(cap);
@@ -162,7 +162,8 @@ pub const CapabilitySets = struct {
     /// Root capabilities (all capabilities)
     pub fn root(allocator: std.mem.Allocator) !CapabilitySet {
         var set = CapabilitySet.init(allocator);
-        inline for (@typeInfo(Capability).Enum.fields) |field| {
+        errdefer set.deinit();
+        inline for (@typeInfo(Capability).@"enum".fields) |field| {
             try set.add(@enumFromInt(field.value));
         }
         return set;
@@ -171,6 +172,7 @@ pub const CapabilitySets = struct {
     /// Network service capabilities (bind privileged ports, network admin)
     pub fn networkService(allocator: std.mem.Allocator) !CapabilitySet {
         var set = CapabilitySet.init(allocator);
+        errdefer set.deinit();
         try set.add(.CAP_NET_BIND_SERVICE);
         try set.add(.CAP_NET_ADMIN);
         return set;
@@ -179,6 +181,7 @@ pub const CapabilitySets = struct {
     /// File management capabilities
     pub fn fileManager(allocator: std.mem.Allocator) !CapabilitySet {
         var set = CapabilitySet.init(allocator);
+        errdefer set.deinit();
         try set.add(.CAP_CHOWN);
         try set.add(.CAP_DAC_OVERRIDE);
         try set.add(.CAP_FOWNER);
@@ -191,21 +194,59 @@ pub const CapabilitySets = struct {
     }
 };
 
-/// Check if operation requires capability
-pub fn requiresCapability(operation: []const u8) ?Capability {
-    const map = std.ComptimeStringMap(Capability, .{
-        .{ "chown", .CAP_CHOWN },
-        .{ "chmod", .CAP_FOWNER },
-        .{ "kill", .CAP_KILL },
-        .{ "setuid", .CAP_SETUID },
-        .{ "setgid", .CAP_SETGID },
-        .{ "bind_privileged", .CAP_NET_BIND_SERVICE },
-        .{ "ptrace", .CAP_SYS_PTRACE },
-        .{ "reboot", .CAP_SYS_BOOT },
-        .{ "chroot", .CAP_SYS_CHROOT },
-    });
+const privileged_op_map = std.StaticStringMap(Capability).initComptime(.{
+    .{ "chown", .CAP_CHOWN },
+    .{ "chmod", .CAP_FOWNER },
+    .{ "dac_override", .CAP_DAC_OVERRIDE },
+    .{ "dac_read_search", .CAP_DAC_READ_SEARCH },
+    .{ "fowner", .CAP_FOWNER },
+    .{ "fsetid", .CAP_FSETID },
+    .{ "kill", .CAP_KILL },
+    .{ "setuid", .CAP_SETUID },
+    .{ "setgid", .CAP_SETGID },
+    .{ "setpcap", .CAP_SETPCAP },
+    .{ "bind_privileged", .CAP_NET_BIND_SERVICE },
+    .{ "net_broadcast", .CAP_NET_BROADCAST },
+    .{ "net_admin", .CAP_NET_ADMIN },
+    .{ "net_raw", .CAP_NET_RAW },
+    .{ "chroot", .CAP_SYS_CHROOT },
+    .{ "ptrace", .CAP_SYS_PTRACE },
+    .{ "mount", .CAP_SYS_ADMIN },
+    .{ "umount", .CAP_SYS_ADMIN },
+    .{ "sys_admin", .CAP_SYS_ADMIN },
+    .{ "syslog", .CAP_SYS_ADMIN },
+    .{ "reboot", .CAP_SYS_BOOT },
+    .{ "settime", .CAP_SYS_TIME },
+    .{ "sys_time", .CAP_SYS_TIME },
+    .{ "load_module", .CAP_SYS_MODULE },
+    .{ "sys_module", .CAP_SYS_MODULE },
+    .{ "rawio", .CAP_SYS_RAWIO },
+    .{ "sys_rawio", .CAP_SYS_RAWIO },
+    .{ "audit_control", .CAP_AUDIT_CONTROL },
+    .{ "audit_write", .CAP_AUDIT_WRITE },
+});
 
-    return map.get(operation);
+const unprivileged_op_map = std.StaticStringMap(void).initComptime(.{
+    .{ "read", {} },
+    .{ "write", {} },
+    .{ "stat", {} },
+    .{ "fork", {} },
+    .{ "exec", {} },
+});
+
+/// Check if operation requires a specific capability.
+pub fn requiresCapability(operation: []const u8) ?Capability {
+    return privileged_op_map.get(operation);
+}
+
+/// Fail-closed capability check: allows known unprivileged operations, requires
+/// the mapped effective capability for known privileged operations, and denies
+/// unknown operations.
+pub fn isOperationPermitted(caps: *const ProcessCapabilities, operation: []const u8) bool {
+    if (privileged_op_map.get(operation)) |required| {
+        return caps.isEffective(required);
+    }
+    return unprivileged_op_map.has(operation);
 }
 
 test "capability set" {

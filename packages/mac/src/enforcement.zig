@@ -138,16 +138,22 @@ pub const MLSEnforcement = struct {
         return object_level.dominates(subject_level);
     }
 
-    /// Check no-read-up, no-write-down (Bell-LaPadula model)
+    /// Check no-read-up, no-write-down (Bell-LaPadula model).
+    /// Fails closed: read/observation operations enforce read-down, mutating/
+    /// signaling operations enforce write-up, and privileged system operations
+    /// are denied under pure BLP.
     pub fn checkBLP(
         subject_level: context.Level,
         object_level: context.Level,
         operation: Operation,
     ) bool {
         return switch (operation) {
-            .read => checkReadDown(subject_level, object_level),
-            .write, .append => checkWriteUp(subject_level, object_level),
-            else => true, // Other operations not subject to MLS
+            // Read / observation operations: no read-up
+            .read, .execute, .exec, .recv, .mmap, .shm_attach, .listen, .accept => checkReadDown(subject_level, object_level),
+            // Write / mutation / signaling operations: no write-down
+            .write, .append, .create, .delete, .rename, .chmod, .chown, .send, .connect, .bind, .fork, .kill, .ptrace, .signal, .shm_create => checkWriteUp(subject_level, object_level),
+            // Privileged/system operations: fail closed
+            .setuid, .setgid, .mount, .umount, .syslog, .reboot => false,
         };
     }
 };
@@ -172,8 +178,10 @@ test "policy evaluation" {
     var pol = try Policy.init(testing.allocator);
     defer pol.deinit();
 
-    const subject = try SecurityContext.create(testing.allocator, "user_u", "user_r", "user_t", "s0");
-    const object = try SecurityContext.create(testing.allocator, "system_u", "object_r", "file_t", "s0");
+    var subject = try SecurityContext.create(testing.allocator, "user_u", "user_r", "user_t", "s0");
+    defer subject.deinit(testing.allocator);
+    var object = try SecurityContext.create(testing.allocator, "system_u", "object_r", "file_t", "s0");
+    defer object.deinit(testing.allocator);
 
     try pol.addRule(.{
         .subject = subject,

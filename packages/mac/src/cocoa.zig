@@ -4,6 +4,7 @@
 // This module uses the Objective-C runtime to interface with macOS frameworks
 
 const std = @import("std");
+const builtin = @import("builtin");
 const ffi = @import("ffi");
 
 // ============================================================================
@@ -13,7 +14,7 @@ const ffi = @import("ffi");
 pub const id = ?*anyopaque;
 pub const Class = ?*opaque {};
 pub const SEL = ?*opaque {};
-pub const IMP = ?*const fn () callconv(.C) void;
+pub const IMP = ?*const fn () callconv(.c) void;
 pub const Method = ?*opaque {};
 pub const Ivar = ?*opaque {};
 pub const Protocol = ?*opaque {};
@@ -94,38 +95,60 @@ pub extern "c" fn objc_msgSend() void;
 pub extern "c" fn objc_msgSend_stret() void;
 pub extern "c" fn objc_msgSend_fpret() void;
 
-// Type-safe message send wrappers
+fn objcMsgSendSymbol(comptime ReturnType: type) *const anyopaque {
+    // On x86_64 macOS, floating-point returns use objc_msgSend_fpret and
+    // large struct returns (> 16 bytes) use objc_msgSend_stret. ARM64 always uses objc_msgSend.
+    if (comptime builtin.cpu.arch == .x86_64) {
+        if (ReturnType == f32 or ReturnType == f64 or ReturnType == f80) {
+            return @ptrCast(&objc_msgSend_fpret);
+        }
+        if (@typeInfo(ReturnType) == .@"struct" and @sizeOf(ReturnType) > 16) {
+            return @ptrCast(&objc_msgSend_stret);
+        }
+    }
+    return @ptrCast(&objc_msgSend);
+}
+
+// Type-safe message send wrappers (ABI-aware for ARM64 & x86_64)
 pub fn msgSend(obj: id, selector: SEL, comptime ReturnType: type) ReturnType {
-    const func = @as(*const fn (id, SEL) callconv(.c) ReturnType, @ptrCast(&objc_msgSend));
+    const func = @as(*const fn (id, SEL) callconv(.c) ReturnType, @ptrCast(@alignCast(objcMsgSendSymbol(ReturnType))));
     return func(obj, selector);
 }
 
 pub fn msgSend1(obj: id, selector: SEL, comptime ReturnType: type, arg1: anytype) ReturnType {
-    const func = @as(*const fn (id, SEL, @TypeOf(arg1)) callconv(.c) ReturnType, @ptrCast(&objc_msgSend));
+    const func = @as(*const fn (id, SEL, @TypeOf(arg1)) callconv(.c) ReturnType, @ptrCast(@alignCast(objcMsgSendSymbol(ReturnType))));
     return func(obj, selector, arg1);
 }
 
 pub fn msgSend2(obj: id, selector: SEL, comptime ReturnType: type, arg1: anytype, arg2: anytype) ReturnType {
-    const func = @as(*const fn (id, SEL, @TypeOf(arg1), @TypeOf(arg2)) callconv(.c) ReturnType, @ptrCast(&objc_msgSend));
+    const func = @as(*const fn (id, SEL, @TypeOf(arg1), @TypeOf(arg2)) callconv(.c) ReturnType, @ptrCast(@alignCast(objcMsgSendSymbol(ReturnType))));
     return func(obj, selector, arg1, arg2);
 }
 
 pub fn msgSend3(obj: id, selector: SEL, comptime ReturnType: type, arg1: anytype, arg2: anytype, arg3: anytype) ReturnType {
-    const func = @as(*const fn (id, SEL, @TypeOf(arg1), @TypeOf(arg2), @TypeOf(arg3)) callconv(.c) ReturnType, @ptrCast(&objc_msgSend));
+    const func = @as(*const fn (id, SEL, @TypeOf(arg1), @TypeOf(arg2), @TypeOf(arg3)) callconv(.c) ReturnType, @ptrCast(@alignCast(objcMsgSendSymbol(ReturnType))));
     return func(obj, selector, arg1, arg2, arg3);
 }
 
 pub fn msgSend4(obj: id, selector: SEL, comptime ReturnType: type, arg1: anytype, arg2: anytype, arg3: anytype, arg4: anytype) ReturnType {
-    const func = @as(*const fn (id, SEL, @TypeOf(arg1), @TypeOf(arg2), @TypeOf(arg3), @TypeOf(arg4)) callconv(.c) ReturnType, @ptrCast(&objc_msgSend));
+    const func = @as(*const fn (id, SEL, @TypeOf(arg1), @TypeOf(arg2), @TypeOf(arg3), @TypeOf(arg4)) callconv(.c) ReturnType, @ptrCast(@alignCast(objcMsgSendSymbol(ReturnType))));
     return func(obj, selector, arg1, arg2, arg3, arg4);
 }
 
 // ============================================================================
-// NSAutoreleasePool
+// Autorelease Pool (real Objective-C runtime symbols)
 // ============================================================================
 
-pub extern "c" fn NSAutoreleasePoolPush() id;
-pub extern "c" fn NSAutoreleasePoolPop(pool: id) void;
+pub extern "c" fn objc_autoreleasePoolPush() id;
+pub extern "c" fn objc_autoreleasePoolPop(pool: id) void;
+
+pub fn NSAutoreleasePoolPush() id {
+    return objc_autoreleasePoolPush();
+}
+
+pub fn NSAutoreleasePoolPop(pool: id) void {
+    objc_autoreleasePoolPop(pool);
+}
 
 // ============================================================================
 // NSApplication Constants
@@ -137,21 +160,26 @@ pub const NSApplicationActivationPolicy = enum(NSInteger) {
     Prohibited = 2,
 };
 
+/// AppKit NSWindowStyleMask (matches NSWindow.h bit positions exactly).
+/// Borderless is all bits zero (`NSWindowStyleMask.Borderless`).
 pub const NSWindowStyleMask = packed struct(NSUInteger) {
-    borderless: bool = false,
-    titled: bool = false,
-    closable: bool = false,
-    miniaturizable: bool = false,
-    resizable: bool = false,
-    _padding1: u3 = 0,
-    textured_background: bool = false,
-    unified_title_and_toolbar: bool = false,
-    fullscreen: bool = false,
-    fullsize_content_view: bool = false,
-    utility_window: bool = false,
-    doc_modal_window: bool = false,
-    nonactivating_panel: bool = false,
-    _padding2: u49 = 0,
+    titled: bool = false, // 1 << 0
+    closable: bool = false, // 1 << 1
+    miniaturizable: bool = false, // 1 << 2
+    resizable: bool = false, // 1 << 3
+    utility_window: bool = false, // 1 << 4 (NSPanel)
+    _padding1: u1 = 0, // bit 5
+    doc_modal_window: bool = false, // 1 << 6 (NSPanel)
+    nonactivating_panel: bool = false, // 1 << 7 (NSPanel)
+    textured_background: bool = false, // 1 << 8
+    _padding2: u3 = 0, // bits 9..11
+    unified_title_and_toolbar: bool = false, // 1 << 12
+    hud_window: bool = false, // 1 << 13 (NSPanel)
+    fullscreen: bool = false, // 1 << 14
+    fullsize_content_view: bool = false, // 1 << 15
+    _padding3: std.meta.Int(.unsigned, @bitSizeOf(NSUInteger) - 16) = 0,
+
+    pub const Borderless = NSWindowStyleMask{};
 
     pub const Default = NSWindowStyleMask{
         .titled = true,
@@ -160,6 +188,18 @@ pub const NSWindowStyleMask = packed struct(NSUInteger) {
         .resizable = true,
     };
 };
+
+comptime {
+    std.debug.assert(@as(NSUInteger, @bitCast(NSWindowStyleMask.Borderless)) == 0);
+    std.debug.assert(@as(NSUInteger, @bitCast(NSWindowStyleMask{ .titled = true })) == (1 << 0));
+    std.debug.assert(@as(NSUInteger, @bitCast(NSWindowStyleMask{ .closable = true })) == (1 << 1));
+    std.debug.assert(@as(NSUInteger, @bitCast(NSWindowStyleMask{ .miniaturizable = true })) == (1 << 2));
+    std.debug.assert(@as(NSUInteger, @bitCast(NSWindowStyleMask{ .resizable = true })) == (1 << 3));
+    std.debug.assert(@as(NSUInteger, @bitCast(NSWindowStyleMask{ .textured_background = true })) == (1 << 8));
+    std.debug.assert(@as(NSUInteger, @bitCast(NSWindowStyleMask{ .unified_title_and_toolbar = true })) == (1 << 12));
+    std.debug.assert(@as(NSUInteger, @bitCast(NSWindowStyleMask{ .fullscreen = true })) == (1 << 14));
+    std.debug.assert(@as(NSUInteger, @bitCast(NSWindowStyleMask{ .fullsize_content_view = true })) == (1 << 15));
+}
 
 pub const NSBackingStoreType = enum(NSUInteger) {
     Retained = 0,
@@ -191,6 +231,7 @@ pub const NSEventType = enum(NSUInteger) {
     OtherMouseDown = 25,
     OtherMouseUp = 26,
     OtherMouseDragged = 27,
+    _,
 };
 
 pub const NSEventModifierFlags = packed struct(NSUInteger) {
@@ -434,28 +475,49 @@ pub fn mouseLocation(event: id) CGPoint {
 // NSOpenGLView Helpers
 // ============================================================================
 
-/// Create OpenGL pixel format from raw u32 attribute array
-/// The array should be terminated with 0
+/// Create OpenGL pixel format from raw u32 attribute array.
+/// Guarantees a trailing 0 terminator even if the caller omits it.
 pub fn createOpenGLPixelFormat(attributes: []const u32) id {
     const NSOpenGLPixelFormat = getClass("NSOpenGLPixelFormat");
+    if (NSOpenGLPixelFormat == null) return null;
+
+    if (attributes.len > 0 and attributes[attributes.len - 1] == 0) {
+        const pixel_format = alloc(NSOpenGLPixelFormat);
+        return msgSend1(pixel_format, sel("initWithAttributes:"), id, attributes.ptr);
+    }
+
+    var stack_buf: [64]u32 = undefined;
+    if (attributes.len < stack_buf.len) {
+        @memcpy(stack_buf[0..attributes.len], attributes);
+        stack_buf[attributes.len] = 0;
+        const pixel_format = alloc(NSOpenGLPixelFormat);
+        return msgSend1(pixel_format, sel("initWithAttributes:"), id, &stack_buf);
+    }
+
+    const heap_buf = std.heap.page_allocator.alloc(u32, attributes.len + 1) catch return null;
+    defer std.heap.page_allocator.free(heap_buf);
+    @memcpy(heap_buf[0..attributes.len], attributes);
+    heap_buf[attributes.len] = 0;
+
     const pixel_format = alloc(NSOpenGLPixelFormat);
-    return msgSend1(pixel_format, sel("initWithAttributes:"), id, attributes.ptr);
+    return msgSend1(pixel_format, sel("initWithAttributes:"), id, heap_buf.ptr);
 }
 
 /// Create OpenGL pixel format from enum attributes
 pub fn createOpenGLPixelFormatEnum(attributes: []const NSOpenGLPixelFormatAttribute) id {
     const NSOpenGLPixelFormat = getClass("NSOpenGLPixelFormat");
-    const pixel_format = alloc(NSOpenGLPixelFormat);
+    if (NSOpenGLPixelFormat == null) return null;
 
-    // Convert attributes to u32 array
     var attrs: std.ArrayList(u32) = .empty;
     defer attrs.deinit(std.heap.page_allocator);
 
+    attrs.ensureTotalCapacity(std.heap.page_allocator, attributes.len + 1) catch return null;
     for (attributes) |attr| {
-        attrs.append(std.heap.page_allocator, @intFromEnum(attr)) catch unreachable;
+        attrs.appendAssumeCapacity(@intFromEnum(attr));
     }
-    attrs.append(std.heap.page_allocator, 0) catch unreachable; // Null-terminate
+    attrs.appendAssumeCapacity(0); // Null-terminate
 
+    const pixel_format = alloc(NSOpenGLPixelFormat);
     return msgSend1(pixel_format, sel("initWithAttributes:"), id, attrs.items.ptr);
 }
 
@@ -480,7 +542,7 @@ pub fn setView(context: id, view: id) void {
 /// Disable Retina scaling for OpenGL view - makes OpenGL use 1:1 pixel mapping
 /// This is important for games that want to control their own resolution
 pub fn setWantsBestResolutionOpenGLSurface(view: id, wants: bool) void {
-    _ = msgSendBool(view, sel("setWantsBestResolutionOpenGLSurface:"), if (wants) YES else NO);
+    _ = msgSend1(view, sel("setWantsBestResolutionOpenGLSurface:"), void, if (wants) YES else NO);
 }
 
 /// Get the backing scale factor for a window (1.0 for non-Retina, 2.0 for Retina)
@@ -494,7 +556,7 @@ pub fn backingScaleFactor(window: id) CGFloat {
 
 /// Get NSString as C string
 pub fn getNSStringCString(ns_string: id, buffer: []u8) bool {
-    const result = msgSend2(
+    const result = msgSend3(
         ns_string,
         sel("getCString:maxLength:encoding:"),
         BOOL,
