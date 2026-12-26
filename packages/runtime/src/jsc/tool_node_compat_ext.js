@@ -13225,11 +13225,102 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return true;
       };
     }
+    if (!v8_29.promiseHooks) {
+      const hooks = { init: new Set(), before: new Set(), after: new Set(), settled: new Set() };
+      const addHook = (kind, fn) => {
+        if (typeof fn !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "${kind}" argument must be of type function.`, TypeError);
+        hooks[kind].add(fn);
+        return () => { hooks[kind].delete(fn); };
+      };
+      v8_29.promiseHooks = {
+        onInit: (fn) => addHook('init', fn),
+        onBefore: (fn) => addHook('before', fn),
+        onAfter: (fn) => addHook('after', fn),
+        onSettled: (fn) => addHook('settled', fn),
+        createHook(callbacks = {}) {
+          if (callbacks !== undefined && (typeof callbacks !== 'object' || callbacks === null)) {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callbacks" argument must be of type object.', TypeError);
+          }
+          const stops = [];
+          if (callbacks.init) stops.push(addHook('init', callbacks.init));
+          if (callbacks.before) stops.push(addHook('before', callbacks.before));
+          if (callbacks.after) stops.push(addHook('after', callbacks.after));
+          if (callbacks.settled) stops.push(addHook('settled', callbacks.settled));
+          return () => { while (stops.length) stops.pop()(); };
+        },
+      };
+    }
+    if (typeof v8_29.GCProfiler !== 'function') {
+      class GCProfiler {
+        constructor() {
+          this._active = false;
+          this._startTime = 0;
+          this._statistics = [];
+        }
+        start() {
+          if (this._active) return;
+          this._active = true;
+          this._startTime = Date.now();
+          this._statistics = [];
+        }
+        stop() {
+          const endTime = Date.now();
+          const result = {
+            version: 1,
+            startTime: this._startTime || endTime,
+            endTime,
+            statistics: this._statistics.slice(),
+          };
+          this._active = false;
+          this._statistics = [];
+          return result;
+        }
+      }
+      v8_29.GCProfiler = GCProfiler;
+    }
+    if (typeof v8_29.takeCoverage !== 'function') v8_29.takeCoverage = () => {};
+    if (typeof v8_29.stopCoverage !== 'function') v8_29.stopCoverage = () => {};
+    if (typeof v8_29.setHeapSnapshotNearHeapLimit !== 'function') {
+      v8_29.setHeapSnapshotNearHeapLimit = function setHeapSnapshotNearHeapLimit(limit) {
+        if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 0) {
+          throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "limit" is out of range.', RangeError);
+        }
+      };
+    }
+    if (typeof v8_29.setHeapProfileNearHeapLimit !== 'function') {
+      v8_29.setHeapProfileNearHeapLimit = function setHeapProfileNearHeapLimit(limit) {
+        if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 0) {
+          throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "limit" is out of range.', RangeError);
+        }
+      };
+    }
+    if (typeof v8_29.queryObjects !== 'function') {
+      v8_29.queryObjects = function queryObjects(ctor, options) {
+        if (typeof ctor !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "ctor" argument must be of type function.', TypeError);
+        const fmt = options && options.format !== undefined ? options.format : 'count';
+        if (fmt !== 'count' && fmt !== 'summary') {
+          throw nodeErr('ERR_INVALID_ARG_VALUE', `The option "options.format" must be 'count' or 'summary'.`, TypeError);
+        }
+        return fmt === 'summary' ? [] : 0;
+      };
+    }
+    if (typeof v8_29.startCpuProfile !== 'function') {
+      v8_29.startCpuProfile = function startCpuProfile() {
+        return { stop: () => JSON.stringify({ nodes: [], startTime: 0, endTime: 0, samples: [], timeDeltas: [] }) };
+      };
+    }
+    if (typeof v8_29.startHeapProfile !== 'function') {
+      v8_29.startHeapProfile = function startHeapProfile() {
+        return { stop: () => JSON.stringify({ head: { callFrame: { functionName: '(root)', scriptId: '0', url: '', lineNumber: -1, columnNumber: -1 }, selfSize: 0, id: 1, children: [] }, samples: [] }) };
+      };
+    }
     if (builtins['node:v8'] && builtins['node:v8'] !== v8_29) {
       for (const k of [
         'Serializer', 'Deserializer', 'DefaultSerializer', 'DefaultDeserializer',
         'cachedDataVersionTag', 'getHeapCodeStatistics', 'getCppHeapStatistics',
-        'setFlagsFromString', 'isStringOneByteRepresentation',
+        'setFlagsFromString', 'isStringOneByteRepresentation', 'promiseHooks',
+        'GCProfiler', 'takeCoverage', 'stopCoverage', 'setHeapSnapshotNearHeapLimit',
+        'setHeapProfileNearHeapLimit', 'queryObjects', 'startCpuProfile', 'startHeapProfile',
       ]) {
         builtins['node:v8'][k] = v8_29[k];
       }

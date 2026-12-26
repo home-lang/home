@@ -365,6 +365,16 @@ describe('Node.js compatibility wave 3', () => {
     expect(v8.isStringOneByteRepresentation('hello')).toBe(true);
     expect(v8.isStringOneByteRepresentation('hello \u2603')).toBe(false);
 
+    const stopHook = v8.promiseHooks.onInit(() => {});
+    expect(typeof stopHook).toBe('function');
+    stopHook();
+    const gcp = new v8.GCProfiler();
+    gcp.start();
+    const gcRes = gcp.stop();
+    expect(gcRes.version).toBe(1);
+    expect(Array.isArray(gcRes.statistics)).toBe(true);
+    expect(v8.queryObjects(Date)).toBe(0);
+
     expect(typeof constants.E2BIG).toBe('number');
     expect(typeof constants.ENOSYS).toBe('number');
     expect(typeof constants.RTLD_LAZY).toBe('number');
