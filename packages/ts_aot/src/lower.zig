@@ -132,6 +132,9 @@ pub const LowerContext = struct {
     fn_decls: std.StringHashMap(ClassDeclRef),
     fn_return_types: std.StringHashMap(ir.ValType),
     fn_return_shapes: std.StringHashMap(sema_mod.ShapeId),
+    fn_param_types: std.StringHashMap([]const ir.ValType),
+    fn_float_param_masks: std.StringHashMap(u64),
+    owned_param_slices: std.ArrayListUnmanaged([]ir.ValType) = .empty,
     enum_members: std.StringHashMap(EnumConstVal),
     module_globals: std.StringHashMap(ModuleGlobalInfo),
     class_static_fields: std.StringHashMap(ModuleGlobalInfo),
@@ -163,6 +166,8 @@ pub const LowerContext = struct {
             .fn_decls = std.StringHashMap(ClassDeclRef).init(allocator),
             .fn_return_types = std.StringHashMap(ir.ValType).init(allocator),
             .fn_return_shapes = std.StringHashMap(sema_mod.ShapeId).init(allocator),
+            .fn_param_types = std.StringHashMap([]const ir.ValType).init(allocator),
+            .fn_float_param_masks = std.StringHashMap(u64).init(allocator),
             .enum_members = std.StringHashMap(EnumConstVal).init(allocator),
             .module_globals = std.StringHashMap(ModuleGlobalInfo).init(allocator),
             .class_static_fields = std.StringHashMap(ModuleGlobalInfo).init(allocator),
@@ -178,6 +183,10 @@ pub const LowerContext = struct {
             ctx.fn_decls.deinit();
             ctx.fn_return_types.deinit();
             ctx.fn_return_shapes.deinit();
+            ctx.fn_param_types.deinit();
+            ctx.fn_float_param_masks.deinit();
+            for (ctx.owned_param_slices.items) |sl| allocator.free(sl);
+            ctx.owned_param_slices.deinit(allocator);
             ctx.enum_members.deinit();
             ctx.module_globals.deinit();
             ctx.class_static_fields.deinit();
@@ -194,7 +203,14 @@ pub const LowerContext = struct {
         }
         errdefer ctx.module_ir.deinit();
 
-        // Pass 0: collect constructors, function/method return types, and return shapes across all modules.
+        // Pass 0a: scan call sites across all modules to detect float arguments passed to `: number` params.
+        for (graph.init_order.items) |mod_id| {
+            const mod = &graph.modules.items[mod_id];
+            if (mod.kind == .json or mod.root == hir_mod.none_node_id) continue;
+            try collectFloatCallArgMasks(&mod.hir, &mod.sint, mod.root, &ctx.fn_float_param_masks);
+        }
+
+        // Pass 0: collect constructors, function/method return types, param types, and return shapes across all modules.
         for (graph.init_order.items) |mod_id| {
             const mod = &graph.modules.items[mod_id];
             if (mod.kind == .json or mod.root == hir_mod.none_node_id or mod.hir.kindOf(mod.root) != .block_stmt) continue;
@@ -206,7 +222,19 @@ pub const LowerContext = struct {
                         const fp = hir_mod.fnDeclOf(&mod.hir, s);
                         const fname = identText(&mod.hir, &mod.sint, fp.name) orelse continue;
                         try ctx.fn_decls.put(fname, .{ .mod = mod, .node = s });
-                        const rty = inferFnReturnType(&mod.hir, &mod.sint, s, sema);
+                        const fmask = ctx.fn_float_param_masks.get(fname) orelse 0;
+                        const ptys = try computeFnParamTypes(allocator, &mod.hir, &mod.sint, s, false, sema, fmask);
+                        try ctx.owned_param_slices.append(allocator, ptys);
+                        try ctx.fn_param_types.put(fname, ptys);
+                        var rty = inferFnReturnType(&mod.hir, &mod.sint, s, sema);
+                        if (rty == .i64_t and (fp.return_type == hir_mod.none_node_id or isNumberTypeAnnotation(&mod.hir, &mod.sint, fp.return_type))) {
+                            for (ptys) |pt| {
+                                if (pt == .f64_t) {
+                                    rty = .f64_t;
+                                    break;
+                                }
+                            }
+                        }
                         try ctx.putFnSig(fname, rty, inferFnReturnShape(&mod.hir, &mod.sint, s, sema));
                     },
                     .enum_decl => {
@@ -251,6 +279,11 @@ pub const LowerContext = struct {
                                 const fp = hir_mod.fnDeclOf(&mod.hir, member);
                                 if (fp.flags.is_constructor) {
                                     try ctx.class_has_ctor.put(cname, true);
+                                    const ctor_sym = try std.fmt.allocPrint(allocator, "{s}__ctor", .{cname});
+                                    try ctx.owned_keys.append(allocator, ctor_sym);
+                                    const ptys = try computeFnParamTypes(allocator, &mod.hir, &mod.sint, member, true, sema, 0);
+                                    try ctx.owned_param_slices.append(allocator, ptys);
+                                    try ctx.fn_param_types.put(ctor_sym, ptys);
                                 } else if (identText(&mod.hir, &mod.sint, fp.name)) |mname| {
                                     const sym = if (fp.flags.is_getter)
                                         try std.fmt.allocPrint(allocator, "{s}__get_{s}", .{ cname, mname })
@@ -261,6 +294,9 @@ pub const LowerContext = struct {
                                     else
                                         try std.fmt.allocPrint(allocator, "{s}__{s}", .{ cname, mname });
                                     try ctx.owned_keys.append(allocator, sym);
+                                    const ptys = try computeFnParamTypes(allocator, &mod.hir, &mod.sint, member, !fp.flags.is_static, sema, 0);
+                                    try ctx.owned_param_slices.append(allocator, ptys);
+                                    try ctx.fn_param_types.put(sym, ptys);
                                     const rty = if (fp.flags.is_setter) .void_t else inferFnReturnType(&mod.hir, &mod.sint, member, sema);
                                     try ctx.fn_return_types.put(sym, rty);
                                     if (!fp.flags.is_setter) {
@@ -297,6 +333,13 @@ pub const LowerContext = struct {
                                     if (identText(&mod.hir, &mod.sint, op.key)) |kname| {
                                         if (std.mem.eql(u8, kname, "constructor")) {
                                             try ctx.class_has_ctor.put(cname, true);
+                                            if (op.value != hir_mod.none_node_id and (mod.hir.kindOf(op.value) == .fn_decl or mod.hir.kindOf(op.value) == .fn_expr)) {
+                                                const ctor_sym = try std.fmt.allocPrint(allocator, "{s}__ctor", .{cname});
+                                                try ctx.owned_keys.append(allocator, ctor_sym);
+                                                const ptys = try computeFnParamTypes(allocator, &mod.hir, &mod.sint, op.value, true, sema, 0);
+                                                try ctx.owned_param_slices.append(allocator, ptys);
+                                                try ctx.fn_param_types.put(ctor_sym, ptys);
+                                            }
                                         } else if (op.value != hir_mod.none_node_id and (mod.hir.kindOf(op.value) == .fn_decl or mod.hir.kindOf(op.value) == .fn_expr)) {
                                             const fp = hir_mod.fnDeclOf(&mod.hir, op.value);
                                             const is_st = op.is_static or fp.flags.is_static;
@@ -309,6 +352,9 @@ pub const LowerContext = struct {
                                             else
                                                 try std.fmt.allocPrint(allocator, "{s}__{s}", .{ cname, kname });
                                             try ctx.owned_keys.append(allocator, sym);
+                                            const ptys = try computeFnParamTypes(allocator, &mod.hir, &mod.sint, op.value, !is_st, sema, 0);
+                                            try ctx.owned_param_slices.append(allocator, ptys);
+                                            try ctx.fn_param_types.put(sym, ptys);
                                             const rty = if (fp.flags.is_setter) .void_t else inferFnReturnType(&mod.hir, &mod.sint, op.value, sema);
                                             try ctx.fn_return_types.put(sym, rty);
                                             if (!fp.flags.is_setter) {
@@ -586,6 +632,7 @@ pub const LowerContext = struct {
             null;
 
         const body_uses_floats = subtreeHasFloat(&mod.hir, &mod.sint, fp.body);
+        const float_arg_mask = self.fn_float_param_masks.get(sym_name) orelse 0;
 
         var p_idx: i64 = 0;
         if (class_name) |cn| {
@@ -598,7 +645,7 @@ pub const LowerContext = struct {
             }
             p_idx += 1;
         }
-        for (hir_mod.fnParams(&mod.hir, fn_id)) |pid| {
+        for (hir_mod.fnParams(&mod.hir, fn_id), 0..) |pid, user_pi| {
             const pp = hir_mod.parameterOf(&mod.hir, pid);
             const pnk = if (pp.name != hir_mod.none_node_id) mod.hir.kindOf(pp.name) else .identifier;
             const is_pat_param = (pnk == .array_pattern or pnk == .object_pattern);
@@ -609,9 +656,12 @@ pub const LowerContext = struct {
                 ir.ValType.aot_obj_t
             else
                 typeFromHir(&mod.hir, &mod.sint, pp.type_annotation, self.sema);
-            // Monomorphic untyped-JS parameter specialization: unannotated numeric params default to i64/f64!
+            const has_float_call_arg = user_pi < 64 and ((float_arg_mask >> @intCast(user_pi)) & 1) != 0;
+            // Monomorphic untyped-JS & `: number` float parameter specialization!
             if (!pp.flags.is_rest and !is_pat_param and pp.type_annotation == hir_mod.none_node_id and pty == .nanbox_t) {
-                pty = if (body_uses_floats) .f64_t else .i64_t;
+                pty = if (body_uses_floats or has_float_call_arg) .f64_t else .i64_t;
+            } else if (!pp.flags.is_rest and !is_pat_param and pty == .i64_t and has_float_call_arg and isNumberTypeAnnotation(&mod.hir, &mod.sint, pp.type_annotation)) {
+                pty = .f64_t;
             }
             try f.param_types.append(self.allocator, pty);
             const pv = try f.emit(entry, .{ .id = 0, .op = .param, .ty = pty, .imm_i64 = p_idx });
@@ -3425,9 +3475,10 @@ const FnBuilder = struct {
                     defer call_vals.deinit(self.allocator);
                     try call_vals.append(self.allocator, obj);
                     for (args_hir) |a| try call_vals.append(self.allocator, try self.lowerExpr(a));
-                    const arg_span = try self.f.emitCallArgs(call_vals.items);
                     const ctor_sym = try std.fmt.allocPrint(self.allocator, "{s}__ctor", .{ctor_cls});
                     defer self.allocator.free(ctor_sym);
+                    try self.coerceCallArgs(ctor_sym, call_vals.items);
+                    const arg_span = try self.f.emitCallArgs(call_vals.items);
                     const interned = try self.f.internSymbol(ctor_sym);
                     _ = try self.f.emit(self.cur_block, .{
                         .id = 0,
@@ -4834,6 +4885,7 @@ const FnBuilder = struct {
                             const skey = try std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ oname, mname });
                             defer self.allocator.free(skey);
                             if (self.ctx.class_static_methods.get(skey)) |static_sym| {
+                                try self.coerceCallArgs(static_sym, lowered_args.items);
                                 const sp = try self.f.emitCallArgs(lowered_args.items);
                                 const rty = self.ctx.fn_return_types.get(static_sym) orelse .i64_t;
                                 const call_v = try self.f.emit(self.cur_block, .{
@@ -4862,6 +4914,7 @@ const FnBuilder = struct {
                                                 defer m_args.deinit(self.allocator);
                                                 try m_args.append(self.allocator, this_v);
                                                 try m_args.appendSlice(self.allocator, lowered_args.items);
+                                                try self.coerceCallArgs(m_sym_owned, m_args.items);
                                                 const m_span = try self.f.emitCallArgs(m_args.items);
                                                 const m_sym = try self.f.internSymbol(m_sym_owned);
                                                 const rty = self.ctx.fn_return_types.get(m_sym_owned) orelse .i64_t;
@@ -6021,7 +6074,10 @@ const FnBuilder = struct {
                                         const eq_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .cmp_eq, .ty = .bool_t, .a = rt_sid, .b = ov_id_v });
                                         _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br_if, .ty = .void_t, .a = eq_v, .target_block = match_bb, .else_block = next_bb });
                                         self.cur_block = match_bb;
-                                        const ov_span = try self.f.emitCallArgs(m_args.items);
+                                        const ov_args = try self.allocator.dupe(ir.ValueId, m_args.items);
+                                        defer self.allocator.free(ov_args);
+                                        try self.coerceCallArgs(ov.sym, ov_args);
+                                        const ov_span = try self.f.emitCallArgs(ov_args);
                                         const ov_rty = self.ctx.fn_return_types.get(ov.sym) orelse rty;
                                         var ov_v = try self.f.emit(self.cur_block, .{
                                             .id = 0,
@@ -6042,6 +6098,7 @@ const FnBuilder = struct {
                                         self.cur_block = next_bb;
                                     }
                                     // Fallback to base class method implementation.
+                                    try self.coerceCallArgs(base_sym_owned, m_args.items);
                                     const base_span = try self.f.emitCallArgs(m_args.items);
                                     const base_v = try self.f.emit(self.cur_block, .{
                                         .id = 0,
@@ -6066,6 +6123,7 @@ const FnBuilder = struct {
                                 }
                             }
 
+                            try self.coerceCallArgs(base_sym_owned, m_args.items);
                             const m_span = try self.f.emitCallArgs(m_args.items);
                             const m_sym = try self.f.internSymbol(base_sym_owned);
                             const call_v = try self.f.emit(self.cur_block, .{
@@ -6244,6 +6302,7 @@ const FnBuilder = struct {
                     }
                     // Direct call to local arrow function alias -> zero indirect call overhead!
                     if (self.local_fn_aliases.get(fname)) |alias_sym| {
+                        try self.coerceCallArgs(alias_sym, lowered_args.items);
                         const arg_span = try self.f.emitCallArgs(lowered_args.items);
                         const sym = try self.f.internSymbol(alias_sym);
                         const rty = self.ctx.fn_return_types.get(alias_sym) orelse .i64_t;
@@ -6351,6 +6410,7 @@ const FnBuilder = struct {
                             }
                         }
                     }
+                    try self.coerceCallArgs(fname, lowered_args.items);
                     const arg_span = try self.f.emitCallArgs(lowered_args.items);
                     const sym = try self.f.internSymbol(fname);
                     const rty = self.ctx.fn_return_types.get(fname) orelse .i64_t;
@@ -8609,6 +8669,20 @@ const FnBuilder = struct {
         return null;
     }
 
+    fn coerceCallArgs(self: *FnBuilder, sym_name: []const u8, args: []ir.ValueId) !void {
+        const ptys = self.ctx.fn_param_types.get(sym_name) orelse return;
+        for (args, 0..) |*av, ai| {
+            if (ai >= ptys.len) break;
+            const want = ptys[ai];
+            const have = self.f.insts.items[av.*].ty;
+            if (want == .f64_t and (have == .i64_t or have == .i32_t or have == .bool_t)) {
+                av.* = try self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = av.* });
+            } else if ((want == .i64_t or want == .i32_t) and have == .f64_t) {
+                av.* = try self.f.emit(self.cur_block, .{ .id = 0, .op = .f64_to_i64, .ty = .i64_t, .a = av.* });
+            }
+        }
+    }
+
     fn toF64(self: *FnBuilder, v: ir.ValueId) !ir.ValueId {
         if (self.f.insts.items[v].ty == .f64_t) return v;
         return self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = v });
@@ -8990,6 +9064,186 @@ fn objBindingName(hir: *const Hir, sint: *const StringInterner, id: NodeId) ?[]c
 fn typeRefName(hir: *const Hir, sint: *const StringInterner, id: NodeId) ?[]const u8 {
     if (id == hir_mod.none_node_id or hir.kindOf(id) != .type_ref) return null;
     return sint.get(hir_mod.typeRefOf(hir, id).name);
+}
+
+fn isNumberTypeAnnotation(hir: *const Hir, sint: *const StringInterner, tid: NodeId) bool {
+    const name = typeRefName(hir, sint, tid) orelse return false;
+    return std.mem.eql(u8, name, "number");
+}
+
+fn computeFnParamTypes(
+    allocator: std.mem.Allocator,
+    hir: *const Hir,
+    sint: *const StringInterner,
+    fn_id: NodeId,
+    has_this: bool,
+    sema: *const sema_mod.ProgramSema,
+    float_arg_mask: u64,
+) ![]ir.ValType {
+    const fp = hir_mod.fnDeclOf(hir, fn_id);
+    const body_uses_floats = subtreeHasFloat(hir, sint, fp.body);
+    const params = hir_mod.fnParams(hir, fn_id);
+    const total = params.len + @as(usize, if (has_this) 1 else 0);
+    const out = try allocator.alloc(ir.ValType, total);
+    var oi: usize = 0;
+    if (has_this) {
+        out[0] = .aot_obj_t;
+        oi = 1;
+    }
+    for (params, 0..) |pid, user_pi| {
+        const pp = hir_mod.parameterOf(hir, pid);
+        const pnk = if (pp.name != hir_mod.none_node_id) hir.kindOf(pp.name) else .identifier;
+        const is_pat_param = (pnk == .array_pattern or pnk == .object_pattern);
+        var pty = if (pp.flags.is_rest or pnk == .array_pattern)
+            ir.ValType.js_array_t
+        else if (pnk == .object_pattern)
+            ir.ValType.aot_obj_t
+        else
+            typeFromHir(hir, sint, pp.type_annotation, sema);
+        const has_float_call_arg = user_pi < 64 and ((float_arg_mask >> @intCast(user_pi)) & 1) != 0;
+        if (!pp.flags.is_rest and !is_pat_param and pp.type_annotation == hir_mod.none_node_id and pty == .nanbox_t) {
+            pty = if (body_uses_floats or has_float_call_arg) .f64_t else .i64_t;
+        } else if (!pp.flags.is_rest and !is_pat_param and pty == .i64_t and has_float_call_arg and isNumberTypeAnnotation(hir, sint, pp.type_annotation)) {
+            pty = .f64_t;
+        }
+        out[oi] = pty;
+        oi += 1;
+    }
+    return out;
+}
+
+fn collectFloatCallArgMasks(
+    hir: *const Hir,
+    sint: *const StringInterner,
+    id: NodeId,
+    masks: *std.StringHashMap(u64),
+) anyerror!void {
+    if (id == hir_mod.none_node_id) return;
+    switch (hir.kindOf(id)) {
+        .export_decl => try collectFloatCallArgMasks(hir, sint, hir_mod.exportOf(hir, id).decl, masks),
+        .block_stmt => {
+            for (hir_mod.blockStmts(hir, id)) |s| try collectFloatCallArgMasks(hir, sint, s, masks);
+        },
+        .fn_decl, .fn_expr, .arrow_fn => {
+            const fp = hir_mod.fnDeclOf(hir, id);
+            for (hir_mod.fnParams(hir, id)) |pid| {
+                try collectFloatCallArgMasks(hir, sint, hir_mod.parameterOf(hir, pid).default_value, masks);
+            }
+            try collectFloatCallArgMasks(hir, sint, fp.body, masks);
+        },
+        .class_decl => {
+            for (hir_mod.classMembers(hir, id)) |m| {
+                const mk = hir.kindOf(m);
+                if (mk == .fn_decl or mk == .fn_expr) {
+                    try collectFloatCallArgMasks(hir, sint, m, masks);
+                } else if (mk == .object_property) {
+                    try collectFloatCallArgMasks(hir, sint, hir_mod.objectPropertyOf(hir, m).value, masks);
+                }
+            }
+        },
+        .let_decl, .const_decl, .var_decl => try collectFloatCallArgMasks(hir, sint, hir_mod.varDeclOf(hir, id).init, masks),
+        .return_stmt => try collectFloatCallArgMasks(hir, sint, hir_mod.returnOf(hir, id).value, masks),
+        .if_stmt => {
+            const ip = hir_mod.ifOf(hir, id);
+            try collectFloatCallArgMasks(hir, sint, ip.cond, masks);
+            try collectFloatCallArgMasks(hir, sint, ip.then_branch, masks);
+            try collectFloatCallArgMasks(hir, sint, ip.else_branch, masks);
+        },
+        .for_stmt => {
+            const fp = hir_mod.forStmtOf(hir, id);
+            try collectFloatCallArgMasks(hir, sint, fp.init, masks);
+            try collectFloatCallArgMasks(hir, sint, fp.cond, masks);
+            try collectFloatCallArgMasks(hir, sint, fp.update, masks);
+            try collectFloatCallArgMasks(hir, sint, fp.body, masks);
+        },
+        .while_stmt, .do_while_stmt => {
+            const wp = hir_mod.whileOf(hir, id);
+            try collectFloatCallArgMasks(hir, sint, wp.cond, masks);
+            try collectFloatCallArgMasks(hir, sint, wp.body, masks);
+        },
+        .for_of_stmt, .for_in_stmt => {
+            const fp = hir_mod.forInOf(hir, id);
+            try collectFloatCallArgMasks(hir, sint, fp.source, masks);
+            try collectFloatCallArgMasks(hir, sint, fp.body, masks);
+        },
+        .try_stmt => {
+            const tp = hir_mod.tryOf(hir, id);
+            try collectFloatCallArgMasks(hir, sint, tp.block, masks);
+            try collectFloatCallArgMasks(hir, sint, tp.catch_block, masks);
+            try collectFloatCallArgMasks(hir, sint, tp.finally_block, masks);
+        },
+        .switch_stmt => {
+            const sp = hir_mod.switchOf(hir, id);
+            try collectFloatCallArgMasks(hir, sint, sp.discriminant, masks);
+            for (hir.childSlice(sp.cases_start, sp.cases_len)) |cid| {
+                const cp = hir_mod.switchCaseOf(hir, cid);
+                try collectFloatCallArgMasks(hir, sint, cp.value, masks);
+                for (hir.childSlice(cp.stmts_start, cp.stmts_len)) |st| try collectFloatCallArgMasks(hir, sint, st, masks);
+            }
+        },
+        .call_expr => {
+            const cp = hir_mod.callOf(hir, id);
+            const args = hir_mod.callArgs(hir, id);
+            if (identText(hir, sint, cp.callee)) |fname| {
+                var mask: u64 = masks.get(fname) orelse 0;
+                for (args, 0..) |a, ai| {
+                    if (ai < 64 and subtreeHasFloat(hir, sint, a)) {
+                        mask |= (@as(u64, 1) << @intCast(ai));
+                    }
+                }
+                if (mask != 0) try masks.put(fname, mask);
+            }
+            try collectFloatCallArgMasks(hir, sint, cp.callee, masks);
+            for (args) |a| try collectFloatCallArgMasks(hir, sint, a, masks);
+        },
+        .new_expr => {
+            const cp = hir_mod.callOf(hir, id);
+            try collectFloatCallArgMasks(hir, sint, cp.callee, masks);
+            for (hir_mod.callArgs(hir, id)) |a| try collectFloatCallArgMasks(hir, sint, a, masks);
+        },
+        .binary_op => {
+            const bp = hir_mod.binopOf(hir, id);
+            try collectFloatCallArgMasks(hir, sint, bp.lhs, masks);
+            try collectFloatCallArgMasks(hir, sint, bp.rhs, masks);
+        },
+        .logical_op => {
+            const lp = hir_mod.logicalOf(hir, id);
+            try collectFloatCallArgMasks(hir, sint, lp.lhs, masks);
+            try collectFloatCallArgMasks(hir, sint, lp.rhs, masks);
+        },
+        .unary_op => try collectFloatCallArgMasks(hir, sint, hir_mod.unaryOf(hir, id).operand, masks),
+        .assignment => {
+            const ap = hir_mod.assignmentOf(hir, id);
+            try collectFloatCallArgMasks(hir, sint, ap.target, masks);
+            try collectFloatCallArgMasks(hir, sint, ap.value, masks);
+        },
+        .conditional => {
+            const cp = hir_mod.conditionalOf(hir, id);
+            try collectFloatCallArgMasks(hir, sint, cp.cond, masks);
+            try collectFloatCallArgMasks(hir, sint, cp.then_branch, masks);
+            try collectFloatCallArgMasks(hir, sint, cp.else_branch, masks);
+        },
+        .member_access => try collectFloatCallArgMasks(hir, sint, hir_mod.memberOf(hir, id).object, masks),
+        .element_access => {
+            const ep = hir_mod.elementOf(hir, id);
+            try collectFloatCallArgMasks(hir, sint, ep.object, masks);
+            try collectFloatCallArgMasks(hir, sint, ep.index, masks);
+        },
+        .array_literal => {
+            const al = hir_mod.arrayLiteralOf(hir, id);
+            for (hir.childSlice(al.elements_start, al.elements_len)) |e| try collectFloatCallArgMasks(hir, sint, e, masks);
+        },
+        .object_literal => {
+            const ol = hir_mod.objectLiteralOf(hir, id);
+            for (hir.childSlice(ol.props_start, ol.props_len)) |p| {
+                if (hir.kindOf(p) == .object_property) try collectFloatCallArgMasks(hir, sint, hir_mod.objectPropertyOf(hir, p).value, masks);
+            }
+        },
+        .template_literal => {
+            for (hir_mod.templateLiteralExprs(hir, id)) |p| try collectFloatCallArgMasks(hir, sint, p, masks);
+        },
+        else => {},
+    }
 }
 
 fn typeFromHir(hir: *const Hir, sint: *const StringInterner, tid: NodeId, sema: *const sema_mod.ProgramSema) ir.ValType {
