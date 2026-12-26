@@ -1041,6 +1041,42 @@ test "end-to-end AOT pipeline differential parity vs Node.js across fusion, NaN,
         \\  ].join("|");
         \\}
         \\console.log("std_builtins_codegen", stdBuiltinsAndCodegen(0x12A, 5));
+        \\
+        \\// URL, URLSearchParams, ArrayBuffer/DataView, multi-depth flat, two's-complement/absorption opt, and 2-reg CSINC/CSNEG/FCMP #0.0!
+        \\function urlDataViewAndOpt(x: number, y: number, f: number): string {
+        \\  const u = new URL("/api/v1?b=2&a=hello+world&a=3#sec", "https://user:pass@example.com:8443/old/page");
+        \\  const up = u.searchParams;
+        \\  const p = new URLSearchParams("b=2&a=hello+world&a=3");
+        \\  p.append("c", "x y");
+        \\  p.set("b", "99");
+        \\  p.sort();
+        \\  const pBefore = `${p.size}:${p.has("a") ? 1 : 0}:${p.get("a")}:${p.getAll("a").join(",")}:${p.toString()}`;
+        \\  p.delete("a");
+        \\  const pObj = new URLSearchParams({ k1: "v1", k2: "v2" });
+        \\  const buf = new ArrayBuffer(16);
+        \\  const dv = new DataView(buf);
+        \\  dv.setInt8(0, -42);
+        \\  dv.setUint8(1, 200);
+        \\  dv.setInt16(2, -1234, false);
+        \\  dv.setUint16(4, 0xABCD, true);
+        \\  dv.setInt32(6, -100000, true);
+        \\  dv.setFloat32(10, 1.5, true);
+        \\  const buf2 = new ArrayBuffer(8);
+        \\  const dv2 = new DataView(buf2);
+        \\  dv2.setFloat64(0, 3.141592653589793, true);
+        \\  const deepFlat = [[[1, 2], [3]], [[4, 5]]].flat(2);
+        \\  const optVals = ((~x) + 1) + ((-y) - 1) + (x & (x | y)) + ((~x) ^ (~y)) + (x - (x - y)) + (Math.min(x, y) <= x ? 1 : 0);
+        \\  const cs2 = (y > 0 ? x : y + 1) + (y < 0 ? -x : y) + (f > 0.0 ? 10 : 20);
+        \\  return [
+        \\    `${u instanceof URL ? 1 : 0}${p instanceof URLSearchParams ? 1 : 0}${buf instanceof ArrayBuffer ? 1 : 0}${dv instanceof DataView ? 1 : 0}${ArrayBuffer.isView(dv) ? 1 : 0}`,
+        \\    `${u.protocol}|${u.username}|${u.password}|${u.hostname}|${u.port}|${u.host}|${u.origin}|${u.pathname}|${u.search}|${u.hash}|${u.href}|${up.get("a")}`,
+        \\    `${pBefore}|${p.size}:${p.toString()}|${pObj.toString()}`,
+        \\    `${buf.byteLength}:${dv.byteLength}:${dv.getInt8(0)}:${dv.getUint8(1)}:${dv.getInt16(2, false)}:${dv.getUint16(4, true)}:${dv.getInt32(6, true)}:${dv.getFloat32(10, true)}:${dv2.getFloat64(0, true)}`,
+        \\    deepFlat.join(","),
+        \\    `${optVals}/${cs2}`,
+        \\  ].join("##");
+        \\}
+        \\console.log("url_dataview_opt", urlDataViewAndOpt(42, 7, 2.5));
     ;
 
     const helper_path = dir ++ "/helper.ts";
