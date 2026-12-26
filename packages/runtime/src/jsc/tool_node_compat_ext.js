@@ -301,6 +301,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
       }
     }
+    Object.defineProperty(timersPromiseSetTimeout, 'name', { value: 'setTimeout', configurable: true });
+    Object.defineProperty(timersPromiseSetImmediate, 'name', { value: 'setImmediate', configurable: true });
+    Object.defineProperty(timersPromiseSetInterval, 'name', { value: 'setInterval', configurable: true });
     const timersPromisesMod = {
       setTimeout: timersPromiseSetTimeout,
       setImmediate: timersPromiseSetImmediate,
@@ -6531,6 +6534,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     const existingRl = builtins.readline && typeof builtins.readline === 'object' ? builtins.readline : null;
     const rlTarget = existingRl || {};
     rlTarget.Interface = Interface;
+    if (typeof Interface.prototype.question === 'function') {
+      Interface.prototype.question[Symbol.for('nodejs.util.promisify.custom')] = function question(query, options) {
+        return PromisesInterface.prototype.question.call(this, query, options);
+      };
+    }
     rlTarget.createInterface = createInterface;
     rlTarget.emitKeypressEvents = emitKeypressEvents;
     rlTarget.clearLine = clearLine;
@@ -10732,11 +10740,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         return Object.defineProperty(fn, kCustomPromisified, { value: fn, enumerable: false, writable: false, configurable: true });
       }
-      if (typeof origPromisify === 'function') return origPromisify(original);
       const customArgNames = original[kCustomPromisifyArgs];
       function fn(...args) {
         return new Promise((resolve, reject) => {
-          original.call(this, ...args, (err, ...values) => {
+          const ret = Reflect.apply(original, this, [...args, (err, ...values) => {
             if (err) { reject(err); return; }
             if (customArgNames && values.length > 1) {
               const obj = {};
@@ -10745,14 +10752,71 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             } else {
               resolve(values[0]);
             }
-          });
+          }]);
+          if (ret && typeof ret.then === 'function' && globalThis.process && typeof globalThis.process.emitWarning === 'function') {
+            globalThis.process.emitWarning(
+              'Calling promisify on a function that returns a Promise is likely a mistake.',
+              'DeprecationWarning',
+              'DEP0174',
+            );
+          }
         });
       }
       Object.setPrototypeOf(fn, Object.getPrototypeOf(original));
       Object.defineProperty(fn, kCustomPromisified, { value: fn, enumerable: false, writable: false, configurable: true });
+      const descs = Object.getOwnPropertyDescriptors(original);
+      for (const k of Reflect.ownKeys(descs)) {
+        try { Object.defineProperty(fn, k, descs[k]); } catch {}
+      }
       return fn;
     };
     utilMod.promisify.custom = kCustomPromisified;
+
+    if (typeof utilMod.deprecate === 'function') {
+      const origDeprecate = utilMod.deprecate;
+      utilMod.deprecate = function deprecate(fn, msg, code, options) {
+        if (typeof fn !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "fn" argument must be of type function.${fmtPromisifyReceived(fn)}`, TypeError);
+        }
+        if (code !== undefined && typeof code !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "code" argument must be of type string.${fmtPromisifyReceived(code)}`, TypeError);
+        }
+        return origDeprecate.call(this, fn, msg, code, options);
+      };
+    }
+
+    if (typeof utilMod.inherits === 'function') {
+      const origInherits = utilMod.inherits;
+      utilMod.inherits = function inherits(ctor, superCtor) {
+        if (ctor === undefined || ctor === null) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "ctor" argument must be of type function.${fmtPromisifyReceived(ctor)}`, TypeError);
+        }
+        if (superCtor === undefined || superCtor === null) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "superCtor" argument must be of type function.${fmtPromisifyReceived(superCtor)}`, TypeError);
+        }
+        if (superCtor.prototype === undefined) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "superCtor.prototype" property must be of type object. Received undefined', TypeError);
+        }
+        return origInherits.call(this, ctor, superCtor);
+      };
+    }
+
+    if (utilMod.types && typeof utilMod.types === 'object') {
+      builtins['util/types'] = utilMod.types;
+      builtins['node:util/types'] = utilMod.types;
+    }
+
+    if (builtins.stream) {
+      const sp = builtins['stream/promises'] || (builtins.stream && builtins.stream.promises);
+      if (typeof builtins.stream.finished === 'function' && sp && typeof sp.finished === 'function') {
+        const fnFin = function finished(...a) { return sp.finished(...a); };
+        builtins.stream.finished[kCustomPromisified] = fnFin;
+      }
+      if (typeof builtins.stream.pipeline === 'function' && sp && typeof sp.pipeline === 'function') {
+        const fnPipe = function pipeline(...a) { return sp.pipeline(...a); };
+        builtins.stream.pipeline[kCustomPromisified] = fnPipe;
+      }
+    }
 
     // util.aborted(signal, resource) with resource validation & listener cleanup
     utilMod.aborted = function aborted(signal, resource) {
@@ -15097,7 +15161,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       };
     }
     if (typeof fs28.exists === 'function' && !fs28.exists[customPromSym]) {
-      fs28.exists[customPromSym] = function existsPromisified(p) {
+      fs28.exists[customPromSym] = function exists(p) {
         return new Promise((resolve) => fs28.exists(p, (res) => resolve(Boolean(res))));
       };
     }
