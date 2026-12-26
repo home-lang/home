@@ -118,8 +118,32 @@ pub const AotRuntime = struct {
     }
 };
 
+const is_windows = @import("builtin").os.tag == .windows;
+
+const win32 = struct {
+    const STD_OUTPUT_HANDLE: u32 = @bitCast(@as(i32, -11));
+    const STD_ERROR_HANDLE: u32 = @bitCast(@as(i32, -12));
+    extern "kernel32" fn GetStdHandle(id: u32) callconv(.winapi) ?*anyopaque;
+    extern "kernel32" fn WriteFile(file: ?*anyopaque, buf: [*]const u8, len: u32, written: ?*u32, overlapped: ?*anyopaque) callconv(.winapi) c_int;
+    extern "kernel32" fn GetSystemTimePreciseAsFileTime(time: *[2]u32) callconv(.winapi) void;
+    extern "kernel32" fn QueryPerformanceCounter(count: *i64) callconv(.winapi) c_int;
+    extern "kernel32" fn QueryPerformanceFrequency(frequency: *i64) callconv(.winapi) c_int;
+};
+
+/// Writes to standard output (1) or standard error (2) as is.
 fn writeAllFd(fd: c_int, bytes: []const u8) void {
     var off: usize = 0;
+    if (comptime is_windows) {
+        // Not the C runtime: its text mode turns every `\n` into `\r\n`.
+        const file = win32.GetStdHandle(if (fd == 2) win32.STD_ERROR_HANDLE else win32.STD_OUTPUT_HANDLE);
+        while (off < bytes.len) {
+            var written: u32 = 0;
+            const chunk: u32 = @intCast(@min(bytes.len - off, 1 << 30));
+            if (win32.WriteFile(file, bytes.ptr + off, chunk, &written, null) == 0 or written == 0) return;
+            off += written;
+        }
+        return;
+    }
     while (off < bytes.len) {
         const n = std.c.write(fd, bytes.ptr + off, bytes.len - off);
         if (n > 0) {
@@ -830,22 +854,22 @@ pub export fn __home_rt_console_log_val(val_bits: u64) callconv(.c) void {
     switch (v.tag() orelse .undefined) {
         .undefined => {
             const s = "undefined\n";
-            _ = std.c.write(1, s.ptr, s.len);
+            writeAllFd(1, s);
             return;
         },
         .null => {
             const s = "null\n";
-            _ = std.c.write(1, s.ptr, s.len);
+            writeAllFd(1, s);
             return;
         },
         .boolean => {
             const s = if (v.asBool()) "true\n" else "false\n";
-            _ = std.c.write(1, s.ptr, s.len);
+            writeAllFd(1, s);
             return;
         },
         .closure => {
             const s = "[Function]\n";
-            _ = std.c.write(1, s.ptr, s.len);
+            writeAllFd(1, s);
             return;
         },
         .string => {
@@ -862,11 +886,11 @@ pub export fn __home_rt_console_log_val(val_bits: u64) callconv(.c) void {
         var stack_buf: [4096]u8 = undefined;
         @memcpy(stack_buf[0..txt.len], txt);
         stack_buf[txt.len] = '\n';
-        _ = std.c.write(1, &stack_buf, txt.len + 1);
+        writeAllFd(1, stack_buf[0 .. txt.len + 1]);
     } else {
-        _ = std.c.write(1, txt.ptr, txt.len);
+        writeAllFd(1, txt);
         const nl = "\n";
-        _ = std.c.write(1, nl.ptr, 1);
+        writeAllFd(1, nl);
     }
 }
 
@@ -2078,6 +2102,13 @@ pub export fn __home_rt_math_tanh(x: f64) callconv(.c) f64 {
 }
 
 pub export fn __home_rt_date_now() callconv(.c) i64 {
+    if (comptime is_windows) {
+        // 100 ns ticks since 1601, in two 32-bit halves.
+        var time: [2]u32 = undefined;
+        win32.GetSystemTimePreciseAsFileTime(&time);
+        const ticks: i64 = @bitCast((@as(u64, time[1]) << 32) | time[0]);
+        return @divFloor(ticks, 10_000) - 11_644_473_600_000;
+    }
     var ts: std.c.timespec = undefined;
     if (std.c.clock_gettime(.REALTIME, &ts) != 0) return 0;
     return @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), 1_000_000);
@@ -2246,6 +2277,12 @@ pub export fn __home_rt_date_parse(s_opt: ?*const SimpleStr) callconv(.c) i64 {
 }
 
 pub export fn __home_rt_perf_now() callconv(.c) f64 {
+    if (comptime is_windows) {
+        var count: i64 = undefined;
+        var frequency: i64 = undefined;
+        if (win32.QueryPerformanceCounter(&count) == 0 or win32.QueryPerformanceFrequency(&frequency) == 0) return 0.0;
+        return @as(f64, @floatFromInt(count)) * 1000.0 / @as(f64, @floatFromInt(frequency));
+    }
     var ts: std.c.timespec = undefined;
     if (std.c.clock_gettime(.MONOTONIC, &ts) != 0) return 0.0;
     return @as(f64, @floatFromInt(ts.sec)) * 1000.0 + @as(f64, @floatFromInt(ts.nsec)) / 1_000_000.0;
@@ -2256,9 +2293,7 @@ threadlocal var g_rng_state: u64 = 0;
 /// Fast xorshift64* PRNG returning uniform IEEE-754 double in `[0.0, 1.0)`.
 pub export fn __home_rt_math_random() callconv(.c) f64 {
     if (g_rng_state == 0) {
-        var ts: std.c.timespec = undefined;
-        _ = std.c.clock_gettime(.MONOTONIC, &ts);
-        var seed: u64 = (@as(u64, @bitCast(@as(i64, @intCast(ts.sec)))) << 32) ^ @as(u64, @bitCast(@as(i64, @intCast(ts.nsec))));
+        var seed: u64 = @bitCast(__home_rt_perf_now());
         seed ^= @intFromPtr(&g_rng_state);
         g_rng_state = if (seed == 0) 0x9E3779B97F4A7C15 else seed;
     }
