@@ -193,6 +193,8 @@ pub fn linkExecutable(
 
     for (obj_paths) |p| try argv.append(allocator, p);
     if (opts.runtime_archive) |rt_a| try argv.append(allocator, rt_a);
+    // The runtime archive uses libm, which Linux keeps apart from libc. It goes after the archive.
+    if (opts.target == .aarch64_linux or opts.target == .x86_64_linux) try argv.append(allocator, "-lm");
 
     if (opts.gc_sections) {
         if (opts.target == .aarch64_macos or opts.target == .x86_64_macos) {
