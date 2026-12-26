@@ -681,6 +681,11 @@ pub const LowerContext = struct {
     }
 };
 
+const FinallyEntry = struct {
+    block: NodeId,
+    prev_catch: ?ir.BlockId,
+};
+
 const FnBuilder = struct {
     ctx: *LowerContext,
     mod: *const mg.LoadedModule,
@@ -715,7 +720,7 @@ const FnBuilder = struct {
     regex_ids: std.AutoHashMap(ir.ValueId, cp_mod.RegexId),
     local_fn_aliases: std.StringHashMap([]const u8),
     loop_stack: std.ArrayListUnmanaged(LoopTarget) = .empty,
-    finally_stack: std.ArrayListUnmanaged(NodeId) = .empty,
+    finally_stack: std.ArrayListUnmanaged(FinallyEntry) = .empty,
     pending_label: ?[]const u8 = null,
     class_name: ?[]const u8,
     is_module_init: bool = false,
@@ -916,18 +921,21 @@ const FnBuilder = struct {
         });
     }
 
-    /// Run active `finally` blocks in LIFO order down to `target_depth` (for `return`/`break`/`continue`).
+    /// Run active `finally` blocks in LIFO order down to `target_depth` (for `return`/`break`/`continue`),
+    /// restoring each `finally`'s enclosing catch handler so throws inside `finally` never loop into their own `catch`.
     fn emitActiveFinallyBlocks(self: *FnBuilder, target_depth: usize) anyerror!void {
         if (self.finally_stack.items.len <= target_depth) return;
         const saved_len = self.finally_stack.items.len;
+        const saved_catch = self.active_catch_block;
+        defer self.active_catch_block = saved_catch;
         var idx = saved_len;
         while (idx > target_depth) {
             idx -= 1;
-            const fb = self.finally_stack.items[idx];
-            // Temporarily hide this and inner finally blocks while running `fb`
-            // so a `return`/`break` inside `fb` won't re-enter `fb` recursively.
+            const entry = self.finally_stack.items[idx];
+            // Temporarily hide this and inner finally blocks and restore enclosing catch while running `entry.block`.
             self.finally_stack.items.len = idx;
-            try self.lowerStmt(fb);
+            self.active_catch_block = entry.prev_catch;
+            try self.lowerStmt(entry.block);
             if (self.blockHasTerminator(self.cur_block)) break;
         }
         self.finally_stack.items.len = saved_len;
@@ -1779,7 +1787,7 @@ const FnBuilder = struct {
                 const prev_thrown_shape = self.active_thrown_shape;
                 self.active_catch_block = catch_bb;
                 self.active_thrown_shape = null;
-                if (has_finally) try self.finally_stack.append(self.allocator, tp.finally_block);
+                if (has_finally) try self.finally_stack.append(self.allocator, .{ .block = tp.finally_block, .prev_catch = prev_catch });
                 try self.lowerStmt(tp.block);
                 const caught_shape = self.active_thrown_shape;
                 self.active_catch_block = prev_catch;
@@ -1806,12 +1814,40 @@ const FnBuilder = struct {
                                 }
                             }
                         }
-                        try self.lowerStmt(tp.catch_block);
+                        if (has_finally) {
+                            // Route exceptions thrown inside `catch` through `finally` before rethrowing to `prev_catch`!
+                            const catch_rethrow_bb = try self.f.addBlock();
+                            self.f.blocks.items[catch_rethrow_bb].is_cold = true;
+                            self.f.blocks.items[catch_rethrow_bb].is_catch_pad = true;
+                            self.active_catch_block = catch_rethrow_bb;
+                            try self.lowerStmt(tp.catch_block);
+                            self.active_catch_block = prev_catch;
+                            if (!self.blockHasTerminator(self.cur_block)) {
+                                _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = merge_bb });
+                            }
+
+                            self.cur_block = catch_rethrow_bb;
+                            const re_exc = try self.f.emit(catch_rethrow_bb, .{ .id = 0, .op = .catch_exc, .ty = .i64_t });
+                            const saved_fe = self.finally_stack.pop().?;
+                            try self.lowerStmt(tp.finally_block);
+                            try self.finally_stack.append(self.allocator, saved_fe);
+                            if (!self.blockHasTerminator(self.cur_block)) {
+                                _ = try self.f.emit(self.cur_block, .{
+                                    .id = 0,
+                                    .op = .throw_exc,
+                                    .ty = .void_t,
+                                    .a = re_exc,
+                                    .catch_block = prev_catch,
+                                });
+                            }
+                        } else {
+                            try self.lowerStmt(tp.catch_block);
+                        }
                     } else if (has_finally) {
                         // `try { ... } finally { ... }` without `catch`: run finally then rethrow!
-                        _ = self.finally_stack.pop();
+                        const saved_fe = self.finally_stack.pop().?;
                         try self.lowerStmt(tp.finally_block);
-                        try self.finally_stack.append(self.allocator, tp.finally_block);
+                        try self.finally_stack.append(self.allocator, saved_fe);
                         if (!self.blockHasTerminator(self.cur_block)) {
                             _ = try self.f.emit(self.cur_block, .{
                                 .id = 0,
@@ -2148,8 +2184,34 @@ const FnBuilder = struct {
                 }
                 const arr = try self.lowerExpr(ep.object);
                 const arr_ty = self.f.insts.items[arr].ty;
-                if (ep.optional and (arr_ty == .nanbox_t or self.f.insts.items[arr].op == .const_null or self.f.insts.items[arr].op == .const_undef)) {
-                    return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t });
+                if (ep.optional) {
+                    if (self.f.insts.items[arr].op == .const_null or self.f.insts.items[arr].op == .const_undef) {
+                        return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t });
+                    }
+                    if (arr_ty == .nanbox_t) {
+                        const sp_n = try self.f.emitCallArgs(&.{arr});
+                        const is_nullish = try self.f.emit(self.cur_block, .{
+                            .id = 0,
+                            .op = .call_static,
+                            .ty = .bool_t,
+                            .symbol = try self.f.internSymbol("__home_rt_is_nullish_nanbox"),
+                            .args_start = sp_n.start,
+                            .args_len = sp_n.len,
+                        });
+                        const res_slot = try self.f.emit(self.cur_block, .{ .id = 0, .op = .alloc_local, .ty = .nanbox_t, .imm_i64 = 1 });
+                        const undef_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t });
+                        _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = res_slot, .b = undef_v });
+                        const access_bb = try self.f.addBlock();
+                        const merge_bb = try self.f.addBlock();
+                        _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br_if, .ty = .void_t, .a = is_nullish, .target_block = merge_bb, .else_block = access_bb });
+                        self.cur_block = access_bb;
+                        const idx_v = try self.lowerExpr(ep.index);
+                        const elem_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .get_packed_elem, .ty = .nanbox_t, .a = arr, .b = idx_v });
+                        _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = res_slot, .b = elem_v });
+                        _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = merge_bb });
+                        self.cur_block = merge_bb;
+                        return self.f.emit(self.cur_block, .{ .id = 0, .op = .load_local, .ty = .nanbox_t, .a = res_slot });
+                    }
                 }
                 const idx = try self.lowerExpr(ep.index);
                 if (arr_ty == .js_string_t) {
@@ -2426,7 +2488,8 @@ const FnBuilder = struct {
                 const lhs = try self.lowerExpr(lp.lhs);
                 const lty = self.f.insts.items[lhs].ty;
                 // True JS nullish coalescing (`??`): unboxed primitives/objects/strings/arrays are NEVER null/undefined,
-                // while static `const_null` / `const_undef` always evaluate to `rhs` with `rhs`'s exact unboxed type!
+                // static `const_null` / `const_undef` always evaluate to `rhs`, and dynamic `.nanbox_t` values
+                // check `tag == .null || tag == .undefined` via `__home_rt_is_nullish_nanbox` (preserving `0`, `""`, `false`)!
                 if (lp.op == .nullish) {
                     if (lty != .nanbox_t) return lhs;
                     if (self.f.insts.items[lhs].op == .const_null or self.f.insts.items[lhs].op == .const_undef) {
@@ -2436,7 +2499,19 @@ const FnBuilder = struct {
                 if (lp.op == .@"or" and (self.f.insts.items[lhs].op == .const_null or self.f.insts.items[lhs].op == .const_undef)) {
                     return self.lowerExpr(lp.rhs);
                 }
-                const lhs_cond = try self.toBranchCond(lhs);
+                const lhs_cond = if (lp.op == .nullish) blk_nc: {
+                    const sp_n = try self.f.emitCallArgs(&.{lhs});
+                    const is_nullish = try self.f.emit(self.cur_block, .{
+                        .id = 0,
+                        .op = .call_static,
+                        .ty = .bool_t,
+                        .symbol = try self.f.internSymbol("__home_rt_is_nullish_nanbox"),
+                        .args_start = sp_n.start,
+                        .args_len = sp_n.len,
+                    });
+                    const z = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+                    break :blk_nc try self.f.emit(self.cur_block, .{ .id = 0, .op = .cmp_eq, .ty = .bool_t, .a = is_nullish, .b = z });
+                } else try self.toBranchCond(lhs);
                 const res_slot = try self.f.emit(self.cur_block, .{ .id = 0, .op = .alloc_local, .ty = lty, .imm_i64 = 1 });
                 const lhs_store = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = res_slot, .b = lhs });
                 const lhs_bb = self.cur_block;
@@ -2505,6 +2580,45 @@ const FnBuilder = struct {
             },
             .unary_op => {
                 const up = hir_mod.unaryOf(self.hir, id);
+                // Handle `delete obj.prop` / `delete obj[key]` before lowering `up.operand` as a value read!
+                if (up.op == .delete) {
+                    const okind = self.hir.kindOf(up.operand);
+                    if (okind == .member_access) {
+                        const mp = hir_mod.memberOf(self.hir, up.operand);
+                        const obj_v = try self.lowerExpr(mp.object);
+                        const fname = self.sint.get(mp.name);
+                        const ksid = try self.ctx.module_ir.addString(fname);
+                        const kv = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_str, .ty = .js_string_t, .imm_i64 = ksid });
+                        const sp = try self.f.emitCallArgs(&.{ obj_v, kv });
+                        return self.f.emit(self.cur_block, .{
+                            .id = 0,
+                            .op = .call_static,
+                            .ty = .bool_t,
+                            .symbol = try self.f.internSymbol("__home_rt_delete_prop_str"),
+                            .args_start = sp.start,
+                            .args_len = sp.len,
+                        });
+                    }
+                    if (okind == .element_access) {
+                        const ep = hir_mod.elementOf(self.hir, up.operand);
+                        const obj_v = try self.lowerExpr(ep.object);
+                        const key_v = try self.lowerExpr(ep.index);
+                        if (self.f.insts.items[key_v].ty == .js_string_t) {
+                            const sp = try self.f.emitCallArgs(&.{ obj_v, key_v });
+                            return self.f.emit(self.cur_block, .{
+                                .id = 0,
+                                .op = .call_static,
+                                .ty = .bool_t,
+                                .symbol = try self.f.internSymbol("__home_rt_delete_prop_str"),
+                                .args_start = sp.start,
+                                .args_len = sp.len,
+                            });
+                        }
+                        return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_bool, .ty = .bool_t, .imm_i64 = 1 });
+                    }
+                    _ = try self.lowerExpr(up.operand);
+                    return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_bool, .ty = .bool_t, .imm_i64 = 1 });
+                }
                 const inner = try self.lowerExpr(up.operand);
                 const inner_ty = self.f.insts.items[inner].ty;
                 return switch (up.op) {
@@ -2752,13 +2866,26 @@ const FnBuilder = struct {
 
                 if (bp.op == .in) {
                     if (self.shapeOfValue(bp.rhs, rhs)) |rsid| {
-                        if (self.ctx.getShape(rsid)) |shape| {
-                            if (self.hir.kindOf(bp.lhs) == .literal_string) {
-                                const raw_k = self.sint.get(hir_mod.literalStringOf(self.hir, bp.lhs).value);
-                                const ck = try cookStringLiteral(self.allocator, raw_k);
-                                defer ck.deinit(self.allocator);
-                                const has = shape.findFieldSlot(ck.text) != null;
-                                return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_bool, .ty = .bool_t, .imm_i64 = if (has) 1 else 0 });
+                        if (self.hir.kindOf(bp.lhs) == .literal_string) {
+                            const raw_k = self.sint.get(hir_mod.literalStringOf(self.hir, bp.lhs).value);
+                            const ck = try cookStringLiteral(self.allocator, raw_k);
+                            defer ck.deinit(self.allocator);
+                            // Check inline fields across inheritance chain, plus class methods & getters/setters.
+                            var cur_sid: ?sema_mod.ShapeId = rsid;
+                            var depth: usize = 0;
+                            while (cur_sid) |csid| : (depth += 1) {
+                                if (depth >= 32) break;
+                                const sh = self.ctx.getShape(csid) orelse break;
+                                if (sh.findFieldSlot(ck.text) != null) {
+                                    return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_bool, .ty = .bool_t, .imm_i64 = 1 });
+                                }
+                                cur_sid = sh.parent_shape;
+                            }
+                            if ((try self.resolveMethodSymbol(rsid, ck.text)) != null or
+                                (try self.resolveAccessorSymbol(rsid, ck.text, false)) != null or
+                                (try self.resolveAccessorSymbol(rsid, ck.text, true)) != null)
+                            {
+                                return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_bool, .ty = .bool_t, .imm_i64 = 1 });
                             }
                         }
                     }
@@ -2768,6 +2895,17 @@ const FnBuilder = struct {
                         const ge0 = try self.f.emit(self.cur_block, .{ .id = 0, .op = .cmp_ge, .ty = .bool_t, .a = lhs, .b = z0 });
                         const lt_len = try self.f.emit(self.cur_block, .{ .id = 0, .op = .cmp_lt, .ty = .bool_t, .a = lhs, .b = alen });
                         return self.f.emit(self.cur_block, .{ .id = 0, .op = .bit_and, .ty = .bool_t, .a = ge0, .b = lt_len });
+                    }
+                    if (lty == .js_string_t) {
+                        const sp = try self.f.emitCallArgs(&.{ rhs, lhs });
+                        return self.f.emit(self.cur_block, .{
+                            .id = 0,
+                            .op = .call_static,
+                            .ty = .bool_t,
+                            .symbol = try self.f.internSymbol("__home_rt_has_prop_str"),
+                            .args_start = sp.start,
+                            .args_len = sp.len,
+                        });
                     }
                     return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_bool, .ty = .bool_t, .imm_i64 = 0 });
                 }
@@ -3402,11 +3540,80 @@ const FnBuilder = struct {
                     }
                 }
 
+                // `super.prop` property/getter read inside a subclass method!
+                if (objBindingName(self.hir, self.sint, mp.object)) |oname| {
+                    if (std.mem.eql(u8, oname, "super")) {
+                        if (self.class_name) |cname| {
+                            if (self.sema.class_to_shape.get(cname)) |sid| {
+                                if (sid > 0 and sid <= self.sema.shapes.items.len) {
+                                    if (self.sema.shapes.items[sid - 1].parent_shape) |psid| {
+                                        const this_v = self.env.get("this") orelse try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+                                        if (try self.resolveAccessorSymbol(psid, fname, false)) |get_sym| {
+                                            const sp = try self.f.emitCallArgs(&.{this_v});
+                                            const rty = self.ctx.fn_return_types.get(get_sym) orelse .i64_t;
+                                            const call_v = try self.f.emit(self.cur_block, .{
+                                                .id = 0,
+                                                .op = .call_static,
+                                                .ty = rty,
+                                                .symbol = try self.f.internSymbol(get_sym),
+                                                .args_start = sp.start,
+                                                .args_len = sp.len,
+                                                .catch_block = self.active_catch_block,
+                                            });
+                                            if (self.ctx.fn_return_shapes.get(get_sym)) |rsid| try self.val_shapes.put(call_v, rsid);
+                                            return call_v;
+                                        }
+                                        if (self.ctx.getShape(psid)) |psh| {
+                                            if (psh.findFieldSlot(fname)) |slot| {
+                                                const fty = fieldKindToValType(psh.findFieldKind(fname) orelse .i64_val);
+                                                return self.f.emit(self.cur_block, .{
+                                                    .id = 0,
+                                                    .op = .load_field,
+                                                    .ty = fty,
+                                                    .a = this_v,
+                                                    .shape_id = psid,
+                                                    .slot_index = slot,
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 const obj = try self.lowerExpr(mp.object);
                 const obj_ty = self.f.insts.items[obj].ty;
-                // Optional chaining `obj?.prop`: short-circuit null/undefined receivers cleanly!
-                if (mp.optional and (obj_ty == .nanbox_t or self.f.insts.items[obj].op == .const_null or self.f.insts.items[obj].op == .const_undef)) {
-                    return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t });
+                // Optional chaining `obj?.prop`: short-circuit static null/undefined and runtime nullish `.nanbox_t`!
+                if (mp.optional) {
+                    if (self.f.insts.items[obj].op == .const_null or self.f.insts.items[obj].op == .const_undef) {
+                        return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t });
+                    }
+                    if (obj_ty == .nanbox_t) {
+                        const sp_n = try self.f.emitCallArgs(&.{obj});
+                        const is_nullish = try self.f.emit(self.cur_block, .{
+                            .id = 0,
+                            .op = .call_static,
+                            .ty = .bool_t,
+                            .symbol = try self.f.internSymbol("__home_rt_is_nullish_nanbox"),
+                            .args_start = sp_n.start,
+                            .args_len = sp_n.len,
+                        });
+                        const res_slot = try self.f.emit(self.cur_block, .{ .id = 0, .op = .alloc_local, .ty = .nanbox_t, .imm_i64 = 1 });
+                        const undef_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t });
+                        _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = res_slot, .b = undef_v });
+                        const access_bb = try self.f.addBlock();
+                        const merge_bb = try self.f.addBlock();
+                        _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br_if, .ty = .void_t, .a = is_nullish, .target_block = merge_bb, .else_block = access_bb });
+                        self.cur_block = access_bb;
+                        const str_id = try self.const_pool.internString(fname);
+                        const prop_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .get_prop_ic, .ty = .nanbox_t, .a = obj, .imm_i64 = str_id });
+                        _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = res_slot, .b = prop_v });
+                        _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = merge_bb });
+                        self.cur_block = merge_bb;
+                        return self.f.emit(self.cur_block, .{ .id = 0, .op = .load_local, .ty = .nanbox_t, .a = res_slot });
+                    }
                 }
                 // Native `URL`, `URLSearchParams`, `ArrayBuffer`, and `DataView` property getters
                 if (self.url_vals.contains(obj)) {
@@ -3639,7 +3846,19 @@ const FnBuilder = struct {
                     const cur = try self.lowerExpr(ap.target);
                     const cty = self.f.insts.items[cur].ty;
                     if (ap.op == .nullish_coalesce and cty != .nanbox_t) return cur;
-                    const cond = try self.toBranchCond(cur);
+                    const cond = if (ap.op == .nullish_coalesce) blk_nc: {
+                        const sp_n = try self.f.emitCallArgs(&.{cur});
+                        const is_nullish = try self.f.emit(self.cur_block, .{
+                            .id = 0,
+                            .op = .call_static,
+                            .ty = .bool_t,
+                            .symbol = try self.f.internSymbol("__home_rt_is_nullish_nanbox"),
+                            .args_start = sp_n.start,
+                            .args_len = sp_n.len,
+                        });
+                        const z = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+                        break :blk_nc try self.f.emit(self.cur_block, .{ .id = 0, .op = .cmp_eq, .ty = .bool_t, .a = is_nullish, .b = z });
+                    } else try self.toBranchCond(cur);
                     const res_slot = try self.f.emit(self.cur_block, .{ .id = 0, .op = .alloc_local, .ty = cty, .imm_i64 = 1 });
                     _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = res_slot, .b = cur });
                     const assign_bb = try self.f.addBlock();
@@ -3764,6 +3983,60 @@ const FnBuilder = struct {
             .call_expr => {
                 const cp = hir_mod.callOf(self.hir, id);
                 const args_hir = hir_mod.callArgs(self.hir, id);
+
+                // Optional call `fn?.(...)`: short-circuit static null/undefined and dynamic nullish `.nanbox_t` callees!
+                if (cp.optional) {
+                    const ck = self.hir.kindOf(cp.callee);
+                    if (ck == .literal_null or ck == .literal_undefined) {
+                        return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t });
+                    }
+                    if (ck == .identifier) {
+                        if (identText(self.hir, self.sint, cp.callee)) |cname| {
+                            if (self.env.get(cname)) |cv| {
+                                if (self.f.insts.items[cv].op == .const_null or self.f.insts.items[cv].op == .const_undef) {
+                                    return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t });
+                                }
+                                if (self.f.insts.items[cv].ty == .nanbox_t) {
+                                    const sp_n = try self.f.emitCallArgs(&.{cv});
+                                    const is_nullish = try self.f.emit(self.cur_block, .{
+                                        .id = 0,
+                                        .op = .call_static,
+                                        .ty = .bool_t,
+                                        .symbol = try self.f.internSymbol("__home_rt_is_nullish_nanbox"),
+                                        .args_start = sp_n.start,
+                                        .args_len = sp_n.len,
+                                    });
+                                    const res_slot = try self.f.emit(self.cur_block, .{ .id = 0, .op = .alloc_local, .ty = .nanbox_t, .imm_i64 = 1 });
+                                    const undef_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t });
+                                    _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = res_slot, .b = undef_v });
+                                    const call_bb = try self.f.addBlock();
+                                    const merge_bb = try self.f.addBlock();
+                                    _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br_if, .ty = .void_t, .a = is_nullish, .target_block = merge_bb, .else_block = call_bb });
+                                    self.cur_block = call_bb;
+                                    var opt_args: std.ArrayListUnmanaged(ir.ValueId) = .empty;
+                                    defer opt_args.deinit(self.allocator);
+                                    for (args_hir) |a| {
+                                        try opt_args.append(self.allocator, try self.lowerExpr(a));
+                                    }
+                                    const arg_span = try self.f.emitCallArgs(opt_args.items);
+                                    const call_v = try self.f.emit(self.cur_block, .{
+                                        .id = 0,
+                                        .op = .call_closure,
+                                        .ty = .nanbox_t,
+                                        .a = cv,
+                                        .args_start = arg_span.start,
+                                        .args_len = arg_span.len,
+                                        .catch_block = self.active_catch_block,
+                                    });
+                                    _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = res_slot, .b = call_v });
+                                    _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = merge_bb });
+                                    self.cur_block = merge_bb;
+                                    return self.f.emit(self.cur_block, .{ .id = 0, .op = .load_local, .ty = .nanbox_t, .a = res_slot });
+                                }
+                            }
+                        }
+                    }
+                }
 
                 // Zero-overhead inlined higher-order packed-array methods (`map`, `filter`, `reduce`, `forEach`, `every`, `some`, `find`, `findIndex`)
                 // AND fast-path `arr.sort((a, b) => a - b)` / `(a, b) => b - a` without closure allocation!
@@ -7499,13 +7772,38 @@ const FnBuilder = struct {
                         }
                     }
                     if (pp.default_value != hir_mod.none_node_id) {
+                        // Lazy default evaluation: only evaluate `pp.default_value` when OOB or `=== undefined`.
                         const len_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .array_len, .ty = .i64_t, .a = rhs });
                         const in_bounds = try self.f.emit(self.cur_block, .{ .id = 0, .op = .cmp_lt, .ty = .bool_t, .a = idx_v, .b = len_v });
+                        var use_ev = in_bounds;
+                        if (elem_ety == .nanbox_t) {
+                            const sp_u = try self.f.emitCallArgs(&.{ev});
+                            const is_undef = try self.f.emit(self.cur_block, .{
+                                .id = 0,
+                                .op = .call_static,
+                                .ty = .bool_t,
+                                .symbol = try self.f.internSymbol("__home_rt_is_undef_nanbox"),
+                                .args_start = sp_u.start,
+                                .args_len = sp_u.len,
+                            });
+                            const z = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+                            const not_undef = try self.f.emit(self.cur_block, .{ .id = 0, .op = .cmp_eq, .ty = .bool_t, .a = is_undef, .b = z });
+                            use_ev = try self.f.emit(self.cur_block, .{ .id = 0, .op = .bit_and, .ty = .bool_t, .a = in_bounds, .b = not_undef });
+                        }
+                        const res_slot = try self.f.emit(self.cur_block, .{ .id = 0, .op = .alloc_local, .ty = elem_ety, .imm_i64 = 1 });
+                        _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = res_slot, .b = ev });
+                        const def_bb = try self.f.addBlock();
+                        const merge_bb = try self.f.addBlock();
+                        _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br_if, .ty = .void_t, .a = use_ev, .target_block = merge_bb, .else_block = def_bb });
+                        self.cur_block = def_bb;
                         var def_v = try self.lowerExpr(pp.default_value);
                         if (elem_ety == .f64_t and self.f.insts.items[def_v].ty == .i64_t) {
                             def_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = def_v });
                         }
-                        ev = try self.f.emit(self.cur_block, .{ .id = 0, .op = .select, .ty = elem_ety, .a = in_bounds, .b = ev, .c = def_v });
+                        _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = res_slot, .b = def_v });
+                        _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = merge_bb });
+                        self.cur_block = merge_bb;
+                        ev = try self.f.emit(self.cur_block, .{ .id = 0, .op = .load_local, .ty = elem_ety, .a = res_slot });
                     }
                     const nk = if (pp.name != hir_mod.none_node_id) self.hir.kindOf(pp.name) else .identifier;
                     if (nk == .array_pattern or nk == .object_pattern) {
@@ -7657,11 +7955,58 @@ const FnBuilder = struct {
                         }
                     }
                 }
-                const final_v: ir.ValueId = if (loaded_val) |lv| lv else if (target_pp.default_value != hir_mod.none_node_id)
+                const final_v: ir.ValueId = if (loaded_val) |lv| blk_lv: {
+                    if (target_pp.default_value != hir_mod.none_node_id and self.f.insts.items[lv].ty == .nanbox_t) {
+                        const sp_u = try self.f.emitCallArgs(&.{lv});
+                        const is_undef = try self.f.emit(self.cur_block, .{
+                            .id = 0,
+                            .op = .call_static,
+                            .ty = .bool_t,
+                            .symbol = try self.f.internSymbol("__home_rt_is_undef_nanbox"),
+                            .args_start = sp_u.start,
+                            .args_len = sp_u.len,
+                        });
+                        const res_slot = try self.f.emit(self.cur_block, .{ .id = 0, .op = .alloc_local, .ty = .nanbox_t, .imm_i64 = 1 });
+                        _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = res_slot, .b = lv });
+                        const def_bb = try self.f.addBlock();
+                        const merge_bb = try self.f.addBlock();
+                        _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br_if, .ty = .void_t, .a = is_undef, .target_block = def_bb, .else_block = merge_bb });
+                        self.cur_block = def_bb;
+                        const def_v = try self.lowerExpr(target_pp.default_value);
+                        _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = res_slot, .b = def_v });
+                        _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = merge_bb });
+                        self.cur_block = merge_bb;
+                        break :blk_lv try self.f.emit(self.cur_block, .{ .id = 0, .op = .load_local, .ty = .nanbox_t, .a = res_slot });
+                    }
+                    break :blk_lv lv;
+                } else if (rhs_sid != null and target_pp.default_value != hir_mod.none_node_id)
+                    // Static sealed shape definitely lacks `pname`: evaluate default directly.
                     try self.lowerExpr(target_pp.default_value)
-                else blk: {
+                else blk_dyn: {
+                    // Dynamic / unshaped object: always emit `get_prop_ic` first, then lazily fallback on `undefined`!
                     const str_id = try self.const_pool.internString(pname);
-                    break :blk try self.f.emit(self.cur_block, .{ .id = 0, .op = .get_prop_ic, .ty = .nanbox_t, .a = rhs, .imm_i64 = str_id });
+                    const dyn_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .get_prop_ic, .ty = .nanbox_t, .a = rhs, .imm_i64 = str_id });
+                    if (target_pp.default_value == hir_mod.none_node_id) break :blk_dyn dyn_v;
+                    const sp_u = try self.f.emitCallArgs(&.{dyn_v});
+                    const is_undef = try self.f.emit(self.cur_block, .{
+                        .id = 0,
+                        .op = .call_static,
+                        .ty = .bool_t,
+                        .symbol = try self.f.internSymbol("__home_rt_is_undef_nanbox"),
+                        .args_start = sp_u.start,
+                        .args_len = sp_u.len,
+                    });
+                    const res_slot = try self.f.emit(self.cur_block, .{ .id = 0, .op = .alloc_local, .ty = .nanbox_t, .imm_i64 = 1 });
+                    _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = res_slot, .b = dyn_v });
+                    const def_bb = try self.f.addBlock();
+                    const merge_bb = try self.f.addBlock();
+                    _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br_if, .ty = .void_t, .a = is_undef, .target_block = def_bb, .else_block = merge_bb });
+                    self.cur_block = def_bb;
+                    const def_v = try self.lowerExpr(target_pp.default_value);
+                    _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = res_slot, .b = def_v });
+                    _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = merge_bb });
+                    self.cur_block = merge_bb;
+                    break :blk_dyn try self.f.emit(self.cur_block, .{ .id = 0, .op = .load_local, .ty = .nanbox_t, .a = res_slot });
                 };
 
                 const tnk = if (target_pp.name != hir_mod.none_node_id) self.hir.kindOf(target_pp.name) else .identifier;
