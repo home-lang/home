@@ -1165,35 +1165,41 @@ pub const Service = struct {
         // Resolve the cursor's identifier to its declaring symbol so
         // we can compare candidate-site lookups against it. Compare
         // by opaque pointer so this layer doesn't import binder.
+        const origin_scope = enclosingScopeOf(oc.module, &oc.hir, node);
+        const origin_root_addr: usize = if (oc.module.root.lookup(target.name)) |s| @intFromPtr(s) else 0;
         const target_sym_addr: usize = blk: {
-            const s = enclosingScopeOf(oc.module, &oc.hir, node);
-            if (s.lookup(target.name)) |sym| break :blk @intFromPtr(sym);
-            if (oc.module.root.lookup(target.name)) |sym| break :blk @intFromPtr(sym);
+            if (origin_scope.lookup(target.name)) |sym| break :blk @intFromPtr(sym);
+            if (origin_root_addr != 0) break :blk origin_root_addr;
             break :blk 0;
         };
+        // If the cursor resolves to a function/block-local symbol (distinct from
+        // the file's root scope), it can NEVER be referenced from other files!
+        const is_file_local = target_sym_addr != 0 and target_sym_addr != origin_root_addr;
 
-        // Walk every program file's HIR. Each file has its own
-        // string_interner, so we re-intern the target name into
-        // the visited file's interner to compare ids.
+        // Walk program files' HIR. Each file has its own string_interner,
+        // so we re-intern the target name into the visited file's interner.
         for (self.program.files.items) |f| {
+            const is_origin = (f.id == file_id);
+            if (!is_origin and is_file_local) continue;
             const c = f.compilation orelse continue;
             const local_id = c.interner.lookup(target_name) orelse continue;
-            const is_origin = (f.id == file_id);
+            const file_root_addr: usize = if (c.module.root.lookup(local_id)) |s| @intFromPtr(s) else 0;
             var i: hir_mod.NodeId = 0;
             while (i < c.hir.nodeCount()) : (i += 1) {
                 if (c.hir.kindOf(i) != .identifier) continue;
                 const id = hir_mod.identifierOf(&c.hir, i);
                 if (id.name != local_id) continue;
 
-                // In-file shadowing filter: resolve this candidate's
-                // name in its enclosing scope. If it doesn't resolve
-                // to the same symbol the cursor does, the candidate
-                // shadows or is shadowed by a different binding —
-                // skip it.
+                const cand_scope = enclosingScopeOf(c.module, &c.hir, i);
+                const cand_addr: usize = if (cand_scope.lookup(local_id)) |s| @intFromPtr(s) else 0;
                 if (is_origin and target_sym_addr != 0) {
-                    const cand_scope = enclosingScopeOf(c.module, &c.hir, i);
-                    const cand_addr: usize = if (cand_scope.lookup(local_id)) |s| @intFromPtr(s) else 0;
+                    // In-file shadowing filter: skip candidates bound to a different symbol.
                     if (cand_addr != target_sym_addr) continue;
+                } else if (!is_origin) {
+                    // Cross-file filter: skip candidates bound to a local (non-root)
+                    // variable in the other file so renaming an exported/global symbol
+                    // never rewrites unrelated identically named locals in other files.
+                    if (cand_addr != 0 and cand_addr != file_root_addr) continue;
                 }
 
                 const span = c.hir.spanOf(i);
@@ -3877,51 +3883,125 @@ pub const Service = struct {
         return actions.toOwnedSlice(gpa);
     }
 
+    fn utf16CodeUnitLen(slice: []const u8) u32 {
+        var units: u32 = 0;
+        var idx: usize = 0;
+        while (idx < slice.len) {
+            const b = slice[idx];
+            if (b < 0x80) {
+                units += 1;
+                idx += 1;
+            } else {
+                const seq_len = std.unicode.utf8ByteSequenceLength(b) catch 1;
+                if (idx + seq_len > slice.len) {
+                    units += 1;
+                    idx += 1;
+                } else {
+                    const cp = std.unicode.utf8Decode(slice[idx .. idx + seq_len]) catch 0xFFFD;
+                    units += if (cp >= 0x10000) 2 else 1;
+                    idx += seq_len;
+                }
+            }
+        }
+        return units;
+    }
+
+    fn appendSplitSemanticToken(
+        gpa: std.mem.Allocator,
+        tokens: *std.ArrayListUnmanaged(SemanticToken),
+        source: []const u8,
+        line_starts: []const u32,
+        span_start: u32,
+        span_end: u32,
+        tt: SemanticToken.TokenType,
+    ) !void {
+        if (span_end <= span_start or span_start >= source.len) return;
+        const clamped_end: u32 = @min(span_end, @as(u32, @intCast(source.len)));
+
+        // Binary search `line_starts` for O(log L) line lookup (avoids O(N^2) rescanning).
+        var lo: usize = 0;
+        var hi: usize = line_starts.len;
+        while (lo + 1 < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (line_starts[mid] <= span_start) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        var line_idx: usize = lo;
+        var cur: u32 = span_start;
+        while (cur < clamped_end) {
+            const line_start = line_starts[line_idx];
+            const next_line_start: u32 = if (line_idx + 1 < line_starts.len) line_starts[line_idx + 1] else @intCast(source.len);
+            var seg_end = @min(clamped_end, next_line_start);
+            // Strip trailing CR/LF from each line segment so every token is single-line.
+            while (seg_end > cur and (source[seg_end - 1] == '\n' or source[seg_end - 1] == '\r')) {
+                seg_end -= 1;
+            }
+            if (seg_end > cur) {
+                const col_utf16 = utf16CodeUnitLen(source[line_start..cur]);
+                const len_utf16 = utf16CodeUnitLen(source[cur..seg_end]);
+                if (len_utf16 > 0) {
+                    try tokens.append(gpa, .{
+                        .line = @intCast(line_idx),
+                        .col = col_utf16,
+                        .length = len_utf16,
+                        .token_type = tt,
+                        .modifiers = 0,
+                    });
+                }
+            }
+            cur = next_line_start;
+            line_idx += 1;
+            if (line_idx >= line_starts.len) break;
+        }
+    }
+
     /// Semantic tokens for `file`. Walks the HIR and emits one
     /// classified token per identifier-bearing node, so the editor
-    /// can color code by symbol kind. The result is sorted by
-    /// (line, col) — matching LSP's `textDocument/semanticTokens/full`
-    /// expected ordering.
+    /// can color code by symbol kind. Uses an O(N) line-start index,
+    /// UTF-16 code-unit lengths, single-line splitting for multiline
+    /// tokens, and deduplication of identical `(line, col)` spans.
     pub fn semanticTokens(self: *Service, gpa: std.mem.Allocator, file_path: []const u8) ![]SemanticToken {
         var tokens: std.ArrayListUnmanaged(SemanticToken) = .empty;
         errdefer tokens.deinit(gpa);
         const file_id = self.program.lookupPath(file_path) orelse return tokens.toOwnedSlice(gpa);
         const f = self.program.fileById(file_id);
         const c = f.compilation orelse return tokens.toOwnedSlice(gpa);
+
+        // Build O(N) line-start table once.
+        var line_starts: std.ArrayListUnmanaged(u32) = .empty;
+        defer line_starts.deinit(gpa);
+        try line_starts.append(gpa, 0);
+        for (f.source, 0..) |ch, idx| {
+            if (ch == '\n' and idx + 1 <= f.source.len) {
+                try line_starts.append(gpa, @intCast(idx + 1));
+            }
+        }
+
         var i: hir_mod.NodeId = 1;
         while (i < c.hir.nodeCount()) : (i += 1) {
             const tt = classifyNodeForSemantic(&c.hir, i) orelse continue;
             const span = c.hir.spanOf(i);
-            const pos = ts_diagnostics.positionToLineCol(f.source, span.start);
-            try tokens.append(gpa, .{
-                .line = pos.line - 1, // LSP is 0-based; our positionToLineCol is 1-based.
-                .col = pos.col - 1,
-                .length = span.end - span.start,
-                .token_type = tt,
-                .modifiers = 0,
-            });
+            try appendSplitSemanticToken(gpa, &tokens, f.source, line_starts.items, span.start, span.end, tt);
         }
-        // Walk the saved scanner token stream so keyword tokens
-        // (`let`, `function`, `class`, `if`, ...) get a `.keyword`
-        // semantic-token classification. The HIR encodes keywords
-        // implicitly via node kind, so without this pass editors
-        // would miss them. Comments are scanner trivia and aren't
-        // retained as tokens — once `.line_comment` /
-        // `.block_comment` token kinds exist they get classified the
-        // same way (see `classifyLexerToken`).
         for (c.tokens.items) |tok| {
             const tt = classifyLexerToken(tok.kind) orelse continue;
-            const pos = ts_diagnostics.positionToLineCol(f.source, tok.span.start);
-            try tokens.append(gpa, .{
-                .line = pos.line - 1,
-                .col = pos.col - 1,
-                .length = tok.span.end - tok.span.start,
-                .token_type = tt,
-                .modifiers = 0,
-            });
+            try appendSplitSemanticToken(gpa, &tokens, f.source, line_starts.items, tok.span.start, tok.span.end, tt);
         }
-        // Sort by (line, col) for deterministic delta output.
+        // Sort by (line, col) for deterministic delta output, and deduplicate
+        // any overlapping tokens emitted at the same `(line, col)`.
         std.mem.sort(SemanticToken, tokens.items, {}, semanticTokenLessThan);
+        var write_idx: usize = 0;
+        for (tokens.items) |tok| {
+            if (write_idx > 0 and tokens.items[write_idx - 1].line == tok.line and tokens.items[write_idx - 1].col == tok.col) {
+                continue;
+            }
+            tokens.items[write_idx] = tok;
+            write_idx += 1;
+        }
+        tokens.items.len = write_idx;
         return tokens.toOwnedSlice(gpa);
     }
 
@@ -4817,7 +4897,10 @@ pub const Service = struct {
         const c = f.compilation orelse return out.toOwnedSlice(gpa);
         for (c.diagnostics.items) |d| {
             const start_pos = ts_diagnostics.positionToLineCol(f.source, d.pos);
-            const end_byte: u32 = diagnosticEndByte(f.source, d.pos);
+            const end_byte: u32 = if (d.span_len > 0)
+                @min(@as(u32, @intCast(f.source.len)), d.pos +| d.span_len)
+            else
+                diagnosticEndByte(f.source, d.pos);
             const end_pos = ts_diagnostics.positionToLineCol(f.source, end_byte);
             const code: u32 = if (d.code != 0) d.code else 2300 + @as(u32, @backingInt(d.phase));
             const message = try gpa.dupe(u8, d.message);

@@ -139,6 +139,9 @@ pub const Bundler = struct {
             out.appendSlice(gpa, "(function () {\n") catch return error.OutOfMemory;
         }
 
+        var body_buf: std.ArrayListUnmanaged(u8) = .empty;
+        defer body_buf.deinit(gpa);
+
         for (self.entries.items) |entry| {
             if (options.deduplicate) {
                 const gop = seen.getOrPut(gpa, entry.path) catch return error.OutOfMemory;
@@ -147,7 +150,11 @@ pub const Bundler = struct {
             const source = readAll(gpa, io, cwd, entry.path) catch return error.FileReadFailed;
             defer gpa.free(source);
 
-            var c = ts_driver.compileSource(gpa, source, .{}) catch {
+            const compile_opts: ts_driver.CompileOptions = if (options.format == .iife)
+                .{ .emit = .{ .module_kind = .commonjs } }
+            else
+                .{};
+            var c = ts_driver.compileSource(gpa, source, compile_opts) catch {
                 return error.CompileFailed;
             };
             defer {
@@ -155,22 +162,20 @@ pub const Bundler = struct {
                 gpa.destroy(c);
             }
 
-            if (options.tree_shake) {
-                const shaken = treeShake(gpa, c.js) catch return error.OutOfMemory;
-                defer gpa.free(shaken);
-                out.appendSlice(gpa, shaken) catch return error.OutOfMemory;
-                if (shaken.len > 0 and shaken[shaken.len - 1] != '\n') {
-                    out.append(gpa, '\n') catch return error.OutOfMemory;
-                }
-            } else {
-                out.appendSlice(gpa, c.js) catch return error.OutOfMemory;
-                // Ensure each module's emit ends on a newline so the
-                // next entry doesn't accidentally splice its first
-                // line onto the previous one.
-                if (c.js.len > 0 and c.js[c.js.len - 1] != '\n') {
-                    out.append(gpa, '\n') catch return error.OutOfMemory;
-                }
+            body_buf.appendSlice(gpa, c.js) catch return error.OutOfMemory;
+            if (c.js.len > 0 and c.js[c.js.len - 1] != '\n') {
+                body_buf.append(gpa, '\n') catch return error.OutOfMemory;
             }
+        }
+
+        // Run whole-bundle tree shaking AFTER concatenating all entries so
+        // cross-entry references are preserved.
+        if (options.tree_shake) {
+            const shaken = treeShake(gpa, body_buf.items) catch return error.OutOfMemory;
+            defer gpa.free(shaken);
+            out.appendSlice(gpa, shaken) catch return error.OutOfMemory;
+        } else {
+            out.appendSlice(gpa, body_buf.items) catch return error.OutOfMemory;
         }
 
         if (options.format == .iife) {
@@ -192,6 +197,28 @@ pub const Bundler = struct {
     /// `mappings` string — proper position aggregation lands with the
     /// Bun-bundler integration. Caller owns both slices in the returned
     /// `BundleResult` and must free them with `gpa`.
+    fn appendJsonEscapedString(buf: *std.ArrayListUnmanaged(u8), gpa: std.mem.Allocator, s: []const u8) !void {
+        const hex = "0123456789abcdef";
+        try buf.append(gpa, '"');
+        for (s) |c| {
+            switch (c) {
+                '\\' => try buf.appendSlice(gpa, "\\\\"),
+                '"' => try buf.appendSlice(gpa, "\\\""),
+                '\n' => try buf.appendSlice(gpa, "\\n"),
+                '\r' => try buf.appendSlice(gpa, "\\r"),
+                '\t' => try buf.appendSlice(gpa, "\\t"),
+                0x08 => try buf.appendSlice(gpa, "\\b"),
+                0x0c => try buf.appendSlice(gpa, "\\f"),
+                0x00...0x07, 0x0b, 0x0e...0x1f => {
+                    const esc = [_]u8{ '\\', 'u', '0', '0', hex[c >> 4], hex[c & 0x0f] };
+                    try buf.appendSlice(gpa, &esc);
+                },
+                else => try buf.append(gpa, c),
+            }
+        }
+        try buf.append(gpa, '"');
+    }
+
     pub fn bundleWithMap(self: *Bundler, gpa: std.mem.Allocator, options: BundleOptions) BundleError!BundleResult {
         const js = try self.bundle(gpa, options);
         errdefer gpa.free(js);
@@ -202,19 +229,19 @@ pub const Bundler = struct {
 
         var map: std.ArrayListUnmanaged(u8) = .empty;
         errdefer map.deinit(gpa);
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        defer seen.deinit(gpa);
 
         map.appendSlice(gpa, "{\"version\": 3, \"sources\": [") catch return error.OutOfMemory;
-        for (self.entries.items, 0..) |entry, idx| {
-            if (idx > 0) map.appendSlice(gpa, ", ") catch return error.OutOfMemory;
-            map.append(gpa, '"') catch return error.OutOfMemory;
-            for (entry.path) |c| {
-                // JSON-escape the two characters that could appear in a
-                // filesystem path and break the JSON shape: backslash
-                // (Windows separators) and double quote.
-                if (c == '\\' or c == '"') map.append(gpa, '\\') catch return error.OutOfMemory;
-                map.append(gpa, c) catch return error.OutOfMemory;
+        var emitted: usize = 0;
+        for (self.entries.items) |entry| {
+            if (options.deduplicate) {
+                const gop = seen.getOrPut(gpa, entry.path) catch return error.OutOfMemory;
+                if (gop.found_existing) continue;
             }
-            map.append(gpa, '"') catch return error.OutOfMemory;
+            if (emitted > 0) map.appendSlice(gpa, ", ") catch return error.OutOfMemory;
+            emitted += 1;
+            appendJsonEscapedString(&map, gpa, entry.path) catch return error.OutOfMemory;
         }
         map.appendSlice(gpa, "], \"mappings\": \"\"}") catch return error.OutOfMemory;
 
@@ -235,18 +262,19 @@ pub const Bundler = struct {
 
         var manifest: std.ArrayListUnmanaged(u8) = .empty;
         errdefer manifest.deinit(gpa);
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        defer seen.deinit(gpa);
 
         manifest.appendSlice(gpa, "{\"version\": 1, \"outputs\": {\"out.js\": {\"entries\": [") catch return error.OutOfMemory;
-        for (self.entries.items, 0..) |entry, idx| {
-            if (idx > 0) manifest.appendSlice(gpa, ", ") catch return error.OutOfMemory;
-            manifest.append(gpa, '"') catch return error.OutOfMemory;
-            for (entry.path) |c| {
-                // JSON-escape the two characters that could appear in a
-                // filesystem path and break the JSON shape.
-                if (c == '\\' or c == '"') manifest.append(gpa, '\\') catch return error.OutOfMemory;
-                manifest.append(gpa, c) catch return error.OutOfMemory;
+        var emitted: usize = 0;
+        for (self.entries.items) |entry| {
+            if (options.deduplicate) {
+                const gop = seen.getOrPut(gpa, entry.path) catch return error.OutOfMemory;
+                if (gop.found_existing) continue;
             }
-            manifest.append(gpa, '"') catch return error.OutOfMemory;
+            if (emitted > 0) manifest.appendSlice(gpa, ", ") catch return error.OutOfMemory;
+            emitted += 1;
+            appendJsonEscapedString(&manifest, gpa, entry.path) catch return error.OutOfMemory;
         }
         manifest.appendSlice(gpa, "], \"size\": ") catch return error.OutOfMemory;
         var size_buf: [32]u8 = undefined;
@@ -416,26 +444,62 @@ fn importHasUsedBinding(line: []const u8, before: []const u8, after: []const u8)
 }
 
 /// Locate the byte index immediately after the `}` that closes the
-/// brace-delimited block starting at or after `start`. Naive (no
-/// string/comment awareness) — sufficient for the v0 emit shape.
+/// brace-delimited block starting at or after `start`, skipping strings,
+/// templates, and comments so `{`/`}` inside literals never corrupt depth.
 fn findBlockEnd(js: []const u8, start: usize) ?usize {
     var i: usize = start;
     while (i < js.len and js[i] != '{') : (i += 1) {}
     if (i >= js.len) return null;
     var depth: usize = 0;
-    while (i < js.len) : (i += 1) {
-        switch (js[i]) {
-            '{' => depth += 1,
-            '}' => {
-                depth -= 1;
-                if (depth == 0) {
-                    var end = i + 1;
-                    if (end < js.len and js[end] == '\n') end += 1;
-                    return end;
-                }
-            },
-            else => {},
+    while (i < js.len) {
+        const ch = js[i];
+        if (ch == '/' and i + 1 < js.len and js[i + 1] == '/') {
+            i += 2;
+            while (i < js.len and js[i] != '\n') : (i += 1) {}
+            continue;
         }
+        if (ch == '/' and i + 1 < js.len and js[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < js.len and !(js[i] == '*' and js[i + 1] == '/')) : (i += 1) {}
+            if (i + 1 < js.len) i += 2 else i = js.len;
+            continue;
+        }
+        if (ch == '"' or ch == '\'' or ch == '`') {
+            const quote = ch;
+            i += 1;
+            var tpl_depth: usize = 0;
+            while (i < js.len) {
+                const c2 = js[i];
+                if (c2 == '\\' and i + 1 < js.len) {
+                    i += 2;
+                    continue;
+                }
+                if (quote == '`' and c2 == '$' and i + 1 < js.len and js[i + 1] == '{') {
+                    tpl_depth += 1;
+                    i += 2;
+                    continue;
+                }
+                if (quote == '`' and tpl_depth > 0 and c2 == '}') {
+                    tpl_depth -= 1;
+                    i += 1;
+                    continue;
+                }
+                i += 1;
+                if (c2 == quote and tpl_depth == 0) break;
+            }
+            continue;
+        }
+        if (ch == '{') {
+            depth += 1;
+        } else if (ch == '}') {
+            depth -= 1;
+            if (depth == 0) {
+                var end = i + 1;
+                if (end < js.len and js[end] == '\n') end += 1;
+                return end;
+            }
+        }
+        i += 1;
     }
     return null;
 }
@@ -507,23 +571,10 @@ fn minify(gpa: std.mem.Allocator, js: []const u8) ![]u8 {
             continue;
         }
 
-        // Template literal `` `...` `` — copy verbatim. We don't
-        // recurse into `${ ... }` interpolations: minifying expression
-        // segments is out of scope for v0 and risks corrupting strings.
+        // Template literal `` `...` `` — copy verbatim, tracking nested `${...}`
+        // brace depth (including nested template literals inside `${...}`).
         if (c == '`') {
-            try pass1.append(gpa, c);
-            i += 1;
-            while (i < js.len) {
-                const ch = js[i];
-                try pass1.append(gpa, ch);
-                if (ch == '\\' and i + 1 < js.len) {
-                    try pass1.append(gpa, js[i + 1]);
-                    i += 2;
-                    continue;
-                }
-                i += 1;
-                if (ch == '`') break;
-            }
+            try copyTemplateLiteral(gpa, js, &i, &pass1);
             prev_space = false;
             continue;
         }
@@ -597,9 +648,8 @@ fn minify(gpa: std.mem.Allocator, js: []const u8) ![]u8 {
     while (k < pass1.items.len) {
         const ch = pass1.items[k];
 
-        // Copy string/template literals verbatim. They were already
-        // copied verbatim into `pass1`, so we just relay them through.
-        if (ch == '"' or ch == '\'' or ch == '`') {
+        // Copy string/template literals verbatim.
+        if (ch == '"' or ch == '\'') {
             const quote = ch;
             try out.append(gpa, ch);
             k += 1;
@@ -614,6 +664,10 @@ fn minify(gpa: std.mem.Allocator, js: []const u8) ![]u8 {
                 k += 1;
                 if (c2 == quote) break;
             }
+            continue;
+        }
+        if (ch == '`') {
+            try copyTemplateLiteral(gpa, pass1.items, &k, &out);
             continue;
         }
 
@@ -652,9 +706,8 @@ fn minify(gpa: std.mem.Allocator, js: []const u8) ![]u8 {
             }
         }
 
-        // Drop redundant newlines. Collapse runs to a single `\n`, drop
-        // entirely when adjacent to punctuation that doesn't require a
-        // statement separator.
+        // Drop redundant newlines, preserving mandatory ASI boundaries
+        // (e.g. `return\n{a:1}`, `throw\n...`, `break\n...`, `continue\n...`, `a\n++b`).
         if (ch == '\n') {
             const left = if (out.items.len == 0) 0 else out.items[out.items.len - 1];
             const right = if (k + 1 < pass1.items.len) pass1.items[k + 1] else 0;
@@ -662,17 +715,31 @@ fn minify(gpa: std.mem.Allocator, js: []const u8) ![]u8 {
             if (out.items.len == 0) continue; // leading
             if (right == 0) continue; // trailing
             if (left == '\n') continue; // duplicate
+            if (endsWithRestrictedKeyword(out.items)) {
+                try out.append(gpa, '\n');
+                continue;
+            }
+            if (mustKeepSeparator(left, right)) {
+                try out.append(gpa, '\n');
+                continue;
+            }
             if (isPunct(left) or isPunct(right)) continue;
             try out.append(gpa, '\n');
             continue;
         }
 
-        // Drop a space adjacent to punctuation.
+        // Drop a space adjacent to punctuation ONLY when merging the tokens
+        // cannot form a different JS token (`+ +` -> `++`, `- -` -> `--`,
+        // `/ /` -> `//`, `1 .toString()` -> `1.toString()`).
         if (ch == ' ') {
             const left = if (out.items.len == 0) 0 else out.items[out.items.len - 1];
             const right = if (k + 1 < pass1.items.len) pass1.items[k + 1] else 0;
             k += 1;
             if (left == 0 or right == 0) continue;
+            if (mustKeepSeparator(left, right)) {
+                try out.append(gpa, ' ');
+                continue;
+            }
             if (isPunct(left) or isPunct(right)) continue;
             try out.append(gpa, ' ');
             continue;
@@ -684,6 +751,79 @@ fn minify(gpa: std.mem.Allocator, js: []const u8) ![]u8 {
 
     pass1.deinit(gpa);
     return out.toOwnedSlice(gpa);
+}
+
+fn copyTemplateLiteral(gpa: std.mem.Allocator, src: []const u8, pos: *usize, out: *std.ArrayListUnmanaged(u8)) !void {
+    try out.append(gpa, '`');
+    pos.* += 1;
+    var brace_depth: usize = 0;
+    while (pos.* < src.len) {
+        const ch = src[pos.*];
+        if (brace_depth == 0) {
+            try out.append(gpa, ch);
+            if (ch == '\\' and pos.* + 1 < src.len) {
+                try out.append(gpa, src[pos.* + 1]);
+                pos.* += 2;
+                continue;
+            }
+            if (ch == '$' and pos.* + 1 < src.len and src[pos.* + 1] == '{') {
+                try out.append(gpa, '{');
+                pos.* += 2;
+                brace_depth = 1;
+                continue;
+            }
+            pos.* += 1;
+            if (ch == '`') break;
+        } else {
+            if (ch == '`') {
+                try copyTemplateLiteral(gpa, src, pos, out);
+                continue;
+            }
+            if (ch == '"' or ch == '\'') {
+                const q = ch;
+                try out.append(gpa, ch);
+                pos.* += 1;
+                while (pos.* < src.len) {
+                    const qch = src[pos.*];
+                    try out.append(gpa, qch);
+                    if (qch == '\\' and pos.* + 1 < src.len) {
+                        try out.append(gpa, src[pos.* + 1]);
+                        pos.* += 2;
+                        continue;
+                    }
+                    pos.* += 1;
+                    if (qch == q) break;
+                }
+                continue;
+            }
+            try out.append(gpa, ch);
+            pos.* += 1;
+            if (ch == '{') {
+                brace_depth += 1;
+            } else if (ch == '}') {
+                brace_depth -= 1;
+            }
+        }
+    }
+}
+
+fn mustKeepSeparator(left: u8, right: u8) bool {
+    if (left == '+' and right == '+') return true;
+    if (left == '-' and right == '-') return true;
+    if (left == '/' and right == '/') return true;
+    if (left == '/' and right == '*') return true;
+    if (left >= '0' and left <= '9' and right == '.') return true;
+    return false;
+}
+
+fn endsWithRestrictedKeyword(buf: []const u8) bool {
+    const kws = [_][]const u8{ "return", "throw", "break", "continue", "yield" };
+    for (kws) |kw| {
+        if (buf.len >= kw.len and std.mem.eql(u8, buf[buf.len - kw.len ..], kw)) {
+            if (buf.len == kw.len or !isIdentChar(buf[buf.len - kw.len - 1])) return true;
+        }
+    }
+    return false;
 }
 
 /// Returns true when a `/` appearing at the current point should be

@@ -400,10 +400,11 @@ pub fn parseFrame(buffer: []const u8) ?struct { body: []const u8, consumed: usiz
     }
     const cl = content_length orelse return null;
     const body_start = header_end + header_end_marker.len;
-    if (buffer.len < body_start + cl) return null;
+    const frame_end = std.math.add(usize, body_start, cl) catch return null;
+    if (buffer.len < frame_end) return null;
     return .{
-        .body = buffer[body_start .. body_start + cl],
-        .consumed = body_start + cl,
+        .body = buffer[body_start..frame_end],
+        .consumed = frame_end,
     };
 }
 
@@ -826,25 +827,117 @@ pub fn decodeJsonString(gpa: std.mem.Allocator, raw: []const u8) ![]u8 {
 /// Today's implementation assumes full-document sync mode: the client
 /// declares `textDocumentSync = 1` (Full) in the InitializeResult, so
 /// `contentChanges[0].text` is the entire updated file.
+const ParsedJsonRange = struct {
+    start_line: i64,
+    start_char: i64,
+    end_line: i64,
+    end_char: i64,
+};
+
+/// Parse `{ "start": { "line": ..., "character": ... }, "end": { ... } }`
+/// using JSON-string-aware field lookup instead of brittle substring `indexOf`.
+fn parseJsonRange(raw: []const u8, default_end: i64) ParsedJsonRange {
+    var out = ParsedJsonRange{
+        .start_line = 0,
+        .start_char = 0,
+        .end_line = default_end,
+        .end_char = default_end,
+    };
+    if (findJsonRawField(raw, "start")) |start_obj| {
+        out.start_line = findJsonIntField(start_obj, "line") orelse 0;
+        out.start_char = findJsonIntField(start_obj, "character") orelse 0;
+    }
+    if (findJsonRawField(raw, "end")) |end_obj| {
+        out.end_line = findJsonIntField(end_obj, "line") orelse default_end;
+        out.end_char = findJsonIntField(end_obj, "character") orelse default_end;
+    }
+    return out;
+}
+
 pub fn handleDidChange(
     service: *ts_lsp.Service,
     gpa: std.mem.Allocator,
     params_json: []const u8,
 ) ![]u8 {
     const uri = findJsonStringField(params_json, "uri") orelse return error.MissingUri;
-    // The full-document text lives in `params.contentChanges[0].text`;
-    // since we look up by key name, the field's nesting is irrelevant.
-    const text_raw = findJsonStringField(params_json, "text") orelse return error.MissingText;
-
-    const new_source = try decodeJsonString(gpa, text_raw);
-    defer gpa.free(new_source);
     const path = try uriToPathAlloc(gpa, uri);
     defer gpa.free(path);
+
+    // Seed working buffer from current document text (if present) so incremental
+    // range-based `contentChanges` entries can be spliced in order.
+    var current: std.ArrayListUnmanaged(u8) = .empty;
+    defer current.deinit(gpa);
+    if (service.program.lookupPath(path)) |fid| {
+        try current.appendSlice(gpa, service.program.fileById(fid).source);
+    }
+
+    var applied_any = false;
+    if (findJsonRawField(params_json, "contentChanges")) |changes_raw| {
+        var idx: usize = 0;
+        while (idx < changes_raw.len) {
+            const obj_start = std.mem.indexOfScalarPos(u8, changes_raw, idx, '{') orelse break;
+            var depth: usize = 0;
+            var in_str = false;
+            var obj_end: ?usize = null;
+            var j = obj_start;
+            while (j < changes_raw.len) : (j += 1) {
+                const ch = changes_raw[j];
+                if (in_str) {
+                    if (ch == '\\') {
+                        j += 1;
+                    } else if (ch == '"') {
+                        in_str = false;
+                    }
+                    continue;
+                }
+                if (ch == '"') {
+                    in_str = true;
+                } else if (ch == '{') {
+                    depth += 1;
+                } else if (ch == '}') {
+                    depth -= 1;
+                    if (depth == 0) {
+                        obj_end = j;
+                        break;
+                    }
+                }
+            }
+            const e_idx = obj_end orelse break;
+            const change_obj = changes_raw[obj_start .. e_idx + 1];
+            if (findJsonStringField(change_obj, "text")) |text_raw| {
+                const decoded = try decodeJsonString(gpa, text_raw);
+                defer gpa.free(decoded);
+                if (findJsonRawField(change_obj, "range")) |range_raw| {
+                    const r = parseJsonRange(range_raw, 0);
+                    const s_line: u32 = if (r.start_line < 0) 0 else @intCast(@min(r.start_line, std.math.maxInt(u32)));
+                    const s_char: u32 = if (r.start_char < 0) 0 else @intCast(@min(r.start_char, std.math.maxInt(u32)));
+                    const e_line: u32 = if (r.end_line < 0) 0 else @intCast(@min(r.end_line, std.math.maxInt(u32)));
+                    const e_char: u32 = if (r.end_char < 0) 0 else @intCast(@min(r.end_char, std.math.maxInt(u32)));
+                    const start_byte = @min(lineColToByte(current.items, s_line, s_char), current.items.len);
+                    const end_byte = @max(start_byte, @min(lineColToByte(current.items, e_line, e_char), current.items.len));
+                    try current.replaceRange(gpa, start_byte, end_byte - start_byte, decoded);
+                } else {
+                    current.clearRetainingCapacity();
+                    try current.appendSlice(gpa, decoded);
+                }
+                applied_any = true;
+            }
+            idx = e_idx + 1;
+        }
+    }
+
+    if (!applied_any) {
+        const text_raw = findJsonStringField(params_json, "text") orelse return error.MissingText;
+        const decoded = try decodeJsonString(gpa, text_raw);
+        defer gpa.free(decoded);
+        current.clearRetainingCapacity();
+        try current.appendSlice(gpa, decoded);
+    }
 
     // Update source and recompile incrementally once, then pull
     // structured diagnostics directly without formatting a discarded
     // tsc-style text summary first.
-    if (try service.program.updateSource(path, new_source) != null) {
+    if (try service.program.updateSource(path, current.items) != null) {
         _ = try service.program.recompileChanged(&.{path}, service.compile_options);
     }
 
@@ -1239,7 +1332,8 @@ pub fn handleCallHierarchyPrepare(
     const uri = findJsonStringField(params_json, "uri") orelse return error.MissingUri;
     const line = findJsonIntField(params_json, "line") orelse return error.MissingLine;
     const character = findJsonIntField(params_json, "character") orelse return error.MissingCharacter;
-    const path = uriToPath(uri);
+    const path = try uriToPathAlloc(gpa, uri);
+    defer gpa.free(path);
 
     const file_id = service.program.lookupPath(path) orelse {
         return encodeResponse(gpa, request_id, "null");
@@ -1273,7 +1367,8 @@ pub fn handleCallHierarchyIncomingCalls(
     const uri = findJsonStringField(params_json, "uri") orelse return error.MissingUri;
     const line = findJsonIntField(params_json, "line") orelse return error.MissingLine;
     const character = findJsonIntField(params_json, "character") orelse return error.MissingCharacter;
-    const path = uriToPath(uri);
+    const path = try uriToPathAlloc(gpa, uri);
+    defer gpa.free(path);
 
     const file_id = service.program.lookupPath(path) orelse {
         return encodeResponse(gpa, request_id, "[]");
@@ -1303,7 +1398,8 @@ pub fn handleCallHierarchyOutgoingCalls(
     const uri = findJsonStringField(params_json, "uri") orelse return error.MissingUri;
     const line = findJsonIntField(params_json, "line") orelse return error.MissingLine;
     const character = findJsonIntField(params_json, "character") orelse return error.MissingCharacter;
-    const path = uriToPath(uri);
+    const path = try uriToPathAlloc(gpa, uri);
+    defer gpa.free(path);
 
     const file_id = service.program.lookupPath(path) orelse {
         return encodeResponse(gpa, request_id, "[]");
@@ -1363,13 +1459,14 @@ fn renderTypeHierarchyResult(
 /// a `params.item` JSON object so supertypes/subtypes handlers can
 /// reconstruct the cursor seed sent in the prior prepare round.
 fn parseTypeHierarchyItemFromParams(
+    gpa: std.mem.Allocator,
     params_json: []const u8,
-) ?ts_lsp.TypeHierarchyItem {
+) !?ts_lsp.TypeHierarchyItem {
     const name = findJsonStringField(params_json, "name") orelse return null;
     const uri = findJsonStringField(params_json, "uri") orelse return null;
     const line = findJsonIntField(params_json, "line") orelse return null;
     const character = findJsonIntField(params_json, "character") orelse return null;
-    const path = uriToPath(uri);
+    const path = try uriToPathAlloc(gpa, uri);
     const line_u: u32 = if (line < 0) 0 else @intCast(line);
     const char_u: u32 = if (character < 0) 0 else @intCast(character);
     return .{
@@ -1398,7 +1495,8 @@ pub fn handlePrepareTypeHierarchy(
     const uri = findJsonStringField(params_json, "uri") orelse return error.MissingUri;
     const line = findJsonIntField(params_json, "line") orelse return error.MissingLine;
     const character = findJsonIntField(params_json, "character") orelse return error.MissingCharacter;
-    const path = uriToPath(uri);
+    const path = try uriToPathAlloc(gpa, uri);
+    defer gpa.free(path);
 
     const file_id = service.program.lookupPath(path) orelse {
         return encodeResponse(gpa, request_id, "null");
@@ -1427,9 +1525,10 @@ pub fn handleTypeHierarchySupertypes(
     request_id: RequestId,
     params_json: []const u8,
 ) ![]u8 {
-    const item = parseTypeHierarchyItemFromParams(params_json) orelse {
+    const item = (try parseTypeHierarchyItemFromParams(gpa, params_json)) orelse {
         return encodeResponse(gpa, request_id, "[]");
     };
+    defer gpa.free(item.span.file);
     const items = try service.typeHierarchySupertypes(gpa, item);
     defer gpa.free(items);
     const rendered = try renderTypeHierarchyResult(gpa, items);
@@ -1446,9 +1545,10 @@ pub fn handleTypeHierarchySubtypes(
     request_id: RequestId,
     params_json: []const u8,
 ) ![]u8 {
-    const item = parseTypeHierarchyItemFromParams(params_json) orelse {
+    const item = (try parseTypeHierarchyItemFromParams(gpa, params_json)) orelse {
         return encodeResponse(gpa, request_id, "[]");
     };
+    defer gpa.free(item.span.file);
     const items = try service.typeHierarchySubtypes(gpa, item);
     defer gpa.free(items);
     const rendered = try renderTypeHierarchyResult(gpa, items);
@@ -1504,7 +1604,8 @@ pub fn handleImplementation(
     const uri = findJsonStringField(params_json, "uri") orelse return error.MissingUri;
     const line = findJsonIntField(params_json, "line") orelse return error.MissingLine;
     const character = findJsonIntField(params_json, "character") orelse return error.MissingCharacter;
-    const path = uriToPath(uri);
+    const path = try uriToPathAlloc(gpa, uri);
+    defer gpa.free(path);
 
     const file_id = service.program.lookupPath(path) orelse {
         return encodeResponse(gpa, request_id, "[]");
@@ -2023,7 +2124,8 @@ pub fn handleDocumentSymbol(
     params_json: []const u8,
 ) ![]u8 {
     const uri = findJsonStringField(params_json, "uri") orelse return error.MissingUri;
-    const path = uriToPath(uri);
+    const path = try uriToPathAlloc(gpa, uri);
+    defer gpa.free(path);
 
     const symbols = try service.documentSymbols(gpa, path);
     defer ts_lsp.freeSymbols(gpa, symbols);
@@ -2099,14 +2201,9 @@ pub fn handleCodeAction(
     var range_end_line: i64 = std.math.maxInt(i64);
     if (findJsonRawField(params_json, "range")) |range_raw| {
         has_range = true;
-        if (std.mem.indexOf(u8, range_raw, "\"start\":")) |sp| {
-            const sub = range_raw[sp..];
-            range_start_line = findJsonIntField(sub, "line") orelse 0;
-        }
-        if (std.mem.indexOf(u8, range_raw, "\"end\":")) |ep| {
-            const sub = range_raw[ep..];
-            range_end_line = findJsonIntField(sub, "line") orelse std.math.maxInt(i64);
-        }
+        const r = parseJsonRange(range_raw, std.math.maxInt(i64));
+        range_start_line = r.start_line;
+        range_end_line = r.end_line;
     }
 
     const actions = try service.codeActions(gpa, path);
@@ -2239,7 +2336,8 @@ pub fn handleExecuteCommand(
             break :blk null;
         };
         if (uri == null) return encodeResponse(gpa, request_id, "null");
-        const path = uriToPath(uri.?);
+        const path = try uriToPathAlloc(gpa, uri.?);
+        defer gpa.free(path);
 
         const actions = try service.codeActions(gpa, path);
         defer {
@@ -2322,7 +2420,8 @@ pub fn handleSemanticTokensFull(
     params_json: []const u8,
 ) ![]u8 {
     const uri = findJsonStringField(params_json, "uri") orelse return error.MissingUri;
-    const path = uriToPath(uri);
+    const path = try uriToPathAlloc(gpa, uri);
+    defer gpa.free(path);
 
     const data = try service.semanticTokensWire(gpa, path);
     defer gpa.free(data);
@@ -2346,7 +2445,8 @@ pub fn handleSemanticTokensDelta(
     params_json: []const u8,
 ) ![]u8 {
     const uri = findJsonStringField(params_json, "uri") orelse return error.MissingUri;
-    const path = uriToPath(uri);
+    const path = try uriToPathAlloc(gpa, uri);
+    defer gpa.free(path);
     // `previousResultId` is required by the LSP spec; default to ""
     // when missing so we still produce a useful (full-reset) response
     // rather than failing the request.
@@ -2381,23 +2481,21 @@ pub fn handleSemanticTokensRange(
     params_json: []const u8,
 ) ![]u8 {
     const uri = findJsonStringField(params_json, "uri") orelse return error.MissingUri;
-    const path = uriToPath(uri);
+    const path = try uriToPathAlloc(gpa, uri);
+    defer gpa.free(path);
 
     // The LSP spec wraps the range in a `range: { start: {...}, end: {...} }`
     // sub-object. Both `start.line` and `end.line` are reachable by
     // first-occurrence-wins lookups since they're both spelled `line`
     // — so we hand-walk to find the second `line`. Easiest approach:
     // locate the `"end":` substring and search for `line` after it.
-    var start_line: i64 = 0;
-    var end_line: i64 = std.math.maxInt(i64);
-    if (std.mem.indexOf(u8, params_json, "\"start\":")) |sp| {
-        start_line = findJsonIntField(params_json[sp..], "line") orelse 0;
-    }
-    if (std.mem.indexOf(u8, params_json, "\"end\":")) |ep| {
-        end_line = findJsonIntField(params_json[ep..], "line") orelse std.math.maxInt(i64);
-    }
-    const sl_u: u32 = if (start_line < 0) 0 else @intCast(@min(start_line, std.math.maxInt(u32)));
-    const el_u: u32 = if (end_line < 0) 0 else @intCast(@min(end_line, std.math.maxInt(u32)));
+    const r = if (findJsonRawField(params_json, "range")) |range_raw|
+        parseJsonRange(range_raw, std.math.maxInt(i64))
+    else
+        parseJsonRange(params_json, std.math.maxInt(i64));
+    const sl_u: u32 = if (r.start_line < 0) 0 else @intCast(@min(r.start_line, std.math.maxInt(u32)));
+    const el_raw: u32 = if (r.end_line < 0) 0 else @intCast(@min(r.end_line, std.math.maxInt(u32)));
+    const el_u: u32 = if (r.end_char > 0) el_raw +| 1 else el_raw;
 
     const data = try service.semanticTokensRange(gpa, path, sl_u, el_u);
     defer gpa.free(data);
@@ -2417,7 +2515,8 @@ pub fn handleFoldingRange(
     params_json: []const u8,
 ) ![]u8 {
     const uri = findJsonStringField(params_json, "uri") orelse return error.MissingUri;
-    const path = uriToPath(uri);
+    const path = try uriToPathAlloc(gpa, uri);
+    defer gpa.free(path);
 
     const ranges = try service.foldingRanges(gpa, path);
     defer gpa.free(ranges);
@@ -2475,7 +2574,8 @@ pub fn handleSelectionRange(
     params_json: []const u8,
 ) ![]u8 {
     const uri = findJsonStringField(params_json, "uri") orelse return error.MissingUri;
-    const path = uriToPath(uri);
+    const path = try uriToPathAlloc(gpa, uri);
+    defer gpa.free(path);
 
     const positions_raw = findJsonRawField(params_json, "positions") orelse return error.MissingPositions;
 
@@ -2593,7 +2693,8 @@ pub fn handleLinkedEditingRange(
     const uri = findJsonStringField(params_json, "uri") orelse return error.MissingUri;
     const line = findJsonIntField(params_json, "line") orelse return error.MissingLine;
     const character = findJsonIntField(params_json, "character") orelse return error.MissingCharacter;
-    const path = uriToPath(uri);
+    const path = try uriToPathAlloc(gpa, uri);
+    defer gpa.free(path);
 
     const file_id = service.program.lookupPath(path) orelse {
         return encodeResponse(gpa, request_id, "null");
@@ -2644,7 +2745,8 @@ pub fn handleMoniker(
     const uri = findJsonStringField(params_json, "uri") orelse return error.MissingUri;
     const line = findJsonIntField(params_json, "line") orelse return error.MissingLine;
     const character = findJsonIntField(params_json, "character") orelse return error.MissingCharacter;
-    const path = uriToPath(uri);
+    const path = try uriToPathAlloc(gpa, uri);
+    defer gpa.free(path);
 
     const file_id = service.program.lookupPath(path) orelse {
         return encodeResponse(gpa, request_id, "[]");
@@ -2696,7 +2798,8 @@ pub fn handleInlineValue(
     params_json: []const u8,
 ) ![]u8 {
     const uri = findJsonStringField(params_json, "uri") orelse return error.MissingUri;
-    const path = uriToPath(uri);
+    const path = try uriToPathAlloc(gpa, uri);
+    defer gpa.free(path);
 
     // The LSP request wraps both the visible range and the stopped
     // location's range under different keys, but `findJsonRawField`
@@ -2706,20 +2809,11 @@ pub fn handleInlineValue(
     // the range object first and walking it for `start`/`end`.
     const range_raw = findJsonRawField(params_json, "range") orelse return error.MissingRange;
 
-    var start_line: i64 = 0;
-    var start_char: i64 = 0;
-    var end_line: i64 = std.math.maxInt(i64);
-    var end_char: i64 = std.math.maxInt(i64);
-    if (std.mem.indexOf(u8, range_raw, "\"start\":")) |sp| {
-        const sub = range_raw[sp..];
-        start_line = findJsonIntField(sub, "line") orelse 0;
-        start_char = findJsonIntField(sub, "character") orelse 0;
-    }
-    if (std.mem.indexOf(u8, range_raw, "\"end\":")) |ep| {
-        const sub = range_raw[ep..];
-        end_line = findJsonIntField(sub, "line") orelse std.math.maxInt(i64);
-        end_char = findJsonIntField(sub, "character") orelse std.math.maxInt(i64);
-    }
+    const r = parseJsonRange(range_raw, std.math.maxInt(i64));
+    const start_line = r.start_line;
+    const start_char = r.start_char;
+    const end_line = r.end_line;
+    const end_char = r.end_char;
 
     // Extract the `context` (frameId + stoppedLocation). Both fields
     // are optional in v0 — they're forwarded to the service for
@@ -2734,26 +2828,12 @@ pub fn handleInlineValue(
     if (findJsonRawField(params_json, "context")) |ctx_raw| {
         frame_id = findJsonIntField(ctx_raw, "frameId") orelse 0;
         if (findJsonRawField(ctx_raw, "stoppedLocation")) |sl_raw| {
-            var sl_start_line: i64 = 0;
-            var sl_start_char: i64 = 0;
-            var sl_end_line: i64 = 0;
-            var sl_end_char: i64 = 0;
-            if (std.mem.indexOf(u8, sl_raw, "\"start\":")) |sp| {
-                const sub = sl_raw[sp..];
-                sl_start_line = findJsonIntField(sub, "line") orelse 0;
-                sl_start_char = findJsonIntField(sub, "character") orelse 0;
-            }
-            if (std.mem.indexOf(u8, sl_raw, "\"end\":")) |ep| {
-                const sub = sl_raw[ep..];
-                sl_end_line = findJsonIntField(sub, "line") orelse 0;
-                sl_end_char = findJsonIntField(sub, "character") orelse 0;
-            }
-            // LSP wire form is 0-based; ts_lsp.Range is 1-based.
+            const sl_r = parseJsonRange(sl_raw, 0);
             ctx_stop = .{
-                .start_line = @as(u32, @intCast(@max(sl_start_line, 0))) + 1,
-                .start_col = @as(u32, @intCast(@max(sl_start_char, 0))) + 1,
-                .end_line = @as(u32, @intCast(@max(sl_end_line, 0))) + 1,
-                .end_col = @as(u32, @intCast(@max(sl_end_char, 0))) + 1,
+                .start_line = @as(u32, @intCast(@max(sl_r.start_line, 0))) + 1,
+                .start_col = @as(u32, @intCast(@max(sl_r.start_char, 0))) + 1,
+                .end_line = @as(u32, @intCast(@max(sl_r.end_line, 0))) + 1,
+                .end_col = @as(u32, @intCast(@max(sl_r.end_char, 0))) + 1,
             };
         }
     }
@@ -2810,7 +2890,8 @@ pub fn handleInlineCompletion(
     const uri = findJsonStringField(params_json, "uri") orelse return error.MissingUri;
     const line = findJsonIntField(params_json, "line") orelse 0;
     const character = findJsonIntField(params_json, "character") orelse 0;
-    const path = uriToPath(uri);
+    const path = try uriToPathAlloc(gpa, uri);
+    defer gpa.free(path);
 
     // Optional `context` carries `triggerKind` (1 = Invoked, 2 =
     // Automatic) and an optional `selectedCompletionInfo` describing
@@ -2877,7 +2958,8 @@ pub fn handleDocumentColor(
     params_json: []const u8,
 ) ![]u8 {
     const uri = findJsonStringField(params_json, "uri") orelse return error.MissingUri;
-    const path = uriToPath(uri);
+    const path = try uriToPathAlloc(gpa, uri);
+    defer gpa.free(path);
 
     const colors = try service.documentColor(gpa, path);
     defer gpa.free(colors);
@@ -2918,7 +3000,8 @@ pub fn handleColorPresentation(
     params_json: []const u8,
 ) ![]u8 {
     const uri = findJsonStringField(params_json, "uri") orelse return error.MissingUri;
-    const path = uriToPath(uri);
+    const path = try uriToPathAlloc(gpa, uri);
+    defer gpa.free(path);
 
     // Param fields (color + range) are accepted but unused by the
     // v0 stub — parsing them up-front keeps the wire-shape contract
@@ -3368,16 +3451,11 @@ pub fn handleInlayHint(
     var range_end_char: i64 = std.math.maxInt(i64);
     if (findJsonRawField(params_json, "range")) |range_raw| {
         has_range = true;
-        if (std.mem.indexOf(u8, range_raw, "\"start\":")) |sp| {
-            const sub = range_raw[sp..];
-            range_start_line = findJsonIntField(sub, "line") orelse 0;
-            range_start_char = findJsonIntField(sub, "character") orelse 0;
-        }
-        if (std.mem.indexOf(u8, range_raw, "\"end\":")) |ep| {
-            const sub = range_raw[ep..];
-            range_end_line = findJsonIntField(sub, "line") orelse std.math.maxInt(i64);
-            range_end_char = findJsonIntField(sub, "character") orelse std.math.maxInt(i64);
-        }
+        const r = parseJsonRange(range_raw, std.math.maxInt(i64));
+        range_start_line = r.start_line;
+        range_start_char = r.start_char;
+        range_end_line = r.end_line;
+        range_end_char = r.end_char;
     }
 
     const hints = try service.inlayHints(gpa, path);
@@ -3454,7 +3532,8 @@ pub fn handleDocumentHighlight(
     const uri = findJsonStringField(params_json, "uri") orelse return error.MissingUri;
     const line = findJsonIntField(params_json, "line") orelse return error.MissingLine;
     const character = findJsonIntField(params_json, "character") orelse return error.MissingCharacter;
-    const path = uriToPath(uri);
+    const path = try uriToPathAlloc(gpa, uri);
+    defer gpa.free(path);
 
     const file_id = service.program.lookupPath(path) orelse {
         return encodeResponse(gpa, request_id, "[]");
@@ -3493,7 +3572,8 @@ pub fn handleFormatting(
     params_json: []const u8,
 ) ![]u8 {
     const uri = findJsonStringField(params_json, "uri") orelse return error.MissingUri;
-    const path = uriToPath(uri);
+    const path = try uriToPathAlloc(gpa, uri);
+    defer gpa.free(path);
 
     const edits = try service.formatDocument(gpa, path);
     defer gpa.free(edits);
@@ -3527,23 +3607,19 @@ pub fn handleRangeFormatting(
     params_json: []const u8,
 ) ![]u8 {
     const uri = findJsonStringField(params_json, "uri") orelse return error.MissingUri;
-    const path = uriToPath(uri);
+    const path = try uriToPathAlloc(gpa, uri);
+    defer gpa.free(path);
 
     var range_start_line: i64 = 0;
     var range_start_char: i64 = 0;
     var range_end_line: i64 = std.math.maxInt(i64);
     var range_end_char: i64 = std.math.maxInt(i64);
     if (findJsonRawField(params_json, "range")) |range_raw| {
-        if (std.mem.indexOf(u8, range_raw, "\"start\":")) |sp| {
-            const sub = range_raw[sp..];
-            range_start_line = findJsonIntField(sub, "line") orelse 0;
-            range_start_char = findJsonIntField(sub, "character") orelse 0;
-        }
-        if (std.mem.indexOf(u8, range_raw, "\"end\":")) |ep| {
-            const sub = range_raw[ep..];
-            range_end_line = findJsonIntField(sub, "line") orelse std.math.maxInt(i64);
-            range_end_char = findJsonIntField(sub, "character") orelse std.math.maxInt(i64);
-        }
+        const r = parseJsonRange(range_raw, std.math.maxInt(i64));
+        range_start_line = r.start_line;
+        range_start_char = r.start_char;
+        range_end_line = r.end_line;
+        range_end_char = r.end_char;
     }
 
     const edits = try service.formatDocument(gpa, path);
@@ -3587,7 +3663,8 @@ pub fn handleRangesFormatting(
     params_json: []const u8,
 ) ![]u8 {
     const uri = findJsonStringField(params_json, "uri") orelse return error.MissingUri;
-    const path = uriToPath(uri);
+    const path = try uriToPathAlloc(gpa, uri);
+    defer gpa.free(path);
 
     const Range = struct { sl: i64, sc: i64, el: i64, ec: i64 };
     var ranges: std.ArrayListUnmanaged(Range) = .empty;
@@ -3615,21 +3692,8 @@ pub fn handleRangesFormatting(
             }
             const e_idx = obj_end orelse break;
             const obj = arr_raw[obj_start .. e_idx + 1];
-            var sl: i64 = 0;
-            var sc: i64 = 0;
-            var el: i64 = std.math.maxInt(i64);
-            var ec: i64 = std.math.maxInt(i64);
-            if (std.mem.indexOf(u8, obj, "\"start\":")) |sp| {
-                const sub = obj[sp..];
-                sl = findJsonIntField(sub, "line") orelse 0;
-                sc = findJsonIntField(sub, "character") orelse 0;
-            }
-            if (std.mem.indexOf(u8, obj, "\"end\":")) |ep| {
-                const sub = obj[ep..];
-                el = findJsonIntField(sub, "line") orelse std.math.maxInt(i64);
-                ec = findJsonIntField(sub, "character") orelse std.math.maxInt(i64);
-            }
-            try ranges.append(gpa, .{ .sl = sl, .sc = sc, .el = el, .ec = ec });
+            const r = parseJsonRange(obj, std.math.maxInt(i64));
+            try ranges.append(gpa, .{ .sl = r.start_line, .sc = r.start_char, .el = r.end_line, .ec = r.end_char });
             idx = e_idx + 1;
         }
     }
@@ -3683,7 +3747,8 @@ pub fn handleOnTypeFormatting(
     const line = findJsonIntField(params_json, "line") orelse return error.MissingLine;
     const character = findJsonIntField(params_json, "character") orelse return error.MissingCharacter;
     const ch = findJsonStringField(params_json, "ch") orelse "";
-    const path = uriToPath(uri);
+    const path = try uriToPathAlloc(gpa, uri);
+    defer gpa.free(path);
 
     // FormattingOptions is optional in our v0 path — defaults match the
     // LSP spec (`tabSize: 4`, `insertSpaces: true`).
@@ -3731,7 +3796,8 @@ pub fn handleWillSaveWaitUntil(
     params_json: []const u8,
 ) ![]u8 {
     const uri = findJsonStringField(params_json, "uri") orelse return error.MissingUri;
-    const path = uriToPath(uri);
+    const path = try uriToPathAlloc(gpa, uri);
+    defer gpa.free(path);
 
     // `reason` is optional per the LSP spec — default to `manual` when
     // absent or out of range.
@@ -3773,7 +3839,8 @@ pub fn handleCodeLens(
     params_json: []const u8,
 ) ![]u8 {
     const uri = findJsonStringField(params_json, "uri") orelse return error.MissingUri;
-    const path = uriToPath(uri);
+    const path = try uriToPathAlloc(gpa, uri);
+    defer gpa.free(path);
 
     const lenses = try service.codeLenses(gpa, path);
     defer ts_lsp.freeCodeLenses(gpa, lenses);
