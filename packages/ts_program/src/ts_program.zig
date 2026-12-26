@@ -10489,6 +10489,45 @@ test "Program: merged ambient namespaces retain exact function and variable rout
     }
 }
 
+test "Program: an imported destructured name is not typed as its whole initializer" {
+    const lib =
+        \\export const { p, q: [r] } = { p: 1, q: ["s"] };
+        \\const { s } = { s: 1 };
+        \\export { s };
+        \\export const [t] = [1];
+        \\export const whole = { u: 1 };
+    ;
+    const main =
+        \\import { p, r, s, t, whole } from "./lib";
+        \\p.toFixed(); r.length; s.toFixed(); t.toFixed(); whole.u.toFixed();
+        \\whole.missing;
+    ;
+    var vfs = ts_resolver.VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    try vfs.addFile("/lib.ts", lib);
+    try vfs.addFile("/main.ts", main);
+    var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+    defer resolver.deinit();
+    var program = Program.init(T.allocator, &resolver);
+    defer program.deinit();
+    var source_exports = SourceExportResolver{
+        .resolver = &resolver,
+        .program = &program,
+        .arena = std.heap.ArenaAllocator.init(T.allocator),
+    };
+    defer source_exports.arena.deinit();
+    _ = try program.add("/lib.ts", lib);
+    const main_id = try program.add("/main.ts", main);
+    try program.compileAll(.{
+        .no_emit = true,
+        .strict = true,
+        .external_resolver = .{ .ptr = &source_exports, .vtable = &SourceExportResolver.vtable },
+    });
+    const diagnostics = program.fileById(main_id).compilation.?.diagnostics.items;
+    try T.expectEqual(@as(usize, 1), diagnostics.len);
+    try T.expectEqual(@as(u32, 2339), diagnostics[0].code);
+}
+
 test "Program: merged ambient class retains instance constructor and static contracts" {
     const first =
         \\declare module "pkg" {
@@ -14274,6 +14313,10 @@ fn moduleRootHasExportedRuntimeValue(hir: *const hir_mod_ns.Hir, root: hir_mod_n
         const decl = ex.decl;
         if (!ex.is_default and decl != hir_mod_ns.none_node_id) {
             if (declarationName(hir, decl) == name and declCreatesRuntimeValue(hir, decl)) return true;
+            switch (hir.kindOf(decl)) {
+                .var_decl, .let_decl, .const_decl => if (bindingDeclaresName(hir, hir_mod_ns.varDeclOf(hir, decl).name, name)) return true,
+                else => {},
+            }
         }
         for (hir_mod_ns.exportNamed(hir, stmt)) |spec_node| {
             if (hir.kindOf(spec_node) != .import_specifier) continue;

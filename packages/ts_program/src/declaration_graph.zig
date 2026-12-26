@@ -1317,7 +1317,13 @@ pub fn collect(gpa: std.mem.Allocator, resolver: *resolver_mod.Resolver, sources
         const c = source.compilation;
         for (c.hir.kinds.items, 0..) |kind, node| {
             switch (kind) {
-                .fn_decl, .var_decl, .let_decl, .const_decl, .interface_decl, .type_alias_decl, .class_decl, .namespace_decl => try declarations.put(arena, .{ .source = index, .position = c.hir.spanOf(@intCast(node)).start }, @intCast(node)),
+                .fn_decl, .interface_decl, .type_alias_decl, .class_decl, .namespace_decl => try declarations.put(arena, .{ .source = index, .position = c.hir.spanOf(@intCast(node)).start }, @intCast(node)),
+                // A destructuring declares several names. Its own type is the
+                // whole initializer, not the type of any one of them.
+                .var_decl, .let_decl, .const_decl => switch (c.hir.kindOf(hir.varDeclOf(&c.hir, @intCast(node)).name)) {
+                    .object_pattern, .array_pattern => {},
+                    else => try declarations.put(arena, .{ .source = index, .position = c.hir.spanOf(@intCast(node)).start }, @intCast(node)),
+                },
                 .enum_decl => {
                     const id: hir.NodeId = @intCast(node);
                     if (hir.enumOf(&c.hir, id).is_const and (c.is_declaration_file or enumIsInAmbientModule(c, id))) {
