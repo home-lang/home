@@ -1440,7 +1440,24 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         if (typeof options === 'function') cb = options;
       }
 
-      this.method = String(opts.method || 'GET').toUpperCase();
+      if (opts.method !== undefined && opts.method !== null) {
+        if (typeof opts.method !== 'string') {
+          throw makeErr('ERR_INVALID_ARG_TYPE', 'The "options.method" property must be of type string.', TypeError);
+        }
+        if (opts.method.length === 0) {
+          this.method = 'GET';
+        } else {
+          for (let i = 0; i < opts.method.length; i++) {
+            const c = opts.method.charCodeAt(i);
+            if (c >= 128 || !TOKEN_CHAR[c]) {
+              throw makeErr('ERR_INVALID_HTTP_TOKEN', `Method must be a valid HTTP token ["${opts.method}"]`, TypeError);
+            }
+          }
+          this.method = opts.method.toUpperCase();
+        }
+      } else {
+        this.method = 'GET';
+      }
       this.path = opts.path || '/';
       if (typeof this.path === 'string' && /[^\t\x21-\x7e\x80-\xff]/.test(this.path)) {
         const e = new TypeError('Request path contains unescaped characters');
@@ -1453,8 +1470,20 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         e.code = 'ERR_INVALID_PROTOCOL';
         throw e;
       }
-      this.host = opts.hostname || opts.host || 'localhost';
-      this._port = opts.port || opts.defaultPort || 80;
+      const rawHost = opts.hostname || opts.host || 'localhost';
+      const bareHost = typeof rawHost === 'string' && rawHost.startsWith('[') && rawHost.endsWith(']')
+        ? rawHost.slice(1, -1)
+        : String(rawHost);
+      this.host = bareHost;
+      if (opts.port !== undefined && opts.port !== null && opts.port !== '') {
+        const pNum = typeof opts.port === 'number' ? opts.port : Number(opts.port);
+        if (!Number.isInteger(pNum) || pNum < 0 || pNum > 65535) {
+          throw makeErr('ERR_SOCKET_BAD_PORT', `Port should be >= 0 and < 65536. Received ${opts.port}.`, RangeError);
+        }
+        this._port = pNum;
+      } else {
+        this._port = opts.defaultPort || 80;
+      }
       this._socketPath = opts.socketPath;
       this._agent = (opts.agent === false || (opts.createConnection && opts.agent === undefined)) ? null : (opts.agent || globalAgent);
       this._createConnection = opts.createConnection || (this._agent ? this._agent.createConnection.bind(this._agent) : net.createConnection);
@@ -1468,6 +1497,11 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (opts.insecureHTTPParser !== undefined && typeof opts.insecureHTTPParser !== 'boolean') {
         throw makeErr('ERR_INVALID_ARG_TYPE', 'The "options.insecureHTTPParser" property must be of type boolean.', TypeError);
       }
+      if (opts.signal !== undefined) {
+        if (opts.signal === null || typeof opts.signal !== 'object' || typeof opts.signal.aborted !== 'boolean' || typeof opts.signal.addEventListener !== 'function') {
+          throw makeErr('ERR_INVALID_ARG_TYPE', 'The "options.signal" property must be an instance of AbortSignal.', TypeError);
+        }
+      }
       if (opts.headers && typeof opts.headers === 'object' && !Array.isArray(opts.headers)) {
         for (const [k, v] of Object.entries(opts.headers)) {
           if (k.toLowerCase() === 'host' && Array.isArray(v)) {
@@ -1479,13 +1513,6 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       }
 
       const headersIsArray = Array.isArray(opts.headers);
-      if (!headersIsArray && opts.setHost !== false && !opts.headers?.Host && !opts.headers?.host) {
-        const hostHeader = (this._port && this._port !== 80 && this._port !== 443) ? `${this.host}:${this._port}` : this.host;
-        this._headers.set('host', { name: 'Host', value: hostHeader });
-      }
-      if (!headersIsArray && opts.auth && !opts.headers?.Authorization && !opts.headers?.authorization) {
-        this._headers.set('authorization', { name: 'Authorization', value: 'Basic ' + Buffer.from(opts.auth).toString('base64') });
-      }
       if (opts.headers && typeof opts.headers === 'object') {
         if (headersIsArray) {
           if (opts.headers.length > 0 && Array.isArray(opts.headers[0])) {
@@ -1501,15 +1528,33 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           }
         }
       }
+      if (!headersIsArray && opts.setHost !== false && !this.hasHeader('host')) {
+        const hdrHost = bareHost.includes(':') ? `[${bareHost}]` : bareHost;
+        const hostHeader = (this._port && this._port !== 80 && this._port !== 443) ? `${hdrHost}:${this._port}` : hdrHost;
+        this._headers.set('host', { name: 'Host', value: hostHeader });
+      }
+      if (!headersIsArray && opts.auth && !this.hasHeader('authorization')) {
+        this._headers.set('authorization', { name: 'Authorization', value: 'Basic ' + Buffer.from(opts.auth).toString('base64') });
+      }
       if (!this.hasHeader('connection')) {
         this._headers.set('connection', { name: 'Connection', value: (this._agent && this._agent.keepAlive) ? 'keep-alive' : 'close' });
       }
 
       if (typeof cb === 'function') this.once('response', cb);
-      if (opts.signal && typeof opts.signal.addEventListener === 'function') {
-        const onAbort = () => this.destroy(opts.signal.reason || makeErr('ABORT_ERR', 'The operation was aborted'));
-        if (opts.signal.aborted) queueMicrotask(onAbort);
-        else opts.signal.addEventListener('abort', onAbort, { once: true });
+      if (opts.signal) {
+        const makeAbortErr = () => {
+          const e = makeErr('ABORT_ERR', 'The operation was aborted');
+          e.name = 'AbortError';
+          if (opts.signal.reason !== undefined) e.cause = opts.signal.reason;
+          return e;
+        };
+        const onAbort = () => this.destroy(makeAbortErr());
+        if (opts.signal.aborted) {
+          queueMicrotask(onAbort);
+        } else {
+          opts.signal.addEventListener('abort', onAbort, { once: true });
+          this.once('close', () => opts.signal.removeEventListener('abort', onAbort));
+        }
       }
 
       const connOpts = this._socketPath
@@ -1829,6 +1874,9 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
 
     write(chunk, encoding, cb) {
       if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
+      if (chunk === null) {
+        throw makeErr('ERR_STREAM_NULL_VALUES', 'May not write null values to stream', TypeError);
+      }
       if (this.writableEnded) {
         const err = makeErr('ERR_STREAM_WRITE_AFTER_END', 'write after end');
         if (typeof cb === 'function') queueMicrotask(() => cb(err));
@@ -1852,8 +1900,14 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     end(chunk, encoding, cb) {
       if (typeof chunk === 'function') { cb = chunk; chunk = undefined; encoding = undefined; }
       else if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
+      if (this.writableEnded) {
+        if (typeof cb === 'function') {
+          if (this.writableFinished) queueMicrotask(cb);
+          else this.once('finish', cb);
+        }
+        return this;
+      }
       if (typeof cb === 'function') this.once('finish', cb);
-      if (this.writableEnded) return this;
       this.writableEnded = true;
       const buf = (chunk !== undefined && chunk !== null) ? toBuf(chunk, encoding) : null;
       if (!this.headersSent) this._sendHead(buf ? buf.byteLength : 0);
