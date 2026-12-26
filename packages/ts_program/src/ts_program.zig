@@ -1357,7 +1357,7 @@ pub const Program = struct {
             references.clearRetainingCapacity();
             try appendStaticModuleReferences(self.gpa, compilation, &references);
             for (references.items) |reference| {
-                const resolved = self.resolver.resolve(reference.specifier, importer.path) catch |err| switch (err) {
+                const resolved = self.resolveReference(reference, importer.path) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => continue,
                 };
@@ -6410,7 +6410,7 @@ pub const Program = struct {
                     for (specifiers.items) |reference| {
                         const module_name = reference.specifier;
                         if (module_name.len == 0) continue;
-                        const res = self.resolver.resolve(module_name, f.path) catch |err| switch (err) {
+                        const res = self.resolveReference(reference, f.path) catch |err| switch (err) {
                             error.OutOfMemory => return error.OutOfMemory,
                             else => continue,
                         };
@@ -6612,11 +6612,12 @@ pub const Program = struct {
             try self.recordBoundReferenceReasons(f, options);
             specifiers.clearRetainingCapacity();
             try appendStaticModuleReferences(self.gpa, c, &specifiers);
+            try self.recordUsageModes(specifiers.items, f.path);
             for (specifiers.items) |reference| {
                 const module_name = reference.specifier;
                 if (module_name.len == 0) continue;
                 // Resolve relative to the importing file.
-                const res = self.resolver.resolve(module_name, f.path) catch |err| switch (err) {
+                const res = self.resolveReference(reference, f.path) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.NotFound, error.Ambiguous, error.InvalidSpecifier => continue,
                 };
@@ -6846,7 +6847,71 @@ pub const Program = struct {
         /// Opening quote position when represented by a real expression node.
         position: ?u32 = null,
         token_end: ?u32 = null,
+        syntax: Syntax = .from_file,
+
+        /// What decides how the specifier resolves (tsgo
+        /// `getModeForUsageLocation`).
+        const Syntax = enum {
+            /// The module format of the importing file.
+            from_file,
+            /// `require()`, or a `resolution-mode` of "require".
+            require,
+            /// A `resolution-mode` of "import".
+            import,
+            /// `import()`, an ES import from any file under Node resolution.
+            dynamic_import,
+        };
     };
+
+    /// `resolution-mode` of a wholly type-only import or export, or of an
+    /// import type. `attributes` starts after the module specifier.
+    fn resolutionModeSyntax(attributes: []const u8) StaticModuleReference.Syntax {
+        const key = std.mem.indexOf(u8, attributes, "resolution-mode") orelse return .from_file;
+        var rest = attributes[key + "resolution-mode".len ..];
+        if (rest.len == 0 or (rest[0] != '"' and rest[0] != '\'')) return .from_file;
+        rest = std.mem.trimStart(u8, rest[1..], " \t\r\n");
+        if (rest.len == 0 or rest[0] != ':') return .from_file;
+        rest = std.mem.trimStart(u8, rest[1..], " \t\r\n");
+        if (rest.len == 0 or (rest[0] != '"' and rest[0] != '\'')) return .from_file;
+        const end = std.mem.indexOfScalarPos(u8, rest, 1, rest[0]) orelse return .from_file;
+        if (std.mem.eql(u8, rest[1..end], "import")) return .import;
+        if (std.mem.eql(u8, rest[1..end], "require")) return .require;
+        return .from_file;
+    }
+
+    fn textAfter(c: *const ts_driver.Compilation, node: hir_mod_ns.NodeId, start: ?u32) []const u8 {
+        const from = start orelse return "";
+        const end = @min(c.hir.spanOf(node).end, c.source.len);
+        return if (from < end) c.source[from..end] else "";
+    }
+
+    fn resolveReference(self: *Program, reference: StaticModuleReference, containing_file: []const u8) ts_resolver.ResolveError!ts_resolver.Resolution {
+        const mode = self.referenceMode(reference) orelse return self.resolver.resolve(reference.specifier, containing_file);
+        return self.resolver.resolveWithMode(reference.specifier, containing_file, mode);
+    }
+
+    fn referenceMode(self: *const Program, reference: StaticModuleReference) ?ts_resolver.ResolutionMode {
+        return switch (reference.syntax) {
+            .from_file => null,
+            .require => .require,
+            .import => .import,
+            .dynamic_import => if (self.resolver.usesNodeStrategy()) .import else null,
+        };
+    }
+
+    /// Tell the resolver about imports that do not follow their file's mode,
+    /// so the checker resolves them the way they were loaded. A specifier the
+    /// file also imports in the ordinary way keeps the file's mode.
+    fn recordUsageModes(self: *Program, references: []const StaticModuleReference, containing_file: []const u8) ProgramError!void {
+        self.resolver.clearUsageModes(containing_file);
+        next: for (references) |reference| {
+            const mode = self.referenceMode(reference) orelse continue;
+            for (references) |other| {
+                if (std.mem.eql(u8, other.specifier, reference.specifier) and self.referenceMode(other) != mode) continue :next;
+            }
+            try self.resolver.recordUsageMode(reference.specifier, containing_file, mode);
+        }
+    }
 
     /// Collect the same static one-literal-argument `require` shape used by
     /// the pinned TypeScript compilers. HIR traversal includes nested calls
@@ -6860,18 +6925,25 @@ pub const Program = struct {
         if (c.hir.kindOf(c.root) != .block_stmt) return;
         for (hir_mod_ns.blockStmts(&c.hir, c.root)) |statement| {
             if (staticModuleSpecifier(c, statement)) |specifier| {
-                const position, const token_end = switch (c.hir.kindOf(statement)) {
-                    .import_decl => blk: {
+                var reference: StaticModuleReference = .{ .specifier = specifier, .order = c.hir.spanOf(statement).start };
+                var type_only = false;
+                switch (c.hir.kindOf(statement)) {
+                    .import_decl => {
                         const payload = hir_mod_ns.importOf(&c.hir, statement);
-                        break :blk .{ payload.module_specifier_pos, payload.module_specifier_end };
+                        reference.position = payload.module_specifier_pos;
+                        reference.token_end = payload.module_specifier_end;
+                        if (payload.import_equals != hir_mod_ns.none_node_id) reference.syntax = .require else type_only = payload.is_type_only;
                     },
-                    .export_decl => blk: {
+                    .export_decl => {
                         const payload = hir_mod_ns.exportOf(&c.hir, statement);
-                        break :blk .{ payload.module_specifier_pos, payload.module_specifier_end };
+                        reference.position = payload.module_specifier_pos;
+                        reference.token_end = payload.module_specifier_end;
+                        type_only = payload.is_type_only;
                     },
                     else => unreachable,
-                };
-                try out.append(gpa, .{ .specifier = specifier, .order = c.hir.spanOf(statement).start, .position = position, .token_end = token_end });
+                }
+                if (type_only) reference.syntax = resolutionModeSyntax(textAfter(c, statement, reference.token_end));
+                try out.append(gpa, reference);
             }
         }
         if (std.mem.indexOf(u8, c.source, "import") != null or
@@ -6886,6 +6958,7 @@ pub const Program = struct {
                         .order = c.hir.spanOf(node).start,
                         .position = ref.import_module_pos,
                         .token_end = ref.import_module_end,
+                        .syntax = resolutionModeSyntax(textAfter(c, node, ref.import_module_end)),
                     });
                     continue;
                 }
@@ -6911,6 +6984,7 @@ pub const Program = struct {
                     .order = c.hir.spanOf(arguments[0]).start,
                     .position = c.hir.spanOf(arguments[0]).start,
                     .token_end = c.hir.spanOf(arguments[0]).end,
+                    .syntax = if (dynamic_import) .dynamic_import else .require,
                 });
             }
         }
@@ -7036,10 +7110,11 @@ pub const Program = struct {
                 var specifiers: std.ArrayListUnmanaged(StaticModuleReference) = .empty;
                 defer specifiers.deinit(self.gpa);
                 try appendStaticModuleReferences(self.gpa, c, &specifiers);
+                try self.recordUsageModes(specifiers.items, f.path);
                 if (!self.no_resolve) for (specifiers.items) |reference| {
                     const module_name = reference.specifier;
                     if (module_name.len == 0) continue;
-                    const res = self.resolver.resolve(module_name, f.path) catch |err| switch (err) {
+                    const res = self.resolveReference(reference, f.path) catch |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
                         else => continue,
                     };

@@ -87,13 +87,16 @@ pub const Strategy = enum {
     bundler,
 };
 
+/// How one import is resolved: as ECMAScript `import` or as CommonJS `require`.
+pub const ResolutionMode = TypeReferenceResolutionMode;
+
 pub const TypeReferenceResolutionMode = enum {
     import,
     require,
 };
 
-const import_type_reference_conditions = [_][]const u8{ "import", "node" };
-const require_type_reference_conditions = [_][]const u8{ "require", "node" };
+const node_import_conditions = [_][]const u8{ "import", "node" };
+const node_require_conditions = [_][]const u8{ "require", "node" };
 const bundler_import_conditions = [_][]const u8{"import"};
 const bundler_require_conditions = [_][]const u8{"require"};
 
@@ -126,10 +129,10 @@ pub const Config = struct {
     /// `compilerOptions.moduleSuffixes`, probed before each extension.
     /// An explicit empty string preserves the ordinary unsuffixed lookup.
     module_suffixes: []const []const u8 = &.{},
-    /// Active conditions for `package.json` `exports`. The order
-    /// matters: tsc inserts these *after* `node` and `default` is
-    /// always tried last.
-    conditions: []const []const u8 = &.{ "import", "node" },
+    /// Fixed conditions for `package.json` `exports` and `imports`. Null
+    /// picks them per import, from the module format of the importing file
+    /// and the syntax of the import (tsgo `getModeForUsageLocation`).
+    conditions: ?[]const []const u8 = null,
     /// `compilerOptions.customConditions`, preserved across importer-specific
     /// condition switches (`bundler` / `node16` import vs require modes).
     custom_conditions: []const []const u8 = &.{},
@@ -141,7 +144,7 @@ pub const Config = struct {
     resolve_package_json_imports: ?bool = null,
     /// Effective `compilerOptions.module`, when a caller has one.
     /// Bundler resolution uses this together with the importer
-    /// extension to pick `import` vs `require` conditions.
+    /// format to pick `import` vs `require` conditions.
     module_kind: []const u8 = "",
     /// File extensions to probe for module specifiers without one.
     extensions: []const []const u8 = &.{ ".ts", ".tsx", ".d.ts", ".mts", ".cts", ".hm", ".home", ".d.hm", ".d.home", ".js", ".jsx", ".mjs", ".cjs" },
@@ -410,6 +413,14 @@ pub const Resolver = struct {
     /// start of each `resolve`; the bridge/checker reads it after a failed
     /// resolution. Arena-allocated.
     ambiguous_root: ?AmbiguousRoot = null,
+    /// Conditions of the resolution in progress.
+    active_conditions: []const []const u8 = &node_import_conditions,
+    /// Set for the duration of `resolveWithMode`.
+    mode_override: ?ResolutionMode = null,
+    /// Imports whose syntax decides their mode, by importing file and then
+    /// specifier: `import x = require()`, `import()` in a CommonJS file, and
+    /// type-only imports with a `resolution-mode` attribute.
+    usage_modes: std.StringHashMapUnmanaged(std.StringHashMapUnmanaged(ResolutionMode)) = .empty,
 
     /// A TS2209 (exports) / TS2210 (imports) project-root-ambiguous record:
     /// the map `entry` (`.`, `./sub`, `#imp`) and the `package.json` `file`
@@ -431,6 +442,13 @@ pub const Resolver = struct {
 
     pub fn deinit(self: *Resolver) void {
         self.clearWatchPackageJsonImporters();
+        var usage_modes = self.usage_modes.iterator();
+        while (usage_modes.next()) |entry| {
+            self.freeUsageModeKeys(entry.value_ptr);
+            entry.value_ptr.deinit(self.gpa);
+            self.gpa.free(entry.key_ptr.*);
+        }
+        self.usage_modes.deinit(self.gpa);
         self.watch_failed_lookup_paths.deinit(self.gpa);
         self.package_type_module_by_directory.deinit(self.gpa);
         self.relative_files.deinit(self.gpa);
@@ -581,7 +599,7 @@ pub const Resolver = struct {
         var buf: std.ArrayListUnmanaged(u8) = .empty;
         const a = sink.arena.allocator();
         var emitted: usize = 0;
-        for (self.config.conditions) |condition| {
+        for (self.active_conditions) |condition| {
             if (emitted != 0) buf.appendSlice(a, ", ") catch return "";
             buf.append(a, '\'') catch return "";
             buf.appendSlice(a, condition) catch return "";
@@ -590,7 +608,7 @@ pub const Resolver = struct {
         }
         for (self.config.custom_conditions) |condition| {
             var seen = false;
-            for (self.config.conditions) |base| {
+            for (self.active_conditions) |base| {
                 if (std.mem.eql(u8, base, condition)) {
                     seen = true;
                     break;
@@ -647,28 +665,26 @@ pub const Resolver = struct {
         // Fresh per-resolution: any TS2209/TS2210 ambiguity is recorded
         // during this call and read by the caller immediately after.
         self.ambiguous_root = null;
-        const saved_conditions = self.config.conditions;
-        if (self.activeConditionsForResolution(containing_file)) |conditions| {
-            self.config.conditions = conditions;
-        }
-        defer self.config.conditions = saved_conditions;
+        const mode = self.modeForUsage(specifier, containing_file);
+        const saved_conditions = self.active_conditions;
+        self.active_conditions = self.conditionsForMode(mode);
+        defer self.active_conditions = saved_conditions;
 
-        // Cache key: "<containing-file>\x00<specifier>" interned in
-        // the resolver arena. Bundler resolution can vary conditions
-        // by importer extension (`.mts` vs `.cts`) and effective module
-        // kind, so a directory-only key would incorrectly share
-        // package-export results across files in the same folder.
+        // Cache key: "<containing-file>\x00<mode><specifier>" interned in
+        // the resolver arena. Conditions vary by the format of the importing
+        // file and by the syntax of the import, so a directory-only key
+        // would incorrectly share package-export results.
         // On allocation failure, fall through to an uncached resolve. The
         // lookup key is temporary; only a stored entry copies it into the
         // arena, so repeated hits (program closure rounds re-resolve every
         // import) do not grow the arena.
-        // Assemble the temporary "<containing-file>\x00<specifier>" lookup key
+        // Assemble the temporary "<containing-file>\x00<mode><specifier>" key
         // in a stack buffer so common cache hits do zero heap allocations while
         // keeping the exact contiguous StringHashMap / one-shot Wyhash fast
         // path (#851). Only oversized keys (>512 bytes) allocate temporarily,
         // and only cache misses copy the key into the resolver arena.
         var stack_key_buf: [512]u8 = undefined;
-        const key_len = containing_file.len + 1 + specifier.len;
+        const key_len = containing_file.len + 2 + specifier.len;
         const heap_key = if (key_len > stack_key_buf.len)
             self.gpa.alloc(u8, key_len) catch return self.resolveTraced(specifier, containing_file)
         else
@@ -677,7 +693,8 @@ pub const Resolver = struct {
         const lookup = if (heap_key) |buf| buf else stack_key_buf[0..key_len];
         @memcpy(lookup[0..containing_file.len], containing_file);
         lookup[containing_file.len] = 0;
-        @memcpy(lookup[containing_file.len + 1 ..], specifier);
+        lookup[containing_file.len + 1] = if (mode == .import) 'i' else 'r';
+        @memcpy(lookup[containing_file.len + 2 ..], specifier);
         if (self.cache.get(lookup)) |cached| return cached orelse error.NotFound;
         const result = self.resolveTraced(specifier, containing_file);
         // Don't memoize a TS2209/TS2210-ambiguous failure: the ambiguity is
@@ -692,27 +709,94 @@ pub const Resolver = struct {
         return result;
     }
 
-    fn activeConditionsForResolution(self: *Resolver, containing_file: []const u8) ?[]const []const u8 {
-        if (self.config.strategy == .node16 or self.config.strategy == .nodenext) {
-            if (std.mem.endsWith(u8, containing_file, ".cts") or
-                std.mem.endsWith(u8, containing_file, ".cjs"))
-                return &require_type_reference_conditions;
-            if (std.mem.endsWith(u8, containing_file, ".mts") or
-                std.mem.endsWith(u8, containing_file, ".mjs"))
-                return &import_type_reference_conditions;
-            return null;
+    /// Resolve an import whose own syntax or attributes decide its mode.
+    pub fn resolveWithMode(
+        self: *Resolver,
+        specifier: []const u8,
+        containing_file: []const u8,
+        mode: ResolutionMode,
+    ) ResolveError!Resolution {
+        const saved = self.mode_override;
+        self.mode_override = mode;
+        defer self.mode_override = saved;
+        return self.resolve(specifier, containing_file);
+    }
+
+    /// Forget the usage modes recorded for a file, before it is scanned again.
+    pub fn clearUsageModes(self: *Resolver, containing_file: []const u8) void {
+        const modes = self.usage_modes.getPtr(containing_file) orelse return;
+        self.freeUsageModeKeys(modes);
+        modes.clearRetainingCapacity();
+    }
+
+    fn freeUsageModeKeys(self: *Resolver, modes: *const std.StringHashMapUnmanaged(ResolutionMode)) void {
+        var specifiers = modes.keyIterator();
+        while (specifiers.next()) |specifier| self.gpa.free(specifier.*);
+    }
+
+    /// Record the mode of one import, so later lookups of the same specifier
+    /// from the same file agree with how the file was loaded. A mode comes from
+    /// the source text, so it outlives `invalidateCaches` and owns its keys.
+    pub fn recordUsageMode(
+        self: *Resolver,
+        specifier: []const u8,
+        containing_file: []const u8,
+        mode: ResolutionMode,
+    ) error{OutOfMemory}!void {
+        const modes = self.usage_modes.getPtr(containing_file) orelse blk: {
+            const file = try self.gpa.dupe(u8, containing_file);
+            errdefer self.gpa.free(file);
+            try self.usage_modes.put(self.gpa, file, .empty);
+            break :blk self.usage_modes.getPtr(file).?;
+        };
+        if (modes.getPtr(specifier)) |recorded| {
+            recorded.* = mode;
+            return;
         }
-        if (self.config.strategy != .bundler) return null;
+        const owned = try self.gpa.dupe(u8, specifier);
+        errdefer self.gpa.free(owned);
+        try modes.put(self.gpa, owned, mode);
+    }
+
+    pub fn usesNodeStrategy(self: *const Resolver) bool {
+        return self.config.strategy == .node16 or self.config.strategy == .nodenext;
+    }
+
+    fn modeForUsage(self: *Resolver, specifier: []const u8, containing_file: []const u8) ResolutionMode {
+        if (self.mode_override) |mode| return mode;
+        if (self.usage_modes.getPtr(containing_file)) |modes| {
+            if (modes.get(specifier)) |mode| return mode;
+        }
+        return self.modeForFile(containing_file);
+    }
+
+    /// tsgo `GetEmitModuleFormatOfFileWorker`.
+    fn modeForFile(self: *Resolver, containing_file: []const u8) ResolutionMode {
         if (std.mem.endsWith(u8, containing_file, ".cts") or
-            std.mem.endsWith(u8, containing_file, ".cjs"))
-            return &bundler_require_conditions;
+            std.mem.endsWith(u8, containing_file, ".cjs")) return .require;
         if (std.mem.endsWith(u8, containing_file, ".mts") or
-            std.mem.endsWith(u8, containing_file, ".mjs"))
-            return &bundler_import_conditions;
-        if (self.config.module_kind.len == 0) return null;
-        if (std.ascii.eqlIgnoreCase(self.config.module_kind, "commonjs"))
-            return &bundler_require_conditions;
-        return &bundler_import_conditions;
+            std.mem.endsWith(u8, containing_file, ".mjs")) return .import;
+        if (self.usesNodeStrategy()) {
+            // Not part of the resolution that is being traced.
+            const saved_trace = self.trace;
+            self.trace = null;
+            defer self.trace = saved_trace;
+            return if (self.containingPackageIsTypeModule(containing_file)) .import else .require;
+        }
+        return if (std.ascii.eqlIgnoreCase(self.config.module_kind, "commonjs")) .require else .import;
+    }
+
+    /// tsgo `GetConditions`: every strategy except `bundler` adds `node`.
+    fn conditionsForMode(self: *const Resolver, mode: ResolutionMode) []const []const u8 {
+        if (self.config.conditions) |fixed| return fixed;
+        if (self.config.strategy == .bundler) return switch (mode) {
+            .import => &bundler_import_conditions,
+            .require => &bundler_require_conditions,
+        };
+        return switch (mode) {
+            .import => &node_import_conditions,
+            .require => &node_require_conditions,
+        };
     }
 
     /// Resolve a triple-slash `<reference types="...">` directive.
@@ -725,6 +809,11 @@ pub const Resolver = struct {
         containing_file: []const u8,
     ) ResolveError!Resolution {
         if (directive.len == 0) return error.InvalidSpecifier;
+        const saved_conditions = self.active_conditions;
+        if (self.mode_override == null) {
+            self.active_conditions = self.conditionsForMode(self.modeForFile(containing_file));
+        }
+        defer self.active_conditions = saved_conditions;
         if (self.trace != null) {
             if (try self.typeReferenceRootDir(containing_file)) |root_dir| {
                 self.traceMsg(6116, "======== Resolving type reference directive '{s}', containing file '{s}', root directory '{s}'. ========", .{ directive, containing_file, root_dir });
@@ -892,18 +981,21 @@ pub const Resolver = struct {
         mode: TypeReferenceResolutionMode,
     ) ResolveError!Resolution {
         const saved_strategy = self.config.strategy;
-        const saved_conditions = self.config.conditions;
+        const saved_conditions = self.active_conditions;
+        const saved_mode = self.mode_override;
+        self.mode_override = mode;
         self.config.strategy = switch (saved_strategy) {
             .classic, .node10 => .bundler,
             else => saved_strategy,
         };
-        self.config.conditions = switch (mode) {
-            .import => &import_type_reference_conditions,
-            .require => &require_type_reference_conditions,
+        self.active_conditions = switch (mode) {
+            .import => &node_import_conditions,
+            .require => &node_require_conditions,
         };
         defer {
             self.config.strategy = saved_strategy;
-            self.config.conditions = saved_conditions;
+            self.active_conditions = saved_conditions;
+            self.mode_override = saved_mode;
         }
         return self.resolveTypeReferenceDirective(directive, containing_file);
     }
@@ -1408,7 +1500,7 @@ pub const Resolver = struct {
 
     /// True when `cond` is among the configured `exports`/`imports` conditions.
     fn hasCondition(self: *Resolver, cond: []const u8) bool {
-        for (self.config.conditions) |c| {
+        for (self.active_conditions) |c| {
             if (std.mem.eql(u8, c, cond)) return true;
         }
         for (self.config.custom_conditions) |c| {
@@ -4176,7 +4268,7 @@ test "Resolver: cached importer and specifier keys own caller bytes" {
     @memset(&importer, '?');
     @memset(&specifier, '?');
     try T.expectEqualStrings(result.path, (try r.resolve("./foo", "/proj/app.ts")).path);
-    try T.expect(r.cache.contains("/proj/app.ts\x00./foo"));
+    try T.expect(r.cache.contains("/proj/app.ts\x00i./foo"));
 }
 
 test "Resolver: watch revision invalidates positive and negative filesystem resolutions" {
@@ -4221,7 +4313,8 @@ test "Resolver: cached hits preserve importer conditions and repeated ambiguity"
         try T.expectError(error.NotFound, ambiguous.resolve("self", "/index.js"));
         try T.expect(ambiguous.ambiguous_root != null);
         try T.expectEqualStrings(".", ambiguous.ambiguous_root.?.entry);
-        try T.expect(!ambiguous.cache.contains("/index.js\x00self"));
+        try T.expect(!ambiguous.cache.contains("/index.js\x00iself"));
+        try T.expect(!ambiguous.cache.contains("/index.js\x00rself"));
     }
 }
 
@@ -6981,4 +7074,51 @@ test "Resolver: referenced project output .d.ts resolves paths using owning proj
     const from_lib = try r.resolve("@pkg/types", "/sol/lib/dist/index.d.ts");
     try T.expect(from_lib.is_declaration);
     try T.expectEqualStrings("/sol/lib/dist/types.d.ts", from_lib.path);
+}
+
+test "Resolver: recorded import modes survive a cache invalidation" {
+    var vfs = VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    try vfs.addFile("/node_modules/pkg/package.json", "{\"exports\":{\"import\":\"./esm.d.mts\",\"require\":\"./cjs.d.cts\"}}");
+    try vfs.addFile("/node_modules/pkg/esm.d.mts", "");
+    try vfs.addFile("/node_modules/pkg/cjs.d.cts", "");
+    var r = Resolver.init(T.allocator, vfs.fs(), .{ .strategy = .nodenext, .module_kind = "nodenext" });
+    defer r.deinit();
+    try r.recordUsageMode("pkg", "/main.cts", .import);
+    try T.expectEqualStrings("/node_modules/pkg/esm.d.mts", (try r.resolve("pkg", "/main.cts")).path);
+    r.invalidateCaches();
+    try T.expectEqualStrings("/node_modules/pkg/esm.d.mts", (try r.resolve("pkg", "/main.cts")).path);
+    r.clearUsageModes("/main.cts");
+    try T.expectEqualStrings("/node_modules/pkg/cjs.d.cts", (try r.resolve("pkg", "/main.cts")).path);
+    try r.recordUsageMode("pkg", "/main.cts", .import);
+    try T.expectEqualStrings("/node_modules/pkg/esm.d.mts", (try r.resolve("pkg", "/main.cts")).path);
+}
+
+test "Resolver: each import picks its own conditions" {
+    var vfs = VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    try vfs.addFile("/node_modules/pkg/package.json", "{\"exports\":{\"import\":\"./esm.d.mts\",\"require\":\"./cjs.d.cts\"}}");
+    try vfs.addFile("/node_modules/pkg/esm.d.mts", "");
+    try vfs.addFile("/node_modules/pkg/cjs.d.cts", "");
+    try vfs.addFile("/esm/package.json", "{\"type\":\"module\"}");
+    const esm = "/node_modules/pkg/esm.d.mts";
+    const cjs = "/node_modules/pkg/cjs.d.cts";
+
+    var node = Resolver.init(T.allocator, vfs.fs(), .{ .strategy = .nodenext, .module_kind = "nodenext" });
+    defer node.deinit();
+    try T.expectEqualStrings(cjs, (try node.resolve("pkg", "/a.ts")).path);
+    try T.expectEqualStrings(esm, (try node.resolve("pkg", "/a.mts")).path);
+    try T.expectEqualStrings(esm, (try node.resolve("pkg", "/esm/a.ts")).path);
+    try T.expectEqualStrings(cjs, (try node.resolve("pkg", "/esm/a.cts")).path);
+    try T.expectEqualStrings(esm, (try node.resolveWithMode("pkg", "/a.ts", .import)).path);
+    try T.expectEqualStrings(cjs, (try node.resolve("pkg", "/a.ts")).path);
+    try node.recordUsageMode("pkg", "/a.ts", .import);
+    try T.expectEqualStrings(esm, (try node.resolve("pkg", "/a.ts")).path);
+    node.clearUsageModes("/a.ts");
+    try T.expectEqualStrings(cjs, (try node.resolve("pkg", "/a.ts")).path);
+
+    var bundler = Resolver.init(T.allocator, vfs.fs(), .{ .strategy = .bundler, .module_kind = "esnext" });
+    defer bundler.deinit();
+    try T.expectEqualStrings(esm, (try bundler.resolve("pkg", "/a.ts")).path);
+    try T.expectEqualStrings(cjs, (try bundler.resolveWithMode("pkg", "/a.ts", .require)).path);
 }

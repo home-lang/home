@@ -1804,15 +1804,21 @@ fn targetAtLeastES2015(target: ?Target) bool {
     };
 }
 
-/// Match the pinned compiler's JSON default after option recovery. Removed
-/// classic/node10 modes are diagnosed separately and use the current default.
-pub fn effectiveResolveJsonModule(co: CompilerOptions) bool {
-    if (co.resolve_json_module) |enabled| return enabled;
-    const default_resolution: ModuleResolution = switch (co.module orelse .esnext) {
+/// The resolution used when `moduleResolution` is not set (tsgo
+/// `GetModuleResolutionKind`).
+pub fn defaultModuleResolution(co: CompilerOptions) ModuleResolution {
+    return switch (co.module orelse .esnext) {
         .node16, .node18, .node20 => .node16,
         .nodenext => .nodenext,
         else => .bundler,
     };
+}
+
+/// Match the pinned compiler's JSON default after option recovery. Removed
+/// classic/node10 modes are diagnosed separately and use the current default.
+pub fn effectiveResolveJsonModule(co: CompilerOptions) bool {
+    if (co.resolve_json_module) |enabled| return enabled;
+    const default_resolution = defaultModuleResolution(co);
     const resolution = if (co.module_resolution) |mode| switch (mode) {
         .classic, .node10 => default_resolution,
         else => mode,
@@ -1820,7 +1826,7 @@ pub fn effectiveResolveJsonModule(co: CompilerOptions) bool {
     return resolution == .bundler or resolution == .nodenext;
 }
 
-fn effectiveModuleKind(co: CompilerOptions) Module {
+pub fn effectiveModuleKind(co: CompilerOptions) Module {
     if (co.module) |module| {
         return module;
     }

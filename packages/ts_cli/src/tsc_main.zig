@@ -3289,16 +3289,15 @@ fn resolverConfigFromConfig(
     const co = cfg.compiler_options;
     var resolver_config: ts_resolver.Config = .{};
     resolver_config.resolve_json = tsconfig_mod.effectiveResolveJsonModule(co);
-    if (co.module_resolution) |mr| {
-        resolver_config.strategy = switch (mr) {
-            .classic => .classic,
-            .node10 => .node10,
-            .node16 => .node16,
-            .nodenext => .nodenext,
-            .bundler => .bundler,
-        };
-        resolver_config.explicit_strategy = true;
-    }
+    resolver_config.strategy = switch (co.module_resolution orelse tsconfig_mod.defaultModuleResolution(co)) {
+        .classic => .classic,
+        .node10 => .node10,
+        .node16 => .node16,
+        .nodenext => .nodenext,
+        .bundler => .bundler,
+    };
+    resolver_config.explicit_strategy = co.module_resolution != null;
+    resolver_config.module_kind = @tagName(tsconfig_mod.effectiveModuleKind(co));
     if (co.base_url) |base_url| {
         if (std.fs.path.isAbsolute(base_url) or cfg.file_path.len == 0) {
             resolver_config.base_url = base_url;
@@ -16030,6 +16029,25 @@ test "tsc_main: output directories retain project and command-line path origins"
     try std.testing.expectEqualStrings("caller-output", (try resolveOutputDirectory(a, "/repo/project/tsconfig.json", "out", "caller-output")).?);
     try std.testing.expectEqualStrings("project/out", (try resolveOutputDirectory(a, "project/tsconfig.json", "out", null)).?);
     try std.testing.expect((try resolveOutputDirectory(a, "/repo/project/tsconfig.json", null, null)) == null);
+}
+
+test "tsc_main: Node module kinds pick Node resolution by default" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const Case = struct { module: []const u8, strategy: ts_resolver.Strategy };
+    for ([_]Case{
+        .{ .module = "node16", .strategy = .node16 },
+        .{ .module = "node20", .strategy = .node16 },
+        .{ .module = "nodenext", .strategy = .nodenext },
+        .{ .module = "esnext", .strategy = .bundler },
+        .{ .module = "commonjs", .strategy = .bundler },
+    }) |case| {
+        const text = try std.fmt.allocPrint(arena.allocator(), "{{\"compilerOptions\":{{\"module\":\"{s}\"}}}}", .{case.module});
+        const config = try tsconfig_mod.parseString(std.testing.allocator, arena.allocator(), text);
+        const resolved = try resolverConfigFromConfig(arena.allocator(), config, null);
+        try std.testing.expectEqual(case.strategy, resolved.strategy);
+        try std.testing.expect(!resolved.explicit_strategy);
+    }
 }
 
 test "tsc_main: resolverConfigFromConfig wires moduleSuffixes, customConditions, and package.json exports/imports" {
