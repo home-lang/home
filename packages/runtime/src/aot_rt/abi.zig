@@ -8027,6 +8027,207 @@ pub export fn __home_rt_buf_read_var_int(buf_opt: ?*const PackedArray, off_raw: 
     return @intCast(acc);
 }
 
+pub export fn __home_rt_buf_write_var_int(buf_opt: ?*PackedArray, val: i64, off_raw: i64, blen_raw: i64, flags: i64) callconv(.c) i64 {
+    const buf = buf_opt orelse return 0;
+    if (off_raw < 0 or blen_raw < 1 or blen_raw > 6) return 0;
+    const off: usize = @intCast(off_raw);
+    const blen: usize = @intCast(blen_raw);
+    if (off + blen > @as(usize, @intCast(buf.len))) return 0;
+    const d = buf.data orelse return 0;
+    const u: u64 = @bitCast(val);
+    const is_le = (flags & 1) != 0;
+    if (is_le) {
+        for (0..blen) |k| {
+            d[off + k] = (u >> @intCast(k * 8)) & 0xFF;
+        }
+    } else {
+        for (0..blen) |k| {
+            d[off + blen - 1 - k] = (u >> @intCast(k * 8)) & 0xFF;
+        }
+    }
+    return @intCast(off + blen);
+}
+
+pub export fn __home_rt_buf_byte_length(s_opt: ?*const SimpleStr, enc: i64) callconv(.c) i64 {
+    const sl = if (s_opt) |s| s.slice() else return 0;
+    switch (enc) {
+        1, 2 => {
+            // Count UTF-16 code units: 4-byte UTF-8 sequences = 2 units (surrogate pair), others = 1.
+            var units: usize = 0;
+            var i: usize = 0;
+            while (i < sl.len) {
+                const b = sl[i];
+                if (b < 0x80) {
+                    units += 1;
+                    i += 1;
+                } else if ((b & 0xE0) == 0xC0) {
+                    units += 1;
+                    i += @min(2, sl.len - i);
+                } else if ((b & 0xF0) == 0xE0) {
+                    units += 1;
+                    i += @min(3, sl.len - i);
+                } else if ((b & 0xF8) == 0xF0) {
+                    units += 2;
+                    i += @min(4, sl.len - i);
+                } else {
+                    units += 1;
+                    i += 1;
+                }
+            }
+            return @intCast(if (enc == 2) units * 2 else units);
+        },
+        3 => return @intCast(sl.len / 2), // hex
+        4 => {
+            // base64 / base64url: strip up to 2 trailing '=' padding chars
+            var n = sl.len;
+            if (n > 0 and sl[n - 1] == '=') n -= 1;
+            if (n > 0 and sl[n - 1] == '=') n -= 1;
+            return @intCast((n * 3) >> 2);
+        },
+        else => return @intCast(sl.len), // utf8
+    }
+}
+
+fn hashBytesToBuf(alg: i64, bytes: []const u8) ?*PackedArray {
+    var digest_buf: [64]u8 = undefined;
+    const dlen: usize = switch (alg) {
+        1 => blk: {
+            var d: [64]u8 = undefined;
+            std.crypto.hash.sha2.Sha512.hash(bytes, &d, .{});
+            @memcpy(digest_buf[0..64], &d);
+            break :blk 64;
+        },
+        2 => blk: {
+            var d: [48]u8 = undefined;
+            std.crypto.hash.sha2.Sha384.hash(bytes, &d, .{});
+            @memcpy(digest_buf[0..48], &d);
+            break :blk 48;
+        },
+        3 => blk: {
+            var d: [20]u8 = undefined;
+            std.crypto.hash.Sha1.hash(bytes, &d, .{});
+            @memcpy(digest_buf[0..20], &d);
+            break :blk 20;
+        },
+        4 => blk: {
+            var d: [16]u8 = undefined;
+            std.crypto.hash.Md5.hash(bytes, &d, .{});
+            @memcpy(digest_buf[0..16], &d);
+            break :blk 16;
+        },
+        else => blk: {
+            var d: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(bytes, &d, .{});
+            @memcpy(digest_buf[0..32], &d);
+            break :blk 32;
+        },
+    };
+    const arr = __home_rt_packed_arr_new(@intCast(dlen)) orelse return null;
+    for (digest_buf[0..dlen]) |b| _ = __home_rt_packed_arr_push(arr, b);
+    return arr;
+}
+
+pub export fn __home_rt_crypto_hash_raw_str(alg: i64, s_opt: ?*const SimpleStr) callconv(.c) ?*PackedArray {
+    const data = if (s_opt) |s| s.slice() else "";
+    return hashBytesToBuf(alg, data);
+}
+
+pub export fn __home_rt_crypto_hash_raw_buf(alg: i64, buf_opt: ?*const PackedArray) callconv(.c) ?*PackedArray {
+    const buf = buf_opt orelse return hashBytesToBuf(alg, "");
+    const n: usize = @intCast(buf.len);
+    if (n == 0) return hashBytesToBuf(alg, "");
+    const d = buf.data orelse return hashBytesToBuf(alg, "");
+    const tmp = std.heap.c_allocator.alloc(u8, n) catch return __home_rt_packed_arr_new(0);
+    defer std.heap.c_allocator.free(tmp);
+    for (0..n) |i| tmp[i] = @truncate(d[i]);
+    return hashBytesToBuf(alg, tmp);
+}
+
+pub export fn __home_rt_crypto_hash_fmt_buf(alg: i64, enc: i64, buf_opt: ?*const PackedArray) callconv(.c) ?*SimpleStr {
+    const raw = __home_rt_crypto_hash_raw_buf(alg, buf_opt) orelse return __home_rt_str_from_lit("", 0);
+    const n: usize = @intCast(raw.len);
+    var d_bytes: [64]u8 = undefined;
+    const cnt = @min(n, 64);
+    if (raw.data) |rd| {
+        for (0..cnt) |i| d_bytes[i] = @truncate(rd[i]);
+    }
+    return formatDigestBytes(d_bytes[0..cnt], enc);
+}
+
+pub export fn __home_rt_crypto_scrypt(
+    pass_opt: ?*const SimpleStr,
+    salt_opt: ?*const SimpleStr,
+    keylen_raw: i64,
+    n_raw: i64,
+    r_raw: i64,
+    p_raw: i64,
+) callconv(.c) ?*PackedArray {
+    if (keylen_raw <= 0 or keylen_raw > 65536) return __home_rt_packed_arr_new(0);
+    const klen: usize = @intCast(keylen_raw);
+    const n_val: u64 = if (n_raw <= 1) 16384 else @intCast(n_raw);
+    if ((n_val & (n_val - 1)) != 0) return __home_rt_packed_arr_new(0);
+    const ln: u6 = @intCast(@ctz(n_val));
+    const r_val: u30 = if (r_raw <= 0) 8 else @intCast(@min(r_raw, 1024));
+    const p_val: u30 = if (p_raw <= 0) 1 else @intCast(@min(p_raw, 1024));
+    const pass = if (pass_opt) |s| s.slice() else "";
+    const salt = if (salt_opt) |s| s.slice() else "";
+    const out = std.heap.c_allocator.alloc(u8, klen) catch return __home_rt_packed_arr_new(0);
+    defer std.heap.c_allocator.free(out);
+    std.crypto.pwhash.scrypt.kdf(std.heap.c_allocator, out, pass, salt, .{ .ln = ln, .r = r_val, .p = p_val }) catch return __home_rt_packed_arr_new(0);
+    const arr = __home_rt_packed_arr_new(@intCast(klen)) orelse return null;
+    for (out) |b| _ = __home_rt_packed_arr_push(arr, b);
+    return arr;
+}
+
+extern "c" fn access(path: [*:0]const u8, mode: c_int) c_int;
+extern "c" fn utimes(path: [*:0]const u8, times: *const [2]std.c.timeval) c_int;
+
+pub export fn __home_rt_fs_access(p_opt: ?*const SimpleStr, mode_raw: i64) callconv(.c) i64 {
+    var zbuf: [4096]u8 = undefined;
+    const zp = pathToZ(p_opt, &zbuf) orelse return -1;
+    return if (access(zp, @intCast(mode_raw)) == 0) 0 else -1;
+}
+
+pub export fn __home_rt_fs_utimes(p_opt: ?*const SimpleStr, atime_s: f64, mtime_s: f64) callconv(.c) void {
+    var zbuf: [4096]u8 = undefined;
+    const zp = pathToZ(p_opt, &zbuf) orelse return;
+    const a_sec_f = @floor(atime_s);
+    const m_sec_f = @floor(mtime_s);
+    const tv = [2]std.c.timeval{
+        .{ .sec = @intFromFloat(a_sec_f), .usec = @intFromFloat((atime_s - a_sec_f) * 1_000_000.0) },
+        .{ .sec = @intFromFloat(m_sec_f), .usec = @intFromFloat((mtime_s - m_sec_f) * 1_000_000.0) },
+    };
+    _ = utimes(zp, &tv);
+}
+
+pub export fn __home_rt_os_release() callconv(.c) ?*SimpleStr {
+    const u = std.posix.uname();
+    return strCopyNursery(std.mem.sliceTo(&u.release, 0));
+}
+
+pub export fn __home_rt_os_machine() callconv(.c) ?*SimpleStr {
+    const u = std.posix.uname();
+    return strCopyNursery(std.mem.sliceTo(&u.machine, 0));
+}
+
+pub export fn __home_rt_os_uptime() callconv(.c) i64 {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .macos) {
+        var bt: std.c.timeval = .{ .sec = 0, .usec = 0 };
+        var sz: usize = @sizeOf(std.c.timeval);
+        if (sysctlbyname("kern.boottime", &bt, &sz, null, 0) == 0) {
+            var now_ts: std.c.timespec = .{ .sec = 0, .nsec = 0 };
+            if (std.c.clock_gettime(.REALTIME, &now_ts) == 0 and now_ts.sec > bt.sec) {
+                return @intCast(now_ts.sec - bt.sec);
+            }
+        }
+        return 0;
+    }
+    var ts: std.c.timespec = .{ .sec = 0, .nsec = 0 };
+    if (std.c.clock_gettime(.MONOTONIC, &ts) == 0 and ts.sec > 0) return @intCast(ts.sec);
+    return 0;
+}
+
 // ---- 29 Feature-Gated Modular Builtin Shim Entrypoints (#109, `feature_mask.BUILTIN_SHIMS`) ----
 
 fn shimGate(rt: ?*AotRuntime, feat: fm.Feature) i64 {
@@ -8354,4 +8555,23 @@ test "AOT runtime multi-alg crypto hash/hmac, randomInt, timingSafeEqual, Uint8A
     try testing.expectEqual(@as(i64, 7), __home_rt_buf_last_index_of_str(abra, __home_rt_str_from_lit("abra", 4), 0, 0));
     try testing.expectEqual(@as(i64, 0), __home_rt_buf_last_index_of_str(abra, __home_rt_str_from_lit("abra", 4), 6, 1));
     try testing.expectEqual(@as(i64, 10), __home_rt_buf_last_index_of_byte(abra, 'a', 0, 0));
+    // Buffer writeVarInt & byteLength, crypto scrypt & one-shot hash, fs access/utimes, os release/machine/uptime
+    const wb = __home_rt_buf_alloc(6, 0).?;
+    try testing.expectEqual(@as(i64, 3), __home_rt_buf_write_var_int(wb, 0x123456, 0, 3, 0));
+    try testing.expectEqual(@as(i64, 6), __home_rt_buf_write_var_int(wb, -4416904, 3, 3, 1));
+    try testing.expectEqualStrings("123456789abc", __home_rt_u8_to_hex(wb).?.slice());
+    try testing.expectEqual(@as(i64, 5), __home_rt_buf_byte_length(__home_rt_str_from_lit("hi€", 5), 0));
+    try testing.expectEqual(@as(i64, 3), __home_rt_buf_byte_length(__home_rt_str_from_lit("hi€", 5), 1));
+    try testing.expectEqual(@as(i64, 6), __home_rt_buf_byte_length(__home_rt_str_from_lit("hi€", 5), 2));
+    try testing.expectEqual(@as(i64, 2), __home_rt_buf_byte_length(__home_rt_str_from_lit("4869", 4), 3));
+    try testing.expectEqual(@as(i64, 2), __home_rt_buf_byte_length(__home_rt_str_from_lit("SGk=", 4), 4));
+    const sc = __home_rt_crypto_scrypt(__home_rt_str_from_lit("password", 8), __home_rt_str_from_lit("salt", 4), 16, 1024, 8, 1).?;
+    try testing.expectEqualStrings("16dbc8906763c7f048977a68f9d305f7", __home_rt_u8_to_hex(sc).?.slice());
+    const hraw = __home_rt_crypto_hash_raw_str(0, __home_rt_str_from_lit("hello", 5)).?;
+    try testing.expectEqualStrings("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824", __home_rt_u8_to_hex(hraw).?.slice());
+    try testing.expectEqual(@as(i64, 0), __home_rt_fs_access(__home_rt_str_from_lit("/tmp", 4), 0));
+    try testing.expectEqual(@as(i64, -1), __home_rt_fs_access(__home_rt_str_from_lit("/tmp/nonexistent_home_aot_probe_999", 35), 0));
+    try testing.expect(__home_rt_os_release().?.len > 0);
+    try testing.expect(__home_rt_os_machine().?.len > 0);
+    try testing.expect(__home_rt_os_uptime() > 0);
 }
