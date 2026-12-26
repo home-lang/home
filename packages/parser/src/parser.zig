@@ -203,7 +203,7 @@ pub const Parser = struct {
         }
         self.errors.deinit(self.allocator);
         for (self.pending_hoisted_stmts.items) |stmt| {
-            ast.deinitStmt(stmt, self.allocator);
+            ast.Program.deinitStmt(stmt, self.allocator);
         }
         self.pending_hoisted_stmts.deinit(self.allocator);
         self.module_resolver.deinit();
@@ -3785,7 +3785,7 @@ pub const Parser = struct {
     }
 
     /// Parse the right-hand side of `const Name = <kind> { ... }`.
-    fn parseAnonymousTypeBinding(self: *Parser, kind: AnonTypeKind, name: []const u8) !ast.Stmt {
+    fn parseAnonymousTypeBinding(self: *Parser, kind: AnonTypeKind, name: []const u8) ParseError!ast.Stmt {
         switch (kind) {
             .Struct => {
                 _ = self.advance(); // consume `struct`
