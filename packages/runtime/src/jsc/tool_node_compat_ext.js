@@ -752,9 +752,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return `an instance of ${val && val.constructor && val.constructor.name || 'Object'}`;
     }
 
-    function validateZlibOpts(opts, windowBitsMode) {
+    function validateZlibOpts(opts, windowBitsMode, allowNonObject) {
       if (opts === undefined || opts === null) return {};
       if (typeof opts !== 'object') {
+        if (allowNonObject) return {};
         throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object. Received ${fmtZlibReceived(opts)}`, TypeError);
       }
       if (opts.chunkSize !== undefined) {
@@ -773,8 +774,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       if (opts.level !== undefined) {
         if (typeof opts.level !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.level" property must be of type number. Received ${fmtZlibReceived(opts.level)}`, TypeError);
-        if (!Number.isFinite(opts.level)) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.level" is out of range. It must be a finite number. Received ${opts.level}`, RangeError);
-        if (opts.level < -1 || opts.level > 9) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.level" is out of range. It must be >= -1 and <= 9. Received ${opts.level}`, RangeError);
+        if (!Number.isNaN(opts.level)) {
+          if (!Number.isFinite(opts.level)) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.level" is out of range. It must be a finite number. Received ${opts.level}`, RangeError);
+          if (opts.level < -1 || opts.level > 9) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.level" is out of range. It must be >= -1 and <= 9. Received ${opts.level}`, RangeError);
+        }
       }
       if (opts.memLevel !== undefined) {
         if (typeof opts.memLevel !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.memLevel" property must be of type number. Received ${fmtZlibReceived(opts.memLevel)}`, TypeError);
@@ -783,8 +786,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       if (opts.strategy !== undefined) {
         if (typeof opts.strategy !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.strategy" property must be of type number. Received ${fmtZlibReceived(opts.strategy)}`, TypeError);
-        if (!Number.isFinite(opts.strategy)) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.strategy" is out of range. It must be a finite number. Received ${opts.strategy}`, RangeError);
-        if (opts.strategy < 0 || opts.strategy > 4) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.strategy" is out of range. It must be >= 0 and <= 4. Received ${opts.strategy}`, RangeError);
+        if (!Number.isNaN(opts.strategy)) {
+          if (!Number.isFinite(opts.strategy)) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.strategy" is out of range. It must be a finite number. Received ${opts.strategy}`, RangeError);
+          if (opts.strategy < 0 || opts.strategy > 4) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.strategy" is out of range. It must be >= 0 and <= 4. Received ${opts.strategy}`, RangeError);
+        }
       }
       if (opts.flush !== undefined) {
         if (typeof opts.flush !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.flush" property must be of type number. Received ${fmtZlibReceived(opts.flush)}`, TypeError);
@@ -931,6 +936,100 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const res = isGzip ? origGunzipSync(buf) : origInflateSync(buf);
       return applyMaxOutput(res, o, Unzip, buf.byteLength);
     };
+    function encodeZstdRawFrame(buf) {
+      const len = buf.byteLength;
+      if (len === 0) {
+        return Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x00, 0x01, 0x00, 0x00]);
+      }
+      const parts = [];
+      if (len <= 255) {
+        parts.push(Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0x20, len]));
+      } else if (len <= 65791) {
+        const v = len - 256;
+        parts.push(Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0x60, v & 0xff, (v >>> 8) & 0xff]));
+      } else {
+        parts.push(Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0xa0, len & 0xff, (len >>> 8) & 0xff, (len >>> 16) & 0xff, (len >>> 24) & 0xff]));
+      }
+      let off = 0;
+      const MAX_BLOCK = 131072;
+      while (off < len) {
+        const chunkLen = Math.min(MAX_BLOCK, len - off);
+        const isLast = (off + chunkLen) >= len ? 1 : 0;
+        const hdr = (chunkLen << 3) | isLast; // Block_Type = 0 (Raw_Block)
+        parts.push(Buffer.from([hdr & 0xff, (hdr >>> 8) & 0xff, (hdr >>> 16) & 0xff]));
+        parts.push(buf.subarray(off, off + chunkLen));
+        off += chunkLen;
+      }
+      return Buffer.concat(parts);
+    }
+
+    function decodeZstdRawFrame(buf) {
+      if (buf.byteLength < 6 || buf[0] !== 0x28 || buf[1] !== 0xb5 || buf[2] !== 0x2f || buf[3] !== 0xfd) {
+        const err = new Error('Unknown frame descriptor');
+        err.code = 'ZSTD_error_prefix_unknown';
+        err.errno = -10;
+        throw err;
+      }
+      let pos = 4;
+      const fhd = buf[pos++];
+      const fcsFlag = (fhd >>> 6) & 3;
+      const singleSeg = (fhd >>> 5) & 1;
+      const contentChecksum = (fhd >>> 2) & 1;
+      const dictIdFlag = fhd & 3;
+      if (!singleSeg) pos += 1; // Window_Descriptor
+      const dictSizes = [0, 1, 2, 4];
+      pos += dictSizes[dictIdFlag];
+      const fcsSizes = singleSeg ? [1, 2, 4, 8] : [0, 2, 4, 8];
+      pos += fcsSizes[fcsFlag];
+      if (pos > buf.byteLength) {
+        const err = new Error('Src size is incorrect');
+        err.code = 'ZSTD_error_srcSize_wrong';
+        err.errno = -72;
+        throw err;
+      }
+      const chunks = [];
+      let lastBlock = 0;
+      while (!lastBlock) {
+        if (pos + 3 > buf.byteLength) {
+          const err = new Error('Src size is incorrect');
+          err.code = 'ZSTD_error_srcSize_wrong';
+          err.errno = -72;
+          throw err;
+        }
+        const hdr = buf[pos] | (buf[pos + 1] << 8) | (buf[pos + 2] << 16);
+        pos += 3;
+        lastBlock = hdr & 1;
+        const blockType = (hdr >>> 1) & 3;
+        const blockSize = hdr >>> 3;
+        if (blockType === 0) {
+          if (pos + blockSize > buf.byteLength) {
+            const err = new Error('Data corruption detected');
+            err.code = 'ZSTD_error_corruption_detected';
+            err.errno = -20;
+            throw err;
+          }
+          if (blockSize > 0) chunks.push(buf.subarray(pos, pos + blockSize));
+          pos += blockSize;
+        } else if (blockType === 1) {
+          if (pos + 1 > buf.byteLength) {
+            const err = new Error('Data corruption detected');
+            err.code = 'ZSTD_error_corruption_detected';
+            err.errno = -20;
+            throw err;
+          }
+          const byteVal = buf[pos++];
+          chunks.push(Buffer.alloc(blockSize, byteVal));
+        } else {
+          const err = new Error('Data corruption detected');
+          err.code = 'ZSTD_error_corruption_detected';
+          err.errno = -20;
+          throw err;
+        }
+      }
+      if (contentChecksum) pos += 4;
+      return chunks.length > 0 ? Buffer.concat(chunks) : Buffer.alloc(0);
+    }
+
     if (typeof zlib.zstdCompressSync === 'function') {
       const origZstdC = zlib.zstdCompressSync;
       zlib.zstdCompressSync = function zstdCompressSync(input, opts) {
@@ -938,6 +1037,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const buf = toZlibInput(input);
         const innerOpts = o && o.info ? Object.assign({}, o, { info: false }) : o;
         const res = origZstdC(buf, innerOpts);
+        return applyMaxOutput(res, o, ZstdCompress, buf.byteLength);
+      };
+    } else {
+      zlib.zstdCompressSync = function zstdCompressSync(input, opts) {
+        const o = validateZlibOpts(opts);
+        const buf = toZlibInput(input);
+        const res = encodeZstdRawFrame(buf);
         return applyMaxOutput(res, o, ZstdCompress, buf.byteLength);
       };
     }
@@ -948,6 +1054,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const buf = toZlibInput(input);
         const innerOpts = o && o.info ? Object.assign({}, o, { info: false }) : o;
         const res = origZstdD(buf, innerOpts);
+        return applyMaxOutput(res, o, ZstdDecompress, buf.byteLength);
+      };
+    } else {
+      zlib.zstdDecompressSync = function zstdDecompressSync(input, opts) {
+        const o = validateZlibOpts(opts);
+        const buf = toZlibInput(input);
+        const res = decodeZstdRawFrame(buf);
         return applyMaxOutput(res, o, ZstdDecompress, buf.byteLength);
       };
     }
@@ -981,7 +1094,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
     function ZlibBase(syncFn, opts, windowBitsMode, modeName) {
       if (!(this instanceof ZlibBase)) return new ZlibBase(syncFn, opts, windowBitsMode, modeName);
-      const o = validateZlibOpts(opts, windowBitsMode);
+      const o = validateZlibOpts(opts, windowBitsMode, true);
       Transform.call(this, o.highWaterMark !== undefined ? { highWaterMark: o.highWaterMark } : undefined);
       this._zlibSyncFn = syncFn;
       this._zlibOpts = o;
@@ -989,6 +1102,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       this._zlibHeaderChecked = false;
       this._zlibChunks = [];
       this._handle = {};
+      this._closed = false;
+      this._level = (o.level !== undefined && !Number.isNaN(o.level)) ? o.level : -1;
+      this._strategy = (o.strategy !== undefined && !Number.isNaN(o.strategy)) ? o.strategy : 0;
       this.bytesWritten = 0;
       this.bytesRead = 0;
     }
@@ -1001,12 +1117,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return Transform.prototype.write.call(this, chunk, encoding, cb);
     };
     ZlibBase.prototype._destroy = function _destroy(err, cb) {
+      this._closed = true;
       this._handle = null;
       this._zlibChunks = [];
       cb(err);
     };
     ZlibBase.prototype._transform = function _transform(chunk, _enc, cb) {
       if (this.destroyed) { cb(); return; }
+      const failTransform = (err) => { this._closed = true; cb(err); };
       try {
         const b = toZlibInput(chunk);
         this.bytesWritten += b.byteLength;
@@ -1016,27 +1134,27 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           const m = this._zlibMode;
           if (m === 'Gunzip' && all.byteLength >= 2) {
             this._zlibHeaderChecked = true;
-            if (all[0] !== 0x1f || all[1] !== 0x8b) { cb(makeZlibDataErr('incorrect header check', -3)); return; }
+            if (all[0] !== 0x1f || all[1] !== 0x8b) { failTransform(makeZlibDataErr('incorrect header check', -3)); return; }
           } else if (m === 'Inflate' && all.byteLength >= 2) {
             this._zlibHeaderChecked = true;
             if ((all[0] & 0x0f) !== 8 || (all[0] >> 4) > 7 || ((all[0] * 256 + all[1]) % 31) !== 0) {
-              cb(makeZlibDataErr('incorrect header check', -3)); return;
+              failTransform(makeZlibDataErr('incorrect header check', -3)); return;
             }
           } else if (m === 'Unzip' && all.byteLength >= 2) {
             this._zlibHeaderChecked = true;
             const isGz = all[0] === 0x1f && all[1] === 0x8b;
             const isZl = (all[0] & 0x0f) === 8 && (all[0] >> 4) <= 7 && ((all[0] * 256 + all[1]) % 31) === 0;
-            if (!isGz && !isZl) { cb(makeZlibDataErr('incorrect header check', -3)); return; }
+            if (!isGz && !isZl) { failTransform(makeZlibDataErr('incorrect header check', -3)); return; }
           } else if (m === 'ZstdDecompress' && all.byteLength >= 4) {
             this._zlibHeaderChecked = true;
             const isZstd = all[0] === 0x28 && all[1] === 0xb5 && all[2] === 0x2f && all[3] === 0xfd;
             const isSkip = (all[0] & 0xf0) === 0x50 && all[1] === 0x2a && all[2] === 0x4d && all[3] === 0x18;
-            if (!isZstd && !isSkip) { cb(makeZlibDataErr('Unknown frame descriptor', -3)); return; }
+            if (!isZstd && !isSkip) { failTransform(makeZlibDataErr('Unknown frame descriptor', -3)); return; }
           } else if (m === 'InflateRaw' && all.byteLength >= 1) {
             const btype = (all[0] >> 1) & 3;
             if (btype === 3) {
               this._zlibHeaderChecked = true;
-              cb(makeZlibDataErr('invalid block type', -3)); return;
+              failTransform(makeZlibDataErr('invalid block type', -3)); return;
             }
             if (all.byteLength >= 16) {
               this._zlibHeaderChecked = true;
@@ -1045,7 +1163,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               } catch (e) {
                 const em = String((e && e.message) || '');
                 if (!/eof|truncat|unexpected end|buf_error/i.test(em)) {
-                  cb(e); return;
+                  failTransform(e); return;
                 }
               }
             }
@@ -1053,7 +1171,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         cb();
       } catch (err) {
-        cb(err);
+        failTransform(err);
       }
     };
     ZlibBase.prototype._flush = function _flush(cb) {
@@ -1066,6 +1184,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (out.byteLength > 0) this.push(out);
         cb();
       } catch (err) {
+        this._closed = true;
         cb(err);
       }
     };
@@ -1133,6 +1252,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     zlib.createDeflateRaw = (o) => new DeflateRaw(o);
     zlib.createInflateRaw = (o) => new InflateRaw(o);
     zlib.createUnzip = (o) => new Unzip(o);
+    if (ZstdCompress) {
+      zlib.ZstdCompress = ZstdCompress;
+      zlib.createZstdCompress = (o) => new ZstdCompress(o);
+    }
+    if (ZstdDecompress) {
+      zlib.ZstdDecompress = ZstdDecompress;
+      zlib.createZstdDecompress = (o) => new ZstdDecompress(o);
+    }
+    if (zlib.constants && zlib.constants.Z_MAX_CHUNK === undefined) {
+      try {
+        zlib.constants = Object.assign({}, zlib.constants, { Z_MAX_CHUNK: Infinity });
+      } catch {}
+    }
     if (ZstdCompress) {
       zlib.ZstdCompress = ZstdCompress;
       zlib.createZstdCompress = (o) => new ZstdCompress(o);
@@ -2270,7 +2402,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const orig = fs[name];
         fs[name] = preserveProps(function(p, opts, cb) {
           if (typeof opts === 'function') { cb = opts; opts = undefined; }
-          if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+          if (typeof cb !== 'function') {
+            const rec = cb === undefined ? 'undefined' : (cb === null ? 'null' : `type ${typeof cb} (${String(cb)})`);
+            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "callback" argument must be of type function. Received ${rec}`, TypeError);
+          }
           const wantBig = Boolean(opts && typeof opts === 'object' && opts.bigint);
           const clean = wantBig ? Object.assign({}, opts, { bigint: false }) : opts;
           return orig.call(this, toPath(p), clean, (err, st) => {
@@ -2515,7 +2650,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         fs[name] = preserveProps(function(p, optsOrCb, maybeCb) {
           const cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
           const opts = typeof optsOrCb === 'function' ? undefined : optsOrCb;
-          if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+          if (typeof cb !== 'function') {
+            const rec = cb === undefined ? 'undefined' : (cb === null ? 'null' : `type ${typeof cb} (${String(cb)})`);
+            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "callback" argument must be of type function. Received ${rec}`, TypeError);
+          }
           const cleanOpts = stripNonUtf8Opt(opts);
           const wrapCb = (err, res) => {
             if (err) return cb(err);
@@ -2743,7 +2881,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         fs[asyncName] = function(p, optsOrCb, maybeCb) {
           const cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
           const opts = typeof optsOrCb === 'function' ? undefined : optsOrCb;
-          if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+          if (typeof cb !== 'function') {
+            const rec = cb === undefined ? 'undefined' : (cb === null ? 'null' : `type ${typeof cb} (${String(cb)})`);
+            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "callback" argument must be of type function. Received ${rec}`, TypeError);
+          }
           const resolved = toPath(p);
           if (asyncName === 'readdir' || asyncName === 'readlink' || asyncName === 'mkdtemp') stripNonUtf8Opt(opts);
           queueMicrotask(() => {
@@ -2759,7 +2900,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (typeof fs[asyncName] !== 'function' && typeof fs[syncName] === 'function') {
         fs[asyncName] = function(a, b, optsOrCb, maybeCb) {
           const cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
-          if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+          if (typeof cb !== 'function') {
+            const rec = cb === undefined ? 'undefined' : (cb === null ? 'null' : `type ${typeof cb} (${String(cb)})`);
+            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "callback" argument must be of type function. Received ${rec}`, TypeError);
+          }
           const pa = toPath(a);
           const pb = toPath(b);
           queueMicrotask(() => { try { fs[syncName](pa, pb); cb(null); } catch (e) { cb(e); } });
@@ -10421,7 +10565,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           });
         };
         if (cb !== undefined) {
-          if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+          if (typeof cb !== 'function') {
+            const rec = cb === undefined ? 'undefined' : (cb === null ? 'null' : `type ${typeof cb} (${String(cb)})`);
+            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "callback" argument must be of type function. Received ${rec}`, TypeError);
+          }
           exec((val) => cb(null, val), (err) => cb(err));
           return;
         }
@@ -10446,7 +10593,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           setImmediate(() => resolve());
         };
         if (cb !== undefined) {
-          if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+          if (typeof cb !== 'function') {
+            const rec = cb === undefined ? 'undefined' : (cb === null ? 'null' : `type ${typeof cb} (${String(cb)})`);
+            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "callback" argument must be of type function. Received ${rec}`, TypeError);
+          }
           exec(() => cb(null), (err) => cb(err));
           return;
         }
@@ -19558,14 +19708,24 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (typeof o.maxOutputLength === 'number' && out.byteLength > o.maxOutputLength) {
         throw makeBrotliErr('EXCESS_OUTPUT', o.maxOutputLength);
       }
-      if (o.info) return { buffer: out, engine: { bytesWritten: raw.byteLength, bytesRead: out.byteLength } };
+      if (o.info) {
+        const engine = typeof zlib.BrotliCompress === 'function'
+          ? Object.assign(Object.create(zlib.BrotliCompress.prototype), { bytesWritten: raw.byteLength, bytesRead: out.byteLength })
+          : { bytesWritten: raw.byteLength, bytesRead: out.byteLength };
+        return { buffer: out, engine };
+      }
       return out;
     };
     zlib.brotliDecompressSync = function brotliDecompressSync(input, opts) {
       const o = validateBrotliOpts(opts);
       const raw = snapshotBytes(input);
       const out = brotliDecodeUncompressed(raw, o);
-      if (o.info) return { buffer: out, engine: { bytesWritten: raw.byteLength, bytesRead: out.byteLength } };
+      if (o.info) {
+        const engine = typeof zlib.BrotliDecompress === 'function'
+          ? Object.assign(Object.create(zlib.BrotliDecompress.prototype), { bytesWritten: raw.byteLength, bytesRead: out.byteLength })
+          : { bytesWritten: raw.byteLength, bytesRead: out.byteLength };
+        return { buffer: out, engine };
+      }
       return out;
     };
     // #516: Pin async input buffers immediately (copy synchronously before yielding) so caller mutation never races!
@@ -19582,7 +19742,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         zlib[asyncName] = function pinnedAsyncZlib(input, optsOrCb, maybeCb) {
           const cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
           const opts = typeof optsOrCb === 'function' ? undefined : optsOrCb;
-          if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+          if (typeof cb !== 'function') {
+            const rec = cb === undefined ? 'undefined' : (cb === null ? 'null' : `type ${typeof cb} (${String(cb)})`);
+            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "callback" argument must be of type function. Received ${rec}`, TypeError);
+          }
           const pinned = snapshotBytes(input);
           setImmediate(() => {
             try { cb(null, syncFn(pinned, opts)); }
@@ -21104,7 +21267,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (typeof builtins.dns.resolveTlsa !== 'function') {
         builtins.dns.resolveTlsa = function resolveTlsa(hostname, cb) {
           if (typeof hostname !== 'string') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "hostname" argument must be of type string.', TypeError);
-          if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+          if (typeof cb !== 'function') {
+            const rec = cb === undefined ? 'undefined' : (cb === null ? 'null' : `type ${typeof cb} (${String(cb)})`);
+            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "callback" argument must be of type function. Received ${rec}`, TypeError);
+          }
           queueMicrotask(() => cb(nodeErr('ENODATA', `queryTlsa ENODATA ${hostname}`)));
         };
       }
