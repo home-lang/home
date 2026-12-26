@@ -200,8 +200,8 @@ pub const PostgreSQL = struct {
     };
 
     pub fn connect(allocator: std.mem.Allocator, config: Config) !PostgreSQL {
-        // Never silently downgrade to plaintext when caller explicitly requires TLS
-        if (config.ssl_mode == .require) {
+        // Never silently downgrade to plaintext unless the caller explicitly disables TLS.
+        if (config.ssl_mode != .disable) {
             return error.TlsNotSupported;
         }
         const stream = try connectToHost(config);
@@ -310,15 +310,14 @@ pub const PostgreSQL = struct {
                     const value_copy = try self.allocator.dupe(u8, value);
                     errdefer self.allocator.free(value_copy);
 
-                    const gop = try self.parameters.getOrPut(key);
-                    if (gop.found_existing) {
-                        self.allocator.free(gop.value_ptr.*);
+                    if (self.parameters.getPtr(key)) |existing_val| {
+                        self.allocator.free(existing_val.*);
+                        existing_val.* = value_copy;
                     } else {
                         const key_copy = try self.allocator.dupe(u8, key);
                         errdefer self.allocator.free(key_copy);
-                        gop.key_ptr.* = key_copy;
+                        try self.parameters.put(key_copy, value_copy);
                     }
-                    gop.value_ptr.* = value_copy;
                 },
                 'Z' => { // ReadyForQuery
                     if (msg.payload.len < 1) return error.MalformedReadyForQuery;
@@ -383,11 +382,11 @@ pub const PostgreSQL = struct {
 
     /// Execute a prepared statement
     pub fn execute(self: *PostgreSQL, name: []const u8, params: []const []const u8) !QueryResult {
-        // Send bind message
+        // Send bind message (binds to the unnamed portal "")
         try self.sendBindMessage(name, params);
 
-        // Send execute message
-        try self.sendExecuteMessage(name);
+        // Execute the unnamed portal "" that was just bound
+        try self.sendExecuteMessage("");
 
         // Send sync message
         try self.sendMessage('S', &.{});
@@ -397,20 +396,24 @@ pub const PostgreSQL = struct {
 
     /// Begin transaction
     pub fn begin(self: *PostgreSQL) !void {
-        _ = try self.query("BEGIN");
+        var res = try self.query("BEGIN");
+        res.deinit();
     }
 
     /// Commit transaction
     pub fn commit(self: *PostgreSQL) !void {
-        _ = try self.query("COMMIT");
+        var res = try self.query("COMMIT");
+        res.deinit();
     }
 
     /// Rollback transaction
     pub fn rollback(self: *PostgreSQL) !void {
-        _ = try self.query("ROLLBACK");
+        var res = try self.query("ROLLBACK");
+        res.deinit();
     }
 
     fn sendMessage(self: *PostgreSQL, msg_type: ?u8, payload: []const u8) !void {
+        if (payload.len > std.math.maxInt(u32) - 4) return error.MessageTooLarge;
         var buffer: std.ArrayList(u8) = .empty;
         defer buffer.deinit(self.allocator);
 
@@ -512,14 +515,14 @@ pub const PostgreSQL = struct {
         try buffer.appendSlice(self.allocator, &[_]u8{ 0, 0 }); // All text
 
         // Parameter count
-        const param_count: u16 = @intCast(params.len);
+        const param_count = std.math.cast(u16, params.len) orelse return error.TooManyParameters;
         var count_bytes: [2]u8 = undefined;
         std.mem.writeInt(u16, &count_bytes, param_count, .big);
         try buffer.appendSlice(self.allocator, &count_bytes);
 
         // Parameters
         for (params) |param| {
-            const len: i32 = @intCast(param.len);
+            const len = std.math.cast(i32, param.len) orelse return error.ParameterTooLarge;
             var len_bytes: [4]u8 = undefined;
             std.mem.writeInt(i32, &len_bytes, len, .big);
             try buffer.appendSlice(self.allocator, &len_bytes);
@@ -568,7 +571,7 @@ pub const PostgreSQL = struct {
                 },
                 'Z' => {
                     if (msg.payload.len < 1) return error.MalformedReadyForQuery;
-                    self.transaction_status = @fromBackingInt(@intCast(msg.payload[0]));
+                    self.transaction_status = try TransactionStatus.fromByte(msg.payload[0]);
                     break;
                 },
                 'E' => {
@@ -695,6 +698,18 @@ pub const ConnectionPool = struct {
     pub fn release(self: *ConnectionPool, conn: *PostgreSQL) !void {
         self.mutex.lockUncancelable(self.config.io);
         defer self.mutex.unlock(self.config.io);
+
+        var owned = false;
+        for (self.connections.items) |c| {
+            if (c == conn) {
+                owned = true;
+                break;
+            }
+        }
+        if (!owned) return error.InvalidConnection;
+        for (self.available.items) |c| {
+            if (c == conn) return error.DoubleRelease;
+        }
 
         try self.available.append(self.allocator, conn);
     }

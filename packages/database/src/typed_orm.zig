@@ -62,6 +62,33 @@ pub fn Model(comptime T: type) type {
         data: T,
         is_persisted: bool = false,
         is_dirty: bool = false,
+        owns_strings: bool = false,
+
+        /// Release owned string fields loaded from the database.
+        pub fn deinit(self: *Self) void {
+            if (!self.owns_strings) return;
+            const struct_info = @typeInfo(T).@"struct";
+            inline for (struct_info.field_names, struct_info.field_types) |field_name, FieldT| {
+                freeFieldIfOwned(self.allocator, FieldT, @field(self.data, field_name));
+            }
+            self.owns_strings = false;
+        }
+
+        fn freeFieldIfOwned(allocator: std.mem.Allocator, comptime FieldT: type, value: FieldT) void {
+            switch (@typeInfo(FieldT)) {
+                .pointer => |ptr| {
+                    if (ptr.size == .slice and ptr.child == u8) {
+                        allocator.free(value);
+                    }
+                },
+                .optional => |opt| {
+                    if (value) |inner| {
+                        freeFieldIfOwned(allocator, opt.child, inner);
+                    }
+                },
+                else => {},
+            }
+        }
 
         /// Get table name from struct or use default
         pub fn tableName() []const u8 {
@@ -143,7 +170,7 @@ pub fn Model(comptime T: type) type {
                 const value_str = try valueToString(self.allocator, value);
                 defer self.allocator.free(value_str);
 
-                _ = try builder.insert(&.{field_name}, &.{value_str});
+                _ = try builder.insertSqlExpr(&.{field_name}, &.{value_str});
             }
 
             const sql = try builder.build();
@@ -162,7 +189,8 @@ pub fn Model(comptime T: type) type {
 
             _ = builder.update(tableName());
 
-            // Build UPDATE SET clauses
+            // Build UPDATE SET clauses using already-formatted SQL expressions
+            // (avoiding double-quoting strings or quoting NULL as 'NULL').
             const field_names = @typeInfo(T).@"struct".field_names;
             inline for (field_names) |field_name| {
                 if (isPrimaryKey(field_name)) {
@@ -173,7 +201,7 @@ pub fn Model(comptime T: type) type {
                 const value_str = try valueToString(self.allocator, value);
                 defer self.allocator.free(value_str);
 
-                _ = try builder.set(field_name, value_str);
+                _ = try builder.setSqlExpr(field_name, value_str);
             }
 
             // Add WHERE clause for primary key
@@ -182,14 +210,13 @@ pub fn Model(comptime T: type) type {
             const pk_str = try valueToString(self.allocator, pk_value);
             defer self.allocator.free(pk_str);
 
-            const where_clause = try std.fmt.allocPrint(
-                self.allocator,
-                "{s} = {s}",
-                .{ pk_field, pk_str },
-            );
-            defer self.allocator.free(where_clause);
+            var where_buf = std.ArrayList(u8).empty;
+            defer where_buf.deinit(self.allocator);
+            try database.QueryBuilder.appendQuotedIdentifier(self.allocator, &where_buf, pk_field);
+            try where_buf.appendSlice(self.allocator, " = ");
+            try where_buf.appendSlice(self.allocator, pk_str);
 
-            _ = try builder.where(where_clause);
+            _ = try builder.where(where_buf.items);
 
             const sql = try builder.build();
             defer self.allocator.free(sql);
@@ -211,14 +238,13 @@ pub fn Model(comptime T: type) type {
             const pk_str = try valueToString(self.allocator, pk_value);
             defer self.allocator.free(pk_str);
 
-            const where_clause = try std.fmt.allocPrint(
-                self.allocator,
-                "{s} = {s}",
-                .{ pk_field, pk_str },
-            );
-            defer self.allocator.free(where_clause);
+            var where_buf = std.ArrayList(u8).empty;
+            defer where_buf.deinit(self.allocator);
+            try database.QueryBuilder.appendQuotedIdentifier(self.allocator, &where_buf, pk_field);
+            try where_buf.appendSlice(self.allocator, " = ");
+            try where_buf.appendSlice(self.allocator, pk_str);
 
-            _ = try builder.where(where_clause);
+            _ = try builder.where(where_buf.items);
 
             const sql = try builder.build();
             defer self.allocator.free(sql);
@@ -305,11 +331,15 @@ pub fn Model(comptime T: type) type {
             errdefer sql.deinit();
             const writer = &sql.writer;
 
-            try writer.print("CREATE TABLE IF NOT EXISTS {s} (\n", .{tableName()});
+            try writer.writeAll("CREATE TABLE IF NOT EXISTS ");
+            try writeQuotedIdent(writer, tableName());
+            try writer.writeAll(" (\n");
 
             const struct_info = @typeInfo(T).@"struct";
             inline for (struct_info.field_names, struct_info.field_types, 0..) |field_name, FieldT, i| {
-                try writer.print("  {s} ", .{field_name});
+                try writer.writeAll("  ");
+                try writeQuotedIdent(writer, field_name);
+                try writer.writeByte(' ');
 
                 // Determine SQL type from Zig type
                 const sql_type = sqlTypeForField(FieldT);
@@ -331,6 +361,15 @@ pub fn Model(comptime T: type) type {
             try writer.writeAll("\n)");
 
             return try sql.toOwnedSlice();
+        }
+
+        fn writeQuotedIdent(writer: anytype, name: []const u8) !void {
+            try writer.writeByte('"');
+            for (name) |ch| {
+                if (ch == '"') try writer.writeByte('"');
+                try writer.writeByte(ch);
+            }
+            try writer.writeByte('"');
         }
 
         /// Map Zig type to SQL type
@@ -386,7 +425,7 @@ pub fn Query(comptime T: type) type {
         }
 
         /// Select specific fields (type-checked at compile time)
-        pub fn select(self: *Self, comptime fields: []const []const u8) *Self {
+        pub fn select(self: *Self, comptime fields: []const []const u8) !*Self {
             // Validate fields exist at compile time
             comptime {
                 const field_names = @typeInfo(T).@"struct".field_names;
@@ -404,7 +443,7 @@ pub fn Query(comptime T: type) type {
                 }
             }
 
-            _ = self.builder.select(fields) catch unreachable;
+            _ = try self.builder.select(fields);
             return self;
         }
 
@@ -503,10 +542,14 @@ pub fn Query(comptime T: type) type {
             defer result.deinit();
 
             var models: std.ArrayList(ModelType) = .empty;
-            errdefer models.deinit(self.allocator);
+            errdefer {
+                for (models.items) |*m| m.deinit();
+                models.deinit(self.allocator);
+            }
 
-            while (result.next()) |row| {
-                const model = try self.rowToModel(row);
+            while (try result.next()) |row| {
+                var model = try self.rowToModel(row);
+                errdefer model.deinit();
                 try models.append(self.allocator, model);
             }
 
@@ -523,6 +566,7 @@ pub fn Query(comptime T: type) type {
                 return null;
             }
 
+            for (results[1..]) |*extra| extra.deinit();
             return results[0];
         }
 
@@ -547,8 +591,8 @@ pub fn Query(comptime T: type) type {
             var result = try self.connection.query(sql);
             defer result.deinit();
 
-            if (result.next()) |row| {
-                return @intCast(row.getInt(0));
+            if (try result.next()) |row| {
+                return @intCast(@max(0, row.getInt(0)));
             }
 
             return 0;
@@ -561,24 +605,34 @@ pub fn Query(comptime T: type) type {
         }
 
         /// Convert database row to typed model
-        fn rowToModel(self: *Self, row: *database.Row) !ModelType {
+        fn rowToModel(self: *Self, row: database.Row) !ModelType {
             var data: T = undefined;
-
+            var initialized_fields: usize = 0;
             const struct_info = @typeInfo(T).@"struct";
+            errdefer {
+                inline for (struct_info.field_names, struct_info.field_types, 0..) |field_name, FieldT, idx| {
+                    if (idx < initialized_fields) {
+                        ModelType.freeFieldIfOwned(self.allocator, FieldT, @field(data, field_name));
+                    }
+                }
+            }
+
             inline for (struct_info.field_names, struct_info.field_types, 0..) |field_name, FieldT, i| {
                 const value = try self.parseValue(FieldT, row, i);
                 @field(data, field_name) = value;
+                initialized_fields = i + 1;
             }
 
             var model = ModelType.init(self.allocator, self.connection, data);
             model.is_persisted = true;
             model.is_dirty = false;
+            model.owns_strings = true;
 
             return model;
         }
 
         /// Parse value from row based on type
-        fn parseValue(self: *Self, comptime FieldType: type, row: *database.Row, index: usize) !FieldType {
+        fn parseValue(self: *Self, comptime FieldType: type, row: database.Row, index: usize) !FieldType {
             const field_type_info = @typeInfo(FieldType);
 
             return switch (field_type_info) {

@@ -9,6 +9,9 @@ pub const PostgresError = error{
     InvalidParameter,
     Timeout,
     ProtocolError,
+    NotImplemented,
+    InvalidConnection,
+    DoubleRelease,
 };
 
 /// PostgreSQL connection configuration
@@ -74,43 +77,36 @@ pub const Connection = struct {
     }
 
     fn sendStartup(self: *Connection) !void {
-        // PostgreSQL startup message format
-        // This is a placeholder - actual implementation would send proper protocol messages
+        // Use packages/database/src/postgresql.zig for the wire-protocol client;
+        // fail closed instead of silently succeeding on unimplemented stubs.
         _ = self;
+        return PostgresError.NotImplemented;
     }
 
     fn authenticate(self: *Connection) !void {
-        // Handle PostgreSQL authentication
-        // Supports: MD5, SCRAM-SHA-256, etc.
         _ = self;
+        return PostgresError.NotImplemented;
     }
 
     /// Execute SQL query
     pub fn exec(self: *Connection, sql: []const u8) !void {
         _ = self;
         _ = sql;
-        // Send query to PostgreSQL and wait for completion
+        return PostgresError.NotImplemented;
     }
 
     /// Execute query and return results
     pub fn query(self: *Connection, sql: []const u8) !QueryResult {
+        _ = self;
         _ = sql;
-        return QueryResult{
-            .allocator = self.allocator,
-            .rows = .empty,
-            .columns = .empty,
-        };
+        return PostgresError.NotImplemented;
     }
 
     /// Prepare statement
     pub fn prepare(self: *Connection, sql: []const u8) !PreparedStatement {
-        return PreparedStatement{
-            .allocator = self.allocator,
-            .connection = self,
-            .sql = sql,
-            .param_count = 0,
-            .params = .empty,
-        };
+        _ = self;
+        _ = sql;
+        return PostgresError.NotImplemented;
     }
 
     /// Begin transaction
@@ -180,11 +176,8 @@ pub const PreparedStatement = struct {
     }
 
     pub fn execute(self: *PreparedStatement) !QueryResult {
-        return QueryResult{
-            .allocator = self.allocator,
-            .rows = .empty,
-            .columns = .empty,
-        };
+        _ = self;
+        return PostgresError.NotImplemented;
     }
 };
 
@@ -300,6 +293,18 @@ pub const Pool = struct {
     pub fn release(self: *Pool, conn: *Connection) !void {
         self.mutex.lockUncancelable(self.config.io);
         defer self.mutex.unlock(self.config.io);
+
+        var owned = false;
+        for (self.connections.items) |c| {
+            if (c == conn) {
+                owned = true;
+                break;
+            }
+        }
+        if (!owned) return PostgresError.InvalidConnection;
+        for (self.available.items) |c| {
+            if (c == conn) return PostgresError.DoubleRelease;
+        }
 
         try self.available.append(self.allocator, conn);
     }

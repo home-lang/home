@@ -19,6 +19,65 @@ pub const FieldType = enum {
     blob,
 };
 
+fn writeQuotedIdentifier(writer: anytype, name: []const u8) !void {
+    try writer.writeByte('"');
+    for (name) |ch| {
+        if (ch == 0) return error.InvalidSqlIdentifier;
+        if (ch == '"') try writer.writeByte('"');
+        try writer.writeByte(ch);
+    }
+    try writer.writeByte('"');
+}
+
+fn isSafeRawSqlDefault(default: []const u8) bool {
+    if (default.len == 0) return false;
+    if (std.ascii.eqlIgnoreCase(default, "NULL") or
+        std.ascii.eqlIgnoreCase(default, "TRUE") or
+        std.ascii.eqlIgnoreCase(default, "FALSE") or
+        std.ascii.eqlIgnoreCase(default, "CURRENT_TIMESTAMP") or
+        std.ascii.eqlIgnoreCase(default, "CURRENT_DATE") or
+        std.ascii.eqlIgnoreCase(default, "CURRENT_TIME"))
+    {
+        return true;
+    }
+    // Check numeric literal: optional leading +/-, digits, optional single '.'
+    var idx: usize = 0;
+    if (default[idx] == '+' or default[idx] == '-') idx += 1;
+    if (idx < default.len) {
+        var has_digit = false;
+        var has_dot = false;
+        var valid_num = true;
+        for (default[idx..]) |c| {
+            if (c >= '0' and c <= '9') {
+                has_digit = true;
+            } else if (c == '.' and !has_dot) {
+                has_dot = true;
+            } else {
+                valid_num = false;
+                break;
+            }
+        }
+        if (valid_num and has_digit) return true;
+    }
+    return false;
+}
+
+fn writeSqlDefault(writer: anytype, default: []const u8) !void {
+    for (default) |ch| {
+        if (ch == 0) return error.InvalidSqlDefault;
+    }
+    if (isSafeRawSqlDefault(default)) {
+        try writer.writeAll(default);
+        return;
+    }
+    try writer.writeByte('\'');
+    for (default) |ch| {
+        if (ch == '\'') try writer.writeByte('\'');
+        try writer.writeByte(ch);
+    }
+    try writer.writeByte('\'');
+}
+
 /// Field definition for model
 pub const Field = struct {
     name: []const u8,
@@ -37,7 +96,8 @@ pub const Field = struct {
     pub fn toSQL(self: *const Field, buf: []u8) ![]const u8 {
         var writer = std.Io.Writer.fixed(buf);
 
-        try writer.print("{s} ", .{self.name});
+        try writeQuotedIdentifier(&writer, self.name);
+        try writer.writeByte(' ');
 
         // Type
         switch (self.field_type) {
@@ -72,7 +132,8 @@ pub const Field = struct {
         }
 
         if (self.default_value) |default| {
-            try writer.print(" DEFAULT {s}", .{default});
+            try writer.writeAll(" DEFAULT ");
+            try writeSqlDefault(&writer, default);
         }
 
         return writer.buffered();
@@ -107,7 +168,9 @@ pub const Schema = struct {
         var sql: std.Io.Writer.Allocating = .init(self.allocator);
         errdefer sql.deinit();
         const writer = &sql.writer;
-        try writer.print("CREATE TABLE IF NOT EXISTS {s} (\n", .{self.table_name});
+        try writer.writeAll("CREATE TABLE IF NOT EXISTS ");
+        try writeQuotedIdentifier(writer, self.table_name);
+        try writer.writeAll(" (\n");
 
         for (self.fields.items, 0..) |*field, i| {
             // toSQL writes into a caller-owned buffer since v2; reuse one
@@ -180,14 +243,29 @@ pub const Model = struct {
     }
 
     pub fn deinit(self: *Model) void {
+        var it = self.data.iterator();
+        while (it.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
+            self.allocator.free(entry.value_ptr.*);
+        }
         self.relationships.deinit();
         self.scopes.deinit();
         self.data.deinit();
     }
 
-    /// Set attribute value
+    /// Set attribute value (copies both key and value into owned memory)
     pub fn set(self: *Model, key: []const u8, value: []const u8) !void {
-        try self.data.put(key, value);
+        const val_copy = try self.allocator.dupe(u8, value);
+        errdefer self.allocator.free(val_copy);
+
+        if (self.data.getPtr(key)) |existing_val| {
+            self.allocator.free(existing_val.*);
+            existing_val.* = val_copy;
+        } else {
+            const key_copy = try self.allocator.dupe(u8, key);
+            errdefer self.allocator.free(key_copy);
+            try self.data.put(key_copy, val_copy);
+        }
         self.is_dirty = true;
     }
 
@@ -302,9 +380,9 @@ pub const Model = struct {
         defer result.deinit();
 
         if (try result.next()) |row| {
-            for (self.schema.columns, 0..) |col, i| {
+            for (self.schema.fields.items, 0..) |col, i| {
                 const val = row.getText(@intCast(i)) catch continue;
-                try self.data.put(col.name, try self.allocator.dupe(u8, val));
+                try self.set(col.name, val);
             }
             self.is_dirty = false;
         }

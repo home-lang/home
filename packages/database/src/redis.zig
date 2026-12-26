@@ -109,6 +109,10 @@ pub const Redis = struct {
 
     pub fn deinit(self: *Redis) void {
         self.stream.close(self.io);
+        var it = self.subscriptions.keyIterator();
+        while (it.next()) |key_ptr| {
+            self.allocator.free(key_ptr.*);
+        }
         self.subscriptions.deinit();
     }
 
@@ -143,7 +147,7 @@ pub const Redis = struct {
 
     /// String operations
     pub fn get(self: *Redis, key: []const u8) !?[]const u8 {
-        const result = try self.command(&.{ "GET", key });
+        var result = try self.command(&.{ "GET", key });
         defer result.deinit(self.allocator);
         switch (result) {
             .bulk_string => |bs| {
@@ -158,7 +162,7 @@ pub const Redis = struct {
     }
 
     pub fn set(self: *Redis, key: []const u8, value: []const u8) !void {
-        const result = try self.command(&.{ "SET", key, value });
+        var result = try self.command(&.{ "SET", key, value });
         defer result.deinit(self.allocator);
 
         switch (result) {
@@ -173,7 +177,7 @@ pub const Redis = struct {
         var seconds_str: [20]u8 = undefined;
         const seconds_slice = try std.fmt.bufPrint(&seconds_str, "{d}", .{seconds});
 
-        const result = try self.command(&.{ "SETEX", key, seconds_slice, value });
+        var result = try self.command(&.{ "SETEX", key, seconds_slice, value });
         defer result.deinit(self.allocator);
 
         switch (result) {
@@ -191,17 +195,20 @@ pub const Redis = struct {
         try args.append(self.allocator, "DEL");
         try args.appendSlice(self.allocator, keys);
 
-        const result = try self.command(args.items);
+        var result = try self.command(args.items);
         defer result.deinit(self.allocator);
 
         switch (result) {
-            .integer => |n| return @intCast(n),
+            .integer => |n| {
+                if (n < 0) return error.UnexpectedResponse;
+                return @intCast(n);
+            },
             else => return error.UnexpectedResponse,
         }
     }
 
     pub fn exists(self: *Redis, key: []const u8) !bool {
-        const result = try self.command(&.{ "EXISTS", key });
+        var result = try self.command(&.{ "EXISTS", key });
         defer result.deinit(self.allocator);
 
         switch (result) {
@@ -214,7 +221,7 @@ pub const Redis = struct {
         var seconds_str: [20]u8 = undefined;
         const seconds_slice = try std.fmt.bufPrint(&seconds_str, "{d}", .{seconds});
 
-        const result = try self.command(&.{ "EXPIRE", key, seconds_slice });
+        var result = try self.command(&.{ "EXPIRE", key, seconds_slice });
         defer result.deinit(self.allocator);
 
         switch (result) {
@@ -232,11 +239,14 @@ pub const Redis = struct {
         try args.append(self.allocator, key);
         try args.appendSlice(self.allocator, values);
 
-        const result = try self.command(args.items);
+        var result = try self.command(args.items);
         defer result.deinit(self.allocator);
 
         switch (result) {
-            .integer => |n| return @intCast(n),
+            .integer => |n| {
+                if (n < 0) return error.UnexpectedResponse;
+                return @intCast(n);
+            },
             else => return error.UnexpectedResponse,
         }
     }
@@ -249,17 +259,20 @@ pub const Redis = struct {
         try args.append(self.allocator, key);
         try args.appendSlice(self.allocator, values);
 
-        const result = try self.command(args.items);
+        var result = try self.command(args.items);
         defer result.deinit(self.allocator);
 
         switch (result) {
-            .integer => |n| return @intCast(n),
+            .integer => |n| {
+                if (n < 0) return error.UnexpectedResponse;
+                return @intCast(n);
+            },
             else => return error.UnexpectedResponse,
         }
     }
 
     pub fn lpop(self: *Redis, key: []const u8) !?[]const u8 {
-        const result = try self.command(&.{ "LPOP", key });
+        var result = try self.command(&.{ "LPOP", key });
         defer result.deinit(self.allocator);
         switch (result) {
             .bulk_string => |bs| {
@@ -279,7 +292,7 @@ pub const Redis = struct {
         const start_slice = try std.fmt.bufPrint(&start_str, "{d}", .{start});
         const stop_slice = try std.fmt.bufPrint(&stop_str, "{d}", .{stop});
 
-        const result = try self.command(&.{ "LRANGE", key, start_slice, stop_slice });
+        var result = try self.command(&.{ "LRANGE", key, start_slice, stop_slice });
         defer result.deinit(self.allocator);
 
         switch (result) {
@@ -313,7 +326,7 @@ pub const Redis = struct {
 
     /// Hash operations
     pub fn hset(self: *Redis, key: []const u8, field: []const u8, value: []const u8) !bool {
-        const result = try self.command(&.{ "HSET", key, field, value });
+        var result = try self.command(&.{ "HSET", key, field, value });
         defer result.deinit(self.allocator);
 
         switch (result) {
@@ -323,7 +336,7 @@ pub const Redis = struct {
     }
 
     pub fn hget(self: *Redis, key: []const u8, field: []const u8) !?[]const u8 {
-        const result = try self.command(&.{ "HGET", key, field });
+        var result = try self.command(&.{ "HGET", key, field });
         defer result.deinit(self.allocator);
         switch (result) {
             .bulk_string => |bs| {
@@ -338,7 +351,7 @@ pub const Redis = struct {
     }
 
     pub fn hgetall(self: *Redis, key: []const u8) !std.StringHashMap([]const u8) {
-        const result = try self.command(&.{ "HGETALL", key });
+        var result = try self.command(&.{ "HGETALL", key });
         defer result.deinit(self.allocator);
 
         var map = std.StringHashMap([]const u8).init(self.allocator);
@@ -393,17 +406,20 @@ pub const Redis = struct {
         try args.append(self.allocator, key);
         try args.appendSlice(self.allocator, members);
 
-        const result = try self.command(args.items);
+        var result = try self.command(args.items);
         defer result.deinit(self.allocator);
 
         switch (result) {
-            .integer => |n| return @intCast(n),
+            .integer => |n| {
+                if (n < 0) return error.UnexpectedResponse;
+                return @intCast(n);
+            },
             else => return error.UnexpectedResponse,
         }
     }
 
     pub fn smembers(self: *Redis, key: []const u8) ![][]const u8 {
-        const result = try self.command(&.{ "SMEMBERS", key });
+        var result = try self.command(&.{ "SMEMBERS", key });
         defer result.deinit(self.allocator);
 
         switch (result) {
@@ -435,7 +451,7 @@ pub const Redis = struct {
 
     /// Transaction operations
     pub fn multi(self: *Redis) !void {
-        const result = try self.command(&.{"MULTI"});
+        var result = try self.command(&.{"MULTI"});
         defer result.deinit(self.allocator);
 
         switch (result) {
@@ -448,7 +464,7 @@ pub const Redis = struct {
     }
 
     pub fn exec(self: *Redis) ![]Value {
-        const result = try self.command(&.{"EXEC"});
+        var result = try self.command(&.{"EXEC"});
         self.in_transaction = false;
 
         switch (result) {
@@ -465,7 +481,7 @@ pub const Redis = struct {
     }
 
     pub fn discard(self: *Redis) !void {
-        const result = try self.command(&.{"DISCARD"});
+        var result = try self.command(&.{"DISCARD"});
         defer result.deinit(self.allocator);
         self.in_transaction = false;
 
@@ -479,25 +495,33 @@ pub const Redis = struct {
 
     /// Pub/Sub operations
     pub fn publish(self: *Redis, channel: []const u8, message: []const u8) !usize {
-        const result = try self.command(&.{ "PUBLISH", channel, message });
+        var result = try self.command(&.{ "PUBLISH", channel, message });
         defer result.deinit(self.allocator);
 
         switch (result) {
-            .integer => |n| return @intCast(n),
+            .integer => |n| {
+                if (n < 0) return error.UnexpectedResponse;
+                return @intCast(n);
+            },
             else => return error.UnexpectedResponse,
         }
     }
 
     pub fn subscribe(self: *Redis, channels: []const []const u8, callback: SubscriptionCallback) !void {
+        if (channels.len == 0) return;
+
         var args: std.ArrayList([]const u8) = .empty;
         defer args.deinit(self.allocator);
 
         try args.append(self.allocator, "SUBSCRIBE");
         try args.appendSlice(self.allocator, channels);
 
-        // Subscribe and free response
-        const sub_resp = try self.command(args.items);
-        defer sub_resp.deinit(self.allocator);
+        // Redis sends one subscription confirmation message per requested channel.
+        try self.sendCommand(args.items);
+        for (0..channels.len) |_| {
+            var sub_resp = try self.receiveResponse();
+            sub_resp.deinit(self.allocator);
+        }
 
         for (channels) |channel| {
             const ch_copy = try self.allocator.dupe(u8, channel);
@@ -726,6 +750,18 @@ pub const ConnectionPool = struct {
     pub fn release(self: *ConnectionPool, conn: *Redis) !void {
         self.mutex.lockUncancelable(self.config.io);
         defer self.mutex.unlock(self.config.io);
+
+        var owned = false;
+        for (self.connections.items) |c| {
+            if (c == conn) {
+                owned = true;
+                break;
+            }
+        }
+        if (!owned) return error.InvalidConnection;
+        for (self.available.items) |c| {
+            if (c == conn) return error.DoubleRelease;
+        }
 
         try self.available.append(self.allocator, conn);
     }

@@ -8,6 +8,10 @@ pub const MySQLError = error{
     QueryFailed,
     AuthenticationFailed,
     ProtocolError,
+    NotImplemented,
+    PoolExhausted,
+    InvalidConnection,
+    DoubleRelease,
 };
 
 pub const Config = struct {
@@ -49,20 +53,21 @@ pub const Connection = struct {
 
     fn handshake(self: *Connection) !void {
         _ = self;
-        // MySQL handshake protocol
+        // MySQL wire handshake protocol is not yet implemented; fail closed
+        // instead of reporting a healthy authenticated connection.
+        return MySQLError.NotImplemented;
     }
 
     pub fn exec(self: *Connection, sql: []const u8) !void {
         _ = self;
         _ = sql;
+        return MySQLError.NotImplemented;
     }
 
     pub fn query(self: *Connection, sql: []const u8) !QueryResult {
+        _ = self;
         _ = sql;
-        return QueryResult{
-            .allocator = self.allocator,
-            .rows = .empty,
-        };
+        return MySQLError.NotImplemented;
     }
 
     pub fn begin(self: *Connection) !void {
@@ -107,6 +112,7 @@ pub const Row = struct {
 pub const Pool = struct {
     allocator: std.mem.Allocator,
     config: Config,
+    all_connections: std.ArrayList(*Connection),
     connections: std.ArrayList(*Connection),
     mutex: std.Io.Mutex,
 
@@ -114,16 +120,18 @@ pub const Pool = struct {
         return .{
             .allocator = allocator,
             .config = config,
+            .all_connections = .empty,
             .connections = .empty,
             .mutex = .init,
         };
     }
 
     pub fn deinit(self: *Pool) void {
-        for (self.connections.items) |conn| {
+        for (self.all_connections.items) |conn| {
             conn.deinit();
             self.allocator.destroy(conn);
         }
+        self.all_connections.deinit(self.allocator);
         self.connections.deinit(self.allocator);
     }
 
@@ -135,15 +143,34 @@ pub const Pool = struct {
             return self.connections.pop().?;
         }
 
+        if (self.all_connections.items.len >= self.config.max_pool_size) {
+            return MySQLError.PoolExhausted;
+        }
+
         const conn = try self.allocator.create(Connection);
         errdefer self.allocator.destroy(conn);
         conn.* = try Connection.connect(self.allocator, self.config);
+        errdefer conn.deinit();
+        try self.all_connections.append(self.allocator, conn);
         return conn;
     }
 
     pub fn release(self: *Pool, conn: *Connection) !void {
         self.mutex.lockUncancelable(self.config.io);
         defer self.mutex.unlock(self.config.io);
+
+        var owned = false;
+        for (self.all_connections.items) |c| {
+            if (c == conn) {
+                owned = true;
+                break;
+            }
+        }
+        if (!owned) return MySQLError.InvalidConnection;
+        for (self.connections.items) |c| {
+            if (c == conn) return MySQLError.DoubleRelease;
+        }
+
         try self.connections.append(self.allocator, conn);
     }
 };

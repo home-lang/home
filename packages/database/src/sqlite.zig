@@ -52,6 +52,7 @@ pub const Connection = struct {
     allocator: std.mem.Allocator,
 
     pub fn open(allocator: std.mem.Allocator, path: []const u8) !Connection {
+        if (std.mem.indexOfScalar(u8, path, 0) != null) return DatabaseError.OpenFailed;
         var db: ?*c.sqlite3 = null;
 
         // Null-terminate the path
@@ -84,6 +85,7 @@ pub const Connection = struct {
     }
 
     pub fn exec(self: *Connection, sql: []const u8) !void {
+        if (std.mem.indexOfScalar(u8, sql, 0) != null) return DatabaseError.ExecuteFailed;
         const sql_z = blk: {
             const buf = try self.allocator.allocSentinel(u8, sql.len, 0);
             @memcpy(buf, sql);
@@ -184,6 +186,7 @@ pub const Statement = struct {
     allocator: std.mem.Allocator,
 
     fn prepare(conn: *Connection, sql: []const u8) !Statement {
+        if (std.mem.indexOfScalar(u8, sql, 0) != null) return DatabaseError.PrepareFailed;
         const sql_z = blk: {
             const buf = try conn.allocator.allocSentinel(u8, sql.len, 0);
             @memcpy(buf, sql);
@@ -232,6 +235,7 @@ pub const Statement = struct {
     }
 
     pub fn bindText(self: *Statement, index: c_int, value: []const u8) !void {
+        if (value.len > std.math.maxInt(c_int)) return DatabaseError.BindFailed;
         // Use SQLITE_TRANSIENT so SQLite copies the string. SQLITE_STATIC
         // would cause UB if the caller's slice is freed before the
         // statement is stepped or finalized.
@@ -262,6 +266,7 @@ pub const Statement = struct {
     }
 
     pub fn bindBlob(self: *Statement, index: c_int, value: []const u8) !void {
+        if (value.len > std.math.maxInt(c_int)) return DatabaseError.BindFailed;
         // Use SQLITE_TRANSIENT so SQLite copies the blob — otherwise
         // callers whose buffer is freed before step()/finalize() would
         // cause SQLite to read freed memory.

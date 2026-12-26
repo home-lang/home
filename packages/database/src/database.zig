@@ -193,13 +193,31 @@ pub const QueryBuilder = struct {
     }
 
     pub fn insert(self: *QueryBuilder, columns: []const []const u8, values: []const []const u8) !*QueryBuilder {
+        if (columns.len != values.len) return error.ColumnValueMismatch;
         self.query_type = .Insert;
-        for (columns) |col| {
-            try self.insert_columns.append(self.allocator, col);
-        }
-        for (values) |val| {
-            const owned = try self.allocator.dupe(u8, val);
+        for (columns, values) |col, val| {
+            var escaped = std.ArrayList(u8).empty;
+            errdefer escaped.deinit(self.allocator);
+            try appendEscapedSqlString(self.allocator, &escaped, val);
+            const owned = try escaped.toOwnedSlice(self.allocator);
             errdefer self.allocator.free(owned);
+            try self.insert_columns.append(self.allocator, col);
+            errdefer _ = self.insert_columns.pop();
+            try self.insert_values.append(self.allocator, owned);
+        }
+        return self;
+    }
+
+    /// Append columns and pre-formatted SQL value expressions (e.g. integers,
+    /// NULL, or already-escaped string literals from typed ORM bindings).
+    pub fn insertSqlExpr(self: *QueryBuilder, columns: []const []const u8, sql_exprs: []const []const u8) !*QueryBuilder {
+        if (columns.len != sql_exprs.len) return error.ColumnValueMismatch;
+        self.query_type = .Insert;
+        for (columns, sql_exprs) |col, expr| {
+            const owned = try self.allocator.dupe(u8, expr);
+            errdefer self.allocator.free(owned);
+            try self.insert_columns.append(self.allocator, col);
+            errdefer _ = self.insert_columns.pop();
             try self.insert_values.append(self.allocator, owned);
         }
         return self;
@@ -208,7 +226,7 @@ pub const QueryBuilder = struct {
     pub fn set(self: *QueryBuilder, column: []const u8, value: []const u8) !*QueryBuilder {
         var buf = std.ArrayList(u8).empty;
         errdefer buf.deinit(self.allocator);
-        try self.quoteIdentifier(&buf, column);
+        try appendQuotedIdentifier(self.allocator, &buf, column);
         try buf.appendSlice(self.allocator, " = ");
         try appendEscapedSqlString(self.allocator, &buf, value);
         const set_str = try buf.toOwnedSlice(self.allocator);
@@ -217,10 +235,35 @@ pub const QueryBuilder = struct {
         return self;
     }
 
+    /// Append a `SET "column" = <sql_expr>` clause using an already-formatted
+    /// SQL literal/expression (e.g. integer, NULL, or escaped string literal).
+    pub fn setSqlExpr(self: *QueryBuilder, column: []const u8, sql_expr: []const u8) !*QueryBuilder {
+        var buf = std.ArrayList(u8).empty;
+        errdefer buf.deinit(self.allocator);
+        try appendQuotedIdentifier(self.allocator, &buf, column);
+        try buf.appendSlice(self.allocator, " = ");
+        try buf.appendSlice(self.allocator, sql_expr);
+        const set_str = try buf.toOwnedSlice(self.allocator);
+        errdefer self.allocator.free(set_str);
+        try self.update_sets.append(self.allocator, set_str);
+        return self;
+    }
+
+    /// Append an ANSI double-quoted identifier (doubling embedded `"`).
+    pub fn appendQuotedIdentifier(allocator: std.mem.Allocator, out: *std.ArrayList(u8), name: []const u8) !void {
+        try out.append(allocator, '"');
+        for (name) |ch| {
+            if (ch == '"') try out.append(allocator, '"');
+            try out.append(allocator, ch);
+        }
+        try out.append(allocator, '"');
+    }
+
     /// Append a SQL-escaped single-quoted string literal (doubling every `'`).
     pub fn appendEscapedSqlString(allocator: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
         try out.append(allocator, '\'');
         for (s) |c| {
+            if (c == 0) return error.InvalidSqlValue;
             if (c == '\'') try out.append(allocator, '\'');
             try out.append(allocator, c);
         }
@@ -425,15 +468,19 @@ pub const ConnectionPool = struct {
             pool.available.deinit(allocator);
         }
 
+        // Pre-reserve both lists so appending connections cannot OOM and
+        // trigger double-free between inner and outer errdefers.
+        try pool.connections.ensureTotalCapacity(allocator, max_connections);
+        try pool.available.ensureTotalCapacity(allocator, max_connections);
+
         // Pre-create connections
         var i: usize = 0;
         while (i < max_connections) : (i += 1) {
             const conn = try allocator.create(Connection);
             errdefer allocator.destroy(conn);
             conn.* = try Connection.open(allocator, db_path);
-            errdefer conn.close();
-            try pool.connections.append(allocator, conn);
-            try pool.available.append(allocator, conn);
+            pool.connections.appendAssumeCapacity(conn);
+            pool.available.appendAssumeCapacity(conn);
         }
 
         return pool;
@@ -466,6 +513,19 @@ pub const ConnectionPool = struct {
     pub fn release(self: *ConnectionPool, conn: *Connection) !void {
         self.mutex.lock();
         defer self.mutex.unlock();
+
+        var owned = false;
+        for (self.connections.items) |c| {
+            if (c == conn) {
+                owned = true;
+                break;
+            }
+        }
+        if (!owned) return error.InvalidConnection;
+
+        for (self.available.items) |c| {
+            if (c == conn) return error.DoubleRelease;
+        }
 
         if (self.in_use > 0) self.in_use -= 1;
         try self.available.append(self.allocator, conn);
