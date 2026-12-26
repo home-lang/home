@@ -2458,6 +2458,8 @@ pub const FnDecl = struct {
     /// Postconditions that must hold on function exit (ensures clauses)
     /// In ensures clauses, |result| binds the return value
     ensures_clauses: []const ContractClause = &.{},
+    /// Generic where-clause bounds (`where T: Display + Clone, U: Eq`)
+    where_clauses: []const WhereBound = &.{},
 
     pub fn init(allocator: std.mem.Allocator, name: []const u8, params: []const Parameter, return_type: ?[]const u8, body: *BlockStmt, is_async: bool, type_params: []const GenericParam, is_test: bool, loc: SourceLocation) !*FnDecl {
         const decl = try allocator.create(FnDecl);
@@ -2562,6 +2564,22 @@ pub const Program = struct {
                 if (decl.ensures_clauses.len > 0) {
                     allocator.free(decl.ensures_clauses);
                 }
+                for (decl.where_clauses) |wc| {
+                    if (wc.trait_bounds.len > 0) allocator.free(wc.trait_bounds);
+                }
+                if (decl.where_clauses.len > 0) {
+                    allocator.free(decl.where_clauses);
+                }
+                for (decl.type_params) |tp| {
+                    if (tp.bounds.len > 0) allocator.free(tp.bounds);
+                }
+                if (decl.type_params.len > 0) {
+                    allocator.free(decl.type_params);
+                }
+                if (decl.variadic_param) |vp| {
+                    var vp_copy = vp;
+                    vp_copy.deinit(allocator);
+                }
                 deinitAttributes(decl.attributes, allocator);
                 deinitBlockStmt(decl.body, allocator);
                 allocator.destroy(decl);
@@ -2572,11 +2590,20 @@ pub const Program = struct {
             },
             .StructDecl => |decl| {
                 if (decl.backing_type) |bt| allocator.free(bt);
-                // Free type_name strings in fields (they are allocated via dupe in parseTypeAnnotation)
+                // Free type_name strings and default values in fields
                 for (decl.fields) |field| {
                     if (field.type_name.len > 0) {
                         allocator.free(field.type_name);
                     }
+                    if (field.default_value) |dv| {
+                        deinitExpr(dv, allocator);
+                    }
+                }
+                for (decl.type_params) |tp| {
+                    if (tp.bounds.len > 0) allocator.free(tp.bounds);
+                }
+                if (decl.type_params.len > 0) {
+                    allocator.free(decl.type_params);
                 }
                 // Free methods (they have their own FnDecl nodes)
                 for (decl.methods) |method| {
@@ -2996,6 +3023,51 @@ pub const Program = struct {
             .ClosureExpr => |closure| {
                 closure.deinit(allocator);
                 allocator.destroy(closure);
+            },
+            .InterpolatedString => |interp| {
+                if (interp.parts.len > 0) allocator.free(interp.parts);
+                if (interp.expressions.len > 0) allocator.free(interp.expressions);
+                allocator.destroy(interp);
+            },
+            .GenericTypeExpr => |gte| {
+                if (gte.type_args.len > 0) allocator.free(gte.type_args);
+                allocator.destroy(gte);
+            },
+            .ArrayComprehension => |ac| {
+                ac.deinit(allocator);
+                allocator.destroy(ac);
+            },
+            .DictComprehension => |dc| {
+                dc.deinit(allocator);
+                allocator.destroy(dc);
+            },
+            .SetComprehension => |sc| {
+                sc.deinit(allocator);
+                allocator.destroy(sc);
+            },
+            .NestedComprehension => |nc| {
+                nc.deinit(allocator);
+                allocator.destroy(nc);
+            },
+            .GeneratorExpr => |ge| {
+                ge.deinit(allocator);
+                allocator.destroy(ge);
+            },
+            .SplatExpr => |se| {
+                se.deinit(allocator);
+                allocator.destroy(se);
+            },
+            .ArrayDestructuring => |ad| {
+                ad.deinit(allocator);
+                allocator.destroy(ad);
+            },
+            .ObjectDestructuring => |od| {
+                od.deinit(allocator);
+                allocator.destroy(od);
+            },
+            .DispatchCall => |dc| {
+                dc.deinit(allocator);
+                allocator.destroy(dc);
             },
             else => {},
         }

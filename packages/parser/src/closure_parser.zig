@@ -45,8 +45,11 @@ pub fn parseClosureExpr(self: *Parser) !*ast.Expr {
 
     // Parse parameters
     var params = std.ArrayList(ast.ClosureParam).empty;
-    defer params.deinit(self.allocator);
-
+    errdefer {
+        for (params.items) |*p| p.deinit(self.allocator);
+        params.deinit(self.allocator);
+    }
+    
     // Handle zero-parameter case: || is tokenized as PipePipe
     if (self.match(&.{.PipePipe})) {
         // Zero-parameter closure - pipes already consumed
@@ -59,9 +62,14 @@ pub fn parseClosureExpr(self: *Parser) !*ast.Expr {
 
             const param_token = try self.expect(.Identifier, "Expected parameter name");
             const param_name = try self.allocator.dupe(u8, param_token.lexeme);
+            errdefer self.allocator.free(param_name);
 
             // Optional type annotation
             var type_annotation: ?*ast.closure_nodes.TypeExpr = null;
+            errdefer if (type_annotation) |ta| {
+                ta.deinit(self.allocator);
+                self.allocator.destroy(ta);
+            };
             if (self.match(&.{.Colon})) {
                 type_annotation = try parseClosureTypeExpr(self);
             }
@@ -80,23 +88,30 @@ pub fn parseClosureExpr(self: *Parser) !*ast.Expr {
     
     // Optional return type (`: ReturnType` or `-> ReturnType`)
     var return_type: ?*ast.closure_nodes.TypeExpr = null;
+    errdefer if (return_type) |rt| {
+        rt.deinit(self.allocator);
+        self.allocator.destroy(rt);
+    };
     if (self.match(&.{ .Colon, .Arrow })) {
         return_type = try parseClosureTypeExpr(self);
     }
     
     // Parse body - either expression or block
-    const body: ast.ClosureBody = if (self.check(.LeftBrace)) blk: {
+    var body: ast.ClosureBody = if (self.check(.LeftBrace)) blk: {
         const block_stmt = try self.blockStatement();
         break :blk .{ .Block = block_stmt };
     } else blk: {
         const expr = try self.expression();
         break :blk .{ .Expression = expr };
     };
+    errdefer body.deinit(self.allocator);
     
     // Capture analysis will be done during type checking
     const captures = try self.allocator.alloc(ast.Capture, 0);
+    errdefer self.allocator.free(captures);
     
     const closure = try self.allocator.create(ast.ClosureExpr);
+    errdefer self.allocator.destroy(closure);
     closure.* = ast.ClosureExpr.init(
         try params.toOwnedSlice(self.allocator),
         return_type,
@@ -115,7 +130,15 @@ pub fn parseClosureExpr(self: *Parser) !*ast.Expr {
 
 /// Parse type expression for closures
 fn parseClosureTypeExpr(self: *Parser) !*ast.closure_nodes.TypeExpr {
+    if (self.recursion_depth >= Parser.MAX_RECURSION_DEPTH) {
+        try self.reportError("Maximum nesting depth exceeded in closure type expression");
+        return error.RecursionLimitExceeded;
+    }
+    self.recursion_depth += 1;
+    defer self.recursion_depth -= 1;
+
     const type_expr = try self.allocator.create(ast.closure_nodes.TypeExpr);
+    errdefer self.allocator.destroy(type_expr);
     
     // Handle reference types
     if (self.match(&.{.Ampersand})) {
@@ -134,10 +157,20 @@ fn parseClosureTypeExpr(self: *Parser) !*ast.closure_nodes.TypeExpr {
         _ = try self.expect(.LeftParen, "Expected '(' after 'fn'");
 
         var param_types = std.ArrayList(*ast.closure_nodes.TypeExpr).empty;
-        defer param_types.deinit(self.allocator);
+        errdefer {
+            for (param_types.items) |pt| {
+                pt.deinit(self.allocator);
+                self.allocator.destroy(pt);
+            }
+            param_types.deinit(self.allocator);
+        }
 
         while (!self.check(.RightParen) and !self.isAtEnd()) {
             const param_type = try parseClosureTypeExpr(self);
+            errdefer {
+                param_type.deinit(self.allocator);
+                self.allocator.destroy(param_type);
+            }
             try param_types.append(self.allocator, param_type);
 
             if (!self.match(&.{.Comma})) break;
@@ -146,6 +179,10 @@ fn parseClosureTypeExpr(self: *Parser) !*ast.closure_nodes.TypeExpr {
         _ = try self.expect(.RightParen, "Expected ')' after function parameters");
 
         var fn_return_type: ?*ast.closure_nodes.TypeExpr = null;
+        errdefer if (fn_return_type) |rt| {
+            rt.deinit(self.allocator);
+            self.allocator.destroy(rt);
+        };
         if (self.match(&.{.Colon})) {
             fn_return_type = try parseClosureTypeExpr(self);
         }
@@ -160,14 +197,25 @@ fn parseClosureTypeExpr(self: *Parser) !*ast.closure_nodes.TypeExpr {
     // Named type
     const name_token = try self.expect(.Identifier, "Expected type name");
     const type_name = try self.allocator.dupe(u8, name_token.lexeme);
+    errdefer self.allocator.free(type_name);
     
     // Check for generic arguments
     if (self.match(&.{.Less})) {
         var args = std.ArrayList(*ast.closure_nodes.TypeExpr).empty;
-        defer args.deinit(self.allocator);
+        errdefer {
+            for (args.items) |a| {
+                a.deinit(self.allocator);
+                self.allocator.destroy(a);
+            }
+            args.deinit(self.allocator);
+        }
 
         while (!self.check(.Greater) and !self.isAtEnd()) {
             const arg = try parseClosureTypeExpr(self);
+            errdefer {
+                arg.deinit(self.allocator);
+                self.allocator.destroy(arg);
+            }
             try args.append(self.allocator, arg);
 
             if (!self.match(&.{.Comma})) break;
@@ -398,10 +446,26 @@ pub const ClosureAnalyzer = struct {
         }
     }
 
-    /// Walk block statements to find variable references
+    /// Walk block statements to find variable references, excluding block-local
+    /// `let` and `for` bindings from outer captures.
     fn walkBlock(self: *ClosureAnalyzer, refs: *std.StringHashMap(void), block: ast.BlockStmt) !void {
+        var locals = std.StringHashMap(void).init(self.allocator);
+        defer locals.deinit();
+
         for (block.statements) |stmt| {
-            try self.walkStatement(refs, &stmt);
+            var stmt_refs = std.StringHashMap(void).init(self.allocator);
+            defer stmt_refs.deinit();
+            try self.walkStatement(&stmt_refs, &stmt);
+
+            var it = stmt_refs.keyIterator();
+            while (it.next()) |name| {
+                if (!locals.contains(name.*)) {
+                    try refs.put(name.*, {});
+                }
+            }
+            if (stmt == .LetDecl) {
+                try locals.put(stmt.LetDecl.name, {});
+            }
         }
     }
 
@@ -432,7 +496,17 @@ pub const ClosureAnalyzer = struct {
             },
             .ForStmt => |for_stmt| {
                 try self.walkExpression(refs, for_stmt.iterable);
-                try self.walkBlock(refs, for_stmt.body);
+                var body_refs = std.StringHashMap(void).init(self.allocator);
+                defer body_refs.deinit();
+                try self.walkBlock(&body_refs, for_stmt.body);
+                var it = body_refs.keyIterator();
+                while (it.next()) |name| {
+                    if (std.mem.eql(u8, name.*, for_stmt.iterator)) continue;
+                    if (for_stmt.index) |idx| {
+                        if (std.mem.eql(u8, name.*, idx)) continue;
+                    }
+                    try refs.put(name.*, {});
+                }
             },
             .LetDecl => |let_decl| {
                 if (let_decl.initializer) |initializer| {

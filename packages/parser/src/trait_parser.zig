@@ -16,7 +16,14 @@ pub fn parseTraitDeclaration(self: *Parser) !ast.Stmt {
     
     // Parse optional generic parameters
     var generic_params = std.ArrayList(ast.GenericParam).empty;
-    defer generic_params.deinit(self.allocator);
+    errdefer {
+        for (generic_params.items) |gp| {
+            self.allocator.free(gp.name);
+            for (gp.bounds) |b| self.allocator.free(b);
+            self.allocator.free(gp.bounds);
+        }
+        generic_params.deinit(self.allocator);
+    }
     
     if (self.match(&.{.Less})) {
         while (!self.check(.Greater) and !self.isAtEnd()) {
@@ -26,21 +33,30 @@ pub fn parseTraitDeclaration(self: *Parser) !ast.Stmt {
 
             // Parse optional trait bounds (T: Clone + Debug)
             var bounds = std.ArrayList([]const u8).empty;
-            defer bounds.deinit(self.allocator);
+            errdefer {
+                for (bounds.items) |b| self.allocator.free(b);
+                bounds.deinit(self.allocator);
+            }
 
             if (self.match(&.{.Colon})) {
                 while (true) {
                     const bound_token = try self.expect(.Identifier, "Expected trait bound");
                     const bound = try self.allocator.dupe(u8, bound_token.lexeme);
+                    errdefer self.allocator.free(bound);
                     try bounds.append(self.allocator, bound);
 
                     if (!self.match(&.{.Plus})) break;
                 }
             }
 
+            const owned_bounds = try bounds.toOwnedSlice(self.allocator);
+            errdefer {
+                for (owned_bounds) |b| self.allocator.free(b);
+                self.allocator.free(owned_bounds);
+            }
             try generic_params.append(self.allocator, .{
                 .name = param_name,
-                .bounds = try bounds.toOwnedSlice(self.allocator),
+                .bounds = owned_bounds,
                 .default_type = null,
             });
 
@@ -52,12 +68,16 @@ pub fn parseTraitDeclaration(self: *Parser) !ast.Stmt {
     
     // Parse optional super traits (: Trait1 + Trait2)
     var super_traits = std.ArrayList([]const u8).empty;
-    defer super_traits.deinit(self.allocator);
+    errdefer {
+        for (super_traits.items) |st| self.allocator.free(st);
+        super_traits.deinit(self.allocator);
+    }
     
     if (self.match(&.{.Colon})) {
         while (true) {
             const trait_token_super = try self.expect(.Identifier, "Expected super trait name");
             const super_trait = try self.allocator.dupe(u8, trait_token_super.lexeme);
+            errdefer self.allocator.free(super_trait);
             try super_traits.append(self.allocator, super_trait);
             
             if (!self.match(&.{.Plus})) break;
@@ -74,10 +94,17 @@ pub fn parseTraitDeclaration(self: *Parser) !ast.Stmt {
     _ = try self.expect(.LeftBrace, "Expected '{' after trait declaration");
     
     var methods = std.ArrayList(ast.TraitMethod).empty;
-    defer methods.deinit(self.allocator);
+    errdefer methods.deinit(self.allocator);
     
     var associated_types = std.ArrayList(ast.AssociatedType).empty;
-    defer associated_types.deinit(self.allocator);
+    errdefer {
+        for (associated_types.items) |at| {
+            self.allocator.free(at.name);
+            for (at.bounds) |b| self.allocator.free(b);
+            self.allocator.free(at.bounds);
+        }
+        associated_types.deinit(self.allocator);
+    }
     
     while (!self.check(.RightBrace) and !self.isAtEnd()) {
         // Associated type: type Name: Bounds = DefaultType;
@@ -87,12 +114,16 @@ pub fn parseTraitDeclaration(self: *Parser) !ast.Stmt {
             errdefer self.allocator.free(type_name);
 
             var type_bounds = std.ArrayList([]const u8).empty;
-            defer type_bounds.deinit(self.allocator);
+            errdefer {
+                for (type_bounds.items) |b| self.allocator.free(b);
+                type_bounds.deinit(self.allocator);
+            }
             
             if (self.match(&.{.Colon})) {
                 while (true) {
                     const bound_token = try self.expect(.Identifier, "Expected trait bound");
                     const bound = try self.allocator.dupe(u8, bound_token.lexeme);
+                    errdefer self.allocator.free(bound);
                     try type_bounds.append(self.allocator, bound);
                     
                     if (!self.match(&.{.Plus})) break;
@@ -106,9 +137,14 @@ pub fn parseTraitDeclaration(self: *Parser) !ast.Stmt {
             
             _ = try self.expect(.Semicolon, "Expected ';' after associated type");
             
+            const owned_type_bounds = try type_bounds.toOwnedSlice(self.allocator);
+            errdefer {
+                for (owned_type_bounds) |b| self.allocator.free(b);
+                self.allocator.free(owned_type_bounds);
+            }
             try associated_types.append(self.allocator, .{
                 .name = type_name,
-                .bounds = try type_bounds.toOwnedSlice(self.allocator),
+                .bounds = owned_type_bounds,
                 .default_type = default_type,
             });
             continue;

@@ -138,15 +138,8 @@ pub const Lexer = struct {
         return Token.init(token_type, lexeme, self.line, self.start_column);
     }
 
-    /// Skip whitespace and comments.
-    ///
-    /// Advances the lexer position past all whitespace characters, single-line
-    /// comments (//), and multi-line comments (/* */). Updates line and column
-    /// counters appropriately. Nested comments are not supported.
-    ///
-    /// This is called before scanning each token to ensure tokens don't
-    /// include leading whitespace or comments.
-    fn skipWhitespace(self: *Lexer) void {
+    /// Skip whitespace and comments. Returns `true` if an unterminated `/*` block comment was encountered.
+    fn skipWhitespace(self: *Lexer) bool {
         while (!self.isAtEnd()) {
             const c = self.peek();
             switch (c) {
@@ -163,7 +156,7 @@ pub const Lexer = struct {
                         // Check for doc comment (///)
                         if (self.current + 2 < self.source.len and self.source[self.current + 2] == '/') {
                             // This is a doc comment - don't skip it, return to scanToken
-                            return;
+                            return false;
                         }
                         // Skip single-line comment //
                         while (self.peek() != '\n' and !self.isAtEnd()) {
@@ -171,13 +164,17 @@ pub const Lexer = struct {
                         }
                     } else if (self.peekNext() == '*') {
                         // Skip multi-line comment /* */
+                        self.start = self.current;
+                        self.start_column = self.column;
                         _ = self.advance(); // consume /
                         _ = self.advance(); // consume *
 
+                        var closed = false;
                         while (!self.isAtEnd()) {
                             if (self.peek() == '*' and self.peekNext() == '/') {
                                 _ = self.advance(); // consume *
                                 _ = self.advance(); // consume /
+                                closed = true;
                                 break;
                             }
                             if (self.peek() == '\n') {
@@ -186,13 +183,15 @@ pub const Lexer = struct {
                             }
                             _ = self.advance();
                         }
+                        if (!closed) return true;
                     } else {
-                        return;
+                        return false;
                     }
                 },
-                else => return,
+                else => return false,
             }
         }
+        return false;
     }
 
     /// Lex a string literal with escape sequence support and interpolation.
@@ -401,7 +400,7 @@ pub const Lexer = struct {
                 if (self.isAtEnd()) return self.makeToken(.Invalid);
                 const escape_char = self.peek();
                 switch (escape_char) {
-                    'n', 't', 'r', 'b', '"', '\\', '\'', '0', '{' => {
+                    'n', 't', 'r', 'b', '"', '\\', '\'', '0', '{', '$' => {
                         _ = self.advance();
                     },
                     'x' => {
@@ -410,6 +409,26 @@ pub const Lexer = struct {
                         _ = self.advance();
                         if (!std.ascii.isHex(self.peek())) return self.makeToken(.Invalid);
                         _ = self.advance();
+                    },
+                    'u' => {
+                        _ = self.advance();
+                        if (self.peek() == '{') {
+                            _ = self.advance();
+                            var hex_count: usize = 0;
+                            while (std.ascii.isHex(self.peek()) and hex_count < 6) : (hex_count += 1) {
+                                _ = self.advance();
+                            }
+                            if (hex_count == 0 or self.peek() != '}') return self.makeToken(.Invalid);
+                            _ = self.advance();
+                        } else if (std.ascii.isHex(self.peek())) {
+                            var hex_count: usize = 0;
+                            while (std.ascii.isHex(self.peek()) and hex_count < 4) : (hex_count += 1) {
+                                _ = self.advance();
+                            }
+                            if (hex_count != 4) return self.makeToken(.Invalid);
+                        } else {
+                            return self.makeToken(.Invalid);
+                        }
                     },
                     else => return self.makeToken(.Invalid),
                 }
@@ -752,8 +771,8 @@ pub const Lexer = struct {
                     temp_pos += 1;
                 }
 
-                if (found_hashes == hash_count) {
-                    // Found closing delimiter
+                if (found_hashes >= hash_count) {
+                    // Found closing delimiter (extra trailing '#' belongs to following token)
                     _ = self.advance(); // consume closing "
                     for (0..hash_count) |_| {
                         _ = self.advance(); // consume #'s
@@ -773,34 +792,13 @@ pub const Lexer = struct {
         return self.makeToken(.Invalid);
     }
 
-    /// Check for and consume type suffix (i8, i16, i32, i64, i128, u8, u16, u32, u64, u128, f32, f64)
+    /// Check for and consume valid type suffix (i8, i16, i32, i64, i128, u8, u16, u32, u64, u128, f32, f64)
     fn parseTypeSuffix(self: *Lexer) void {
-        // Check for type suffix starting with 'i', 'u', or 'f'
-        const first = self.peek();
-        if (first != 'i' and first != 'u' and first != 'f') return;
-
-        // Look ahead to see if this looks like a type suffix (letter + digit)
-        if (self.current + 1 >= self.source.len) return;
-        const second = self.source[self.current + 1];
-        if (!std.ascii.isDigit(second)) return;
-
-        const saved_pos = self.current;
-        const saved_col = self.column;
+        if (!self.isTypeSuffixAt(self.current)) return;
 
         _ = self.advance(); // consume 'i', 'u', or 'f'
-
-        // Parse the size: 8, 16, 32, 64, 128
-        var has_digits = false;
         while (std.ascii.isDigit(self.peek())) {
-            has_digits = true;
             _ = self.advance();
-        }
-
-        // If we didn't find valid digits, or the next char is alphanumeric (part of identifier),
-        // this isn't a type suffix - restore position
-        if (!has_digits or std.ascii.isAlphanumeric(self.peek()) or self.peek() == '_') {
-            self.current = saved_pos;
-            self.column = saved_col;
         }
     }
 
@@ -952,12 +950,9 @@ pub const Lexer = struct {
 
             if (!std.ascii.isHex(c)) break;
 
-            // `i`, `u`, and `f` are valid hex digits but can also start
-            // a type suffix (`0xFFu32`, `0x3f_i64`, ...). Only stop
-            // consuming hex when the character AND the following bytes
-            // form a KNOWN type suffix — otherwise `0xfe` truncates to
-            // `0x` and the file fails to parse.
-            if ((c == 'i' or c == 'u' or c == 'f') and self.isTypeSuffixAt(self.current)) {
+            // Only stop consuming hex digits on integer suffixes (`i`/`u`);
+            // `f` is a valid hex digit (`0xf32`, `0xf64`) and hex literals never take float suffixes.
+            if ((c == 'i' or c == 'u') and self.isTypeSuffixAt(self.current)) {
                 break;
             }
 
@@ -1071,7 +1066,9 @@ pub const Lexer = struct {
     ///
     /// Returns: The next Token in the source, or EOF if at end
     pub fn scanToken(self: *Lexer) Token {
-        self.skipWhitespace();
+        if (self.skipWhitespace()) {
+            return self.makeToken(.Invalid);
+        }
 
         self.start = self.current;
         self.start_column = self.column;

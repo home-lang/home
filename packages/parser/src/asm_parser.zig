@@ -163,19 +163,19 @@ pub const Operand = struct {
         };
     }
 
-    pub fn formatInput(self: Operand) ![]const u8 {
+    pub fn formatInput(self: Operand, allocator: Basics.Allocator) ![]const u8 {
         // Format: [name] "constraint" (value)
         return Basics.fmt.allocPrint(
-            Basics.heap.page_allocator,
+            allocator,
             "[{s}] \"{s}\" ({s})",
             .{ self.name, self.constraint.format(), self.name },
         );
     }
 
-    pub fn formatOutput(self: Operand) ![]const u8 {
+    pub fn formatOutput(self: Operand, allocator: Basics.Allocator) ![]const u8 {
         // Format: [name] "=constraint" (-> type)
         return Basics.fmt.allocPrint(
-            Basics.heap.page_allocator,
+            allocator,
             "[{s}] \"={s}\" (-> {s})",
             .{ self.name, self.constraint.format(), self.value_type },
         );
@@ -240,6 +240,7 @@ pub const InlineAsmBuilder = struct {
 
     pub fn build(self: *InlineAsmBuilder) ![]const u8 {
         var result = Basics.ArrayList(u8).init(self.allocator);
+        errdefer result.deinit();
         const writer = result.writer();
 
         // Start assembly block
@@ -258,7 +259,9 @@ pub const InlineAsmBuilder = struct {
             try writer.writeAll("    : ");
             for (self.outputs.items, 0..) |output, i| {
                 if (i > 0) try writer.writeAll(", ");
-                try writer.writeAll(try output.formatOutput());
+                const formatted = try output.formatOutput(self.allocator);
+                defer self.allocator.free(formatted);
+                try writer.writeAll(formatted);
             }
             try writer.writeAll(",\n");
         } else {
@@ -270,7 +273,9 @@ pub const InlineAsmBuilder = struct {
             try writer.writeAll("    : ");
             for (self.inputs.items, 0..) |input, i| {
                 if (i > 0) try writer.writeAll(", ");
-                try writer.writeAll(try input.formatInput());
+                const formatted = try input.formatInput(self.allocator);
+                defer self.allocator.free(formatted);
+                try writer.writeAll(formatted);
             }
             try writer.writeAll(",\n");
         } else {
@@ -300,7 +305,7 @@ pub const Templates = struct {
         defer builder.deinit();
 
         try builder.setInstruction("cpuid");
-        try builder.addInput("leaf", Constraint.specific(.Input, "{eax}"), "u32");
+        try builder.addInput(leaf, Constraint.specific(.Input, "{eax}"), "u32");
         try builder.addOutput("eax", Constraint.specific(.Output, "{eax}"), "u32");
         try builder.addOutput("ebx", Constraint.specific(.Output, "{ebx}"), "u32");
         try builder.addOutput("ecx", Constraint.specific(.Output, "{ecx}"), "u32");

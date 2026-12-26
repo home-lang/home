@@ -93,7 +93,7 @@ pub const Span = struct {
     }
 
     pub fn len(self: Span) u32 {
-        return self.end - self.start;
+        return self.end -| self.start;
     }
 };
 
@@ -942,9 +942,9 @@ pub const ReadonlyTypePayload = struct {
 /// are exactly `exprs_len + 1` of them.
 pub const TemplateLiteralPayload = struct {
     texts_start: u32,
-    texts_len: u16,
+    texts_len: u32,
     exprs_start: u32,
-    exprs_len: u16,
+    exprs_len: u32,
 };
 
 /// `\`hello-${T}-${U}\`` — template-literal type.
@@ -956,11 +956,11 @@ pub const TemplateLiteralTypePayload = struct {
     /// HIR node holding the constant chunk's source text. Length
     /// always equals `type_parts_len + 1`.
     text_parts_start: u32,
-    text_parts_len: u16,
+    text_parts_len: u32,
     /// Slice into `child_pool` — each is a type-position HIR node
     /// (e.g. `type_ref`).
     type_parts_start: u32,
-    type_parts_len: u16,
+    type_parts_len: u32,
 };
 
 /// `arg is T` or `asserts arg is T` in return-type position. The
@@ -984,6 +984,7 @@ pub const TypePredicatePayload = struct {
 pub const AsExpressionPayload = struct {
     expr: NodeId,
     type_node: NodeId,
+    is_delegated: bool = false,
 };
 
 /// `[k: K]: V` index signature inside an interface or object type.
@@ -1575,6 +1576,7 @@ pub const Hir = struct {
     }
 
     pub fn setParent(self: *Hir, id: NodeId, parent: NodeId) void {
+        if (id == none_node_id or id >= self.parents.items.len) return;
         self.parents.items[id] = parent;
     }
 
@@ -2115,10 +2117,10 @@ pub const Builder = struct {
         flags: ParamFlags,
         decorators: []const NodeId,
     ) !NodeId {
-        const dec_start: u32 = @intCast(self.hir.child_pool.items.len);
+        const dec_start = std.math.cast(u32, self.hir.child_pool.items.len) orelse return error.OutOfMemory;
+        const dec_len = std.math.cast(u16, decorators.len) orelse return error.OutOfMemory;
+        const payload_idx = std.math.cast(u32, self.hir.parameter_payloads.items.len) orelse return error.OutOfMemory;
         try self.hir.child_pool.appendSlice(self.hir.gpa, decorators);
-        const dec_len: u16 = @intCast(decorators.len);
-        const payload_idx: u32 = @intCast(self.hir.parameter_payloads.items.len);
         try self.hir.parameter_payloads.append(self.hir.gpa, .{
             .name = name,
             .type_annotation = type_annotation,
@@ -2853,10 +2855,10 @@ pub const Builder = struct {
         std.debug.assert(text_parts.len == type_parts.len + 1);
         const tp_start: u32 = @intCast(self.hir.child_pool.items.len);
         try self.hir.child_pool.appendSlice(self.hir.gpa, text_parts);
-        const tp_len: u16 = @intCast(text_parts.len);
+        const tp_len: u32 = @intCast(text_parts.len);
         const tt_start: u32 = @intCast(self.hir.child_pool.items.len);
         try self.hir.child_pool.appendSlice(self.hir.gpa, type_parts);
-        const tt_len: u16 = @intCast(type_parts.len);
+        const tt_len: u32 = @intCast(type_parts.len);
         const payload_idx: u32 = @intCast(self.hir.template_literal_type_payloads.items.len);
         try self.hir.template_literal_type_payloads.append(self.hir.gpa, .{
             .text_parts_start = tp_start,
@@ -2882,10 +2884,10 @@ pub const Builder = struct {
         std.debug.assert(texts.len == exprs.len + 1);
         const tx_start: u32 = @intCast(self.hir.child_pool.items.len);
         try self.hir.child_pool.appendSlice(self.hir.gpa, texts);
-        const tx_len: u16 = @intCast(texts.len);
+        const tx_len: u32 = @intCast(texts.len);
         const ex_start: u32 = @intCast(self.hir.child_pool.items.len);
         try self.hir.child_pool.appendSlice(self.hir.gpa, exprs);
-        const ex_len: u16 = @intCast(exprs.len);
+        const ex_len: u32 = @intCast(exprs.len);
         const payload_idx: u32 = @intCast(self.hir.template_literal_payloads.items.len);
         try self.hir.template_literal_payloads.append(self.hir.gpa, .{
             .texts_start = tx_start,
@@ -2977,9 +2979,10 @@ pub const Builder = struct {
         const payload_idx: u32 = @intCast(self.hir.as_expression_payloads.items.len);
         try self.hir.as_expression_payloads.append(self.hir.gpa, .{
             .expr = expr,
-            // We encode is_delegated as a non-zero sentinel in
-            // type_node — yield's `type_node` slot is otherwise unused.
+            // Preserve `type_node` sentinel for legacy callers while exposing
+            // an explicit `is_delegated` flag so new walkers don't treat `1` as a NodeId.
             .type_node = if (is_delegated) 1 else none_node_id,
+            .is_delegated = is_delegated,
         });
         const id = try self.newNode(.yield_expr, span, payload_idx);
         if (expr != none_node_id) self.hir.setParent(expr, id);

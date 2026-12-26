@@ -214,7 +214,17 @@ pub const Parser = struct {
     /// Check if we've reached the end of the token stream.
     ///
     /// Returns: true if current token is EOF, false otherwise
+    fn syntheticEofToken() Token {
+        return .{
+            .type = .Eof,
+            .lexeme = "",
+            .line = 0,
+            .column = 0,
+        };
+    }
+
     pub fn isAtEnd(self: *Parser) bool {
+        if (self.tokens.len == 0 or self.current >= self.tokens.len) return true;
         return self.peek().type == .Eof;
     }
 
@@ -581,8 +591,10 @@ pub const Parser = struct {
 
     /// Get current token without advancing the parser.
     ///
-    /// Returns: The token at the current position
+    /// Returns: The token at the current position, or synthetic EOF if out of bounds
     pub fn peek(self: *Parser) Token {
+        if (self.tokens.len == 0) return syntheticEofToken();
+        if (self.current >= self.tokens.len) return self.tokens[self.tokens.len - 1];
         return self.tokens[self.current];
     }
 
@@ -592,6 +604,7 @@ pub const Parser = struct {
     ///
     /// Returns: The token after the current position, or EOF if at end
     fn peekNext(self: *Parser) Token {
+        if (self.tokens.len == 0) return syntheticEofToken();
         if (self.current + 1 >= self.tokens.len) {
             return self.tokens[self.tokens.len - 1]; // Return EOF token
         }
@@ -639,7 +652,9 @@ pub const Parser = struct {
     ///
     /// Returns: The token just before the current position
     pub fn previous(self: *Parser) Token {
+        if (self.tokens.len == 0) return syntheticEofToken();
         if (self.current == 0) return self.tokens[0];
+        if (self.current > self.tokens.len) return self.tokens[self.tokens.len - 1];
         return self.tokens[self.current - 1];
     }
 
@@ -1664,13 +1679,41 @@ pub const Parser = struct {
             }
         }
 
-        // Parse optional where clause (skip it for now - just consume tokens until '{' or newline for extern)
+        // Parse optional where clause into structured AST bounds:
+        //   where T: TraitA + TraitB, U: TraitC
+        var where_clauses = std.ArrayList(ast.WhereBound).empty;
+        errdefer {
+            for (where_clauses.items) |wc| {
+                if (wc.trait_bounds.len > 0) self.allocator.free(wc.trait_bounds);
+            }
+            where_clauses.deinit(self.allocator);
+        }
         if (self.match(&.{.Where})) {
-            // Consume where clause: TYPE: TRAIT (+ TRAIT)* (, TYPE: TRAIT (+ TRAIT)*)*
             while (!self.check(.LeftBrace) and !self.isAtEnd()) {
-                // For extern functions, also break on newline since there's no body
                 if (is_extern and (self.peek().type == .Eof or self.previous().line != self.peek().line)) break;
-                _ = self.advance();
+                if (self.check(.Identifier)) {
+                    const tp_tok = self.advance();
+                    var bounds = std.ArrayList([]const u8).empty;
+                    errdefer bounds.deinit(self.allocator);
+                    if (self.match(&.{.Colon})) {
+                        while (!self.check(.LeftBrace) and !self.check(.Comma) and !self.isAtEnd()) {
+                            if (is_extern and self.previous().line != self.peek().line) break;
+                            if (self.check(.Identifier)) {
+                                try bounds.append(self.allocator, self.advance().lexeme);
+                                _ = self.match(&.{.Plus});
+                            } else {
+                                _ = self.advance();
+                            }
+                        }
+                    }
+                    try where_clauses.append(self.allocator, .{
+                        .type_param = tp_tok.lexeme,
+                        .trait_bounds = try bounds.toOwnedSlice(self.allocator),
+                    });
+                    _ = self.match(&.{.Comma});
+                } else {
+                    _ = self.advance();
+                }
             }
         }
 
@@ -1706,9 +1749,10 @@ pub const Parser = struct {
             ast.SourceLocation.fromToken(name_token),
         );
 
-        // Set contract clauses
+        // Set contract clauses and where bounds
         fn_decl.requires_clauses = try requires_clauses.toOwnedSlice(self.allocator);
         fn_decl.ensures_clauses = try ensures_clauses.toOwnedSlice(self.allocator);
+        fn_decl.where_clauses = try where_clauses.toOwnedSlice(self.allocator);
         fn_decl.is_forward_decl = is_forward_decl;
         fn_decl.is_extern = is_extern;
 
@@ -5273,6 +5317,13 @@ pub const Parser = struct {
 
     /// Parse a pattern for match statements
     fn parsePattern(self: *Parser) !*ast.Pattern {
+        if (self.recursion_depth >= MAX_RECURSION_DEPTH) {
+            try self.reportError("Maximum nesting depth exceeded in pattern");
+            return error.RecursionLimitExceeded;
+        }
+        self.recursion_depth += 1;
+        defer self.recursion_depth -= 1;
+
         const pattern = try self.allocator.create(ast.Pattern);
         errdefer self.allocator.destroy(pattern);
 

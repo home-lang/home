@@ -168,15 +168,17 @@ pub const SymbolTable = struct {
         module_path: []const u8,
         symbol_name: []const u8,
     ) !void {
-        // Verify the symbol exists in the module
-        const module = self.modules.get(module_path) orelse return error.ModuleNotFound;
-        const symbol = module.symbols.get(symbol_name) orelse return error.SymbolNotFound;
+        // Verify the symbol exists in the module and store the map-owned key
+        // rather than the caller's borrowed `module_path` slice.
+        const mod_entry = self.modules.getEntry(module_path) orelse return error.ModuleNotFound;
+        const owned_module_path = mod_entry.key_ptr.*;
+        const symbol = mod_entry.value_ptr.symbols.get(symbol_name) orelse return error.SymbolNotFound;
 
         // Register the selective import (only if not already registered)
         if (!self.selective_imports.contains(symbol_name)) {
             try self.selective_imports.put(symbol_name, .{
-                .module_path = module_path,
-                .original_name = symbol_name,
+                .module_path = owned_module_path,
+                .original_name = symbol.name,
             });
         }
 
@@ -254,39 +256,59 @@ pub const SymbolTable = struct {
         const file = cwd.openFile(io_val, file_path, .{}) catch return;
         defer file.close(io_val);
 
-        // Get file size
+        // Get file size and cap to prevent OOM on huge files
+        const MAX_SCAN_FILE_SIZE: usize = 16 * 1024 * 1024;
         const stat = file.stat() catch return;
-        const file_size = stat.size;
+        if (stat.size == 0 or stat.size > MAX_SCAN_FILE_SIZE) return;
+        const file_size: usize = @intCast(stat.size);
 
         // Allocate buffer and read
-        const source = self.allocator.alloc(u8, file_size) catch return;
-        defer self.allocator.free(source);
+        const raw_buf = self.allocator.alloc(u8, file_size) catch return;
+        defer self.allocator.free(raw_buf);
 
         var total_read: usize = 0;
         while (total_read < file_size) {
-            const bytes_read = file.read(source[total_read..]) catch return;
+            const bytes_read = file.read(raw_buf[total_read..]) catch return;
             if (bytes_read == 0) break;
             total_read += bytes_read;
         }
+        // Only scan the bytes actually read (never uninitialized trailing bytes).
+        const source = raw_buf[0..total_read];
 
-        // Simple scanner: look for struct, enum, fn, const at top level
+        // Simple scanner: look for struct, enum, fn, const at word boundaries outside strings/comments
         var i: usize = 0;
         while (i < source.len) {
-            // Skip whitespace and comments
+            // Skip whitespace
             while (i < source.len and (source[i] == ' ' or source[i] == '\n' or source[i] == '\r' or source[i] == '\t')) {
                 i += 1;
             }
+            if (i >= source.len) break;
 
             // Skip line comments
             if (i + 1 < source.len and source[i] == '/' and source[i + 1] == '/') {
-                while (i < source.len and source[i] != '\n') {
-                    i += 1;
+                while (i < source.len and source[i] != '\n') : (i += 1) {}
+                continue;
+            }
+            // Skip block comments
+            if (i + 1 < source.len and source[i] == '/' and source[i + 1] == '*') {
+                i += 2;
+                while (i + 1 < source.len and !(source[i] == '*' and source[i + 1] == '/')) : (i += 1) {}
+                if (i + 1 < source.len) i += 2;
+                continue;
+            }
+            // Skip string / char literals so keywords inside strings aren't scraped as symbols
+            if (source[i] == '"' or source[i] == '\'') {
+                const quote = source[i];
+                i += 1;
+                while (i < source.len and source[i] != quote) : (i += 1) {
+                    if (source[i] == '\\' and i + 1 < source.len) i += 1;
                 }
+                if (i < source.len) i += 1;
                 continue;
             }
 
-            // Check for declarations
-            if (i + 6 < source.len and std.mem.eql(u8, source[i .. i + 6], "struct")) {
+            const prev_is_ident = i > 0 and (std.ascii.isAlphanumeric(source[i - 1]) or source[i - 1] == '_');
+            if (!prev_is_ident and i + 6 < source.len and std.mem.eql(u8, source[i .. i + 6], "struct") and (source[i + 6] == ' ' or source[i + 6] == '\t')) {
                 i += 6;
                 // Skip whitespace
                 while (i < source.len and (source[i] == ' ' or source[i] == '\t')) {
@@ -305,7 +327,7 @@ pub const SymbolTable = struct {
                     };
                     self.addSymbol(module_path, owned, .Type, null, true) catch {};
                 }
-            } else if (i + 4 < source.len and std.mem.eql(u8, source[i .. i + 4], "enum")) {
+            } else if (!prev_is_ident and i + 4 < source.len and std.mem.eql(u8, source[i .. i + 4], "enum") and (source[i + 4] == ' ' or source[i + 4] == '\t')) {
                 i += 4;
                 while (i < source.len and (source[i] == ' ' or source[i] == '\t')) {
                     i += 1;
@@ -322,7 +344,7 @@ pub const SymbolTable = struct {
                     };
                     self.addSymbol(module_path, owned, .Type, null, true) catch {};
                 }
-            } else if (i + 2 < source.len and std.mem.eql(u8, source[i .. i + 2], "fn")) {
+            } else if (!prev_is_ident and i + 2 < source.len and std.mem.eql(u8, source[i .. i + 2], "fn") and (source[i + 2] == ' ' or source[i + 2] == '\t')) {
                 i += 2;
                 while (i < source.len and (source[i] == ' ' or source[i] == '\t')) {
                     i += 1;
@@ -339,7 +361,7 @@ pub const SymbolTable = struct {
                     };
                     self.addSymbol(module_path, owned, .Function, null, true) catch {};
                 }
-            } else if (i + 5 < source.len and std.mem.eql(u8, source[i .. i + 5], "const")) {
+            } else if (!prev_is_ident and i + 5 < source.len and std.mem.eql(u8, source[i .. i + 5], "const") and (source[i + 5] == ' ' or source[i + 5] == '\t')) {
                 i += 5;
                 while (i < source.len and (source[i] == ' ' or source[i] == '\t')) {
                     i += 1;

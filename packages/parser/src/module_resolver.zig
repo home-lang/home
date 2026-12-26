@@ -102,9 +102,10 @@ pub const ModuleResolver = struct {
             }
         }
 
-        // Use the file's directory as root
+        // Use the file's directory as root — allocate BEFORE freeing old root so OOM cannot double-free.
+        const new_root = try dir_path.toOwnedSlice(self.allocator);
         if (self.source_root) |old| self.allocator.free(old);
-        self.source_root = try dir_path.toOwnedSlice(self.allocator);
+        self.source_root = new_root;
     }
 
     /// Set the source root directly (without extracting from a file path)
@@ -323,6 +324,7 @@ pub const ModuleResolver = struct {
 
     /// Resolve local/relative module
     fn resolveLocal(self: *ModuleResolver, path_segments: []const []const u8) !?ResolvedModule {
+        if (path_segments.len == 0) return null;
         // Build relative path
         var path_buf = std.ArrayList(u8).empty;
         defer path_buf.deinit(self.allocator);
