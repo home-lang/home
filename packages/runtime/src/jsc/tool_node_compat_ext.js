@@ -18299,7 +18299,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this._dcErrorPublished = true;
         publishH2Dc(`${this._dcPrefix()}.error`, { stream: this, error });
       }
-      setEncoding(enc) { this._encoding = enc; return this; }
+      setEncoding(enc) {
+        this._encoding = enc;
+        const SD = (builtins.string_decoder && builtins.string_decoder.StringDecoder) || globalThis.__home_string_decoder;
+        this._decoder = (enc && typeof SD === 'function') ? new SD(enc) : null;
+        return this;
+      }
       get writableEnded() { return Boolean(this._endRequested); }
       get readableEnded() { return Boolean(this._remoteEnded); }
       get pending() { return this.id === undefined; }
@@ -18403,16 +18408,170 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (this.headersSent) throw nodeErr('ERR_HTTP2_HEADERS_SENT', 'Response has already been initiated.');
         const merged = Object.assign({ ':status': 200 }, headers);
         const validated = validateH2Headers(merged, true);
+        const statusCode = Number(validated[':status']);
+        const reqMethod = this._requestHeaders && this._requestHeaders[':method'];
+        const noBody = reqMethod === 'HEAD' || statusCode === 204 || statusCode === 205 || statusCode === 304;
         this.headersSent = true;
         this.sentHeaders = validated;
-        const endStream = Boolean(opts.endStream);
+        const endStream = Boolean(opts.endStream) || noBody;
         const flags = FLAG_END_HEADERS | (endStream ? FLAG_END_STREAM : 0);
         publishH2Dc('http2.server.stream.finish', { stream: this, headers: Object.assign(Object.create(null), validated), flags });
         this.session._sendFrame(FRAME_HEADERS, flags, this.id, encodeHeaderBlock(validated));
         if (endStream) {
           this._endRequested = true;
+          this._sentEndData = true;
           this._maybeClose();
         }
+      }
+      respondWithFD(fd, headers, options, _ownedFd = false) {
+        if (this.headersSent) throw nodeErr('ERR_HTTP2_HEADERS_SENT', 'Response has already been initiated.');
+        if (this.closed || this.destroyed) throw nodeErr('ERR_HTTP2_INVALID_STREAM', 'The stream has been destroyed');
+        let fdNum = null;
+        if (typeof fd === 'number') {
+          if (!Number.isInteger(fd) || fd < 0) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "fd" is out of range. Received ${fd}`, RangeError);
+          fdNum = fd;
+        } else if (fd && typeof fd === 'object' && typeof fd.fd === 'number') {
+          fdNum = fd.fd;
+        } else {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "fd" argument must be of type number or FileHandle.${h2FmtReceived(fd)}`, TypeError);
+        }
+        const opts = (options && typeof options === 'object') ? Object.assign({}, options) : {};
+        if (options !== undefined && options !== null && typeof options !== 'object') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+        }
+        if (opts.offset !== undefined && typeof opts.offset !== 'number') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.offset" property must be of type number.', TypeError);
+        }
+        if (opts.length !== undefined && typeof opts.length !== 'number') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.length" property must be of type number.', TypeError);
+        }
+        if (opts.statCheck !== undefined && typeof opts.statCheck !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.statCheck" property must be of type function.', TypeError);
+        }
+        if (opts.onError !== undefined && typeof opts.onError !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.onError" property must be of type function.', TypeError);
+        }
+        const hdrs = Object.assign({ ':status': 200 }, headers || {});
+        const stCode = Number(hdrs[':status']);
+        if (stCode === 204 || stCode === 205 || stCode === 304) {
+          throw nodeErr('ERR_HTTP2_PAYLOAD_FORBIDDEN', `Responses with ${stCode} status must not have a payload`);
+        }
+        const fsApi = builtins.fs;
+        const closeOwned = () => {
+          if (_ownedFd && fdNum >= 0 && fsApi && typeof fsApi.closeSync === 'function') {
+            const toClose = fdNum;
+            fdNum = -1;
+            try { fsApi.closeSync(toClose); } catch {}
+          }
+        };
+        const handleErr = (err) => {
+          closeOwned();
+          if (typeof opts.onError === 'function') {
+            try { opts.onError(err); } catch (e) { this.destroy(e); }
+          } else {
+            this.destroy(err);
+          }
+        };
+        queueMicrotask(() => {
+          if (this.closed || this.destroyed) { closeOwned(); return; }
+          let stat;
+          try {
+            stat = fsApi.fstatSync(fdNum);
+          } catch (err) {
+            handleErr(err);
+            return;
+          }
+          if (stat.isDirectory && stat.isDirectory()) {
+            const e = nodeErr('ERR_HTTP2_SEND_FILE', 'Directories cannot be sent');
+            handleErr(e);
+            return;
+          }
+          const isFile = !stat.isFile || stat.isFile();
+          const statOpts = {
+            offset: typeof opts.offset === 'number' ? opts.offset : 0,
+            length: typeof opts.length === 'number' ? opts.length : -1,
+          };
+          if (!isFile && statOpts.offset > 0) {
+            handleErr(nodeErr('ERR_HTTP2_SEND_FILE', 'Cannot specify offset for non-regular file'));
+            return;
+          }
+          if (isFile) {
+            if (hdrs['content-length'] === undefined && hdrs['Content-Length'] === undefined) {
+              const avail = Math.max(0, stat.size - Math.max(0, statOpts.offset));
+              hdrs['content-length'] = statOpts.length >= 0 ? Math.min(statOpts.length, avail) : avail;
+            }
+          }
+          if (typeof opts.statCheck === 'function') {
+            let ret;
+            try { ret = opts.statCheck(stat, hdrs, statOpts); }
+            catch (err) { handleErr(err); return; }
+            if (ret === false) { closeOwned(); return; }
+          }
+          if (!this.headersSent) {
+            try { this.respond(hdrs); }
+            catch (err) { handleErr(err); return; }
+          }
+          if (this._endRequested) { closeOwned(); return; }
+          try {
+            const offset = typeof statOpts.offset === 'number' && statOpts.offset > 0 ? statOpts.offset : 0;
+            let remaining = (typeof statOpts.length === 'number' && statOpts.length >= 0)
+              ? (isFile ? Math.min(statOpts.length, Math.max(0, stat.size - offset)) : statOpts.length)
+              : (isFile ? Math.max(0, stat.size - offset) : Infinity);
+            let pos = isFile ? offset : null;
+            const bufSize = 16384;
+            while (remaining > 0 && !this.closed && !this.destroyed) {
+              const toRead = Math.min(bufSize, remaining);
+              const buf = Buffer.alloc(toRead);
+              const n = fsApi.readSync(fdNum, buf, 0, toRead, pos);
+              if (!n || n <= 0) break;
+              if (pos !== null) pos += n;
+              if (remaining !== Infinity) remaining -= n;
+              this.write(n === toRead ? buf : buf.subarray(0, n));
+            }
+            closeOwned();
+            if (!this.closed && !this.destroyed) this.end();
+          } catch (err) {
+            handleErr(err);
+          }
+        });
+      }
+      respondWithFile(filePath, headers, options) {
+        if (this.headersSent) throw nodeErr('ERR_HTTP2_HEADERS_SENT', 'Response has already been initiated.');
+        if (this.closed || this.destroyed) throw nodeErr('ERR_HTTP2_INVALID_STREAM', 'The stream has been destroyed');
+        if (typeof filePath !== 'string' && !Buffer.isBuffer(filePath) && !(filePath instanceof URL)) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "path" argument must be of type string or an instance of Buffer or URL.${h2FmtReceived(filePath)}`, TypeError);
+        }
+        if (options !== undefined && options !== null && typeof options !== 'object') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+        }
+        const opts = (options && typeof options === 'object') ? Object.assign({}, options) : {};
+        if (opts.statCheck !== undefined && typeof opts.statCheck !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.statCheck" property must be of type function.', TypeError);
+        }
+        if (opts.onError !== undefined && typeof opts.onError !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.onError" property must be of type function.', TypeError);
+        }
+        const hdrs = Object.assign({ ':status': 200 }, headers || {});
+        const stCode = Number(hdrs[':status']);
+        if (stCode === 204 || stCode === 205 || stCode === 304) {
+          throw nodeErr('ERR_HTTP2_PAYLOAD_FORBIDDEN', `Responses with ${stCode} status must not have a payload`);
+        }
+        const fsApi = builtins.fs;
+        queueMicrotask(() => {
+          if (this.closed || this.destroyed) return;
+          let fd;
+          try {
+            fd = fsApi.openSync(filePath, 'r');
+          } catch (err) {
+            if (typeof opts.onError === 'function') {
+              try { opts.onError(err); } catch (e) { this.destroy(e); }
+            } else {
+              this.destroy(err);
+            }
+            return;
+          }
+          this.respondWithFD(fd, headers, opts, true);
+        });
       }
       _flushDcWriteBatch() {
         if (!this._dcWriteBatch || this._dcWriteBatch.length === 0) return;
@@ -18439,6 +18598,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       write(chunk, encoding, cb) {
         if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
+        if (this._endRequested && !this.destroyed) {
+          const err = nodeErr('ERR_STREAM_WRITE_AFTER_END', 'write after end');
+          if (typeof cb === 'function') queueMicrotask(() => cb(err));
+          else queueMicrotask(() => this.emit('error', err));
+          return false;
+        }
         if (this.destroyed || this.closed) {
           if (typeof cb === 'function') queueMicrotask(() => cb(nodeErr('ERR_HTTP2_INVALID_STREAM', 'Stream is closed')));
           return false;
@@ -18528,10 +18693,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           this.session._sendWindowUpdate(0, payload.length);
           this.localWindowSize += payload.length;
           this.session.localWindowSize += payload.length;
-          const out = this._encoding ? payload.toString(this._encoding) : payload;
-          this.emit('data', out);
+          const out = this._decoder ? this._decoder.write(payload) : (this._encoding ? payload.toString(this._encoding) : payload);
+          if (out !== '') this.emit('data', out);
         }
         if (endStream) {
+          if (this._decoder) {
+            const tail = this._decoder.end();
+            if (tail) this.emit('data', tail);
+          }
           this._remoteEnded = true;
           this.emit('end');
           this._maybeClose();
@@ -18648,6 +18817,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this._rxBuf = Buffer.alloc(0);
         this._prefaceReceived = type === HTTP2_CONSTANTS.NGHTTP2_SESSION_CLIENT;
         this._pingQueue = [];
+        this._originSet = new Set();
         this._startTime = globalThis.performance ? globalThis.performance.now() : 0;
         this._framesReceived = 0;
         this._framesSent = 0;
@@ -18906,6 +19076,23 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           }
           return;
         }
+        if (type === 0x0c) {
+          const origins = [];
+          let off = 0;
+          while (off + 2 <= payload.length) {
+            const len = payload.readUInt16BE(off);
+            off += 2;
+            if (off + len > payload.length) break;
+            const o = payload.subarray(off, off + len).toString('ascii');
+            off += len;
+            if (o) {
+              origins.push(o);
+              this._originSet.add(o);
+            }
+          }
+          this.emit('origin', origins);
+          return;
+        }
       }
       request(headers = {}, opts = {}) {
         if (opts !== undefined && opts !== null && typeof opts !== 'object') {
@@ -19089,9 +19276,37 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         altBuf.copy(payload, 2 + originBuf.length);
         this._sendFrame(0x0a, 0, 0, payload);
       }
+      get originSet() {
+        if (!this.socket) return undefined;
+        return Array.from(this._originSet);
+      }
       origin(...origins) {
         if (this.destroyed || this.closed) throw nodeErr('ERR_HTTP2_INVALID_SESSION', 'The session has been destroyed');
-        void origins;
+        const bufs = [];
+        let totalLen = 0;
+        for (const item of origins) {
+          let str = '';
+          if (typeof item === 'string') {
+            try { str = new URL(item).origin; } catch { throw nodeErr('ERR_HTTP2_INVALID_ORIGIN', 'HTTP/2 ORIGIN frames require a valid origin', TypeError); }
+          } else if (item && typeof item === 'object' && typeof item.origin === 'string') {
+            str = item.origin;
+          } else {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "origin" argument must be of type string or URL.${h2FmtReceived(item)}`, TypeError);
+          }
+          if (!str || str === 'null') {
+            throw nodeErr('ERR_HTTP2_INVALID_ORIGIN', 'HTTP/2 ORIGIN frames require a valid origin', TypeError);
+          }
+          const b = Buffer.from(str, 'ascii');
+          const entry = Buffer.alloc(2 + b.length);
+          entry.writeUInt16BE(b.length, 0);
+          b.copy(entry, 2);
+          bufs.push(entry);
+          totalLen += entry.length;
+        }
+        if (totalLen > 16384) {
+          throw nodeErr('ERR_HTTP2_ORIGIN_LENGTH', 'HTTP/2 ORIGIN frames are limited to 16384 bytes', TypeError);
+        }
+        this._sendFrame(0x0c, 0, 0, bufs.length ? Buffer.concat(bufs, totalLen) : Buffer.alloc(0));
       }
       settings(newSettings = {}, cb) {
         if (this.destroyed || this.closed) throw nodeErr('ERR_HTTP2_INVALID_SESSION', 'The session has been destroyed');
@@ -19189,6 +19404,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this._h2Opts = opts || {};
         this._isSecure = isSecure;
         this._allowHTTP1 = Boolean(opts.allowHTTP1);
+        this._Http2ServerRequest = opts.Http2ServerRequest || Http2ServerRequest;
+        this._Http2ServerResponse = opts.Http2ServerResponse || Http2ServerResponse;
         this._sessions = new Set();
         this._alpnProtocols = isSecure
           ? (opts.ALPNProtocols ? builtins.tls._parseAlpnProtocols(opts.ALPNProtocols) : (this._allowHTTP1 ? ['h2', 'http/1.1'] : ['h2']))
@@ -19214,8 +19431,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               this.emit('stream', stream, headers, flags);
               const hasCompatListeners = this.listenerCount('request') > 0 || this.listenerCount('checkContinue') > 0 || this.listenerCount('checkExpectation') > 0;
               if (hasCompatListeners) {
-                const req = new Http2ServerRequest(stream, headers);
-                const res = new Http2ServerResponse(stream);
+                const req = new this._Http2ServerRequest(stream, headers);
+                const res = new this._Http2ServerResponse(stream);
                 const expectHdr = headers && headers.expect !== undefined ? String(headers.expect) : undefined;
                 if (expectHdr !== undefined) {
                   if (expectHdr.toLowerCase() === '100-continue') {
@@ -19333,6 +19550,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const session = new Http2Session(HTTP2_CONSTANTS.NGHTTP2_SESSION_CLIENT, sock, opts);
       session._scheme = (u.protocol || 'http:').replace(/:$/, '');
       session._authority = u.host || `${host}:${port}`;
+      if (u.origin && u.origin !== 'null') session._originSet.add(u.origin);
+      else session._originSet.add(`${session._scheme}://${session._authority}`);
       if (typeof listener === 'function') session.once('connect', listener);
       return session;
     }
