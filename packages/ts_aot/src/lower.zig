@@ -26,6 +26,7 @@ const LoopTarget = struct {
     break_bb: ir.BlockId,
     continue_bb: ?ir.BlockId,
     label: ?[]const u8 = null,
+    finally_depth: usize = 0,
 };
 
 const CaptureSpec = struct {
@@ -628,6 +629,7 @@ const FnBuilder = struct {
     regex_ids: std.AutoHashMap(ir.ValueId, cp_mod.RegexId),
     local_fn_aliases: std.StringHashMap([]const u8),
     loop_stack: std.ArrayListUnmanaged(LoopTarget) = .empty,
+    finally_stack: std.ArrayListUnmanaged(NodeId) = .empty,
     pending_label: ?[]const u8 = null,
     class_name: ?[]const u8,
     is_module_init: bool = false,
@@ -676,6 +678,7 @@ const FnBuilder = struct {
         self.regex_ids.deinit();
         self.local_fn_aliases.deinit();
         self.loop_stack.deinit(self.allocator);
+        self.finally_stack.deinit(self.allocator);
     }
 
     fn blockHasTerminator(self: *const FnBuilder, bb: ir.BlockId) bool {
@@ -780,6 +783,42 @@ const FnBuilder = struct {
         });
     }
 
+    /// Run active `finally` blocks in LIFO order down to `target_depth` (for `return`/`break`/`continue`).
+    fn emitActiveFinallyBlocks(self: *FnBuilder, target_depth: usize) anyerror!void {
+        if (self.finally_stack.items.len <= target_depth) return;
+        const saved_len = self.finally_stack.items.len;
+        var idx = saved_len;
+        while (idx > target_depth) {
+            idx -= 1;
+            const fb = self.finally_stack.items[idx];
+            // Temporarily hide this and inner finally blocks while running `fb`
+            // so a `return`/`break` inside `fb` won't re-enter `fb` recursively.
+            self.finally_stack.items.len = idx;
+            try self.lowerStmt(fb);
+            if (self.blockHasTerminator(self.cur_block)) break;
+        }
+        self.finally_stack.items.len = saved_len;
+    }
+
+    /// Truncate an `i64_t` to signed 32-bit JS `ToInt32` (`(v << 32) >> 32`).
+    fn emitToInt32(self: *FnBuilder, v: ir.ValueId) !ir.ValueId {
+        const c32 = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 32 });
+        const shl_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .shl, .ty = .i64_t, .a = v, .b = c32 });
+        return self.f.emit(self.cur_block, .{ .id = 0, .op = .shr, .ty = .i64_t, .a = shl_v, .b = c32 });
+    }
+
+    /// Truncate an `i64_t` to unsigned 32-bit JS `ToUint32` (`v & 0xFFFFFFFF`).
+    fn emitToUint32(self: *FnBuilder, v: ir.ValueId) !ir.ValueId {
+        const mask = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0xFFFF_FFFF });
+        return self.f.emit(self.cur_block, .{ .id = 0, .op = .bit_and, .ty = .i64_t, .a = v, .b = mask });
+    }
+
+    /// Mask a JS shift count to 5 bits (`rhs & 31`).
+    fn emitMaskShift32(self: *FnBuilder, v: ir.ValueId) !ir.ValueId {
+        const c31 = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 31 });
+        return self.f.emit(self.cur_block, .{ .id = 0, .op = .bit_and, .ty = .i64_t, .a = v, .b = c31 });
+    }
+
     /// Convert an arbitrary SSA value to an exact ECMAScript truthy `bool_t` branch condition.
     /// For `f64_t`, `Math.abs(v) > 0.0` is false for +0.0, -0.0, and NaN, and true for all other values!
     /// For `js_string_t`, `v.length > 0` matches JS truthiness (`Boolean("") === false`).
@@ -790,11 +829,18 @@ const FnBuilder = struct {
         }
         const ty = inst.ty;
         if (ty == .nanbox_t) {
-            const null_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_null, .ty = .nanbox_t });
-            const undef_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t });
-            const ne_null = try self.f.emit(self.cur_block, .{ .id = 0, .op = .cmp_ne, .ty = .bool_t, .a = v, .b = null_v });
-            const ne_undef = try self.f.emit(self.cur_block, .{ .id = 0, .op = .cmp_ne, .ty = .bool_t, .a = v, .b = undef_v });
-            return self.f.emit(self.cur_block, .{ .id = 0, .op = .bit_and, .ty = .bool_t, .a = ne_null, .b = ne_undef });
+            const sp = try self.f.emitCallArgs(&.{v});
+            return self.f.emit(self.cur_block, .{
+                .id = 0,
+                .op = .call_static,
+                .ty = .bool_t,
+                .symbol = try self.f.internSymbol("__home_rt_truthy_nanbox"),
+                .args_start = sp.start,
+                .args_len = sp.len,
+            });
+        }
+        if (ty == .aot_obj_t or ty == .js_array_t or ty == .js_closure_t or ty == .raw_ptr_t) {
+            return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_bool, .ty = .bool_t, .imm_i64 = 1 });
         }
         if (ty == .f64_t) {
             const av = try self.f.emit(self.cur_block, .{ .id = 0, .op = .math_abs, .ty = .f64_t, .a = v });
@@ -971,7 +1017,7 @@ const FnBuilder = struct {
                     .else_block = exit_bb,
                 });
 
-                try self.loop_stack.append(self.allocator, .{ .break_bb = exit_bb, .continue_bb = latch_bb, .label = my_label });
+                try self.loop_stack.append(self.allocator, .{ .break_bb = exit_bb, .continue_bb = latch_bb, .label = my_label, .finally_depth = self.finally_stack.items.len });
                 self.cur_block = body_bb;
                 try self.lowerStmt(wp.body);
                 if (!self.blockHasTerminator(self.cur_block)) {
@@ -1011,7 +1057,7 @@ const FnBuilder = struct {
                 const exit_bb = try self.f.addBlock();
                 _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = body_bb });
 
-                try self.loop_stack.append(self.allocator, .{ .break_bb = exit_bb, .continue_bb = latch_bb, .label = my_label });
+                try self.loop_stack.append(self.allocator, .{ .break_bb = exit_bb, .continue_bb = latch_bb, .label = my_label, .finally_depth = self.finally_stack.items.len });
                 self.cur_block = body_bb;
                 try self.lowerStmt(dp.body);
                 if (!self.blockHasTerminator(self.cur_block)) {
@@ -1067,7 +1113,7 @@ const FnBuilder = struct {
                     _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = body_bb });
                 }
 
-                try self.loop_stack.append(self.allocator, .{ .break_bb = exit_bb, .continue_bb = cont_bb, .label = my_label });
+                try self.loop_stack.append(self.allocator, .{ .break_bb = exit_bb, .continue_bb = cont_bb, .label = my_label, .finally_depth = self.finally_stack.items.len });
                 self.cur_block = body_bb;
                 try self.lowerStmt(fp.body);
                 if (!self.blockHasTerminator(self.cur_block)) {
@@ -1135,7 +1181,7 @@ const FnBuilder = struct {
                     else => null,
                 };
 
-                try self.loop_stack.append(self.allocator, .{ .break_bb = exit_bb, .continue_bb = cont_bb, .label = my_label });
+                try self.loop_stack.append(self.allocator, .{ .break_bb = exit_bb, .continue_bb = cont_bb, .label = my_label, .finally_depth = self.finally_stack.items.len });
                 self.cur_block = body_bb;
                 const cur_i = try self.f.emit(self.cur_block, .{ .id = 0, .op = .load_local, .ty = .i64_t, .a = idx_slot });
                 const key_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .get_packed_elem, .ty = .js_string_t, .a = keys_arr, .b = cur_i });
@@ -1225,7 +1271,7 @@ const FnBuilder = struct {
                                                     }
                                                 }
                                             }
-                                            try self.loop_stack.append(self.allocator, .{ .break_bb = exit_oe, .continue_bb = next_oe, .label = my_label });
+                                            try self.loop_stack.append(self.allocator, .{ .break_bb = exit_oe, .continue_bb = next_oe, .label = my_label, .finally_depth = self.finally_stack.items.len });
                                             try self.lowerStmt(fop.body);
                                             _ = self.loop_stack.pop();
                                             if (!self.blockHasTerminator(self.cur_block)) {
@@ -1293,7 +1339,7 @@ const FnBuilder = struct {
                 };
                 const elem_name: ?[]const u8 = identText(self.hir, self.sint, target_name_node);
 
-                try self.loop_stack.append(self.allocator, .{ .break_bb = exit_bb, .continue_bb = cont_bb, .label = my_label });
+                try self.loop_stack.append(self.allocator, .{ .break_bb = exit_bb, .continue_bb = cont_bb, .label = my_label, .finally_depth = self.finally_stack.items.len });
                 self.cur_block = body_bb;
                 const cur_i = try self.f.emit(self.cur_block, .{ .id = 0, .op = .load_local, .ty = .i64_t, .a = idx_slot });
                 const elem_v: ir.ValueId = if (is_str_iter) blk: {
@@ -1381,6 +1427,8 @@ const FnBuilder = struct {
                 self.cur_block = exit_bb;
             },
             .switch_stmt => {
+                const my_label = self.pending_label;
+                self.pending_label = null;
                 const sp = hir_mod.switchOf(self.hir, id);
                 const disc = try self.lowerExpr(sp.discriminant);
                 const cases = self.hir.childSlice(sp.cases_start, sp.cases_len);
@@ -1426,8 +1474,10 @@ const FnBuilder = struct {
                 }
                 _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = default_bb });
 
-                // Case bodies (with JS fallthrough support!)
-                try self.loop_stack.append(self.allocator, .{ .break_bb = exit_bb, .continue_bb = null });
+                // Case bodies (with JS fallthrough support and block scoping!)
+                try self.loop_stack.append(self.allocator, .{ .break_bb = exit_bb, .continue_bb = null, .label = my_label, .finally_depth = self.finally_stack.items.len });
+                var sw_snap = try self.saveScope();
+                defer self.restoreScope(&sw_snap);
                 for (cases, 0..) |cid, ci| {
                     const cp = hir_mod.switchCaseOf(self.hir, cid);
                     self.cur_block = case_bbs[ci];
@@ -1454,7 +1504,7 @@ const FnBuilder = struct {
                     self.pending_label = prev;
                 } else {
                     const exit_bb = try self.f.addBlock();
-                    try self.loop_stack.append(self.allocator, .{ .break_bb = exit_bb, .continue_bb = null, .label = lname });
+                    try self.loop_stack.append(self.allocator, .{ .break_bb = exit_bb, .continue_bb = null, .label = lname, .finally_depth = self.finally_stack.items.len });
                     try self.lowerStmt(lp.body);
                     _ = self.loop_stack.pop();
                     if (!self.blockHasTerminator(self.cur_block)) {
@@ -1469,15 +1519,15 @@ const FnBuilder = struct {
                 while (idx > 0) {
                     idx -= 1;
                     const entry = self.loop_stack.items[idx];
-                    if (lbl) |want| {
-                        if (entry.label) |have| {
-                            if (std.mem.eql(u8, want, have)) {
-                                _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = entry.break_bb });
-                                break;
-                            }
+                    const matched = if (lbl) |want|
+                        (if (entry.label) |have| std.mem.eql(u8, want, have) else false)
+                    else
+                        true;
+                    if (matched) {
+                        try self.emitActiveFinallyBlocks(entry.finally_depth);
+                        if (!self.blockHasTerminator(self.cur_block)) {
+                            _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = entry.break_bb });
                         }
-                    } else {
-                        _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = entry.break_bb });
                         break;
                     }
                 }
@@ -1489,15 +1539,15 @@ const FnBuilder = struct {
                     idx -= 1;
                     const entry = self.loop_stack.items[idx];
                     if (entry.continue_bb) |target| {
-                        if (lbl) |want| {
-                            if (entry.label) |have| {
-                                if (std.mem.eql(u8, want, have)) {
-                                    _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = target });
-                                    break;
-                                }
+                        const matched = if (lbl) |want|
+                            (if (entry.label) |have| std.mem.eql(u8, want, have) else false)
+                        else
+                            true;
+                        if (matched) {
+                            try self.emitActiveFinallyBlocks(entry.finally_depth);
+                            if (!self.blockHasTerminator(self.cur_block)) {
+                                _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = target });
                             }
-                        } else {
-                            _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = target });
                             break;
                         }
                     }
@@ -1505,6 +1555,8 @@ const FnBuilder = struct {
             },
             .try_stmt => {
                 const tp = hir_mod.tryOf(self.hir, id);
+                const has_catch = tp.catch_block != hir_mod.none_node_id;
+                const has_finally = tp.finally_block != hir_mod.none_node_id;
                 const catch_bb = try self.f.addBlock();
                 self.f.blocks.items[catch_bb].is_cold = true;
                 self.f.blocks.items[catch_bb].is_catch_pad = true;
@@ -1514,6 +1566,7 @@ const FnBuilder = struct {
                 const prev_thrown_shape = self.active_thrown_shape;
                 self.active_catch_block = catch_bb;
                 self.active_thrown_shape = null;
+                if (has_finally) try self.finally_stack.append(self.allocator, tp.finally_block);
                 try self.lowerStmt(tp.block);
                 const caught_shape = self.active_thrown_shape;
                 self.active_catch_block = prev_catch;
@@ -1530,25 +1583,40 @@ const FnBuilder = struct {
                     if (caught_shape) |csid| {
                         try self.val_shapes.put(exc_val, csid);
                     }
-                    if (tp.catch_param != hir_mod.none_node_id) {
-                        if (identText(self.hir, self.sint, tp.catch_param)) |ep_name| {
-                            _ = self.mutable_locals.remove(ep_name);
-                            try self.env.put(ep_name, exc_val);
-                            if (caught_shape) |csid| {
-                                try self.local_shapes.put(ep_name, csid);
+                    if (has_catch) {
+                        if (tp.catch_param != hir_mod.none_node_id) {
+                            if (identText(self.hir, self.sint, tp.catch_param)) |ep_name| {
+                                _ = self.mutable_locals.remove(ep_name);
+                                try self.env.put(ep_name, exc_val);
+                                if (caught_shape) |csid| {
+                                    try self.local_shapes.put(ep_name, csid);
+                                }
                             }
                         }
-                    }
-                    if (tp.catch_block != hir_mod.none_node_id) {
                         try self.lowerStmt(tp.catch_block);
+                    } else if (has_finally) {
+                        // `try { ... } finally { ... }` without `catch`: run finally then rethrow!
+                        _ = self.finally_stack.pop();
+                        try self.lowerStmt(tp.finally_block);
+                        try self.finally_stack.append(self.allocator, tp.finally_block);
+                        if (!self.blockHasTerminator(self.cur_block)) {
+                            _ = try self.f.emit(self.cur_block, .{
+                                .id = 0,
+                                .op = .throw_exc,
+                                .ty = .void_t,
+                                .a = exc_val,
+                                .catch_block = prev_catch,
+                            });
+                        }
                     }
                 }
+                if (has_finally) _ = self.finally_stack.pop();
                 if (!self.blockHasTerminator(self.cur_block)) {
                     _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = merge_bb });
                 }
 
                 self.cur_block = merge_bb;
-                if (tp.finally_block != hir_mod.none_node_id) {
+                if (has_finally) {
                     try self.lowerStmt(tp.finally_block);
                 }
             },
@@ -1590,7 +1658,10 @@ const FnBuilder = struct {
                 } else if (self.f.return_type == .i64_t and self.f.insts.items[val].ty == .f64_t) {
                     val = try self.f.emit(self.cur_block, .{ .id = 0, .op = .f64_to_i64, .ty = .i64_t, .a = val });
                 }
-                _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .ret, .ty = .void_t, .a = val });
+                try self.emitActiveFinallyBlocks(0);
+                if (!self.blockHasTerminator(self.cur_block)) {
+                    _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .ret, .ty = .void_t, .a = val });
+                }
             },
             else => {
                 _ = try self.lowerExpr(id);
@@ -1612,7 +1683,8 @@ const FnBuilder = struct {
             },
             .literal_number => {
                 const fv = hir_mod.literalNumberOf(self.hir, id);
-                if (@floor(fv) == fv and @abs(fv) < 9007199254740991.0) {
+                // Preserve IEEE-754 negative zero (`-0.0`) as f64_t!
+                if (@floor(fv) == fv and !std.math.signbit(fv) and @abs(fv) < 9007199254740991.0) {
                     return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = @intFromFloat(fv) });
                 }
                 return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_f64, .ty = .f64_t, .imm_f64 = fv });
@@ -2129,7 +2201,8 @@ const FnBuilder = struct {
             },
             .update_op => {
                 const up = self.hir.update_payloads.items[self.hir.payloads.items[id]];
-                const old_val = try self.lowerExpr(up.operand);
+                const target = try self.evalTargetOnce(up.operand);
+                const old_val = try self.readEvaluatedTarget(target, up.operand);
                 const is_fp = self.f.insts.items[old_val].ty == .f64_t;
                 const one = if (is_fp)
                     try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_f64, .ty = .f64_t, .imm_f64 = 1.0 })
@@ -2147,40 +2220,7 @@ const FnBuilder = struct {
                     .a = old_val,
                     .b = one,
                 });
-                if (identText(self.hir, self.sint, up.operand)) |vname| {
-                    if (self.mutable_locals.get(vname)) |slot| {
-                        _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = slot, .b = new_val });
-                    } else {
-                        try self.env.put(vname, new_val);
-                    }
-                } else if (self.hir.kindOf(up.operand) == .member_access) {
-                    const mp = hir_mod.memberOf(self.hir, up.operand);
-                    const obj = try self.lowerExpr(mp.object);
-                    const fname = self.sint.get(mp.name);
-                    if (self.shapeOfValue(mp.object, obj)) |sid| {
-                        if (sid > 0 and sid <= self.sema.shapes.items.len) {
-                            if (self.sema.shapes.items[sid - 1].findFieldSlot(fname)) |slot| {
-                                _ = try self.f.emit(self.cur_block, .{
-                                    .id = 0,
-                                    .op = .store_field,
-                                    .ty = .void_t,
-                                    .a = obj,
-                                    .b = new_val,
-                                    .shape_id = sid,
-                                    .slot_index = slot,
-                                });
-                            }
-                        }
-                    } else {
-                        const str_id = try self.const_pool.internString(fname);
-                        _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .set_prop_ic, .ty = .void_t, .a = obj, .b = new_val, .imm_i64 = str_id });
-                    }
-                } else if (self.hir.kindOf(up.operand) == .element_access) {
-                    const ep = hir_mod.elementOf(self.hir, up.operand);
-                    const arr = try self.lowerExpr(ep.object);
-                    const idx = try self.lowerExpr(ep.index);
-                    _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .set_packed_elem, .ty = .void_t, .a = arr, .b = idx, .c = new_val });
-                }
+                try self.storeEvaluatedTarget(target, new_val);
                 return if (up.op == .post_inc or up.op == .post_dec) old_val else new_val;
             },
             .await_expr => {
@@ -2220,7 +2260,8 @@ const FnBuilder = struct {
                         if (inner_ty == .f64_t) {
                             int_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .f64_to_i64, .ty = .i64_t, .a = inner });
                         }
-                        break :blk self.f.emit(self.cur_block, .{ .id = 0, .op = .bit_not, .ty = .i64_t, .a = int_v });
+                        const not_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .bit_not, .ty = .i64_t, .a = int_v });
+                        break :blk try self.emitToInt32(not_v);
                     },
                     .plus => blk: {
                         if (inner_ty == .js_string_t) {
@@ -2315,11 +2356,58 @@ const FnBuilder = struct {
                     }
                     return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_bool, .ty = .bool_t, .imm_i64 = 0 });
                 }
+                // Fast fusion: `(a / b) | 0` with non-zero constant integer divisor -> `div_i64`!
+                if (bp.op == .bit_or and self.hir.kindOf(bp.rhs) == .literal_number and hir_mod.literalNumberOf(self.hir, bp.rhs) == 0.0 and self.hir.kindOf(bp.lhs) == .binary_op) {
+                    const inner_bp = hir_mod.binopOf(self.hir, bp.lhs);
+                    if (inner_bp.op == .div and self.hir.kindOf(inner_bp.rhs) == .literal_number) {
+                        const dv = hir_mod.literalNumberOf(self.hir, inner_bp.rhs);
+                        if (dv != 0.0 and dv != -1.0 and @floor(dv) == dv and @abs(dv) < 2147483647.0) {
+                            const dl = try self.lowerExpr(inner_bp.lhs);
+                            if (self.f.insts.items[dl].ty == .i64_t) {
+                                const dr = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = @intFromFloat(dv) });
+                                const q = try self.f.emit(self.cur_block, .{ .id = 0, .op = .div_i64, .ty = .i64_t, .a = dl, .b = dr });
+                                return self.emitToInt32(q);
+                            }
+                        }
+                    }
+                }
                 var lhs = try self.lowerExpr(bp.lhs);
                 var rhs = try self.lowerExpr(bp.rhs);
                 if (bp.op == .comma) return rhs;
                 const lty = self.f.insts.items[lhs].ty;
                 const rty = self.f.insts.items[rhs].ty;
+
+                // Exact JS `===` / `!==` vs `==` / `!=` semantics!
+                if (bp.op == .eq_strict or bp.op == .neq_strict) {
+                    const l_is_num = (lty == .i64_t or lty == .i32_t or lty == .f64_t);
+                    const r_is_num = (rty == .i64_t or rty == .i32_t or rty == .f64_t);
+                    const mismatch_prim = (lty == .bool_t and (r_is_num or rty == .js_string_t)) or
+                        (rty == .bool_t and (l_is_num or lty == .js_string_t)) or
+                        (lty == .js_string_t and r_is_num) or
+                        (rty == .js_string_t and l_is_num);
+                    if (mismatch_prim) {
+                        return self.f.emit(self.cur_block, .{
+                            .id = 0,
+                            .op = .const_bool,
+                            .ty = .bool_t,
+                            .imm_i64 = if (bp.op == .neq_strict) 1 else 0,
+                        });
+                    }
+                }
+                if ((bp.op == .eq or bp.op == .neq) and lty == .nanbox_t and rty == .nanbox_t) {
+                    const sp = try self.f.emitCallArgs(&.{ lhs, rhs });
+                    const eq_v = try self.f.emit(self.cur_block, .{
+                        .id = 0,
+                        .op = .call_static,
+                        .ty = .bool_t,
+                        .symbol = try self.f.internSymbol("__home_rt_loose_eq_nanbox"),
+                        .args_start = sp.start,
+                        .args_len = sp.len,
+                    });
+                    if (bp.op == .eq) return eq_v;
+                    const z = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+                    return self.f.emit(self.cur_block, .{ .id = 0, .op = .cmp_eq, .ty = .bool_t, .a = eq_v, .b = z });
+                }
 
                 if (bp.op == .in) {
                     if (self.shapeOfValue(bp.rhs, rhs)) |rsid| {
@@ -2414,12 +2502,42 @@ const FnBuilder = struct {
                     else => false,
                 };
                 if (is_bitwise) {
-                    // JS bitwise ops always truncate floats to integers (`(3.7 | 0) === 3`)!
+                    // Exact ECMA-262 32-bit bitwise ops (`ToInt32` / `ToUint32`, shift count `& 31`).
                     if (lty == .f64_t) lhs = try self.f.emit(self.cur_block, .{ .id = 0, .op = .f64_to_i64, .ty = .i64_t, .a = lhs });
                     if (rty == .f64_t) rhs = try self.f.emit(self.cur_block, .{ .id = 0, .op = .f64_to_i64, .ty = .i64_t, .a = rhs });
+                    if (bp.op == .shr_unsigned) {
+                        const lu = try self.emitToUint32(lhs);
+                        const rs = try self.emitMaskShift32(rhs);
+                        return self.f.emit(self.cur_block, .{ .id = 0, .op = .ushr, .ty = .i64_t, .a = lu, .b = rs });
+                    }
+                    if (bp.op == .shl or bp.op == .shr) {
+                        const li = try self.emitToInt32(lhs);
+                        const rs = try self.emitMaskShift32(rhs);
+                        const shifted = try self.f.emit(self.cur_block, .{
+                            .id = 0,
+                            .op = if (bp.op == .shl) .shl else .shr,
+                            .ty = .i64_t,
+                            .a = li,
+                            .b = rs,
+                        });
+                        return self.emitToInt32(shifted);
+                    }
+                    const raw_bw = try self.f.emit(self.cur_block, .{
+                        .id = 0,
+                        .op = switch (bp.op) {
+                            .bit_and => .bit_and,
+                            .bit_or => .bit_or,
+                            .bit_xor => .bit_xor,
+                            else => unreachable,
+                        },
+                        .ty = .i64_t,
+                        .a = lhs,
+                        .b = rhs,
+                    });
+                    return self.emitToInt32(raw_bw);
                 }
-                const div_by_zero_i64 = (bp.op == .div and self.f.insts.items[rhs].op == .const_i64 and self.f.insts.items[rhs].imm_i64 == 0);
-                const is_float = (!is_bitwise and (lty == .f64_t or rty == .f64_t)) or div_by_zero_i64;
+                // JS `/` always performs IEEE-754 float64 division (5/2 === 2.5, 1/0 === Infinity, never SIGFPE!).
+                const is_float = (lty == .f64_t or rty == .f64_t) or (bp.op == .div);
                 if (is_float) {
                     if (lty != .f64_t) {
                         lhs = try self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = lhs });
@@ -2432,14 +2550,8 @@ const FnBuilder = struct {
                     .add => if (is_float) .add_f64 else .add_i64,
                     .sub => if (is_float) .sub_f64 else .sub_i64,
                     .mul => if (is_float) .mul_f64 else .mul_i64,
-                    .div => if (is_float) .div_f64 else .div_i64,
+                    .div => .div_f64,
                     .mod => if (is_float) .mod_f64 else .mod_i64,
-                    .bit_and => .bit_and,
-                    .bit_or => .bit_or,
-                    .bit_xor => .bit_xor,
-                    .shl => .shl,
-                    .shr => .shr,
-                    .shr_unsigned => .ushr,
                     .eq, .eq_strict => .cmp_eq,
                     .neq, .neq_strict => .cmp_ne,
                     .lt => .cmp_lt,
@@ -3003,9 +3115,12 @@ const FnBuilder = struct {
                     break :blk false;
                 };
                 var prev_val: ?ir.ValueId = null;
+                // Evaluate target receiver/index ONCE left-to-right BEFORE evaluating RHS!
+                const eval_target = try self.evalTargetOnce(ap.target);
+                const cur_for_compound: ?ir.ValueId = if (ap.op != null) try self.readEvaluatedTarget(eval_target, ap.target) else null;
                 const raw_rhs = try self.lowerExpr(ap.value);
                 const rhs: ir.ValueId = if (ap.op) |compound_op| blk: {
-                    var cur = try self.lowerExpr(ap.target);
+                    var cur = cur_for_compound.?;
                     if (is_postfix_update) prev_val = cur;
                     var r = raw_rhs;
                     if (compound_op == .add and (self.f.insts.items[cur].ty == .js_string_t or self.f.insts.items[r].ty == .js_string_t)) {
@@ -3038,8 +3153,32 @@ const FnBuilder = struct {
                     if (is_bitwise) {
                         if (self.f.insts.items[cur].ty == .f64_t) cur = try self.f.emit(self.cur_block, .{ .id = 0, .op = .f64_to_i64, .ty = .i64_t, .a = cur });
                         if (self.f.insts.items[r].ty == .f64_t) r = try self.f.emit(self.cur_block, .{ .id = 0, .op = .f64_to_i64, .ty = .i64_t, .a = r });
+                        if (compound_op == .shr_unsigned) {
+                            const cu = try self.emitToUint32(cur);
+                            const rs = try self.emitMaskShift32(r);
+                            break :blk try self.f.emit(self.cur_block, .{ .id = 0, .op = .ushr, .ty = .i64_t, .a = cu, .b = rs });
+                        }
+                        if (compound_op == .shl or compound_op == .shr) {
+                            const ci = try self.emitToInt32(cur);
+                            const rs = try self.emitMaskShift32(r);
+                            const shifted = try self.f.emit(self.cur_block, .{ .id = 0, .op = if (compound_op == .shl) .shl else .shr, .ty = .i64_t, .a = ci, .b = rs });
+                            break :blk try self.emitToInt32(shifted);
+                        }
+                        const raw_bw = try self.f.emit(self.cur_block, .{
+                            .id = 0,
+                            .op = switch (compound_op) {
+                                .bit_and => .bit_and,
+                                .bit_or => .bit_or,
+                                .bit_xor => .bit_xor,
+                                else => unreachable,
+                            },
+                            .ty = .i64_t,
+                            .a = cur,
+                            .b = r,
+                        });
+                        break :blk try self.emitToInt32(raw_bw);
                     }
-                    const is_float = !is_bitwise and (self.f.insts.items[cur].ty == .f64_t or self.f.insts.items[r].ty == .f64_t);
+                    const is_float = (self.f.insts.items[cur].ty == .f64_t or self.f.insts.items[r].ty == .f64_t) or (compound_op == .div);
                     if (is_float) {
                         if (self.f.insts.items[cur].ty != .f64_t) cur = try self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = cur });
                         if (self.f.insts.items[r].ty != .f64_t) r = try self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = r });
@@ -3048,14 +3187,8 @@ const FnBuilder = struct {
                         .add => if (is_float) .add_f64 else .add_i64,
                         .sub => if (is_float) .sub_f64 else .sub_i64,
                         .mul => if (is_float) .mul_f64 else .mul_i64,
-                        .div => if (is_float) .div_f64 else .div_i64,
+                        .div => .div_f64,
                         .mod => if (is_float) .mod_f64 else .mod_i64,
-                        .bit_and => .bit_and,
-                        .bit_or => .bit_or,
-                        .bit_xor => .bit_xor,
-                        .shl => .shl,
-                        .shr => .shr,
-                        .shr_unsigned => .ushr,
                         else => .add_i64,
                     };
                     break :blk try self.f.emit(self.cur_block, .{
@@ -3067,7 +3200,7 @@ const FnBuilder = struct {
                     });
                 } else raw_rhs;
                 const expr_res = prev_val orelse rhs;
-                try self.storeAssignTarget(ap.target, rhs);
+                try self.storeEvaluatedTarget(eval_target, rhs);
                 return expr_res;
             },
             .call_expr => {
@@ -3274,18 +3407,42 @@ const FnBuilder = struct {
                                     }
                                     const is_last = (ai + 1 == lowered_args.items.len);
                                     const aty = self.f.insts.items[av].ty;
-                                    const pop: ir.Opcode = if (is_last) switch (aty) {
-                                        .i64_t, .i32_t, .bool_t => .print_i64,
-                                        .f64_t => .print_f64,
-                                        .js_string_t => .print_str,
-                                        else => .print_val,
-                                    } else switch (aty) {
-                                        .i64_t, .i32_t, .bool_t => .print_i64_raw,
-                                        .f64_t => .print_f64_raw,
-                                        .js_string_t => .print_str_raw,
-                                        else => .print_val_raw,
-                                    };
-                                    _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = pop, .ty = .void_t, .a = av });
+                                    if (aty == .bool_t) {
+                                        const bs = try self.f.emit(self.cur_block, .{ .id = 0, .op = .bool_to_str, .ty = .js_string_t, .a = av });
+                                        _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = if (is_last) .print_str else .print_str_raw, .ty = .void_t, .a = bs });
+                                    } else if (aty == .js_array_t) {
+                                        const ety = self.array_elem_types.get(av) orelse .i64_t;
+                                        const ekind: i64 = switch (ety) {
+                                            .f64_t => 1,
+                                            .js_string_t => 2,
+                                            .bool_t => 3,
+                                            else => 0,
+                                        };
+                                        const kv = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = ekind });
+                                        const nlv = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = if (is_last) 1 else 0 });
+                                        const sp = try self.f.emitCallArgs(&.{ av, kv, nlv });
+                                        _ = try self.f.emit(self.cur_block, .{
+                                            .id = 0,
+                                            .op = .call_static,
+                                            .ty = .void_t,
+                                            .symbol = try self.f.internSymbol("__home_rt_console_print_packed_arr"),
+                                            .args_start = sp.start,
+                                            .args_len = sp.len,
+                                        });
+                                    } else {
+                                        const pop: ir.Opcode = if (is_last) switch (aty) {
+                                            .i64_t, .i32_t => .print_i64,
+                                            .f64_t => .print_f64,
+                                            .js_string_t => .print_str,
+                                            else => .print_val,
+                                        } else switch (aty) {
+                                            .i64_t, .i32_t => .print_i64_raw,
+                                            .f64_t => .print_f64_raw,
+                                            .js_string_t => .print_str_raw,
+                                            else => .print_val_raw,
+                                        };
+                                        _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = pop, .ty = .void_t, .a = av });
+                                    }
                                 }
                             }
                             return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t });
@@ -5006,13 +5163,174 @@ const FnBuilder = struct {
         return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t });
     }
 
+    const EvaluatedTarget = union(enum) {
+        ident: []const u8,
+        elem: struct { arr: ir.ValueId, idx: ir.ValueId, ety: ir.ValType },
+        static_field: ModuleGlobalInfo,
+        member: struct { obj: ir.ValueId, sid: ?sema_mod.ShapeId, fname: []const u8 },
+        other: NodeId,
+    };
+
+    fn evalTargetOnce(self: *FnBuilder, target: NodeId) anyerror!EvaluatedTarget {
+        if (self.hir.kindOf(target) == .identifier) {
+            if (identText(self.hir, self.sint, target)) |vname| return .{ .ident = vname };
+        }
+        if (self.hir.kindOf(target) == .element_access) {
+            const ep = hir_mod.elementOf(self.hir, target);
+            const arr = try self.lowerExpr(ep.object);
+            const idx = try self.lowerExpr(ep.index);
+            const ety = self.array_elem_types.get(arr) orelse .i64_t;
+            return .{ .elem = .{ .arr = arr, .idx = idx, .ety = ety } };
+        }
+        if (self.hir.kindOf(target) == .member_access) {
+            const mp = hir_mod.memberOf(self.hir, target);
+            const fname = self.sint.get(mp.name);
+            if (objBindingName(self.hir, self.sint, mp.object)) |oname| {
+                if (self.ctx.class_static_fields.count() > 0) {
+                    var kbuf: [256]u8 = undefined;
+                    const skey = std.fmt.bufPrint(&kbuf, "{s}.{s}", .{ oname, fname }) catch "";
+                    if (skey.len > 0) {
+                        if (self.ctx.class_static_fields.get(skey)) |ginfo| {
+                            return .{ .static_field = ginfo };
+                        }
+                    }
+                }
+            }
+            const obj = try self.lowerExpr(mp.object);
+            const sid = self.shapeOfValue(mp.object, obj);
+            return .{ .member = .{ .obj = obj, .sid = sid, .fname = fname } };
+        }
+        return .{ .other = target };
+    }
+
+    fn readEvaluatedTarget(self: *FnBuilder, target: EvaluatedTarget, raw_node: NodeId) anyerror!ir.ValueId {
+        switch (target) {
+            .ident => |vname| {
+                if (self.mutable_locals.get(vname)) |slot| {
+                    const sty = self.f.insts.items[slot].ty;
+                    return self.f.emit(self.cur_block, .{ .id = 0, .op = .load_local, .ty = sty, .a = slot });
+                }
+                if (self.env.get(vname)) |v| return v;
+                if (self.ctx.module_globals.get(vname)) |ginfo| return self.emitGlobalLoad(ginfo);
+                return self.lowerExpr(raw_node);
+            },
+            .elem => |el| {
+                return self.f.emit(self.cur_block, .{ .id = 0, .op = .get_packed_elem, .ty = el.ety, .a = el.arr, .b = el.idx });
+            },
+            .static_field => |ginfo| return self.emitGlobalLoad(ginfo),
+            .member => |mb| {
+                if (mb.sid) |sid| {
+                    if (try self.resolveAccessorSymbol(sid, mb.fname, false)) |get_sym| {
+                        const rty = self.ctx.fn_return_types.get(get_sym) orelse .i64_t;
+                        const sp = try self.f.emitCallArgs(&.{mb.obj});
+                        return self.f.emit(self.cur_block, .{
+                            .id = 0,
+                            .op = .call_static,
+                            .ty = rty,
+                            .symbol = try self.f.internSymbol(get_sym),
+                            .args_start = sp.start,
+                            .args_len = sp.len,
+                            .catch_block = self.active_catch_block,
+                        });
+                    }
+                    if (self.ctx.getShape(sid)) |shape| {
+                        if (shape.findFieldSlot(mb.fname)) |slot| {
+                            const fty = fieldKindToValType(shape.findFieldKind(mb.fname) orelse .i64_val);
+                            return self.f.emit(self.cur_block, .{
+                                .id = 0,
+                                .op = .load_field,
+                                .ty = fty,
+                                .a = mb.obj,
+                                .shape_id = sid,
+                                .slot_index = slot,
+                            });
+                        }
+                    }
+                }
+                const str_id = try self.const_pool.internString(mb.fname);
+                return self.f.emit(self.cur_block, .{ .id = 0, .op = .get_prop_ic, .ty = .nanbox_t, .a = mb.obj, .imm_i64 = str_id });
+            },
+            .other => |node| return self.lowerExpr(node),
+        }
+    }
+
+    fn storeEvaluatedTarget(self: *FnBuilder, target: EvaluatedTarget, rhs: ir.ValueId) anyerror!void {
+        switch (target) {
+            .ident => |vname| {
+                if (self.mutable_locals.get(vname)) |slot| {
+                    var store_v = rhs;
+                    const slot_ty = self.f.insts.items[slot].ty;
+                    const val_ty = self.f.insts.items[store_v].ty;
+                    if (slot_ty == .f64_t and val_ty == .i64_t) {
+                        store_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = store_v });
+                    } else if (slot_ty == .i64_t and val_ty == .f64_t) {
+                        store_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .f64_to_i64, .ty = .i64_t, .a = store_v });
+                    }
+                    _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = slot, .b = store_v });
+                } else if (!self.env.contains(vname) and self.ctx.module_globals.contains(vname)) {
+                    try self.emitGlobalStore(self.ctx.module_globals.get(vname).?, rhs);
+                } else {
+                    try self.env.put(vname, rhs);
+                }
+            },
+            .elem => |el| {
+                var store_v = rhs;
+                if (el.ety == .f64_t and self.f.insts.items[store_v].ty == .i64_t) {
+                    store_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = store_v });
+                } else if (el.ety == .i64_t and self.f.insts.items[store_v].ty == .f64_t) {
+                    store_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .f64_to_i64, .ty = .i64_t, .a = store_v });
+                }
+                _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .set_packed_elem, .ty = .void_t, .a = el.arr, .b = el.idx, .c = store_v });
+            },
+            .static_field => |ginfo| try self.emitGlobalStore(ginfo, rhs),
+            .member => |mb| {
+                if (mb.sid) |sid| {
+                    if (try self.resolveAccessorSymbol(sid, mb.fname, true)) |set_sym| {
+                        const sp = try self.f.emitCallArgs(&.{ mb.obj, rhs });
+                        _ = try self.f.emit(self.cur_block, .{
+                            .id = 0,
+                            .op = .call_static,
+                            .ty = .void_t,
+                            .symbol = try self.f.internSymbol(set_sym),
+                            .args_start = sp.start,
+                            .args_len = sp.len,
+                            .catch_block = self.active_catch_block,
+                        });
+                        return;
+                    }
+                    if (self.ctx.getShape(sid)) |shape| {
+                        if (shape.findFieldSlot(mb.fname)) |slot| {
+                            _ = try self.f.emit(self.cur_block, .{
+                                .id = 0,
+                                .op = .store_field,
+                                .ty = .void_t,
+                                .a = mb.obj,
+                                .b = rhs,
+                                .shape_id = sid,
+                                .slot_index = slot,
+                            });
+                            return;
+                        }
+                    }
+                }
+                const str_id = try self.const_pool.internString(mb.fname);
+                _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .set_prop_ic, .ty = .void_t, .a = mb.obj, .b = rhs, .imm_i64 = str_id });
+            },
+            .other => |node| try self.storeAssignTarget(node, rhs),
+        }
+    }
+
     fn storeAssignTarget(self: *FnBuilder, target: NodeId, rhs: ir.ValueId) anyerror!void {
         if (self.hir.kindOf(target) == .identifier) {
             if (identText(self.hir, self.sint, target)) |vname| {
                 if (self.mutable_locals.get(vname)) |slot| {
                     var store_v = rhs;
-                    if (self.f.insts.items[slot].ty == .f64_t and self.f.insts.items[store_v].ty == .i64_t) {
+                    const slot_ty = self.f.insts.items[slot].ty;
+                    const val_ty = self.f.insts.items[store_v].ty;
+                    if (slot_ty == .f64_t and val_ty == .i64_t) {
                         store_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = store_v });
+                    } else if (slot_ty == .i64_t and val_ty == .f64_t) {
+                        store_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .f64_to_i64, .ty = .i64_t, .a = store_v });
                     }
                     _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = slot, .b = store_v });
                 } else if (!self.env.contains(vname) and self.ctx.module_globals.contains(vname)) {
@@ -6078,7 +6396,7 @@ fn subtreeHasFloat(hir: *const Hir, sint: *const StringInterner, id: NodeId) boo
     return switch (hir.kindOf(id)) {
         .literal_number => blk: {
             const fv = hir_mod.literalNumberOf(hir, id);
-            break :blk (@floor(fv) != fv);
+            break :blk (@floor(fv) != fv) or std.math.signbit(fv);
         },
         .block_stmt => blk: {
             for (hir_mod.blockStmts(hir, id)) |s| {
@@ -6094,17 +6412,54 @@ fn subtreeHasFloat(hir: *const Hir, sint: *const StringInterner, id: NodeId) boo
         },
         .for_stmt => blk: {
             const fp = hir_mod.forStmtOf(hir, id);
-            break :blk subtreeHasFloat(hir, sint, fp.init) or subtreeHasFloat(hir, sint, fp.cond) or subtreeHasFloat(hir, sint, fp.body);
+            break :blk subtreeHasFloat(hir, sint, fp.init) or subtreeHasFloat(hir, sint, fp.cond) or subtreeHasFloat(hir, sint, fp.update) or subtreeHasFloat(hir, sint, fp.body);
         },
-        .while_stmt => blk: {
+        .while_stmt, .do_while_stmt => blk: {
             const wp = hir_mod.whileOf(hir, id);
             break :blk subtreeHasFloat(hir, sint, wp.cond) or subtreeHasFloat(hir, sint, wp.body);
         },
+        .for_of_stmt, .for_in_stmt => blk: {
+            const fp = hir_mod.forInOf(hir, id);
+            break :blk subtreeHasFloat(hir, sint, fp.source) or subtreeHasFloat(hir, sint, fp.body);
+        },
+        .try_stmt => blk: {
+            const tp = hir_mod.tryOf(hir, id);
+            break :blk subtreeHasFloat(hir, sint, tp.block) or subtreeHasFloat(hir, sint, tp.catch_block) or subtreeHasFloat(hir, sint, tp.finally_block);
+        },
+        .switch_stmt => blk: {
+            const sp = hir_mod.switchOf(hir, id);
+            if (subtreeHasFloat(hir, sint, sp.discriminant)) break :blk true;
+            for (hir.childSlice(sp.cases_start, sp.cases_len)) |cid| {
+                const cp = hir_mod.switchCaseOf(hir, cid);
+                if (subtreeHasFloat(hir, sint, cp.value)) break :blk true;
+                for (hir.childSlice(cp.stmts_start, cp.stmts_len)) |st| {
+                    if (subtreeHasFloat(hir, sint, st)) break :blk true;
+                }
+            }
+            break :blk false;
+        },
+        .unary_op => subtreeHasFloat(hir, sint, hir_mod.unaryOf(hir, id).operand),
+        .conditional => blk: {
+            const cp = hir_mod.conditionalOf(hir, id);
+            break :blk subtreeHasFloat(hir, sint, cp.cond) or subtreeHasFloat(hir, sint, cp.then_branch) or subtreeHasFloat(hir, sint, cp.else_branch);
+        },
+        .logical_op => blk: {
+            const lp = hir_mod.logicalOf(hir, id);
+            break :blk subtreeHasFloat(hir, sint, lp.lhs) or subtreeHasFloat(hir, sint, lp.rhs);
+        },
         .binary_op => blk: {
             const bp = hir_mod.binopOf(hir, id);
+            // Bitwise truncation `(x) | 0` produces an integer, so don't force float return on `(a / b) | 0`!
+            if (bp.op == .bit_or or bp.op == .bit_and or bp.op == .bit_xor or bp.op == .shl or bp.op == .shr or bp.op == .shr_unsigned) {
+                break :blk false;
+            }
+            if (bp.op == .div) break :blk true;
             break :blk subtreeHasFloat(hir, sint, bp.lhs) or subtreeHasFloat(hir, sint, bp.rhs);
         },
-        .assignment => subtreeHasFloat(hir, sint, hir_mod.assignmentOf(hir, id).value),
+        .assignment => blk: {
+            const ap = hir_mod.assignmentOf(hir, id);
+            break :blk (ap.op == .div) or subtreeHasFloat(hir, sint, ap.value);
+        },
         .member_access => blk: {
             const mp = hir_mod.memberOf(hir, id);
             if (identText(hir, sint, mp.object)) |oname| {
