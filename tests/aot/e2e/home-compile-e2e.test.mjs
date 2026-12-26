@@ -823,3 +823,65 @@ console.log("w9_std", bigSort[0], bigSort[19], words.join(","), spIns.join(","),
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('home compile AOT matches Node.js on Wave 10 features (Date, structuredClone, RegExp.exec, multi-arg concat, str pos args, subarray, getOwnPropertyNames, computed keys, UBFIZ/MNEG/FNMSUB)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'home-compile-wave10-'))
+  try {
+    const src = `function w10Run(x: number, b: number, fa: number, fb: number, fc: number): string {
+  const utcMs = Date.UTC(2026, 6, 4, 12, 34, 56, 789);
+  const d1 = new Date(utcMs);
+  const d2 = new Date("2024-02-29T23:59:59.500Z");
+  const parsedLeap = Date.parse("2024-02-29T23:59:59.500Z");
+  const orig = { tag: "orig", nums: [1, 2, 3], inner: { v: 10 } };
+  const cloned = structuredClone(orig);
+  cloned.nums.push(99);
+  cloned.inner.v = 777;
+  const mOrig = new Map<string, number>([["a", 1], ["b", 2]]);
+  const mClone = structuredClone(mOrig);
+  mClone.set("c", 3);
+  const exM = /[a-z]+\\d+/.exec("123 foo99 bar");
+  const catMulti = [1, 2].concat([3, 4], 5, [6], 7);
+  const catEmpty = [10, 20].concat();
+  const s = "hello world";
+  const subArr = new Int32Array([10, 20, 30, 40, 50]).subarray(1, 4);
+  const ck = "alpha";
+  const dynObj = { [ck]: 10, ["x" + "y"]: 20 };
+  const ownNames = Object.getOwnPropertyNames(dynObj);
+  const ubfiz = (x & 0xF) << 4;
+  const mneg = -(x * b);
+  const fnmsub = fa * fb - fc;
+  const aff = ((x + 10) === 52 ? 1 : 0) + ((-x) !== -7 ? 2 : 0) + ((x | 0xFF) & 0x0F);
+  return [
+    d1.toISOString(),
+    String(d1.getTime() === utcMs ? 1 : 0),
+    String(d1 instanceof Date ? 1 : 0),
+    \`\${d1.getUTCFullYear()}-\${d1.getUTCMonth()}-\${d1.getUTCDate()}-\${d1.getUTCDay()}-\${d1.getUTCHours()}-\${d1.getUTCMinutes()}-\${d1.getUTCSeconds()}-\${d1.getUTCMilliseconds()}\`,
+    d2.toISOString(),
+    String(d2.valueOf() === parsedLeap ? 1 : 0),
+    \`\${orig.nums.length}/\${cloned.nums.length}/\${orig.inner.v}/\${cloned.inner.v}/\${mOrig.size}/\${mClone.size}\`,
+    exM ? exM[0] : "",
+    catMulti.join(","),
+    catEmpty.join(","),
+    \`\${s.startsWith("world", 6) ? 1 : 0}\${s.startsWith("hello", 1) ? 1 : 0}\${s.endsWith("hello", 5) ? 1 : 0}\${s.endsWith("world", 5) ? 1 : 0}\${s.includes("o", 5) ? 1 : 0}\${s.includes("o", 8) ? 1 : 0}\`,
+    \`\${s.indexOf("o", 5)}/\${s.indexOf("o", 8)}/\${"hello".indexOf("e", -3)}\`,
+    \`\${subArr[0]},\${subArr[1]},\${subArr[2]}\`,
+    \`\${ownNames.join(",")}:\${dynObj.alpha + dynObj.xy}\`,
+    \`\${ubfiz}/\${mneg}/\${fnmsub}/\${aff}\`,
+  ].join("|");
+}
+console.log("w10_all", w10Run(42, 3, 3.0, 7.0, 5.0));
+`
+    const tsFile = join(dir, 'wave10.ts')
+    const outBin = join(dir, 'wave10_aot')
+    writeFileSync(tsFile, src)
+
+    const nodeOut = runCmd(process.execPath, [tsFile], dir)
+    assert.equal(nodeOut.status, 0, nodeOut.stderr)
+
+    const { run } = compileAndRunAot(tsFile, outBin, ['--no-eval'])
+    assert.equal(run.stdout, nodeOut.stdout, 'Wave 10 AOT output must match Node.js byte-for-byte')
+  }
+  finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

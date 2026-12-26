@@ -873,6 +873,53 @@ test "end-to-end AOT pipeline differential parity vs Node.js across fusion, NaN,
         \\const rgbVal = 0x12AB34;
         \\const greenCh = (rgbVal >>> 8) & 0xFF;
         \\console.log("w9_std", bigSort[0], bigSort[19], w9Words.join(","), spIns.join(","), spRemoved.join(","), toSp.join(","), squares.join(","), mappedFrom.join(","), grouped.get("even").join(","), grouped.get("odd").join(","), sumPair([17, 25]), pairMapped.join(","), encUri, decodeURIComponent(encUri), encodeURI("https://x.io/a b"), b64Val, atob(b64Val), greenCh, -(3.5 * 4.0), Math.floor(bigSort.length / 4), bigSort.length % 4);
+        \\
+        \\// Wave 10 parity: native UTC Date, structuredClone deep isolation, RegExp.exec, multi-arg/scalar concat,
+        \\// String startsWith/endsWith/includes/indexOf position arg, subarray, Object.getOwnPropertyNames,
+        \\// static computed keys, opt.zig affine cmp / mask absorption, and ARM64 UBFIZ/MNEG/FNMSUB!
+        \\function w10Run(x: number, b: number, fa: number, fb: number, fc: number): string {
+        \\  const utcMs = Date.UTC(2026, 6, 4, 12, 34, 56, 789);
+        \\  const d1 = new Date(utcMs);
+        \\  const d2 = new Date("2024-02-29T23:59:59.500Z");
+        \\  const parsedLeap = Date.parse("2024-02-29T23:59:59.500Z");
+        \\  const orig = { tag: "orig", nums: [1, 2, 3], inner: { v: 10 } };
+        \\  const cloned = structuredClone(orig);
+        \\  cloned.nums.push(99);
+        \\  cloned.inner.v = 777;
+        \\  const mOrig = new Map<string, number>([["a", 1], ["b", 2]]);
+        \\  const mClone = structuredClone(mOrig);
+        \\  mClone.set("c", 3);
+        \\  const exM = /[a-z]+\d+/.exec("123 foo99 bar");
+        \\  const catMulti = [1, 2].concat([3, 4], 5, [6], 7);
+        \\  const catEmpty = [10, 20].concat();
+        \\  const s = "hello world";
+        \\  const subArr = new Int32Array([10, 20, 30, 40, 50]).subarray(1, 4);
+        \\  const ck = "alpha";
+        \\  const dynObj = { [ck]: 10, ["x" + "y"]: 20 };
+        \\  const ownNames = Object.getOwnPropertyNames(dynObj);
+        \\  const ubfiz = (x & 0xF) << 4;
+        \\  const mneg = -(x * b);
+        \\  const fnmsub = fa * fb - fc;
+        \\  const aff = ((x + 10) === 52 ? 1 : 0) + ((-x) !== -7 ? 2 : 0) + ((x | 0xFF) & 0x0F);
+        \\  return [
+        \\    d1.toISOString(),
+        \\    String(d1.getTime() === utcMs ? 1 : 0),
+        \\    String(d1 instanceof Date ? 1 : 0),
+        \\    `${d1.getUTCFullYear()}-${d1.getUTCMonth()}-${d1.getUTCDate()}-${d1.getUTCDay()}-${d1.getUTCHours()}-${d1.getUTCMinutes()}-${d1.getUTCSeconds()}-${d1.getUTCMilliseconds()}`,
+        \\    d2.toISOString(),
+        \\    String(d2.valueOf() === parsedLeap ? 1 : 0),
+        \\    `${orig.nums.length}/${cloned.nums.length}/${orig.inner.v}/${cloned.inner.v}/${mOrig.size}/${mClone.size}`,
+        \\    exM ? exM[0] : "",
+        \\    catMulti.join(","),
+        \\    catEmpty.join(","),
+        \\    `${s.startsWith("world", 6) ? 1 : 0}${s.startsWith("hello", 1) ? 1 : 0}${s.endsWith("hello", 5) ? 1 : 0}${s.endsWith("world", 5) ? 1 : 0}${s.includes("o", 5) ? 1 : 0}${s.includes("o", 8) ? 1 : 0}`,
+        \\    `${s.indexOf("o", 5)}/${s.indexOf("o", 8)}/${"hello".indexOf("e", -3)}`,
+        \\    `${subArr[0]},${subArr[1]},${subArr[2]}`,
+        \\    `${ownNames.join(",")}:${dynObj.alpha + dynObj.xy}`,
+        \\    `${ubfiz}/${mneg}/${fnmsub}/${aff}`,
+        \\  ].join("|");
+        \\}
+        \\console.log("w10_all", w10Run(42, 3, 3.0, 7.0, 5.0));
     ;
 
     const helper_path = dir ++ "/helper.ts";
