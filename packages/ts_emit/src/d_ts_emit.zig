@@ -734,7 +734,7 @@ pub const Emitter = struct {
             if (f.flags.is_private) {
                 try self.emitMappedModifierBefore(node, "private");
                 if (f.flags.is_static) try self.emitMappedModifierBefore(node, "static");
-                if (f.name != hir_mod.none_node_id) try self.emitIdentifier(f.name);
+                try self.emitPropertyKey(f.name, f.flags.is_computed_name);
                 try self.write(";");
                 try self.mapAt(self.hir.spanOf(node).end);
                 return;
@@ -750,10 +750,20 @@ pub const Emitter = struct {
         }
         if (f.flags.is_constructor) {
             try self.write("constructor");
+        } else if (!top_level) {
+            try self.emitPropertyKey(f.name, f.flags.is_computed_name);
         } else if (f.name != hir_mod.none_node_id) {
             try self.emitIdentifier(f.name);
         }
         if (!top_level and f.flags.is_optional) try self.write("?");
+        try self.emitFnSignature(node);
+        try self.write(";");
+        try self.mapAt(self.hir.spanOf(node).end);
+    }
+
+    /// Emit a function's type parameters, parameters and return type.
+    fn emitFnSignature(self: *Emitter, node: NodeId) !void {
+        const f = hir_mod.fnDeclOf(self.hir, node);
         try self.emitTypeParameters(hir_mod.fnTypeParams(self.hir, node));
         const saved_fn_jsdoc = self.current_fn_jsdoc;
         defer self.current_fn_jsdoc = saved_fn_jsdoc;
@@ -782,14 +792,16 @@ pub const Emitter = struct {
                 try self.write(rendered);
             }
         }
-        try self.write(";");
-        try self.mapAt(self.hir.spanOf(node).end);
     }
 
     fn isFunctionExpr(self: *const Emitter, node: NodeId) bool {
         if (node == hir_mod.none_node_id) return false;
         const kind = self.hir.kindOf(node);
         return kind == .arrow_fn or kind == .fn_expr;
+    }
+
+    fn isFunctionNode(self: *const Emitter, node: NodeId) bool {
+        return self.isFunctionExpr(node) or (node != hir_mod.none_node_id and self.hir.kindOf(node) == .fn_decl);
     }
 
     fn isAsConstExpr(self: *const Emitter, node: NodeId) bool {
@@ -1716,6 +1728,16 @@ pub const Emitter = struct {
         try self.mapAt(span.end);
     }
 
+    /// Whether a computed key can name a declared member: `[a.b]` or a literal.
+    fn isDeclarableKey(self: *const Emitter, key: NodeId) bool {
+        return switch (self.hir.kindOf(key)) {
+            .identifier, .literal_string, .literal_number => true,
+            .member_access => self.isDeclarableKey(hir_mod.memberOf(self.hir, key).object),
+            .unary_op => self.hir.kindOf(hir_mod.unaryOf(self.hir, key).operand) == .literal_number,
+            else => false,
+        };
+    }
+
     /// Append a non-computed property name. `written` is its source text, kept
     /// for quoted and numeric names; a name without one is quoted when needed.
     fn appendPropertyName(self: *Emitter, buf: *std.ArrayListUnmanaged(u8), name: []const u8, written: ?[]const u8) !void {
@@ -1765,6 +1787,16 @@ pub const Emitter = struct {
             try self.write(keyword);
             try self.write(" ");
         }
+    }
+
+    /// Whether TypeScript leaves this class member out of the declaration.
+    fn omitsClassMember(self: *const Emitter, node: NodeId) bool {
+        const kind = self.hir.kindOf(node);
+        if (kind == .decorator) return true;
+        if (self.options.strip_internal and self.isInternalDecl(node)) return true;
+        if (kind != .object_property) return false;
+        const op = hir_mod.objectPropertyOf(self.hir, node);
+        return op.is_computed and !self.isDeclarableKey(op.key);
     }
 
     fn emitClass(self: *Emitter, node: NodeId) !void {
@@ -1826,8 +1858,7 @@ pub const Emitter = struct {
         try self.write(" {");
         var has_any_member = false;
         for (members) |m| {
-            if (self.hir.kindOf(m) == .decorator) continue;
-            if (self.options.strip_internal and self.isInternalDecl(m)) continue;
+            if (self.omitsClassMember(m)) continue;
             has_any_member = true;
             break;
         }
@@ -1878,8 +1909,7 @@ pub const Emitter = struct {
             }
         }
         for (members) |m| {
-            if (self.hir.kindOf(m) == .decorator) continue;
-            if (self.options.strip_internal and self.isInternalDecl(m)) continue;
+            if (self.omitsClassMember(m)) continue;
             try self.write(self.options.newline);
             try self.indent();
             switch (self.hir.kindOf(m)) {
@@ -1892,19 +1922,23 @@ pub const Emitter = struct {
                 },
                 .object_property => {
                     const op = hir_mod.objectPropertyOf(self.hir, m);
-                    const has_mod = op.visibility != .public or op.is_static or op.is_readonly;
+                    const has_mod = op.visibility != .public or op.is_static or op.is_abstract or op.is_readonly;
                     if (!has_mod) try self.mapAt(self.hir.spanOf(m).start);
                     switch (op.visibility) {
                         .private => try self.emitMappedModifierBefore(m, "private"),
                         .protected => try self.emitMappedModifierBefore(m, "protected"),
                         .public => {},
                     }
+                    if (op.is_abstract) try self.emitMappedModifierBefore(m, "abstract");
                     if (op.is_static) try self.emitMappedModifierBefore(m, "static");
                     if (op.is_readonly) try self.emitMappedModifierBefore(m, "readonly");
-                    if (op.is_computed) try self.emitReference(op.key) else try self.emitIdentifier(op.key);
+                    try self.emitPropertyKey(op.key, op.is_computed);
                     if (op.is_optional and op.visibility != .private) try self.write("?");
                     if (op.visibility == .private) {
                         // TypeScript omits types and initializers for private fields in .d.ts.
+                    } else if (op.is_method and self.isFunctionNode(op.value)) {
+                        // HIR stores `[key]() {}` as a property holding the function.
+                        try self.emitFnSignature(op.value);
                     } else if (op.type_annotation != hir_mod.none_node_id) {
                         try self.write(": ");
                         try self.emitTypeNode(op.type_annotation);
@@ -1916,7 +1950,7 @@ pub const Emitter = struct {
                         try self.emitInferredFunctionExprType(op.value);
                     } else if (self.type_interner) |ti| {
                         var prop_t: ts_checker.TypeId = self.hir.typeOf(m);
-                        if (prop_t == 0 and op.key != hir_mod.none_node_id) prop_t = self.hir.typeOf(op.key);
+                        if (prop_t == 0 and !op.is_computed and op.key != hir_mod.none_node_id) prop_t = self.hir.typeOf(op.key);
                         if (prop_t == 0 and !op.is_static and class_instance_t != 0 and op.key != hir_mod.none_node_id and self.hir.kindOf(op.key) == .identifier) {
                             const key_id = hir_mod.identifierOf(self.hir, op.key).name;
                             if (ti.objectMember(class_instance_t, key_id)) |mt| prop_t = mt;
@@ -4637,6 +4671,30 @@ test "d.ts: interface and object type members keep their declared form" {
     , out);
 }
 
+test "d.ts: class members keep quoted and computed names" {
+    try expectEmitUnchanged(
+        \\export declare class C {
+        \\    "a-b": number;
+        \\    "m-q"(): void;
+        \\    static [Symbol.hasInstance]?<T>(x: T): boolean;
+        \\    readonly [Symbol.toStringTag]: string;
+        \\    get "g-q"(): string;
+        \\}
+        \\
+    );
+    try expectInferred(
+        \\export const key: unique symbol = Symbol();
+        \\export class D { [key] = 2; [key + ""] = 1; }
+        \\
+    ,
+        \\export declare const key: unique symbol;
+        \\export declare class D {
+        \\    [key]: number;
+        \\}
+        \\
+    );
+}
+
 test "d.ts: destructured parameters keep their pattern" {
     try expectEmitUnchanged(
         \\export type F = (this: Date, { a, b: x, "q-r": y, ...rest }: Options, [c, , { d }]?: any, ...[e]: any) => void;
@@ -4645,4 +4703,32 @@ test "d.ts: destructured parameters keep their pattern" {
     const out = try emitTestSource("export declare const k: \"kk\";\nexport function f({ a = 1, b: { c = 2 }, [k]: v }: P = {}): void {}\n");
     defer T.allocator.free(out);
     try T.expectEqualStrings("export declare const k: \"kk\";\nexport declare function f({ a, b: { c }, [k]: v }?: P): void;\n", out);
+}
+
+test "d.ts: abstract class properties stay abstract" {
+    try expectEmitUnchanged(
+        \\export declare abstract class C {
+        \\    abstract x: number;
+        \\    protected abstract readonly y?: string;
+        \\    abstract [Symbol.toStringTag]: string;
+        \\}
+        \\
+    );
+}
+
+fn expectInferred(src: []const u8, expected: []const u8) !void {
+    const s = try newSetup(src);
+    defer destroySetup(s);
+    var ti = try ts_checker.Interner.init(T.allocator);
+    defer ti.deinit();
+    var engine = try ts_checker.Engine.init(T.allocator, &ti);
+    defer engine.deinit();
+    var checker = ts_checker.Checker.init(T.allocator, &s.hir, &ti, &s.sint, &engine);
+    defer checker.deinit();
+    try checker.checkSourceFile(s.root);
+    var em = Emitter.initWithTypes(T.allocator, &s.hir, &s.sint, &ti, .{ .indent = "    ", .multiline_object_types = true });
+    defer em.deinit();
+    em.setSource(src);
+    try em.emitSourceFile(s.root);
+    try T.expectEqualStrings(expected, em.out.items);
 }
