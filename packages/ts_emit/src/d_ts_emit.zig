@@ -413,6 +413,14 @@ pub const Emitter = struct {
         };
     }
 
+    /// Whether a top-level statement makes its file a module. The alias
+    /// `import X = N` does not, unless it is exported.
+    fn isModuleSyntax(self: *const Emitter, node: NodeId) bool {
+        if (self.hir.kindOf(node) != .import_decl) return self.isExport(node);
+        const imp = hir_mod.importOf(self.hir, node);
+        return imp.is_export or imp.import_equals == hir_mod.none_node_id;
+    }
+
     /// `import X = N` or `import X = require("m")`, not an ES import.
     fn isImportAlias(self: *const Emitter, node: NodeId) bool {
         if (self.hir.kindOf(node) != .import_decl) return false;
@@ -451,14 +459,14 @@ pub const Emitter = struct {
         try js_emit.collectConstEnums(self.gpa, self.hir, self.interner, root, &self.local_const_enums, self.options.external_const_enums, false);
         try self.populateTypeNames(stmts);
         var has_import = false;
-        var has_export = self.options.force_module_emit;
+        var is_module = self.options.force_module_emit;
         var has_namespace = false;
         for (stmts) |node| {
             has_namespace = has_namespace or self.hir.kindOf(node) == .namespace_decl;
             has_import = has_import or self.hir.kindOf(node) == .import_decl;
-            has_export = has_export or self.isExport(node);
+            is_module = is_module or self.isModuleSyntax(node);
         }
-        if ((has_export or has_namespace) and !self.collect_import_uses) {
+        if ((is_module or has_namespace) and !self.collect_import_uses) {
             // Visit the exported declaration surface (and transitively any
             // referenced local declarations) through the same HIR emitter so
             // unused imports and unreferenced non-exported module locals are
@@ -475,14 +483,14 @@ pub const Emitter = struct {
             for (stmts) |node| {
                 // Without a module marker every top-level declaration is public.
                 if (!self.isExport(node) and !self.isAmbientModuleBlock(node) and
-                    (has_export or self.declaredNameOf(node) == null)) continue;
+                    (is_module or self.declaredNameOf(node) == null)) continue;
                 if (self.options.strip_internal and self.isInternalDecl(node)) continue;
                 try collector.emitDeclaration(node);
             }
             var visited_locals: std.AutoHashMapUnmanaged(NodeId, void) = .empty;
             defer visited_locals.deinit(self.gpa);
             var changed = true;
-            while (has_export and changed) {
+            while (is_module and changed) {
                 changed = false;
                 for (stmts) |node| {
                     if (self.isExport(node) or visited_locals.contains(node)) continue;
@@ -498,7 +506,7 @@ pub const Emitter = struct {
             self.kept_namespace_members.deinit(self.gpa);
             self.kept_namespace_members = collector.kept_namespace_members;
             collector.kept_namespace_members = .empty;
-            if (has_export) {
+            if (is_module) {
                 self.import_uses.deinit(self.gpa);
                 self.import_uses = collector.import_uses;
                 collector.import_uses = .empty;
@@ -514,7 +522,7 @@ pub const Emitter = struct {
         var emitted_module_syntax = false;
         var has_explicit_module_export = false;
         if (self.options.is_js_source and !self.collect_import_uses) {
-            if (try self.emitJsTopLevelTypedefs(has_export)) {
+            if (try self.emitJsTopLevelTypedefs(is_module)) {
                 first = false;
                 emitted_module_syntax = true;
             }
@@ -541,7 +549,7 @@ pub const Emitter = struct {
             try self.emitDeclaration(s);
         }
         // The marker keeps the output a module, and its locals unexported.
-        if (has_export and (!emitted_module_syntax or (emitted_local and !has_explicit_module_export))) {
+        if (is_module and (!emitted_module_syntax or (emitted_local and !has_explicit_module_export))) {
             if (!first) try self.write(self.options.newline);
             first = false;
             try self.write("export {};");
@@ -3979,8 +3987,8 @@ test "d.ts: enum declaration" {
     try T.expect(std.mem.indexOf(u8, out, "Blue = 2\n") != null);
 }
 
-test "d.ts: imports passed through" {
-    const out = try emitTest("import { useState } from \"react\";");
+test "d.ts: used imports passed through" {
+    const out = try emitTest("import { useState } from \"react\"; export type S = useState;");
     defer T.allocator.free(out);
     try T.expect(std.mem.indexOf(u8, out, "import { useState } from \"react\";") != null);
 }
@@ -4213,6 +4221,48 @@ test "d.ts: global and module augmentations are kept" {
         .{
             .source = "declare module \"a\" { global { interface W { w: 1 } } export {}; }",
             .expected = "declare module \"a\" {\n    global {\n        interface W {\n            w: 1;\n        }\n    }\n    export {};\n}\n",
+        },
+    }) |fixture| {
+        const output = try emitTestSource(fixture.source);
+        defer T.allocator.free(output);
+        try T.expectEqualStrings(fixture.expected, output);
+    }
+}
+
+test "d.ts: files with only imports are modules" {
+    // Expected text is what TypeScript 5.9.3 writes.
+    for ([_]struct { source: []const u8, expected: []const u8 }{
+        .{
+            .source = "import { A } from \"./u1\";",
+            .expected = "export {};\n",
+        },
+        .{
+            .source = "import \"./u1\"; const x: number = 1; interface L { l: 1 }",
+            .expected = "import \"./u1\";\n",
+        },
+        .{
+            .source = "import { A } from \"./u1\"; interface L { l: A } interface M { m: 1 } declare global { interface Window { foo: L } }",
+            .expected = "import { A } from \"./u1\";\ninterface L {\n    l: A;\n}\ndeclare global {\n    interface Window {\n        foo: L;\n    }\n}\nexport {};\n",
+        },
+        .{
+            .source = "import \"./u1\"; interface L { l: 1 } declare module \"./u1\" { interface A { extra: L } }",
+            .expected = "import \"./u1\";\ninterface L {\n    l: 1;\n}\ndeclare module \"./u1\" {\n    interface A {\n        extra: L;\n    }\n}\nexport {};\n",
+        },
+        .{
+            .source = "import * as u from \"./u1\"; namespace N { export type T = u.A } import X = N; type R = X.T;",
+            .expected = "export {};\n",
+        },
+        .{
+            .source = "import type { A } from \"./u1\"; function f(a: A): A { return a; } class C { x: A | undefined }",
+            .expected = "export {};\n",
+        },
+        .{
+            .source = "import x = require(\"./m\"); const y: number = 1;",
+            .expected = "export {};\n",
+        },
+        .{
+            .source = "import { A } from \"./u1\"; declare module \"./u1\" { interface A { x: 1 } }",
+            .expected = "declare module \"./u1\" {\n    interface A {\n        x: 1;\n    }\n}\nexport {};\n",
         },
     }) |fixture| {
         const output = try emitTestSource(fixture.source);
