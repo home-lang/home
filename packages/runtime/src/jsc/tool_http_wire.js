@@ -185,6 +185,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       this.readableEnded = false;
       this._chunks = [];
       this._encoding = null;
+      this._decoder = null;
       this._paused = false;
       this._flowing = false;
       this._ended = false;
@@ -195,7 +196,15 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
 
     setEncoding(enc) {
       this._encoding = enc || 'utf8';
+      const SD = globalThis.__home_string_decoder;
+      this._decoder = typeof SD === 'function' ? new SD(this._encoding) : null;
       return this;
+    }
+
+    _decodeBuf(buf) {
+      if (!this._encoding) return buf;
+      if (this._decoder) return this._decoder.write(buf);
+      return buf.toString(this._encoding);
     }
 
     _pushChunk(buf) {
@@ -222,9 +231,11 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (this._paused || !this._flowing) return;
       while (this._chunks.length > 0 && !this._paused && !this.destroyed) {
         const buf = this._chunks.shift();
-        const payload = this._encoding ? buf.toString(this._encoding) : buf;
-        this.emit('data', payload);
-        for (const dest of this._pipes) dest.write(payload);
+        const payload = this._decodeBuf(buf);
+        if (payload !== '') {
+          this.emit('data', payload);
+          for (const entry of this._pipes) entry.dest.write(payload);
+        }
       }
       if (this._ended && this._chunks.length === 0 && !this.readableEnded) {
         this._emitEnd();
@@ -233,11 +244,18 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
 
     _emitEnd() {
       if (this.readableEnded) return;
+      if (this._decoder) {
+        const tail = this._decoder.end();
+        if (tail) {
+          this.emit('data', tail);
+          for (const entry of this._pipes) entry.dest.write(tail);
+        }
+      }
       this.readableEnded = true;
       this.complete = true;
       this.emit('end');
-      for (const dest of this._pipes) {
-        if (typeof dest.end === 'function') dest.end();
+      for (const entry of this._pipes) {
+        if (entry.end !== false && typeof entry.dest.end === 'function') entry.dest.end();
       }
       if (!this._closeEmitted) {
         this._closeEmitted = true;
@@ -268,11 +286,11 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (typeof size === 'number' && size > 0 && size < all.byteLength) {
         const out = all.subarray(0, size);
         this._chunks = [all.subarray(size)];
-        return this._encoding ? out.toString(this._encoding) : out;
+        return this._decodeBuf(out);
       }
       this._chunks = [];
       if (this._ended && !this.readableEnded) queueMicrotask(() => this._emitEnd());
-      return this._encoding ? all.toString(this._encoding) : all;
+      return this._decodeBuf(all);
     }
 
     pause() { this._paused = true; this._flowing = false; return this; }
@@ -283,10 +301,29 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       return this;
     }
     isPaused() { return this._paused; }
-    pipe(dest) {
-      this._pipes.push(dest);
+    pipe(dest, opts) {
+      this._pipes.push({ dest, end: !(opts && opts.end === false) });
+      if (typeof dest.emit === 'function') dest.emit('pipe', this);
       this.resume();
       return dest;
+    }
+    unpipe(dest) {
+      if (dest === undefined) {
+        const prev = this._pipes.slice();
+        this._pipes = [];
+        for (const entry of prev) {
+          if (typeof entry.dest.emit === 'function') entry.dest.emit('unpipe', this, { hasUnpiped: true });
+        }
+      } else {
+        this._pipes = this._pipes.filter((entry) => {
+          if (entry.dest === dest) {
+            if (typeof entry.dest.emit === 'function') entry.dest.emit('unpipe', this, { hasUnpiped: true });
+            return false;
+          }
+          return true;
+        });
+      }
+      return this;
     }
     setTimeout(msecs, cb) {
       if (this.socket && typeof this.socket.setTimeout === 'function') this.socket.setTimeout(msecs, cb);
@@ -396,7 +433,10 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     }
 
     getHeader(name) {
-      const entry = this._headers.get(String(name).toLowerCase());
+      if (typeof name !== 'string') {
+        throw makeErr('ERR_INVALID_ARG_TYPE', 'The "name" argument must be of type string.', TypeError);
+      }
+      const entry = this._headers.get(name.toLowerCase());
       return entry ? entry.value : undefined;
     }
 
@@ -415,12 +455,16 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     }
 
     hasHeader(name) {
-      return this._headers.has(String(name).toLowerCase());
+      if (typeof name !== 'string') {
+        throw makeErr('ERR_INVALID_ARG_TYPE', 'The "name" argument must be of type string.', TypeError);
+      }
+      return this._headers.has(name.toLowerCase());
     }
 
     removeHeader(name) {
       if (this.headersSent) throw makeErr('ERR_HTTP_HEADERS_SENT', 'Cannot remove headers after they are sent to the client');
-      this._headers.delete(String(name).toLowerCase());
+      validateHeaderName(name);
+      this._headers.delete(name.toLowerCase());
     }
 
     addTrailers(headers) {
@@ -519,14 +563,33 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         headers = statusMessage;
       }
       if (Array.isArray(headers)) {
-        for (let i = 0; i + 1 < headers.length; i += 2) {
-          this.setHeader(String(headers[i]), headers[i + 1]);
+        const seenInCall = new Set();
+        if (headers.length > 0 && Array.isArray(headers[0])) {
+          for (let i = 0; i < headers.length; i++) {
+            const pair = headers[i];
+            if (!Array.isArray(pair) || pair.length !== 2) {
+              throw makeErr('ERR_INVALID_ARG_VALUE', 'The argument \'headers\' is invalid.', TypeError);
+            }
+            const k = pair[0];
+            const lower = typeof k === 'string' ? k.toLowerCase() : '';
+            if (seenInCall.has(lower)) this.appendHeader(k, pair[1]);
+            else { this.setHeader(k, pair[1]); seenInCall.add(lower); }
+          }
+        } else {
+          if (headers.length % 2 !== 0) {
+            throw makeErr('ERR_INVALID_ARG_VALUE', `The argument 'headers' is invalid. Received an odd number of elements (${headers.length})`, TypeError);
+          }
+          for (let i = 0; i < headers.length; i += 2) {
+            const k = headers[i];
+            const lower = typeof k === 'string' ? k.toLowerCase() : '';
+            if (seenInCall.has(lower)) this.appendHeader(k, headers[i + 1]);
+            else { this.setHeader(k, headers[i + 1]); seenInCall.add(lower); }
+          }
         }
       } else if (headers && typeof headers === 'object') {
         for (const k in headers) {
           if (Object.prototype.hasOwnProperty.call(headers, k)) {
-            const v = headers[k];
-            if (v !== undefined) this.setHeader(k, v);
+            this.setHeader(k, headers[k]);
           }
         }
       }
@@ -655,7 +718,10 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         throw makeErr('ERR_INVALID_ARG_TYPE', 'The "chunk" argument must be of type string or an instance of Buffer or Uint8Array.', TypeError);
       }
       if (this.writableEnded) {
-        if (typeof cb === 'function') this.once('finish', cb);
+        if (typeof cb === 'function') {
+          if (this.writableFinished) queueMicrotask(cb);
+          else this.once('finish', cb);
+        }
         return this;
       }
       const isUtf8StringChunk = typeof chunk === 'string' && (!encoding || encoding === 'utf8' || encoding === 'utf-8');
@@ -737,13 +803,13 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       const done = this._onFinished;
       this._onFinished = null;
       if (typeof done === 'function') done();
-      const ev = this._events;
-      if (ev && ((ev.finish && ev.finish.length > 0) || (ev.close && ev.close.length > 0))) {
-        queueMicrotask(() => {
-          this.emit('finish');
+      queueMicrotask(() => {
+        this.emit('finish');
+        if (!this._closeEmitted) {
+          this._closeEmitted = true;
           this.emit('close');
-        });
-      }
+        }
+      });
       return this;
     }
 
@@ -752,7 +818,12 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       this.destroyed = true;
       if (err) queueMicrotask(() => this.emit('error', err));
       if (this.socket && !this.socket.destroyed) this.socket.destroy(err);
-      queueMicrotask(() => this.emit('close'));
+      queueMicrotask(() => {
+        if (!this._closeEmitted) {
+          this._closeEmitted = true;
+          this.emit('close');
+        }
+      });
       return this;
     }
   }
