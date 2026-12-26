@@ -750,8 +750,32 @@ pub export fn __home_rt_nursery_bytes() callconv(.c) u64 {
 threadlocal var g_simple_exc_active: bool = false;
 threadlocal var g_simple_exc_bits: u64 = Value.undefinedVal().bits();
 
-fn formatF64Into(buf: []u8, v: f64, newline: bool) ?[]const u8 {
+noinline fn formatF64Into(buf: []u8, v: f64, newline: bool) ?[]const u8 {
     return cs.formatJsF64Into(buf, v, newline);
+}
+
+noinline fn parseF64Shared(s: []const u8) ?f64 {
+    return std.fmt.parseFloat(f64, s) catch null;
+}
+
+noinline fn formatI64Into(buf: *[32]u8, n: i64, newline: bool) []const u8 {
+    var pos: usize = buf.len;
+    if (newline) {
+        pos -= 1;
+        buf[pos] = '\n';
+    }
+    var mag: u64 = if (n < 0) @bitCast(-%n) else @intCast(n);
+    while (true) {
+        pos -= 1;
+        buf[pos] = @intCast('0' + (mag % 10));
+        mag /= 10;
+        if (mag == 0) break;
+    }
+    if (n < 0) {
+        pos -= 1;
+        buf[pos] = '-';
+    }
+    return buf[pos..];
 }
 
 /// Direct runtime-free stdout print helpers for unboxed AOT-compiled `console.log`.
@@ -1389,7 +1413,7 @@ pub export fn __home_rt_str_to_f64(s_opt: ?*const SimpleStr) callconv(.c) f64 {
         const iv = std.fmt.parseInt(u64, s[2..], 16) catch return std.math.nan(f64);
         return @floatFromInt(iv);
     }
-    return std.fmt.parseFloat(f64, s) catch std.math.nan(f64);
+    return parseF64Shared(s) orelse std.math.nan(f64);
 }
 
 fn digitVal(c: u8) ?u8 {
@@ -1459,7 +1483,7 @@ pub export fn __home_rt_parse_float(s_opt: ?*const SimpleStr) callconv(.c) f64 {
         while (j < s.len and std.ascii.isDigit(s[j])) : (j += 1) exp_digits = true;
         if (exp_digits) end = j;
     }
-    return std.fmt.parseFloat(f64, s[0..end]) catch std.math.nan(f64);
+    return parseF64Shared(s[0..end]) orelse std.math.nan(f64);
 }
 
 const TYPEOF_NUMBER = SimpleStr{ .ptr = "number", .len = 6 };
@@ -3952,7 +3976,7 @@ pub export fn __home_rt_json_parse_f64(s_opt: ?*const SimpleStr) callconv(.c) f6
     const rem = std.mem.trimEnd(u8, s[pos..], " \t\n\r");
     if (std.mem.eql(u8, rem, "true")) return 1.0;
     if (std.mem.eql(u8, rem, "false") or std.mem.eql(u8, rem, "null")) return 0.0;
-    return std.fmt.parseFloat(f64, rem) catch std.math.nan(f64);
+    return parseF64Shared(rem) orelse std.math.nan(f64);
 }
 
 pub export fn __home_rt_json_parse_str(s_opt: ?*const SimpleStr) callconv(.c) ?*SimpleStr {
@@ -3975,7 +3999,7 @@ pub export fn __home_rt_json_parse_arr_i64(s_opt: ?*const SimpleStr) callconv(.c
         while (pos < s.len and s[pos] != ',' and s[pos] != ']' and s[pos] != ' ' and s[pos] != '\t' and s[pos] != '\n' and s[pos] != '\r') pos += 1;
         if (pos > start) {
             const iv: i64 = std.fmt.parseInt(i64, s[start..pos], 10) catch blk: {
-                const fv = std.fmt.parseFloat(f64, s[start..pos]) catch 0.0;
+                const fv = parseF64Shared(s[start..pos]) orelse 0.0;
                 if (!std.math.isFinite(fv)) break :blk 0;
                 if (fv >= 9223372036854774784.0) break :blk std.math.maxInt(i64);
                 if (fv <= -9223372036854775808.0) break :blk std.math.minInt(i64);
@@ -4002,7 +4026,7 @@ pub export fn __home_rt_json_parse_arr_f64(s_opt: ?*const SimpleStr) callconv(.c
         const start = pos;
         while (pos < s.len and s[pos] != ',' and s[pos] != ']' and s[pos] != ' ' and s[pos] != '\t' and s[pos] != '\n' and s[pos] != '\r') pos += 1;
         if (pos > start) {
-            const fv = std.fmt.parseFloat(f64, s[start..pos]) catch 0.0;
+            const fv = parseF64Shared(s[start..pos]) orelse 0.0;
             _ = __home_rt_packed_arr_push(out, @bitCast(fv));
         }
         jsonSkipWs(s, &pos);
@@ -4254,8 +4278,8 @@ fn rxAddState(
     multiline: bool,
     list: []u16,
     len: *usize,
-    gen: []u32,
-    cur_gen: u32,
+    gen: []u16,
+    cur_gen: u16,
     start_pc: usize,
 ) bool {
     var stack: [256]usize = undefined;
@@ -4345,8 +4369,8 @@ pub export fn __home_rt_regex_test(bc_opt: ?*const SimpleStr, flags_bits: i64, a
 
     var cur_list: [MAX_STATES]u16 = undefined;
     var nxt_list: [MAX_STATES]u16 = undefined;
-    var gen: [MAX_STATES]u32 = @splat(0);
-    var cur_gen: u32 = 1;
+    var gen: [MAX_STATES]u16 = @splat(0);
+    var cur_gen: u16 = 1;
     var cur_len: usize = 0;
 
     if (rxAddState(bc, input, 0, multiline, &cur_list, &cur_len, gen[0..bc.len], cur_gen, 0)) return 1;
@@ -4404,11 +4428,11 @@ pub export fn __home_rt_regex_test(bc_opt: ?*const SimpleStr, flags_bits: i64, a
     return 0;
 }
 
-threadlocal var g_rx_gen: [1024]u32 = @splat(0);
-threadlocal var g_rx_cur_gen: u32 = 0;
+threadlocal var g_rx_gen: [1024]u16 = @splat(0);
+threadlocal var g_rx_cur_gen: u16 = 0;
 
 /// Anchored Thompson NFA match starting at `start_pos`: returns greedy longest match end offset or `null`.
-/// Reuses a thread-local generation counter so repeated scans avoid 4KB zero-memset per starting byte!
+/// Reuses a thread-local generation counter so repeated scans avoid zero-memset per starting byte!
 fn rxMatchAt(bc: []const u8, input: []const u8, start_pos: usize, icase: bool, multiline: bool, dot_all: bool) ?usize {
     const MAX_STATES = 1024;
     if (bc.len == 0 or bc.len > MAX_STATES) return null;
@@ -4421,7 +4445,7 @@ fn rxMatchAt(bc: []const u8, input: []const u8, start_pos: usize, icase: bool, m
         @memset(&g_rx_gen, 0);
         g_rx_cur_gen = 1;
     }
-    var cur_gen: u32 = g_rx_cur_gen;
+    var cur_gen: u16 = g_rx_cur_gen;
     var cur_len: usize = 0;
     var best_end: ?usize = null;
 
@@ -5263,8 +5287,7 @@ pub export fn __home_rt_report_unhandled_exception(exc_bits: u64) callconv(.c) v
 
 pub export fn __home_rt_console_err_i64(n: i64) callconv(.c) void {
     var buf: [32]u8 = undefined;
-    const txt = std.fmt.bufPrint(&buf, "{d}\n", .{n}) catch return;
-    writeAllFd(2, txt);
+    writeAllFd(2, formatI64Into(&buf, n, true));
 }
 
 pub export fn __home_rt_console_err_f64(v: f64) callconv(.c) void {
@@ -5280,8 +5303,7 @@ pub export fn __home_rt_console_err_str(s_opt: ?*const SimpleStr) callconv(.c) v
 
 pub export fn __home_rt_console_err_write_i64(n: i64) callconv(.c) void {
     var buf: [32]u8 = undefined;
-    const txt = std.fmt.bufPrint(&buf, "{d}", .{n}) catch return;
-    writeAllFd(2, txt);
+    writeAllFd(2, formatI64Into(&buf, n, false));
 }
 
 pub export fn __home_rt_console_err_write_f64(v: f64) callconv(.c) void {

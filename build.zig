@@ -2620,6 +2620,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = opt_small,
             .strip = true,
+            .unwind_tables = .none,
             .link_libc = true,
         }),
     });
