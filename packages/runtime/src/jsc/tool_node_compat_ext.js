@@ -18414,6 +18414,29 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           this._maybeClose();
         }
       }
+      _flushDcWriteBatch() {
+        if (!this._dcWriteBatch || this._dcWriteBatch.length === 0) return;
+        const batch = this._dcWriteBatch.splice(0);
+        if (batch.length === 1) {
+          publishH2Dc('http2.client.stream.bodyChunkSent', {
+            stream: this,
+            writev: false,
+            data: batch[0].raw,
+            encoding: batch[0].encoding,
+          });
+        } else {
+          const allBuffers = batch.every((b) => b.isBuf);
+          const data = allBuffers
+            ? batch.map((b) => b.buf)
+            : batch.map((b) => ({ chunk: b.isBuf ? b.buf : b.raw, encoding: b.encoding }));
+          publishH2Dc('http2.client.stream.bodyChunkSent', {
+            stream: this,
+            writev: true,
+            data,
+            encoding: '',
+          });
+        }
+      }
       write(chunk, encoding, cb) {
         if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
         if (this.destroyed || this.closed) {
@@ -18423,10 +18446,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const isClient = this.session && this.session.type === HTTP2_CONSTANTS.NGHTTP2_SESSION_CLIENT;
         const isBuf = Buffer.isBuffer(chunk) || ArrayBuffer.isView(chunk);
         const effEnc = isBuf ? 'buffer' : (encoding || 'utf8');
-        if (isClient) {
-          publishH2Dc('http2.client.stream.bodyChunkSent', { stream: this, writev: false, data: chunk, encoding: effEnc });
-        }
         const buf = Buffer.isBuffer(chunk) ? chunk : (ArrayBuffer.isView(chunk) ? Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength) : Buffer.from(String(chunk), encoding || 'utf8'));
+        if (isClient) {
+          if (!this._dcWriteBatch) this._dcWriteBatch = [];
+          this._dcWriteBatch.push({ raw: chunk, buf, isBuf, encoding: effEnc });
+          if (!this._dcFlushScheduled) {
+            this._dcFlushScheduled = true;
+            queueMicrotask(() => {
+              this._dcFlushScheduled = false;
+              this._flushDcWriteBatch();
+            });
+          }
+        }
         this._pendingWrites.push({ buf, cb });
         return this._flushData();
       }
@@ -18437,17 +18468,21 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (chunk !== undefined && chunk !== null) {
           const isBuf = Buffer.isBuffer(chunk) || ArrayBuffer.isView(chunk);
           const effEnc = isBuf ? 'buffer' : (encoding || 'utf8');
-          if (isClient) {
-            publishH2Dc('http2.client.stream.bodyChunkSent', { stream: this, writev: false, data: chunk, encoding: effEnc });
-          }
           const buf = Buffer.isBuffer(chunk) ? chunk : (ArrayBuffer.isView(chunk) ? Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength) : Buffer.from(String(chunk), encoding || 'utf8'));
+          if (isClient) {
+            if (!this._dcWriteBatch) this._dcWriteBatch = [];
+            this._dcWriteBatch.push({ raw: chunk, buf, isBuf, encoding: effEnc });
+          }
           this._pendingWrites.push({ buf, cb });
           cb = undefined;
         }
         this._endRequested = true;
-        if (isClient && !this._dcBodySentPublished) {
-          this._dcBodySentPublished = true;
-          publishH2Dc('http2.client.stream.bodySent', { stream: this });
+        if (isClient) {
+          this._flushDcWriteBatch();
+          if (!this._dcBodySentPublished) {
+            this._dcBodySentPublished = true;
+            publishH2Dc('http2.client.stream.bodySent', { stream: this });
+          }
         }
         this._flushData();
         if (typeof cb === 'function') queueMicrotask(cb);
@@ -18516,6 +18551,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           });
           this._publishDcClose();
           queueMicrotask(() => this.emit('close'));
+          if (this.session && this.session._closing && this.session._streams.size === 0) {
+            if (this.session.socket && !this.session.socket.destroyed) this.session.socket.end();
+            this.session._finalizeSession();
+          }
         }
       }
       _destroy(err, cb) {
@@ -18945,6 +18984,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             abortErr.name = 'AbortError';
             abortErr.code = 'ABORT_ERR';
             if (sig.reason !== undefined) abortErr.cause = sig.reason;
+            stream.rstCode = HTTP2_CONSTANTS.NGHTTP2_CANCEL;
             stream.destroy(abortErr);
           };
           if (sig.aborted) queueMicrotask(onAbort);
@@ -19088,8 +19128,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (this.closed) return;
         this.goaway(HTTP2_CONSTANTS.NGHTTP2_NO_ERROR);
         this.closed = true;
-        if (this.socket && !this.socket.destroyed) this.socket.end();
-        this._finalizeSession();
+        this._closing = true;
+        if (this._streams.size === 0) {
+          if (this.socket && !this.socket.destroyed) this.socket.end();
+          this._finalizeSession();
+        } else {
+          const finish = () => {
+            if (this.destroyed) return;
+            if (this.socket && !this.socket.destroyed) this.socket.end();
+            this._finalizeSession();
+          };
+          if (typeof setImmediate === 'function') setImmediate(finish);
+          else setTimeout(finish, 0);
+        }
       }
       destroy(err, code = HTTP2_CONSTANTS.NGHTTP2_NO_ERROR) {
         if (this.destroyed) return;
