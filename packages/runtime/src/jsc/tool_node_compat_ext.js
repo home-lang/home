@@ -17424,7 +17424,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
 
     function clonePemList(val, fieldName) {
-      if (val === undefined || val === null || val === false) return [];
+      if (!val) return [];
       const isArr = Array.isArray(val);
       const arr = isArr ? val : [val];
       const out = [];
@@ -17484,6 +17484,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (opts.ecdhCurve !== undefined && opts.ecdhCurve !== null && typeof opts.ecdhCurve !== 'string') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.ecdhCurve" property must be of type string.${tlsRecv(opts.ecdhCurve)}`, TypeError);
         }
+        if (opts.privateKeyEngine !== undefined && opts.privateKeyEngine !== null && typeof opts.privateKeyEngine !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.privateKeyEngine" property must be of type string.${tlsRecv(opts.privateKeyEngine)}`, TypeError);
+        }
+        if (opts.privateKeyIdentifier !== undefined && opts.privateKeyIdentifier !== null && typeof opts.privateKeyIdentifier !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.privateKeyIdentifier" property must be of type string.${tlsRecv(opts.privateKeyIdentifier)}`, TypeError);
+        }
         if (opts.sessionTimeout !== undefined && opts.sessionTimeout !== null && typeof opts.sessionTimeout !== 'number') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.sessionTimeout" property must be of type number.${tlsRecv(opts.sessionTimeout)}`, TypeError);
         }
@@ -17495,8 +17501,34 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             throw nodeErr('ERR_INVALID_ARG_VALUE', `The property 'options.ticketKeys' must be exactly 48 bytes. Received ${opts.ticketKeys.byteLength}`, TypeError);
           }
         }
-        const minVersion = opts.minVersion || 'TLSv1.2';
-        const maxVersion = opts.maxVersion || 'TLSv1.3';
+        let spMin = null;
+        let spMax = null;
+        if (opts.secureProtocol !== undefined && opts.secureProtocol !== null) {
+          if (typeof opts.secureProtocol !== 'string') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.secureProtocol" property must be of type string.${tlsRecv(opts.secureProtocol)}`, TypeError);
+          }
+          const sp = opts.secureProtocol;
+          if (/^SSLv2(_|$)/.test(sp)) {
+            throw new Error('SSLv2 methods disabled');
+          }
+          if (/^SSLv3(_|$)/.test(sp)) {
+            throw new Error('SSLv3 methods disabled');
+          }
+          if (sp === 'TLS_method' || sp === 'TLS_client_method' || sp === 'TLS_server_method' ||
+              sp === 'SSLv23_method' || sp === 'SSLv23_client_method' || sp === 'SSLv23_server_method') {
+            spMin = 'TLSv1'; spMax = 'TLSv1.3';
+          } else if (sp === 'TLSv1_method' || sp === 'TLSv1_client_method' || sp === 'TLSv1_server_method') {
+            spMin = 'TLSv1'; spMax = 'TLSv1';
+          } else if (sp === 'TLSv1_1_method' || sp === 'TLSv1_1_client_method' || sp === 'TLSv1_1_server_method') {
+            spMin = 'TLSv1.1'; spMax = 'TLSv1.1';
+          } else if (sp === 'TLSv1_2_method' || sp === 'TLSv1_2_client_method' || sp === 'TLSv1_2_server_method') {
+            spMin = 'TLSv1.2'; spMax = 'TLSv1.2';
+          } else {
+            throw nodeErr('ERR_TLS_INVALID_PROTOCOL_METHOD', `Unknown method: ${sp}`, TypeError);
+          }
+        }
+        const minVersion = opts.minVersion || spMin || 'TLSv1.2';
+        const maxVersion = opts.maxVersion || spMax || 'TLSv1.3';
         if (!(minVersion in TLS_VERSION_RANK)) {
           throw nodeErr('ERR_TLS_INVALID_PROTOCOL_VERSION', `Invalid minVersion: ${minVersion}`, TypeError);
         }
@@ -17596,6 +17628,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             valid_from: x.validFrom,
             valid_to: x.validTo,
             fingerprint: x.fingerprint,
+            serialNumber: x.serialNumber,
             raw: x.raw,
             _x509: x,
           };
@@ -17609,21 +17642,96 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       };
     }
 
+    function splitPemCerts(bufList) {
+      const out = [];
+      if (!bufList) return out;
+      for (let i = 0; i < bufList.length; i++) {
+        const s = Buffer.isBuffer(bufList[i]) ? bufList[i].toString('utf8') : String(bufList[i]);
+        const matches = s.match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g);
+        if (matches && matches.length > 0) {
+          for (let j = 0; j < matches.length; j++) out.push(Buffer.from(matches[j].trim(), 'utf8'));
+        } else if (s.trim().length > 0) {
+          out.push(Buffer.from(s.trim(), 'utf8'));
+        }
+      }
+      return out;
+    }
+
+    function extractX509Chain(certBufs) {
+      if (!certBufs || certBufs.length === 0 || !builtins.crypto || typeof builtins.crypto.X509Certificate !== 'function') return undefined;
+      const blocks = splitPemCerts(certBufs);
+      if (blocks.length === 0) return undefined;
+      const certs = [];
+      for (let i = 0; i < blocks.length; i++) {
+        try { certs.push(new builtins.crypto.X509Certificate(blocks[i])); } catch {}
+      }
+      if (certs.length === 0) return undefined;
+      for (let i = 0; i < certs.length - 1; i++) {
+        try {
+          Object.defineProperty(certs[i], 'issuerCertificate', { value: certs[i + 1], configurable: true, enumerable: true });
+        } catch {}
+      }
+      return certs[0];
+    }
+
+    function extractCertChainInfo(certBufs, caBufs, detailed) {
+      const blocks = splitPemCerts(certBufs);
+      if (blocks.length === 0) return {};
+      if (!detailed) return extractCertInfo(blocks[0]);
+      const infos = blocks.map((b) => extractCertInfo(b));
+      if (caBufs && caBufs.length > 0) {
+        const caBlocks = splitPemCerts(caBufs);
+        const caInfos = caBlocks.map((b) => extractCertInfo(b));
+        const last = infos[infos.length - 1];
+        if (last && last._x509) {
+          for (let i = 0; i < caInfos.length; i++) {
+            const c = caInfos[i];
+            if (c && c._x509 && c.serialNumber !== last.serialNumber) {
+              try {
+                if (last._x509.verify(c._x509.publicKey)) {
+                  infos.push(c);
+                  break;
+                }
+              } catch {}
+            }
+          }
+        }
+      }
+      for (let i = 0; i < infos.length - 1; i++) {
+        infos[i].issuerCertificate = infos[i + 1];
+      }
+      if (infos.length > 0) {
+        infos[infos.length - 1].issuerCertificate = infos[infos.length - 1];
+      }
+      return infos[0];
+    }
+
     function certTrustedByCas(serverCerts, clientCas) {
-      if (!serverCerts || serverCerts.length === 0 || !clientCas || clientCas.length === 0) return false;
-      const srvStrs = serverCerts.map((b) => b.toString('utf8').trim());
-      const caStrs = clientCas.map((b) => b.toString('utf8').trim());
+      const srvBlocks = splitPemCerts(serverCerts);
+      const caBlocks = splitPemCerts(clientCas);
+      if (srvBlocks.length === 0 || caBlocks.length === 0) return false;
+      const srvStrs = srvBlocks.map((b) => b.toString('utf8').trim());
+      const caStrs = caBlocks.map((b) => b.toString('utf8').trim());
       for (let i = 0; i < srvStrs.length; i++) {
         if (caStrs.includes(srvStrs[i])) return true;
       }
       if (builtins.crypto && typeof builtins.crypto.X509Certificate === 'function') {
         try {
-          const leaf = new builtins.crypto.X509Certificate(serverCerts[0]);
-          for (let i = 0; i < clientCas.length; i++) {
-            try {
-              const ca = new builtins.crypto.X509Certificate(clientCas[i]);
-              if (leaf.verify(ca.publicKey)) return true;
-            } catch {}
+          const chain = [];
+          for (let i = 0; i < srvBlocks.length; i++) {
+            try { chain.push(new builtins.crypto.X509Certificate(srvBlocks[i])); } catch {}
+          }
+          const cas = [];
+          for (let i = 0; i < caBlocks.length; i++) {
+            try { cas.push(new builtins.crypto.X509Certificate(caBlocks[i])); } catch {}
+          }
+          // Walk chain from leaf upward; if any cert in the chain is signed by (or equal to) a CA, trust succeeds
+          for (let i = 0; i < chain.length; i++) {
+            for (let j = 0; j < cas.length; j++) {
+              try {
+                if (chain[i].verify(cas[j].publicKey)) return true;
+              } catch {}
+            }
           }
           return false;
         } catch {}
@@ -17778,9 +17886,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         return super.destroy(err);
       }
-      getProtocol() { return this._tlsVersion; }
+      static [Symbol.hasInstance](inst) {
+        return Boolean(inst && typeof inst === 'object' && (Object.prototype.isPrototypeOf.call(TLSSocket.prototype, inst) || inst.encrypted === true));
+      }
+      getProtocol() { return (this.destroyed || this._closed) ? null : this._tlsVersion; }
       getCipher() { return { name: 'TLS_AES_256_GCM_SHA384', standardName: 'TLS_AES_256_GCM_SHA384', version: this._tlsVersion }; }
+      getCertificate() { return this.secureContext && this.secureContext.cert && this.secureContext.cert.length > 0 ? extractCertInfo(this.secureContext.cert[0]) : {}; }
+      getX509Certificate() { return this.secureContext ? extractX509Chain(this.secureContext.cert) : undefined; }
       getPeerCertificate() { return { subject: { CN: this.servername || 'localhost' }, valid_from: 'Jan 1 00:00:00 2020 GMT', valid_to: 'Dec 31 23:59:59 2035 GMT' }; }
+      getPeerX509Certificate() { return undefined; }
+      getFinished() { return this._secureEstablished ? (this._finishedMsg || undefined) : undefined; }
+      getPeerFinished() { return this._secureEstablished ? (this._peerFinishedMsg || undefined) : undefined; }
       getSession() { return this._session || null; }
       setSession(s) { this._session = s; }
       isSessionReused() { return Boolean(this._sessionReused); }
@@ -17892,14 +18008,25 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           }
           rawSock.encrypted = true;
           rawSock._isServer = true;
+          rawSock._closed = false;
+          rawSock.on('close', () => { rawSock._closed = true; });
           rawSock.servername = sniName;
           rawSock.authorized = isAuthorized;
           rawSock.authorizationError = isAuthorized ? null : 'UNABLE_TO_VERIFY_LEAF_SIGNATURE';
           rawSock.secureContext = activeCtx;
           rawSock._secureEstablished = true;
           rawSock._renegDisabled = false;
-          rawSock.getProtocol = () => activeCtx.maxVersion;
-          rawSock.getCipher = () => ({ name: 'TLS_AES_256_GCM_SHA384', version: activeCtx.maxVersion });
+          const srvFin = (clientMeta && clientMeta.serverFinished) || Buffer.alloc(12, 0xaa);
+          const cliFin = (clientMeta && clientMeta.clientFinished) || Buffer.alloc(12, 0xbb);
+          const negProto = (clientMeta && clientMeta.protocol) || activeCtx.maxVersion;
+          rawSock.getProtocol = () => (rawSock.destroyed || rawSock._closed) ? null : negProto;
+          rawSock.getCipher = () => ({ name: 'TLS_AES_256_GCM_SHA384', version: negProto });
+          rawSock.getCertificate = () => (activeCtx && activeCtx.cert && activeCtx.cert.length > 0 ? extractCertInfo(activeCtx.cert[0]) : {});
+          rawSock.getX509Certificate = () => (activeCtx ? extractX509Chain(activeCtx.cert) : undefined);
+          rawSock.getPeerCertificate = () => (clientMeta && clientMeta.cert && clientMeta.cert.length > 0 ? extractCertInfo(clientMeta.cert[0]) : {});
+          rawSock.getPeerX509Certificate = () => (clientMeta ? extractX509Chain(clientMeta.cert) : undefined);
+          rawSock.getFinished = () => (rawSock._secureEstablished ? srvFin : undefined);
+          rawSock.getPeerFinished = () => (rawSock._secureEstablished ? cliFin : undefined);
           rawSock.getSession = () => null;
           rawSock.isSessionReused = () => false;
           rawSock.getEphemeralKeyInfo = () => null;
@@ -18076,12 +18203,20 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return errSock;
       }
 
+      const clientFinished = builtins.crypto && typeof builtins.crypto.randomBytes === 'function' ? builtins.crypto.randomBytes(12) : Buffer.alloc(12, 0x11);
+      const serverFinished = builtins.crypto && typeof builtins.crypto.randomBytes === 'function' ? builtins.crypto.randomBytes(12) : Buffer.alloc(12, 0x22);
+      const srvMax = (peerMeta && peerMeta.secureContext && peerMeta.secureContext.maxVersion) || 'TLSv1.3';
+      const negProto = TLS_VERSION_RANK[sc.maxVersion] <= TLS_VERSION_RANK[srvMax] ? sc.maxVersion : srvMax;
+
       if (peerMeta && Array.isArray(peerMeta.pendingClients)) {
         peerMeta.pendingClients.push({
           servername: opts.servername || null,
           ca: sc.ca,
           cert: sc.cert,
           alpn: clientAlpn,
+          protocol: negProto,
+          clientFinished,
+          serverFinished,
         });
       }
 
@@ -18140,6 +18275,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
 
       sock.encrypted = true;
+      sock._closed = false;
+      sock.on('close', () => { sock._closed = true; });
       sock.authorized = authOk;
       sock.authorizationError = authErr;
       sock.secureContext = sc;
@@ -18148,9 +18285,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       sock._sessionReused = sessionReused;
       sock._secureEstablished = false;
       sock._renegDisabled = false;
-      sock.getProtocol = () => sc.maxVersion;
-      sock.getCipher = () => ({ name: 'TLS_AES_256_GCM_SHA384', standardName: 'TLS_AES_256_GCM_SHA384', version: sc.maxVersion });
-      sock.getPeerCertificate = () => peerCert || { subject: { CN: sock.servername || 'localhost' }, valid_from: 'Jan 1 00:00:00 2020 GMT', valid_to: 'Dec 31 23:59:59 2035 GMT' };
+      sock.getProtocol = () => (sock.destroyed || sock._closed) ? null : negProto;
+      sock.getCipher = () => ({ name: 'TLS_AES_256_GCM_SHA384', standardName: 'TLS_AES_256_GCM_SHA384', version: negProto });
+      sock.getCertificate = () => (sc && sc.cert && sc.cert.length > 0 ? extractCertInfo(sc.cert[0]) : {});
+      sock.getX509Certificate = () => (sc ? extractX509Chain(sc.cert) : undefined);
+      sock.getPeerCertificate = (detailed) => {
+        if (peerMeta && peerMeta.secureContext && peerMeta.secureContext.cert && peerMeta.secureContext.cert.length > 0) {
+          return extractCertChainInfo(peerMeta.secureContext.cert, sc.ca, detailed);
+        }
+        return peerCert || { subject: { CN: sock.servername || 'localhost' }, valid_from: 'Jan 1 00:00:00 2020 GMT', valid_to: 'Dec 31 23:59:59 2035 GMT' };
+      };
+      sock.getPeerX509Certificate = () => (peerMeta && peerMeta.secureContext ? extractX509Chain(peerMeta.secureContext.cert) : undefined);
+      sock.getFinished = () => (sock._secureEstablished ? clientFinished : undefined);
+      sock.getPeerFinished = () => (sock._secureEstablished ? serverFinished : undefined);
       sock.getSession = () => sock._session || null;
       sock.setSession = (s) => { sock._session = s; };
       sock.isSessionReused = () => Boolean(sock._sessionReused);
