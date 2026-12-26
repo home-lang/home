@@ -6068,10 +6068,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof cb === 'function') process.nextTick(cb, null);
         return true;
       }
-      if (typeof x !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "x" argument must be of type number.', TypeError);
-      if (y !== undefined && typeof y !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "y" argument must be of type number.', TypeError);
+      if (typeof x !== 'number') {
+        if (typeof y === 'number') {
+          throw nodeErr('ERR_INVALID_CURSOR_POS', 'Cannot set cursor row without setting its column', TypeError);
+        }
+        if (typeof cb === 'function') process.nextTick(cb, null);
+        return true;
+      }
       if (Number.isNaN(x)) throw nodeErr('ERR_INVALID_ARG_VALUE', 'The argument \'x\' is invalid. Received NaN', TypeError);
-      if (y !== undefined && Number.isNaN(y)) throw nodeErr('ERR_INVALID_ARG_VALUE', 'The argument \'y\' is invalid. Received NaN', TypeError);
+      if (typeof y === 'number' && Number.isNaN(y)) throw nodeErr('ERR_INVALID_ARG_VALUE', 'The argument \'y\' is invalid. Received NaN', TypeError);
       const seq = typeof y === 'number' ? CSI`${y + 1};${x + 1}H` : CSI`${x + 1}G`;
       if (typeof stream.write === 'function') {
         return typeof cb === 'function' ? stream.write(seq, cb) : stream.write(seq);
@@ -6139,6 +6144,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
       };
       stream.on('data', (chunk) => {
+        if (typeof stream.listenerCount === 'function' && stream.listenerCount('keypress') === 0) return;
         const s = typeof chunk === 'string'
           ? chunk
           : (stream._rlDecoder ? stream._rlDecoder.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)) : Buffer.from(chunk).toString('utf8'));
@@ -6244,10 +6250,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this._onClose = onClose;
 
         if (this.input && typeof this.input.on === 'function') {
+          if (this.terminal) emitKeypressEvents(this.input, this);
           this.input.on('data', onData);
           this.input.on('end', onEnd);
           this.input.on('error', onError);
           this.input.on('close', onClose);
+          if (this.terminal) this._setRawMode(true);
           if (typeof this.input.resume === 'function') this.input.resume();
         }
       }
@@ -6515,7 +6523,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       close() {
         if (this.closed) return;
         this.pause();
-        this._setRawMode(false);
+        if (this.terminal) this._setRawMode(false);
         this.closed = true;
         if (this.input && typeof this.input.removeListener === 'function') {
           this.input.removeListener('data', this._onData);
@@ -6564,6 +6572,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const st = this._iterState;
         st.activeIters++;
         return {
+          [Symbol.for('nodejs.watermarkData')]: {
+            high: 1024,
+            low: 512,
+            get size() { return st.lines.length; },
+          },
           next() {
             if (st.lines.length > 0) {
               const value = st.lines.shift();
