@@ -812,6 +812,30 @@ fn swapCmpOpcode(op: ir.Opcode) ?ir.Opcode {
     };
 }
 
+fn cmpToMask(op: ir.Opcode) ?u3 {
+    return switch (op) {
+        .cmp_lt => 0b001,
+        .cmp_eq => 0b010,
+        .cmp_le => 0b011,
+        .cmp_gt => 0b100,
+        .cmp_ne => 0b101,
+        .cmp_ge => 0b110,
+        else => null,
+    };
+}
+
+fn maskToCmp(mask: u3) ?ir.Opcode {
+    return switch (mask) {
+        0b001 => .cmp_lt,
+        0b010 => .cmp_eq,
+        0b011 => .cmp_le,
+        0b100 => .cmp_gt,
+        0b101 => .cmp_ne,
+        0b110 => .cmp_ge,
+        else => null,
+    };
+}
+
 fn isKnownNonNeg(f: *const ir.FunctionIr, vid: ir.ValueId, depth: u8) bool {
     if (depth >= 4 or vid == ir.NONE_VAL or vid >= f.insts.items.len) return false;
     const inst = f.insts.items[vid];
@@ -982,6 +1006,22 @@ fn foldAndSimplify(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptS
                             continue;
                         }
                     }
+                }
+                // Boolean select canonicalization (unlocks comparison combining & saves cmp+csel!):
+                //   `select(c, true, d)`  -> `c | d`
+                //   `select(c, d, false)` -> `c & d`
+                if ((bi.op == .const_i64 or bi.op == .const_bool) and bi.imm_i64 == 1 and ci.ty == .bool_t) {
+                    inst.op = .bit_or;
+                    inst.b = inst.c;
+                    inst.c = ir.NONE_VAL;
+                    stats.algebraic_simplified += 1;
+                    continue;
+                }
+                if ((ci.op == .const_i64 or ci.op == .const_bool) and ci.imm_i64 == 0 and bi.ty == .bool_t) {
+                    inst.op = .bit_and;
+                    inst.c = ir.NONE_VAL;
+                    stats.algebraic_simplified += 1;
+                    continue;
                 }
             }
             // Integer min/max & abs idiom recognition:
@@ -2163,6 +2203,170 @@ fn foldAndSimplify(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptS
                 else => {},
             }
         }
+        // Self-offset equality/inequality cancellation (exact in 64-bit wrapping two's complement & XOR):
+        //   `(a + b) == a -> b == 0`, `(a - b) == a -> b == 0`, `(a ^ b) == a -> b == 0` (and `!=`).
+        if ((inst.op == .cmp_eq or inst.op == .cmp_ne) and lhs.ty != .f64_t and rhs.ty != .f64_t and f.blocks.items.len > 0) {
+            const self_off: ?ir.ValueId = blk_so: {
+                if ((lhs.op == .add_i64 or lhs.op == .bit_xor) and lhs.a != ir.NONE_VAL and lhs.b != ir.NONE_VAL) {
+                    if (lhs.a == inst.b) break :blk_so lhs.b;
+                    if (lhs.b == inst.b) break :blk_so lhs.a;
+                }
+                if (lhs.op == .sub_i64 and lhs.a != ir.NONE_VAL and lhs.b != ir.NONE_VAL and lhs.a == inst.b) {
+                    break :blk_so lhs.b;
+                }
+                if ((rhs.op == .add_i64 or rhs.op == .bit_xor) and rhs.a != ir.NONE_VAL and rhs.b != ir.NONE_VAL) {
+                    if (rhs.a == inst.a) break :blk_so rhs.b;
+                    if (rhs.b == inst.a) break :blk_so rhs.a;
+                }
+                if (rhs.op == .sub_i64 and rhs.a != ir.NONE_VAL and rhs.b != ir.NONE_VAL and rhs.a == inst.a) {
+                    break :blk_so rhs.b;
+                }
+                break :blk_so null;
+            };
+            if (self_off) |other| {
+                if (f.insts.items[other].ty != .f64_t) {
+                    const z0_id: ir.ValueId = @intCast(f.insts.items.len);
+                    try f.insts.append(f.allocator, .{ .id = z0_id, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+                    const bb0 = &f.blocks.items[0].insts;
+                    var insert_at: usize = 0;
+                    while (insert_at < bb0.items.len and f.insts.items[bb0.items[insert_at]].op == .param) : (insert_at += 1) {}
+                    try bb0.insert(f.allocator, insert_at, z0_id);
+                    f.insts.items[idx].a = other;
+                    f.insts.items[idx].b = z0_id;
+                    stats.algebraic_simplified += 1;
+                    continue;
+                }
+            }
+        }
+        // Integer comparison combining over `&`, `|`, `^`:
+        //   1. Same-pair lattice algebra via 3-bit `{LT, EQ, GT}` masks (covers all 108 combinations!):
+        //      `(a < b) | (a == b) -> a <= b`, `(a <= b) & (a >= b) -> a == b`, `(a < b) & (a > b) -> false`, ...
+        //   2. Same-operand constant range combining:
+        //      `(x < c1) & (x < c2) -> x < min(c1, c2)`, `(x == c1) & (x == c2) -> false`, ...
+        if ((inst.op == .bit_and or inst.op == .bit_or or inst.op == .bit_xor) and
+            lhs.ty == .bool_t and rhs.ty == .bool_t and
+            lhs.a != ir.NONE_VAL and lhs.b != ir.NONE_VAL and
+            rhs.a != ir.NONE_VAL and rhs.b != ir.NONE_VAL and
+            f.insts.items[lhs.a].ty != .f64_t and f.insts.items[lhs.b].ty != .f64_t and
+            f.insts.items[rhs.a].ty != .f64_t and f.insts.items[rhs.b].ty != .f64_t)
+        {
+            if (cmpToMask(lhs.op)) |m1| {
+                const rhs_m_opt: ?u3 = if (lhs.a == rhs.a and lhs.b == rhs.b)
+                    cmpToMask(rhs.op)
+                else if (lhs.a == rhs.b and lhs.b == rhs.a)
+                    if (swapCmpOpcode(rhs.op)) |sw| cmpToMask(sw) else null
+                else
+                    null;
+                if (rhs_m_opt) |m2| {
+                    const comb: u3 = switch (inst.op) {
+                        .bit_or => m1 | m2,
+                        .bit_and => m1 & m2,
+                        .bit_xor => m1 ^ m2,
+                        else => unreachable,
+                    };
+                    if (comb == 0 or comb == 7) {
+                        inst.op = if (inst.ty == .bool_t) .const_bool else .const_i64;
+                        inst.a = ir.NONE_VAL;
+                        inst.b = ir.NONE_VAL;
+                        inst.imm_i64 = if (comb == 7) 1 else 0;
+                        stats.algebraic_simplified += 1;
+                        continue;
+                    } else if (inst.ty == .bool_t) {
+                        if (maskToCmp(comb)) |new_op| {
+                            inst.op = new_op;
+                            inst.a = lhs.a;
+                            inst.b = lhs.b;
+                            stats.algebraic_simplified += 1;
+                            continue;
+                        }
+                    }
+                }
+                // Same-operand constant range comparison combining (`x < c1` & `x < c2`, etc.)
+                if (inst.op != .bit_xor and lhs.a == rhs.a and
+                    f.insts.items[lhs.b].op == .const_i64 and f.insts.items[rhs.b].op == .const_i64)
+                {
+                    const c1 = f.insts.items[lhs.b].imm_i64;
+                    const c2 = f.insts.items[rhs.b].imm_i64;
+                    if (inst.op == .bit_and) {
+                        if (lhs.op == rhs.op and inst.ty == .bool_t) {
+                            if (lhs.op == .cmp_lt or lhs.op == .cmp_le) {
+                                try recordRemap(allocator, &remap, n, inst.id, if (c1 <= c2) inst.a else inst.b);
+                                inst.dead = true;
+                                stats.algebraic_simplified += 1;
+                                continue;
+                            }
+                            if (lhs.op == .cmp_gt or lhs.op == .cmp_ge) {
+                                try recordRemap(allocator, &remap, n, inst.id, if (c1 >= c2) inst.a else inst.b);
+                                inst.dead = true;
+                                stats.algebraic_simplified += 1;
+                                continue;
+                            }
+                        }
+                        if (lhs.op == .cmp_eq and rhs.op == .cmp_eq and c1 != c2) {
+                            inst.op = if (inst.ty == .bool_t) .const_bool else .const_i64;
+                            inst.a = ir.NONE_VAL;
+                            inst.b = ir.NONE_VAL;
+                            inst.imm_i64 = 0;
+                            stats.algebraic_simplified += 1;
+                            continue;
+                        }
+                        if ((lhs.op == .cmp_eq and rhs.op == .cmp_ne) or (lhs.op == .cmp_ne and rhs.op == .cmp_eq)) {
+                            if (c1 == c2) {
+                                inst.op = if (inst.ty == .bool_t) .const_bool else .const_i64;
+                                inst.a = ir.NONE_VAL;
+                                inst.b = ir.NONE_VAL;
+                                inst.imm_i64 = 0;
+                                stats.algebraic_simplified += 1;
+                                continue;
+                            } else if (inst.ty == .bool_t) {
+                                try recordRemap(allocator, &remap, n, inst.id, if (lhs.op == .cmp_eq) inst.a else inst.b);
+                                inst.dead = true;
+                                stats.algebraic_simplified += 1;
+                                continue;
+                            }
+                        }
+                    } else if (inst.op == .bit_or) {
+                        if (lhs.op == rhs.op and inst.ty == .bool_t) {
+                            if (lhs.op == .cmp_lt or lhs.op == .cmp_le) {
+                                try recordRemap(allocator, &remap, n, inst.id, if (c1 >= c2) inst.a else inst.b);
+                                inst.dead = true;
+                                stats.algebraic_simplified += 1;
+                                continue;
+                            }
+                            if (lhs.op == .cmp_gt or lhs.op == .cmp_ge) {
+                                try recordRemap(allocator, &remap, n, inst.id, if (c1 <= c2) inst.a else inst.b);
+                                inst.dead = true;
+                                stats.algebraic_simplified += 1;
+                                continue;
+                            }
+                        }
+                        if (lhs.op == .cmp_ne and rhs.op == .cmp_ne and c1 != c2) {
+                            inst.op = if (inst.ty == .bool_t) .const_bool else .const_i64;
+                            inst.a = ir.NONE_VAL;
+                            inst.b = ir.NONE_VAL;
+                            inst.imm_i64 = 1;
+                            stats.algebraic_simplified += 1;
+                            continue;
+                        }
+                        if ((lhs.op == .cmp_eq and rhs.op == .cmp_ne) or (lhs.op == .cmp_ne and rhs.op == .cmp_eq)) {
+                            if (c1 == c2) {
+                                inst.op = if (inst.ty == .bool_t) .const_bool else .const_i64;
+                                inst.a = ir.NONE_VAL;
+                                inst.b = ir.NONE_VAL;
+                                inst.imm_i64 = 1;
+                                stats.algebraic_simplified += 1;
+                                continue;
+                            } else if (inst.ty == .bool_t) {
+                                try recordRemap(allocator, &remap, n, inst.id, if (lhs.op == .cmp_ne) inst.a else inst.b);
+                                inst.dead = true;
+                                stats.algebraic_simplified += 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if (rhs.op == .const_i64) {
             const k = rhs.imm_i64;
             // Equality/inequality affine & bitwise constant folding (exact in 64-bit two's complement!):
@@ -2198,6 +2402,19 @@ fn foldAndSimplify(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptS
                 }
                 if (lhs.a != ir.NONE_VAL and lhs.b != ir.NONE_VAL and f.insts.items[lhs.b].op == .const_i64 and f.insts.items[lhs.a].ty != .f64_t) {
                     const c1 = f.insts.items[lhs.b].imm_i64;
+                    // Impossible bitmask/OR equality folding:
+                    //   `(x | c1) == k` is always false when `(c1 & ~k) != 0` (bits forced to 1 by c1 are 0 in k).
+                    //   `(x & c1) == k` is always false when `(k & ~c1) != 0` (bits forced to 0 by c1 are 1 in k).
+                    if ((lhs.op == .bit_or and (c1 & ~k) != 0) or (lhs.op == .bit_and and (k & ~c1) != 0)) {
+                        const is_ne = (inst.op == .cmp_ne);
+                        inst.op = .const_bool;
+                        inst.ty = .bool_t;
+                        inst.a = ir.NONE_VAL;
+                        inst.b = ir.NONE_VAL;
+                        inst.imm_i64 = if (is_ne) 1 else 0;
+                        stats.algebraic_simplified += 1;
+                        continue;
+                    }
                     const folded_rhs: ?i64 = switch (lhs.op) {
                         .add_i64 => k -% c1,
                         .sub_i64 => k +% c1,
@@ -2946,6 +3163,7 @@ fn simplifyCfg(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptStats
                 .bit_and, .bit_or, .bit_xor, .bit_not, .shl, .shr, .ushr,
                 .add_f64, .sub_f64, .mul_f64, .neg_f64,
                 .math_abs, .math_min, .math_max, .math_imul, .math_clz32,
+                .math_floor, .math_ceil, .math_trunc, .math_fround, .math_sqrt,
                 .i64_to_f64, .select, .load_local,
                 .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge,
                 => true,
@@ -7944,4 +8162,68 @@ test "SSA optimizer normalizes negative mod, folds divisor-chain/pow2-mult mod, 
     try testing.expectEqual(ir.Opcode.const_i64, f.insts.items[off_diff].op);
     try testing.expectEqual(@as(i64, 7), f.insts.items[off_diff].imm_i64);
     try testing.expect(f.insts.items[fmin2].dead);
+}
+
+test "SSA optimizer combines integer comparisons, folds impossible bitmask-cmps, cancels self-offset eq, and canonicalizes bool select" {
+    const testing = std.testing;
+    var f = try ir.FunctionIr.init(testing.allocator, "cmp_combine_bitmask_selfoff", .i64_t);
+    defer f.deinit();
+    try f.param_types.appendSlice(testing.allocator, &.{ .i64_t, .i64_t });
+    const b0 = try f.addBlock();
+    const a = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 0 });
+    const b = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 1 });
+
+    const k1 = try f.emit(b0, .{ .id = 0, .op = .const_bool, .ty = .bool_t, .imm_i64 = 1 });
+    const k0 = try f.emit(b0, .{ .id = 0, .op = .const_bool, .ty = .bool_t, .imm_i64 = 0 });
+    const k10 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 10 });
+    const k20 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 20 });
+    const k4 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 4 });
+    const k7 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 7 });
+    const k8 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 8 });
+    const z0 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+
+    // 1. select(a < b, true, a == b) -> (a < b) | (a == b) -> a <= b!
+    const lt = try f.emit(b0, .{ .id = 0, .op = .cmp_lt, .ty = .bool_t, .a = a, .b = b });
+    const eq = try f.emit(b0, .{ .id = 0, .op = .cmp_eq, .ty = .bool_t, .a = a, .b = b });
+    const sel_or = try f.emit(b0, .{ .id = 0, .op = .select, .ty = .bool_t, .a = lt, .b = k1, .c = eq });
+
+    // 2. select(a <= b, a >= b, false) -> (a <= b) & (a >= b) -> a == b!
+    const le = try f.emit(b0, .{ .id = 0, .op = .cmp_le, .ty = .bool_t, .a = a, .b = b });
+    const ge = try f.emit(b0, .{ .id = 0, .op = .cmp_ge, .ty = .bool_t, .a = a, .b = b });
+    const sel_and = try f.emit(b0, .{ .id = 0, .op = .select, .ty = .bool_t, .a = le, .b = ge, .c = k0 });
+
+    // 3. Same-operand range combining: (a < 10) & (a < 20) -> a < 10
+    const lt10 = try f.emit(b0, .{ .id = 0, .op = .cmp_lt, .ty = .bool_t, .a = a, .b = k10 });
+    const lt20 = try f.emit(b0, .{ .id = 0, .op = .cmp_lt, .ty = .bool_t, .a = a, .b = k20 });
+    const range_and = try f.emit(b0, .{ .id = 0, .op = .bit_and, .ty = .bool_t, .a = lt10, .b = lt20 });
+
+    // 4. Impossible bitmask/OR comparisons: (a | 4) == 0 -> false; (a & 7) != 8 -> true
+    const or4 = try f.emit(b0, .{ .id = 0, .op = .bit_or, .ty = .i64_t, .a = a, .b = k4 });
+    const imp_or = try f.emit(b0, .{ .id = 0, .op = .cmp_eq, .ty = .bool_t, .a = or4, .b = z0 });
+    const and7 = try f.emit(b0, .{ .id = 0, .op = .bit_and, .ty = .i64_t, .a = a, .b = k7 });
+    const imp_and = try f.emit(b0, .{ .id = 0, .op = .cmp_ne, .ty = .bool_t, .a = and7, .b = k8 });
+
+    // 5. Self-offset equality: (a + b) == a -> b == 0
+    const apb = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = a, .b = b });
+    const self_eq = try f.emit(b0, .{ .id = 0, .op = .cmp_eq, .ty = .bool_t, .a = apb, .b = a });
+
+    const s1 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = sel_or, .b = sel_and });
+    const s2 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s1, .b = range_and });
+    const s3 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s2, .b = imp_or });
+    const s4 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s3, .b = imp_and });
+    const tot = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s4, .b = self_eq });
+    _ = try f.emit(b0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = tot });
+
+    var stats = OptStats{};
+    try optimizeFunction(testing.allocator, &f, .O2, &stats);
+    try ir.verifyFunction(&f);
+    try testing.expectEqual(ir.Opcode.cmp_le, f.insts.items[sel_or].op);
+    try testing.expectEqual(ir.Opcode.cmp_eq, f.insts.items[sel_and].op);
+    try testing.expect(f.insts.items[range_and].dead);
+    try testing.expectEqual(ir.Opcode.const_bool, f.insts.items[imp_or].op);
+    try testing.expectEqual(@as(i64, 0), f.insts.items[imp_or].imm_i64);
+    try testing.expectEqual(ir.Opcode.const_bool, f.insts.items[imp_and].op);
+    try testing.expectEqual(@as(i64, 1), f.insts.items[imp_and].imm_i64);
+    try testing.expectEqual(b, f.insts.items[self_eq].a);
+    try testing.expectEqual(@as(i64, 0), f.insts.items[f.insts.items[self_eq].b].imm_i64);
 }
