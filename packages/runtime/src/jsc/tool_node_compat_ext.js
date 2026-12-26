@@ -1420,6 +1420,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
         return true;
       }
+      if (expected instanceof ArrayBuffer) {
+        if (!(actual instanceof ArrayBuffer) || actual.byteLength !== expected.byteLength) return false;
+        const a = new Uint8Array(actual), b = new Uint8Array(expected);
+        for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+        return true;
+      }
+      if (typeof SharedArrayBuffer === 'function' && expected instanceof SharedArrayBuffer) {
+        if (!(actual instanceof SharedArrayBuffer) || actual.byteLength !== expected.byteLength) return false;
+        const a = new Uint8Array(actual), b = new Uint8Array(expected);
+        for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+        return true;
+      }
       if (seen.has(expected)) return true;
       seen.add(expected);
       if (expected instanceof Set) {

@@ -52,18 +52,25 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     const protoB = Object.getPrototypeOf(b);
     if (strictMode && protoA !== protoB) return false;
 
+    const tagA = Object.prototype.toString.call(a);
+    const tagB = Object.prototype.toString.call(b);
+    if (tagA !== tagB) return false;
+
     if (ArrayBuffer.isView(a) && ArrayBuffer.isView(b)) {
       if (a.byteLength !== b.byteLength) return false;
       if (strictMode && a.constructor !== b.constructor) return false;
+      if (!strictMode && (a instanceof Float32Array || a instanceof Float64Array)) {
+        if (a.length !== b.length) return false;
+        for (let i = 0; i < a.length; i++) {
+          if (a[i] !== b[i] && !(Number.isNaN(a[i]) && Number.isNaN(b[i]))) return false;
+        }
+        return true;
+      }
       const ua = new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
       const ub = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
       for (let i = 0; i < ua.length; i++) if (ua[i] !== ub[i]) return false;
       return true;
     }
-
-    const tagA = Object.prototype.toString.call(a);
-    const tagB = Object.prototype.toString.call(b);
-    if (tagA !== tagB) return false;
 
     if (a instanceof Date) {
       const ta = a.getTime(), tb = b.getTime();
@@ -76,7 +83,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       if (a instanceof Number) return strictMode ? Object.is(a.valueOf(), b.valueOf()) : a.valueOf() === b.valueOf();
       return a.valueOf() === b.valueOf();
     }
-    if (a instanceof ArrayBuffer && b instanceof ArrayBuffer) {
+    if ((a instanceof ArrayBuffer && b instanceof ArrayBuffer) ||
+        (typeof SharedArrayBuffer === 'function' && a instanceof SharedArrayBuffer && b instanceof SharedArrayBuffer)) {
       if (a.byteLength !== b.byteLength) return false;
       const ua = new Uint8Array(a), ub = new Uint8Array(b);
       for (let i = 0; i < ua.length; i++) if (ua[i] !== ub[i]) return false;
@@ -306,11 +314,15 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   if (typeof globalThis.TextDecoder === 'function') utilApi.TextDecoder = globalThis.TextDecoder;
 
   // ---- Expanded node:assert & node:assert/strict ----
-  function failAssert(actual, expected, operator, message) {
+  function failAssert(actual, expected, operator, message, stackStartFn) {
     if (message instanceof Error) throw message;
     const msg = typeof message === 'string' ? message : `Assertion failed (${operator})`;
-    const err = new AssertionError({ actual, expected, operator, message: msg });
+    const Ctor = (assert && typeof assert.AssertionError === 'function') ? assert.AssertionError : AssertionError;
+    const err = new Ctor({ actual, expected, operator, message: msg, stackStartFn });
     if (typeof message !== 'string') err.generatedMessage = true;
+    if (stackStartFn && typeof Error.captureStackTrace === 'function') {
+      Error.captureStackTrace(err, stackStartFn);
+    }
     throw err;
   }
 
@@ -403,7 +415,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     validateErrorSpecArg(error);
     let caught = false, thrown;
     try { fn(); } catch (e) { caught = true; thrown = e; }
-    if (!caught) failAssert(undefined, error, 'throws', message || 'Missing expected exception');
+    if (!caught) failAssert(undefined, error, 'throws', message || 'Missing expected exception.', throws);
     if (error !== undefined && !matchesErrorSpec(thrown, error)) {
       if (message instanceof Error) throw message;
       failAssert(thrown, error, 'throws', message || `Thrown error did not match expected specification`);
@@ -436,7 +448,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       }
       await promise;
     } catch (e) { caught = true; thrown = e; }
-    if (!caught) failAssert(undefined, error, 'rejects', message || 'Missing expected rejection');
+    if (!caught) failAssert(undefined, error, 'rejects', message || 'Missing expected rejection.', rejects);
     if (error !== undefined && !matchesErrorSpec(thrown, error)) {
       if (message instanceof Error) throw message;
       failAssert(thrown, error, 'rejects', message || 'Rejected error did not match expected specification');
@@ -472,8 +484,17 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   };
   assert.ifError = function ifError(err) {
     if (err !== null && err !== undefined) {
-      if (err instanceof Error) throw err;
-      failAssert(err, null, 'ifError', `ifError got unwanted exception: ${String(err)}`);
+      let detail;
+      if (typeof err === 'object' && typeof err.message === 'string') {
+        if (err.message.length > 0) detail = err.message;
+        else if (err.constructor && err.constructor.name) detail = err.constructor.name;
+        else detail = '';
+      } else if (typeof utilApi.inspect === 'function') {
+        detail = utilApi.inspect(err);
+      } else {
+        detail = String(err);
+      }
+      failAssert(err, null, 'ifError', `ifError got unwanted exception: ${detail}`, ifError);
     }
   };
   assert.fail = function fail(actual, expected, message, operator) {
