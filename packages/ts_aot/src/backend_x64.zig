@@ -362,6 +362,75 @@ pub const X64SsaBackend = struct {
         return v >= std.math.minInt(i32) and v <= std.math.maxInt(i32);
     }
 
+    fn buildColdAwareRpo(allocator: std.mem.Allocator, f: *const ir.FunctionIr) ![]ir.BlockId {
+        const nb = f.blocks.items.len;
+        if (nb == 0) return allocator.alloc(ir.BlockId, 0);
+        const state = try allocator.alloc(u8, nb);
+        defer allocator.free(state);
+        @memset(state, 0);
+
+        var postorder: std.ArrayListUnmanaged(ir.BlockId) = .empty;
+        defer postorder.deinit(allocator);
+        var stack: std.ArrayListUnmanaged(ir.BlockId) = .empty;
+        defer stack.deinit(allocator);
+
+        if (!f.blocks.items[0].is_dead) try stack.append(allocator, 0);
+        while (stack.items.len > 0) {
+            const bid = stack.items[stack.items.len - 1];
+            if (state[bid] == 2) {
+                _ = stack.pop();
+                continue;
+            }
+            if (state[bid] == 1) {
+                _ = stack.pop();
+                state[bid] = 2;
+                try postorder.append(allocator, bid);
+                continue;
+            }
+            state[bid] = 1;
+            var hot_succs: std.ArrayListUnmanaged(ir.BlockId) = .empty;
+            defer hot_succs.deinit(allocator);
+            var cold_succs: std.ArrayListUnmanaged(ir.BlockId) = .empty;
+            defer cold_succs.deinit(allocator);
+
+            const blk = &f.blocks.items[bid];
+            for (blk.insts.items) |iid| {
+                const ins = f.insts.items[iid];
+                if (ins.dead) continue;
+                if (ins.catch_block) |cb| {
+                    if (cb < nb and !f.blocks.items[cb].is_dead and state[cb] == 0) try cold_succs.append(allocator, cb);
+                }
+                if (ins.op == .br) {
+                    const tb = ins.target_block;
+                    if (tb < nb and !f.blocks.items[tb].is_dead and state[tb] == 0) {
+                        if (f.blocks.items[tb].is_cold) try cold_succs.append(allocator, tb) else try hot_succs.append(allocator, tb);
+                    }
+                } else if (ins.op == .br_if) {
+                    for ([_]ir.BlockId{ ins.else_block, ins.target_block }) |tb| {
+                        if (tb < nb and !f.blocks.items[tb].is_dead and state[tb] == 0) {
+                            if (f.blocks.items[tb].is_cold) try cold_succs.append(allocator, tb) else try hot_succs.append(allocator, tb);
+                        }
+                    }
+                }
+            }
+            for (hot_succs.items) |s| try stack.append(allocator, s);
+            for (cold_succs.items) |s| try stack.append(allocator, s);
+        }
+
+        var emit_order: std.ArrayListUnmanaged(ir.BlockId) = .empty;
+        errdefer emit_order.deinit(allocator);
+        try emit_order.ensureTotalCapacity(allocator, nb);
+        var ri = postorder.items.len;
+        while (ri > 0) {
+            ri -= 1;
+            try emit_order.append(allocator, postorder.items[ri]);
+        }
+        for (f.blocks.items) |blk| {
+            if (!blk.is_dead and state[blk.id] != 2) try emit_order.append(allocator, blk.id);
+        }
+        return emit_order.toOwnedSlice(allocator);
+    }
+
     fn buildRegPlan(self: *X64SsaBackend, f: *const ir.FunctionIr) !RegPlan {
         const n = f.insts.items.len;
         const locs = try self.allocator.alloc(ValLoc, n);
@@ -400,14 +469,9 @@ pub const X64SsaBackend = struct {
         defer self.allocator.free(crosses_block);
         @memset(crosses_block, false);
 
-        var emit_order_list: std.ArrayListUnmanaged(ir.BlockId) = .empty;
-        errdefer emit_order_list.deinit(self.allocator);
-        for ([_]bool{ false, true }) |cold_pass| {
-            for (f.blocks.items) |blk| {
-                if (!blk.is_dead and blk.is_cold == cold_pass) try emit_order_list.append(self.allocator, blk.id);
-            }
-        }
-        const emit_order = try emit_order_list.toOwnedSlice(self.allocator);
+        // Cold-aware Reverse Post-Order (RPO): places cold blocks after hot blocks while
+        // strictly preserving SSA dominance order (`def_pos[v] < use_pos[v]`)!
+        const emit_order = try buildColdAwareRpo(self.allocator, f);
         errdefer self.allocator.free(emit_order);
 
         const stack_obj_offsets = try self.allocator.alloc(i32, n);

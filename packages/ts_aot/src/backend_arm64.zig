@@ -38,6 +38,7 @@ pub const EmitResult = struct {
 const PendingCall = struct {
     pos: usize,
     symbol: []u8,
+    is_tail: bool = false,
 };
 
 const PendingAdr = struct {
@@ -157,7 +158,11 @@ pub const Arm64SsaBackend = struct {
 
         for (self.pending_calls.items) |pc| {
             if (self.fn_offsets.get(pc.symbol)) |target_pos| {
-                try self.asm_buf.patchBl(pc.pos, target_pos);
+                if (pc.is_tail) {
+                    try self.asm_buf.patchB(pc.pos, target_pos);
+                } else {
+                    try self.asm_buf.patchBl(pc.pos, target_pos);
+                }
             } else {
                 const m_sym = try std.fmt.allocPrint(self.allocator, "_{s}", .{pc.symbol});
                 try macho_sym_bufs.append(self.allocator, m_sym);
@@ -168,7 +173,7 @@ pub const Arm64SsaBackend = struct {
                 try elf_relocs.append(self.allocator, .{
                     .offset = @intCast(pc.pos),
                     .symbol = pc.symbol,
-                    .r_type = 283, // R_AARCH64_CALL26
+                    .r_type = if (pc.is_tail) 282 else 283, // R_AARCH64_JUMP26 : R_AARCH64_CALL26
                     .addend = 0,
                 });
                 try coff_relocs.append(self.allocator, .{
@@ -237,6 +242,8 @@ pub const Arm64SsaBackend = struct {
         fused_mul: []bool,
         fused_ubfiz: []bool,
         fused_ror: []bool,
+        tail_call: []bool,
+        tail_ret: []bool,
         stack_obj_offsets: []i32,
         use_count: []u32,
         used_callee_count: usize,
@@ -259,6 +266,8 @@ pub const Arm64SsaBackend = struct {
             allocator.free(self.fused_mul);
             allocator.free(self.fused_ubfiz);
             allocator.free(self.fused_ror);
+            allocator.free(self.tail_call);
+            allocator.free(self.tail_ret);
             allocator.free(self.stack_obj_offsets);
             allocator.free(self.use_count);
             allocator.free(self.emit_order);
@@ -267,6 +276,7 @@ pub const Arm64SsaBackend = struct {
 
     fn isInstCallLike(inst: ir.Inst) bool {
         if (inst.op == .set_packed_elem and inst.shape_id == 1) return false;
+        if (inst.op == .packed_array_fill) return false;
         return isCallLike(inst.op);
     }
 
@@ -397,6 +407,81 @@ pub const Arm64SsaBackend = struct {
         return @intFromEnum(cond);
     }
 
+    fn buildColdAwareRpo(allocator: std.mem.Allocator, f: *const ir.FunctionIr) ![]ir.BlockId {
+        const nb = f.blocks.items.len;
+        if (nb == 0) return allocator.alloc(ir.BlockId, 0);
+        const state = try allocator.alloc(u8, nb); // 0=unvisited, 1=expanded, 2=done
+        defer allocator.free(state);
+        @memset(state, 0);
+
+        var postorder: std.ArrayListUnmanaged(ir.BlockId) = .empty;
+        defer postorder.deinit(allocator);
+        var stack: std.ArrayListUnmanaged(ir.BlockId) = .empty;
+        defer stack.deinit(allocator);
+
+        if (!f.blocks.items[0].is_dead) {
+            try stack.append(allocator, 0);
+        }
+        while (stack.items.len > 0) {
+            const bid = stack.items[stack.items.len - 1];
+            if (state[bid] == 2) {
+                _ = stack.pop();
+                continue;
+            }
+            if (state[bid] == 1) {
+                _ = stack.pop();
+                state[bid] = 2;
+                try postorder.append(allocator, bid);
+                continue;
+            }
+            state[bid] = 1;
+            var hot_succs: std.ArrayListUnmanaged(ir.BlockId) = .empty;
+            defer hot_succs.deinit(allocator);
+            var cold_succs: std.ArrayListUnmanaged(ir.BlockId) = .empty;
+            defer cold_succs.deinit(allocator);
+
+            const blk = &f.blocks.items[bid];
+            for (blk.insts.items) |iid| {
+                const ins = f.insts.items[iid];
+                if (ins.dead) continue;
+                if (ins.catch_block) |cb| {
+                    if (cb < nb and !f.blocks.items[cb].is_dead and state[cb] == 0) {
+                        try cold_succs.append(allocator, cb);
+                    }
+                }
+                if (ins.op == .br) {
+                    const tb = ins.target_block;
+                    if (tb < nb and !f.blocks.items[tb].is_dead and state[tb] == 0) {
+                        if (f.blocks.items[tb].is_cold) try cold_succs.append(allocator, tb) else try hot_succs.append(allocator, tb);
+                    }
+                } else if (ins.op == .br_if) {
+                    for ([_]ir.BlockId{ ins.else_block, ins.target_block }) |tb| {
+                        if (tb < nb and !f.blocks.items[tb].is_dead and state[tb] == 0) {
+                            if (f.blocks.items[tb].is_cold) try cold_succs.append(allocator, tb) else try hot_succs.append(allocator, tb);
+                        }
+                    }
+                }
+            }
+            for (hot_succs.items) |s| try stack.append(allocator, s);
+            for (cold_succs.items) |s| try stack.append(allocator, s);
+        }
+
+        var emit_order: std.ArrayListUnmanaged(ir.BlockId) = .empty;
+        errdefer emit_order.deinit(allocator);
+        try emit_order.ensureTotalCapacity(allocator, nb);
+        var ri = postorder.items.len;
+        while (ri > 0) {
+            ri -= 1;
+            try emit_order.append(allocator, postorder.items[ri]);
+        }
+        for (f.blocks.items) |blk| {
+            if (!blk.is_dead and state[blk.id] != 2) {
+                try emit_order.append(allocator, blk.id);
+            }
+        }
+        return emit_order.toOwnedSlice(allocator);
+    }
+
     fn buildRegPlan(self: *Arm64SsaBackend, f: *const ir.FunctionIr) !RegPlan {
         const n = f.insts.items.len;
         const locs = try self.allocator.alloc(ValLoc, n);
@@ -439,6 +524,14 @@ pub const Arm64SsaBackend = struct {
         errdefer self.allocator.free(fused_ror);
         @memset(fused_ror, false);
 
+        const tail_call = try self.allocator.alloc(bool, n);
+        errdefer self.allocator.free(tail_call);
+        @memset(tail_call, false);
+
+        const tail_ret = try self.allocator.alloc(bool, n);
+        errdefer self.allocator.free(tail_ret);
+        @memset(tail_ret, false);
+
         const stack_obj_offsets = try self.allocator.alloc(i32, n);
         errdefer self.allocator.free(stack_obj_offsets);
         @memset(stack_obj_offsets, -1);
@@ -463,17 +556,9 @@ pub const Arm64SsaBackend = struct {
         defer self.allocator.free(crosses_block);
         @memset(crosses_block, false);
 
-        // Hot blocks first, then cold blocks; skip dead/pruned blocks!
-        var emit_order_list: std.ArrayListUnmanaged(ir.BlockId) = .empty;
-        errdefer emit_order_list.deinit(self.allocator);
-        for ([_]bool{ false, true }) |cold_pass| {
-            for (f.blocks.items) |blk| {
-                if (!blk.is_dead and blk.is_cold == cold_pass) {
-                    try emit_order_list.append(self.allocator, blk.id);
-                }
-            }
-        }
-        const emit_order = try emit_order_list.toOwnedSlice(self.allocator);
+        // Cold-aware Reverse Post-Order (RPO): places cold blocks after hot blocks while
+        // STRICTLY preserving SSA dominance order (`def_pos[v] < use_pos[v]` for every SSA value)!
+        const emit_order = try buildColdAwareRpo(self.allocator, f);
         errdefer self.allocator.free(emit_order);
 
         var call_positions: std.ArrayListUnmanaged(u32) = .empty;
@@ -481,20 +566,52 @@ pub const Arm64SsaBackend = struct {
         var has_calls = false;
         var pos: u32 = 1;
 
+        // First detect eligible tail calls (`call_static` immediately followed by matching `ret`, no stack args/catch/guard)
+        // so tail-call-only functions can skip saving `x29/x30` completely!
         for (emit_order) |bid| {
             const blk = &f.blocks.items[bid];
+            var prev_live: ?ir.ValueId = null;
+            for (blk.insts.items) |iid| {
+                const inst = f.insts.items[iid];
+                if (inst.dead) continue;
+                if (inst.op == .ret and prev_live != null) {
+                    const cid = prev_live.?;
+                    const ci = f.insts.items[cid];
+                    if (ci.op == .call_static and ci.catch_block == null and ci.shape_id == 0 and ci.symbol != null and
+                        countOutgoingStackArgs(f, f.argSlice(ci)) == 0 and
+                        ((ci.ty != .void_t and inst.a == cid and ci.ty == f.return_type) or (ci.ty == .void_t and inst.a == ir.NONE_VAL and f.return_type == .void_t)))
+                    {
+                        tail_call[cid] = true;
+                        tail_ret[iid] = true;
+                    }
+                }
+                prev_live = iid;
+            }
+        }
+
+        const block_start_pos = try self.allocator.alloc(u32, f.blocks.items.len);
+        defer self.allocator.free(block_start_pos);
+        @memset(block_start_pos, 0);
+        const block_end_pos = try self.allocator.alloc(u32, f.blocks.items.len);
+        defer self.allocator.free(block_end_pos);
+        @memset(block_end_pos, 0);
+
+        for (emit_order) |bid| {
+            const blk = &f.blocks.items[bid];
+            block_start_pos[bid] = pos;
             for (blk.insts.items) |iid| {
                 const inst = f.insts.items[iid];
                 if (inst.dead) continue;
                 def_block[iid] = bid;
                 def_pos[iid] = pos;
                 last_use_pos[iid] = pos;
-                if (isInstCallLike(inst)) {
+                if (isInstCallLike(inst) and !tail_call[iid]) {
                     has_calls = true;
                     try call_positions.append(self.allocator, pos);
                 }
                 pos += 1;
             }
+            block_end_pos[bid] = pos;
         }
 
         // Count uses, cross-block uses, and extend last_use_pos.
@@ -519,6 +636,81 @@ pub const Arm64SsaBackend = struct {
                     }
                 }
                 pos += 1;
+            }
+        }
+
+        // Extend each `alloc_local` slot's `last_use_pos` to cover the full live range of any
+        // `load_local(slot)` or `store_local(slot, v)` value that may coalesce into the slot's register!
+        for (emit_order) |bid| {
+            for (f.blocks.items[bid].insts.items) |iid| {
+                const inst = f.insts.items[iid];
+                if (inst.dead) continue;
+                if (inst.op == .load_local and inst.a != ir.NONE_VAL and inst.a < n) {
+                    if (last_use_pos[iid] > last_use_pos[inst.a]) last_use_pos[inst.a] = last_use_pos[iid];
+                } else if (inst.op == .store_local and inst.a != ir.NONE_VAL and inst.a < n and inst.b != ir.NONE_VAL and inst.b < n) {
+                    if (last_use_pos[inst.b] > last_use_pos[inst.a]) last_use_pos[inst.a] = last_use_pos[inst.b];
+                }
+            }
+        }
+
+        // Compute `first_local_access` for each `alloc_local` BEFORE loop-backedge extension so any
+        // loop-carried local has its live interval extended to `[loop_start, loop_end]` across nested loops!
+        const first_local_access = try self.allocator.alloc(u32, n);
+        defer self.allocator.free(first_local_access);
+        @memset(first_local_access, std.math.maxInt(u32));
+        for (emit_order) |bid| {
+            for (f.blocks.items[bid].insts.items) |iid| {
+                const ins = f.insts.items[iid];
+                if (ins.dead) continue;
+                if (ins.op == .alloc_local) {
+                    if (ins.imm_i64 != 1) {
+                        first_local_access[iid] = def_pos[iid];
+                    }
+                } else if ((ins.op == .store_local or ins.op == .load_local) and ins.a != ir.NONE_VAL and ins.a < n) {
+                    if (def_pos[iid] < first_local_access[ins.a]) first_local_access[ins.a] = def_pos[iid];
+                }
+            }
+        }
+
+        // Extend live intervals across loop backedges (fixed-point for nested loops) so linear-scan
+        // register reuse NEVER clobbers a loop-carried variable or outer SSA value!
+        var ext_changed = true;
+        while (ext_changed) {
+            ext_changed = false;
+            for (emit_order) |bid| {
+                const blk = &f.blocks.items[bid];
+                for (blk.insts.items) |iid| {
+                    const inst = f.insts.items[iid];
+                    if (inst.dead) continue;
+                    var targets: [2]ir.BlockId = undefined;
+                    var tlen: usize = 0;
+                    if (inst.op == .br) {
+                        targets[0] = inst.target_block;
+                        tlen = 1;
+                    } else if (inst.op == .br_if) {
+                        targets[0] = inst.target_block;
+                        targets[1] = inst.else_block;
+                        tlen = 2;
+                    }
+                    for (targets[0..tlen]) |tgt| {
+                        if (tgt < block_start_pos.len and block_start_pos[tgt] > 0 and block_start_pos[tgt] <= def_pos[iid]) {
+                            const loop_start = block_start_pos[tgt];
+                            const loop_end = block_end_pos[bid];
+                            for (0..n) |vid| {
+                                if (def_pos[vid] > 0 and def_pos[vid] <= loop_start and last_use_pos[vid] >= loop_start) {
+                                    if (last_use_pos[vid] < loop_end) {
+                                        last_use_pos[vid] = loop_end;
+                                        ext_changed = true;
+                                    }
+                                    if (first_local_access[vid] < std.math.maxInt(u32) and first_local_access[vid] <= loop_end and first_local_access[vid] > loop_start) {
+                                        first_local_access[vid] = loop_start;
+                                        ext_changed = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -813,29 +1005,96 @@ pub const Arm64SsaBackend = struct {
             next_spill += sz;
         }
 
-        // Priority 1: `alloc_local` mutable variables (FP locals get FP regs `d16..d23`/`d8..d15`!).
-        for (f.insts.items) |inst| {
-            if (inst.dead or inst.op != .alloc_local) continue;
+        // Priority 1: `alloc_local` mutable variables with whole-function linear-scan register reuse!
+        var leaf_gpr_free: [SCRATCH_REGS.len]u32 = @splat(0);
+        var callee_gpr_free: [CALLEE_REGS.len]u32 = @splat(0);
+        var leaf_fp_free: [SCRATCH_FP_REGS.len]u32 = @splat(0);
+        var callee_fp_free: [CALLEE_FP_REGS.len]u32 = @splat(0);
+
+        var local_ids: std.ArrayListUnmanaged(ir.ValueId) = .empty;
+        defer local_ids.deinit(self.allocator);
+        for (emit_order) |bid| {
+            for (f.blocks.items[bid].insts.items) |iid| {
+                const inst = f.insts.items[iid];
+                if (!inst.dead and inst.op == .alloc_local) {
+                    try local_ids.append(self.allocator, iid);
+                }
+            }
+        }
+        // Sort `alloc_local` intervals by `lstart` ascending for optimal linear-scan register reuse!
+        {
+            var si: usize = 1;
+            while (si < local_ids.items.len) : (si += 1) {
+                const key = local_ids.items[si];
+                const key_start = if (first_local_access[key] < std.math.maxInt(u32)) first_local_access[key] else def_pos[key];
+                var sj = si;
+                while (sj > 0) : (sj -= 1) {
+                    const prev = local_ids.items[sj - 1];
+                    const prev_start = if (first_local_access[prev] < std.math.maxInt(u32)) first_local_access[prev] else def_pos[prev];
+                    if (prev_start <= key_start) break;
+                    local_ids.items[sj] = prev;
+                }
+                local_ids.items[sj] = key;
+            }
+        }
+        for (local_ids.items) |iid| {
+            const inst = f.insts.items[iid];
+            const lstart = if (first_local_access[iid] < std.math.maxInt(u32)) first_local_access[iid] else def_pos[iid];
+            const lend = @max(lstart, last_use_pos[iid]);
             if (inst.ty == .f64_t) {
-                if (!has_calls and next_leaf_fp < SCRATCH_FP_REGS.len) {
-                    locs[inst.id] = .{ .fp_reg = SCRATCH_FP_REGS[next_leaf_fp] };
-                    next_leaf_fp += 1;
-                } else if (next_callee_fp < CALLEE_FP_REGS.len) {
-                    locs[inst.id] = .{ .fp_reg = CALLEE_FP_REGS[next_callee_fp] };
-                    next_callee_fp += 1;
-                } else {
-                    locs[inst.id] = .{ .spill = next_spill };
+                var placed = false;
+                if (!has_calls) {
+                    for (0..SCRATCH_FP_REGS.len) |ri| {
+                        if (leaf_fp_free[ri] < lstart) {
+                            locs[iid] = .{ .fp_reg = SCRATCH_FP_REGS[ri] };
+                            leaf_fp_free[ri] = lend;
+                            if (ri + 1 > next_leaf_fp) next_leaf_fp = ri + 1;
+                            placed = true;
+                            break;
+                        }
+                    }
+                }
+                if (!placed) {
+                    for (0..CALLEE_FP_REGS.len) |ri| {
+                        if (callee_fp_free[ri] < lstart) {
+                            locs[iid] = .{ .fp_reg = CALLEE_FP_REGS[ri] };
+                            callee_fp_free[ri] = lend;
+                            if (ri + 1 > next_callee_fp) next_callee_fp = ri + 1;
+                            placed = true;
+                            break;
+                        }
+                    }
+                }
+                if (!placed) {
+                    locs[iid] = .{ .spill = next_spill };
                     next_spill += 8;
                 }
             } else {
-                if (!has_calls and next_leaf_scratch < scratch_limit) {
-                    locs[inst.id] = .{ .reg = SCRATCH_REGS[next_leaf_scratch] };
-                    next_leaf_scratch += 1;
-                } else if (next_callee < CALLEE_REGS.len) {
-                    locs[inst.id] = .{ .reg = CALLEE_REGS[next_callee] };
-                    next_callee += 1;
-                } else {
-                    locs[inst.id] = .{ .spill = next_spill };
+                var placed = false;
+                if (!has_calls) {
+                    for (0..scratch_limit) |ri| {
+                        if (leaf_gpr_free[ri] < lstart) {
+                            locs[iid] = .{ .reg = SCRATCH_REGS[ri] };
+                            leaf_gpr_free[ri] = lend;
+                            if (ri + 1 > next_leaf_scratch) next_leaf_scratch = ri + 1;
+                            placed = true;
+                            break;
+                        }
+                    }
+                }
+                if (!placed) {
+                    for (0..CALLEE_REGS.len) |ri| {
+                        if (callee_gpr_free[ri] < lstart) {
+                            locs[iid] = .{ .reg = CALLEE_REGS[ri] };
+                            callee_gpr_free[ri] = lend;
+                            if (ri + 1 > next_callee) next_callee = ri + 1;
+                            placed = true;
+                            break;
+                        }
+                    }
+                }
+                if (!placed) {
+                    locs[iid] = .{ .spill = next_spill };
                     next_spill += 8;
                 }
             }
@@ -883,7 +1142,15 @@ pub const Arm64SsaBackend = struct {
             if (ok) {
                 if (store_target) |slot| {
                     if (slot != ir.NONE_VAL and slot < n and f.insts.items[slot].imm_i64 == 1 and (locs[slot] == .reg or locs[slot] == .fp_reg)) {
-                        if ((inst.ty == .f64_t) == (locs[slot] == .fp_reg)) {
+                        // Ensure no other `alloc_local` shares `locs[slot]` (linear-scan reuse safety).
+                        var shared = false;
+                        for (local_ids.items) |oid| {
+                            if (oid != slot and std.meta.eql(locs[oid], locs[slot])) {
+                                shared = true;
+                                break;
+                            }
+                        }
+                        if (!shared and (inst.ty == .f64_t) == (locs[slot] == .fp_reg)) {
                             locs[inst.id] = locs[slot];
                         }
                     }
@@ -891,28 +1158,64 @@ pub const Arm64SsaBackend = struct {
             }
         }
 
-        // Priority 2: `param` values.
+        // Priority 2: `param` values (linear-scan over free persistent regs, respecting `scratch_limit`!).
         for (f.insts.items) |inst| {
             if (inst.dead or inst.op != .param or use_count[inst.id] == 0 or locs[inst.id] != .none) continue;
+            const pstart = def_pos[inst.id];
+            const pend = @max(pstart, last_use_pos[inst.id]);
             if (inst.ty == .f64_t) {
-                if (!has_calls and next_leaf_fp < SCRATCH_FP_REGS.len) {
-                    locs[inst.id] = .{ .fp_reg = SCRATCH_FP_REGS[next_leaf_fp] };
-                    next_leaf_fp += 1;
-                } else if (next_callee_fp < CALLEE_FP_REGS.len) {
-                    locs[inst.id] = .{ .fp_reg = CALLEE_FP_REGS[next_callee_fp] };
-                    next_callee_fp += 1;
-                } else {
+                var placed = false;
+                if (!has_calls) {
+                    for (0..SCRATCH_FP_REGS.len) |ri| {
+                        if (leaf_fp_free[ri] < pstart) {
+                            locs[inst.id] = .{ .fp_reg = SCRATCH_FP_REGS[ri] };
+                            leaf_fp_free[ri] = pend;
+                            if (ri + 1 > next_leaf_fp) next_leaf_fp = ri + 1;
+                            placed = true;
+                            break;
+                        }
+                    }
+                }
+                if (!placed) {
+                    for (0..CALLEE_FP_REGS.len) |ri| {
+                        if (callee_fp_free[ri] < pstart) {
+                            locs[inst.id] = .{ .fp_reg = CALLEE_FP_REGS[ri] };
+                            callee_fp_free[ri] = pend;
+                            if (ri + 1 > next_callee_fp) next_callee_fp = ri + 1;
+                            placed = true;
+                            break;
+                        }
+                    }
+                }
+                if (!placed) {
                     locs[inst.id] = .{ .spill = next_spill };
                     next_spill += 8;
                 }
             } else {
-                if (!has_calls and next_leaf_scratch < SCRATCH_REGS.len) {
-                    locs[inst.id] = .{ .reg = SCRATCH_REGS[next_leaf_scratch] };
-                    next_leaf_scratch += 1;
-                } else if (next_callee < CALLEE_REGS.len) {
-                    locs[inst.id] = .{ .reg = CALLEE_REGS[next_callee] };
-                    next_callee += 1;
-                } else {
+                var placed = false;
+                if (!has_calls) {
+                    for (0..scratch_limit) |ri| {
+                        if (leaf_gpr_free[ri] < pstart) {
+                            locs[inst.id] = .{ .reg = SCRATCH_REGS[ri] };
+                            leaf_gpr_free[ri] = pend;
+                            if (ri + 1 > next_leaf_scratch) next_leaf_scratch = ri + 1;
+                            placed = true;
+                            break;
+                        }
+                    }
+                }
+                if (!placed) {
+                    for (0..CALLEE_REGS.len) |ri| {
+                        if (callee_gpr_free[ri] < pstart) {
+                            locs[inst.id] = .{ .reg = CALLEE_REGS[ri] };
+                            callee_gpr_free[ri] = pend;
+                            if (ri + 1 > next_callee) next_callee = ri + 1;
+                            placed = true;
+                            break;
+                        }
+                    }
+                }
+                if (!placed) {
                     locs[inst.id] = .{ .spill = next_spill };
                     next_spill += 8;
                 }
@@ -1029,25 +1332,61 @@ pub const Arm64SsaBackend = struct {
                 }
                 if (!crosses_block[iid] and !crosses_call) continue;
 
+                const vstart = def_pos[iid];
+                const vend = @max(vstart, last_use_pos[iid]);
                 if (inst.ty == .f64_t) {
-                    if (!has_calls and next_leaf_fp < SCRATCH_FP_REGS.len) {
-                        locs[iid] = .{ .fp_reg = SCRATCH_FP_REGS[next_leaf_fp] };
-                        next_leaf_fp += 1;
-                    } else if (next_callee_fp < CALLEE_FP_REGS.len) {
-                        locs[iid] = .{ .fp_reg = CALLEE_FP_REGS[next_callee_fp] };
-                        next_callee_fp += 1;
-                    } else {
+                    var placed = false;
+                    if (!has_calls) {
+                        for (0..SCRATCH_FP_REGS.len) |ri| {
+                            if (leaf_fp_free[ri] <= vstart) {
+                                locs[iid] = .{ .fp_reg = SCRATCH_FP_REGS[ri] };
+                                leaf_fp_free[ri] = vend;
+                                if (ri + 1 > next_leaf_fp) next_leaf_fp = ri + 1;
+                                placed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!placed) {
+                        for (0..CALLEE_FP_REGS.len) |ri| {
+                            if (callee_fp_free[ri] <= vstart) {
+                                locs[iid] = .{ .fp_reg = CALLEE_FP_REGS[ri] };
+                                callee_fp_free[ri] = vend;
+                                if (ri + 1 > next_callee_fp) next_callee_fp = ri + 1;
+                                placed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!placed) {
                         locs[iid] = .{ .spill = next_spill };
                         next_spill += 8;
                     }
                 } else {
-                    if (!has_calls and next_leaf_scratch < scratch_limit) {
-                        locs[iid] = .{ .reg = SCRATCH_REGS[next_leaf_scratch] };
-                        next_leaf_scratch += 1;
-                    } else if (next_callee < CALLEE_REGS.len) {
-                        locs[iid] = .{ .reg = CALLEE_REGS[next_callee] };
-                        next_callee += 1;
-                    } else {
+                    var placed = false;
+                    if (!has_calls) {
+                        for (0..scratch_limit) |ri| {
+                            if (leaf_gpr_free[ri] <= vstart) {
+                                locs[iid] = .{ .reg = SCRATCH_REGS[ri] };
+                                leaf_gpr_free[ri] = vend;
+                                if (ri + 1 > next_leaf_scratch) next_leaf_scratch = ri + 1;
+                                placed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!placed) {
+                        for (0..CALLEE_REGS.len) |ri| {
+                            if (callee_gpr_free[ri] <= vstart) {
+                                locs[iid] = .{ .reg = CALLEE_REGS[ri] };
+                                callee_gpr_free[ri] = vend;
+                                if (ri + 1 > next_callee) next_callee = ri + 1;
+                                placed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!placed) {
                         locs[iid] = .{ .spill = next_spill };
                         next_spill += 8;
                     }
@@ -1147,6 +1486,8 @@ pub const Arm64SsaBackend = struct {
             .fused_mul = fused_mul,
             .fused_ubfiz = fused_ubfiz,
             .fused_ror = fused_ror,
+            .tail_call = tail_call,
+            .tail_ret = tail_ret,
             .stack_obj_offsets = stack_obj_offsets,
             .use_count = use_count,
             .used_callee_count = next_callee,
@@ -1229,6 +1570,16 @@ pub const Arm64SsaBackend = struct {
         try self.emitRaw32(0xA9400000 | (imm7 << 15) | (@as(u32, @intFromEnum(r2)) << 10) | (@as(u32, 31) << 5) | @as(u32, @intFromEnum(r1)));
     }
 
+    fn emitFpStpOffset(self: *Arm64SsaBackend, d1: u5, d2: u5, byte_off: u32) !void {
+        const imm7: u32 = byte_off / 8;
+        try self.emitRaw32(0x6D0003E0 | (imm7 << 15) | (@as(u32, d2) << 10) | @as(u32, d1));
+    }
+
+    fn emitFpLdpOffset(self: *Arm64SsaBackend, d1: u5, d2: u5, byte_off: u32) !void {
+        const imm7: u32 = byte_off / 8;
+        try self.emitRaw32(0x6D4003E0 | (imm7 << 15) | (@as(u32, d2) << 10) | @as(u32, d1));
+    }
+
     fn emitFpStpPre(self: *Arm64SsaBackend, d1: u5, d2: u5) !void {
         // stp d1, d2, [sp, #-16]! -> 0x6DBF03E0 | (d2<<10) | d1
         try self.emitRaw32(0x6DBF03E0 | (@as(u32, d2) << 10) | @as(u32, d1));
@@ -1309,15 +1660,42 @@ pub const Arm64SsaBackend = struct {
     fn emitPrologue(self: *Arm64SsaBackend, plan: *const RegPlan) !void {
         const callee_pairs = (plan.used_callee_count + 1) / 2;
         const fp_pairs = (plan.used_callee_fp_count + 1) / 2;
-        const combined_bytes: u32 = 16 + @as(u32, @intCast(callee_pairs * 16));
+        const total = plan.total_frame_bytes;
+        if (total == 0) return;
 
-        if (plan.has_calls and plan.spill_bytes == 0 and fp_pairs == 0 and callee_pairs > 0 and combined_bytes <= 504) {
-            try self.asm_buf.stpPreIndex(.x29, .x30, .sp, -@as(i16, @intCast(combined_bytes)));
-            try self.asm_buf.addRegImm(.x29, .sp, 0); // mov x29, sp
+        // Single-SP-update unified frame (even with `spill_bytes > 0` and/or `fp_pairs > 0`!)
+        // Layout: `[sp + 0 .. spill_bytes)` = outgoing args + stack objs + spills,
+        //         `[sp + spill_bytes .. +callee_pairs*16)` = saved GPR pairs,
+        //         `[sp + spill_bytes + callee_pairs*16 .. +fp_pairs*16)` = saved FP pairs,
+        //         `[sp + total - 16 .. total)` = saved x29/x30 (when `has_calls`).
+        if (total <= 504) {
+            if (plan.has_calls and plan.spill_bytes == 0 and fp_pairs == 0 and callee_pairs > 0) {
+                try self.asm_buf.stpPreIndex(.x29, .x30, .sp, -@as(i16, @intCast(total)));
+                try self.asm_buf.addRegImm(.x29, .sp, 0);
+                for (0..callee_pairs) |pi| {
+                    const r1 = CALLEE_REGS[pi * 2];
+                    const r2 = if (pi * 2 + 1 < CALLEE_REGS.len) CALLEE_REGS[pi * 2 + 1] else r1;
+                    try self.emitStpOffset(r1, r2, @intCast(16 + pi * 16));
+                }
+                return;
+            }
+            try self.asm_buf.subRegImm(.sp, .sp, @intCast(total));
+            var off: u32 = plan.spill_bytes;
             for (0..callee_pairs) |pi| {
                 const r1 = CALLEE_REGS[pi * 2];
                 const r2 = if (pi * 2 + 1 < CALLEE_REGS.len) CALLEE_REGS[pi * 2 + 1] else r1;
-                try self.emitStpOffset(r1, r2, @intCast(16 + pi * 16));
+                try self.emitStpOffset(r1, r2, off);
+                off += 16;
+            }
+            for (0..fp_pairs) |fi| {
+                const d1 = CALLEE_FP_REGS[fi * 2];
+                const d2 = if (fi * 2 + 1 < CALLEE_FP_REGS.len) CALLEE_FP_REGS[fi * 2 + 1] else d1;
+                try self.emitFpStpOffset(d1, d2, off);
+                off += 16;
+            }
+            if (plan.has_calls) {
+                try self.emitStpOffset(.x29, .x30, off);
+                try self.asm_buf.addRegImm(.x29, .sp, @intCast(off));
             }
             return;
         }
@@ -1348,21 +1726,41 @@ pub const Arm64SsaBackend = struct {
         }
     }
 
-    fn emitEpilogue(self: *Arm64SsaBackend, plan: *const RegPlan) !void {
+    fn emitEpilogueNoRet(self: *Arm64SsaBackend, plan: *const RegPlan) !void {
         const callee_pairs = (plan.used_callee_count + 1) / 2;
         const fp_pairs = (plan.used_callee_fp_count + 1) / 2;
-        const combined_bytes: u32 = 16 + @as(u32, @intCast(callee_pairs * 16));
+        const total = plan.total_frame_bytes;
+        if (total == 0) return;
 
-        if (plan.has_calls and plan.spill_bytes == 0 and fp_pairs == 0 and callee_pairs > 0 and combined_bytes <= 504) {
-            var pi: usize = callee_pairs;
-            while (pi > 0) {
-                pi -= 1;
+        if (total <= 504) {
+            if (plan.has_calls and plan.spill_bytes == 0 and fp_pairs == 0 and callee_pairs > 0) {
+                var pi: usize = callee_pairs;
+                while (pi > 0) {
+                    pi -= 1;
+                    const r1 = CALLEE_REGS[pi * 2];
+                    const r2 = if (pi * 2 + 1 < CALLEE_REGS.len) CALLEE_REGS[pi * 2 + 1] else r1;
+                    try self.emitLdpOffset(r1, r2, @intCast(16 + pi * 16));
+                }
+                try self.asm_buf.ldpPostIndex(.x29, .x30, .sp, @intCast(total));
+                return;
+            }
+            var off: u32 = plan.spill_bytes;
+            for (0..callee_pairs) |pi| {
                 const r1 = CALLEE_REGS[pi * 2];
                 const r2 = if (pi * 2 + 1 < CALLEE_REGS.len) CALLEE_REGS[pi * 2 + 1] else r1;
-                try self.emitLdpOffset(r1, r2, @intCast(16 + pi * 16));
+                try self.emitLdpOffset(r1, r2, off);
+                off += 16;
             }
-            try self.asm_buf.ldpPostIndex(.x29, .x30, .sp, @intCast(combined_bytes));
-            try self.asm_buf.ret();
+            for (0..fp_pairs) |fi| {
+                const d1 = CALLEE_FP_REGS[fi * 2];
+                const d2 = if (fi * 2 + 1 < CALLEE_FP_REGS.len) CALLEE_FP_REGS[fi * 2 + 1] else d1;
+                try self.emitFpLdpOffset(d1, d2, off);
+                off += 16;
+            }
+            if (plan.has_calls) {
+                try self.emitLdpOffset(.x29, .x30, off);
+            }
+            try self.asm_buf.addRegImm(.sp, .sp, @intCast(total));
             return;
         }
         if (plan.spill_bytes > 0) {
@@ -1392,10 +1790,13 @@ pub const Arm64SsaBackend = struct {
             try self.asm_buf.ldpPostIndex(r1, r2, .sp, 16);
         }
         if (plan.has_calls) {
-            try self.asm_buf.functionEpilogue();
-        } else {
-            try self.asm_buf.ret();
+            try self.asm_buf.ldpPostIndex(.x29, .x30, .sp, 16);
         }
+    }
+
+    fn emitEpilogue(self: *Arm64SsaBackend, plan: *const RegPlan) !void {
+        try self.emitEpilogueNoRet(plan);
+        try self.asm_buf.ret();
     }
 
     const ShrinkWrapInfo = struct {
@@ -1723,8 +2124,19 @@ pub const Arm64SsaBackend = struct {
         try self.pending_calls.append(self.allocator, .{
             .pos = call_pos,
             .symbol = try self.allocator.dupe(u8, sym),
+            .is_tail = false,
         });
         try self.asm_buf.bl(0);
+    }
+
+    fn emitTailCallSymbol(self: *Arm64SsaBackend, sym: []const u8) !void {
+        const call_pos = self.asm_buf.getPosition();
+        try self.pending_calls.append(self.allocator, .{
+            .pos = call_pos,
+            .symbol = try self.allocator.dupe(u8, sym),
+            .is_tail = true,
+        });
+        try self.asm_buf.b(0);
     }
 
     fn abiIndexForParam(f: *const ir.FunctionIr, param_idx: usize, want_fp: bool) usize {
@@ -2138,37 +2550,17 @@ pub const Arm64SsaBackend = struct {
                         return;
                     }
                     if (inst.op == .bit_and or inst.op == .bit_or or inst.op == .bit_xor) {
-                        if (imm > 0) {
-                            const u: u64 = @intCast(imm);
-                            if (u < std.math.maxInt(u64) and ((u + 1) & u) == 0) {
-                                const k: u32 = @ctz(u + 1);
-                                if (k >= 1 and k <= 63) {
-                                    const ra = try self.loadValToReg(plan, inst.a, .x16);
-                                    const base_bit: u32 = switch (inst.op) {
-                                        .bit_and => 0x92400000,
-                                        .bit_or => 0xB2400000,
-                                        .bit_xor => 0xD2400000,
-                                        else => unreachable,
-                                    };
-                                    try self.emitRaw32(base_bit | ((k - 1) << 10) | (@as(u32, @intFromEnum(ra)) << 5) | @as(u32, @intFromEnum(dst)));
-                                    try self.storeRegToVal(plan, inst.id, dst);
-                                    return;
-                                }
-                            }
-                        } else if (inst.op == .bit_and and imm < -1) {
-                            // Alignment mask `-2^k = ~((1 << k) - 1)` (e.g. `x & -8`, `x & -16`, `x & -4096`) -> 1-insn `AND Xd, Xn, #imm`!
-                            const neg_u: u64 = @bitCast(-%imm);
-                            if ((neg_u & (neg_u - 1)) == 0) {
-                                const k: u32 = @ctz(neg_u);
-                                if (k >= 1 and k <= 63) {
-                                    const ra = try self.loadValToReg(plan, inst.a, .x16);
-                                    const immr: u32 = 64 - k;
-                                    const imms: u32 = 63 - k;
-                                    try self.emitRaw32(0x92400000 | (immr << 16) | (imms << 10) | (@as(u32, @intFromEnum(ra)) << 5) | @as(u32, @intFromEnum(dst)));
-                                    try self.storeRegToVal(plan, inst.id, dst);
-                                    return;
-                                }
-                            }
+                        if (arm64.Assembler.encodeLogicalImm64(@bitCast(imm))) |imm13| {
+                            const ra = try self.loadValToReg(plan, inst.a, .x16);
+                            const base_bit: u32 = switch (inst.op) {
+                                .bit_and => 0x92000000,
+                                .bit_or => 0xB2000000,
+                                .bit_xor => 0xD2000000,
+                                else => unreachable,
+                            };
+                            try self.emitRaw32(base_bit | (@as(u32, imm13) << 10) | (@as(u32, @intFromEnum(ra)) << 5) | @as(u32, @intFromEnum(dst)));
+                            try self.storeRegToVal(plan, inst.id, dst);
+                            return;
                         }
                     }
                     if (inst.op == .mul_i64 and imm > 0) {
@@ -2184,7 +2576,16 @@ pub const Arm64SsaBackend = struct {
                             try self.storeRegToVal(plan, inst.id, dst);
                             return;
                         }
-                        if (u >= 3 and u < std.math.maxInt(u64) and ((u + 1) & u) == 0) {
+                        // `x * (2^s + 1)` (3, 5, 9, 17, 33, ...) -> 1-instruction `ADD dst, ra, ra, LSL #s`!
+                        if (u >= 3 and ((u - 1) & (u - 2)) == 0) {
+                            const s: u32 = @ctz(u - 1);
+                            const ra = try self.loadValToReg(plan, inst.a, .x16);
+                            const ra_enc: u32 = @intFromEnum(ra);
+                            try self.emitRaw32(0x8B000000 | (ra_enc << 16) | (s << 10) | (ra_enc << 5) | @as(u32, @intFromEnum(dst)));
+                            try self.storeRegToVal(plan, inst.id, dst);
+                            return;
+                        }
+                        if (u >= 7 and u < std.math.maxInt(u64) and ((u + 1) & u) == 0) {
                             const s: u6 = @intCast(@ctz(u + 1));
                             const ra = try self.loadValToReg(plan, inst.a, .x16);
                             try self.asm_buf.lslRegImm(.x17, ra, s);
@@ -2192,13 +2593,17 @@ pub const Arm64SsaBackend = struct {
                             try self.storeRegToVal(plan, inst.id, dst);
                             return;
                         }
-                        if (u >= 5 and ((u - 1) & (u - 2)) == 0) {
-                            const s: u6 = @intCast(@ctz(u - 1));
-                            const ra = try self.loadValToReg(plan, inst.a, .x16);
-                            try self.asm_buf.lslRegImm(.x17, ra, s);
-                            try self.asm_buf.addRegReg(dst, .x17, ra);
-                            try self.storeRegToVal(plan, inst.id, dst);
-                            return;
+                    } else if (inst.op == .mul_i64 and imm < -1) {
+                        // `x * (-2^s)` -> 1-instruction `NEG dst, ra, LSL #s` (`SUB dst, XZR, ra, LSL #s`)!
+                        const neg_u: u64 = @bitCast(-%imm);
+                        if ((neg_u & (neg_u - 1)) == 0) {
+                            const s: u32 = @ctz(neg_u);
+                            if (s >= 1 and s <= 63) {
+                                const ra = try self.loadValToReg(plan, inst.a, .x16);
+                                try self.emitRaw32(0xCB0003E0 | (@as(u32, @intFromEnum(ra)) << 16) | (s << 10) | @as(u32, @intFromEnum(dst)));
+                                try self.storeRegToVal(plan, inst.id, dst);
+                                return;
+                            }
                         }
                     }
                 }
@@ -2519,11 +2924,20 @@ pub const Arm64SsaBackend = struct {
                     const db = try self.loadValToFpReg(plan, inst.b, FP_TMP_B);
                     try self.emitRaw32(0x1E602000 | (@as(u32, db) << 16) | (@as(u32, da) << 5)); // fcmp da, db
                 } else if ((inst.op == .cmp_eq or inst.op == .cmp_ne) and inst.a != ir.NONE_VAL and plan.fused_tst[inst.a]) {
-                    // Single-instruction `tst rn, rm` (`ands xzr, rn, rm`) for `(a & b) == 0` / `!= 0`!
+                    // Single-instruction `tst rn, #imm` (`ands xzr, rn, #imm`) or `tst rn, rm` (`ands xzr, rn, rm`)!
                     const and_i = f.insts.items[inst.a];
                     const rn = try self.loadValToReg(plan, and_i.a, .x16);
-                    const rm = try self.loadValToReg(plan, and_i.b, .x17);
-                    try self.emitRaw32(0xEA00001F | (@as(u32, @intFromEnum(rm)) << 16) | (@as(u32, @intFromEnum(rn)) << 5));
+                    if (plan.locs[and_i.b] == .inline_const) {
+                        if (arm64.Assembler.encodeLogicalImm64(@bitCast(plan.locs[and_i.b].inline_const))) |imm13| {
+                            try self.emitRaw32(0xF200001F | (@as(u32, imm13) << 10) | (@as(u32, @intFromEnum(rn)) << 5));
+                        } else {
+                            const rm = try self.loadValToReg(plan, and_i.b, .x17);
+                            try self.emitRaw32(0xEA00001F | (@as(u32, @intFromEnum(rm)) << 16) | (@as(u32, @intFromEnum(rn)) << 5));
+                        }
+                    } else {
+                        const rm = try self.loadValToReg(plan, and_i.b, .x17);
+                        try self.emitRaw32(0xEA00001F | (@as(u32, @intFromEnum(rm)) << 16) | (@as(u32, @intFromEnum(rn)) << 5));
+                    }
                 } else {
                     const ra = try self.loadValToReg(plan, inst.a, .x16);
                     if (inst.b != ir.NONE_VAL) {
@@ -2628,12 +3042,49 @@ pub const Arm64SsaBackend = struct {
                 try self.storeRegToVal(plan, inst.id, .x0);
             },
             .packed_array_fill => {
-                const ra = try self.loadValToReg(plan, inst.a, .x16);
-                const rb = try self.loadValToReg(plan, inst.b, .x17);
-                if (ra != .x0) try self.asm_buf.movRegReg(.x0, ra);
-                if (rb != .x1) try self.asm_buf.movRegReg(.x1, rb);
-                try self.emitCallSymbol("__home_rt_packed_arr_fill");
-                try self.storeRegToVal(plan, inst.id, .x0);
+                // Inline 128-bit NEON SIMD `packed_array_fill(arr, val)` -> zero runtime call overhead!
+                const arr_r = try self.loadValToReg(plan, inst.a, .x8);
+                const val_r = try self.loadValToReg(plan, inst.b, .x17);
+                // dup v0.2d, val_r (broadcast 64-bit fill pattern to both lanes of q0 before overwriting x17!)
+                try self.emitRaw32(0x4E080C00 | (@as(u32, @intFromEnum(val_r)) << 5) | 0);
+                // Guard null arr / null data / len == 0:
+                const br_null_arr = self.asm_buf.getPosition();
+                try self.emitRaw32(0xB4000000 | @as(u32, @intFromEnum(arr_r))); // cbz arr_r, done
+                try self.asm_buf.ldrRegMem(.x16, arr_r, 0); // x16 = data
+                const br_null_data = self.asm_buf.getPosition();
+                try self.emitRaw32(0xB4000010); // cbz x16, done
+                try self.asm_buf.ldrRegMem(.x17, arr_r, 8); // x17 = len
+                // 4-element (32-byte/iter) NEON fill loop while x17 >= 4:
+                const fill4_head = self.asm_buf.getPosition();
+                try self.asm_buf.cmpRegImm(.x17, 4);
+                const br_to_tail = self.asm_buf.getPosition();
+                try self.asm_buf.bcond(.lt, 0);
+                try self.emitRaw32(0xAC810200); // stp q0, q0, [x16], #32
+                try self.asm_buf.subRegImm(.x17, .x17, 4);
+                const br_fill4_back = self.asm_buf.getPosition();
+                try self.asm_buf.b(0);
+                try self.asm_buf.patchB(br_fill4_back, fill4_head);
+                // Scalar tail (0..3 elements):
+                try self.asm_buf.patchBcond(br_to_tail, .lt, self.asm_buf.getPosition());
+                const tail_head = self.asm_buf.getPosition();
+                const br_tail_done = self.asm_buf.getPosition();
+                try self.emitRaw32(0xB4000011); // cbz x17, done
+                try self.emitRaw32(0xFC008600); // str d0, [x16], #8
+                try self.asm_buf.subRegImm(.x17, .x17, 1);
+                const br_tail_back = self.asm_buf.getPosition();
+                try self.asm_buf.b(0);
+                try self.asm_buf.patchB(br_tail_back, tail_head);
+
+                const done_pos = self.asm_buf.getPosition();
+                inline for (.{
+                    .{ br_null_arr, @as(u32, @intFromEnum(arr_r)) },
+                    .{ br_null_data, @as(u32, 16) },
+                    .{ br_tail_done, @as(u32, 17) },
+                }) |patch| {
+                    const dw: i32 = @intCast(@divExact(@as(i64, @intCast(done_pos)) - @as(i64, @intCast(patch[0])), 4));
+                    std.mem.writeInt(u32, self.asm_buf.code.items[patch[0]..][0..4], 0xB4000000 | ((@as(u32, @bitCast(dw)) & 0x7FFFF) << 5) | patch[1], .little);
+                }
+                if (plan.locs[inst.id] != .none) try self.storeRegToVal(plan, inst.id, arr_r);
             },
             .packed_array_index_of, .packed_array_join => {
                 if (plan.locs[inst.id] == .none) return;
@@ -2862,8 +3313,7 @@ pub const Arm64SsaBackend = struct {
                     try self.emitRaw32(0xFC408600); // ldr d0, [x16], #8
                     try self.emitRaw32(0x1E602842); // fadd d2, d2, d0
                 } else {
-                    try self.asm_buf.ldrRegMem(.x0, .x16, 0);
-                    try self.asm_buf.addRegImm(.x16, .x16, 8);
+                    try self.emitRaw32(0xF8408600); // ldr x0, [x16], #8 (1-insn post-index!)
                     try self.asm_buf.addRegReg(.x8, .x8, .x0);
                 }
                 try self.asm_buf.subRegImm(.x17, .x17, 1);
@@ -2883,10 +3333,29 @@ pub const Arm64SsaBackend = struct {
                 }
             },
             .str_concat => {
-                // Load BOTH raw operands BEFORE any call or SP adjustment so spilled operands
-                // read unshifted [sp, #off] and caller-saved regs are never clobbered mid-op!
                 const aty = f.insts.items[inst.a].ty;
                 const bty = f.insts.items[inst.b].ty;
+                // Zero-extra-mov fast path when both operands are already strings (parallel-move safe if `rb == .x0`)!
+                if (aty == .js_string_t and bty == .js_string_t) {
+                    const ra = try self.loadValToReg(plan, inst.a, .x16);
+                    const rb = try self.loadValToReg(plan, inst.b, .x17);
+                    if (rb == .x0 and ra != .x0) {
+                        try self.asm_buf.movRegReg(.x1, .x0);
+                        try self.asm_buf.movRegReg(.x0, ra);
+                    } else if (ra == .x1 and rb == .x0) {
+                        try self.asm_buf.movRegReg(.x16, .x1);
+                        try self.asm_buf.movRegReg(.x1, .x0);
+                        try self.asm_buf.movRegReg(.x0, .x16);
+                    } else {
+                        if (ra != .x0) try self.asm_buf.movRegReg(.x0, ra);
+                        if (rb != .x1) try self.asm_buf.movRegReg(.x1, rb);
+                    }
+                    try self.emitCallSymbol("__home_rt_str_concat_simple");
+                    try self.storeRegToVal(plan, inst.id, .x0);
+                    return;
+                }
+                // Load BOTH raw operands BEFORE any call or SP adjustment so spilled operands
+                // read unshifted [sp, #off] and caller-saved regs are never clobbered mid-op!
                 if (aty == .f64_t) {
                     const da = try self.loadValToFpReg(plan, inst.a, FP_TMP_A);
                     try self.emitFmovFpToGpr(.x16, da);
@@ -3118,6 +3587,12 @@ pub const Arm64SsaBackend = struct {
             .print_nl => try self.emitCallSymbol("__home_rt_console_write_nl"),
             .call_static => {
                 try self.emitCallArgsArm64(f, plan, f.argSlice(inst));
+                // Tail-Call Optimization: restore frame and jump directly with `b target` (0 stack growth)!
+                if (plan.tail_call[inst.id]) {
+                    try self.emitEpilogueNoRet(plan);
+                    try self.emitTailCallSymbol(inst.symbol orelse "__home_rt_noop");
+                    return;
+                }
                 // Base-case call-site guard peeling: if `x0 < K` returns `x0`, skip `bl` completely!
                 if (inst.shape_id > 0) {
                     const guard_op: ir.Opcode = @enumFromInt(@as(u8, @intCast(inst.shape_id - 1)));
@@ -3266,6 +3741,7 @@ pub const Arm64SsaBackend = struct {
                 }
             },
             .ret => {
+                if (plan.tail_ret[inst.id]) return;
                 if (inst.a != ir.NONE_VAL) {
                     if (f.insts.items[inst.a].ty == .f64_t) {
                         const da = try self.loadValToFpReg(plan, inst.a, 0);
@@ -4016,6 +4492,109 @@ test "Arm64SsaBackend executes fused UBFIZ, MNEG, FNMSUB, and ROR natively" {
     var be = Arm64SsaBackend.init(testing.allocator, .macho);
     defer be.deinit();
     var out = try be.emitModuleObject(io, &mod, obj_path, "w10_arm64.ts");
+    defer out.deinit(testing.allocator);
+
+    const cc = try std.process.run(testing.allocator, io, .{ .argv = &.{ "cc", obj_path, "-o", exe_path } });
+    defer testing.allocator.free(cc.stdout);
+    defer testing.allocator.free(cc.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, cc.term);
+
+    const sign = try std.process.run(testing.allocator, io, .{ .argv = &.{ "codesign", "--sign", "-", "--force", exe_path } });
+    defer testing.allocator.free(sign.stdout);
+    defer testing.allocator.free(sign.stderr);
+
+    const run = try std.process.run(testing.allocator, io, .{ .argv = &.{exe_path} });
+    defer testing.allocator.free(run.stdout);
+    defer testing.allocator.free(run.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, run.term);
+}
+
+test "Arm64SsaBackend Wave 11B: TCO, general bitmasks, mul-by-(2^s+1)/(-2^s), single-SP FP frames, and linear-scan reuse execute accurately" {
+    const builtin = @import("builtin");
+    if (builtin.cpu.arch != .aarch64 or builtin.os.tag != .macos) return error.SkipZigTest;
+
+    const testing = std.testing;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{ .environ = std.testing.environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var mod = ir.ModuleIr.init(testing.allocator);
+    defer mod.deinit();
+
+    // 1. Tail-call recursion (`tcoSum(n, acc)` -> `if (n <= 0) return acc; return tcoSum(n - 1, acc + n);`)
+    //    Runs 200,000 deep tail calls — would stack-overflow without true `b target` TCO!
+    {
+        var f = try ir.FunctionIr.init(testing.allocator, "tcoSum", .i64_t);
+        try f.param_types.appendSlice(testing.allocator, &.{ .i64_t, .i64_t });
+        const b0 = try f.addBlock();
+        const b_base = try f.addBlock();
+        const b_rec = try f.addBlock();
+        const n = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 0 });
+        const acc = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 1 });
+        const k0 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+        const le = try f.emit(b0, .{ .id = 0, .op = .cmp_le, .ty = .bool_t, .a = n, .b = k0 });
+        _ = try f.emit(b0, .{ .id = 0, .op = .br_if, .ty = .void_t, .a = le, .target_block = b_base, .else_block = b_rec });
+        _ = try f.emit(b_base, .{ .id = 0, .op = .ret, .ty = .void_t, .a = acc });
+        const k1 = try f.emit(b_rec, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 1 });
+        const nm1 = try f.emit(b_rec, .{ .id = 0, .op = .sub_i64, .ty = .i64_t, .a = n, .b = k1 });
+        const nacc = try f.emit(b_rec, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = acc, .b = n });
+        const args = try f.emitCallArgs(&.{ nm1, nacc });
+        const r = try f.emit(b_rec, .{ .id = 0, .op = .call_static, .ty = .i64_t, .symbol = try f.internSymbol("tcoSum"), .args_start = args.start, .args_len = args.len });
+        _ = try f.emit(b_rec, .{ .id = 0, .op = .ret, .ty = .void_t, .a = r });
+        try mod.functions.append(testing.allocator, f);
+    }
+
+    // 2. General bitmasks (`x & 0xFF00`) + 1-insn `mul` by 3, 5, 9, -8!
+    {
+        var f = try ir.FunctionIr.init(testing.allocator, "idioms11b", .i64_t);
+        try f.param_types.append(testing.allocator, .i64_t);
+        const b0 = try f.addBlock();
+        const x = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 0 });
+        const k3 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 3 });
+        const k5 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 5 });
+        const k9 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 9 });
+        const km8 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = -8 });
+        const kff00 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0xFF00 });
+        const m3 = try f.emit(b0, .{ .id = 0, .op = .mul_i64, .ty = .i64_t, .a = x, .b = k3 });
+        const m5 = try f.emit(b0, .{ .id = 0, .op = .mul_i64, .ty = .i64_t, .a = x, .b = k5 });
+        const m9 = try f.emit(b0, .{ .id = 0, .op = .mul_i64, .ty = .i64_t, .a = x, .b = k9 });
+        const mm8 = try f.emit(b0, .{ .id = 0, .op = .mul_i64, .ty = .i64_t, .a = x, .b = km8 });
+        const masked = try f.emit(b0, .{ .id = 0, .op = .bit_and, .ty = .i64_t, .a = x, .b = kff00 });
+        const s1 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = m3, .b = m5 });
+        const s2 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s1, .b = m9 });
+        const s3 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s2, .b = mm8 });
+        const s4 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s3, .b = masked });
+        _ = try f.emit(b0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = s4 });
+        try mod.functions.append(testing.allocator, f);
+    }
+
+    // main: tcoSum(200000, 0) == 20000100000 AND idioms11b(0x123) == 9*0x123 + 0x100 = 2619 + 256 = 2875
+    {
+        var f = try ir.FunctionIr.init(testing.allocator, "main", .i64_t);
+        const b0 = try f.addBlock();
+        const k200k = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 200_000 });
+        const k0 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+        const a1 = try f.emitCallArgs(&.{ k200k, k0 });
+        const r1 = try f.emit(b0, .{ .id = 0, .op = .call_static, .ty = .i64_t, .symbol = try f.internSymbol("tcoSum"), .args_start = a1.start, .args_len = a1.len });
+        const k123 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0x123 });
+        const a2 = try f.emitCallArgs(&.{k123});
+        const r2 = try f.emit(b0, .{ .id = 0, .op = .call_static, .ty = .i64_t, .symbol = try f.internSymbol("idioms11b"), .args_start = a2.start, .args_len = a2.len });
+        const exp = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 20_000_100_000 + 2875 });
+        const sum = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = r1, .b = r2 });
+        const diff = try f.emit(b0, .{ .id = 0, .op = .sub_i64, .ty = .i64_t, .a = sum, .b = exp });
+        _ = try f.emit(b0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = diff });
+        try mod.functions.append(testing.allocator, f);
+    }
+
+    try mod.verify();
+    const obj_path = "/tmp/home_aot_arm64_w11b_test.o";
+    const exe_path = "/tmp/home_aot_arm64_w11b_test";
+    defer Io.Dir.cwd().deleteFile(io, obj_path) catch {};
+    defer Io.Dir.cwd().deleteFile(io, exe_path) catch {};
+
+    var be = Arm64SsaBackend.init(testing.allocator, .macho);
+    defer be.deinit();
+    var out = try be.emitModuleObject(io, &mod, obj_path, "w11b_arm64.ts");
     defer out.deinit(testing.allocator);
 
     const cc = try std.process.run(testing.allocator, io, .{ .argv = &.{ "cc", obj_path, "-o", exe_path } });
