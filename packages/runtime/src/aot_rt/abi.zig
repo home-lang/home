@@ -2083,6 +2083,168 @@ pub export fn __home_rt_date_now() callconv(.c) i64 {
     return @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), 1_000_000);
 }
 
+const CivilDate = struct { y: i64, m: i64, d: i64 };
+
+fn civilFromDays(z_in: i64) CivilDate {
+    // Howard Hinnant's proleptic Gregorian algorithm (exact for all 64-bit dates).
+    const z = z_in + 719468;
+    const era: i64 = @divFloor(z, 146097);
+    const doe: i64 = z - era * 146097;
+    const yoe: i64 = @divFloor(doe - @divFloor(doe, 1460) + @divFloor(doe, 36524) - @divFloor(doe, 146096), 365);
+    var y: i64 = yoe + era * 400;
+    const doy: i64 = doe - (365 * yoe + @divFloor(yoe, 4) - @divFloor(yoe, 100));
+    const mp: i64 = @divFloor(5 * doy + 2, 153);
+    const d: i64 = doy - @divFloor(153 * mp + 2, 5) + 1;
+    const m: i64 = mp + (if (mp < 10) @as(i64, 3) else @as(i64, -9));
+    if (m <= 2) y += 1;
+    return .{ .y = y, .m = m - 1, .d = d }; // m is 0..11 matching JS
+}
+
+fn daysFromCivil(y_in: i64, m_0_11: i64, d: i64) i64 {
+    // Normalize arbitrary month overflow/underflow per ECMAScript MakeDay.
+    const y_adj = y_in + @divFloor(m_0_11, 12);
+    const m_1_12 = @mod(m_0_11, 12) + 1;
+    const y = if (m_1_12 <= 2) y_adj - 1 else y_adj;
+    const era: i64 = @divFloor(y, 400);
+    const yoe: i64 = y - era * 400;
+    const mp: i64 = m_1_12 + (if (m_1_12 > 2) @as(i64, -3) else @as(i64, 9));
+    const doy: i64 = @divFloor(153 * mp + 2, 5) + d - 1;
+    const doe: i64 = yoe * 365 + @divFloor(yoe, 4) - @divFloor(yoe, 100) + doy;
+    return era * 146097 + doe - 719468;
+}
+
+pub export fn __home_rt_date_utc(y_raw: i64, m: i64, d: i64, hr: i64, min: i64, sec: i64, ms: i64) callconv(.c) i64 {
+    const y = if (y_raw >= 0 and y_raw <= 99) y_raw + 1900 else y_raw;
+    const days = daysFromCivil(y, m, d);
+    return days * 86_400_000 + hr * 3_600_000 + min * 60_000 + sec * 1000 + ms;
+}
+
+pub export fn __home_rt_date_part(ms: i64, field_id: i64) callconv(.c) i64 {
+    const days = @divFloor(ms, 86_400_000);
+    const tod = @mod(ms, 86_400_000);
+    return switch (field_id) {
+        0 => civilFromDays(days).y,
+        1 => civilFromDays(days).m,
+        2 => civilFromDays(days).d,
+        3 => @mod(days + 4, 7), // 1970-01-01 was Thursday (4); 0=Sun..6=Sat
+        4 => @divTrunc(tod, 3_600_000),
+        5 => @mod(@divTrunc(tod, 60_000), 60),
+        6 => @mod(@divTrunc(tod, 1000), 60),
+        7 => @mod(tod, 1000),
+        else => 0,
+    };
+}
+
+fn writeDecPad(dst: [*]u8, val: u64, width: usize) void {
+    var v = val;
+    var i = width;
+    while (i > 0) {
+        i -= 1;
+        dst[i] = @intCast('0' + (v % 10));
+        v /= 10;
+    }
+}
+
+pub export fn __home_rt_date_to_iso(ms: i64) callconv(.c) ?*SimpleStr {
+    const days = @divFloor(ms, 86_400_000);
+    const tod: u64 = @intCast(@mod(ms, 86_400_000));
+    const cd = civilFromDays(days);
+    const hr = tod / 3_600_000;
+    const min = (tod / 60_000) % 60;
+    const sec = (tod / 1000) % 60;
+    const rem_ms = tod % 1000;
+    var buf: [32]u8 = undefined;
+    var off: usize = 0;
+    if (cd.y >= 0 and cd.y <= 9999) {
+        writeDecPad(buf[0..].ptr, @intCast(cd.y), 4);
+        off = 4;
+    } else {
+        buf[0] = if (cd.y < 0) '-' else '+';
+        const ay: u64 = @intCast(if (cd.y < 0) -cd.y else cd.y);
+        writeDecPad(buf[1..].ptr, ay, 6);
+        off = 7;
+    }
+    buf[off] = '-';
+    writeDecPad(buf[off + 1 ..].ptr, @intCast(cd.m + 1), 2);
+    buf[off + 3] = '-';
+    writeDecPad(buf[off + 4 ..].ptr, @intCast(cd.d), 2);
+    buf[off + 6] = 'T';
+    writeDecPad(buf[off + 7 ..].ptr, hr, 2);
+    buf[off + 9] = ':';
+    writeDecPad(buf[off + 10 ..].ptr, min, 2);
+    buf[off + 12] = ':';
+    writeDecPad(buf[off + 13 ..].ptr, sec, 2);
+    buf[off + 15] = '.';
+    writeDecPad(buf[off + 16 ..].ptr, rem_ms, 3);
+    buf[off + 19] = 'Z';
+    return __home_rt_str_from_lit(&buf, off + 20);
+}
+
+fn parseDecN(s: []const u8, pos: *usize, n: usize) ?i64 {
+    if (pos.* + n > s.len) return null;
+    var v: i64 = 0;
+    for (0..n) |i| {
+        const c = s[pos.* + i];
+        if (c < '0' or c > '9') return null;
+        v = v * 10 + (c - '0');
+    }
+    pos.* += n;
+    return v;
+}
+
+pub export fn __home_rt_date_parse(s_opt: ?*const SimpleStr) callconv(.c) i64 {
+    const raw = if (s_opt) |p| p.slice() else return 0;
+    const s = std.mem.trim(u8, raw, " \t\n\r");
+    var pos: usize = 0;
+    const y = parseDecN(s, &pos, 4) orelse return 0;
+    var m: i64 = 1;
+    var d: i64 = 1;
+    var hr: i64 = 0;
+    var min: i64 = 0;
+    var sec: i64 = 0;
+    var ms: i64 = 0;
+    var tz_off_ms: i64 = 0;
+    if (pos < s.len and s[pos] == '-') {
+        pos += 1;
+        m = parseDecN(s, &pos, 2) orelse 1;
+        if (pos < s.len and s[pos] == '-') {
+            pos += 1;
+            d = parseDecN(s, &pos, 2) orelse 1;
+        }
+    }
+    if (pos < s.len and (s[pos] == 'T' or s[pos] == ' ')) {
+        pos += 1;
+        hr = parseDecN(s, &pos, 2) orelse 0;
+        if (pos < s.len and s[pos] == ':') {
+            pos += 1;
+            min = parseDecN(s, &pos, 2) orelse 0;
+            if (pos < s.len and s[pos] == ':') {
+                pos += 1;
+                sec = parseDecN(s, &pos, 2) orelse 0;
+                if (pos < s.len and s[pos] == '.') {
+                    pos += 1;
+                    var mul: i64 = 100;
+                    while (pos < s.len and s[pos] >= '0' and s[pos] <= '9') : (pos += 1) {
+                        if (mul > 0) {
+                            ms += @as(i64, s[pos] - '0') * mul;
+                            mul = @divTrunc(mul, 10);
+                        }
+                    }
+                }
+            }
+        }
+        if (pos < s.len and (s[pos] == '+' or s[pos] == '-')) {
+            const sign: i64 = if (s[pos] == '-') -1 else 1;
+            pos += 1;
+            const tzh = parseDecN(s, &pos, 2) orelse 0;
+            if (pos < s.len and s[pos] == ':') pos += 1;
+            const tzm = parseDecN(s, &pos, 2) orelse 0;
+            tz_off_ms = sign * (tzh * 3_600_000 + tzm * 60_000);
+        }
+    }
+    return daysFromCivil(y, m - 1, d) * 86_400_000 + hr * 3_600_000 + min * 60_000 + sec * 1000 + ms - tz_off_ms;
+}
+
 pub export fn __home_rt_perf_now() callconv(.c) f64 {
     var ts: std.c.timespec = undefined;
     if (std.c.clock_gettime(.MONOTONIC, &ts) != 0) return 0.0;
@@ -3825,4 +3987,17 @@ test "Wave 8C runtime safety & spec regressions: ECMA float format, JSON surroga
     const b64 = __home_rt_b64_encode(__home_rt_str_from_lit("Home AOT!", 9)).?;
     try testing.expectEqualStrings("SG9tZSBBT1Qh", b64.slice());
     try testing.expectEqualStrings("Home AOT!", __home_rt_b64_decode(b64).?.slice());
+
+    // 8. Native UTC Date calendar, toISOString, and ISO-8601 Date.parse!
+    const d_ms = __home_rt_date_utc(2026, 11, 25, 16, 59, 15, 250);
+    try testing.expectEqualStrings("2026-12-25T16:59:15.250Z", __home_rt_date_to_iso(d_ms).?.slice());
+    try testing.expectEqual(d_ms, __home_rt_date_parse(__home_rt_str_from_lit("2026-12-25T16:59:15.250Z", 24)));
+    try testing.expectEqual(@as(i64, 2026), __home_rt_date_part(d_ms, 0));
+    try testing.expectEqual(@as(i64, 11), __home_rt_date_part(d_ms, 1));
+    try testing.expectEqual(@as(i64, 25), __home_rt_date_part(d_ms, 2));
+    try testing.expectEqual(@as(i64, 5), __home_rt_date_part(d_ms, 3)); // Friday
+    try testing.expectEqual(@as(i64, 16), __home_rt_date_part(d_ms, 4));
+    try testing.expectEqual(@as(i64, 59), __home_rt_date_part(d_ms, 5));
+    try testing.expectEqual(@as(i64, 15), __home_rt_date_part(d_ms, 6));
+    try testing.expectEqual(@as(i64, 250), __home_rt_date_part(d_ms, 7));
 }
