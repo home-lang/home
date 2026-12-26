@@ -6965,6 +6965,195 @@ pub export fn __home_rt_fs_readdir(p_opt: ?*const SimpleStr) callconv(.c) ?*Pack
     return out;
 }
 
+extern "c" fn realpath(path: [*:0]const u8, resolved: ?[*]u8) ?[*:0]u8;
+extern "c" fn mkdtemp(template: [*:0]u8) ?[*:0]u8;
+
+pub const FsStat = extern struct {
+    size: i64,
+    mtime_ms: f64,
+    is_file: i64,
+    is_dir: i64,
+    is_symlink: i64,
+};
+
+pub export fn __home_rt_fs_stat_obj(p_opt: ?*const SimpleStr, is_lstat_i: i64) callconv(.c) ?*FsStat {
+    const mem = g_nursery.alloc(@sizeOf(FsStat)) orelse return null;
+    const out: *FsStat = @ptrCast(mem);
+    out.* = .{ .size = 0, .mtime_ms = 0.0, .is_file = 0, .is_dir = 0, .is_symlink = 0 };
+    var zbuf: [4096]u8 = undefined;
+    const zp = pathToZ(p_opt, &zbuf) orelse return out;
+    var st: std.c.Stat = undefined;
+    const rc = if (is_lstat_i != 0)
+        std.c.fstatat(std.c.AT.FDCWD, zp, &st, std.c.AT.SYMLINK_NOFOLLOW)
+    else
+        std.c.stat(zp, &st);
+    if (rc != 0) return out;
+    const ftype = st.mode & 0o170000;
+    out.size = @intCast(st.size);
+    const mt = st.mtime();
+    out.mtime_ms = @as(f64, @floatFromInt(mt.sec)) * 1000.0 + @as(f64, @floatFromInt(mt.nsec)) / 1_000_000.0;
+    out.is_file = if (ftype == 0o100000) 1 else 0;
+    out.is_dir = if (ftype == 0o040000) 1 else 0;
+    out.is_symlink = if (ftype == 0o120000) 1 else 0;
+    return out;
+}
+
+pub export fn __home_rt_fs_stat_i64(st_opt: ?*const FsStat, kind: i64) callconv(.c) i64 {
+    const st = st_opt orelse return 0;
+    return switch (kind) {
+        0 => st.size,
+        1 => st.is_file,
+        2 => st.is_dir,
+        3 => st.is_symlink,
+        else => 0,
+    };
+}
+
+pub export fn __home_rt_fs_stat_mtime_ms(st_opt: ?*const FsStat) callconv(.c) f64 {
+    const st = st_opt orelse return 0.0;
+    return st.mtime_ms;
+}
+
+pub export fn __home_rt_fs_realpath(p_opt: ?*const SimpleStr) callconv(.c) ?*SimpleStr {
+    var zbuf: [4096]u8 = undefined;
+    const zp = pathToZ(p_opt, &zbuf) orelse return __home_rt_str_from_lit("", 0);
+    var out_buf: [4096]u8 = undefined;
+    const res = realpath(zp, &out_buf) orelse return strCopyNursery((p_opt.?).slice());
+    return strCopyNursery(std.mem.span(res));
+}
+
+pub export fn __home_rt_fs_mkdtemp(prefix_opt: ?*const SimpleStr) callconv(.c) ?*SimpleStr {
+    const sl = (prefix_opt orelse return __home_rt_str_from_lit("", 0)).slice();
+    if (sl.len + 7 >= 4096) return __home_rt_str_from_lit("", 0);
+    var tmpl: [4096]u8 = undefined;
+    @memcpy(tmpl[0..sl.len], sl);
+    @memcpy(tmpl[sl.len .. sl.len + 6], "XXXXXX");
+    tmpl[sl.len + 6] = 0;
+    const res = mkdtemp(@ptrCast(&tmpl)) orelse return __home_rt_str_from_lit("", 0);
+    return strCopyNursery(std.mem.span(res));
+}
+
+pub export fn __home_rt_fs_rmdir(p_opt: ?*const SimpleStr) callconv(.c) void {
+    var zbuf: [4096]u8 = undefined;
+    const zp = pathToZ(p_opt, &zbuf) orelse return;
+    _ = std.c.rmdir(zp);
+}
+
+fn fsRmTreeZ(zp: [*:0]const u8, depth: u8) void {
+    if (depth >= 64) return;
+    var st: std.c.Stat = undefined;
+    if (std.c.fstatat(std.c.AT.FDCWD, zp, &st, std.c.AT.SYMLINK_NOFOLLOW) != 0) return;
+    if ((st.mode & 0o170000) == 0o040000) {
+        if (std.c.opendir(zp)) |dir| {
+            defer _ = std.c.closedir(dir);
+            const base = std.mem.span(zp);
+            var child_buf: [4096]u8 = undefined;
+            while (std.c.readdir(dir)) |ent| {
+                const name = std.mem.sliceTo(&ent.name, 0);
+                if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+                const need_sep: usize = if (base.len > 0 and base[base.len - 1] != '/') 1 else 0;
+                if (base.len + need_sep + name.len + 1 >= child_buf.len) continue;
+                @memcpy(child_buf[0..base.len], base);
+                if (need_sep == 1) child_buf[base.len] = '/';
+                @memcpy(child_buf[base.len + need_sep .. base.len + need_sep + name.len], name);
+                child_buf[base.len + need_sep + name.len] = 0;
+                fsRmTreeZ(@ptrCast(&child_buf), depth + 1);
+            }
+        }
+        _ = std.c.rmdir(zp);
+    } else {
+        _ = std.c.unlink(zp);
+    }
+}
+
+pub export fn __home_rt_fs_rm_recursive(p_opt: ?*const SimpleStr) callconv(.c) void {
+    var zbuf: [4096]u8 = undefined;
+    const zp = pathToZ(p_opt, &zbuf) orelse return;
+    fsRmTreeZ(zp, 0);
+}
+
+pub export fn __home_rt_path_parse_part(p_opt: ?*const SimpleStr, part_kind: i64) callconv(.c) ?*SimpleStr {
+    const sl = if (p_opt) |p| p.slice() else "";
+    if (sl.len == 0) return __home_rt_str_from_lit("", 0);
+    const is_abs = sl[0] == '/';
+    if (part_kind == 0) return __home_rt_str_from_lit(if (is_abs) "/" else "", if (is_abs) 1 else 0);
+    var end = sl.len;
+    while (end > 0 and sl[end - 1] == '/') end -= 1;
+    if (end == 0) {
+        // Pure slash path like "/" or "///": root="/", dir="/", base/ext/name=""
+        return if (part_kind == 1) __home_rt_str_from_lit("/", 1) else __home_rt_str_from_lit("", 0);
+    }
+    const trimmed = sl[0..end];
+    const last_sep = std.mem.lastIndexOfScalar(u8, trimmed, '/');
+    const dir_sl: []const u8 = if (last_sep) |idx|
+        (if (idx == 0) "/" else trimmed[0..idx])
+    else
+        "";
+    const base_sl: []const u8 = if (last_sep) |idx| trimmed[idx + 1 ..] else trimmed;
+    if (part_kind == 1) return strCopyNursery(dir_sl);
+    if (part_kind == 2) return strCopyNursery(base_sl);
+    const last_dot = std.mem.lastIndexOfScalar(u8, base_sl, '.');
+    const has_ext = if (last_dot) |d| (d > 0 and !(d == 1 and base_sl[0] == '.')) else false;
+    if (part_kind == 3) return strCopyNursery(if (has_ext) base_sl[last_dot.?..] else "");
+    if (part_kind == 4) return strCopyNursery(if (has_ext) base_sl[0..last_dot.?] else base_sl);
+    return __home_rt_str_from_lit("", 0);
+}
+
+pub export fn __home_rt_path_format(
+    dir_opt: ?*const SimpleStr,
+    root_opt: ?*const SimpleStr,
+    base_opt: ?*const SimpleStr,
+    name_opt: ?*const SimpleStr,
+    ext_opt: ?*const SimpleStr,
+) callconv(.c) ?*SimpleStr {
+    const dir_sl = if (dir_opt) |s| s.slice() else "";
+    const root_sl = if (root_opt) |s| s.slice() else "";
+    const base_sl = if (base_opt) |s| s.slice() else "";
+    const name_sl = if (name_opt) |s| s.slice() else "";
+    const ext_sl = if (ext_opt) |s| s.slice() else "";
+    const d = if (dir_sl.len > 0) dir_sl else root_sl;
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(std.heap.c_allocator);
+    if (d.len > 0) {
+        out.appendSlice(std.heap.c_allocator, d) catch return __home_rt_str_from_lit("", 0);
+        if (d[d.len - 1] != '/') {
+            out.append(std.heap.c_allocator, '/') catch return __home_rt_str_from_lit("", 0);
+        }
+    }
+    if (base_sl.len > 0) {
+        out.appendSlice(std.heap.c_allocator, base_sl) catch return __home_rt_str_from_lit("", 0);
+    } else {
+        if (name_sl.len > 0) out.appendSlice(std.heap.c_allocator, name_sl) catch return __home_rt_str_from_lit("", 0);
+        if (ext_sl.len > 0) out.appendSlice(std.heap.c_allocator, ext_sl) catch return __home_rt_str_from_lit("", 0);
+    }
+    return strCopyNursery(out.items);
+}
+
+pub export fn __home_rt_packed_arr_with(arr_opt: ?*const PackedArray, idx: i64, val: u64) callconv(.c) ?*PackedArray {
+    const cloned = __home_rt_packed_arr_clone(arr_opt) orelse return null;
+    const len_i: i64 = @intCast(cloned.len);
+    const norm: i64 = if (idx < 0) len_i + idx else idx;
+    if (norm >= 0 and norm < len_i) {
+        if (cloned.data) |d| d[@intCast(norm)] = val;
+    }
+    return cloned;
+}
+
+pub export fn __home_rt_crypto_random_bytes(size_raw: i64) callconv(.c) ?*PackedArray {
+    const n: usize = if (size_raw > 0) @intCast(size_raw) else 0;
+    const arr = __home_rt_packed_arr_new(@intCast(@max(n, 1))) orelse return null;
+    if (n == 0) return arr;
+    var tmp: [256]u8 = undefined;
+    var done: usize = 0;
+    while (done < n) {
+        const chunk = @min(tmp.len, n - done);
+        fillCsprngBytes(tmp[0..chunk]);
+        for (tmp[0..chunk]) |b| _ = __home_rt_packed_arr_push(arr, b);
+        done += chunk;
+    }
+    return arr;
+}
+
 // ---- 29 Feature-Gated Modular Builtin Shim Entrypoints (#109, `feature_mask.BUILTIN_SHIMS`) ----
 
 fn shimGate(rt: ?*AotRuntime, feat: fm.Feature) i64 {
@@ -7205,6 +7394,45 @@ test "AOT runtime multi-alg crypto hash/hmac, randomInt, timingSafeEqual, Uint8A
     __home_rt_fs_write_str(fp, __home_rt_str_from_lit(" world", 6), 1);
     try testing.expectEqual(@as(i64, 1), __home_rt_fs_exists(fp));
     try testing.expectEqualStrings("hello world", __home_rt_fs_read_str(fp).?.slice());
+    const st = __home_rt_fs_stat_obj(fp, 0).?;
+    try testing.expectEqual(@as(i64, 11), __home_rt_fs_stat_i64(st, 0));
+    try testing.expectEqual(@as(i64, 1), __home_rt_fs_stat_i64(st, 1));
+    try testing.expectEqual(@as(i64, 0), __home_rt_fs_stat_i64(st, 2));
+    try testing.expect(__home_rt_fs_stat_mtime_ms(st) > 0.0);
     __home_rt_fs_unlink(fp);
     try testing.expectEqual(@as(i64, 0), __home_rt_fs_exists(fp));
+    // mkdtemp + recursive rm + realpath
+    const td = __home_rt_fs_mkdtemp(__home_rt_str_from_lit("/tmp/home_aot_mkd_", 18)).?;
+    try testing.expectEqual(@as(i64, 1), __home_rt_fs_exists(td));
+    try testing.expectEqual(@as(i64, 1), __home_rt_fs_stat_i64(__home_rt_fs_stat_obj(td, 0), 2));
+    try testing.expect(__home_rt_fs_realpath(td).?.len > 0);
+    __home_rt_fs_rm_recursive(td);
+    try testing.expectEqual(@as(i64, 0), __home_rt_fs_exists(td));
+    // path.parse parts & path.format
+    const pex = __home_rt_str_from_lit("/home/user/dir/file.txt", 23);
+    try testing.expectEqualStrings("/", __home_rt_path_parse_part(pex, 0).?.slice());
+    try testing.expectEqualStrings("/home/user/dir", __home_rt_path_parse_part(pex, 1).?.slice());
+    try testing.expectEqualStrings("file.txt", __home_rt_path_parse_part(pex, 2).?.slice());
+    try testing.expectEqualStrings(".txt", __home_rt_path_parse_part(pex, 3).?.slice());
+    try testing.expectEqualStrings("file", __home_rt_path_parse_part(pex, 4).?.slice());
+    try testing.expectEqualStrings(
+        "/a/b/idx.ts",
+        __home_rt_path_format(
+            __home_rt_str_from_lit("/a/b", 4),
+            null,
+            null,
+            __home_rt_str_from_lit("idx", 3),
+            __home_rt_str_from_lit(".ts", 3),
+        ).?.slice(),
+    );
+    // Array.prototype.with & crypto.randomBytes
+    const w_arr = __home_rt_packed_arr_new(3).?;
+    _ = __home_rt_packed_arr_push(w_arr, 10);
+    _ = __home_rt_packed_arr_push(w_arr, 20);
+    _ = __home_rt_packed_arr_push(w_arr, 30);
+    const w_out = __home_rt_packed_arr_with(w_arr, -1, 77).?;
+    try testing.expectEqual(@as(u64, 30), w_arr.data.?[2]);
+    try testing.expectEqual(@as(u64, 77), w_out.data.?[2]);
+    const rbytes = __home_rt_crypto_random_bytes(16).?;
+    try testing.expectEqual(@as(u64, 16), rbytes.len);
 }
