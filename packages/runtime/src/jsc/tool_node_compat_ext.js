@@ -1791,6 +1791,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (typeof p === 'string') {
         resolved = p;
       } else if (p && typeof p === 'object' && p.protocol === 'file:' && typeof p.href === 'string') {
+        if (/%00|\0/.test(p.pathname || p.href)) {
+          throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'path' must be a string, Uint8Array, or URL without null bytes.`, TypeError);
+        }
         resolved = builtins.url.fileURLToPath(p.href);
       } else if (Buffer && Buffer.isBuffer(p)) {
         resolved = p.toString('utf8');
@@ -1818,7 +1821,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (typeof enc !== 'string') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "encoding" argument must be of type string.', TypeError);
       if (enc === 'buffer') return 'buffer';
       if (Buffer && typeof Buffer.isEncoding === 'function' && !Buffer.isEncoding(enc)) {
-        throw nodeErr('ERR_UNKNOWN_ENCODING', `Unknown encoding: ${enc}`, TypeError);
+        throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'encoding' is invalid encoding. Received '${enc}'`, TypeError);
       }
       return enc;
     };
@@ -2341,11 +2344,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       return false;
     };
+    const validateReaddirOpts = (opts) => {
+      if (typeof opts === 'string') validateEnc(opts);
+      else if (opts && typeof opts === 'object') validateEnc(opts.encoding);
+    };
     if (typeof fs.readdirSync === 'function') {
       const origReaddirSync = fs.readdirSync;
       fs.readdirSync = preserveProps(function readdirSync(p, opts) {
+        const pathStr = toPath(p);
+        validateReaddirOpts(opts);
         if (shouldUseRawReaddir(opts)) return runNativeReaddirRaw(p, opts);
-        return origReaddirSync.call(this, toPath(p), opts);
+        return origReaddirSync.call(this, pathStr, opts);
       }, origReaddirSync);
     }
     if (typeof fs.readdir === 'function') {
@@ -2353,6 +2362,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       fs.readdir = preserveProps(function readdir(p, opts, cb) {
         if (typeof opts === 'function') { cb = opts; opts = undefined; }
         if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+        const pathStr = toPath(p);
+        validateReaddirOpts(opts);
         if (shouldUseRawReaddir(opts)) {
           queueMicrotask(() => {
             try { cb(null, runNativeReaddirRaw(p, opts)); }
@@ -2360,14 +2371,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           });
           return;
         }
-        return origReaddir.call(this, toPath(p), opts, cb);
+        return origReaddir.call(this, pathStr, opts, cb);
       }, origReaddir);
     }
     if (fs.promises && typeof fs.promises.readdir === 'function') {
       const origPReaddir = fs.promises.readdir;
       fs.promises.readdir = async function readdir(p, opts) {
+        const pathStr = toPath(p);
+        validateReaddirOpts(opts);
         if (shouldUseRawReaddir(opts)) return runNativeReaddirRaw(p, opts);
-        return origPReaddir.call(this, toPath(p), opts);
+        return origPReaddir.call(this, pathStr, opts);
       };
     }
 
@@ -2502,7 +2515,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return origPCopy.call(this, s, d, effMode);
       };
     }
-    if (typeof fs.mkdtempDisposableSync === 'function') {
+    if (typeof fs.mkdtempSync === 'function') {
       const origMkdtempDisp = fs.mkdtempDisposableSync;
       fs.mkdtempDisposableSync = preserveProps(function mkdtempDisposableSync(prefix, options) {
         const dir = fs.mkdtempSync(prefix, options);
@@ -2522,7 +2535,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const disposable = { path: dir, remove };
         if (typeof Symbol.dispose === 'symbol') disposable[Symbol.dispose] = remove;
         return disposable;
-      }, origMkdtempDisp);
+      }, origMkdtempDisp || {});
     }
     if (typeof fs.existsSync === 'function') {
       const origExistsSync = fs.existsSync;
@@ -2550,7 +2563,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const orig = fs[name];
         fs[name] = preserveProps(function(p, ...rest) {
           const resolved = toPath(p);
-          if ((name === 'mkdirSync' || name === 'mkdir') && rest.length > 0) {
+          if (name === 'watch' && rest.length > 0 && typeof rest[0] !== 'function') {
+            if (typeof rest[0] === 'string') validateEnc(rest[0]);
+            else if (rest[0] && typeof rest[0] === 'object') validateEnc(rest[0].encoding);
+          } else if ((name === 'mkdirSync' || name === 'mkdir') && rest.length > 0) {
             if (typeof rest[0] === 'string') rest[0] = parseFsMode(rest[0]);
             else if (rest[0] && typeof rest[0] === 'object' && typeof rest[0].mode === 'string') {
               rest[0] = Object.assign({}, rest[0], { mode: parseFsMode(rest[0].mode) });
@@ -2610,6 +2626,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const opts = typeof optsOrCb === 'function' ? undefined : optsOrCb;
         if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
         const target = typeof p === 'number' ? p : toPath(p);
+        cleanWriteArgs(data, opts);
         queueMicrotask(() => { try { fs.appendFileSync(target, data, opts); cb(null); } catch (e) { cb(e); } });
       };
     }
@@ -2619,6 +2636,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const opts = typeof optsOrCb === 'function' ? undefined : optsOrCb;
         if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
         const resolved = toPath(p);
+        stripNonUtf8Opt(opts);
         queueMicrotask(() => { try { cb(null, fs.realpathSync(resolved, opts)); } catch (e) { cb(e); } });
       };
       fs.realpath.native = function realpathNative(p, optsOrCb, maybeCb) {
@@ -2626,6 +2644,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const opts = typeof optsOrCb === 'function' ? undefined : optsOrCb;
         if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
         const resolved = toPath(p);
+        stripNonUtf8Opt(opts);
         queueMicrotask(() => { try { cb(null, (fs.realpathSync.native || fs.realpathSync)(resolved, opts)); } catch (e) { cb(e); } });
       };
     } else if (typeof fs.realpath === 'function' && typeof fs.realpath.native !== 'function') {
@@ -2635,6 +2654,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const origMkdtempSync2 = fs.mkdtempSync;
       fs.mkdtempSync = preserveProps(function mkdtempSync(prefix, opts) {
         const p = toPath(prefix);
+        stripNonUtf8Opt(opts);
         return opts === undefined ? origMkdtempSync2.call(this, p) : origMkdtempSync2.call(this, p, opts);
       }, origMkdtempSync2);
     }
@@ -2649,6 +2669,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           const opts = typeof optsOrCb === 'function' ? undefined : optsOrCb;
           if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
           const resolved = toPath(p);
+          if (asyncName === 'readdir' || asyncName === 'readlink' || asyncName === 'mkdtemp') stripNonUtf8Opt(opts);
           queueMicrotask(() => {
             try {
               const v = opts === undefined ? fs[syncName](resolved) : fs[syncName](resolved, opts);
@@ -2669,46 +2690,68 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         };
       }
     }
-    if (typeof fs.chownSync !== 'function') {
+    {
       const validateId = (val, name) => {
-        if (typeof val !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "${name}" argument must be of type number.`, TypeError);
+        if (typeof val !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "${name}" argument must be of type number.${fsRecv(val)}`, TypeError);
         if (!Number.isInteger(val) || val < -1 || val > 0xffffffff) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "${name}" is out of range.`, RangeError);
       };
+      const origChownSync = typeof fs.chownSync === 'function' ? fs.chownSync : null;
+      const origChown = typeof fs.chown === 'function' ? fs.chown : null;
+      const origLchownSync = typeof fs.lchownSync === 'function' ? fs.lchownSync : null;
+      const origLchown = typeof fs.lchown === 'function' ? fs.lchown : null;
+      const origFchownSync = typeof fs.fchownSync === 'function' ? fs.fchownSync : null;
+      const origFchown = typeof fs.fchown === 'function' ? fs.fchown : null;
       fs.chownSync = function chownSync(p, uid, gid) {
         const resolved = toPath(p);
         validateId(uid, 'uid'); validateId(gid, 'gid');
+        if (origChownSync) return origChownSync.call(this, resolved, uid, gid);
         fs.statSync(resolved);
       };
       fs.chown = function chown(p, uid, gid, cb) {
         const resolved = toPath(p);
         validateId(uid, 'uid'); validateId(gid, 'gid');
         if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+        if (origChown) return origChown.call(this, resolved, uid, gid, cb);
         queueMicrotask(() => { try { fs.chownSync(resolved, uid, gid); cb(null); } catch (e) { cb(e); } });
       };
       fs.lchownSync = function lchownSync(p, uid, gid) {
         const resolved = toPath(p);
         validateId(uid, 'uid'); validateId(gid, 'gid');
+        if (origLchownSync) return origLchownSync.call(this, resolved, uid, gid);
         fs.lstatSync(resolved);
       };
       fs.lchown = function lchown(p, uid, gid, cb) {
         const resolved = toPath(p);
         validateId(uid, 'uid'); validateId(gid, 'gid');
         if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+        if (origLchown) return origLchown.call(this, resolved, uid, gid, cb);
         queueMicrotask(() => { try { fs.lchownSync(resolved, uid, gid); cb(null); } catch (e) { cb(e); } });
       };
       fs.fchownSync = function fchownSync(fd, uid, gid) {
         if (typeof fd !== 'number' || !Number.isInteger(fd) || fd < 0) throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "fd" argument must be an integer.', TypeError);
         validateId(uid, 'uid'); validateId(gid, 'gid');
+        if (origFchownSync) return origFchownSync.call(this, fd, uid, gid);
       };
       fs.fchown = function fchown(fd, uid, gid, cb) {
         if (typeof fd !== 'number' || !Number.isInteger(fd) || fd < 0) throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "fd" argument must be an integer.', TypeError);
         validateId(uid, 'uid'); validateId(gid, 'gid');
         if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+        if (origFchown) return origFchown.call(this, fd, uid, gid, cb);
         queueMicrotask(() => cb(null));
       };
       if (fs.promises) {
-        fs.promises.chown = async (p, uid, gid) => fs.chownSync(p, uid, gid);
-        fs.promises.lchown = async (p, uid, gid) => fs.lchownSync(p, uid, gid);
+        const origPChown = typeof fs.promises.chown === 'function' ? fs.promises.chown : null;
+        const origPLchown = typeof fs.promises.lchown === 'function' ? fs.promises.lchown : null;
+        fs.promises.chown = async (p, uid, gid) => {
+          const resolved = toPath(p);
+          validateId(uid, 'uid'); validateId(gid, 'gid');
+          return origPChown ? origPChown.call(fs.promises, resolved, uid, gid) : fs.chownSync(resolved, uid, gid);
+        };
+        fs.promises.lchown = async (p, uid, gid) => {
+          const resolved = toPath(p);
+          validateId(uid, 'uid'); validateId(gid, 'gid');
+          return origPLchown ? origPLchown.call(fs.promises, resolved, uid, gid) : fs.lchownSync(resolved, uid, gid);
+        };
       }
     }
     if (typeof fs.readvSync !== 'function' && typeof fs.readSync === 'function') {
@@ -4734,7 +4777,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const checkOpenPath = (p) => {
         let resolved;
         if (typeof p === 'string') resolved = p;
-        else if (p && typeof p === 'object' && p.protocol === 'file:' && builtins.url && typeof builtins.url.fileURLToPath === 'function') resolved = builtins.url.fileURLToPath(p.href);
+        else if (p && typeof p === 'object' && p.protocol === 'file:' && builtins.url && typeof builtins.url.fileURLToPath === 'function') {
+          if (/%00|\0/.test(p.pathname || p.href || '')) {
+            throw nodeErr('ERR_INVALID_ARG_VALUE', 'The argument \'path\' must be a string, Uint8Array, or URL without null bytes.', TypeError);
+          }
+          resolved = builtins.url.fileURLToPath(p.href);
+        }
         else if (Buffer && Buffer.isBuffer(p)) resolved = p.toString('utf8');
         else if (p instanceof Uint8Array) resolved = Buffer.from(p).toString('utf8');
         else throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "path" argument must be of type string or an instance of Buffer or URL.', TypeError);
@@ -9042,6 +9090,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (typeof p === 'string') resolved = p;
       else if (Buffer.isBuffer(p)) resolved = p.toString('utf8');
       else if (p && typeof p === 'object' && p.href && p.protocol === 'file:') {
+        if (/%00|\0/.test(p.pathname || p.href)) {
+          throw nodeErr('ERR_INVALID_ARG_VALUE', 'The argument \'path\' must be a string, Uint8Array, or URL without null bytes.', TypeError);
+        }
         resolved = builtins.url && typeof builtins.url.fileURLToPath === 'function' ? builtins.url.fileURLToPath(p) : decodeURIComponent(p.pathname);
       } else {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "path" argument must be of type string or an instance of Buffer or URL.', TypeError);
@@ -9053,12 +9104,20 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
 
     function copyFsStreamOpts(options) {
-      if (options === undefined || options === null) return {};
-      if (typeof options === 'string') return { encoding: options };
-      if (typeof options !== 'object' || Array.isArray(options)) {
+      let out;
+      if (options === undefined || options === null) out = {};
+      else if (typeof options === 'string') out = { encoding: options };
+      else if (typeof options !== 'object' || Array.isArray(options)) {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type string or an instance of Object.', TypeError);
+      } else {
+        out = Object.assign({}, options);
       }
-      return Object.create(options);
+      if (out.encoding !== undefined && out.encoding !== null) {
+        if (typeof out.encoding !== 'string' || (Buffer && typeof Buffer.isEncoding === 'function' && !Buffer.isEncoding(out.encoding))) {
+          throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'encoding' is invalid encoding. Received '${out.encoding}'`, TypeError);
+        }
+      }
+      return out;
     }
 
     function validateFsStartEnd(start, end) {
@@ -9130,6 +9189,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     ReadStream.prototype.open = function open() {
       const openFn = (this._fs && this._fs.open) || fsMod.open;
       openFn(this.path, this.flags, this.mode, (err, fd) => {
+        if (this.destroyed) {
+          if (!err && typeof fd === 'number') {
+            const closeFn = (this._fs && this._fs.close) || fsMod.close;
+            try { closeFn(fd, () => {}); } catch {}
+          }
+          if (this._constructCb) { const cb = this._constructCb; this._constructCb = null; cb(); }
+          return;
+        }
         if (err) {
           if (this._constructCb) {
             const cb = this._constructCb;
@@ -9271,6 +9338,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     WriteStream.prototype.open = function open() {
       const openFn = (this._fs && this._fs.open) || fsMod.open;
       openFn(this.path, this.flags, this.mode, (err, fd) => {
+        if (this.destroyed) {
+          if (!err && typeof fd === 'number') {
+            const closeFn = (this._fs && this._fs.close) || fsMod.close;
+            try { closeFn(fd, () => {}); } catch {}
+          }
+          if (this._constructCb) { const cb = this._constructCb; this._constructCb = null; cb(); }
+          return;
+        }
         if (err) {
           if (this._constructCb) {
             const cb = this._constructCb;
@@ -9946,7 +10021,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (typeof options === 'function') { listener = options; options = {}; }
       else if (typeof options === 'string') { options = { encoding: options }; }
       const p = normalizeFsPath(filename);
-      const watcher = new FSWatcher(p, options || {});
+      const optsObj = options && typeof options === 'object' ? Object.assign({}, options) : {};
+      if (optsObj.encoding !== undefined && optsObj.encoding !== null && optsObj.encoding !== 'buffer') {
+        if (typeof optsObj.encoding !== 'string' || (Buffer && typeof Buffer.isEncoding === 'function' && !Buffer.isEncoding(optsObj.encoding))) {
+          throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'encoding' is invalid encoding. Received '${optsObj.encoding}'`, TypeError);
+        }
+      }
+      const watcher = new FSWatcher(p, optsObj);
       if (typeof listener === 'function') watcher.on('change', listener);
       return watcher;
     };
@@ -15390,6 +15471,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (typeof p !== 'string' && !Buffer.isBuffer(p) && !(p instanceof URL)) {
         throw nodeErr('ERR_INVALID_ARG_TYPE', `The "${name}" argument must be of type string or an instance of Buffer or URL.${fmtPathRecv(p)}`, TypeError);
       }
+      if (p instanceof URL && /%00|\0/.test(p.pathname || p.href || '')) {
+        throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument '${name}' must be a string, Uint8Array, or URL without null bytes.`, TypeError);
+      }
       const str = typeof p === 'string'
         ? p
         : (Buffer.isBuffer(p)
@@ -15427,9 +15511,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     // realpath buffer encoding support
     if (typeof fs28.realpathSync === 'function') {
       const origRealpathSync = fs28.realpathSync;
+      const validateRealpathEnc = (opts) => {
+        const enc = typeof opts === 'string' ? opts : (opts && typeof opts === 'object' ? opts.encoding : undefined);
+        if (enc !== undefined && enc !== null && enc !== 'buffer') {
+          if (typeof enc !== 'string' || (Buffer && typeof Buffer.isEncoding === 'function' && !Buffer.isEncoding(enc))) {
+            throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'encoding' is invalid encoding. Received '${enc}'`, TypeError);
+          }
+        }
+        return enc;
+      };
       const wrappedRealpathSync = function realpathSync(p, opts) {
         assertPathArg(p, 'path');
-        const enc = typeof opts === 'string' ? opts : (opts && typeof opts === 'object' ? opts.encoding : undefined);
+        const enc = validateRealpathEnc(opts);
         const res = origRealpathSync.call(this, Buffer.isBuffer(p) ? p.toString('utf8') : p);
         if (enc === 'buffer') return Buffer.from(res, 'utf8');
         if (enc && enc !== 'utf8' && enc !== 'utf-8') return Buffer.from(res, 'utf8').toString(enc);
@@ -15440,6 +15533,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const wrappedRealpath = function realpath(p, opts, cb) {
         if (typeof opts === 'function') { cb = opts; opts = undefined; }
         assertPathArg(p, 'path');
+        validateRealpathEnc(opts);
         if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
         queueMicrotask(() => {
           try { cb(null, wrappedRealpathSync(p, opts)); } catch (err) { cb(err); }
