@@ -8060,17 +8060,25 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "fn" argument must be of type function.', TypeError);
       }
     }
-    function validateHelperLimit(limit) {
-      if (typeof limit !== 'number') {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "limit" argument must be of type number.', TypeError);
+    function coerceHelperLimit(limit) {
+      const n = Number(limit);
+      if (Number.isNaN(n)) return 0;
+      if (n < 0) {
+        throw nodeErr('ERR_OUT_OF_RANGE', `The value of "limit" is out of range. It must be >= 0. Received ${limit}`, RangeError);
       }
-      if (Number.isNaN(limit) || limit < 0) {
-        throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "limit" is out of range.', RangeError);
-      }
+      return n;
+    }
+    function makeHelperAbortErr(signal) {
+      const e = signal && signal.reason !== undefined
+        ? new Error('The operation was aborted', { cause: signal.reason })
+        : new Error('The operation was aborted');
+      e.name = 'AbortError';
+      e.code = 'ABORT_ERR';
+      return e;
     }
     function checkHelperSignal(signal) {
       if (signal && signal.aborted) {
-        throw signal.reason || nodeErr('ABORT_ERR', 'The operation was aborted');
+        throw makeHelperAbortErr(signal);
       }
     }
 
@@ -8142,14 +8150,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     };
 
     Readable.prototype.drop = function drop(limit, options) {
-      validateHelperLimit(limit);
+      const n = coerceHelperLimit(limit);
       const opts = validateHelperOpts(options);
       const src = this;
       async function* gen() {
+        checkHelperSignal(opts.signal);
         let skipped = 0;
         for await (const chunk of src) {
           checkHelperSignal(opts.signal);
-          if (skipped < limit) { skipped++; continue; }
+          if (skipped < n) { skipped++; continue; }
           yield chunk;
         }
       }
@@ -8157,17 +8166,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     };
 
     Readable.prototype.take = function take(limit, options) {
-      validateHelperLimit(limit);
+      const n = coerceHelperLimit(limit);
       const opts = validateHelperOpts(options);
       const src = this;
       async function* gen() {
-        if (limit === 0) return;
+        checkHelperSignal(opts.signal);
+        if (n === 0) return;
         let count = 0;
         for await (const chunk of src) {
           checkHelperSignal(opts.signal);
           yield chunk;
           count++;
-          if (count >= limit) break;
+          if (count >= n) break;
         }
       }
       return Readable.from(gen(), { objectMode: true, signal: opts.signal });

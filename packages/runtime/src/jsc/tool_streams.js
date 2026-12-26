@@ -435,12 +435,25 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       let paused = false;
       const self = this;
       oldStream.on('end', () => {
-        if (!state.eof) self.push(null);
+        if (!state.eof) {
+          self.push(null);
+          if (state.length === 0 && !state.endEmitted) {
+            tick(() => {
+              if (!life(self).destroyed && state.eof && state.length === 0 && !state.endEmitted) {
+                state.endEmitted = true;
+                self.emit('end');
+                autoDestroy(self);
+              }
+            });
+          }
+        }
       });
       oldStream.on('data', (chunk) => {
         if (!self.push(chunk)) {
-          paused = true;
-          if (typeof oldStream.pause === 'function') oldStream.pause();
+          if (!paused) {
+            paused = true;
+            if (typeof oldStream.pause === 'function') oldStream.pause();
+          }
         }
       });
       for (const prop in oldStream) {
@@ -448,7 +461,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
           self[prop] = function(...args) { return oldStream[prop](...args); };
         }
       }
-      for (const ev of ['error', 'close', 'destroy', 'pause', 'resume']) {
+      for (const ev of ['error', 'close', 'destroy']) {
         oldStream.on(ev, (...args) => self.emit(ev, ...args));
       }
       self._read = function() {
