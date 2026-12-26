@@ -448,7 +448,40 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       p.memoryUsage.rss = () => p.memoryUsage().rss;
     }
     if (!p.features) {
-      p.features = { inspector: false, debug: false, uv: true, ipv6: true, tls_alpn: false, tls_sni: false, tls_ocsp: false, tls: false, cached_builtins: true };
+      p.features = {
+        inspector: false,
+        debug: false,
+        uv: true,
+        ipv6: true,
+        openssl_is_boringssl: false,
+        tls_alpn: true,
+        tls_sni: true,
+        tls_ocsp: false,
+        tls: true,
+        cached_builtins: true,
+        require_module: true,
+        typescript: 'strip',
+      };
+    } else {
+      const defFeatures = {
+        inspector: false,
+        debug: false,
+        uv: true,
+        ipv6: true,
+        openssl_is_boringssl: false,
+        tls_alpn: true,
+        tls_sni: true,
+        tls_ocsp: false,
+        tls: true,
+        cached_builtins: true,
+        require_module: true,
+        typescript: 'strip',
+      };
+      for (const [k, v] of Object.entries(defFeatures)) {
+        if (!(k in p.features)) {
+          try { p.features[k] = v; } catch {}
+        }
+      }
     }
     if (!p.release) {
       p.release = { name: 'node', lts: 'Jod', sourceUrl: '', headersUrl: '' };

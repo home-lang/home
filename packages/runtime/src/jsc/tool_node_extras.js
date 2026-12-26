@@ -7075,7 +7075,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       }
       const key = EC_ALIASES[name.toLowerCase()] || name;
       const c = EC_CURVES[key];
-      if (!c) argError('ERR_CRYPTO_INVALID_CURVE', `Invalid curve name: ${name}`);
+      if (!c) argError('ERR_CRYPTO_INVALID_CURVE', 'Invalid EC curve name');
       return c;
     }
     function ecMod(x, p) { const r = x % p; return r < 0n ? r + p : r; }
@@ -7138,6 +7138,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       throw new Error('Unsupported EC point format');
     }
     function ecEncodePoint(pt, c, format = 'uncompressed') {
+      if (format !== 'uncompressed' && format !== 'compressed' && format !== 'hybrid') {
+        argError('ERR_CRYPTO_ECDH_INVALID_FORMAT', `Invalid ECDH format: ${format}`);
+      }
       const L = c.byteLen;
       const xBuf = bigIntToBuffer(pt[0], L);
       if (format === 'compressed') {
@@ -7210,8 +7213,12 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         return this;
       }
       static convertKey(key, curveName, inputEncoding, outputEncoding, format = 'uncompressed') {
+        const keyBuf = toEcBuf(key, inputEncoding);
         const c = getEcCurve(curveName);
-        const pt = ecDecodePoint(toEcBuf(key, inputEncoding), c);
+        if (format !== 'uncompressed' && format !== 'compressed' && format !== 'hybrid') {
+          argError('ERR_CRYPTO_ECDH_INVALID_FORMAT', `Invalid ECDH format: ${format}`);
+        }
+        const pt = ecDecodePoint(keyBuf, c);
         const out = ecEncodePoint(pt, c, format);
         return fmtEcOut(out, outputEncoding);
       }
