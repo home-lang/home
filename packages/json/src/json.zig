@@ -88,6 +88,7 @@ pub const ParseError = error{
     ExpectedOpenBrace,
     ExpectedColon,
     UnexpectedCharacter,
+    InvalidToken,
 } || Allocator.Error || std.fmt.ParseFloatError;
 
 /// JSON Parser
@@ -109,7 +110,13 @@ pub const Parser = struct {
 
     pub fn parse(self: *Parser) ParseError!Value {
         self.skipWhitespace();
-        return try self.parseValue();
+        const value = try self.parseValue();
+        errdefer value.deinit(self.allocator);
+        self.skipWhitespace();
+        if (self.pos != self.source.len) {
+            return error.UnexpectedCharacter;
+        }
+        return value;
     }
 
     fn parseValue(self: *Parser) ParseError!Value {
@@ -263,9 +270,22 @@ pub const Parser = struct {
                     'u' => {
                         if (self.pos + 4 > src.len) return error.UnterminatedString;
                         const hex = src[self.pos..][0..4];
-                        const cp = std.fmt.parseInt(u21, hex, 16) catch return error.InvalidToken;
+                        const first = std.fmt.parseInt(u21, hex, 16) catch return error.InvalidToken;
                         self.pos += 4;
-                        if (cp >= 0xD800 and cp <= 0xDFFF) return error.InvalidToken;
+                        var cp: u21 = first;
+                        if (first >= 0xD800 and first <= 0xDBFF) {
+                            // High surrogate must be followed by \uXXXX low surrogate
+                            if (self.pos + 6 > src.len or src[self.pos] != '\\' or src[self.pos + 1] != 'u') {
+                                return error.InvalidToken;
+                            }
+                            const low_hex = src[self.pos + 2 ..][0..4];
+                            const low = std.fmt.parseInt(u21, low_hex, 16) catch return error.InvalidToken;
+                            if (low < 0xDC00 or low > 0xDFFF) return error.InvalidToken;
+                            self.pos += 6;
+                            cp = 0x10000 + ((first - 0xD800) << 10) + (low - 0xDC00);
+                        } else if (first >= 0xDC00 and first <= 0xDFFF) {
+                            return error.InvalidToken;
+                        }
                         if (cp > 0x10FFFF) return error.InvalidToken;
                         var enc: [4]u8 = undefined;
                         const len = std.unicode.utf8Encode(cp, &enc) catch return error.InvalidToken;
@@ -353,6 +373,7 @@ pub const Parser = struct {
         while (true) {
             // Parse key
             self.skipWhitespace();
+            if (self.pos >= self.source.len) return error.UnexpectedEndOfInput;
             if (self.source[self.pos] != '"') return error.ExpectedQuote;
 
             const key_value = try self.parseString();
@@ -453,54 +474,65 @@ pub const Stringifier = struct {
             .null_value => try self.buffer.appendSlice(self.allocator, "null"),
             .bool_value => |b| try self.buffer.appendSlice(self.allocator, if (b) "true" else "false"),
             .number_value => |n| {
-                var num_buf: [64]u8 = undefined;
-                const str = std.fmt.bufPrint(&num_buf, "{d}", .{n}) catch unreachable;
-                try self.buffer.appendSlice(self.allocator, str);
-            },
-            .string_value => |s| {
-                try self.buffer.append(self.allocator, '"');
-                const Vec = @Vector(16, u8);
-                const q_vec: Vec = @splat('"');
-                const b_vec: Vec = @splat('\\');
-                const ctrl_vec: Vec = @splat(0x20);
-                var i: usize = 0;
-                while (i < s.len) {
-                    const run_start = i;
-                    while (i + 16 <= s.len) {
-                        const chunk: Vec = s[i..][0..16].*;
-                        const mask = (chunk < ctrl_vec) | (chunk == q_vec) | (chunk == b_vec);
-                        const bits: u16 = @bitCast(mask);
-                        if (bits != 0) {
-                            i += @ctz(bits);
-                            break;
-                        }
-                        i += 16;
-                    }
-                    while (i < s.len and s[i] >= 0x20 and s[i] != '"' and s[i] != '\\') : (i += 1) {}
-                    if (i > run_start) try self.buffer.appendSlice(self.allocator, s[run_start..i]);
-                    if (i >= s.len) break;
-                    const ch = s[i];
-                    i += 1;
-                    switch (ch) {
-                        '"' => try self.buffer.appendSlice(self.allocator, "\\\""),
-                        '\\' => try self.buffer.appendSlice(self.allocator, "\\\\"),
-                        '\n' => try self.buffer.appendSlice(self.allocator, "\\n"),
-                        '\r' => try self.buffer.appendSlice(self.allocator, "\\r"),
-                        '\t' => try self.buffer.appendSlice(self.allocator, "\\t"),
-                        0x08 => try self.buffer.appendSlice(self.allocator, "\\b"),
-                        0x0C => try self.buffer.appendSlice(self.allocator, "\\f"),
-                        else => {
-                            const hex = "0123456789abcdef";
-                            const esc = [6]u8{ '\\', 'u', '0', '0', hex[ch >> 4], hex[ch & 0x0F] };
-                            try self.buffer.appendSlice(self.allocator, &esc);
-                        },
+                if (std.math.isNan(n) or std.math.isInf(n)) {
+                    try self.buffer.appendSlice(self.allocator, "null");
+                } else {
+                    var num_buf: [512]u8 = undefined;
+                    if (std.fmt.bufPrint(&num_buf, "{d}", .{n})) |str| {
+                        try self.buffer.appendSlice(self.allocator, str);
+                    } else |_| {
+                        const alloc_str = try std.fmt.allocPrint(self.allocator, "{d}", .{n});
+                        defer self.allocator.free(alloc_str);
+                        try self.buffer.appendSlice(self.allocator, alloc_str);
                     }
                 }
-                try self.buffer.append(self.allocator, '"');
             },
+            .string_value => |s| try self.stringifyEscapedString(s),
             .array_value => |arr| try self.stringifyArray(arr),
             .object_value => |obj| try self.stringifyObject(obj),
         }
+    }
+
+    fn stringifyEscapedString(self: *Stringifier, s: []const u8) Allocator.Error!void {
+        try self.buffer.append(self.allocator, '"');
+        const Vec = @Vector(16, u8);
+        const q_vec: Vec = @splat('"');
+        const b_vec: Vec = @splat('\\');
+        const ctrl_vec: Vec = @splat(0x20);
+        var i: usize = 0;
+        while (i < s.len) {
+            const run_start = i;
+            while (i + 16 <= s.len) {
+                const chunk: Vec = s[i..][0..16].*;
+                const mask = (chunk < ctrl_vec) | (chunk == q_vec) | (chunk == b_vec);
+                const bits: u16 = @bitCast(mask);
+                if (bits != 0) {
+                    i += @ctz(bits);
+                    break;
+                }
+                i += 16;
+            }
+            while (i < s.len and s[i] >= 0x20 and s[i] != '"' and s[i] != '\\') : (i += 1) {}
+            if (i > run_start) try self.buffer.appendSlice(self.allocator, s[run_start..i]);
+            if (i >= s.len) break;
+            const ch = s[i];
+            i += 1;
+            switch (ch) {
+                '"' => try self.buffer.appendSlice(self.allocator, "\\\""),
+                '\\' => try self.buffer.appendSlice(self.allocator, "\\\\"),
+                '\n' => try self.buffer.appendSlice(self.allocator, "\\n"),
+                '\r' => try self.buffer.appendSlice(self.allocator, "\\r"),
+                '\t' => try self.buffer.appendSlice(self.allocator, "\\t"),
+                0x08 => try self.buffer.appendSlice(self.allocator, "\\b"),
+                0x0C => try self.buffer.appendSlice(self.allocator, "\\f"),
+                else => {
+                    const hex = "0123456789abcdef";
+                    const esc = [6]u8{ '\\', 'u', '0', '0', hex[ch >> 4], hex[ch & 0x0F] };
+                    try self.buffer.appendSlice(self.allocator, &esc);
+                },
+            }
+        }
+        try self.buffer.append(self.allocator, '"');
     }
 
     fn stringifyArray(self: *Stringifier, arr: []const Value) Allocator.Error!void {
@@ -549,9 +581,7 @@ pub const Stringifier = struct {
                 try self.writeIndent();
             }
 
-            try self.buffer.append(self.allocator, '"');
-            try self.buffer.appendSlice(self.allocator, entry.key_ptr.*);
-            try self.buffer.append(self.allocator, '"');
+            try self.stringifyEscapedString(entry.key_ptr.*);
             try self.buffer.append(self.allocator, ':');
 
             if (self.pretty) try self.buffer.append(self.allocator, ' ');

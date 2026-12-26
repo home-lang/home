@@ -384,7 +384,7 @@ pub const Toml = struct {
                 try serializeValue(writer, entry.key_ptr.*, val);
             } else if (val.* == .array) {
                 const arr = val.array;
-                if (arr.len > 0 and arr[0] != .table) {
+                if (arr.len == 0 or arr[0] != .table) {
                     try serializeValue(writer, entry.key_ptr.*, val);
                 }
             }
@@ -430,28 +430,33 @@ pub const Toml = struct {
         }
     }
 
-    fn serializeValue(writer: *Io.Writer, key: []const u8, value: *const Value) !void {
-        try writer.writeAll(key);
-        try writer.writeAll(" = ");
-
-        switch (value.*) {
-            .string => |s| {
-                try writer.writeByte('"');
-                for (s) |c| {
-                    switch (c) {
-                        '\n' => try writer.writeAll("\\n"),
-                        '\r' => try writer.writeAll("\\r"),
-                        '\t' => try writer.writeAll("\\t"),
-                        '\\' => try writer.writeAll("\\\\"),
-                        '"' => try writer.writeAll("\\\""),
-                        else => try writer.writeByte(c),
+    fn writeEscapedTomlString(writer: *Io.Writer, s: []const u8) !void {
+        try writer.writeByte('"');
+        for (s) |c| {
+            switch (c) {
+                0x08 => try writer.writeAll("\\b"),
+                0x0C => try writer.writeAll("\\f"),
+                '\n' => try writer.writeAll("\\n"),
+                '\r' => try writer.writeAll("\\r"),
+                '\t' => try writer.writeAll("\\t"),
+                '\\' => try writer.writeAll("\\\\"),
+                '"' => try writer.writeAll("\\\""),
+                else => {
+                    if (c < 0x20 or c == 0x7F) {
+                        try writer.print("\\u{x:0>4}", .{c});
+                    } else {
+                        try writer.writeByte(c);
                     }
-                }
-                try writer.writeByte('"');
-            },
-            .integer => |i| {
-                try writer.print("{d}", .{i});
-            },
+                },
+            }
+        }
+        try writer.writeByte('"');
+    }
+
+    fn serializeInlineValue(writer: *Io.Writer, value: *const Value) !void {
+        switch (value.*) {
+            .string => |s| try writeEscapedTomlString(writer, s),
+            .integer => |i| try writer.print("{d}", .{i}),
             .float => |f| {
                 if (std.math.isNan(f)) {
                     try writer.writeAll("nan");
@@ -462,41 +467,24 @@ pub const Toml = struct {
                     try writer.print("{d}", .{f});
                 }
             },
-            .boolean => |b| {
-                try writer.writeAll(if (b) "true" else "false");
-            },
-            .datetime => |dt| {
-                try dt.format(writer);
-            },
+            .boolean => |b| try writer.writeAll(if (b) "true" else "false"),
+            .datetime => |dt| try dt.format(writer),
             .array => |arr| {
                 try writer.writeByte('[');
-                for (arr, 0..) |item, idx| {
+                for (arr, 0..) |*item, idx| {
                     if (idx > 0) try writer.writeAll(", ");
-                    switch (item) {
-                        .string => |s| {
-                            try writer.writeByte('"');
-                            try writer.writeAll(s);
-                            try writer.writeByte('"');
-                        },
-                        .integer => |i| {
-                            try writer.print("{d}", .{i});
-                        },
-                        .float => |f| {
-                            try writer.print("{d}", .{f});
-                        },
-                        .boolean => |b| {
-                            try writer.writeAll(if (b) "true" else "false");
-                        },
-                        else => {},
-                    }
+                    try serializeInlineValue(writer, item);
                 }
                 try writer.writeByte(']');
             },
-            .table => {
-                try writer.writeAll("{ }");
-            },
+            .table => try writer.writeAll("{ }"),
         }
+    }
 
+    fn serializeValue(writer: *Io.Writer, key: []const u8, value: *const Value) !void {
+        try writer.writeAll(key);
+        try writer.writeAll(" = ");
+        try serializeInlineValue(writer, value);
         try writer.writeByte('\n');
     }
 };
@@ -508,6 +496,9 @@ const Parser = struct {
     pos: usize,
     line: usize,
     column: usize,
+    depth: u16 = 0,
+
+    const max_depth: u16 = 128;
 
     fn init(allocator: std.mem.Allocator, input: []const u8) Parser {
         return .{
@@ -516,6 +507,7 @@ const Parser = struct {
             .pos = 0,
             .line = 1,
             .column = 1,
+            .depth = 0,
         };
     }
 
@@ -537,7 +529,7 @@ const Parser = struct {
                     // Array of tables [[name]]
                     self.pos += 2;
                     const path = try self.parseTablePath();
-                    defer self.allocator.free(path);
+                    defer self.freeTablePath(path);
 
                     if (self.pos < self.input.len and self.input[self.pos] == ']') self.pos += 1;
                     if (self.pos < self.input.len and self.input[self.pos] == ']') self.pos += 1;
@@ -547,7 +539,7 @@ const Parser = struct {
                     // Regular table [name]
                     self.pos += 1;
                     const path = try self.parseTablePath();
-                    defer self.allocator.free(path);
+                    defer self.freeTablePath(path);
 
                     if (self.pos < self.input.len and self.input[self.pos] == ']') self.pos += 1;
 
@@ -625,9 +617,17 @@ const Parser = struct {
         }
     }
 
-    fn parseTablePath(self: *Parser) ParseError![]u8 {
-        var path = std.array_list.Managed(u8).init(self.allocator);
-        errdefer path.deinit();
+    fn freeTablePath(self: *Parser, segments: [][]u8) void {
+        for (segments) |seg| self.allocator.free(seg);
+        self.allocator.free(segments);
+    }
+
+    fn parseTablePath(self: *Parser) ParseError![][]u8 {
+        var segments = std.array_list.Managed([]u8).init(self.allocator);
+        errdefer {
+            for (segments.items) |seg| self.allocator.free(seg);
+            segments.deinit();
+        }
 
         self.skipWhitespace();
 
@@ -635,40 +635,21 @@ const Parser = struct {
             const c = self.input[self.pos];
             if (c == ']') break;
 
-            if (c == '"') {
-                // Quoted key
-                const str = try self.parseBasicString();
-                defer self.allocator.free(str);
-                try path.appendSlice(str);
-            } else if (c == '\'') {
-                // Literal key
-                const str = try self.parseLiteralString();
-                defer self.allocator.free(str);
-                try path.appendSlice(str);
-            } else if (std.ascii.isAlphanumeric(c) or c == '_' or c == '-') {
-                // Bare key
-                const start = self.pos;
-                while (self.pos < self.input.len) {
-                    const ch = self.input[self.pos];
-                    if (std.ascii.isAlphanumeric(ch) or ch == '_' or ch == '-') {
-                        self.advance();
-                    } else {
-                        break;
-                    }
-                }
-                try path.appendSlice(self.input[start..self.pos]);
-            } else if (c == '.') {
-                try path.append('.');
+            const seg = try self.parseKey();
+            errdefer self.allocator.free(seg);
+            try segments.append(seg);
+
+            self.skipWhitespace();
+            if (self.pos < self.input.len and self.input[self.pos] == '.') {
                 self.advance();
-                self.skipWhitespace();
-            } else if (c == ' ' or c == '\t') {
                 self.skipWhitespace();
             } else {
                 break;
             }
         }
 
-        return path.toOwnedSlice();
+        if (segments.items.len == 0) return ParseError.InvalidTable;
+        return segments.toOwnedSlice();
     }
 
     fn parseKey(self: *Parser) ParseError![]u8 {
@@ -980,6 +961,9 @@ const Parser = struct {
     }
 
     fn parseArray(self: *Parser) ParseError![]Value {
+        if (self.depth >= max_depth) return ParseError.UnexpectedCharacter;
+        self.depth += 1;
+        defer self.depth -= 1;
         self.pos += 1; // Skip [
 
         var items = std.array_list.Managed(Value).init(self.allocator);
@@ -1012,6 +996,9 @@ const Parser = struct {
     }
 
     fn parseInlineTable(self: *Parser) ParseError!Table {
+        if (self.depth >= max_depth) return ParseError.UnexpectedCharacter;
+        self.depth += 1;
+        defer self.depth -= 1;
         self.pos += 1; // Skip {
 
         var table = Table.init(self.allocator);
@@ -1038,6 +1025,9 @@ const Parser = struct {
                 mut_val.deinit(self.allocator);
             }
 
+            if (table.entries.contains(key)) {
+                return ParseError.DuplicateKey;
+            }
             try table.entries.put(self.allocator, key, value);
 
             self.skipWhitespace();
@@ -1105,8 +1095,11 @@ const Parser = struct {
 
         const token = self.input[start..self.pos];
 
-        // Determine if datetime or number
-        if (has_colon or (has_dash and has_t)) {
+        // Determine if datetime or number (including local dates YYYY-MM-DD)
+        const is_local_date = has_dash and token.len >= 10 and token[4] == '-' and token[7] == '-' and
+            std.ascii.isDigit(token[0]) and std.ascii.isDigit(token[1]) and
+            std.ascii.isDigit(token[2]) and std.ascii.isDigit(token[3]);
+        if (has_colon or (has_dash and has_t) or is_local_date) {
             return .{ .datetime = try self.parseDateTime(token) };
         }
 
@@ -1221,11 +1214,10 @@ const Parser = struct {
         return dt;
     }
 
-    fn getOrCreateTable(self: *Parser, root: *Table, path: []const u8) ParseError!*Table {
+    fn getOrCreateTable(self: *Parser, root: *Table, segments: []const []u8) ParseError!*Table {
         var current = root;
-        var path_iter = std.mem.splitSequence(u8, path, ".");
 
-        while (path_iter.next()) |segment| {
+        for (segments) |segment| {
             if (current.entries.getPtr(segment)) |existing| {
                 if (existing.* == .table) {
                     current = &existing.table;
@@ -1244,20 +1236,13 @@ const Parser = struct {
         return current;
     }
 
-    fn getOrCreateArrayTable(self: *Parser, root: *Table, path: []const u8) ParseError!*Table {
+    fn getOrCreateArrayTable(self: *Parser, root: *Table, segments: []const []u8) ParseError!*Table {
         var current = root;
-        var path_iter = std.mem.splitSequence(u8, path, ".");
-        var segments = std.array_list.Managed([]const u8).init(self.allocator);
-        defer segments.deinit();
 
-        while (path_iter.next()) |segment| {
-            segments.append(segment) catch return ParseError.OutOfMemory;
-        }
-
-        if (segments.items.len == 0) return ParseError.InvalidTable;
+        if (segments.len == 0) return ParseError.InvalidTable;
 
         // Navigate to parent
-        for (segments.items[0 .. segments.items.len - 1]) |segment| {
+        for (segments[0 .. segments.len - 1]) |segment| {
             if (current.entries.getPtr(segment)) |existing| {
                 if (existing.* == .table) {
                     current = &existing.table;
@@ -1281,7 +1266,7 @@ const Parser = struct {
         }
 
         // Handle last segment as array
-        const last_segment = segments.items[segments.items.len - 1];
+        const last_segment = segments[segments.len - 1];
         if (current.entries.getPtr(last_segment)) |existing| {
             if (existing.* == .array) {
                 // Add new table to array
