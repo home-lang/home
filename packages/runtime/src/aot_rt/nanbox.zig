@@ -79,7 +79,9 @@ pub const Value = enum(u64) {
     }
 
     pub inline fn isNumber(self: Value) bool {
-        return (self.bits() & BOX_MASK) != BOX_MASK;
+        // Negative quiet-NaN bit patterns with rawTag() == 0 (e.g. hardware x86-64
+        // indefinite NaN 0xFFF8_0000_0000_0000) are IEEE-754 NaN numbers, not boxed tags.
+        return (self.bits() & BOX_MASK) != BOX_MASK or self.rawTag() == 0;
     }
 
     pub inline fn rawTag(self: Value) u3 {
@@ -212,10 +214,14 @@ pub const GcHeader = extern struct {
     /// Bits 32..63: age / aux
     word: u64 = 0,
 
+    /// Maximum encodable cell size in the 24-bit size field (16 MiB - 1).
+    pub const MAX_SIZE_BYTES: u32 = 0x00FF_FFFF;
+
     pub fn init(cell_kind: CellKind, size_bytes: u32, is_static: bool) GcHeader {
+        std.debug.assert(size_bytes <= MAX_SIZE_BYTES);
         var w: u64 = @intFromEnum(cell_kind);
         if (is_static) w |= (1 << 4);
-        w |= (@as(u64, size_bytes & 0x00FF_FFFF) << 8);
+        w |= (@as(u64, size_bytes & MAX_SIZE_BYTES) << 8);
         return .{ .word = w };
     }
 

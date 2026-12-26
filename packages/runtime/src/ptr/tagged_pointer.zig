@@ -17,6 +17,7 @@ pub const TaggedPointer = packed struct(u64) {
         }
 
         const address = @intFromPtr(ptr);
+        std.debug.assert(address <= std.math.maxInt(AddressableSize));
 
         return TaggedPointer{
             ._ptr = @as(AddressableSize, @truncate(address)),
@@ -38,7 +39,15 @@ pub const TaggedPointer = packed struct(u64) {
     }
 
     pub inline fn to(this: TaggedPointer) *anyopaque {
-        return @ptrFromInt(@as(u64, @bitCast(this)));
+        const raw: u64 = @bitCast(this);
+        std.debug.assert(raw != 0);
+        return @ptrFromInt(raw);
+    }
+
+    pub inline fn toOpt(this: TaggedPointer) ?*anyopaque {
+        const raw: u64 = @bitCast(this);
+        if (raw == 0) return null;
+        return @ptrFromInt(raw);
     }
 };
 

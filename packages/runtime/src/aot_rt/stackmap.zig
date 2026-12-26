@@ -265,14 +265,23 @@ pub const AotHeap = struct {
     }
 
     pub fn allocRawUninit(self: *AotHeap, size_bytes: usize) ![]align(8) u8 {
-        // Minimum cell size is 16 bytes so Cheney forwarding pointers at offset +8 never corrupt adjacent cells!
-        const aligned = std.mem.alignForward(usize, @max(size_bytes, 16), 8);
-        if (self.bump + aligned > self.from_space.len) {
+        // Minimum cell size is 16 bytes so Cheney forwarding pointers at offset +8 never corrupt adjacent cells,
+        // and maximum cell size must fit in GcHeader's 24-bit size field without truncation.
+        const clamped = @max(size_bytes, 16);
+        if (clamped > nb.GcHeader.MAX_SIZE_BYTES - 7) return error.OutOfMemory;
+        const aligned = std.mem.alignForward(usize, clamped, 8);
+        if (aligned > nb.GcHeader.MAX_SIZE_BYTES) return error.OutOfMemory;
+        const needed = std.math.add(usize, self.bump, aligned) catch return error.OutOfMemory;
+        if (needed > self.from_space.len) {
             self.collect();
             // Proactively grow semispace when post-GC occupancy exceeds 50% (or allocation still doesn't fit)
             // so live heaps never thrash in O(N^2) back-to-back collections.
-            if (self.bump + aligned > self.from_space.len or self.bump > self.from_space.len / 2) {
-                try self.growSpaces(@max(self.from_space.len * 2, self.bump + aligned * 2));
+            const post_needed = std.math.add(usize, self.bump, aligned) catch return error.OutOfMemory;
+            if (post_needed > self.from_space.len or self.bump > self.from_space.len / 2) {
+                const doubled_space = std.math.mul(usize, self.from_space.len, 2) catch std.math.maxInt(usize);
+                const doubled_align = std.math.mul(usize, aligned, 2) catch return error.OutOfMemory;
+                const min_target = std.math.add(usize, self.bump, doubled_align) catch return error.OutOfMemory;
+                try self.growSpaces(@max(doubled_space, min_target));
             }
         }
         const slice = self.from_space[self.bump .. self.bump + aligned];
@@ -378,12 +387,17 @@ pub const AotHeap = struct {
         return cell;
     }
 
+    pub fn contains(self: *const AotHeap, addr: usize) bool {
+        return self.inFromSpace(addr);
+    }
+
     fn inFromSpace(self: *const AotHeap, addr: usize) bool {
         const start = @intFromPtr(self.from_space.ptr);
         return addr >= start and addr < start + self.bump;
     }
 
     fn growSpaces(self: *AotHeap, new_cap: usize) !void {
+        if (new_cap > std.math.maxInt(usize) - 4096) return error.OutOfMemory;
         const cap = std.mem.alignForward(usize, new_cap, 4096);
         // Allocate BOTH new semispaces up-front so OOM never leaves from_space.len > to_space.len!
         const new_to = try self.allocator.alignedAlloc(u8, .@"8", cap);
@@ -398,6 +412,15 @@ pub const AotHeap = struct {
 
     pub fn visitRootSlot(self: *AotHeap, slot: *Value, to_bump: *usize) void {
         self.evacuateSlot(slot, to_bump);
+    }
+
+    /// Relocate a raw `*anyopaque` pointer (such as a coroutine `AsyncStateCell`) if it points into `from_space`.
+    pub fn visitRawHeapPtr(self: *AotHeap, ptr_slot: **anyopaque, to_bump: *usize) void {
+        const addr = @intFromPtr(ptr_slot.*);
+        if (!self.inFromSpace(addr)) return;
+        var boxed = Value.fromObjectPtr(ptr_slot.*);
+        self.evacuateSlot(&boxed, to_bump);
+        ptr_slot.* = @ptrFromInt(@as(usize, @intCast(boxed.payload())));
     }
 
     /// Perform a precise Cheney semispace copying collection using `.home_stackmaps`!

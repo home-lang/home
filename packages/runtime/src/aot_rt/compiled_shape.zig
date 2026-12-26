@@ -100,8 +100,20 @@ pub const CompiledShape = extern struct {
     }
 
     pub inline fn isSlotUnboxed(self: *const CompiledShape, slot: u16) bool {
-        if (slot >= 64) return false;
-        return (self.unboxed_bitmap & (@as(u64, 1) << @intCast(slot))) != 0;
+        if (slot < 64) {
+            return (self.unboxed_bitmap & (@as(u64, 1) << @intCast(slot))) != 0;
+        }
+        // For objects with >64 inline slots, inspect the field descriptor so GC never
+        // scans unboxed scalar fields >= 64 as heap pointers.
+        for (self.fieldSlice()) |f| {
+            if (f.slot_index == slot) {
+                return switch (f.kind) {
+                    .i32_val, .i64_val, .f64_val, .bool_val => true,
+                    .nanbox, .aot_obj, .js_string, .js_array => false,
+                };
+            }
+        }
+        return false;
     }
 
     pub inline fn isSealed(self: *const CompiledShape) bool {
@@ -132,8 +144,41 @@ pub const OverflowMap = struct {
     entries: std.ArrayListUnmanaged(OverflowEntry) = .empty,
     /// Optional O(1) key -> entry index table populated once `entries.items.len > 8`.
     index: ?std.StringHashMapUnmanaged(u32) = null,
-    /// Bitmask of inline shape slots that were dynamically `delete`d.
+    /// Bitmask of inline shape slots (0..63) that were dynamically `delete`d.
     deleted_inline_mask: u64 = 0,
+    /// Extended set of deleted inline shape slots >= 64.
+    deleted_inline_overflow: ?std.AutoHashMapUnmanaged(u16, void) = null,
+
+    pub fn isInlineDeleted(self: *const OverflowMap, slot: u16) bool {
+        if (slot < 64) {
+            return (self.deleted_inline_mask & (@as(u64, 1) << @intCast(slot))) != 0;
+        }
+        if (self.deleted_inline_overflow) |*ov| {
+            return ov.contains(slot);
+        }
+        return false;
+    }
+
+    pub fn markInlineDeleted(self: *OverflowMap, slot: u16) !void {
+        if (slot < 64) {
+            self.deleted_inline_mask |= (@as(u64, 1) << @intCast(slot));
+            return;
+        }
+        if (self.deleted_inline_overflow == null) {
+            self.deleted_inline_overflow = .empty;
+        }
+        try self.deleted_inline_overflow.?.put(self.allocator, slot, {});
+    }
+
+    pub fn clearInlineDeleted(self: *OverflowMap, slot: u16) void {
+        if (slot < 64) {
+            self.deleted_inline_mask &= ~(@as(u64, 1) << @intCast(slot));
+            return;
+        }
+        if (self.deleted_inline_overflow) |*ov| {
+            _ = ov.remove(slot);
+        }
+    }
 
     pub fn create(allocator: std.mem.Allocator) !*OverflowMap {
         const m = try allocator.create(OverflowMap);
@@ -142,6 +187,7 @@ pub const OverflowMap = struct {
     }
 
     pub fn destroy(self: *OverflowMap) void {
+        if (self.deleted_inline_overflow) |*ov| ov.deinit(self.allocator);
         if (self.index) |*idx| idx.deinit(self.allocator);
         for (self.entries.items) |e| self.allocator.free(e.key);
         self.entries.deinit(self.allocator);
@@ -200,6 +246,7 @@ pub const OverflowMap = struct {
         const dup = try self.allocator.dupe(u8, key);
         errdefer self.allocator.free(dup);
         try self.entries.append(self.allocator, .{ .key = dup, .value = val });
+        errdefer _ = self.entries.pop();
         if (self.entries.items.len > 8) {
             var idx: std.StringHashMapUnmanaged(u32) = .empty;
             errdefer idx.deinit(self.allocator);
@@ -267,7 +314,7 @@ pub const ObjectFlags = struct {
 /// Fixed 32-byte header for every AOT-compiled object instance; inline slots immediately follow at +0x20.
 pub const AotObjectHeader = extern struct {
     gc: GcHeader,
-    shape: *const CompiledShape,
+    shape: ?*const CompiledShape = null,
     overflow: ?*OverflowMap = null,
     flags: u32 = 0,
     prop_count: u32 = 0,
@@ -294,20 +341,22 @@ pub const AotObjectHeader = extern struct {
 
     /// Read a property by name, boxing unboxed inline fields on demand for dynamic JS callers.
     pub fn getProperty(self: *const AotObjectHeader, name: []const u8) Value {
-        if (self.shape.findField(name)) |f| {
-            if (self.overflow) |ov| {
-                if (f.slot_index < 64 and (ov.deleted_inline_mask & (@as(u64, 1) << @intCast(f.slot_index))) != 0) {
-                    return ov.get(name) orelse Value.undefinedVal();
+        if (self.shape) |shape| {
+            if (shape.findField(name)) |f| {
+                if (self.overflow) |ov| {
+                    if (ov.isInlineDeleted(f.slot_index)) {
+                        return ov.get(name) orelse Value.undefinedVal();
+                    }
                 }
+                const raw = self.readRawSlot(f.slot_index);
+                return switch (f.kind) {
+                    .nanbox, .aot_obj, .js_string, .js_array => Value.fromBits(raw),
+                    .i32_val => Value.fromI32(@bitCast(@as(u32, @truncate(raw)))),
+                    .i64_val => Value.fromI64(@bitCast(raw)),
+                    .f64_val => Value.fromNumber(@bitCast(raw)),
+                    .bool_val => Value.fromBool(raw != 0),
+                };
             }
-            const raw = self.readRawSlot(f.slot_index);
-            return switch (f.kind) {
-                .nanbox, .aot_obj, .js_string, .js_array => Value.fromBits(raw),
-                .i32_val => Value.fromI32(@bitCast(@as(u32, @truncate(raw)))),
-                .i64_val => Value.fromI64(@bitCast(raw)),
-                .f64_val => Value.fromNumber(@bitCast(raw)),
-                .bool_val => Value.fromBool(raw != 0),
-            };
         }
         if (self.overflow) |ov| {
             if (ov.get(name)) |v| return v;
@@ -333,24 +382,26 @@ fn safeFloatToI64(n: f64) i64 {
 
     /// Write a property by name, promoting to `OverflowMap` if adding a dynamic key to a non-sealed object.
     pub fn setProperty(self: *AotObjectHeader, allocator: std.mem.Allocator, name: []const u8, val: Value) !bool {
-        if ((self.flags & ObjectFlags.frozen) != 0 or self.shape.isFrozen()) return false;
-        if (self.shape.findField(name)) |f| {
-            if (self.overflow) |ov| {
-                if (f.slot_index < 64) {
-                    ov.deleted_inline_mask &= ~(@as(u64, 1) << @intCast(f.slot_index));
+        const shape_frozen = if (self.shape) |s| s.isFrozen() else false;
+        const shape_sealed = if (self.shape) |s| s.isSealed() else false;
+        if ((self.flags & ObjectFlags.frozen) != 0 or shape_frozen) return false;
+        if (self.shape) |shape| {
+            if (shape.findField(name)) |f| {
+                if (self.overflow) |ov| {
+                    ov.clearInlineDeleted(f.slot_index);
                 }
+                const raw: u64 = switch (f.kind) {
+                    .nanbox, .aot_obj, .js_string, .js_array => val.bits(),
+                    .i32_val => @as(u32, @bitCast(safeFloatToI32(val.toNumber()))),
+                    .i64_val => @bitCast(safeFloatToI64(val.toNumber())),
+                    .f64_val => @bitCast(val.toNumber()),
+                    .bool_val => @intFromBool(val.toBoolean()),
+                };
+                self.writeRawSlot(f.slot_index, raw);
+                return true;
             }
-            const raw: u64 = switch (f.kind) {
-                .nanbox, .aot_obj, .js_string, .js_array => val.bits(),
-                .i32_val => @as(u32, @bitCast(safeFloatToI32(val.toNumber()))),
-                .i64_val => @bitCast(safeFloatToI64(val.toNumber())),
-                .f64_val => @bitCast(val.toNumber()),
-                .bool_val => @intFromBool(val.toBoolean()),
-            };
-            self.writeRawSlot(f.slot_index, raw);
-            return true;
         }
-        if ((self.flags & ObjectFlags.sealed) != 0 or self.shape.isSealed()) return false;
+        if ((self.flags & ObjectFlags.sealed) != 0 or shape_sealed) return false;
         const ov = self.overflow orelse blk: {
             const created = try OverflowMap.create(allocator);
             self.overflow = created;
@@ -362,20 +413,21 @@ fn safeFloatToI64(n: f64) i64 {
     }
 
     pub fn deleteProperty(self: *AotObjectHeader, allocator: std.mem.Allocator, name: []const u8) !bool {
-        if ((self.flags & (ObjectFlags.sealed | ObjectFlags.frozen)) != 0 or self.shape.isSealed() or self.shape.isFrozen()) {
+        const shape_locked = if (self.shape) |s| (s.isSealed() or s.isFrozen()) else false;
+        if ((self.flags & (ObjectFlags.sealed | ObjectFlags.frozen)) != 0 or shape_locked) {
             return false;
         }
-        if (self.shape.findField(name)) |f| {
-            const ov = self.overflow orelse blk: {
-                const created = try OverflowMap.create(allocator);
-                self.overflow = created;
-                self.flags |= ObjectFlags.has_overflow;
-                break :blk created;
-            };
-            if (f.slot_index < 64) {
-                ov.deleted_inline_mask |= (@as(u64, 1) << @intCast(f.slot_index));
+        if (self.shape) |shape| {
+            if (shape.findField(name)) |f| {
+                const ov = self.overflow orelse blk: {
+                    const created = try OverflowMap.create(allocator);
+                    self.overflow = created;
+                    self.flags |= ObjectFlags.has_overflow;
+                    break :blk created;
+                };
+                try ov.markInlineDeleted(f.slot_index);
+                return true;
             }
-            return true;
         }
         if (self.overflow) |ov| {
             return ov.deleteKey(name);
@@ -387,13 +439,13 @@ fn safeFloatToI64(n: f64) i64 {
     pub fn ownKeys(self: *const AotObjectHeader, allocator: std.mem.Allocator) ![][]const u8 {
         var keys: std.ArrayListUnmanaged([]const u8) = .empty;
         errdefer keys.deinit(allocator);
-        for (self.shape.fieldSlice()) |f| {
-            if (self.overflow) |ov| {
-                if (f.slot_index < 64 and (ov.deleted_inline_mask & (@as(u64, 1) << @intCast(f.slot_index))) != 0) {
-                    continue;
+        if (self.shape) |shape| {
+            for (shape.fieldSlice()) |f| {
+                if (self.overflow) |ov| {
+                    if (ov.isInlineDeleted(f.slot_index)) continue;
                 }
+                try keys.append(allocator, f.name.slice());
             }
-            try keys.append(allocator, f.name.slice());
         }
         if (self.overflow) |ov| {
             for (ov.entries.items) |e| {
@@ -451,27 +503,28 @@ fn safeFloatToI64(n: f64) i64 {
         try out.append(allocator, '{');
         var first = true;
         const ov_opt = self.overflow;
-        const del_mask: u64 = if (ov_opt) |ov| ov.deleted_inline_mask else 0;
-        for (self.shape.fieldSlice()) |f| {
-            if (f.slot_index < 64 and (del_mask & (@as(u64, 1) << @intCast(f.slot_index))) != 0) {
-                continue;
+        if (self.shape) |shape| {
+            for (shape.fieldSlice()) |f| {
+                if (ov_opt) |ov| {
+                    if (ov.isInlineDeleted(f.slot_index)) continue;
+                }
+                const raw = self.readRawSlot(f.slot_index);
+                const v: Value = switch (f.kind) {
+                    .nanbox, .aot_obj, .js_string, .js_array => Value.fromBits(raw),
+                    .i32_val => Value.fromI32(@bitCast(@as(u32, @truncate(raw)))),
+                    .i64_val => Value.fromI64(@bitCast(raw)),
+                    .f64_val => Value.fromNumber(@bitCast(raw)),
+                    .bool_val => Value.fromBool(raw != 0),
+                };
+                if (v.tag() == .undefined or v.tag() == .closure) continue;
+                if (!first) try out.append(allocator, ',');
+                first = false;
+                try appendIndent(allocator, out, space, depth + 1);
+                try appendJsonString(allocator, out, f.name.slice());
+                try out.append(allocator, ':');
+                if (space.len > 0) try out.append(allocator, ' ');
+                try appendJsonValue(allocator, out, v, space, depth + 1, ancestors);
             }
-            const raw = self.readRawSlot(f.slot_index);
-            const v: Value = switch (f.kind) {
-                .nanbox, .aot_obj, .js_string, .js_array => Value.fromBits(raw),
-                .i32_val => Value.fromI32(@bitCast(@as(u32, @truncate(raw)))),
-                .i64_val => Value.fromI64(@bitCast(raw)),
-                .f64_val => Value.fromNumber(@bitCast(raw)),
-                .bool_val => Value.fromBool(raw != 0),
-            };
-            if (v.tag() == .undefined or v.tag() == .closure) continue;
-            if (!first) try out.append(allocator, ',');
-            first = false;
-            try appendIndent(allocator, out, space, depth + 1);
-            try appendJsonString(allocator, out, f.name.slice());
-            try out.append(allocator, ':');
-            if (space.len > 0) try out.append(allocator, ' ');
-            try appendJsonValue(allocator, out, v, space, depth + 1, ancestors);
         }
         if (ov_opt) |ov| {
             for (ov.entries.items) |e| {
@@ -501,12 +554,15 @@ fn safeFloatToI64(n: f64) i64 {
     /// Visit every GC-traced `Value` pointer slot in this object (skipping unboxed scalar slots and deleted slots!).
     pub fn visitGcSlots(self: *AotObjectHeader, ctx: anytype, comptime visitor: fn (@TypeOf(ctx), *Value) void) void {
         const slots = self.slotsPtr();
-        const del_mask: u64 = if (self.overflow) |ov| ov.deleted_inline_mask else 0;
-        for (0..self.shape.slot_count) |i| {
-            const idx: u16 = @intCast(i);
-            if (self.shape.isSlotUnboxed(idx)) continue;
-            if (idx < 64 and (del_mask & (@as(u64, 1) << @intCast(idx))) != 0) continue;
-            visitor(ctx, @ptrCast(&slots[i]));
+        if (self.shape) |shape| {
+            for (0..shape.slot_count) |i| {
+                const idx: u16 = @intCast(i);
+                if (shape.isSlotUnboxed(idx)) continue;
+                if (self.overflow) |ov| {
+                    if (ov.isInlineDeleted(idx)) continue;
+                }
+                visitor(ctx, @ptrCast(&slots[i]));
+            }
         }
         if (self.overflow) |ov| {
             for (ov.entries.items) |*e| {
