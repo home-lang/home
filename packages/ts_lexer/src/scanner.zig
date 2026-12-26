@@ -153,6 +153,11 @@ pub const Scanner = struct {
     pending_unterm_template_line: u32,
     pending_unterm_template_flags: TokenFlags,
     pending_unterm_template_kind: TokenKind,
+    /// Fixed-depth bitset stack tracking whether each open `(` belongs to an
+    /// `if`/`while`/`for`/`with` condition header so `if (x) /re/` lexes `/` as regex.
+    paren_control_stack: [64]bool = @splat(false),
+    paren_depth: usize = 0,
+    last_close_paren_was_control: bool = false,
 
     pub fn init(gpa: std.mem.Allocator, source: []const u8) Scanner {
         return .{
@@ -263,7 +268,7 @@ pub const Scanner = struct {
         self.diagnostics.append(gpa, .{
             .pos = pos,
             .line = line,
-            .column = pos - self.line_start,
+            .column = if (pos >= self.line_start) pos - self.line_start else 0,
             .message = owned,
             .template_segment_start = self.diagnostic_template_segment_start,
             .in_tagged_template = self.diagnostic_in_tagged_template,
@@ -461,6 +466,15 @@ pub const Scanner = struct {
                                 self.line_start = self.pos + 1;
                                 self.saw_newline = true;
                                 if (self.peekCharAt(1) == '\n') self.pos += 1;
+                            } else if (ch >= 0x80) {
+                                const ul = self.unicodeLineTerminatorLengthAt(self.pos);
+                                if (ul != 0) {
+                                    self.pos += ul;
+                                    self.line += 1;
+                                    self.line_start = self.pos;
+                                    self.saw_newline = true;
+                                    continue;
+                                }
                             }
                             self.pos += 1;
                         }
@@ -788,12 +802,23 @@ pub const Scanner = struct {
     }
 
     fn scanPrivateIdentifier(self: *Scanner, start: u32, line: u32, flags: TokenFlags) Token {
-        // The leading `#` was already consumed; scan the identifier body.
-        while (!self.isAtEnd() and
-            self.unicodeWhitespaceLengthAt(self.pos) == 0 and
-            self.unicodeLineTerminatorLengthAt(self.pos) == 0 and
-            isIdentCont(self.source[self.pos]))
-        {
+        // The leading `#` was already consumed; scan the identifier body,
+        // supporting `\uXXXX` / `\u{X...}` Unicode escapes per ECMA-262.
+        while (!self.isAtEnd()) {
+            const ch = self.source[self.pos];
+            if (ch == '\\' and self.pos + 1 < self.source.len and self.source[self.pos + 1] == 'u') {
+                if (parseIdentifierEscape(self.source, self.pos)) |decoded| {
+                    self.pos = @intCast(decoded.next);
+                    continue;
+                }
+                break;
+            }
+            if (self.unicodeWhitespaceLengthAt(self.pos) != 0 or
+                self.unicodeLineTerminatorLengthAt(self.pos) != 0 or
+                !isIdentCont(ch))
+            {
+                break;
+            }
             self.pos += 1;
         }
         return .{
@@ -851,7 +876,15 @@ pub const Scanner = struct {
             self.reportAt(gpa, self.pos, line, "Numeric separators are not allowed here.");
             self.pos = start;
         }
+        const int_start = self.pos;
         _ = self.scanNumberFragment(gpa, isDecimalDigit, self.pos > start, &saw_separator);
+        const int_end = self.pos;
+        // Leading-zero decimal literals (`01_2`, `08_1`) may not contain numeric separators.
+        if (saw_separator and self.source[start] == '0' and int_end > start + 1 and int_start == start + 1) {
+            if (std.mem.indexOfScalar(u8, self.source[start..int_end], '_')) |sep_off| {
+                self.reportAt(gpa, start + @as(u32, @intCast(sep_off)), line, "Numeric separators are not allowed here.");
+            }
+        }
 
         // Optional decimal fraction. TypeScript keeps the dot separate for a
         // legacy-octal literal followed by a property name (`000.toString`).
@@ -885,9 +918,15 @@ pub const Scanner = struct {
         f.has_separator = saw_separator;
         // BigInt suffix.
         if (!saw_decimal_point and !saw_exponent and !self.isAtEnd() and self.source[self.pos] == 'n') {
+            // Leading-zero decimal BigInt literals (`01n`, `00n`) are forbidden by ECMA-262.
+            if (self.source[start] == '0' and self.pos > start + 1) {
+                self.reportAt(gpa, start, line, "Octal literals are not allowed. Use the syntax '0o...'.");
+            }
             self.pos += 1;
+            const tok_end = self.pos;
+            try self.checkIdentifierAfterNumericLiteral(gpa, start, line, .none);
             return .{
-                .span = .{ .start = start, .end = self.pos },
+                .span = .{ .start = start, .end = tok_end },
                 .kind = .bigint_literal,
                 .flags = f,
                 .line = line,
@@ -1096,7 +1135,14 @@ pub const Scanner = struct {
                     return error.UnterminatedString;
                 }
                 const esc = self.source[self.pos];
-                self.pos = self.scanEscapeSequence(gpa, slash_pos, line, false);
+                const esc_unicode_lt = if (esc >= 0x80) self.unicodeLineTerminatorLengthAt(self.pos) else 0;
+                if (esc_unicode_lt != 0) {
+                    self.pos += esc_unicode_lt;
+                    self.line += 1;
+                    self.line_start = self.pos;
+                    continue;
+                }
+                self.pos = self.scanEscapeSequence(gpa, slash_pos, self.line, false);
                 // Line-continuation: a backslash followed by \n / \r
                 // (handled above by consuming the `\\` then the newline).
                 if (esc == '\n') {
@@ -1186,6 +1232,13 @@ pub const Scanner = struct {
                 self.pos += 1;
                 if (self.isAtEnd()) break;
                 const esc = self.source[self.pos];
+                const esc_unicode_lt = if (esc >= 0x80) self.unicodeLineTerminatorLengthAt(self.pos) else 0;
+                if (esc_unicode_lt != 0) {
+                    self.pos += esc_unicode_lt;
+                    self.line += 1;
+                    self.line_start = self.pos;
+                    continue;
+                }
                 self.pos = self.scanEscapeSequence(gpa, slash_pos, self.line, false);
                 if (esc == '\n') {
                     self.line += 1;
@@ -1204,6 +1257,14 @@ pub const Scanner = struct {
                 self.line += 1;
                 if (self.peekCharAt(1) == '\n') self.pos += 1;
                 self.line_start = self.pos + 1;
+            } else if (c >= 0x80) {
+                const ul = self.unicodeLineTerminatorLengthAt(self.pos);
+                if (ul != 0) {
+                    self.pos += ul;
+                    self.line += 1;
+                    self.line_start = self.pos;
+                    continue;
+                }
             }
             self.pos += 1;
         }
@@ -1234,6 +1295,29 @@ pub const Scanner = struct {
                 self.last_bang_is_postfix = !tok_.flags.preceded_by_newline and prev_ends_expr;
             } else {
                 self.last_bang_is_postfix = false;
+            }
+            if (tok_.kind == .open_paren) {
+                const is_ctrl = switch (self.last_significant_kind) {
+                    .kw_if, .kw_while, .kw_for, .kw_with => true,
+                    else => false,
+                };
+                if (self.paren_depth < self.paren_control_stack.len) {
+                    self.paren_control_stack[self.paren_depth] = is_ctrl;
+                }
+                self.paren_depth += 1;
+                self.last_close_paren_was_control = false;
+            } else if (tok_.kind == .close_paren) {
+                if (self.paren_depth > 0) {
+                    self.paren_depth -= 1;
+                    self.last_close_paren_was_control = if (self.paren_depth < self.paren_control_stack.len)
+                        self.paren_control_stack[self.paren_depth]
+                    else
+                        false;
+                } else {
+                    self.last_close_paren_was_control = false;
+                }
+            } else {
+                self.last_close_paren_was_control = false;
             }
             self.last_significant_kind = tok_.kind;
         }
@@ -1342,7 +1426,9 @@ pub const Scanner = struct {
                 };
             }
             self.pos += 1;
-            if (self.isAtEnd() or !isIdentStart(self.source[self.pos])) {
+            const valid_priv_start = !self.isAtEnd() and (isIdentStart(self.source[self.pos]) or
+                (self.source[self.pos] == '\\' and self.pos + 1 < self.source.len and self.source[self.pos + 1] == 'u' and parseIdentifierEscape(self.source, self.pos) != null));
+            if (!valid_priv_start) {
                 return .{
                     .span = .{ .start = start, .end = self.pos },
                     .kind = .invalid,
@@ -1510,7 +1596,9 @@ pub const Scanner = struct {
                         return self.tok(start, .slash, flags, line);
                     }
                 }
-                if (slashStartsRegex(self.last_significant_kind) and !(self.last_significant_kind == .bang and self.last_bang_is_postfix)) {
+                const can_start_regex = (slashStartsRegex(self.last_significant_kind) and !(self.last_significant_kind == .bang and self.last_bang_is_postfix)) or
+                    (self.last_significant_kind == .close_paren and self.last_close_paren_was_control);
+                if (can_start_regex) {
                     if (self.scanRegexLiteral(gpa, start, line, flags)) |tok_| return tok_;
                     // Fall through to division if the body looks
                     // structurally invalid (no terminating `/`).
@@ -1739,18 +1827,18 @@ pub const Scanner = struct {
     /// the caller can fall back to division.
     fn scanRegexLiteral(self: *Scanner, gpa: std.mem.Allocator, start: u32, line: u32, flags: TokenFlags) ?Token {
         const body_start = self.pos;
+        const saved_diag_len = self.diagnostics.items.len;
         var p: u32 = body_start;
         var in_escape = false;
         var in_class = false;
         const end_total: u32 = @intCast(self.source.len);
         while (p < end_total) : (p += 1) {
             const ch = self.source[p];
-            if (ch == '\n' or ch == '\r') {
+            if (ch == '\n' or ch == '\r' or (ch >= 0x80 and self.unicodeLineTerminatorLengthAt(p) != 0)) {
                 // Unterminated regex within a single line — back off
-                // and emit `slash` so the parser sees what was
-                // there. This matches tsgo's "no implicit
-                // multi-line regex" behaviour.
+                // and roll back any speculative diagnostics before falling back to division.
                 self.pos = body_start;
+                self.diagnostics.items.len = saved_diag_len;
                 return null;
             }
             if (in_escape) {
@@ -1758,12 +1846,7 @@ pub const Scanner = struct {
                 continue;
             }
             if (ch == '\\') {
-                if (p + 1 < end_total and (self.source[p + 1] == 'u' or self.source[p + 1] == 'x')) {
-                    const next_p = self.scanEscapeSequence(gpa, p, line, true);
-                    p = if (next_p > 0) next_p - 1 else p;
-                } else {
-                    in_escape = true;
-                }
+                in_escape = true;
                 continue;
             }
             if (ch == '[') {
@@ -1776,7 +1859,10 @@ pub const Scanner = struct {
             }
             if (ch == '/' and !in_class) {
                 // Found the closer — consume it and any trailing flags.
+                const body_end = p;
                 p += 1;
+                const flags_start = p;
+                var unicode_mode = false;
                 while (p < end_total) : (p += 1) {
                     const f = self.source[p];
                     const is_flag = (f >= 'a' and f <= 'z') or
@@ -1785,6 +1871,24 @@ pub const Scanner = struct {
                         f == '_' or
                         f == '$';
                     if (!is_flag) break;
+                    if (f == 'u' or f == 'v') unicode_mode = true;
+                }
+                _ = flags_start;
+                // Only validate `\u` / `\x` escapes in Unicode-aware regexes (`/u` or `/v`);
+                // in non-unicode Annex B regexes, `\u`/`\x` with non-hex chars are valid identity escapes.
+                if (unicode_mode) {
+                    var q = body_start;
+                    while (q < body_end) : (q += 1) {
+                        if (self.source[q] == '\\' and q + 1 < body_end) {
+                            const next_ch = self.source[q + 1];
+                            if (next_ch == 'u' or next_ch == 'x') {
+                                const next_q = self.scanEscapeSequence(gpa, q, line, true);
+                                q = if (next_q > 0) next_q - 1 else q;
+                            } else {
+                                q += 1;
+                            }
+                        }
+                    }
                 }
                 self.pos = p;
                 return .{
@@ -1795,8 +1899,9 @@ pub const Scanner = struct {
                 };
             }
         }
-        // EOF before closer — fall back to division.
+        // EOF before closer — fall back to division and roll back diagnostics.
         self.pos = body_start;
+        self.diagnostics.items.len = saved_diag_len;
         return null;
     }
 

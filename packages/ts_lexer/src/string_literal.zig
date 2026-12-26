@@ -25,9 +25,24 @@ pub fn appendCookedStringText(
             continue;
         }
         const esc = raw[i + 1];
+        // Line continuation with Unicode LS/PS (`\\\u2028` / `\\\u2029`, UTF-8 E2 80 A8/A9).
+        if (esc == 0xE2 and i + 3 < raw.len and raw[i + 2] == 0x80 and (raw[i + 3] == 0xA8 or raw[i + 3] == 0xA9)) {
+            i += 4;
+            continue;
+        }
         i += 2;
         switch (esc) {
-            '0' => try out.append(allocator, 0),
+            '0'...'7' => {
+                // ECMA-262 Annex B legacy octal escape (`\0`, `\01`, `\101` -> 'A', `\377` -> U+00FF).
+                var val: u21 = esc - '0';
+                const max_extra: usize = if (esc <= '3') 2 else 1;
+                var extra: usize = 0;
+                while (extra < max_extra and i < raw.len and raw[i] >= '0' and raw[i] <= '7') : (extra += 1) {
+                    val = (val << 3) | (raw[i] - '0');
+                    i += 1;
+                }
+                try appendJsStringCodePoint(allocator, out, val);
+            },
             'b' => try out.append(allocator, 0x08),
             'f' => try out.append(allocator, 0x0c),
             'n' => try out.append(allocator, '\n'),
