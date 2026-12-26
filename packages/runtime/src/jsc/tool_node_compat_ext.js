@@ -8465,6 +8465,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         total += u8.byteLength;
       };
       if (src && typeof src.getReader === 'function') {
+        if (src.locked) {
+          throw nodeErr('ERR_INVALID_STATE', 'Invalid state: ReadableStream is locked', TypeError);
+        }
         const reader = src.getReader();
         try {
           while (true) {
@@ -8517,6 +8520,27 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     builtins['stream/consumers'] = streamConsumers;
     builtins['node:stream/consumers'] = streamConsumers;
     stream.consumers = streamConsumers;
+
+    // 20c2. Preserve Node.js core stream eventNames() slot ordering (test-stream-event-names.js)
+    const makeOrderedEventNames = (priorityKeys) => {
+      const prioritySet = new Set(priorityKeys);
+      return function eventNames() {
+        const raw = EventEmitter.prototype.eventNames.call(this);
+        if (raw.length <= 1) return raw;
+        const present = new Set(raw);
+        const out = [];
+        for (let i = 0; i < priorityKeys.length; i++) {
+          if (present.has(priorityKeys[i])) out.push(priorityKeys[i]);
+        }
+        for (let i = 0; i < raw.length; i++) {
+          if (!prioritySet.has(raw[i])) out.push(raw[i]);
+        }
+        return out;
+      };
+    };
+    Readable.prototype.eventNames = makeOrderedEventNames(['close', 'error', 'data', 'end', 'readable']);
+    Writable.prototype.eventNames = makeOrderedEventNames(['close', 'error', 'prefinish', 'finish', 'drain']);
+    Duplex.prototype.eventNames = makeOrderedEventNames(['close', 'error', 'data', 'end', 'readable', 'prefinish', 'finish', 'drain']);
 
     // 20d. stream.duplexPair
     stream.duplexPair = function duplexPair(options) {

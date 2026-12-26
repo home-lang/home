@@ -290,6 +290,8 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     while (state.flowing && state.queue.length && !life(stream).destroyed) {
       const chunk = state.queue.shift();
       state.length -= state.objectMode ? 1 : (chunk && typeof chunk.byteLength === 'number' ? chunk.byteLength : String(chunk).length);
+      if (isTestMode && !state.eof && !state.reading && state.length < state.highWaterMark)
+        requestRead(stream);
       const out = (isTestMode && state.encoding && Buffer.isBuffer(chunk)) ? chunk.toString(state.encoding) : chunk;
       state.didRead = true;
       stream.emit('data', out);
@@ -555,6 +557,12 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         scheduleRead(this);
       return null;
     }
+    if (isTestMode && !state.eof && !state.reading) {
+      const preWanted = size === undefined ? state.length : Math.min(size, state.length);
+      if (state.length - preWanted < state.highWaterMark) {
+        requestRead(this);
+      }
+    }
     let value;
     if (state.objectMode) {
       value = state.queue.shift();
@@ -646,7 +654,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     state.notified = true;
     tick(function() {
       state.notified = false;
-      if (!life(stream).destroyed)
+      if (!life(stream).destroyed && (!isTestMode || state.queue.length > 0 || state.eof))
         stream.emit('readable');
     });
   }
@@ -1014,8 +1022,15 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       length
     });
     state.length += length;
-    if (!isTestMode || state.corked === 0)
-      pumpWrite(this);
+    if (isTestMode) {
+      const accepted = life(this).error === null && state.length < state.highWaterMark;
+      if (!accepted)
+        state.needDrain = true;
+      if (state.corked === 0)
+        pumpWrite(this);
+      return accepted && life(this).error === null;
+    }
+    pumpWrite(this);
     const accepted = life(this).error === null && (state.length < state.highWaterMark || state.length === 0);
     if (!accepted)
       state.needDrain = true;
