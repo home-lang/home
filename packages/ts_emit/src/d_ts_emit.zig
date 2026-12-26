@@ -1538,13 +1538,7 @@ pub const Emitter = struct {
             const p = hir_mod.parameterOf(self.hir, p_node);
             if (p.flags.is_computed_binding_key) continue;
             if (p.flags.is_rest) try self.write("...");
-            if (p.name != hir_mod.none_node_id) {
-                if (self.hir.kindOf(p.name) == .identifier) {
-                    try self.write(self.interner.get(hir_mod.identifierOf(self.hir, p.name).name));
-                } else {
-                    try self.emitIdentifier(p.name);
-                }
-            }
+            if (p.name != hir_mod.none_node_id) try self.emitBindingName(p.name);
             if ((p.flags.is_optional or p.default_value != hir_mod.none_node_id) and !p.flags.is_rest) try self.write("?");
             if (p.type_annotation != hir_mod.none_node_id) {
                 try self.write(": ");
@@ -1628,7 +1622,7 @@ pub const Emitter = struct {
         const span = self.hir.spanOf(node);
         if (!p.flags.is_parameter_property) try self.mapAt(span.start);
         if (p.flags.is_rest) try self.write("...");
-        if (p.name != hir_mod.none_node_id) try self.emitIdentifier(p.name);
+        if (p.name != hir_mod.none_node_id) try self.emitBindingName(p.name);
         const jsdoc_param = if (self.options.is_js_source and p.type_annotation == hir_mod.none_node_id and self.current_fn_jsdoc != null and p.name != hir_mod.none_node_id and self.hir.kindOf(p.name) == .identifier)
             extractJsDocParam(self.current_fn_jsdoc.?, self.interner.get(hir_mod.identifierOf(self.hir, p.name).name))
         else
@@ -1648,8 +1642,92 @@ pub const Emitter = struct {
                 try self.write(": ");
                 try self.write(rendered);
             }
+        } else if (p.default_value == hir_mod.none_node_id and !self.options.is_js_source) {
+            try self.write(if (p.flags.is_rest) ": any[]" else ": any");
         }
         try self.mapAt(span.end);
+    }
+
+    /// Emit a parameter's name: an identifier, or a destructuring pattern
+    /// without its default values.
+    fn emitBindingName(self: *Emitter, node: NodeId) anyerror!void {
+        const span = self.hir.spanOf(node);
+        switch (self.hir.kindOf(node)) {
+            .identifier => {
+                try self.mapAt(span.start);
+                try self.write(self.interner.get(hir_mod.identifierOf(self.hir, node).name));
+                try self.mapAt(span.end);
+            },
+            .object_pattern => {
+                const elements = hir_mod.patternElements(self.hir, node);
+                try self.write(if (elements.len == 0) "{" else "{ ");
+                var after_key = true;
+                for (elements) |element| {
+                    const p = hir_mod.parameterOf(self.hir, element);
+                    if (!after_key) try self.write(", ");
+                    after_key = p.flags.is_computed_binding_key or p.flags.is_rename_binding_key;
+                    if (after_key) {
+                        // The key of `key: target`; the target is the next element.
+                        try self.emitPropertyKey(p.default_value, p.flags.is_computed_binding_key);
+                        try self.write(": ");
+                        continue;
+                    }
+                    if (p.flags.is_rest) try self.write("...");
+                    if (p.name != hir_mod.none_node_id) try self.emitBindingName(p.name);
+                }
+                try self.write(if (elements.len == 0) "}" else " }");
+            },
+            .array_pattern => {
+                try self.write("[");
+                const elements = hir_mod.patternElements(self.hir, node);
+                for (elements, 0..) |element, i| {
+                    if (i > 0) try self.write(", ");
+                    const p = hir_mod.parameterOf(self.hir, element);
+                    if (p.flags.is_rest) try self.write("...");
+                    if (p.name != hir_mod.none_node_id) {
+                        try self.emitBindingName(p.name);
+                    } else if (i + 1 == elements.len) {
+                        // A trailing hole needs its own comma: `[a, ,]`.
+                        try self.write(",");
+                    }
+                }
+                try self.write("]");
+            },
+            else => {},
+        }
+    }
+
+    /// Emit a member's key the way the source spells it: `a`, `"a-b"`, `[a.b]`.
+    fn emitPropertyKey(self: *Emitter, key: NodeId, is_computed: bool) anyerror!void {
+        if (key == hir_mod.none_node_id) return;
+        const span = self.hir.spanOf(key);
+        if (is_computed) {
+            try self.write("[");
+            switch (self.hir.kindOf(key)) {
+                .identifier, .member_access => try self.emitExpressionAsRef(key),
+                else => try self.write(self.sourceSlice(span) orelse "unknown"),
+            }
+            try self.write("]");
+            return;
+        }
+        if (self.hir.kindOf(key) != .identifier) return;
+        try self.mapAt(span.start);
+        try self.appendPropertyName(&self.out, self.interner.get(hir_mod.identifierOf(self.hir, key).name), self.sourceSlice(span));
+        try self.mapAt(span.end);
+    }
+
+    /// Append a non-computed property name. `written` is its source text, kept
+    /// for quoted and numeric names; a name without one is quoted when needed.
+    fn appendPropertyName(self: *Emitter, buf: *std.ArrayListUnmanaged(u8), name: []const u8, written: ?[]const u8) !void {
+        if (written) |text| {
+            const literal = text[0] == '"' or text[0] == '\'' or text[0] == '.' or std.ascii.isDigit(text[0]);
+            return buf.appendSlice(self.gpa, if (literal) text else name);
+        }
+        const numeric = name.len > 0 and for (name) |c| {
+            if (!std.ascii.isDigit(c)) break false;
+        } else true;
+        if (numeric or isSimpleJsIdentifier(name) or std.mem.startsWith(u8, name, "#")) return buf.appendSlice(self.gpa, name);
+        try appendEscapedDoubleQuoted(buf, self.gpa, name);
     }
 
     fn findModifierBefore(self: *const Emitter, before_pos: u32, keyword: []const u8) ?u32 {
@@ -4474,4 +4552,14 @@ test "d.ts: class fields keep the type guard of a function initializer" {
     const out = try emitTestTyped("export class W { f = (x: unknown): x is string => typeof x === 'string'; }");
     defer T.allocator.free(out);
     try T.expectEqualStrings("export declare class W {\n  f: (x: unknown) => x is string;\n}\n", out);
+}
+
+test "d.ts: destructured parameters keep their pattern" {
+    try expectEmitUnchanged(
+        \\export type F = (this: Date, { a, b: x, "q-r": y, ...rest }: Options, [c, , { d }]?: any, ...[e]: any) => void;
+        \\
+    );
+    const out = try emitTestSource("export declare const k: \"kk\";\nexport function f({ a = 1, b: { c = 2 }, [k]: v }: P = {}): void {}\n");
+    defer T.allocator.free(out);
+    try T.expectEqualStrings("export declare const k: \"kk\";\nexport declare function f({ a, b: { c }, [k]: v }?: P): void;\n", out);
 }
