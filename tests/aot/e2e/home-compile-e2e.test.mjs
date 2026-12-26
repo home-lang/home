@@ -786,3 +786,40 @@ console.log("w8_dest_rx", renA, inU, inV, missing, restRich.b, restRich.c, swA, 
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('home compile AOT matches Node.js on Wave 9 features (stable merge sort, splice/toSpliced insertion, URI/base64, Array.from mapFn, Map.groupBy, param/callback destructuring, UBFX/FNMUL)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'home-compile-wave9-'))
+  try {
+    const src = `function sumPair([pa, pb]: number[]): number { return pa + pb; }
+
+const bigSort = Array.from({ length: 20 }, (_: any, idx: number) => 20 - idx);
+bigSort.sort((a: number, b: number) => a - b);
+const words = ["pear", "fig", "kiwi", "plum", "ape"];
+words.sort((a: string, b: string) => a.length - b.length);
+const spIns = [1, 2, 3, 4];
+const spRemoved = spIns.splice(1, 2, 90, 91, 92);
+const toSp = [10, 20, 30].toSpliced(1, 1, 77, 88);
+const squares = Array.from({ length: 5 }, (_: any, idx: number) => idx * idx);
+const mappedFrom = Array.from([1, 2, 3], (v: number) => v * 10);
+const grouped = Map.groupBy([1, 2, 3, 4, 5, 6], (n: number) => (n % 2 === 0 ? "even" : "odd"));
+const pairMapped = [[1, 2], [3, 4], [5, 6]].map(([x, y]) => x * 10 + y);
+const encUri = encodeURIComponent("a b/c?x=1");
+const b64Val = btoa("Home AOT!");
+const greenCh = (0x12AB34 >>> 8) & 0xFF;
+
+console.log("w9_std", bigSort[0], bigSort[19], words.join(","), spIns.join(","), spRemoved.join(","), toSp.join(","), squares.join(","), mappedFrom.join(","), grouped.get("even")!.join(","), grouped.get("odd")!.join(","), sumPair([17, 25]), pairMapped.join(","), encUri, decodeURIComponent(encUri), encodeURI("https://x.io/a b"), b64Val, atob(b64Val), greenCh, -(3.5 * 4.0));
+`
+    const tsFile = join(dir, 'wave9.ts')
+    const outBin = join(dir, 'wave9_aot')
+    writeFileSync(tsFile, src)
+
+    const nodeOut = runCmd(process.execPath, [tsFile], dir)
+    assert.equal(nodeOut.status, 0, nodeOut.stderr)
+
+    const { run } = compileAndRunAot(tsFile, outBin, ['--no-eval'])
+    assert.equal(run.stdout, nodeOut.stdout, 'Wave 9 AOT output must match Node.js byte-for-byte')
+  }
+  finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

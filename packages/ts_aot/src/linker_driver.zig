@@ -852,6 +852,27 @@ test "end-to-end AOT pipeline differential parity vs Node.js across fusion, NaN,
         \\const fJson = JSON.parse("[1.5, -2.25, 4.0]");
         \\let bitTest = (10 & ~6) + (10 | ~6) + (10 ^ ~6) + (((10 & 6) !== 0) ? 1 : 0) + (!(3 < 2) ? 10 : 0);
         \\console.log("w8_dest_rx", renA, inU, inV, missing, restRich.b, restRich.c, swA, swB, oeOut, fromEnt.p + fromEnt.q, rxParts.join("-"), limParts.join("|"), fJson[0] + fJson[1] + fJson[2], Number.isSafeInteger(42) ? 1 : 0, Number.isSafeInteger(1.5) ? 1 : 0, bitTest, Number(" 12.5 "));
+        \\
+        \\// Wave 9 parity: stable ES2019 merge-insertion sort (>16 elems + string tie stability), splice/toSpliced insertion,
+        \\// encodeURIComponent/decodeURIComponent/encodeURI/decodeURI/btoa/atob, Array.from(src, mapFn),
+        \\// Map.groupBy, param & callback destructuring, non-neg div/mod strength reduction, and UBFX/FNMUL!
+        \\function sumPair([pa, pb]: number[]): number { return pa + pb; }
+        \\const bigSort = Array.from({ length: 20 }, (_: any, idx: number) => 20 - idx);
+        \\bigSort.sort((a: number, b: number) => a - b);
+        \\const w9Words = ["pear", "fig", "kiwi", "plum", "ape"];
+        \\w9Words.sort((a: string, b: string) => a.length - b.length);
+        \\const spIns = [1, 2, 3, 4];
+        \\const spRemoved = spIns.splice(1, 2, 90, 91, 92);
+        \\const toSp = [10, 20, 30].toSpliced(1, 1, 77, 88);
+        \\const squares = Array.from({ length: 5 }, (_: any, idx: number) => idx * idx);
+        \\const mappedFrom = Array.from([1, 2, 3], (v: number) => v * 10);
+        \\const grouped = Map.groupBy([1, 2, 3, 4, 5, 6], (n: number) => (n % 2 === 0 ? "even" : "odd"));
+        \\const pairMapped = [[1, 2], [3, 4], [5, 6]].map(([x, y]) => x * 10 + y);
+        \\const encUri = encodeURIComponent("a b/c?x=1");
+        \\const b64Val = btoa("Home AOT!");
+        \\const rgbVal = 0x12AB34;
+        \\const greenCh = (rgbVal >>> 8) & 0xFF;
+        \\console.log("w9_std", bigSort[0], bigSort[19], w9Words.join(","), spIns.join(","), spRemoved.join(","), toSp.join(","), squares.join(","), mappedFrom.join(","), grouped.get("even").join(","), grouped.get("odd").join(","), sumPair([17, 25]), pairMapped.join(","), encUri, decodeURIComponent(encUri), encodeURI("https://x.io/a b"), b64Val, atob(b64Val), greenCh, -(3.5 * 4.0), Math.floor(bigSort.length / 4), bigSort.length % 4);
     ;
 
     const helper_path = dir ++ "/helper.ts";
