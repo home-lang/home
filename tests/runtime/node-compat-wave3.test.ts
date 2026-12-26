@@ -406,6 +406,10 @@ describe('Node.js compatibility wave 3', () => {
     expect(tls.CLIENT_RENEG_WINDOW).toBe(600);
     expect(tls.DEFAULT_ECDH_CURVE).toBe('auto');
     expect(typeof tls.DEFAULT_CIPHERS).toBe('string');
+    expect(Array.isArray(tls.getCertificateCompressionAlgorithms())).toBe(true);
+    tls.setDefaultCACertificates(['-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----']);
+    expect(tls.getCACertificates('default').length).toBe(1);
+    tls.setDefaultCACertificates([]);
   });
 
   test('WHATWG URLPattern matches path params, wildcards, regex groups, and baseURL', () => {

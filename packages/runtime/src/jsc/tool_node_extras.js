@@ -992,9 +992,21 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       });
     }
   }
+  class BoundedChannel extends Channel {
+    constructor(name, options = {}) {
+      super(name);
+      this._maxSize = options && typeof options.maxSize === 'number' ? options.maxSize : 100;
+    }
+  }
   const diagnosticsChannelApi = {
     Channel,
+    BoundedChannel,
     channel: getChannel,
+    boundedChannel(name, options) {
+      let ch = channels.get(name);
+      if (!ch) { ch = new BoundedChannel(name, options); channels.set(name, ch); }
+      return ch;
+    },
     hasSubscribers(name) { const ch = channels.get(name); return ch ? ch.hasSubscribers : false; },
     subscribe(name, onMessage) { getChannel(name).subscribe(onMessage); },
     unsubscribe(name, onMessage) { const ch = channels.get(name); return ch ? ch.unsubscribe(onMessage) : false; },

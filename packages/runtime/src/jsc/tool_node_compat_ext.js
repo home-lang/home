@@ -13771,6 +13771,31 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
     }
 
+    let defaultCACerts = [];
+    function getCACertificates(type = 'default') {
+      if (type !== 'default' && type !== 'system' && type !== 'bundled' && type !== 'extra') {
+        throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'type' must be 'default', 'system', 'bundled', or 'extra'. Received '${type}'`, TypeError);
+      }
+      if (type === 'default') return defaultCACerts.slice();
+      return [];
+    }
+    function setDefaultCACertificates(certs) {
+      if (!Array.isArray(certs)) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "certs" argument must be an instance of Array.', TypeError);
+      }
+      const next = [];
+      for (let i = 0; i < certs.length; i++) {
+        const c = certs[i];
+        if (typeof c === 'string') next.push(c);
+        else if (ArrayBuffer.isView(c)) next.push(Buffer.from(c.buffer, c.byteOffset, c.byteLength).toString('utf8'));
+        else throw nodeErr('ERR_INVALID_ARG_TYPE', 'Certificates must be strings or ArrayBufferViews.', TypeError);
+      }
+      defaultCACerts = next;
+    }
+    function getCertificateCompressionAlgorithms() {
+      return [];
+    }
+
     const tlsMod = {
       TLSSocket,
       Server: TLSServer,
@@ -13778,6 +13803,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       createSecureContext,
       checkServerIdentity,
       convertALPNProtocols,
+      getCACertificates,
+      setDefaultCACertificates,
+      getCertificateCompressionAlgorithms,
       connect: tlsConnect,
       createServer(opts, cb) { return new TLSServer(opts, cb); },
       getCiphers() { return ['tls_aes_256_gcm_sha384', 'tls_chacha20_poly1305_sha256', 'tls_aes_128_gcm_sha256']; },
@@ -16284,6 +16312,28 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
     builtins['node:test/reporters'] = { dot, junit, spec, tap, lcov };
   }
+
+    if (builtins.dns) {
+      if (typeof builtins.dns.resolveTlsa !== 'function') {
+        builtins.dns.resolveTlsa = function resolveTlsa(hostname, cb) {
+          if (typeof hostname !== 'string') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "hostname" argument must be of type string.', TypeError);
+          if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+          queueMicrotask(() => cb(nodeErr('ENODATA', `queryTlsa ENODATA ${hostname}`)));
+        };
+      }
+      if (builtins.dns.promises && typeof builtins.dns.promises.resolveTlsa !== 'function') {
+        builtins.dns.promises.resolveTlsa = async function resolveTlsa(hostname) {
+          if (typeof hostname !== 'string') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "hostname" argument must be of type string.', TypeError);
+          throw nodeErr('ENODATA', `queryTlsa ENODATA ${hostname}`);
+        };
+      }
+      if (builtins['node:dns'] && builtins['node:dns'] !== builtins.dns) {
+        builtins['node:dns'].resolveTlsa = builtins.dns.resolveTlsa;
+      }
+      if (builtins['node:dns/promises'] && builtins.dns.promises) {
+        builtins['node:dns/promises'].resolveTlsa = builtins.dns.promises.resolveTlsa;
+      }
+    }
 
   // Done.
 };
