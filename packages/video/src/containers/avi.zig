@@ -143,6 +143,7 @@ pub const AviReader = struct {
             .movi_offset = 0,
             .index_entries = std.ArrayList(Avi.IndexEntry).init(allocator),
         };
+        errdefer reader.deinit();
 
         try reader.parse();
         return reader;
@@ -174,10 +175,11 @@ pub const AviReader = struct {
             const chunk_size = std.mem.readInt(u32, self.data[offset + 4 ..][0..4], .little);
             offset += 8;
 
-            if (offset + chunk_size > self.data.len) break;
+            if (chunk_size > self.data.len - offset) break;
 
             switch (chunk_fourcc) {
                 .list => {
+                    if (chunk_size < 4) return error.InvalidChunk;
                     const list_type = Avi.FourCC.fromBytes(self.data[offset..][0..4].*);
                     const list_data = self.data[offset + 4 .. offset + chunk_size];
 
@@ -206,7 +208,7 @@ pub const AviReader = struct {
             const chunk_size = std.mem.readInt(u32, data[offset + 4 ..][0..4], .little);
             offset += 8;
 
-            if (offset + chunk_size > data.len) break;
+            if (chunk_size > data.len - offset) break;
 
             switch (chunk_fourcc) {
                 .avih => {
@@ -215,6 +217,7 @@ pub const AviReader = struct {
                     }
                 },
                 .list => {
+                    if (chunk_size < 4) return error.InvalidChunk;
                     const list_type = Avi.FourCC.fromBytes(data[offset..][0..4].*);
                     if (list_type == .strl) {
                         try self.parseStrl(data[offset + 4 .. offset + chunk_size]);
@@ -240,7 +243,7 @@ pub const AviReader = struct {
             const chunk_size = std.mem.readInt(u32, data[offset + 4 ..][0..4], .little);
             offset += 8;
 
-            if (offset + chunk_size > data.len) break;
+            if (chunk_size > data.len - offset) break;
 
             switch (chunk_fourcc) {
                 .strh => {

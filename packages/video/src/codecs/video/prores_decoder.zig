@@ -137,6 +137,7 @@ pub const ProResDecoder = struct {
             frame_header.height,
             self.output_format,
         );
+        errdefer output_frame.deinit();
 
         // Decode slices
         try self.decodeSlices(&reader, output_frame, &frame_header, &pic_header);
@@ -169,10 +170,11 @@ pub const ProResDecoder = struct {
         // Width and height
         header.width = try reader.readBitsU16BE(16);
         header.height = try reader.readBitsU16BE(16);
+        if (header.width == 0 or header.height == 0) return error.InvalidDimensions;
 
         // Chroma format
         const chroma_format_val = try reader.readBits(u8, 8);
-        header.chroma_format = @enumFromInt(chroma_format_val);
+        header.chroma_format = std.enums.fromInt(ProResChromaFormat, chroma_format_val) orelse return error.InvalidChromaFormat;
 
         // Reserved
         _ = try reader.readBits(u8, 8);
@@ -209,6 +211,7 @@ pub const ProResDecoder = struct {
 
         // Number of slices
         header.num_slices = try reader.readBitsU16BE(16);
+        if (header.num_slices == 0) return error.InvalidProResHeader;
 
         return header;
     }
@@ -251,10 +254,11 @@ pub const ProResDecoder = struct {
 
     fn decodeSlices(self: *Self, reader: *BitstreamReader, output_frame: *VideoFrame, frame_hdr: *const FrameHeader, pic_hdr: *const PictureHeader) !void {
         _ = pic_hdr;
+        if (frame_hdr.num_slices == 0) return error.InvalidProResHeader;
 
-        const mb_width = (frame_hdr.width + 15) / 16;
-        const mb_height = (frame_hdr.height + 15) / 16;
-        const slice_mb_height = (mb_height + frame_hdr.num_slices - 1) / frame_hdr.num_slices;
+        const mb_width: u32 = (@as(u32, frame_hdr.width) + 15) / 16;
+        const mb_height: u32 = (@as(u32, frame_hdr.height) + 15) / 16;
+        const slice_mb_height: u32 = (mb_height + frame_hdr.num_slices - 1) / frame_hdr.num_slices;
 
         for (0..frame_hdr.num_slices) |slice_idx| {
             const slice_y = @as(u32, @intCast(slice_idx)) * slice_mb_height;

@@ -153,9 +153,9 @@ pub const HEVCDecoder = struct {
     allocator: std.mem.Allocator,
 
     // Parameter sets
-    vps_list: [16]?VPS = [_]?VPS{null} ** 16,
-    sps_list: [16]?SPS = [_]?SPS{null} ** 16,
-    pps_list: [64]?PPS = [_]?PPS{null} ** 64,
+    vps_list: [16]?VPS = @splat(null),
+    sps_list: [16]?SPS = @splat(null),
+    pps_list: [64]?PPS = @splat(null),
     active_vps: ?*const VPS = null,
     active_sps: ?*const SPS = null,
     active_pps: ?*const PPS = null,
@@ -196,6 +196,10 @@ pub const HEVCDecoder = struct {
         defer nal_units.deinit();
 
         var output_frame: ?*VideoFrame = null;
+        errdefer if (output_frame) |f| {
+            f.deinit();
+            self.allocator.destroy(f);
+        };
 
         for (nal_units.items) |nal| {
             const nal_type: HEVCNALType = @enumFromInt(nal.type);
@@ -206,7 +210,12 @@ pub const HEVCDecoder = struct {
                 .PPS_NUT => try self.decodePPS(nal.data),
                 .IDR_W_RADL, .IDR_N_LP, .CRA_NUT, .TRAIL_R, .TRAIL_N => {
                     const is_idr = (nal_type == .IDR_W_RADL or nal_type == .IDR_N_LP);
-                    output_frame = try self.decodeSlice(nal.data, is_idr);
+                    const new_frame = try self.decodeSlice(nal.data, is_idr);
+                    if (output_frame) |prev| {
+                        prev.deinit();
+                        self.allocator.destroy(prev);
+                    }
+                    output_frame = new_frame;
                 },
                 .PREFIX_SEI_NUT, .SUFFIX_SEI_NUT => try self.decodeSEI(nal.data),
                 .AUD_NUT => {}, // Access unit delimiter - ignore
@@ -314,7 +323,9 @@ pub const HEVCDecoder = struct {
             _ = try reader.readBit(); // sub_layer_level_present_flag
         }
 
-        sps.sps_id = try reader.readUE();
+        const sps_id_val = try reader.readUE();
+        if (sps_id_val >= 16) return error.InvalidSPSId;
+        sps.sps_id = @intCast(sps_id_val);
 
         // Chroma format
         const chroma_format_idc = try reader.readUE();
@@ -325,6 +336,9 @@ pub const HEVCDecoder = struct {
         // Resolution
         sps.pic_width_in_luma_samples = try reader.readUE();
         sps.pic_height_in_luma_samples = try reader.readUE();
+        if (sps.pic_width_in_luma_samples == 0 or sps.pic_height_in_luma_samples == 0) {
+            return error.InvalidDimensions;
+        }
 
         // Conformance window
         const conformance_window_flag = try reader.readBit();
@@ -336,10 +350,15 @@ pub const HEVCDecoder = struct {
         }
 
         // Bit depth
-        sps.bit_depth_luma = try reader.readUE() + 8;
-        sps.bit_depth_chroma = try reader.readUE() + 8;
+        const bd_luma = try reader.readUE();
+        const bd_chroma = try reader.readUE();
+        if (bd_luma > 8 or bd_chroma > 8) return error.InvalidSPS;
+        sps.bit_depth_luma = @intCast(bd_luma + 8);
+        sps.bit_depth_chroma = @intCast(bd_chroma + 8);
 
-        sps.log2_max_pic_order_cnt_lsb = try reader.readUE() + 4;
+        const poc_lsb_minus4 = try reader.readUE();
+        if (poc_lsb_minus4 > 12) return error.InvalidSPS;
+        sps.log2_max_pic_order_cnt_lsb = @intCast(poc_lsb_minus4 + 4);
 
         // Sub-layer ordering info
         const sps_sub_layer_ordering_info_present_flag = try reader.readBit();
@@ -353,12 +372,21 @@ pub const HEVCDecoder = struct {
         }
 
         // CTU sizes
-        sps.log2_min_luma_coding_block_size = try reader.readUE() + 3;
-        sps.log2_diff_max_min_luma_coding_block_size = try reader.readUE();
-        sps.log2_min_luma_transform_block_size = try reader.readUE() + 2;
-        sps.log2_diff_max_min_luma_transform_block_size = try reader.readUE();
-        sps.max_transform_hierarchy_depth_inter = try reader.readUE();
-        sps.max_transform_hierarchy_depth_intra = try reader.readUE();
+        const min_cb = try reader.readUE();
+        const diff_cb = try reader.readUE();
+        const min_tb = try reader.readUE();
+        const diff_tb = try reader.readUE();
+        const max_depth_inter = try reader.readUE();
+        const max_depth_intra = try reader.readUE();
+        if (min_cb > 252 or diff_cb > 255 or min_tb > 253 or diff_tb > 255 or max_depth_inter > 255 or max_depth_intra > 255) {
+            return error.InvalidSPS;
+        }
+        sps.log2_min_luma_coding_block_size = @intCast(min_cb + 3);
+        sps.log2_diff_max_min_luma_coding_block_size = @intCast(diff_cb);
+        sps.log2_min_luma_transform_block_size = @intCast(min_tb + 2);
+        sps.log2_diff_max_min_luma_transform_block_size = @intCast(diff_tb);
+        sps.max_transform_hierarchy_depth_inter = @intCast(max_depth_inter);
+        sps.max_transform_hierarchy_depth_intra = @intCast(max_depth_intra);
 
         // Scaling list
         const scaling_list_enabled_flag = try reader.readBit();
@@ -393,8 +421,13 @@ pub const HEVCDecoder = struct {
 
         var pps: PPS = undefined;
 
-        pps.pps_id = try reader.readUE();
-        pps.sps_id = try reader.readUE();
+        const pps_id_val = try reader.readUE();
+        if (pps_id_val >= 64) return error.InvalidPPSId;
+        pps.pps_id = @intCast(pps_id_val);
+
+        const pps_sps_id_val = try reader.readUE();
+        if (pps_sps_id_val >= 16) return error.InvalidSPSId;
+        pps.sps_id = @intCast(pps_sps_id_val);
         pps.dependent_slice_segments_enabled_flag = try reader.readBit() == 1;
         pps.output_flag_present_flag = try reader.readBit() == 1;
         pps.num_extra_slice_header_bits = try reader.readBits(u8, 3);
@@ -406,7 +439,8 @@ pub const HEVCDecoder = struct {
         _ = try reader.readUE(); // num_ref_idx_l1_default_active
 
         // QP
-        pps.init_qp = @as(i8, @intCast(try reader.readSE())) + 26;
+        const init_qp_i32 = (try reader.readSE()) + 26;
+        pps.init_qp = std.math.cast(i8, init_qp_i32) orelse return error.InvalidPPS;
         pps.constrained_intra_pred_flag = try reader.readBit() == 1;
         pps.transform_skip_enabled_flag = try reader.readBit() == 1;
 
@@ -430,8 +464,11 @@ pub const HEVCDecoder = struct {
         _ = try reader.readBit(); // entropy_coding_sync_enabled_flag
 
         if (pps.tiles_enabled_flag) {
-            pps.num_tile_columns = try reader.readUE() + 1;
-            pps.num_tile_rows = try reader.readUE() + 1;
+            const tile_cols_minus1 = try reader.readUE();
+            const tile_rows_minus1 = try reader.readUE();
+            if (tile_cols_minus1 >= 255 or tile_rows_minus1 >= 255) return error.InvalidPPS;
+            pps.num_tile_columns = @intCast(tile_cols_minus1 + 1);
+            pps.num_tile_rows = @intCast(tile_rows_minus1 + 1);
             pps.uniform_spacing_flag = try reader.readBit() == 1;
 
             if (!pps.uniform_spacing_flag) {
@@ -481,17 +518,20 @@ pub const HEVCDecoder = struct {
 
         // Create output frame
         const output_frame = try self.allocator.create(VideoFrame);
+        errdefer self.allocator.destroy(output_frame);
+
         output_frame.* = try VideoFrame.init(
             self.allocator,
             self.output_width,
             self.output_height,
             self.output_format,
         );
+        errdefer output_frame.deinit();
 
         // Decode slice data
         try self.decodeSliceData(&reader, header, output_frame);
 
-        // Update DPB
+        // Update DPB with an independent clone so caller and DPB do not share ownership
         try self.updateDPB(output_frame, @intCast(header.slice_pic_order_cnt_lsb), is_idr);
 
         return output_frame;
@@ -506,7 +546,9 @@ pub const HEVCDecoder = struct {
         // no_output_of_prior_pics_flag (for IRAP)
         _ = try reader.readBit();
 
-        header.pps_id = try reader.readUE();
+        const pps_id_val = try reader.readUE();
+        if (pps_id_val >= 64) return error.InvalidPPSId;
+        header.pps_id = @intCast(pps_id_val);
 
         if (!header.first_slice_segment_in_pic_flag) {
             // dependent_slice_segment_flag
@@ -519,11 +561,13 @@ pub const HEVCDecoder = struct {
 
         // Slice type
         const slice_type_val = try reader.readUE();
-        header.slice_type = @enumFromInt(slice_type_val);
+        const slice_type_u8 = std.math.cast(u8, slice_type_val) orelse return error.InvalidSliceType;
+        header.slice_type = std.enums.fromInt(SliceType, slice_type_u8) orelse return error.InvalidSliceType;
 
         // POC
         if (self.active_sps) |sps| {
-            header.slice_pic_order_cnt_lsb = try reader.readBits(u32, sps.log2_max_pic_order_cnt_lsb);
+            if (sps.log2_max_pic_order_cnt_lsb > 31) return error.InvalidSPS;
+            header.slice_pic_order_cnt_lsb = try reader.readBits(u32, @intCast(sps.log2_max_pic_order_cnt_lsb));
         } else {
             return error.NoActiveSPS;
         }
@@ -560,8 +604,13 @@ pub const HEVCDecoder = struct {
 
     fn updateDPB(self: *Self, new_frame: *VideoFrame, poc: i32, is_reference: bool) !void {
         if (is_reference) {
+            const dpb_frame = try self.allocator.create(VideoFrame);
+            errdefer self.allocator.destroy(dpb_frame);
+            dpb_frame.* = try new_frame.clone(self.allocator);
+            errdefer dpb_frame.deinit();
+
             try self.dpb.append(.{
-                .frame = new_frame,
+                .frame = dpb_frame,
                 .poc = poc,
                 .is_reference = true,
                 .is_long_term = false,
@@ -615,7 +664,7 @@ const BitstreamReader = struct {
         return value;
     }
 
-    fn readUE(self: *BitstreamReader) !u8 {
+    fn readUE(self: *BitstreamReader) !u32 {
         var leading_zeros: u32 = 0;
         while (try self.readBit() == 0) {
             leading_zeros += 1;
@@ -631,15 +680,17 @@ const BitstreamReader = struct {
             value = (value << 1) | bit;
         }
 
-        return @intCast(value - 1);
+        return value - 1;
     }
 
     fn readSE(self: *BitstreamReader) !i32 {
         const ue = try self.readUE();
-        const value: i32 = @intCast(ue);
-        return if (value & 1 == 1)
-            (value + 1) >> 1
-        else
-            -(value >> 1);
+        const half: u32 = (ue + 1) >> 1;
+        if (ue & 1 == 1) {
+            return std.math.cast(i32, half) orelse return error.InvalidExpGolomb;
+        } else {
+            const half_i64: i64 = @intCast(ue >> 1);
+            return std.math.cast(i32, -half_i64) orelse return error.InvalidExpGolomb;
+        }
     }
 };

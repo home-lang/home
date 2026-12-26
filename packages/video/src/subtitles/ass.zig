@@ -54,9 +54,14 @@ pub const Style = struct {
     }
 
     pub fn default(allocator: std.mem.Allocator) !Style {
+        const name = try allocator.dupe(u8, "Default");
+        errdefer allocator.free(name);
+        const fontname = try allocator.dupe(u8, "Arial");
+        errdefer allocator.free(fontname);
+
         return Style{
-            .name = try allocator.dupe(u8, "Default"),
-            .fontname = try allocator.dupe(u8, "Arial"),
+            .name = name,
+            .fontname = fontname,
             .fontsize = 20,
             .primary_color = 0x00FFFFFF,
             .secondary_color = 0x000000FF,
@@ -109,7 +114,7 @@ pub const Dialogue = struct {
 
     /// Get duration in milliseconds
     pub fn getDuration(self: *const Dialogue) u64 {
-        return self.end_time - self.start_time;
+        return if (self.end_time >= self.start_time) self.end_time - self.start_time else 0;
     }
 
     /// Check if dialogue is active at given time
@@ -290,8 +295,9 @@ pub const AssParser = struct {
             const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
 
             if (std.mem.eql(u8, key, "Title")) {
+                const new_title = try self.allocator.dupe(u8, value);
                 if (self.script_info.title) |t| self.allocator.free(t);
-                self.script_info.title = try self.allocator.dupe(u8, value);
+                self.script_info.title = new_title;
             } else if (std.mem.eql(u8, key, "PlayResX")) {
                 self.script_info.play_res_x = std.fmt.parseInt(u32, value, 10) catch 384;
             } else if (std.mem.eql(u8, key, "PlayResY")) {
@@ -317,11 +323,13 @@ pub const AssParser = struct {
             const value = std.mem.trim(u8, field, " \t");
 
             if (std.mem.eql(u8, field_name, "Name")) {
+                const new_name = try self.allocator.dupe(u8, value);
                 self.allocator.free(style.name);
-                style.name = try self.allocator.dupe(u8, value);
+                style.name = new_name;
             } else if (std.mem.eql(u8, field_name, "Fontname")) {
+                const new_font = try self.allocator.dupe(u8, value);
                 self.allocator.free(style.fontname);
-                style.fontname = try self.allocator.dupe(u8, value);
+                style.fontname = new_font;
             } else if (std.mem.eql(u8, field_name, "Fontsize")) {
                 style.fontsize = std.fmt.parseFloat(f32, value) catch 20;
             } else if (std.mem.eql(u8, field_name, "PrimaryColour")) {
@@ -344,17 +352,26 @@ pub const AssParser = struct {
     fn parseDialogueLine(self: *Self, line: []const u8, format: []const []const u8) !void {
         const trimmed = std.mem.trim(u8, line, " \t");
 
+        const init_style = try self.allocator.dupe(u8, "Default");
+        errdefer self.allocator.free(init_style);
+        const init_name = try self.allocator.dupe(u8, "");
+        errdefer self.allocator.free(init_name);
+        const init_effect = try self.allocator.dupe(u8, "");
+        errdefer self.allocator.free(init_effect);
+        const init_text = try self.allocator.dupe(u8, "");
+        errdefer self.allocator.free(init_text);
+
         var dialogue = Dialogue{
             .layer = 0,
             .start_time = 0,
             .end_time = 0,
-            .style = try self.allocator.dupe(u8, "Default"),
-            .name = try self.allocator.dupe(u8, ""),
+            .style = init_style,
+            .name = init_name,
             .margin_l = 0,
             .margin_r = 0,
             .margin_v = 0,
-            .effect = try self.allocator.dupe(u8, ""),
-            .text = try self.allocator.dupe(u8, ""),
+            .effect = init_effect,
+            .text = init_text,
             .allocator = self.allocator,
         };
         errdefer dialogue.deinit();
@@ -368,8 +385,9 @@ pub const AssParser = struct {
 
             // Text is always the last field and can contain commas
             if (std.mem.eql(u8, field_name, "Text")) {
+                const new_text = try self.allocator.dupe(u8, trimmed[pos..]);
                 self.allocator.free(dialogue.text);
-                dialogue.text = try self.allocator.dupe(u8, trimmed[pos..]);
+                dialogue.text = new_text;
                 break;
             }
 
@@ -384,14 +402,17 @@ pub const AssParser = struct {
             } else if (std.mem.eql(u8, field_name, "End")) {
                 dialogue.end_time = parseTimestamp(value);
             } else if (std.mem.eql(u8, field_name, "Style")) {
+                const new_style = try self.allocator.dupe(u8, value);
                 self.allocator.free(dialogue.style);
-                dialogue.style = try self.allocator.dupe(u8, value);
+                dialogue.style = new_style;
             } else if (std.mem.eql(u8, field_name, "Name")) {
+                const new_name = try self.allocator.dupe(u8, value);
                 self.allocator.free(dialogue.name);
-                dialogue.name = try self.allocator.dupe(u8, value);
+                dialogue.name = new_name;
             } else if (std.mem.eql(u8, field_name, "Effect")) {
+                const new_effect = try self.allocator.dupe(u8, value);
                 self.allocator.free(dialogue.effect);
-                dialogue.effect = try self.allocator.dupe(u8, value);
+                dialogue.effect = new_effect;
             }
 
             pos = if (end_pos < trimmed.len) end_pos + 1 else trimmed.len;

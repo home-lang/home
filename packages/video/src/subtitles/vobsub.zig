@@ -72,7 +72,7 @@ pub const VobSub = struct {
 pub const VobSubIdx = struct {
     allocator: std.mem.Allocator,
     size: struct { width: u16, height: u16 } = .{ .width = 720, .height = 480 },
-    palette: [16]u32 = undefined, // RGB palette
+    palette: [16]u32 = @splat(0), // RGB palette
     language: []const u8 = "en",
     timestamps: std.ArrayList(u64),
 
@@ -176,13 +176,14 @@ pub const VobSubParser = struct {
 
         // Skip PES header stuffing
         const header_data_length = data[8];
-        var offset: usize = 9 + header_data_length;
+        var offset: usize = 9 + @as(usize, header_data_length);
+        if (offset > data.len) return error.InsufficientData;
 
         // Parse PTS if present
         var pts: u64 = 0;
         if (data[7] & 0x80 != 0) {
-            if (offset + 5 > data.len) return error.InsufficientData;
-            pts = parsePts(data[offset - header_data_length .. offset]);
+            if (header_data_length < 5) return error.InsufficientData;
+            pts = parsePts(data[9..offset]);
         }
 
         // Subtitle stream ID (should be 0x20-0x3F for subtitles)
@@ -317,6 +318,9 @@ pub const VobSubParser = struct {
 
     /// Decode RLE subtitle data to indexed pixels
     pub fn decodeRle(self: *VobSubParser, data: []const u8, width: u16, height: u16) ![]u8 {
+        if (width == 0 or height == 0) {
+            return try self.allocator.alloc(u8, 0);
+        }
         const pixel_count = @as(usize, width) * height;
         const pixels = try self.allocator.alloc(u8, pixel_count);
         @memset(pixels, 0);
@@ -361,12 +365,12 @@ pub const VobSubParser = struct {
 
                 if (next_byte == 0) {
                     // End of line - advance to next line
-                    const line_width = width;
+                    const line_width: usize = width;
                     const current_line = pixel_idx / line_width;
                     pixel_idx = (current_line + 1) * line_width;
                 } else {
-                    const count = next_byte;
-                    pixel_idx += count; // Transparent pixels
+                    const count: usize = next_byte;
+                    pixel_idx = @min(pixel_idx +| count, pixel_count); // Transparent pixels
                 }
             }
         }
@@ -420,6 +424,9 @@ pub const VobSubDecoder = struct {
                 .set_palette => |pal| image.palette = pal,
                 .set_alpha => |alpha| image.alpha = alpha,
                 .set_display_area => |area| {
+                    if (area.x_end < area.x_start or area.y_end < area.y_start) {
+                        return error.InvalidDisplayArea;
+                    }
                     image.x = area.x_start;
                     image.y = area.y_start;
                     image.width = area.x_end - area.x_start + 1;
@@ -431,6 +438,7 @@ pub const VobSubDecoder = struct {
 
         // Decode pixel data
         if (image.width > 0 and image.height > 0) {
+            if (packet.control_offset > packet.data.len) return error.InsufficientData;
             image.pixels = try self.parser.decodeRle(packet.data[0..packet.control_offset], image.width, image.height);
         }
 

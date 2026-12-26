@@ -79,7 +79,7 @@ pub const AV1Decoder = struct {
     sequence_header: ?SequenceHeader = null,
 
     // Reference frames (8 slots in AV1)
-    ref_frames: [8]?DPBEntry = [_]?DPBEntry{null} ** 8,
+    ref_frames: [8]?DPBEntry = @splat(null),
 
     // Current frame state
     current_frame_header: ?FrameHeader = null,
@@ -111,6 +111,10 @@ pub const AV1Decoder = struct {
         defer obu_list.deinit();
 
         var output_frame: ?*VideoFrame = null;
+        errdefer if (output_frame) |f| {
+            f.deinit();
+            self.allocator.destroy(f);
+        };
 
         for (obu_list.items) |obu| {
             switch (obu.obu_type) {
@@ -121,12 +125,22 @@ pub const AV1Decoder = struct {
                 },
                 .tile_group => {
                     if (self.current_frame_header) |header| {
-                        output_frame = try self.decodeTileGroup(obu.payload, &header);
+                        const new_frame = try self.decodeTileGroup(obu.payload, &header);
+                        if (output_frame) |prev| {
+                            prev.deinit();
+                            self.allocator.destroy(prev);
+                        }
+                        output_frame = new_frame;
                     }
                 },
                 .frame => {
                     // Combined frame header + tile group
-                    output_frame = try self.decodeFrame(obu.payload);
+                    const new_frame = try self.decodeFrame(obu.payload);
+                    if (output_frame) |prev| {
+                        prev.deinit();
+                        self.allocator.destroy(prev);
+                    }
+                    output_frame = new_frame;
                 },
                 .metadata => try self.decodeMetadata(obu.payload),
                 .padding => {}, // Skip padding
@@ -177,7 +191,7 @@ pub const AV1Decoder = struct {
                 obu_size = data.len - pos;
             }
 
-            if (pos + obu_size > data.len) break;
+            if (obu_size > data.len - pos) break;
 
             const payload = data[pos .. pos + obu_size];
             try obu_list.append(.{
@@ -417,8 +431,6 @@ pub const AV1Decoder = struct {
     }
 
     fn decodeTileInfo(self: *Self, reader: *BitstreamReader, header: *FrameHeader) !void {
-        _ = self;
-
         // Uniform tile spacing
         const uniform_tile_spacing_flag = try reader.readBit();
 
@@ -443,10 +455,11 @@ pub const AV1Decoder = struct {
             header.tile_rows = 1;
         }
 
-        // Context update tile id
-        if (header.tile_cols * header.tile_rows > 1) {
-            const tile_bits = self.bitWidth(@as(u32, header.tile_cols) * @as(u32, header.tile_rows) - 1);
-            _ = try reader.readBits(u8, tile_bits);
+        // Context update tile id (widen to u32 before multiplying u8 * u8)
+        const total_tiles: u32 = @as(u32, header.tile_cols) * @as(u32, header.tile_rows);
+        if (total_tiles > 1) {
+            const tile_bits = self.bitWidth(total_tiles - 1);
+            _ = try reader.readBits(u16, tile_bits);
         }
 
         // Tile size bytes
@@ -466,6 +479,7 @@ pub const AV1Decoder = struct {
             header.frame_height,
             self.output_format,
         );
+        errdefer output_frame.deinit();
 
         // Simplified tile decoding - clear to gray
         const luma_size = output_frame.width * output_frame.height;
@@ -507,15 +521,15 @@ pub const AV1Decoder = struct {
         var i: u3 = 0;
         while (i < 8) : (i += 1) {
             if ((header.refresh_frame_flags & (@as(u8, 1) << i)) != 0) {
-                // Free old reference
+                // Clone new frame as reference before freeing old slot
+                const ref_frame = try self.allocator.create(VideoFrame);
+                errdefer self.allocator.destroy(ref_frame);
+                ref_frame.* = try new_frame.clone(self.allocator);
+
                 if (self.ref_frames[i]) |old_entry| {
                     old_entry.frame.deinit();
                     self.allocator.destroy(old_entry.frame);
                 }
-
-                // Clone new frame as reference
-                const ref_frame = try self.allocator.create(VideoFrame);
-                ref_frame.* = try new_frame.clone(self.allocator);
 
                 self.ref_frames[i] = .{
                     .frame = ref_frame,

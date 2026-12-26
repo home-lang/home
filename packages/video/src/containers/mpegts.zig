@@ -342,11 +342,13 @@ pub const TsReader = struct {
 
         // Skip adaptation field
         if (header.hasAdaptationField()) {
-            offset += 1 + packet[offset];
+            if (offset >= TS_PACKET_SIZE) return;
+            offset += 1 + @as(usize, packet[offset]);
         }
 
         // Skip pointer field
-        offset += 1 + packet[offset];
+        if (offset >= TS_PACKET_SIZE) return;
+        offset += 1 + @as(usize, packet[offset]);
 
         if (offset + 8 > TS_PACKET_SIZE) return;
 
@@ -355,32 +357,35 @@ pub const TsReader = struct {
         if (table_id != 0x00) return;
 
         const section_length = ((@as(u16, packet[offset + 1] & 0x0F) << 8) | packet[offset + 2]);
+        if (section_length < 9) return;
         const transport_stream_id = (@as(u16, packet[offset + 3]) << 8) | packet[offset + 4];
         const version_info = packet[offset + 5];
 
-        if (self.pat) |*pat| pat.deinit(self.allocator);
-
-        self.pat = Pat{
+        var new_pat = Pat{
             .transport_stream_id = transport_stream_id,
             .version = @truncate((version_info >> 1) & 0x1F),
             .current_next = (version_info & 0x01) != 0,
         };
+        errdefer new_pat.deinit(self.allocator);
 
         // Parse program entries (4 bytes each, skip first 5 header bytes and last 4 CRC bytes)
         offset += 8;
-        const programs_end = offset + section_length - 5 - 4;
+        const programs_end = @min(offset + @as(usize, section_length - 9), TS_PACKET_SIZE);
 
-        while (offset + 4 <= programs_end and offset + 4 <= TS_PACKET_SIZE) {
+        while (offset + 4 <= programs_end) {
             const program_number = (@as(u16, packet[offset]) << 8) | packet[offset + 1];
             const pid = (@as(u16, packet[offset + 2] & 0x1F) << 8) | packet[offset + 3];
 
-            try self.pat.?.programs.append(self.allocator, .{
+            try new_pat.programs.append(self.allocator, .{
                 .program_number = program_number,
                 .pid = pid,
             });
 
             offset += 4;
         }
+
+        if (self.pat) |*old_pat| old_pat.deinit(self.allocator);
+        self.pat = new_pat;
     }
 
     fn parsePmt(self: *TsReader, packet: *const [TS_PACKET_SIZE]u8, program_number: u16) !void {
@@ -390,10 +395,12 @@ pub const TsReader = struct {
         var offset: usize = 4;
 
         if (header.hasAdaptationField()) {
-            offset += 1 + packet[offset];
+            if (offset >= TS_PACKET_SIZE) return;
+            offset += 1 + @as(usize, packet[offset]);
         }
 
-        offset += 1 + packet[offset];
+        if (offset >= TS_PACKET_SIZE) return;
+        offset += 1 + @as(usize, packet[offset]);
 
         if (offset + 12 > TS_PACKET_SIZE) return;
 
@@ -401,7 +408,11 @@ pub const TsReader = struct {
         if (table_id != 0x02) return;
 
         const section_length = (@as(u16, packet[offset + 1] & 0x0F) << 8) | packet[offset + 2];
-        _ = section_length;
+        if (section_length < 13) return;
+        const section_end = @min(offset + 3 + @as(usize, section_length), TS_PACKET_SIZE);
+        if (section_end < 4) return;
+        const streams_end = section_end - 4;
+
         const version_info = packet[offset + 5];
         const pcr_pid = (@as(u16, packet[offset + 8] & 0x1F) << 8) | packet[offset + 9];
         const program_info_length = (@as(u16, packet[offset + 10] & 0x0F) << 8) | packet[offset + 11];
@@ -412,24 +423,28 @@ pub const TsReader = struct {
             .current_next = (version_info & 0x01) != 0,
             .pcr_pid = pcr_pid,
         };
+        errdefer pmt.deinit(self.allocator);
 
-        offset += 12 + program_info_length;
+        offset += 12 + @as(usize, program_info_length);
 
         // Parse elementary streams
-        while (offset + 5 <= TS_PACKET_SIZE - 4) {
+        while (offset + 5 <= streams_end) {
             const stream_type_raw = packet[offset];
             const es_pid = (@as(u16, packet[offset + 1] & 0x1F) << 8) | packet[offset + 2];
             const es_info_length = (@as(u16, packet[offset + 3] & 0x0F) << 8) | packet[offset + 4];
 
             try pmt.streams.append(self.allocator, .{
-                .stream_type = @enumFromInt(stream_type_raw),
+                .stream_type = std.enums.fromInt(StreamType, stream_type_raw) orelse .unknown,
                 .pid = es_pid,
             });
 
-            offset += 5 + es_info_length;
+            offset += 5 + @as(usize, es_info_length);
         }
 
-        try self.pmts.put(header.pid, pmt);
+        if (try self.pmts.fetchPut(header.pid, pmt)) |old| {
+            var old_pmt = old.value;
+            old_pmt.deinit(self.allocator);
+        }
     }
 
     /// Get duration estimate (from PCR values)
@@ -455,7 +470,7 @@ pub const TsReader = struct {
 
         self.offset = saved;
 
-        if (first_pcr != null and last_pcr != null) {
+        if (first_pcr != null and last_pcr != null and last_pcr.? >= first_pcr.?) {
             const pcr_diff = last_pcr.? - first_pcr.?;
             return pcr_diff / 27000; // PCR is 27MHz, convert to ms
         }

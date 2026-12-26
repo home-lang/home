@@ -126,6 +126,10 @@ pub const SegmentTemplate = struct {
                 const var_start = i + 1;
                 i += 1;
                 while (i < template.len and template[i] != '$') i += 1;
+                if (i >= template.len) {
+                    try result.appendSlice(allocator, template[var_start - 1 ..]);
+                    break;
+                }
                 const var_name = template[var_start..i];
                 i += 1; // Skip closing $
 
@@ -143,7 +147,8 @@ pub const SegmentTemplate = struct {
                     try result.appendSlice(allocator, bw_str);
                 } else if (std.mem.startsWith(u8, var_name, "Time")) {
                     // Calculate time based on segment number
-                    const time = (segment_number - self.start_number) * (self.duration orelse 0);
+                    const delta = if (segment_number >= self.start_number) segment_number - self.start_number else 0;
+                    const time = std.math.mul(u64, delta, self.duration orelse 0) catch return VideoError.InvalidHeader;
                     const time_str = try std.fmt.allocPrint(allocator, "{d}", .{time});
                     defer allocator.free(time_str);
                     try result.appendSlice(allocator, time_str);
@@ -319,8 +324,13 @@ pub const Manifest = struct {
 
         // Parse SegmentTemplate at AdaptationSet level
         if (std.mem.indexOf(u8, content, "<SegmentTemplate")) |st_start| {
-            const st_end = findClosingTagOrSelfClose(content, st_start, "SegmentTemplate") orelse st_start;
-            adaptation_set.segment_template = try self.parseSegmentTemplate(content[st_start..st_end]);
+            if (findClosingTagOrSelfClose(content, st_start, "SegmentTemplate")) |st_end| {
+                if (st_end >= st_start + 16) {
+                    const st = try self.parseSegmentTemplate(content[st_start..st_end]);
+                    if (adaptation_set.segment_template) |*old_st| old_st.deinit();
+                    adaptation_set.segment_template = st;
+                }
+            }
         }
 
         // Parse Representations
@@ -391,6 +401,7 @@ pub const Manifest = struct {
 
     fn parseSegmentTemplate(self: *Self, content: []const u8) !SegmentTemplate {
         const tag_end = std.mem.indexOfScalar(u8, content, '>') orelse content.len;
+        if (tag_end < 16) return VideoError.InvalidHeader;
         const attrs = content[16..tag_end];
 
         var st = SegmentTemplate{
@@ -402,6 +413,7 @@ pub const Manifest = struct {
             .timeline = .empty,
             .allocator = self.allocator,
         };
+        errdefer st.deinit();
 
         if (getAttributeValue(attrs, "media")) |m| {
             st.media = try self.allocator.dupe(u8, m);
@@ -553,20 +565,22 @@ fn parseDuration(iso_duration: []const u8) ?u64 {
     var pos: usize = 2;
     var total_ms: u64 = 0;
     var num_start: usize = 2;
+    const max_u64_f: f64 = @floatFromInt(std.math.maxInt(u64));
 
     while (pos < iso_duration.len) {
         const c = iso_duration[pos];
-        if (c == 'H') {
-            const hours = std.fmt.parseFloat(f64, iso_duration[num_start..pos]) catch 0;
-            total_ms += @intFromFloat(hours * 3600000);
-            num_start = pos + 1;
-        } else if (c == 'M') {
-            const mins = std.fmt.parseFloat(f64, iso_duration[num_start..pos]) catch 0;
-            total_ms += @intFromFloat(mins * 60000);
-            num_start = pos + 1;
-        } else if (c == 'S') {
-            const secs = std.fmt.parseFloat(f64, iso_duration[num_start..pos]) catch 0;
-            total_ms += @intFromFloat(secs * 1000);
+        if (c == 'H' or c == 'M' or c == 'S') {
+            const mult: f64 = switch (c) {
+                'H' => 3600000.0,
+                'M' => 60000.0,
+                'S' => 1000.0,
+                else => unreachable,
+            };
+            const val = std.fmt.parseFloat(f64, iso_duration[num_start..pos]) catch 0;
+            const scaled = val * mult;
+            if (!std.math.isFinite(scaled) or scaled < 0.0) return null;
+            const add_ms: u64 = if (scaled >= max_u64_f) std.math.maxInt(u64) else @intFromFloat(scaled);
+            total_ms +|= add_ms;
             num_start = pos + 1;
         }
         pos += 1;

@@ -32,7 +32,7 @@ pub const VP9Decoder = struct {
     allocator: std.mem.Allocator,
 
     // Reference frames (8 slots in VP9)
-    ref_frames: [8]?*VideoFrame = [_]?*VideoFrame{null} ** 8,
+    ref_frames: [8]?*VideoFrame = @splat(null),
 
     // Output dimensions
     output_width: u32 = 0,
@@ -119,9 +119,13 @@ pub const VP9Decoder = struct {
         // Decode frames
         var frame_pos: usize = 0;
         var last_frame: ?*VideoFrame = null;
+        errdefer if (last_frame) |f| {
+            f.deinit();
+            self.allocator.destroy(f);
+        };
 
         for (frame_sizes.items) |size| {
-            if (frame_pos + size > data.len) return error.InvalidSuperframe;
+            if (size > data.len - frame_pos) return error.InvalidSuperframe;
 
             const frame_data = data[frame_pos .. frame_pos + size];
             const decoded = try self.decodeFrame(frame_data);
@@ -160,6 +164,7 @@ pub const VP9Decoder = struct {
             self.output_height,
             self.output_format,
         );
+        errdefer output_frame.deinit();
 
         // Decode tiles
         try self.decodeTiles(&reader, output_frame);
@@ -200,7 +205,6 @@ pub const VP9Decoder = struct {
         const error_resilient_mode = try reader.readBit();
 
         _ = show_frame;
-        _ = error_resilient_mode;
 
         if (frame_type == .key_frame) {
             try self.decodeKeyframeHeader(reader);
@@ -308,8 +312,6 @@ pub const VP9Decoder = struct {
     }
 
     fn decodeCompressedHeader(self: *Self, reader: *BitstreamReader) !void {
-        _ = reader;
-
         // Tile info
         self.decodeTileInfo(reader) catch {};
 
@@ -382,26 +384,45 @@ pub const VP9Decoder = struct {
     fn decodeTiles(self: *Self, reader: *BitstreamReader, output_frame: *VideoFrame) !void {
         _ = reader;
 
-        // Simplified tile decoding
-        const luma_size = output_frame.width * output_frame.height;
-        @memset(output_frame.data[0][0..luma_size], 128);
+        // Fill tiles row-by-row honoring plane linesize with usize arithmetic
+        const width: usize = output_frame.width;
+        const height: usize = output_frame.height;
+        const y_stride: usize = output_frame.linesize[0];
+        for (0..height) |y| {
+            const row_start = y * y_stride;
+            if (row_start + width <= output_frame.data[0].len) {
+                @memset(output_frame.data[0][row_start .. row_start + width], 128);
+            }
+        }
 
         if (self.output_format == .yuv420p) {
-            const chroma_size = (output_frame.width / 2) * (output_frame.height / 2);
-            @memset(output_frame.data[1][0..chroma_size], 128);
-            @memset(output_frame.data[2][0..chroma_size], 128);
+            const chroma_w: usize = width / 2;
+            const chroma_h: usize = height / 2;
+            const u_stride: usize = output_frame.linesize[1];
+            const v_stride: usize = output_frame.linesize[2];
+            for (0..chroma_h) |y| {
+                const u_start = y * u_stride;
+                if (u_start + chroma_w <= output_frame.data[1].len) {
+                    @memset(output_frame.data[1][u_start .. u_start + chroma_w], 128);
+                }
+                const v_start = y * v_stride;
+                if (v_start + chroma_w <= output_frame.data[2].len) {
+                    @memset(output_frame.data[2][v_start .. v_start + chroma_w], 128);
+                }
+            }
         }
     }
 
     fn updateReferenceFrames(self: *Self, new_frame: *const VideoFrame) !void {
-        // Update LAST_FRAME (slot 0)
+        // Clone new frame before freeing LAST_FRAME (slot 0) so OOM leaves slot valid
+        const ref_frame = try self.allocator.create(VideoFrame);
+        errdefer self.allocator.destroy(ref_frame);
+        ref_frame.* = try new_frame.clone(self.allocator);
+
         if (self.ref_frames[0]) |old_frame| {
             old_frame.deinit();
             self.allocator.destroy(old_frame);
         }
-
-        const ref_frame = try self.allocator.create(VideoFrame);
-        ref_frame.* = try new_frame.clone(self.allocator);
         self.ref_frames[0] = ref_frame;
     }
 };

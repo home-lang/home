@@ -373,15 +373,25 @@ pub const FlvMetadata = struct {
     }
 
     pub fn getWidth(self: *const FlvMetadata) u32 {
+        if (!std.math.isFinite(self.width) or self.width <= 0) return 0;
+        const max_u32: f64 = @floatFromInt(std.math.maxInt(u32));
+        if (self.width >= max_u32) return std.math.maxInt(u32);
         return @intFromFloat(self.width);
     }
 
     pub fn getHeight(self: *const FlvMetadata) u32 {
+        if (!std.math.isFinite(self.height) or self.height <= 0) return 0;
+        const max_u32: f64 = @floatFromInt(std.math.maxInt(u32));
+        if (self.height >= max_u32) return std.math.maxInt(u32);
         return @intFromFloat(self.height);
     }
 
     pub fn getDurationMs(self: *const FlvMetadata) u64 {
-        return @intFromFloat(self.duration * 1000);
+        const ms = self.duration * 1000.0;
+        if (!std.math.isFinite(ms) or ms <= 0) return 0;
+        const max_u64: f64 = @floatFromInt(std.math.maxInt(u64));
+        if (ms >= max_u64) return std.math.maxInt(u64);
+        return @intFromFloat(ms);
     }
 };
 

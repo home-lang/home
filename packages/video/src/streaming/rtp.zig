@@ -207,6 +207,7 @@ pub const RtspRequest = struct {
         const method = RtspMethod.parse(method_str) orelse return error.InvalidMethod;
 
         var request = RtspRequest.init(allocator, method, url);
+        errdefer request.deinit();
 
         // Parse headers
         while (lines.next()) |line| {
@@ -291,10 +292,10 @@ pub const RtspResponse = struct {
         const status_code = try std.fmt.parseInt(u16, status_str, 10);
 
         // Remaining is reason phrase
-        const reason_start = std.mem.indexOf(u8, status_line, status_str).? + status_str.len + 1;
-        const reason_phrase = std.mem.trim(u8, status_line[reason_start..], "\r\n ");
+        const reason_phrase = std.mem.trim(u8, parts.rest(), "\r\n ");
 
         var response = RtspResponse.init(allocator, status_code, reason_phrase);
+        errdefer response.deinit();
 
         // Parse headers
         while (lines.next()) |line| {
