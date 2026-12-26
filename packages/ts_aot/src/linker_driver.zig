@@ -1427,3 +1427,111 @@ test "AOT Wave 12C native parity: ECMA toFixed/toExp/toPrec, UTF-16 strings, con
     try testing.expectEqualStrings(expected_stdout, aot_run.stdout);
     try testing.expectEqualStrings("stderr-ok 42\n", aot_run.stderr);
 }
+
+test "AOT end-to-end compiles and runs BigInt, String.raw, materialized Object.entries, crypto.getRandomValues, process.argv/env/hrtime, and codegen opts" {
+    const testing = std.testing;
+    if (builtin.cpu.arch != .aarch64 or builtin.os.tag != .macos) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    var threaded = Io.Threaded.init(alloc, .{ .environ = std.testing.environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    Io.Dir.cwd().access(io, "zig-out/lib/libhome-aot-rt.a", .{}) catch return error.SkipZigTest;
+
+    const dir = "/tmp/home_aot_bigint_raw_entries_e2e";
+    {
+        const rm = std.process.run(alloc, io, .{ .argv = &.{ "rm", "-rf", dir } }) catch null;
+        if (rm) |r| {
+            alloc.free(r.stdout);
+            alloc.free(r.stderr);
+        }
+    }
+    defer {
+        const rm = std.process.run(alloc, io, .{ .argv = &.{ "rm", "-rf", dir } }) catch null;
+        if (rm) |r| {
+            alloc.free(r.stdout);
+            alloc.free(r.stderr);
+        }
+    }
+    try Io.Dir.cwd().createDirPath(io, dir);
+
+    const src =
+        \\function testBigIntRawEntries(x: number, y: number): string {
+        \\  const a = 1_000_000n;
+        \\  const b = 0xffn;
+        \\  const c = BigInt("9007199254740993");
+        \\  const d = (a + b) * 2n - 5n;
+        \\  const q = 17n / 5n;
+        \\  const bw = (1n << 40n) | 0x55n;
+        \\  const s8 = BigInt.asIntN(8, 255n);
+        \\  const u8 = BigInt.asUintN(8, -1n);
+        \\  const dynBits = y + 3;
+        \\  const dynS = BigInt.asIntN(dynBits, 250n);
+        \\  const rawTag = String.raw`a\nb${y}c\td`;
+        \\  const rawObj = String.raw({ raw: ["p\\n", "q"] }, 9);
+        \\  const rawStr = String.raw({ raw: "test" }, 0, 1, 2);
+        \\  const ents = Object.entries({ alpha: 10, beta: 25 });
+        \\  const [ek1, ev1] = ents[1];
+        \\  const ab = new ArrayBuffer(16);
+        \\  const filled = crypto.getRandomValues(ab);
+        \\  const dv = new DataView(filled);
+        \\  const anyNonZero = (dv.getInt32(0, true) !== 0 || dv.getInt32(4, true) !== 0 || dv.getInt32(8, true) !== 0 || dv.getInt32(12, true) !== 0) ? 1 : 0;
+        \\  const t0 = process.hrtime.bigint();
+        \\  const hrOk = (typeof t0 === "bigint" && t0 > 0n) ? 1 : 0;
+        \\  const envOk = (process.env.PATH.length > 0 && process.env["PATH"].length > 0 && process.argv.length >= 1) ? 1 : 0;
+        \\  const mulFac = (x * 3 + x * 4) + (x * 4 + x) + (x - x * 4) + (y * -7);
+        \\  const compBit = (x & ~x) + (x | ~x);
+        \\  const cmnSel = (x === -y ? 10 : 11) + (y > 0 ? 42 : -42);
+        \\  return [
+        \\    `${typeof a}:${(a as unknown) === 1000000 ? 1 : 0}:${String(d)}:${String(q)}:${String(c)}:${String(bw)}`,
+        \\    `${String(s8)}:${String(u8)}:${String(dynS)}`,
+        \\    `${rawTag}|${rawObj}|${rawStr}`,
+        \\    `${ents.length}:${ents[0][0]}=${ents[0][1]}:${ek1}=${ev1}`,
+        \\    `${filled.byteLength}:${anyNonZero}:${hrOk}:${envOk}`,
+        \\    `${mulFac}:${compBit}:${cmnSel}`,
+        \\  ].join("##");
+        \\}
+        \\console.log(testBigIntRawEntries(12, 5));
+        \\console.log(123n, -7n);
+    ;
+    const entry_path = dir ++ "/bigint_raw_entries.ts";
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = entry_path, .data = src });
+
+    const mg = @import("module_graph.zig");
+    const sema_mod = @import("sema.zig");
+    const cp_mod = @import("const_pool.zig");
+    const lower_mod = @import("lower.zig");
+
+    var graph = try mg.ModuleGraph.loadFromEntry(alloc, io, entry_path);
+    defer graph.deinit();
+    var sema = try sema_mod.ProgramSema.analyze(alloc, &graph);
+    defer sema.deinit();
+    var pool = cp_mod.ConstPool.init(alloc);
+    defer pool.deinit();
+    var mod_ir = try lower_mod.LowerContext.lowerGraph(alloc, &graph, &sema, &pool);
+    defer mod_ir.deinit();
+    _ = try opt_mod.optimizeModule(alloc, &mod_ir, .O2);
+    try mod_ir.verify();
+
+    const opts = LinkOptions{
+        .cache_dir = dir ++ "/cache",
+        .runtime_archive = "zig-out/lib/libhome-aot-rt.a",
+    };
+    var cached = try emitCachedObject(alloc, io, &mod_ir, src, entry_path, opts);
+    defer cached.deinit(alloc);
+
+    const exe_out = dir ++ "/bigint_raw_entries_bin";
+    try linkExecutable(alloc, io, &.{cached.obj_path}, exe_out, opts);
+
+    const aot_run = try std.process.run(alloc, io, .{ .argv = &.{exe_out} });
+    defer alloc.free(aot_run.stdout);
+    defer alloc.free(aot_run.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, aot_run.term);
+
+    const expected_stdout =
+        \\bigint:0:2000505:3:9007199254740993:1099511627861##-1:255:-6##a\nb5c\td|p\n9q|t0e1s2t##2:alpha=10:beta=25##16:1:1:1##73:-1:53
+        \\123n -7n
+        \\
+    ;
+    try testing.expectEqualStrings(expected_stdout, aot_run.stdout);
+}

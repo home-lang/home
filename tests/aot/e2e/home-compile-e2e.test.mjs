@@ -1001,3 +1001,62 @@ console.log("url_dataview_opt", urlDataViewAndOpt(42, 7, 2.5));
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('home compile AOT matches Node.js on BigInt, String.raw, materialized Object.entries, crypto.getRandomValues, process.argv/env/hrtime, and codegen optimizations', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'home-compile-bigint-raw-'))
+  try {
+    const src = `function bigintRawEntriesAndOpt(x: number, y: number): string {
+  const a = 1_000_000n;
+  const b = 0xffn;
+  const c = BigInt("9007199254740993");
+  const d = (a + b) * 2n - 5n;
+  const q = 17n / 5n;
+  const bw = (1n << 40n) | 0x55n;
+  const s8 = BigInt.asIntN(8, 255n);
+  const u8 = BigInt.asUintN(8, -1n);
+  const dynBits = y + 3;
+  const dynS = BigInt.asIntN(dynBits, 250n);
+  const rawTag = String.raw\`a\\nb\${y}c\\td\`;
+  const rawObj = String.raw({ raw: ["p\\\\n", "q"] }, 9);
+  const rawStr = String.raw({ raw: "test" }, 0, 1, 2);
+  const ents = Object.entries({ alpha: 10, beta: 25 });
+  const [ek1, ev1] = ents[1];
+  const rnd = crypto.getRandomValues(new Uint8Array(16));
+  let anyNonZero = 0;
+  let allByteRange = 1;
+  for (let i = 0; i < rnd.length; i++) {
+    if (rnd[i] !== 0) anyNonZero = 1;
+    if (rnd[i] < 0 || rnd[i] > 255) allByteRange = 0;
+  }
+  const t0 = process.hrtime.bigint();
+  const hrOk = (typeof t0 === "bigint" && t0 > 0n) ? 1 : 0;
+  const envOk = ((process.env.PATH ?? "").length > 0 && (process.env["PATH"] ?? "").length > 0 && process.argv.length >= 1) ? 1 : 0;
+  const mulFac = (x * 3 + x * 4) + (x * 4 + x) + (x - x * 4) + (y * -7);
+  const compBit = (x & ~x) + (x | ~x);
+  const cmnSel = (x === -y ? 10 : 11) + (y > 0 ? 42 : -42);
+  return [
+    \`\${typeof a}:\${(a as unknown) === 1000000 ? 1 : 0}:\${String(d)}:\${String(q)}:\${String(c)}:\${String(bw)}\`,
+    \`\${String(s8)}:\${String(u8)}:\${String(dynS)}\`,
+    \`\${rawTag}|\${rawObj}|\${rawStr}\`,
+    \`\${ents.length}:\${ents[0][0]}=\${ents[0][1]}:\${ek1}=\${ev1}\`,
+    \`\${rnd.length}:\${anyNonZero}:\${allByteRange}:\${hrOk}:\${envOk}\`,
+    \`\${mulFac}:\${compBit}:\${cmnSel}\`,
+  ].join("##");
+}
+console.log("bigint_raw_entries_opt", bigintRawEntriesAndOpt(12, 5));
+console.log(123n, -7n);
+`
+    const tsFile = join(dir, 'bigint_raw.ts')
+    const outBin = join(dir, 'bigint_raw_aot')
+    writeFileSync(tsFile, src)
+
+    const nodeOut = runCmd(process.execPath, [tsFile], dir)
+    assert.equal(nodeOut.status, 0, nodeOut.stderr)
+
+    const { run } = compileAndRunAot(tsFile, outBin, ['--no-eval'])
+    assert.equal(run.stdout, nodeOut.stdout, 'AOT output must match Node.js byte-for-byte')
+  }
+  finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
