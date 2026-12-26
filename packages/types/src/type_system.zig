@@ -1846,6 +1846,8 @@ pub const TypeChecker = struct {
         func_env.parent = saved_env_ptr;
 
         for (fn_decl.params) |param| {
+            // Skip C-style variadic sentinel (`...`) which carries no local variable type.
+            if (std.mem.eql(u8, param.type_name, "...")) continue;
             const param_type = if (owner != null and
                 (std.mem.eql(u8, param.name, "self") or std.mem.eql(u8, param.type_name, "Self")))
                 owner.?
@@ -1971,6 +1973,23 @@ pub const TypeChecker = struct {
                                 );
                                 defer self.allocator.free(msg);
                                 try self.addError(msg, inner_block.node.loc);
+                            }
+                            for (inner_block.statements) |nested_stmt| {
+                                switch (nested_stmt) {
+                                    .ExprStmt => |inner_e| try self.checkContractPurity(inner_e, clause_kind, loc),
+                                    .LetDecl => |decl| {
+                                        if (decl.value) |val| try self.checkContractPurity(val, clause_kind, loc);
+                                    },
+                                    else => {
+                                        const msg = try std.fmt.allocPrint(
+                                            self.allocator,
+                                            "Contract '{s}' must be pure: statement kind '{s}' is not allowed",
+                                            .{ clause_kind, @tagName(nested_stmt) },
+                                        );
+                                        defer self.allocator.free(msg);
+                                        try self.addError(msg, loc);
+                                    },
+                                }
                             }
                         },
                         else => {
@@ -2843,10 +2862,12 @@ pub const TypeChecker = struct {
                 var pre_uninit = try self.cloneUninitSet();
                 defer pre_uninit.deinit();
 
-                // Check then block
+                // Check then block in its own ownership scope so outer borrows are never wiped!
+                self.ownership_tracker.enterScope();
                 for (if_stmt.then_block.statements) |then_stmt| {
                     self.checkStatement(then_stmt) catch |err| {
                         if (err != error.TypeMismatch and err != error.UndefinedVariable) {
+                            self.ownership_tracker.exitScope();
                             return err;
                         }
                     };
@@ -2860,9 +2881,11 @@ pub const TypeChecker = struct {
 
                 // Check else block if present
                 if (if_stmt.else_block) |else_block| {
+                    self.ownership_tracker.enterScope();
                     for (else_block.statements) |else_stmt| {
                         self.checkStatement(else_stmt) catch |err| {
                             if (err != error.TypeMismatch and err != error.UndefinedVariable) {
+                                self.ownership_tracker.exitScope();
                                 return err;
                             }
                         };
@@ -5534,6 +5557,9 @@ pub const TypeChecker = struct {
                                 arg_local_type == .Reference or
                                 arg_local_type == .MutableReference;
                             if (decays) _ = self.uninitialized_vars.remove(arg_name);
+                        } else if (isPrimitiveTypeName(arg_name)) {
+                            // Comptime primitive type argument passed to an opaque namespace function (e.g. `std.mem.eql(u8, a, b)`).
+                            continue;
                         }
                     }
                     _ = self.inferExpression(arg) catch {};

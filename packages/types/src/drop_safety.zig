@@ -81,6 +81,8 @@ pub const DropSafetyTracker = struct {
     scope_depth: usize,
     /// Scope drop lists (variables to drop when exiting scope)
     scope_drops: std.ArrayList(std.ArrayList([]const u8)),
+    /// Per-scope saved states for outer variables shadowed by an inner binding
+    scope_shadowed: std.ArrayList(std.StringHashMap(DropState)),
     /// Errors
     errors: std.ArrayList(DropError),
     /// Warnings
@@ -95,6 +97,7 @@ pub const DropSafetyTracker = struct {
             .drop_order = std.ArrayList([]const u8).empty,
             .scope_depth = 0,
             .scope_drops = std.ArrayList(std.ArrayList([]const u8)).empty,
+            .scope_shadowed = std.ArrayList(std.StringHashMap(DropState)).empty,
             .errors = std.ArrayList(DropError).empty,
             .warnings = std.ArrayList(DropWarning).empty,
         };
@@ -111,6 +114,10 @@ pub const DropSafetyTracker = struct {
             owned_list.deinit(self.allocator);
         }
         self.scope_drops.deinit(self.allocator);
+        for (self.scope_shadowed.items) |*shadow_map| {
+            shadow_map.deinit();
+        }
+        self.scope_shadowed.deinit(self.allocator);
 
         for (self.errors.items) |err| {
             self.allocator.free(err.message);
@@ -133,6 +140,10 @@ pub const DropSafetyTracker = struct {
             owned_list.deinit(self.allocator);
         }
         self.scope_drops.clearRetainingCapacity();
+        for (self.scope_shadowed.items) |*shadow_map| {
+            shadow_map.deinit();
+        }
+        self.scope_shadowed.clearRetainingCapacity();
         self.scope_depth = 0;
     }
 
@@ -153,6 +164,8 @@ pub const DropSafetyTracker = struct {
     /// Enter a new scope
     pub fn enterScope(self: *DropSafetyTracker) !void {
         try self.scope_drops.append(self.allocator, std.ArrayList([]const u8).empty);
+        errdefer _ = self.scope_drops.pop();
+        try self.scope_shadowed.append(self.allocator, std.StringHashMap(DropState).init(self.allocator));
         self.scope_depth += 1;
     }
 
@@ -175,8 +188,10 @@ pub const DropSafetyTracker = struct {
         // Get variables to drop in this scope and keep scope_depth in sync
         // with scope_drops even if dropping a variable returns an error.
         var scope_list = self.scope_drops.pop().?;
+        var shadowed_map = self.scope_shadowed.pop().?;
         self.scope_depth -= 1;
         defer scope_list.deinit(self.allocator);
+        defer shadowed_map.deinit();
 
         // Drop in reverse order (LIFO)
         var i = scope_list.items.len;
@@ -186,20 +201,13 @@ pub const DropSafetyTracker = struct {
             try self.dropVariable(var_name, loc);
         }
 
-        // Any variable still present in an enclosing outer scope's drop list
-        // owns a live outer binding (an inner binding that moved, leaked, or
-        // dropped only removed its own entry). Restore its `.Alive` state so
-        // exiting the outer scope never reports a spurious DoubleDrop.
-        for (self.scope_drops.items) |outer_scope| {
-            for (outer_scope.items) |outer_name| {
-                if (self.var_states.get(outer_name)) |st| {
-                    if (st != .Alive) {
-                        try self.var_states.put(outer_name, .Alive);
-                    }
-                } else {
-                    try self.var_states.put(outer_name, .Alive);
-                }
-            }
+        // Restore the exact pre-shadow DropState of any outer variable that was
+        // shadowed in this exiting scope (whether the inner binding was dropped,
+        // moved, or leaked), without ever resurrecting an unshadowed outer variable
+        // that was explicitly dropped inside this inner block!
+        var sit = shadowed_map.iterator();
+        while (sit.next()) |entry| {
+            try self.var_states.put(entry.key_ptr.*, entry.value_ptr.*);
         }
     }
 
@@ -215,6 +223,32 @@ pub const DropSafetyTracker = struct {
         const behavior = self.getBehavior(type_name);
         if (!behavior.needsDrop()) {
             return;
+        }
+
+        if (self.scope_shadowed.items.len > 0) {
+            if (self.var_states.get(var_name)) |prev_state| {
+                const current_shadow = &self.scope_shadowed.items[self.scope_shadowed.items.len - 1];
+                // Preserve the state from before this scope first shadowed `var_name`
+                // (so repeated bindings within the same scope don't clobber the outer state).
+                if (!current_shadow.contains(var_name)) {
+                    // Only save if `var_name` is actually owned by an enclosing outer scope!
+                    var in_outer = false;
+                    if (self.scope_drops.items.len > 1) {
+                        for (self.scope_drops.items[0 .. self.scope_drops.items.len - 1]) |outer_scope| {
+                            for (outer_scope.items) |outer_name| {
+                                if (std.mem.eql(u8, outer_name, var_name)) {
+                                    in_outer = true;
+                                    break;
+                                }
+                            }
+                            if (in_outer) break;
+                        }
+                    }
+                    if (in_outer) {
+                        try current_shadow.put(var_name, prev_state);
+                    }
+                }
+            }
         }
 
         try self.var_states.put(var_name, .Alive);
@@ -749,4 +783,24 @@ test "shadowing outer droppable variable with trivial inner type keeps outer ali
     try tracker.exitScope(loc);
     try std.testing.expect(!tracker.hasErrors());
     try std.testing.expectEqual(@as(usize, 1), tracker.getDropOrder().len);
+}
+
+test "exiting inner scope does not resurrect explicitly dropped outer variable" {
+    var tracker = DropSafetyTracker.init(std.testing.allocator);
+    defer tracker.deinit();
+
+    const loc = ast.SourceLocation{ .line = 1, .column = 1 };
+    try tracker.registerType("String", .Simple);
+
+    try tracker.enterScope();
+    try tracker.registerVariable("x", "String");
+
+    try tracker.enterScope();
+    try tracker.dropVariable("x", loc);
+    try tracker.exitScope(loc);
+
+    // Outer x was explicitly dropped inside the inner block without shadowing;
+    // it must remain Dropped (not resurrected to Alive).
+    try tracker.checkAccessDuringDrop("x", loc);
+    try std.testing.expect(tracker.hasErrors());
 }

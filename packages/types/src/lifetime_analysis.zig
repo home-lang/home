@@ -125,6 +125,10 @@ pub const LifetimeTracker = struct {
     scope_depth: u32,
     /// Next scope ID
     next_scope_id: u32,
+    /// Active nested scope stack (for accurate parent-chain outlives checks)
+    active_scopes: std.ArrayList(u32),
+    /// Map from scope_id -> parent scope_id (0 = static)
+    scope_parents: std.AutoHashMap(u32, u32),
     /// Variable lifetimes
     var_lifetimes: std.StringHashMap(Lifetime),
     /// Variable ownership states
@@ -143,6 +147,8 @@ pub const LifetimeTracker = struct {
             .allocator = allocator,
             .scope_depth = 0,
             .next_scope_id = 1,
+            .active_scopes = std.ArrayList(u32).empty,
+            .scope_parents = std.AutoHashMap(u32, u32).init(allocator),
             .var_lifetimes = std.StringHashMap(Lifetime).init(allocator),
             .var_ownership = std.StringHashMap(OwnershipState).init(allocator),
             .active_borrows = std.StringHashMap([]const u8).init(allocator),
@@ -153,6 +159,8 @@ pub const LifetimeTracker = struct {
     }
 
     pub fn deinit(self: *LifetimeTracker) void {
+        self.active_scopes.deinit(self.allocator);
+        self.scope_parents.deinit();
         self.var_lifetimes.deinit();
         self.var_ownership.deinit();
         self.active_borrows.deinit();
@@ -169,12 +177,34 @@ pub const LifetimeTracker = struct {
         self.warnings.deinit(self.allocator);
     }
 
-    /// Enter a new scope
+    /// Enter a new scope (records parent link so sibling scopes never falsely outlive each other).
     pub fn enterScope(self: *LifetimeTracker) u32 {
+        const parent: u32 = if (self.active_scopes.items.len > 0)
+            self.active_scopes.items[self.active_scopes.items.len - 1]
+        else
+            0;
         self.scope_depth += 1;
         const scope_id = self.next_scope_id;
         self.next_scope_id += 1;
+        self.scope_parents.put(scope_id, parent) catch {};
+        self.active_scopes.append(self.allocator, scope_id) catch {};
         return scope_id;
+    }
+
+    /// True iff `longer_scope` is an ancestor of (or equal to) `shorter_scope` in the lexical scope tree.
+    pub fn scopeOutlives(self: *const LifetimeTracker, longer_scope: u32, shorter_scope: u32) bool {
+        if (longer_scope == 0) return true;
+        if (shorter_scope == 0) return false;
+        if (longer_scope == shorter_scope) return true;
+        var cur = shorter_scope;
+        var steps: usize = 0;
+        while (steps < 1024) : (steps += 1) {
+            const parent = self.scope_parents.get(cur) orelse return false;
+            if (parent == longer_scope) return true;
+            if (parent == 0) return false;
+            cur = parent;
+        }
+        return false;
     }
 
     /// Exit current scope
@@ -230,6 +260,9 @@ pub const LifetimeTracker = struct {
             try self.var_ownership.put(vname, .Dropped);
         }
 
+        if (self.active_scopes.items.len > 0 and self.active_scopes.items[self.active_scopes.items.len - 1] == scope_id) {
+            _ = self.active_scopes.pop();
+        }
         if (self.scope_depth > 0) {
             self.scope_depth -= 1;
         }
@@ -460,10 +493,14 @@ pub const LifetimeTracker = struct {
         }
     }
 
-    /// Check all lifetime constraints
+    /// Check all lifetime constraints using the lexical scope tree (rejecting sibling-scope false outlives!).
     pub fn checkConstraints(self: *LifetimeTracker) !void {
         for (self.constraints.items) |constraint| {
-            if (!constraint.check()) {
+            const ok = if (self.scope_parents.count() > 0)
+                self.scopeOutlives(constraint.longer.scope_id, constraint.shorter.scope_id)
+            else
+                constraint.check();
+            if (!ok) {
                 try self.addError(.{
                     .kind = .LifetimeViolation,
                     .message = try std.fmt.allocPrint(
@@ -694,4 +731,28 @@ test "variable dropped on exitScope cannot be used afterwards" {
     try tracker.checkUse("tmp", loc);
     try std.testing.expect(tracker.hasErrors());
     try std.testing.expectEqual(LifetimeError.ErrorKind.UseAfterFree, tracker.errors.items[0].kind);
+}
+
+test "sibling scopes do not falsely outlive each other" {
+    var tracker = LifetimeTracker.init(std.testing.allocator);
+    defer tracker.deinit();
+
+    const loc = ast.SourceLocation{ .line = 1, .column = 1 };
+    const parent = tracker.enterScope();
+    const sib1 = tracker.enterScope();
+    try tracker.exitScope(sib1);
+    const sib2 = tracker.enterScope();
+    try tracker.exitScope(sib2);
+    try tracker.exitScope(parent);
+
+    try std.testing.expect(tracker.scopeOutlives(parent, sib1));
+    try std.testing.expect(tracker.scopeOutlives(parent, sib2));
+    try std.testing.expect(!tracker.scopeOutlives(sib1, sib2));
+    try std.testing.expect(!tracker.scopeOutlives(sib2, sib1));
+
+    _ = loc;
+    try tracker.constraints.append(std.testing.allocator, LifetimeConstraint.init(Lifetime.init("sib1", sib1), Lifetime.init("sib2", sib2)));
+    try tracker.checkConstraints();
+    try std.testing.expect(tracker.hasErrors());
+    try std.testing.expectEqual(LifetimeError.ErrorKind.LifetimeViolation, tracker.errors.items[0].kind);
 }

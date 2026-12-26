@@ -207,7 +207,12 @@ pub const NullSafetyTracker = struct {
 
     /// Record that a variable was null-checked in the current scope
     pub fn recordNullCheck(self: *NullSafetyTracker, var_name: []const u8) !void {
-        try self.checked_vars.put(var_name, self.scope_depth);
+        // Only record expiration if the variable wasn't already `.NonNull` before this check!
+        // That way exiting the inner scope never downgrades an already-non-null outer variable.
+        const existing = self.var_nullability.get(var_name);
+        if (existing != .NonNull) {
+            try self.checked_vars.put(var_name, self.scope_depth);
+        }
 
         // Update nullability to non-null in this scope
         try self.setNullability(var_name, .NonNull);
@@ -623,4 +628,19 @@ test "builtin nullable functions clean up without leaks" {
 
     try BuiltinNullableFunctions.register(&tracker);
     try std.testing.expect(tracker.functions.get("string_length") != null);
+}
+
+test "inner null check on already NonNull variable does not downgrade on exitScope" {
+    var tracker = NullSafetyTracker.init(std.testing.allocator);
+    defer tracker.deinit();
+
+    const loc = ast.SourceLocation{ .line = 1, .column = 1 };
+    try tracker.setNullability("p", .NonNull);
+    tracker.enterScope();
+    try tracker.recordNullCheck("p");
+    tracker.exitScope();
+
+    try std.testing.expectEqual(Nullability.NonNull, tracker.getNullability("p"));
+    try tracker.checkDereference("p", loc);
+    try std.testing.expect(!tracker.hasErrors());
 }

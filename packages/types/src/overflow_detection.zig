@@ -302,6 +302,9 @@ pub const OverflowTracker = struct {
             }
         }
 
+        if (self.default_mode == .Wrapping and left.canOverflowAdd(right, int_info)) {
+            return ValueRange.init(int_info.min_value, int_info.max_value);
+        }
         return left.add(right, int_info);
     }
 
@@ -341,6 +344,9 @@ pub const OverflowTracker = struct {
             }
         }
 
+        if (self.default_mode == .Wrapping and left.canOverflowSub(right, int_info)) {
+            return ValueRange.init(int_info.min_value, int_info.max_value);
+        }
         return left.sub(right, int_info);
     }
 
