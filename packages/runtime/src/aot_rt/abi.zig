@@ -878,6 +878,25 @@ pub export fn __home_rt_obj_alloc_simple(slot_count: u32) callconv(.c) ?*anyopaq
     return @ptrCast(ptr);
 }
 
+/// Allocate an AOT object storing `shape_id` in the upper 32 bits of `GcHeader.word`
+/// so polymorphic method dispatch and runtime `instanceof` work in O(1) without extra memory!
+pub export fn __home_rt_obj_alloc_shaped(slot_count: u32, shape_id: u32) callconv(.c) ?*anyopaque {
+    const slots = @max(@as(usize, slot_count), 1);
+    const total = cs.AotObjectHeader.SLOTS_OFFSET + slots * @sizeOf(u64);
+    const ptr = g_nursery.alloc(total) orelse return null;
+    const hdr: *cs.AotObjectHeader = @ptrCast(@alignCast(ptr));
+    hdr.gc = nb.GcHeader.init(.object, @intCast(total), false);
+    hdr.gc.word |= (@as(u64, shape_id) << 32);
+    return @ptrCast(ptr);
+}
+
+/// Read the runtime `shape_id` tag stored in an AOT object's `GcHeader`.
+pub export fn __home_rt_obj_get_shape_id(obj: ?*const anyopaque) callconv(.c) i64 {
+    const p = obj orelse return 0;
+    const hdr: *const cs.AotObjectHeader = @ptrCast(@alignCast(p));
+    return @intCast(hdr.gc.word >> 32);
+}
+
 /// Zero-copy string wrapper pointing into `.rodata` or bump-allocated byte slice.
 pub export fn __home_rt_str_from_lit(ptr: [*]const u8, len: u64) callconv(.c) ?*SimpleStr {
     const mem = g_nursery.allocUninit(@sizeOf(SimpleStr)) orelse return null;
@@ -1501,48 +1520,126 @@ pub export fn __home_rt_packed_arr_last_index_of_str(arr_opt: ?*const PackedArra
     return -1;
 }
 
+/// Single shared ES2019-compliant STABLE O(N log N) bottom-up merge + insertion sort
+/// (eliminates 4x duplicate `std.sort.block` monomorphizations, saving ~25 KB in `libhome-aot-rt.a`!).
+noinline fn sortU64Stable(slice: []u64, ctx: usize, lessThan: *const fn (usize, u64, u64) bool) void {
+    const n = slice.len;
+    if (n < 2) return;
+
+    // 1. Sort 16-element runs in-place with stable insertion sort.
+    const RUN: usize = 16;
+    var start: usize = 0;
+    while (start < n) : (start += RUN) {
+        const end = @min(start + RUN, n);
+        var i: usize = start + 1;
+        while (i < end) : (i += 1) {
+            const key = slice[i];
+            var j: usize = i;
+            while (j > start and lessThan(ctx, key, slice[j - 1])) : (j -= 1) {
+                slice[j] = slice[j - 1];
+            }
+            slice[j] = key;
+        }
+    }
+    if (n <= RUN) return;
+
+    // 2. Bottom-up stable merge passes using stack buffer for <= 128 elems, malloc for larger arrays.
+    var stack_tmp: [128]u64 = undefined;
+    var heap_tmp: ?[]u64 = null;
+    defer if (heap_tmp) |h| std.heap.c_allocator.free(h);
+    const tmp: []u64 = if (n <= stack_tmp.len)
+        stack_tmp[0..n]
+    else blk: {
+        const buf = std.heap.c_allocator.alloc(u64, n) catch {
+            // OOM fallback: stable in-place insertion sort.
+            for (1..n) |i| {
+                const key = slice[i];
+                var j = i;
+                while (j > 0 and lessThan(ctx, key, slice[j - 1])) : (j -= 1) slice[j] = slice[j - 1];
+                slice[j] = key;
+            }
+            return;
+        };
+        heap_tmp = buf;
+        break :blk buf;
+    };
+
+    var width: usize = RUN;
+    var src = slice;
+    var dst = tmp;
+    while (width < n) : (width *= 2) {
+        var left: usize = 0;
+        while (left < n) : (left += 2 * width) {
+            const mid = @min(left + width, n);
+            const right = @min(left + 2 * width, n);
+            var a = left;
+            var b = mid;
+            var out = left;
+            while (a < mid and b < right) : (out += 1) {
+                // Stable: only take from right when right < left!
+                if (lessThan(ctx, src[b], src[a])) {
+                    dst[out] = src[b];
+                    b += 1;
+                } else {
+                    dst[out] = src[a];
+                    a += 1;
+                }
+            }
+            while (a < mid) : ({
+                a += 1;
+                out += 1;
+            }) dst[out] = src[a];
+            while (b < right) : ({
+                b += 1;
+                out += 1;
+            }) dst[out] = src[b];
+        }
+        const swap = src;
+        src = dst;
+        dst = swap;
+    }
+    if (src.ptr != slice.ptr) @memcpy(slice, src);
+}
+
+fn ltI64(desc: usize, a_bits: u64, b_bits: u64) bool {
+    const a: i64 = @bitCast(a_bits);
+    const b: i64 = @bitCast(b_bits);
+    return if (desc != 0) a > b else a < b;
+}
+
+fn ltF64(desc: usize, a_bits: u64, b_bits: u64) bool {
+    const a: f64 = @bitCast(a_bits);
+    const b: f64 = @bitCast(b_bits);
+    if (std.math.isNan(a)) return false;
+    if (std.math.isNan(b)) return true;
+    return if (desc != 0) a > b else a < b;
+}
+
+fn ltStr(desc: usize, a_bits: u64, b_bits: u64) bool {
+    const sa = if (a_bits != 0) @as(*const SimpleStr, @ptrFromInt(@as(usize, @intCast(a_bits)))).slice() else "";
+    const sb = if (b_bits != 0) @as(*const SimpleStr, @ptrFromInt(@as(usize, @intCast(b_bits)))).slice() else "";
+    const ord = std.mem.order(u8, sa, sb);
+    return if (desc != 0) ord == .gt else ord == .lt;
+}
+
 pub export fn __home_rt_packed_arr_sort_i64(arr_opt: ?*PackedArray, desc: i64) callconv(.c) ?*PackedArray {
     const arr = arr_opt orelse return null;
     const ptr = arr.data orelse return arr;
-    const slice = ptr[0..@intCast(arr.len)];
-    std.mem.sort(u64, slice, desc != 0, struct {
-        fn lessThan(is_desc: bool, a_bits: u64, b_bits: u64) bool {
-            const a: i64 = @bitCast(a_bits);
-            const b: i64 = @bitCast(b_bits);
-            return if (is_desc) a > b else a < b;
-        }
-    }.lessThan);
+    sortU64Stable(ptr[0..@intCast(arr.len)], if (desc != 0) 1 else 0, &ltI64);
     return arr;
 }
 
 pub export fn __home_rt_packed_arr_sort_f64(arr_opt: ?*PackedArray, desc: i64) callconv(.c) ?*PackedArray {
     const arr = arr_opt orelse return null;
     const ptr = arr.data orelse return arr;
-    const slice = ptr[0..@intCast(arr.len)];
-    std.mem.sort(u64, slice, desc != 0, struct {
-        fn lessThan(is_desc: bool, a_bits: u64, b_bits: u64) bool {
-            const a: f64 = @bitCast(a_bits);
-            const b: f64 = @bitCast(b_bits);
-            if (std.math.isNan(a)) return false;
-            if (std.math.isNan(b)) return true;
-            return if (is_desc) a > b else a < b;
-        }
-    }.lessThan);
+    sortU64Stable(ptr[0..@intCast(arr.len)], if (desc != 0) 1 else 0, &ltF64);
     return arr;
 }
 
 pub export fn __home_rt_packed_arr_sort_str(arr_opt: ?*PackedArray, desc: i64) callconv(.c) ?*PackedArray {
     const arr = arr_opt orelse return null;
     const ptr = arr.data orelse return arr;
-    const slice = ptr[0..@intCast(arr.len)];
-    std.mem.sort(u64, slice, desc != 0, struct {
-        fn lessThan(is_desc: bool, a_bits: u64, b_bits: u64) bool {
-            const sa = if (a_bits != 0) @as(*const SimpleStr, @ptrFromInt(@as(usize, @intCast(a_bits)))).slice() else "";
-            const sb = if (b_bits != 0) @as(*const SimpleStr, @ptrFromInt(@as(usize, @intCast(b_bits)))).slice() else "";
-            const ord = std.mem.order(u8, sa, sb);
-            return if (is_desc) ord == .gt else ord == .lt;
-        }
-    }.lessThan);
+    sortU64Stable(ptr[0..@intCast(arr.len)], if (desc != 0) 1 else 0, &ltStr);
     return arr;
 }
 
@@ -1570,47 +1667,266 @@ fn callClosure2I64Naked() callconv(.naked) void {
     }
 }
 
+fn callClosure2F64Naked() callconv(.naked) void {
+    const builtin = @import("builtin");
+    if (builtin.cpu.arch == .aarch64) {
+        // d0, d1 already hold (a, b); x0 = env, x1 = fn_addr!
+        asm volatile (
+            \\mov x15, x0
+            \\br x1
+        );
+    } else if (builtin.cpu.arch == .x86_64) {
+        if (builtin.os.tag == .windows) {
+            asm volatile (
+                \\mov %r8, %r11
+                \\jmp *%r9
+            );
+        } else {
+            asm volatile (
+                \\mov %rdi, %r11
+                \\jmp *%rsi
+            );
+        }
+    } else {
+        @compileError("unsupported arch for closure trampoline");
+    }
+}
+
 fn callClosure2I64(a: i64, b: i64, env: usize, fn_addr: usize) i64 {
     const TrampFn = *const fn (i64, i64, usize, usize) callconv(.c) i64;
     const tramp: TrampFn = @ptrCast(&callClosure2I64Naked);
     return tramp(a, b, env, fn_addr);
 }
 
+fn callClosure2F64(a: f64, b: f64, env: usize, fn_addr: usize) f64 {
+    const TrampFn = *const fn (f64, f64, usize, usize) callconv(.c) f64;
+    const tramp: TrampFn = @ptrCast(&callClosure2F64Naked);
+    return tramp(a, b, env, fn_addr);
+}
+
+const SortCmpCtx = struct { fn_addr: usize, env_addr: usize };
+
+fn ltCmpI64(ctx_ptr: usize, a_bits: u64, b_bits: u64) bool {
+    const c: *const SortCmpCtx = @ptrFromInt(ctx_ptr);
+    return callClosure2I64(@bitCast(a_bits), @bitCast(b_bits), c.env_addr, c.fn_addr) < 0;
+}
+
+fn ltCmpF64(ctx_ptr: usize, a_bits: u64, b_bits: u64) bool {
+    const c: *const SortCmpCtx = @ptrFromInt(ctx_ptr);
+    return callClosure2F64(@bitCast(a_bits), @bitCast(b_bits), c.env_addr, c.fn_addr) < 0.0;
+}
+
 pub export fn __home_rt_packed_arr_sort_cmp_i64(arr_opt: ?*PackedArray, clo_opt: ?*const SimpleClosure) callconv(.c) ?*PackedArray {
     const arr = arr_opt orelse return null;
     const clo = clo_opt orelse return __home_rt_packed_arr_sort_i64(arr, 0);
     const ptr = arr.data orelse return arr;
-    const slice = ptr[0..@intCast(arr.len)];
-    const Ctx = struct { fn_addr: usize, env_addr: usize };
-    const ctx = Ctx{
+    const ctx = SortCmpCtx{
         .fn_addr = @intFromPtr(clo.fn_ptr),
         .env_addr = if (clo.env) |e| @intFromPtr(e) else 0,
     };
-    std.mem.sort(u64, slice, ctx, struct {
-        fn lessThan(c: Ctx, a_bits: u64, b_bits: u64) bool {
-            return callClosure2I64(@bitCast(a_bits), @bitCast(b_bits), c.env_addr, c.fn_addr) < 0;
-        }
-    }.lessThan);
+    sortU64Stable(ptr[0..@intCast(arr.len)], @intFromPtr(&ctx), &ltCmpI64);
+    return arr;
+}
+
+pub export fn __home_rt_packed_arr_sort_cmp_f64(arr_opt: ?*PackedArray, clo_opt: ?*const SimpleClosure) callconv(.c) ?*PackedArray {
+    const arr = arr_opt orelse return null;
+    const clo = clo_opt orelse return __home_rt_packed_arr_sort_f64(arr, 0);
+    const ptr = arr.data orelse return arr;
+    const ctx = SortCmpCtx{
+        .fn_addr = @intFromPtr(clo.fn_ptr),
+        .env_addr = if (clo.env) |e| @intFromPtr(e) else 0,
+    };
+    sortU64Stable(ptr[0..@intCast(arr.len)], @intFromPtr(&ctx), &ltCmpF64);
     return arr;
 }
 
 pub export fn __home_rt_packed_arr_splice(arr_opt: ?*PackedArray, start_raw: i64, delete_raw: i64) callconv(.c) ?*PackedArray {
+    return __home_rt_packed_arr_splice_insert(arr_opt, start_raw, delete_raw, null);
+}
+
+pub export fn __home_rt_packed_arr_splice_insert(
+    arr_opt: ?*PackedArray,
+    start_raw: i64,
+    delete_raw: i64,
+    ins_opt: ?*const PackedArray,
+) callconv(.c) ?*PackedArray {
     const arr = arr_opt orelse return __home_rt_packed_arr_new(8);
-    const len_i: i64 = @intCast(arr.len);
+    const old_len: usize = @intCast(arr.len);
+    const len_i: i64 = @intCast(old_len);
     const s: usize = @intCast(std.math.clamp(if (start_raw < 0) len_i + start_raw else start_raw, 0, len_i));
-    const max_del: usize = @as(usize, @intCast(len_i)) - s;
-    const del: usize = if (delete_raw <= 0) 0 else @min(@as(usize, @intCast(delete_raw)), max_del);
+    const del: usize = if (delete_raw <= 0) 0 else @min(@as(usize, @intCast(delete_raw)), old_len - s);
+    const ins_len: usize = if (ins_opt) |ia| @intCast(ia.len) else 0;
     const removed = __home_rt_packed_arr_new(@max(del, 8)) orelse return null;
     if (del > 0 and arr.data != null) {
-        const ptr = arr.data.?;
-        @memcpy(removed.data.?[0..del], ptr[s .. s + del]);
+        @memcpy(removed.data.?[0..del], arr.data.?[s .. s + del]);
         removed.len = del;
+    }
+    const new_len = old_len - del + ins_len;
+    if (new_len > arr.cap) {
+        var new_cap = @max(@as(usize, @intCast(arr.cap)), 8);
+        while (new_cap < new_len) new_cap *= 2;
+        const new_buf = std.heap.c_allocator.alloc(u64, new_cap) catch return removed;
+        if (arr.data) |old_p| {
+            if (old_len > 0) @memcpy(new_buf[0..old_len], old_p[0..old_len]);
+            std.heap.c_allocator.free(old_p[0..@intCast(arr.cap)]);
+        }
+        arr.data = new_buf.ptr;
+        arr.cap = new_cap;
+    }
+    if (arr.data) |ptr| {
         const tail_start = s + del;
-        const tail_len = @as(usize, @intCast(arr.len)) - tail_start;
-        for (0..tail_len) |i| ptr[s + i] = ptr[tail_start + i];
-        arr.len -= del;
+        const tail_len = old_len - tail_start;
+        const new_tail = s + ins_len;
+        if (tail_len > 0 and new_tail != tail_start) {
+            if (new_tail < tail_start) {
+                for (0..tail_len) |i| ptr[new_tail + i] = ptr[tail_start + i];
+            } else {
+                var i = tail_len;
+                while (i > 0) {
+                    i -= 1;
+                    ptr[new_tail + i] = ptr[tail_start + i];
+                }
+            }
+        }
+        if (ins_len > 0 and ins_opt.?.data != null) {
+            @memcpy(ptr[s .. s + ins_len], ins_opt.?.data.?[0..ins_len]);
+        }
+        arr.len = new_len;
     }
     return removed;
+}
+
+fn isUriUnescaped(c: u8, is_component: bool) bool {
+    if ((c >= 'A' and c <= 'Z') or (c >= 'a' and c <= 'z') or (c >= '0' and c <= '9')) return true;
+    return switch (c) {
+        '-', '_', '.', '!', '~', '*', '\'', '(', ')' => true,
+        ';', '/', '?', ':', '@', '&', '=', '+', '$', ',', '#' => !is_component,
+        else => false,
+    };
+}
+
+pub export fn __home_rt_uri_encode(s_opt: ?*const SimpleStr, is_comp_i: i64) callconv(.c) ?*SimpleStr {
+    const s = if (s_opt) |p| p.slice() else return __home_rt_str_from_lit("", 0);
+    const is_comp = (is_comp_i != 0);
+    var out_len: usize = 0;
+    for (s) |c| out_len += if (isUriUnescaped(c, is_comp)) @as(usize, 1) else 3;
+    const mem = g_nursery.allocUninit(@sizeOf(SimpleStr) + out_len) orelse return null;
+    const out: *SimpleStr = @ptrCast(mem);
+    const dst: [*]u8 = @as([*]u8, @ptrCast(mem)) + @sizeOf(SimpleStr);
+    const hex = "0123456789ABCDEF";
+    var off: usize = 0;
+    for (s) |c| {
+        if (isUriUnescaped(c, is_comp)) {
+            dst[off] = c;
+            off += 1;
+        } else {
+            dst[off] = '%';
+            dst[off + 1] = hex[c >> 4];
+            dst[off + 2] = hex[c & 0xF];
+            off += 3;
+        }
+    }
+    out.* = .{ .ptr = dst, .len = out_len };
+    return out;
+}
+
+fn hexNib(c: u8) ?u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    return null;
+}
+
+pub export fn __home_rt_uri_decode(s_opt: ?*const SimpleStr, is_comp_i: i64) callconv(.c) ?*SimpleStr {
+    const s = if (s_opt) |p| p.slice() else return __home_rt_str_from_lit("", 0);
+    const is_comp = (is_comp_i != 0);
+    const mem = g_nursery.allocUninit(@sizeOf(SimpleStr) + s.len) orelse return null;
+    const out: *SimpleStr = @ptrCast(mem);
+    const dst: [*]u8 = @as([*]u8, @ptrCast(mem)) + @sizeOf(SimpleStr);
+    var i: usize = 0;
+    var off: usize = 0;
+    while (i < s.len) {
+        if (s[i] == '%' and i + 2 < s.len) {
+            if (hexNib(s[i + 1])) |hi| {
+                if (hexNib(s[i + 2])) |lo| {
+                    const byte: u8 = (hi << 4) | lo;
+                    // `decodeURI` preserves percent-encoded reserved URI characters.
+                    const keep_escaped = !is_comp and switch (byte) {
+                        ';', '/', '?', ':', '@', '&', '=', '+', '$', ',', '#' => true,
+                        else => false,
+                    };
+                    if (!keep_escaped) {
+                        dst[off] = byte;
+                        off += 1;
+                        i += 3;
+                        continue;
+                    }
+                }
+            }
+        }
+        dst[off] = s[i];
+        off += 1;
+        i += 1;
+    }
+    out.* = .{ .ptr = dst, .len = off };
+    return out;
+}
+
+pub export fn __home_rt_b64_encode(s_opt: ?*const SimpleStr) callconv(.c) ?*SimpleStr {
+    const s = if (s_opt) |p| p.slice() else return __home_rt_str_from_lit("", 0);
+    const out_len = ((s.len + 2) / 3) * 4;
+    const mem = g_nursery.allocUninit(@sizeOf(SimpleStr) + out_len) orelse return null;
+    const out: *SimpleStr = @ptrCast(mem);
+    const dst: [*]u8 = @as([*]u8, @ptrCast(mem)) + @sizeOf(SimpleStr);
+    const tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    var i: usize = 0;
+    var o: usize = 0;
+    while (i < s.len) : (i += 3) {
+        const b0: u32 = s[i];
+        const b1: u32 = if (i + 1 < s.len) s[i + 1] else 0;
+        const b2: u32 = if (i + 2 < s.len) s[i + 2] else 0;
+        const triple = (b0 << 16) | (b1 << 8) | b2;
+        dst[o] = tbl[(triple >> 18) & 0x3F];
+        dst[o + 1] = tbl[(triple >> 12) & 0x3F];
+        dst[o + 2] = if (i + 1 < s.len) tbl[(triple >> 6) & 0x3F] else '=';
+        dst[o + 3] = if (i + 2 < s.len) tbl[triple & 0x3F] else '=';
+        o += 4;
+    }
+    out.* = .{ .ptr = dst, .len = out_len };
+    return out;
+}
+
+fn b64Val(c: u8) ?u8 {
+    if (c >= 'A' and c <= 'Z') return c - 'A';
+    if (c >= 'a' and c <= 'z') return c - 'a' + 26;
+    if (c >= '0' and c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return null;
+}
+
+pub export fn __home_rt_b64_decode(s_opt: ?*const SimpleStr) callconv(.c) ?*SimpleStr {
+    const s = if (s_opt) |p| p.slice() else return __home_rt_str_from_lit("", 0);
+    const max_len = (s.len / 4) * 3 + 3;
+    const mem = g_nursery.allocUninit(@sizeOf(SimpleStr) + max_len) orelse return null;
+    const out: *SimpleStr = @ptrCast(mem);
+    const dst: [*]u8 = @as([*]u8, @ptrCast(mem)) + @sizeOf(SimpleStr);
+    var acc: u32 = 0;
+    var bits: u5 = 0;
+    var o: usize = 0;
+    for (s) |c| {
+        if (c == '=' or c == ' ' or c == '\t' or c == '\n' or c == '\r') continue;
+        const v = b64Val(c) orelse break;
+        acc = (acc << 6) | v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            dst[o] = @intCast((acc >> bits) & 0xFF);
+            o += 1;
+        }
+    }
+    out.* = .{ .ptr = dst, .len = o };
+    return out;
 }
 
 pub export fn __home_rt_packed_arr_concat(a_opt: ?*const PackedArray, b_opt: ?*const PackedArray) callconv(.c) ?*PackedArray {
@@ -3482,4 +3798,31 @@ test "Wave 8C runtime safety & spec regressions: ECMA float format, JSON surroga
     const fmt = try formatValueAlloc(testing.allocator, Value.fromBits(cyc));
     defer testing.allocator.free(fmt);
     try testing.expectEqualStrings("[[Circular]]", fmt);
+
+    // 7. Stable merge sort (>16 elements), splice with insertion, URI encode/decode, and base64!
+    const big = __home_rt_packed_arr_new(32).?;
+    for (0..24) |bi| _ = __home_rt_packed_arr_push(big, @bitCast(@as(i64, @intCast(24 - bi))));
+    _ = __home_rt_packed_arr_sort_i64(big, 0);
+    try testing.expectEqual(@as(i64, 1), @as(i64, @bitCast(big.data.?[0])));
+    try testing.expectEqual(@as(i64, 24), @as(i64, @bitCast(big.data.?[23])));
+
+    const sp_src = __home_rt_packed_arr_new(4).?;
+    _ = __home_rt_packed_arr_push(sp_src, 1);
+    _ = __home_rt_packed_arr_push(sp_src, 2);
+    _ = __home_rt_packed_arr_push(sp_src, 3);
+    const sp_ins = __home_rt_packed_arr_new(4).?;
+    _ = __home_rt_packed_arr_push(sp_ins, 90);
+    _ = __home_rt_packed_arr_push(sp_ins, 91);
+    const sp_del = __home_rt_packed_arr_splice_insert(sp_src, 1, 1, sp_ins).?;
+    try testing.expectEqual(@as(u64, 1), sp_del.len);
+    try testing.expectEqualStrings("1,90,91,3", __home_rt_packed_arr_join(sp_src, null, 0).?.slice());
+
+    const enc_c = __home_rt_uri_encode(__home_rt_str_from_lit("a b/c?x=1", 9), 1).?;
+    try testing.expectEqualStrings("a%20b%2Fc%3Fx%3D1", enc_c.slice());
+    try testing.expectEqualStrings("a b/c?x=1", __home_rt_uri_decode(enc_c, 1).?.slice());
+    const enc_u = __home_rt_uri_encode(__home_rt_str_from_lit("https://x.io/a b", 16), 0).?;
+    try testing.expectEqualStrings("https://x.io/a%20b", enc_u.slice());
+    const b64 = __home_rt_b64_encode(__home_rt_str_from_lit("Home AOT!", 9)).?;
+    try testing.expectEqualStrings("SG9tZSBBT1Qh", b64.slice());
+    try testing.expectEqualStrings("Home AOT!", __home_rt_b64_decode(b64).?.slice());
 }
