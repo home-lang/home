@@ -142,6 +142,7 @@ pub const EmailConfig = struct {
 pub const EmailDriver = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
+    wrapper_allocator: ?std.mem.Allocator = null,
 
     pub const VTable = struct {
         send: *const fn (ptr: *anyopaque, message: EmailMessage) NotificationResult,
@@ -159,7 +160,11 @@ pub const EmailDriver = struct {
     }
 
     pub fn deinit(self: *EmailDriver) void {
+        const wrapper_alloc = self.wrapper_allocator;
         self.vtable.deinit(self.ptr);
+        if (wrapper_alloc) |alloc| {
+            alloc.destroy(self);
+        }
     }
 
     pub fn getDriverName(self: *EmailDriver) []const u8 {
@@ -172,6 +177,7 @@ pub const SendGridDriver = struct {
     allocator: std.mem.Allocator,
     config: EmailConfig,
     sent_count: usize = 0,
+    owned_strings: std.ArrayList([]u8) = .empty,
 
     const Self = @This();
     const SENDGRID_API_URL = "https://api.sendgrid.com/v3/mail/send";
@@ -181,8 +187,18 @@ pub const SendGridDriver = struct {
         self.* = .{
             .allocator = allocator,
             .config = config,
+            .owned_strings = .empty,
         };
         return self;
+    }
+
+    fn storeOwnedString(self: *Self, s: []const u8) ?[]const u8 {
+        const duped = self.allocator.dupe(u8, s) catch return null;
+        self.owned_strings.append(self.allocator, duped) catch {
+            self.allocator.free(duped);
+            return null;
+        };
+        return duped;
     }
 
     pub fn driver(self: *Self) EmailDriver {
@@ -206,10 +222,6 @@ pub const SendGridDriver = struct {
         };
         defer self.allocator.free(json_body);
 
-        // Make HTTP request to SendGrid API
-        var http_client = std.http.Client{ .allocator = self.allocator };
-        defer http_client.deinit();
-
         const api_key = self.config.api_key orelse {
             return NotificationResult.err("sendgrid", "API key not configured");
         };
@@ -220,69 +232,32 @@ pub const SendGridDriver = struct {
             return NotificationResult.err("sendgrid", "Failed to build auth header");
         };
 
-        const uri = std.Uri.parse(SENDGRID_API_URL) catch {
-            return NotificationResult.err("sendgrid", "Invalid API URL");
-        };
-
-        var server_header_buf: [8192]u8 = undefined;
-        var req = http_client.open(.POST, uri, .{
-            .server_header_buffer = &server_header_buf,
-            .extra_headers = &[_]std.http.Header{
-                .{ .name = "Authorization", .value = auth_header },
-                .{ .name = "Content-Type", .value = "application/json" },
-            },
+        var resp = notifications.httpFetch(self.allocator, .POST, SENDGRID_API_URL, json_body, &[_]std.http.Header{
+            .{ .name = "Authorization", .value = auth_header },
+            .{ .name = "Content-Type", .value = "application/json" },
         }) catch {
-            return NotificationResult.err("sendgrid", "Failed to open connection");
+            return NotificationResult.err("sendgrid", "Request failed");
         };
-        defer req.deinit();
+        defer resp.deinit(self.allocator);
 
-        req.transfer_encoding = .{ .content_length = json_body.len };
-        req.send() catch {
-            return NotificationResult.err("sendgrid", "Failed to send request");
-        };
-
-        req.writer().writeAll(json_body) catch {
-            return NotificationResult.err("sendgrid", "Failed to write body");
-        };
-        req.finish() catch {
-            return NotificationResult.err("sendgrid", "Failed to finish request");
-        };
-
-        req.wait() catch {
-            return NotificationResult.err("sendgrid", "Failed to get response");
-        };
-
-        const status = @intFromEnum(req.status);
+        const status = @intFromEnum(resp.status);
         if (status >= 200 and status < 300) {
             self.sent_count += 1;
-            // SendGrid returns message ID in X-Message-Id header
-            var header_it = req.response.iterateHeaders();
-            while (header_it.next()) |h| {
-                if (std.ascii.eqlIgnoreCase(h.name, "x-message-id")) {
-                    const msg_id = self.allocator.dupe(u8, h.value) catch null;
-                    return NotificationResult.ok("sendgrid", msg_id);
-                }
-            }
             return NotificationResult.ok("sendgrid", null);
         } else {
-            // Read error response
-            const error_body = req.reader().readAllAlloc(self.allocator, 4096) catch {
-                return NotificationResult.err("sendgrid", "Request failed with unknown error");
-            };
-            defer self.allocator.free(error_body);
-
             var error_msg_buf: [256]u8 = undefined;
-            const error_msg = std.fmt.bufPrint(&error_msg_buf, "HTTP {d}: {s}", .{ status, error_body[0..@min(error_body.len, 100)] }) catch "Request failed";
+            const formatted = std.fmt.bufPrint(&error_msg_buf, "HTTP {d}: {s}", .{ status, resp.body[0..@min(resp.body.len, 100)] }) catch "Request failed";
+            const error_msg = self.storeOwnedString(formatted) orelse "Request failed";
             return NotificationResult.err("sendgrid", error_msg);
         }
     }
 
     fn buildSendGridPayload(allocator: std.mem.Allocator, message: EmailMessage) ![]u8 {
         // Build SendGrid v3 API JSON payload
-        var json_buf: std.ArrayList(u8) = .empty;
-        errdefer json_buf.deinit(allocator);
+        var aw: std.Io.Writer.Allocating = .init(allocator);
+        errdefer aw.deinit();
 
-        const writer = json_buf.writer(allocator);
+        const writer = &aw.writer;
 
         try writer.writeAll("{\"personalizations\":[{\"to\":[");
 
@@ -290,11 +265,11 @@ pub const SendGridDriver = struct {
         for (message.to, 0..) |recipient, i| {
             if (i > 0) try writer.writeAll(",");
             try writer.writeAll("{\"email\":\"");
-            try writer.writeAll(recipient.address);
+            try writeJsonEscaped(writer, recipient.address);
             try writer.writeAll("\"");
             if (recipient.name) |name| {
                 try writer.writeAll(",\"name\":\"");
-                try writer.writeAll(name);
+                try writeJsonEscaped(writer, name);
                 try writer.writeAll("\"");
             }
             try writer.writeAll("}");
@@ -307,7 +282,7 @@ pub const SendGridDriver = struct {
             for (cc_list, 0..) |cc, i| {
                 if (i > 0) try writer.writeAll(",");
                 try writer.writeAll("{\"email\":\"");
-                try writer.writeAll(cc.address);
+                try writeJsonEscaped(writer, cc.address);
                 try writer.writeAll("\"}");
             }
             try writer.writeAll("]");
@@ -319,18 +294,18 @@ pub const SendGridDriver = struct {
             for (bcc_list, 0..) |bcc, i| {
                 if (i > 0) try writer.writeAll(",");
                 try writer.writeAll("{\"email\":\"");
-                try writer.writeAll(bcc.address);
+                try writeJsonEscaped(writer, bcc.address);
                 try writer.writeAll("\"}");
             }
             try writer.writeAll("]");
         }
 
         try writer.writeAll("}],\"from\":{\"email\":\"");
-        try writer.writeAll(message.from.address);
+        try writeJsonEscaped(writer, message.from.address);
         try writer.writeAll("\"");
         if (message.from.name) |name| {
             try writer.writeAll(",\"name\":\"");
-            try writer.writeAll(name);
+            try writeJsonEscaped(writer, name);
             try writer.writeAll("\"");
         }
         try writer.writeAll("},\"subject\":\"");
@@ -353,7 +328,7 @@ pub const SendGridDriver = struct {
 
         try writer.writeAll("]}");
 
-        return json_buf.toOwnedSlice(allocator);
+        return aw.toOwnedSlice();
     }
 
     fn writeJsonEscaped(writer: anytype, str: []const u8) !void {
@@ -364,7 +339,15 @@ pub const SendGridDriver = struct {
                 '\n' => try writer.writeAll("\\n"),
                 '\r' => try writer.writeAll("\\r"),
                 '\t' => try writer.writeAll("\\t"),
-                else => try writer.writeByte(c),
+                else => {
+                    if (c < 0x20) {
+                        var buf: [6]u8 = undefined;
+                        const hex = std.fmt.bufPrint(&buf, "\\u{x:0>4}", .{c}) catch continue;
+                        try writer.writeAll(hex);
+                    } else {
+                        try writer.writeByte(c);
+                    }
+                },
             }
         }
     }
@@ -384,6 +367,10 @@ pub const SendGridDriver = struct {
 
     fn deinit(ptr: *anyopaque) void {
         const self: *Self = @ptrCast(@alignCast(ptr));
+        for (self.owned_strings.items) |s| {
+            self.allocator.free(s);
+        }
+        self.owned_strings.deinit(self.allocator);
         self.allocator.destroy(self);
     }
 
@@ -426,9 +413,8 @@ pub const MailgunDriver = struct {
         _ = message;
 
         // POST https://api.mailgun.net/v3/{domain}/messages
-
-        self.sent_count += 1;
-        return NotificationResult.ok("mailgun", "mg_msg_12345");
+        _ = self;
+        return NotificationResult.err("mailgun", "Mailgun driver not implemented");
     }
 
     fn sendBatch(ptr: *anyopaque, messages: []const EmailMessage) []NotificationResult {
@@ -488,9 +474,8 @@ pub const SesDriver = struct {
         _ = message;
 
         // AWS SES API call would go here
-
-        self.sent_count += 1;
-        return NotificationResult.ok("ses", "ses_msg_12345");
+        _ = self;
+        return NotificationResult.err("ses", "AWS SES driver not implemented");
     }
 
     fn sendBatch(ptr: *anyopaque, messages: []const EmailMessage) []NotificationResult {
@@ -550,12 +535,8 @@ pub const SmtpDriver = struct {
         _ = message;
 
         // SMTP connection and send would go here
-        // Connect to self.config.host:self.config.port
-        // Authenticate with username/password
-        // Send MAIL FROM, RCPT TO, DATA commands
-
-        self.sent_count += 1;
-        return NotificationResult.ok("smtp", null);
+        _ = self;
+        return NotificationResult.err("smtp", "SMTP driver not implemented");
     }
 
     fn sendBatch(ptr: *anyopaque, messages: []const EmailMessage) []NotificationResult {
@@ -615,9 +596,8 @@ pub const PostmarkDriver = struct {
         _ = message;
 
         // POST https://api.postmarkapp.com/email
-
-        self.sent_count += 1;
-        return NotificationResult.ok("postmark", "pm_msg_12345");
+        _ = self;
+        return NotificationResult.err("postmark", "Postmark driver not implemented");
     }
 
     fn sendBatch(ptr: *anyopaque, messages: []const EmailMessage) []NotificationResult {
@@ -677,9 +657,8 @@ pub const ResendDriver = struct {
         _ = message;
 
         // POST https://api.resend.com/emails
-
-        self.sent_count += 1;
-        return NotificationResult.ok("resend", "re_msg_12345");
+        _ = self;
+        return NotificationResult.err("resend", "Resend driver not implemented");
     }
 
     fn sendBatch(ptr: *anyopaque, messages: []const EmailMessage) []NotificationResult {
@@ -778,6 +757,7 @@ pub const MemoryDriver = struct {
 /// Create an email driver based on configuration
 pub fn createDriver(allocator: std.mem.Allocator, config: EmailConfig) !*EmailDriver {
     const driver_ptr = try allocator.create(EmailDriver);
+    errdefer allocator.destroy(driver_ptr);
 
     switch (config.driver_type) {
         .sendgrid => {
@@ -814,6 +794,7 @@ pub fn createDriver(allocator: std.mem.Allocator, config: EmailConfig) !*EmailDr
             driver_ptr.* = mem.driver();
         },
     }
+    driver_ptr.wrapper_allocator = allocator;
 
     return driver_ptr;
 }
@@ -846,7 +827,7 @@ test "memory driver send" {
     const allocator = std.testing.allocator;
     const mem_driver = try MemoryDriver.init(allocator);
     defer mem_driver.allocator.destroy(mem_driver);
-    defer mem_driver.sent_messages.deinit();
+    defer mem_driver.sent_messages.deinit(allocator);
 
     var driver = mem_driver.driver();
 
@@ -861,4 +842,22 @@ test "memory driver send" {
     try std.testing.expect(result.success);
     try std.testing.expectEqualStrings("memory", result.provider);
     try std.testing.expectEqual(@as(usize, 1), mem_driver.getSentMessages().len);
+}
+
+test "createDriver frees wrapper without leak and escapes SendGrid payload" {
+    const allocator = std.testing.allocator;
+    const driver = try createDriver(allocator, EmailConfig.memory());
+    defer driver.deinit();
+
+    const recipients = [_]Recipient{Recipient.withName("user\"@example.com", "Alice \"Bob\"")};
+    const msg = EmailMessage.init(
+        &recipients,
+        Recipient.withName("from\"@example.com", "From\nName"),
+        "Subj",
+    ).withText("Hello");
+    const payload = try SendGridDriver.buildSendGridPayload(allocator, msg);
+    defer allocator.free(payload);
+
+    try std.testing.expect(std.mem.indexOf(u8, payload, "user\\\"@example.com") != null);
+    try std.testing.expect(std.mem.indexOf(u8, payload, "From\\nName") != null);
 }

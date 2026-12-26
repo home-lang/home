@@ -245,6 +245,7 @@ pub const ChatConfig = struct {
 pub const ChatDriver = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
+    wrapper_allocator: ?std.mem.Allocator = null,
 
     pub const VTable = struct {
         send: *const fn (ptr: *anyopaque, message: ChatMessage) NotificationResult,
@@ -277,7 +278,11 @@ pub const ChatDriver = struct {
     }
 
     pub fn deinit(self: *ChatDriver) void {
+        const wrapper_alloc = self.wrapper_allocator;
         self.vtable.deinit(self.ptr);
+        if (wrapper_alloc) |alloc| {
+            alloc.destroy(self);
+        }
     }
 
     pub fn getDriverName(self: *ChatDriver) []const u8 {
@@ -285,11 +290,48 @@ pub const ChatDriver = struct {
     }
 };
 
+fn isValidPathSegment(s: []const u8) bool {
+    if (s.len == 0 or s.len > 128) return false;
+    for (s) |c| {
+        if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '-')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn isValidIntegerId(s: []const u8) bool {
+    if (s.len == 0 or s.len > 32) return false;
+    for (s) |c| {
+        if (c < '0' or c > '9') return false;
+    }
+    return true;
+}
+
+fn isValidTelegramToken(s: []const u8) bool {
+    if (s.len == 0 or s.len > 128) return false;
+    for (s) |c| {
+        if (!(std.ascii.isAlphanumeric(c) or c == ':' or c == '_' or c == '-')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn isValidHttpsUrl(url: []const u8) bool {
+    if (!std.mem.startsWith(u8, url, "https://")) return false;
+    for (url) |c| {
+        if (c <= 0x20 or c == 0x7f) return false;
+    }
+    return true;
+}
+
 /// Slack driver implementation
 pub const SlackDriver = struct {
     allocator: std.mem.Allocator,
     config: ChatConfig,
     sent_count: usize = 0,
+    owned_strings: std.ArrayList([]u8) = .empty,
 
     const Self = @This();
     const SLACK_API_BASE = "https://slack.com/api";
@@ -468,48 +510,18 @@ pub const SlackDriver = struct {
         };
         defer self.allocator.free(json_body);
 
-        // Parse webhook URL
-        const uri = std.Uri.parse(webhook_url) catch {
-            return NotificationResult.err("slack", "Invalid webhook URL");
-        };
+        if (!isValidHttpsUrl(webhook_url)) {
+            return NotificationResult.err("slack", "Webhook URL must use HTTPS");
+        }
 
-        // Create HTTP client
-        var http_client = std.http.Client{ .allocator = self.allocator };
-        defer http_client.deinit();
-
-        // Setup request
-        var server_header_buf: [16384]u8 = undefined;
-        var req = http_client.open(.POST, uri, .{
-            .server_header_buffer = &server_header_buf,
-            .extra_headers = &[_]std.http.Header{
-                .{ .name = "Content-Type", .value = "application/json" },
-            },
+        var resp = notifications.httpFetch(self.allocator, .POST, webhook_url, json_body, &[_]std.http.Header{
+            .{ .name = "Content-Type", .value = "application/json" },
         }) catch {
-            return NotificationResult.err("slack", "Failed to open connection");
+            return NotificationResult.err("slack", "Webhook request failed");
         };
-        defer req.deinit();
+        defer resp.deinit(self.allocator);
 
-        // Send request
-        req.send() catch {
-            return NotificationResult.err("slack", "Failed to send request");
-        };
-
-        // Write body
-        req.writer().writeAll(json_body) catch {
-            return NotificationResult.err("slack", "Failed to write body");
-        };
-
-        req.finish() catch {
-            return NotificationResult.err("slack", "Failed to finish request");
-        };
-
-        // Wait for response
-        req.wait() catch {
-            return NotificationResult.err("slack", "Failed to get response");
-        };
-
-        // Check response status
-        if (req.status != .ok) {
+        if (resp.status != .ok) {
             return NotificationResult.err("slack", "Webhook request failed");
         }
 
@@ -531,52 +543,15 @@ pub const SlackDriver = struct {
 
         // Parse API URL
         const api_url = SLACK_API_BASE ++ "/chat.postMessage";
-        const uri = std.Uri.parse(api_url) catch {
-            return NotificationResult.err("slack", "Invalid API URL");
-        };
-
-        // Create HTTP client
-        var http_client = std.http.Client{ .allocator = self.allocator };
-        defer http_client.deinit();
-
-        // Setup request
-        var server_header_buf: [16384]u8 = undefined;
-        var req = http_client.open(.POST, uri, .{
-            .server_header_buffer = &server_header_buf,
-            .extra_headers = &[_]std.http.Header{
-                .{ .name = "Authorization", .value = auth_header },
-                .{ .name = "Content-Type", .value = "application/json" },
-            },
+        var resp = notifications.httpFetch(self.allocator, .POST, api_url, json_body, &[_]std.http.Header{
+            .{ .name = "Authorization", .value = auth_header },
+            .{ .name = "Content-Type", .value = "application/json" },
         }) catch {
-            return NotificationResult.err("slack", "Failed to open connection");
+            return NotificationResult.err("slack", "Request failed");
         };
-        defer req.deinit();
+        defer resp.deinit(self.allocator);
 
-        // Send request
-        req.send() catch {
-            return NotificationResult.err("slack", "Failed to send request");
-        };
-
-        // Write body
-        req.writer().writeAll(json_body) catch {
-            return NotificationResult.err("slack", "Failed to write body");
-        };
-
-        req.finish() catch {
-            return NotificationResult.err("slack", "Failed to finish request");
-        };
-
-        // Wait for response
-        req.wait() catch {
-            return NotificationResult.err("slack", "Failed to get response");
-        };
-
-        // Read response body
-        var response_body: [4096]u8 = undefined;
-        const body_len = req.reader().readAll(&response_body) catch {
-            return NotificationResult.err("slack", "Failed to read response");
-        };
-        const response_str = response_body[0..body_len];
+        const response_str = resp.body;
 
         // Check for API success (Slack returns {"ok":true,...})
         if (std.mem.indexOf(u8, response_str, "\"ok\":true")) |_| {
@@ -584,7 +559,14 @@ pub const SlackDriver = struct {
             if (std.mem.indexOf(u8, response_str, "\"ts\":\"")) |ts_start| {
                 const ts_begin = ts_start + 6;
                 if (std.mem.indexOfPos(u8, response_str, ts_begin, "\"")) |ts_end| {
-                    const message_ts = response_str[ts_begin..ts_end];
+                    const duped = self.allocator.dupe(u8, response_str[ts_begin..ts_end]) catch null;
+                    const message_ts: ?[]const u8 = if (duped) |d| blk: {
+                        self.owned_strings.append(self.allocator, d) catch {
+                            self.allocator.free(d);
+                            break :blk null;
+                        };
+                        break :blk d;
+                    } else null;
                     self.sent_count += 1;
                     return NotificationResult.ok("slack", message_ts);
                 }
@@ -680,48 +662,15 @@ pub const SlackDriver = struct {
         };
 
         const api_url = SLACK_API_BASE ++ "/chat.update";
-        const uri = std.Uri.parse(api_url) catch {
-            return NotificationResult.err("slack", "Invalid API URL");
-        };
-
-        var http_client = std.http.Client{ .allocator = self.allocator };
-        defer http_client.deinit();
-
-        var server_header_buf: [16384]u8 = undefined;
-        var req = http_client.open(.POST, uri, .{
-            .server_header_buffer = &server_header_buf,
-            .extra_headers = &[_]std.http.Header{
-                .{ .name = "Authorization", .value = auth_header },
-                .{ .name = "Content-Type", .value = "application/json" },
-            },
+        var resp = notifications.httpFetch(self.allocator, .POST, api_url, json.items, &[_]std.http.Header{
+            .{ .name = "Authorization", .value = auth_header },
+            .{ .name = "Content-Type", .value = "application/json" },
         }) catch {
-            return NotificationResult.err("slack", "Failed to open connection");
+            return NotificationResult.err("slack", "Update failed");
         };
-        defer req.deinit();
+        defer resp.deinit(self.allocator);
 
-        req.send() catch {
-            return NotificationResult.err("slack", "Failed to send request");
-        };
-
-        req.writer().writeAll(json.items) catch {
-            return NotificationResult.err("slack", "Failed to write body");
-        };
-
-        req.finish() catch {
-            return NotificationResult.err("slack", "Failed to finish request");
-        };
-
-        req.wait() catch {
-            return NotificationResult.err("slack", "Failed to get response");
-        };
-
-        var response_body: [4096]u8 = undefined;
-        const body_len = req.reader().readAll(&response_body) catch {
-            return NotificationResult.err("slack", "Failed to read response");
-        };
-        const response_str = response_body[0..body_len];
-
-        if (std.mem.indexOf(u8, response_str, "\"ok\":true")) |_| {
+        if (std.mem.indexOf(u8, resp.body, "\"ok\":true")) |_| {
             return NotificationResult.ok("slack", message_id);
         }
         return NotificationResult.err("slack", "Update failed");
@@ -756,31 +705,13 @@ pub const SlackDriver = struct {
         const auth_header = std.fmt.bufPrint(&auth_buf, "Bearer {s}", .{token}) catch return false;
 
         const api_url = SLACK_API_BASE ++ "/chat.delete";
-        const uri = std.Uri.parse(api_url) catch return false;
-
-        var http_client = std.http.Client{ .allocator = self.allocator };
-        defer http_client.deinit();
-
-        var server_header_buf: [16384]u8 = undefined;
-        var req = http_client.open(.POST, uri, .{
-            .server_header_buffer = &server_header_buf,
-            .extra_headers = &[_]std.http.Header{
-                .{ .name = "Authorization", .value = auth_header },
-                .{ .name = "Content-Type", .value = "application/json" },
-            },
+        var resp = notifications.httpFetch(self.allocator, .POST, api_url, json.items, &[_]std.http.Header{
+            .{ .name = "Authorization", .value = auth_header },
+            .{ .name = "Content-Type", .value = "application/json" },
         }) catch return false;
-        defer req.deinit();
+        defer resp.deinit(self.allocator);
 
-        req.send() catch return false;
-        req.writer().writeAll(json.items) catch return false;
-        req.finish() catch return false;
-        req.wait() catch return false;
-
-        var response_body: [4096]u8 = undefined;
-        const body_len = req.reader().readAll(&response_body) catch return false;
-        const response_str = response_body[0..body_len];
-
-        return std.mem.indexOf(u8, response_str, "\"ok\":true") != null;
+        return std.mem.indexOf(u8, resp.body, "\"ok\":true") != null;
     }
 
     fn addReaction(ptr: *anyopaque, channel: []const u8, message_id: []const u8, emoji: []const u8) bool {
@@ -817,35 +748,21 @@ pub const SlackDriver = struct {
         const auth_header = std.fmt.bufPrint(&auth_buf, "Bearer {s}", .{token}) catch return false;
 
         const api_url = SLACK_API_BASE ++ "/reactions.add";
-        const uri = std.Uri.parse(api_url) catch return false;
-
-        var http_client = std.http.Client{ .allocator = self.allocator };
-        defer http_client.deinit();
-
-        var server_header_buf: [16384]u8 = undefined;
-        var req = http_client.open(.POST, uri, .{
-            .server_header_buffer = &server_header_buf,
-            .extra_headers = &[_]std.http.Header{
-                .{ .name = "Authorization", .value = auth_header },
-                .{ .name = "Content-Type", .value = "application/json" },
-            },
+        var resp = notifications.httpFetch(self.allocator, .POST, api_url, json.items, &[_]std.http.Header{
+            .{ .name = "Authorization", .value = auth_header },
+            .{ .name = "Content-Type", .value = "application/json" },
         }) catch return false;
-        defer req.deinit();
+        defer resp.deinit(self.allocator);
 
-        req.send() catch return false;
-        req.writer().writeAll(json.items) catch return false;
-        req.finish() catch return false;
-        req.wait() catch return false;
-
-        var response_body: [4096]u8 = undefined;
-        const body_len = req.reader().readAll(&response_body) catch return false;
-        const response_str = response_body[0..body_len];
-
-        return std.mem.indexOf(u8, response_str, "\"ok\":true") != null;
+        return std.mem.indexOf(u8, resp.body, "\"ok\":true") != null;
     }
 
     fn deinit(ptr: *anyopaque) void {
         const self: *Self = @ptrCast(@alignCast(ptr));
+        for (self.owned_strings.items) |s| {
+            self.allocator.free(s);
+        }
+        self.owned_strings.deinit(self.allocator);
         self.allocator.destroy(self);
     }
 
@@ -859,6 +776,7 @@ pub const DiscordDriver = struct {
     allocator: std.mem.Allocator,
     config: ChatConfig,
     sent_count: usize = 0,
+    owned_strings: std.ArrayList([]u8) = .empty,
 
     const Self = @This();
     const DISCORD_API_BASE = "https://discord.com/api/v10";
@@ -1007,42 +925,19 @@ pub const DiscordDriver = struct {
         };
         defer self.allocator.free(json_body);
 
-        const uri = std.Uri.parse(webhook_url) catch {
-            return NotificationResult.err("discord", "Invalid webhook URL");
-        };
+        if (!isValidHttpsUrl(webhook_url)) {
+            return NotificationResult.err("discord", "Webhook URL must use HTTPS");
+        }
 
-        var http_client = std.http.Client{ .allocator = self.allocator };
-        defer http_client.deinit();
-
-        var server_header_buf: [16384]u8 = undefined;
-        var req = http_client.open(.POST, uri, .{
-            .server_header_buffer = &server_header_buf,
-            .extra_headers = &[_]std.http.Header{
-                .{ .name = "Content-Type", .value = "application/json" },
-            },
+        var resp = notifications.httpFetch(self.allocator, .POST, webhook_url, json_body, &[_]std.http.Header{
+            .{ .name = "Content-Type", .value = "application/json" },
         }) catch {
-            return NotificationResult.err("discord", "Failed to open connection");
+            return NotificationResult.err("discord", "Webhook request failed");
         };
-        defer req.deinit();
-
-        req.send() catch {
-            return NotificationResult.err("discord", "Failed to send request");
-        };
-
-        req.writer().writeAll(json_body) catch {
-            return NotificationResult.err("discord", "Failed to write body");
-        };
-
-        req.finish() catch {
-            return NotificationResult.err("discord", "Failed to finish request");
-        };
-
-        req.wait() catch {
-            return NotificationResult.err("discord", "Failed to get response");
-        };
+        defer resp.deinit(self.allocator);
 
         // Discord webhooks return 204 No Content on success
-        if (req.status == .no_content or req.status == .ok) {
+        if (resp.status == .no_content or resp.status == .ok) {
             self.sent_count += 1;
             return NotificationResult.ok("discord", "webhook_sent");
         }
@@ -1063,60 +958,37 @@ pub const DiscordDriver = struct {
         };
 
         // Build API URL with channel ID
+        if (!isValidPathSegment(message.channel)) {
+            return NotificationResult.err("discord", "Invalid channel ID");
+        }
         var url_buf: [512]u8 = undefined;
         const api_url = std.fmt.bufPrint(&url_buf, "{s}/channels/{s}/messages", .{ DISCORD_API_BASE, message.channel }) catch {
             return NotificationResult.err("discord", "Channel ID too long");
         };
 
-        const uri = std.Uri.parse(api_url) catch {
-            return NotificationResult.err("discord", "Invalid API URL");
-        };
-
-        var http_client = std.http.Client{ .allocator = self.allocator };
-        defer http_client.deinit();
-
-        var server_header_buf: [16384]u8 = undefined;
-        var req = http_client.open(.POST, uri, .{
-            .server_header_buffer = &server_header_buf,
-            .extra_headers = &[_]std.http.Header{
-                .{ .name = "Authorization", .value = auth_header },
-                .{ .name = "Content-Type", .value = "application/json" },
-            },
+        var resp = notifications.httpFetch(self.allocator, .POST, api_url, json_body, &[_]std.http.Header{
+            .{ .name = "Authorization", .value = auth_header },
+            .{ .name = "Content-Type", .value = "application/json" },
         }) catch {
-            return NotificationResult.err("discord", "Failed to open connection");
+            return NotificationResult.err("discord", "API request failed");
         };
-        defer req.deinit();
+        defer resp.deinit(self.allocator);
 
-        req.send() catch {
-            return NotificationResult.err("discord", "Failed to send request");
-        };
-
-        req.writer().writeAll(json_body) catch {
-            return NotificationResult.err("discord", "Failed to write body");
-        };
-
-        req.finish() catch {
-            return NotificationResult.err("discord", "Failed to finish request");
-        };
-
-        req.wait() catch {
-            return NotificationResult.err("discord", "Failed to get response");
-        };
-
-        if (req.status == .ok or req.status == .created) {
-            // Read response to get message ID
-            var response_body: [4096]u8 = undefined;
-            const body_len = req.reader().readAll(&response_body) catch {
-                self.sent_count += 1;
-                return NotificationResult.ok("discord", null);
-            };
-            const response_str = response_body[0..body_len];
+        if (resp.status == .ok or resp.status == .created) {
+            const response_str = resp.body;
 
             // Extract message ID from response
             if (std.mem.indexOf(u8, response_str, "\"id\":\"")) |id_start| {
                 const id_begin = id_start + 6;
                 if (std.mem.indexOfPos(u8, response_str, id_begin, "\"")) |id_end| {
-                    const message_id = response_str[id_begin..id_end];
+                    const duped = self.allocator.dupe(u8, response_str[id_begin..id_end]) catch null;
+                    const message_id: ?[]const u8 = if (duped) |d| blk: {
+                        self.owned_strings.append(self.allocator, d) catch {
+                            self.allocator.free(d);
+                            break :blk null;
+                        };
+                        break :blk d;
+                    } else null;
                     self.sent_count += 1;
                     return NotificationResult.ok("discord", message_id);
                 }
@@ -1184,47 +1056,23 @@ pub const DiscordDriver = struct {
         };
 
         // Build API URL
+        if (!isValidPathSegment(channel) or !isValidPathSegment(message_id)) {
+            return NotificationResult.err("discord", "Invalid channel or message ID");
+        }
         var url_buf: [512]u8 = undefined;
         const api_url = std.fmt.bufPrint(&url_buf, "{s}/channels/{s}/messages/{s}", .{ DISCORD_API_BASE, channel, message_id }) catch {
             return NotificationResult.err("discord", "URL too long");
         };
 
-        const uri = std.Uri.parse(api_url) catch {
-            return NotificationResult.err("discord", "Invalid API URL");
-        };
-
-        var http_client = std.http.Client{ .allocator = self.allocator };
-        defer http_client.deinit();
-
-        var server_header_buf: [16384]u8 = undefined;
-        var req = http_client.open(.PATCH, uri, .{
-            .server_header_buffer = &server_header_buf,
-            .extra_headers = &[_]std.http.Header{
-                .{ .name = "Authorization", .value = auth_header },
-                .{ .name = "Content-Type", .value = "application/json" },
-            },
+        var resp = notifications.httpFetch(self.allocator, .PATCH, api_url, json.items, &[_]std.http.Header{
+            .{ .name = "Authorization", .value = auth_header },
+            .{ .name = "Content-Type", .value = "application/json" },
         }) catch {
-            return NotificationResult.err("discord", "Failed to open connection");
+            return NotificationResult.err("discord", "Update failed");
         };
-        defer req.deinit();
+        defer resp.deinit(self.allocator);
 
-        req.send() catch {
-            return NotificationResult.err("discord", "Failed to send request");
-        };
-
-        req.writer().writeAll(json.items) catch {
-            return NotificationResult.err("discord", "Failed to write body");
-        };
-
-        req.finish() catch {
-            return NotificationResult.err("discord", "Failed to finish request");
-        };
-
-        req.wait() catch {
-            return NotificationResult.err("discord", "Failed to get response");
-        };
-
-        if (req.status == .ok) {
+        if (resp.status == .ok) {
             return NotificationResult.ok("discord", message_id);
         }
         return NotificationResult.err("discord", "Update failed");
@@ -1242,28 +1090,18 @@ pub const DiscordDriver = struct {
         var auth_buf: [256]u8 = undefined;
         const auth_header = std.fmt.bufPrint(&auth_buf, "Bot {s}", .{token}) catch return false;
 
+        if (!isValidPathSegment(channel) or !isValidPathSegment(message_id)) {
+            return false;
+        }
         var url_buf: [512]u8 = undefined;
         const api_url = std.fmt.bufPrint(&url_buf, "{s}/channels/{s}/messages/{s}", .{ DISCORD_API_BASE, channel, message_id }) catch return false;
 
-        const uri = std.Uri.parse(api_url) catch return false;
-
-        var http_client = std.http.Client{ .allocator = self.allocator };
-        defer http_client.deinit();
-
-        var server_header_buf: [16384]u8 = undefined;
-        var req = http_client.open(.DELETE, uri, .{
-            .server_header_buffer = &server_header_buf,
-            .extra_headers = &[_]std.http.Header{
-                .{ .name = "Authorization", .value = auth_header },
-            },
+        var resp = notifications.httpFetch(self.allocator, .DELETE, api_url, null, &[_]std.http.Header{
+            .{ .name = "Authorization", .value = auth_header },
         }) catch return false;
-        defer req.deinit();
+        defer resp.deinit(self.allocator);
 
-        req.send() catch return false;
-        req.finish() catch return false;
-        req.wait() catch return false;
-
-        return req.status == .no_content or req.status == .ok;
+        return resp.status == .no_content or resp.status == .ok;
     }
 
     fn addReaction(ptr: *anyopaque, channel: []const u8, message_id: []const u8, emoji: []const u8) bool {
@@ -1292,6 +1130,9 @@ pub const DiscordDriver = struct {
             }
         }
 
+        if (!isValidPathSegment(channel) or !isValidPathSegment(message_id)) {
+            return false;
+        }
         var url_buf: [512]u8 = undefined;
         const api_url = std.fmt.bufPrint(&url_buf, "{s}/channels/{s}/messages/{s}/reactions/{s}/@me", .{
             DISCORD_API_BASE,
@@ -1300,29 +1141,20 @@ pub const DiscordDriver = struct {
             emoji_encoded.items,
         }) catch return false;
 
-        const uri = std.Uri.parse(api_url) catch return false;
-
-        var http_client = std.http.Client{ .allocator = self.allocator };
-        defer http_client.deinit();
-
-        var server_header_buf: [16384]u8 = undefined;
-        var req = http_client.open(.PUT, uri, .{
-            .server_header_buffer = &server_header_buf,
-            .extra_headers = &[_]std.http.Header{
-                .{ .name = "Authorization", .value = auth_header },
-            },
+        var resp = notifications.httpFetch(self.allocator, .PUT, api_url, null, &[_]std.http.Header{
+            .{ .name = "Authorization", .value = auth_header },
         }) catch return false;
-        defer req.deinit();
+        defer resp.deinit(self.allocator);
 
-        req.send() catch return false;
-        req.finish() catch return false;
-        req.wait() catch return false;
-
-        return req.status == .no_content or req.status == .ok;
+        return resp.status == .no_content or resp.status == .ok;
     }
 
     fn deinit(ptr: *anyopaque) void {
         const self: *Self = @ptrCast(@alignCast(ptr));
+        for (self.owned_strings.items) |s| {
+            self.allocator.free(s);
+        }
+        self.owned_strings.deinit(self.allocator);
         self.allocator.destroy(self);
     }
 
@@ -1448,42 +1280,19 @@ pub const TeamsDriver = struct {
             };
         defer self.allocator.free(json_body);
 
-        const uri = std.Uri.parse(webhook_url) catch {
-            return NotificationResult.err("teams", "Invalid webhook URL");
-        };
+        if (!isValidHttpsUrl(webhook_url)) {
+            return NotificationResult.err("teams", "Webhook URL must use HTTPS");
+        }
 
-        var http_client = std.http.Client{ .allocator = self.allocator };
-        defer http_client.deinit();
-
-        var server_header_buf: [16384]u8 = undefined;
-        var req = http_client.open(.POST, uri, .{
-            .server_header_buffer = &server_header_buf,
-            .extra_headers = &[_]std.http.Header{
-                .{ .name = "Content-Type", .value = "application/json" },
-            },
+        var resp = notifications.httpFetch(self.allocator, .POST, webhook_url, json_body, &[_]std.http.Header{
+            .{ .name = "Content-Type", .value = "application/json" },
         }) catch {
-            return NotificationResult.err("teams", "Failed to open connection");
+            return NotificationResult.err("teams", "Webhook request failed");
         };
-        defer req.deinit();
-
-        req.send() catch {
-            return NotificationResult.err("teams", "Failed to send request");
-        };
-
-        req.writer().writeAll(json_body) catch {
-            return NotificationResult.err("teams", "Failed to write body");
-        };
-
-        req.finish() catch {
-            return NotificationResult.err("teams", "Failed to finish request");
-        };
-
-        req.wait() catch {
-            return NotificationResult.err("teams", "Failed to get response");
-        };
+        defer resp.deinit(self.allocator);
 
         // Teams returns 200 OK with "1" on success
-        if (req.status == .ok) {
+        if (resp.status == .ok) {
             self.sent_count += 1;
             return NotificationResult.ok("teams", "webhook_sent");
         }
@@ -1536,6 +1345,7 @@ pub const TelegramDriver = struct {
     allocator: std.mem.Allocator,
     config: ChatConfig,
     sent_count: usize = 0,
+    owned_strings: std.ArrayList([]u8) = .empty,
 
     const Self = @This();
     const TELEGRAM_API_BASE = "https://api.telegram.org/bot";
@@ -1620,6 +1430,7 @@ pub const TelegramDriver = struct {
         // Reply to message
         const reply_id = reply_to orelse message.reply_to;
         if (reply_id) |rid| {
+            if (!isValidIntegerId(rid)) return error.InvalidMessageId;
             try json.appendSlice(allocator, ",\"reply_to_message_id\":");
             try json.appendSlice(allocator, rid);
         }
@@ -1641,41 +1452,23 @@ pub const TelegramDriver = struct {
 
     fn makeApiRequest(self: *Self, method: []const u8, json_body: []const u8) ![]u8 {
         const token = self.config.telegram_token orelse return error.NoToken;
+        if (!isValidTelegramToken(token)) return error.InvalidToken;
 
         // Build API URL
         var url_buf: [512]u8 = undefined;
         const api_url = std.fmt.bufPrint(&url_buf, "{s}{s}/{s}", .{ TELEGRAM_API_BASE, token, method }) catch return error.UrlTooLong;
 
-        const uri = std.Uri.parse(api_url) catch return error.InvalidUrl;
+        var resp = notifications.httpFetch(self.allocator, .POST, api_url, json_body, &[_]std.http.Header{
+            .{ .name = "Content-Type", .value = "application/json" },
+        }) catch return error.RequestFailed;
+        errdefer resp.deinit(self.allocator);
 
-        var http_client = std.http.Client{ .allocator = self.allocator };
-        defer http_client.deinit();
-
-        var server_header_buf: [16384]u8 = undefined;
-        var req = http_client.open(.POST, uri, .{
-            .server_header_buffer = &server_header_buf,
-            .extra_headers = &[_]std.http.Header{
-                .{ .name = "Content-Type", .value = "application/json" },
-            },
-        }) catch return error.ConnectionFailed;
-        defer req.deinit();
-
-        req.send() catch return error.SendFailed;
-        req.writer().writeAll(json_body) catch return error.WriteFailed;
-        req.finish() catch return error.FinishFailed;
-        req.wait() catch return error.ResponseFailed;
-
-        if (req.status != .ok) {
+        if (resp.status != .ok) {
+            resp.deinit(self.allocator);
             return error.RequestFailed;
         }
 
-        // Read response
-        var response_body: [4096]u8 = undefined;
-        const body_len = req.reader().readAll(&response_body) catch return error.ReadFailed;
-
-        const result = try self.allocator.alloc(u8, body_len);
-        @memcpy(result, response_body[0..body_len]);
-        return result;
+        return resp.body;
     }
 
     fn send(ptr: *anyopaque, message: ChatMessage) NotificationResult {
@@ -1704,7 +1497,14 @@ pub const TelegramDriver = struct {
                     id_end += 1;
                 }
                 if (id_end > id_begin) {
-                    const message_id = response[id_begin..id_end];
+                    const duped = self.allocator.dupe(u8, response[id_begin..id_end]) catch null;
+                    const message_id: ?[]const u8 = if (duped) |d| blk: {
+                        self.owned_strings.append(self.allocator, d) catch {
+                            self.allocator.free(d);
+                            break :blk null;
+                        };
+                        break :blk d;
+                    } else null;
                     self.sent_count += 1;
                     return NotificationResult.ok("telegram", message_id);
                 }
@@ -1748,6 +1548,9 @@ pub const TelegramDriver = struct {
 
         if (self.config.telegram_token == null) {
             return NotificationResult.err("telegram", "No Telegram token configured");
+        }
+        if (!isValidIntegerId(message_id)) {
+            return NotificationResult.err("telegram", "Invalid message ID");
         }
 
         // Build editMessageText payload
@@ -1804,6 +1607,9 @@ pub const TelegramDriver = struct {
         if (self.config.telegram_token == null) {
             return false;
         }
+        if (!isValidIntegerId(message_id)) {
+            return false;
+        }
 
         // Build deleteMessage payload
         var json: std.ArrayList(u8) = .empty;
@@ -1828,6 +1634,9 @@ pub const TelegramDriver = struct {
         const self: *Self = @ptrCast(@alignCast(ptr));
 
         if (self.config.telegram_token == null) {
+            return false;
+        }
+        if (!isValidIntegerId(message_id)) {
             return false;
         }
 
@@ -1857,6 +1666,10 @@ pub const TelegramDriver = struct {
 
     fn deinit(ptr: *anyopaque) void {
         const self: *Self = @ptrCast(@alignCast(ptr));
+        for (self.owned_strings.items) |s| {
+            self.allocator.free(s);
+        }
+        self.owned_strings.deinit(self.allocator);
         self.allocator.destroy(self);
     }
 
@@ -1970,6 +1783,7 @@ pub const MemoryDriver = struct {
 /// Create a chat driver based on configuration
 pub fn createDriver(allocator: std.mem.Allocator, config: ChatConfig) !*ChatDriver {
     const driver_ptr = try allocator.create(ChatDriver);
+    errdefer allocator.destroy(driver_ptr);
 
     switch (config.driver_type) {
         .slack => {
@@ -1993,6 +1807,7 @@ pub fn createDriver(allocator: std.mem.Allocator, config: ChatConfig) !*ChatDriv
             driver_ptr.* = mem.driver();
         },
     }
+    driver_ptr.wrapper_allocator = allocator;
 
     return driver_ptr;
 }
@@ -2026,11 +1841,11 @@ test "memory driver send" {
     const allocator = std.testing.allocator;
     const mem_driver = try MemoryDriver.init(allocator);
     defer mem_driver.allocator.destroy(mem_driver);
-    defer mem_driver.sent_messages.deinit();
+    defer mem_driver.sent_messages.deinit(allocator);
     defer {
         var it = mem_driver.reactions.iterator();
         while (it.next()) |entry| {
-            entry.value_ptr.deinit();
+            entry.value_ptr.deinit(allocator);
         }
         mem_driver.reactions.deinit();
     }
@@ -2043,4 +1858,14 @@ test "memory driver send" {
     try std.testing.expect(result.success);
     try std.testing.expectEqualStrings("memory", result.provider);
     try std.testing.expectEqual(@as(usize, 1), mem_driver.getSentMessages().len);
+}
+
+test "createDriver has no leak and telegram rejects injected reply_to" {
+    const allocator = std.testing.allocator;
+    const drv = try createDriver(allocator, ChatConfig.memory());
+    defer drv.deinit();
+
+    var msg = ChatMessage.init("12345", "hi");
+    msg.reply_to = "1,\"disable_notification\":false";
+    try std.testing.expectError(error.InvalidMessageId, TelegramDriver.buildSendMessagePayload(allocator, msg, null));
 }

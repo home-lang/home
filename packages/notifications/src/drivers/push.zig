@@ -212,6 +212,7 @@ pub const PushSendResult = struct {
 pub const PushDriver = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
+    wrapper_allocator: ?std.mem.Allocator = null,
 
     pub const VTable = struct {
         send: *const fn (ptr: *anyopaque, message: PushMessage) NotificationResult,
@@ -239,7 +240,11 @@ pub const PushDriver = struct {
     }
 
     pub fn deinit(self: *PushDriver) void {
+        const wrapper_alloc = self.wrapper_allocator;
         self.vtable.deinit(self.ptr);
+        if (wrapper_alloc) |alloc| {
+            alloc.destroy(self);
+        }
     }
 
     pub fn getDriverName(self: *PushDriver) []const u8 {
@@ -252,6 +257,7 @@ pub const FcmDriver = struct {
     allocator: std.mem.Allocator,
     config: PushConfig,
     sent_count: usize = 0,
+    owned_strings: std.ArrayList([]u8) = .empty,
 
     const Self = @This();
     // Note: The FCM v1 API requires OAuth2 authentication with service account.
@@ -401,7 +407,7 @@ pub const FcmDriver = struct {
         }
 
         // Priority
-        if (message.priority == .high or message.priority == .critical) {
+        if (message.priority == .high or message.priority == .urgent) {
             try json.appendSlice(allocator, ",\"priority\":\"high\"");
         }
 
@@ -433,60 +439,33 @@ pub const FcmDriver = struct {
             return NotificationResult.err("fcm", "Server key too long");
         };
 
-        const uri = std.Uri.parse(FCM_LEGACY_URL) catch {
-            return NotificationResult.err("fcm", "Invalid URL");
-        };
-
-        var http_client = std.http.Client{ .allocator = self.allocator };
-        defer http_client.deinit();
-
-        var server_header_buf: [16384]u8 = undefined;
-        var req = http_client.open(.POST, uri, .{
-            .server_header_buffer = &server_header_buf,
-            .extra_headers = &[_]std.http.Header{
-                .{ .name = "Authorization", .value = auth_header },
-                .{ .name = "Content-Type", .value = "application/json" },
-            },
+        var resp = notifications.httpFetch(self.allocator, .POST, FCM_LEGACY_URL, json_body, &[_]std.http.Header{
+            .{ .name = "Authorization", .value = auth_header },
+            .{ .name = "Content-Type", .value = "application/json" },
         }) catch {
-            return NotificationResult.err("fcm", "Failed to open connection");
+            return NotificationResult.err("fcm", "Request failed");
         };
-        defer req.deinit();
+        defer resp.deinit(self.allocator);
 
-        req.send() catch {
-            return NotificationResult.err("fcm", "Failed to send request");
-        };
-
-        req.writer().writeAll(json_body) catch {
-            return NotificationResult.err("fcm", "Failed to write body");
-        };
-
-        req.finish() catch {
-            return NotificationResult.err("fcm", "Failed to finish request");
-        };
-
-        req.wait() catch {
-            return NotificationResult.err("fcm", "Failed to get response");
-        };
-
-        if (req.status == .ok) {
-            // Read response
-            var response_body: [4096]u8 = undefined;
-            const body_len = req.reader().readAll(&response_body) catch {
-                self.sent_count += 1;
-                return NotificationResult.ok("fcm", null);
-            };
-            const response_str = response_body[0..body_len];
+        if (resp.status == .ok) {
+            const response_str = resp.body;
 
             // Extract message_id from response
             if (std.mem.indexOf(u8, response_str, "\"message_id\":")) |id_start| {
                 const search_start = id_start + 13;
-                // Skip potential whitespace and quotes
                 var start = search_start;
                 while (start < response_str.len and (response_str[start] == ' ' or response_str[start] == '"')) {
                     start += 1;
                 }
                 if (std.mem.indexOfPos(u8, response_str, start, "\"")) |end| {
-                    const msg_id = response_str[start..end];
+                    const duped = self.allocator.dupe(u8, response_str[start..end]) catch null;
+                    const msg_id: ?[]const u8 = if (duped) |d| blk: {
+                        self.owned_strings.append(self.allocator, d) catch {
+                            self.allocator.free(d);
+                            break :blk null;
+                        };
+                        break :blk d;
+                    } else null;
                     self.sent_count += 1;
                     return NotificationResult.ok("fcm", msg_id);
                 }
@@ -577,27 +556,13 @@ pub const FcmDriver = struct {
         const auth_header = std.fmt.bufPrint(&auth_buf, "key={s}", .{credentials}) catch return false;
 
         const api_url = IID_BASE ++ ":batchAdd";
-        const uri = std.Uri.parse(api_url) catch return false;
-
-        var http_client = std.http.Client{ .allocator = self.allocator };
-        defer http_client.deinit();
-
-        var server_header_buf: [16384]u8 = undefined;
-        var req = http_client.open(.POST, uri, .{
-            .server_header_buffer = &server_header_buf,
-            .extra_headers = &[_]std.http.Header{
-                .{ .name = "Authorization", .value = auth_header },
-                .{ .name = "Content-Type", .value = "application/json" },
-            },
+        var resp = notifications.httpFetch(self.allocator, .POST, api_url, json.items, &[_]std.http.Header{
+            .{ .name = "Authorization", .value = auth_header },
+            .{ .name = "Content-Type", .value = "application/json" },
         }) catch return false;
-        defer req.deinit();
+        defer resp.deinit(self.allocator);
 
-        req.send() catch return false;
-        req.writer().writeAll(json.items) catch return false;
-        req.finish() catch return false;
-        req.wait() catch return false;
-
-        return req.status == .ok;
+        return resp.status == .ok;
     }
 
     fn unsubscribeFromTopic(ptr: *anyopaque, tokens: []const []const u8, topic: []const u8) bool {
@@ -635,31 +600,21 @@ pub const FcmDriver = struct {
         const auth_header = std.fmt.bufPrint(&auth_buf, "key={s}", .{credentials}) catch return false;
 
         const api_url = IID_BASE ++ ":batchRemove";
-        const uri = std.Uri.parse(api_url) catch return false;
-
-        var http_client = std.http.Client{ .allocator = self.allocator };
-        defer http_client.deinit();
-
-        var server_header_buf: [16384]u8 = undefined;
-        var req = http_client.open(.POST, uri, .{
-            .server_header_buffer = &server_header_buf,
-            .extra_headers = &[_]std.http.Header{
-                .{ .name = "Authorization", .value = auth_header },
-                .{ .name = "Content-Type", .value = "application/json" },
-            },
+        var resp = notifications.httpFetch(self.allocator, .POST, api_url, json.items, &[_]std.http.Header{
+            .{ .name = "Authorization", .value = auth_header },
+            .{ .name = "Content-Type", .value = "application/json" },
         }) catch return false;
-        defer req.deinit();
+        defer resp.deinit(self.allocator);
 
-        req.send() catch return false;
-        req.writer().writeAll(json.items) catch return false;
-        req.finish() catch return false;
-        req.wait() catch return false;
-
-        return req.status == .ok;
+        return resp.status == .ok;
     }
 
     fn deinit(ptr: *anyopaque) void {
         const self: *Self = @ptrCast(@alignCast(ptr));
+        for (self.owned_strings.items) |s| {
+            self.allocator.free(s);
+        }
+        self.owned_strings.deinit(self.allocator);
         self.allocator.destroy(self);
     }
 
@@ -707,9 +662,8 @@ pub const ApnsDriver = struct {
         // (or api.sandbox.push.apple.com for development)
         // Uses HTTP/2 with JWT authentication
         // Headers: authorization, apns-topic, apns-push-type, apns-priority, apns-expiration
-
-        self.sent_count += 1;
-        return NotificationResult.ok("apns", "apns_msg_12345");
+        _ = self;
+        return NotificationResult.err("apns", "APNS driver not implemented");
     }
 
     fn sendToTopic(ptr: *anyopaque, topic: []const u8, message: PushMessage) NotificationResult {
@@ -749,6 +703,7 @@ pub const ExpoDriver = struct {
     allocator: std.mem.Allocator,
     config: PushConfig,
     sent_count: usize = 0,
+    owned_strings: std.ArrayList([]u8) = .empty,
 
     const Self = @This();
     const EXPO_API_URL = "https://exp.host/--/api/v2/push/send";
@@ -857,7 +812,7 @@ pub const ExpoDriver = struct {
             }
 
             // Priority
-            if (message.priority == .high or message.priority == .critical) {
+            if (message.priority == .high or message.priority == .urgent) {
                 try json.appendSlice(allocator, ",\"priority\":\"high\"");
             }
 
@@ -899,13 +854,6 @@ pub const ExpoDriver = struct {
         };
         defer self.allocator.free(json_body);
 
-        const uri = std.Uri.parse(EXPO_API_URL) catch {
-            return NotificationResult.err("expo", "Invalid URL");
-        };
-
-        var http_client = std.http.Client{ .allocator = self.allocator };
-        defer http_client.deinit();
-
         // Build headers
         var headers: std.ArrayList(std.http.Header) = .empty;
         defer headers.deinit(self.allocator);
@@ -928,44 +876,26 @@ pub const ExpoDriver = struct {
             };
         }
 
-        var server_header_buf: [16384]u8 = undefined;
-        var req = http_client.open(.POST, uri, .{
-            .server_header_buffer = &server_header_buf,
-            .extra_headers = headers.items,
-        }) catch {
-            return NotificationResult.err("expo", "Failed to open connection");
+        var resp = notifications.httpFetch(self.allocator, .POST, EXPO_API_URL, json_body, headers.items) catch {
+            return NotificationResult.err("expo", "Request failed");
         };
-        defer req.deinit();
+        defer resp.deinit(self.allocator);
 
-        req.send() catch {
-            return NotificationResult.err("expo", "Failed to send request");
-        };
-
-        req.writer().writeAll(json_body) catch {
-            return NotificationResult.err("expo", "Failed to write body");
-        };
-
-        req.finish() catch {
-            return NotificationResult.err("expo", "Failed to finish request");
-        };
-
-        req.wait() catch {
-            return NotificationResult.err("expo", "Failed to get response");
-        };
-
-        if (req.status == .ok) {
-            var response_body: [4096]u8 = undefined;
-            const body_len = req.reader().readAll(&response_body) catch {
-                self.sent_count += 1;
-                return NotificationResult.ok("expo", null);
-            };
-            const response_str = response_body[0..body_len];
+        if (resp.status == .ok) {
+            const response_str = resp.body;
 
             // Extract receipt ID if present
             if (std.mem.indexOf(u8, response_str, "\"id\":\"")) |id_start| {
                 const id_begin = id_start + 6;
                 if (std.mem.indexOfPos(u8, response_str, id_begin, "\"")) |id_end| {
-                    const receipt_id = response_str[id_begin..id_end];
+                    const duped = self.allocator.dupe(u8, response_str[id_begin..id_end]) catch null;
+                    const receipt_id: ?[]const u8 = if (duped) |d| blk: {
+                        self.owned_strings.append(self.allocator, d) catch {
+                            self.allocator.free(d);
+                            break :blk null;
+                        };
+                        break :blk d;
+                    } else null;
                     self.sent_count += 1;
                     return NotificationResult.ok("expo", receipt_id);
                 }
@@ -1001,6 +931,10 @@ pub const ExpoDriver = struct {
 
     fn deinit(ptr: *anyopaque) void {
         const self: *Self = @ptrCast(@alignCast(ptr));
+        for (self.owned_strings.items) |s| {
+            self.allocator.free(s);
+        }
+        self.owned_strings.deinit(self.allocator);
         self.allocator.destroy(self);
     }
 
@@ -1014,6 +948,7 @@ pub const OneSignalDriver = struct {
     allocator: std.mem.Allocator,
     config: PushConfig,
     sent_count: usize = 0,
+    owned_strings: std.ArrayList([]u8) = .empty,
 
     const Self = @This();
     const ONESIGNAL_API_URL = "https://onesignal.com/api/v1/notifications";
@@ -1115,8 +1050,8 @@ pub const OneSignalDriver = struct {
             }
             try json.appendSlice(self.allocator, "]");
         } else {
-            // Default to all subscribed users
-            try json.appendSlice(self.allocator, ",\"included_segments\":[\"Subscribed Users\"]");
+            // Never silently mass-broadcast to all users when no recipients were specified
+            return error.NoRecipients;
         }
 
         // Image
@@ -1163,7 +1098,7 @@ pub const OneSignalDriver = struct {
         }
 
         // Priority
-        if (message.priority == .high or message.priority == .critical) {
+        if (message.priority == .high or message.priority == .urgent) {
             try json.appendSlice(self.allocator, ",\"priority\":10");
         }
 
@@ -1182,54 +1117,29 @@ pub const OneSignalDriver = struct {
             return NotificationResult.err("onesignal", "API key too long");
         };
 
-        const uri = std.Uri.parse(ONESIGNAL_API_URL) catch {
-            return NotificationResult.err("onesignal", "Invalid URL");
-        };
-
-        var http_client = std.http.Client{ .allocator = self.allocator };
-        defer http_client.deinit();
-
-        var server_header_buf: [16384]u8 = undefined;
-        var req = http_client.open(.POST, uri, .{
-            .server_header_buffer = &server_header_buf,
-            .extra_headers = &[_]std.http.Header{
-                .{ .name = "Authorization", .value = auth_header },
-                .{ .name = "Content-Type", .value = "application/json" },
-            },
+        var resp = notifications.httpFetch(self.allocator, .POST, ONESIGNAL_API_URL, json_body, &[_]std.http.Header{
+            .{ .name = "Authorization", .value = auth_header },
+            .{ .name = "Content-Type", .value = "application/json" },
         }) catch {
-            return NotificationResult.err("onesignal", "Failed to open connection");
+            return NotificationResult.err("onesignal", "Request failed");
         };
-        defer req.deinit();
+        defer resp.deinit(self.allocator);
 
-        req.send() catch {
-            return NotificationResult.err("onesignal", "Failed to send request");
-        };
-
-        req.writer().writeAll(json_body) catch {
-            return NotificationResult.err("onesignal", "Failed to write body");
-        };
-
-        req.finish() catch {
-            return NotificationResult.err("onesignal", "Failed to finish request");
-        };
-
-        req.wait() catch {
-            return NotificationResult.err("onesignal", "Failed to get response");
-        };
-
-        if (req.status == .ok or req.status == .created) {
-            var response_body: [4096]u8 = undefined;
-            const body_len = req.reader().readAll(&response_body) catch {
-                self.sent_count += 1;
-                return NotificationResult.ok("onesignal", null);
-            };
-            const response_str = response_body[0..body_len];
+        if (resp.status == .ok or resp.status == .created) {
+            const response_str = resp.body;
 
             // Extract notification ID
             if (std.mem.indexOf(u8, response_str, "\"id\":\"")) |id_start| {
                 const id_begin = id_start + 6;
                 if (std.mem.indexOfPos(u8, response_str, id_begin, "\"")) |id_end| {
-                    const notification_id = response_str[id_begin..id_end];
+                    const duped = self.allocator.dupe(u8, response_str[id_begin..id_end]) catch null;
+                    const notification_id: ?[]const u8 = if (duped) |d| blk: {
+                        self.owned_strings.append(self.allocator, d) catch {
+                            self.allocator.free(d);
+                            break :blk null;
+                        };
+                        break :blk d;
+                    } else null;
                     self.sent_count += 1;
                     return NotificationResult.ok("onesignal", notification_id);
                 }
@@ -1282,6 +1192,10 @@ pub const OneSignalDriver = struct {
 
     fn deinit(ptr: *anyopaque) void {
         const self: *Self = @ptrCast(@alignCast(ptr));
+        for (self.owned_strings.items) |s| {
+            self.allocator.free(s);
+        }
+        self.owned_strings.deinit(self.allocator);
         self.allocator.destroy(self);
     }
 
@@ -1349,7 +1263,7 @@ pub const MemoryDriver = struct {
 
     fn unsubscribeFromTopic(ptr: *anyopaque, tokens: []const []const u8, topic: []const u8) bool {
         const self: *Self = @ptrCast(@alignCast(ptr));
-        if (self.subscriptions.get(topic)) |*list| {
+        if (self.subscriptions.getPtr(topic)) |list| {
             for (tokens) |token| {
                 for (list.items, 0..) |item, i| {
                     if (std.mem.eql(u8, item, token)) {
@@ -1393,6 +1307,7 @@ pub const MemoryDriver = struct {
 /// Create a push driver based on configuration
 pub fn createDriver(allocator: std.mem.Allocator, config: PushConfig) !*PushDriver {
     const driver_ptr = try allocator.create(PushDriver);
+    errdefer allocator.destroy(driver_ptr);
 
     switch (config.driver_type) {
         .fcm => {
@@ -1412,15 +1327,14 @@ pub fn createDriver(allocator: std.mem.Allocator, config: PushConfig) !*PushDriv
             driver_ptr.* = os.driver();
         },
         .pushy => {
-            // Would have its own implementation
-            const mem = try MemoryDriver.init(allocator);
-            driver_ptr.* = mem.driver();
+            return error.UnsupportedDriver;
         },
         .memory => {
             const mem = try MemoryDriver.init(allocator);
             driver_ptr.* = mem.driver();
         },
     }
+    driver_ptr.wrapper_allocator = allocator;
 
     return driver_ptr;
 }
@@ -1455,11 +1369,11 @@ test "memory driver send" {
     const allocator = std.testing.allocator;
     const mem_driver = try MemoryDriver.init(allocator);
     defer mem_driver.allocator.destroy(mem_driver);
-    defer mem_driver.sent_messages.deinit();
+    defer mem_driver.sent_messages.deinit(allocator);
     defer {
         var it = mem_driver.subscriptions.iterator();
         while (it.next()) |entry| {
-            entry.value_ptr.deinit();
+            entry.value_ptr.deinit(allocator);
         }
         mem_driver.subscriptions.deinit();
     }
@@ -1473,4 +1387,22 @@ test "memory driver send" {
     try std.testing.expect(result.success);
     try std.testing.expectEqualStrings("memory", result.provider);
     try std.testing.expectEqual(@as(usize, 1), mem_driver.getSentMessages().len);
+
+    // Verify topic subscribe/unsubscribe persists in map
+    try std.testing.expect(driver.subscribeToTopic(&tokens, "alerts"));
+    try std.testing.expectEqual(@as(usize, 1), mem_driver.subscriptions.get("alerts").?.items.len);
+    try std.testing.expect(driver.unsubscribeFromTopic(&tokens, "alerts"));
+    try std.testing.expectEqual(@as(usize, 0), mem_driver.subscriptions.get("alerts").?.items.len);
+}
+
+test "onesignal rejects empty recipients and createDriver has no leak" {
+    const allocator = std.testing.allocator;
+    const drv = try createDriver(allocator, PushConfig.memory());
+    defer drv.deinit();
+
+    const os = try OneSignalDriver.init(allocator, PushConfig.onesignal("app-1", "key-1"));
+    defer OneSignalDriver.deinit(os);
+    const empty_tokens = [_][]const u8{};
+    const msg = PushMessage.init(&empty_tokens, "Title", "Body");
+    try std.testing.expectError(error.NoRecipients, os.buildPayload(msg, null));
 }

@@ -9,6 +9,46 @@ fn getTimestamp() i64 {
     return std.Io.Clock.real.now(runtimeIo()).toSeconds();
 }
 
+pub const HttpResponse = struct {
+    status: std.http.Status,
+    body: []u8,
+
+    pub fn deinit(self: *HttpResponse, allocator: std.mem.Allocator) void {
+        allocator.free(self.body);
+    }
+};
+
+/// Perform a one-shot HTTP request using Zig 0.18 std.http.Client.fetch.
+pub fn httpFetch(
+    allocator: std.mem.Allocator,
+    method: std.http.Method,
+    url: []const u8,
+    payload: ?[]const u8,
+    extra_headers: []const std.http.Header,
+) !HttpResponse {
+    var http_client = std.http.Client{
+        .allocator = allocator,
+        .io = runtimeIo(),
+    };
+    defer http_client.deinit();
+
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    errdefer aw.deinit();
+
+    const result = try http_client.fetch(.{
+        .location = .{ .url = url },
+        .method = method,
+        .payload = payload,
+        .extra_headers = extra_headers,
+        .response_writer = &aw.writer,
+    });
+
+    return .{
+        .status = result.status,
+        .body = try aw.toOwnedSlice(),
+    };
+}
+
 // Re-export drivers
 pub const email = @import("drivers/email.zig");
 pub const sms = @import("drivers/sms.zig");
@@ -125,15 +165,19 @@ pub const NotificationManager = struct {
     pub fn deinit(self: *Self) void {
         if (self.email_driver) |driver| {
             driver.deinit();
+            self.email_driver = null;
         }
         if (self.sms_driver) |driver| {
             driver.deinit();
+            self.sms_driver = null;
         }
         if (self.push_driver) |driver| {
             driver.deinit();
+            self.push_driver = null;
         }
         if (self.chat_driver) |driver| {
             driver.deinit();
+            self.chat_driver = null;
         }
     }
 
@@ -324,4 +368,40 @@ test "recipient creation" {
 
     const r2 = Recipient.withName("test@example.com", "John Doe");
     try std.testing.expectEqualStrings("John Doe", r2.name.?);
+}
+
+test "notification manager cleans up all drivers without leaks" {
+    const allocator = std.testing.allocator;
+    var mgr = NotificationManager.init(allocator);
+    defer mgr.deinit();
+
+    _ = mgr.useEmail(try email.createDriver(allocator, email.EmailConfig.memory()));
+    _ = mgr.useSms(try sms.createDriver(allocator, sms.SmsConfig.memory()));
+    _ = mgr.usePush(try push.createDriver(allocator, push.PushConfig.memory()));
+    _ = mgr.useChat(try chat.createDriver(allocator, chat.ChatConfig.memory()));
+
+    const sms_res = try mgr.sendSms(sms.SmsMessage.init("+14155551234", "+14155555678", "Hi"));
+    try std.testing.expect(sms_res.success);
+
+    // Exercise driver tests directly without triggering Zig 0.14 std.http.Client.open paths
+    const recipients = [_]Recipient{Recipient.withName("user\"@example.com", "Alice \"Bob\"")};
+    const email_msg = email.EmailMessage.init(
+        &recipients,
+        Recipient.withName("from\"@example.com", "From\nName"),
+        "Subj",
+    ).withText("Hello");
+    const email_res = try mgr.sendEmail(email_msg);
+    try std.testing.expect(email_res.success);
+
+    const tokens = [_][]const u8{"tok1"};
+    try std.testing.expect(mgr.push_driver.?.subscribeToTopic(&tokens, "alerts"));
+    try std.testing.expect(mgr.push_driver.?.unsubscribeFromTopic(&tokens, "alerts"));
+
+    const chat_res = try mgr.sendChat(chat.ChatMessage.init("#general", "hi"));
+    try std.testing.expect(chat_res.success);
+
+    std.testing.refAllDecls(email);
+    std.testing.refAllDecls(sms);
+    std.testing.refAllDecls(push);
+    std.testing.refAllDecls(chat);
 }

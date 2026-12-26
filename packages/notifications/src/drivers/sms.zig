@@ -134,6 +134,7 @@ pub const SmsConfig = struct {
 pub const SmsDriver = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
+    wrapper_allocator: ?std.mem.Allocator = null,
 
     pub const VTable = struct {
         send: *const fn (ptr: *anyopaque, message: SmsMessage) NotificationResult,
@@ -152,7 +153,11 @@ pub const SmsDriver = struct {
     }
 
     pub fn deinit(self: *SmsDriver) void {
+        const wrapper_alloc = self.wrapper_allocator;
         self.vtable.deinit(self.ptr);
+        if (wrapper_alloc) |alloc| {
+            alloc.destroy(self);
+        }
     }
 
     pub fn getDriverName(self: *SmsDriver) []const u8 {
@@ -164,11 +169,22 @@ pub const SmsDriver = struct {
     }
 };
 
+fn isValidPathSegment(s: []const u8) bool {
+    if (s.len == 0 or s.len > 128) return false;
+    for (s) |c| {
+        if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '-')) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /// Twilio SMS driver implementation
 pub const TwilioDriver = struct {
     allocator: std.mem.Allocator,
     config: SmsConfig,
     sent_count: usize = 0,
+    owned_strings: std.ArrayList([]u8) = .empty,
 
     const Self = @This();
 
@@ -177,8 +193,18 @@ pub const TwilioDriver = struct {
         self.* = .{
             .allocator = allocator,
             .config = config,
+            .owned_strings = .empty,
         };
         return self;
+    }
+
+    fn storeOwnedString(self: *Self, s: []const u8) ?[]const u8 {
+        const duped = self.allocator.dupe(u8, s) catch return null;
+        self.owned_strings.append(self.allocator, duped) catch {
+            self.allocator.free(duped);
+            return null;
+        };
+        return duped;
     }
 
     pub fn driver(self: *Self) SmsDriver {
@@ -200,6 +226,9 @@ pub const TwilioDriver = struct {
         const account_sid = self.config.account_sid orelse {
             return NotificationResult.err("twilio", "Account SID not configured");
         };
+        if (!isValidPathSegment(account_sid)) {
+            return NotificationResult.err("twilio", "Invalid Account SID");
+        }
         const auth_token = self.config.auth_token orelse {
             return NotificationResult.err("twilio", "Auth token not configured");
         };
@@ -215,10 +244,6 @@ pub const TwilioDriver = struct {
             return NotificationResult.err("twilio", @errorName(err));
         };
         defer self.allocator.free(form_body);
-
-        // Make HTTP request with Basic auth
-        var http_client = std.http.Client{ .allocator = self.allocator };
-        defer http_client.deinit();
 
         // Build Basic auth header
         var credentials_buf: [256]u8 = undefined;
@@ -236,74 +261,40 @@ pub const TwilioDriver = struct {
             return NotificationResult.err("twilio", "Failed to build auth header");
         };
 
-        const uri = std.Uri.parse(api_url) catch {
-            return NotificationResult.err("twilio", "Invalid API URL");
-        };
-
-        var server_header_buf: [8192]u8 = undefined;
-        var req = http_client.open(.POST, uri, .{
-            .server_header_buffer = &server_header_buf,
-            .extra_headers = &[_]std.http.Header{
-                .{ .name = "Authorization", .value = auth_header },
-                .{ .name = "Content-Type", .value = "application/x-www-form-urlencoded" },
-            },
+        var resp = notifications.httpFetch(self.allocator, .POST, api_url, form_body, &[_]std.http.Header{
+            .{ .name = "Authorization", .value = auth_header },
+            .{ .name = "Content-Type", .value = "application/x-www-form-urlencoded" },
         }) catch {
-            return NotificationResult.err("twilio", "Failed to open connection");
+            return NotificationResult.err("twilio", "Request failed");
         };
-        defer req.deinit();
+        defer resp.deinit(self.allocator);
 
-        req.transfer_encoding = .{ .content_length = form_body.len };
-        req.send() catch {
-            return NotificationResult.err("twilio", "Failed to send request");
-        };
-
-        req.writer().writeAll(form_body) catch {
-            return NotificationResult.err("twilio", "Failed to write body");
-        };
-        req.finish() catch {
-            return NotificationResult.err("twilio", "Failed to finish request");
-        };
-
-        req.wait() catch {
-            return NotificationResult.err("twilio", "Failed to get response");
-        };
-
-        const status = @intFromEnum(req.status);
+        const status = @intFromEnum(resp.status);
         if (status >= 200 and status < 300) {
             self.sent_count += 1;
 
-            // Parse JSON response to get message SID
-            const response_body = req.reader().readAllAlloc(self.allocator, 4096) catch {
-                return NotificationResult.ok("twilio", null);
-            };
-            defer self.allocator.free(response_body);
-
             // Extract "sid" from JSON response (simple parsing)
-            if (std.mem.indexOf(u8, response_body, "\"sid\":\"")) |sid_start| {
+            if (std.mem.indexOf(u8, resp.body, "\"sid\":\"")) |sid_start| {
                 const start = sid_start + 7;
-                if (std.mem.indexOf(u8, response_body[start..], "\"")) |sid_end| {
-                    const sid = self.allocator.dupe(u8, response_body[start .. start + sid_end]) catch null;
+                if (std.mem.indexOf(u8, resp.body[start..], "\"")) |sid_end| {
+                    const sid = self.storeOwnedString(resp.body[start .. start + sid_end]);
                     return NotificationResult.ok("twilio", sid);
                 }
             }
             return NotificationResult.ok("twilio", null);
         } else {
-            const error_body = req.reader().readAllAlloc(self.allocator, 4096) catch {
-                return NotificationResult.err("twilio", "Request failed");
-            };
-            defer self.allocator.free(error_body);
-
             var error_msg_buf: [256]u8 = undefined;
-            const error_msg = std.fmt.bufPrint(&error_msg_buf, "HTTP {d}: {s}", .{ status, error_body[0..@min(error_body.len, 100)] }) catch "Request failed";
+            const formatted = std.fmt.bufPrint(&error_msg_buf, "HTTP {d}: {s}", .{ status, resp.body[0..@min(resp.body.len, 100)] }) catch "Request failed";
+            const error_msg = self.storeOwnedString(formatted) orelse "Request failed";
             return NotificationResult.err("twilio", error_msg);
         }
     }
 
     fn buildFormBody(allocator: std.mem.Allocator, message: SmsMessage) ![]u8 {
-        var buf: std.ArrayList(u8) = .empty;
-        errdefer buf.deinit(allocator);
+        var aw: std.Io.Writer.Allocating = .init(allocator);
+        errdefer aw.deinit();
 
-        const writer = buf.writer(allocator);
+        const writer = &aw.writer;
 
         try writer.writeAll("To=");
         try urlEncode(writer, message.to);
@@ -318,7 +309,7 @@ pub const TwilioDriver = struct {
             try urlEncode(writer, media);
         }
 
-        return buf.toOwnedSlice(allocator);
+        return aw.toOwnedSlice();
     }
 
     fn urlEncode(writer: anytype, str: []const u8) !void {
@@ -349,6 +340,10 @@ pub const TwilioDriver = struct {
 
     fn deinit(ptr: *anyopaque) void {
         const self: *Self = @ptrCast(@alignCast(ptr));
+        for (self.owned_strings.items) |s| {
+            self.allocator.free(s);
+        }
+        self.owned_strings.deinit(self.allocator);
         self.allocator.destroy(self);
     }
 
@@ -361,13 +356,11 @@ pub const TwilioDriver = struct {
 
         // Fetch balance from Twilio API
         const account_sid = self.config.account_sid orelse return null;
+        if (!isValidPathSegment(account_sid)) return null;
         const auth_token = self.config.auth_token orelse return null;
 
         var url_buf: [256]u8 = undefined;
         const api_url = std.fmt.bufPrint(&url_buf, "https://api.twilio.com/2010-04-01/Accounts/{s}/Balance.json", .{account_sid}) catch return null;
-
-        var http_client = std.http.Client{ .allocator = self.allocator };
-        defer http_client.deinit();
 
         var credentials_buf: [256]u8 = undefined;
         const credentials = std.fmt.bufPrint(&credentials_buf, "{s}:{s}", .{ account_sid, auth_token }) catch return null;
@@ -379,29 +372,17 @@ pub const TwilioDriver = struct {
         var auth_buf: [600]u8 = undefined;
         const auth_header = std.fmt.bufPrint(&auth_buf, "Basic {s}", .{encoded}) catch return null;
 
-        const uri = std.Uri.parse(api_url) catch return null;
-
-        var server_header_buf: [8192]u8 = undefined;
-        var req = http_client.open(.GET, uri, .{
-            .server_header_buffer = &server_header_buf,
-            .extra_headers = &[_]std.http.Header{
-                .{ .name = "Authorization", .value = auth_header },
-            },
+        var resp = notifications.httpFetch(self.allocator, .GET, api_url, null, &[_]std.http.Header{
+            .{ .name = "Authorization", .value = auth_header },
         }) catch return null;
-        defer req.deinit();
+        defer resp.deinit(self.allocator);
 
-        req.send() catch return null;
-        req.wait() catch return null;
-
-        if (@intFromEnum(req.status) == 200) {
-            const body = req.reader().readAllAlloc(self.allocator, 4096) catch return null;
-            defer self.allocator.free(body);
-
+        if (@intFromEnum(resp.status) == 200) {
             // Parse "balance" from JSON
-            if (std.mem.indexOf(u8, body, "\"balance\":\"")) |start| {
+            if (std.mem.indexOf(u8, resp.body, "\"balance\":\"")) |start| {
                 const val_start = start + 11;
-                if (std.mem.indexOf(u8, body[val_start..], "\"")) |end| {
-                    return std.fmt.parseFloat(f64, body[val_start .. val_start + end]) catch null;
+                if (std.mem.indexOf(u8, resp.body[val_start..], "\"")) |end| {
+                    return std.fmt.parseFloat(f64, resp.body[val_start .. val_start + end]) catch null;
                 }
             }
         }
@@ -444,9 +425,8 @@ pub const VonageDriver = struct {
         _ = message;
 
         // POST https://rest.nexmo.com/sms/json
-
-        self.sent_count += 1;
-        return NotificationResult.ok("vonage", "vonage_msg_12345");
+        _ = self;
+        return NotificationResult.err("vonage", "Vonage driver not implemented");
     }
 
     fn sendBatch(ptr: *anyopaque, messages: []const SmsMessage) []NotificationResult {
@@ -512,9 +492,8 @@ pub const SnsDriver = struct {
         _ = message;
 
         // AWS SNS Publish action
-
-        self.sent_count += 1;
-        return NotificationResult.ok("sns", "sns_msg_12345");
+        _ = self;
+        return NotificationResult.err("sns", "AWS SNS driver not implemented");
     }
 
     fn sendBatch(ptr: *anyopaque, messages: []const SmsMessage) []NotificationResult {
@@ -580,9 +559,8 @@ pub const PlivoDriver = struct {
         _ = message;
 
         // POST https://api.plivo.com/v1/Account/{auth_id}/Message/
-
-        self.sent_count += 1;
-        return NotificationResult.ok("plivo", "plivo_msg_12345");
+        _ = self;
+        return NotificationResult.err("plivo", "Plivo driver not implemented");
     }
 
     fn sendBatch(ptr: *anyopaque, messages: []const SmsMessage) []NotificationResult {
@@ -692,6 +670,7 @@ pub const MemoryDriver = struct {
 /// Create an SMS driver based on configuration
 pub fn createDriver(allocator: std.mem.Allocator, config: SmsConfig) !*SmsDriver {
     const driver_ptr = try allocator.create(SmsDriver);
+    errdefer allocator.destroy(driver_ptr);
 
     switch (config.driver_type) {
         .twilio => {
@@ -711,15 +690,14 @@ pub fn createDriver(allocator: std.mem.Allocator, config: SmsConfig) !*SmsDriver
             driver_ptr.* = sns.driver();
         },
         .telnyx, .messagebird => {
-            // These would have their own implementations
-            const mem = try MemoryDriver.init(allocator);
-            driver_ptr.* = mem.driver();
+            return error.UnsupportedDriver;
         },
         .memory => {
             const mem = try MemoryDriver.init(allocator);
             driver_ptr.* = mem.driver();
         },
     }
+    driver_ptr.wrapper_allocator = allocator;
 
     return driver_ptr;
 }
@@ -753,7 +731,7 @@ test "memory driver send" {
     const allocator = std.testing.allocator;
     const mem_driver = try MemoryDriver.init(allocator);
     defer mem_driver.allocator.destroy(mem_driver);
-    defer mem_driver.sent_messages.deinit();
+    defer mem_driver.sent_messages.deinit(allocator);
 
     var driver = mem_driver.driver();
 
@@ -763,4 +741,16 @@ test "memory driver send" {
     try std.testing.expect(result.success);
     try std.testing.expectEqualStrings("memory", result.provider);
     try std.testing.expectEqual(@as(usize, 1), mem_driver.getSentMessages().len);
+}
+
+test "createDriver frees wrapper and rejects path traversal account_sid" {
+    const allocator = std.testing.allocator;
+    const drv = try createDriver(allocator, SmsConfig.memory());
+    defer drv.deinit();
+
+    const tw = try createDriver(allocator, SmsConfig.twilio("../../evil", "token"));
+    defer tw.deinit();
+    const res = tw.send(SmsMessage.init("+14155551234", "+14155555678", "hi"));
+    try std.testing.expect(!res.success);
+    try std.testing.expectEqualStrings("Invalid Account SID", res.error_message.?);
 }
