@@ -6020,11 +6020,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           options = args;
           args = [];
         }
+        if (options !== undefined && options !== null && typeof options !== 'object') {
+          return origSpawn.call(this, command, args || [], options);
+        }
         const opts = options && typeof options === 'object' ? Object.assign({}, options) : {};
         if (opts.env === undefined && globalThis.process && globalThis.process.env) {
           opts.env = Object.assign({}, globalThis.process.env);
         }
-        return origSpawn.call(this, command, args || [], opts);
+        return origSpawn.call(this, command, args === undefined ? [] : args, opts);
       };
     }
     if (typeof cp.execFile === 'function' && !cp.execFile[promisifyCustom]) {
@@ -6098,6 +6101,162 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return p;
       };
     }
+  }
+
+  // Real node:cluster primary & worker coordination backed by child_process.fork
+  if (builtins.cluster) {
+    const clusterMod = builtins.cluster;
+    const isWorkerMode = Boolean(globalThis.process && globalThis.process.env && globalThis.process.env.NODE_UNIQUE_ID !== undefined);
+    let nextWorkerId = 0;
+
+    class ClusterWorker extends EventEmitter {
+      constructor(options = {}) {
+        super();
+        this.id = options.id || 0;
+        this.process = options.process || null;
+        this.exitedAfterDisconnect = undefined;
+        this._state = 'none';
+      }
+      isDead() {
+        return !this.process || this.process.exitCode !== null || this.process.signalCode !== null;
+      }
+      isConnected() {
+        return Boolean(this.process && this.process.connected);
+      }
+      send(message, sendHandle, options, callback) {
+        if (!this.process || typeof this.process.send !== 'function') return false;
+        return this.process.send(message, sendHandle, options, callback);
+      }
+      kill(signal) {
+        this.exitedAfterDisconnect = true;
+        if (this.process && typeof this.process.kill === 'function') {
+          this.process.kill(signal || 'SIGTERM');
+        }
+      }
+      destroy(signal) {
+        if (this.isConnected()) {
+          this.once('disconnect', () => this.kill(signal));
+          this.disconnect();
+        } else {
+          this.kill(signal);
+        }
+      }
+      disconnect() {
+        this.exitedAfterDisconnect = true;
+        if (this.process && typeof this.process.disconnect === 'function' && this.process.connected) {
+          this.process.disconnect();
+        }
+        return this;
+      }
+    }
+
+    clusterMod.Worker = ClusterWorker;
+    clusterMod.SCHED_NONE = 1;
+    clusterMod.SCHED_RR = 2;
+    clusterMod.schedulingPolicy = clusterMod.SCHED_RR;
+    clusterMod.isWorker = isWorkerMode;
+    clusterMod.isPrimary = !isWorkerMode;
+    clusterMod.isMaster = !isWorkerMode;
+
+    if (isWorkerMode) {
+      const wid = Number(globalThis.process.env.NODE_UNIQUE_ID) || 1;
+      const w = new ClusterWorker({ id: wid, process: globalThis.process });
+      w._state = 'online';
+      if (globalThis.process && typeof globalThis.process.on === 'function') {
+        globalThis.process.on('message', (msg, handle) => {
+          if (msg && typeof msg === 'object' && msg.cmd === 'NODE_CLUSTER') return;
+          w.emit('message', msg, handle);
+        });
+        globalThis.process.on('disconnect', () => w.emit('disconnect'));
+      }
+      clusterMod.worker = w;
+      clusterMod.workers = undefined;
+    } else {
+      clusterMod.workers = {};
+      clusterMod.settings = {};
+      let initialized = false;
+      clusterMod.setupPrimary = function setupPrimary(settings) {
+        const s = settings && typeof settings === 'object' ? settings : {};
+        clusterMod.settings = Object.assign({
+          args: (globalThis.process && Array.isArray(globalThis.process.argv)) ? globalThis.process.argv.slice(2) : [],
+          exec: (globalThis.process && Array.isArray(globalThis.process.argv) && globalThis.process.argv[1]) ? globalThis.process.argv[1] : '',
+          execArgv: (globalThis.process && Array.isArray(globalThis.process.execArgv)) ? globalThis.process.execArgv.slice() : [],
+          silent: false,
+        }, clusterMod.settings, s);
+        initialized = true;
+        clusterMod.emit('setup', clusterMod.settings);
+      };
+      clusterMod.setupMaster = clusterMod.setupPrimary;
+      clusterMod.fork = function fork(env) {
+        if (!initialized) clusterMod.setupPrimary();
+        const id = ++nextWorkerId;
+        const workerEnv = Object.assign({}, globalThis.process ? globalThis.process.env : {}, env || {}, {
+          NODE_UNIQUE_ID: String(id),
+        });
+        const s = clusterMod.settings;
+        const forkOpts = {
+          env: workerEnv,
+          cwd: s.cwd,
+          execPath: s.execPath,
+          execArgv: s.execArgv,
+          silent: Boolean(s.silent),
+        };
+        const cp = builtins.child_process;
+        const child = (cp && typeof cp.fork === 'function' && s.exec)
+          ? cp.fork(s.exec, s.args || [], forkOpts)
+          : Object.assign(new EventEmitter(), {
+              connected: true, exitCode: null, signalCode: null,
+              send(_m, _h, _o, cb) { const fn = typeof _h === 'function' ? _h : (typeof _o === 'function' ? _o : cb); if (typeof fn === 'function') process.nextTick(fn); return true; },
+              disconnect() { this.connected = false; process.nextTick(() => { this.emit('disconnect'); this.exitCode = 0; this.emit('exit', 0, null); }); },
+              kill() { this.connected = false; this.exitCode = 0; process.nextTick(() => this.emit('exit', 0, null)); },
+            });
+        const worker = new ClusterWorker({ id, process: child });
+        clusterMod.workers[id] = worker;
+        child.on('message', (msg, handle) => {
+          if (msg && typeof msg === 'object' && msg.cmd === 'NODE_CLUSTER') return;
+          worker.emit('message', msg, handle);
+          clusterMod.emit('message', worker, msg, handle);
+        });
+        child.on('error', (err) => worker.emit('error', err));
+        child.on('disconnect', () => {
+          if (worker.exitedAfterDisconnect === undefined) worker.exitedAfterDisconnect = false;
+          worker.emit('disconnect');
+          clusterMod.emit('disconnect', worker);
+        });
+        child.on('exit', (code, signal) => {
+          delete clusterMod.workers[id];
+          worker._state = 'dead';
+          worker.emit('exit', code, signal);
+          clusterMod.emit('exit', worker, code, signal);
+        });
+        process.nextTick(() => {
+          if (!worker.isDead()) {
+            worker._state = 'online';
+            worker.emit('online');
+            clusterMod.emit('online', worker);
+          }
+        });
+        clusterMod.emit('fork', worker);
+        return worker;
+      };
+      clusterMod.disconnect = function disconnect(cb) {
+        const workers = Object.values(clusterMod.workers);
+        if (workers.length === 0) {
+          if (typeof cb === 'function') process.nextTick(cb);
+          return;
+        }
+        let remaining = workers.length;
+        const onDone = () => {
+          if (--remaining === 0 && typeof cb === 'function') process.nextTick(cb);
+        };
+        for (const w of workers) {
+          if (w.isDead()) { onDone(); continue; }
+          w.once('disconnect', onDone);
+          w.disconnect();
+        }
+      };
+    }
+    builtins['node:cluster'] = clusterMod;
   }
 
   // ---- 18. Batch 17: Bun.CSRF, Bun.concatArrayBuffers, Bun.isMainThread, DOMException options, AbortSignal reason, ObjectURL, Web Globals ----

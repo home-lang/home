@@ -5156,6 +5156,117 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       off(e, fn) { const a = this._ev.get(e); if (a) { const i = a.indexOf(fn); if (i >= 0) a.splice(i, 1); } return this; }
       emit(e, ...a) { const l = this._ev.get(e); if (!l) return false; for (const fn of l.slice()) fn(...a); return l.length > 0; }
     };
+    const CP_SIGNALS = new Set([
+      'SIGHUP', 'SIGINT', 'SIGQUIT', 'SIGILL', 'SIGTRAP', 'SIGABRT', 'SIGIOT',
+      'SIGBUS', 'SIGFPE', 'SIGKILL', 'SIGUSR1', 'SIGSEGV', 'SIGUSR2', 'SIGPIPE',
+      'SIGALRM', 'SIGTERM', 'SIGCHLD', 'SIGCONT', 'SIGSTOP', 'SIGTSTP', 'SIGTTIN',
+      'SIGTTOU', 'SIGURG', 'SIGXCPU', 'SIGXFSZ', 'SIGVTALRM', 'SIGPROF', 'SIGWINCH',
+      'SIGIO', 'SIGSYS', 'SIGINFO',
+    ]);
+    function cpReceived(val) {
+      if (val === null) return ' Received null';
+      if (val === undefined) return ' Received undefined';
+      const t = typeof val;
+      if (t === 'string') return ` Received type string ('${val}')`;
+      if (t === 'number') return ` Received type number (${val})`;
+      if (t === 'boolean') return ` Received type boolean (${val})`;
+      if (t === 'bigint') return ` Received type bigint (${val}n)`;
+      if (t === 'symbol') return ` Received type symbol (${String(val)})`;
+      if (t === 'function') return ` Received function ${val.name || ''}`.trimEnd();
+      const ctor = val.constructor && val.constructor.name ? val.constructor.name : 'Object';
+      return ` Received an instance of ${ctor}`;
+    }
+    function cpErr(code, msg, Ctor = TypeError) {
+      const e = new Ctor(msg);
+      e.code = code;
+      return e;
+    }
+    function validateNoNullBytes(val, name) {
+      if (typeof val === 'string' && val.includes('\0')) {
+        throw cpErr('ERR_INVALID_ARG_VALUE', `The argument '${name}' must be a string without null bytes. Received ${JSON.stringify(val)}`, TypeError);
+      }
+    }
+    function validateCpSignalName(sig) {
+      if (sig === undefined || sig === 0) return;
+      if (typeof sig === 'number') {
+        if (!Number.isInteger(sig) || sig < 0 || sig > 64) {
+          throw cpErr('ERR_UNKNOWN_SIGNAL', `Unknown signal: ${sig}`, TypeError);
+        }
+        return;
+      }
+      if (typeof sig === 'string') {
+        if (!CP_SIGNALS.has(sig.toUpperCase())) {
+          throw cpErr('ERR_UNKNOWN_SIGNAL', `Unknown signal: ${sig}`, TypeError);
+        }
+        return;
+      }
+      throw cpErr('ERR_INVALID_ARG_TYPE', `The "signal" argument must be of type number or string.${cpReceived(sig)}`, TypeError);
+    }
+    function validateAbortSignal(sig) {
+      if (sig === undefined) return;
+      if (sig === null || typeof sig !== 'object' || !('aborted' in sig) || typeof sig.addEventListener !== 'function') {
+        throw cpErr('ERR_INVALID_ARG_TYPE', `The "options.signal" property must be an instance of AbortSignal.${cpReceived(sig)}`, TypeError);
+      }
+    }
+    function makeCpAbortError(signal) {
+      const cause = (signal && signal.reason !== undefined)
+        ? signal.reason
+        : (typeof globalThis.DOMException === 'function'
+            ? new globalThis.DOMException('The operation was aborted.', 'AbortError')
+            : Object.assign(new Error('The operation was aborted.'), { name: 'AbortError', code: 20 }));
+      const err = new Error('The operation was aborted');
+      err.name = 'AbortError';
+      err.code = 'ABORT_ERR';
+      err.cause = cause;
+      return err;
+    }
+    function validateCpCommonOpts(opts) {
+      if (opts === undefined || opts === null) return;
+      if (typeof opts !== 'object') {
+        throw cpErr('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${cpReceived(opts)}`, TypeError);
+      }
+      if (opts.cwd !== undefined && opts.cwd !== null) {
+        const cwdStr = (typeof opts.cwd === 'object' && opts.cwd instanceof URL) ? urlApi.fileURLToPath(opts.cwd) : opts.cwd;
+        if (typeof cwdStr !== 'string') {
+          throw cpErr('ERR_INVALID_ARG_TYPE', `The "options.cwd" property must be of type string or an instance of URL.${cpReceived(opts.cwd)}`, TypeError);
+        }
+        validateNoNullBytes(cwdStr, 'options.cwd');
+      }
+      if (opts.shell !== undefined && opts.shell !== false && opts.shell !== true) {
+        if (typeof opts.shell !== 'string') {
+          throw cpErr('ERR_INVALID_ARG_TYPE', `The "options.shell" property must be of type boolean or string.${cpReceived(opts.shell)}`, TypeError);
+        }
+        validateNoNullBytes(opts.shell, 'options.shell');
+      }
+      if (opts.env !== undefined && opts.env !== null) {
+        if (typeof opts.env !== 'object') {
+          throw cpErr('ERR_INVALID_ARG_TYPE', `The "options.env" property must be of type object.${cpReceived(opts.env)}`, TypeError);
+        }
+        for (const k of Object.keys(opts.env)) {
+          validateNoNullBytes(k, 'options.env');
+          if (opts.env[k] !== undefined) validateNoNullBytes(String(opts.env[k]), 'options.env');
+        }
+      }
+      if (opts.timeout !== undefined) {
+        if (typeof opts.timeout !== 'number') {
+          throw cpErr('ERR_INVALID_ARG_TYPE', `The "options.timeout" property must be of type number.${cpReceived(opts.timeout)}`, TypeError);
+        }
+        if (Number.isNaN(opts.timeout) || opts.timeout < 0) {
+          throw cpErr('ERR_OUT_OF_RANGE', 'The value of "options.timeout" is out of range.', RangeError);
+        }
+      }
+      if (opts.maxBuffer !== undefined) {
+        if (typeof opts.maxBuffer !== 'number') {
+          throw cpErr('ERR_INVALID_ARG_TYPE', `The "options.maxBuffer" property must be of type number.${cpReceived(opts.maxBuffer)}`, TypeError);
+        }
+        if (Number.isNaN(opts.maxBuffer) || opts.maxBuffer < 0) {
+          throw cpErr('ERR_OUT_OF_RANGE', 'The value of "options.maxBuffer" is out of range.', RangeError);
+        }
+      }
+      if (opts.killSignal !== undefined) validateCpSignalName(opts.killSignal);
+      validateAbortSignal(opts.signal);
+    }
+
     class ChildProcess extends EventEmitterBase {
       constructor() {
         super();
@@ -5170,6 +5281,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         this.killed = false;
         this.spawnargs = [];
         this.spawnfile = '';
+        this._aborted = false;
       }
       get stdin() { return this._stdin; }
       set stdin(v) { this._stdin = v; this.stdio[0] = v; }
@@ -5177,15 +5289,69 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       set stdout(v) { this._stdout = v; this.stdio[1] = v; }
       get stderr() { return this._stderr; }
       set stderr(v) { this._stderr = v; this.stdio[2] = v; }
-      kill(_signal) { this.killed = true; return true; }
+      spawn(options) {
+        if (options === null || typeof options !== 'object') {
+          throw cpErr('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${cpReceived(options)}`, TypeError);
+        }
+        if (options.envPairs !== undefined && !Array.isArray(options.envPairs)) {
+          throw cpErr('ERR_INVALID_ARG_TYPE', `The "options.envPairs" property must be of type Array.${cpReceived(options.envPairs)}`, TypeError);
+        }
+        if (options.args !== undefined && !Array.isArray(options.args)) {
+          throw cpErr('ERR_INVALID_ARG_TYPE', `The "options.args" property must be of type Array.${cpReceived(options.args)}`, TypeError);
+        }
+        if (typeof options.file !== 'string') {
+          throw cpErr('ERR_INVALID_ARG_TYPE', `The "options.file" property must be of type string.${cpReceived(options.file)}`, TypeError);
+        }
+        validateNoNullBytes(options.file, 'options.file');
+        const args = options.args ? options.args.map((a, i) => {
+          const s = String(a);
+          validateNoNullBytes(s, `options.args[${i}]`);
+          return s;
+        }) : [];
+        this.spawnfile = options.file;
+        this.spawnargs = args.length > 0 && args[0] === options.file ? args.slice() : [options.file, ...args];
+        this.pid = (globalThis.process && typeof globalThis.process.pid === 'number' ? globalThis.process.pid : 1000) + Math.floor(Math.random() * 10000) + 1;
+        const makePipe = () => {
+          const s = new EventEmitterBase();
+          s._enc = null;
+          s.setEncoding = enc => { s._enc = enc; return s; };
+          s.resume = () => s;
+          s.pause = () => s;
+          s.destroy = () => s;
+          return s;
+        };
+        if (options.stdio !== 'ignore') {
+          this.stdin = { write() { return true; }, end(c, e, cb) { if (typeof c === 'function') cb = c; else if (typeof e === 'function') cb = e; if (typeof cb === 'function') queueMicrotask(cb); return this; }, destroy() {} };
+          this.stdout = makePipe();
+          this.stderr = makePipe();
+        }
+        return this;
+      }
+      kill(signal) {
+        if (signal !== undefined) validateCpSignalName(signal);
+        this.killed = true;
+        return true;
+      }
       ref() { return this; }
       unref() { return this; }
       disconnect() { this.connected = false; }
-      send() { return false; }
+      send(_msg, sendHandle, options, callback) {
+        const cb = typeof sendHandle === 'function' ? sendHandle
+          : (typeof options === 'function' ? options : (typeof callback === 'function' ? callback : null));
+        const err = cpErr('ERR_IPC_CHANNEL_CLOSED', 'Channel closed', Error);
+        if (cb) { queueMicrotask(() => cb(err)); return false; }
+        if (this.listenerCount && this.listenerCount('error') > 0) {
+          queueMicrotask(() => this.emit('error', err));
+        }
+        return false;
+      }
     }
     if (!childProcess.ChildProcess) childProcess.ChildProcess = ChildProcess;
     if (typeof childProcess.execSync !== 'function') {
       childProcess.execSync = function execSync(command, options) {
+        if (typeof command !== 'string') throw cpErr('ERR_INVALID_ARG_TYPE', `The "command" argument must be of type string.${cpReceived(command)}`, TypeError);
+        validateNoNullBytes(command, 'command');
+        validateCpCommonOpts(options);
         const opts = Object.assign({}, options || {});
         const shell = typeof opts.shell === 'string' ? opts.shell : '/bin/sh';
         const res = childProcess.spawnSync(shell, ['-c', String(command)], opts);
@@ -5204,11 +5370,32 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     }
     if (typeof childProcess.spawn !== 'function') {
       childProcess.spawn = function spawn(command, argsOrOpts, maybeOpts) {
-        const args = Array.isArray(argsOrOpts) ? argsOrOpts : [];
-        const opts = Array.isArray(argsOrOpts) ? (maybeOpts || {}) : (argsOrOpts || {});
+        if (typeof command !== 'string') {
+          throw cpErr('ERR_INVALID_ARG_TYPE', `The "file" argument must be of type string.${cpReceived(command)}`, TypeError);
+        }
+        if (command.length === 0) {
+          throw cpErr('ERR_INVALID_ARG_VALUE', `The argument 'file' cannot be empty. Received ''`, TypeError);
+        }
+        validateNoNullBytes(command, 'file');
+        let args = [];
+        let opts = {};
+        if (Array.isArray(argsOrOpts)) {
+          args = argsOrOpts.map((a, i) => {
+            const s = String(a);
+            validateNoNullBytes(s, `args[${i}]`);
+            return s;
+          });
+          opts = maybeOpts || {};
+        } else if (argsOrOpts !== undefined && argsOrOpts !== null) {
+          if (typeof argsOrOpts !== 'object') {
+            throw cpErr('ERR_INVALID_ARG_TYPE', `The "args" argument must be an instance of Array.${cpReceived(argsOrOpts)}`, TypeError);
+          }
+          opts = argsOrOpts;
+        }
+        validateCpCommonOpts(opts);
         const cp = new ChildProcess();
         cp.spawnfile = String(command);
-        cp.spawnargs = [String(command), ...args.map(String)];
+        cp.spawnargs = [String(command), ...args];
         const makeOutStream = () => {
           const s = new EventEmitterBase();
           s._enc = null;
@@ -5237,22 +5424,72 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           },
           destroy() {},
         };
+        const signal = opts.signal;
+        if (signal && signal.aborted) {
+          cp._aborted = true;
+          cp.killed = true;
+          queueMicrotask(() => {
+            cp.emit('error', makeCpAbortError(signal));
+            cp.emit('close', null, opts.killSignal || 'SIGTERM');
+          });
+          return cp;
+        }
+        let onAbort = null;
+        if (signal) {
+          onAbort = () => {
+            if (cp._aborted || cp.exitCode !== null) return;
+            cp._aborted = true;
+            cp.killed = true;
+            cp.emit('error', makeCpAbortError(signal));
+            cp.emit('close', null, opts.killSignal || 'SIGTERM');
+          };
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
         queueMicrotask(() => {
+          if (cp._aborted) return;
           try {
             const spawnCmd = opts.shell ? (typeof opts.shell === 'string' ? opts.shell : '/bin/sh') : String(command);
-            const spawnArgs = opts.shell ? ['-c', [command, ...args].join(' ')] : args.map(String);
+            const spawnArgs = opts.shell ? ['-c', [command, ...args].join(' ')] : args.slice();
             const syncOpts = {
               stdio: 'pipe',
               env: opts.env !== undefined ? opts.env : Object.assign({}, globalThis.process ? globalThis.process.env : {}),
+              maxBuffer: opts._captureMaxBuffer !== undefined ? opts._captureMaxBuffer : (32 * 1024 * 1024),
             };
-            if (opts.cwd !== undefined) syncOpts.cwd = opts.cwd;
+            if (opts.cwd !== undefined) {
+              syncOpts.cwd = (typeof opts.cwd === 'object' && opts.cwd instanceof URL) ? urlApi.fileURLToPath(opts.cwd) : opts.cwd;
+            }
+            if (opts.timeout !== undefined && opts.timeout > 0) syncOpts.timeout = opts.timeout;
+            if (opts.killSignal !== undefined) syncOpts.killSignal = opts.killSignal;
+            else if (opts.timeout !== undefined && opts.timeout > 0) syncOpts.killSignal = 'SIGTERM';
             if (opts.input !== undefined) syncOpts.input = opts.input;
             else if (stdinChunks.length > 0) syncOpts.input = Buffer.concat(stdinChunks);
             const res = childProcess.spawnSync(spawnCmd, spawnArgs, syncOpts);
+            if (signal && onAbort) { try { signal.removeEventListener('abort', onAbort); } catch {} }
+            if (cp._aborted) return;
             cp.pid = res.pid || 0;
             cp.exitCode = res.status;
             cp.signalCode = res.signal;
-            if (res.error) { cp.emit('error', res.error); return; }
+            if (res.error) {
+              if (res.error.code === 'ETIMEDOUT') {
+                cp.killed = true;
+                const sig = res.signal || opts.killSignal || 'SIGTERM';
+                cp.signalCode = sig;
+                cp.exitCode = null;
+                if (res.stdout && res.stdout.length > 0) {
+                  cp.stdout.emit('data', cp.stdout._enc ? res.stdout.toString(cp.stdout._enc) : res.stdout);
+                }
+                cp.stdout.emit('end');
+                if (res.stderr && res.stderr.length > 0) {
+                  cp.stderr.emit('data', cp.stderr._enc ? res.stderr.toString(cp.stderr._enc) : res.stderr);
+                }
+                cp.stderr.emit('end');
+                cp.emit('exit', null, sig);
+                cp.emit('close', null, sig);
+                return;
+              }
+              cp.emit('error', res.error);
+              return;
+            }
             if (res.stdout && res.stdout.length > 0) {
               const chunk = cp.stdout._enc ? res.stdout.toString(cp.stdout._enc) : res.stdout;
               cp.stdout.emit('data', chunk);
@@ -5266,6 +5503,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
             cp.emit('exit', res.status, res.signal);
             cp.emit('close', res.status, res.signal);
           } catch (err) {
+            if (signal && onAbort) { try { signal.removeEventListener('abort', onAbort); } catch {} }
             cp.emit('error', err);
           }
         });
@@ -5284,9 +5522,13 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           opts = argsOrOptsOrCb || {};
           cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
         }
+        validateCpCommonOpts(opts);
         const maxBuffer = opts.maxBuffer !== undefined ? opts.maxBuffer : 1024 * 1024;
         const displayCmd = opts._execCommand || file;
-        const cp = childProcess.spawn(file, args, opts);
+        const spawnOpts = Object.assign({}, opts, {
+          _captureMaxBuffer: Math.min(32 * 1024 * 1024, Number.isFinite(maxBuffer) ? Math.max(maxBuffer + 65536, 1024 * 1024) : 32 * 1024 * 1024),
+        });
+        const cp = childProcess.spawn(file, args, spawnOpts);
         const outChunks = [], errChunks = [];
         cp.stdout.on('data', c => outChunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
         cp.stderr.on('data', c => errChunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
@@ -5294,39 +5536,43 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         cp.on('error', err => {
           if (settled) return;
           settled = true;
-          err.stdout = '';
-          err.stderr = '';
+          if (err.stdout === undefined) err.stdout = '';
+          if (err.stderr === undefined) err.stderr = '';
           if (typeof cb === 'function') cb(err, '', '');
         });
         cp.on('close', (code, signal) => {
           if (settled) return;
           settled = true;
-          const enc = opts.encoding === 'buffer' ? null : (opts.encoding || 'utf8');
+          const isBufEnc = opts.encoding === 'buffer';
+          const enc = isBufEnc ? null : (opts.encoding || 'utf8');
           const stdoutBuf = Buffer.concat(outChunks);
           const stderrBuf = Buffer.concat(errChunks);
-          const stdout = enc ? stdoutBuf.toString(enc) : stdoutBuf;
-          const stderr = enc ? stderrBuf.toString(enc) : stderrBuf;
+          let stdout = enc ? stdoutBuf.toString(enc) : stdoutBuf;
+          let stderr = enc ? stderrBuf.toString(enc) : stderrBuf;
           if (typeof cb === 'function') {
             if (stdoutBuf.byteLength > maxBuffer) {
+              const truncOut = isBufEnc ? stdoutBuf.subarray(0, maxBuffer) : stdout.slice(0, maxBuffer);
               const err = new RangeError('stdout maxBuffer length exceeded');
               err.code = 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
-              err.stdout = stdout;
+              err.stdout = truncOut;
               err.stderr = stderr;
-              cb(err, stdout, stderr);
+              cb(err, truncOut, stderr);
               return;
             }
             if (stderrBuf.byteLength > maxBuffer) {
+              const truncErr = isBufEnc ? stderrBuf.subarray(0, maxBuffer) : stderr.slice(0, maxBuffer);
               const err = new RangeError('stderr maxBuffer length exceeded');
               err.code = 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
               err.stdout = stdout;
-              err.stderr = stderr;
-              cb(err, stdout, stderr);
+              err.stderr = truncErr;
+              cb(err, stdout, truncErr);
               return;
             }
             if (code !== 0 || signal) {
               const err = new Error(`Command failed: ${displayCmd}${stderr ? '\n' + stderr : ''}`);
-              err.code = code;
-              err.signal = signal;
+              err.killed = Boolean(cp.killed || signal);
+              err.code = signal ? null : code;
+              err.signal = signal || null;
               err.cmd = displayCmd;
               err.stdout = stdout;
               err.stderr = stderr;
@@ -5339,11 +5585,16 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         return cp;
       };
       childProcess.execFile[Symbol.for('nodejs.util.promisify.custom')] = function execFilePromisified(file, argsOrOpts, maybeOpts) {
+        const checkOpts = Array.isArray(argsOrOpts) ? maybeOpts : argsOrOpts;
+        validateCpCommonOpts(checkOpts);
         let child;
         const p = new Promise((resolve, reject) => {
           const cb = (err, stdout, stderr) => {
-            if (err) { err.stdout = stdout; err.stderr = stderr; reject(err); }
-            else resolve({ stdout, stderr });
+            if (err) {
+              if (err.stdout === undefined) err.stdout = stdout ?? '';
+              if (err.stderr === undefined) err.stderr = stderr ?? '';
+              reject(err);
+            } else resolve({ stdout: stdout ?? '', stderr: stderr ?? '' });
           };
           if (Array.isArray(argsOrOpts)) child = childProcess.execFile(file, argsOrOpts, maybeOpts || {}, cb);
           else child = childProcess.execFile(file, argsOrOpts || {}, cb);
@@ -5354,18 +5605,31 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     }
     if (typeof childProcess.exec !== 'function') {
       childProcess.exec = function exec(command, optsOrCb, maybeCb) {
+        if (typeof command !== 'string') {
+          throw cpErr('ERR_INVALID_ARG_TYPE', `The "command" argument must be of type string.${cpReceived(command)}`, TypeError);
+        }
+        validateNoNullBytes(command, 'command');
         const opts = typeof optsOrCb === 'function' ? {} : Object.assign({}, optsOrCb || {});
         const cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
+        validateCpCommonOpts(opts);
         const shell = typeof opts.shell === 'string' ? opts.shell : '/bin/sh';
         opts._execCommand = String(command);
         return childProcess.execFile(shell, ['-c', String(command)], opts, cb);
       };
       childProcess.exec[Symbol.for('nodejs.util.promisify.custom')] = function execPromisified(command, opts) {
+        if (typeof command !== 'string') {
+          throw cpErr('ERR_INVALID_ARG_TYPE', `The "command" argument must be of type string.${cpReceived(command)}`, TypeError);
+        }
+        validateNoNullBytes(command, 'command');
+        validateCpCommonOpts(opts);
         let child;
         const p = new Promise((resolve, reject) => {
           child = childProcess.exec(command, opts || {}, (err, stdout, stderr) => {
-            if (err) { err.stdout = stdout; err.stderr = stderr; reject(err); }
-            else resolve({ stdout, stderr });
+            if (err) {
+              if (err.stdout === undefined) err.stdout = stdout ?? '';
+              if (err.stderr === undefined) err.stderr = stderr ?? '';
+              reject(err);
+            } else resolve({ stdout: stdout ?? '', stderr: stderr ?? '' });
           });
         });
         p.child = child;
@@ -5375,8 +5639,27 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     if (typeof childProcess.fork !== 'function') {
       let forkSeq = 0;
       childProcess.fork = function fork(modulePath, args, opts) {
-        const a = Array.isArray(args) ? args : [];
+        const modStr = (typeof modulePath === 'object' && modulePath instanceof URL) ? urlApi.fileURLToPath(modulePath) : modulePath;
+        if (typeof modStr !== 'string') {
+          throw cpErr('ERR_INVALID_ARG_TYPE', `The "modulePath" argument must be of type string or an instance of URL.${cpReceived(modulePath)}`, TypeError);
+        }
+        validateNoNullBytes(modStr, 'modulePath');
+        const a = Array.isArray(args) ? args.map((v, i) => {
+          const s = String(v);
+          validateNoNullBytes(s, `args[${i}]`);
+          return s;
+        }) : [];
         const o = Array.isArray(args) ? Object.assign({}, opts || {}) : Object.assign({}, args || {});
+        validateCpCommonOpts(o);
+        if (o.execPath !== undefined) {
+          if (typeof o.execPath !== 'string') throw cpErr('ERR_INVALID_ARG_TYPE', `The "options.execPath" property must be of type string.${cpReceived(o.execPath)}`, TypeError);
+          validateNoNullBytes(o.execPath, 'options.execPath');
+        }
+        const execArgv = Array.isArray(o.execArgv) ? o.execArgv.map((v, i) => {
+          const s = String(v);
+          validateNoNullBytes(s, `options.execArgv[${i}]`);
+          return s;
+        }) : [];
         const netMod = builtins['node:net'] || builtins.net;
         const osMod = builtins['node:os'] || builtins.os;
         const fsMod = builtins['node:fs'] || builtins.fs;
@@ -5395,7 +5678,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           o.env = Object.assign({}, o.env || process.env, { HOME_IPC_SOCKET: ipcSockPath });
         }
 
-        const child = childProcess.spawn(globalThis.process.execPath, [String(modulePath), ...a], o);
+        const execPath = o.execPath || globalThis.process.execPath;
+        const child = childProcess.spawn(execPath, [...execArgv, modStr, ...a], o);
 
         if (ipcSockPath && netMod) {
           const cleanupSock = () => {
@@ -5427,7 +5711,10 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
             });
           });
           ipcServer.listen(ipcSockPath);
-          child.on('exit', cleanupSock);
+          child.on('exit', () => {
+            ipcConnected = false;
+            cleanupSock();
+          });
           Object.defineProperty(child, 'connected', {
             get() { return ipcConnected; },
             enumerable: true,
@@ -5437,9 +5724,12 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
             const cb = typeof sendHandle === 'function' ? sendHandle
               : (typeof options === 'function' ? options : (typeof callback === 'function' ? callback : null));
             if (!ipcConnected) {
-              const err = new Error('Channel closed');
-              err.code = 'ERR_IPC_CHANNEL_CLOSED';
+              const err = cpErr('ERR_IPC_CHANNEL_CLOSED', 'Channel closed', Error);
               if (cb) { queueMicrotask(() => cb(err)); return false; }
+              if (child.listenerCount && child.listenerCount('error') > 0) {
+                queueMicrotask(() => child.emit('error', err));
+                return false;
+              }
               throw err;
             }
             const payload = JSON.stringify(message) + '\n';
