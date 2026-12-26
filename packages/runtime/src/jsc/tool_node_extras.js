@@ -5735,6 +5735,27 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           },
           destroy() {},
         };
+        const resolvedCwd = (opts.cwd !== undefined && opts.cwd !== null && opts.cwd !== '')
+          ? ((typeof opts.cwd === 'object' && opts.cwd instanceof URL) ? urlApi.fileURLToPath(opts.cwd) : String(opts.cwd))
+          : undefined;
+        const fsMod = builtins && builtins.fs;
+        if (resolvedCwd !== undefined && fsMod && typeof fsMod.existsSync === 'function' && !fsMod.existsSync(resolvedCwd)) {
+          cp.pid = undefined;
+          queueMicrotask(() => {
+            const err = new Error(`spawn ${command} ENOENT`);
+            err.errno = -2;
+            err.code = 'ENOENT';
+            err.syscall = `spawn ${command}`;
+            err.path = command;
+            err.spawnargs = args;
+            cp.exitCode = -1;
+            cp.emit('error', err);
+            cp.emit('exit', -1, null);
+            cp.emit('close', -1, null);
+          });
+          return cp;
+        }
+        cp.pid = (globalThis.process && typeof globalThis.process.pid === 'number' ? globalThis.process.pid : 1000) + Math.floor(Math.random() * 10000) + 1;
         const signal = opts.signal;
         if (signal && signal.aborted) {
           cp._aborted = true;
@@ -5766,8 +5787,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
               env: opts.env !== undefined ? opts.env : Object.assign({}, globalThis.process ? globalThis.process.env : {}),
               maxBuffer: opts._captureMaxBuffer !== undefined ? opts._captureMaxBuffer : (32 * 1024 * 1024),
             };
-            if (opts.cwd !== undefined) {
-              syncOpts.cwd = (typeof opts.cwd === 'object' && opts.cwd instanceof URL) ? urlApi.fileURLToPath(opts.cwd) : opts.cwd;
+            if (resolvedCwd !== undefined) {
+              syncOpts.cwd = resolvedCwd;
             }
             if (opts.timeout !== undefined && opts.timeout > 0) syncOpts.timeout = opts.timeout;
             if (opts.killSignal !== undefined) syncOpts.killSignal = opts.killSignal;
@@ -5777,7 +5798,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
             const res = childProcess.spawnSync(spawnCmd, spawnArgs, syncOpts);
             if (signal && onAbort) { try { signal.removeEventListener('abort', onAbort); } catch {} }
             if (cp._aborted) return;
-            cp.pid = res.pid || 0;
+            if (res.pid) cp.pid = res.pid;
             cp.exitCode = res.status;
             cp.signalCode = res.signal;
             if (res.error) {
@@ -5798,7 +5819,10 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
                 cp.emit('close', null, sig);
                 return;
               }
+              cp.pid = undefined;
+              cp.exitCode = -1;
               cp.emit('error', res.error);
+              cp.emit('close', -1, null);
               return;
             }
             if (res.stdout && res.stdout.length > 0) {
@@ -5854,8 +5878,10 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         cp.on('close', (code, signal) => {
           if (settled) return;
           settled = true;
-          const isBufEnc = opts.encoding === 'buffer';
-          const enc = isBufEnc ? null : (opts.encoding || 'utf8');
+          const hasExplicitEnc = Object.prototype.hasOwnProperty.call(opts, 'encoding');
+          const rawEnc = hasExplicitEnc ? opts.encoding : 'utf8';
+          const enc = (typeof rawEnc === 'string' && rawEnc !== 'buffer' && Buffer.isEncoding(rawEnc)) ? rawEnc : null;
+          const isBufEnc = enc === null;
           const stdoutBuf = Buffer.concat(outChunks);
           const stderrBuf = Buffer.concat(errChunks);
           let stdout = enc ? stdoutBuf.toString(enc) : stdoutBuf;
@@ -6238,6 +6264,25 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         env.HOME_WORKER_THREAD_ID = String(this.threadId);
         if (options.name !== undefined) env.HOME_WORKER_NAME = String(options.name);
         if (options.workerData !== undefined) {
+          const checkCloneable = (val, seen) => {
+            if (val === null || val === undefined) return;
+            const t = typeof val;
+            if (t === 'function' || t === 'symbol') {
+              const err = new Error(`DataCloneError: ${t} could not be cloned.`);
+              err.name = 'DataCloneError';
+              err.code = 25;
+              throw err;
+            }
+            if (t !== 'object') return;
+            if (seen.has(val)) return;
+            seen.add(val);
+            if (Array.isArray(val)) {
+              for (let i = 0; i < val.length; i++) checkCloneable(val[i], seen);
+            } else if (!(val instanceof Date || val instanceof RegExp || ArrayBuffer.isView(val) || val instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && val instanceof SharedArrayBuffer))) {
+              for (const k of Object.keys(val)) checkCloneable(val[k], seen);
+            }
+          };
+          checkCloneable(options.workerData, new Set());
           try { env.HOME_WORKER_DATA = JSON.stringify(options.workerData); } catch {}
         }
         if (envDataMap.size > 0) {

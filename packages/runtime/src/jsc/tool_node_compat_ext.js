@@ -5146,8 +5146,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       };
     }
 
-    class WorkerMessagePort extends EventEmitter {
-      constructor() {
+    const kInternalPortConstruct = Symbol('kInternalPortConstruct');
+    class WorkerMessagePortImpl extends EventEmitter {
+      constructor(token) {
+        if (token !== kInternalPortConstruct) {
+          throw nodeErr('ERR_CONSTRUCT_CALL_INVALID', 'Constructor MessagePort requires internal construction', TypeError);
+        }
         super();
         this._peer = null;
         this._queue = [];
@@ -5224,13 +5228,24 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
     }
 
-    class WorkerMessageChannel {
-      constructor() {
-        this.port1 = new WorkerMessagePort();
-        this.port2 = new WorkerMessagePort();
-        this.port1._peer = this.port2;
-        this.port2._peer = this.port1;
+    function WorkerMessagePort(token) {
+      if (!(this instanceof WorkerMessagePort) || token !== kInternalPortConstruct) {
+        throw nodeErr('ERR_CONSTRUCT_CALL_INVALID', 'Constructor MessagePort requires internal construction', TypeError);
       }
+      return Reflect.construct(WorkerMessagePortImpl, [token], new.target || WorkerMessagePort);
+    }
+    WorkerMessagePort.prototype = WorkerMessagePortImpl.prototype;
+    Object.setPrototypeOf(WorkerMessagePort, WorkerMessagePortImpl);
+    WorkerMessagePortImpl.prototype.constructor = WorkerMessagePort;
+
+    function WorkerMessageChannel() {
+      if (!(this instanceof WorkerMessageChannel)) {
+        throw nodeErr('ERR_CONSTRUCT_CALL_REQUIRED', "Cannot call constructor without 'new'", TypeError);
+      }
+      this.port1 = new WorkerMessagePort(kInternalPortConstruct);
+      this.port2 = new WorkerMessagePort(kInternalPortConstruct);
+      this.port1._peer = this.port2;
+      this.port2._peer = this.port1;
     }
 
     function receiveMessageOnPort(port) {
@@ -5266,6 +5281,22 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const env = Object.assign({}, process.env, options.env && options.env !== SHARE_ENV ? options.env : {});
         env.HOME_WORKER_THREAD_ID = String(this.threadId);
         if (options.workerData !== undefined) {
+          const checkCloneable = (val, seen) => {
+            if (val === null || val === undefined) return;
+            const t = typeof val;
+            if (t === 'function' || t === 'symbol') {
+              throw makeDataCloneErr(`DataCloneError: ${t} could not be cloned.`);
+            }
+            if (t !== 'object') return;
+            if (seen.has(val)) return;
+            seen.add(val);
+            if (Array.isArray(val)) {
+              for (let i = 0; i < val.length; i++) checkCloneable(val[i], seen);
+            } else if (!(val instanceof Date || val instanceof RegExp || ArrayBuffer.isView(val) || val instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && val instanceof SharedArrayBuffer))) {
+              for (const k of Object.keys(val)) checkCloneable(val[k], seen);
+            }
+          };
+          checkCloneable(options.workerData, new Set());
           try { env.HOME_WORKER_DATA = JSON.stringify(options.workerData); } catch {}
         }
 
@@ -5322,7 +5353,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     const workerThreadsMod = {
       isMainThread: !isSubWorker,
       threadId: isSubWorker ? Number(process.env.HOME_WORKER_THREAD_ID) : 0,
-      parentPort: isSubWorker ? new WorkerMessagePort() : null,
+      parentPort: isSubWorker ? new WorkerMessagePort(kInternalPortConstruct) : null,
       workerData: parsedWorkerData,
       SHARE_ENV,
       resourceLimits: {},
@@ -7248,15 +7279,41 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   // Web Platform Globals (ErrorEvent, CloseEvent, CustomEvent, ProgressEvent, Performance*, Math.sumPrecise, global EventTarget)
   if (typeof globalThis.Event === 'function') {
     if (typeof globalThis.MessageEvent !== 'function') {
+      const isValidMessagePort = (v) => {
+        if (!v || typeof v !== 'object') return false;
+        if (typeof globalThis.MessagePort === 'function' && v instanceof globalThis.MessagePort) return true;
+        if (builtins.worker_threads && typeof builtins.worker_threads.MessagePort === 'function' && v instanceof builtins.worker_threads.MessagePort) return true;
+        return false;
+      };
       globalThis.MessageEvent = class MessageEvent extends globalThis.Event {
         constructor(type, init = {}) {
           super(type, init);
           Object.setPrototypeOf(this, new.target.prototype);
-          this.data = init && 'data' in init ? init.data : null;
+          this.data = init && init.data !== undefined ? init.data : null;
           this.origin = init && init.origin !== undefined ? String(init.origin) : '';
           this.lastEventId = init && init.lastEventId !== undefined ? String(init.lastEventId) : '';
-          this.source = init && 'source' in init ? init.source : null;
-          this.ports = init && Array.isArray(init.ports) ? init.ports : [];
+          let src = null;
+          if (init && init.source !== undefined && init.source !== null) {
+            if (!isValidMessagePort(init.source)) {
+              const recv = typeof init.source === 'object' ? (init.source.constructor && init.source.constructor.name ? `an instance of ${init.source.constructor.name}` : '{}') : String(init.source);
+              throw new TypeError(`MessageEvent constructor: Expected eventInitDict.source to be an instance of MessagePort. Received ${recv}`);
+            }
+            src = init.source;
+          }
+          this.source = src;
+          let ports = [];
+          if (init && init.ports !== undefined) {
+            if (init.ports === null || typeof init.ports[Symbol.iterator] !== 'function') {
+              throw new TypeError(`MessageEvent constructor: eventInitDict.ports (${init.ports}) is not iterable.`);
+            }
+            ports = Array.from(init.ports);
+            for (let i = 0; i < ports.length; i++) {
+              if (!isValidMessagePort(ports[i])) {
+                throw new TypeError(`MessageEvent constructor: Expected every item of eventInitDict.ports[${i}] to be an instance of MessagePort.`);
+              }
+            }
+          }
+          this.ports = ports;
         }
       };
     }
