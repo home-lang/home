@@ -78,8 +78,13 @@ pub const Response = struct {
         defer cookie_value.deinit(self.allocator);
 
         for (name) |ch| {
-            if (ch == ';' or ch == '=' or ch == ' ' or ch == '\t') {
+            if (ch <= 0x20 or ch == 0x7F or ch == ';' or ch == '=' or ch == ',') {
                 return error.InvalidCookieName;
+            }
+        }
+        for (value) |ch| {
+            if (ch < 0x20 or ch == 0x7F or ch == ';' or ch == '\r' or ch == '\n') {
+                return error.InvalidCookieValue;
             }
         }
         try cookie_value.print(self.allocator, "{s}={s}", .{ name, value });
@@ -89,10 +94,20 @@ pub const Response = struct {
         }
 
         if (options.path) |path| {
+            for (path) |ch| {
+                if (ch < 0x20 or ch == 0x7F or ch == ';' or ch == '\r' or ch == '\n') {
+                    return error.InvalidCookieAttribute;
+                }
+            }
             try cookie_value.print(self.allocator, "; Path={s}", .{path});
         }
 
         if (options.domain) |domain| {
+            for (domain) |ch| {
+                if (ch <= 0x20 or ch == 0x7F or ch == ';' or ch == '\r' or ch == '\n') {
+                    return error.InvalidCookieAttribute;
+                }
+            }
             try cookie_value.print(self.allocator, "; Domain={s}", .{domain});
         }
 

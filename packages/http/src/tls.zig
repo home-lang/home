@@ -115,87 +115,63 @@ pub const TLSStream = struct {
     write_buffer: [4096]u8 = undefined,
 
     pub fn performHandshake(self: *TLSStream, hostname: []const u8) !void {
+        _ = self;
         _ = hostname;
-        // Simplified handshake - would implement full TLS 1.3 handshake
-        // 1. Client Hello
-        // 2. Server Hello
-        // 3. Certificate Exchange
-        // 4. Key Exchange
-        // 5. Finished
-
-        self.handshake_complete = true;
+        // Never silently accept an unencrypted plaintext socket as TLS 1.3.
+        return error.TlsNotImplemented;
     }
 
     pub fn read(self: *TLSStream, buffer: []u8) !usize {
         if (!self.handshake_complete) {
             return error.HandshakeRequired;
         }
-
-        // Read encrypted data
-        const encrypted_len = try self.stream.read(&self.read_buffer);
-        if (encrypted_len == 0) return 0;
-
-        // Decrypt data (simplified - would use actual crypto)
-        const decrypted_len = try self.decrypt(self.read_buffer[0..encrypted_len], buffer);
-
-        return decrypted_len;
+        _ = buffer;
+        return error.TlsNotImplemented;
     }
 
     pub fn write(self: *TLSStream, data: []const u8) !usize {
         if (!self.handshake_complete) {
             return error.HandshakeRequired;
         }
-
-        // Encrypt data (simplified - would use actual crypto)
-        const encrypted_len = try self.encrypt(data, &self.write_buffer);
-
-        // Write encrypted data
-        try self.stream.writeAll(self.write_buffer[0..encrypted_len]);
-
-        return data.len;
+        _ = data;
+        return error.TlsNotImplemented;
     }
 
     pub fn writeAll(self: *TLSStream, data: []const u8) !void {
         var written: usize = 0;
         while (written < data.len) {
             const n = try self.write(data[written..]);
+            if (n == 0) return error.WriteFailed;
             written += n;
         }
     }
 
     pub fn close(self: *TLSStream) void {
-        // Send close_notify alert
+        self.handshake_complete = false;
         self.stream.close();
     }
 
     fn encrypt(self: *TLSStream, plaintext: []const u8, ciphertext: []u8) !usize {
         _ = self;
-        // Simplified encryption - would use AES-GCM, ChaCha20-Poly1305, etc.
-        const len = @min(plaintext.len, ciphertext.len);
-        @memcpy(ciphertext[0..len], plaintext[0..len]);
-        return len;
+        _ = plaintext;
+        _ = ciphertext;
+        return error.TlsNotImplemented;
     }
 
     fn decrypt(self: *TLSStream, ciphertext: []const u8, plaintext: []u8) !usize {
         _ = self;
-        // Simplified decryption
-        const len = @min(ciphertext.len, plaintext.len);
-        @memcpy(plaintext[0..len], ciphertext[0..len]);
-        return len;
+        _ = ciphertext;
+        _ = plaintext;
+        return error.TlsNotImplemented;
     }
 };
 
-/// Generate self-signed certificate for testing
+/// Generate self-signed certificate for testing (not implemented without real crypto)
 pub fn generateSelfSignedCert(allocator: std.mem.Allocator, common_name: []const u8) !TLS.Certificate {
-    // Simplified - would use actual cryptographic operations
-    return TLS.Certificate{
-        .common_name = try allocator.dupe(u8, common_name),
-        .issuer = try allocator.dupe(u8, "Self-Signed"),
-        .valid_from = std.time.timestamp(),
-        .valid_until = std.time.timestamp() + 365 * 24 * 60 * 60,
-        .public_key = try allocator.alloc(u8, 256),
-        .private_key = try allocator.alloc(u8, 256),
-    };
+    _ = allocator;
+    _ = common_name;
+    // Refuse to emit uninitialized memory as cryptographic key material.
+    return error.TlsNotImplemented;
 }
 
 /// Verify certificate chain

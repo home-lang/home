@@ -109,77 +109,137 @@ pub const jsonParserMiddleware: MiddlewareHandler = struct {
 pub const RateLimiter = struct {
     max_requests: u32,
     window_seconds: u32,
-    // In a real implementation, this would use a proper cache/store
-    // For now, we just track counts (simplified)
+    /// Only trust X-Forwarded-For / X-Real-IP when explicitly behind a reverse proxy.
+    trust_proxy: bool = false,
 
     pub fn init(max_requests: u32, window_seconds: u32) RateLimiter {
         return .{
             .max_requests = max_requests,
             .window_seconds = window_seconds,
+            .trust_proxy = false,
         };
     }
 
     /// Create a middleware handler for this rate limiter
-    /// Note: In a real implementation, this would use a distributed cache
     pub fn createMiddleware(self: RateLimiter) MiddlewareHandler {
-        // Store rate limiter config in a static to access in handler
-        // Note: A production implementation would use proper state management
         const RateLimitState = struct {
+            var mutex: std.Thread.Mutex = .{};
             var config: RateLimiter = undefined;
             var request_counts: std.StringHashMap(RequestCount) = undefined;
+            var allocator: std.mem.Allocator = std.heap.smp_allocator;
             var initialized: bool = false;
+            const max_tracked_clients: usize = 10_000;
 
             const RequestCount = struct {
                 count: u32,
                 window_start: i64,
             };
 
-            fn init(cfg: RateLimiter, allocator: std.mem.Allocator) void {
+            fn init(cfg: RateLimiter, alloc: std.mem.Allocator) void {
+                mutex.lock();
+                defer mutex.unlock();
+                config = cfg;
                 if (!initialized) {
-                    config = cfg;
-                    request_counts = std.StringHashMap(RequestCount).init(allocator);
+                    allocator = alloc;
+                    request_counts = std.StringHashMap(RequestCount).init(alloc);
                     initialized = true;
+                }
+            }
+
+            fn evictExpiredLocked(now: i64) void {
+                var to_remove: std.ArrayList([]const u8) = .empty;
+                defer to_remove.deinit(allocator);
+                var it = request_counts.iterator();
+                while (it.next()) |entry| {
+                    if (now - entry.value_ptr.window_start >= config.window_seconds) {
+                        to_remove.append(allocator, entry.key_ptr.*) catch break;
+                    }
+                }
+                for (to_remove.items) |k| {
+                    if (request_counts.fetchRemove(k)) |kv| {
+                        allocator.free(kv.key);
+                    }
                 }
             }
         };
 
-        RateLimitState.init(self, std.heap.page_allocator);
+        RateLimitState.init(self, std.heap.smp_allocator);
 
         return struct {
             fn handle(req: *Request, res: *Response) !bool {
-                // Get client identifier (IP or other unique key)
-                const client_key = req.header("X-Forwarded-For") orelse req.header("X-Real-IP") orelse "unknown";
+                // Only trust forwarding headers if explicitly configured behind a proxy;
+                // otherwise bucket on a fixed direct key so callers cannot spoof arbitrary IPs.
+                const raw_key = if (RateLimitState.config.trust_proxy)
+                    (req.header("X-Real-IP") orelse req.header("X-Forwarded-For") orelse "direct")
+                else
+                    "direct";
 
-                const current_time = std.time.timestamp();
+                const current_time = std.Io.Clock.real.now(std.Io.Threaded.global_single_threaded.io()).toSeconds();
 
-                // Check current request count for this client
-                if (RateLimitState.request_counts.getPtr(client_key)) |entry| {
-                    const window_elapsed = current_time - entry.window_start;
+                var limit: u32 = 0;
+                var remaining: u32 = 0;
+                var limited = false;
+                var retry_after: u32 = 60;
 
-                    if (window_elapsed >= RateLimitState.config.window_seconds) {
-                        // Window expired, reset
-                        entry.count = 1;
-                        entry.window_start = current_time;
-                    } else if (entry.count >= RateLimitState.config.max_requests) {
-                        // Rate limit exceeded
-                        _ = res.setStatus(.TooManyRequests);
-                        _ = try res.setHeader("Retry-After", "60");
-                        try res.send("Rate limit exceeded");
-                        return false;
+                {
+                    RateLimitState.mutex.lock();
+                    defer RateLimitState.mutex.unlock();
+
+                    limit = RateLimitState.config.max_requests;
+                    retry_after = RateLimitState.config.window_seconds;
+
+                    if (RateLimitState.request_counts.getPtr(raw_key)) |entry| {
+                        const window_elapsed = current_time - entry.window_start;
+
+                        if (window_elapsed >= RateLimitState.config.window_seconds) {
+                            entry.count = 1;
+                            entry.window_start = current_time;
+                            remaining = if (limit > 1) limit - 1 else 0;
+                        } else if (entry.count >= limit) {
+                            limited = true;
+                            remaining = 0;
+                        } else {
+                            entry.count += 1;
+                            remaining = limit - entry.count;
+                        }
                     } else {
-                        entry.count += 1;
+                        if (RateLimitState.request_counts.count() >= RateLimitState.max_tracked_clients) {
+                            RateLimitState.evictExpiredLocked(current_time);
+                        }
+                        // Dupe key into allocator-owned memory so per-request arena resets never UAF.
+                        if (RateLimitState.request_counts.count() < RateLimitState.max_tracked_clients) {
+                            const owned_key = RateLimitState.allocator.dupe(u8, raw_key) catch null;
+                            if (owned_key) |k| {
+                                RateLimitState.request_counts.put(k, .{
+                                    .count = 1,
+                                    .window_start = current_time,
+                                }) catch {
+                                    RateLimitState.allocator.free(k);
+                                };
+                            }
+                        }
+                        remaining = if (limit > 1) limit - 1 else 0;
                     }
-                } else {
-                    // New client, start tracking
-                    RateLimitState.request_counts.put(client_key, .{
-                        .count = 1,
-                        .window_start = current_time,
-                    }) catch {};
                 }
 
-                // Add rate limit headers
-                _ = res.setHeader("X-RateLimit-Limit", "100") catch {};
-                _ = res.setHeader("X-RateLimit-Remaining", "99") catch {};
+                var lim_buf: [24]u8 = undefined;
+                var rem_buf: [24]u8 = undefined;
+                const lim_str = std.fmt.bufPrint(&lim_buf, "{d}", .{limit}) catch "0";
+                const rem_str = std.fmt.bufPrint(&rem_buf, "{d}", .{remaining}) catch "0";
+
+                if (limited) {
+                    var retry_buf: [24]u8 = undefined;
+                    const retry_str = std.fmt.bufPrint(&retry_buf, "{d}", .{retry_after}) catch "60";
+                    _ = res.setStatus(.TooManyRequests);
+                    _ = try res.setHeader("Retry-After", retry_str);
+                    _ = res.setHeader("X-RateLimit-Limit", lim_str) catch {};
+                    _ = res.setHeader("X-RateLimit-Remaining", "0") catch {};
+                    try res.send("Rate limit exceeded");
+                    return false;
+                }
+
+                _ = res.setHeader("X-RateLimit-Limit", lim_str) catch {};
+                _ = res.setHeader("X-RateLimit-Remaining", rem_str) catch {};
                 return true;
             }
         }.handle;

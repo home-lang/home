@@ -14,7 +14,7 @@ pub const Route = struct {
     is_pattern: bool, // true if path contains parameters like :id
 
     pub fn init(method: Method, path: []const u8, handler: Handler) !Route {
-        const has_params = std.mem.indexOf(u8, path, ":") != null;
+        const has_params = std.mem.indexOf(u8, path, ":") != null or std.mem.indexOf(u8, path, "*") != null;
         return Route{
             .method = method,
             .path = path,

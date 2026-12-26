@@ -270,9 +270,15 @@ pub const Client = struct {
         var extra_headers: std.ArrayList(std.http.Header) = .empty;
         defer extra_headers.deinit(self.allocator);
 
-        // Add default headers
+        // Add default headers (omit sensitive credentials after cross-origin redirect)
         var default_it = self.default_headers.entries.iterator();
         while (default_it.next()) |entry| {
+            if (builder.cross_origin_redirect and (std.ascii.eqlIgnoreCase(entry.key_ptr.*, "authorization") or
+                std.ascii.eqlIgnoreCase(entry.key_ptr.*, "cookie") or
+                std.ascii.eqlIgnoreCase(entry.key_ptr.*, "proxy-authorization")))
+            {
+                continue;
+            }
             if (!builder.headers.entries.contains(entry.key_ptr.*)) {
                 try extra_headers.append(self.allocator, .{ .name = entry.key_ptr.*, .value = entry.value_ptr.* });
             }
@@ -342,16 +348,42 @@ pub const Client = struct {
         const status_phrase = req.status.phrase() orelse "";
         response.status_text = try self.allocator.dupe(u8, status_phrase);
 
-        // Handle redirects
+        // Handle redirects (strip sensitive credentials on cross-origin redirects)
         if (response.isRedirect() and self.config.follow_redirects) {
             if (builder.redirect_count < self.config.max_redirects) {
-                // Check for Location header in response
                 var header_it = req.response.iterateHeaders();
                 while (header_it.next()) |h| {
                     if (std.ascii.eqlIgnoreCase(h.name, "location")) {
+                        const next_url = try self.allocator.dupe(u8, h.value);
+                        defer self.allocator.free(next_url);
+
+                        const next_uri = std.Uri.parse(next_url) catch break;
+                        const same_scheme = std.ascii.eqlIgnoreCase(uri.scheme, next_uri.scheme);
+                        const old_host = if (uri.host) |ho| switch (ho) {
+                            .raw => |r| r,
+                            .percent_encoded => |p| p,
+                        } else "";
+                        const new_host = if (next_uri.host) |ho| switch (ho) {
+                            .raw => |r| r,
+                            .percent_encoded => |p| p,
+                        } else "";
+                        const same_host = std.ascii.eqlIgnoreCase(old_host, new_host);
+                        const same_port = uri.port == next_uri.port;
+
+                        if (!same_scheme or !same_host or !same_port) {
+                            // Cross-origin redirect: never leak credentials
+                            builder.headers.remove("Authorization");
+                            builder.headers.remove("authorization");
+                            builder.headers.remove("Cookie");
+                            builder.headers.remove("cookie");
+                            builder.headers.remove("Proxy-Authorization");
+                            builder.headers.remove("proxy-authorization");
+                            builder.cross_origin_redirect = true;
+                        }
+
                         builder.redirect_count += 1;
                         response.deinit();
-                        builder.url = h.value;
+                        builder.url = next_url;
                         return self.execute(builder);
                     }
                 }
@@ -410,6 +442,7 @@ pub const RequestBuilder = struct {
     headers: Headers,
     body: []const u8,
     redirect_count: u8,
+    cross_origin_redirect: bool = false,
 
     fn init(client: *Client, method: Method, url: []const u8) RequestBuilder {
         return .{
@@ -419,6 +452,7 @@ pub const RequestBuilder = struct {
             .headers = Headers.init(client.allocator),
             .body = "",
             .redirect_count = 0,
+            .cross_origin_redirect = false,
         };
     }
 

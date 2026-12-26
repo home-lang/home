@@ -1,13 +1,32 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const Cookie = @import("cookies.zig").Cookie;
 
-// Module-level PRNG (Zig 0.16: std.crypto.random removed)
-var g_prng = std.Random.DefaultPrng.init(0xa1b2c3d4e5f67890);
+/// Fill `buf` with cryptographically secure random bytes from the OS CSPRNG.
+fn fillSecureRandom(buf: []u8) !void {
+    if (comptime builtin.os.tag == .macos or builtin.os.tag == .freebsd or builtin.os.tag == .openbsd or builtin.os.tag == .netbsd) {
+        std.c.arc4random_buf(buf.ptr, buf.len);
+        return;
+    }
+    if (comptime builtin.os.tag == .linux) {
+        var filled: usize = 0;
+        while (filled < buf.len) {
+            const rc = std.os.linux.getrandom(buf[filled..].ptr, buf.len - filled, 0);
+            const err = std.os.linux.errno(rc);
+            if (err == .INTR) continue;
+            if (err != .SUCCESS) return error.EntropyUnavailable;
+            filled += rc;
+        }
+        return;
+    }
+    std.Io.Threaded.global_single_threaded.io().random(buf);
+}
 
 /// HTTP Session management for stateful web applications
 pub const SessionManager = struct {
     allocator: std.mem.Allocator,
     sessions: std.StringHashMap(*Session),
+    mutex: std.Thread.Mutex = .{},
     config: Config,
 
     pub const Config = struct {
@@ -22,11 +41,15 @@ pub const SessionManager = struct {
         return .{
             .allocator = allocator,
             .sessions = std.StringHashMap(*Session).init(allocator),
+            .mutex = .{},
             .config = config,
         };
     }
 
     pub fn deinit(self: *SessionManager) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
         var it = self.sessions.iterator();
         while (it.next()) |entry| {
             entry.value_ptr.*.deinit();
@@ -47,6 +70,9 @@ pub const SessionManager = struct {
 
         const key = try self.allocator.dupe(u8, session_id);
         errdefer self.allocator.free(key);
+
+        self.mutex.lock();
+        defer self.mutex.unlock();
         try self.sessions.put(key, session);
 
         return session;
@@ -54,12 +80,19 @@ pub const SessionManager = struct {
 
     /// Get session by ID
     pub fn get(self: *SessionManager, session_id: []const u8) ?*Session {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
         if (self.sessions.get(session_id)) |session| {
             // Check if session has expired
-            const now = std.time.timestamp();
+            const now = std.Io.Clock.real.now(std.Io.Threaded.global_single_threaded.io()).toSeconds();
             if (now - session.last_accessed > self.config.timeout) {
                 // Session expired, remove it
-                self.destroy(session_id);
+                if (self.sessions.fetchRemove(session_id)) |kv| {
+                    kv.value.deinit();
+                    self.allocator.destroy(kv.value);
+                    self.allocator.free(kv.key);
+                }
                 return null;
             }
 
@@ -73,6 +106,9 @@ pub const SessionManager = struct {
 
     /// Destroy session
     pub fn destroy(self: *SessionManager, session_id: []const u8) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
         if (self.sessions.fetchRemove(session_id)) |kv| {
             kv.value.deinit();
             self.allocator.destroy(kv.value);
@@ -95,20 +131,27 @@ pub const SessionManager = struct {
 
     /// Clean up expired sessions
     pub fn cleanup(self: *SessionManager) void {
-        const now = std.time.timestamp();
-        var to_remove = std.ArrayList([]const u8).init(self.allocator);
-        defer to_remove.deinit();
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        const now = std.Io.Clock.real.now(std.Io.Threaded.global_single_threaded.io()).toSeconds();
+        var to_remove: std.ArrayList([]const u8) = .empty;
+        defer to_remove.deinit(self.allocator);
 
         var it = self.sessions.iterator();
         while (it.next()) |entry| {
             const session = entry.value_ptr.*;
             if (now - session.last_accessed > self.config.timeout) {
-                to_remove.append(entry.key_ptr.*) catch continue;
+                to_remove.append(self.allocator, entry.key_ptr.*) catch continue;
             }
         }
 
         for (to_remove.items) |session_id| {
-            self.destroy(session_id);
+            if (self.sessions.fetchRemove(session_id)) |kv| {
+                kv.value.deinit();
+                self.allocator.destroy(kv.value);
+                self.allocator.free(kv.key);
+            }
         }
     }
 };
@@ -153,23 +196,39 @@ pub const Session = struct {
         self.allocator.free(self.id);
     }
 
-    /// Set string value
+    fn freeValue(self: *Session, val: Value) void {
+        switch (val) {
+            .String => |str| self.allocator.free(str),
+            else => {},
+        }
+    }
+
+    fn putOwned(self: *Session, key: []const u8, value: Value) !void {
+        if (self.data.getPtr(key)) |existing| {
+            self.freeValue(existing.*);
+            existing.* = value;
+            return;
+        }
+        const key_copy = try self.allocator.dupe(u8, key);
+        errdefer self.allocator.free(key_copy);
+        try self.data.put(key_copy, value);
+    }
+
+    /// Set string value (frees previous value on overwrite)
     pub fn setString(self: *Session, key: []const u8, value: []const u8) !void {
-        const key_copy = try self.allocator.dupe(u8, key);
         const value_copy = try self.allocator.dupe(u8, value);
-        try self.data.put(key_copy, .{ .String = value_copy });
+        errdefer self.allocator.free(value_copy);
+        try self.putOwned(key, .{ .String = value_copy });
     }
 
-    /// Set int value
+    /// Set int value (frees previous value on overwrite)
     pub fn setInt(self: *Session, key: []const u8, value: i64) !void {
-        const key_copy = try self.allocator.dupe(u8, key);
-        try self.data.put(key_copy, .{ .Int = value });
+        try self.putOwned(key, .{ .Int = value });
     }
 
-    /// Set bool value
+    /// Set bool value (frees previous value on overwrite)
     pub fn setBool(self: *Session, key: []const u8, value: bool) !void {
-        const key_copy = try self.allocator.dupe(u8, key);
-        try self.data.put(key_copy, .{ .Bool = value });
+        try self.putOwned(key, .{ .Bool = value });
     }
 
     /// Get value
@@ -224,14 +283,18 @@ pub const Session = struct {
     }
 };
 
-/// Generate cryptographically secure session ID
+/// Generate cryptographically secure session ID using OS CSPRNG
 fn generateSessionId(allocator: std.mem.Allocator) ![]u8 {
     var random_bytes: [32]u8 = undefined;
-    g_prng.random().bytes(&random_bytes);
+    try fillSecureRandom(&random_bytes);
 
     // Convert to hex string
-    var session_id = try allocator.alloc(u8, 64);
-    _ = std.fmt.bufPrint(session_id, "{}", .{std.fmt.fmtSliceHexLower(&random_bytes)}) catch unreachable;
+    const hex_chars = "0123456789abcdef";
+    const session_id = try allocator.alloc(u8, 64);
+    for (random_bytes, 0..) |b, i| {
+        session_id[i * 2] = hex_chars[b >> 4];
+        session_id[i * 2 + 1] = hex_chars[b & 0x0F];
+    }
 
     return session_id;
 }

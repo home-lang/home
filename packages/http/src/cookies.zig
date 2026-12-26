@@ -187,17 +187,31 @@ pub const CookieJar = struct {
         while (it.next()) |entry| {
             const cookie = entry.value_ptr;
 
-            // Check domain match
-            if (cookie.domain) |cookie_domain| {
-                if (!std.mem.endsWith(u8, domain, cookie_domain)) {
+            // RFC 6265 §5.1.3 domain match: exact match or subdomain with '.' boundary
+            if (cookie.domain) |raw_cookie_domain| {
+                const cookie_domain = std.mem.trimStart(u8, raw_cookie_domain, ".");
+                if (cookie_domain.len == 0) continue;
+                const exact = std.ascii.eqlIgnoreCase(domain, cookie_domain);
+                const subdomain = domain.len > cookie_domain.len and
+                    domain[domain.len - cookie_domain.len - 1] == '.' and
+                    std.ascii.eqlIgnoreCase(domain[domain.len - cookie_domain.len ..], cookie_domain);
+                if (!exact and !subdomain) {
                     continue;
                 }
             }
 
-            // Check path match
+            // RFC 6265 §5.1.4 path match: exact match or directory boundary
             if (cookie.path) |cookie_path| {
-                if (!std.mem.startsWith(u8, path, cookie_path)) {
-                    continue;
+                if (cookie_path.len > 0) {
+                    if (!std.mem.startsWith(u8, path, cookie_path)) {
+                        continue;
+                    }
+                    if (path.len > cookie_path.len and
+                        cookie_path[cookie_path.len - 1] != '/' and
+                        path[cookie_path.len] != '/')
+                    {
+                        continue;
+                    }
                 }
             }
 

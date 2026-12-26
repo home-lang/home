@@ -292,19 +292,28 @@ fn parseHeaderPrefix(buf: []const u8) !?ParsedRequestHeader {
     const method = Method.fromString(method_str) orelse return error.InvalidMethod;
 
     var content_length: usize = 0;
+    var has_content_length = false;
+    var has_transfer_encoding = false;
     var is_chunked = false;
     var keep_alive = std.mem.eql(u8, version_str, "HTTP/1.1");
 
     while (lines.next()) |line| {
         if (line.len == 0) continue;
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse return error.InvalidRequest;
         const name = std.mem.trim(u8, line[0..colon], " \t");
         const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
         if (std.ascii.eqlIgnoreCase(name, "content-length")) {
-            content_length = std.fmt.parseInt(usize, val, 10) catch return error.InvalidContentLength;
+            // Reject duplicate or comma-separated Content-Length (RFC 9112 §6.3 smuggling)
+            const parsed_cl = std.fmt.parseInt(usize, val, 10) catch return error.InvalidContentLength;
+            if (has_content_length) return error.InvalidContentLength;
+            has_content_length = true;
+            content_length = parsed_cl;
         } else if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
-            if (containsIgnoreCase(val, "chunked")) {
+            has_transfer_encoding = true;
+            if (std.ascii.eqlIgnoreCase(val, "chunked")) {
                 is_chunked = true;
+            } else {
+                return error.InvalidTransferEncoding;
             }
         } else if (std.ascii.eqlIgnoreCase(name, "connection")) {
             if (std.ascii.eqlIgnoreCase(val, "close")) {
@@ -313,6 +322,11 @@ fn parseHeaderPrefix(buf: []const u8) !?ParsedRequestHeader {
                 keep_alive = true;
             }
         }
+    }
+
+    // RFC 9112 §6.3: reject messages containing both Transfer-Encoding and Content-Length
+    if (has_transfer_encoding and has_content_length) {
+        return error.ConflictingContentLength;
     }
 
     return ParsedRequestHeader{
@@ -328,7 +342,7 @@ fn parseHeaderPrefix(buf: []const u8) !?ParsedRequestHeader {
 
 /// Incrementally decode HTTP/1.1 chunked transfer-encoding from `raw`.
 /// Returns `null` if more bytes are still needed; returns `{ body, consumed }` when complete.
-fn tryDecodeChunked(alloc: std.mem.Allocator, raw: []const u8) !?struct { body: []u8, consumed: usize } {
+fn tryDecodeChunked(alloc: std.mem.Allocator, raw: []const u8, max_body_bytes: usize) !?struct { body: []u8, consumed: usize } {
     var body = std.ArrayList(u8).empty;
     errdefer body.deinit(alloc);
 
@@ -345,7 +359,7 @@ fn tryDecodeChunked(alloc: std.mem.Allocator, raw: []const u8) !?struct { body: 
 
         if (chunk_size == 0) {
             // Expect final CRLF after optional trailers.
-            if (pos + 2 > raw.len) {
+            if (raw.len - pos < 2) {
                 body.deinit(alloc);
                 return null;
             }
@@ -359,9 +373,16 @@ fn tryDecodeChunked(alloc: std.mem.Allocator, raw: []const u8) !?struct { body: 
             return .{ .body = try body.toOwnedSlice(alloc), .consumed = trailer_end + 4 };
         }
 
-        if (pos + chunk_size + 2 > raw.len) {
+        if (chunk_size > max_body_bytes - body.items.len) {
+            return error.PayloadTooLarge;
+        }
+        const remaining = raw.len - pos;
+        if (remaining < 2 or chunk_size > remaining - 2) {
             body.deinit(alloc);
             return null;
+        }
+        if (!std.mem.eql(u8, raw[pos + chunk_size .. pos + chunk_size + 2], "\r\n")) {
+            return error.InvalidChunkedEncoding;
         }
         try body.appendSlice(alloc, raw[pos .. pos + chunk_size]);
         pos += chunk_size + 2; // skip trailing CRLF
@@ -831,14 +852,23 @@ pub const Server = struct {
             var total_consumed: usize = 0;
 
             if (parsed.is_chunked) {
-                const decoded = tryDecodeChunked(ra, conn.read_buf.items[parsed.header_end..]) catch {
+                const decoded = tryDecodeChunked(ra, conn.read_buf.items[parsed.header_end..], self.max_body_bytes) catch |err| {
+                    if (err == error.PayloadTooLarge) {
+                        conn.write_buf.appendSlice(worker_alloc, "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 17\r\nConnection: close\r\n\r\nPayload Too Large") catch {};
+                        conn.close_after_write = true;
+                        conn.read_buf.clearRetainingCapacity();
+                        return;
+                    }
                     should_close.* = true;
                     return;
                 } orelse return; // Incomplete chunked body — wait for next poll!
                 body_slice = decoded.body;
                 total_consumed = parsed.header_end + decoded.consumed;
             } else {
-                total_consumed = parsed.header_end + parsed.content_length;
+                total_consumed = std.math.add(usize, parsed.header_end, parsed.content_length) catch {
+                    should_close.* = true;
+                    return;
+                };
                 if (conn.read_buf.items.len < total_consumed) {
                     return; // Incomplete Content-Length body — slow client waits without blocking!
                 }
@@ -908,6 +938,8 @@ pub const Server = struct {
                     extracted.deinit();
                 }
                 try route.handler(req, res);
+            } else if (self.static_config != null and (parsed.method == .GET or parsed.method == .HEAD)) {
+                try self.serveStaticInto(req_alloc, req_path, parsed.method == .HEAD, res);
             } else {
                 _ = res.setStatus(.NotFound);
                 try res.send("404 Not Found");
@@ -915,6 +947,46 @@ pub const Server = struct {
         }
 
         try res.writeInto(out_alloc, out_buf);
+    }
+
+    fn serveStaticInto(self: *const Server, req_alloc: std.mem.Allocator, req_path: []const u8, head_only: bool, res: *Response) !void {
+        const cfg = self.static_config.?;
+        const rel = std.mem.trimStart(u8, req_path, "/");
+        const target = if (rel.len == 0) cfg.index_file else rel;
+
+        // Reject path traversal, NUL bytes, backslashes, and absolute paths
+        if (std.mem.indexOfScalar(u8, target, 0) != null or
+            std.mem.indexOfScalar(u8, target, '\\') != null or
+            std.mem.startsWith(u8, target, "/"))
+        {
+            _ = res.setStatus(.Forbidden);
+            try res.send("403 Forbidden");
+            return;
+        }
+        var seg_it = std.mem.splitScalar(u8, target, '/');
+        while (seg_it.next()) |seg| {
+            if (std.mem.eql(u8, seg, "..")) {
+                _ = res.setStatus(.Forbidden);
+                try res.send("403 Forbidden");
+                return;
+            }
+        }
+
+        const full_path = try std.fs.path.join(req_alloc, &.{ cfg.root_path, target });
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const data = std.Io.Dir.cwd().readFileAlloc(io, full_path, req_alloc, .limited(self.max_body_bytes)) catch {
+            _ = res.setStatus(.NotFound);
+            try res.send("404 Not Found");
+            return;
+        };
+
+        if (cfg.cache_control) |cc| {
+            _ = try res.setHeader("Cache-Control", cc);
+        }
+        _ = res.setStatus(.OK);
+        if (!head_only) {
+            try res.send(data);
+        }
     }
 
     /// Stop the server cleanly
