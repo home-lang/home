@@ -47,10 +47,18 @@ pub const SourceMap = struct {
     source_root: []const u8 = "",
     include_sources_content: bool = true,
     sources: std.ArrayListUnmanaged([]const u8),
-    sources_content: std.ArrayListUnmanaged([]const u8),
+    sources_content: std.ArrayListUnmanaged(?[]const u8),
     names: std.ArrayListUnmanaged([]const u8),
-    /// Mappings, sorted by (gen_line, gen_col) before encoding.
+    /// Mappings, sorted stably by (gen_line, gen_col) before encoding.
     mappings: std.ArrayListUnmanaged(Mapping),
+    /// Incremental cursor for `addSourcePosition` to avoid O(N^2) generated-text rescans.
+    gen_scan_offset: usize = 0,
+    gen_scan_line: u32 = 0,
+    gen_scan_col: u32 = 0,
+    /// Cached line-start byte offsets for the most recent `source` slice.
+    src_cached_ptr: ?[*]const u8 = null,
+    src_cached_len: usize = 0,
+    src_line_starts: std.ArrayListUnmanaged(u32) = .empty,
 
     pub fn init(gpa: std.mem.Allocator, file: []const u8) SourceMap {
         return .{
@@ -68,13 +76,14 @@ pub const SourceMap = struct {
         self.sources_content.deinit(self.gpa);
         self.names.deinit(self.gpa);
         self.mappings.deinit(self.gpa);
+        self.src_line_starts.deinit(self.gpa);
     }
 
     /// Add a source file; returns its index.
     pub fn addSource(self: *SourceMap, name: []const u8, content: ?[]const u8) !u32 {
         const idx: u32 = @intCast(self.sources.items.len);
         try self.sources.append(self.gpa, name);
-        try self.sources_content.append(self.gpa, content orelse "");
+        try self.sources_content.append(self.gpa, content);
         return idx;
     }
 
@@ -97,32 +106,100 @@ pub const SourceMap = struct {
         try self.mappings.append(self.gpa, m);
     }
 
+    /// Reset incremental generated-text cursor after out-of-order buffer splices.
+    pub fn invalidateGeneratedCursor(self: *SourceMap) void {
+        self.gen_scan_offset = 0;
+        self.gen_scan_line = 0;
+        self.gen_scan_col = 0;
+    }
+
     pub fn addSourcePosition(self: *SourceMap, generated: []const u8, source: []const u8, source_offset: usize, source_index: u32) !void {
-        const gen = textPosition(generated, generated.len);
-        const src = textPosition(source, source_offset);
+        // Advance generated-text cursor incrementally (O(1) amortized) when generated grows monotonically.
+        if (generated.len < self.gen_scan_offset) {
+            self.gen_scan_offset = 0;
+            self.gen_scan_line = 0;
+            self.gen_scan_col = 0;
+        }
+        const gen = advanceTextPosition(generated, self.gen_scan_offset, generated.len, self.gen_scan_line, self.gen_scan_col);
+        self.gen_scan_offset = generated.len;
+        self.gen_scan_line = gen.line;
+        self.gen_scan_col = gen.col;
+
+        // Build/reuse cached source line-starts table for O(log N) source position lookup.
+        try self.ensureSrcLineStarts(source);
+        const src = self.lookupSrcPosition(source, source_offset);
         try self.addMapping(.{ .gen_line = gen.line, .gen_col = gen.col, .src_idx = source_index, .src_line = src.line, .src_col = src.col, .name_idx = null });
     }
 
-    fn textPosition(text: []const u8, offset: usize) struct { line: u32, col: u32 } {
-        var result: struct { line: u32, col: u32 } = .{ .line = 0, .col = 0 };
+    fn ensureSrcLineStarts(self: *SourceMap, source: []const u8) !void {
+        if (self.src_cached_ptr == source.ptr and self.src_cached_len == source.len and self.src_line_starts.items.len > 0) {
+            return;
+        }
+        self.src_line_starts.clearRetainingCapacity();
+        self.src_cached_ptr = source.ptr;
+        self.src_cached_len = source.len;
+        try self.src_line_starts.append(self.gpa, 0);
         var i: usize = 0;
-        const limit = @min(offset, text.len);
+        while (i < source.len) {
+            if (source[i] == '\n' or source[i] == '\r') {
+                const cr = source[i] == '\r';
+                i += 1;
+                if (cr and i < source.len and source[i] == '\n') i += 1;
+                try self.src_line_starts.append(self.gpa, @intCast(i));
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    const LineCol = struct { line: u32, col: u32 };
+
+    fn lookupSrcPosition(self: *const SourceMap, source: []const u8, offset: usize) LineCol {
+        const limit = @min(offset, source.len);
+        const starts = self.src_line_starts.items;
+        if (starts.len == 0) return textPosition(source, limit);
+        // Binary search for largest line index whose start <= limit.
+        var lo: usize = 0;
+        var hi: usize = starts.len;
+        while (lo + 1 < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (starts[mid] <= limit) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        const line_start = starts[lo];
+        return advanceTextPosition(source, line_start, limit, @intCast(lo), 0);
+    }
+
+    fn advanceTextPosition(text: []const u8, start: usize, limit: usize, init_line: u32, init_col: u32) LineCol {
+        var line = init_line;
+        var col = init_col;
+        var i: usize = start;
         while (i < limit) {
             if (text[i] == '\n' or text[i] == '\r') {
                 const cr = text[i] == '\r';
                 i += 1;
                 if (cr and i < limit and text[i] == '\n') i += 1;
-                result.line += 1;
-                result.col = 0;
+                line += 1;
+                col = 0;
+            } else if (text[i] < 0x80) {
+                col += 1;
+                i += 1;
             } else {
                 const len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
                 const end = @min(i + len, limit);
                 const scalar = std.unicode.utf8Decode(text[i..end]) catch 0;
-                result.col += if (scalar > 0xffff) @as(u32, 2) else 1;
+                col += if (scalar > 0xffff) @as(u32, 2) else 1;
                 i = end;
             }
         }
-        return .{ .line = result.line, .col = result.col };
+        return .{ .line = line, .col = col };
+    }
+
+    fn textPosition(text: []const u8, offset: usize) LineCol {
+        return advanceTextPosition(text, 0, @min(offset, text.len), 0, 0);
     }
 
     /// Populate a basic line-level mapping for `generated` text:
@@ -197,9 +274,13 @@ pub const SourceMap = struct {
         try buf.append(self.gpa, '"');
         if (self.include_sources_content) {
             try buf.appendSlice(self.gpa, ",\"sourcesContent\":[");
-            for (self.sources_content.items, 0..) |c, i| {
+            for (self.sources_content.items, 0..) |maybe_c, i| {
                 if (i > 0) try buf.append(self.gpa, ',');
-                try writeJsonString(&buf, self.gpa, c);
+                if (maybe_c) |c| {
+                    try writeJsonString(&buf, self.gpa, c);
+                } else {
+                    try buf.appendSlice(self.gpa, "null");
+                }
             }
             try buf.append(self.gpa, ']');
         }
@@ -217,8 +298,9 @@ pub const SourceMap = struct {
     }
 
     fn encodeMappings(self: *SourceMap, buf: *std.ArrayListUnmanaged(u8)) !void {
-        // Sort mappings by (gen_line, gen_col).
-        std.sort.pdq(Mapping, self.mappings.items, {}, mappingLessThan);
+        // Stable sort by (gen_line, gen_col) — insertion sort is O(N) on the
+        // common already-sorted stream and preserves insertion order for ties.
+        std.sort.insertion(Mapping, self.mappings.items, {}, mappingLessThan);
 
         var prev_gen_line: u32 = 0;
         var prev_src_idx: u32 = 0;
@@ -238,16 +320,16 @@ pub const SourceMap = struct {
             }
             if (!first_in_line) try buf.append(self.gpa, ',');
             first_in_line = false;
-            try encodeVlq(buf, self.gpa, deltaSigned(m.gen_col, prev_gen_col));
+            try encodeVlq64(buf, self.gpa, deltaSigned64(m.gen_col, prev_gen_col));
             prev_gen_col = m.gen_col;
-            try encodeVlq(buf, self.gpa, deltaSigned(m.src_idx, prev_src_idx));
+            try encodeVlq64(buf, self.gpa, deltaSigned64(m.src_idx, prev_src_idx));
             prev_src_idx = m.src_idx;
-            try encodeVlq(buf, self.gpa, deltaSigned(m.src_line, prev_src_line));
+            try encodeVlq64(buf, self.gpa, deltaSigned64(m.src_line, prev_src_line));
             prev_src_line = m.src_line;
-            try encodeVlq(buf, self.gpa, deltaSigned(m.src_col, prev_src_col));
+            try encodeVlq64(buf, self.gpa, deltaSigned64(m.src_col, prev_src_col));
             prev_src_col = m.src_col;
             if (m.name_idx) |ni| {
-                try encodeVlq(buf, self.gpa, deltaSigned(ni, prev_name_idx));
+                try encodeVlq64(buf, self.gpa, deltaSigned64(ni, prev_name_idx));
                 prev_name_idx = ni;
             }
         }
@@ -259,21 +341,18 @@ fn mappingLessThan(_: void, a: Mapping, b: Mapping) bool {
     return a.gen_col < b.gen_col;
 }
 
-fn deltaSigned(cur: u32, prev: u32) i32 {
-    return @as(i32, @intCast(cur)) - @as(i32, @intCast(prev));
+fn deltaSigned64(cur: u32, prev: u32) i64 {
+    return @as(i64, cur) - @as(i64, prev);
 }
 
 const base64_alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-/// Base64-VLQ encode a signed integer per the V3 source map spec.
-/// The sign bit goes in the low bit of the first 5-bit group.
-pub fn encodeVlq(buf: *std.ArrayListUnmanaged(u8), gpa: std.mem.Allocator, value: i32) !void {
-    var v: u32 = if (value < 0)
-        ((@as(u32, @intCast(-value))) << 1) | 1
-    else
-        (@as(u32, @intCast(value))) << 1;
+/// Base64-VLQ encode a signed 64-bit delta per the V3 source map spec (safe across full i32/u32 delta range).
+pub fn encodeVlq64(buf: *std.ArrayListUnmanaged(u8), gpa: std.mem.Allocator, value: i64) !void {
+    const mag: u64 = if (value < 0) @intCast(-@as(i128, value)) else @intCast(value);
+    var v: u64 = (mag << 1) | @as(u64, @intFromBool(value < 0));
     while (true) {
-        var digit = v & 0x1F;
+        var digit: usize = @intCast(v & 0x1F);
         v >>= 5;
         if (v != 0) digit |= 0x20;
         try buf.append(gpa, base64_alphabet[digit]);
@@ -281,25 +360,37 @@ pub fn encodeVlq(buf: *std.ArrayListUnmanaged(u8), gpa: std.mem.Allocator, value
     }
 }
 
+/// Base64-VLQ encode a signed integer per the V3 source map spec.
+/// The sign bit goes in the low bit of the first 5-bit group.
+pub fn encodeVlq(buf: *std.ArrayListUnmanaged(u8), gpa: std.mem.Allocator, value: i32) !void {
+    return encodeVlq64(buf, gpa, value);
+}
+
 /// Decode a single base64-VLQ value from `s` starting at `pos`. On
-/// success returns `(value, next_pos)`; on truncation returns null.
+/// success returns `(value, next_pos)`; on truncation or overflow returns null.
 pub fn decodeVlq(s: []const u8, pos: usize) ?struct { value: i32, next_pos: usize } {
     var p = pos;
-    var v: u32 = 0;
-    var shift: u5 = 0;
+    var v: u64 = 0;
+    var shift: u7 = 0;
     while (p < s.len) {
         const c = s[p];
         const digit = base64Decode(c) orelse return null;
         p += 1;
         const cont = (digit & 0x20) != 0;
-        v |= @as(u32, digit & 0x1F) << shift;
+        if (shift >= 35) return null;
+        v |= @as(u64, digit & 0x1F) << @intCast(shift);
         if (!cont) {
             const negative = (v & 1) != 0;
-            const magnitude: i32 = @intCast(v >> 1);
-            return .{
-                .value = if (negative) -magnitude else magnitude,
-                .next_pos = p,
-            };
+            const magnitude: u64 = v >> 1;
+            if (negative) {
+                const max_neg: u64 = @intCast(-@as(i64, std.math.minInt(i32)));
+                if (magnitude > max_neg) return null;
+                const signed_val: i64 = -@as(i64, @intCast(magnitude));
+                return .{ .value = @intCast(signed_val), .next_pos = p };
+            } else {
+                if (magnitude > @as(u64, std.math.maxInt(i32))) return null;
+                return .{ .value = @intCast(magnitude), .next_pos = p };
+            }
         }
         shift += 5;
     }
@@ -546,4 +637,24 @@ test "SourceMap: source root metadata is escaped without rewriting source names"
     try T.expectEqualStrings(sm.source_root, parsed.value.object.get("sourceRoot").?.string);
     try T.expectEqualStrings("sub/index.ts", parsed.value.object.get("sources").?.array.items[0].string);
     try T.expect(parsed.value.object.get("sourcesContent") == null);
+}
+
+test "SourceMap: VLQ handles minInt(i32), malformed shift overflow, and null sourcesContent" {
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer buf.deinit(T.allocator);
+    try encodeVlq(&buf, T.allocator, std.math.minInt(i32));
+    const decoded = decodeVlq(buf.items, 0) orelse return error.TestUnexpectedResult;
+    try T.expectEqual(std.math.minInt(i32), decoded.value);
+
+    // 8+ continuation bytes must return null instead of panicking on u5 shift overflow.
+    try T.expect(decodeVlq("ggggggggggggA", 0) == null);
+
+    var sm = SourceMap.init(T.allocator, "out.js");
+    defer sm.deinit();
+    _ = try sm.addSource("missing.ts", null);
+    const json = try sm.toJson();
+    defer T.allocator.free(json);
+    var parsed = try std.json.parseFromSlice(std.json.Value, T.allocator, json, .{});
+    defer parsed.deinit();
+    try T.expect(parsed.value.object.get("sourcesContent").?.array.items[0] == .null);
 }

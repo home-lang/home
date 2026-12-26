@@ -1071,14 +1071,92 @@ pub const Emitter = struct {
         defer {
             if (tracks) _ = stack.pop();
         }
-        if (!flags.is_union and !flags.is_intersection) {
-            if (flags.is_any) return buf.appendSlice(self.gpa, "any");
-            if (flags.is_unknown) return buf.appendSlice(self.gpa, "unknown");
-            if (flags.is_never) return buf.appendSlice(self.gpa, "never");
-            if (flags.is_void) return buf.appendSlice(self.gpa, "void");
-            if (flags.is_null) return buf.appendSlice(self.gpa, "null");
-            if (flags.is_undefined) return buf.appendSlice(self.gpa, "undefined");
+        // Dispatch compound union/intersection types BEFORE checking `is_literal`,
+        // `is_tuple`, `is_object_type`, `is_signature`, or primitive flags because
+        // compound headers OR-merge constituent flags while owning union/intersection payloads!
+        if (flags.is_union) {
+            const members = ti.unionMembers(id);
+            var has_true = false;
+            var has_false = false;
+            for (members) |m| {
+                const mf = ti.pool.flagsOf(m);
+                if (mf.is_literal and !mf.is_enum_literal and !mf.is_union and !mf.is_intersection) {
+                    if (ti.literalOfOrNull(m)) |lit| {
+                        switch (lit) {
+                            .boolean_lit => |bv| if (bv) {
+                                has_true = true;
+                            } else {
+                                has_false = true;
+                            },
+                            else => {},
+                        }
+                    }
+                }
+            }
+            const collapse_bool = has_true and has_false;
+            var emitted_bool = false;
+            var first = true;
+            var has_null = false;
+            var has_undefined = false;
+            for (members) |m| {
+                const mf = ti.pool.flagsOf(m);
+                if (mf.is_null and !mf.is_union and !mf.is_intersection) {
+                    has_null = true;
+                    continue;
+                }
+                if (mf.is_undefined and !mf.is_union and !mf.is_intersection) {
+                    has_undefined = true;
+                    continue;
+                }
+                if (collapse_bool and mf.is_literal and !mf.is_enum_literal and !mf.is_union and !mf.is_intersection) {
+                    if (ti.literalOfOrNull(m)) |lit| {
+                        if (lit == .boolean_lit) {
+                            if (!emitted_bool) {
+                                if (!first) try buf.appendSlice(self.gpa, " | ");
+                                try buf.appendSlice(self.gpa, "boolean");
+                                first = false;
+                                emitted_bool = true;
+                            }
+                            continue;
+                        }
+                    }
+                }
+                if (!first) try buf.appendSlice(self.gpa, " | ");
+                const needs_parens = mf.is_signature and !mf.is_union and !mf.is_intersection;
+                if (needs_parens) try buf.append(self.gpa, '(');
+                try self.renderTypeIdInto(buf, ti, m, rec_depth + 1, indent_depth, stack, false, false, false);
+                if (needs_parens) try buf.append(self.gpa, ')');
+                first = false;
+            }
+            if (has_null) {
+                if (!first) try buf.appendSlice(self.gpa, " | ");
+                try buf.appendSlice(self.gpa, "null");
+                first = false;
+            }
+            if (has_undefined and (!strip_undefined or first)) {
+                if (!first) try buf.appendSlice(self.gpa, " | ");
+                try buf.appendSlice(self.gpa, "undefined");
+            }
+            return;
         }
+        if (flags.is_intersection) {
+            const members = ti.intersectionMembers(id);
+            for (members, 0..) |m, idx| {
+                if (idx > 0) try buf.appendSlice(self.gpa, " & ");
+                const mf = ti.pool.flagsOf(m);
+                const needs_parens = mf.is_union or (mf.is_signature and !mf.is_intersection);
+                if (needs_parens) try buf.append(self.gpa, '(');
+                try self.renderTypeIdInto(buf, ti, m, rec_depth + 1, indent_depth, stack, false, false, false);
+                if (needs_parens) try buf.append(self.gpa, ')');
+            }
+            return;
+        }
+        if (flags.is_any) return buf.appendSlice(self.gpa, "any");
+        if (flags.is_unknown) return buf.appendSlice(self.gpa, "unknown");
+        if (flags.is_never) return buf.appendSlice(self.gpa, "never");
+        if (flags.is_void) return buf.appendSlice(self.gpa, "void");
+        if (flags.is_null) return buf.appendSlice(self.gpa, "null");
+        if (flags.is_undefined) return buf.appendSlice(self.gpa, "undefined");
         if (flags.is_literal) {
             if (flags.is_enum_literal) {
                 if (ti.enumLiteralInfo(id)) |info| {
@@ -1123,6 +1201,15 @@ pub const Emitter = struct {
         }
         if (flags.is_object_type and !flags.is_union and !flags.is_intersection) {
             if (ti.objectIsArrayType(id)) {
+                const members = ti.objectMembers(id);
+                var is_ro = false;
+                for (members) |m| {
+                    if (std.mem.eql(u8, self.interner.get(m.name), "length") and m.is_readonly) {
+                        is_ro = true;
+                        break;
+                    }
+                }
+                if (is_ro) try buf.appendSlice(self.gpa, "readonly ");
                 const elem = ti.objectNumberIndex(id);
                 const ef = if (elem < ti.pool.typeCount()) ti.pool.flagsOf(elem) else ts_checker.types.TypeFlags{};
                 const needs_parens = ef.is_union or ef.is_intersection or ef.is_signature;
@@ -1223,13 +1310,23 @@ pub const Emitter = struct {
             return;
         }
         if (flags.is_signature) {
+            const sig_payload = ti.pool.signature_payloads.items[ti.pool.payloadOf(id)];
+            if (sig_payload.is_abstract_construct) try buf.appendSlice(self.gpa, "abstract ");
+            if (sig_payload.is_construct) try buf.appendSlice(self.gpa, "new ");
             try buf.append(self.gpa, '(');
+            var emitted = false;
+            if (sig_payload.has_this_type and sig_payload.this_type != ts_checker.types.Primitive.none) {
+                try buf.appendSlice(self.gpa, "this: ");
+                try self.renderTypeIdInto(buf, ti, sig_payload.this_type, rec_depth + 1, indent_depth, stack, false, false, false);
+                emitted = true;
+            }
             const params = ti.signatureParams(id);
             for (params, 0..) |p, pi| {
-                if (pi > 0) try buf.appendSlice(self.gpa, ", ");
+                if (emitted) try buf.appendSlice(self.gpa, ", ");
                 var pbuf: [24]u8 = undefined;
                 try buf.appendSlice(self.gpa, std.fmt.bufPrint(&pbuf, "arg{d}: ", .{pi}) catch "arg: ");
                 try self.renderTypeIdInto(buf, ti, p, rec_depth + 1, indent_depth, stack, false, false, false);
+                emitted = true;
             }
             try buf.appendSlice(self.gpa, ") => ");
             if (ti.signatureReturn(id)) |ret| {
@@ -1239,70 +1336,84 @@ pub const Emitter = struct {
             }
             return;
         }
-        if (flags.is_union) {
-            const members = ti.unionMembers(id);
-            var has_true = false;
-            var has_false = false;
-            for (members) |m| {
-                const mf = ti.pool.flagsOf(m);
-                if (mf.is_literal and !mf.is_enum_literal) {
-                    switch (ti.literalOf(m)) {
-                        .boolean_lit => |bv| if (bv) {
-                            has_true = true;
-                        } else {
-                            has_false = true;
-                        },
-                        else => {},
-                    }
+        if (flags.is_keyof) {
+            const pi = ti.pool.payloadOf(id);
+            if (pi < ti.pool.keyof_payloads.items.len) {
+                try buf.appendSlice(self.gpa, "keyof ");
+                try self.renderTypeIdInto(buf, ti, ti.pool.keyof_payloads.items[pi].operand, rec_depth + 1, indent_depth, stack, false, false, false);
+                return;
+            }
+        }
+        if (flags.is_indexed_access) {
+            const pi = ti.pool.payloadOf(id);
+            if (pi < ti.pool.indexed_access_payloads.items.len) {
+                const ia = ti.pool.indexed_access_payloads.items[pi];
+                try self.renderTypeIdInto(buf, ti, ia.object, rec_depth + 1, indent_depth, stack, false, false, false);
+                try buf.append(self.gpa, '[');
+                try self.renderTypeIdInto(buf, ti, ia.index, rec_depth + 1, indent_depth, stack, false, false, false);
+                try buf.append(self.gpa, ']');
+                return;
+            }
+        }
+        if (flags.is_conditional) {
+            if (ti.conditionalPayloadOrNull(id)) |c| {
+                try self.renderTypeIdInto(buf, ti, c.check_type, rec_depth + 1, indent_depth, stack, false, false, false);
+                try buf.appendSlice(self.gpa, " extends ");
+                try self.renderTypeIdInto(buf, ti, c.extends_type, rec_depth + 1, indent_depth, stack, false, false, false);
+                try buf.appendSlice(self.gpa, " ? ");
+                try self.renderTypeIdInto(buf, ti, c.true_branch, rec_depth + 1, indent_depth, stack, false, false, false);
+                try buf.appendSlice(self.gpa, " : ");
+                try self.renderTypeIdInto(buf, ti, c.false_branch, rec_depth + 1, indent_depth, stack, false, false, false);
+                return;
+            }
+        }
+        if (flags.is_mapped) {
+            if (ti.mappedPayloadOrNull(id)) |m| {
+                try buf.appendSlice(self.gpa, "{ ");
+                if (m.readonly == .add) try buf.appendSlice(self.gpa, "readonly ") else if (m.readonly == .remove) try buf.appendSlice(self.gpa, "-readonly ");
+                try buf.append(self.gpa, '[');
+                if (m.key_parameter != ts_checker.types.Primitive.none and ti.pool.flagsOf(m.key_parameter).is_type_parameter) {
+                    const kp = ti.pool.type_parameter_payloads.items[ti.pool.payloadOf(m.key_parameter)];
+                    try buf.appendSlice(self.gpa, self.interner.get(kp.name));
+                } else {
+                    try buf.append(self.gpa, 'K');
+                }
+                try buf.appendSlice(self.gpa, " in ");
+                try self.renderTypeIdInto(buf, ti, m.constraint, rec_depth + 1, indent_depth, stack, false, false, false);
+                try buf.append(self.gpa, ']');
+                if (m.optional == .add) try buf.append(self.gpa, '?') else if (m.optional == .remove) try buf.appendSlice(self.gpa, "-?");
+                try buf.appendSlice(self.gpa, ": ");
+                try self.renderTypeIdInto(buf, ti, m.template, rec_depth + 1, indent_depth, stack, false, false, false);
+                try buf.appendSlice(self.gpa, " }");
+                return;
+            }
+        }
+        if (flags.is_template_literal) {
+            const texts = ti.templateLiteralTexts(id);
+            const tys = ti.templateLiteralTypes(id);
+            try buf.append(self.gpa, '`');
+            for (texts, 0..) |tid, i| {
+                try buf.appendSlice(self.gpa, self.interner.get(tid));
+                if (i < tys.len) {
+                    try buf.appendSlice(self.gpa, "${");
+                    try self.renderTypeIdInto(buf, ti, tys[i], rec_depth + 1, indent_depth, stack, false, false, false);
+                    try buf.append(self.gpa, '}');
                 }
             }
-            const collapse_bool = has_true and has_false;
-            var emitted_bool = false;
-            var first = true;
-            var has_null = false;
-            var has_undefined = false;
-            for (members) |m| {
-                const mf = ti.pool.flagsOf(m);
-                if (mf.is_null) {
-                    has_null = true;
-                    continue;
-                }
-                if (mf.is_undefined) {
-                    has_undefined = true;
-                    continue;
-                }
-                if (collapse_bool and mf.is_literal and !mf.is_enum_literal) {
-                    if (ti.literalOf(m) == .boolean_lit) {
-                        if (!emitted_bool) {
-                            if (!first) try buf.appendSlice(self.gpa, " | ");
-                            try buf.appendSlice(self.gpa, "boolean");
-                            first = false;
-                            emitted_bool = true;
-                        }
-                        continue;
-                    }
-                }
-                if (!first) try buf.appendSlice(self.gpa, " | ");
-                try self.renderTypeIdInto(buf, ti, m, rec_depth + 1, indent_depth, stack, false, false, false);
-                first = false;
-            }
-            if (has_null) {
-                if (!first) try buf.appendSlice(self.gpa, " | ");
-                try buf.appendSlice(self.gpa, "null");
-                first = false;
-            }
-            if (has_undefined and (!strip_undefined or first)) {
-                if (!first) try buf.appendSlice(self.gpa, " | ");
-                try buf.appendSlice(self.gpa, "undefined");
-            }
+            try buf.append(self.gpa, '`');
             return;
         }
-        if (flags.is_intersection) {
-            const members = ti.intersectionMembers(id);
-            for (members, 0..) |m, idx| {
-                if (idx > 0) try buf.appendSlice(self.gpa, " & ");
-                try self.renderTypeIdInto(buf, ti, m, rec_depth + 1, indent_depth, stack, false, false, false);
-            }
+        if (flags.is_string_mapping) {
+            const sm = ti.stringMappingPayload(id);
+            const name = switch (sm.kind) {
+                .uppercase => "Uppercase<",
+                .lowercase => "Lowercase<",
+                .capitalize => "Capitalize<",
+                .uncapitalize => "Uncapitalize<",
+            };
+            try buf.appendSlice(self.gpa, name);
+            try self.renderTypeIdInto(buf, ti, sm.inner, rec_depth + 1, indent_depth, stack, false, false, false);
+            try buf.append(self.gpa, '>');
             return;
         }
         if (flags.is_string) return buf.appendSlice(self.gpa, "string");
@@ -1350,7 +1461,20 @@ pub const Emitter = struct {
             return;
         }
         if (m.is_readonly and !m.is_namespace_export) try buf.appendSlice(self.gpa, "readonly ");
-        try buf.appendSlice(self.gpa, member_name);
+        const valid_ident = blk: {
+            if (member_name.len == 0) break :blk false;
+            const c0 = member_name[0];
+            if (!(std.ascii.isAlphabetic(c0) or c0 == '_' or c0 == '$')) break :blk false;
+            for (member_name[1..]) |ch| {
+                if (!(std.ascii.isAlphanumeric(ch) or ch == '_' or ch == '$')) break :blk false;
+            }
+            break :blk true;
+        };
+        if (valid_ident) {
+            try buf.appendSlice(self.gpa, member_name);
+        } else {
+            try appendEscapedDoubleQuoted(buf, self.gpa, member_name);
+        }
         if (m.is_optional) try buf.append(self.gpa, '?');
         if (m.is_method and ti.isSignature(m.type)) {
             try buf.append(self.gpa, '(');

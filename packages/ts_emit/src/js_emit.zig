@@ -1958,6 +1958,7 @@ pub const Printer = struct {
             }
         }
         if (self.options.source_map) |sm| {
+            sm.invalidateGeneratedCursor();
             for (sm.mappings.items) |*m| {
                 if (m.gen_line > mark_line) {
                     m.gen_line += added_lines;
@@ -3026,6 +3027,7 @@ pub const Printer = struct {
         try self.out.insertSlice(self.gpa, insert_pos, prelude.items);
         self.gen_line += 1;
         if (self.options.source_map) |sm| {
+            sm.invalidateGeneratedCursor();
             for (sm.mappings.items[map_start_idx..]) |*m| {
                 m.gen_line += 1;
             }
@@ -3100,6 +3102,7 @@ pub const Printer = struct {
         try self.out.insertSlice(self.gpa, insert_pos, prelude.items);
         self.gen_line += added_lines;
         if (self.options.source_map) |sm| {
+            sm.invalidateGeneratedCursor();
             for (sm.mappings.items[map_start_idx..]) |*m| {
                 m.gen_line += added_lines;
             }
