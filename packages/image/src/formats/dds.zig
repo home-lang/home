@@ -81,7 +81,7 @@ pub fn decode(allocator: std.mem.Allocator, data: []const u8) !Image {
     // Parse header
     const header = parseHeader(data[4..][0..DDS_HEADER_SIZE]);
 
-    if (header.width == 0 or header.height == 0) {
+    if (header.width == 0 or header.height == 0 or header.width > 32768 or header.height > 32768 or (@as(u64, header.width) * header.height) > 64 * 1024 * 1024) {
         return error.InvalidDimensions;
     }
 
@@ -140,18 +140,18 @@ fn parseHeader(data: *const [DDS_HEADER_SIZE]u8) DDSHeader {
 }
 
 fn decodeDXT1(img: *Image, data: []const u8) !void {
-    const blocks_x = (img.width + 3) / 4;
-    const blocks_y = (img.height + 3) / 4;
+    const blocks_x: usize = (@as(usize, img.width) + 3) / 4;
+    const blocks_y: usize = (@as(usize, img.height) + 3) / 4;
 
-    var by: u32 = 0;
+    var by: usize = 0;
     while (by < blocks_y) : (by += 1) {
-        var bx: u32 = 0;
+        var bx: usize = 0;
         while (bx < blocks_x) : (bx += 1) {
             const block_idx = (by * blocks_x + bx) * 8;
             if (block_idx + 8 > data.len) break;
 
             const block = data[block_idx..][0..8];
-            decodeBlockDXT1(img, bx * 4, by * 4, block);
+            decodeBlockDXT1(img, @intCast(bx * 4), @intCast(by * 4), block);
         }
     }
 }
@@ -190,12 +190,12 @@ fn decodeBlockDXT1(img: *Image, bx: u32, by: u32, block: *const [8]u8) void {
 }
 
 fn decodeDXT3(img: *Image, data: []const u8) !void {
-    const blocks_x = (img.width + 3) / 4;
-    const blocks_y = (img.height + 3) / 4;
+    const blocks_x: usize = (@as(usize, img.width) + 3) / 4;
+    const blocks_y: usize = (@as(usize, img.height) + 3) / 4;
 
-    var by: u32 = 0;
+    var by: usize = 0;
     while (by < blocks_y) : (by += 1) {
-        var bx: u32 = 0;
+        var bx: usize = 0;
         while (bx < blocks_x) : (bx += 1) {
             const block_idx = (by * blocks_x + bx) * 16;
             if (block_idx + 16 > data.len) break;
@@ -203,7 +203,7 @@ fn decodeDXT3(img: *Image, data: []const u8) !void {
             const alpha_block = data[block_idx..][0..8];
             const color_block = data[block_idx + 8 ..][0..8];
 
-            decodeBlockDXT3(img, bx * 4, by * 4, alpha_block, color_block);
+            decodeBlockDXT3(img, @intCast(bx * 4), @intCast(by * 4), alpha_block, color_block);
         }
     }
 }
@@ -244,12 +244,12 @@ fn decodeBlockDXT3(img: *Image, bx: u32, by: u32, alpha_block: *const [8]u8, col
 }
 
 fn decodeDXT5(img: *Image, data: []const u8) !void {
-    const blocks_x = (img.width + 3) / 4;
-    const blocks_y = (img.height + 3) / 4;
+    const blocks_x: usize = (@as(usize, img.width) + 3) / 4;
+    const blocks_y: usize = (@as(usize, img.height) + 3) / 4;
 
-    var by: u32 = 0;
+    var by: usize = 0;
     while (by < blocks_y) : (by += 1) {
-        var bx: u32 = 0;
+        var bx: usize = 0;
         while (bx < blocks_x) : (bx += 1) {
             const block_idx = (by * blocks_x + bx) * 16;
             if (block_idx + 16 > data.len) break;
@@ -257,7 +257,7 @@ fn decodeDXT5(img: *Image, data: []const u8) !void {
             const alpha_block = data[block_idx..][0..8];
             const color_block = data[block_idx + 8 ..][0..8];
 
-            decodeBlockDXT5(img, bx * 4, by * 4, alpha_block, color_block);
+            decodeBlockDXT5(img, @intCast(bx * 4), @intCast(by * 4), alpha_block, color_block);
         }
     }
 }
@@ -348,6 +348,7 @@ fn interpolateColor(c0: Color, c1: Color, w0: u32, w1: u32) Color {
 
 fn decodeRGB(img: *Image, data: []const u8, pf: DDSPixelFormat) !void {
     const bpp = pf.rgb_bit_count / 8;
+    if (bpp == 0 or bpp > 4) return error.UnsupportedFormat;
 
     var y: u32 = 0;
     while (y < img.height) : (y += 1) {
@@ -365,6 +366,7 @@ fn decodeRGB(img: *Image, data: []const u8, pf: DDSPixelFormat) !void {
 
 fn decodeLuminance(img: *Image, data: []const u8, pf: DDSPixelFormat) !void {
     const bpp = pf.rgb_bit_count / 8;
+    if (bpp == 0 or bpp > 4) return error.UnsupportedFormat;
 
     var y: u32 = 0;
     while (y < img.height) : (y += 1) {
@@ -402,10 +404,10 @@ fn extractColor(pixel: u32, pf: DDSPixelFormat) Color {
 fn extractChannel(pixel: u32, mask: u32) u8 {
     if (mask == 0) return 0;
 
-    const shift = @ctz(mask);
-    const bits = @popCount(mask);
-    const max_val = (@as(u32, 1) << @intCast(bits)) - 1;
-    const val = (pixel & mask) >> @intCast(shift);
+    const shift: u5 = @intCast(@ctz(mask));
+    const bits: u6 = @intCast(@popCount(mask));
+    const max_val: u64 = (@as(u64, 1) << bits) - 1;
+    const val: u64 = (pixel & mask) >> shift;
 
     return @truncate((val * 255) / max_val);
 }

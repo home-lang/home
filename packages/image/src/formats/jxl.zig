@@ -79,7 +79,12 @@ fn decodeContainer(allocator: std.mem.Allocator, data: []const u8) !Image {
             pos += 8;
             data_start = pos;
             if (extended_size < 16) break;
-            data_size = @intCast(extended_size - 16);
+            const ext_payload = extended_size - 16;
+            if (ext_payload > std.math.maxInt(usize)) {
+                data_size = data.len - data_start;
+            } else {
+                data_size = @intCast(ext_payload);
+            }
         } else if (box_size == 0) {
             // Box extends to end of file
             data_size = data.len - pos;
@@ -88,7 +93,7 @@ fn decodeContainer(allocator: std.mem.Allocator, data: []const u8) !Image {
             data_size = box_size - 8;
         }
 
-        if (data_start + data_size > data.len) {
+        if (data_size > data.len - data_start) {
             data_size = data.len - data_start;
         }
 

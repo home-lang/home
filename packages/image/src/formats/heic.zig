@@ -73,25 +73,29 @@ const Box = struct {
 };
 
 fn parseBox(data: []const u8, offset: usize) ?Box {
-    if (offset + 8 > data.len) return null;
+    if (offset > data.len or data.len - offset < 8) return null;
 
     var size: u64 = std.mem.readInt(u32, data[offset..][0..4], .big);
     const box_type = data[offset + 4 ..][0..4].*;
 
-    var data_offset = offset + 8;
+    var header_size: usize = 8;
 
     if (size == 1) {
         // Extended size (64-bit)
-        if (offset + 16 > data.len) return null;
+        if (data.len - offset < 16) return null;
         size = std.mem.readInt(u64, data[offset + 8 ..][0..8], .big);
-        data_offset = offset + 16;
+        header_size = 16;
     } else if (size == 0) {
         // Box extends to end of file
         size = data.len - offset;
     }
 
-    if (size < 8) return null;
-    const data_size: usize = @intCast(size - (data_offset - offset));
+    if (size < header_size) return null;
+    const remaining: u64 = data.len - offset;
+    if (size > remaining) return null;
+
+    const data_offset = offset + header_size;
+    const data_size: usize = @intCast(size - header_size);
 
     return Box{
         .box_type = box_type,
@@ -108,21 +112,26 @@ fn findBox(data: []const u8, box_type: *const [4]u8) ?Box {
         if (std.mem.eql(u8, &box.box_type, box_type)) {
             return box;
         }
-        offset += @intCast(box.size);
+        const step = std.math.cast(usize, box.size) orelse break;
+        if (step == 0 or step > data.len - offset) break;
+        offset += step;
     }
     return null;
 }
 
 fn findNestedBox(data: []const u8, parent_offset: usize, parent_size: usize, box_type: *const [4]u8) ?Box {
+    if (parent_offset > data.len) return null;
     var offset = parent_offset;
-    const end = parent_offset + parent_size;
+    const end = parent_offset + @min(parent_size, data.len - parent_offset);
 
     while (offset < end) {
-        const box = parseBox(data, offset) orelse break;
+        const box = parseBox(data[0..end], offset) orelse break;
         if (std.mem.eql(u8, &box.box_type, box_type)) {
             return box;
         }
-        offset += @intCast(box.size);
+        const step = std.math.cast(usize, box.size) orelse break;
+        if (step == 0 or step > end - offset) break;
+        offset += step;
     }
     return null;
 }
@@ -172,7 +181,7 @@ pub fn decode(allocator: std.mem.Allocator, data: []const u8) !Image {
         }
     }
 
-    if (width == 0 or height == 0) {
+    if (width == 0 or height == 0 or width > 16384 or height > 16384 or (@as(u64, width) * height) > 64 * 1024 * 1024) {
         return error.InvalidDimensions;
     }
 
@@ -181,7 +190,7 @@ pub fn decode(allocator: std.mem.Allocator, data: []const u8) !Image {
     var item_length: usize = 0;
 
     if (findNestedBox(data, meta_content_offset, meta_content_size, ILOC_BOX)) |iloc| {
-        const iloc_data = data[iloc.data_offset..][0..@min(iloc.data_size, 256)];
+        const iloc_data = data[iloc.data_offset..][0..@min(iloc.data_size, 4096)];
         parseIloc(iloc_data, primary_item_id, &item_offset, &item_length) catch {};
     }
 
@@ -193,7 +202,7 @@ pub fn decode(allocator: std.mem.Allocator, data: []const u8) !Image {
         }
     }
 
-    if (item_length == 0 or item_offset + item_length > data.len) {
+    if (item_length == 0 or item_offset > data.len or item_length > data.len - item_offset) {
         return error.InvalidFormat;
     }
 
@@ -240,77 +249,91 @@ fn parseIloc(data: []const u8, item_id: u16, offset: *usize, length: *usize) !vo
     if (data.len < 8) return error.TruncatedData;
 
     const version = data[0];
-
     const offset_size: u4 = @truncate(data[4] >> 4);
     const length_size: u4 = @truncate(data[4] & 0x0F);
     const base_offset_size: u4 = @truncate(data[5] >> 4);
     const index_size: u4 = if (version >= 1) @truncate(data[5] & 0x0F) else 0;
 
+    if (!isValidVarIntSize(offset_size) or !isValidVarIntSize(length_size) or
+        !isValidVarIntSize(base_offset_size) or !isValidVarIntSize(index_size))
+    {
+        return error.InvalidFormat;
+    }
+
     var pos: usize = 6;
+    const count_bytes: usize = if (version < 2) 2 else 4;
+    if (data.len - pos < count_bytes) return error.TruncatedData;
 
     const item_count: u32 = if (version < 2)
         std.mem.readInt(u16, data[pos..][0..2], .big)
     else
         std.mem.readInt(u32, data[pos..][0..4], .big);
-
-    pos += if (version < 2) @as(usize, 2) else @as(usize, 4);
+    pos += count_bytes;
 
     var i: u32 = 0;
     while (i < item_count) : (i += 1) {
+        const id_bytes: usize = if (version < 2) 2 else 4;
+        if (data.len - pos < id_bytes) return error.TruncatedData;
         const current_item_id: u16 = if (version < 2)
             std.mem.readInt(u16, data[pos..][0..2], .big)
         else
             @truncate(std.mem.readInt(u32, data[pos..][0..4], .big));
-
-        pos += if (version < 2) @as(usize, 2) else @as(usize, 4);
+        pos += id_bytes;
 
         if (version >= 1) {
+            if (data.len - pos < 2) return error.TruncatedData;
             pos += 2; // construction_method
         }
 
+        if (data.len - pos < 2) return error.TruncatedData;
         pos += 2; // data_reference_index
 
-        // Base offset
         var base_offset: u64 = 0;
         if (base_offset_size > 0) {
-            base_offset = readVarInt(data[pos..], base_offset_size);
-            pos += base_offset_size;
+            base_offset = try readVarInt(data, &pos, base_offset_size);
         }
 
+        if (data.len - pos < 2) return error.TruncatedData;
         const extent_count = std.mem.readInt(u16, data[pos..][0..2], .big);
         pos += 2;
 
+        const extent_entry_size: usize = @as(usize, index_size) + offset_size + length_size;
         if (current_item_id == item_id and extent_count > 0) {
-            if (index_size > 0) {
-                pos += index_size;
-            }
+            if (data.len - pos < extent_entry_size) return error.TruncatedData;
+            if (index_size > 0) pos += index_size;
 
-            const extent_offset = readVarInt(data[pos..], offset_size);
-            pos += offset_size;
+            const extent_offset = try readVarInt(data, &pos, offset_size);
+            const extent_length = try readVarInt(data, &pos, length_size);
 
-            const extent_length = readVarInt(data[pos..], length_size);
-
-            offset.* = @intCast(base_offset + extent_offset);
-            length.* = @intCast(extent_length);
+            const total_offset = std.math.add(u64, base_offset, extent_offset) catch return error.InvalidFormat;
+            offset.* = std.math.cast(usize, total_offset) orelse return error.InvalidFormat;
+            length.* = std.math.cast(usize, extent_length) orelse return error.InvalidFormat;
             return;
         } else {
-            var e: u16 = 0;
-            while (e < extent_count) : (e += 1) {
-                pos += index_size + offset_size + length_size;
-            }
+            const skip_bytes = std.math.mul(usize, extent_count, extent_entry_size) catch return error.TruncatedData;
+            if (data.len - pos < skip_bytes) return error.TruncatedData;
+            pos += skip_bytes;
         }
     }
 }
 
-fn readVarInt(data: []const u8, size: u4) u64 {
-    return switch (size) {
+fn isValidVarIntSize(size: u4) bool {
+    return size == 0 or size == 1 or size == 2 or size == 4 or size == 8;
+}
+
+fn readVarInt(data: []const u8, pos: *usize, size: u4) !u64 {
+    const n: usize = size;
+    if (data.len - pos.* < n) return error.TruncatedData;
+    const val: u64 = switch (size) {
         0 => 0,
-        1 => data[0],
-        2 => std.mem.readInt(u16, data[0..2], .big),
-        4 => std.mem.readInt(u32, data[0..4], .big),
-        8 => std.mem.readInt(u64, data[0..8], .big),
-        else => 0,
+        1 => data[pos.*],
+        2 => std.mem.readInt(u16, data[pos.*..][0..2], .big),
+        4 => std.mem.readInt(u32, data[pos.*..][0..4], .big),
+        8 => std.mem.readInt(u64, data[pos.*..][0..8], .big),
+        else => return error.InvalidFormat,
     };
+    pos.* += n;
+    return val;
 }
 
 fn decodeHEVC(img: *Image, data: []const u8, allocator: std.mem.Allocator) !void {
@@ -495,11 +518,11 @@ const BitReader = struct {
     }
 
     fn readUE(self: *BitReader) !u32 {
-        // Exp-Golomb unsigned
+        // Exp-Golomb unsigned (cap leading_zeros < 31 to avoid u5 shift / u32 overflow)
         var leading_zeros: u32 = 0;
         while (!(try self.readBits(1) != 0)) {
             leading_zeros += 1;
-            if (leading_zeros > 32) return error.InvalidFormat;
+            if (leading_zeros >= 31) return error.InvalidFormat;
         }
         if (leading_zeros == 0) return 0;
         const suffix = try self.readBits(@intCast(leading_zeros));

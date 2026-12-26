@@ -58,16 +58,16 @@ pub fn decode(allocator: std.mem.Allocator, data: []const u8) !Image {
         return error.InvalidFormat;
     }
 
-    // Parse header byte
+    // Parse header byte safely (reject unrecognized enum values instead of UB)
     const header_byte = data[4];
-    const interlacing: Interlacing = @enumFromInt((header_byte >> 4) & 0x0F);
-    const color_space: ColorSpace = @enumFromInt(header_byte & 0x0F);
+    const interlacing = std.enums.fromInt(Interlacing, (header_byte >> 4) & 0x0F) orelse return error.InvalidFormat;
+    const color_space = std.enums.fromInt(ColorSpace, header_byte & 0x0F) orelse return error.InvalidFormat;
 
     _ = interlacing;
 
     // Parse bytes per channel
     const bpc_byte = data[5];
-    const bytes_per_channel: BytesPerChannel = @enumFromInt(bpc_byte & 0x0F);
+    const bytes_per_channel = std.enums.fromInt(BytesPerChannel, bpc_byte & 0x0F) orelse return error.InvalidFormat;
     const num_frames = (bpc_byte >> 4) & 0x0F;
     _ = num_frames;
 
@@ -77,7 +77,7 @@ pub fn decode(allocator: std.mem.Allocator, data: []const u8) !Image {
     const width = try readVarint(data, &pos);
     const height = try readVarint(data, &pos);
 
-    if (width == 0 or height == 0 or width > 0xFFFFFF or height > 0xFFFFFF) {
+    if (width == 0 or height == 0 or width > 16384 or height > 16384 or (@as(u64, width) * height) > 64 * 1024 * 1024) {
         return error.InvalidDimensions;
     }
 

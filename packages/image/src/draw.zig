@@ -335,10 +335,15 @@ fn plot8(img: *Image, cx: i32, cy: i32, x: i32, y: i32, color: Color) void {
 }
 
 fn hline(img: *Image, x1: i32, x2: i32, y: i32, color: Color) void {
-    if (y < 0 or y >= img.height) return;
+    if (img.width == 0 or y < 0 or y >= img.height) return;
 
-    const start: u32 = @intCast(@max(0, @min(x1, x2)));
-    const end: u32 = @intCast(@min(@as(i32, @intCast(img.width)) - 1, @max(x1, x2)));
+    const min_x = @min(x1, x2);
+    const max_x = @max(x1, x2);
+    const img_w: i32 = @intCast(img.width);
+    if (max_x < 0 or min_x >= img_w) return;
+
+    const start: u32 = @intCast(@max(0, min_x));
+    const end: u32 = @intCast(@min(img_w - 1, max_x));
 
     var x = start;
     while (x <= end) : (x += 1) {

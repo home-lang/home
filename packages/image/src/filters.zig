@@ -209,12 +209,16 @@ pub fn blackHat(image: *Image, element: StructuringElement, allocator: std.mem.A
 
 /// Apply median filter (noise reduction)
 pub fn medianFilter(image: *Image, radius: u32, allocator: std.mem.Allocator) !void {
+    if (radius == 0) return;
+    const diameter: u64 = @as(u64, radius) * 2 + 1;
+    if (image.width < diameter or image.height < diameter) return;
+
     const temp = try allocator.alloc(u8, image.pixels.len);
     defer allocator.free(temp);
     @memcpy(temp, image.pixels);
 
     const bpp = image.format.bytesPerPixel();
-    const window_size = (2 * radius + 1) * (2 * radius + 1);
+    const window_size = std.math.mul(usize, @intCast(diameter), @intCast(diameter)) catch return error.OutOfMemory;
     const median_idx = window_size / 2;
 
     var r_values = try allocator.alloc(u8, window_size);
@@ -230,11 +234,11 @@ pub fn medianFilter(image: *Image, radius: u32, allocator: std.mem.Allocator) !v
         while (x < image.width - radius) : (x += 1) {
             var count: usize = 0;
 
-            for (0..(2 * radius + 1)) |ky| {
-                for (0..(2 * radius + 1)) |kx| {
+            for (0..@as(usize, @intCast(diameter))) |ky| {
+                for (0..@as(usize, @intCast(diameter))) |kx| {
                     const px = x + @as(u32, @intCast(kx)) - radius;
                     const py = y + @as(u32, @intCast(ky)) - radius;
-                    const idx = (py * image.width + px) * bpp;
+                    const idx = (@as(usize, py) * image.width + px) * bpp;
 
                     r_values[count] = temp[idx];
                     if (bpp >= 3) {
@@ -252,7 +256,7 @@ pub fn medianFilter(image: *Image, radius: u32, allocator: std.mem.Allocator) !v
                 std.mem.sort(u8, b_values[0..count], {}, std.sort.asc(u8));
             }
 
-            const out_idx = (y * image.width + x) * bpp;
+            const out_idx = (@as(usize, y) * image.width + x) * bpp;
             image.pixels[out_idx] = r_values[median_idx];
             if (bpp >= 3) {
                 image.pixels[out_idx + 1] = g_values[median_idx];
@@ -274,6 +278,12 @@ pub fn bilateralFilter(
     sigma_color: f32,
     allocator: std.mem.Allocator,
 ) !void {
+    if (radius == 0) return;
+    if (!std.math.isFinite(sigma_space) or sigma_space <= 0) return error.InvalidParameter;
+    if (!std.math.isFinite(sigma_color) or sigma_color <= 0) return error.InvalidParameter;
+    const diameter: u64 = @as(u64, radius) * 2 + 1;
+    if (image.width < diameter or image.height < diameter) return;
+
     const temp = try allocator.alloc(u8, image.pixels.len);
     defer allocator.free(temp);
     @memcpy(temp, image.pixels);
@@ -286,7 +296,7 @@ pub fn bilateralFilter(
     while (y < image.height - radius) : (y += 1) {
         var x: u32 = radius;
         while (x < image.width - radius) : (x += 1) {
-            const center_idx = (y * image.width + x) * bpp;
+            const center_idx = (@as(usize, y) * image.width + x) * bpp;
             const center_r: f32 = @floatFromInt(temp[center_idx]);
             const center_g: f32 = if (bpp >= 3) @floatFromInt(temp[center_idx + 1]) else center_r;
             const center_b: f32 = if (bpp >= 3) @floatFromInt(temp[center_idx + 2]) else center_r;
@@ -296,11 +306,11 @@ pub fn bilateralFilter(
             var sum_b: f32 = 0;
             var weight_sum: f32 = 0;
 
-            for (0..(2 * radius + 1)) |ky| {
-                for (0..(2 * radius + 1)) |kx| {
+            for (0..@as(usize, @intCast(diameter))) |ky| {
+                for (0..@as(usize, @intCast(diameter))) |kx| {
                     const px = x + @as(u32, @intCast(kx)) - radius;
                     const py = y + @as(u32, @intCast(ky)) - radius;
-                    const idx = (py * image.width + px) * bpp;
+                    const idx = (@as(usize, py) * image.width + px) * bpp;
 
                     const r: f32 = @floatFromInt(temp[idx]);
                     const g: f32 = if (bpp >= 3) @floatFromInt(temp[idx + 1]) else r;
@@ -328,11 +338,13 @@ pub fn bilateralFilter(
                 }
             }
 
-            const out_idx = (y * image.width + x) * bpp;
-            image.pixels[out_idx] = @intFromFloat(sum_r / weight_sum);
-            if (bpp >= 3) {
-                image.pixels[out_idx + 1] = @intFromFloat(sum_g / weight_sum);
-                image.pixels[out_idx + 2] = @intFromFloat(sum_b / weight_sum);
+            if (weight_sum > 0 and std.math.isFinite(weight_sum)) {
+                const out_idx = (@as(usize, y) * image.width + x) * bpp;
+                image.pixels[out_idx] = @intFromFloat(std.math.clamp(sum_r / weight_sum, 0, 255));
+                if (bpp >= 3) {
+                    image.pixels[out_idx + 1] = @intFromFloat(std.math.clamp(sum_g / weight_sum, 0, 255));
+                    image.pixels[out_idx + 2] = @intFromFloat(std.math.clamp(sum_b / weight_sum, 0, 255));
+                }
             }
         }
     }
@@ -383,8 +395,10 @@ pub fn unsharpMask(image: *Image, params: UnsharpMaskParams, allocator: std.mem.
 
 /// Gaussian blur helper
 pub fn gaussianBlur(image: *Image, radius: u32, allocator: std.mem.Allocator) !void {
-    const size = 2 * radius + 1;
-    const sigma = @as(f32, @floatFromInt(radius)) / 3.0;
+    if (radius == 0 or image.width == 0 or image.height == 0) return;
+
+    const size: usize = @as(usize, radius) * 2 + 1;
+    const sigma = @max(@as(f32, @floatFromInt(radius)) / 3.0, 0.001);
 
     // Generate 1D kernel
     var kernel = try allocator.alloc(f32, size);
@@ -396,11 +410,15 @@ pub fn gaussianBlur(image: *Image, radius: u32, allocator: std.mem.Allocator) !v
         kernel[i] = @exp(-(x * x) / (2 * sigma * sigma));
         sum += kernel[i];
     }
-    for (kernel) |*k| k.* /= sum;
+    if (sum > 0) {
+        for (kernel) |*k| k.* /= sum;
+    }
 
     const temp = try allocator.alloc(u8, image.pixels.len);
     defer allocator.free(temp);
     const bpp = image.format.bytesPerPixel();
+    const is_16bit = (image.format == .rgb16 or image.format == .rgba16 or image.format == .grayscale16);
+    const channels: usize = if (is_16bit) @min(bpp / 2, 4) else @min(bpp, 4);
 
     // Horizontal pass
     var y: u32 = 0;
@@ -410,18 +428,32 @@ pub fn gaussianBlur(image: *Image, radius: u32, allocator: std.mem.Allocator) !v
             var sums: [4]f32 = @splat(0);
 
             for (0..size) |k| {
-                const px_i = @as(i32, @intCast(x)) + @as(i32, @intCast(k)) - @as(i32, @intCast(radius));
-                const px: u32 = @intCast(std.math.clamp(px_i, 0, @as(i32, @intCast(image.width)) - 1));
-                const idx = (y * image.width + px) * bpp;
+                const px_i = @as(i64, x) + @as(i64, @intCast(k)) - @as(i64, radius);
+                const px: u32 = @intCast(std.math.clamp(px_i, 0, @as(i64, image.width) - 1));
+                const idx = (@as(usize, y) * image.width + px) * bpp;
 
-                for (0..bpp) |c| {
-                    sums[c] += @as(f32, @floatFromInt(image.pixels[idx + c])) * kernel[k];
+                if (is_16bit) {
+                    for (0..channels) |c| {
+                        const v = std.mem.readInt(u16, image.pixels[idx + c * 2 ..][0..2], .little);
+                        sums[c] += @as(f32, @floatFromInt(v)) * kernel[k];
+                    }
+                } else {
+                    for (0..channels) |c| {
+                        sums[c] += @as(f32, @floatFromInt(image.pixels[idx + c])) * kernel[k];
+                    }
                 }
             }
 
-            const out_idx = (y * image.width + x) * bpp;
-            for (0..bpp) |c| {
-                temp[out_idx + c] = @intFromFloat(std.math.clamp(sums[c], 0, 255));
+            const out_idx = (@as(usize, y) * image.width + x) * bpp;
+            if (is_16bit) {
+                for (0..channels) |c| {
+                    const v: u16 = @intFromFloat(std.math.clamp(sums[c], 0, 65535));
+                    std.mem.writeInt(u16, temp[out_idx + c * 2 ..][0..2], v, .little);
+                }
+            } else {
+                for (0..channels) |c| {
+                    temp[out_idx + c] = @intFromFloat(std.math.clamp(sums[c], 0, 255));
+                }
             }
         }
     }
@@ -434,18 +466,32 @@ pub fn gaussianBlur(image: *Image, radius: u32, allocator: std.mem.Allocator) !v
             var sums: [4]f32 = @splat(0);
 
             for (0..size) |k| {
-                const py_i = @as(i32, @intCast(y)) + @as(i32, @intCast(k)) - @as(i32, @intCast(radius));
-                const py: u32 = @intCast(std.math.clamp(py_i, 0, @as(i32, @intCast(image.height)) - 1));
-                const idx = (py * image.width + x) * bpp;
+                const py_i = @as(i64, y) + @as(i64, @intCast(k)) - @as(i64, radius);
+                const py: u32 = @intCast(std.math.clamp(py_i, 0, @as(i64, image.height) - 1));
+                const idx = (@as(usize, py) * image.width + x) * bpp;
 
-                for (0..bpp) |c| {
-                    sums[c] += @as(f32, @floatFromInt(temp[idx + c])) * kernel[k];
+                if (is_16bit) {
+                    for (0..channels) |c| {
+                        const v = std.mem.readInt(u16, temp[idx + c * 2 ..][0..2], .little);
+                        sums[c] += @as(f32, @floatFromInt(v)) * kernel[k];
+                    }
+                } else {
+                    for (0..channels) |c| {
+                        sums[c] += @as(f32, @floatFromInt(temp[idx + c])) * kernel[k];
+                    }
                 }
             }
 
-            const out_idx = (y * image.width + x) * bpp;
-            for (0..bpp) |c| {
-                image.pixels[out_idx + c] = @intFromFloat(std.math.clamp(sums[c], 0, 255));
+            const out_idx = (@as(usize, y) * image.width + x) * bpp;
+            if (is_16bit) {
+                for (0..channels) |c| {
+                    const v: u16 = @intFromFloat(std.math.clamp(sums[c], 0, 65535));
+                    std.mem.writeInt(u16, image.pixels[out_idx + c * 2 ..][0..2], v, .little);
+                }
+            } else {
+                for (0..channels) |c| {
+                    image.pixels[out_idx + c] = @intFromFloat(std.math.clamp(sums[c], 0, 255));
+                }
             }
         }
     }

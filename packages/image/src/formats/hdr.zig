@@ -101,12 +101,16 @@ pub fn decode(allocator: std.mem.Allocator, data: []const u8) !Image {
         }
     }
 
-    if (width == 0 or height == 0) {
+    const max_hdr_dim: u32 = 32768;
+    const max_hdr_pixels: usize = 64 * 1024 * 1024;
+    if (width == 0 or height == 0 or width > max_hdr_dim or height > max_hdr_dim) {
         return error.InvalidDimensions;
     }
+    const pixel_count = std.math.mul(usize, width, height) catch return error.InvalidDimensions;
+    if (pixel_count > max_hdr_pixels) return error.InvalidDimensions;
 
     // Allocate HDR buffer
-    const hdr_data = try allocator.alloc(RGBE, @as(usize, width) * height);
+    const hdr_data = try allocator.alloc(RGBE, pixel_count);
     defer allocator.free(hdr_data);
 
     // Decode scanlines
@@ -123,7 +127,7 @@ pub fn decode(allocator: std.mem.Allocator, data: []const u8) !Image {
             const src_x = if (x_flipped) width - 1 - x else x;
             const src_y = if (y_flipped) y else height - 1 - y;
 
-            const rgbe = hdr_data[src_y * width + src_x];
+            const rgbe = hdr_data[@as(usize, src_y) * width + src_x];
             const rgb = rgbe.toRGB();
 
             // Simple Reinhard tone mapping
@@ -142,12 +146,13 @@ pub fn decode(allocator: std.mem.Allocator, data: []const u8) !Image {
 }
 
 fn decodeScanlines(parser: *Parser, hdr_data: []RGBE, width: u32, height: u32, allocator: std.mem.Allocator) !void {
-    var scanline_buf = try allocator.alloc(u8, width * 4);
+    const scanline_bytes = std.math.mul(usize, width, 4) catch return error.InvalidDimensions;
+    var scanline_buf = try allocator.alloc(u8, scanline_bytes);
     defer allocator.free(scanline_buf);
 
     var y: u32 = 0;
     while (y < height) : (y += 1) {
-        const row = hdr_data[y * width ..][0..width];
+        const row = hdr_data[@as(usize, y) * width ..][0..width];
 
         if (parser.pos + 4 > parser.data.len) return error.TruncatedData;
 
@@ -176,7 +181,7 @@ fn decodeScanlines(parser: *Parser, hdr_data: []RGBE, width: u32, height: u32, a
 
                         var i: u32 = 0;
                         while (i < run_len and x < width) : (i += 1) {
-                            scanline_buf[x * 4 + channel] = val;
+                            scanline_buf[@as(usize, x) * 4 + channel] = val;
                             x += 1;
                         }
                     } else {
@@ -184,7 +189,7 @@ fn decodeScanlines(parser: *Parser, hdr_data: []RGBE, width: u32, height: u32, a
                         var i: u8 = 0;
                         while (i < code and x < width) : (i += 1) {
                             if (parser.pos >= parser.data.len) return error.TruncatedData;
-                            scanline_buf[x * 4 + channel] = parser.data[parser.pos];
+                            scanline_buf[@as(usize, x) * 4 + channel] = parser.data[parser.pos];
                             parser.pos += 1;
                             x += 1;
                         }
@@ -292,12 +297,28 @@ pub fn encode(allocator: std.mem.Allocator, img: *const Image) ![]u8 {
     try output.appendSlice(allocator, buf[0..len]);
     try output.append(allocator, '\n');
 
-    // Encode scanlines with RLE
-    var scanline = try allocator.alloc(u8, img.width * 4);
+    // Encode scanlines (Radiance RLE is only valid for 8 <= width <= 32767)
+    const width_usize: usize = img.width;
+    const use_rle = img.width >= 8 and img.width <= 32767;
+    const scanline_bytes = std.math.mul(usize, width_usize, 4) catch return error.InvalidDimensions;
+    var scanline = try allocator.alloc(u8, scanline_bytes);
     defer allocator.free(scanline);
 
     var y: u32 = 0;
     while (y < img.height) : (y += 1) {
+        if (!use_rle) {
+            var x: u32 = 0;
+            while (x < img.width) : (x += 1) {
+                const color = img.getPixel(x, y) orelse Color.BLACK;
+                const r = srgbToLinear(@as(f32, @floatFromInt(color.r)) / 255.0);
+                const g = srgbToLinear(@as(f32, @floatFromInt(color.g)) / 255.0);
+                const b = srgbToLinear(@as(f32, @floatFromInt(color.b)) / 255.0);
+                const rgbe = RGBE.fromRGB(r, g, b);
+                try output.appendSlice(allocator, &.{ rgbe.r, rgbe.g, rgbe.b, rgbe.e });
+            }
+            continue;
+        }
+
         // New-style RLE header
         try output.append(allocator, 2);
         try output.append(allocator, 2);
@@ -316,14 +337,14 @@ pub fn encode(allocator: std.mem.Allocator, img: *const Image) ![]u8 {
 
             const rgbe = RGBE.fromRGB(r, g, b);
             scanline[x] = rgbe.r;
-            scanline[img.width + x] = rgbe.g;
-            scanline[2 * img.width + x] = rgbe.b;
-            scanline[3 * img.width + x] = rgbe.e;
+            scanline[width_usize + x] = rgbe.g;
+            scanline[2 * width_usize + x] = rgbe.b;
+            scanline[3 * width_usize + x] = rgbe.e;
         }
 
         // RLE encode each channel
         for (0..4) |channel| {
-            const channel_data = scanline[channel * img.width ..][0..img.width];
+            const channel_data = scanline[channel * width_usize ..][0..width_usize];
             try encodeRLE(allocator, &output, channel_data);
         }
     }

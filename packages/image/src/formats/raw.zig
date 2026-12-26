@@ -115,7 +115,7 @@ pub fn decode(allocator: std.mem.Allocator, data: []const u8) !Image {
         }
     }
 
-    if (best_info.width == 0 or best_info.height == 0) {
+    if (best_info.width == 0 or best_info.height == 0 or best_info.width > 32768 or best_info.height > 32768 or (@as(u64, best_info.width) * best_info.height) > 64 * 1024 * 1024) {
         return error.InvalidDimensions;
     }
 
@@ -222,14 +222,14 @@ const TiffParser = struct {
                 .strip_offsets => {
                     if (count == 1) {
                         info.strip_offset = value_offset;
-                    } else if (value_offset < self.data.len) {
+                    } else if (self.data.len >= 4 and value_offset <= self.data.len - 4) {
                         info.strip_offset = readU32(self.data[value_offset..][0..4], self.little_endian);
                     }
                 },
                 .strip_byte_counts => {
                     if (count == 1) {
                         info.strip_size = value_offset;
-                    } else if (value_offset < self.data.len) {
+                    } else if (self.data.len >= 4 and value_offset <= self.data.len - 4) {
                         info.strip_size = readU32(self.data[value_offset..][0..4], self.little_endian);
                     }
                 },
@@ -249,7 +249,7 @@ const TiffParser = struct {
                 },
                 .cfa_pattern => {
                     // Parse CFA pattern (4 bytes: 2x2 pattern)
-                    if (value_offset < self.data.len - 4) {
+                    if (self.data.len >= 4 and value_offset <= self.data.len - 4) {
                         const pattern = self.data[value_offset..][0..4];
                         info.cfa_pattern = detectCFAPattern(pattern);
                     }
@@ -313,10 +313,11 @@ fn decodeUncompressed(img: *Image, raw_data: []const u8, info: IFDInfo, allocato
 
     const bits = if (info.bits_per_sample > 0) info.bits_per_sample else 16;
     const bytes_per_sample = @max(1, bits / 8);
-    const row_bytes = @as(usize, img.width) * bytes_per_sample;
+    const row_bytes = std.math.mul(usize, img.width, bytes_per_sample) catch return error.InvalidDimensions;
 
     // Allocate debayer buffer
-    var bayer = try allocator.alloc(u16, @as(usize, img.width) * img.height);
+    const pixel_count = std.math.mul(usize, img.width, img.height) catch return error.InvalidDimensions;
+    var bayer = try allocator.alloc(u16, pixel_count);
     defer allocator.free(bayer);
 
     // Read raw sensor data

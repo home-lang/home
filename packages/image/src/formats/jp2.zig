@@ -197,7 +197,7 @@ fn decodeCodestreamWithHints(
                 // Image and tile size marker
                 if (pos + 2 > data.len) break;
                 const seg_len = std.mem.readInt(u16, data[pos..][0..2], .big);
-                if (pos + seg_len > data.len) break;
+                if (seg_len < 2 or seg_len > data.len - pos) break;
 
                 const siz_data = data[pos + 2 ..][0..@min(seg_len - 2, 38)];
                 if (siz_data.len >= 36) {
@@ -224,6 +224,7 @@ fn decodeCodestreamWithHints(
                 // Skip these markers
                 if (pos + 2 > data.len) break;
                 const seg_len = std.mem.readInt(u16, data[pos..][0..2], .big);
+                if (seg_len < 2 or seg_len > data.len - pos) break;
                 pos += seg_len;
             },
             SOT => {

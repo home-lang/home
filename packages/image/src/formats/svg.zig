@@ -124,6 +124,9 @@ const SvgParser = struct {
     width: f32,
     height: f32,
     view_box: ?ViewBox,
+    group_depth: u32 = 0,
+
+    const max_group_depth: u32 = 64;
 
     fn init(allocator: std.mem.Allocator, data: []const u8) SvgParser {
         return .{
@@ -136,6 +139,7 @@ const SvgParser = struct {
             .width = 300,
             .height = 150,
             .view_box = null,
+            .group_depth = 0,
         };
     }
 
@@ -207,7 +211,7 @@ const SvgParser = struct {
         while (self.pos < self.data.len) {
             self.skipWhitespace();
 
-            if (self.startsWith("</svg")) {
+            if (self.startsWith("</svg") or self.startsWith("</g")) {
                 break;
             }
 
@@ -552,14 +556,25 @@ const SvgParser = struct {
         // Skip group attributes for now
         self.skipElement();
 
-        // Parse child elements
+        if (self.group_depth >= max_group_depth) {
+            // Cap nesting depth to prevent stack overflow on malicious SVGs
+            while (self.pos < self.data.len and !self.startsWith("</g")) {
+                self.pos += 1;
+            }
+            self.skipElement();
+            return;
+        }
+
+        self.group_depth += 1;
+        defer self.group_depth -= 1;
+
+        // Parse child elements until matching </g> or </svg>
         try self.parseElements();
 
         // Skip closing </g>
-        while (self.pos < self.data.len and !self.startsWith("</g")) {
-            self.pos += 1;
+        if (self.startsWith("</g")) {
+            self.skipElement();
         }
-        self.skipElement();
     }
 
     fn skipElement(self: *SvgParser) void {
@@ -898,16 +913,31 @@ fn parseNextNumber(d: []const u8, i: *usize) ?f32 {
 // SVG Rasterizer
 // ============================================================================
 
+fn clampFloatToI32(v: f32, lo: i32, hi: i32) i32 {
+    if (!std.math.isFinite(v)) {
+        return if (std.math.isPositiveInf(v)) hi else lo;
+    }
+    const lo_f: f32 = @floatFromInt(lo);
+    const hi_f: f32 = @floatFromInt(hi);
+    if (v <= lo_f) return lo;
+    if (v >= hi_f) return hi;
+    return @intFromFloat(v);
+}
+
 fn rasterize(allocator: std.mem.Allocator, parser: *SvgParser, target_width: u32, target_height: u32) !Image {
+    // Calculate scale from viewBox/dimensions to target size
+    const view_w = if (parser.view_box) |vb| vb.w else parser.width;
+    const view_h = if (parser.view_box) |vb| vb.h else parser.height;
+    if (!std.math.isFinite(view_w) or !std.math.isFinite(view_h) or view_w <= 0 or view_h <= 0) {
+        return error.InvalidDimensions;
+    }
+
     var img = try Image.init(allocator, target_width, target_height, .rgba8);
     errdefer img.deinit();
 
     // Fill with transparent
     @memset(img.pixels, 0);
 
-    // Calculate scale from viewBox/dimensions to target size
-    const view_w = if (parser.view_box) |vb| vb.w else parser.width;
-    const view_h = if (parser.view_box) |vb| vb.h else parser.height;
     const scale_x = @as(f32, @floatFromInt(target_width)) / view_w;
     const scale_y = @as(f32, @floatFromInt(target_height)) / view_h;
 
@@ -981,11 +1011,14 @@ fn renderShape(allocator: std.mem.Allocator, img: *Image, shape: Shape, transfor
 fn fillRect(img: *Image, x: f32, y: f32, w: f32, h: f32, color: Color, transform: Transform) void {
     const p1 = transform.apply(.{ .x = x, .y = y });
     const p2 = transform.apply(.{ .x = x + w, .y = y + h });
+    if (!std.math.isFinite(p1.x) or !std.math.isFinite(p1.y) or !std.math.isFinite(p2.x) or !std.math.isFinite(p2.y)) return;
 
-    const min_x = @max(0, @as(i32, @intFromFloat(@min(p1.x, p2.x))));
-    const min_y = @max(0, @as(i32, @intFromFloat(@min(p1.y, p2.y))));
-    const max_x = @min(@as(i32, @intCast(img.width)), @as(i32, @intFromFloat(@max(p1.x, p2.x))));
-    const max_y = @min(@as(i32, @intCast(img.height)), @as(i32, @intFromFloat(@max(p1.y, p2.y))));
+    const img_w: i32 = @intCast(img.width);
+    const img_h: i32 = @intCast(img.height);
+    const min_x = clampFloatToI32(@min(p1.x, p2.x), 0, img_w);
+    const min_y = clampFloatToI32(@min(p1.y, p2.y), 0, img_h);
+    const max_x = clampFloatToI32(@max(p1.x, p2.x), 0, img_w);
+    const max_y = clampFloatToI32(@max(p1.y, p2.y), 0, img_h);
 
     var py = min_y;
     while (py < max_y) : (py += 1) {
@@ -1005,15 +1038,18 @@ fn strokeRect(img: *Image, x: f32, y: f32, w: f32, h: f32, color: Color, stroke_
 
 fn fillEllipse(img: *Image, cx: f32, cy: f32, rx: f32, ry: f32, color: Color, transform: Transform) void {
     const center = transform.apply(.{ .x = cx, .y = cy });
-    const scaled_rx = rx * transform.a;
-    const scaled_ry = ry * transform.d;
+    const scaled_rx = @abs(rx * transform.a);
+    const scaled_ry = @abs(ry * transform.d);
+    if (!std.math.isFinite(center.x) or !std.math.isFinite(center.y) or !std.math.isFinite(scaled_rx) or !std.math.isFinite(scaled_ry)) return;
     // Guard against zero-radius ellipses (would cause division by zero below).
     if (scaled_rx == 0 or scaled_ry == 0) return;
 
-    const min_x = @max(0, @as(i32, @intFromFloat(center.x - scaled_rx)));
-    const min_y = @max(0, @as(i32, @intFromFloat(center.y - scaled_ry)));
-    const max_x = @min(@as(i32, @intCast(img.width)), @as(i32, @intFromFloat(center.x + scaled_rx + 1)));
-    const max_y = @min(@as(i32, @intCast(img.height)), @as(i32, @intFromFloat(center.y + scaled_ry + 1)));
+    const img_w: i32 = @intCast(img.width);
+    const img_h: i32 = @intCast(img.height);
+    const min_x = clampFloatToI32(center.x - scaled_rx, 0, img_w);
+    const min_y = clampFloatToI32(center.y - scaled_ry, 0, img_h);
+    const max_x = clampFloatToI32(center.x + scaled_rx + 1, 0, img_w);
+    const max_y = clampFloatToI32(center.y + scaled_ry + 1, 0, img_h);
 
     var py = min_y;
     while (py < max_y) : (py += 1) {
@@ -1063,22 +1099,29 @@ fn drawLine(img: *Image, x1: f32, y1: f32, x2: f32, y2: f32, color: Color, strok
 }
 
 fn drawLineSimple(img: *Image, x1: f32, y1: f32, x2: f32, y2: f32, color: Color) void {
-    // Bresenham's line algorithm
+    if (!std.math.isFinite(x1) or !std.math.isFinite(y1) or !std.math.isFinite(x2) or !std.math.isFinite(y2)) return;
+    // Bresenham's line algorithm with bounded steps
     const dx = @abs(x2 - x1);
     const dy = @abs(y2 - y1);
-    const steps: usize = @intFromFloat(@max(dx, dy) + 1);
+    const span = @max(dx, dy);
+    if (!std.math.isFinite(span)) return;
+    const max_steps: usize = @max(@as(usize, img.width) + @as(usize, img.height), 1) * 2;
+    const steps: usize = @min(@as(usize, @intFromFloat(@min(span + 1.0, @as(f32, @floatFromInt(max_steps))))), max_steps);
 
     if (steps == 0) return;
 
+    const img_w: i32 = @intCast(img.width);
+    const img_h: i32 = @intCast(img.height);
     var i: usize = 0;
     while (i <= steps) : (i += 1) {
         const t = @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(steps));
-        const px: i32 = @intFromFloat(x1 + (x2 - x1) * t);
-        const py: i32 = @intFromFloat(y1 + (y2 - y1) * t);
-
-        if (px >= 0 and py >= 0 and px < @as(i32, @intCast(img.width)) and py < @as(i32, @intCast(img.height))) {
-            blendPixel(img, @intCast(px), @intCast(py), color);
-        }
+        const fx = x1 + (x2 - x1) * t;
+        const fy = y1 + (y2 - y1) * t;
+        if (!std.math.isFinite(fx) or !std.math.isFinite(fy)) continue;
+        if (fx < 0 or fy < 0 or fx >= @as(f32, @floatFromInt(img_w)) or fy >= @as(f32, @floatFromInt(img_h))) continue;
+        const px = clampFloatToI32(fx, 0, img_w - 1);
+        const py = clampFloatToI32(fy, 0, img_h - 1);
+        blendPixel(img, @intCast(px), @intCast(py), color);
     }
 }
 
@@ -1090,7 +1133,9 @@ fn fillPolygon(img: *Image, pts: []Point, color: Color, transform: Transform) vo
     var transformed: [256]Point = undefined;
     const n = pts.len;
     for (pts[0..n], 0..) |p, idx| {
-        transformed[idx] = transform.apply(p);
+        const tp = transform.apply(p);
+        if (!std.math.isFinite(tp.x) or !std.math.isFinite(tp.y)) return;
+        transformed[idx] = tp;
     }
 
     // Find bounding box
@@ -1101,9 +1146,13 @@ fn fillPolygon(img: *Image, pts: []Point, color: Color, transform: Transform) vo
         max_y = @max(max_y, p.y);
     }
 
+    const img_w: i32 = @intCast(img.width);
+    const img_h: i32 = @intCast(img.height);
+
     // Scanline fill
-    var y: i32 = @max(0, @as(i32, @intFromFloat(min_y)));
-    while (y < @min(@as(i32, @intCast(img.height)), @as(i32, @intFromFloat(max_y + 1)))) : (y += 1) {
+    var y: i32 = clampFloatToI32(min_y, 0, img_h);
+    const y_end: i32 = clampFloatToI32(max_y + 1, 0, img_h);
+    while (y < y_end) : (y += 1) {
         var intersections: [64]f32 = undefined;
         var num_intersections: usize = 0;
 
@@ -1138,8 +1187,8 @@ fn fillPolygon(img: *Image, pts: []Point, color: Color, transform: Transform) vo
         // Fill between pairs
         var p: usize = 0;
         while (p + 1 < num_intersections) : (p += 2) {
-            var x: i32 = @max(0, @as(i32, @intFromFloat(intersections[p])));
-            const x_end: i32 = @min(@as(i32, @intCast(img.width)), @as(i32, @intFromFloat(intersections[p + 1])));
+            var x: i32 = clampFloatToI32(intersections[p], 0, img_w);
+            const x_end: i32 = clampFloatToI32(intersections[p + 1], 0, img_w);
             while (x < x_end) : (x += 1) {
                 blendPixel(img, @intCast(x), @intCast(y), color);
             }
@@ -1313,11 +1362,26 @@ pub fn decodeWithSize(allocator: std.mem.Allocator, data: []const u8, target_wid
 
     try parser.parse();
 
-    // Determine output size
-    const width = target_width orelse @as(u32, @intFromFloat(parser.width));
-    const height = target_height orelse @as(u32, @intFromFloat(parser.height));
+    // Determine and validate finite, bounded output size
+    const max_svg_dim: u32 = 16384;
+    const width: u32 = if (target_width) |tw|
+        tw
+    else blk: {
+        if (!std.math.isFinite(parser.width) or parser.width <= 0 or parser.width > @as(f32, @floatFromInt(max_svg_dim))) {
+            return error.InvalidDimensions;
+        }
+        break :blk @intFromFloat(parser.width);
+    };
+    const height: u32 = if (target_height) |th|
+        th
+    else blk: {
+        if (!std.math.isFinite(parser.height) or parser.height <= 0 or parser.height > @as(f32, @floatFromInt(max_svg_dim))) {
+            return error.InvalidDimensions;
+        }
+        break :blk @intFromFloat(parser.height);
+    };
 
-    if (width == 0 or height == 0) {
+    if (width == 0 or height == 0 or width > max_svg_dim or height > max_svg_dim) {
         return error.InvalidDimensions;
     }
 

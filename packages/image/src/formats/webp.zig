@@ -198,6 +198,11 @@ pub fn decode(allocator: std.mem.Allocator, data: []const u8) !Image {
                     }
 
                     if (frame_data_len > 0) {
+                        const max_webp_frames: usize = 10_000;
+                        if (anim_frames.items.len >= max_webp_frames) return error.InvalidFormat;
+                        if (frame_width == 0 or frame_height == 0 or frame_width > 16384 or frame_height > 16384) {
+                            return error.InvalidDimensions;
+                        }
                         try anim_frames.append(allocator, AnimFrame{
                             .x_offset = frame_x,
                             .y_offset = frame_y,
@@ -221,8 +226,17 @@ pub fn decode(allocator: std.mem.Allocator, data: []const u8) !Image {
         if (chunk_size % 2 != 0) pos += 1;
     }
 
-    if (width == 0 or height == 0) {
+    const max_webp_dim: u32 = 16384;
+    const max_webp_pixels: u64 = 64 * 1024 * 1024;
+    if (width == 0 or height == 0 or width > max_webp_dim or height > max_webp_dim or (@as(u64, width) * height) > max_webp_pixels) {
         return error.InvalidDimensions;
+    }
+
+    // Validate every animation frame fits inside the declared canvas bounds
+    for (anim_frames.items) |af| {
+        if (@as(u64, af.x_offset) + af.width > width or @as(u64, af.y_offset) + af.height > height) {
+            return error.InvalidDimensions;
+        }
     }
 
     // Create output image

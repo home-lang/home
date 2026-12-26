@@ -83,7 +83,9 @@ pub fn decode(allocator: std.mem.Allocator, data: []const u8) !Image {
         parser.skipWhitespaceAndComments();
     }
 
-    if (width == 0 or height == 0) return error.InvalidDimensions;
+    if (width == 0 or height == 0 or width > 32768 or height > 32768 or (@as(u64, width) * height) > 64 * 1024 * 1024) {
+        return error.InvalidDimensions;
+    }
     if (max_val == 0 or max_val > 65535) return error.InvalidFormat;
 
     // Determine pixel format
@@ -116,21 +118,21 @@ fn decodeAscii(img: *Image, parser: *Parser, format: NetpbmFormat, max_val: u32)
                     break :blk Color{ .r = val, .g = val, .b = val, .a = 255 };
                 },
                 .pgm_ascii => blk: {
-                    const gray = parser.readNumber() orelse return error.TruncatedData;
-                    const val: u8 = @truncate((gray * 255) / max_val);
+                    const gray = @min(parser.readNumber() orelse return error.TruncatedData, max_val);
+                    const val: u8 = @truncate((@as(u64, gray) * 255) / max_val);
                     break :blk Color{ .r = val, .g = val, .b = val, .a = 255 };
                 },
                 .ppm_ascii => blk: {
-                    const r = parser.readNumber() orelse return error.TruncatedData;
+                    const r = @min(parser.readNumber() orelse return error.TruncatedData, max_val);
                     parser.skipWhitespaceAndComments();
-                    const g = parser.readNumber() orelse return error.TruncatedData;
+                    const g = @min(parser.readNumber() orelse return error.TruncatedData, max_val);
                     parser.skipWhitespaceAndComments();
-                    const b = parser.readNumber() orelse return error.TruncatedData;
+                    const b = @min(parser.readNumber() orelse return error.TruncatedData, max_val);
 
                     break :blk Color{
-                        .r = @truncate((r * 255) / max_val),
-                        .g = @truncate((g * 255) / max_val),
-                        .b = @truncate((b * 255) / max_val),
+                        .r = @truncate((@as(u64, r) * 255) / max_val),
+                        .g = @truncate((@as(u64, g) * 255) / max_val),
+                        .b = @truncate((@as(u64, b) * 255) / max_val),
                         .a = 255,
                     };
                 },
@@ -150,8 +152,8 @@ fn decodeBinary(img: *Image, data: []const u8, format: NetpbmFormat, max_val: u3
     while (y < img.height) : (y += 1) {
         if (format.isBitmap()) {
             // PBM binary - packed bits
-            const row_bytes = (img.width + 7) / 8;
-            if (pos + row_bytes > data.len) return error.TruncatedData;
+            const row_bytes: usize = (@as(usize, img.width) + 7) / 8;
+            if (row_bytes > data.len - pos) return error.TruncatedData;
 
             var x: u32 = 0;
             while (x < img.width) : (x += 1) {
@@ -192,12 +194,14 @@ fn decodeBinary(img: *Image, data: []const u8, format: NetpbmFormat, max_val: u3
 }
 
 fn readSample(data: []const u8, bytes: usize, max_val: u32) u8 {
-    const val: u32 = if (bytes == 2)
+    if (max_val == 0) return 0;
+    const raw: u32 = if (bytes == 2)
         std.mem.readInt(u16, data[0..2], .big)
     else
         data[0];
+    const val = @min(raw, max_val);
 
-    return @truncate((val * 255) / max_val);
+    return @truncate((@as(u64, val) * 255) / max_val);
 }
 
 fn decodePAM(allocator: std.mem.Allocator, data: []const u8) !Image {
@@ -246,20 +250,23 @@ fn decodePAM(allocator: std.mem.Allocator, data: []const u8) !Image {
         }
     }
 
-    if (width == 0 or height == 0 or depth == 0) return error.InvalidDimensions;
+    if (width == 0 or height == 0 or width > 32768 or height > 32768 or (@as(u64, width) * height) > 64 * 1024 * 1024) {
+        return error.InvalidDimensions;
+    }
+    if (max_val == 0 or max_val > 65535) return error.InvalidFormat;
 
     const format: PixelFormat = switch (depth) {
         1 => .grayscale8,
         3 => .rgb8,
         4 => .rgba8,
-        else => .rgba8,
+        else => return error.UnsupportedFormat,
     };
 
     var img = try Image.init(allocator, width, height, format);
     errdefer img.deinit();
 
     const bytes_per_sample: usize = if (max_val > 255) 2 else 1;
-    const pixel_bytes = depth * bytes_per_sample;
+    const pixel_bytes = std.math.mul(usize, depth, bytes_per_sample) catch return error.InvalidFormat;
     const pixel_data = data[parser.pos..];
 
     var y: u32 = 0;
