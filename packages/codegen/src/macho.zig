@@ -32,10 +32,12 @@ pub const MachOWriter = struct {
     pub const Arch = enum { x86_64, aarch64 };
 
     pub const ObjectReloc = struct {
-        /// Byte offset within `__text` of the branch instruction (`BL` / `CALL`).
+        /// Byte offset within `__text` of the branch instruction (`BL` / `CALL`) or RIP-relative disp32.
         code_offset: u32,
-        /// External C symbol name (e.g., `"_write"`, `"_malloc"`, `"_free"`).
+        /// External or section symbol name (e.g., `"_write"`, `"_malloc"`, `"___home_data_base"`).
         symbol: []const u8,
+        /// Optional Mach-O relocation type override (defaults to `2` = BRANCH26/BRANCH; use `1` for `X86_64_RELOC_SIGNED`).
+        r_type: ?u32 = null,
     };
 
     const MH_MAGIC_64: u32 = 0xfeedfacf;
@@ -346,6 +348,34 @@ pub const MachOWriter = struct {
             defined_count += 1;
         }
 
+        const has_data = self.data.len > 0;
+        const nsects: u32 = if (has_data) 5 else 4;
+        const seg_cmd_size: u32 = 72 + nsects * 80;
+        const build_ver_size: u32 = 24;
+        const symtab_cmd_size: u32 = 24;
+        const total_cmds_size: u32 = seg_cmd_size + build_ver_size + symtab_cmd_size;
+
+        const text_off: u64 = std.mem.alignForward(u64, 32 + total_cmds_size, 16);
+        const dbg_line_off: u64 = std.mem.alignForward(u64, text_off + self.code.len, 8);
+        const dbg_abbrev_off: u64 = dbg_line_off + dwarf_secs.debug_line.len;
+        const dbg_info_off: u64 = dbg_abbrev_off + dwarf_secs.debug_abbrev.len;
+        const data_off: u64 = std.mem.alignForward(u64, dbg_info_off + dwarf_secs.debug_info.len, 8);
+        const seg_file_end: u64 = if (has_data) data_off + self.data.len else dbg_info_off + dwarf_secs.debug_info.len;
+
+        if (has_data and !sym_index.contains("___home_data_base")) {
+            try sym_index.put("___home_data_base", defined_count);
+            const strx: u32 = @intCast(strtab.items.len);
+            try strtab.appendSlice(self.allocator, "___home_data_base");
+            try strtab.append(self.allocator, 0);
+            var nl: [16]u8 = @splat(0);
+            std.mem.writeInt(u32, nl[0..4], strx, .little);
+            nl[4] = 0x0F; // N_SECT | N_EXT
+            nl[5] = 5; // section 5 (__DATA,__data)
+            std.mem.writeInt(u64, nl[8..16], data_off - text_off, .little);
+            try symtab.appendSlice(self.allocator, &nl);
+            defined_count += 1;
+        }
+
         var ext_count: u32 = 0;
         for (relocs) |r| {
             if (sym_index.contains(r.symbol)) continue;
@@ -368,33 +398,18 @@ pub const MachOWriter = struct {
         // Build 8-byte Mach-O relocation_info entries for `__text` in O(1) per relocation.
         var reloc_bytes = std.ArrayList(u8).empty;
         defer reloc_bytes.deinit(self.allocator);
-        const reloc_type: u32 = 2; // ARM64_RELOC_BRANCH26 (2) on arm64, X86_64_RELOC_BRANCH (2) on x86_64
+        const default_reloc_type: u32 = 2; // ARM64_RELOC_BRANCH26 (2) on arm64, X86_64_RELOC_BRANCH (2) on x86_64
         for (relocs) |r| {
             const sym_idx: u32 = sym_index.get(r.symbol) orelse 0;
+            const r_type: u32 = r.r_type orelse default_reloc_type;
             var re: [8]u8 = @splat(0);
             std.mem.writeInt(u32, re[0..4], r.code_offset, .little);
             // bitfields: r_symbolnum:24 | r_pcrel:1(bit24) | r_length:2(bits25..26 = 2 -> 4 bytes) | r_extern:1(bit27) | r_type:4(bits28..31)
-            const word1: u32 = (sym_idx & 0x00FFFFFF) | (1 << 24) | (2 << 25) | (1 << 27) | (reloc_type << 28);
+            const word1: u32 = (sym_idx & 0x00FFFFFF) | (1 << 24) | (2 << 25) | (1 << 27) | (r_type << 28);
             std.mem.writeInt(u32, re[4..8], word1, .little);
             try reloc_bytes.appendSlice(self.allocator, &re);
         }
 
-        // Sections inside the single MH_OBJECT LC_SEGMENT_64:
-        //   1. __TEXT,__text
-        //   2. __DWARF,__debug_line
-        //   3. __DWARF,__debug_abbrev
-        //   4. __DWARF,__debug_info
-        const nsects: u32 = 4;
-        const seg_cmd_size: u32 = 72 + nsects * 80;
-        const build_ver_size: u32 = 24;
-        const symtab_cmd_size: u32 = 24;
-        const total_cmds_size: u32 = seg_cmd_size + build_ver_size + symtab_cmd_size;
-
-        const text_off: u64 = std.mem.alignForward(u64, 32 + total_cmds_size, 16);
-        const dbg_line_off: u64 = std.mem.alignForward(u64, text_off + self.code.len, 8);
-        const dbg_abbrev_off: u64 = dbg_line_off + dwarf_secs.debug_line.len;
-        const dbg_info_off: u64 = dbg_abbrev_off + dwarf_secs.debug_abbrev.len;
-        const seg_file_end: u64 = dbg_info_off + dwarf_secs.debug_info.len;
         const reloff: u64 = std.mem.alignForward(u64, seg_file_end, 8);
         const symoff: u64 = std.mem.alignForward(u64, reloff + reloc_bytes.items.len, 8);
         const stroff: u64 = symoff + symtab.items.len;
@@ -448,6 +463,10 @@ pub const MachOWriter = struct {
         try file.writeStreamingAll(io_val, &s_line);
         try file.writeStreamingAll(io_val, &s_abbr);
         try file.writeStreamingAll(io_val, &s_info);
+        if (has_data) {
+            var s_data = makeMachoSection("__data", "__DATA", data_off - text_off, self.data.len, @intCast(data_off), 3, 0, 0, 0);
+            try file.writeStreamingAll(io_val, &s_data);
+        }
 
         // 3. LC_BUILD_VERSION (PLATFORM_MACOS = 1, minos = 14.0.0, sdk = 14.0.0)
         var bv: [24]u8 = @splat(0);
@@ -467,6 +486,7 @@ pub const MachOWriter = struct {
         try file.writePositionalAll(io_val, dwarf_secs.debug_line, dbg_line_off);
         try file.writePositionalAll(io_val, dwarf_secs.debug_abbrev, dbg_abbrev_off);
         try file.writePositionalAll(io_val, dwarf_secs.debug_info, dbg_info_off);
+        if (has_data) try file.writePositionalAll(io_val, self.data, data_off);
         if (reloc_bytes.items.len > 0) try file.writePositionalAll(io_val, reloc_bytes.items, reloff);
         if (symtab.items.len > 0) try file.writePositionalAll(io_val, symtab.items, symoff);
         try file.writePositionalAll(io_val, strtab.items, stroff);

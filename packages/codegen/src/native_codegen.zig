@@ -3474,9 +3474,26 @@ pub const NativeCodegen = struct {
         const text_file_offset: usize = 0x1000;
         const data_file_offset = text_file_offset + code_size_aligned;
 
-        // Patch string fixups with correct RIP-relative addresses
-        // This modifies self.assembler.code in place
-        try self.patchStringFixups(data_file_offset);
+        // Patch string/data fixups:
+        // - Executable mode: patch fixed RIP-relative offsets against `0x1000 + code_size_aligned`.
+        // - Object mode (`--emit=obj`): leave displacement as 0 (ELF addend carries offset) or `data_offset`
+        //   (Mach-O X86_64_RELOC_SIGNED in-place addend) and emit proper section relocations in `writeObject`.
+        if (self.emit_object) {
+            const is_macho = self.target.os == .macos;
+            for (self.string_fixups.items) |fixup| {
+                const addend: i32 = if (is_macho) @intCast(fixup.data_offset) else 0;
+                try self.assembler.patchLeaRipRel(fixup.code_pos, addend);
+            }
+            if (self.uses_heap_allocator and self.heap_freelist_fixups.items.len > 0) {
+                const freelist_data_offset = self.getDataSectionSize() - 64;
+                const addend: i32 = if (is_macho) @intCast(freelist_data_offset) else 0;
+                for (self.heap_freelist_fixups.items) |code_pos| {
+                    try self.assembler.patchLeaRipRel(code_pos, addend);
+                }
+            }
+        } else {
+            try self.patchStringFixups(data_file_offset);
+        }
 
         // Get the final code after patching
         const code = try self.assembler.getCode();
@@ -3535,22 +3552,61 @@ pub const NativeCodegen = struct {
 
         switch (self.target.os) {
             .macos => {
+                var relocs = std.ArrayList(macho.MachOWriter.ObjectReloc).empty;
+                defer relocs.deinit(self.allocator);
+                for (self.string_fixups.items) |fixup| {
+                    try relocs.append(self.allocator, .{
+                        .code_offset = @intCast(fixup.code_pos),
+                        .symbol = "___home_data_base",
+                        .r_type = 1, // X86_64_RELOC_SIGNED
+                    });
+                }
+                if (self.uses_heap_allocator) {
+                    for (self.heap_freelist_fixups.items) |code_pos| {
+                        try relocs.append(self.allocator, .{
+                            .code_offset = @intCast(code_pos),
+                            .symbol = "___home_data_base",
+                            .r_type = 1, // X86_64_RELOC_SIGNED
+                        });
+                    }
+                }
                 var writer = macho.MachOWriter.init(self.allocator, emitted.code, emitted.data);
                 writer.io = self.io;
                 writer.symbols = self.func_symbols.items;
                 writer.line_entries = self.line_entries.items;
                 writer.source_file = src_name;
                 writer.comp_dir = comp_dir;
-                try writer.writeObject(path, &.{});
+                try writer.writeObject(path, relocs.items);
             },
             .linux => {
+                var relocs = std.ArrayList(elf.ElfWriter.ElfReloc).empty;
+                defer relocs.deinit(self.allocator);
+                for (self.string_fixups.items) |fixup| {
+                    try relocs.append(self.allocator, .{
+                        .offset = fixup.code_pos,
+                        .symbol = "__home_data_base",
+                        .r_type = 2, // R_X86_64_PC32
+                        .addend = @as(i64, @intCast(fixup.data_offset)) - 4,
+                    });
+                }
+                if (self.uses_heap_allocator and self.heap_freelist_fixups.items.len > 0) {
+                    const freelist_data_offset = self.getDataSectionSize() - 64;
+                    for (self.heap_freelist_fixups.items) |code_pos| {
+                        try relocs.append(self.allocator, .{
+                            .offset = code_pos,
+                            .symbol = "__home_data_base",
+                            .r_type = 2, // R_X86_64_PC32
+                            .addend = @as(i64, @intCast(freelist_data_offset)) - 4,
+                        });
+                    }
+                }
                 var writer = elf.ElfWriter.init(self.allocator, emitted.code, emitted.data);
                 writer.io = self.io;
                 writer.symbols = self.func_symbols.items;
                 writer.line_entries = self.line_entries.items;
                 writer.source_file = src_name;
                 writer.comp_dir = comp_dir;
-                try writer.writeObject(path);
+                try writer.writeObjectWithRelocs(path, relocs.items);
             },
         }
     }
@@ -3609,6 +3665,11 @@ pub const NativeCodegen = struct {
                     } else {
                         try self.assembler.movRegImm64(.rax, 0);
                     }
+                    if (self.defer_stack.items.len > 0) {
+                        try self.assembler.pushReg(.rax);
+                        try self.emitDeferredCleanup(false);
+                        try self.assembler.popReg(.rax);
+                    }
                     try self.emitAsyncReturn(ctx);
                     return;
                 }
@@ -3619,11 +3680,12 @@ pub const NativeCodegen = struct {
                     try self.assembler.movRegImm64(.rax, 0);
                 }
 
-                // Save return value, drain deferred expressions in LIFO order,
+                // Save return value, drain deferred expressions in LIFO order (without clearing
+                // `defer_stack` so later return paths in the same function also run defers),
                 // then restore the return value before the epilogue.
                 if (self.defer_stack.items.len > 0) {
                     try self.assembler.pushReg(.rax);
-                    try self.emitDeferredCleanup();
+                    try self.emitDeferredCleanup(false);
                     try self.assembler.popReg(.rax);
                 }
 
@@ -5133,11 +5195,12 @@ pub const NativeCodegen = struct {
     /// Both operands are evaluated as double bit patterns held in rax, then
     /// moved to xmm registers for the actual operation.
     fn emitFloatBinaryOp(self: *NativeCodegen, binary: *const ast.BinaryExpr) CodegenError!void {
-        // Right first so we can pop it into a secondary register.
-        try self.generateExpr(binary.right);
-        try self.assembler.pushReg(.rax);
+        // Evaluate left before right to preserve left-to-right side-effect order.
         try self.generateExpr(binary.left);
-        try self.assembler.popReg(.rcx);
+        try self.assembler.pushReg(.rax);
+        try self.generateExpr(binary.right);
+        try self.assembler.movRegReg(.rcx, .rax);
+        try self.assembler.popReg(.rax);
 
         try self.assembler.movqXmmReg(.xmm0, .rax); // xmm0 = left
         try self.assembler.movqXmmReg(.xmm1, .rcx); // xmm1 = right
@@ -5716,15 +5779,15 @@ pub const NativeCodegen = struct {
         errdefer self.allocator.free(alloc_key);
         try self.functions.put(alloc_key, alloc_pos);
 
-        // total = rdi + 8 (8-byte hidden header at [user_ptr - 8])
-        try self.assembler.addRegImm(.rdi, 8);
-        try self.assembler.cmpRegImm(.rdi, 2048);
+        // total = rdi + 16 (16-byte hidden header at [user_ptr - 16] preserving 16-byte SysV alignment)
+        try self.assembler.addRegImm(.rdi, 16);
+        try self.assembler.cmpRegImm(.rdi, 4096);
         const jg_large = self.assembler.getPosition();
         try self.assembler.jgRel32(0);
 
-        // Small size-class selection: rcx = class_idx (0..7), rdx = block_size (16 << rcx)
+        // Small size-class selection: rcx = class_idx (0..7), rdx = block_size (32 << rcx)
         try self.assembler.xorRegReg(.rcx, .rcx);
-        try self.assembler.movRegImm64(.rdx, 16);
+        try self.assembler.movRegImm64(.rdx, 32);
         const class_loop = self.assembler.getPosition();
         try self.assembler.cmpRegReg(.rdx, .rdi);
         const jge_found_class = self.assembler.getPosition();
@@ -5755,7 +5818,7 @@ pub const NativeCodegen = struct {
         try self.assembler.movRegMem(.r10, .rax, 0); // r10 = node->next
         try self.assembler.movMemReg(.r8, 0, .r10); // freelist[rcx] = next
         try self.assembler.movMemReg(.rax, 0, .rcx); // header = class_idx
-        try self.assembler.addRegImm(.rax, 8); // return user_ptr = base + 8
+        try self.assembler.addRegImm(.rax, 16); // return 16-byte aligned user_ptr = base + 16
         try self.assembler.ret();
 
         // Slow path: refill class `rcx` (block_size = `rdx`) with a 64 KiB slab.
@@ -5774,12 +5837,22 @@ pub const NativeCodegen = struct {
         try self.assembler.movRegImm64(.rax, mmap_syscall);
         try self.assembler.syscall();
 
-        try self.assembler.cmpRegImm(.rax, -1);
-        const jne_slab_ok = self.assembler.getPosition();
-        try self.assembler.jneRel32(0);
-        try self.emitRuntimePanic("panic: out of memory (slab mmap failed)");
-        const slab_ok = self.assembler.getPosition();
-        try self.assembler.patchJneRel32(jne_slab_ok, @as(i32, @intCast(slab_ok)) - @as(i32, @intCast(jne_slab_ok + 6)));
+        // Linux mmap returns -4095..-1 on error; macOS sets CF=1 (and returns errno in rax).
+        if (self.target.os == .linux) {
+            try self.assembler.movRegImm64(.rcx, @bitCast(@as(i64, -4095)));
+            try self.assembler.cmpRegReg(.rax, .rcx);
+            const jb_slab_ok = self.assembler.getPosition();
+            try self.assembler.jbRel32(0);
+            try self.emitRuntimePanic("panic: out of memory (slab mmap failed)");
+            const slab_ok = self.assembler.getPosition();
+            try self.assembler.patchJbRel32(jb_slab_ok, @as(i32, @intCast(slab_ok)) - @as(i32, @intCast(jb_slab_ok + 6)));
+        } else {
+            const jae_slab_ok = self.assembler.getPosition();
+            try self.assembler.jaeRel32(0); // CF == 0 => success on Darwin syscall
+            try self.emitRuntimePanic("panic: out of memory (slab mmap failed)");
+            const slab_ok = self.assembler.getPosition();
+            try self.assembler.patchJaeRel32(jae_slab_ok, @as(i32, @intCast(slab_ok)) - @as(i32, @intCast(jae_slab_ok + 6)));
+        }
 
         try self.assembler.popReg(.r8); // &freelist[rcx]
         try self.assembler.popReg(.rdx); // block_size
@@ -5809,10 +5882,10 @@ pub const NativeCodegen = struct {
 
         try self.assembler.movMemReg(.r8, 0, .r11); // freelist[rcx] = head
         try self.assembler.movMemReg(.rax, 0, .rcx); // block0.header = class_idx
-        try self.assembler.addRegImm(.rax, 8); // return block0 + 8
+        try self.assembler.addRegImm(.rax, 16); // return 16-byte aligned block0 + 16
         try self.assembler.ret();
 
-        // Large allocation (> 2048 bytes): page-rounded mmap with LARGE_FLAG | mapped_len header.
+        // Large allocation (> 4096 bytes): page-rounded mmap with LARGE_FLAG | mapped_len header.
         const large_pos = self.assembler.getPosition();
         try self.assembler.patchJgRel32(jg_large, @as(i32, @intCast(large_pos)) - @as(i32, @intCast(jg_large + 6)));
         try self.assembler.movRegReg(.rsi, .rdi);
@@ -5829,18 +5902,27 @@ pub const NativeCodegen = struct {
         try self.assembler.movRegImm64(.rax, mmap_syscall);
         try self.assembler.syscall();
 
-        try self.assembler.cmpRegImm(.rax, -1);
-        const jne_large_ok = self.assembler.getPosition();
-        try self.assembler.jneRel32(0);
-        try self.emitRuntimePanic("panic: out of memory (mmap failed)");
-        const large_ok = self.assembler.getPosition();
-        try self.assembler.patchJneRel32(jne_large_ok, @as(i32, @intCast(large_ok)) - @as(i32, @intCast(jne_large_ok + 6)));
+        if (self.target.os == .linux) {
+            try self.assembler.movRegImm64(.rcx, @bitCast(@as(i64, -4095)));
+            try self.assembler.cmpRegReg(.rax, .rcx);
+            const jb_large_ok = self.assembler.getPosition();
+            try self.assembler.jbRel32(0);
+            try self.emitRuntimePanic("panic: out of memory (mmap failed)");
+            const large_ok = self.assembler.getPosition();
+            try self.assembler.patchJbRel32(jb_large_ok, @as(i32, @intCast(large_ok)) - @as(i32, @intCast(jb_large_ok + 6)));
+        } else {
+            const jae_large_ok = self.assembler.getPosition();
+            try self.assembler.jaeRel32(0);
+            try self.emitRuntimePanic("panic: out of memory (mmap failed)");
+            const large_ok = self.assembler.getPosition();
+            try self.assembler.patchJaeRel32(jae_large_ok, @as(i32, @intCast(large_ok)) - @as(i32, @intCast(jae_large_ok + 6)));
+        }
 
         try self.assembler.popReg(.rsi); // mapped_len
         try self.assembler.movRegImm64(.rcx, std.math.minInt(i64)); // bit 63 = LARGE_FLAG
         try self.assembler.orRegReg(.rsi, .rcx); // tag = LARGE_FLAG | mapped_len
         try self.assembler.movMemReg(.rax, 0, .rsi);
-        try self.assembler.addRegImm(.rax, 8);
+        try self.assembler.addRegImm(.rax, 16);
         try self.assembler.ret();
 
         // ------------------------------------------------------------
@@ -5859,12 +5941,20 @@ pub const NativeCodegen = struct {
         const nonnull_pos = self.assembler.getPosition();
         try self.assembler.patchJneRel32(jne_nonnull, @as(i32, @intCast(nonnull_pos)) - @as(i32, @intCast(jne_nonnull + 6)));
 
-        // base = user_ptr - 8; rax = header tag
-        try self.assembler.subRegImm(.rdi, 8);
+        // base = user_ptr - 16; rax = header tag
+        try self.assembler.subRegImm(.rdi, 16);
         try self.assembler.movRegMem(.rax, .rdi, 0);
         try self.assembler.testRegReg(.rax, .rax);
         const jl_large_free = self.assembler.getPosition();
         try self.assembler.jlRel32(0); // bit 63 set (signed < 0) => large mmap block
+
+        // Bounds-check class_idx < 8 before indexing `freelist[class_idx]`.
+        try self.assembler.cmpRegImm(.rax, 8);
+        const jb_valid_class = self.assembler.getPosition();
+        try self.assembler.jbRel32(0);
+        try self.assembler.ret();
+        const valid_class_pos = self.assembler.getPosition();
+        try self.assembler.patchJbRel32(jb_valid_class, @as(i32, @intCast(valid_class_pos)) - @as(i32, @intCast(jb_valid_class + 6)));
 
         // Small block: push base onto freelist[rax] in O(1)
         const lea_free_disp = try self.assembler.leaRipRel(.r8, 0);
@@ -6762,15 +6852,20 @@ pub const NativeCodegen = struct {
         try self.assembler.movMemReg(.r10, STATE_OFF_INNER, .rax);
 
         // Pop saved params back into the SysV registers, then store each
-        // into its allocated slot in the state struct.
+        // into its allocated slot in the state struct (including stack params 7+).
         var pj: usize = 0;
         while (pj < param_count) : (pj += 1) {
             try self.assembler.popReg(arg_regs[pj]);
         }
         for (func.params, 0..) |param, idx| {
-            if (idx >= arg_regs.len) break;
             const slot_off = ctx.locals.get(param.name) orelse continue;
-            try self.assembler.movMemReg(.r10, slot_off, arg_regs[idx]);
+            if (idx < arg_regs.len) {
+                try self.assembler.movMemReg(.r10, slot_off, arg_regs[idx]);
+            } else {
+                const stack_off: i32 = @intCast(16 + (idx - arg_regs.len) * 8);
+                try self.assembler.movRegMem(.rax, .rbp, stack_off);
+                try self.assembler.movMemReg(.r10, slot_off, .rax);
+            }
         }
 
         // Return the state pointer in rax.
@@ -6847,13 +6942,15 @@ pub const NativeCodegen = struct {
         try self.recordAsyncSegmentLabel(ctx, next_state_id);
         ctx.emitted_awaits += 1;
 
-        // On resume: reload inner future, poll it, check ready, etc.
+        // On resume: reload inner future, poll it if `poll_fn != 0`, check ready, etc.
         try self.assembler.movRegMem(.rdi, .rbx, STATE_OFF_INNER);
-        // Load inner.poll_fn into r11 (caller-save, fine to clobber).
         try self.assembler.movRegMem(.r11, .rdi, STATE_OFF_POLL_FN);
-        // Indirect call: call r11 — preserves rdi (which inner uses as self)
-        // and modifies inner's state in place.
+        try self.assembler.testRegReg(.r11, .r11);
+        const jz_skip_inner_poll = self.assembler.getPosition();
+        try self.assembler.jeRel32(0);
         try self.assembler.callReg(.r11);
+        const after_inner_poll = self.assembler.getPosition();
+        try self.assembler.patchJeRel32(jz_skip_inner_poll, @as(i32, @intCast(after_inner_poll)) - @as(i32, @intCast(jz_skip_inner_poll + 6)));
 
         // Re-fetch the inner pointer (callee may have clobbered rdi) and
         // check inner.ready.
@@ -6913,7 +7010,12 @@ pub const NativeCodegen = struct {
         const loop_start = self.assembler.getPosition();
         try self.assembler.movRegMem(.rdi, .rsp, 0);
         try self.assembler.movRegMem(.r11, .rdi, STATE_OFF_POLL_FN);
+        try self.assembler.testRegReg(.r11, .r11);
+        const jz_no_poll = self.assembler.getPosition();
+        try self.assembler.jeRel32(0);
         try self.assembler.callReg(.r11);
+        const after_poll = self.assembler.getPosition();
+        try self.assembler.patchJeRel32(jz_no_poll, @as(i32, @intCast(after_poll)) - @as(i32, @intCast(jz_no_poll + 6)));
 
         // Re-check ready flag.
         try self.assembler.movRegMem(.rdi, .rsp, 0);
@@ -6954,19 +7056,23 @@ pub const NativeCodegen = struct {
 
     fn emitFutureWrap(self: *NativeCodegen) !void {
         // Save the value we want to wrap.
-        try self.assembler.movRegReg(.rcx, .rax);
+        try self.assembler.pushReg(.rax);
 
-        // Allocate 16 bytes from the native heap.
-        try self.assembler.movRegImm64(.rdi, 16);
+        // Allocate the unified 40-byte Future state layout (`STATE_OFF_*`).
+        try self.assembler.movRegImm64(.rdi, 40);
         try self.heapAlloc(); // rax = pointer
         try self.assembler.movRegReg(.r10, .rax);
+        try self.assembler.popReg(.rcx); // wrapped result
 
-        // header[0] = 2 (Ready)
-        try self.assembler.movRegImm64(.rax, 2);
-        try self.assembler.movMemReg(.r10, 0, .rax);
-
-        // header[8] = result
-        try self.assembler.movMemReg(.r10, 8, .rcx);
+        // STATE_OFF_READY = 1 (already Ready), STATE_OFF_POLL_FN = 0 (no poll needed),
+        // STATE_OFF_RESUME = 0, STATE_OFF_RESULT = rcx, STATE_OFF_INNER = 0.
+        try self.assembler.movRegImm64(.rax, 1);
+        try self.assembler.movMemReg(.r10, STATE_OFF_READY, .rax);
+        try self.assembler.xorRegReg(.rax, .rax);
+        try self.assembler.movMemReg(.r10, STATE_OFF_POLL_FN, .rax);
+        try self.assembler.movMemReg(.r10, STATE_OFF_RESUME, .rax);
+        try self.assembler.movMemReg(.r10, STATE_OFF_RESULT, .rcx);
+        try self.assembler.movMemReg(.r10, STATE_OFF_INNER, .rax);
 
         // Return pointer in rax.
         try self.assembler.movRegReg(.rax, .r10);
@@ -7427,7 +7533,7 @@ pub const NativeCodegen = struct {
         if (needs_epilogue) {
             // Drain any deferred expressions before the implicit return.
             if (self.defer_stack.items.len > 0) {
-                try self.emitDeferredCleanup();
+                try self.emitDeferredCleanup(true);
             }
 
             try self.assembler.movRegReg(.rsp, .rbp);
@@ -7448,6 +7554,7 @@ pub const NativeCodegen = struct {
                 try self.assembler.ret();
             }
         }
+        self.defer_stack.items.len = 0;
 
         const func_end = self.assembler.getPosition();
         const sym_name = try self.allocator.dupe(u8, effective_name);
@@ -7460,15 +7567,17 @@ pub const NativeCodegen = struct {
         });
     }
 
-    /// Emit all deferred expressions in LIFO (reverse) order, then clear the stack.
-    fn emitDeferredCleanup(self: *NativeCodegen) !void {
+    /// Emit all deferred expressions in LIFO (reverse) order.
+    /// Only clears `defer_stack` when `clear == true` (function epilogue), so early
+    /// `return` statements do not suppress defers on subsequent return paths.
+    fn emitDeferredCleanup(self: *NativeCodegen, clear: bool) !void {
         var i: usize = self.defer_stack.items.len;
         while (i > 0) {
             i -= 1;
             const deferred_expr = self.defer_stack.items[i];
             try self.generateExpr(deferred_expr);
         }
-        self.defer_stack.items.len = 0;
+        if (clear) self.defer_stack.items.len = 0;
     }
 
     fn reserveUndefinedLocal(self: *NativeCodegen, name_value: []const u8, type_name: []const u8) !void {
@@ -7922,6 +8031,12 @@ pub const NativeCodegen = struct {
         }
 
         // SysV passes arguments after the sixth on the stack, right-to-left.
+        // Maintain 16-byte stack alignment before `call` when an odd number of stack args are pushed.
+        const stack_arg_count: usize = if (total_args > arg_regs.len) total_args - arg_regs.len else 0;
+        const pad_bytes: usize = if ((stack_arg_count & 1) == 1) 8 else 0;
+        if (pad_bytes > 0) {
+            try self.assembler.subRegImm(.rsp, @intCast(pad_bytes));
+        }
         if (total_args > arg_regs.len) {
             var index = total_args;
             while (index > arg_regs.len) {
@@ -7978,9 +8093,9 @@ pub const NativeCodegen = struct {
             });
         }
 
-        if (total_args > arg_regs.len) {
-            const stack_bytes: i32 = @intCast((total_args - arg_regs.len) * 8);
-            try self.assembler.addRegImm(.rsp, stack_bytes);
+        const cleanup_bytes = stack_arg_count * 8 + pad_bytes;
+        if (cleanup_bytes > 0) {
+            try self.assembler.addRegImm(.rsp, @intCast(cleanup_bytes));
         }
         return true;
     }
@@ -8087,6 +8202,42 @@ pub const NativeCodegen = struct {
                 // the count through CL. Saves at least one `mov` + skips
                 // a register save/restore in the common case
                 // `x << 1`, `x >> 2`, etc.
+                // Short-circuiting logical `&&` and `||`: evaluate left first, skip right on short-circuit.
+                if (binary.op == .And or binary.op == .Or) {
+                    try self.generateExpr(binary.left);
+                    try self.assembler.testRegReg(.rax, .rax);
+                    if (binary.op == .And) {
+                        const jz_false = self.assembler.getPosition();
+                        try self.assembler.jzRel32(0);
+                        try self.generateExpr(binary.right);
+                        try self.assembler.testRegReg(.rax, .rax);
+                        try self.assembler.setneReg(.rax);
+                        try self.assembler.movzxReg64Reg8(.rax, .rax);
+                        const jmp_done = self.assembler.getPosition();
+                        try self.assembler.jmpRel32(0);
+                        const false_pos = self.assembler.getPosition();
+                        try self.assembler.patchJzRel32(jz_false, @as(i32, @intCast(false_pos)) - @as(i32, @intCast(jz_false + 6)));
+                        try self.assembler.xorRegReg(.rax, .rax);
+                        const done_pos = self.assembler.getPosition();
+                        try self.assembler.patchJmpRel32(jmp_done, @as(i32, @intCast(done_pos)) - @as(i32, @intCast(jmp_done + 5)));
+                    } else {
+                        const jnz_true = self.assembler.getPosition();
+                        try self.assembler.jnzRel32(0);
+                        try self.generateExpr(binary.right);
+                        try self.assembler.testRegReg(.rax, .rax);
+                        try self.assembler.setneReg(.rax);
+                        try self.assembler.movzxReg64Reg8(.rax, .rax);
+                        const jmp_done = self.assembler.getPosition();
+                        try self.assembler.jmpRel32(0);
+                        const true_pos = self.assembler.getPosition();
+                        try self.assembler.patchJnzRel32(jnz_true, @as(i32, @intCast(true_pos)) - @as(i32, @intCast(jnz_true + 6)));
+                        try self.assembler.movRegImm64(.rax, 1);
+                        const done_pos = self.assembler.getPosition();
+                        try self.assembler.patchJmpRel32(jmp_done, @as(i32, @intCast(done_pos)) - @as(i32, @intCast(jmp_done + 5)));
+                    }
+                    return;
+                }
+
                 if ((binary.op == .LeftShift or binary.op == .RightShift) and
                     binary.right.* == .IntegerLiteral)
                 {
@@ -8096,22 +8247,19 @@ pub const NativeCodegen = struct {
                         const imm: u8 = @intCast(count);
                         switch (binary.op) {
                             .LeftShift => try self.assembler.shlRegImm8(.rax, imm),
-                            .RightShift => try self.assembler.shrRegImm8(.rax, imm),
+                            .RightShift => try self.assembler.sarRegImm8(.rax, imm),
                             else => unreachable,
                         }
                         return;
                     }
                 }
 
-                // Evaluate right operand first (save result)
-                try self.generateExpr(binary.right);
-                try self.assembler.pushReg(.rax);
-
-                // Evaluate left operand (result in rax)
+                // Evaluate left operand first, then right operand (strict left-to-right order).
                 try self.generateExpr(binary.left);
-
-                // Pop right operand into rcx
-                try self.assembler.popReg(.rcx);
+                try self.assembler.pushReg(.rax);
+                try self.generateExpr(binary.right);
+                try self.assembler.movRegReg(.rcx, .rax);
+                try self.assembler.popReg(.rax);
 
                 // Perform operation
                 switch (binary.op) {
@@ -8131,7 +8279,7 @@ pub const NativeCodegen = struct {
                             const jnz_patch = self.assembler.getPosition();
                             try self.assembler.jnzRel32(0); // skip panic if rcx != 0
 
-                            // Division by zero: exit with code 1 and a message.
+                            // Division by zero: exit with code 1.
                             try self.assembler.movRegImm64(.rdi, 1);
                             const dz_exit = self.target.x64SyscallExit();
                             try self.assembler.movRegImm64(.rax, dz_exit);
@@ -8143,6 +8291,24 @@ pub const NativeCodegen = struct {
                             try self.assembler.patchJnzRel32(jnz_patch, jnz_off);
                         }
 
+                        // Guard `INT64_MIN / -1` and `INT64_MIN % -1` against x86-64 `#DE` trap!
+                        try self.assembler.cmpRegImm(.rcx, -1);
+                        const jne_not_neg1 = self.assembler.getPosition();
+                        try self.assembler.jneRel32(0);
+                        try self.assembler.movRegImm64(.r11, std.math.minInt(i64));
+                        try self.assembler.cmpRegReg(.rax, .r11);
+                        const jne_not_min = self.assembler.getPosition();
+                        try self.assembler.jneRel32(0);
+                        if (binary.op == .Mod) {
+                            try self.assembler.xorRegReg(.rax, .rax);
+                        }
+                        const jmp_div_done = self.assembler.getPosition();
+                        try self.assembler.jmpRel32(0);
+
+                        const do_idiv_pos = self.assembler.getPosition();
+                        try self.assembler.patchJneRel32(jne_not_neg1, @as(i32, @intCast(do_idiv_pos)) - @as(i32, @intCast(jne_not_neg1 + 6)));
+                        try self.assembler.patchJneRel32(jne_not_min, @as(i32, @intCast(do_idiv_pos)) - @as(i32, @intCast(jne_not_min + 6)));
+
                         // Sign-extend rax into rdx, then divide.
                         try self.assembler.cqo();
                         try self.assembler.idivReg(.rcx);
@@ -8151,39 +8317,41 @@ pub const NativeCodegen = struct {
                             // Remainder is in rdx — move to rax.
                             try self.assembler.movRegReg(.rax, .rdx);
                         }
-                        // .Div / .IntDiv: quotient already in rax.
+                        const div_done_pos = self.assembler.getPosition();
+                        try self.assembler.patchJmpRel32(jmp_div_done, @as(i32, @intCast(div_done_pos)) - @as(i32, @intCast(jmp_div_done + 5)));
                     },
                     .Power => {
-                        // Power: rax = rax ** rcx
-                        // Simple loop implementation for integer exponentiation
-                        // Save base in r11, exponent in rcx, result in rax
+                        // O(log exp) binary exponentiation by squaring; negative exponents return 0 immediately.
                         try self.assembler.movRegReg(.r11, .rax); // r11 = base
-                        try self.assembler.movRegImm64(.rax, 1); // result = 1
-
-                        // Label for loop start
-                        const loop_start = self.assembler.code.items.len;
-
-                        // test rcx, rcx ; jz done
+                        try self.assembler.xorRegReg(.rax, .rax); // default 0 for exp < 0
                         try self.assembler.testRegReg(.rcx, .rcx);
-                        const jz_patch = self.assembler.code.items.len;
-                        try self.assembler.jzRel32(0); // Will patch later
+                        const jl_neg_exp = self.assembler.getPosition();
+                        try self.assembler.jlRel32(0);
 
-                        // result = result * base
+                        try self.assembler.movRegImm64(.rax, 1); // result = 1
+                        const loop_start = self.assembler.getPosition();
+                        try self.assembler.testRegReg(.rcx, .rcx);
+                        const jz_done = self.assembler.getPosition();
+                        try self.assembler.jzRel32(0);
+
+                        // if ((rcx & 1) != 0) rax *= r11
+                        try self.assembler.movRegImm64(.rdx, 1);
+                        try self.assembler.testRegReg(.rcx, .rdx);
+                        const jz_skip_mul = self.assembler.getPosition();
+                        try self.assembler.jzRel32(0);
                         try self.assembler.imulRegReg(.rax, .r11);
+                        const after_mul = self.assembler.getPosition();
+                        try self.assembler.patchJzRel32(jz_skip_mul, @as(i32, @intCast(after_mul)) - @as(i32, @intCast(jz_skip_mul + 6)));
 
-                        // dec rcx
-                        try self.assembler.subRegImm(.rcx, 1);
+                        // r11 *= r11; rcx >>= 1
+                        try self.assembler.imulRegReg(.r11, .r11);
+                        try self.assembler.shrRegImm8(.rcx, 1);
+                        const jmp_back = self.assembler.getPosition();
+                        try self.assembler.jmpRel32(@as(i32, @intCast(@as(i64, @intCast(loop_start)) - @as(i64, @intCast(jmp_back + 5)))));
 
-                        // jmp loop_start
-                        const current_pos = self.assembler.code.items.len;
-                        const rel_offset = @as(i32, @intCast(@as(i64, @intCast(loop_start)) - @as(i64, @intCast(current_pos + 5))));
-                        try self.assembler.jmpRel32(rel_offset);
-
-                        // Patch the jz offset via the safe helper that
-                        // respects buffer bounds (was raw .items[] write).
                         const done_pos = self.assembler.getPosition();
-                        const jz_rel = @as(i32, @intCast(@as(i64, @intCast(done_pos)) - @as(i64, @intCast(jz_patch + 6))));
-                        try self.assembler.patchJzRel32(jz_patch, jz_rel);
+                        try self.assembler.patchJlRel32(jl_neg_exp, @as(i32, @intCast(done_pos)) - @as(i32, @intCast(jl_neg_exp + 6)));
+                        try self.assembler.patchJzRel32(jz_done, @as(i32, @intCast(done_pos)) - @as(i32, @intCast(jz_done + 6)));
                     },
                     // Comparison operators - result is 0 or 1
                     .Equal => {
@@ -8327,6 +8495,18 @@ pub const NativeCodegen = struct {
                             );
                             // Drop the two pushed operands from the happy path.
                             try self.assembler.addRegImm(.rsp, 16);
+                            // Also guard `INT64_MIN / -1` overflow in checked div!
+                            try self.assembler.cmpRegImm(.rcx, -1);
+                            const jne_chk_ok1 = self.assembler.getPosition();
+                            try self.assembler.jneRel32(0);
+                            try self.assembler.movRegImm64(.r11, std.math.minInt(i64));
+                            try self.assembler.cmpRegReg(.rax, .r11);
+                            const jne_chk_ok2 = self.assembler.getPosition();
+                            try self.assembler.jneRel32(0);
+                            try self.emitRuntimePanic("panic: signed integer overflow in checked div (i64::MIN / -1)");
+                            const chk_div_ok = self.assembler.getPosition();
+                            try self.assembler.patchJneRel32(jne_chk_ok1, @as(i32, @intCast(chk_div_ok)) - @as(i32, @intCast(jne_chk_ok1 + 6)));
+                            try self.assembler.patchJneRel32(jne_chk_ok2, @as(i32, @intCast(chk_div_ok)) - @as(i32, @intCast(jne_chk_ok2 + 6)));
                             // Perform division (rax already holds dividend; cqo sign-extends).
                             try self.assembler.cqo();
                             try self.assembler.idivReg(.rcx);
@@ -8390,9 +8570,8 @@ pub const NativeCodegen = struct {
                         );
                     },
                     .SaturatingDiv => {
-                        // Saturating semantics clamp on overflow, but
-                        // division by zero is undefined — panic instead
-                        // of silently returning 0.
+                        // Saturating semantics clamp on overflow (i64::MIN / -1 -> i64::MAX),
+                        // while division by zero panics.
                         try self.assembler.testRegReg(.rcx, .rcx);
                         const jnz_patch = self.assembler.getPosition();
                         try self.assembler.jnzRel32(0);
@@ -8402,8 +8581,23 @@ pub const NativeCodegen = struct {
                             jnz_patch,
                             @as(i32, @intCast(div_pos)) - @as(i32, @intCast(jnz_patch + 6)),
                         );
+                        try self.assembler.cmpRegImm(.rcx, -1);
+                        const jne_sat_ok1 = self.assembler.getPosition();
+                        try self.assembler.jneRel32(0);
+                        try self.assembler.movRegImm64(.r11, std.math.minInt(i64));
+                        try self.assembler.cmpRegReg(.rax, .r11);
+                        const jne_sat_ok2 = self.assembler.getPosition();
+                        try self.assembler.jneRel32(0);
+                        try self.assembler.movRegImm64(.rax, std.math.maxInt(i64));
+                        const jmp_sat_done = self.assembler.getPosition();
+                        try self.assembler.jmpRel32(0);
+                        const sat_div_pos = self.assembler.getPosition();
+                        try self.assembler.patchJneRel32(jne_sat_ok1, @as(i32, @intCast(sat_div_pos)) - @as(i32, @intCast(jne_sat_ok1 + 6)));
+                        try self.assembler.patchJneRel32(jne_sat_ok2, @as(i32, @intCast(sat_div_pos)) - @as(i32, @intCast(jne_sat_ok2 + 6)));
                         try self.assembler.cqo();
                         try self.assembler.idivReg(.rcx);
+                        const sat_done_pos = self.assembler.getPosition();
+                        try self.assembler.patchJmpRel32(jmp_sat_done, @as(i32, @intCast(sat_done_pos)) - @as(i32, @intCast(jmp_sat_done + 5)));
                     },
                     // Clamping/saturating arithmetic (`+|`, `-|`, `*|`).
                     // On overflow, pin the result at i64::MAX or i64::MIN based

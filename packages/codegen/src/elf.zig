@@ -311,6 +311,17 @@ pub const ElfWriter = struct {
             next_sym_idx += 1;
         }
 
+        // Define `__home_data_base` pointing to section 2 (`.data`) when `.data` is non-empty
+        // so object-mode RIP-relative data fixups can reference it cleanly via `R_X86_64_PC32`.
+        if (self.data.len > 0 and !sym_indices.contains("__home_data_base")) {
+            const name_off: u32 = @intCast(strtab.items.len);
+            try strtab.appendSlice(self.allocator, "__home_data_base");
+            try strtab.append(self.allocator, 0);
+            try appendElf64Sym(&symtab, self.allocator, name_off, (1 << 4) | 1, 2, 0, self.data.len);
+            try sym_indices.put("__home_data_base", next_sym_idx);
+            next_sym_idx += 1;
+        }
+
         // Deduplicate external undefined symbols referenced by `relocs` (STB_GLOBAL, SHN_UNDEF=0).
         for (relocs) |r| {
             if (!sym_indices.contains(r.symbol)) {
