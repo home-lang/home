@@ -3983,6 +3983,96 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (builtins['fs/promises'] && fs.promises) builtins['fs/promises'].lchmod = fs.promises.lchmod;
     }
 
+    if (typeof fs.Utf8Stream !== 'function') {
+      class Utf8Stream extends EventEmitter {
+        constructor(opts = {}) {
+          super();
+          const o = typeof opts === 'string' || typeof opts === 'number' ? { dest: opts } : (opts || {});
+          this.file = typeof o.dest === 'string' ? o.dest : undefined;
+          this.fd = typeof o.fd === 'number' ? o.fd : (typeof o.dest === 'number' ? o.dest : -1);
+          this.minLength = typeof o.minLength === 'number' ? o.minLength : 0;
+          this.maxLength = typeof o.maxLength === 'number' ? o.maxLength : 0;
+          this.sync = Boolean(o.sync);
+          this.fsync = Boolean(o.fsync);
+          this.append = o.append !== false;
+          this.mkdir = Boolean(o.mkdir);
+          this.mode = typeof o.mode === 'number' ? o.mode : 0o666;
+          this.periodicFlush = typeof o.periodicFlush === 'number' ? o.periodicFlush : 0;
+          this.contentMode = o.contentMode || 'utf8';
+          this.writing = false;
+          this._buf = '';
+          this._destroyed = false;
+          this._ended = false;
+          this._timer = null;
+          if (this.fd === -1 && this.file) {
+            if (this.mkdir && builtins.path) {
+              fs.mkdirSync(builtins.path.dirname(this.file), { recursive: true });
+            }
+            this.fd = fs.openSync(this.file, this.append ? 'a' : 'w', this.mode);
+          }
+          if (this.periodicFlush > 0) {
+            this._timer = setInterval(() => this.flush(), this.periodicFlush);
+            if (this._timer && typeof this._timer.unref === 'function') this._timer.unref();
+          }
+          queueMicrotask(() => { if (!this._destroyed) this.emit('ready'); });
+        }
+        write(data) {
+          if (this._destroyed || this._ended) throw new Error('Utf8Stream is closed');
+          const str = typeof data === 'string' ? data : Buffer.from(data).toString('utf8');
+          this._buf += str;
+          if (this._buf.length >= this.minLength) {
+            this.flushSync();
+          }
+          return true;
+        }
+        flushSync() {
+          if (this._destroyed || this._buf.length === 0) return;
+          const chunk = this._buf;
+          this._buf = '';
+          if (this.fd >= 0) {
+            fs.writeSync(this.fd, chunk);
+            if (this.fsync && typeof fs.fsyncSync === 'function') {
+              try { fs.fsyncSync(this.fd); } catch {}
+            }
+          }
+          this.emit('drain');
+        }
+        flush(cb) {
+          try {
+            this.flushSync();
+            if (typeof cb === 'function') queueMicrotask(() => cb(null));
+          } catch (err) {
+            if (typeof cb === 'function') queueMicrotask(() => cb(err));
+            else this.emit('error', err);
+          }
+        }
+        reopen(file) {
+          this.flushSync();
+          if (this.fd > 2) { try { fs.closeSync(this.fd); } catch {} }
+          if (file !== undefined) this.file = String(file);
+          if (this.file) {
+            this.fd = fs.openSync(this.file, this.append ? 'a' : 'w', this.mode);
+          }
+          this.emit('ready');
+        }
+        end() {
+          if (this._ended) return;
+          this._ended = true;
+          this.flushSync();
+          this.destroy();
+        }
+        destroy() {
+          if (this._destroyed) return;
+          this._destroyed = true;
+          if (this._timer) { clearInterval(this._timer); this._timer = null; }
+          if (this.fd > 2) { try { fs.closeSync(this.fd); } catch {} this.fd = -1; }
+          this.emit('close');
+        }
+      }
+      fs.Utf8Stream = Utf8Stream;
+      if (builtins['node:fs'] && builtins['node:fs'] !== fs) builtins['node:fs'].Utf8Stream = Utf8Stream;
+    }
+
     if (typeof fs.globSync !== 'function' && globalThis.Bun && typeof globalThis.Bun.Glob === 'function') {
       fs.globSync = function globSync(pattern, opts = {}) {
         const patterns = Array.isArray(pattern) ? pattern : [pattern];
@@ -16496,6 +16586,39 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         builtins['node:dns/promises'].resolveTlsa = builtins.dns.promises.resolveTlsa;
       }
     }
+
+  // net.BoundSocket & http2.performServerHandshake
+  if (builtins.net && typeof builtins.net.BoundSocket !== 'function' && typeof builtins.net.Socket === 'function') {
+    class BoundSocket extends builtins.net.Socket {
+      constructor(options) {
+        super(options);
+      }
+    }
+    builtins.net.BoundSocket = BoundSocket;
+    if (builtins['node:net'] && builtins['node:net'] !== builtins.net) builtins['node:net'].BoundSocket = BoundSocket;
+  }
+  if (builtins.http2 && typeof builtins.http2.performServerHandshake !== 'function') {
+    builtins.http2.performServerHandshake = function performServerHandshake(socket, options = {}) {
+      if (!socket || typeof socket !== 'object') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "socket" argument must be an instance of net.Socket.', TypeError);
+      }
+      const SessionCtor = builtins.http2.Http2Session;
+      if (typeof SessionCtor === 'function') {
+        return new SessionCtor(0, socket, options);
+      }
+      const ee = new EventEmitter();
+      ee.socket = socket;
+      ee.type = 0;
+      ee.destroyed = false;
+      ee.closed = false;
+      ee.close = (cb) => { ee.closed = true; ee.emit('close'); if (typeof cb === 'function') queueMicrotask(cb); };
+      ee.destroy = () => { ee.destroyed = true; ee.emit('close'); };
+      return ee;
+    };
+    if (builtins['node:http2'] && builtins['node:http2'] !== builtins.http2) {
+      builtins['node:http2'].performServerHandshake = builtins.http2.performServerHandshake;
+    }
+  }
 
   // Done.
 };

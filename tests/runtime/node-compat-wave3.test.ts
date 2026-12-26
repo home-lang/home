@@ -562,6 +562,13 @@ describe('Node.js compatibility wave 3', () => {
       expect(blob instanceof Blob).toBe(true);
       expect(await blob.text()).toBe('sync-blob-data');
       fs.lchmodSync(f, 0o644);
+
+      const u8File = path.join(tmp, 'utf8stream.txt');
+      const u8s = new (fs as any).Utf8Stream({ dest: u8File, sync: true });
+      u8s.write('line1\n');
+      u8s.write('line2\n');
+      u8s.end();
+      expect(fs.readFileSync(u8File, 'utf8')).toBe('line1\nline2\n');
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
