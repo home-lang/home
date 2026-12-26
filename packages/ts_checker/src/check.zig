@@ -425,6 +425,8 @@ pub const ExternalResolver = struct {
         /// Empty when the requested local is not renamed. Borrowed; lives in
         /// the resolver's arena. A non-empty value refines TS2459 to TS2460.
         local_exported_as: []const u8 = "",
+        /// The module's `export =` names this same local.
+        export_assignment_target: bool = false,
         /// For an exported module namespace alias, the actual module owner.
         /// Empty for ordinary declarations and type-only value projections.
         namespace_module_path: []const u8 = "",
@@ -67538,7 +67540,20 @@ pub const Checker = struct {
         } else if (self.externalModuleHasDefaultExport(node, spec)) blk: {
             code = TsCodes.no_exported_member_default_import_suggestion;
             break :blk try std.fmt.allocPrint(alloc, "Module '\"{s}\"' has no exported member '{s}'. Did you mean to use 'import {s} from \"{s}\"' instead?", .{ spec, requested, requested, spec });
-        } else if (info.local_exported_as.len != 0) blk: {
+        } else if (info.export_assignment_target) blk: {
+            if (!self.programModuleKindPredatesEsm()) {
+                code = TsCodes.export_equals_named_import_default_only;
+                break :blk try std.fmt.allocPrint(alloc, "'{s}' can only be imported by using a default import.", .{requested});
+            }
+            if (self.pathIsJsLike(self.importer_path)) {
+                code = TsCodes.export_equals_named_import_require_or_default;
+                break :blk try std.fmt.allocPrint(alloc, "'{s}' can only be imported by using a 'require' call or by using a default import.", .{requested});
+            }
+            code = TsCodes.export_equals_named_import_import_equals_or_default;
+            break :blk try std.fmt.allocPrint(alloc, "'{s}' can only be imported by using 'import {s} = require(\"{s}\")' or a default import.", .{ requested, requested, spec });
+        } else if (info.default_import_info != null and info.default_import_info.?.has_export_assignment)
+            try std.fmt.allocPrint(alloc, "Module '\"{s}\"' has no exported member '{s}'.", .{ spec, requested })
+        else if (info.local_exported_as.len != 0) blk: {
             code = TsCodes.module_declares_locally_exported_as;
             break :blk try std.fmt.allocPrint(alloc, "Module '\"{s}\"' declares '{s}' locally, but it is exported as '{s}'.", .{ spec, requested, info.local_exported_as });
         } else if (info.declares_local) blk: {
@@ -67551,6 +67566,13 @@ pub const Checker = struct {
             .code = code,
             .message = message,
         });
+    }
+
+    fn programModuleKindPredatesEsm(self: *Checker) bool {
+        inline for (.{ "none", "commonjs", "amd", "umd", "system" }) |kind| {
+            if (self.effectiveModuleKindIs(kind)) return true;
+        }
+        return false;
     }
 
     fn externalModuleHasDefaultExport(self: *Checker, node: NodeId, spec: []const u8) bool {
@@ -67585,7 +67607,11 @@ pub const Checker = struct {
                     try self.reportTypeReExport(spec_node, sp.imported, info.type_only_value),
                 .missing => {
                     if (info.module_is_external == false and !info.ambient_module) continue;
-                    if (std.mem.eql(u8, self.string_interner.get(sp.imported), "default")) continue;
+                    if (std.mem.eql(u8, self.string_interner.get(sp.imported), "default")) {
+                        const resolved = (self.external_resolver orelse continue).resolve(spec, self.importer_path) orelse continue;
+                        if (info.ambient_module or (self.pathIsJsLike(resolved.path) and !resolved.is_declaration)) continue;
+                        if (!self.programModuleLacksDefault(node, resolved.path, info)) continue;
+                    }
                     if (!std.mem.startsWith(u8, spec, ".") and self.programAmbientModuleInterfaceExportsName(spec, sp.imported)) continue;
                     try self.reportMissingModuleExport(node, spec, spec_node, sp, info);
                 },
@@ -68492,6 +68518,45 @@ pub const Checker = struct {
         });
     }
 
+    /// A module without its own `default`, imported where no synthetic default
+    /// takes its place (tsgo `canHaveSyntheticDefault`).
+    fn programModuleLacksDefault(
+        self: *Checker,
+        node: NodeId,
+        resolved_path: []const u8,
+        info: ExternalResolver.ModuleExport,
+    ) bool {
+        if (info.default_import_info) |owner| {
+            const usage_is_esm = !self.effectiveModuleKindIs("commonjs") and
+                !self.effectiveModuleKindIs("amd") and !self.effectiveModuleKindIs("umd") and
+                !(self.sourceModuleIsNodeFormatFamily() and self.sectionFileIsCommonJsFormatForNodeMode(node));
+            // Node ESM-to-CJS imports expose the CommonJS module object;
+            // ESM-to-ESM imports never synthesize a default.
+            if (usage_is_esm and owner.node_format == .commonjs and self.sourceModuleIsNodeFormatFamily()) return false;
+            const forced_esm_format = sectionFilenameIsEsmFormat(resolved_path) or
+                ((self.sourceModuleIsNodeFormatFamily() or owner.package_format_applies) and owner.node_format == .esm);
+            if (!(usage_is_esm and forced_esm_format)) {
+                const allow_synthetic = if (self.sourceDirectiveValueMentions("allowSyntheticDefaultImports", "false"))
+                    false
+                else if (self.sourceDirectiveValueMentions("allowSyntheticDefaultImports", "true"))
+                    true
+                else
+                    self.strict_flags.allow_synthetic_default_imports;
+                if (allow_synthetic) {
+                    if (owner.is_declaration or (owner.is_javascript and !owner.has_esm_syntax)) {
+                        const marker = owner.has_es_module_marker orelse return false;
+                        if (!marker) return false;
+                    } else if (!owner.is_javascript and owner.has_export_assignment) return false;
+                }
+            }
+        } else if (!sectionFilenameIsEsmFormat(resolved_path)) {
+            // Older adapters without owner facts cannot establish a missing
+            // synthetic default for an ambiguous-format source.
+            return false;
+        }
+        return true;
+    }
+
     fn checkProgramEsmDefaultImportHasDefaultExport(
         self: *Checker,
         node: NodeId,
@@ -68518,34 +68583,7 @@ pub const Checker = struct {
             }
             return;
         }
-        if (info.default_import_info) |owner| {
-            const usage_is_esm = !self.effectiveModuleKindIs("commonjs") and
-                !self.effectiveModuleKindIs("amd") and !self.effectiveModuleKindIs("umd") and
-                !(self.sourceModuleIsNodeFormatFamily() and self.sectionFileIsCommonJsFormatForNodeMode(node));
-            // Node ESM-to-CJS imports expose the CommonJS module object;
-            // ESM-to-ESM imports never synthesize a default.
-            if (usage_is_esm and owner.node_format == .commonjs and self.sourceModuleIsNodeFormatFamily()) return;
-            const forced_esm_format = sectionFilenameIsEsmFormat(resolved.path) or
-                ((self.sourceModuleIsNodeFormatFamily() or owner.package_format_applies) and owner.node_format == .esm);
-            if (!(usage_is_esm and forced_esm_format)) {
-                const allow_synthetic = if (self.sourceDirectiveValueMentions("allowSyntheticDefaultImports", "false"))
-                    false
-                else if (self.sourceDirectiveValueMentions("allowSyntheticDefaultImports", "true"))
-                    true
-                else
-                    self.strict_flags.allow_synthetic_default_imports;
-                if (allow_synthetic) {
-                    if (owner.is_declaration or (owner.is_javascript and !owner.has_esm_syntax)) {
-                        const marker = owner.has_es_module_marker orelse return;
-                        if (!marker) return;
-                    } else if (!owner.is_javascript and owner.has_export_assignment) return;
-                }
-            }
-        } else if (!sectionFilenameIsEsmFormat(resolved.path)) {
-            // Older adapters without owner facts cannot establish a missing
-            // synthetic default for an ambiguous-format source.
-            return;
-        }
+        if (!self.programModuleLacksDefault(node, resolved.path, info)) return;
         const display = stripProgramModuleExtension(resolved.path);
         const module_name = try std.fmt.allocPrint(self.diag_arena.allocator(), "\"{s}\"", .{display});
         var code = TsCodes.no_default_export;
@@ -290690,6 +290728,8 @@ const StubExternalResolver = struct {
             .exported_type = self.canned_exported_default_type and std.mem.eql(u8, name, "default"),
             .exported_value = std.mem.eql(u8, name, self.canned_exported_name),
             .declares_local = std.mem.eql(u8, name, self.canned_local_name),
+            .export_assignment_target = std.mem.eql(u8, name, self.canned_local_name) and
+                (self.canned_default_import_info orelse ExternalResolver.DefaultImportInfo{}).has_export_assignment,
             .local_exported_as = if (std.mem.eql(u8, name, self.canned_local_name))
                 self.canned_local_exported_as
             else
@@ -322930,6 +322970,31 @@ test "checker: the package type decides CommonJS syntax errors under Node module
             try s.checker.checkSourceFile(s.root);
             try T.expectEqual(if (package_esm) case.in_esm else case.in_commonjs, checkerCountCode(s, case.code));
         }
+    }
+}
+
+test "checker: re-exporting a missing default and naming an export= target" {
+    const Case = struct { source: []const u8, module: []const u8 = "esnext", owner: ExternalResolver.DefaultImportInfo, code: u32 };
+    for ([_]Case{
+        .{ .source = "export { default } from './target';", .owner = .{ .has_esm_syntax = true }, .code = TsCodes.no_exported_member },
+        .{ .source = "import { Foo } from './target';", .owner = .{ .has_export_assignment = true }, .code = TsCodes.export_equals_named_import_default_only },
+        .{ .source = "import { Foo } from './target';", .module = "commonjs", .owner = .{ .has_export_assignment = true }, .code = TsCodes.export_equals_named_import_import_equals_or_default },
+    }) |case| {
+        const s = try newSetup(case.source);
+        defer destroySetup(s);
+        var stub = StubExternalResolver{
+            .canned_path = "/target.ts",
+            .canned_is_declaration = true,
+            .canned_module_name = "\"target\"",
+            .canned_local_name = "Foo",
+            .canned_default_import_info = case.owner,
+        };
+        s.checker.setExternalResolver(.{ .ptr = &stub, .vtable = &StubExternalResolver.vtable });
+        s.checker.setImporterPath("/main.ts");
+        s.checker.setModuleKind(case.module);
+        s.checker.setStrictFlags(.{ .allow_synthetic_default_imports = true });
+        try s.checker.checkSourceFile(s.root);
+        try T.expectEqual(@as(usize, 1), checkerCountCode(s, case.code));
     }
 }
 

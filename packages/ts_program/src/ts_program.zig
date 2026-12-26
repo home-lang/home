@@ -12646,6 +12646,8 @@ pub const ModuleLocalImportFacts = struct {
     /// Borrowed from the prepared owner's interner. Empty when the local is
     /// not re-exported under a different public name.
     exported_as: []const u8 = "",
+    /// `export = name` names this same local.
+    is_export_assignment: bool = false,
 };
 
 /// Query the local provenance behind a missing named export without reopening
@@ -12663,6 +12665,10 @@ pub fn moduleLocalImportFactsFromCompilation(
         if (compilation.hir.kindOf(stmt) != .export_decl) continue;
         const ex = hir_mod_ns.exportOf(&compilation.hir, stmt);
         if (compilation.interner.get(ex.module).len != 0) continue;
+        if (ex.is_export_equals and ex.decl != hir_mod_ns.none_node_id and
+            compilation.hir.kindOf(ex.decl) == .identifier and
+            hir_mod_ns.identifierOf(&compilation.hir, ex.decl).name == name_id)
+            return .{ .declares_local = true, .is_export_assignment = true };
         for (hir_mod_ns.exportNamed(&compilation.hir, stmt)) |spec_node| {
             if (compilation.hir.kindOf(spec_node) != .import_specifier) continue;
             const export_spec = hir_mod_ns.importSpecifierOf(&compilation.hir, spec_node);

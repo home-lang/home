@@ -6928,6 +6928,7 @@ const CheckerResolverAdapter = struct {
                 .direct_export = facts.direct_export,
                 .namespace_meaning = facts.namespace_meaning,
                 .declares_local = local_facts.declares_local,
+                .export_assignment_target = local_facts.is_export_assignment,
                 .local_exported_as = if (local_facts.exported_as.len != 0)
                     arena.dupe(u8, local_facts.exported_as) catch return null
                 else
@@ -7015,6 +7016,7 @@ const CheckerResolverAdapter = struct {
                 .direct_export = facts.direct_export,
                 .namespace_meaning = facts.namespace_meaning,
                 .declares_local = local_facts.declares_local,
+                .export_assignment_target = local_facts.is_export_assignment,
                 .local_exported_as = if (local_facts.exported_as.len != 0)
                     arena.dupe(u8, local_facts.exported_as) catch return null
                 else
