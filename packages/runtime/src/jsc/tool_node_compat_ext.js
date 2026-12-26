@@ -5743,44 +5743,136 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
   // ---- 17. node:readline, node:readline/promises, node:zlib/iter, url.resolveObject ----
   if (!builtins.readline || typeof builtins.readline.createInterface !== 'function') {
-    function clearLine(stream, dir, cb) {
-      if (stream && typeof stream.write === 'function') {
-        const code = dir < 0 ? '\x1b[1K' : dir > 0 ? '\x1b[0K' : '\x1b[2K';
-        stream.write(code);
+    function CSI(strings, ...args) {
+      let ret = '\x1b[';
+      for (let n = 0; n < strings.length; n++) {
+        ret += strings[n];
+        if (n < args.length) ret += args[n];
       }
-      if (typeof cb === 'function') queueMicrotask(cb);
+      return ret;
+    }
+    CSI.kEscape = '\x1b';
+    CSI.kClearToLineBeginning = CSI`1K`;
+    CSI.kClearToLineEnd = CSI`0K`;
+    CSI.kClearLine = CSI`2K`;
+    CSI.kClearScreenDown = CSI`0J`;
+
+    function isFullWidthCodePoint(code) {
+      if (code < 0x1100) return false;
+      return (
+        code <= 0x115f ||
+        code === 0x2329 || code === 0x232a ||
+        (code >= 0x2e80 && code <= 0xa4cf && code !== 0x303f) ||
+        (code >= 0xac00 && code <= 0xd7a3) ||
+        (code >= 0xf900 && code <= 0xfaff) ||
+        (code >= 0xfe10 && code <= 0xfe19) ||
+        (code >= 0xfe30 && code <= 0xfe6f) ||
+        (code >= 0xff00 && code <= 0xff60) ||
+        (code >= 0xffe0 && code <= 0xffe6) ||
+        (code >= 0x1f300 && code <= 0x1f64f) ||
+        (code >= 0x1f900 && code <= 0x1f9ff) ||
+        (code >= 0x20000 && code <= 0x3fffd)
+      );
+    }
+    function isZeroWidthCodePoint(code) {
+      return (
+        (code >= 0x0300 && code <= 0x036f) ||
+        (code >= 0x1ab0 && code <= 0x1aff) ||
+        (code >= 0x1dc0 && code <= 0x1dff) ||
+        (code >= 0x200b && code <= 0x200f) ||
+        (code >= 0x202a && code <= 0x202e) ||
+        (code >= 0x2060 && code <= 0x206f) ||
+        (code >= 0x20d0 && code <= 0x20ff) ||
+        (code >= 0xfe00 && code <= 0xfe0f) ||
+        (code >= 0xfe20 && code <= 0xfe2f) ||
+        code === 0xfeff
+      );
+    }
+    function getStringWidth(str) {
+      if (typeof str !== 'string' || str.length === 0) return 0;
+      const stripped = str.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '');
+      let width = 0;
+      for (const ch of stripped) {
+        const cp = ch.codePointAt(0);
+        if (cp <= 0x1f || (cp >= 0x7f && cp <= 0x9f)) continue;
+        if (isZeroWidthCodePoint(cp)) continue;
+        width += isFullWidthCodePoint(cp) ? 2 : 1;
+      }
+      return width;
+    }
+
+    function validateRlCallback(cb) {
+      if (cb !== undefined && typeof cb !== 'function') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+      }
+    }
+    function clearLine(stream, dir, cb) {
+      validateRlCallback(cb);
+      if (stream === null || stream === undefined) {
+        if (typeof cb === 'function') process.nextTick(cb, null);
+        return true;
+      }
+      const code = dir < 0 ? CSI.kClearToLineBeginning : dir > 0 ? CSI.kClearToLineEnd : CSI.kClearLine;
+      if (typeof stream.write === 'function') {
+        return typeof cb === 'function' ? stream.write(code, cb) : stream.write(code);
+      }
+      if (typeof cb === 'function') process.nextTick(cb, null);
       return true;
     }
     function clearScreenDown(stream, cb) {
-      if (stream && typeof stream.write === 'function') stream.write('\x1b[0J');
-      if (typeof cb === 'function') queueMicrotask(cb);
+      validateRlCallback(cb);
+      if (stream === null || stream === undefined) {
+        if (typeof cb === 'function') process.nextTick(cb, null);
+        return true;
+      }
+      if (typeof stream.write === 'function') {
+        return typeof cb === 'function' ? stream.write(CSI.kClearScreenDown, cb) : stream.write(CSI.kClearScreenDown);
+      }
+      if (typeof cb === 'function') process.nextTick(cb, null);
       return true;
     }
     function cursorTo(stream, x, y, cb) {
       if (typeof y === 'function') { cb = y; y = undefined; }
-      if (typeof x !== 'number' && x !== undefined) throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "x" argument must be of type number.', TypeError);
-      if (stream && typeof stream.write === 'function') {
-        if (typeof y === 'number') stream.write(`\x1b[${y + 1};${(x || 0) + 1}H`);
-        else stream.write(`\x1b[${(x || 0) + 1}G`);
+      validateRlCallback(cb);
+      if (stream === null || stream === undefined) {
+        if (typeof cb === 'function') process.nextTick(cb, null);
+        return true;
       }
-      if (typeof cb === 'function') queueMicrotask(cb);
+      if (typeof x !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "x" argument must be of type number.', TypeError);
+      if (y !== undefined && typeof y !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "y" argument must be of type number.', TypeError);
+      if (Number.isNaN(x)) throw nodeErr('ERR_INVALID_ARG_VALUE', 'The argument \'x\' is invalid. Received NaN', TypeError);
+      if (y !== undefined && Number.isNaN(y)) throw nodeErr('ERR_INVALID_ARG_VALUE', 'The argument \'y\' is invalid. Received NaN', TypeError);
+      const seq = typeof y === 'number' ? CSI`${y + 1};${x + 1}H` : CSI`${x + 1}G`;
+      if (typeof stream.write === 'function') {
+        return typeof cb === 'function' ? stream.write(seq, cb) : stream.write(seq);
+      }
+      if (typeof cb === 'function') process.nextTick(cb, null);
       return true;
     }
     function moveCursor(stream, dx, dy, cb) {
-      if (stream && typeof stream.write === 'function') {
-        let seq = '';
-        if (dx < 0) seq += `\x1b[${-dx}D`;
-        else if (dx > 0) seq += `\x1b[${dx}C`;
-        if (dy < 0) seq += `\x1b[${-dy}A`;
-        else if (dy > 0) seq += `\x1b[${dy}B`;
-        if (seq) stream.write(seq);
+      validateRlCallback(cb);
+      if (stream === null || stream === undefined) {
+        if (typeof cb === 'function') process.nextTick(cb, null);
+        return true;
       }
-      if (typeof cb === 'function') queueMicrotask(cb);
+      let seq = '';
+      if (dx < 0) seq += CSI`${-dx}D`;
+      else if (dx > 0) seq += CSI`${dx}C`;
+      if (dy < 0) seq += CSI`${-dy}A`;
+      else if (dy > 0) seq += CSI`${dy}B`;
+      if (seq && typeof stream.write === 'function') {
+        return typeof cb === 'function' ? stream.write(seq, cb) : stream.write(seq);
+      }
+      if (typeof cb === 'function') process.nextTick(cb, null);
       return true;
     }
     function emitKeypressEvents(stream, iface) {
       if (!stream || stream._keypressDecoderAttached) return;
       stream._keypressDecoderAttached = true;
+      const SD = builtins.string_decoder && builtins.string_decoder.StringDecoder;
+      if (!stream._rlDecoder && typeof SD === 'function') {
+        stream._rlDecoder = new SD('utf8');
+      }
       const emitKeys = (str) => {
         for (let i = 0; i < str.length; i++) {
           const ch = str[i];
@@ -5817,9 +5909,24 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
       };
       stream.on('data', (chunk) => {
-        const s = typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8');
-        emitKeys(s);
+        const s = typeof chunk === 'string'
+          ? chunk
+          : (stream._rlDecoder ? stream._rlDecoder.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)) : Buffer.from(chunk).toString('utf8'));
+        if (s) emitKeys(s);
       });
+    }
+
+    function commonPrefixOf(strings) {
+      if (!strings.length) return '';
+      let prefix = strings[0];
+      for (let i = 1; i < strings.length; i++) {
+        let j = 0;
+        const s = strings[i];
+        while (j < prefix.length && j < s.length && prefix[j] === s[j]) j++;
+        prefix = prefix.slice(0, j);
+        if (!prefix) break;
+      }
+      return prefix;
     }
 
     class Interface extends EventEmitter {
@@ -5833,6 +5940,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         if (opts.tabSize !== undefined && (typeof opts.tabSize !== 'number' || !Number.isInteger(opts.tabSize) || opts.tabSize < 1)) {
           throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "options.tabSize" is out of range.', RangeError);
+        }
+        if (opts.escapeCodeTimeout !== undefined) {
+          if (typeof opts.escapeCodeTimeout !== 'number' || Number.isNaN(opts.escapeCodeTimeout) || opts.escapeCodeTimeout < 0) {
+            throw nodeErr('ERR_INVALID_ARG_VALUE', `The property 'options.escapeCodeTimeout' is invalid. Received ${opts.escapeCodeTimeout}`, TypeError);
+          }
+          this.escapeCodeTimeout = opts.escapeCodeTimeout;
+        } else {
+          this.escapeCodeTimeout = 500;
         }
         this.input = opts.input;
         this.output = opts.output || null;
@@ -5849,9 +5964,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this._sawReturnAt = 0;
         this._pendingBuf = '';
         this._questionCallback = null;
-        this._decoder = (builtins.string_decoder && typeof builtins.string_decoder.StringDecoder === 'function')
-          ? new builtins.string_decoder.StringDecoder('utf8')
-          : null;
+        this._lastTabKey = false;
+        const SD = builtins.string_decoder && builtins.string_decoder.StringDecoder;
+        if (this.input && typeof this.input === 'object') {
+          if (!this.input._rlDecoder && typeof SD === 'function') {
+            this.input._rlDecoder = new SD('utf8');
+          }
+          this._decoder = this.input._rlDecoder || null;
+        } else {
+          this._decoder = typeof SD === 'function' ? new SD('utf8') : null;
+        }
         this._iterQueue = null;
 
         if (opts.signal && typeof opts.signal === 'object') {
@@ -5865,13 +5987,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           const str = typeof chunk === 'string'
             ? chunk
             : (this._decoder ? this._decoder.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)) : Buffer.from(chunk).toString('utf8'));
-          this._onString(str);
+          if (str) this._onString(str, true);
         };
         const onEnd = () => {
           if (this.closed) return;
           if (this._decoder) {
             const tail = this._decoder.end();
-            if (tail) this._onString(tail);
+            if (tail) this._onString(tail, true);
           }
           if (this._pendingBuf.length > 0) {
             const line = this._pendingBuf;
@@ -5899,7 +6021,103 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (typeof this.input.resume === 'function') this.input.resume();
         }
       }
-      _onString(str) {
+      _tabComplete(lastKeypressWasTab) {
+        if (!this.completer) return;
+        const self = this;
+        const finish = (err, result) => {
+          if (err) {
+            if (self.output && typeof self.output.write === 'function') {
+              self.output.write(`Tab completion error: ${err && err.stack ? err.stack : String(err)}\r\n`);
+            }
+            return;
+          }
+          if (!Array.isArray(result)) return;
+          const completions = Array.isArray(result[0]) ? result[0] : [];
+          const completeOn = typeof result[1] === 'string' ? result[1] : '';
+          if (completions.length === 0) return;
+          if (completions.length === 1) {
+            const add = completions[0].slice(completeOn.length);
+            if (add) {
+              self._pendingBuf += add;
+              self.line = self._pendingBuf;
+              self.cursor = self.line.length;
+              if (self.output && typeof self.output.write === 'function') self.output.write(add);
+            }
+            return;
+          }
+          const nonEmpty = completions.filter((c) => typeof c === 'string' && c.length > 0);
+          const prefix = commonPrefixOf(nonEmpty);
+          if (prefix.length > completeOn.length) {
+            const add = prefix.slice(completeOn.length);
+            self._pendingBuf += add;
+            self.line = self._pendingBuf;
+            self.cursor = self.line.length;
+            if (self.output && typeof self.output.write === 'function') self.output.write(add);
+            return;
+          }
+          if (!lastKeypressWasTab) return;
+          if (self.output && typeof self.output.write === 'function') {
+            const cols = self.output.columns;
+            let table = '';
+            if (typeof cols === 'number' && cols > 0) {
+              // Group into columns separated by empty-string group markers
+              const groups = [];
+              let cur = [];
+              for (const item of completions) {
+                if (item === '') {
+                  if (cur.length) groups.push(cur);
+                  groups.push(['']);
+                  cur = [];
+                } else {
+                  cur.push(item);
+                }
+              }
+              if (cur.length) groups.push(cur);
+              const maxWidth = nonEmpty.reduce((m, s) => Math.max(m, getStringWidth(s)), 0) + 2;
+              const perRow = Math.max(1, Math.floor(cols / maxWidth));
+              const lines = [];
+              for (const g of groups) {
+                if (g.length === 1 && g[0] === '') {
+                  lines.push('');
+                  continue;
+                }
+                for (let i = 0; i < g.length; i += perRow) {
+                  const row = g.slice(i, i + perRow);
+                  let lineStr = '';
+                  for (let j = 0; j < row.length; j++) {
+                    lineStr += row[j];
+                    if (j + 1 < row.length) {
+                      const pad = Math.max(2, maxWidth - getStringWidth(row[j]));
+                      lineStr += ' '.repeat(pad);
+                    }
+                  }
+                  lines.push(lineStr);
+                }
+              }
+              table = lines.join('\r\n');
+            } else {
+              table = completions.join('\r\n');
+            }
+            const colPos = getStringWidth(self._prompt + self.line.slice(0, self.cursor)) + 1;
+            self.output.write(`\r\n${table}\r\n\r\n\x1b[1G\x1b[0J${self._prompt}${self.line}\x1b[${colPos}G`);
+          }
+        };
+        try {
+          if (this.completer.length >= 2) {
+            this.completer(this.line, finish);
+          } else {
+            const ret = this.completer(this.line);
+            if (ret && typeof ret.then === 'function') {
+              ret.then((res) => finish(null, res), (err) => finish(err));
+            } else {
+              finish(null, ret);
+            }
+          }
+        } catch (err) {
+          finish(err);
+        }
+      }
+      _onString(str, fromInput) {
         let s = str;
         if (this._sawReturnAt && s.startsWith('\n')) {
           const elapsed = Date.now() - this._sawReturnAt;
@@ -5909,6 +6127,28 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           }
         } else if (s.length > 0) {
           this._sawReturnAt = 0;
+        }
+        if (this.terminal && this.completer && s.includes('\t')) {
+          for (let k = 0; k < s.length; k++) {
+            const ch = s[k];
+            if (ch === '\t') {
+              const wasTab = this._lastTabKey;
+              this._lastTabKey = true;
+              this._tabComplete(wasTab);
+            } else {
+              this._lastTabKey = false;
+              if (fromInput && this.output && typeof this.output.write === 'function' && ch !== '\r' && ch !== '\n') {
+                this.output.write(ch);
+              }
+              this._onString(ch, false);
+            }
+          }
+          return;
+        }
+        if (s.length > 0) this._lastTabKey = false;
+        if (fromInput && this.terminal && this.output && typeof this.output.write === 'function') {
+          const printable = s.replace(/\r?\n/g, '\r\n');
+          if (printable) this.output.write(printable);
         }
         let buf = this._pendingBuf + s;
         this._pendingBuf = '';
@@ -5960,6 +6200,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           this.emit('line', line);
         }
       }
+      getCursorPos() {
+        const columns = (this.output && typeof this.output.columns === 'number' && this.output.columns > 0)
+          ? this.output.columns
+          : Infinity;
+        const strBeforeCursor = this._prompt + this.line.slice(0, this.cursor);
+        const totalWidth = getStringWidth(strBeforeCursor);
+        if (!Number.isFinite(columns)) return { rows: 0, cols: totalWidth };
+        return { rows: Math.floor(totalWidth / columns), cols: totalWidth % columns };
+      }
       setPrompt(prompt) { this._prompt = String(prompt); }
       getPrompt() { return this._prompt; }
       prompt(_preserveCursor) {
@@ -5975,22 +6224,43 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       write(data, key) {
         if (this.paused) this.resume();
-        if (key && key.ctrl && key.name === 'c') {
-          if (this.listenerCount('SIGINT') > 0) this.emit('SIGINT');
-          else this.close();
-          return;
-        }
-        if (key && key.name === 'return') {
-          if (this.terminal && this.output && typeof this.output.write === 'function') this.output.write('\r\n');
-          this._onString('\n');
-          return;
+        if (key && typeof key === 'object') {
+          if (key.ctrl && key.name === 'c') {
+            if (this.listenerCount('SIGINT') > 0) this.emit('SIGINT');
+            else this.close();
+            return;
+          }
+          if (key.ctrl && key.name === 'u') {
+            this.line = this.line.slice(this.cursor);
+            this._pendingBuf = this.line;
+            this.cursor = 0;
+            return;
+          }
+          if (key.ctrl && key.name === 'k') {
+            this.line = this.line.slice(0, this.cursor);
+            this._pendingBuf = this.line;
+            return;
+          }
+          if (key.ctrl && key.name === 'a') {
+            this.cursor = 0;
+            return;
+          }
+          if (key.ctrl && key.name === 'e') {
+            this.cursor = this.line.length;
+            return;
+          }
+          if (key.name === 'return' || key.name === 'enter') {
+            if (this.terminal && this.output && typeof this.output.write === 'function') this.output.write('\r\n');
+            this._onString('\n', false);
+            return;
+          }
         }
         if (data !== null && data !== undefined) {
           const s = String(data);
           if (this.terminal && this.output && typeof this.output.write === 'function') {
             this.output.write(s.replace(/\r?\n/g, '\r\n'));
           }
-          this._onString(s);
+          this._onString(s, false);
         }
       }
       pause() {
@@ -6117,13 +6387,59 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
     }
     class PromisesReadline {
-      constructor(stream) { this._stream = stream; this._ops = []; }
-      clearLine(dir) { this._ops.push(() => clearLine(this._stream, dir)); return this; }
-      clearScreenDown() { this._ops.push(() => clearScreenDown(this._stream)); return this; }
-      cursorTo(x, y) { this._ops.push(() => cursorTo(this._stream, x, y)); return this; }
-      moveCursor(dx, dy) { this._ops.push(() => moveCursor(this._stream, dx, dy)); return this; }
+      constructor(stream, options) {
+        if (!stream || typeof stream !== 'object' || typeof stream.write !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "stream" argument must be an instance of Writable.', TypeError);
+        }
+        this._stream = stream;
+        this._autoCommit = Boolean(options && options.autoCommit);
+        this._ops = [];
+      }
+      clearLine(dir) {
+        const code = dir < 0 ? CSI.kClearToLineBeginning : dir > 0 ? CSI.kClearToLineEnd : CSI.kClearLine;
+        this._ops.push(code);
+        if (this._autoCommit) this.commit();
+        return this;
+      }
+      clearScreenDown() {
+        this._ops.push(CSI.kClearScreenDown);
+        if (this._autoCommit) this.commit();
+        return this;
+      }
+      cursorTo(x, y) {
+        if (typeof x !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "x" argument must be of type number.', TypeError);
+        if (y !== undefined && typeof y !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "y" argument must be of type number.', TypeError);
+        if (Number.isNaN(x)) throw nodeErr('ERR_INVALID_ARG_VALUE', 'The argument \'x\' is invalid. Received NaN', TypeError);
+        if (y !== undefined && Number.isNaN(y)) throw nodeErr('ERR_INVALID_ARG_VALUE', 'The argument \'y\' is invalid. Received NaN', TypeError);
+        this._ops.push(typeof y === 'number' ? CSI`${y + 1};${x + 1}H` : CSI`${x + 1}G`);
+        if (this._autoCommit) this.commit();
+        return this;
+      }
+      moveCursor(dx, dy) {
+        let seq = '';
+        if (dx < 0) seq += CSI`${-dx}D`;
+        else if (dx > 0) seq += CSI`${dx}C`;
+        if (dy < 0) seq += CSI`${-dy}A`;
+        else if (dy > 0) seq += CSI`${dy}B`;
+        if (seq) this._ops.push(seq);
+        if (this._autoCommit) this.commit();
+        return this;
+      }
       rollback() { this._ops = []; return this; }
-      async commit() { const ops = this._ops.splice(0); for (const op of ops) op(); }
+      commit() {
+        const seq = this._ops.splice(0).join('');
+        if (!seq) return Promise.resolve();
+        return new Promise((resolve, reject) => {
+          try {
+            this._stream.write(seq, (err) => {
+              if (err) reject(err);
+              else resolve();
+            });
+          } catch (err) {
+            reject(err);
+          }
+        });
+      }
     }
 
     const readlinePromises = {
@@ -6138,10 +6454,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     rlTarget.Interface = Interface;
     rlTarget.createInterface = createInterface;
     rlTarget.emitKeypressEvents = emitKeypressEvents;
-    if (typeof rlTarget.clearLine !== 'function') rlTarget.clearLine = clearLine;
-    if (typeof rlTarget.clearScreenDown !== 'function') rlTarget.clearScreenDown = clearScreenDown;
-    if (typeof rlTarget.cursorTo !== 'function') rlTarget.cursorTo = cursorTo;
-    if (typeof rlTarget.moveCursor !== 'function') rlTarget.moveCursor = moveCursor;
+    rlTarget.clearLine = clearLine;
+    rlTarget.clearScreenDown = clearScreenDown;
+    rlTarget.cursorTo = cursorTo;
+    rlTarget.moveCursor = moveCursor;
+    rlTarget[Symbol.for('__BUN_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED__')] = {
+      CSI,
+      utils: { getStringWidth },
+    };
     rlTarget.promises = readlinePromises;
     builtins.readline = rlTarget;
     builtins['node:readline'] = rlTarget;
