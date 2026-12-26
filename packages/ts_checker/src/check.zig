@@ -39318,6 +39318,11 @@ pub const Checker = struct {
             .switch_case => {
                 for (hir_mod.switchCaseStmts(self.hir, node)) |s| try self.collectYieldTypes(s, yield_types, next_types, is_async_generator);
             },
+            // `const x = yield 1`, `return yield 1`, `x = yield 1` and `f(yield 1)`.
+            .var_decl, .let_decl, .const_decl => try self.collectYieldTypes(hir_mod.varDeclOf(self.hir, node).init, yield_types, next_types, is_async_generator),
+            .return_stmt => try self.collectYieldTypes(hir_mod.returnOf(self.hir, node).value, yield_types, next_types, is_async_generator),
+            .assignment => try self.collectYieldTypes(hir_mod.assignmentOf(self.hir, node).value, yield_types, next_types, is_async_generator),
+            .call_expr, .new_expr => for (hir_mod.callArgs(self.hir, node)) |arg| try self.collectYieldTypes(arg, yield_types, next_types, is_async_generator),
             else => {},
         }
     }
@@ -262583,6 +262588,16 @@ test "checker: inferred generator preserves empty yield and next slots" {
     try T.expectEqual(types.Primitive.never, info.yield_type);
     try T.expectEqual(types.Primitive.number_t, info.return_type);
     try T.expectEqual(types.Primitive.unknown, info.next_type);
+}
+
+test "checker: inferred generator collects yields used as values" {
+    const s = try newSetup("function* g() { const x: string = yield 1; return true; }");
+    defer destroySetup(s);
+    try s.checker.checkSourceFile(s.root);
+    const fn_node = hir_mod.blockStmts(&s.hir, s.root)[0];
+    const ret_t = s.ti.signatureReturn(s.hir.typeOf(fn_node)) orelse return error.TestExpectedEqual;
+    const info = s.checker.generator_type_info.get(ret_t) orelse return error.TestExpectedEqual;
+    try T.expectEqual(types.Primitive.number_t, info.yield_type);
 }
 
 test "checker: generic returned generator preserves callback protocol diagnostics" {
