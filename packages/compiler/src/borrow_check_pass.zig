@@ -16,12 +16,18 @@ pub const BorrowCheckPass = struct {
     errors: std.ArrayList(BorrowError),
     /// Struct declarations in the program for structural Send/Sync derivation.
     struct_defs: std.StringHashMap(*const ast.StructDecl),
+    /// Enum declarations in the program for structural Send/Sync derivation.
+    enum_defs: std.StringHashMap(*const ast.EnumDecl),
     /// Declared or inferred type-name strings for variables in scope.
     var_type_names: std.StringHashMap([]const u8),
+    /// Reference-variable -> borrowed base local variable name (for return-escape tracking).
+    ref_origins: std.StringHashMap([]const u8),
     /// Owned synthesized type-name strings (e.g. `&mut i32` inferred from `&mut x`).
     owned_type_names: std.ArrayList([]u8),
     /// Nesting depth inside `thread_scope` / `scoped_spawn` where stack borrows are bounded.
     scoped_thread_depth: usize = 0,
+    /// Real source file path registered with `EnhancedReporter` for diagnostic snippets.
+    source_file: []const u8 = "source.home",
 
     pub const BorrowError = struct {
         kind: ErrorKind,
@@ -75,16 +81,25 @@ pub const BorrowCheckPass = struct {
             .reporter = reporter,
             .errors = .empty,
             .struct_defs = std.StringHashMap(*const ast.StructDecl).init(allocator),
+            .enum_defs = std.StringHashMap(*const ast.EnumDecl).init(allocator),
             .var_type_names = std.StringHashMap([]const u8).init(allocator),
+            .ref_origins = std.StringHashMap([]const u8).init(allocator),
             .owned_type_names = .empty,
             .scoped_thread_depth = 0,
+            .source_file = "source.home",
         };
+    }
+
+    pub fn setSourceFile(self: *BorrowCheckPass, path: []const u8) void {
+        self.source_file = path;
     }
 
     pub fn deinit(self: *BorrowCheckPass) void {
         self.tracker.deinit();
         self.struct_defs.deinit();
+        self.enum_defs.deinit();
         self.var_type_names.deinit();
+        self.ref_origins.deinit();
         for (self.owned_type_names.items) |s| {
             self.allocator.free(s);
         }
@@ -99,10 +114,12 @@ pub const BorrowCheckPass = struct {
 
     /// Run borrow check on entire program
     pub fn check(self: *BorrowCheckPass, program: *ast.Program) !bool {
-        // First pass: index struct definitions for structural Send/Sync derivation.
+        // First pass: index struct and enum definitions for structural Send/Sync derivation.
         for (program.statements) |*stmt| {
             if (stmt.* == .StructDecl) {
                 try self.struct_defs.put(stmt.StructDecl.name, stmt.StructDecl);
+            } else if (stmt.* == .EnumDecl) {
+                try self.enum_defs.put(stmt.EnumDecl.name, stmt.EnumDecl);
             }
         }
 
@@ -125,12 +142,31 @@ pub const BorrowCheckPass = struct {
         return copy;
     }
 
+    fn resolvePlaceBase(expr: *const ast.Expr) ?struct { name: []const u8, loc: ast.SourceLocation } {
+        var cur = expr;
+        while (true) {
+            switch (cur.*) {
+                .Identifier => |id| return .{ .name = id.name, .loc = id.node.loc },
+                .MemberExpr => |m| cur = m.object,
+                .IndexExpr => |idx| cur = idx.array,
+                .UnaryExpr => |u| {
+                    if (u.op == .Deref) {
+                        cur = u.operand;
+                    } else {
+                        return null;
+                    }
+                },
+                else => return null,
+            }
+        }
+    }
+
     fn inferExprTypeName(self: *BorrowCheckPass, expr: *const ast.Expr) !?[]const u8 {
         return switch (expr.*) {
             .Identifier => |id| self.var_type_names.get(id.name),
             .UnaryExpr => |un| blk: {
                 const inner_opt = try self.inferExprTypeName(un.operand);
-                const inner = inner_opt orelse "int";
+                const inner = inner_opt orelse "<unknown>";
                 if (un.op == .BorrowMut) {
                     const combined = try std.fmt.allocPrint(self.allocator, "&mut {s}", .{inner});
                     defer self.allocator.free(combined);
@@ -142,6 +178,21 @@ pub const BorrowCheckPass = struct {
                     break :blk try self.ownTypeName(combined);
                 }
                 break :blk inner_opt;
+            },
+            .StaticCallExpr => |sc| sc.type_name,
+            .StructLiteral => |sl| if (sl.type_name.len > 0) sl.type_name else null,
+            .TupleStructLiteral => |tsl| if (tsl.type_name.len > 0) tsl.type_name else null,
+            .CallExpr => |call| blk: {
+                if (call.callee.* == .MemberExpr and call.callee.MemberExpr.object.* == .Identifier) {
+                    const base = call.callee.MemberExpr.object.Identifier.name;
+                    if (std.mem.eql(u8, call.callee.MemberExpr.member, "new") or
+                        std.mem.eql(u8, call.callee.MemberExpr.member, "init") or
+                        std.mem.eql(u8, call.callee.MemberExpr.member, "from"))
+                    {
+                        break :blk base;
+                    }
+                }
+                break :blk null;
             },
             .IntegerLiteral => "int",
             .FloatLiteral => "f64",
@@ -196,18 +247,34 @@ pub const BorrowCheckPass = struct {
             .StructDecl => |struct_decl| {
                 try self.struct_defs.put(struct_decl.name, struct_decl);
             },
+            .EnumDecl => |enum_decl| {
+                try self.enum_defs.put(enum_decl.name, enum_decl);
+            },
             .FnDecl => |func_decl| {
                 try self.checkFunction(func_decl);
             },
             .LetDecl => |let_decl| {
                 if (let_decl.value) |val| {
                     try self.checkExpression(val);
-                    // Transfer ownership when moving a non-Copy variable via `let y = x`.
-                    if (val.* == .Identifier) {
+                    // Track reference origins for return-escape checking (`let r = &local`, `let r2 = r`).
+                    if (val.* == .UnaryExpr and
+                        (val.UnaryExpr.op == .Borrow or val.UnaryExpr.op == .BorrowMut or val.UnaryExpr.op == .AddressOf))
+                    {
+                        if (resolvePlaceBase(val.UnaryExpr.operand)) |base| {
+                            try self.ref_origins.put(let_decl.name, base.name);
+                        }
+                    } else if (val.* == .Identifier) {
                         const rhs_name = val.Identifier.name;
+                        if (self.ref_origins.get(rhs_name)) |orig| {
+                            try self.ref_origins.put(let_decl.name, orig);
+                        } else {
+                            _ = self.ref_origins.remove(let_decl.name);
+                        }
                         self.tracker.move(rhs_name, val.Identifier.node.loc) catch |err| {
                             try self.handleBorrowError(err, rhs_name, val.Identifier.node.loc);
                         };
+                    } else {
+                        _ = self.ref_origins.remove(let_decl.name);
                     }
                 }
                 const declared_or_inferred: ?[]const u8 = if (let_decl.type_name) |tn|
@@ -219,6 +286,8 @@ pub const BorrowCheckPass = struct {
 
                 if (declared_or_inferred) |tn| {
                     try self.var_type_names.put(let_decl.name, tn);
+                } else {
+                    _ = self.var_type_names.remove(let_decl.name);
                 }
 
                 // Derive the ownership type from declared OR inferred type_name so
@@ -246,31 +315,227 @@ pub const BorrowCheckPass = struct {
             .ReturnStmt => |ret_stmt| {
                 if (ret_stmt.value) |val| {
                     try self.checkExpression(val);
+                    // Reject returning a borrow of a local variable (`return &local`,
+                    // `return &local.field`, or `let r = &local; return r;`).
+                    var escaped_local: ?[]const u8 = null;
+                    if (val.* == .UnaryExpr and
+                        (val.UnaryExpr.op == .Borrow or val.UnaryExpr.op == .BorrowMut or val.UnaryExpr.op == .AddressOf))
+                    {
+                        if (resolvePlaceBase(val.UnaryExpr.operand)) |base| {
+                            escaped_local = base.name;
+                        }
+                    } else if (val.* == .Identifier) {
+                        if (self.ref_origins.get(val.Identifier.name)) |orig| {
+                            escaped_local = orig;
+                        }
+                    }
+                    if (escaped_local) |target_name| {
+                        if (self.tracker.variables.get(target_name)) |info| {
+                            if (info.scope_depth > 0) {
+                                try self.errors.append(self.allocator, .{
+                                    .kind = .UseAfterScopeClosed,
+                                    .location = ret_stmt.node.loc,
+                                    .variable = target_name,
+                                });
+                            }
+                        }
+                    }
                 }
             },
             .IfStmt => |if_stmt| {
                 try self.checkExpression(if_stmt.condition);
+                var pre_snap = try self.tracker.snapshotStates();
+                defer pre_snap.deinit();
+
                 self.tracker.enterScope();
                 var saved_then = try self.saveVarTypeNames();
                 defer self.restoreVarTypeNames(&saved_then);
                 try self.checkBlock(if_stmt.then_block);
                 self.tracker.exitScope();
 
+                var then_snap = try self.tracker.snapshotStates();
+                defer then_snap.deinit();
+
                 if (if_stmt.else_block) |else_block| {
+                    // Restore pre-branch ownership state so mutually exclusive branches
+                    // do not trigger false-positive UseAfterMove across `then` and `else`.
+                    self.tracker.restoreStates(&pre_snap);
                     self.tracker.enterScope();
                     var saved_else = try self.saveVarTypeNames();
                     defer self.restoreVarTypeNames(&saved_else);
                     try self.checkBlock(else_block);
                     self.tracker.exitScope();
+                    // Any value moved in either branch is conservatively moved after merge.
+                    self.tracker.joinMovedFrom(&then_snap);
+                }
+            },
+            .IfLetStmt => |if_let| {
+                try self.checkExpression(if_let.value);
+                var pre_snap = try self.tracker.snapshotStates();
+                defer pre_snap.deinit();
+
+                self.tracker.enterScope();
+                var saved_then = try self.saveVarTypeNames();
+                defer self.restoreVarTypeNames(&saved_then);
+                if (if_let.binding) |bname| {
+                    try self.tracker.define(bname, .Unknown, if_let.node.loc);
+                }
+                try self.checkBlock(if_let.then_block);
+                self.tracker.exitScope();
+
+                var then_snap = try self.tracker.snapshotStates();
+                defer then_snap.deinit();
+
+                if (if_let.else_block) |else_block| {
+                    self.tracker.restoreStates(&pre_snap);
+                    self.tracker.enterScope();
+                    var saved_else = try self.saveVarTypeNames();
+                    defer self.restoreVarTypeNames(&saved_else);
+                    try self.checkBlock(else_block);
+                    self.tracker.exitScope();
+                    self.tracker.joinMovedFrom(&then_snap);
                 }
             },
             .WhileStmt => |while_stmt| {
                 try self.checkExpression(while_stmt.condition);
+                // Two-iteration loop fixpoint: catches use-after-move across loop back-edges.
+                var iter: usize = 0;
+                while (iter < 2) : (iter += 1) {
+                    const prev_err_count = self.errors.items.len;
+                    self.tracker.enterScope();
+                    var saved_while = try self.saveVarTypeNames();
+                    defer self.restoreVarTypeNames(&saved_while);
+                    try self.checkBlock(while_stmt.body);
+                    self.tracker.exitScope();
+                    if (self.errors.items.len > prev_err_count) break;
+                }
+            },
+            .DoWhileStmt => |do_while| {
+                var iter: usize = 0;
+                while (iter < 2) : (iter += 1) {
+                    const prev_err_count = self.errors.items.len;
+                    self.tracker.enterScope();
+                    var saved_dw = try self.saveVarTypeNames();
+                    defer self.restoreVarTypeNames(&saved_dw);
+                    try self.checkBlock(do_while.body);
+                    try self.checkExpression(do_while.condition);
+                    self.tracker.exitScope();
+                    if (self.errors.items.len > prev_err_count) break;
+                }
+            },
+            .ForStmt => |for_stmt| {
+                try self.checkExpression(for_stmt.iterable);
+                var iter: usize = 0;
+                while (iter < 2) : (iter += 1) {
+                    const prev_err_count = self.errors.items.len;
+                    self.tracker.enterScope();
+                    var saved_for = try self.saveVarTypeNames();
+                    defer self.restoreVarTypeNames(&saved_for);
+                    if (for_stmt.index) |idx_name| {
+                        try self.tracker.define(idx_name, .Int, for_stmt.node.loc);
+                    }
+                    try self.tracker.define(for_stmt.iterator, .Unknown, for_stmt.node.loc);
+                    try self.checkBlock(for_stmt.body);
+                    self.tracker.exitScope();
+                    if (self.errors.items.len > prev_err_count) break;
+                }
+            },
+            .ImplDecl => |impl_decl| {
+                for (impl_decl.methods) |method| {
+                    try self.checkFunction(method);
+                }
+            },
+            .ExtendDecl => |ext_decl| {
+                for (ext_decl.methods) |method| {
+                    try self.checkFunction(method);
+                }
+            },
+            .MatchStmt => |match_stmt| {
+                try self.checkExpression(match_stmt.value);
+                var pre_snap = try self.tracker.snapshotStates();
+                defer pre_snap.deinit();
+                var merged = try self.tracker.snapshotStates();
+                defer merged.deinit();
+                for (match_stmt.arms) |arm| {
+                    self.tracker.restoreStates(&pre_snap);
+                    self.tracker.enterScope();
+                    var saved_arm = try self.saveVarTypeNames();
+                    defer self.restoreVarTypeNames(&saved_arm);
+                    if (arm.guard) |g| try self.checkExpression(g);
+                    try self.checkExpression(arm.body);
+                    self.tracker.exitScope();
+                    var arm_snap = try self.tracker.snapshotStates();
+                    defer arm_snap.deinit();
+                    var ait = arm_snap.states.iterator();
+                    while (ait.next()) |e| {
+                        if (e.value_ptr.* == .Moved) {
+                            if (merged.states.getPtr(e.key_ptr.*)) |mp| mp.* = .Moved;
+                        }
+                    }
+                }
+                self.tracker.restoreStates(&merged);
+            },
+            .SwitchStmt => |switch_stmt| {
+                try self.checkExpression(switch_stmt.value);
+                var pre_snap = try self.tracker.snapshotStates();
+                defer pre_snap.deinit();
+                var merged = try self.tracker.snapshotStates();
+                defer merged.deinit();
+                for (switch_stmt.cases) |case_clause| {
+                    self.tracker.restoreStates(&pre_snap);
+                    self.tracker.enterScope();
+                    var saved_case = try self.saveVarTypeNames();
+                    defer self.restoreVarTypeNames(&saved_case);
+                    for (case_clause.patterns) |pat_expr| try self.checkExpression(pat_expr);
+                    for (case_clause.body) |*s| try self.checkStatement(s);
+                    self.tracker.exitScope();
+                    var case_snap = try self.tracker.snapshotStates();
+                    defer case_snap.deinit();
+                    var cit = case_snap.states.iterator();
+                    while (cit.next()) |e| {
+                        if (e.value_ptr.* == .Moved) {
+                            if (merged.states.getPtr(e.key_ptr.*)) |mp| mp.* = .Moved;
+                        }
+                    }
+                }
+                self.tracker.restoreStates(&merged);
+            },
+            .TryStmt => |try_stmt| {
+                var pre_snap = try self.tracker.snapshotStates();
+                defer pre_snap.deinit();
                 self.tracker.enterScope();
-                var saved_while = try self.saveVarTypeNames();
-                defer self.restoreVarTypeNames(&saved_while);
-                try self.checkBlock(while_stmt.body);
+                var saved_try = try self.saveVarTypeNames();
+                defer self.restoreVarTypeNames(&saved_try);
+                try self.checkBlock(try_stmt.try_block);
                 self.tracker.exitScope();
+                var merged = try self.tracker.snapshotStates();
+                defer merged.deinit();
+                for (try_stmt.catch_clauses) |cc| {
+                    self.tracker.restoreStates(&pre_snap);
+                    self.tracker.enterScope();
+                    var saved_c = try self.saveVarTypeNames();
+                    defer self.restoreVarTypeNames(&saved_c);
+                    if (cc.error_name) |ename| {
+                        try self.tracker.define(ename, .Unknown, cc.node.loc);
+                    }
+                    try self.checkBlock(cc.body);
+                    self.tracker.exitScope();
+                    self.tracker.joinMovedFrom(&merged);
+                }
+                if (try_stmt.finally_block) |fin| {
+                    self.tracker.enterScope();
+                    var saved_f = try self.saveVarTypeNames();
+                    defer self.restoreVarTypeNames(&saved_f);
+                    try self.checkBlock(fin);
+                    self.tracker.exitScope();
+                }
+            },
+            .DeferStmt => |defer_stmt| {
+                try self.checkExpression(defer_stmt.body);
+            },
+            .AssertStmt => |assert_stmt| {
+                try self.checkExpression(assert_stmt.condition);
+                if (assert_stmt.message) |m| try self.checkExpression(m);
             },
             .BlockStmt => |block| {
                 self.tracker.enterScope();
@@ -285,6 +550,13 @@ pub const BorrowCheckPass = struct {
 
     /// Check function body
     fn checkFunction(self: *BorrowCheckPass, func: *ast.FnDecl) anyerror!void {
+        // Clear per-function flow facts so stale Moved/Borrowed state never leaks across functions.
+        self.tracker.clearFlowFacts();
+        self.ref_origins.clearRetainingCapacity();
+        defer {
+            self.tracker.clearFlowFacts();
+            self.ref_origins.clearRetainingCapacity();
+        }
         self.tracker.enterScope();
         var saved_types = std.StringHashMap([]const u8).init(self.allocator);
         defer saved_types.deinit();
@@ -328,8 +600,24 @@ pub const BorrowCheckPass = struct {
         return std.mem.eql(u8, name, "scoped_spawn");
     }
 
-    fn isThreadScopeName(name: []const u8) bool {
-        return std.mem.eql(u8, name, "thread_scope") or std.mem.eql(u8, name, "scope");
+    fn isThreadScopeCall(call: *const ast.CallExpr) bool {
+        return switch (call.callee.*) {
+            .Identifier => |id| std.mem.eql(u8, id.name, "thread_scope"),
+            .MemberExpr => |m| blk: {
+                if (!std.mem.eql(u8, m.member, "scope") and !std.mem.eql(u8, m.member, "thread_scope")) {
+                    break :blk false;
+                }
+                // Only recognize stdlib `thread.scope(...)` / `std.thread.scope(...)`,
+                // not arbitrary user `obj.scope(...)` methods.
+                break :blk switch (m.object.*) {
+                    .Identifier => |obj_id| std.mem.eql(u8, obj_id.name, "thread") or std.mem.eql(u8, obj_id.name, "Thread"),
+                    .MemberExpr => |outer| std.mem.eql(u8, outer.member, "thread") and
+                        outer.object.* == .Identifier and std.mem.eql(u8, outer.object.Identifier.name, "std"),
+                    else => false,
+                };
+            },
+            else => false,
+        };
     }
 
     /// Validate a single value or reference crossing into a spawned thread.
@@ -341,7 +629,15 @@ pub const BorrowCheckPass = struct {
         is_scoped: bool,
     ) !void {
         const trimmed = std.mem.trim(u8, type_name, " \t\r\n");
-        if (trimmed.len == 0) return;
+        if (trimmed.len == 0) {
+            try self.errors.append(self.allocator, .{
+                .kind = .NotSendCapture,
+                .location = loc,
+                .variable = var_name,
+                .additional_info = try self.allocator.dupe(u8, "<unknown>"),
+            });
+            return;
+        }
 
         // Rule 1: `&mut T` cannot be shared across threads (mutable aliasing / data race).
         if (std.mem.startsWith(u8, trimmed, "&mut ")) {
@@ -357,7 +653,7 @@ pub const BorrowCheckPass = struct {
         // Rule 2: shared reference `&T` requires `T: Sync` AND a scoped thread boundary.
         if (trimmed[0] == '&') {
             const inner = std.mem.trim(u8, trimmed[1..], " \t\r\n");
-            if (!traits.auto_traits.isSync(inner, &self.struct_defs)) {
+            if (!traits.auto_traits.isSyncWithEnums(inner, &self.struct_defs, &self.enum_defs)) {
                 try self.errors.append(self.allocator, .{
                     .kind = .NotSyncShare,
                     .location = loc,
@@ -378,7 +674,7 @@ pub const BorrowCheckPass = struct {
         }
 
         // Rule 3: owned/captured value must implement `Send`.
-        if (!traits.auto_traits.isSend(trimmed, &self.struct_defs)) {
+        if (!traits.auto_traits.isSendWithEnums(trimmed, &self.struct_defs, &self.enum_defs)) {
             try self.errors.append(self.allocator, .{
                 .kind = .NotSendCapture,
                 .location = loc,
@@ -403,29 +699,35 @@ pub const BorrowCheckPass = struct {
                 if (self.var_type_names.get(id.name)) |tn| {
                     try checked_vars.put(id.name, {});
                     try self.checkThreadTransferType(id.name, tn, id.node.loc, is_scoped);
+                } else if (self.tracker.variables.contains(id.name)) {
+                    // Fail closed when a local variable with unknown type crosses into a spawn.
+                    try checked_vars.put(id.name, {});
+                    try self.checkThreadTransferType(id.name, "<unknown>", id.node.loc, is_scoped);
                 }
             },
             .UnaryExpr => |un| {
-                if (un.op == .BorrowMut and un.operand.* == .Identifier) {
-                    const name = un.operand.Identifier.name;
-                    if (!local_params.contains(name)) {
-                        try checked_vars.put(name, {});
-                        const inner = self.var_type_names.get(name) orelse "int";
-                        const mut_ty = try std.fmt.allocPrint(self.allocator, "&mut {s}", .{inner});
-                        defer self.allocator.free(mut_ty);
-                        try self.checkThreadTransferType(name, mut_ty, un.node.loc, is_scoped);
-                        return;
+                if (un.op == .BorrowMut) {
+                    if (resolvePlaceBase(un.operand)) |base| {
+                        if (!local_params.contains(base.name)) {
+                            try checked_vars.put(base.name, {});
+                            const inner = self.var_type_names.get(base.name) orelse "<unknown>";
+                            const mut_ty = try std.fmt.allocPrint(self.allocator, "&mut {s}", .{inner});
+                            defer self.allocator.free(mut_ty);
+                            try self.checkThreadTransferType(base.name, mut_ty, un.node.loc, is_scoped);
+                            return;
+                        }
                     }
                 }
-                if ((un.op == .AddressOf or un.op == .Borrow) and un.operand.* == .Identifier) {
-                    const name = un.operand.Identifier.name;
-                    if (!local_params.contains(name)) {
-                        try checked_vars.put(name, {});
-                        const inner = self.var_type_names.get(name) orelse "int";
-                        const ref_ty = try std.fmt.allocPrint(self.allocator, "&{s}", .{inner});
-                        defer self.allocator.free(ref_ty);
-                        try self.checkThreadTransferType(name, ref_ty, un.node.loc, is_scoped);
-                        return;
+                if (un.op == .AddressOf or un.op == .Borrow) {
+                    if (resolvePlaceBase(un.operand)) |base| {
+                        if (!local_params.contains(base.name)) {
+                            try checked_vars.put(base.name, {});
+                            const inner = self.var_type_names.get(base.name) orelse "<unknown>";
+                            const ref_ty = try std.fmt.allocPrint(self.allocator, "&{s}", .{inner});
+                            defer self.allocator.free(ref_ty);
+                            try self.checkThreadTransferType(base.name, ref_ty, un.node.loc, is_scoped);
+                            return;
+                        }
                     }
                 }
                 try self.checkSpawnClosureBody(un.operand, local_params, checked_vars, is_scoped);
@@ -622,21 +924,33 @@ pub const BorrowCheckPass = struct {
             },
             .UnaryExpr => |un| {
                 if (un.op == .AddressOf or un.op == .Borrow) {
-                    if (un.operand.* == .Identifier) {
-                        const var_name = un.operand.Identifier.name;
-                        self.tracker.borrow(var_name, false, un.operand.Identifier.node.loc) catch |err| {
-                            try self.handleBorrowError(err, var_name, un.operand.Identifier.node.loc);
+                    if (resolvePlaceBase(un.operand)) |base| {
+                        self.tracker.borrow(base.name, false, base.loc) catch |err| {
+                            try self.handleBorrowError(err, base.name, base.loc);
                         };
+                    } else {
+                        try self.checkExpression(un.operand);
                     }
                 } else if (un.op == .BorrowMut) {
-                    if (un.operand.* == .Identifier) {
-                        const var_name = un.operand.Identifier.name;
-                        self.tracker.borrow(var_name, true, un.operand.Identifier.node.loc) catch |err| {
-                            try self.handleBorrowError(err, var_name, un.operand.Identifier.node.loc);
+                    if (resolvePlaceBase(un.operand)) |base| {
+                        self.tracker.borrow(base.name, true, base.loc) catch |err| {
+                            try self.handleBorrowError(err, base.name, base.loc);
                         };
+                    } else {
+                        try self.checkExpression(un.operand);
                     }
                 } else {
                     try self.checkExpression(un.operand);
+                }
+            },
+            .AssignmentExpr => |assign| {
+                try self.checkExpression(assign.target);
+                try self.checkExpression(assign.value);
+                if (assign.value.* == .Identifier) {
+                    const rhs_name = assign.value.Identifier.name;
+                    self.tracker.move(rhs_name, assign.value.Identifier.node.loc) catch |err| {
+                        try self.handleBorrowError(err, rhs_name, assign.value.Identifier.node.loc);
+                    };
                 }
             },
             .BinaryExpr => |bin| {
@@ -656,6 +970,15 @@ pub const BorrowCheckPass = struct {
             .CallExpr => |call| {
                 try self.checkExpression(call.callee);
 
+                if (isThreadScopeCall(call)) {
+                    self.scoped_thread_depth += 1;
+                    defer self.scoped_thread_depth -= 1;
+                    for (call.args) |arg| {
+                        try self.checkExpression(arg);
+                    }
+                    return;
+                }
+
                 const callee_name: ?[]const u8 = switch (call.callee.*) {
                     .Identifier => |id| id.name,
                     .MemberExpr => |m| m.member,
@@ -663,14 +986,6 @@ pub const BorrowCheckPass = struct {
                 };
 
                 if (callee_name) |name| {
-                    if (isThreadScopeName(name)) {
-                        self.scoped_thread_depth += 1;
-                        defer self.scoped_thread_depth -= 1;
-                        for (call.args) |arg| {
-                            try self.checkExpression(arg);
-                        }
-                        return;
-                    }
                     if (isUnscopedSpawnName(name) or isScopedSpawnName(name)) {
                         try self.checkSpawnCall(call, isScopedSpawnName(name));
                         for (call.args) |arg| {
@@ -691,6 +1006,9 @@ pub const BorrowCheckPass = struct {
                     }
                 }
             },
+            .StaticCallExpr => |sc| {
+                for (sc.args) |arg| try self.checkExpression(arg);
+            },
             .MemberExpr => |member| {
                 try self.checkExpression(member.object);
             },
@@ -703,6 +1021,66 @@ pub const BorrowCheckPass = struct {
                     try self.checkExpression(elem);
                 }
             },
+            .TupleExpr => |tup| {
+                for (tup.elements) |elem| try self.checkExpression(elem);
+            },
+            .StructLiteral => |sl| {
+                for (sl.fields) |f| try self.checkExpression(f.value);
+            },
+            .TupleStructLiteral => |tsl| {
+                for (tsl.values) |v| try self.checkExpression(v);
+            },
+            .MapLiteral => |ml| {
+                for (ml.entries) |e| {
+                    try self.checkExpression(e.key);
+                    try self.checkExpression(e.value);
+                }
+            },
+            .IfExpr => |ie| {
+                try self.checkExpression(ie.condition);
+                var pre = try self.tracker.snapshotStates();
+                defer pre.deinit();
+                try self.checkExpression(ie.then_branch);
+                var then_snap = try self.tracker.snapshotStates();
+                defer then_snap.deinit();
+                self.tracker.restoreStates(&pre);
+                try self.checkExpression(ie.else_branch);
+                self.tracker.joinMovedFrom(&then_snap);
+            },
+            .MatchExpr => |me| {
+                try self.checkExpression(me.value);
+                var pre = try self.tracker.snapshotStates();
+                defer pre.deinit();
+                var merged = try self.tracker.snapshotStates();
+                defer merged.deinit();
+                for (me.arms) |arm| {
+                    self.tracker.restoreStates(&pre);
+                    if (arm.guard) |g| try self.checkExpression(g);
+                    try self.checkExpression(arm.body);
+                    self.tracker.joinMovedFrom(&merged);
+                    merged.deinit();
+                    merged = try self.tracker.snapshotStates();
+                }
+                self.tracker.restoreStates(&merged);
+            },
+            .BlockExpr => |be| {
+                self.tracker.enterScope();
+                var saved = try self.saveVarTypeNames();
+                defer self.restoreVarTypeNames(&saved);
+                for (be.statements) |s| try self.checkStatement(&s);
+                self.tracker.exitScope();
+            },
+            .TernaryExpr => |te| {
+                try self.checkExpression(te.condition);
+                try self.checkExpression(te.true_val);
+                try self.checkExpression(te.false_val);
+            },
+            .TryExpr => |te| {
+                try self.checkExpression(te.operand);
+                if (te.else_branch) |eb| try self.checkExpression(eb);
+            },
+            .TypeCastExpr => |tc| try self.checkExpression(tc.value),
+            .AwaitExpr => |ae| try self.checkExpression(ae.expression),
             else => {},
         }
     }
@@ -748,7 +1126,7 @@ pub const BorrowCheckPass = struct {
             .help = help,
         };
 
-        try self.reporter.report(diagnostic, "source.home");
+        try self.reporter.report(diagnostic, self.source_file);
     }
 
     fn formatErrorMessage(self: *BorrowCheckPass, kind: BorrowError.ErrorKind, var_name: []const u8, type_info: ?[]const u8) ![]u8 {

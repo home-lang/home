@@ -30,6 +30,9 @@ pub const Trait = struct {
             method.deinit();
         }
         self.allocator.free(self.methods);
+        for (self.associated_types) |assoc| {
+            if (assoc.bounds.len > 0) self.allocator.free(assoc.bounds);
+        }
         self.allocator.free(self.associated_types);
         self.allocator.free(self.super_traits);
         self.allocator.destroy(self);
@@ -307,10 +310,12 @@ pub const TraitSystem = struct {
             }
         }
 
-        // Check for automatic trait implementation (like Copy for primitives)
+        // Check for automatic trait implementation (like Copy for primitives).
+        // Only return early on `true` so explicit sub-trait impls (e.g. `impl Ord for S`
+        // implying `Eq`) still resolve through the super-trait check below.
         if (self.builtin_traits.get(trait_name)) |info| {
-            if (info.auto_derive) {
-                return self.canAutoDeriveBuiltin(typ, trait_name);
+            if (info.auto_derive and self.canAutoDeriveBuiltin(typ, trait_name)) {
+                return true;
             }
         }
 
@@ -329,31 +334,72 @@ pub const TraitSystem = struct {
         return false;
     }
 
-    /// Verify that a trait implementation satisfies all required methods
+    /// Verify that a trait implementation satisfies super-traits, required methods,
+    /// method signatures, and associated type bounds.
     pub fn verifyImpl(self: *TraitSystem, impl: *TraitImpl) !bool {
         const trait = self.traits.get(impl.trait_name) orelse return false;
 
-        // Check that all required methods are implemented
+        // Verify all direct super-traits are implemented for `impl.for_type`.
+        for (trait.super_traits) |super_name| {
+            if (!self.implementsTrait(impl.for_type, super_name)) {
+                try self.addError(.{
+                    .kind = .UnsatisfiedTraitBound,
+                    .message = try std.fmt.allocPrint(
+                        self.allocator,
+                        "trait '{s}' requires super-trait '{s}' to be implemented",
+                        .{ trait.name, super_name },
+                    ),
+                    .loc = impl.loc,
+                });
+                return false;
+            }
+        }
+
+        // Check that all required methods are implemented and every implemented
+        // method matches its trait method signature (arity & async-ness).
         for (trait.methods) |*method| {
-            if (!method.has_default_impl) {
-                if (!impl.methods.contains(method.name)) {
+            if (impl.methods.get(method.name)) |impl_method| {
+                if (impl_method.function_node.params.len != method.params.len) {
                     try self.addError(.{
-                        .kind = .MissingTraitMethod,
+                        .kind = .InvalidTraitBound,
                         .message = try std.fmt.allocPrint(
                             self.allocator,
-                            "missing required method '{s}' for trait '{s}'",
+                            "method '{s}' in impl for trait '{s}' has {d} parameters, expected {d}",
+                            .{ method.name, trait.name, impl_method.function_node.params.len, method.params.len },
+                        ),
+                        .loc = impl.loc,
+                    });
+                    return false;
+                }
+                if (impl_method.function_node.is_async != method.is_async) {
+                    try self.addError(.{
+                        .kind = .InvalidTraitBound,
+                        .message = try std.fmt.allocPrint(
+                            self.allocator,
+                            "method '{s}' in impl for trait '{s}' has mismatched async qualifier",
                             .{ method.name, trait.name },
                         ),
                         .loc = impl.loc,
                     });
                     return false;
                 }
+            } else if (!method.has_default_impl) {
+                try self.addError(.{
+                    .kind = .MissingTraitMethod,
+                    .message = try std.fmt.allocPrint(
+                        self.allocator,
+                        "missing required method '{s}' for trait '{s}'",
+                        .{ method.name, trait.name },
+                    ),
+                    .loc = impl.loc,
+                });
+                return false;
             }
         }
 
-        // Check that all associated types are provided
+        // Check that all associated types are provided and satisfy their trait bounds.
         for (trait.associated_types) |*assoc_type| {
-            if (!impl.associated_types.contains(assoc_type.name)) {
+            const concrete_ty = impl.associated_types.get(assoc_type.name) orelse {
                 try self.addError(.{
                     .kind = .MissingAssociatedType,
                     .message = try std.fmt.allocPrint(
@@ -364,6 +410,20 @@ pub const TraitSystem = struct {
                     .loc = impl.loc,
                 });
                 return false;
+            };
+            for (assoc_type.bounds) |bound_trait| {
+                if (!self.implementsTrait(concrete_ty, bound_trait)) {
+                    try self.addError(.{
+                        .kind = .UnsatisfiedTraitBound,
+                        .message = try std.fmt.allocPrint(
+                            self.allocator,
+                            "associated type '{s}' for trait '{s}' does not implement bound '{s}'",
+                            .{ assoc_type.name, trait.name, bound_trait },
+                        ),
+                        .loc = impl.loc,
+                    });
+                    return false;
+                }
             }
         }
 
@@ -448,9 +508,9 @@ pub const TraitSystem = struct {
             };
         }
 
-        // Primitives can derive Copy, Debug, Eq, Ord, Hash, Default
+        // Primitives (including all sized integer and float types) can derive Copy, Debug, Eq, Ord, Hash, Default
         switch (typ) {
-            .Int, .Float, .Bool => {
+            .Int, .I8, .I16, .I32, .I64, .I128, .U8, .U16, .U32, .U64, .U128, .Float, .F32, .F64, .Bool => {
                 return std.mem.eql(u8, trait_name, "Copy") or
                     std.mem.eql(u8, trait_name, "Debug") or
                     std.mem.eql(u8, trait_name, "Eq") or
@@ -468,9 +528,43 @@ pub const TraitSystem = struct {
     }
 
     fn typesEqual(self: *TraitSystem, a: types.Type, b: types.Type) bool {
-        _ = self;
-        // Simplified type equality check
-        return std.meta.eql(a, b);
+        return self.typesEqualDepth(a, b, 0);
+    }
+
+    fn typesEqualDepth(self: *TraitSystem, a: types.Type, b: types.Type, depth: usize) bool {
+        if (depth > 32) return false;
+        if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+        return switch (a) {
+            .Int, .I8, .I16, .I32, .I64, .I128, .U8, .U16, .U32, .U64, .U128, .Float, .F32, .F64, .Bool, .String, .Void, .Never, .Unknown => true,
+            .TypeVar => |tv| tv.id == b.TypeVar.id,
+            .Struct => |s| std.mem.eql(u8, s.name, b.Struct.name),
+            .Enum => |e| std.mem.eql(u8, e.name, b.Enum.name),
+            .Generic => |g| std.mem.eql(u8, g.name, b.Generic.name),
+            .Array => |arr| self.typesEqualDepth(arr.element_type.*, b.Array.element_type.*, depth + 1),
+            .Map => |m| self.typesEqualDepth(m.key_type.*, b.Map.key_type.*, depth + 1) and
+                self.typesEqualDepth(m.value_type.*, b.Map.value_type.*, depth + 1),
+            .Optional => |inner| self.typesEqualDepth(inner.*, b.Optional.*, depth + 1),
+            .Reference => |inner| self.typesEqualDepth(inner.*, b.Reference.*, depth + 1),
+            .MutableReference => |inner| self.typesEqualDepth(inner.*, b.MutableReference.*, depth + 1),
+            .Future => |inner| self.typesEqualDepth(inner.*, b.Future.*, depth + 1),
+            .Result => |r| self.typesEqualDepth(r.ok_type.*, b.Result.ok_type.*, depth + 1) and
+                self.typesEqualDepth(r.err_type.*, b.Result.err_type.*, depth + 1),
+            .Tuple => |t| blk: {
+                if (t.element_types.len != b.Tuple.element_types.len) break :blk false;
+                for (t.element_types, b.Tuple.element_types) |ea, eb| {
+                    if (!self.typesEqualDepth(ea, eb, depth + 1)) break :blk false;
+                }
+                break :blk true;
+            },
+            .Function => |f| blk: {
+                if (f.params.len != b.Function.params.len) break :blk false;
+                for (f.params, b.Function.params) |pa, pb| {
+                    if (!self.typesEqualDepth(pa, pb, depth + 1)) break :blk false;
+                }
+                break :blk self.typesEqualDepth(f.return_type.*, b.Function.return_type.*, depth + 1);
+            },
+            else => std.meta.eql(a, b),
+        };
     }
 
     fn addError(self: *TraitSystem, err: TraitError) !void {

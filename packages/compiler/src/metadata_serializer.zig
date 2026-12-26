@@ -253,9 +253,47 @@ pub const MetadataSerializer = struct {
     /// Extract metadata from AST
     pub fn extractFromAST(self: *MetadataSerializer, program: *ast.Program, module_name: []const u8) !Metadata {
         var exports = std.ArrayList(Metadata.ExportedSymbol).init(self.allocator);
+        errdefer {
+            for (exports.items) |e| {
+                self.allocator.free(e.name);
+                self.allocator.free(e.type_info);
+            }
+            exports.deinit();
+        }
         var imports = std.ArrayList(Metadata.ImportedSymbol).init(self.allocator);
+        errdefer {
+            for (imports.items) |im| {
+                self.allocator.free(im.name);
+                self.allocator.free(im.module);
+                if (im.alias) |a| self.allocator.free(a);
+            }
+            imports.deinit();
+        }
         var type_definitions = std.ArrayList(Metadata.TypeDefinition).init(self.allocator);
+        errdefer {
+            for (type_definitions.items) |td| {
+                self.allocator.free(td.name);
+                for (td.fields) |f| {
+                    self.allocator.free(f.name);
+                    self.allocator.free(f.type_name);
+                }
+                self.allocator.free(td.fields);
+            }
+            type_definitions.deinit();
+        }
         var function_signatures = std.ArrayList(Metadata.FunctionSignature).init(self.allocator);
+        errdefer {
+            for (function_signatures.items) |fs| {
+                self.allocator.free(fs.name);
+                for (fs.params) |p| {
+                    self.allocator.free(p.name);
+                    self.allocator.free(p.type_name);
+                }
+                self.allocator.free(fs.params);
+                self.allocator.free(fs.return_type);
+            }
+            function_signatures.deinit();
+        }
 
         // Walk AST and extract symbol information
         for (program.statements) |stmt| {
@@ -274,14 +312,22 @@ pub const MetadataSerializer = struct {
 
                     // If specific imports listed, add each one
                     if (import_decl.imports) |import_list| {
+                        defer self.allocator.free(module_str);
                         for (import_list) |import_name| {
+                            const name_dup = try self.allocator.dupe(u8, import_name);
+                            errdefer self.allocator.free(name_dup);
+                            const mod_dup = try self.allocator.dupe(u8, module_str);
+                            errdefer self.allocator.free(mod_dup);
+                            const alias_dup = if (import_decl.alias) |a| try self.allocator.dupe(u8, a) else null;
+                            errdefer if (alias_dup) |a| self.allocator.free(a);
                             try imports.append(.{
-                                .name = try self.allocator.dupe(u8, import_name),
-                                .module = try self.allocator.dupe(u8, module_str),
-                                .alias = if (import_decl.alias) |a| try self.allocator.dupe(u8, a) else null,
+                                .name = name_dup,
+                                .module = mod_dup,
+                                .alias = alias_dup,
                             });
                         }
                     } else {
+                        errdefer self.allocator.free(module_str);
                         // Wildcard import - guard against empty path before indexing
                         const name = if (import_decl.alias) |a|
                             a
@@ -289,10 +335,14 @@ pub const MetadataSerializer = struct {
                             import_decl.path[import_decl.path.len - 1]
                         else
                             "";
+                        const name_dup = try self.allocator.dupe(u8, name);
+                        errdefer self.allocator.free(name_dup);
+                        const alias_dup = if (import_decl.alias) |a| try self.allocator.dupe(u8, a) else null;
+                        errdefer if (alias_dup) |a| self.allocator.free(a);
                         try imports.append(.{
-                            .name = try self.allocator.dupe(u8, name),
+                            .name = name_dup,
                             .module = module_str,
-                            .alias = if (import_decl.alias) |a| try self.allocator.dupe(u8, a) else null,
+                            .alias = alias_dup,
                         });
                     }
                 },
@@ -501,6 +551,7 @@ pub const MetadataSerializer = struct {
         }
 
         const return_type = try self.readString(reader);
+        errdefer self.allocator.free(return_type);
         const is_generic = (try reader.readInt(u8, .little)) == 1;
 
         return .{

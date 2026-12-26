@@ -545,14 +545,22 @@ pub const Pass = struct {
                     const cond_val = if_stmt.condition.BooleanLiteral.value;
                     if (cond_val) {
                         if (if_stmt.else_block) |eb| {
-                            stats.dead_code_removed += eb.statements.len;
-                            eb.statements = eb.statements[0..0];
-                            changed = true;
+                            if (eb.statements.len > 0) {
+                                stats.dead_code_removed += eb.statements.len;
+                                for (eb.statements) |s| ast.Program.deinitStmt(s, self.allocator);
+                                self.allocator.free(eb.statements);
+                                eb.statements = &.{};
+                                changed = true;
+                            }
                         }
                     } else {
-                        stats.dead_code_removed += if_stmt.then_block.statements.len;
-                        if_stmt.then_block.statements = if_stmt.then_block.statements[0..0];
-                        changed = true;
+                        if (if_stmt.then_block.statements.len > 0) {
+                            stats.dead_code_removed += if_stmt.then_block.statements.len;
+                            for (if_stmt.then_block.statements) |s| ast.Program.deinitStmt(s, self.allocator);
+                            self.allocator.free(if_stmt.then_block.statements);
+                            if_stmt.then_block.statements = &.{};
+                            changed = true;
+                        }
                     }
                 }
 
@@ -585,6 +593,7 @@ pub const Pass = struct {
                 }
                 stats.dead_code_removed += 1;
                 changed = true;
+                continue;
             }
 
             switch (stmt.*) {
@@ -598,10 +607,16 @@ pub const Pass = struct {
             changed = changed or nested_changed;
         }
 
-        // Actually truncate the statement slice so the dead code is
-        // gone from the AST before it reaches codegen.
+        // Deinit dead statements and reallocate the kept slice so allocator
+        // free-size invariants always hold in `Program.deinit`.
         if (dead_code_start) |start| {
-            block.statements = block.statements[0..start];
+            for (block.statements[start..]) |dead_stmt| {
+                ast.Program.deinitStmt(dead_stmt, self.allocator);
+            }
+            const kept = try self.allocator.alloc(ast.Stmt, start);
+            @memcpy(kept, block.statements[0..start]);
+            self.allocator.free(block.statements);
+            block.statements = kept;
         }
 
         return changed;
@@ -822,7 +837,9 @@ pub const Pass = struct {
                 try new_stmts.append(self.allocator, stmt);
             }
 
+            const old_stmts = block.statements;
             block.statements = try new_stmts.toOwnedSlice(self.allocator);
+            if (old_stmts.len > 0) self.allocator.free(old_stmts);
         }
 
         return changed;
@@ -1098,9 +1115,11 @@ pub const Pass = struct {
             }
         }
 
-        // Second pass: inline function calls in statements
+        // Second pass: inline function calls in statements with active-call-stack cycle guard
+        var active_fns = std.StringHashMap(void).init(self.allocator);
+        defer active_fns.deinit();
         for (program.statements) |stmt| {
-            const stmt_changed = try self.inlineInStmt(stmt, &fn_map, stats);
+            const stmt_changed = try self.inlineInStmt(stmt, &fn_map, &active_fns, stats);
             changed = changed or stmt_changed;
         }
 
@@ -1135,44 +1154,62 @@ pub const Pass = struct {
         return size;
     }
 
-    fn inlineInStmt(self: *Pass, stmt: ast.Stmt, fn_map: *std.StringHashMap(*ast.FnDecl), stats: *PassManager.OptimizationStats) !bool {
+    fn inlineInStmt(
+        self: *Pass,
+        stmt: ast.Stmt,
+        fn_map: *std.StringHashMap(*ast.FnDecl),
+        active_fns: *std.StringHashMap(void),
+        stats: *PassManager.OptimizationStats,
+    ) anyerror!bool {
         var changed = false;
 
         switch (stmt) {
+            .FnDecl => |fn_decl| {
+                try active_fns.put(fn_decl.name, {});
+                defer _ = active_fns.remove(fn_decl.name);
+                for (fn_decl.body.statements) |body_stmt| {
+                    changed = try self.inlineInStmt(body_stmt, fn_map, active_fns, stats) or changed;
+                }
+            },
+            .BlockStmt => |blk| {
+                for (blk.statements) |body_stmt| {
+                    changed = try self.inlineInStmt(body_stmt, fn_map, active_fns, stats) or changed;
+                }
+            },
             .ExprStmt => |expr_stmt| {
-                changed = try self.inlineInExpr(expr_stmt, fn_map, stats) or changed;
+                changed = try self.inlineInExpr(expr_stmt, fn_map, active_fns, stats) or changed;
             },
             .LetDecl => |let_decl| {
                 if (let_decl.value) |val| {
-                    changed = try self.inlineInExpr(val, fn_map, stats) or changed;
+                    changed = try self.inlineInExpr(val, fn_map, active_fns, stats) or changed;
                 }
             },
             .ReturnStmt => |ret_stmt| {
                 if (ret_stmt.value) |val| {
-                    changed = try self.inlineInExpr(val, fn_map, stats) or changed;
+                    changed = try self.inlineInExpr(val, fn_map, active_fns, stats) or changed;
                 }
             },
             .IfStmt => |if_stmt| {
-                changed = try self.inlineInExpr(if_stmt.condition, fn_map, stats) or changed;
+                changed = try self.inlineInExpr(if_stmt.condition, fn_map, active_fns, stats) or changed;
                 for (if_stmt.then_block.statements) |then_stmt| {
-                    changed = try self.inlineInStmt(then_stmt, fn_map, stats) or changed;
+                    changed = try self.inlineInStmt(then_stmt, fn_map, active_fns, stats) or changed;
                 }
                 if (if_stmt.else_block) |else_block| {
                     for (else_block.statements) |else_stmt| {
-                        changed = try self.inlineInStmt(else_stmt, fn_map, stats) or changed;
+                        changed = try self.inlineInStmt(else_stmt, fn_map, active_fns, stats) or changed;
                     }
                 }
             },
             .WhileStmt => |while_stmt| {
-                changed = try self.inlineInExpr(while_stmt.condition, fn_map, stats) or changed;
+                changed = try self.inlineInExpr(while_stmt.condition, fn_map, active_fns, stats) or changed;
                 for (while_stmt.body.statements) |body_stmt| {
-                    changed = try self.inlineInStmt(body_stmt, fn_map, stats) or changed;
+                    changed = try self.inlineInStmt(body_stmt, fn_map, active_fns, stats) or changed;
                 }
             },
             .ForStmt => |for_stmt| {
-                changed = try self.inlineInExpr(for_stmt.iterable, fn_map, stats) or changed;
+                changed = try self.inlineInExpr(for_stmt.iterable, fn_map, active_fns, stats) or changed;
                 for (for_stmt.body.statements) |body_stmt| {
-                    changed = try self.inlineInStmt(body_stmt, fn_map, stats) or changed;
+                    changed = try self.inlineInStmt(body_stmt, fn_map, active_fns, stats) or changed;
                 }
             },
             else => {},
@@ -1181,7 +1218,13 @@ pub const Pass = struct {
         return changed;
     }
 
-    fn inlineInExpr(self: *Pass, expr: *ast.Expr, fn_map: *std.StringHashMap(*ast.FnDecl), stats: *PassManager.OptimizationStats) !bool {
+    fn inlineInExpr(
+        self: *Pass,
+        expr: *ast.Expr,
+        fn_map: *std.StringHashMap(*ast.FnDecl),
+        active_fns: *std.StringHashMap(void),
+        stats: *PassManager.OptimizationStats,
+    ) anyerror!bool {
         var changed = false;
 
         switch (expr.*) {
@@ -1189,37 +1232,56 @@ pub const Pass = struct {
                 // Check if this is a simple function call (callee is identifier)
                 if (call.callee.* == .Identifier) {
                     const fn_name = call.callee.Identifier.name;
-                    if (fn_map.get(fn_name)) |fn_decl| {
-                        // Check if argument count matches
-                        if (call.args.len == fn_decl.params.len and call.named_args.len == 0) {
-                            // Only inline if the function has a single return statement,
-                            // is non-recursive, and doesn't duplicate side-effecting arguments.
-                            if (try self.canInlineFunction(fn_decl)) {
-                                const return_stmt = fn_decl.body.statements[0].ReturnStmt;
-                                if (return_stmt.value) |ret_expr| {
-                                    if (!exprCallsName(ret_expr, fn_name)) {
-                                        var args_safe = true;
-                                        for (fn_decl.params, 0..) |param, i| {
-                                            const uses = countIdentUses(ret_expr, param.name);
-                                            if (uses != 1 and !isPureSimpleExpr(call.args[i])) {
-                                                args_safe = false;
-                                                break;
+                    if (!active_fns.contains(fn_name)) {
+                        if (fn_map.get(fn_name)) |fn_decl| {
+                            // Check if argument count matches
+                            if (call.args.len == fn_decl.params.len and call.named_args.len == 0) {
+                                // Only inline if the function has a single return statement,
+                                // is non-recursive (direct or mutual), and doesn't duplicate side-effecting arguments.
+                                if (try self.canInlineFunction(fn_decl)) {
+                                    const return_stmt = fn_decl.body.statements[0].ReturnStmt;
+                                    if (return_stmt.value) |ret_expr| {
+                                        var calls_active = exprCallsName(ret_expr, fn_name);
+                                        if (!calls_active) {
+                                            var ait = active_fns.keyIterator();
+                                            while (ait.next()) |active_name| {
+                                                if (exprCallsName(ret_expr, active_name.*)) {
+                                                    calls_active = true;
+                                                    break;
+                                                }
                                             }
                                         }
-                                        if (args_safe) {
-                                            var subst_map = std.StringHashMap(*ast.Expr).init(self.allocator);
-                                            defer subst_map.deinit();
-
+                                        if (!calls_active) {
+                                            var args_safe = true;
                                             for (fn_decl.params, 0..) |param, i| {
-                                                try subst_map.put(param.name, call.args[i]);
+                                                const uses = countIdentUses(ret_expr, param.name);
+                                                if (uses != 1 and !isPureSimpleExpr(call.args[i])) {
+                                                    args_safe = false;
+                                                    break;
+                                                }
                                             }
+                                            if (args_safe) {
+                                                var subst_map = std.StringHashMap(*ast.Expr).init(self.allocator);
+                                                defer subst_map.deinit();
 
-                                            const inlined_expr = try self.cloneAndSubstitute(ret_expr, &subst_map);
-                                            expr.* = inlined_expr.*;
-                                            self.allocator.destroy(inlined_expr);
+                                                for (fn_decl.params, 0..) |param, i| {
+                                                    try subst_map.put(param.name, call.args[i]);
+                                                }
 
-                                            stats.functions_inlined += 1;
-                                            changed = true;
+                                                const inlined_expr = try self.cloneAndSubstitute(ret_expr, &subst_map);
+                                                const old_call = call;
+                                                expr.* = inlined_expr.*;
+                                                self.allocator.destroy(inlined_expr);
+
+                                                // Free the replaced CallExpr and its now-unused subexpressions.
+                                                ast.Program.deinitExpr(old_call.callee, self.allocator);
+                                                for (old_call.args) |arg| ast.Program.deinitExpr(arg, self.allocator);
+                                                if (old_call.args.len > 0) self.allocator.free(old_call.args);
+                                                self.allocator.destroy(old_call);
+
+                                                stats.functions_inlined += 1;
+                                                changed = true;
+                                            }
                                         }
                                     }
                                 }
@@ -1231,16 +1293,16 @@ pub const Pass = struct {
                 // Recurse into arguments (only if we didn't inline)
                 if (!changed) {
                     for (call.args) |arg| {
-                        changed = try self.inlineInExpr(arg, fn_map, stats) or changed;
+                        changed = try self.inlineInExpr(arg, fn_map, active_fns, stats) or changed;
                     }
                 }
             },
             .BinaryExpr => |bin| {
-                changed = try self.inlineInExpr(bin.left, fn_map, stats) or changed;
-                changed = try self.inlineInExpr(bin.right, fn_map, stats) or changed;
+                changed = try self.inlineInExpr(bin.left, fn_map, active_fns, stats) or changed;
+                changed = try self.inlineInExpr(bin.right, fn_map, active_fns, stats) or changed;
             },
             .UnaryExpr => |un| {
-                changed = try self.inlineInExpr(un.operand, fn_map, stats) or changed;
+                changed = try self.inlineInExpr(un.operand, fn_map, active_fns, stats) or changed;
             },
             else => {},
         }
@@ -1248,22 +1310,24 @@ pub const Pass = struct {
         return changed;
     }
 
-    fn cloneAndSubstitute(self: *Pass, expr: *ast.Expr, subst_map: *std.StringHashMap(*ast.Expr)) !*ast.Expr {
-        const cloned = try self.allocator.create(ast.Expr);
-
+    fn cloneAndSubstitute(self: *Pass, expr: *ast.Expr, subst_map: *std.StringHashMap(*ast.Expr)) anyerror!*ast.Expr {
         switch (expr.*) {
             .Identifier => |id| {
-                // Check if this identifier should be substituted
+                // Deep-clone replacement so multi-use parameters never share heap AST pointers.
                 if (subst_map.get(id.name)) |replacement| {
-                    // Return the replacement expression directly
-                    cloned.* = replacement.*;
-                } else {
-                    cloned.* = expr.*;
+                    return try self.cloneExprShallowDeep(replacement);
                 }
+                const cloned = try self.allocator.create(ast.Expr);
+                cloned.* = expr.*;
+                return cloned;
             },
             .BinaryExpr => |bin| {
+                const cloned = try self.allocator.create(ast.Expr);
+                errdefer self.allocator.destroy(cloned);
                 const left = try self.cloneAndSubstitute(bin.left, subst_map);
+                errdefer ast.Program.deinitExpr(left, self.allocator);
                 const right = try self.cloneAndSubstitute(bin.right, subst_map);
+                errdefer ast.Program.deinitExpr(right, self.allocator);
 
                 const cloned_bin = try self.allocator.create(ast.BinaryExpr);
                 cloned_bin.* = .{
@@ -1273,9 +1337,13 @@ pub const Pass = struct {
                     .op = bin.op,
                 };
                 cloned.* = ast.Expr{ .BinaryExpr = cloned_bin };
+                return cloned;
             },
             .UnaryExpr => |un| {
+                const cloned = try self.allocator.create(ast.Expr);
+                errdefer self.allocator.destroy(cloned);
                 const operand = try self.cloneAndSubstitute(un.operand, subst_map);
+                errdefer ast.Program.deinitExpr(operand, self.allocator);
 
                 const cloned_un = try self.allocator.create(ast.UnaryExpr);
                 cloned_un.* = .{
@@ -1284,26 +1352,33 @@ pub const Pass = struct {
                     .op = un.op,
                 };
                 cloned.* = ast.Expr{ .UnaryExpr = cloned_un };
+                return cloned;
             },
             .IntegerLiteral => |int| {
+                const cloned = try self.allocator.create(ast.Expr);
                 cloned.* = ast.Expr{ .IntegerLiteral = int };
+                return cloned;
             },
             .FloatLiteral => |float| {
+                const cloned = try self.allocator.create(ast.Expr);
                 cloned.* = ast.Expr{ .FloatLiteral = float };
+                return cloned;
             },
             .StringLiteral => |str| {
+                const cloned = try self.allocator.create(ast.Expr);
                 cloned.* = ast.Expr{ .StringLiteral = str };
+                return cloned;
             },
             .BooleanLiteral => |bool_lit| {
+                const cloned = try self.allocator.create(ast.Expr);
                 cloned.* = ast.Expr{ .BooleanLiteral = bool_lit };
+                return cloned;
             },
             else => {
-                // For other expression types, just copy
-                cloned.* = expr.*;
+                // Deep-clone other expression types so no heap AST pointers are aliased.
+                return try self.cloneExprShallowDeep(expr);
             },
         }
-
-        return cloned;
     }
 
     fn canInlineFunction(self: *Pass, fn_decl: *ast.FnDecl) !bool {
@@ -1386,6 +1461,13 @@ pub const Pass = struct {
         var new_statements: std.ArrayList(ast.Stmt) = .empty;
         defer new_statements.deinit(self.allocator);
 
+        // Track enclosing-block declarations so we never hoist a shadowing `let`.
+        var enclosing_vars = std.StringHashMap(void).init(self.allocator);
+        defer enclosing_vars.deinit();
+        for (block.statements) |s| {
+            if (s == .LetDecl) try enclosing_vars.put(s.LetDecl.name, {});
+        }
+
         for (block.statements) |stmt| {
             if (stmt == .ForStmt or stmt == .WhileStmt) {
                 const loop_body = if (stmt == .ForStmt) stmt.ForStmt.body else stmt.WhileStmt.body;
@@ -1396,6 +1478,9 @@ pub const Pass = struct {
 
                 if (stmt == .ForStmt) {
                     try loop_vars.put(stmt.ForStmt.iterator, {});
+                    if (stmt.ForStmt.index) |idx_name| {
+                        try loop_vars.put(idx_name, {});
+                    }
                 }
                 try self.collectBlockWrittenOrDeclaredVars(loop_body.statements, &loop_vars);
 
@@ -1408,10 +1493,11 @@ pub const Pass = struct {
 
                     if (body_stmt == .LetDecl) {
                         const let_decl = body_stmt.LetDecl;
-                        if (!let_decl.is_mutable) {
+                        if (!let_decl.is_mutable and !enclosing_vars.contains(let_decl.name)) {
                             if (let_decl.value) |val| {
                                 if (try self.isLoopInvariant(val, &loop_vars)) {
                                     try new_statements.append(self.allocator, body_stmt);
+                                    try enclosing_vars.put(let_decl.name, {});
                                     stats.redundant_loads_eliminated += 1;
                                     changed = true;
                                     loop_hoisted = true;
@@ -1427,7 +1513,9 @@ pub const Pass = struct {
                 }
 
                 if (loop_hoisted) {
+                    const old_loop_stmts = loop_body.statements;
                     loop_body.statements = try loop_new_statements.toOwnedSlice(self.allocator);
+                    if (old_loop_stmts.len > 0) self.allocator.free(old_loop_stmts);
                 }
 
                 _ = try self.optimizeLoopsInBlock(loop_body, stats);
@@ -1439,7 +1527,9 @@ pub const Pass = struct {
         }
 
         if (changed) {
+            const old_stmts = block.statements;
             block.statements = try new_statements.toOwnedSlice(self.allocator);
+            if (old_stmts.len > 0) self.allocator.free(old_stmts);
         }
 
         return changed;
@@ -1791,8 +1881,8 @@ pub const Pass = struct {
             if (stmt == .LetDecl) {
                 const let_decl = stmt.LetDecl;
                 if (let_decl.value) |val| {
-                    // Any call in the initializer could mutate aliased memory; invalidate before/after.
-                    if (exprHasCall(val)) {
+                    // Any call or `&mut` borrow in the initializer could alias/mutate memory.
+                    if (exprHasCallOrMutBorrow(val)) {
                         var it = loaded_exprs.iterator();
                         while (it.next()) |entry| self.allocator.free(entry.key_ptr.*);
                         loaded_exprs.clearRetainingCapacity();
@@ -1802,6 +1892,7 @@ pub const Pass = struct {
 
                             if (loaded_exprs.get(expr_key)) |prev_var| {
                                 const new_let = try self.allocator.create(ast.LetDecl);
+                                errdefer self.allocator.destroy(new_let);
                                 const prev_ident = try self.createIdentifier(prev_var, let_decl.node.loc);
 
                                 new_let.* = .{
@@ -1813,20 +1904,33 @@ pub const Pass = struct {
                                     .is_public = let_decl.is_public,
                                 };
 
+                                // Free the replaced initializer expression and old LetDecl wrapper.
+                                ast.Program.deinitExpr(val, self.allocator);
+                                self.allocator.destroy(let_decl);
+
                                 try new_statements.append(self.allocator, ast.Stmt{ .LetDecl = new_let });
                                 stats.redundant_loads_eliminated += 1;
                                 changed = true;
+                                // Invalidate if the new binding shadows an existing variable name.
+                                invalidateShadowedLoads(self.allocator, &loaded_exprs, new_let.name);
                                 continue;
                             } else {
+                                // Invalidate any prior entries shadowed by this `let` name before inserting.
+                                invalidateShadowedLoads(self.allocator, &loaded_exprs, let_decl.name);
                                 const key_copy = try self.allocator.dupe(u8, expr_key);
+                                errdefer self.allocator.free(key_copy);
                                 try loaded_exprs.put(key_copy, let_decl.name);
                             }
                         }
+                    } else {
+                        invalidateShadowedLoads(self.allocator, &loaded_exprs, let_decl.name);
                     }
+                } else {
+                    invalidateShadowedLoads(self.allocator, &loaded_exprs, let_decl.name);
                 }
             } else if (stmt == .ExprStmt) {
-                // Any store or call may alias tracked loads -> invalidate conservatively.
-                if (stmt.ExprStmt.* == .AssignmentExpr or exprHasCall(stmt.ExprStmt)) {
+                // Any store, call, or `&mut` borrow may alias tracked loads -> invalidate conservatively.
+                if (stmt.ExprStmt.* == .AssignmentExpr or exprHasCallOrMutBorrow(stmt.ExprStmt)) {
                     var it = loaded_exprs.iterator();
                     while (it.next()) |entry| self.allocator.free(entry.key_ptr.*);
                     loaded_exprs.clearRetainingCapacity();
@@ -1846,20 +1950,51 @@ pub const Pass = struct {
 
         // Replace block's statements if we made changes
         if (changed) {
+            const old_stmts = block.statements;
             block.statements = try new_statements.toOwnedSlice(self.allocator);
+            if (old_stmts.len > 0) self.allocator.free(old_stmts);
         }
 
         return changed;
     }
 
-    fn exprHasCall(expr: *const ast.Expr) bool {
+    fn invalidateShadowedLoads(allocator: std.mem.Allocator, loaded_exprs: *std.StringHashMap([]const u8), name: []const u8) void {
+        // Conservatively clear entries whose cached variable or base expression references `name`.
+        var to_remove: [64][]const u8 = undefined;
+        var count: usize = 0;
+        var it = loaded_exprs.iterator();
+        while (it.next()) |entry| {
+            if (std.mem.eql(u8, entry.value_ptr.*, name) or
+                std.mem.startsWith(u8, entry.key_ptr.*, name) or
+                std.mem.indexOf(u8, entry.key_ptr.*, name) != null)
+            {
+                if (count < to_remove.len) {
+                    to_remove[count] = entry.key_ptr.*;
+                    count += 1;
+                }
+            }
+        }
+        if (count == to_remove.len) {
+            var all_it = loaded_exprs.iterator();
+            while (all_it.next()) |entry| allocator.free(entry.key_ptr.*);
+            loaded_exprs.clearRetainingCapacity();
+            return;
+        }
+        for (to_remove[0..count]) |k| {
+            if (loaded_exprs.fetchRemove(k)) |removed| {
+                allocator.free(removed.key);
+            }
+        }
+    }
+
+    fn exprHasCallOrMutBorrow(expr: *const ast.Expr) bool {
         return switch (expr.*) {
-            .CallExpr => true,
-            .BinaryExpr => |b| exprHasCall(b.left) or exprHasCall(b.right),
-            .UnaryExpr => |u| exprHasCall(u.operand),
-            .IndexExpr => |i| exprHasCall(i.array) or exprHasCall(i.index),
-            .MemberExpr => |m| exprHasCall(m.object),
-            .AssignmentExpr => |a| exprHasCall(a.target) or exprHasCall(a.value),
+            .CallExpr, .StaticCallExpr => true,
+            .BinaryExpr => |b| exprHasCallOrMutBorrow(b.left) or exprHasCallOrMutBorrow(b.right),
+            .UnaryExpr => |u| u.op == .BorrowMut or exprHasCallOrMutBorrow(u.operand),
+            .IndexExpr => |i| exprHasCallOrMutBorrow(i.array) or exprHasCallOrMutBorrow(i.index),
+            .MemberExpr => |m| exprHasCallOrMutBorrow(m.object),
+            .AssignmentExpr => |a| exprHasCallOrMutBorrow(a.target) or exprHasCallOrMutBorrow(a.value),
             else => false,
         };
     }
@@ -2235,29 +2370,107 @@ pub const Pass = struct {
         try buffer.appendSlice(self.allocator, "}");
     }
 
+    fn appendExprSignature(self: *Pass, expr: *const ast.Expr, buffer: *std.ArrayList(u8)) anyerror!void {
+        switch (expr.*) {
+            .IntegerLiteral => |lit| {
+                const s = try std.fmt.allocPrint(self.allocator, "int({d})", .{lit.value});
+                defer self.allocator.free(s);
+                try buffer.appendSlice(self.allocator, s);
+            },
+            .FloatLiteral => |lit| {
+                const s = try std.fmt.allocPrint(self.allocator, "flt({d})", .{lit.value});
+                defer self.allocator.free(s);
+                try buffer.appendSlice(self.allocator, s);
+            },
+            .BooleanLiteral => |lit| try buffer.appendSlice(self.allocator, if (lit.value) "true" else "false"),
+            .StringLiteral => |lit| {
+                try buffer.appendSlice(self.allocator, "str(");
+                try buffer.appendSlice(self.allocator, lit.value);
+                try buffer.append(self.allocator, ')');
+            },
+            .Identifier => |id| {
+                try buffer.appendSlice(self.allocator, "id(");
+                try buffer.appendSlice(self.allocator, id.name);
+                try buffer.append(self.allocator, ')');
+            },
+            .BinaryExpr => |bin| {
+                try buffer.appendSlice(self.allocator, "bin(");
+                try buffer.appendSlice(self.allocator, @tagName(bin.op));
+                try buffer.append(self.allocator, ',');
+                try self.appendExprSignature(bin.left, buffer);
+                try buffer.append(self.allocator, ',');
+                try self.appendExprSignature(bin.right, buffer);
+                try buffer.append(self.allocator, ')');
+            },
+            .UnaryExpr => |un| {
+                try buffer.appendSlice(self.allocator, "un(");
+                try buffer.appendSlice(self.allocator, @tagName(un.op));
+                try buffer.append(self.allocator, ',');
+                try self.appendExprSignature(un.operand, buffer);
+                try buffer.append(self.allocator, ')');
+            },
+            .CallExpr => |call| {
+                try buffer.appendSlice(self.allocator, "call(");
+                try self.appendExprSignature(call.callee, buffer);
+                for (call.args) |arg| {
+                    try buffer.append(self.allocator, ',');
+                    try self.appendExprSignature(arg, buffer);
+                }
+                try buffer.append(self.allocator, ')');
+            },
+            else => try buffer.appendSlice(self.allocator, @tagName(expr.*)),
+        }
+    }
+
     fn appendStmtSignature(self: *Pass, stmt: ast.Stmt, buffer: *std.ArrayList(u8)) anyerror!void {
         switch (stmt) {
-            .LetDecl => {
-                try buffer.appendSlice(self.allocator, "let");
+            .LetDecl => |decl| {
+                try buffer.appendSlice(self.allocator, "let(");
+                try buffer.appendSlice(self.allocator, decl.name);
+                if (decl.value) |v| {
+                    try buffer.append(self.allocator, '=');
+                    try self.appendExprSignature(v, buffer);
+                }
+                try buffer.append(self.allocator, ')');
             },
-            .ReturnStmt => {
-                try buffer.appendSlice(self.allocator, "ret");
+            .ReturnStmt => |ret| {
+                try buffer.appendSlice(self.allocator, "ret(");
+                if (ret.value) |v| try self.appendExprSignature(v, buffer);
+                try buffer.append(self.allocator, ')');
             },
-            .IfStmt => {
-                try buffer.appendSlice(self.allocator, "if");
+            .IfStmt => |is| {
+                try buffer.appendSlice(self.allocator, "if(");
+                try self.appendExprSignature(is.condition, buffer);
+                try buffer.append(self.allocator, ',');
+                try self.appendBlockSignature(is.then_block, buffer);
+                if (is.else_block) |eb| {
+                    try buffer.append(self.allocator, ',');
+                    try self.appendBlockSignature(eb, buffer);
+                }
+                try buffer.append(self.allocator, ')');
             },
-            .WhileStmt => {
-                try buffer.appendSlice(self.allocator, "while");
+            .WhileStmt => |ws| {
+                try buffer.appendSlice(self.allocator, "while(");
+                try self.appendExprSignature(ws.condition, buffer);
+                try buffer.append(self.allocator, ',');
+                try self.appendBlockSignature(ws.body, buffer);
+                try buffer.append(self.allocator, ')');
             },
-            .ForStmt => {
-                try buffer.appendSlice(self.allocator, "for");
+            .ForStmt => |fs| {
+                try buffer.appendSlice(self.allocator, "for(");
+                try buffer.appendSlice(self.allocator, fs.iterator);
+                try buffer.append(self.allocator, ',');
+                try self.appendExprSignature(fs.iterable, buffer);
+                try buffer.append(self.allocator, ',');
+                try self.appendBlockSignature(fs.body, buffer);
+                try buffer.append(self.allocator, ')');
             },
-            .ExprStmt => {
-                try buffer.appendSlice(self.allocator, "expr");
+            .ExprStmt => |expr| {
+                try buffer.appendSlice(self.allocator, "expr(");
+                try self.appendExprSignature(expr, buffer);
+                try buffer.append(self.allocator, ')');
             },
-            else => {
-                try buffer.appendSlice(self.allocator, "stmt");
-            },
+            else => try buffer.appendSlice(self.allocator, @tagName(stmt)),
         }
     }
 };

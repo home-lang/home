@@ -148,11 +148,13 @@ pub const TraitSystem = struct {
             .generic_params = generic_params,
         };
 
-        if (try self.traits.fetchPut(trait_def.name, trait_def)) |old| {
+        try self.traits.ensureUnusedCapacity(1);
+        if (self.traits.fetchRemove(name)) |old| {
             self.allocator.free(old.value.name);
             self.allocator.free(old.value.methods);
             self.allocator.free(old.value.associated_types);
         }
+        self.traits.putAssumeCapacity(trait_def.name, trait_def);
     }
 
     /// Implement a trait for a type
@@ -165,29 +167,38 @@ pub const TraitSystem = struct {
         // Verify trait exists
         const trait_def = self.traits.get(trait_name) orelse return error.UndefinedTrait;
 
+        // Verify all required super-traits are implemented for `for_type`
+        for (trait_def.super_traits) |super_name| {
+            if (!self.implementsTrait(for_type, super_name)) {
+                return error.MissingSuperTrait;
+            }
+        }
+
         // Verify all required methods are implemented with matching signatures
         for (trait_def.methods) |method_sig| {
-            if (!method_sig.is_required) continue;
-
             var found = false;
             for (methods) |impl_method| {
                 if (std.mem.eql(u8, impl_method.name, method_sig.name)) {
                     if (impl_method.function.params.len != method_sig.params.len) {
                         return error.MethodSignatureMismatch;
                     }
+                    if (impl_method.function.is_async != method_sig.is_async) {
+                        return error.MethodSignatureMismatch;
+                    }
                     if (method_sig.return_type) |expected_ret| {
-                        if (impl_method.function.return_type) |actual_ret| {
-                            if (!std.mem.eql(u8, actual_ret, expected_ret)) {
-                                return error.MethodSignatureMismatch;
-                            }
+                        const actual_ret = impl_method.function.return_type orelse return error.MethodSignatureMismatch;
+                        if (!std.mem.eql(u8, actual_ret, expected_ret)) {
+                            return error.MethodSignatureMismatch;
                         }
+                    } else if (impl_method.function.return_type != null) {
+                        return error.MethodSignatureMismatch;
                     }
                     found = true;
                     break;
                 }
             }
 
-            if (!found) {
+            if (method_sig.is_required and !found) {
                 return error.MissingRequiredMethod;
             }
         }
@@ -201,14 +212,16 @@ pub const TraitSystem = struct {
         const methods_copy = try self.allocator.dupe(TraitImpl.MethodImpl, methods);
         errdefer self.allocator.free(methods_copy);
 
-        const impl = TraitImpl{
+        var impl = TraitImpl{
             .trait_name = trait_name_copy,
             .for_type = for_type_copy,
             .methods = methods_copy,
             .associated_types = std.StringHashMap([]const u8).init(self.allocator),
         };
+        errdefer impl.associated_types.deinit();
 
         try self.impls.append(self.allocator, impl);
+        errdefer _ = self.impls.pop();
 
         // Generate vtable for dynamic dispatch
         try self.generateVTable(trait_name, for_type);
@@ -269,13 +282,16 @@ pub const TraitSystem = struct {
 
         const key = try std.fmt.allocPrint(self.allocator, "{s}::{s}", .{ type_name, trait_name });
         errdefer self.allocator.free(key);
-        if (try self.vtables.fetchPut(key, vtable)) |old| {
+
+        try self.vtables.ensureUnusedCapacity(1);
+        if (self.vtables.fetchRemove(key)) |old| {
             self.allocator.free(old.key);
             self.allocator.free(old.value.trait_name);
             self.allocator.free(old.value.type_name);
             old.value.methods.deinit();
             self.allocator.destroy(old.value);
         }
+        self.vtables.putAssumeCapacity(key, vtable);
     }
 
     /// Trait object for dynamic dispatch

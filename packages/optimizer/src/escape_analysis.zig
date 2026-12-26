@@ -57,11 +57,38 @@ pub const EscapeAnalyzer = struct {
         }
     }
 
-    fn analyzeStmt(self: *EscapeAnalyzer, stmt: *ast.Stmt) !void {
+    fn analyzeStmt(self: *EscapeAnalyzer, stmt: *ast.Stmt) anyerror!void {
         switch (stmt.*) {
             .FunctionDecl => |*func| {
+                const prev_fn = self.current_function;
                 self.current_function = func.name;
-                defer self.current_function = null;
+                defer self.current_function = prev_fn;
+
+                // Isolate per-function escape state so same-named locals in
+                // different functions never pollute each other.
+                var saved_info = self.escape_info;
+                var saved_escaping = self.escaping_vars;
+                self.escape_info = std.StringHashMap(EscapeStatus).init(self.allocator);
+                self.escaping_vars = std.StringHashMap(void).init(self.allocator);
+                defer {
+                    // Merge function results conservatively into outer summary:
+                    // if a variable escaped in either function, keep the escaping status.
+                    var it = self.escape_info.iterator();
+                    while (it.next()) |entry| {
+                        const existing = saved_info.get(entry.key_ptr.*);
+                        if (existing == null or existing.? == .NoEscape or entry.value_ptr.* != .NoEscape) {
+                            saved_info.put(entry.key_ptr.*, entry.value_ptr.*) catch {};
+                        }
+                    }
+                    var eit = self.escaping_vars.keyIterator();
+                    while (eit.next()) |k| {
+                        saved_escaping.put(k.*, {}) catch {};
+                    }
+                    self.escape_info.deinit();
+                    self.escaping_vars.deinit();
+                    self.escape_info = saved_info;
+                    self.escaping_vars = saved_escaping;
+                }
 
                 // Analyze parameters - they come from outside, so they escape
                 for (func.params) |param| {
@@ -167,11 +194,17 @@ pub const EscapeAnalyzer = struct {
         }
     }
 
-    fn analyzeExpr(self: *EscapeAnalyzer, expr: *ast.Expr) !void {
+    fn analyzeExpr(self: *EscapeAnalyzer, expr: *ast.Expr) anyerror!void {
         switch (expr.*) {
             .CallExpr => |call| {
+                try self.analyzeExpr(call.callee);
                 // Arguments passed to functions may escape
                 for (call.arguments) |arg| {
+                    try self.markEscapesInExpr(arg, .EscapesParameter);
+                }
+            },
+            .StaticCallExpr => |sc| {
+                for (sc.args) |arg| {
                     try self.markEscapesInExpr(arg, .EscapesParameter);
                 }
             },
@@ -183,8 +216,24 @@ pub const EscapeAnalyzer = struct {
             .StructLiteral => |sl| {
                 for (sl.fields) |f| try self.markEscapesInExpr(f.value, .EscapesHeap);
             },
+            .TupleStructLiteral => |tsl| {
+                for (tsl.values) |v| try self.markEscapesInExpr(v, .EscapesHeap);
+            },
             .ArrayLiteral => |arr| {
                 for (arr.elements) |el| try self.markEscapesInExpr(el, .EscapesHeap);
+            },
+            .ArrayRepeat => |rep| {
+                try self.markEscapesInExpr(rep.value, .EscapesHeap);
+                if (rep.count_expr) |c| try self.analyzeExpr(c);
+            },
+            .TupleExpr => |tup| {
+                for (tup.elements) |el| try self.markEscapesInExpr(el, .EscapesHeap);
+            },
+            .MapLiteral => |ml| {
+                for (ml.entries) |e| {
+                    try self.markEscapesInExpr(e.key, .EscapesHeap);
+                    try self.markEscapesInExpr(e.value, .EscapesHeap);
+                }
             },
             .BinaryExpr => |bin| {
                 try self.analyzeExpr(bin.left);
@@ -196,6 +245,55 @@ pub const EscapeAnalyzer = struct {
                 } else {
                     try self.analyzeExpr(un.operand);
                 }
+            },
+            .MemberExpr => |m| try self.analyzeExpr(m.object),
+            .IndexExpr => |idx| {
+                try self.analyzeExpr(idx.array);
+                try self.analyzeExpr(idx.index);
+            },
+            .SliceExpr => |se| {
+                try self.analyzeExpr(se.array);
+                if (se.start) |s| try self.analyzeExpr(s);
+                if (se.end) |e| try self.analyzeExpr(e);
+            },
+            .IfExpr => |ie| {
+                try self.analyzeExpr(ie.condition);
+                try self.analyzeExpr(ie.then_branch);
+                try self.analyzeExpr(ie.else_branch);
+            },
+            .TernaryExpr => |te| {
+                try self.analyzeExpr(te.condition);
+                try self.analyzeExpr(te.true_val);
+                try self.analyzeExpr(te.false_val);
+            },
+            .MatchExpr => |me| {
+                try self.analyzeExpr(me.value);
+                for (me.arms) |arm| {
+                    if (arm.guard) |g| try self.analyzeExpr(g);
+                    try self.analyzeExpr(arm.body);
+                }
+            },
+            .BlockExpr => |be| {
+                for (be.statements) |*s| try self.analyzeStmt(@constCast(s));
+            },
+            .ClosureExpr => |cl| {
+                // Any outer variable referenced inside a closure conservatively escapes to heap.
+                switch (cl.body) {
+                    .Expression => |e| try self.markEscapesInExpr(e, .EscapesHeap),
+                    .Block => |b| {
+                        for (b.statements) |*s| try self.markEscapesInStmt(s, .EscapesHeap);
+                    },
+                }
+            },
+            .SpawnExpr => |sp| try self.markEscapesInExpr(sp.expression, .EscapesHeap),
+            .TryExpr => |te| {
+                try self.analyzeExpr(te.operand);
+                if (te.else_branch) |eb| try self.analyzeExpr(eb);
+            },
+            .TypeCastExpr => |tc| try self.analyzeExpr(tc.value),
+            .AwaitExpr => |ae| try self.analyzeExpr(ae.expression),
+            .ReturnExpr => |re| {
+                if (re.value) |v| try self.markEscapesInExpr(v, .EscapesReturn);
             },
             else => {},
         }
@@ -313,27 +411,154 @@ pub const EscapeAnalyzer = struct {
         };
     }
 
-    fn markEscapesInExpr(self: *EscapeAnalyzer, expr: *ast.Expr, status: EscapeStatus) !void {
+    fn markEscapesInStmt(self: *EscapeAnalyzer, stmt: *const ast.Stmt, status: EscapeStatus) anyerror!void {
+        switch (stmt.*) {
+            .LetDecl => |ld| {
+                if (ld.initializer) |init_e| try self.markEscapesInExpr(init_e, status);
+            },
+            .ExprStmt => |e| try self.markEscapesInExpr(e, status),
+            .ReturnStmt => |r| {
+                if (r.expression) |e| try self.markEscapesInExpr(e, status);
+            },
+            .IfStmt => |i| {
+                try self.markEscapesInExpr(i.condition, status);
+                for (i.then_block.statements) |*s| try self.markEscapesInStmt(s, status);
+                if (i.else_block) |eb| {
+                    for (eb.statements) |*s| try self.markEscapesInStmt(s, status);
+                }
+            },
+            .WhileStmt => |w| {
+                try self.markEscapesInExpr(w.condition, status);
+                for (w.body.statements) |*s| try self.markEscapesInStmt(s, status);
+            },
+            .ForStmt => |f| {
+                for (f.body.statements) |*s| try self.markEscapesInStmt(s, status);
+            },
+            .BlockStmt => |b| {
+                for (b.statements) |*s| try self.markEscapesInStmt(s, status);
+            },
+            else => {},
+        }
+    }
+
+    fn markEscapesInExpr(self: *EscapeAnalyzer, expr: *ast.Expr, status: EscapeStatus) anyerror!void {
         switch (expr.*) {
             .Identifier => |id| {
                 try self.escape_info.put(id.name, status);
-                try self.escaping_vars.put(id.name, {});
-
-                if (status == .EscapesReturn or status == .EscapesHeap or status == .EscapesParameter) {
-                    self.heap_required += 1;
-                } else {
-                    self.stack_eligible += 1;
+                if (status != .NoEscape) {
+                    try self.escaping_vars.put(id.name, {});
                 }
             },
+            .UnaryExpr => |un| try self.markEscapesInExpr(un.operand, status),
             .BinaryExpr => |bin| {
                 try self.markEscapesInExpr(bin.left, status);
                 try self.markEscapesInExpr(bin.right, status);
+            },
+            .AssignmentExpr => |assign| {
+                try self.markEscapesInExpr(assign.target, status);
+                try self.markEscapesInExpr(assign.value, status);
             },
             .CallExpr => |call| {
                 try self.markEscapesInExpr(call.callee, status);
                 for (call.arguments) |arg| {
                     try self.markEscapesInExpr(arg, status);
                 }
+            },
+            .StaticCallExpr => |sc| {
+                for (sc.args) |arg| try self.markEscapesInExpr(arg, status);
+            },
+            .MemberExpr => |m| try self.markEscapesInExpr(m.object, status),
+            .IndexExpr => |idx| {
+                try self.markEscapesInExpr(idx.array, status);
+                try self.markEscapesInExpr(idx.index, status);
+            },
+            .SliceExpr => |se| {
+                try self.markEscapesInExpr(se.array, status);
+                if (se.start) |s| try self.markEscapesInExpr(s, status);
+                if (se.end) |e| try self.markEscapesInExpr(e, status);
+            },
+            .StructLiteral => |sl| {
+                for (sl.fields) |f| try self.markEscapesInExpr(f.value, status);
+            },
+            .TupleStructLiteral => |tsl| {
+                for (tsl.values) |v| try self.markEscapesInExpr(v, status);
+            },
+            .ArrayLiteral => |arr| {
+                for (arr.elements) |el| try self.markEscapesInExpr(el, status);
+            },
+            .ArrayRepeat => |rep| {
+                try self.markEscapesInExpr(rep.value, status);
+                if (rep.count_expr) |c| try self.markEscapesInExpr(c, status);
+            },
+            .TupleExpr => |tup| {
+                for (tup.elements) |el| try self.markEscapesInExpr(el, status);
+            },
+            .MapLiteral => |ml| {
+                for (ml.entries) |e| {
+                    try self.markEscapesInExpr(e.key, status);
+                    try self.markEscapesInExpr(e.value, status);
+                }
+            },
+            .IfExpr => |ie| {
+                try self.markEscapesInExpr(ie.condition, status);
+                try self.markEscapesInExpr(ie.then_branch, status);
+                try self.markEscapesInExpr(ie.else_branch, status);
+            },
+            .TernaryExpr => |te| {
+                try self.markEscapesInExpr(te.condition, status);
+                try self.markEscapesInExpr(te.true_val, status);
+                try self.markEscapesInExpr(te.false_val, status);
+            },
+            .MatchExpr => |me| {
+                try self.markEscapesInExpr(me.value, status);
+                for (me.arms) |arm| {
+                    if (arm.guard) |g| try self.markEscapesInExpr(g, status);
+                    try self.markEscapesInExpr(arm.body, status);
+                }
+            },
+            .BlockExpr => |be| {
+                for (be.statements) |*s| try self.markEscapesInStmt(s, status);
+            },
+            .ClosureExpr => |cl| {
+                switch (cl.body) {
+                    .Expression => |e| try self.markEscapesInExpr(e, status),
+                    .Block => |b| {
+                        for (b.statements) |*s| try self.markEscapesInStmt(s, status);
+                    },
+                }
+            },
+            .TryExpr => |te| {
+                try self.markEscapesInExpr(te.operand, status);
+                if (te.else_branch) |eb| try self.markEscapesInExpr(eb, status);
+            },
+            .TypeCastExpr => |tc| try self.markEscapesInExpr(tc.value, status),
+            .RangeExpr => |re| {
+                try self.markEscapesInExpr(re.start, status);
+                try self.markEscapesInExpr(re.end, status);
+                if (re.step) |s| try self.markEscapesInExpr(s, status);
+            },
+            .PipeExpr => |pe| {
+                try self.markEscapesInExpr(pe.left, status);
+                try self.markEscapesInExpr(pe.right, status);
+            },
+            .SpreadExpr => |se| try self.markEscapesInExpr(se.operand, status),
+            .NullCoalesceExpr => |nc| {
+                try self.markEscapesInExpr(nc.left, status);
+                try self.markEscapesInExpr(nc.right, status);
+            },
+            .SafeNavExpr => |sn| try self.markEscapesInExpr(sn.object, status),
+            .ElvisExpr => |ee| {
+                try self.markEscapesInExpr(ee.left, status);
+                try self.markEscapesInExpr(ee.right, status);
+            },
+            .SafeIndexExpr => |si| {
+                try self.markEscapesInExpr(si.object, status);
+                try self.markEscapesInExpr(si.index, status);
+            },
+            .AwaitExpr => |ae| try self.markEscapesInExpr(ae.expression, status),
+            .SpawnExpr => |sp| try self.markEscapesInExpr(sp.expression, status),
+            .ReturnExpr => |re| {
+                if (re.value) |v| try self.markEscapesInExpr(v, status);
             },
             else => {},
         }

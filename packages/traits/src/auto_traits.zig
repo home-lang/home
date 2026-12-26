@@ -48,20 +48,25 @@ pub fn isSyncWithEnums(
     return checkTrait(.Sync, type_name, structs, enums, &visited, 0);
 }
 
+const VisitedEntry = struct {
+    trait_kind: AutoTrait,
+    name: []const u8,
+};
+
 const VisitedStack = struct {
-    names: [32][]const u8 = undefined,
+    entries: [64]VisitedEntry = undefined,
     len: usize = 0,
 
-    fn contains(self: *const VisitedStack, name: []const u8) bool {
-        for (self.names[0..self.len]) |n| {
-            if (std.mem.eql(u8, n, name)) return true;
+    fn contains(self: *const VisitedStack, trait_kind: AutoTrait, name: []const u8) bool {
+        for (self.entries[0..self.len]) |e| {
+            if (e.trait_kind == trait_kind and std.mem.eql(u8, e.name, name)) return true;
         }
         return false;
     }
 
-    fn push(self: *VisitedStack, name: []const u8) bool {
-        if (self.len >= self.names.len) return false;
-        self.names[self.len] = name;
+    fn push(self: *VisitedStack, trait_kind: AutoTrait, name: []const u8) bool {
+        if (self.len >= self.entries.len) return false;
+        self.entries[self.len] = .{ .trait_kind = trait_kind, .name = name };
         self.len += 1;
         return true;
     }
@@ -70,6 +75,99 @@ const VisitedStack = struct {
         if (self.len > 0) self.len -= 1;
     }
 };
+
+fn substituteTypeParamNames(
+    field_type: []const u8,
+    type_params: []const ast.GenericParam,
+    arg_list: []const []const u8,
+    buf: []u8,
+) ?[]const u8 {
+    // Token-aware substitution: replace identifier tokens matching any type param
+    // (including inside nested `Cell<T>`, `&T`, `Vec<T>`, tuples, etc.).
+    // Returns `null` on buffer truncation so callers fail closed instead of
+    // checking unsubstituted text.
+    var out_len: usize = 0;
+    var i: usize = 0;
+    while (i < field_type.len) {
+        const c = field_type[i];
+        if (std.ascii.isAlphabetic(c) or c == '_') {
+            const start = i;
+            while (i < field_type.len and (std.ascii.isAlphanumeric(field_type[i]) or field_type[i] == '_')) : (i += 1) {}
+            const ident = field_type[start..i];
+            var replacement = ident;
+            for (type_params, 0..) |tp, idx| {
+                if (idx < arg_list.len and std.mem.eql(u8, ident, tp.name)) {
+                    replacement = arg_list[idx];
+                    break;
+                }
+            }
+            if (out_len + replacement.len > buf.len) return null;
+            @memcpy(buf[out_len .. out_len + replacement.len], replacement);
+            out_len += replacement.len;
+        } else {
+            if (out_len + 1 > buf.len) return null;
+            buf[out_len] = c;
+            out_len += 1;
+            i += 1;
+        }
+    }
+    return buf[0..out_len];
+}
+
+fn substituteInferredEnumParams(
+    payload_type: []const u8,
+    arg_list: []const []const u8,
+    structs: ?*const std.StringHashMap(*const ast.StructDecl),
+    enums: ?*const std.StringHashMap(*const ast.EnumDecl),
+    buf: []u8,
+) ?[]const u8 {
+    // `EnumDecl` does not yet carry an explicit `type_params` slice; map distinct
+    // single-letter uppercase type parameter identifiers (e.g. `T`, `U`, `E`) in order
+    // to concrete `arg_list` entries so generic enum payloads like `Cell<T>` resolve properly.
+    var seen: [16][]const u8 = undefined;
+    var seen_len: usize = 0;
+    var out_len: usize = 0;
+    var i: usize = 0;
+    while (i < payload_type.len) {
+        const c = payload_type[i];
+        if (std.ascii.isAlphabetic(c) or c == '_') {
+            const start = i;
+            while (i < payload_type.len and (std.ascii.isAlphanumeric(payload_type[i]) or payload_type[i] == '_')) : (i += 1) {}
+            const ident = payload_type[start..i];
+            var replacement = ident;
+            const is_known_type = isBuiltinSendSyncPrimitive(ident) or
+                isKnownSafeGenericContainer(ident) or
+                (structs != null and structs.?.contains(ident)) or
+                (enums != null and enums.?.contains(ident));
+            if (!is_known_type and ident.len == 1 and std.ascii.isUpper(ident[0])) {
+                var idx: ?usize = null;
+                for (seen[0..seen_len], 0..) |s, si| {
+                    if (std.mem.eql(u8, s, ident)) {
+                        idx = si;
+                        break;
+                    }
+                }
+                if (idx == null) {
+                    if (seen_len >= seen.len) return null;
+                    seen[seen_len] = ident;
+                    idx = seen_len;
+                    seen_len += 1;
+                }
+                if (idx.? >= arg_list.len) return null;
+                replacement = arg_list[idx.?];
+            }
+            if (out_len + replacement.len > buf.len) return null;
+            @memcpy(buf[out_len .. out_len + replacement.len], replacement);
+            out_len += replacement.len;
+        } else {
+            if (out_len + 1 > buf.len) return null;
+            buf[out_len] = c;
+            out_len += 1;
+            i += 1;
+        }
+    }
+    return buf[0..out_len];
+}
 
 fn isAtomicPrimitive(name: []const u8) bool {
     const t = std.mem.trim(u8, name, " \t\r\n");
@@ -112,10 +210,11 @@ fn checkTrait(
     visited: *VisitedStack,
     depth: usize,
 ) bool {
-    // Fail closed on excessive non-cyclic nesting depth (never unsoundly certify `!Send` types).
+    // Fail closed on excessive non-cyclic nesting depth or empty type arguments
+    // (never unsoundly certify `Mutex<>`, `Arc<>`, or missing types as Send/Sync).
     if (depth > 32) return false;
     const t = std.mem.trim(u8, raw_name, " \t\r\n");
-    if (t.len == 0) return true;
+    if (t.len == 0) return false;
 
     // Raw pointers always opt out of both Send and Sync.
     if (t[0] == '*' or std.mem.startsWith(u8, t, "[*]") or std.mem.eql(u8, t, "RawPtr")) {
@@ -225,10 +324,12 @@ fn checkTrait(
 
             // User-defined generic struct: inspect actual struct fields (not just type arguments!)
             // so `UnsafeWrap<i32>` containing a `*u8` field is rejected.
+            // Key visited cycle check on (trait_kind, full instantiated type `t`) so
+            // `Send` coinduction never short-circuits `Sync` checks on `&Self`.
             if (structs) |map| {
                 if (map.get(base)) |decl| {
-                    if (visited.contains(base)) return true; // Coinductive cycle on recursive struct
-                    if (!visited.push(base)) return false;
+                    if (visited.contains(trait_kind, t)) return true;
+                    if (!visited.push(trait_kind, t)) return false;
                     defer visited.pop();
 
                     // Collect concrete type arguments for parameter substitution
@@ -243,34 +344,48 @@ fn checkTrait(
                     }
 
                     for (decl.fields) |field| {
-                        var resolved_field = field.type_name;
-                        for (decl.type_params, 0..) |tp, idx| {
-                            if (idx < arg_count and std.mem.eql(u8, std.mem.trim(u8, field.type_name, " \t"), tp.name)) {
-                                resolved_field = arg_list[idx];
-                                break;
-                            }
-                        }
+                        var sub_buf: [512]u8 = undefined;
+                        const resolved_field = substituteTypeParamNames(
+                            field.type_name,
+                            decl.type_params,
+                            arg_list[0..arg_count],
+                            &sub_buf,
+                        ) orelse return false;
                         if (!checkTrait(trait_kind, resolved_field, structs, enums, visited, depth + 1)) return false;
                     }
                     return true;
                 }
             }
 
-            // User-defined generic enum: inspect variant payload types.
+            // User-defined generic enum: substitute type params into variant payload types.
             if (enums) |emap| {
                 if (emap.get(base)) |edecl| {
-                    if (visited.contains(base)) return true;
-                    if (!visited.push(base)) return false;
+                    if (visited.contains(trait_kind, t)) return true;
+                    if (!visited.push(trait_kind, t)) return false;
                     defer visited.pop();
-                    for (edecl.variants) |variant| {
-                        if (variant.data_type) |payload_ty| {
-                            if (!checkTrait(trait_kind, payload_ty, structs, enums, visited, depth + 1)) return false;
+
+                    var arg_list: [16][]const u8 = undefined;
+                    var arg_count: usize = 0;
+                    var a_it = TopLevelSplit.init(args_raw, ',');
+                    while (a_it.next()) |arg| {
+                        if (arg_count < arg_list.len) {
+                            arg_list[arg_count] = arg;
+                            arg_count += 1;
                         }
                     }
-                    // Also check all concrete type arguments
-                    var iter = TopLevelSplit.init(args_raw, ',');
-                    while (iter.next()) |arg| {
-                        if (!checkTrait(trait_kind, arg, structs, enums, visited, depth + 1)) return false;
+
+                    for (edecl.variants) |variant| {
+                        if (variant.data_type) |payload_ty| {
+                            var sub_buf: [512]u8 = undefined;
+                            const resolved = substituteInferredEnumParams(
+                                payload_ty,
+                                arg_list[0..arg_count],
+                                structs,
+                                enums,
+                                &sub_buf,
+                            ) orelse return false;
+                            if (!checkTrait(trait_kind, resolved, structs, enums, visited, depth + 1)) return false;
+                        }
                     }
                     return true;
                 }
@@ -278,11 +393,14 @@ fn checkTrait(
 
             // Known safe structural containers (Vec, Option, Result, HashMap, Box, etc.)
             if (isKnownSafeGenericContainer(base)) {
+                if (args_raw.len == 0) return false;
                 var iter = TopLevelSplit.init(args_raw, ',');
+                var saw_arg = false;
                 while (iter.next()) |arg| {
+                    saw_arg = true;
                     if (!checkTrait(trait_kind, arg, structs, enums, visited, depth + 1)) return false;
                 }
-                return true;
+                return saw_arg;
             }
 
             // Unknown generic nominal type: fail closed so unverified generic wrappers aren't certified Send/Sync.
@@ -290,22 +408,24 @@ fn checkTrait(
         }
     }
 
-    // Known non-Send / non-Sync nominal names without type args
-    if (std.mem.eql(u8, t, "Rc") or std.mem.eql(u8, t, "Weak")) return false;
-    if (std.mem.eql(u8, t, "Cell") or std.mem.eql(u8, t, "RefCell") or std.mem.eql(u8, t, "UnsafeCell") or
-        std.mem.eql(u8, t, "Receiver") or std.mem.eql(u8, t, "Sender"))
+    // Bare unparameterized wrappers fail closed since their inner `T` is unknown
+    // (e.g. bare `Cell`/`RefCell`/`UnsafeCell`/`Sender`/`Receiver`/`Rc`/`Weak` could wrap `!Send`).
+    if (std.mem.eql(u8, t, "Rc") or std.mem.eql(u8, t, "Weak") or
+        std.mem.eql(u8, t, "Cell") or std.mem.eql(u8, t, "RefCell") or std.mem.eql(u8, t, "UnsafeCell") or
+        std.mem.eql(u8, t, "Receiver") or std.mem.eql(u8, t, "Sender") or
+        std.mem.eql(u8, t, "Mutex") or std.mem.eql(u8, t, "RwLock") or std.mem.eql(u8, t, "Arc"))
     {
-        return trait_kind == .Send;
+        return false;
     }
 
     // Known Send + Sync primitives
     if (isBuiltinSendSyncPrimitive(t)) return true;
 
-    // User-defined struct: derive structurally from all field types with cycle detection.
+    // User-defined struct: derive structurally from all field types with (trait, name) cycle detection.
     if (structs) |map| {
         if (map.get(t)) |decl| {
-            if (visited.contains(t)) return true; // Coinductive cycle on recursive struct
-            if (!visited.push(t)) return false;
+            if (visited.contains(trait_kind, t)) return true;
+            if (!visited.push(trait_kind, t)) return false;
             defer visited.pop();
             for (decl.fields) |field| {
                 if (!checkTrait(trait_kind, field.type_name, structs, enums, visited, depth + 1)) return false;
@@ -317,8 +437,8 @@ fn checkTrait(
     // User-defined enum: derive structurally from all variant payload types.
     if (enums) |emap| {
         if (emap.get(t)) |edecl| {
-            if (visited.contains(t)) return true;
-            if (!visited.push(t)) return false;
+            if (visited.contains(trait_kind, t)) return true;
+            if (!visited.push(trait_kind, t)) return false;
             defer visited.pop();
             for (edecl.variants) |variant| {
                 if (variant.data_type) |payload_ty| {
