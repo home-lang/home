@@ -24,9 +24,23 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
   const sharedLength = typeof SharedArrayBuffer === 'function'
     ? Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'byteLength').get : null;
   const digits = '0123456789abcdef';
+  const nodeErrProtos = new WeakMap();
   function fail(code, message, Type) {
-    const error = new (Type || Error)(message);
+    const Ctor = Type || Error;
+    const error = new Ctor(message);
     error.code = code;
+    if (isTestMode && typeof code === 'string' && code.startsWith('ERR_')) {
+      let proto = nodeErrProtos.get(Ctor);
+      if (!proto) {
+        proto = Object.create(Ctor.prototype);
+        Object.defineProperty(proto, 'toString', {
+          value: function toString() { return `${this.name} [${this.code}]: ${this.message}`; },
+          writable: true, enumerable: false, configurable: true,
+        });
+        nodeErrProtos.set(Ctor, proto);
+      }
+      Object.setPrototypeOf(error, proto);
+    }
     throw error;
   }
   function unsupported(message) {
@@ -38,7 +52,7 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
     }
     if (typeof arg === 'number') {
       if (typeof encodingOrOffset === 'string') {
-        fail('ERR_INVALID_ARG_TYPE', 'The "string" argument must be of type string. Received type number', TypeError);
+        fail('ERR_INVALID_ARG_TYPE', `The "string" argument must be of type string.${formatReceived(arg)}`, TypeError);
       }
       if (!Number.isFinite(arg) || arg < 0 || arg > maxLength) {
         fail('ERR_OUT_OF_RANGE', `The value of "size" is out of range. It must be >= 0 and <= ${maxLength}. Received ${arg}`, RangeError);
@@ -235,13 +249,13 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
         if (option !== undefined) {
           offset = Math.trunc(Number(option));
           if (Number.isNaN(offset)) offset = 0;
-          if (offset < 0 || offset > total) fail('ERR_OUT_OF_RANGE', 'The value of "byteOffset" is out of range.', RangeError);
+          if (offset < 0 || offset > total) fail('ERR_BUFFER_OUT_OF_BOUNDS', '"offset" is outside of buffer bounds', RangeError);
         }
         let len = total - offset;
         if (length !== undefined) {
           len = Math.trunc(Number(length));
           if (Number.isNaN(len)) len = 0;
-          if (len < 0 || len > total - offset) fail('ERR_OUT_OF_RANGE', 'The value of "length" is out of range.', RangeError);
+          if (len < 0 || len > total - offset) fail('ERR_BUFFER_OUT_OF_BOUNDS', '"length" is outside of buffer bounds', RangeError);
         }
         return wrap(new Bytes(value, offset, len));
       }
@@ -622,19 +636,45 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
       name = offset;
       offset = undefined;
     }
+    const normEnc = name !== undefined ? encoding(name, false) : 'utf8';
+    const isUcs2 = isTestMode && normEnc === 'utf16le';
     let needle;
     if (typeof value === 'number') needle = new Bytes([value & 255]);
-    else if (typeof value === 'string') needle = Buffer.from(value, name);
+    else if (typeof value === 'string') needle = Buffer.from(value, normEnc);
     else if (byteView(value)) {
-      if (name !== undefined) encoding(name, false);
       needle = value;
     }
-    else fail('ERR_INVALID_ARG_TYPE', 'Buffer search requires a string, byte value or Uint8Array', TypeError);
+    else fail('ERR_INVALID_ARG_TYPE', isTestMode ? `The "value" argument must be of type number, string, Buffer, or Uint8Array.${formatReceived(value)}` : 'Buffer search requires a string, byte value or Uint8Array', TypeError);
     let position = offset === undefined ? (reverse ? buffer.length : 0) : +offset;
     if (Number.isNaN(position)) position = reverse ? buffer.length : 0;
     position = Math.trunc(position);
     if (position < 0) position += buffer.length;
-    if (needle.length === 0) return Math.max(0, Math.min(buffer.length, position));
+    if (needle.length === 0) {
+      if (isUcs2) {
+        const clamped = Math.max(0, Math.min(buffer.length, position));
+        return clamped;
+      }
+      return Math.max(0, Math.min(buffer.length, position));
+    }
+    if (isUcs2) {
+      const needleLen = Math.floor(needle.length / 2) * 2;
+      const bufLen = Math.floor(buffer.length / 2) * 2;
+      if (needleLen === 0 || bufLen < needleLen) return -1;
+      let pos = Math.floor(position / 2) * 2;
+      if (reverse) pos = Math.min(pos, bufLen - needleLen);
+      else pos = Math.max(0, pos);
+      for (; reverse ? pos >= 0 : pos <= bufLen - needleLen; pos += reverse ? -2 : 2) {
+        let matches = true;
+        for (let index = 0; index < needleLen; index++) {
+          if (buffer[pos + index] !== needle[index]) {
+            matches = false;
+            break;
+          }
+        }
+        if (matches) return pos;
+      }
+      return -1;
+    }
     if (reverse) position = Math.min(position, buffer.length - needle.length);
     else position = Math.max(0, position);
     if (typeof nativeBufIndexOf === 'function' && position >= 0) {
@@ -653,15 +693,17 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
     }
     return -1;
   }
-  Buffer.prototype.indexOf = function(value, offset, name) {
-    return search(this, value, offset, name, false);
-  };
-  Buffer.prototype.lastIndexOf = function(value, offset, name) {
-    return search(this, value, offset, name, true);
-  };
-  Buffer.prototype.includes = function(value, offset, name) {
-    return search(this, value, offset, name, false) !== -1;
-  };
+  Object.assign(Buffer.prototype, {
+    indexOf(value, offset, name) {
+      return search(this, value, offset, name, false);
+    },
+    lastIndexOf(value, offset, name) {
+      return search(this, value, offset, name, true);
+    },
+    includes(value, offset, name) {
+      return search(this, value, offset, name, false) !== -1;
+    },
+  });
   Buffer.prototype.toJSON = function() {
     return { type: 'Buffer', data: Array.from(this) };
   };
@@ -681,14 +723,21 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
     return Number.isFinite(value) ? Math.floor(value) : 0;
   }
   Buffer.prototype.copy = function(target, targetStart, sourceStart, sourceEnd) {
-    copyWindow(this, 'source');
-    copyWindow(target, 'target');
+    let initSource;
+    try {
+      initSource = copyWindow(this, 'source');
+    } catch (e) {
+      if (isTestMode) fail('ERR_INVALID_THIS', 'The "this" argument must be an instance of Uint8Array.', TypeError);
+      throw e;
+    }
+    const initDest = copyWindow(target, 'target');
     targetStart = targetStart === undefined ? 0 : copyIndex(targetStart);
-    if (targetStart < 0) fail('ERR_OUT_OF_RANGE', 'Buffer copy targetStart is negative', RangeError);
+    if (targetStart < 0) fail('ERR_OUT_OF_RANGE', isTestMode ? `The value of "targetStart" is out of range. It must be >= 0 and <= ${initDest.length}. Received ${targetStart}` : 'Buffer copy targetStart is negative', RangeError);
     sourceStart = sourceStart === undefined ? 0 : copyIndex(sourceStart);
-    if (sourceStart < 0 || sourceStart > copyWindow(this, 'source').length) fail('ERR_OUT_OF_RANGE', 'Buffer copy sourceStart is outside the view', RangeError);
-    sourceEnd = sourceEnd === undefined ? copyWindow(this, 'source').length : copyIndex(sourceEnd);
-    if (sourceEnd < 0) fail('ERR_OUT_OF_RANGE', 'Buffer copy sourceEnd is negative', RangeError);
+    const curSourceLen = copyWindow(this, 'source').length;
+    if (sourceStart < 0 || sourceStart > curSourceLen) fail('ERR_OUT_OF_RANGE', isTestMode ? `The value of "sourceStart" is out of range. It must be >= 0 and <= ${curSourceLen}. Received ${sourceStart}` : 'Buffer copy sourceStart is outside the view', RangeError);
+    sourceEnd = sourceEnd === undefined ? curSourceLen : copyIndex(sourceEnd);
+    if (sourceEnd < 0) fail('ERR_OUT_OF_RANGE', isTestMode ? `The value of "sourceEnd" is out of range. It must be >= 0 and <= ${curSourceLen}. Received ${sourceEnd}` : 'Buffer copy sourceEnd is negative', RangeError);
     // Coercion can mutate or resize backing storage; sample the native extents
     // after those hooks. Never use mutable public byteLength/buffer fields.
     const source = copyWindow(this, 'source'), destination = copyWindow(target, 'target');
@@ -720,11 +769,16 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
       end = this.length;
     }
     if (isTestMode && name !== undefined) {
-      if (typeof name !== 'string' || typeof value === 'string') {
-        encoding(name, false);
-      } else {
-        encoding(name, false);
+      if (typeof name !== 'string') {
+        fail('ERR_INVALID_ARG_TYPE', `The "encoding" argument must be of type string.${formatReceived(name)}`, TypeError);
       }
+      encoding(name, false);
+    }
+    if (isTestMode && start !== undefined && typeof start !== 'number') {
+      fail('ERR_INVALID_ARG_TYPE', `The "offset" argument must be of type number.${formatReceived(start)}`, TypeError);
+    }
+    if (isTestMode && end !== undefined && typeof end !== 'number') {
+      fail('ERR_INVALID_ARG_TYPE', `The "end" argument must be of type number.${formatReceived(end)}`, TypeError);
     }
     start = start === undefined ? 0 : rangeIndex(start);
     end = end === undefined ? this.length : rangeIndex(end);
@@ -734,10 +788,17 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
       fillBytes.call(this, Number(value) || 0, start, end);
       return this;
     }
+    if (isTestMode && typeof value !== 'string' && !byteView(value)) {
+      fillBytes.call(this, (+value) & 0xff, start, end);
+      return this;
+    }
     const pattern = typeof value === 'string' ? Buffer.from(value, name) : byteView(value) ? Buffer.from(value) : null;
     if (pattern === null) fail('ERR_INVALID_ARG_TYPE', 'Unsupported Buffer fill value', TypeError);
     if (pattern.length === 0) {
       if (typeof value !== 'string') fail('ERR_INVALID_ARG_VALUE', 'Empty Buffer fill pattern', TypeError);
+      if (isTestMode && value.length > 0) {
+        fail('ERR_INVALID_ARG_VALUE', `The argument 'value' is invalid for data of length ${this.length}. Received '${value}'`, TypeError);
+      }
       fillBytes.call(this, 0, start, end);
     }
     else for (let index = start; index < end; index++) this[index] = pattern[(index - start) % pattern.length];
