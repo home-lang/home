@@ -64,6 +64,7 @@ pub fn nextPowerOfTwo(comptime T: type, value: T) T {
 pub fn rotateLeft(comptime T: type, value: T, shift: T) T {
     const bit_width: usize = @typeInfo(T).int.bits;
     const s: T = shift & @as(T, @intCast(bit_width - 1));
+    if (s == 0) return value;
     return (value << @intCast(s)) | (value >> @intCast(bit_width - s));
 }
 
@@ -71,6 +72,7 @@ pub fn rotateLeft(comptime T: type, value: T, shift: T) T {
 pub fn rotateRight(comptime T: type, value: T, shift: T) T {
     const bit_width: usize = @typeInfo(T).int.bits;
     const s: T = shift & @as(T, @intCast(bit_width - 1));
+    if (s == 0) return value;
     return (value >> @intCast(s)) | (value << @intCast(bit_width - s));
 }
 

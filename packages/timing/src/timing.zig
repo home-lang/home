@@ -62,10 +62,17 @@ pub inline fn getCycles() u64 {
 
     // Platform-specific cycle counter
     return switch (builtin.cpu.arch) {
-        .x86_64 => asm volatile ("rdtsc"
-            : [ret] "={rax}" (-> u64),
-            :
-            : .{ .memory = true }),
+        .x86_64, .x86 => blk: {
+            var low: u32 = undefined;
+            var high: u32 = undefined;
+            asm volatile ("rdtsc"
+                : [low] "={eax}" (low),
+                  [high] "={edx}" (high),
+                :
+                : .{ .memory = true }
+            );
+            break :blk (@as(u64, high) << 32) | @as(u64, low);
+        },
         .aarch64, .aarch64_be => blk: {
             // ARM: Read system timer counter
             var counter: u64 = undefined;
@@ -93,6 +100,7 @@ pub fn benchmark(
     args: anytype,
     iterations: usize,
 ) !TimingMeasurement {
+    if (iterations == 0) return error.InvalidIterations;
     var measurements = try allocator.alloc(u64, iterations);
     defer allocator.free(measurements);
 

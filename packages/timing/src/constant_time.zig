@@ -34,10 +34,12 @@ pub fn select(comptime T: type, condition: u1, a: T, b: T) T {
     const Info = @typeInfo(T);
 
     return switch (Info) {
-        .Int => blk: {
-            // Use bitwise operations for integers
-            const mask = @as(T, condition) *% std.math.maxInt(T);
-            break :blk (a & mask) | (b & ~mask);
+        .int => blk: {
+            const U = @Int(.unsigned, @bitSizeOf(T));
+            const mask: U = 0 -% @as(U, condition);
+            const ua: U = @bitCast(a);
+            const ub: U = @bitCast(b);
+            break :blk @bitCast((ua & mask) | (ub & ~mask));
         },
         else => if (condition == 1) a else b,
     };
@@ -49,7 +51,7 @@ pub fn conditionalCopy(dst: []u8, src: []const u8, condition: u1) void {
     std.debug.assert(dst.len == src.len);
 
     // Create mask: all 1s if condition=1, all 0s if condition=0
-    const mask = @as(u8, condition) *% 0xFF;
+    const mask = @as(u8, 0) -% @as(u8, condition);
 
     for (dst, src) |*d, s| {
         // If condition=1: d = (d & 0) | (s & 0xFF) = s
@@ -58,34 +60,22 @@ pub fn conditionalCopy(dst: []u8, src: []const u8, condition: u1) void {
     }
 }
 
-/// Constant-time less than comparison
+/// Constant-time less than comparison (branchless, no early-exit timing leak)
 /// Returns 1 if a < b, 0 otherwise
 pub fn lessThan(comptime T: type, a: T, b: T) u1 {
     const Info = @typeInfo(T);
-    if (Info != .Int) @compileError("lessThan only works with integers");
+    if (Info != .int) @compileError("lessThan only works with integers");
 
-    // XOR to find differing bits
-    const diff = a ^ b;
+    const bits = @bitSizeOf(T);
+    const U = @Int(.unsigned, bits);
+    const sign_flip: U = if (Info.int.signedness == .signed) (@as(U, 1) << (bits - 1)) else 0;
 
-    // Find most significant differing bit
-    var result: u1 = 0;
-    var mask: T = @as(T, 1) << (@bitSizeOf(T) - 1);
-
-    while (mask != 0) {
-        const bit_a = (a & mask) != 0;
-        const bit_b = (b & mask) != 0;
-        const bits_differ = (diff & mask) != 0;
-
-        // If this is the first differing bit, a < b iff bit_a is 0 and bit_b is 1
-        if (bits_differ) {
-            result = @intFromBool(!bit_a and bit_b);
-            break;
-        }
-
-        mask >>= 1;
-    }
-
-    return result;
+    // Order-preserving map into unsigned space, then branchless borrow-out of (ua - ub).
+    const ua: U = @as(U, @bitCast(a)) ^ sign_flip;
+    const ub: U = @as(U, @bitCast(b)) ^ sign_flip;
+    const diff: U = ua -% ub;
+    const borrow: U = (ua ^ ((ua ^ ub) | (diff ^ ub))) >> (bits - 1);
+    return @intCast(borrow & 1);
 }
 
 /// Constant-time maximum
@@ -104,34 +94,24 @@ pub fn min(comptime T: type, a: T, b: T) T {
 /// Returns 1 if value is zero, 0 otherwise
 pub fn isZero(comptime T: type, value: T) u1 {
     const Info = @typeInfo(T);
-    if (Info != .Int) @compileError("isZero only works with integers");
+    if (Info != .int) @compileError("isZero only works with integers");
 
-    // If value is 0, all bits are 0
-    // If value is non-zero, at least one bit is 1
-    var result = value;
-    var i: usize = 1;
-    while (i < @bitSizeOf(T)) : (i *= 2) {
-        result |= result >> @intCast(i);
-    }
-
-    // Now result has all bits set if value was non-zero
-    // Return 1 if zero, 0 if non-zero
-    return @intFromBool(result == 0);
+    const bits = @bitSizeOf(T);
+    const U = @Int(.unsigned, bits);
+    const u: U = @bitCast(value);
+    const non_zero: U = (u | (0 -% u)) >> (bits - 1);
+    return @intCast(1 - (non_zero & 1));
 }
 
 /// Constant-time absolute value
 pub fn abs(comptime T: type, value: T) T {
     const Info = @typeInfo(T);
-    if (Info != .Int or Info.Int.signedness != .signed) {
+    if (Info != .int or Info.int.signedness != .signed) {
         @compileError("abs only works with signed integers");
     }
 
-    // Extract sign bit (1 if negative, 0 if positive)
-    const sign = @as(T, @bitCast(@as(std.meta.Int(.unsigned, @bitSizeOf(T)), @bitCast(value)))) >> (@bitSizeOf(T) - 1);
-
-    // If negative: flip bits and add 1 (two's complement negation)
-    // If positive: leave unchanged
-    const mask = -sign; // All 1s if negative, all 0s if positive
+    // Arithmetic right shift produces -1 (all 1s) if negative, 0 if non-negative.
+    const mask: T = value >> (@bitSizeOf(T) - 1);
     return (value ^ mask) -% mask;
 }
 
@@ -152,8 +132,7 @@ pub fn verifyHash(hash: []const u8, expected: []const u8) bool {
 
 /// Zero memory securely (prevents compiler optimization)
 pub fn secureZero(buffer: []u8) void {
-    // Use volatile to prevent compiler from optimizing away the memset
-    @memset(buffer, 0);
+    std.crypto.secureZero(u8, buffer);
     timing.compilerBarrier();
 }
 

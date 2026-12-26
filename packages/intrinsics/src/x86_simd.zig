@@ -89,13 +89,13 @@ pub const SSE = struct {
     /// Load 128 bits (unaligned)
     pub fn loadu(comptime T: type, ptr: [*]const T) @Vector(16 / @sizeOf(T), T) {
         if (!comptime isX86()) @compileError("SSE only available on x86");
-        return @as(*const @Vector(16 / @sizeOf(T), T), @ptrCast(ptr)).*;
+        return @as(*align(1) const @Vector(16 / @sizeOf(T), T), @ptrCast(ptr)).*;
     }
 
     /// Store 128 bits (unaligned)
     pub fn storeu(comptime T: type, ptr: [*]T, value: @Vector(16 / @sizeOf(T), T)) void {
         if (!comptime isX86()) @compileError("SSE only available on x86");
-        @as(*@Vector(16 / @sizeOf(T), T), @ptrCast(ptr)).* = value;
+        @as(*align(1) @Vector(16 / @sizeOf(T), T), @ptrCast(ptr)).* = value;
     }
 
     /// Reciprocal estimate (1/x)
@@ -189,7 +189,7 @@ pub const SSE2 = struct {
     pub fn shuffle_pd(a: @Vector(2, f64), b: @Vector(2, f64), comptime mask: u8) @Vector(2, f64) {
         const indices = @Vector(2, i32){
             if ((mask & 0x01) != 0) 1 else 0,
-            if ((mask & 0x02) != 0) 3 else 2,
+            if ((mask & 0x02) != 0) ~@as(i32, 1) else ~@as(i32, 0),
         };
         return @shuffle(f64, a, b, indices);
     }
@@ -219,13 +219,13 @@ pub const AVX = struct {
     /// Load 256 bits (unaligned)
     pub fn loadu_ps(ptr: [*]const f32) @Vector(8, f32) {
         if (!comptime isX86()) @compileError("AVX only available on x86");
-        return @as(*const @Vector(8, f32), @ptrCast(ptr)).*;
+        return @as(*align(1) const @Vector(8, f32), @ptrCast(ptr)).*;
     }
 
     /// Store 256 bits (unaligned)
     pub fn storeu_ps(ptr: [*]f32, value: @Vector(8, f32)) void {
         if (!comptime isX86()) @compileError("AVX only available on x86");
-        @as(*@Vector(8, f32), @ptrCast(ptr)).* = value;
+        @as(*align(1) @Vector(8, f32), @ptrCast(ptr)).* = value;
     }
 
     /// Broadcast scalar to all elements
@@ -272,17 +272,19 @@ pub const AVX2 = struct {
         };
     }
 
-    /// Gather double-precision values
+    /// Gather double-precision values (supports negative signed indices without panic)
     pub fn gather_pd(
         base: [*]const f64,
         indices: @Vector(4, i32),
         comptime scale: i32,
     ) @Vector(4, f64) {
         var result: @Vector(4, f64) = undefined;
+        const base_addr = @intFromPtr(base);
         inline for (0..4) |i| {
             const offset: isize = @as(isize, indices[i]) * scale;
-            const ptr: [*]const f64 = @ptrFromInt(@intFromPtr(base) + @as(usize, @intCast(offset)));
-            result[i] = ptr[0];
+            const addr: usize = base_addr +% @as(usize, @bitCast(offset));
+            const ptr: *align(1) const f64 = @ptrFromInt(addr);
+            result[i] = ptr.*;
         }
         return result;
     }

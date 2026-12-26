@@ -224,10 +224,16 @@ pub fn invlpg(ptr: *const anyopaque) void {
                 : .{ .memory = true }
             );
         },
-        .aarch64, .arm => {
-            asm volatile ("tlbi vaae1, %[ptr]"
+        .aarch64, .aarch64_be => {
+            // ARM64 TLBI VAAE1 takes VA >> 12 (page frame number) and requires DSB ISH + ISB.
+            const va_shifted = @intFromPtr(ptr) >> 12;
+            asm volatile (
+                \\dsb ishst
+                \\tlbi vaae1is, %[va]
+                \\dsb ish
+                \\isb
                 :
-                : [ptr] "r" (@intFromPtr(ptr)),
+                : [va] "r" (va_shifted),
                 : .{ .memory = true }
             );
         },

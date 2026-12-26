@@ -152,29 +152,12 @@ pub fn nextAfter(comptime T: type, x: T, y: T) T {
     return @bitCast(xi);
 }
 
-// Extract mantissa and exponent
+// Extract mantissa and exponent (handles subnormals, zeros, infinities, NaNs)
 pub fn frexp(comptime T: type, value: T) struct { mantissa: T, exponent: i32 } {
-    if (value == 0 or math.isNan(value) or math.isInf(value)) {
-        return .{ .mantissa = value, .exponent = 0 };
-    }
-
-    const bits = @bitSizeOf(T);
-    const mantissa_bits = if (T == f32) 23 else 52;
-    const exponent_bias = if (T == f32) 127 else 1023;
-    const UInt = @Int(.unsigned, bits);
-
-    const value_bits: UInt = @bitCast(value);
-    const exponent_bits = (value_bits >> mantissa_bits) & ((1 << (bits - mantissa_bits - 1)) - 1);
-    const exponent: i32 = @as(i32, @intCast(exponent_bits)) - exponent_bias + 1;
-
-    // Reconstruct mantissa with exponent of -1 (0.5 <= mantissa < 1.0)
-    const mantissa_mask = (1 << mantissa_bits) - 1;
-    const new_exponent: UInt = @intCast(exponent_bias - 1);
-    const mantissa_bits_result = (value_bits & mantissa_mask) | (new_exponent << mantissa_bits) | (value_bits & (1 << (bits - 1)));
-
+    const res = math.frexp(value);
     return .{
-        .mantissa = @bitCast(mantissa_bits_result),
-        .exponent = exponent,
+        .mantissa = res.significand,
+        .exponent = res.exponent,
     };
 }
 
@@ -203,9 +186,12 @@ pub fn remainder(comptime T: type, x: T, y: T) T {
     return x - n * y;
 }
 
-// IEEE 754 remainder (same as C fmod)
+// IEEE 754 truncated remainder (same as C fmod; works for negative denominators)
 pub fn fmod(comptime T: type, x: T, y: T) T {
-    return @mod(x, y);
+    if (y == 0 or math.isNan(x) or math.isNan(y) or math.isInf(x)) {
+        return math.nan(T);
+    }
+    return @rem(x, y);
 }
 
 test "floating-point classification" {

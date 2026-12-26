@@ -264,7 +264,12 @@ fn pollEngine(listen_fd: fd_t) !void {
     var slot_is_client: [MAX_CONNS * 2]bool = undefined;
 
     while (true) {
-        pollfds[0] = .{ .fd = listen_fd, .events = POLLIN, .revents = 0 };
+        // Stop polling listen_fd for POLLIN while at MAX_CONNS to avoid a 100% CPU busy-spin.
+        pollfds[0] = .{
+            .fd = listen_fd,
+            .events = if (n_conns < MAX_CONNS) POLLIN else 0,
+            .revents = 0,
+        };
         var nfds: usize = 1;
         for (conns, 0..) |maybe, ci| {
             const c = maybe orelse continue;
@@ -336,16 +341,14 @@ fn acceptConn(alloc: std.mem.Allocator, client_fd: fd_t) !*Conn {
     const urc = linux.socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, IPPROTO_TCP);
     if (linux.errno(urc) != .SUCCESS) return error.SocketFailed;
     const up_fd: fd_t = @intCast(urc);
+    errdefer _ = linux.close(up_fd);
     setIntSockOpt(client_fd, IPPROTO_TCP, TCP_NODELAY, 1);
     setIntSockOpt(up_fd, IPPROTO_TCP, TCP_NODELAY, 1);
     // Non-blocking connect to a localhost upstream completes ~immediately;
     // EINPROGRESS is fine (poll surfaces real failures as POLLERR).
     switch (linux.errno(linux.connect(up_fd, @ptrCast(&upstream_sa), @sizeOf(Sockaddr)))) {
         .SUCCESS, .INPROGRESS, .AGAIN => {},
-        else => {
-            _ = linux.close(up_fd);
-            return error.ConnectFailed;
-        },
+        else => return error.ConnectFailed,
     }
 
     const conn = try alloc.create(Conn);

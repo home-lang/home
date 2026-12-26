@@ -4,7 +4,9 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-/// Signal types (POSIX signals)
+const is_darwin = builtin.os.tag.isDarwin();
+
+/// Signal types (OS-accurate POSIX signal numbers)
 pub const Signal = enum(i32) {
     SIGHUP = 1, // Hangup
     SIGINT = 2, // Interrupt (Ctrl+C)
@@ -12,29 +14,29 @@ pub const Signal = enum(i32) {
     SIGILL = 4, // Illegal instruction
     SIGTRAP = 5, // Trace trap
     SIGABRT = 6, // Abort
-    SIGBUS = 7, // Bus error
+    SIGBUS = if (is_darwin) 10 else 7, // Bus error
     SIGFPE = 8, // Floating point exception
     SIGKILL = 9, // Kill (cannot be caught)
-    SIGUSR1 = 10, // User-defined signal 1
+    SIGUSR1 = if (is_darwin) 30 else 10, // User-defined signal 1
     SIGSEGV = 11, // Segmentation fault
-    SIGUSR2 = 12, // User-defined signal 2
+    SIGUSR2 = if (is_darwin) 31 else 12, // User-defined signal 2
     SIGPIPE = 13, // Broken pipe
     SIGALRM = 14, // Alarm clock
     SIGTERM = 15, // Termination
-    SIGCHLD = 17, // Child status changed
-    SIGCONT = 18, // Continue
-    SIGSTOP = 19, // Stop (cannot be caught)
-    SIGTSTP = 20, // Stop typed at terminal
+    SIGCHLD = if (is_darwin) 20 else 17, // Child status changed
+    SIGCONT = if (is_darwin) 19 else 18, // Continue
+    SIGSTOP = if (is_darwin) 17 else 19, // Stop (cannot be caught)
+    SIGTSTP = if (is_darwin) 18 else 20, // Stop typed at terminal
     SIGTTIN = 21, // Background read from tty
     SIGTTOU = 22, // Background write to tty
-    SIGURG = 23, // Urgent condition on socket
+    SIGURG = if (is_darwin) 16 else 23, // Urgent condition on socket
     SIGXCPU = 24, // CPU time limit exceeded
     SIGXFSZ = 25, // File size limit exceeded
     SIGVTALRM = 26, // Virtual alarm clock
     SIGPROF = 27, // Profiling alarm clock
     SIGWINCH = 28, // Window size change
-    SIGIO = 29, // I/O now possible
-    SIGPWR = 30, // Power failure
+    SIGIO = if (is_darwin) 23 else 29, // I/O now possible
+    SIGPWR = if (is_darwin) 29 else 30, // Power failure / SIGINFO slot on Darwin
 
     pub fn toInt(self: Signal) i32 {
         return @intFromEnum(self);
@@ -93,9 +95,9 @@ pub const Action = enum {
     handler, // Call custom handler
 };
 
-// Signal handler storage
-var handlers: [32]?Handler = @splat(null);
-var original_handlers: [32]?*const anyopaque = @splat(null);
+// Async-signal-safe atomic handler table (covers signals 0..63)
+var handlers: [64]std.atomic.Value(?Handler) = @splat(std.atomic.Value(?Handler).init(null));
+var original_handlers: [64]std.atomic.Value(?*const anyopaque) = @splat(std.atomic.Value(?*const anyopaque).init(null));
 
 /// Send a signal to a process
 pub fn kill(pid: std.posix.pid_t, sig: Signal) !void {
@@ -103,7 +105,7 @@ pub fn kill(pid: std.posix.pid_t, sig: Signal) !void {
         return error.OperationNotSupported;
     }
 
-    try std.posix.kill(pid, sig.toInt());
+    try std.posix.kill(pid, @enumFromInt(@as(u6, @intCast(sig.toInt()))));
 }
 
 /// Send a signal to the current process
@@ -129,29 +131,29 @@ pub fn setHandler(sig: Signal, handler: Handler) !void {
     }
 
     const sig_num = sig.toInt();
-    if (sig_num < 0 or sig_num >= 32) {
+    if (sig_num <= 0 or sig_num >= handlers.len) {
         return error.InvalidSignal;
     }
 
-    // Store the handler
-    handlers[@intCast(sig_num)] = handler;
+    // Store the handler atomically BEFORE installing the OS signal handler
+    handlers[@intCast(sig_num)].store(handler, .release);
 
-    // Create signal action
     const c = struct {
         extern "c" fn signal(c_int, ?*const anyopaque) ?*const anyopaque;
     };
 
     const wrapper = struct {
-        fn handleSignal(s: c_int) callconv(.C) void {
-            const signal = Signal.fromInt(s) orelse return;
-            if (handlers[@intCast(s)]) |h| {
-                h(signal);
+        fn handleSignal(s: c_int) callconv(.c) void {
+            if (s <= 0 or s >= handlers.len) return;
+            const sig_enum = Signal.fromInt(s) orelse return;
+            if (handlers[@intCast(s)].load(.acquire)) |h| {
+                h(sig_enum);
             }
         }
     }.handleSignal;
 
     const old_handler = c.signal(@intCast(sig_num), @ptrCast(&wrapper));
-    original_handlers[@intCast(sig_num)] = old_handler;
+    original_handlers[@intCast(sig_num)].store(old_handler, .release);
 }
 
 /// Reset signal to default handler
@@ -161,18 +163,18 @@ pub fn resetHandler(sig: Signal) !void {
     }
 
     const sig_num = sig.toInt();
-    if (sig_num < 0 or sig_num >= 32) {
+    if (sig_num <= 0 or sig_num >= handlers.len) {
         return error.InvalidSignal;
     }
-
-    handlers[@intCast(sig_num)] = null;
 
     const c = struct {
         extern "c" fn signal(c_int, ?*const anyopaque) ?*const anyopaque;
         const SIG_DFL: ?*const anyopaque = null;
     };
 
+    // Restore OS default first, then clear stored handler atomically
     _ = c.signal(@intCast(sig_num), c.SIG_DFL);
+    handlers[@intCast(sig_num)].store(null, .release);
 }
 
 /// Ignore a signal
@@ -182,7 +184,7 @@ pub fn ignore(sig: Signal) !void {
     }
 
     const sig_num = sig.toInt();
-    if (sig_num < 0 or sig_num >= 32) {
+    if (sig_num <= 0 or sig_num >= handlers.len) {
         return error.InvalidSignal;
     }
 
@@ -204,10 +206,11 @@ pub fn block(sig: Signal) !void {
         extern "c" fn sigprocmask(c_int, ?*const anyopaque, ?*anyopaque) c_int;
         extern "c" fn sigemptyset(*anyopaque) c_int;
         extern "c" fn sigaddset(*anyopaque, c_int) c_int;
-        const SIG_BLOCK: c_int = 0;
+        // Darwin/BSD: SIG_BLOCK = 1, SIG_UNBLOCK = 2; Linux: SIG_BLOCK = 0, SIG_UNBLOCK = 1
+        const SIG_BLOCK: c_int = if (is_darwin) 1 else 0;
     };
 
-    var set: [128]u8 = undefined;
+    var set: std.c.sigset_t = undefined;
     _ = c.sigemptyset(&set);
     _ = c.sigaddset(&set, @intCast(sig.toInt()));
 
@@ -227,10 +230,10 @@ pub fn unblock(sig: Signal) !void {
         extern "c" fn sigprocmask(c_int, ?*const anyopaque, ?*anyopaque) c_int;
         extern "c" fn sigemptyset(*anyopaque) c_int;
         extern "c" fn sigaddset(*anyopaque, c_int) c_int;
-        const SIG_UNBLOCK: c_int = 1;
+        const SIG_UNBLOCK: c_int = if (is_darwin) 2 else 1;
     };
 
-    var set: [128]u8 = undefined;
+    var set: std.c.sigset_t = undefined;
     _ = c.sigemptyset(&set);
     _ = c.sigaddset(&set, @intCast(sig.toInt()));
 

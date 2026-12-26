@@ -77,14 +77,17 @@ pub fn Volatile(comptime T: type) type {
         /// Wait until specific bits are set
         pub fn waitBitsSet(self: Self, bits: T) void {
             while (!self.testBits(bits)) {
-                // Busy wait
+                std.atomic.spinLoopHint();
             }
         }
 
-        /// Wait until specific bits are clear
+        /// Wait until ALL specified bits are clear
         pub fn waitBitsClear(self: Self, bits: T) void {
-            while (self.testBits(bits)) {
-                // Busy wait
+            if (@typeInfo(T) != .int) {
+                @compileError("waitBitsClear requires integer type");
+            }
+            while ((self.read() & bits) != 0) {
+                std.atomic.spinLoopHint();
             }
         }
 
@@ -176,6 +179,9 @@ pub fn MmioRegister(comptime T: type) type {
         }
 
         pub fn testBits(self: Self, bits: T) bool {
+            if (self.write_only) {
+                @panic("Attempt to read write-only register");
+            }
             return self.volatile_ptr.testBits(bits);
         }
     };
@@ -200,28 +206,28 @@ pub const MmioRegion = struct {
     }
 
     pub fn getRegister(self: MmioRegion, comptime T: type, offset: usize, name: []const u8) MmioRegister(T) {
-        if (offset + @sizeOf(T) > self.size) {
+        if (offset > self.size or @sizeOf(T) > self.size - offset) {
             @panic("Register offset exceeds MMIO region size");
         }
         return MmioRegister(T).init(self.base_addr + offset, name);
     }
 
     pub fn getRegisterReadOnly(self: MmioRegion, comptime T: type, offset: usize, name: []const u8) MmioRegister(T) {
-        if (offset + @sizeOf(T) > self.size) {
+        if (offset > self.size or @sizeOf(T) > self.size - offset) {
             @panic("Register offset exceeds MMIO region size");
         }
         return MmioRegister(T).initReadOnly(self.base_addr + offset, name);
     }
 
     pub fn getRegisterWriteOnly(self: MmioRegion, comptime T: type, offset: usize, name: []const u8) MmioRegister(T) {
-        if (offset + @sizeOf(T) > self.size) {
+        if (offset > self.size or @sizeOf(T) > self.size - offset) {
             @panic("Register offset exceeds MMIO region size");
         }
         return MmioRegister(T).initWriteOnly(self.base_addr + offset, name);
     }
 
     pub fn contains(self: MmioRegion, addr: usize) bool {
-        return addr >= self.base_addr and addr < self.base_addr + self.size;
+        return addr >= self.base_addr and (addr - self.base_addr) < self.size;
     }
 };
 
@@ -230,19 +236,36 @@ pub const MmioRegion = struct {
 // ============================================================================
 
 pub const Barrier = struct {
+    const builtin = @import("builtin");
+
     /// Full memory barrier (read and write)
     pub fn full() void {
-        std.atomic.compilerFence(.seq_cst);
+        switch (builtin.cpu.arch) {
+            .x86_64, .x86 => asm volatile ("mfence" ::: .{ .memory = true }),
+            .aarch64, .aarch64_be => asm volatile ("dmb sy" ::: .{ .memory = true }),
+            .riscv64, .riscv32 => asm volatile ("fence rw, rw" ::: .{ .memory = true }),
+            else => std.atomic.compilerFence(.seq_cst),
+        }
     }
 
     /// Read memory barrier
     pub fn read() void {
-        std.atomic.compilerFence(.acquire);
+        switch (builtin.cpu.arch) {
+            .x86_64, .x86 => asm volatile ("lfence" ::: .{ .memory = true }),
+            .aarch64, .aarch64_be => asm volatile ("dmb ld" ::: .{ .memory = true }),
+            .riscv64, .riscv32 => asm volatile ("fence r, r" ::: .{ .memory = true }),
+            else => std.atomic.compilerFence(.acquire),
+        }
     }
 
     /// Write memory barrier
     pub fn write() void {
-        std.atomic.compilerFence(.release);
+        switch (builtin.cpu.arch) {
+            .x86_64, .x86 => asm volatile ("sfence" ::: .{ .memory = true }),
+            .aarch64, .aarch64_be => asm volatile ("dmb st" ::: .{ .memory = true }),
+            .riscv64, .riscv32 => asm volatile ("fence w, w" ::: .{ .memory = true }),
+            else => std.atomic.compilerFence(.release),
+        }
     }
 };
 
@@ -284,7 +307,7 @@ pub fn VolatileBuffer(comptime T: type) type {
         }
 
         pub fn readSlice(self: Self, dest: []T, offset: usize, count: usize) void {
-            if (offset + count > self.len or count > dest.len) {
+            if (offset > self.len or count > self.len - offset or count > dest.len) {
                 @panic("Buffer read out of bounds");
             }
             for (0..count) |i| {
@@ -293,7 +316,7 @@ pub fn VolatileBuffer(comptime T: type) type {
         }
 
         pub fn writeSlice(self: Self, src: []const T, offset: usize) void {
-            if (offset + src.len > self.len) {
+            if (offset > self.len or src.len > self.len - offset) {
                 @panic("Buffer write out of bounds");
             }
             for (src, 0..) |value, i| {

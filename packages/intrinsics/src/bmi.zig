@@ -167,6 +167,7 @@ pub const BMI2 = struct {
     pub fn rotateRight(comptime T: type, value: T, count: T) T {
         const bit_width = @bitSizeOf(T);
         const c = count & @as(T, @intCast(bit_width - 1));
+        if (c == 0) return value;
         return (value >> @intCast(c)) | (value << @intCast(bit_width - c));
     }
 };

@@ -98,17 +98,35 @@ fn submitPoll(ud: u64, fd: fd_t, mask: u32) !void {
     };
 }
 
+var accept_armed: bool = false;
+
+fn armAccept(listen_fd: fd_t) void {
+    if (accept_armed) return;
+    if (ring.accept(ACCEPT_UD, listen_fd, null, null, dp.SOCK_NONBLOCK)) |_| {
+        accept_armed = true;
+    } else |_| {
+        // Flush SQ and retry once so a temporarily full SQ never permanently kills accept().
+        _ = ring.submit() catch {};
+        if (ring.accept(ACCEPT_UD, listen_fd, null, null, dp.SOCK_NONBLOCK)) |_| {
+            accept_armed = true;
+        } else |_| {}
+    }
+}
+
 pub fn run(listen_fd: fd_t, upstream_sa: *const dp.Sockaddr, debug: bool) !void {
     dbg = debug;
     ring = try linux.IoUring.init(RING_ENTRIES, 0);
     defer ring.deinit();
     for (&conns) |*c| c.* = .{};
+    accept_armed = false;
     dprint("ring up (entries={d}), accepting on fd={d}", .{ RING_ENTRIES, listen_fd });
 
-    _ = try ring.accept(ACCEPT_UD, listen_fd, null, null, dp.SOCK_NONBLOCK);
+    armAccept(listen_fd);
+    if (!accept_armed) return error.AcceptArmFailed;
 
     var cqes: [256]linux.io_uring_cqe = undefined;
     while (true) {
+        if (!accept_armed) armAccept(listen_fd);
         // submit_and_wait flushes queued SQEs *and* waits for ≥1 completion in one
         // enter() — copy_cqes alone never submits (it enters with to_submit=0).
         const subd = ring.submit_and_wait(1) catch |e| {
@@ -124,10 +142,11 @@ pub fn run(listen_fd: fd_t, upstream_sa: *const dp.Sockaddr, debug: bool) !void 
 
 fn handle(cqe: linux.io_uring_cqe, listen_fd: fd_t, upstream_sa: *const dp.Sockaddr) !void {
     if (cqe.user_data == ACCEPT_UD) {
+        accept_armed = false;
         dprint("accept cqe res={d}", .{cqe.res});
         if (cqe.res >= 0)
             onAccept(@intCast(cqe.res), upstream_sa);
-        _ = ring.accept(ACCEPT_UD, listen_fd, null, null, dp.SOCK_NONBLOCK) catch {}; // re-arm (single-shot)
+        armAccept(listen_fd); // re-arm (single-shot)
         return;
     }
 
@@ -138,6 +157,7 @@ fn handle(cqe: linux.io_uring_cqe, listen_fd: fd_t, upstream_sa: *const dp.Socka
     c.in_flight -= 1;
     const h = &c.halves[d.dir];
 
+    const was_closing = c.closing;
     if (!c.closing) switch (d.op) {
         OP_READ => onReadDone(c, h, d, cqe.res),
         OP_WRITE => onWriteDone(c, h, d, cqe.res),
@@ -150,6 +170,12 @@ fn handle(cqe: linux.io_uring_cqe, listen_fd: fd_t, upstream_sa: *const dp.Socka
             c.closing = true;
         },
     };
+
+    // Wake any peer in-flight poll/splice when transitioning to closing so slot/FDs cannot stall.
+    if (c.closing and !was_closing and c.in_flight > 0) {
+        _ = linux.shutdown(c.client, linux.SHUT.RDWR);
+        _ = linux.shutdown(c.upstream, linux.SHUT.RDWR);
+    }
 
     if ((c.closing or (c.halves[0].done and c.halves[1].done)) and c.in_flight == 0)
         freeConn(c);
@@ -198,7 +224,17 @@ fn onAccept(client_fd: fd_t, upstream_sa: *const dp.Sockaddr) void {
     startRead(c, slot, 0);
     // upstream→client: the upstream is still connecting and can't have responded yet —
     // splicing now could surface -ENOTCONN, so just wait for it to become readable.
-    armPoll(c, slot, 1, up_fd, POLLIN, OP_POLLIN);
+    if (!c.closing) armPoll(c, slot, 1, up_fd, POLLIN, OP_POLLIN);
+
+    // If initial SQE submission failed and nothing is in flight, reclaim slot & FDs immediately.
+    if (c.closing) {
+        if (c.in_flight == 0) {
+            freeConn(c);
+        } else {
+            _ = linux.shutdown(c.client, linux.SHUT.RDWR);
+            _ = linux.shutdown(c.upstream, linux.SHUT.RDWR);
+        }
+    }
 }
 
 fn startRead(c: *Conn, slot: usize, dir: u1) void {

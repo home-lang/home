@@ -166,8 +166,13 @@ pub const DateTime = struct {
         // Calculate weekday (Jan 1, 1970 was Thursday = 4)
         const weekday: u8 = @intCast(@mod(days + 4, 7));
 
-        // Calculate year
+        // Calculate year (handles both post-1970 and pre-1970 timestamps without underflow)
         var year: u16 = 1970;
+        while (days < 0 and year > 0) {
+            year -= 1;
+            days += if (isLeapYear(year)) 366 else 365;
+        }
+        if (days < 0) days = 0;
         while (true) {
             const days_in_year: i64 = if (isLeapYear(year)) 366 else 365;
             if (days < days_in_year) break;
@@ -311,6 +316,10 @@ pub const Scheduler = struct {
         const key = try self.allocator.dupe(u8, name);
         errdefer self.allocator.free(key);
 
+        if (self.tasks.fetchRemove(name)) |old| {
+            self.allocator.free(old.key);
+        }
+
         try self.tasks.put(key, Task{
             .name = key,
             .schedule = schedule,
@@ -325,6 +334,10 @@ pub const Scheduler = struct {
 
         const key = try self.allocator.dupe(u8, name);
         errdefer self.allocator.free(key);
+
+        if (self.tasks.fetchRemove(name)) |old| {
+            self.allocator.free(old.key);
+        }
 
         var t = task;
         t.name = key;
@@ -389,40 +402,66 @@ pub const Scheduler = struct {
         const now = getTimestamp();
         const dt = DateTime.fromTimestamp(now);
 
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        const DueTask = struct {
+            name: []u8,
+            callback: *const fn (*TaskContext) void,
+            run_count: u64,
+        };
+        var due: std.ArrayListUnmanaged(DueTask) = .empty;
+        defer {
+            for (due.items) |item| self.allocator.free(item.name);
+            due.deinit(self.allocator);
+        }
 
-        var iter = self.tasks.iterator();
-        while (iter.next()) |entry| {
-            const task = entry.value_ptr;
-            if (!task.enabled) continue;
+        {
+            self.mutex.lock();
+            defer self.mutex.unlock();
 
-            // Check if task should run
-            if (task.schedule.matches(dt)) {
-                // Avoid running multiple times in same minute
-                if (task.last_run) |last| {
-                    const last_dt = DateTime.fromTimestamp(last);
-                    if (last_dt.minute == dt.minute and
-                        last_dt.hour == dt.hour and
-                        last_dt.day == dt.day)
-                    {
-                        continue;
+            var iter = self.tasks.iterator();
+            while (iter.next()) |entry| {
+                const task = entry.value_ptr;
+                if (!task.enabled) continue;
+
+                // Check if task should run
+                if (task.schedule.matches(dt)) {
+                    // Avoid running multiple times in the exact same minute (including year & month)
+                    if (task.last_run) |last| {
+                        const last_dt = DateTime.fromTimestamp(last);
+                        if (last_dt.year == dt.year and
+                            last_dt.month == dt.month and
+                            last_dt.day == dt.day and
+                            last_dt.hour == dt.hour and
+                            last_dt.minute == dt.minute)
+                        {
+                            continue;
+                        }
                     }
+
+                    const name_copy = self.allocator.dupe(u8, task.name) catch continue;
+                    due.append(self.allocator, .{
+                        .name = name_copy,
+                        .callback = task.callback,
+                        .run_count = task.run_count,
+                    }) catch {
+                        self.allocator.free(name_copy);
+                        continue;
+                    };
+                    task.last_run = now;
+                    task.run_count += 1;
                 }
-
-                // Run the task
-                var ctx = TaskContext{
-                    .task_name = task.name,
-                    .scheduled_time = now,
-                    .actual_time = now,
-                    .run_count = task.run_count,
-                    .allocator = self.allocator,
-                };
-
-                task.callback(&ctx);
-                task.last_run = now;
-                task.run_count += 1;
             }
+        }
+
+        // Invoke callbacks outside the mutex so callbacks can safely interact with Scheduler
+        for (due.items) |item| {
+            var ctx = TaskContext{
+                .task_name = item.name,
+                .scheduled_time = now,
+                .actual_time = now,
+                .run_count = item.run_count,
+                .allocator = self.allocator,
+            };
+            item.callback(&ctx);
         }
     }
 
@@ -442,30 +481,39 @@ pub const Scheduler = struct {
 
     /// Run a specific task immediately
     pub fn runNow(self: *Self, name: []const u8) !void {
-        self.mutex.lock();
-
-        const task = self.tasks.getPtr(name) orelse {
-            self.mutex.unlock();
-            return error.TaskNotFound;
-        };
-
         const now = getTimestamp();
+        var task_name_copy: []u8 = undefined;
+        var callback: *const fn (*TaskContext) void = undefined;
+        var run_count: u64 = 0;
+
+        {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+
+            const task = self.tasks.getPtr(name) orelse return error.TaskNotFound;
+            task_name_copy = try self.allocator.dupe(u8, task.name);
+            callback = task.callback;
+            run_count = task.run_count;
+        }
+        defer self.allocator.free(task_name_copy);
+
         var ctx = TaskContext{
-            .task_name = task.name,
+            .task_name = task_name_copy,
             .scheduled_time = now,
             .actual_time = now,
-            .run_count = task.run_count,
+            .run_count = run_count,
             .allocator = self.allocator,
         };
 
-        self.mutex.unlock();
+        callback(&ctx);
 
-        task.callback(&ctx);
-
+        // Re-lookup under lock so concurrent unregister/rehash cannot cause UAF
         self.mutex.lock();
-        task.last_run = now;
-        task.run_count += 1;
-        self.mutex.unlock();
+        defer self.mutex.unlock();
+        if (self.tasks.getPtr(name)) |task| {
+            task.last_run = now;
+            task.run_count += 1;
+        }
     }
 };
 
