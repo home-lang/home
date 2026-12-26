@@ -274,7 +274,9 @@ pub const MachOWriter = struct {
         }
         try file.writePositionalAll(io_val, strtab_bytes.items, stroff);
 
-        try file.setPermissions(io_val, Io.File.Permissions.fromMode(0o755));
+        // Windows files have no executable bit to set.
+        if (comptime Io.File.Permissions.has_executable_bit)
+            try file.setPermissions(io_val, Io.File.Permissions.fromMode(0o755));
     }
 
     /// Write a relocatable 64-bit Mach-O object file (`MH_OBJECT`) linkable directly

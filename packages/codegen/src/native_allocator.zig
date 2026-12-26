@@ -27,6 +27,26 @@ const FreeNode = struct {
     next: ?*FreeNode,
 };
 
+const PageSyscall = if (builtin.os.tag == .windows) VirtualAllocSyscall else MmapSyscall;
+
+const VirtualAllocSyscall = struct {
+    extern "kernel32" fn VirtualAlloc(addr: ?*anyopaque, len: usize, kind: u32, protect: u32) callconv(.winapi) ?*anyopaque;
+    extern "kernel32" fn VirtualFree(addr: *anyopaque, len: usize, kind: u32) callconv(.winapi) c_int;
+
+    const MEM_COMMIT_RESERVE: u32 = 0x3000;
+    const MEM_RELEASE: u32 = 0x8000;
+    const PAGE_READWRITE: u32 = 0x04;
+
+    fn mapPages(len: usize) ?[*]u8 {
+        return @ptrCast(VirtualAlloc(null, len, MEM_COMMIT_RESERVE, PAGE_READWRITE) orelse return null);
+    }
+
+    /// Windows releases a whole reservation at once and wants a length of 0.
+    fn unmapPages(ptr: [*]u8, _: usize) void {
+        _ = VirtualFree(@ptrCast(ptr), 0, MEM_RELEASE);
+    }
+};
+
 const MmapSyscall = struct {
     extern "c" fn mmap(addr: ?*anyopaque, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) ?*anyopaque;
     extern "c" fn munmap(addr: *anyopaque, len: usize) c_int;
@@ -74,7 +94,7 @@ pub const NativeAllocator = struct {
     pub fn deinit(self: *NativeAllocator) void {
         self.acquireLock();
         for (self.slabs.items) |slab| {
-            MmapSyscall.unmapPages(slab, SLAB_SIZE);
+            PageSyscall.unmapPages(slab, SLAB_SIZE);
         }
         self.slabs.deinit(std.heap.page_allocator);
         self.freelists = @splat(null);
@@ -90,9 +110,9 @@ pub const NativeAllocator = struct {
     }
 
     fn refillClassLocked(self: *NativeAllocator, class_idx: usize) bool {
-        const slab = MmapSyscall.mapPages(SLAB_SIZE) orelse return false;
+        const slab = PageSyscall.mapPages(SLAB_SIZE) orelse return false;
         self.slabs.append(std.heap.page_allocator, slab) catch {
-            MmapSyscall.unmapPages(slab, SLAB_SIZE);
+            PageSyscall.unmapPages(slab, SLAB_SIZE);
             return false;
         };
         self.slab_bytes_mapped += SLAB_SIZE;
@@ -135,7 +155,7 @@ pub const NativeAllocator = struct {
         // Large allocation: page-rounded mmap, unmapped directly on free().
         const page_size: usize = std.heap.page_size_min;
         const mapped_len = std.mem.alignForward(usize, total, page_size);
-        const base = MmapSyscall.mapPages(mapped_len) orelse return null;
+        const base = PageSyscall.mapPages(mapped_len) orelse return null;
 
         self.acquireLock();
         self.large_bytes_live += mapped_len;
@@ -155,7 +175,7 @@ pub const NativeAllocator = struct {
 
         if ((tag & LARGE_FLAG) != 0) {
             const mapped_len: usize = @intCast(tag & ~LARGE_FLAG);
-            MmapSyscall.unmapPages(base, mapped_len);
+            PageSyscall.unmapPages(base, mapped_len);
             self.acquireLock();
             self.large_bytes_live -|= mapped_len;
             self.total_frees += 1;
@@ -247,10 +267,10 @@ test "native_allocator #797: 10M alloc/drop loop stays within a single 64 KiB sl
     _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &m0);
     var j: usize = 0;
     while (j < mmap_iters) : (j += 1) {
-        const page = MmapSyscall.mapPages(std.heap.page_size_min) orelse return error.OutOfMemory;
+        const page = PageSyscall.mapPages(std.heap.page_size_min) orelse return error.OutOfMemory;
         page[0] = @truncate(j);
         checksum +%= page[0];
-        MmapSyscall.unmapPages(page, std.heap.page_size_min);
+        PageSyscall.unmapPages(page, std.heap.page_size_min);
     }
     _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &m1);
 

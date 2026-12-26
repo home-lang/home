@@ -337,7 +337,8 @@ pub const RealStatFs = struct {
         return .{
             .mtime = s.mtime.nanoseconds,
             .size = s.size,
-            .inode = s.inode,
+            // Signed on Windows, unsigned elsewhere; only compared for equality.
+            .inode = @bitCast(s.inode),
         };
     }
 };

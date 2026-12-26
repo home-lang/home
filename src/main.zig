@@ -281,8 +281,23 @@ const Io = std.Io;
 var g_io: Io = undefined;
 var g_environ: std.process.Environ = .empty;
 
-extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
-extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+const c_env = struct {
+    extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+    extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    extern "c" fn _putenv_s(name: [*:0]const u8, value: [*:0]const u8) c_int;
+};
+
+/// Sets a variable for this process and its children, replacing any old value.
+fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int {
+    if (comptime native_os == .windows) return c_env._putenv_s(name, value);
+    return c_env.setenv(name, value, overwrite);
+}
+
+fn unsetenv(name: [*:0]const u8) c_int {
+    // An empty value removes the variable on Windows.
+    if (comptime native_os == .windows) return c_env._putenv_s(name, "");
+    return c_env.unsetenv(name);
+}
 extern fn Home__JSGlobalObject__addGc(*home_rt.jsc.JSGlobalObject) void;
 
 /// Get monotonic timestamp in nanoseconds (Zig 0.17 compatible)

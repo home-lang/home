@@ -198,7 +198,9 @@ pub const ElfWriter = struct {
             pos += 64;
         }
 
-        try file.setPermissions(io_val, Io.File.Permissions.fromMode(0o755));
+        // Windows files have no executable bit to set.
+        if (comptime Io.File.Permissions.has_executable_bit)
+            try file.setPermissions(io_val, Io.File.Permissions.fromMode(0o755));
     }
 
     /// External call/reference relocation for ELF64 relocatable `.o` files (`.rela.text`).

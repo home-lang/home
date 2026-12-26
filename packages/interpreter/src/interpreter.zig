@@ -15,6 +15,21 @@ pub const Debugger = @import("debugger.zig").Debugger;
 const concurrency = @import("concurrency.zig");
 const threading = @import("threading");
 
+/// Milliseconds on the monotonic clock behind `now_ms()`.
+fn monotonicMilliseconds() i64 {
+    if (comptime native_os == .windows) {
+        const ntdll = std.os.windows.ntdll;
+        var counter: i64 = undefined;
+        var freq: i64 = undefined;
+        _ = ntdll.RtlQueryPerformanceCounter(&counter);
+        _ = ntdll.RtlQueryPerformanceFrequency(&freq);
+        return @intCast(@divFloor(@as(i128, counter) * 1000, @as(i128, freq)));
+    }
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
+    return @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), 1_000_000);
+}
+
 // Module-level PRNG for random number generation (Zig 0.16: std.crypto.random removed)
 var g_prng = std.Random.DefaultPrng.init(0x853c49e6748fea9b);
 
@@ -3292,10 +3307,7 @@ pub const Interpreter = struct {
                 }
                 return result;
             } else if (std.mem.eql(u8, func_name, "now_ms")) {
-                var ts: std.c.timespec = undefined;
-                _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
-                const ms: i64 = @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), 1_000_000);
-                return Value{ .Int = ms };
+                return Value{ .Int = monotonicMilliseconds() };
             } else if (std.mem.eql(u8, func_name, "assert")) {
                 return try self.builtinAssert(call.args, env);
             } else if (std.mem.eql(u8, func_name, "Ok")) {
