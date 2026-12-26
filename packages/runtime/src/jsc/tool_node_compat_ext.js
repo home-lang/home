@@ -1556,38 +1556,118 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       return enc;
     };
+    const makeFsAbortError = (signal) => {
+      const err = new Error('The operation was aborted');
+      err.name = 'AbortError';
+      err.code = 'ABORT_ERR';
+      if (signal && signal.reason !== undefined) err.cause = signal.reason;
+      return err;
+    };
+    const validateAbortSignal = (opts) => {
+      if (!opts || typeof opts !== 'object' || opts.signal === undefined) return null;
+      const sig = opts.signal;
+      if (sig === null || typeof sig !== 'object' || typeof sig.aborted !== 'boolean' || typeof sig.addEventListener !== 'function') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.signal" property must be an instance of AbortSignal.', TypeError);
+      }
+      return sig;
+    };
+    const readAllFromFdSync = (fd) => {
+      if (typeof fs.readSync !== 'function') {
+        throw nodeErr('ERR_HOME_UNSUPPORTED', 'fs.readSync unavailable');
+      }
+      const chunks = [];
+      const bufSize = 8192;
+      while (true) {
+        const chunk = Buffer.allocUnsafe(bufSize);
+        const n = fs.readSync(fd, chunk, 0, bufSize, null);
+        if (!n || n <= 0) break;
+        chunks.push(n === bufSize ? chunk : chunk.subarray(0, n));
+      }
+      return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
+    };
+    const writeAllToFdSync = (fd, data) => {
+      if (typeof fs.writeSync !== 'function') {
+        throw nodeErr('ERR_HOME_UNSUPPORTED', 'fs.writeSync unavailable');
+      }
+      const buf = Buffer.isBuffer(data)
+        ? data
+        : (typeof data === 'string'
+          ? Buffer.from(data, 'utf8')
+          : (ArrayBuffer.isView(data) ? Buffer.from(data.buffer, data.byteOffset, data.byteLength) : Buffer.from(String(data), 'utf8')));
+      let offset = 0;
+      while (offset < buf.length) {
+        const written = fs.writeSync(fd, buf, offset, buf.length - offset, null);
+        if (!written || written <= 0) break;
+        offset += written;
+      }
+    };
+    const collectIterableWriteData = (data, enc) => {
+      if (data === null || data === undefined || typeof data === 'string' || ArrayBuffer.isView(data)) return data;
+      if (typeof data[Symbol.iterator] === 'function') {
+        const parts = [];
+        for (const chunk of data) {
+          if (typeof chunk === 'string') parts.push(Buffer.from(chunk, enc && enc !== 'buffer' ? enc : 'utf8'));
+          else if (Buffer.isBuffer(chunk)) parts.push(chunk);
+          else if (ArrayBuffer.isView(chunk)) parts.push(Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+          else throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "data" argument must be of type string or an instance of Buffer, TypedArray, or DataView.', TypeError);
+        }
+        return Buffer.concat(parts);
+      }
+      return data;
+    };
+    const collectAsyncIterableWriteData = async (data, enc) => {
+      if (data === null || data === undefined || typeof data === 'string' || ArrayBuffer.isView(data)) return data;
+      if (typeof data[Symbol.asyncIterator] === 'function') {
+        const parts = [];
+        for await (const chunk of data) {
+          if (typeof chunk === 'string') parts.push(Buffer.from(chunk, enc && enc !== 'buffer' ? enc : 'utf8'));
+          else if (Buffer.isBuffer(chunk)) parts.push(chunk);
+          else if (ArrayBuffer.isView(chunk)) parts.push(Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+          else throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "data" argument must be of type string or an instance of Buffer, TypedArray, or DataView.', TypeError);
+        }
+        return Buffer.concat(parts);
+      }
+      return collectIterableWriteData(data, enc);
+    };
     const extractReadEncoding = (opts) => {
       if (typeof opts === 'string') {
         const enc = validateEnc(opts);
-        return { enc, rest: isUtf8Enc(enc) ? opts : undefined };
+        return { enc, signal: null, flag: undefined, rest: isUtf8Enc(enc) ? opts : undefined };
       }
       if (opts && typeof opts === 'object') {
+        const signal = validateAbortSignal(opts);
         const enc = validateEnc(opts.encoding);
+        const flag = opts.flag !== undefined ? numericFlagToString(opts.flag) : undefined;
         const copy = Object.assign({}, opts);
         delete copy.flush;
         delete copy.signal;
+        if (flag !== undefined) copy.flag = flag;
         if (enc && !isUtf8Enc(enc)) delete copy.encoding;
-        return { enc, rest: copy };
+        return { enc, signal, flag, rest: copy };
       }
-      return { enc: null, rest: opts };
+      return { enc: null, signal: null, flag: undefined, rest: opts };
     };
     const cleanWriteArgs = (data, opts) => {
       let enc = null;
+      let signal = null;
       let cleaned = opts;
       if (typeof opts === 'string') {
         enc = validateEnc(opts);
         cleaned = isUtf8Enc(enc) ? opts : undefined;
       } else if (opts && typeof opts === 'object') {
+        signal = validateAbortSignal(opts);
         enc = validateEnc(opts.encoding);
         cleaned = Object.assign({}, opts);
         delete cleaned.flush;
         delete cleaned.signal;
+        if (cleaned.flag !== undefined) cleaned.flag = numericFlagToString(cleaned.flag);
         if (enc && !isUtf8Enc(enc)) delete cleaned.encoding;
       }
+      data = collectIterableWriteData(data, enc);
       if (typeof data === 'string' && enc && !isUtf8Enc(enc) && enc !== 'buffer') {
         data = Buffer.from(data, enc);
       }
-      return { data, opts: cleaned };
+      return { data, opts: cleaned, signal, enc };
     };
     const STAT_NANOS_SYM = Symbol.for('home.fs.statNanos');
     const toBigIntStats = (st) => {
@@ -1647,6 +1727,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         S_IRWXG: 0o070, S_IRGRP: 0o040, S_IWGRP: 0o020, S_IXGRP: 0o010,
         S_IRWXO: 0o007, S_IROTH: 0o004, S_IWOTH: 0o002, S_IXOTH: 0o001,
         COPYFILE_EXCL: 1, COPYFILE_FICLONE: 2, COPYFILE_FICLONE_FORCE: 4,
+        UV_FS_COPYFILE_EXCL: 1, UV_FS_COPYFILE_FICLONE: 2, UV_FS_COPYFILE_FICLONE_FORCE: 4,
       };
       for (const [k, v] of Object.entries(defaults)) {
         if (fs.constants[k] === undefined) {
@@ -1673,12 +1754,35 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return (flag & O_CREAT) ? 'w+' : 'r+';
     };
 
-    // Wrap readFileSync / readFile / promises.readFile for URL/Buffer path + all Buffer encodings
+    // Wrap readFileSync / readFile / promises.readFile for URL/Buffer/fd path, AbortSignal, flags, and all Buffer encodings
+    const formatReadResult = (raw, enc) => {
+      if (enc && enc !== 'buffer') {
+        if (typeof raw === 'string') return raw;
+        return Buffer.from(raw).toString(enc);
+      }
+      return Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+    };
+    const readWithCustomFlagSync = (pathStr, flag, enc) => {
+      const fd = fs.openSync(pathStr, flag);
+      try {
+        const raw = readAllFromFdSync(fd);
+        return formatReadResult(raw, enc);
+      } finally {
+        fs.closeSync(fd);
+      }
+    };
     if (typeof fs.readFileSync === 'function') {
       const origReadFileSync = fs.readFileSync;
       fs.readFileSync = preserveProps(function readFileSync(p, opts) {
-        const { enc, rest } = extractReadEncoding(opts);
-        const raw = origReadFileSync.call(this, toPath(p), rest);
+        const { enc, flag, rest } = extractReadEncoding(opts);
+        if (typeof p === 'number') {
+          return formatReadResult(readAllFromFdSync(p), enc);
+        }
+        const pathStr = toPath(p);
+        if (flag !== undefined && flag !== 'r') {
+          return readWithCustomFlagSync(pathStr, flag, enc);
+        }
+        const raw = origReadFileSync.call(this, pathStr, rest);
         if (enc && !isUtf8Enc(enc) && enc !== 'buffer') return Buffer.from(raw).toString(enc);
         return raw;
       }, origReadFileSync);
@@ -1688,8 +1792,30 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       fs.readFile = preserveProps(function readFile(p, opts, cb) {
         if (typeof opts === 'function') { cb = opts; opts = undefined; }
         if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "cb" argument must be of type function.', TypeError);
-        const { enc, rest } = extractReadEncoding(opts);
-        return origReadFile.call(this, toPath(p), rest, (err, data) => {
+        const { enc, signal, flag, rest } = extractReadEncoding(opts);
+        if (signal && signal.aborted) {
+          queueMicrotask(() => cb(makeFsAbortError(signal)));
+          return;
+        }
+        if (typeof p === 'number') {
+          queueMicrotask(() => {
+            if (signal && signal.aborted) return cb(makeFsAbortError(signal));
+            try { cb(null, formatReadResult(readAllFromFdSync(p), enc)); }
+            catch (err) { cb(err); }
+          });
+          return;
+        }
+        const pathStr = toPath(p);
+        if (flag !== undefined && flag !== 'r') {
+          queueMicrotask(() => {
+            if (signal && signal.aborted) return cb(makeFsAbortError(signal));
+            try { cb(null, readWithCustomFlagSync(pathStr, flag, enc)); }
+            catch (err) { cb(err); }
+          });
+          return;
+        }
+        return origReadFile.call(this, pathStr, rest, (err, data) => {
+          if (signal && signal.aborted) return cb(makeFsAbortError(signal));
           if (err) return cb(err);
           if (enc && !isUtf8Enc(enc) && enc !== 'buffer') return cb(null, Buffer.from(data).toString(enc));
           cb(null, data);
@@ -1699,19 +1825,35 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     if (fs.promises && typeof fs.promises.readFile === 'function') {
       const origPReadFile = fs.promises.readFile;
       fs.promises.readFile = async function readFile(p, opts) {
-        const { enc, rest } = extractReadEncoding(opts);
-        const data = await origPReadFile.call(this, toPath(p), rest);
+        const { enc, signal, flag, rest } = extractReadEncoding(opts);
+        if (signal && signal.aborted) throw makeFsAbortError(signal);
+        if (typeof p === 'number') {
+          return formatReadResult(readAllFromFdSync(p), enc);
+        }
+        if (p && typeof p === 'object' && typeof p.fd === 'number' && typeof p.readFile === 'function') {
+          return p.readFile(opts);
+        }
+        const pathStr = toPath(p);
+        if (flag !== undefined && flag !== 'r') {
+          return readWithCustomFlagSync(pathStr, flag, enc);
+        }
+        const data = await origPReadFile.call(this, pathStr, rest);
+        if (signal && signal.aborted) throw makeFsAbortError(signal);
         if (enc && !isUtf8Enc(enc) && enc !== 'buffer') return Buffer.from(data).toString(enc);
         return data;
       };
     }
 
-    // Wrap writeFileSync / writeFile / appendFileSync / appendFile / promises.*
+    // Wrap writeFileSync / writeFile / appendFileSync / appendFile / promises.* for URL/Buffer/fd, AbortSignal, iterables, and all encodings
     for (const name of ['writeFileSync', 'appendFileSync']) {
       if (typeof fs[name] === 'function') {
         const orig = fs[name];
         fs[name] = preserveProps(function(p, data, opts) {
           const w = cleanWriteArgs(data, opts);
+          if (typeof p === 'number') {
+            writeAllToFdSync(p, w.data);
+            return;
+          }
           return orig.call(this, toPath(p), w.data, w.opts);
         }, orig);
       }
@@ -1721,8 +1863,24 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const orig = fs[name];
         fs[name] = preserveProps(function(p, data, opts, cb) {
           if (typeof opts === 'function') { cb = opts; opts = undefined; }
+          if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "cb" argument must be of type function.', TypeError);
           const w = cleanWriteArgs(data, opts);
-          return orig.call(this, toPath(p), w.data, w.opts, cb);
+          if (w.signal && w.signal.aborted) {
+            queueMicrotask(() => cb(makeFsAbortError(w.signal)));
+            return;
+          }
+          if (typeof p === 'number') {
+            queueMicrotask(() => {
+              if (w.signal && w.signal.aborted) return cb(makeFsAbortError(w.signal));
+              try { writeAllToFdSync(p, w.data); cb(null); }
+              catch (err) { cb(err); }
+            });
+            return;
+          }
+          return orig.call(this, toPath(p), w.data, w.opts, (err) => {
+            if (w.signal && w.signal.aborted) return cb(makeFsAbortError(w.signal));
+            cb(err);
+          });
         }, orig);
       }
     }
@@ -1731,7 +1889,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof fs.promises[name] === 'function') {
           const orig = fs.promises[name];
           fs.promises[name] = async function(p, data, opts) {
-            const w = cleanWriteArgs(data, opts);
+            const signal = validateAbortSignal(opts);
+            if (signal && signal.aborted) throw makeFsAbortError(signal);
+            const enc = typeof opts === 'string' ? validateEnc(opts) : (opts && typeof opts === 'object' ? validateEnc(opts.encoding) : null);
+            const resolvedData = await collectAsyncIterableWriteData(data, enc);
+            if (signal && signal.aborted) throw makeFsAbortError(signal);
+            const w = cleanWriteArgs(resolvedData, opts);
+            if (typeof p === 'number') {
+              writeAllToFdSync(p, w.data);
+              return;
+            }
+            if (p && typeof p === 'object' && typeof p.fd === 'number' && typeof p.writeFile === 'function') {
+              return p.writeFile(w.data, w.opts);
+            }
             return orig.call(this, toPath(p), w.data, w.opts);
           };
         }
@@ -1951,8 +2121,144 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       };
     }
 
-    // Wrap remaining single-path and two-path fs methods (sync, callback, promises) for URL/Buffer paths
-    for (const name of ['existsSync', 'mkdirSync', 'rmSync', 'rmdirSync', 'unlinkSync', 'realpathSync', 'accessSync', 'readlinkSync', 'truncateSync', 'mkdtempSync', 'unlink', 'mkdir', 'rm', 'rmdir', 'realpath', 'access', 'chmod', 'readlink', 'truncate', 'mkdtemp']) {
+    // Wrap remaining single-path and two-path fs methods (sync, callback, promises) for URL/Buffer paths + encodings + copyFile flags
+    const encodePathResult = (res, opts) => {
+      const enc = typeof opts === 'string' ? validateEnc(opts) : (opts && typeof opts === 'object' ? validateEnc(opts.encoding) : null);
+      if (!enc || isUtf8Enc(enc)) return res;
+      const buf = Buffer.isBuffer(res) ? res : Buffer.from(String(res), 'utf8');
+      return enc === 'buffer' ? buf : buf.toString(enc);
+    };
+    const stripNonUtf8Opt = (opts) => {
+      if (typeof opts === 'string') {
+        const enc = validateEnc(opts);
+        return isUtf8Enc(enc) ? opts : 'utf8';
+      }
+      if (opts && typeof opts === 'object') {
+        const enc = validateEnc(opts.encoding);
+        if (enc && !isUtf8Enc(enc)) return Object.assign({}, opts, { encoding: 'utf8' });
+      }
+      return opts;
+    };
+    for (const name of ['realpathSync', 'mkdtempSync', 'readlinkSync']) {
+      if (typeof fs[name] === 'function') {
+        const orig = fs[name];
+        fs[name] = preserveProps(function(p, opts) {
+          const raw = orig.call(this, toPath(p), stripNonUtf8Opt(opts));
+          return encodePathResult(raw, opts);
+        }, orig);
+        if (name === 'realpathSync') {
+          fs.realpathSync.native = preserveProps(function realpathSyncNative(p, opts) {
+            const raw = (orig.native || orig).call(this, toPath(p), stripNonUtf8Opt(opts));
+            return encodePathResult(raw, opts);
+          }, orig.native || orig);
+        }
+      }
+    }
+    for (const name of ['realpath', 'mkdtemp', 'readlink']) {
+      if (typeof fs[name] === 'function') {
+        const orig = fs[name];
+        fs[name] = preserveProps(function(p, optsOrCb, maybeCb) {
+          const cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
+          const opts = typeof optsOrCb === 'function' ? undefined : optsOrCb;
+          if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+          const cleanOpts = stripNonUtf8Opt(opts);
+          const wrapCb = (err, res) => {
+            if (err) return cb(err);
+            try { cb(null, encodePathResult(res, opts)); } catch (e) { cb(e); }
+          };
+          return cleanOpts === undefined ? orig.call(this, toPath(p), wrapCb) : orig.call(this, toPath(p), cleanOpts, wrapCb);
+        }, orig);
+      }
+    }
+    if (fs.promises) {
+      for (const name of ['realpath', 'mkdtemp', 'readlink']) {
+        if (typeof fs.promises[name] === 'function') {
+          const orig = fs.promises[name];
+          fs.promises[name] = async function(p, opts) {
+            const raw = await orig.call(this, toPath(p), stripNonUtf8Opt(opts));
+            return encodePathResult(raw, opts);
+          };
+        }
+      }
+    }
+    const validateCopyMode = (src, dest, mode) => {
+      if (mode === undefined) return 0;
+      if (typeof mode !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "mode" argument must be of type number.', TypeError);
+      if (!Number.isInteger(mode) || mode < 0 || mode > 7) {
+        throw nodeErr('ERR_OUT_OF_RANGE', `The value of "mode" is out of range. It must be >= 0 && <= 7. Received ${mode}`, RangeError);
+      }
+      if (mode & 4) {
+        const err = new Error(`ENOTSUP: operation not supported on socket, copyfile '${src}' -> '${dest}'`);
+        err.code = 'ENOTSUP';
+        err.syscall = 'copyfile';
+        err.path = src;
+        err.dest = dest;
+        throw err;
+      }
+      return mode & 1; // COPYFILE_FICLONE (2) falls back to regular copy per Node.js spec
+    };
+    const validateCopyPaths = (src, dest) => {
+      const s = toPath(src);
+      const d = toPath(dest);
+      if (typeof s !== 'string') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "src" argument must be of type string or an instance of Buffer or URL.', TypeError);
+      if (typeof d !== 'string') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "dest" argument must be of type string or an instance of Buffer or URL.', TypeError);
+      return [s, d];
+    };
+    if (typeof fs.copyFileSync === 'function') {
+      const origCopySync = fs.copyFileSync;
+      fs.copyFileSync = preserveProps(function copyFileSync(src, dest, mode) {
+        const [s, d] = validateCopyPaths(src, dest);
+        const effMode = validateCopyMode(s, d, mode);
+        return origCopySync.call(this, s, d, effMode);
+      }, origCopySync);
+    }
+    if (typeof fs.copyFile === 'function') {
+      const origCopy = fs.copyFile;
+      fs.copyFile = preserveProps(function copyFile(src, dest, modeOrCb, maybeCb) {
+        const cb = typeof modeOrCb === 'function' ? modeOrCb : maybeCb;
+        const mode = typeof modeOrCb === 'function' ? undefined : modeOrCb;
+        if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+        const [s, d] = validateCopyPaths(src, dest);
+        let effMode;
+        try { effMode = validateCopyMode(s, d, mode); }
+        catch (err) {
+          if (err && err.code === 'ENOTSUP') { queueMicrotask(() => cb(err)); return; }
+          throw err;
+        }
+        return origCopy.call(this, s, d, effMode, cb);
+      }, origCopy);
+    }
+    if (fs.promises && typeof fs.promises.copyFile === 'function') {
+      const origPCopy = fs.promises.copyFile;
+      fs.promises.copyFile = async function copyFile(src, dest, mode) {
+        const [s, d] = validateCopyPaths(src, dest);
+        const effMode = validateCopyMode(s, d, mode);
+        return origPCopy.call(this, s, d, effMode);
+      };
+    }
+    if (typeof fs.mkdtempDisposableSync === 'function') {
+      const origMkdtempDisp = fs.mkdtempDisposableSync;
+      fs.mkdtempDisposableSync = preserveProps(function mkdtempDisposableSync(prefix, options) {
+        const dir = fs.mkdtempSync(prefix, options);
+        const pathApi = builtins.path;
+        const absDir = pathApi ? pathApi.resolve(Buffer.isBuffer(dir) ? dir.toString('utf8') : String(dir)) : String(dir);
+        let removed = false;
+        const remove = function remove() {
+          if (removed) return;
+          try {
+            fs.rmSync(absDir, { recursive: true, force: false });
+            removed = true;
+          } catch (err) {
+            if (err && err.code === 'ENOENT') { removed = true; return; }
+            throw err;
+          }
+        };
+        const disposable = { path: dir, remove };
+        if (typeof Symbol.dispose === 'symbol') disposable[Symbol.dispose] = remove;
+        return disposable;
+      }, origMkdtempDisp);
+    }
+    for (const name of ['existsSync', 'mkdirSync', 'rmSync', 'rmdirSync', 'unlinkSync', 'accessSync', 'truncateSync', 'unlink', 'mkdir', 'rm', 'rmdir', 'access', 'chmod', 'truncate']) {
       if (typeof fs[name] === 'function') {
         const orig = fs[name];
         fs[name] = preserveProps(function(p, ...rest) {
@@ -1960,7 +2266,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }, orig);
       }
     }
-    for (const name of ['copyFileSync', 'renameSync', 'symlinkSync', 'cpSync', 'copyFile', 'rename', 'symlink']) {
+    for (const name of ['renameSync', 'symlinkSync', 'cpSync', 'rename', 'symlink']) {
       if (typeof fs[name] === 'function') {
         const orig = fs[name];
         fs[name] = preserveProps(function(a, b, ...rest) {
@@ -1969,7 +2275,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
     }
     if (fs.promises) {
-      for (const name of ['mkdir', 'rm', 'rmdir', 'unlink', 'readdir', 'realpath', 'access', 'chmod', 'readlink', 'truncate', 'mkdtemp']) {
+      for (const name of ['mkdir', 'rm', 'rmdir', 'unlink', 'access', 'chmod', 'truncate']) {
         if (typeof fs.promises[name] === 'function') {
           const orig = fs.promises[name];
           fs.promises[name] = async function(p, ...rest) {
@@ -1977,7 +2283,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           };
         }
       }
-      for (const name of ['copyFile', 'rename', 'symlink', 'cp']) {
+      for (const name of ['rename', 'symlink', 'cp']) {
         if (typeof fs.promises[name] === 'function') {
           const orig = fs.promises[name];
           fs.promises[name] = async function(a, b, ...rest) {
