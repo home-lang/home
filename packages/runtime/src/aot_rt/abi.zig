@@ -7764,6 +7764,269 @@ pub export fn __home_rt_process_ppid() callconv(.c) i64 {
     return @intCast(getppid());
 }
 
+pub export fn __home_rt_buf_from_ab(ab_opt: ?*const ByteBuf) callconv(.c) ?*PackedArray {
+    const ab = ab_opt orelse return __home_rt_packed_arr_new(0);
+    const n: usize = @intCast(ab.len);
+    const arr = __home_rt_packed_arr_new(@intCast(@max(n, 1))) orelse return null;
+    if (n > 0) {
+        if (ab.data) |src| {
+            for (src[0..n]) |b| _ = __home_rt_packed_arr_push(arr, b);
+        }
+    }
+    return arr;
+}
+
+fn crc32UpdateBytes(bytes: []const u8, init_val: i64, has_init: i64) i64 {
+    var h = std.hash.Crc32.init();
+    if (has_init != 0) {
+        const init_u: u32 = @truncate(@as(u64, @bitCast(init_val)));
+        h.crc = ~init_u;
+    }
+    h.update(bytes);
+    return @intCast(h.final());
+}
+
+pub export fn __home_rt_zlib_crc32_str(s_opt: ?*const SimpleStr, init_val: i64, has_init: i64) callconv(.c) i64 {
+    const bytes = if (s_opt) |s| s.slice() else "";
+    return crc32UpdateBytes(bytes, init_val, has_init);
+}
+
+pub export fn __home_rt_zlib_crc32_buf(buf_opt: ?*const PackedArray, init_val: i64, has_init: i64) callconv(.c) i64 {
+    const buf = buf_opt orelse return crc32UpdateBytes("", init_val, has_init);
+    const n: usize = @intCast(buf.len);
+    if (n == 0) return crc32UpdateBytes("", init_val, has_init);
+    const d = buf.data orelse return crc32UpdateBytes("", init_val, has_init);
+    const tmp = std.heap.c_allocator.alloc(u8, n) catch return 0;
+    defer std.heap.c_allocator.free(tmp);
+    for (0..n) |i| tmp[i] = @truncate(d[i]);
+    return crc32UpdateBytes(tmp, init_val, has_init);
+}
+
+fn zlibContainer(kind: i64) std.compress.flate.Container {
+    return switch (kind) {
+        0 => .gzip,
+        1 => .zlib,
+        else => .raw,
+    };
+}
+
+fn zlibCompressSlice(bytes: []const u8, kind: i64) ?*PackedArray {
+    var aw = std.Io.Writer.Allocating.init(std.heap.c_allocator);
+    defer aw.deinit();
+    const win = std.heap.c_allocator.alloc(u8, std.compress.flate.max_window_len) catch return __home_rt_packed_arr_new(0);
+    defer std.heap.c_allocator.free(win);
+    aw.writer.ensureUnusedCapacity(64) catch return __home_rt_packed_arr_new(0);
+    var comp = std.compress.flate.Compress.init(&aw.writer, win, zlibContainer(kind), .default) catch return __home_rt_packed_arr_new(0);
+    comp.writer.writeAll(bytes) catch return __home_rt_packed_arr_new(0);
+    comp.finish() catch return __home_rt_packed_arr_new(0);
+    const out_bytes = aw.written();
+    const arr = __home_rt_packed_arr_new(@intCast(@max(out_bytes.len, 1))) orelse return null;
+    for (out_bytes) |b| _ = __home_rt_packed_arr_push(arr, b);
+    return arr;
+}
+
+pub export fn __home_rt_zlib_compress_str(s_opt: ?*const SimpleStr, kind: i64) callconv(.c) ?*PackedArray {
+    const bytes = if (s_opt) |s| s.slice() else "";
+    return zlibCompressSlice(bytes, kind);
+}
+
+pub export fn __home_rt_zlib_compress_buf(buf_opt: ?*const PackedArray, kind: i64) callconv(.c) ?*PackedArray {
+    const buf = buf_opt orelse return zlibCompressSlice("", kind);
+    const n: usize = @intCast(buf.len);
+    if (n == 0) return zlibCompressSlice("", kind);
+    const d = buf.data orelse return zlibCompressSlice("", kind);
+    const tmp = std.heap.c_allocator.alloc(u8, n) catch return __home_rt_packed_arr_new(0);
+    defer std.heap.c_allocator.free(tmp);
+    for (0..n) |i| tmp[i] = @truncate(d[i]);
+    return zlibCompressSlice(tmp, kind);
+}
+
+pub export fn __home_rt_zlib_decompress_buf(buf_opt: ?*const PackedArray, kind: i64) callconv(.c) ?*PackedArray {
+    const buf = buf_opt orelse return __home_rt_packed_arr_new(0);
+    const n: usize = @intCast(buf.len);
+    if (n == 0) return __home_rt_packed_arr_new(0);
+    const d = buf.data orelse return __home_rt_packed_arr_new(0);
+    const tmp = std.heap.c_allocator.alloc(u8, n) catch return __home_rt_packed_arr_new(0);
+    defer std.heap.c_allocator.free(tmp);
+    for (0..n) |i| tmp[i] = @truncate(d[i]);
+    var reader = std.Io.Reader.fixed(tmp);
+    const win = std.heap.c_allocator.alloc(u8, std.compress.flate.max_window_len) catch return __home_rt_packed_arr_new(0);
+    defer std.heap.c_allocator.free(win);
+    var decomp = std.compress.flate.Decompress.init(&reader, zlibContainer(kind), win);
+    const out_bytes = decomp.reader.allocRemaining(std.heap.c_allocator, .unlimited) catch return __home_rt_packed_arr_new(0);
+    defer std.heap.c_allocator.free(out_bytes);
+    const arr = __home_rt_packed_arr_new(@intCast(@max(out_bytes.len, 1))) orelse return null;
+    for (out_bytes) |b| _ = __home_rt_packed_arr_push(arr, b);
+    return arr;
+}
+
+pub export fn __home_rt_crypto_pbkdf2(
+    pass_opt: ?*const SimpleStr,
+    salt_opt: ?*const SimpleStr,
+    iters_raw: i64,
+    keylen_raw: i64,
+    alg_id: i64,
+) callconv(.c) ?*PackedArray {
+    const klen: usize = if (keylen_raw > 0) @intCast(keylen_raw) else 0;
+    if (klen == 0 or iters_raw <= 0) return __home_rt_packed_arr_new(0);
+    const pass = if (pass_opt) |s| s.slice() else "";
+    const salt = if (salt_opt) |s| s.slice() else "";
+    const rounds: u32 = @intCast(@min(iters_raw, std.math.maxInt(u32)));
+    const dk = std.heap.c_allocator.alloc(u8, klen) catch return __home_rt_packed_arr_new(0);
+    defer std.heap.c_allocator.free(dk);
+    const hmac = std.crypto.auth.hmac;
+    switch (alg_id) {
+        1 => std.crypto.pwhash.pbkdf2(dk, pass, salt, rounds, hmac.sha2.HmacSha512) catch return __home_rt_packed_arr_new(0),
+        2 => std.crypto.pwhash.pbkdf2(dk, pass, salt, rounds, hmac.sha2.HmacSha384) catch return __home_rt_packed_arr_new(0),
+        3 => std.crypto.pwhash.pbkdf2(dk, pass, salt, rounds, hmac.HmacSha1) catch return __home_rt_packed_arr_new(0),
+        else => std.crypto.pwhash.pbkdf2(dk, pass, salt, rounds, hmac.sha2.HmacSha256) catch return __home_rt_packed_arr_new(0),
+    }
+    const arr = __home_rt_packed_arr_new(@intCast(@max(klen, 1))) orelse return null;
+    for (dk) |b| _ = __home_rt_packed_arr_push(arr, b);
+    return arr;
+}
+
+pub export fn __home_rt_crypto_hkdf(
+    alg_id: i64,
+    ikm_opt: ?*const SimpleStr,
+    salt_opt: ?*const SimpleStr,
+    info_opt: ?*const SimpleStr,
+    keylen_raw: i64,
+) callconv(.c) ?*ByteBuf {
+    const klen: usize = if (keylen_raw > 0) @intCast(keylen_raw) else 0;
+    const out = __home_rt_ab_new(@intCast(klen)) orelse return null;
+    if (klen == 0) return out;
+    const dst = (out.data orelse return out)[0..klen];
+    const ikm = if (ikm_opt) |s| s.slice() else "";
+    const salt = if (salt_opt) |s| s.slice() else "";
+    const info = if (info_opt) |s| s.slice() else "";
+    const hkdf = std.crypto.kdf.hkdf;
+    switch (alg_id) {
+        1 => {
+            const H = hkdf.Hkdf(std.crypto.auth.hmac.sha2.HmacSha512);
+            H.expand(dst, info, H.extract(salt, ikm));
+        },
+        2 => {
+            const H = hkdf.Hkdf(std.crypto.auth.hmac.sha2.HmacSha384);
+            H.expand(dst, info, H.extract(salt, ikm));
+        },
+        3 => {
+            const H = hkdf.Hkdf(std.crypto.auth.hmac.HmacSha1);
+            H.expand(dst, info, H.extract(salt, ikm));
+        },
+        else => {
+            const H = hkdf.HkdfSha256;
+            H.expand(dst, info, H.extract(salt, ikm));
+        },
+    }
+    return out;
+}
+
+fn normBufLastFrom(len_i: i64, m_i: i64, from_raw: i64, has_from: i64) i64 {
+    const max_start = len_i - m_i;
+    if (max_start < 0) return -1;
+    if (has_from == 0) return max_start;
+    var f = from_raw;
+    if (f < 0) f = len_i + f;
+    if (f < 0) return -1;
+    return if (f > max_start) max_start else f;
+}
+
+pub export fn __home_rt_buf_last_index_of_byte(buf_opt: ?*const PackedArray, byte_val: i64, from_raw: i64, has_from: i64) callconv(.c) i64 {
+    const buf = buf_opt orelse return -1;
+    const n: i64 = @intCast(buf.len);
+    const start_i = normBufLastFrom(n, 1, from_raw, has_from);
+    if (start_i < 0) return -1;
+    const d = buf.data orelse return -1;
+    const target: u8 = @truncate(@as(u64, @bitCast(byte_val)));
+    var i: usize = @intCast(start_i);
+    while (true) {
+        if (@as(u8, @truncate(d[i])) == target) return @intCast(i);
+        if (i == 0) break;
+        i -= 1;
+    }
+    return -1;
+}
+
+pub export fn __home_rt_buf_last_index_of_str(buf_opt: ?*const PackedArray, s_opt: ?*const SimpleStr, from_raw: i64, has_from: i64) callconv(.c) i64 {
+    const buf = buf_opt orelse return -1;
+    const sl = if (s_opt) |s| s.slice() else return -1;
+    const n: i64 = @intCast(buf.len);
+    const m: i64 = @intCast(sl.len);
+    const start_i = normBufLastFrom(n, m, from_raw, has_from);
+    if (start_i < 0) return -1;
+    if (sl.len == 0) return start_i;
+    const d = buf.data orelse return -1;
+    var i: usize = @intCast(start_i);
+    while (true) {
+        var ok = true;
+        for (sl, 0..) |b, j| {
+            if (@as(u8, @truncate(d[i + j])) != b) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) return @intCast(i);
+        if (i == 0) break;
+        i -= 1;
+    }
+    return -1;
+}
+
+pub export fn __home_rt_buf_last_index_of_buf(buf_opt: ?*const PackedArray, needle_opt: ?*const PackedArray, from_raw: i64, has_from: i64) callconv(.c) i64 {
+    const buf = buf_opt orelse return -1;
+    const needle = needle_opt orelse return -1;
+    const n: i64 = @intCast(buf.len);
+    const m: i64 = @intCast(needle.len);
+    const start_i = normBufLastFrom(n, m, from_raw, has_from);
+    if (start_i < 0) return -1;
+    if (needle.len == 0) return start_i;
+    const d = buf.data orelse return -1;
+    const nd = needle.data orelse return -1;
+    var i: usize = @intCast(start_i);
+    while (true) {
+        var ok = true;
+        for (0..@intCast(m)) |j| {
+            if (@as(u8, @truncate(d[i + j])) != @as(u8, @truncate(nd[j]))) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) return @intCast(i);
+        if (i == 0) break;
+        i -= 1;
+    }
+    return -1;
+}
+
+pub export fn __home_rt_buf_read_var_int(buf_opt: ?*const PackedArray, off_raw: i64, blen_raw: i64, flags: i64) callconv(.c) i64 {
+    const buf = buf_opt orelse return 0;
+    if (off_raw < 0 or blen_raw < 1 or blen_raw > 6) return 0;
+    const off: usize = @intCast(off_raw);
+    const blen: usize = @intCast(blen_raw);
+    if (off + blen > @as(usize, @intCast(buf.len))) return 0;
+    const d = buf.data orelse return 0;
+    const is_le = (flags & 1) != 0;
+    const is_signed = (flags & 2) != 0;
+    var acc: u64 = 0;
+    if (is_le) {
+        var k: usize = blen;
+        while (k > 0) {
+            k -= 1;
+            acc = (acc << 8) | @as(u8, @truncate(d[off + k]));
+        }
+    } else {
+        for (0..blen) |k| {
+            acc = (acc << 8) | @as(u8, @truncate(d[off + k]));
+        }
+    }
+    if (is_signed) {
+        const shift: u6 = @intCast(64 - blen * 8);
+        return (@as(i64, @bitCast(acc << shift))) >> shift;
+    }
+    return @intCast(acc);
+}
+
 // ---- 29 Feature-Gated Modular Builtin Shim Entrypoints (#109, `feature_mask.BUILTIN_SHIMS`) ----
 
 fn shimGate(rt: ?*AotRuntime, feat: fm.Feature) i64 {
@@ -8067,4 +8330,28 @@ test "AOT runtime multi-alg crypto hash/hmac, randomInt, timingSafeEqual, Uint8A
     try testing.expect(__home_rt_os_totalmem() > 0);
     try testing.expect(__home_rt_process_pid() > 0);
     try testing.expect(__home_rt_process_ppid() > 0);
+    // zlib CRC-32 + gzip/deflate/deflateRaw round-trip, PBKDF2, HKDF, Buffer lastIndexOf & readVarInt
+    const h_crc = __home_rt_zlib_crc32_str(__home_rt_str_from_lit("hello", 5), 0, 0);
+    try testing.expectEqual(@as(i64, 907060870), h_crc);
+    try testing.expectEqual(@as(i64, 222957957), __home_rt_zlib_crc32_str(__home_rt_str_from_lit(" world", 6), h_crc, 1));
+    const gz = __home_rt_zlib_compress_str(__home_rt_str_from_lit("hello world hello world", 23), 0).?;
+    try testing.expectEqualStrings("hello world hello world", __home_rt_utf8_decode(__home_rt_zlib_decompress_buf(gz, 0)).?.slice());
+    const df = __home_rt_zlib_compress_str(__home_rt_str_from_lit("hello world hello world", 23), 1).?;
+    try testing.expectEqualStrings("hello world hello world", __home_rt_utf8_decode(__home_rt_zlib_decompress_buf(df, 1)).?.slice());
+    const dr = __home_rt_zlib_compress_str(__home_rt_str_from_lit("hello world hello world", 23), 2).?;
+    try testing.expectEqualStrings("hello world hello world", __home_rt_utf8_decode(__home_rt_zlib_decompress_buf(dr, 2)).?.slice());
+    const pb = __home_rt_crypto_pbkdf2(__home_rt_str_from_lit("password", 8), __home_rt_str_from_lit("salt", 4), 100, 16, 0).?;
+    try testing.expectEqualStrings("07e6997180cf7f12904f04100d405d34", __home_rt_u8_to_hex(pb).?.slice());
+    const hk_ab = __home_rt_crypto_hkdf(0, __home_rt_str_from_lit("secret", 6), __home_rt_str_from_lit("salt", 4), __home_rt_str_from_lit("info", 4), 16).?;
+    const hk_buf = __home_rt_buf_from_ab(hk_ab).?;
+    try testing.expectEqualStrings("f6d2fcc47cb939deafe3853a1e641a27", __home_rt_u8_to_hex(hk_buf).?.slice());
+    const vb = __home_rt_u8_from_hex(__home_rt_str_from_lit("123456789abc", 12)).?;
+    try testing.expectEqual(@as(i64, 1193046), __home_rt_buf_read_var_int(vb, 0, 3, 0));
+    try testing.expectEqual(@as(i64, 7903932), __home_rt_buf_read_var_int(vb, 3, 3, 2));
+    try testing.expectEqual(@as(i64, 5649426), __home_rt_buf_read_var_int(vb, 0, 3, 1));
+    try testing.expectEqual(@as(i64, -4416904), __home_rt_buf_read_var_int(vb, 3, 3, 3));
+    const abra = __home_rt_utf8_encode(__home_rt_str_from_lit("abracadabra", 11)).?;
+    try testing.expectEqual(@as(i64, 7), __home_rt_buf_last_index_of_str(abra, __home_rt_str_from_lit("abra", 4), 0, 0));
+    try testing.expectEqual(@as(i64, 0), __home_rt_buf_last_index_of_str(abra, __home_rt_str_from_lit("abra", 4), 6, 1));
+    try testing.expectEqual(@as(i64, 10), __home_rt_buf_last_index_of_byte(abra, 'a', 0, 0));
 }
