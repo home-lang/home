@@ -231,45 +231,42 @@ pub const FunctionInliner = struct {
         return inst;
     }
 
-    /// Perform inlining optimization on entire function
-    pub fn optimize(self: *FunctionInliner, func: *IR.Function) !bool {
+    /// Perform inlining optimization on entire function using a callee lookup table.
+    /// Never fabricates dummy callees or claims `changed = true` without transforming IR.
+    pub fn optimizeWithCallees(
+        self: *FunctionInliner,
+        func: *IR.Function,
+        callees: ?*const std.StringHashMap(*const IR.Function),
+    ) !bool {
+        const table = callees orelse return false;
         var changed = false;
 
-        // Find all call instructions
         for (func.blocks.items, 0..) |*block, block_idx| {
             var inst_idx: usize = 0;
             while (inst_idx < block.instructions.items.len) {
                 const inst = block.instructions.items[inst_idx];
-
                 if (inst == .call) {
-                    // In a real implementation, we'd look up the callee function
-                    // For now, just check the heuristics
                     const call_depth = self.inline_depth.get(block_idx) orelse 0;
-
-                    // Create a simple dummy callee for testing
-                    var dummy_callee = IR.Function.init(self.allocator, "dummy");
-                    defer dummy_callee.deinit(self.allocator);
-
-                    var dummy_block = IR.BasicBlock.init(self.allocator, 0);
-                    // Small function with 2 instructions
-                    try dummy_block.instructions.append(self.allocator, .{ .move = .{
-                        .dest = .{ .register = 0 },
-                        .src = .{ .constant = 42 },
-                    } });
-                    try dummy_callee.blocks.append(self.allocator, dummy_block);
-
-                    if (self.shouldInline(&dummy_callee, block, call_depth)) {
-                        // Would inline here in real implementation
-                        // For now, just mark as changed
-                        changed = true;
+                    if (table.get(inst.call.func_name)) |callee| {
+                        if (callee != func and self.shouldInline(callee, block, call_depth)) {
+                            if (try self.inlineCall(func, callee, block_idx, inst_idx)) {
+                                try self.inline_depth.put(block_idx, call_depth + 1);
+                                changed = true;
+                                continue;
+                            }
+                        }
                     }
                 }
-
                 inst_idx += 1;
             }
         }
 
         return changed;
+    }
+
+    /// Perform inlining optimization on entire function (no-op without a module callee table).
+    pub fn optimize(self: *FunctionInliner, func: *IR.Function) !bool {
+        return self.optimizeWithCallees(func, null);
     }
 };
 

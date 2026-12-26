@@ -426,13 +426,15 @@ pub const WasmCodegen = struct {
             try writeSection(&out, self.allocator, Section.func_sec, sec.items);
         }
 
-        // 5. Memory section: 1 page (64 KiB)
+        // 5. Memory section: size dynamically to fit `DATA_BASE_OFFSET + data.len` (64 KiB pages)
         {
             var sec: std.ArrayList(u8) = .empty;
             defer sec.deinit(self.allocator);
+            const needed_bytes: usize = @as(usize, DATA_BASE_OFFSET) + self.data.items.len;
+            const pages: u32 = @intCast(@max(@as(usize, 1), (needed_bytes + 65535) / 65536));
             try writeUleb128(&sec, self.allocator, 1);
             try sec.append(self.allocator, 0x00); // min only
-            try writeUleb128(&sec, self.allocator, 1);
+            try writeUleb128(&sec, self.allocator, pages);
             try writeSection(&out, self.allocator, Section.memory_sec, sec.items);
         }
 
@@ -758,13 +760,20 @@ pub const WasmCodegen = struct {
         }
 
         fn allocNamedLocal(self: *FuncCompiler, name: []const u8, kind: ValKind) !u32 {
-            if (self.locals.getPtr(name)) |existing| {
-                existing.kind = kind;
-                return existing.index;
-            }
+            // Always allocate a fresh WASM local slot so inner-block shadowing
+            // never clobbers an outer lexical binding's slot.
             const idx = self.allocTempLocal();
             try self.locals.put(name, .{ .index = idx, .kind = kind });
             return idx;
+        }
+
+        fn emitScopedStmts(self: *FuncCompiler, stmts: []const ast.Stmt) WasmError!void {
+            const saved = try self.locals.clone();
+            defer {
+                self.locals.deinit();
+                self.locals = saved;
+            }
+            try self.emitStmts(stmts);
         }
 
         fn emitStmts(self: *FuncCompiler, stmts: []const ast.Stmt) WasmError!void {
@@ -817,20 +826,29 @@ pub const WasmCodegen = struct {
                     try self.code.append(self.cg.allocator, Op.i64_ne);
                     try self.code.appendSlice(self.cg.allocator, &.{ Op.if_op, ValType.void_block });
                     self.block_depth += 1;
-                    try self.emitStmts(if_stmt.then_block.statements);
+                    try self.emitScopedStmts(if_stmt.then_block.statements);
                     if (if_stmt.else_block) |eb| {
                         try self.code.append(self.cg.allocator, Op.else_op);
-                        try self.emitStmts(eb.statements);
+                        try self.emitScopedStmts(eb.statements);
                     }
                     try self.code.append(self.cg.allocator, Op.end);
                     self.block_depth -= 1;
                 },
                 .WhileStmt => |ws| {
-                    // block $break { loop $continue { if (!cond) br $break; body; br $continue } }
+                    // block $break { loop $loop { if (!cond) br $break; block $continue { body }; continue_expr; br $loop } }
                     try self.code.appendSlice(self.cg.allocator, &.{ Op.block, ValType.void_block });
                     self.block_depth += 1;
                     const break_depth = self.block_depth;
                     try self.code.appendSlice(self.cg.allocator, &.{ Op.loop, ValType.void_block });
+                    self.block_depth += 1;
+                    const loop_depth = self.block_depth;
+
+                    _ = try self.emitExpr(ws.condition);
+                    try self.code.append(self.cg.allocator, Op.i64_eqz);
+                    try self.code.append(self.cg.allocator, Op.br_if);
+                    try writeUleb128(&self.code, self.cg.allocator, self.block_depth - break_depth);
+
+                    try self.code.appendSlice(self.cg.allocator, &.{ Op.block, ValType.void_block });
                     self.block_depth += 1;
                     const continue_depth = self.block_depth;
 
@@ -840,12 +858,10 @@ pub const WasmCodegen = struct {
                     });
                     defer _ = self.loops.pop();
 
-                    _ = try self.emitExpr(ws.condition);
-                    try self.code.append(self.cg.allocator, Op.i64_eqz);
-                    try self.code.append(self.cg.allocator, Op.br_if);
-                    try writeUleb128(&self.code, self.cg.allocator, 1); // branch to $break
+                    try self.emitScopedStmts(ws.body.statements);
 
-                    try self.emitStmts(ws.body.statements);
+                    try self.code.append(self.cg.allocator, Op.end); // end $continue
+                    self.block_depth -= 1;
 
                     if (ws.continue_expr) |ce| {
                         const ck = try self.emitExpr(ce);
@@ -853,15 +869,20 @@ pub const WasmCodegen = struct {
                     }
 
                     try self.code.append(self.cg.allocator, Op.br);
-                    try writeUleb128(&self.code, self.cg.allocator, 0); // loop back
-                    try self.code.append(self.cg.allocator, Op.end); // end loop
+                    try writeUleb128(&self.code, self.cg.allocator, self.block_depth - loop_depth);
+                    try self.code.append(self.cg.allocator, Op.end); // end $loop
                     self.block_depth -= 1;
-                    try self.code.append(self.cg.allocator, Op.end); // end block
+                    try self.code.append(self.cg.allocator, Op.end); // end $break
                     self.block_depth -= 1;
                 },
                 .ForStmt => |fs| {
                     switch (fs.iterable.*) {
                         .RangeExpr => |rng| {
+                            const saved_for_locals = try self.locals.clone();
+                            defer {
+                                self.locals.deinit();
+                                self.locals = saved_for_locals;
+                            }
                             const iter_idx = try self.allocNamedLocal(fs.iterator, .int);
                             const end_idx = self.allocTempLocal();
                             const step_idx = self.allocTempLocal();
@@ -888,7 +909,7 @@ pub const WasmCodegen = struct {
                             const break_depth = self.block_depth;
                             try self.code.appendSlice(self.cg.allocator, &.{ Op.loop, ValType.void_block });
                             self.block_depth += 1;
-                            const continue_depth = self.block_depth;
+                            const loop_depth = self.block_depth;
 
                             // Exit condition: if iter >= end (or iter > end for inclusive)
                             try self.code.append(self.cg.allocator, Op.local_get);
@@ -897,7 +918,12 @@ pub const WasmCodegen = struct {
                             try writeUleb128(&self.code, self.cg.allocator, end_idx);
                             try self.code.append(self.cg.allocator, if (rng.inclusive) Op.i64_gt_s else Op.i64_ge_s);
                             try self.code.append(self.cg.allocator, Op.br_if);
-                            try writeUleb128(&self.code, self.cg.allocator, 1);
+                            try writeUleb128(&self.code, self.cg.allocator, self.block_depth - break_depth);
+
+                            // Inner $continue block so `continue` runs `iter += step` before looping!
+                            try self.code.appendSlice(self.cg.allocator, &.{ Op.block, ValType.void_block });
+                            self.block_depth += 1;
+                            const continue_depth = self.block_depth;
 
                             try self.loops.append(self.cg.allocator, .{
                                 .break_depth = break_depth,
@@ -905,7 +931,10 @@ pub const WasmCodegen = struct {
                             });
                             defer _ = self.loops.pop();
 
-                            try self.emitStmts(fs.body.statements);
+                            try self.emitScopedStmts(fs.body.statements);
+
+                            try self.code.append(self.cg.allocator, Op.end); // end $continue
+                            self.block_depth -= 1;
 
                             // iter = iter + step
                             try self.code.append(self.cg.allocator, Op.local_get);
@@ -917,7 +946,7 @@ pub const WasmCodegen = struct {
                             try writeUleb128(&self.code, self.cg.allocator, iter_idx);
 
                             try self.code.append(self.cg.allocator, Op.br);
-                            try writeUleb128(&self.code, self.cg.allocator, 0);
+                            try writeUleb128(&self.code, self.cg.allocator, self.block_depth - loop_depth);
                             try self.code.append(self.cg.allocator, Op.end);
                             self.block_depth -= 1;
                             try self.code.append(self.cg.allocator, Op.end);
@@ -939,7 +968,7 @@ pub const WasmCodegen = struct {
                     try writeUleb128(&self.code, self.cg.allocator, self.block_depth - top.continue_depth);
                 },
                 .BlockStmt => |blk| {
-                    try self.emitStmts(blk.statements);
+                    try self.emitScopedStmts(blk.statements);
                 },
                 .ExprStmt => |expr| {
                     const kind = try self.emitExpr(expr);
@@ -1089,24 +1118,307 @@ pub const WasmCodegen = struct {
                         }
                     }
 
+                    // Short-circuiting logical `&&` and `||` with boolean normalization (`1 && 2 == 1`).
+                    if (bin.op == .And) {
+                        _ = try self.emitExpr(bin.left);
+                        try self.code.append(self.cg.allocator, Op.i64_const);
+                        try writeSleb128(&self.code, self.cg.allocator, 0);
+                        try self.code.append(self.cg.allocator, Op.i64_ne);
+                        try self.code.appendSlice(self.cg.allocator, &.{ Op.if_op, ValType.t_i64 });
+                        self.block_depth += 1;
+                        _ = try self.emitExpr(bin.right);
+                        try self.code.append(self.cg.allocator, Op.i64_const);
+                        try writeSleb128(&self.code, self.cg.allocator, 0);
+                        try self.code.append(self.cg.allocator, Op.i64_ne);
+                        try self.code.append(self.cg.allocator, Op.i64_extend_i32_u);
+                        try self.code.append(self.cg.allocator, Op.else_op);
+                        try self.code.append(self.cg.allocator, Op.i64_const);
+                        try writeSleb128(&self.code, self.cg.allocator, 0);
+                        try self.code.append(self.cg.allocator, Op.end);
+                        self.block_depth -= 1;
+                        return .bool_val;
+                    }
+                    if (bin.op == .Or) {
+                        _ = try self.emitExpr(bin.left);
+                        try self.code.append(self.cg.allocator, Op.i64_const);
+                        try writeSleb128(&self.code, self.cg.allocator, 0);
+                        try self.code.append(self.cg.allocator, Op.i64_ne);
+                        try self.code.appendSlice(self.cg.allocator, &.{ Op.if_op, ValType.t_i64 });
+                        self.block_depth += 1;
+                        try self.code.append(self.cg.allocator, Op.i64_const);
+                        try writeSleb128(&self.code, self.cg.allocator, 1);
+                        try self.code.append(self.cg.allocator, Op.else_op);
+                        _ = try self.emitExpr(bin.right);
+                        try self.code.append(self.cg.allocator, Op.i64_const);
+                        try writeSleb128(&self.code, self.cg.allocator, 0);
+                        try self.code.append(self.cg.allocator, Op.i64_ne);
+                        try self.code.append(self.cg.allocator, Op.i64_extend_i32_u);
+                        try self.code.append(self.cg.allocator, Op.end);
+                        self.block_depth -= 1;
+                        return .bool_val;
+                    }
+
                     _ = try self.emitExpr(bin.left);
                     _ = try self.emitExpr(bin.right);
 
                     switch (bin.op) {
-                        .Add, .CheckedAdd, .SaturatingAdd, .ClampAdd => {
+                        .Add => {
                             try self.code.append(self.cg.allocator, Op.i64_add);
                             return .int;
                         },
-                        .Sub, .CheckedSub, .SaturatingSub, .ClampSub => {
+                        .CheckedAdd, .SaturatingAdd, .ClampAdd => {
+                            const lhs_tmp = self.allocTempLocal();
+                            const rhs_tmp = self.allocTempLocal();
+                            const res_tmp = self.allocTempLocal();
+                            try self.code.append(self.cg.allocator, Op.local_set);
+                            try writeUleb128(&self.code, self.cg.allocator, rhs_tmp);
+                            try self.code.append(self.cg.allocator, Op.local_set);
+                            try writeUleb128(&self.code, self.cg.allocator, lhs_tmp);
+                            try self.code.append(self.cg.allocator, Op.local_get);
+                            try writeUleb128(&self.code, self.cg.allocator, lhs_tmp);
+                            try self.code.append(self.cg.allocator, Op.local_get);
+                            try writeUleb128(&self.code, self.cg.allocator, rhs_tmp);
+                            try self.code.append(self.cg.allocator, Op.i64_add);
+                            try self.code.append(self.cg.allocator, Op.local_set);
+                            try writeUleb128(&self.code, self.cg.allocator, res_tmp);
+                            // Overflow iff ((res ^ lhs) & (res ^ rhs)) < 0
+                            try self.code.append(self.cg.allocator, Op.local_get);
+                            try writeUleb128(&self.code, self.cg.allocator, res_tmp);
+                            try self.code.append(self.cg.allocator, Op.local_get);
+                            try writeUleb128(&self.code, self.cg.allocator, lhs_tmp);
+                            try self.code.append(self.cg.allocator, Op.i64_xor);
+                            try self.code.append(self.cg.allocator, Op.local_get);
+                            try writeUleb128(&self.code, self.cg.allocator, res_tmp);
+                            try self.code.append(self.cg.allocator, Op.local_get);
+                            try writeUleb128(&self.code, self.cg.allocator, rhs_tmp);
+                            try self.code.append(self.cg.allocator, Op.i64_xor);
+                            try self.code.append(self.cg.allocator, Op.i64_and);
+                            try self.code.append(self.cg.allocator, Op.i64_const);
+                            try writeSleb128(&self.code, self.cg.allocator, 0);
+                            try self.code.append(self.cg.allocator, Op.i64_lt_s);
+                            if (bin.op == .CheckedAdd) {
+                                try self.code.appendSlice(self.cg.allocator, &.{ Op.if_op, ValType.void_block, Op.unreachable_op, Op.end });
+                                try self.code.append(self.cg.allocator, Op.local_get);
+                                try writeUleb128(&self.code, self.cg.allocator, res_tmp);
+                            } else {
+                                try self.code.appendSlice(self.cg.allocator, &.{ Op.if_op, ValType.t_i64 });
+                                try self.code.append(self.cg.allocator, Op.local_get);
+                                try writeUleb128(&self.code, self.cg.allocator, rhs_tmp);
+                                try self.code.append(self.cg.allocator, Op.i64_const);
+                                try writeSleb128(&self.code, self.cg.allocator, 0);
+                                try self.code.append(self.cg.allocator, Op.i64_lt_s);
+                                try self.code.appendSlice(self.cg.allocator, &.{ Op.if_op, ValType.t_i64 });
+                                try self.code.append(self.cg.allocator, Op.i64_const);
+                                try writeSleb128(&self.code, self.cg.allocator, std.math.minInt(i64));
+                                try self.code.append(self.cg.allocator, Op.else_op);
+                                try self.code.append(self.cg.allocator, Op.i64_const);
+                                try writeSleb128(&self.code, self.cg.allocator, std.math.maxInt(i64));
+                                try self.code.append(self.cg.allocator, Op.end);
+                                try self.code.append(self.cg.allocator, Op.else_op);
+                                try self.code.append(self.cg.allocator, Op.local_get);
+                                try writeUleb128(&self.code, self.cg.allocator, res_tmp);
+                                try self.code.append(self.cg.allocator, Op.end);
+                            }
+                            return .int;
+                        },
+                        .Sub => {
                             try self.code.append(self.cg.allocator, Op.i64_sub);
                             return .int;
                         },
-                        .Mul, .CheckedMul, .SaturatingMul, .ClampMul => {
+                        .CheckedSub, .SaturatingSub, .ClampSub => {
+                            const lhs_tmp = self.allocTempLocal();
+                            const rhs_tmp = self.allocTempLocal();
+                            const res_tmp = self.allocTempLocal();
+                            try self.code.append(self.cg.allocator, Op.local_set);
+                            try writeUleb128(&self.code, self.cg.allocator, rhs_tmp);
+                            try self.code.append(self.cg.allocator, Op.local_set);
+                            try writeUleb128(&self.code, self.cg.allocator, lhs_tmp);
+                            try self.code.append(self.cg.allocator, Op.local_get);
+                            try writeUleb128(&self.code, self.cg.allocator, lhs_tmp);
+                            try self.code.append(self.cg.allocator, Op.local_get);
+                            try writeUleb128(&self.code, self.cg.allocator, rhs_tmp);
+                            try self.code.append(self.cg.allocator, Op.i64_sub);
+                            try self.code.append(self.cg.allocator, Op.local_set);
+                            try writeUleb128(&self.code, self.cg.allocator, res_tmp);
+                            // Overflow iff ((lhs ^ rhs) & (lhs ^ res)) < 0
+                            try self.code.append(self.cg.allocator, Op.local_get);
+                            try writeUleb128(&self.code, self.cg.allocator, lhs_tmp);
+                            try self.code.append(self.cg.allocator, Op.local_get);
+                            try writeUleb128(&self.code, self.cg.allocator, rhs_tmp);
+                            try self.code.append(self.cg.allocator, Op.i64_xor);
+                            try self.code.append(self.cg.allocator, Op.local_get);
+                            try writeUleb128(&self.code, self.cg.allocator, lhs_tmp);
+                            try self.code.append(self.cg.allocator, Op.local_get);
+                            try writeUleb128(&self.code, self.cg.allocator, res_tmp);
+                            try self.code.append(self.cg.allocator, Op.i64_xor);
+                            try self.code.append(self.cg.allocator, Op.i64_and);
+                            try self.code.append(self.cg.allocator, Op.i64_const);
+                            try writeSleb128(&self.code, self.cg.allocator, 0);
+                            try self.code.append(self.cg.allocator, Op.i64_lt_s);
+                            if (bin.op == .CheckedSub) {
+                                try self.code.appendSlice(self.cg.allocator, &.{ Op.if_op, ValType.void_block, Op.unreachable_op, Op.end });
+                                try self.code.append(self.cg.allocator, Op.local_get);
+                                try writeUleb128(&self.code, self.cg.allocator, res_tmp);
+                            } else {
+                                try self.code.appendSlice(self.cg.allocator, &.{ Op.if_op, ValType.t_i64 });
+                                try self.code.append(self.cg.allocator, Op.local_get);
+                                try writeUleb128(&self.code, self.cg.allocator, rhs_tmp);
+                                try self.code.append(self.cg.allocator, Op.i64_const);
+                                try writeSleb128(&self.code, self.cg.allocator, 0);
+                                try self.code.append(self.cg.allocator, Op.i64_lt_s);
+                                try self.code.appendSlice(self.cg.allocator, &.{ Op.if_op, ValType.t_i64 });
+                                try self.code.append(self.cg.allocator, Op.i64_const);
+                                try writeSleb128(&self.code, self.cg.allocator, std.math.maxInt(i64));
+                                try self.code.append(self.cg.allocator, Op.else_op);
+                                try self.code.append(self.cg.allocator, Op.i64_const);
+                                try writeSleb128(&self.code, self.cg.allocator, std.math.minInt(i64));
+                                try self.code.append(self.cg.allocator, Op.end);
+                                try self.code.append(self.cg.allocator, Op.else_op);
+                                try self.code.append(self.cg.allocator, Op.local_get);
+                                try writeUleb128(&self.code, self.cg.allocator, res_tmp);
+                                try self.code.append(self.cg.allocator, Op.end);
+                            }
+                            return .int;
+                        },
+                        .Mul => {
                             try self.code.append(self.cg.allocator, Op.i64_mul);
                             return .int;
                         },
-                        .Div, .IntDiv, .CheckedDiv, .SaturatingDiv => {
+                        .CheckedMul, .SaturatingMul, .ClampMul => {
+                            const lhs_tmp = self.allocTempLocal();
+                            const rhs_tmp = self.allocTempLocal();
+                            const res_tmp = self.allocTempLocal();
+                            try self.code.append(self.cg.allocator, Op.local_set);
+                            try writeUleb128(&self.code, self.cg.allocator, rhs_tmp);
+                            try self.code.append(self.cg.allocator, Op.local_set);
+                            try writeUleb128(&self.code, self.cg.allocator, lhs_tmp);
+                            try self.code.append(self.cg.allocator, Op.local_get);
+                            try writeUleb128(&self.code, self.cg.allocator, lhs_tmp);
+                            try self.code.append(self.cg.allocator, Op.local_get);
+                            try writeUleb128(&self.code, self.cg.allocator, rhs_tmp);
+                            try self.code.append(self.cg.allocator, Op.i64_mul);
+                            try self.code.append(self.cg.allocator, Op.local_set);
+                            try writeUleb128(&self.code, self.cg.allocator, res_tmp);
+                            // Overflow if rhs != 0 && ((lhs == MIN && rhs == -1) || res / rhs != lhs)
+                            try self.code.append(self.cg.allocator, Op.local_get);
+                            try writeUleb128(&self.code, self.cg.allocator, rhs_tmp);
+                            try self.code.append(self.cg.allocator, Op.i64_const);
+                            try writeSleb128(&self.code, self.cg.allocator, 0);
+                            try self.code.append(self.cg.allocator, Op.i64_ne);
+                            try self.code.appendSlice(self.cg.allocator, &.{ Op.if_op, ValType.t_i64 });
+                            // Check MIN * -1 first so i64.div_s never traps on MIN / -1
+                            try self.code.append(self.cg.allocator, Op.local_get);
+                            try writeUleb128(&self.code, self.cg.allocator, lhs_tmp);
+                            try self.code.append(self.cg.allocator, Op.i64_const);
+                            try writeSleb128(&self.code, self.cg.allocator, std.math.minInt(i64));
+                            try self.code.append(self.cg.allocator, Op.i64_eq);
+                            try self.code.appendSlice(self.cg.allocator, &.{ Op.if_op, ValType.t_i64 });
+                            try self.code.append(self.cg.allocator, Op.local_get);
+                            try writeUleb128(&self.code, self.cg.allocator, rhs_tmp);
+                            try self.code.append(self.cg.allocator, Op.i64_const);
+                            try writeSleb128(&self.code, self.cg.allocator, 1);
+                            try self.code.append(self.cg.allocator, Op.i64_ne);
+                            try self.code.appendSlice(self.cg.allocator, &.{ Op.if_op, ValType.t_i64 });
+                            if (bin.op == .CheckedMul) {
+                                try self.code.append(self.cg.allocator, Op.unreachable_op);
+                            } else {
+                                try self.code.append(self.cg.allocator, Op.local_get);
+                                try writeUleb128(&self.code, self.cg.allocator, rhs_tmp);
+                                try self.code.append(self.cg.allocator, Op.i64_const);
+                                try writeSleb128(&self.code, self.cg.allocator, 0);
+                                try self.code.append(self.cg.allocator, Op.i64_lt_s);
+                                try self.code.appendSlice(self.cg.allocator, &.{ Op.if_op, ValType.t_i64 });
+                                try self.code.append(self.cg.allocator, Op.i64_const);
+                                try writeSleb128(&self.code, self.cg.allocator, std.math.maxInt(i64));
+                                try self.code.append(self.cg.allocator, Op.else_op);
+                                try self.code.append(self.cg.allocator, Op.i64_const);
+                                try writeSleb128(&self.code, self.cg.allocator, std.math.minInt(i64));
+                                try self.code.append(self.cg.allocator, Op.end);
+                            }
+                            try self.code.append(self.cg.allocator, Op.else_op);
+                            try self.code.append(self.cg.allocator, Op.local_get);
+                            try writeUleb128(&self.code, self.cg.allocator, res_tmp);
+                            try self.code.append(self.cg.allocator, Op.end);
+                            try self.code.append(self.cg.allocator, Op.else_op);
+                            try self.code.append(self.cg.allocator, Op.local_get);
+                            try writeUleb128(&self.code, self.cg.allocator, res_tmp);
+                            try self.code.append(self.cg.allocator, Op.local_get);
+                            try writeUleb128(&self.code, self.cg.allocator, rhs_tmp);
                             try self.code.append(self.cg.allocator, Op.i64_div_s);
+                            try self.code.append(self.cg.allocator, Op.local_get);
+                            try writeUleb128(&self.code, self.cg.allocator, lhs_tmp);
+                            try self.code.append(self.cg.allocator, Op.i64_ne);
+                            try self.code.appendSlice(self.cg.allocator, &.{ Op.if_op, ValType.t_i64 });
+                            if (bin.op == .CheckedMul) {
+                                try self.code.append(self.cg.allocator, Op.unreachable_op);
+                            } else {
+                                try self.code.append(self.cg.allocator, Op.local_get);
+                                try writeUleb128(&self.code, self.cg.allocator, lhs_tmp);
+                                try self.code.append(self.cg.allocator, Op.local_get);
+                                try writeUleb128(&self.code, self.cg.allocator, rhs_tmp);
+                                try self.code.append(self.cg.allocator, Op.i64_xor);
+                                try self.code.append(self.cg.allocator, Op.i64_const);
+                                try writeSleb128(&self.code, self.cg.allocator, 0);
+                                try self.code.append(self.cg.allocator, Op.i64_lt_s);
+                                try self.code.appendSlice(self.cg.allocator, &.{ Op.if_op, ValType.t_i64 });
+                                try self.code.append(self.cg.allocator, Op.i64_const);
+                                try writeSleb128(&self.code, self.cg.allocator, std.math.minInt(i64));
+                                try self.code.append(self.cg.allocator, Op.else_op);
+                                try self.code.append(self.cg.allocator, Op.i64_const);
+                                try writeSleb128(&self.code, self.cg.allocator, std.math.maxInt(i64));
+                                try self.code.append(self.cg.allocator, Op.end);
+                            }
+                            try self.code.append(self.cg.allocator, Op.else_op);
+                            try self.code.append(self.cg.allocator, Op.local_get);
+                            try writeUleb128(&self.code, self.cg.allocator, res_tmp);
+                            try self.code.append(self.cg.allocator, Op.end);
+                            try self.code.append(self.cg.allocator, Op.end);
+                            try self.code.append(self.cg.allocator, Op.else_op);
+                            try self.code.append(self.cg.allocator, Op.local_get);
+                            try writeUleb128(&self.code, self.cg.allocator, res_tmp);
+                            try self.code.append(self.cg.allocator, Op.end);
+                            return .int;
+                        },
+                        .Div, .IntDiv, .CheckedDiv => {
+                            try self.code.append(self.cg.allocator, Op.i64_div_s);
+                            return .int;
+                        },
+                        .SaturatingDiv => {
+                            // Saturate `i64::MIN / -1` to `i64::MAX` instead of trapping!
+                            const lhs_tmp = self.allocTempLocal();
+                            const rhs_tmp = self.allocTempLocal();
+                            try self.code.append(self.cg.allocator, Op.local_set);
+                            try writeUleb128(&self.code, self.cg.allocator, rhs_tmp);
+                            try self.code.append(self.cg.allocator, Op.local_set);
+                            try writeUleb128(&self.code, self.cg.allocator, lhs_tmp);
+                            try self.code.append(self.cg.allocator, Op.local_get);
+                            try writeUleb128(&self.code, self.cg.allocator, lhs_tmp);
+                            try self.code.append(self.cg.allocator, Op.i64_const);
+                            try writeSleb128(&self.code, self.cg.allocator, std.math.minInt(i64));
+                            try self.code.append(self.cg.allocator, Op.i64_eq);
+                            try self.code.appendSlice(self.cg.allocator, &.{ Op.if_op, ValType.t_i64 });
+                            try self.code.append(self.cg.allocator, Op.local_get);
+                            try writeUleb128(&self.code, self.cg.allocator, rhs_tmp);
+                            try self.code.append(self.cg.allocator, Op.i64_const);
+                            try writeSleb128(&self.code, self.cg.allocator, -1);
+                            try self.code.append(self.cg.allocator, Op.i64_eq);
+                            try self.code.appendSlice(self.cg.allocator, &.{ Op.if_op, ValType.t_i64 });
+                            try self.code.append(self.cg.allocator, Op.i64_const);
+                            try writeSleb128(&self.code, self.cg.allocator, std.math.maxInt(i64));
+                            try self.code.append(self.cg.allocator, Op.else_op);
+                            try self.code.append(self.cg.allocator, Op.local_get);
+                            try writeUleb128(&self.code, self.cg.allocator, lhs_tmp);
+                            try self.code.append(self.cg.allocator, Op.local_get);
+                            try writeUleb128(&self.code, self.cg.allocator, rhs_tmp);
+                            try self.code.append(self.cg.allocator, Op.i64_div_s);
+                            try self.code.append(self.cg.allocator, Op.end);
+                            try self.code.append(self.cg.allocator, Op.else_op);
+                            try self.code.append(self.cg.allocator, Op.local_get);
+                            try writeUleb128(&self.code, self.cg.allocator, lhs_tmp);
+                            try self.code.append(self.cg.allocator, Op.local_get);
+                            try writeUleb128(&self.code, self.cg.allocator, rhs_tmp);
+                            try self.code.append(self.cg.allocator, Op.i64_div_s);
+                            try self.code.append(self.cg.allocator, Op.end);
                             return .int;
                         },
                         .Mod => {
@@ -1202,12 +1514,14 @@ pub const WasmCodegen = struct {
                             }
                             try self.emitPrintValue(arg);
                         }
-                        try self.code.append(self.cg.allocator, Op.i32_const);
-                        try writeSleb128(&self.code, self.cg.allocator, OFFSET_NEWLINE);
-                        try self.code.append(self.cg.allocator, Op.i32_const);
-                        try writeSleb128(&self.code, self.cg.allocator, 1);
-                        try self.code.append(self.cg.allocator, Op.call);
-                        try writeUleb128(&self.code, self.cg.allocator, FN_WRITE_BYTES);
+                        if (std.mem.eql(u8, callee_name, "println")) {
+                            try self.code.append(self.cg.allocator, Op.i32_const);
+                            try writeSleb128(&self.code, self.cg.allocator, OFFSET_NEWLINE);
+                            try self.code.append(self.cg.allocator, Op.i32_const);
+                            try writeSleb128(&self.code, self.cg.allocator, 1);
+                            try self.code.append(self.cg.allocator, Op.call);
+                            try writeUleb128(&self.code, self.cg.allocator, FN_WRITE_BYTES);
+                        }
                         return .void_val;
                     }
 

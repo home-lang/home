@@ -126,9 +126,10 @@ pub const GraphColoringAllocator = struct {
     pub fn analyzeLiveRanges(self: *GraphColoringAllocator, func: *const IR.Function) !std.AutoHashMap(u8, LiveRange) {
         var live_ranges = std.AutoHashMap(u8, LiveRange).init(self.allocator);
 
-        for (func.blocks.items, 0..) |*block, block_idx| {
-            for (block.instructions.items, 0..) |inst, inst_idx| {
-                const position = block_idx * 1000 + inst_idx; // Approximate position
+        var position: usize = 0;
+        for (func.blocks.items) |*block| {
+            for (block.instructions.items) |inst| {
+                position += 1;
 
                 // Update live ranges based on instruction
                 switch (inst) {
@@ -153,6 +154,27 @@ pub const GraphColoringAllocator = struct {
                         try self.updateLiveRange(&live_ranges, op.dest, position);
                         try self.updateLiveRange(&live_ranges, op.lhs, position);
                         try self.updateLiveRange(&live_ranges, op.rhs, position);
+                    },
+                    .vec_add, .vec_mul => |op| {
+                        try self.updateLiveRange(&live_ranges, op.dest, position);
+                        try self.updateLiveRange(&live_ranges, op.lhs, position);
+                        try self.updateLiveRange(&live_ranges, op.rhs, position);
+                    },
+                    .vec_load => |op| {
+                        try self.updateLiveRange(&live_ranges, op.dest, position);
+                        try self.updateLiveRange(&live_ranges, op.addr, position);
+                    },
+                    .vec_store => |op| {
+                        try self.updateLiveRange(&live_ranges, op.addr, position);
+                        try self.updateLiveRange(&live_ranges, op.value, position);
+                    },
+                    .call => |op| {
+                        if (op.dest) |d| try self.updateLiveRange(&live_ranges, d, position);
+                        for (op.args) |a| try self.updateLiveRange(&live_ranges, a, position);
+                    },
+                    .branch => |op| try self.updateLiveRange(&live_ranges, op.condition, position),
+                    .ret => |op| {
+                        if (op.value) |v| try self.updateLiveRange(&live_ranges, v, position);
                     },
                     else => {},
                 }
@@ -249,52 +271,55 @@ pub const GraphColoringAllocator = struct {
         defer self.allocator.free(removed);
         @memset(removed, false);
 
-        // Chaitin/Briggs simplify+spill loop.  Choosing one *highest-degree*
-        // candidate to optimistically push and continuing the simplification
-        // loop can color most of the remainder, leaving only truly hard nodes
-        // spilled.  This is the standard "Briggs optimistic" refinement.
-        while (true) {
+        // Maintain residual degrees incrementally (O(N^2) instead of O(N^4) rescans).
+        var degrees = try self.allocator.alloc(usize, graph.num_registers);
+        defer self.allocator.free(degrees);
+        for (0..graph.num_registers) |reg| {
+            degrees[reg] = graph.degree(reg);
+        }
+        var remaining: usize = graph.num_registers;
+
+        // Chaitin/Briggs simplify+spill loop using incremental degree updates.
+        while (remaining > 0) {
             var simplified = true;
             while (simplified) {
                 simplified = false;
                 for (0..graph.num_registers) |reg| {
-                    if (removed[reg]) continue;
-                    var deg: usize = 0;
+                    if (removed[reg] or degrees[reg] >= self.num_physical_regs) continue;
+                    try stack.append(self.allocator, @intCast(reg));
+                    removed[reg] = true;
+                    remaining -= 1;
                     for (0..graph.num_registers) |neighbor| {
                         if (!removed[neighbor] and graph.interferes(reg, neighbor)) {
-                            deg += 1;
+                            degrees[neighbor] -|= 1;
                         }
                     }
-                    if (deg < self.num_physical_regs) {
-                        try stack.append(self.allocator, @intCast(reg));
-                        removed[reg] = true;
-                        simplified = true;
-                    }
+                    simplified = true;
                 }
             }
+
+            if (remaining == 0) break;
 
             // Pick a spill candidate: highest residual degree (Chaitin heuristic).
             var spill_candidate: ?u16 = null;
             var spill_degree: usize = 0;
             for (0..graph.num_registers) |reg| {
                 if (removed[reg]) continue;
-                var deg: usize = 0;
-                for (0..graph.num_registers) |neighbor| {
-                    if (!removed[neighbor] and graph.interferes(reg, neighbor)) {
-                        deg += 1;
-                    }
-                }
-                if (spill_candidate == null or deg > spill_degree) {
+                if (spill_candidate == null or degrees[reg] > spill_degree) {
                     spill_candidate = @intCast(reg);
-                    spill_degree = deg;
+                    spill_degree = degrees[reg];
                 }
             }
             if (spill_candidate) |sc| {
                 try stack.append(self.allocator, sc);
                 removed[sc] = true;
-                continue;
-            }
-            break;
+                remaining -= 1;
+                for (0..graph.num_registers) |neighbor| {
+                    if (!removed[neighbor] and graph.interferes(sc, neighbor)) {
+                        degrees[neighbor] -|= 1;
+                    }
+                }
+            } else break;
         }
 
         // Coloring: assign colors in reverse order.

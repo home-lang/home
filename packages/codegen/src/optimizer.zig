@@ -220,6 +220,9 @@ pub fn deadCodeElimination(func: *IR.Function) !bool {
                     try used.put(op.addr, {});
                     try used.put(op.value, {});
                 },
+                .call => |op| {
+                    for (op.args) |arg| try used.put(arg, {});
+                },
                 else => {},
             }
         }
@@ -275,33 +278,32 @@ pub fn constantFolding(func: *IR.Function) !bool {
             switch (inst.*) {
                 .add => |op| {
                     if (op.lhs == .constant and op.rhs == .constant) {
-                        inst.* = .{ .move = .{
-                            .dest = op.dest,
-                            .src = .{ .constant = op.lhs.constant + op.rhs.constant },
-                        } };
-                        changed = true;
+                        if (std.math.add(i64, op.lhs.constant, op.rhs.constant)) |sum| {
+                            inst.* = .{ .move = .{ .dest = op.dest, .src = .{ .constant = sum } } };
+                            changed = true;
+                        } else |_| {}
                     }
                 },
                 .sub => |op| {
                     if (op.lhs == .constant and op.rhs == .constant) {
-                        inst.* = .{ .move = .{
-                            .dest = op.dest,
-                            .src = .{ .constant = op.lhs.constant - op.rhs.constant },
-                        } };
-                        changed = true;
+                        if (std.math.sub(i64, op.lhs.constant, op.rhs.constant)) |diff| {
+                            inst.* = .{ .move = .{ .dest = op.dest, .src = .{ .constant = diff } } };
+                            changed = true;
+                        } else |_| {}
                     }
                 },
                 .mul => |op| {
                     if (op.lhs == .constant and op.rhs == .constant) {
-                        inst.* = .{ .move = .{
-                            .dest = op.dest,
-                            .src = .{ .constant = op.lhs.constant * op.rhs.constant },
-                        } };
-                        changed = true;
+                        if (std.math.mul(i64, op.lhs.constant, op.rhs.constant)) |prod| {
+                            inst.* = .{ .move = .{ .dest = op.dest, .src = .{ .constant = prod } } };
+                            changed = true;
+                        } else |_| {}
                     }
                 },
                 .div => |op| {
-                    if (op.lhs == .constant and op.rhs == .constant and op.rhs.constant != 0) {
+                    if (op.lhs == .constant and op.rhs == .constant and op.rhs.constant != 0 and
+                        !(op.lhs.constant == std.math.minInt(i64) and op.rhs.constant == -1))
+                    {
                         inst.* = .{ .move = .{
                             .dest = op.dest,
                             .src = .{ .constant = @divTrunc(op.lhs.constant, op.rhs.constant) },

@@ -158,24 +158,33 @@ fn emitDebugLine(
 
     var cur_pc: u64 = 0;
     var cur_line: i64 = 1;
+    const step: u64 = if (min_inst_len == 0) 1 else min_inst_len;
 
     if (line_entries.len == 0) {
         // Emit a default row at start of text on line 1.
         try out.append(allocator, 1); // DW_LNS_copy
     } else {
-        for (line_entries) |entry| {
-            if (entry.address_offset < cur_pc) continue;
+        // Sort a copy by ascending `address_offset` so out-of-order entries are never dropped.
+        const sorted = try allocator.dupe(LineEntry, line_entries);
+        defer allocator.free(sorted);
+        std.mem.sort(LineEntry, sorted, {}, struct {
+            fn lessThan(_: void, a: LineEntry, b: LineEntry) bool {
+                return a.address_offset < b.address_offset;
+            }
+        }.lessThan);
+
+        for (sorted) |entry| {
             const pc_delta = entry.address_offset - cur_pc;
             const target_line: i64 = if (entry.line == 0) 1 else @intCast(entry.line);
             const line_delta = target_line - cur_line;
 
             if (pc_delta > 0) {
-                const scaled = pc_delta / min_inst_len;
+                const scaled = pc_delta / step;
                 if (scaled > 0) {
                     try out.append(allocator, 2); // DW_LNS_advance_pc
                     try appendUleb128(&out, allocator, scaled);
                 }
-                const rem = pc_delta % min_inst_len;
+                const rem = pc_delta % step;
                 if (rem > 0) {
                     try out.append(allocator, 9); // DW_LNS_fixed_advance_pc
                     try appendU16(&out, allocator, @intCast(rem));
@@ -191,12 +200,18 @@ fn emitDebugLine(
         }
     }
 
-    // Advance PC to end of text before DW_LNE_end_sequence.
+    // Advance PC to exact end of text before DW_LNE_end_sequence (including any non-aligned remainder).
     if (text_size > cur_pc) {
-        const end_delta = (text_size - cur_pc) / min_inst_len;
+        const end_bytes = text_size - cur_pc;
+        const end_delta = end_bytes / step;
         if (end_delta > 0) {
             try out.append(allocator, 2); // DW_LNS_advance_pc
             try appendUleb128(&out, allocator, end_delta);
+        }
+        const end_rem = end_bytes % step;
+        if (end_rem > 0) {
+            try out.append(allocator, 9); // DW_LNS_fixed_advance_pc
+            try appendU16(&out, allocator, @intCast(end_rem));
         }
     }
     // DW_LNE_end_sequence (extended opcode 1)

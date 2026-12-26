@@ -235,26 +235,69 @@ pub const Vectorizer = struct {
         var consecutive_loads = std.ArrayList(usize).empty;
         defer consecutive_loads.deinit(self.allocator);
 
-        for (block.instructions.items, 0..) |inst, idx| {
-            if (inst == .load) {
-                try consecutive_loads.append(self.allocator, idx);
+        var i: usize = 0;
+        while (i < block.instructions.items.len) {
+            if (block.instructions.items[i] == .load) {
+                try consecutive_loads.append(self.allocator, i);
 
-                // If we have 4 consecutive loads, try to vectorize
+                // Only coalesce 4 consecutive loads into 1 vector load when destinations
+                // are distinct, addresses don't depend on earlier destinations in the pack,
+                // and constant addresses are strictly contiguous (stride 4 or 8 bytes).
                 if (consecutive_loads.items.len == 4) {
-                    // In real implementation, we'd verify loads are adjacent
-                    const width = self.getSIMDWidth();
-                    _ = try self.vectorizeInstructions(
-                        block,
-                        consecutive_loads.items[0],
-                        4,
-                        width,
-                    );
+                    const base_idx = consecutive_loads.items[0];
+                    var can_vectorize = true;
+                    var stride: ?i64 = null;
+                    for (0..4) |k| {
+                        const lk = block.instructions.items[base_idx + k].load;
+                        if (k > 0) {
+                            const prev = block.instructions.items[base_idx + k - 1].load;
+                            if (!lk.addr.eql(prev.addr)) {
+                                can_vectorize = false;
+                                break;
+                            }
+                            const diff = lk.offset - prev.offset;
+                            if (diff != 4 and diff != 8) {
+                                can_vectorize = false;
+                                break;
+                            }
+                            if (stride) |st| {
+                                if (st != diff) {
+                                    can_vectorize = false;
+                                    break;
+                                }
+                            } else stride = diff;
+                        }
+                        for (0..k) |j| {
+                            const lj = block.instructions.items[base_idx + j].load;
+                            if (lj.dest.eql(lk.dest) or lj.dest.eql(lk.addr)) {
+                                can_vectorize = false;
+                                break;
+                            }
+                        }
+                        if (!can_vectorize) break;
+                    }
+                    if (can_vectorize) {
+                        const first_load = block.instructions.items[base_idx].load;
+                        block.instructions.items[base_idx] = .{ .vec_load = .{
+                            .dest = first_load.dest,
+                            .addr = first_load.addr,
+                            .width = 4,
+                        } };
+                        // Remove the 3 folded scalar loads instead of replacing all 4 with 4 vector loads!
+                        _ = block.instructions.orderedRemove(base_idx + 3);
+                        _ = block.instructions.orderedRemove(base_idx + 2);
+                        _ = block.instructions.orderedRemove(base_idx + 1);
+                        consecutive_loads.clearRetainingCapacity();
+                        changed = true;
+                        i = base_idx + 1;
+                        continue;
+                    }
                     consecutive_loads.clearRetainingCapacity();
-                    changed = true;
                 }
             } else {
                 consecutive_loads.clearRetainingCapacity();
             }
+            i += 1;
         }
 
         return changed;
@@ -353,12 +396,12 @@ test "SLP vectorization" {
     var block = IR.BasicBlock.init(testing.allocator, 0);
     defer block.deinit(testing.allocator);
 
-    // Create consecutive load instructions (SLP candidate)
-    for (0..4) |_| {
+    // Create 4 contiguous independent loads from base r4 at offsets 0, 4, 8, 12.
+    for (0..4) |k| {
         try block.instructions.append(testing.allocator, .{ .load = .{
-            .dest = .{ .register = 0 },
-            .addr = .{ .register = 1 },
-            .offset = 0,
+            .dest = .{ .register = @intCast(k) },
+            .addr = .{ .register = 4 },
+            .offset = @intCast(k * 4),
         } });
     }
 
@@ -366,4 +409,6 @@ test "SLP vectorization" {
     const changed = try vectorizer.vectorizeSLP(&block);
 
     try testing.expect(changed);
+    try testing.expectEqual(@as(usize, 1), block.instructions.items.len);
+    try testing.expect(block.instructions.items[0] == .vec_load);
 }
