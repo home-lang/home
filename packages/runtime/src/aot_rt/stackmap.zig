@@ -91,6 +91,32 @@ pub const ClosureCell = extern struct {
     env: ?[*]Value,
 };
 
+/// Heap-allocated GC-traced stackless coroutine state frame (`GcKind.async_state`).
+/// Trailing `slot_count` `Value` entries start at offset `@sizeOf(AsyncStateCell)`.
+pub const AsyncStateCell = extern struct {
+    gc: GcHeader,
+    unboxed_bitmap: u64,
+    slot_count: u32,
+    _pad: u32 = 0,
+
+    pub fn byteSize(slot_count: u32) usize {
+        return @sizeOf(AsyncStateCell) + @as(usize, slot_count) * @sizeOf(Value);
+    }
+
+    pub fn slots(self: *AsyncStateCell) []Value {
+        const base: [*]Value = @ptrFromInt(@intFromPtr(self) + @sizeOf(AsyncStateCell));
+        return base[0..self.slot_count];
+    }
+};
+
+/// Heap-allocated GC-traced Promise cell (`GcKind.promise`).
+pub const GcPromiseCell = extern struct {
+    gc: GcHeader,
+    state: u32 = 0,
+    _pad: u32 = 0,
+    result: Value = Value.undefinedVal(),
+};
+
 /// Semispace moving generational nursery + old-gen allocator for `libhome-aot-rt`.
 pub const AotHeap = struct {
     allocator: std.mem.Allocator,
@@ -99,13 +125,14 @@ pub const AotHeap = struct {
     bump: usize = 0,
     collections: u64 = 0,
     bytes_copied: u64 = 0,
+    aux_bytes_freed: u64 = 0,
     stackmaps: StackMapTable = .{},
     top_frame: ?*ActiveAotFrame = null,
     pinned_roots: std.ArrayListUnmanaged(*Value) = .empty,
-    /// Auxiliary heap buffers (string bytes) tracked for cleanup.
-    aux_allocs: std.ArrayListUnmanaged([]u8) = .empty,
-    /// Auxiliary 8-byte-aligned `[]Value` backing stores (arrays, closure envs).
-    aux_value_allocs: std.ArrayListUnmanaged([]Value) = .empty,
+    /// Auxiliary heap buffers (string bytes) indexed by ptr -> byte len for O(1) GC sweeping.
+    aux_allocs: std.AutoHashMapUnmanaged(usize, usize) = .empty,
+    /// Auxiliary 8-byte-aligned `[]Value` backing stores (arrays, closure envs) indexed by ptr -> elem len.
+    aux_value_allocs: std.AutoHashMapUnmanaged(usize, usize) = .empty,
     /// True once any object in this heap may have allocated a dynamic OverflowMap.
     /// Allows `collect()` and `deinit()` to skip scanning all objects when false.
     has_overflow_maps: bool = false,
@@ -126,27 +153,97 @@ pub const AotHeap = struct {
     }
 
     pub fn deinit(self: *AotHeap) void {
-        self.destroyOverflowMapsInFromSpace();
-        for (self.aux_allocs.items) |buf| self.allocator.free(buf);
+        self.sweepDeadFromSpace();
+        var it = self.aux_allocs.iterator();
+        while (it.next()) |e| {
+            const ptr: [*]u8 = @ptrFromInt(e.key_ptr.*);
+            self.allocator.free(ptr[0..e.value_ptr.*]);
+        }
         self.aux_allocs.deinit(self.allocator);
-        for (self.aux_value_allocs.items) |vbuf| self.allocator.free(vbuf);
+        var vit = self.aux_value_allocs.iterator();
+        while (vit.next()) |e| {
+            const ptr: [*]Value = @ptrFromInt(e.key_ptr.*);
+            self.allocator.free(ptr[0..e.value_ptr.*]);
+        }
         self.aux_value_allocs.deinit(self.allocator);
         self.pinned_roots.deinit(self.allocator);
         self.allocator.free(self.from_space);
         self.allocator.free(self.to_space);
     }
 
-    fn destroyOverflowMapsInFromSpace(self: *AotHeap) void {
-        if (!self.has_overflow_maps) return;
+    pub fn trackAuxBytes(self: *AotHeap, slice: []u8) !void {
+        if (slice.len == 0) return;
+        try self.aux_allocs.put(self.allocator, @intFromPtr(slice.ptr), slice.len);
+    }
+
+    pub fn trackAuxValues(self: *AotHeap, slice: []Value) !void {
+        if (slice.len == 0) return;
+        try self.aux_value_allocs.put(self.allocator, @intFromPtr(slice.ptr), slice.len);
+    }
+
+    /// O(1) backing-store replacement when growing an `ArrayCell` (frees old backing immediately).
+    pub fn replaceAuxValues(self: *AotHeap, old_ptr: ?[*]Value, new_slice: []Value) void {
+        if (old_ptr) |old| {
+            if (self.aux_value_allocs.fetchRemove(@intFromPtr(old))) |kv| {
+                const ptr: [*]Value = @ptrFromInt(kv.key);
+                self.allocator.free(ptr[0..kv.value]);
+                self.aux_bytes_freed += kv.value * @sizeOf(Value);
+            }
+        }
+        if (new_slice.len > 0) {
+            self.aux_value_allocs.put(self.allocator, @intFromPtr(new_slice.ptr), new_slice.len) catch {};
+        }
+    }
+
+    /// Sweep dead (non-forwarded) cells in `from_space`: destroy `OverflowMap`s and free
+    /// auxiliary string/array/closure heap buffers in O(1) per dead cell!
+    fn sweepDeadFromSpace(self: *AotHeap) void {
+        const has_aux = self.aux_allocs.count() > 0 or self.aux_value_allocs.count() > 0;
+        if (!self.has_overflow_maps and !has_aux) return;
         var off: usize = 0;
         while (off + 16 <= self.bump) {
             const hdr: *const GcHeader = @ptrCast(@alignCast(self.from_space.ptr + off));
             const sz = std.mem.alignForward(usize, @max(hdr.sizeBytes(), 16), 8);
-            if (hdr.kind() == .aot_object and !hdr.isForwarded()) {
-                const obj: *AotObjectHeader = @ptrCast(@alignCast(self.from_space.ptr + off));
-                if (obj.overflow) |ov| {
-                    ov.destroy();
-                    obj.overflow = null;
+            if (!hdr.isForwarded()) {
+                switch (hdr.kind()) {
+                    .aot_object => {
+                        const obj: *AotObjectHeader = @ptrCast(@alignCast(self.from_space.ptr + off));
+                        if (obj.overflow) |ov| {
+                            ov.destroy();
+                            obj.overflow = null;
+                        }
+                    },
+                    .string => {
+                        const sc: *const StrCell = @ptrCast(@alignCast(self.from_space.ptr + off));
+                        if (sc.len > 0) {
+                            if (self.aux_allocs.fetchRemove(@intFromPtr(sc.ptr))) |kv| {
+                                const ptr: [*]u8 = @ptrFromInt(kv.key);
+                                self.allocator.free(ptr[0..kv.value]);
+                                self.aux_bytes_freed += kv.value;
+                            }
+                        }
+                    },
+                    .array => {
+                        const arr: *const ArrayCell = @ptrCast(@alignCast(self.from_space.ptr + off));
+                        if (arr.data) |d| {
+                            if (self.aux_value_allocs.fetchRemove(@intFromPtr(d))) |kv| {
+                                const ptr: [*]Value = @ptrFromInt(kv.key);
+                                self.allocator.free(ptr[0..kv.value]);
+                                self.aux_bytes_freed += kv.value * @sizeOf(Value);
+                            }
+                        }
+                    },
+                    .closure => {
+                        const clo: *const ClosureCell = @ptrCast(@alignCast(self.from_space.ptr + off));
+                        if (clo.env) |env| {
+                            if (self.aux_value_allocs.fetchRemove(@intFromPtr(env))) |kv| {
+                                const ptr: [*]Value = @ptrFromInt(kv.key);
+                                self.allocator.free(ptr[0..kv.value]);
+                                self.aux_bytes_freed += kv.value * @sizeOf(Value);
+                            }
+                        }
+                    },
+                    .free, .cell, .promise, .async_state => {},
                 }
             }
             off += sz;
@@ -206,8 +303,9 @@ pub const AotHeap = struct {
 
     pub fn allocString(self: *AotHeap, bytes: []const u8) !*StrCell {
         const copy = try self.allocator.dupe(u8, bytes);
-        try self.aux_allocs.append(self.allocator, copy);
+        errdefer self.allocator.free(copy);
         const mem = try self.allocRawUninit(@sizeOf(StrCell));
+        try self.trackAuxBytes(copy);
         const cell: *StrCell = @ptrCast(mem.ptr);
         cell.* = .{
             .gc = GcHeader.init(.string, @sizeOf(StrCell), false),
@@ -221,10 +319,11 @@ pub const AotHeap = struct {
     pub fn allocStringConcat(self: *AotHeap, a: []const u8, b: []const u8) !*StrCell {
         const total = a.len + b.len;
         const copy = try self.allocator.alloc(u8, total);
+        errdefer self.allocator.free(copy);
         @memcpy(copy[0..a.len], a);
         @memcpy(copy[a.len..total], b);
-        try self.aux_allocs.append(self.allocator, copy);
         const mem = try self.allocRawUninit(@sizeOf(StrCell));
+        try self.trackAuxBytes(copy);
         const cell: *StrCell = @ptrCast(mem.ptr);
         cell.* = .{
             .gc = GcHeader.init(.string, @sizeOf(StrCell), false),
@@ -241,6 +340,30 @@ pub const AotHeap = struct {
         cell.* = .{
             .gc = GcHeader.init(.cell, @sizeOf(BoxCell), false),
             .value = initial,
+        };
+        return cell;
+    }
+
+    pub fn allocAsyncState(self: *AotHeap, slot_count: u32, unboxed_bitmap: u64) !*AsyncStateCell {
+        const sz = AsyncStateCell.byteSize(slot_count);
+        const mem = try self.allocRawUninit(sz);
+        const cell: *AsyncStateCell = @ptrCast(mem.ptr);
+        cell.* = .{
+            .gc = GcHeader.init(.async_state, @intCast(sz), false),
+            .unboxed_bitmap = unboxed_bitmap,
+            .slot_count = slot_count,
+        };
+        for (cell.slots()) |*s| s.* = Value.undefinedVal();
+        return cell;
+    }
+
+    pub fn allocGcPromise(self: *AotHeap, initial: Value) !*GcPromiseCell {
+        const mem = try self.allocRawUninit(@sizeOf(GcPromiseCell));
+        const cell: *GcPromiseCell = @ptrCast(mem.ptr);
+        cell.* = .{
+            .gc = GcHeader.init(.promise, @sizeOf(GcPromiseCell), false),
+            .state = 0,
+            .result = initial,
         };
         return cell;
     }
@@ -289,7 +412,9 @@ pub const AotHeap = struct {
                     }
                 }
                 for (frame.stack_slots, 0..) |*stk_slot, si| {
-                    if (si < 64 and (sm.stack_slot_bitmap & (@as(u64, 1) << @intCast(si))) != 0) {
+                    // Bits 0..63 are exact; any overflow slots beyond bit 63 are conservatively
+                    // traced so large frames never drop live GC roots.
+                    if (si >= 64 or (sm.stack_slot_bitmap & (@as(u64, 1) << @intCast(si))) != 0) {
                         self.evacuateSlot(stk_slot, &to_bump);
                     }
                 }
@@ -333,13 +458,27 @@ pub const AotHeap = struct {
                         for (0..clo.env_len) |i| self.evacuateSlot(&env[i], &to_bump);
                     }
                 },
-                .free, .string, .promise, .async_state => {},
+                .promise => {
+                    const p: *GcPromiseCell = @ptrCast(@alignCast(self.to_space.ptr + scan));
+                    self.evacuateSlot(&p.result, &to_bump);
+                },
+                .async_state => {
+                    const st: *AsyncStateCell = @ptrCast(@alignCast(self.to_space.ptr + scan));
+                    const ss = st.slots();
+                    for (ss, 0..) |*slot, si| {
+                        if (si >= 64 or (st.unboxed_bitmap & (@as(u64, 1) << @intCast(si))) == 0) {
+                            self.evacuateSlot(slot, &to_bump);
+                        }
+                    }
+                },
+                .free, .string => {},
             }
             scan += sz;
         }
 
-        // 4. Destroy overflow maps on dead (non-forwarded) objects in from_space before flipping.
-        self.destroyOverflowMapsInFromSpace();
+        // 4. Sweep dead (non-forwarded) objects in from_space: destroy overflow maps and free
+        //    dead auxiliary string/array/closure heap buffers before flipping semispaces!
+        self.sweepDeadFromSpace();
 
         // 5. Flip semispaces.
         const old_from = self.from_space;
@@ -454,4 +593,54 @@ test "AOT stackmap walker + moving generational nursery 100k-iteration compactio
     const live_tail = live_head.getProperty("next").asPtr(AotObjectHeader);
     try testing.expectEqual(@as(f64, 999.0), live_tail.getProperty("id").asNumber());
     try testing.expectEqual(@intFromPtr(live_tail), @intFromPtr(slots[0].asPtr(AotObjectHeader)));
+}
+
+test "AotHeap Wave 12B: sweeps dead aux string buffers, traces async_state & promise cells, and preserves >64 stack slots" {
+    const testing = std.testing;
+    var heap = try AotHeap.init(testing.allocator, 64 * 1024);
+    defer heap.deinit();
+
+    // 1. Live vs dead strings: dead string auxiliary buffers MUST be freed on collect().
+    const live_s = try heap.allocString("keep-me-alive");
+    var live_root = Value.fromStringPtr(live_s);
+    try heap.pinned_roots.append(testing.allocator, &live_root);
+
+    for (0..200) |_| {
+        _ = try heap.allocString("transient-garbage-buffer-0123456789");
+    }
+    try testing.expectEqual(@as(usize, 201), heap.aux_allocs.count());
+    heap.collect();
+    try testing.expectEqual(@as(usize, 1), heap.aux_allocs.count());
+    try testing.expect(heap.aux_bytes_freed >= 200 * 35);
+    try testing.expectEqualStrings("keep-me-alive", live_root.asPtr(StrCell).slice());
+
+    // 2. AsyncStateCell & GcPromiseCell tracing across collection.
+    const inner_s = try heap.allocString("inside-coro");
+    const prom_s = try heap.allocString("inside-promise");
+    const st = try heap.allocAsyncState(4, 0b0111); // slots 0..2 unboxed, slot 3 GC-traced
+    st.slots()[0] = Value.fromI64(1);
+    st.slots()[3] = Value.fromStringPtr(inner_s);
+    const pr = try heap.allocGcPromise(Value.fromStringPtr(prom_s));
+
+    // Place st & pr beyond stack slot 64 (indices 64 & 65) to verify >64-slot stackmap safety!
+    const maps = [_]StackMapEntry{
+        .{ .return_pc = 0x4200, .frame_size = 544, .reg_bitmap = 0, .stack_slot_bitmap = 0 },
+    };
+    heap.registerStackMaps(&maps);
+    var big_slots: [66]Value = @splat(Value.undefinedVal());
+    big_slots[64] = Value.fromObjectPtr(st);
+    big_slots[65] = Value.fromObjectPtr(pr);
+    var frame = ActiveAotFrame{
+        .return_pc = 0x4200,
+        .saved_regs = &.{},
+        .stack_slots = &big_slots,
+    };
+    heap.pushFrame(&frame);
+    defer heap.popFrame(&frame);
+
+    heap.collect();
+    const moved_st = big_slots[64].asPtr(AsyncStateCell);
+    const moved_pr = big_slots[65].asPtr(GcPromiseCell);
+    try testing.expectEqualStrings("inside-coro", moved_st.slots()[3].asPtr(StrCell).slice());
+    try testing.expectEqualStrings("inside-promise", moved_pr.result.asPtr(StrCell).slice());
 }
