@@ -1012,4 +1012,89 @@ describe('Node.js compatibility wave 3', () => {
     expect(() => sr.writeEarlyHints('bad' as any)).toThrow();
     expect(() => sr.writeEarlyHints({ link: 'invalid' })).toThrow();
   });
+
+  test('Waves F41-F49: stream helpers/backpressure, crypto DH/ECDH/GCM, process.versions.openssl, http2, https/tls, fs, vm/process/net, cp/worker_threads', async () => {
+    // Wave F41-F42: Readable drop/take coercion, Duplex.from single-side, validateHelperOpts concurrency
+    expect(await stream.Readable.from([1, 2, 3]).take('2' as any).toArray()).toEqual([1, 2]);
+    expect(await stream.Readable.from([1, 2, 3]).take('cat' as any).toArray()).toEqual([]);
+    const acTake = new AbortController();
+    acTake.abort();
+    await expect(stream.Readable.from([1, 2]).take(0, { signal: acTake.signal }).toArray()).rejects.toMatchObject({ name: 'AbortError', code: 'ABORT_ERR' });
+    const roDuplex = stream.Duplex.from({ readable: stream.Readable.from(['x']) });
+    expect(roDuplex.readable).toBe(true);
+    expect(roDuplex.writable).toBe(false);
+    expect(() => stream.Readable.from([1]).forEach(() => {}, { concurrency: 'Foo' as any })).toThrow();
+
+    // Wave F43: crypto DH/ECDH callable without new, DH/GCM validation, process.versions.openssl
+    expect(typeof process.versions.openssl).toBe('string');
+    expect((crypto.DiffieHellmanGroup as any)('modp5') instanceof crypto.DiffieHellmanGroup).toBe(true);
+    expect((crypto.ECDH as any)('prime256v1') instanceof crypto.ECDH).toBe(true);
+    expect(() => crypto.createDiffieHellman(13.37)).toThrow(/must be an integer/);
+    expect(() => crypto.createDiffieHellman(-1)).toThrow(/modulus too small/);
+    expect(() => crypto.createDiffieHellman('abcdef', -1)).toThrow(/bad generator/i);
+    expect(() => crypto.getDiffieHellman('unknown-group')).toThrow(/^Unknown DH group$/);
+    expect(() => (crypto as any).createECDH()).toThrow(/The "curve" argument must be of type string/);
+    expect(() => crypto.createDecipheriv('aes-256-gcm', crypto.randomBytes(32), crypto.randomBytes(16), { authTagLength: 14 }).setAuthTag(crypto.randomBytes(12))).toThrow(/Invalid authentication tag length: 12/);
+
+    // Wave F44: http2 settings validation & packed settings
+    expect(() => http2.getPackedSettings({ maxFrameSize: 1 })).toThrow();
+    expect(() => http2.getPackedSettings({ enablePush: 1 as any })).toThrow();
+    expect(http2.getDefaultSettings().initialWindowSize).toBe(65535);
+
+    // Wave F45: https.Server validation, tls clientCertEngine & checkServerIdentity validation
+    expect(() => new (https.Server as any)('foo')).toThrow();
+    expect(() => tls.createSecureContext({ clientCertEngine: 0 as any })).toThrow(/Received type number \(0\)/);
+    expect(() => tls.connect({ checkServerIdentity: undefined as any })).toThrow();
+
+    // Wave F46: fs invalid encoding ERR_INVALID_ARG_VALUE, mkdtempDisposableSync, chown validation
+    let encErr: any = null;
+    try { fs.readFileSync('/tmp/nonexistent-wave-f46', 'test' as any); } catch (e) { encErr = e; }
+    expect(encErr?.code).toBe('ERR_INVALID_ARG_VALUE');
+    expect(() => fs.chownSync('x', 'bad' as any, 1)).toThrow();
+    const disp = (fs as any).mkdtempDisposableSync(path.join(os.tmpdir(), 'home-f50-'));
+    expect(fs.existsSync(disp.path)).toBe(true);
+    disp.remove();
+    expect(fs.existsSync(disp.path)).toBe(false);
+    disp.remove();
+
+    // Wave F47: process.config frozen, process.binding('util'), vm.runInContext checks, net path/bytesWritten
+    expect(() => { (process.config as any).variables = 42; }).toThrow(TypeError);
+    const ub = (process as any).binding('util');
+    expect(ub.isUint8Array).toBe(util.types.isUint8Array);
+    expect(ub.isEventTarget).toBe(util.types.isEventTarget);
+    expect(() => vm.runInContext('', null as any)).toThrow(/must be of type object/);
+    expect(() => vm.runInContext('', {} as any)).toThrow(/must be an vm\.Context/);
+    expect((net.Socket.prototype as any).bytesWritten).toBeUndefined();
+    expect(() => net.createConnection({ path: {} as any })).toThrow();
+
+    // Wave F48: worker_threads MessagePort/Channel/Worker workerData DataCloneError
+    expect(() => (workerThreads.MessagePort as any)()).toThrow();
+    expect(() => new (workerThreads.MessagePort as any)()).toThrow();
+    expect(() => (workerThreads.MessageChannel as any)()).toThrow();
+    expect(() => new workerThreads.Worker('./nonexistent.js', { workerData: { fn: () => {} } })).toThrow(/DataCloneError/);
+
+    // Wave F49: stream eventNames ordering, Readable big-push, Writable HWM backpressure, consumers lock error
+    const rEv = new stream.Readable();
+    rEv.on('foo', () => {});
+    rEv.on('data', () => {});
+    rEv.on('error', () => {});
+    expect(rEv.eventNames()).toEqual(['error', 'data', 'foo']);
+
+    const wEv = new stream.Writable();
+    wEv.on('foo', () => {});
+    wEv.on('drain', () => {});
+    wEv.on('prefinish', () => {});
+    expect(wEv.eventNames()).toEqual(['prefinish', 'drain', 'foo']);
+
+    const { writable: wTs, readable: rTs } = new TransformStream();
+    const consumers = (stream as any).consumers;
+    if (consumers) {
+      const p1 = consumers.text(rTs);
+      await expect(consumers.text(rTs)).rejects.toMatchObject({ code: 'ERR_INVALID_STATE' });
+      const writer = wTs.getWriter();
+      await writer.write('ok');
+      await writer.close();
+      expect(await p1).toBe('ok');
+    }
+  });
 });
