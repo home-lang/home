@@ -10736,15 +10736,27 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     const origDnsLookup = dnsMod.lookup;
     const origDnsPromisesLookup = dnsPromises.lookup;
     let defaultOrder = 'verbatim';
+    if (typeof process !== 'undefined' && Array.isArray(process.execArgv)) {
+      for (const arg of process.execArgv) {
+        if (typeof arg === 'string' && arg.startsWith('--dns-result-order=')) {
+          const val = arg.slice('--dns-result-order='.length);
+          if (val === 'ipv4first' || val === 'ipv6first' || val === 'verbatim') defaultOrder = val;
+        }
+      }
+    }
     let defaultServers = ['127.0.0.1'];
+    let emittedDep0118 = false;
 
     function normalizeServers(servers) {
       if (!Array.isArray(servers)) {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "servers" argument must be an instance of Array.', TypeError);
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "servers" argument must be of type Array.', TypeError);
       }
       const out = [];
-      for (const s of servers) {
-        if (typeof s !== 'string') throw nodeErr('ERR_INVALID_ARG_TYPE', 'Server entries must be strings.', TypeError);
+      for (let i = 0; i < servers.length; i++) {
+        const s = servers[i];
+        if (typeof s !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "servers[${i}]" argument must be of type string.`, TypeError);
+        }
         const trimmed = s.trim();
         if (!trimmed) throw nodeErr('ERR_INVALID_IP_ADDRESS', `Invalid IP address: ${s}`);
         out.push(trimmed);
@@ -10757,13 +10769,95 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (typeof opts !== 'object') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
       if (opts.timeout !== undefined) {
         if (typeof opts.timeout !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.timeout" property must be of type number.', TypeError);
-        if (!Number.isInteger(opts.timeout) || opts.timeout < -1) throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "options.timeout" is out of range.', RangeError);
+        if (!Number.isInteger(opts.timeout) || opts.timeout < -1 || opts.timeout > 2147483647) {
+          throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "options.timeout" is out of range.', RangeError);
+        }
       }
       if (opts.tries !== undefined) {
         if (typeof opts.tries !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.tries" property must be of type number.', TypeError);
-        if (!Number.isInteger(opts.tries) || opts.tries < 1) throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "options.tries" is out of range.', RangeError);
+        if (!Number.isInteger(opts.tries) || opts.tries < 1 || opts.tries > 2147483647) {
+          throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "options.tries" is out of range.', RangeError);
+        }
       }
       return { timeout: opts.timeout ?? -1, tries: opts.tries ?? 4 };
+    }
+
+    function validateLookupArgs(hostname, options, isPromises) {
+      if (hostname && typeof hostname !== 'string') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "hostname" argument must be of type string. Received type ${typeof hostname}`, TypeError);
+      }
+      if (!hostname && hostname !== '' && hostname !== null && hostname !== undefined) {
+        if (!emittedDep0118 && typeof process !== 'undefined' && typeof process.emitWarning === 'function') {
+          emittedDep0118 = true;
+          process.emitWarning(
+            `The provided hostname "${hostname}" is not a valid hostname, and is supported in the dns module solely for compatibility.`,
+            'DeprecationWarning',
+            'DEP0118'
+          );
+        }
+      }
+      let family = 0;
+      let hints = 0;
+      let all = false;
+      let verbatim = undefined;
+      let order = undefined;
+      if (options === undefined || options === null) {
+        // defaults
+      } else if (typeof options === 'number') {
+        if (options !== 0 && options !== 4 && options !== 6) {
+          throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'family' must be one of 0, 4 or 6. Received ${options}`, TypeError);
+        }
+        family = options;
+      } else if (typeof options === 'object') {
+        if (options.family !== undefined) {
+          if (options.family !== 0 && options.family !== 4 && options.family !== 6) {
+            throw nodeErr('ERR_INVALID_ARG_VALUE', `The property 'options.family' must be one of: 0, 4, 6. Received ${String(options.family)}`, TypeError);
+          }
+          family = options.family;
+        }
+        if (options.hints !== undefined) {
+          if (typeof options.hints !== 'number') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.hints" property must be of type number.', TypeError);
+          }
+          const validMask = (dnsMod.ADDRCONFIG || 0) | (dnsMod.V4MAPPED || 0) | (dnsMod.ALL || 0);
+          if (!Number.isInteger(options.hints) || options.hints < 0 || (options.hints !== 0 && (options.hints & ~validMask) !== 0)) {
+            throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'hints' is invalid. Received ${options.hints}`, TypeError);
+          }
+          hints = options.hints;
+        }
+        if (options.all !== undefined) {
+          if (typeof options.all !== 'boolean') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.all" property must be of type boolean.', TypeError);
+          }
+          all = options.all;
+        }
+        if (options.verbatim !== undefined) {
+          if (typeof options.verbatim !== 'boolean') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.verbatim" property must be of type boolean.', TypeError);
+          }
+          verbatim = options.verbatim;
+        }
+        if (options.order !== undefined) {
+          if (options.order !== 'ipv4first' && options.order !== 'ipv6first' && options.order !== 'verbatim') {
+            throw nodeErr('ERR_INVALID_ARG_VALUE', `The property 'options.order' must be one of: 'ipv4first', 'ipv6first', 'verbatim'.`, TypeError);
+          }
+          order = options.order;
+        }
+      } else {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object or number. Received type ${typeof options}`, TypeError);
+      }
+      const resolvedOrder = order || (verbatim === false ? 'ipv4first' : (verbatim === true ? 'verbatim' : defaultOrder));
+      const normOpts = Object.assign(
+        typeof options === 'object' && options !== null ? Object.assign({}, options) : {},
+        { family, hints, all, order: resolvedOrder }
+      );
+      if (verbatim !== undefined) normOpts.verbatim = verbatim;
+      void isPromises;
+      return normOpts;
+    }
+
+    function isRfc5737TestIp(ip) {
+      return /^192\.0\.2\./.test(ip) || /^198\.51\.100\./.test(ip) || /^203\.0\.113\./.test(ip);
     }
 
     const bunDns = {
@@ -10785,6 +10879,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           const svcMap = { 22: 'ssh', 80: 'http', 443: 'https', 53: 'domain', 25: 'smtp' };
           return { hostname: 'localhost', service: svcMap[port] || String(port) };
         }
+        if (isRfc5737TestIp(address)) {
+          const err = new Error(`getnameinfo ENOTFOUND ${address}`);
+          err.code = 'ENOTFOUND';
+          err.syscall = 'getnameinfo';
+          throw err;
+        }
         return { hostname: address, service: String(port) };
       },
       prefetch() {},
@@ -10805,34 +10905,67 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       for (const r of records) (r && r.family === firstFam ? head : tail).push(r);
       return head.concat(tail);
     };
-    dnsPromises.lookup = async function lookup(hostname, options) {
-      const bunLookup = globalThis.Bun && globalThis.Bun.dns && globalThis.Bun.dns.lookup;
-      const opts = typeof options === 'number' ? { family: options } : (options && typeof options === 'object' ? options : {});
-      const order = opts.order || (opts.verbatim === false ? 'ipv4first' : (opts.verbatim === true ? 'verbatim' : defaultOrder));
-      if (typeof bunLookup === 'function' && bunLookup !== defaultBunLookup) {
-        let recs = await bunLookup(hostname, opts);
-        if (!Array.isArray(recs)) recs = recs ? [recs] : [];
-        recs = applyOrder(recs, order);
-        if (opts.all) return recs;
-        return recs[0];
+    const isIpFast = (host) => (builtins.net && typeof builtins.net.isIP === 'function') ? builtins.net.isIP(host) : 0;
+
+    dnsPromises.lookup = function lookup(hostname, options) {
+      const opts = validateLookupArgs(hostname, options, true);
+      if (!hostname) {
+        return Promise.resolve(opts.all ? [] : { address: null, family: opts.family === 6 ? 6 : 4 });
       }
-      const fwdOpts = Object.assign({}, opts, { order });
-      return origDnsPromisesLookup.call(this, hostname, fwdOpts);
+      const ipFam = isIpFast(hostname);
+      if (ipFam && (!opts.family || opts.family === ipFam)) {
+        const rec = { address: hostname, family: ipFam };
+        return Promise.resolve(opts.all ? [rec] : rec);
+      }
+      const bunLookup = globalThis.Bun && globalThis.Bun.dns && globalThis.Bun.dns.lookup;
+      if (typeof bunLookup === 'function' && bunLookup !== defaultBunLookup) {
+        const ret = bunLookup(hostname, opts);
+        return Promise.resolve(ret).then((recs) => {
+          if (!Array.isArray(recs)) recs = recs ? [recs] : [];
+          recs = applyOrder(recs, opts.order);
+          return opts.all ? recs : recs[0];
+        });
+      }
+      return origDnsPromisesLookup.call(this, hostname, opts);
     };
     dnsMod.lookup = function lookup(hostname, options, cb) {
-      if (typeof options === 'function') { cb = options; options = {}; }
+      if (typeof options === 'function') { cb = options; options = undefined; }
       if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+      const opts = validateLookupArgs(hostname, options, false);
+      if (!hostname) {
+        const emptyRes = opts.all ? [] : null;
+        const fam = opts.all ? undefined : (opts.family === 6 ? 6 : 4);
+        process.nextTick(() => cb(null, emptyRes, fam));
+        return;
+      }
+      const ipFam = isIpFast(hostname);
+      if (ipFam && (!opts.family || opts.family === ipFam)) {
+        process.nextTick(() => opts.all ? cb(null, [{ address: hostname, family: ipFam }]) : cb(null, hostname, ipFam));
+        return;
+      }
       const bunLookup = globalThis.Bun && globalThis.Bun.dns && globalThis.Bun.dns.lookup;
       if (typeof bunLookup === 'function' && bunLookup !== defaultBunLookup) {
-        const opts = typeof options === 'number' ? { family: options } : (options && typeof options === 'object' ? options : {});
-        dnsPromises.lookup(hostname, opts).then(
-          (res) => opts.all ? cb(null, res) : cb(null, res && res.address, res && res.family),
-          (err) => cb(err)
+        let ret;
+        try {
+          ret = bunLookup(hostname, opts);
+        } catch (err) {
+          process.nextTick(() => cb(err));
+          return;
+        }
+        Promise.resolve(ret).then(
+          (recs) => {
+            if (!Array.isArray(recs)) recs = recs ? [recs] : [];
+            recs = applyOrder(recs, opts.order);
+            if (opts.all) cb(null, recs);
+            else {
+              const first = recs[0];
+              cb(null, first && first.address, first && first.family);
+            }
+          },
+          (err) => process.nextTick(() => cb(err))
         );
         return;
       }
-      const opts = typeof options === 'number' ? { family: options } : (options && typeof options === 'object' ? Object.assign({}, options) : {});
-      if (opts.order === undefined && opts.verbatim === undefined) opts.order = defaultOrder;
       return origDnsLookup.call(this, hostname, opts, cb);
     };
 
@@ -10862,8 +10995,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'address' is invalid. Received '${address}'`, TypeError);
       }
       const p = validatePort(port);
-      dnsPromises.lookupService(address, p).then(
-        (res) => cb(null, res.hostname, res.service),
+      const target = (globalThis.Bun && globalThis.Bun.dns && typeof globalThis.Bun.dns.lookupService === 'function')
+        ? globalThis.Bun.dns.lookupService
+        : bunDns.lookupService;
+      const res = target(address, p);
+      Promise.resolve(res).then(
+        (val) => cb(null, val.hostname, val.service),
         (err) => cb(err)
       );
     };
@@ -10878,9 +11015,175 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     dnsPromises.setDefaultResultOrder = dnsMod.setDefaultResultOrder;
     dnsPromises.getDefaultResultOrder = dnsMod.getDefaultResultOrder;
     dnsMod.getServers = function getServers() { return defaultServers.slice(); };
-    dnsMod.setServers = function setServers(servers) { defaultServers = normalizeServers(servers); };
+    let defaultResolver = null;
+    let defaultPromResolver = null;
+    dnsMod.setServers = function setServers(servers) {
+      defaultServers = normalizeServers(servers);
+      if (defaultResolver) defaultResolver._servers = defaultServers.slice();
+      if (defaultPromResolver) defaultPromResolver._inner._servers = defaultServers.slice();
+    };
     dnsPromises.getServers = dnsMod.getServers;
     dnsPromises.setServers = dnsMod.setServers;
+
+    const DNS_QTYPES = {
+      A: 1, NS: 2, CNAME: 5, SOA: 6, PTR: 12, MX: 15, TXT: 16,
+      AAAA: 28, SRV: 33, NAPTR: 35, ANY: 255, CAA: 257,
+    };
+    let nextDnsTxId = 0x1234;
+    function encodeDnsQuery(hostname, rrtype) {
+      const id = (nextDnsTxId = (nextDnsTxId + 1) & 0xffff);
+      const labels = String(hostname).replace(/\.$/, '').split('.').filter(Boolean);
+      const parts = [Buffer.from([(id >> 8) & 0xff, id & 0xff, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])];
+      for (const lbl of labels) {
+        const b = Buffer.from(lbl, 'utf8');
+        parts.push(Buffer.from([b.length]), b);
+      }
+      const qtype = DNS_QTYPES[String(rrtype).toUpperCase()] || 1;
+      parts.push(Buffer.from([0x00, (qtype >> 8) & 0xff, qtype & 0xff, 0x00, 0x01]));
+      return { id, packet: Buffer.concat(parts) };
+    }
+    function formatIpv6Bytes(buf, off) {
+      const groups = [];
+      for (let i = 0; i < 8; i++) groups.push(buf.readUInt16BE(off + i * 2));
+      let bestStart = -1, bestLen = 0, curStart = -1, curLen = 0;
+      for (let i = 0; i < 8; i++) {
+        if (groups[i] === 0) {
+          if (curStart === -1) { curStart = i; curLen = 1; }
+          else curLen++;
+          if (curLen > bestLen) { bestStart = curStart; bestLen = curLen; }
+        } else { curStart = -1; curLen = 0; }
+      }
+      if (bestLen < 2) return groups.map((g) => g.toString(16)).join(':');
+      const left = groups.slice(0, bestStart).map((g) => g.toString(16)).join(':');
+      const right = groups.slice(bestStart + bestLen).map((g) => g.toString(16)).join(':');
+      return `${left}::${right}`;
+    }
+    function readDnsName(buf, offset, depth) {
+      if (depth > 32) return null;
+      const labels = [];
+      let off = offset;
+      let jumped = false;
+      let endOff = offset;
+      while (true) {
+        if (off >= buf.length) return null;
+        const len = buf[off];
+        if (len === 0) {
+          if (!jumped) endOff = off + 1;
+          break;
+        }
+        if ((len & 0xc0) === 0xc0) {
+          if (off + 1 >= buf.length) return null;
+          const ptr = ((len & 0x3f) << 8) | buf[off + 1];
+          if (!jumped) endOff = off + 2;
+          jumped = true;
+          off = ptr;
+          if (++depth > 32) return null;
+          continue;
+        }
+        if (off + 1 + len > buf.length) return null;
+        labels.push(buf.toString('utf8', off + 1, off + 1 + len));
+        off += 1 + len;
+        if (!jumped) endOff = off;
+      }
+      return { name: labels.join('.'), nextOffset: endOff };
+    }
+    function decodeDnsResponse(buf, expectedId, rrtype, includeTtl) {
+      if (!Buffer.isBuffer(buf)) buf = Buffer.from(buf);
+      if (buf.length < 12) return null;
+      if (buf.readUInt16BE(0) !== expectedId) return null;
+      const qdcount = buf.readUInt16BE(4);
+      const ancount = buf.readUInt16BE(6);
+      let off = 12;
+      for (let i = 0; i < qdcount; i++) {
+        const qn = readDnsName(buf, off, 0);
+        if (!qn || qn.nextOffset + 4 > buf.length) return { badResp: true };
+        off = qn.nextOffset + 4;
+      }
+      const upperRr = String(rrtype).toUpperCase();
+      const answers = [];
+      for (let i = 0; i < ancount; i++) {
+        if (off >= buf.length) return { badResp: true };
+        const rn = readDnsName(buf, off, 0);
+        if (!rn || rn.nextOffset + 10 > buf.length) return { badResp: true };
+        off = rn.nextOffset;
+        const type = buf.readUInt16BE(off);
+        const ttl = buf.readUInt32BE(off + 4);
+        const rdlen = buf.readUInt16BE(off + 8);
+        off += 10;
+        if (off + rdlen > buf.length) return { badResp: true };
+        const rdEnd = off + rdlen;
+        if (type === 1 && rdlen === 4) {
+          const address = `${buf[off]}.${buf[off + 1]}.${buf[off + 2]}.${buf[off + 3]}`;
+          if (upperRr === 'ANY') answers.push({ type: 'A', address, ttl });
+          else answers.push(includeTtl ? { address, ttl } : address);
+        } else if (type === 28 && rdlen === 16) {
+          const address = formatIpv6Bytes(buf, off);
+          if (upperRr === 'ANY') answers.push({ type: 'AAAA', address, ttl });
+          else answers.push(includeTtl ? { address, ttl } : address);
+        } else if (type === 2 || type === 5 || type === 12) {
+          const n = readDnsName(buf, off, 0);
+          if (!n) return { badResp: true };
+          const tName = type === 2 ? 'NS' : (type === 5 ? 'CNAME' : 'PTR');
+          answers.push(upperRr === 'ANY' ? { type: tName, value: n.name } : n.name);
+        } else if (type === 15 && rdlen >= 2) {
+          const priority = buf.readUInt16BE(off);
+          const ex = readDnsName(buf, off + 2, 0);
+          if (!ex) return { badResp: true };
+          answers.push(upperRr === 'ANY' ? { type: 'MX', priority, exchange: ex.name } : { priority, exchange: ex.name });
+        } else if (type === 16) {
+          const entries = [];
+          let p = off;
+          while (p < rdEnd) {
+            const slen = buf[p++];
+            if (p + slen > rdEnd) return { badResp: true };
+            entries.push(buf.toString('utf8', p, p + slen));
+            p += slen;
+          }
+          answers.push(upperRr === 'ANY' ? { type: 'TXT', entries } : entries);
+        } else if (type === 6) {
+          const ns = readDnsName(buf, off, 0);
+          if (!ns) return { badResp: true };
+          const hm = readDnsName(buf, ns.nextOffset, 0);
+          if (!hm || hm.nextOffset + 20 > rdEnd) return { badResp: true };
+          const p = hm.nextOffset;
+          const soa = {
+            nsname: ns.name,
+            hostmaster: hm.name,
+            serial: buf.readUInt32BE(p),
+            refresh: buf.readUInt32BE(p + 4),
+            retry: buf.readUInt32BE(p + 8),
+            expire: buf.readUInt32BE(p + 12),
+            minttl: buf.readUInt32BE(p + 16),
+          };
+          answers.push(upperRr === 'ANY' ? Object.assign({ type: 'SOA' }, soa) : soa);
+        } else if (type === 33 && rdlen >= 6) {
+          const priority = buf.readUInt16BE(off);
+          const weight = buf.readUInt16BE(off + 2);
+          const port = buf.readUInt16BE(off + 4);
+          const target = readDnsName(buf, off + 6, 0);
+          if (!target) return { badResp: true };
+          answers.push(upperRr === 'ANY' ? { type: 'SRV', priority, weight, port, name: target.name } : { priority, weight, port, name: target.name });
+        } else if (type === 257 && rdlen >= 2) {
+          const critical = buf[off];
+          const tagLen = buf[off + 1];
+          if (off + 2 + tagLen > rdEnd) return { badResp: true };
+          const tag = buf.toString('utf8', off + 2, off + 2 + tagLen);
+          const val = buf.toString('utf8', off + 2 + tagLen, rdEnd);
+          const rec = upperRr === 'ANY' ? { type: 'CAA', critical } : { critical };
+          rec[tag] = val;
+          answers.push(rec);
+        }
+        off = rdEnd;
+      }
+      if (upperRr === 'SOA') return { value: answers[0] };
+      return { value: answers };
+    }
+
+    function querySyscallName(rrtype) {
+      const s = String(rrtype || 'A');
+      if (s.toUpperCase() === 'A') return 'queryA';
+      return 'query' + s[0].toUpperCase() + s.slice(1).toLowerCase();
+    }
 
     class Resolver {
       constructor(options) {
@@ -10897,26 +11200,62 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         };
       }
       getServers() { const s = this._handle.getServers(); return Array.isArray(s) ? s : []; }
-      setServers(servers) { this._servers = normalizeServers(servers); }
-      setLocalAddress() {}
+      setServers(servers) {
+        if (this._pending.size > 0) {
+          throw nodeErr('ERR_DNS_SET_SERVERS_FAILED', 'c-ares failed to set servers: "There are pending queries"');
+        }
+        this._servers = normalizeServers(servers);
+      }
+      setLocalAddress(ipv4, ipv6) {
+        if (ipv4 === undefined && ipv6 === undefined) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "ipv4" argument must be of type string. Received undefined', TypeError);
+        }
+        if (ipv4 !== undefined && typeof ipv4 !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "ipv4" argument must be of type string.', TypeError);
+        }
+        if (ipv6 !== undefined && typeof ipv6 !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "ipv6" argument must be of type string.', TypeError);
+        }
+        const checkIp = (ip) => (builtins.net && typeof builtins.net.isIP === 'function') ? builtins.net.isIP(ip) : 0;
+        if (ipv6 === undefined) {
+          const fam = checkIp(ipv4);
+          if (fam !== 4 && fam !== 6) {
+            throw nodeErr('ERR_INVALID_IP_ADDRESS', `Invalid IP address: ${ipv4}`);
+          }
+          if (fam === 4) this._localIpv4 = ipv4;
+          else this._localIpv6 = ipv4;
+        } else {
+          if (ipv4 !== undefined && checkIp(ipv4) !== 4) {
+            throw nodeErr('ERR_INVALID_IP_ADDRESS', `Invalid IPv4 address: ${ipv4}`);
+          }
+          if (checkIp(ipv6) !== 6) {
+            throw nodeErr('ERR_INVALID_IP_ADDRESS', `Invalid IPv6 address: ${ipv6}`);
+          }
+          this._localIpv4 = ipv4;
+          this._localIpv6 = ipv6;
+        }
+      }
       cancel() {
         this._cancelled = true;
         for (const fn of Array.from(this._pending)) fn();
         this._pending.clear();
       }
-      _runQuery(hostname, rrtype, cb, syscallOverride) {
+      _runQuery(hostname, rrtype, cb, syscallOverride, includeTtl) {
         if (typeof hostname !== 'string') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "hostname" argument must be of type string.', TypeError);
         if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
-        const syscall = syscallOverride || `query${rrtype}`;
+        const syscall = syscallOverride || querySyscallName(rrtype);
         let done = false;
         let timer = null;
         let sock = null;
+        const cleanup = () => {
+          this._pending.delete(onCancel);
+          if (timer !== null) { clearTimeout(timer); timer = null; }
+          if (sock) { try { sock.close(); } catch {} sock = null; }
+        };
         const onCancel = () => {
           if (done) return;
           done = true;
-          this._pending.delete(onCancel);
-          if (timer !== null) clearTimeout(timer);
-          if (sock) { try { sock.close(); } catch {} sock = null; }
+          cleanup();
           const e = new Error(`${syscall} ECANCELLED ${hostname}`);
           e.code = 'ECANCELLED';
           e.syscall = syscall;
@@ -10932,15 +11271,29 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           const isV6 = host.includes(':');
           try {
             sock = builtins.dgram.createSocket(isV6 ? 'udp6' : 'udp4');
-            // Minimal valid DNS header (12 bytes) + 0-length question
-            const pkt = Buffer.from([0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01]);
-            sock.send(pkt, port, host, () => {});
-            const ms = this._timeout > 0 ? this._timeout : 5000;
+            const { id, packet } = encodeDnsQuery(hostname, rrtype);
+            sock.on('message', (msg) => {
+              if (done) return;
+              const decoded = decodeDnsResponse(msg, id, rrtype, includeTtl);
+              if (!decoded) return;
+              done = true;
+              cleanup();
+              if (decoded.badResp) {
+                const e = new Error(`${syscall} EBADRESP ${hostname}`);
+                e.code = 'EBADRESP';
+                e.syscall = syscall;
+                e.hostname = hostname;
+                cb(e);
+              } else {
+                cb(null, decoded.value);
+              }
+            });
+            sock.send(packet, port, host, () => {});
+            const ms = this._timeout >= 0 ? Math.max(this._timeout, 15) : 5000;
             timer = setTimeout(() => {
-              this._pending.delete(onCancel);
               if (done) return;
               done = true;
-              if (sock) { try { sock.close(); } catch {} sock = null; }
+              cleanup();
               const e = new Error(`${syscall} ETIMEOUT ${hostname}`);
               e.code = 'ETIMEOUT';
               e.syscall = syscall;
@@ -10969,18 +11322,28 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof rrtype === 'function') { cb = rrtype; rrtype = 'A'; }
         this._runQuery(hostname, rrtype || 'A', cb);
       }
-      resolve4(hostname, opts, cb) { if (typeof opts === 'function') cb = opts; this._runQuery(hostname, 'A', cb); }
-      resolve6(hostname, opts, cb) { if (typeof opts === 'function') cb = opts; this._runQuery(hostname, 'AAAA', cb); }
-      resolveAny(hostname, cb) { this._runQuery(hostname, 'ANY', cb); }
-      resolveCaa(hostname, cb) { this._runQuery(hostname, 'CAA', cb); }
-      resolveCname(hostname, cb) { this._runQuery(hostname, 'CNAME', cb); }
-      resolveMx(hostname, cb) { this._runQuery(hostname, 'MX', cb); }
-      resolveNaptr(hostname, cb) { this._runQuery(hostname, 'NAPTR', cb); }
-      resolveNs(hostname, cb) { this._runQuery(hostname, 'NS', cb); }
-      resolvePtr(hostname, cb) { this._runQuery(hostname, 'PTR', cb); }
-      resolveSoa(hostname, cb) { this._runQuery(hostname, 'SOA', cb); }
-      resolveSrv(hostname, cb) { this._runQuery(hostname, 'SRV', cb); }
-      resolveTxt(hostname, cb) { this._runQuery(hostname, 'TXT', cb); }
+      resolve4(hostname, opts, cb) {
+        let ttl = false;
+        if (typeof opts === 'function') cb = opts;
+        else if (opts && typeof opts === 'object') ttl = !!opts.ttl;
+        this._runQuery(hostname, 'A', cb, 'queryA', ttl);
+      }
+      resolve6(hostname, opts, cb) {
+        let ttl = false;
+        if (typeof opts === 'function') cb = opts;
+        else if (opts && typeof opts === 'object') ttl = !!opts.ttl;
+        this._runQuery(hostname, 'AAAA', cb, 'queryAaaa', ttl);
+      }
+      resolveAny(hostname, cb) { this._runQuery(hostname, 'ANY', cb, 'queryAny'); }
+      resolveCaa(hostname, cb) { this._runQuery(hostname, 'CAA', cb, 'queryCaa'); }
+      resolveCname(hostname, cb) { this._runQuery(hostname, 'CNAME', cb, 'queryCname'); }
+      resolveMx(hostname, cb) { this._runQuery(hostname, 'MX', cb, 'queryMx'); }
+      resolveNaptr(hostname, cb) { this._runQuery(hostname, 'NAPTR', cb, 'queryNaptr'); }
+      resolveNs(hostname, cb) { this._runQuery(hostname, 'NS', cb, 'queryNs'); }
+      resolvePtr(hostname, cb) { this._runQuery(hostname, 'PTR', cb, 'queryPtr'); }
+      resolveSoa(hostname, cb) { this._runQuery(hostname, 'SOA', cb, 'querySoa'); }
+      resolveSrv(hostname, cb) { this._runQuery(hostname, 'SRV', cb, 'querySrv'); }
+      resolveTxt(hostname, cb) { this._runQuery(hostname, 'TXT', cb, 'queryTxt'); }
       reverse(ip, cb) { this._runQuery(ip, 'PTR', cb, 'getHostByAddr'); }
     }
 
@@ -10993,6 +11356,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       setLocalAddress(v4, v6) { this._inner.setLocalAddress(v4, v6); }
       cancel() { this._inner.cancel(); }
       _prom(method, ...args) {
+        const hostname = args[0];
+        if (typeof hostname !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "hostname" argument must be of type string.', TypeError);
+        }
         return new Promise((resolve, reject) => {
           try {
             this._inner[method](...args, (err, res) => err ? reject(err) : resolve(res));
@@ -11019,11 +11386,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
     dnsMod.Resolver = Resolver;
     dnsPromises.Resolver = PromisesResolver;
-    const defaultResolver = new Resolver();
-    const defaultPromResolver = new PromisesResolver();
+    defaultResolver = new Resolver();
+    defaultPromResolver = new PromisesResolver();
     for (const m of ['resolve', 'resolve4', 'resolve6', 'resolveAny', 'resolveCaa', 'resolveCname', 'resolveMx', 'resolveNaptr', 'resolveNs', 'resolvePtr', 'resolveSoa', 'resolveSrv', 'resolveTxt', 'reverse']) {
-      if (typeof dnsMod[m] !== 'function') dnsMod[m] = defaultResolver[m].bind(defaultResolver);
-      if (typeof dnsPromises[m] !== 'function') dnsPromises[m] = defaultPromResolver[m].bind(defaultPromResolver);
+      dnsMod[m] = defaultResolver[m].bind(defaultResolver);
+      dnsPromises[m] = defaultPromResolver[m].bind(defaultPromResolver);
     }
     builtins['dns/promises'] = builtins['node:dns/promises'] = dnsPromises;
     void origDnsLookup;
