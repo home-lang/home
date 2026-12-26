@@ -15,6 +15,8 @@ import * as events from 'node:events';
 import * as fs from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import * as http from 'node:http';
+import * as http2 from 'node:http2';
+import * as https from 'node:https';
 import * as moduleApi from 'node:module';
 import * as net from 'node:net';
 import * as os from 'node:os';
@@ -820,5 +822,98 @@ describe('Node.js compatibility wave 3', () => {
     et.addEventListener('ping', fn);
     expect(events.EventEmitter.listenerCount(et as any, 'ping')).toBe(1);
     et.removeEventListener('ping', fn);
+  });
+
+  test('Waves F20-F27: diagnostics_channel, crypto, TextDecoder, url, https/tls, http2, stream, fs, http/net', async () => {
+    // Wave F20: diagnostics_channel subscriber containment & tracePromise
+    const ch = dc.channel('wave-f20-test');
+    let secondRan = false;
+    ch.subscribe(() => { throw new Error('sub-boom'); });
+    ch.subscribe(() => { secondRan = true; });
+    const prevUncaught = process.listeners('uncaughtException');
+    process.removeAllListeners('uncaughtException');
+    let caughtUncaught = 0;
+    const onUncaught = () => { caughtUncaught++; };
+    process.on('uncaughtException', onUncaught);
+    ch.publish({ ok: 1 });
+    await new Promise((r) => setTimeout(r, 15));
+    process.removeListener('uncaughtException', onUncaught);
+    for (const l of prevUncaught) process.on('uncaughtException', l as any);
+    expect(secondRan).toBe(true);
+    expect(caughtUncaught).toBe(1);
+
+    // Wave F21: crypto instanceof branding, hkdf/hash/randomBytes/getCipherInfo/Cipheriv validation
+    expect(crypto.createHash('sha256') instanceof crypto.Hash).toBe(true);
+    expect(crypto.createHmac('sha256', 'k') instanceof crypto.Hmac).toBe(true);
+    expect(crypto.createCipheriv('aes-128-cbc', Buffer.alloc(16), Buffer.alloc(16)) instanceof crypto.Cipheriv).toBe(true);
+    expect(crypto.createDecipheriv('aes-128-cbc', Buffer.alloc(16), Buffer.alloc(16)) instanceof crypto.Decipheriv).toBe(true);
+    expect(() => crypto.hkdfSync('sha256', 'ikm', 'salt', Buffer.alloc(1025), 16)).toThrow();
+    expect(() => crypto.hash('sha256', 123 as any)).toThrow();
+    expect(() => crypto.randomBytes(-1)).toThrow();
+    expect(crypto.randomBytes(2.9).length).toBe(2);
+    expect(() => crypto.getCipherInfo('aes-128-cbc', { keyLength: '16' as any })).toThrow();
+    const cipher = crypto.createCipheriv('aes-128-cbc', Buffer.alloc(16), Buffer.alloc(16));
+    cipher.update('abc', 'utf8', 'hex');
+    expect(() => cipher.final('base64')).toThrow(/Cannot change encoding/);
+
+    // Wave F22: TextDecoder & URL.canParse & url.parse / domainToASCII
+    expect(() => new TextDecoder('utf-8\u0000')).toThrow();
+    expect(new TextDecoder('utf-8', null as any).encoding).toBe('utf-8');
+    expect(() => (URL as any).canParse()).toThrow();
+    expect(() => (url as any).domainToASCII()).toThrow();
+    expect(() => (url as any).domainToUnicode()).toThrow();
+    expect(() => url.parse('http://%E0%A4%A@example.com')).toThrow();
+    expect(() => url.parse('http://[::1')).toThrow();
+
+    // Wave F23: https.Agent & tls validation / checkServerIdentity / convertALPNProtocols
+    expect((https.Agent as any)() instanceof https.Agent).toBe(true);
+    expect(https.globalAgent.getName({ host: 'example.com', port: 443 })).toContain('example.com:443');
+    expect(() => tls.createSecureContext({ ciphers: 123 as any })).toThrow();
+    expect(() => tls.convertALPNProtocols(['x'.repeat(256)], {})).toThrow();
+    expect(tls.checkServerIdentity('foo.example.com', { subject: { CN: '*.example.com.' } } as any)).toBeUndefined();
+    expect(tls.checkServerIdentity('a\nb.example.com', { subject: { CN: '*.example.com' } } as any)).toBeInstanceOf(Error);
+
+    // Wave F24: http2 constants & session/stream API surface
+    expect(typeof http2.constants.NGHTTP2_NO_ERROR).toBe('number');
+    expect(typeof http2.createServer).toBe('function');
+
+    // Wave F25: stream destroy error swallowing, _final double cb, addAbortSignal
+    let sawErr = false;
+    const sw = new stream.Writable({
+      write(_c, _e, cb) { cb(); },
+      destroy(_err, cb) { cb(); },
+    });
+    sw.on('error', () => { sawErr = true; });
+    sw.destroy(new Error('swallowed'));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(sawErr).toBe(false);
+    expect(() => stream.addAbortSignal({} as any, new stream.PassThrough())).toThrow();
+
+    // Wave F26: fs synchronous path/NUL/fd/exists/octal mode validation
+    expect(() => fs.openSync('bad\0path', 'r')).toThrow();
+    expect(() => fs.accessSync('bad\0path')).toThrow();
+    expect(() => fs.realpathSync('bad\0path')).toThrow();
+    expect(() => fs.closeSync('not-an-fd' as any)).toThrow();
+    expect(fs.existsSync('bad\0path')).toBe(false);
+    expect(() => fs.exists('foo', null as any)).toThrow();
+    expect(() => fs.chownSync('bad\0path', 0, 0)).toThrow();
+    expect(() => fs.mkdtempSync('bad\0prefix')).toThrow();
+
+    // Wave F27: http IncomingMessage headersDistinct null-proto, Agent.getName, net connect validation & AbortSignal
+    const im = new http.IncomingMessage(null as any);
+    expect(Object.getPrototypeOf(im.headersDistinct)).toBe(null);
+    expect(Object.getPrototypeOf(im.trailersDistinct)).toBe(null);
+    expect(new http.Agent().getName({ socketPath: '/tmp/a.sock' })).toBe('localhost:::/tmp/a.sock');
+    expect(() => (net as any).connect()).toThrow();
+    expect(() => (net as any).connect({})).toThrow();
+    expect(() => new net.Socket({ signal: 123 as any })).toThrow();
+    const acNet = new AbortController();
+    acNet.abort('stop-net');
+    const abortedSock = net.connect({ port: 12345, signal: acNet.signal });
+    let abortedErr: any = null;
+    abortedSock.on('error', (e) => { abortedErr = e; });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(abortedErr?.code).toBe('ABORT_ERR');
+    expect(abortedErr?.cause).toBe('stop-net');
   });
 });
