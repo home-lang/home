@@ -39,21 +39,29 @@ const Colorspace = enum(u8) {
 // ============================================================================
 
 pub fn decode(allocator: std.mem.Allocator, data: []const u8) !Image {
-    if (data.len < 14) return error.TruncatedData;
+    if (data.len < 22) return error.TruncatedData;
 
     // Validate magic
     if (!std.mem.eql(u8, data[0..4], QOI_MAGIC)) {
         return error.InvalidFormat;
     }
 
-    // Parse header
+    // Parse header (validate enum tags and dimensions before casting/allocating)
     const width = std.mem.readInt(u32, data[4..8], .big);
     const height = std.mem.readInt(u32, data[8..12], .big);
-    const channels: Channels = @enumFromInt(data[12]);
-    const colorspace: Colorspace = @enumFromInt(data[13]);
+    const channels_raw = data[12];
+    const colorspace_raw = data[13];
+    if (channels_raw != 3 and channels_raw != 4) return error.InvalidFormat;
+    if (colorspace_raw != 0 and colorspace_raw != 1) return error.InvalidFormat;
+    const channels: Channels = @enumFromInt(channels_raw);
+    const colorspace: Colorspace = @enumFromInt(colorspace_raw);
     _ = colorspace;
 
-    if (width == 0 or height == 0) return error.InvalidDimensions;
+    if (width == 0 or height == 0 or width > 65536 or height > 65536) return error.InvalidDimensions;
+    const total_pixels = std.math.mul(usize, width, height) catch return error.InvalidDimensions;
+    // Even with maximum 62x QOI_OP_RUN compression per byte, pixels cannot exceed 62 * payload_len
+    const payload_len = data.len - 22;
+    if (payload_len == 0 or total_pixels > payload_len * 62) return error.TruncatedData;
 
     const format: PixelFormat = if (channels == .rgba) .rgba8 else .rgb8;
     var img = try Image.init(allocator, width, height, format);
@@ -65,7 +73,6 @@ pub fn decode(allocator: std.mem.Allocator, data: []const u8) !Image {
     var prev = Color{ .r = 0, .g = 0, .b = 0, .a = 255 };
     var pos: usize = 14;
     var pixel_idx: usize = 0;
-    const total_pixels = @as(usize, width) * @as(usize, height);
 
     while (pixel_idx < total_pixels and pos < data.len - 8) {
         const b1 = data[pos];

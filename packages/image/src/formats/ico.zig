@@ -73,6 +73,7 @@ pub fn decodeWithIndex(allocator: std.mem.Allocator, data: []const u8, index: ?u
     }
 
     const entry = parseEntry(data[6 + best_idx * 16 ..][0..16]);
+    if (entry.image_offset > data.len) return error.TruncatedData;
     const img_data = data[entry.image_offset..][0..@min(entry.bytes_in_res, data.len - entry.image_offset)];
 
     // Check if it's a PNG

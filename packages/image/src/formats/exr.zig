@@ -76,7 +76,7 @@ const EXRHeader = struct {
 
 fn halfToFloat(h: u16) f32 {
     const sign: u32 = (@as(u32, h) & 0x8000) << 16;
-    var exp: u32 = (@as(u32, h) >> 10) & 0x1F;
+    var exp: i32 = @intCast((@as(u32, h) >> 10) & 0x1F);
     var mant: u32 = @as(u32, h) & 0x3FF;
 
     if (exp == 0) {
@@ -84,7 +84,7 @@ fn halfToFloat(h: u16) f32 {
             // Zero
             return @bitCast(sign);
         }
-        // Denormalized
+        // Denormalized (use signed exp so decrements below 0 never underflow)
         while ((mant & 0x400) == 0) {
             mant <<= 1;
             exp -= 1;
@@ -102,7 +102,8 @@ fn halfToFloat(h: u16) f32 {
         mant <<= 13;
     }
 
-    return @bitCast(sign | (exp << 23) | mant);
+    const exp_u32: u32 = @intCast(exp);
+    return @bitCast(sign | (exp_u32 << 23) | mant);
 }
 
 fn floatToHalf(f: f32) u16 {
@@ -159,10 +160,15 @@ pub fn decode(allocator: std.mem.Allocator, data: []const u8) !Image {
 
     header.is_tiled = is_tiled;
 
-    const width: u32 = @intCast(header.data_window[2] - header.data_window[0] + 1);
-    const height: u32 = @intCast(header.data_window[3] - header.data_window[1] + 1);
+    if (header.data_window[2] < header.data_window[0] or header.data_window[3] < header.data_window[1]) {
+        return error.InvalidDimensions;
+    }
+    const width_i64: i64 = @as(i64, header.data_window[2]) - @as(i64, header.data_window[0]) + 1;
+    const height_i64: i64 = @as(i64, header.data_window[3]) - @as(i64, header.data_window[1]) + 1;
+    const width = std.math.cast(u32, width_i64) orelse return error.InvalidDimensions;
+    const height = std.math.cast(u32, height_i64) orelse return error.InvalidDimensions;
 
-    if (width == 0 or height == 0) return error.InvalidDimensions;
+    if (width == 0 or height == 0 or width > 65536 or height > 65536) return error.InvalidDimensions;
 
     var img = try Image.init(allocator, width, height, .rgba8);
     errdefer img.deinit();
@@ -176,19 +182,23 @@ pub fn decode(allocator: std.mem.Allocator, data: []const u8) !Image {
         }
         // Skip attribute name
         while (pos < data.len and data[pos] != 0) pos += 1;
+        if (pos >= data.len) return error.TruncatedData;
         pos += 1;
         // Skip attribute type
         while (pos < data.len and data[pos] != 0) pos += 1;
+        if (pos >= data.len) return error.TruncatedData;
         pos += 1;
         // Skip attribute size and data
-        if (pos + 4 > data.len) break;
-        const attr_size = std.mem.readInt(u32, data[pos..][0..4], .little);
-        pos += 4 + attr_size;
+        if (data.len - pos < 4) return error.TruncatedData;
+        const attr_size: usize = std.mem.readInt(u32, data[pos..][0..4], .little);
+        pos += 4;
+        if (attr_size > data.len - pos) return error.TruncatedData;
+        pos += attr_size;
     }
 
     // Read offset table
-    const num_scanlines = height;
-    if (pos + num_scanlines * 8 > data.len) return error.TruncatedData;
+    const num_scanlines: usize = height;
+    if (pos > data.len or num_scanlines > (data.len - pos) / 8) return error.TruncatedData;
 
     // Decode scanlines
     try decodeScanlines(&img, data, pos, header, allocator);
@@ -214,28 +224,30 @@ fn parseHeader(allocator: std.mem.Allocator, data: []const u8) !EXRHeader {
         // Read attribute name
         const name_start = pos;
         while (pos < data.len and data[pos] != 0) pos += 1;
+        if (pos >= data.len) break;
         const attr_name = data[name_start..pos];
         pos += 1;
 
         // Read attribute type
         const type_start = pos;
         while (pos < data.len and data[pos] != 0) pos += 1;
+        if (pos >= data.len) break;
         const attr_type = data[type_start..pos];
         pos += 1;
 
         // Read attribute size
-        if (pos + 4 > data.len) break;
-        const attr_size = std.mem.readInt(u32, data[pos..][0..4], .little);
+        if (data.len - pos < 4) break;
+        const attr_size: usize = std.mem.readInt(u32, data[pos..][0..4], .little);
         pos += 4;
 
-        if (pos + attr_size > data.len) break;
+        if (attr_size > data.len - pos) break;
         const attr_data = data[pos..][0..attr_size];
 
-        // Parse known attributes
+        // Parse known attributes (guard empty attribute payloads before indexing attr_data[0])
         if (std.mem.eql(u8, attr_name, "compression")) {
-            header.compression = @enumFromInt(attr_data[0]);
+            if (attr_data.len >= 1) header.compression = @enumFromInt(attr_data[0]);
         } else if (std.mem.eql(u8, attr_name, "lineOrder")) {
-            header.line_order = @enumFromInt(attr_data[0]);
+            if (attr_data.len >= 1) header.line_order = @enumFromInt(attr_data[0]);
         } else if (std.mem.eql(u8, attr_name, "dataWindow") and std.mem.eql(u8, attr_type, "box2i")) {
             if (attr_size >= 16) {
                 header.data_window[0] = std.mem.readInt(i32, attr_data[0..4], .little);

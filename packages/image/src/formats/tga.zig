@@ -66,18 +66,27 @@ pub fn decode(allocator: std.mem.Allocator, data: []const u8) !Image {
     if (header.width == 0 or header.height == 0) {
         return error.InvalidDimensions;
     }
+    switch (header.pixel_depth) {
+        8, 15, 16, 24, 32 => {},
+        else => return error.InvalidFormat,
+    }
 
-    // Skip image ID
-    var pos: usize = 18 + header.id_length;
+    // Skip image ID (bounds-checked against data.len)
+    var pos: usize = 18 + @as(usize, header.id_length);
+    if (pos > data.len) return error.TruncatedData;
 
     // Parse color map if present
     var color_map: ?[]Color = null;
     defer if (color_map) |cm| allocator.free(cm);
 
     if (header.color_map_type == 1 and header.color_map_length > 0) {
+        switch (header.color_map_depth) {
+            8, 15, 16, 24, 32 => {},
+            else => return error.InvalidFormat,
+        }
         const cm_bytes = (@as(usize, header.color_map_depth) + 7) / 8;
         const cm_size = @as(usize, header.color_map_length) * cm_bytes;
-        if (pos + cm_size > data.len) return error.TruncatedData;
+        if (cm_size > data.len - pos) return error.TruncatedData;
 
         color_map = try allocator.alloc(Color, header.color_map_length);
         const cm_data = data[pos..][0..cm_size];

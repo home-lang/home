@@ -19,6 +19,7 @@ const BlockType = enum(u8) {
     extension = 0x21,
     image_descriptor = 0x2C,
     trailer = 0x3B,
+    _,
 };
 
 const ExtensionType = enum(u8) {
@@ -26,6 +27,7 @@ const ExtensionType = enum(u8) {
     comment = 0xFE,
     plain_text = 0x01,
     application = 0xFF,
+    _,
 };
 
 const DisposalMethod = enum(u3) {
@@ -61,20 +63,21 @@ const LzwDecoder = struct {
     };
 
     pub fn init(data: []const u8, min_code_size: u8) LzwDecoder {
-        const clear_code = @as(u16, 1) << @intCast(min_code_size);
+        const clamped_min: u8 = if (min_code_size < 2 or min_code_size > 11) 8 else min_code_size;
+        const clear_code = @as(u16, 1) << @intCast(clamped_min);
         const end_code = clear_code + 1;
 
         var decoder = LzwDecoder{
             .data = data,
             .pos = 0,
-            .min_code_size = min_code_size,
+            .min_code_size = clamped_min,
             .clear_code = clear_code,
             .end_code = end_code,
             .next_code = end_code + 1,
-            .code_size = min_code_size + 1,
+            .code_size = clamped_min + 1,
             .bit_buffer = 0,
             .bits_in_buffer = 0,
-            .table = undefined,
+            .table = @splat(Entry{ .prefix = 0xFFFF, .suffix = 0, .length = 0 }),
         };
 
         decoder.resetTable();
@@ -82,6 +85,7 @@ const LzwDecoder = struct {
     }
 
     fn resetTable(self: *LzwDecoder) void {
+        self.table = @splat(Entry{ .prefix = 0xFFFF, .suffix = 0, .length = 0 });
         // Initialize with literal codes
         for (0..@as(usize, self.clear_code)) |i| {
             self.table[i] = Entry{
@@ -115,7 +119,7 @@ const LzwDecoder = struct {
     }
 
     fn outputCode(self: *LzwDecoder, allocator: std.mem.Allocator, code: u16, output: *std.ArrayList(u8)) !void {
-        if (code >= 4096) return;
+        if (code >= self.next_code or code >= 4096) return error.InvalidData;
 
         // Build output string (in reverse order first)
         var stack: [4096]u8 = undefined;
@@ -123,7 +127,7 @@ const LzwDecoder = struct {
         var current = code;
 
         while (current != 0xFFFF and stack_pos < 4096) {
-            if (current >= 4096) break;
+            if (current >= self.next_code or current >= 4096) break;
             stack[stack_pos] = self.table[current].suffix;
             stack_pos += 1;
             current = self.table[current].prefix;
@@ -138,10 +142,11 @@ const LzwDecoder = struct {
 
     fn getFirstChar(self: *LzwDecoder, code: u16) u8 {
         var current = code;
-        while (current < 4096 and self.table[current].prefix != 0xFFFF) {
+        var steps: usize = 0;
+        while (current < self.next_code and current < 4096 and self.table[current].prefix != 0xFFFF and steps < 4096) : (steps += 1) {
             current = self.table[current].prefix;
         }
-        if (current >= 4096) return 0;
+        if (current >= self.next_code or current >= 4096) return 0;
         return self.table[current].suffix;
     }
 
@@ -162,6 +167,7 @@ const LzwDecoder = struct {
             }
 
             if (prev_code == null) {
+                if (code >= self.clear_code) return error.InvalidData;
                 try self.outputCode(allocator, code, output);
                 prev_code = code;
                 continue;
@@ -175,24 +181,25 @@ const LzwDecoder = struct {
                     self.table[self.next_code] = Entry{
                         .prefix = prev_code.?,
                         .suffix = self.getFirstChar(code),
-                        .length = self.table[prev_code.?].length + 1,
+                        .length = self.table[prev_code.?].length +| 1,
                     };
                     self.next_code += 1;
                 }
-            } else {
-                // Code not in table yet (special case)
+            } else if (code == self.next_code and self.next_code < 4096) {
+                // Valid LZW KwKwK special case
                 const first_char = self.getFirstChar(prev_code.?);
 
-                if (self.next_code < 4096) {
-                    self.table[self.next_code] = Entry{
-                        .prefix = prev_code.?,
-                        .suffix = first_char,
-                        .length = self.table[prev_code.?].length + 1,
-                    };
-                    self.next_code += 1;
-                }
+                self.table[self.next_code] = Entry{
+                    .prefix = prev_code.?,
+                    .suffix = first_char,
+                    .length = self.table[prev_code.?].length +| 1,
+                };
+                self.next_code += 1;
 
-                try self.outputCode(allocator, self.next_code - 1, output);
+                try self.outputCode(allocator, code, output);
+            } else {
+                // Out-of-range code would reference an uninitialized table slot
+                return error.InvalidData;
             }
 
             prev_code = code;
@@ -363,6 +370,7 @@ pub fn decode(allocator: std.mem.Allocator, data: []const u8) !Image {
                 if (pos >= data.len) break;
                 const lzw_min_code_size = data[pos];
                 pos += 1;
+                if (lzw_min_code_size < 2 or lzw_min_code_size > 11) return error.InvalidFormat;
 
                 // Collect sub-blocks
                 var lzw_data: std.ArrayList(u8) = .empty;
@@ -417,6 +425,7 @@ pub fn decode(allocator: std.mem.Allocator, data: []const u8) !Image {
                 disposal_method = .none;
             },
             .trailer => break,
+            else => break,
         }
     }
 

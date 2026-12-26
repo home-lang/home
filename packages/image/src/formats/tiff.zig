@@ -105,9 +105,9 @@ pub fn decode(allocator: std.mem.Allocator, data: []const u8) !Image {
         return error.InvalidFormat;
     }
 
-    // Get IFD offset
-    const ifd_offset = readU32(data[4..8], is_little_endian);
-    if (ifd_offset + 2 > data.len) {
+    // Get IFD offset (use usize and overflow-free check)
+    const ifd_offset: usize = readU32(data[4..8], is_little_endian);
+    if (ifd_offset > data.len or data.len - ifd_offset < 2) {
         return error.InvalidFormat;
     }
 
@@ -128,11 +128,11 @@ pub fn decode(allocator: std.mem.Allocator, data: []const u8) !Image {
     defer if (color_map) |cm| allocator.free(cm);
 
     const num_entries = readU16(data[ifd_offset..][0..2], is_little_endian);
-    var entry_offset = ifd_offset + 2;
+    var entry_offset: usize = ifd_offset + 2;
 
     var i: u16 = 0;
     while (i < num_entries) : (i += 1) {
-        if (entry_offset + 12 > data.len) break;
+        if (entry_offset > data.len or data.len - entry_offset < 12) break;
 
         const entry = parseIFDEntry(data[entry_offset..][0..12], is_little_endian);
         entry_offset += 12;
@@ -160,12 +160,18 @@ pub fn decode(allocator: std.mem.Allocator, data: []const u8) !Image {
                 rows_per_strip = getEntryValue(data, entry, is_little_endian);
             },
             TAG_STRIP_OFFSETS => {
+                if (strip_offsets) |old| allocator.free(old);
+                strip_offsets = null;
                 strip_offsets = try getEntryValues(allocator, data, entry, is_little_endian);
             },
             TAG_STRIP_BYTE_COUNTS => {
+                if (strip_byte_counts) |old| allocator.free(old);
+                strip_byte_counts = null;
                 strip_byte_counts = try getEntryValues(allocator, data, entry, is_little_endian);
             },
             TAG_COLOR_MAP => {
+                if (color_map) |old| allocator.free(old);
+                color_map = null;
                 color_map = try getColorMap(allocator, data, entry, is_little_endian);
             },
             else => {},
@@ -226,34 +232,50 @@ fn parseIFDEntry(data: *const [12]u8, is_little_endian: bool) IFDEntry {
 }
 
 fn getEntryValue(data: []const u8, entry: IFDEntry, is_little_endian: bool) u32 {
-    const type_size = getTypeSize(entry.field_type);
-    if (type_size * entry.count <= 4) {
+    const type_size: u64 = getTypeSize(entry.field_type);
+    const total_bytes: u64 = type_size * @as(u64, entry.count);
+    if (total_bytes <= 4) {
         // Value fits in offset field
         if (entry.field_type == TYPE_SHORT) {
             return readU16(@as(*const [2]u8, @ptrCast(&@as([4]u8, @bitCast(entry.value_offset)))), is_little_endian);
         }
         return entry.value_offset;
     } else {
-        // Value is at offset
-        if (entry.value_offset >= data.len) return 0;
+        // Value is at offset (bounds-check full width before reading)
+        const off: usize = entry.value_offset;
         if (entry.field_type == TYPE_SHORT) {
-            return readU16(data[entry.value_offset..][0..2], is_little_endian);
+            if (off > data.len or data.len - off < 2) return 0;
+            return readU16(data[off..][0..2], is_little_endian);
         }
-        return readU32(data[entry.value_offset..][0..4], is_little_endian);
+        if (off > data.len or data.len - off < 4) return 0;
+        return readU32(data[off..][0..4], is_little_endian);
     }
 }
 
 fn getEntryValues(allocator: std.mem.Allocator, data: []const u8, entry: IFDEntry, is_little_endian: bool) ![]u32 {
-    const values = try allocator.alloc(u32, entry.count);
+    const type_size: usize = getTypeSize(entry.field_type);
+    const count: usize = entry.count;
+    const total_bytes: u64 = @as(u64, type_size) * @as(u64, count);
+
+    if (total_bytes > 4) {
+        const off: usize = entry.value_offset;
+        const elem_bytes: usize = if (entry.field_type == TYPE_SHORT) 2 else 4;
+        if (off > data.len or count > (data.len - off) / elem_bytes) {
+            return error.TruncatedData;
+        }
+    } else if (count > 4) {
+        return error.InvalidFormat;
+    }
+
+    const values = try allocator.alloc(u32, count);
     errdefer allocator.free(values);
+    @memset(values, 0);
 
-    const type_size = getTypeSize(entry.field_type);
-
-    if (type_size * entry.count <= 4) {
+    if (total_bytes <= 4) {
         // Values fit in offset field
         const bytes: [4]u8 = @bitCast(entry.value_offset);
-        var idx: u32 = 0;
-        while (idx < entry.count) : (idx += 1) {
+        var idx: usize = 0;
+        while (idx < count) : (idx += 1) {
             if (entry.field_type == TYPE_SHORT) {
                 const offset = idx * 2;
                 values[idx] = readU16(bytes[offset..][0..2], is_little_endian);
@@ -262,11 +284,10 @@ fn getEntryValues(allocator: std.mem.Allocator, data: []const u8, entry: IFDEntr
             }
         }
     } else {
-        // Values at offset
-        var offset = entry.value_offset;
-        var idx: u32 = 0;
-        while (idx < entry.count) : (idx += 1) {
-            if (offset + type_size > data.len) break;
+        // Values at offset (bounds already validated above)
+        var offset: usize = entry.value_offset;
+        var idx: usize = 0;
+        while (idx < count) : (idx += 1) {
             if (entry.field_type == TYPE_SHORT) {
                 values[idx] = readU16(data[offset..][0..2], is_little_endian);
                 offset += 2;
@@ -281,13 +302,18 @@ fn getEntryValues(allocator: std.mem.Allocator, data: []const u8, entry: IFDEntr
 }
 
 fn getColorMap(allocator: std.mem.Allocator, data: []const u8, entry: IFDEntry, is_little_endian: bool) ![]u16 {
-    const values = try allocator.alloc(u16, entry.count);
+    const off: usize = entry.value_offset;
+    const count: usize = entry.count;
+    if (off > data.len or count > (data.len - off) / 2) {
+        return error.TruncatedData;
+    }
+
+    const values = try allocator.alloc(u16, count);
     errdefer allocator.free(values);
 
-    var offset = entry.value_offset;
-    var idx: u32 = 0;
-    while (idx < entry.count) : (idx += 1) {
-        if (offset + 2 > data.len) break;
+    var offset: usize = off;
+    var idx: usize = 0;
+    while (idx < count) : (idx += 1) {
         values[idx] = readU16(data[offset..][0..2], is_little_endian);
         offset += 2;
     }

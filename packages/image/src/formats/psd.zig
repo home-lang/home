@@ -71,29 +71,38 @@ pub fn decode(allocator: std.mem.Allocator, data: []const u8) !Image {
         return error.UnsupportedFormat;
     }
 
-    if (header.width == 0 or header.height == 0) {
+    if (header.width == 0 or header.height == 0 or header.channels == 0) {
         return error.InvalidDimensions;
+    }
+    if (header.depth != 8 and header.depth != 16) {
+        return error.UnsupportedFormat;
     }
 
     var pos: usize = 26;
 
     // Skip color mode data
-    if (pos + 4 > data.len) return error.TruncatedData;
-    const color_mode_len = std.mem.readInt(u32, data[pos..][0..4], .big);
-    pos += 4 + color_mode_len;
+    if (data.len - pos < 4) return error.TruncatedData;
+    const color_mode_len: usize = std.mem.readInt(u32, data[pos..][0..4], .big);
+    pos += 4;
+    if (color_mode_len > data.len - pos) return error.TruncatedData;
+    pos += color_mode_len;
 
     // Skip image resources
-    if (pos + 4 > data.len) return error.TruncatedData;
-    const resources_len = std.mem.readInt(u32, data[pos..][0..4], .big);
-    pos += 4 + resources_len;
+    if (data.len - pos < 4) return error.TruncatedData;
+    const resources_len: usize = std.mem.readInt(u32, data[pos..][0..4], .big);
+    pos += 4;
+    if (resources_len > data.len - pos) return error.TruncatedData;
+    pos += resources_len;
 
     // Skip layer and mask info
-    if (pos + 4 > data.len) return error.TruncatedData;
-    const layer_info_len = std.mem.readInt(u32, data[pos..][0..4], .big);
-    pos += 4 + layer_info_len;
+    if (data.len - pos < 4) return error.TruncatedData;
+    const layer_info_len: usize = std.mem.readInt(u32, data[pos..][0..4], .big);
+    pos += 4;
+    if (layer_info_len > data.len - pos) return error.TruncatedData;
+    pos += layer_info_len;
 
     // Image data section
-    if (pos + 2 > data.len) return error.TruncatedData;
+    if (data.len - pos < 2) return error.TruncatedData;
     const compression: CompressionMethod = @enumFromInt(std.mem.readInt(u16, data[pos..][0..2], .big));
     pos += 2;
 
@@ -200,18 +209,22 @@ fn decodeRLE(img: *Image, data: []const u8, header: PSDHeader, allocator: std.me
         pos += 2;
     }
 
-    // Allocate channel buffers
+    // Allocate channel buffers (track initialized count so OOM never frees undefined pointers)
     const scanline_pixels = img.width;
     var channels = try allocator.alloc([]u8, num_channels);
+    var allocated_channels: usize = 0;
     defer {
-        for (channels) |ch| {
+        for (channels[0..allocated_channels]) |ch| {
             allocator.free(ch);
         }
         allocator.free(channels);
     }
 
     for (0..num_channels) |c| {
-        channels[c] = try allocator.alloc(u8, @as(usize, img.height) * scanline_pixels);
+        const ch = try allocator.alloc(u8, @as(usize, img.height) * scanline_pixels);
+        @memset(ch, 0);
+        channels[c] = ch;
+        allocated_channels += 1;
     }
 
     // Decode each channel

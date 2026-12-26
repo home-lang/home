@@ -38,6 +38,7 @@ pub fn decode(allocator: std.mem.Allocator, data: []const u8) !Image {
 
     // Parse file header
     const data_offset = std.mem.readInt(u32, data[10..14], .little);
+    if (data_offset > data.len) return error.TruncatedData;
 
     // Parse DIB header
     const header_size = std.mem.readInt(u32, data[14..18], .little);
@@ -100,17 +101,18 @@ pub fn decode(allocator: std.mem.Allocator, data: []const u8) !Image {
             try decodeUncompressed(&img, data[data_offset..], bit_depth, row_stride, top_down);
         },
         .BI_BITFIELDS => {
-            // Read bit masks
+            if (bit_depth != 16 and bit_depth != 32) return error.UnsupportedFormat;
+            // Read bit masks (bounds-checked against data.len)
             var r_mask: u32 = 0x00FF0000;
             var g_mask: u32 = 0x0000FF00;
             var b_mask: u32 = 0x000000FF;
             var a_mask: u32 = 0xFF000000;
 
-            if (header_size >= 56) {
+            if (header_size >= 56 and data.len >= 66) {
                 r_mask = std.mem.readInt(u32, data[54..58], .little);
                 g_mask = std.mem.readInt(u32, data[58..62], .little);
                 b_mask = std.mem.readInt(u32, data[62..66], .little);
-                if (header_size >= 60) {
+                if (header_size >= 60 and data.len >= 70) {
                     a_mask = std.mem.readInt(u32, data[66..70], .little);
                 }
             }
@@ -165,9 +167,9 @@ fn decodeUncompressed(img: *Image, pixel_data: []const u8, bit_depth: u16, row_s
                     }
                 },
                 1, 4 => {
-                    // Packed pixels
+                    // Packed MSB-first pixels (for 4-bit: shifts 4 then 0; for 1-bit: 7..0)
                     const byte_idx = (@as(usize, x) * bit_depth) / 8;
-                    const bit_offset: u3 = @intCast(7 - ((@as(usize, x) * bit_depth) % 8));
+                    const bit_offset: u3 = @intCast(8 - bit_depth - ((@as(usize, x) * bit_depth) % 8));
                     const mask: u8 = @as(u8, (@as(u8, 1) << @intCast(bit_depth)) - 1);
 
                     if (byte_idx < row_data.len) {
@@ -183,6 +185,8 @@ fn decodeUncompressed(img: *Image, pixel_data: []const u8, bit_depth: u16, row_s
 
 fn decodeBitfields(img: *Image, pixel_data: []const u8, bit_depth: u16, row_stride: usize, top_down: bool, r_mask: u32, g_mask: u32, b_mask: u32, a_mask: u32) !void {
     if (r_mask == 0 or g_mask == 0 or b_mask == 0) return error.InvalidFormat;
+    const output_bpp = img.format.bytesPerPixel();
+    if (output_bpp < 3 or (bit_depth != 16 and bit_depth != 32)) return error.UnsupportedFormat;
 
     const r_shift: u5 = @intCast(@ctz(r_mask));
     const g_shift: u5 = @intCast(@ctz(g_mask));
@@ -194,7 +198,6 @@ fn decodeBitfields(img: *Image, pixel_data: []const u8, bit_depth: u16, row_stri
     const b_max = b_mask >> b_shift;
     const a_max = if (a_mask > 0) a_mask >> a_shift else 1;
 
-    const output_bpp = img.format.bytesPerPixel();
     const bytes_per_pixel: usize = @as(usize, bit_depth) / 8;
 
     var y: u32 = 0;
