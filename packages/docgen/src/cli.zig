@@ -326,18 +326,83 @@ pub const CLI = struct {
             path = "/index.html";
         }
 
-        // Build file path (remove leading /)
-        const file_path = if (std.mem.startsWith(u8, path, "/"))
-            try std.fs.path.join(self.allocator, &.{ options.output_dir, path[1..] })
-        else
-            try std.fs.path.join(self.allocator, &.{ options.output_dir, path });
+        // URL-decode percent-encoded characters before validating path segments
+        var decoded_buf = std.ArrayList(u8).init(self.allocator);
+        defer decoded_buf.deinit();
+        var pi: usize = 0;
+        while (pi < path.len) {
+            if (path[pi] == '%' and pi + 2 < path.len) {
+                const hi = std.fmt.charToDigit(path[pi + 1], 16) catch {
+                    try self.sendResponse(connection.stream, 400, "Bad Request", "text/plain", "400 Bad Request");
+                    return;
+                };
+                const lo = std.fmt.charToDigit(path[pi + 2], 16) catch {
+                    try self.sendResponse(connection.stream, 400, "Bad Request", "text/plain", "400 Bad Request");
+                    return;
+                };
+                try decoded_buf.append((hi << 4) | lo);
+                pi += 3;
+            } else {
+                try decoded_buf.append(path[pi]);
+                pi += 1;
+            }
+        }
+        const decoded_path = decoded_buf.items;
+
+        // Reject NUL bytes, backslashes, or any ".." traversal segment
+        if (std.mem.indexOfScalar(u8, decoded_path, 0) != null or
+            std.mem.indexOfScalar(u8, decoded_path, '\\') != null)
+        {
+            try self.sendResponse(connection.stream, 403, "Forbidden", "text/plain", "403 Forbidden");
+            return;
+        }
+        const rel_path = std.mem.trimLeft(u8, decoded_path, "/");
+        var seg_it = std.mem.splitScalar(u8, rel_path, '/');
+        while (seg_it.next()) |seg| {
+            if (std.mem.eql(u8, seg, "..")) {
+                try self.sendResponse(connection.stream, 403, "Forbidden", "text/plain", "403 Forbidden");
+                return;
+            }
+        }
+
+        // Build file path and verify canonical realpath stays within output_dir
+        const file_path = try std.fs.path.join(self.allocator, &.{ options.output_dir, rel_path });
         defer self.allocator.free(file_path);
 
-        // Log request
-        std.debug.print("{s} {s}\n", .{ method, path });
+        const canon_root = std.fs.cwd().realpathAlloc(self.allocator, options.output_dir) catch {
+            try self.sendResponse(connection.stream, 500, "Internal Server Error", "text/plain", "500 Internal Server Error");
+            return;
+        };
+        defer self.allocator.free(canon_root);
 
-        // Try to read and serve the file
-        const file = std.fs.cwd().openFile(file_path, .{}) catch |err| {
+        const canon_file = std.fs.cwd().realpathAlloc(self.allocator, file_path) catch |err| {
+            if (err == error.FileNotFound) {
+                try self.sendResponse(connection.stream, 404, "Not Found", "text/html",
+                    \\<!DOCTYPE html>
+                    \\<html>
+                    \\<head><title>404 Not Found</title></head>
+                    \\<body><h1>404 Not Found</h1><p>The requested file was not found.</p></body>
+                    \\</html>
+                );
+            } else {
+                try self.sendResponse(connection.stream, 403, "Forbidden", "text/plain", "403 Forbidden");
+            }
+            return;
+        };
+        defer self.allocator.free(canon_file);
+
+        const inside_root = std.mem.startsWith(u8, canon_file, canon_root) and
+            (canon_file.len == canon_root.len or canon_file[canon_root.len] == '/');
+        if (!inside_root) {
+            try self.sendResponse(connection.stream, 403, "Forbidden", "text/plain", "403 Forbidden");
+            return;
+        }
+
+        // Log request
+        std.debug.print("{s} {s}\n", .{ method, decoded_path });
+
+        // Try to read and serve the verified canonical file
+        const file = std.fs.openFileAbsolute(canon_file, .{}) catch |err| {
             if (err == error.FileNotFound) {
                 try self.sendResponse(connection.stream, 404, "Not Found", "text/html",
                     \\<!DOCTYPE html>

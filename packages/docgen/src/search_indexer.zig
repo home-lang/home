@@ -65,9 +65,10 @@ pub const SearchIndexer = struct {
         }
         self.documents.deinit();
 
-        var it = self.word_index.valueIterator();
-        while (it.next()) |list| {
-            list.deinit();
+        var it = self.word_index.iterator();
+        while (it.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
+            entry.value_ptr.deinit();
         }
         self.word_index.deinit();
         self.tf_idf_scores.deinit();
@@ -143,8 +144,11 @@ pub const SearchIndexer = struct {
                 result.key_ptr.* = try self.allocator.dupe(u8, word);
             }
 
-            // Add document ID to this word's posting list
-            try result.value_ptr.append(doc.id);
+            // Add document ID once per word posting list so document frequency <= total_docs
+            const items = result.value_ptr.items;
+            if (items.len == 0 or items[items.len - 1] != doc.id) {
+                try result.value_ptr.append(doc.id);
+            }
         }
     }
 
@@ -156,9 +160,9 @@ pub const SearchIndexer = struct {
             const word = entry.key_ptr.*;
             const doc_ids = entry.value_ptr.*;
 
-            // Calculate IDF (inverse document frequency)
+            // Smooth IDF: always strictly positive (>= ln(1.5) > 0)
             const docs_with_word: f32 = @floatFromInt(doc_ids.items.len);
-            const idf = @log(total_docs / docs_with_word);
+            const idf = @log(1.0 + total_docs / (1.0 + docs_with_word));
 
             // Calculate TF-IDF for each document
             for (doc_ids.items) |doc_id| {
@@ -235,7 +239,7 @@ pub const SearchIndexer = struct {
             try self.addFuzzyMatches(term, &scores);
         }
 
-        // Convert to results array and sort by score
+        // Convert to results array and sort by score (allocate owned matched_terms only for returned slice)
         var results = std.ArrayList(SearchResult).init(self.allocator);
         defer results.deinit();
 
@@ -244,7 +248,7 @@ pub const SearchIndexer = struct {
             try results.append(SearchResult{
                 .document_id = entry.key_ptr.*,
                 .score = entry.value_ptr.*,
-                .matched_terms = try self.allocator.dupe([]const u8, query_terms.items),
+                .matched_terms = &[_][]const u8{},
                 .highlight_ranges = &[_]SearchResult.Range{},
             });
         }
@@ -256,9 +260,38 @@ pub const SearchIndexer = struct {
             }
         }.lessThan);
 
-        // Limit results
+        // Limit results and duplicate matched terms into independent heap memory (no UAF on lowercase_query)
         const limit = @min(max_results, results.items.len);
-        return try self.allocator.dupe(SearchResult, results.items[0..limit]);
+        const out = try self.allocator.alloc(SearchResult, limit);
+        var built: usize = 0;
+        errdefer {
+            for (out[0..built]) |r| {
+                for (r.matched_terms) |t| self.allocator.free(t);
+                self.allocator.free(r.matched_terms);
+            }
+            self.allocator.free(out);
+        }
+
+        for (results.items[0..limit], 0..) |r, idx| {
+            var owned_terms = try self.allocator.alloc([]const u8, query_terms.items.len);
+            var t_count: usize = 0;
+            errdefer {
+                for (owned_terms[0..t_count]) |t| self.allocator.free(t);
+                self.allocator.free(owned_terms);
+            }
+            for (query_terms.items, 0..) |term, ti| {
+                owned_terms[ti] = try self.allocator.dupe(u8, term);
+                t_count += 1;
+            }
+            out[idx] = .{
+                .document_id = r.document_id,
+                .score = r.score,
+                .matched_terms = owned_terms,
+                .highlight_ranges = r.highlight_ranges,
+            };
+            built += 1;
+        }
+        return out;
     }
 
     fn addFuzzyMatches(self: *SearchIndexer, term: []const u8, scores: *std.AutoHashMap(usize, f32)) !void {
@@ -505,23 +538,33 @@ pub const SearchUIGenerator = struct {
             \\}
             \\
             \\function displayResults(results, query) {
+            \\  resultsContainer.textContent = '';
             \\  if (results.length === 0) {
-            \\    resultsContainer.innerHTML = '<div class="no-results">No results found</div>';
+            \\    const empty = document.createElement('div');
+            \\    empty.className = 'no-results';
+            \\    empty.textContent = 'No results found';
+            \\    resultsContainer.appendChild(empty);
             \\    return;
             \\  }
             \\
-            \\  resultsContainer.innerHTML = results.map(({ doc, score }) => {
-            \\    const highlighted = highlightMatches(doc.description, query);
-            \\    return `
-            \\      <div class="search-result" data-score="${score}">
-            \\        <a href="${doc.url}">
-            \\          <strong>${doc.name}</strong>
-            \\          <span class="kind">${doc.kind}</span>
-            \\        </a>
-            \\        <p>${highlighted.slice(0, 150)}${highlighted.length > 150 ? '...' : ''}</p>
-            \\      </div>
-            \\    `;
-            \\  }).join('');
+            \\  results.forEach(({ doc, score }) => {
+            \\    const card = document.createElement('div');
+            \\    card.className = 'search-result';
+            \\    card.dataset.score = String(score);
+            \\    const link = document.createElement('a');
+            \\    link.href = doc.url;
+            \\    const nameEl = document.createElement('strong');
+            \\    nameEl.textContent = doc.name;
+            \\    const kindEl = document.createElement('span');
+            \\    kindEl.className = 'kind';
+            \\    kindEl.textContent = doc.kind;
+            \\    link.append(nameEl, kindEl);
+            \\    const p = document.createElement('p');
+            \\    const snippet = doc.description.slice(0, 150) + (doc.description.length > 150 ? '...' : '');
+            \\    p.textContent = snippet;
+            \\    card.append(link, p);
+            \\    resultsContainer.appendChild(card);
+            \\  });
             \\}
             \\
             \\function highlightMatches(text, query) {
@@ -570,14 +613,16 @@ pub const SearchUIGenerator = struct {
             \\}
             \\
             \\function displaySuggestions(suggestions) {
-            \\  if (suggestions.length === 0) {
-            \\    autocompleteContainer.innerHTML = '';
-            \\    return;
-            \\  }
+            \\  autocompleteContainer.textContent = '';
+            \\  if (suggestions.length === 0) return;
             \\
-            \\  autocompleteContainer.innerHTML = suggestions.map(s =>
-            \\    `<div class="suggestion" onclick="fillSearch('${s}')">${s}</div>`
-            \\  ).join('');
+            \\  suggestions.forEach(s => {
+            \\    const item = document.createElement('div');
+            \\    item.className = 'suggestion';
+            \\    item.textContent = s;
+            \\    item.addEventListener('click', () => fillSearch(s));
+            \\    autocompleteContainer.appendChild(item);
+            \\  });
             \\}
             \\
             \\function fillSearch(text) {

@@ -83,13 +83,15 @@ pub const ExampleExtractor = struct {
 
             if (std.mem.startsWith(u8, trimmed, "```")) {
                 if (in_code_block) {
-                    // End of code block - save example
+                    // End of code block - save example (count newlines, not bytes!)
+                    const block_lines = std.mem.count(u8, code_buffer.items, "\n");
+                    const start_line = if (current_line > block_lines) current_line - block_lines else 1;
                     const code = try self.allocator.dupe(u8, code_buffer.items);
                     try self.examples.append(.{
                         .code = code,
                         .location = .{
                             .file = try self.allocator.dupe(u8, file),
-                            .line = current_line - @as(usize, @intCast(code_buffer.items.len)),
+                            .line = start_line,
                             .doc_item = try self.allocator.dupe(u8, item_name),
                         },
                         .language = language,
@@ -259,9 +261,12 @@ pub const ExampleRunner = struct {
 
     /// Run an example and capture output
     pub fn runExample(self: *ExampleRunner, example: ExampleExtractor.CodeExample) ![]const u8 {
-        // 1. Create a temporary directory
+        // 1. Create a unique temporary directory with unpredictable random suffix
+        var rand_bytes: [8]u8 = undefined;
+        std.Io.Threaded.global_single_threaded.io().random(&rand_bytes);
+        const rand_val = std.mem.readInt(u64, &rand_bytes, .little);
         var tmp_dir_buf: [std.fs.MAX_PATH_BYTES]u8 = undefined;
-        const tmp_dir = try std.fmt.bufPrint(&tmp_dir_buf, "/tmp/home_example_{d}", .{std.time.timestamp()});
+        const tmp_dir = try std.fmt.bufPrint(&tmp_dir_buf, "/tmp/home_example_{x:0>16}", .{rand_val});
 
         try std.fs.cwd().makeDir(tmp_dir);
         defer std.fs.cwd().deleteTree(tmp_dir) catch {};
@@ -270,27 +275,28 @@ pub const ExampleRunner = struct {
         var file_path_buf: [std.fs.MAX_PATH_BYTES]u8 = undefined;
         const file_path = try std.fmt.bufPrint(&file_path_buf, "{s}/example.home", .{tmp_dir});
 
-        const file = try std.fs.cwd().createFile(file_path, .{});
+        const file = try std.fs.cwd().createFile(file_path, .{ .exclusive = true });
         defer file.close();
         try file.writeAll(example.code);
 
         // 3. Compile the example (assuming home compiler is in PATH)
-        var compile_result = try std.process.Child.run(.{
+        const compile_result = try std.process.Child.run(.{
             .allocator = self.allocator,
             .argv = &[_][]const u8{ "home", "build", file_path },
         });
         defer self.allocator.free(compile_result.stdout);
         defer self.allocator.free(compile_result.stderr);
 
-        if (compile_result.term.Exited != 0) {
-            return error.CompilationFailed;
+        switch (compile_result.term) {
+            .Exited => |code| if (code != 0) return error.CompilationFailed,
+            else => return error.CompilationFailed,
         }
 
         // 4. Run the compiled executable
         var exe_path_buf: [std.fs.MAX_PATH_BYTES]u8 = undefined;
         const exe_path = try std.fmt.bufPrint(&exe_path_buf, "{s}/example", .{tmp_dir});
 
-        var run_result = try std.process.Child.run(.{
+        const run_result = try std.process.Child.run(.{
             .allocator = self.allocator,
             .argv = &[_][]const u8{exe_path},
         });

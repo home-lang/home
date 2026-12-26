@@ -49,7 +49,7 @@ pub const DocumentationGenerator = struct {
 
         if (config.generate_markdown) {
             const md_dir = try std.fs.path.join(allocator, &.{ config.output_dir, "markdown" });
-            defer allocator.free(md_dir);
+            errdefer allocator.free(md_dir);
             markdown_gen = MarkdownGenerator.init(allocator, md_dir, config.title);
         }
 
@@ -74,6 +74,9 @@ pub const DocumentationGenerator = struct {
 
     pub fn deinit(self: *DocumentationGenerator) void {
         self.parser.deinit();
+        if (self.markdown_gen) |md_gen| {
+            self.allocator.free(md_gen.output_dir);
+        }
         if (self.search_indexer) |*indexer| {
             indexer.deinit();
         }
@@ -127,10 +130,9 @@ pub const DocumentationGenerator = struct {
             defer json_file.close();
             try json_file.writeAll(search_json);
 
-            // Generate enhanced search JavaScript
+            // Generate enhanced search JavaScript (returns static literal; do not free)
             var ui_gen = SearchUIGenerator.init(self.allocator);
             const search_js = try ui_gen.generateSearchJS();
-            defer self.allocator.free(search_js);
 
             const js_path = try std.fs.path.join(self.allocator, &.{ output_dir, "search.js" });
             defer self.allocator.free(js_path);

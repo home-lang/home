@@ -51,6 +51,54 @@ pub const HTMLGenerator = struct {
         try self.copyAssets();
     }
 
+    fn writeEscapedHtml(writer: anytype, text: []const u8) !void {
+        for (text) |c| {
+            switch (c) {
+                '&' => try writer.writeAll("&amp;"),
+                '<' => try writer.writeAll("&lt;"),
+                '>' => try writer.writeAll("&gt;"),
+                '"' => try writer.writeAll("&quot;"),
+                '\'' => try writer.writeAll("&#39;"),
+                else => try writer.writeByte(c),
+            }
+        }
+    }
+
+    fn writeEscapedJson(writer: anytype, text: []const u8) !void {
+        for (text) |c| {
+            switch (c) {
+                '"' => try writer.writeAll("\\\""),
+                '\\' => try writer.writeAll("\\\\"),
+                '\n' => try writer.writeAll("\\n"),
+                '\r' => try writer.writeAll("\\r"),
+                '\t' => try writer.writeAll("\\t"),
+                0x08 => try writer.writeAll("\\b"),
+                0x0C => try writer.writeAll("\\f"),
+                else => {
+                    if (c < 0x20) {
+                        try writer.print("\\u{x:0>4}", .{c});
+                    } else {
+                        try writer.writeByte(c);
+                    }
+                },
+            }
+        }
+    }
+
+    fn sanitizeFilename(allocator: std.mem.Allocator, name: []const u8) ![]u8 {
+        var out = std.ArrayList(u8).init(allocator);
+        errdefer out.deinit();
+        for (name) |c| {
+            if (std.ascii.isAlphanumeric(c) or c == '_' or c == '-') {
+                try out.append(c);
+            } else {
+                try out.append('_');
+            }
+        }
+        if (out.items.len == 0) try out.appendSlice("item");
+        return out.toOwnedSlice();
+    }
+
     fn generateIndex(self: *HTMLGenerator, items: []const DocItem) !void {
         const path = try std.fs.path.join(self.allocator, &.{ self.output_dir, "index.html" });
         defer self.allocator.free(path);
@@ -62,8 +110,9 @@ pub const HTMLGenerator = struct {
 
         try self.writeHeader(writer, "Home", null);
 
-        try writer.writeAll("<main>\n");
-        try writer.print("<h1>{s}</h1>\n", .{self.title});
+        try writer.writeAll("<main>\n<h1>");
+        try writeEscapedHtml(writer, self.title);
+        try writer.writeAll("</h1>\n");
 
         // Group by kind
         try self.writeSection(writer, "Functions", items, .function);
@@ -81,8 +130,6 @@ pub const HTMLGenerator = struct {
         items: []const DocItem,
         kind: DocItem.ItemKind,
     ) !void {
-        _ = self;
-
         var has_items = false;
         for (items) |item| {
             if (item.kind == kind) {
@@ -93,17 +140,21 @@ pub const HTMLGenerator = struct {
 
         if (!has_items) return;
 
-        try writer.print("<section>\n<h2>{s}</h2>\n<ul class=\"item-list\">\n", .{title});
+        try writer.writeAll("<section>\n<h2>");
+        try writeEscapedHtml(writer, title);
+        try writer.writeAll("</h2>\n<ul class=\"item-list\">\n");
 
         for (items) |item| {
             if (item.kind == kind) {
-                try writer.print(
-                    \\<li>
-                    \\  <a href="{s}.html">{s}</a>
-                    \\  <p>{s}</p>
-                    \\</li>
-                    \\
-                , .{ item.name, item.name, item.description });
+                const safe_name = try sanitizeFilename(self.allocator, item.name);
+                defer self.allocator.free(safe_name);
+                try writer.writeAll("<li>\n  <a href=\"");
+                try writeEscapedHtml(writer, safe_name);
+                try writer.writeAll(".html\">");
+                try writeEscapedHtml(writer, item.name);
+                try writer.writeAll("</a>\n  <p>");
+                try writeEscapedHtml(writer, item.description);
+                try writer.writeAll("</p>\n</li>\n");
             }
         }
 
@@ -113,7 +164,10 @@ pub const HTMLGenerator = struct {
     fn generateItemPage(self: *HTMLGenerator, item: DocItem, all_items: []const DocItem) !void {
         _ = all_items;
 
-        const filename = try std.fmt.allocPrint(self.allocator, "{s}.html", .{item.name});
+        const safe_name = try sanitizeFilename(self.allocator, item.name);
+        defer self.allocator.free(safe_name);
+
+        const filename = try std.fmt.allocPrint(self.allocator, "{s}.html", .{safe_name});
         defer self.allocator.free(filename);
 
         const path = try std.fs.path.join(self.allocator, &.{ self.output_dir, filename });
@@ -126,33 +180,44 @@ pub const HTMLGenerator = struct {
 
         try self.writeHeader(writer, item.name, item.signature);
 
-        try writer.writeAll("<main>\n");
-        try writer.print("<h1>{s}</h1>\n", .{item.name});
+        try writer.writeAll("<main>\n<h1>");
+        try writeEscapedHtml(writer, item.name);
+        try writer.writeAll("</h1>\n");
 
         if (item.signature) |sig| {
-            try writer.print("<pre class=\"signature\"><code>{s}</code></pre>\n", .{sig});
+            try writer.writeAll("<pre class=\"signature\"><code>");
+            try writeEscapedHtml(writer, sig);
+            try writer.writeAll("</code></pre>\n");
         }
 
-        try writer.print("<div class=\"description\">{s}</div>\n", .{item.description});
+        try writer.writeAll("<div class=\"description\">");
+        try writeEscapedHtml(writer, item.description);
+        try writer.writeAll("</div>\n");
 
         // Parameters
         if (item.params.len > 0) {
             try writer.writeAll("<h2>Parameters</h2>\n<dl class=\"params\">\n");
             for (item.params) |param| {
-                try writer.print("<dt><code>{s}</code>", .{param.name});
+                try writer.writeAll("<dt><code>");
+                try writeEscapedHtml(writer, param.name);
+                try writer.writeAll("</code>");
                 if (param.type_name) |type_name| {
-                    try writer.print(": <span class=\"type\">{s}</span>", .{type_name});
+                    try writer.writeAll(": <span class=\"type\">");
+                    try writeEscapedHtml(writer, type_name);
+                    try writer.writeAll("</span>");
                 }
-                try writer.writeAll("</dt>\n");
-                try writer.print("<dd>{s}</dd>\n", .{param.description});
+                try writer.writeAll("</dt>\n<dd>");
+                try writeEscapedHtml(writer, param.description);
+                try writer.writeAll("</dd>\n");
             }
             try writer.writeAll("</dl>\n");
         }
 
         // Return value
         if (item.returns) |returns| {
-            try writer.writeAll("<h2>Returns</h2>\n");
-            try writer.print("<p>{s}</p>\n", .{returns});
+            try writer.writeAll("<h2>Returns</h2>\n<p>");
+            try writeEscapedHtml(writer, returns);
+            try writer.writeAll("</p>\n");
         }
 
         // Examples
@@ -160,9 +225,13 @@ pub const HTMLGenerator = struct {
             try writer.writeAll("<h2>Examples</h2>\n");
             for (item.examples) |example| {
                 if (example.description) |desc| {
-                    try writer.print("<p>{s}</p>\n", .{desc});
+                    try writer.writeAll("<p>");
+                    try writeEscapedHtml(writer, desc);
+                    try writer.writeAll("</p>\n");
                 }
-                try writer.print("<pre><code class=\"language-home\">{s}</code></pre>\n", .{example.code});
+                try writer.writeAll("<pre><code class=\"language-home\">");
+                try writeEscapedHtml(writer, example.code);
+                try writer.writeAll("</code></pre>\n");
             }
         }
 
@@ -171,7 +240,11 @@ pub const HTMLGenerator = struct {
             try writer.writeAll("<h2>Additional Information</h2>\n<dl>\n");
             var tag_it = item.tags.iterator();
             while (tag_it.next()) |entry| {
-                try writer.print("<dt>{s}</dt>\n<dd>{s}</dd>\n", .{ entry.key_ptr.*, entry.value_ptr.* });
+                try writer.writeAll("<dt>");
+                try writeEscapedHtml(writer, entry.key_ptr.*);
+                try writer.writeAll("</dt>\n<dd>");
+                try writeEscapedHtml(writer, entry.value_ptr.*);
+                try writer.writeAll("</dd>\n");
             }
             try writer.writeAll("</dl>\n");
         }
@@ -187,20 +260,24 @@ pub const HTMLGenerator = struct {
             \\<head>
             \\  <meta charset="UTF-8">
             \\  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-            \\
+            \\  <title>
         );
-        try writer.print("  <title>{s} - {s}</title>\n", .{ page_title, self.title });
+        try writeEscapedHtml(writer, page_title);
+        try writer.writeAll(" - ");
+        try writeEscapedHtml(writer, self.title);
         try writer.writeAll(
+            \\</title>
             \\  <link rel="stylesheet" href="style.css">
             \\  <script src="search.js" defer></script>
             \\</head>
             \\<body>
             \\<nav class="sidebar">
             \\  <div class="logo">
-            \\
+            \\    <h1>
         );
-        try writer.print("    <h1>{s}</h1>\n", .{self.title});
+        try writeEscapedHtml(writer, self.title);
         try writer.writeAll(
+            \\</h1>
             \\  </div>
             \\  <input type="search" id="search" placeholder="Search...">
             \\  <div id="search-results"></div>
@@ -210,7 +287,9 @@ pub const HTMLGenerator = struct {
         );
 
         if (subtitle) |sub| {
-            try writer.print("<div class=\"subtitle\">{s}</div>\n", .{sub});
+            try writer.writeAll("<div class=\"subtitle\">");
+            try writeEscapedHtml(writer, sub);
+            try writer.writeAll("</div>\n");
         }
     }
 
@@ -235,21 +314,21 @@ pub const HTMLGenerator = struct {
 
         try writer.writeAll("[\n");
         for (items, 0..) |item, i| {
+            const safe_name = try sanitizeFilename(self.allocator, item.name);
+            defer self.allocator.free(safe_name);
+
             if (i > 0) try writer.writeAll(",\n");
-            try writer.writeAll("  {\n");
-            try writer.print("    \"name\": \"{s}\",\n", .{item.name});
-            try writer.print("    \"kind\": \"{s}\",\n", .{@tagName(item.kind)});
-            try writer.print("    \"description\": \"{s}\",\n", .{self.escapeJSON(item.description)});
-            try writer.print("    \"url\": \"{s}.html\"\n", .{item.name});
-            try writer.writeAll("  }");
+            try writer.writeAll("  {\n    \"name\": \"");
+            try writeEscapedJson(writer, item.name);
+            try writer.writeAll("\",\n    \"kind\": \"");
+            try writeEscapedJson(writer, @tagName(item.kind));
+            try writer.writeAll("\",\n    \"description\": \"");
+            try writeEscapedJson(writer, item.description);
+            try writer.writeAll("\",\n    \"url\": \"");
+            try writeEscapedJson(writer, safe_name);
+            try writer.writeAll(".html\"\n  }");
         }
         try writer.writeAll("\n]\n");
-    }
-
-    fn escapeJSON(self: *HTMLGenerator, str: []const u8) []const u8 {
-        _ = self;
-        // Simple escape - in production would handle all JSON special chars
-        return str;
     }
 
     fn copyAssets(self: *HTMLGenerator) !void {
@@ -392,15 +471,23 @@ pub const HTMLGenerator = struct {
             \\      item.description.toLowerCase().includes(query)
             \\    ).slice(0, 10);
             \\
-            \\    resultsDiv.innerHTML = results.map(item =>
-            \\      `<div class="search-result">
-            \\        <a href="${item.url}">
-            \\          <strong>${item.name}</strong>
-            \\          <span class="kind">${item.kind}</span>
-            \\          <p>${item.description.slice(0, 100)}...</p>
-            \\        </a>
-            \\      </div>`
-            \\    ).join('');
+            \\    resultsDiv.textContent = '';
+            \\    for (const item of results) {
+            \\      const card = document.createElement('div');
+            \\      card.className = 'search-result';
+            \\      const link = document.createElement('a');
+            \\      link.href = item.url;
+            \\      const title = document.createElement('strong');
+            \\      title.textContent = item.name;
+            \\      const kind = document.createElement('span');
+            \\      kind.className = 'kind';
+            \\      kind.textContent = item.kind;
+            \\      const desc = document.createElement('p');
+            \\      desc.textContent = item.description.slice(0, 100) + '...';
+            \\      link.append(title, kind, desc);
+            \\      card.append(link);
+            \\      resultsDiv.append(card);
+            \\    }
             \\  });
             \\}
             \\
