@@ -16773,10 +16773,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof urlOrOpts === 'string' || urlOrOpts instanceof URL) {
           const u = typeof urlOrOpts === 'string' ? new URL(urlOrOpts) : urlOrOpts;
           if (typeof opts === 'function') { callback = opts; opts = {}; }
-          reqOpts = Object.assign({
+          const extraFromUrl = urlOrOpts instanceof URL ? Object.assign({}, urlOrOpts) : {};
+          reqOpts = Object.assign(extraFromUrl, {
             protocol: u.protocol || 'https:',
             hostname: u.hostname,
-            port: u.port ? Number(u.port) : 443,
+            port: u.port ? Number(u.port) : undefined,
             path: (u.pathname || '/') + (u.search || ''),
           }, opts || {});
         } else {

@@ -1564,13 +1564,13 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         if (typeof options === 'function') { cb = options; }
         else if (options && typeof options === 'object') { opts = Object.assign(opts, options); }
       } else if (input instanceof URL) {
-        opts = {
+        opts = Object.assign({}, input, {
           protocol: input.protocol,
           hostname: input.hostname,
-          port: input.port ? Number(input.port) : (input.protocol === 'https:' ? 443 : 80),
+          port: input.port ? Number(input.port) : undefined,
           path: (input.pathname || '/') + (input.search || ''),
           auth: decodeUrlAuth(input),
-        };
+        });
         if (typeof options === 'function') { cb = options; }
         else if (options && typeof options === 'object') { opts = Object.assign(opts, options); }
       } else if (input && typeof input === 'object') {
@@ -1616,15 +1616,6 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         ? rawHost.slice(1, -1)
         : String(rawHost);
       this.host = bareHost;
-      if (opts.port !== undefined && opts.port !== null && opts.port !== '') {
-        const pNum = typeof opts.port === 'number' ? opts.port : Number(opts.port);
-        if (!Number.isInteger(pNum) || pNum < 0 || pNum > 65535) {
-          throw makeErr('ERR_SOCKET_BAD_PORT', `Port should be >= 0 and < 65536. Received ${opts.port}.`, RangeError);
-        }
-        this._port = pNum;
-      } else {
-        this._port = opts.defaultPort || 80;
-      }
       this._socketPath = opts.socketPath;
       if (opts.agent !== undefined && opts.agent !== null && opts.agent !== false) {
         if (typeof opts.agent !== 'object' || typeof opts.agent.addRequest !== 'function') {
@@ -1633,6 +1624,17 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       }
       this._agent = (opts.agent === false || (opts.createConnection && opts.agent === undefined)) ? null : (opts.agent || globalAgent);
       this._createConnection = opts.createConnection || (this._agent ? this._agent.createConnection.bind(this._agent) : net.createConnection);
+      const defaultPort = opts.defaultPort || (this._agent && this._agent.defaultPort) || (this.protocol === 'https:' ? 443 : 80);
+      this._defaultPort = defaultPort;
+      if (opts.port !== undefined && opts.port !== null && opts.port !== '') {
+        const pNum = typeof opts.port === 'number' ? opts.port : Number(opts.port);
+        if (!Number.isInteger(pNum) || pNum < 0 || pNum > 65535) {
+          throw makeErr('ERR_SOCKET_BAD_PORT', `Port should be >= 0 and < 65536. Received ${opts.port}.`, RangeError);
+        }
+        this._port = pNum;
+      } else {
+        this._port = defaultPort;
+      }
       this.reusedSocket = false;
       this.aborted = false;
       this._aborted = false;
@@ -1688,7 +1690,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         : Boolean(opts.setHost);
       if (!headersIsArray && shouldSetHost && !this.hasHeader('host')) {
         const hdrHost = bareHost.includes(':') ? `[${bareHost}]` : bareHost;
-        const hostHeader = (this._port && this._port !== 80 && this._port !== 443) ? `${hdrHost}:${this._port}` : hdrHost;
+        const hostHeader = (this._port && this._port !== this._defaultPort && this._port !== 80 && this._port !== 443) ? `${hdrHost}:${this._port}` : hdrHost;
         this._headers.set('host', { name: 'Host', value: hostHeader });
       }
       if (!headersIsArray && opts.auth && !this.hasHeader('authorization')) {
@@ -1876,6 +1878,18 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       let activeDecoder = null;
       let detached = false;
 
+      const failParse = (err) => {
+        detached = true;
+        if (this._sockOnData) { sock.removeListener('data', this._sockOnData); this._sockOnData = null; }
+        if (this._sockOnEnd) { sock.removeListener('end', this._sockOnEnd); this._sockOnEnd = null; }
+        this.destroy(err);
+      };
+
+      const isValidStatusPrefix = (buf) => {
+        const s = buf.subarray(0, Math.min(buf.byteLength, 5)).toString('latin1');
+        return 'HTTP/'.startsWith(s) || 'RTSP/'.startsWith(s) || 'ICE/'.startsWith(s) || s.startsWith('HTTP/') || s.startsWith('RTSP/') || s.startsWith('ICE/');
+      };
+
       const parse = () => {
         if (detached || this.destroyed) return;
         while (!detached && !this.destroyed) {
@@ -1884,15 +1898,22 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             const rem = activeDecoder.feed(rawBuf);
             if (rem && rem.error) {
               activeDecoder = null;
-              this.destroy(rem.error);
+              failParse(rem.error);
               return;
             }
             rawBuf = rem;
             if (!activeDecoder.isDone()) break;
             activeDecoder = null;
+            if (rawBuf.byteLength > 0) {
+              failParse(makeErr('HPE_INVALID_CONSTANT', 'Parse Error: Expected HTTP/, RTSP/ or ICE/'));
+            }
             return;
           }
 
+          if (rawBuf.byteLength > 0 && !isValidStatusPrefix(rawBuf)) {
+            failParse(makeErr('HPE_INVALID_CONSTANT', 'Parse Error: Expected HTTP/, RTSP/ or ICE/'));
+            return;
+          }
           const headEnd = rawBuf.indexOf('\r\n\r\n');
           if (headEnd === -1) break;
           const headText = rawBuf.subarray(0, headEnd).toString('latin1');
@@ -1901,25 +1922,25 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           const statusLine = lines[0];
           const m = /^HTTP\/(\d+)\.(\d+)\s+(\d{3})(?:\s+(.*))?$/.exec(statusLine);
           if (!m) {
-            this.destroy(makeErr('HPE_INVALID_CONSTANT', 'Parse Error: Expected HTTP/'));
+            failParse(makeErr('HPE_INVALID_CONSTANT', 'Parse Error: Expected HTTP/, RTSP/ or ICE/'));
             return;
           }
           const major = Number(m[1]), minor = Number(m[2]), statusCode = Number(m[3]), statusMessage = m[4] || '';
           const parsed = parseHeaderLines(lines.slice(1));
           if (!parsed) {
-            this.destroy(makeErr('HPE_INVALID_HEADER_TOKEN', 'Parse Error: Invalid header'));
+            failParse(makeErr('HPE_INVALID_HEADER_TOKEN', 'Parse Error: Invalid header'));
             return;
           }
           if (parsed.error) {
-            this.destroy(parsed.error);
+            failParse(parsed.error);
             return;
           }
           if (parsed.headersDistinct['content-length'] && parsed.headersDistinct['content-length'].length > 1) {
-            this.destroy(makeErr('HPE_UNEXPECTED_CONTENT_LENGTH', 'Parse Error: Unexpected Content-Length'));
+            failParse(makeErr('HPE_UNEXPECTED_CONTENT_LENGTH', 'Parse Error: Unexpected Content-Length'));
             return;
           }
           if (parsed.headers['transfer-encoding'] !== undefined && parsed.headers['content-length'] !== undefined) {
-            this.destroy(makeErr('HPE_INVALID_TRANSFER_ENCODING', 'Parse Error: Invalid Transfer-Encoding'));
+            failParse(makeErr('HPE_INVALID_TRANSFER_ENCODING', 'Parse Error: Invalid Transfer-Encoding'));
             return;
           }
 
@@ -1950,6 +1971,23 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             continue;
           }
 
+          let mode = 'eof';
+          let cl = 0;
+          if (this.method === 'HEAD' || statusCode === 204 || statusCode === 304) {
+            mode = 'none';
+          } else if (/chunked/i.test(String(parsed.headers['transfer-encoding'] || ''))) {
+            mode = 'chunked';
+          } else if (parsed.headers['content-length'] !== undefined) {
+            const n = Number(parsed.headers['content-length']);
+            mode = n > 0 ? 'length' : 'none';
+            cl = Math.max(0, n);
+          }
+
+          if (mode === 'none' && rawBuf.byteLength > 0) {
+            failParse(makeErr('HPE_INVALID_CONSTANT', 'Parse Error: Expected HTTP/, RTSP/ or ICE/'));
+            return;
+          }
+
           this._responseEmitted = true;
           const res = new IncomingMessage(sock);
           this._res = res;
@@ -1962,18 +2000,6 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           res.headersDistinct = parsed.headersDistinct;
           res.rawHeaders = parsed.rawHeaders;
           res.req = this;
-
-          let mode = 'eof';
-          let cl = 0;
-          if (this.method === 'HEAD' || statusCode === 204 || statusCode === 304) {
-            mode = 'none';
-          } else if (/chunked/i.test(String(res.headers['transfer-encoding'] || ''))) {
-            mode = 'chunked';
-          } else if (res.headers['content-length'] !== undefined) {
-            const n = Number(res.headers['content-length']);
-            mode = n > 0 ? 'length' : 'none';
-            cl = Math.max(0, n);
-          }
 
           const dec = createBodyDecoder(mode, cl, res, () => {
             this._releaseOrCloseSocket(sock, res);
@@ -1988,9 +2014,14 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           }
           if (rawBuf.byteLength > 0) {
             const rem = dec.feed(rawBuf);
-            if (rem && rem.error) { this.destroy(rem.error); return; }
+            if (rem && rem.error) { failParse(rem.error); return; }
             rawBuf = rem;
-            if (dec.isDone()) activeDecoder = null;
+            if (dec.isDone()) {
+              activeDecoder = null;
+              if (rawBuf.byteLength > 0) {
+                failParse(makeErr('HPE_INVALID_CONSTANT', 'Parse Error: Expected HTTP/, RTSP/ or ICE/'));
+              }
+            }
           }
         }
       };
@@ -2001,7 +2032,12 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         rawBuf = rawBuf.byteLength === 0 ? b : Buffer.concat([rawBuf, b]);
         parse();
       };
-      const onEnd = () => { if (activeDecoder) activeDecoder.eof(); };
+      const onEnd = () => {
+        if (activeDecoder) activeDecoder.eof();
+        else if (!detached && !this._responseEmitted && rawBuf.byteLength > 0) {
+          failParse(makeErr('HPE_INVALID_CONSTANT', 'Parse Error: Expected HTTP/, RTSP/ or ICE/'));
+        }
+      };
       this._sockOnData = onData;
       this._sockOnEnd = onEnd;
       sock.on('data', onData);
