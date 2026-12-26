@@ -36222,6 +36222,7 @@ pub const Checker = struct {
                 static_access.receiver_t
             else
                 try self.checkExpression(member.object);
+            if (try self.contextualMemberOverload(call_node, receiver_t, member.name, args)) |signature| return signature;
             if (try self.lookupObjectMember(receiver_t, member.name)) |member_t| {
                 if (try self.singleResolvedUnionCallSignature(member_t)) |signature| return signature;
                 if (self.firstSignatureType(member_t)) |signature| return signature;
@@ -36233,6 +36234,43 @@ pub const Checker = struct {
         }
         if (try self.singleResolvedUnionCallSignature(callee_t)) |signature| return signature;
         return self.firstSignatureType(callee_t);
+    }
+
+    /// tsgo types a callback from the first overload its other arguments
+    /// allow. Returns null when that is simply the first overload.
+    fn contextualMemberOverload(
+        self: *Checker,
+        call_node: NodeId,
+        receiver_t: TypeId,
+        name: hir_mod.StringId,
+        args: []const NodeId,
+    ) CheckError!?TypeId {
+        if (args.len < 2) return null;
+        var signatures: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer signatures.deinit(self.gpa);
+        try self.collectNamedMemberSignatures(receiver_t, name, &signatures);
+        if (signatures.items.len < 2) return null;
+        if (self.ordered_overload_types.contains(receiver_t)) self.prioritizeLiteralOverloads(signatures.items);
+        for (signatures.items, 0..) |signature, index| {
+            if (!self.callArityFitsSignature(call_node, signature, args)) continue;
+            if (try self.contextualOverloadRejectsLiteral(signature, args)) continue;
+            return if (index == 0) null else signature;
+        }
+        return null;
+    }
+
+    /// Whether a literal argument rules an overload out. Only literals are
+    /// read: the callbacks they select a type for are not checked yet.
+    fn contextualOverloadRejectsLiteral(self: *Checker, signature: TypeId, args: []const NodeId) CheckError!bool {
+        const params = self.interner.signatureParams(signature);
+        const fixed_count = params.len - @intFromBool(params.len != 0 and self.rest_signatures.contains(signature));
+        for (args, 0..) |argument, index| {
+            if (index >= fixed_count or self.hir.kindOf(argument) == .spread) return false;
+            if (self.containsFreeTypeParameter(params[index])) continue;
+            const literal_t = (try self.expressionNarrowLiteralType(argument)) orelse continue;
+            if (!(self.engine.isAssignableTo(literal_t, params[index]) catch true)) return true;
+        }
+        return false;
     }
 
     fn singleResolvedUnionCallSignature(self: *Checker, t: TypeId) CheckError!?TypeId {
@@ -247950,6 +247988,20 @@ test "checker: a method that shares an array method's name types its callback" {
         \\tree.forEach(x => { x.length; });
         \\({ filter(cb: (x: number) => void) {} }).filter(x => { x.toFixed(); });
         \\tree.forEach(x => { x.missing; });
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 1), s.checker.diagnostics.items.len);
+    try T.expectEqual(TsCodes.property_does_not_exist, s.checker.diagnostics.items[0].code);
+}
+
+test "checker: a callback is typed by the overload its literal arguments select" {
+    const s = try newSetup(
+        \\interface Emitter { on(e: "a", cb: (n: number) => void): this; on(e: "b", cb: (s: string) => void): this }
+        \\declare const emitter: Emitter;
+        \\emitter.on("a", n => { n.toFixed(); }).on("b", s => { s.length; });
+        \\emitter.on("b", s => { s.missing; });
     );
     defer destroySetup(s);
     s.checker.setStrictFlags(.{ .no_implicit_any = true });
