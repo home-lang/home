@@ -651,6 +651,7 @@ pub const ZstdDecompressor = struct {
     decoded: []u8 = &.{},
     position: usize = 0,
     loaded: bool = false,
+    max_input: usize = 64 * 1024 * 1024,
 
     pub fn init(allocator: std.mem.Allocator, input: *std.Io.Reader) ZstdDecompressor {
         return .{
@@ -666,7 +667,7 @@ pub const ZstdDecompressor = struct {
 
     pub fn read(self: *ZstdDecompressor, output: []u8) !usize {
         if (!self.loaded) {
-            const encoded = try self.input.allocRemaining(self.allocator, .unlimited);
+            const encoded = try self.input.allocRemaining(self.allocator, .limited(self.max_input));
             defer self.allocator.free(encoded);
             self.decoded = try self.zstd.decompress(encoded);
             self.loaded = true;

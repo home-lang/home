@@ -374,23 +374,46 @@ pub const Toml = struct {
         return output.toOwnedSlice();
     }
 
+    fn isAllTables(arr: []const Value) bool {
+        if (arr.len == 0) return false;
+        for (arr) |item| {
+            if (item != .table) return false;
+        }
+        return true;
+    }
+
+    fn isBareKey(key: []const u8) bool {
+        if (key.len == 0) return false;
+        for (key) |c| {
+            if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '-')) return false;
+        }
+        return true;
+    }
+
+    fn writeTomlKey(writer: *Io.Writer, key: []const u8) !void {
+        if (isBareKey(key)) {
+            try writer.writeAll(key);
+        } else {
+            try writeEscapedTomlString(writer, key);
+        }
+    }
+
     fn serializeTable(output: *Io.Writer.Allocating, table: *const Table, prefix: []const []const u8) !void {
         const writer = &output.writer;
-        // First, write simple key-value pairs
+        // First, write simple key-value pairs (including mixed/non-table arrays)
         var it = table.entries.iterator();
         while (it.next()) |entry| {
             const val = entry.value_ptr;
             if (val.* != .table and val.* != .array) {
                 try serializeValue(writer, entry.key_ptr.*, val);
             } else if (val.* == .array) {
-                const arr = val.array;
-                if (arr.len == 0 or arr[0] != .table) {
+                if (!isAllTables(val.array)) {
                     try serializeValue(writer, entry.key_ptr.*, val);
                 }
             }
         }
 
-        // Then write sub-tables
+        // Then write sub-tables and arrays of tables
         it = table.entries.iterator();
         while (it.next()) |entry| {
             const val = entry.value_ptr;
@@ -404,26 +427,29 @@ pub const Toml = struct {
                 try writer.writeAll("\n[");
                 for (full_path.items, 0..) |p, i| {
                     if (i > 0) try writer.writeByte('.');
-                    try writer.writeAll(p);
+                    try writeTomlKey(writer, p);
                 }
                 try writer.writeAll("]\n");
 
                 try serializeTable(output, &val.table, full_path.items);
             } else if (val.* == .array) {
                 const arr = val.array;
-                if (arr.len > 0 and arr[0] == .table) {
+                if (isAllTables(arr)) {
+                    var full_path = std.array_list.Managed([]const u8).init(output.allocator);
+                    defer full_path.deinit();
+                    for (prefix) |p| try full_path.append(p);
+                    try full_path.append(entry.key_ptr.*);
+
                     // Array of tables
                     for (arr) |item| {
                         try writer.writeAll("\n[[");
-                        for (prefix) |p| {
-                            try writer.writeAll(p);
-                            try writer.writeByte('.');
+                        for (full_path.items, 0..) |p, i| {
+                            if (i > 0) try writer.writeByte('.');
+                            try writeTomlKey(writer, p);
                         }
-                        try writer.writeAll(entry.key_ptr.*);
                         try writer.writeAll("]]\n");
 
-                        const empty_prefix: []const []const u8 = &.{};
-                        try serializeTable(output, &item.table, empty_prefix);
+                        try serializeTable(output, &item.table, full_path.items);
                     }
                 }
             }
@@ -482,7 +508,7 @@ pub const Toml = struct {
     }
 
     fn serializeValue(writer: *Io.Writer, key: []const u8, value: *const Value) !void {
-        try writer.writeAll(key);
+        try writeTomlKey(writer, key);
         try writer.writeAll(" = ");
         try serializeInlineValue(writer, value);
         try writer.writeByte('\n');
@@ -497,6 +523,9 @@ const Parser = struct {
     line: usize,
     column: usize,
     depth: u16 = 0,
+    /// Tracks arrays created via `[[array_table]]` along with their allocated capacity
+    /// so repeated `[[items]]` headers grow geometrically (O(N)) and never mutate static arrays.
+    array_table_caps: std.AutoHashMapUnmanaged(usize, usize) = .empty,
 
     const max_depth: u16 = 128;
 
@@ -508,12 +537,50 @@ const Parser = struct {
             .line = 1,
             .column = 1,
             .depth = 0,
+            .array_table_caps = .empty,
         };
+    }
+
+    fn shrinkArrayTables(self: *Parser, table: *Table) void {
+        var it = table.entries.iterator();
+        while (it.next()) |entry| {
+            switch (entry.value_ptr.*) {
+                .table => |*sub| self.shrinkArrayTables(sub),
+                .array => |*arr| {
+                    const ptr_key = @intFromPtr(arr.ptr);
+                    if (self.array_table_caps.fetchRemove(ptr_key)) |kv| {
+                        const cap = kv.value;
+                        if (cap > arr.len) {
+                            const full_slice = arr.ptr[0..cap];
+                            if (self.allocator.realloc(full_slice, arr.len)) |shrunk| {
+                                arr.* = shrunk;
+                            } else |_| {
+                                // Keep exact allocation if shrink fails (rare); deinit via full cap not possible,
+                                // so copy into exact-sized slice.
+                                if (self.allocator.alloc(Value, arr.len)) |exact| {
+                                    @memcpy(exact, arr.*);
+                                    self.allocator.free(full_slice);
+                                    arr.* = exact;
+                                } else |_| {}
+                            }
+                        }
+                    }
+                    for (arr.*) |*elem| {
+                        if (elem.* == .table) self.shrinkArrayTables(&elem.table);
+                    }
+                },
+                else => {},
+            }
+        }
     }
 
     fn parse(self: *Parser) ParseError!Toml {
         var toml = Toml.init(self.allocator);
-        errdefer toml.deinit();
+        errdefer {
+            self.shrinkArrayTables(&toml.root);
+            self.array_table_caps.deinit(self.allocator);
+            toml.deinit();
+        }
 
         var current_table: *Table = &toml.root;
 
@@ -531,8 +598,11 @@ const Parser = struct {
                     const path = try self.parseTablePath();
                     defer self.freeTablePath(path);
 
-                    if (self.pos < self.input.len and self.input[self.pos] == ']') self.pos += 1;
-                    if (self.pos < self.input.len and self.input[self.pos] == ']') self.pos += 1;
+                    self.skipWhitespace();
+                    if (self.pos + 1 >= self.input.len or self.input[self.pos] != ']' or self.input[self.pos + 1] != ']') {
+                        return ParseError.UnexpectedEndOfInput;
+                    }
+                    self.pos += 2;
 
                     current_table = try self.getOrCreateArrayTable(&toml.root, path);
                 } else {
@@ -541,7 +611,11 @@ const Parser = struct {
                     const path = try self.parseTablePath();
                     defer self.freeTablePath(path);
 
-                    if (self.pos < self.input.len and self.input[self.pos] == ']') self.pos += 1;
+                    self.skipWhitespace();
+                    if (self.pos >= self.input.len or self.input[self.pos] != ']') {
+                        return ParseError.UnexpectedEndOfInput;
+                    }
+                    self.pos += 1;
 
                     current_table = try self.getOrCreateTable(&toml.root, path);
                 }
@@ -575,6 +649,8 @@ const Parser = struct {
             }
         }
 
+        self.shrinkArrayTables(&toml.root);
+        self.array_table_caps.deinit(self.allocator);
         return toml;
     }
 
@@ -635,6 +711,7 @@ const Parser = struct {
             const c = self.input[self.pos];
             if (c == ']') break;
 
+            if (segments.items.len >= max_depth) return ParseError.InvalidTable;
             const seg = try self.parseKey();
             errdefer self.allocator.free(seg);
             try segments.append(seg);
@@ -718,30 +795,38 @@ const Parser = struct {
             return .{ .table = try self.parseInlineTable() };
         }
 
-        // Boolean
-        if (self.startsWith("true")) {
+        // Boolean (require token boundary so `trueish` does not parse as `true`)
+        if (self.startsWithKeyword("true")) {
             self.pos += 4;
             return .{ .boolean = true };
         }
-        if (self.startsWith("false")) {
+        if (self.startsWithKeyword("false")) {
             self.pos += 5;
             return .{ .boolean = false };
         }
 
         // Special float values
-        if (self.startsWith("nan") or self.startsWith("+nan")) {
-            self.pos += if (self.input[self.pos] == '+') @as(usize, 4) else @as(usize, 3);
+        if (self.startsWithKeyword("nan")) {
+            self.pos += 3;
             return .{ .float = std.math.nan(f64) };
         }
-        if (self.startsWith("-nan")) {
+        if (self.startsWithKeyword("+nan")) {
+            self.pos += 4;
+            return .{ .float = std.math.nan(f64) };
+        }
+        if (self.startsWithKeyword("-nan")) {
             self.pos += 4;
             return .{ .float = -std.math.nan(f64) };
         }
-        if (self.startsWith("inf") or self.startsWith("+inf")) {
-            self.pos += if (self.input[self.pos] == '+') @as(usize, 4) else @as(usize, 3);
+        if (self.startsWithKeyword("inf")) {
+            self.pos += 3;
             return .{ .float = std.math.inf(f64) };
         }
-        if (self.startsWith("-inf")) {
+        if (self.startsWithKeyword("+inf")) {
+            self.pos += 4;
+            return .{ .float = std.math.inf(f64) };
+        }
+        if (self.startsWithKeyword("-inf")) {
             self.pos += 4;
             return .{ .float = -std.math.inf(f64) };
         }
@@ -753,6 +838,16 @@ const Parser = struct {
     fn startsWith(self: *Parser, prefix: []const u8) bool {
         if (self.pos + prefix.len > self.input.len) return false;
         return std.mem.eql(u8, self.input[self.pos .. self.pos + prefix.len], prefix);
+    }
+
+    fn startsWithKeyword(self: *Parser, kw: []const u8) bool {
+        if (!self.startsWith(kw)) return false;
+        const end = self.pos + kw.len;
+        if (end >= self.input.len) return true;
+        return switch (self.input[end]) {
+            ' ', '\t', '\r', '\n', ',', ']', '}', '#' => true,
+            else => false,
+        };
     }
 
     fn parseBasicString(self: *Parser) ParseError![]u8 {
@@ -949,15 +1044,17 @@ const Parser = struct {
     fn parseUnicodeEscape(self: *Parser, digits: usize) ParseError!u21 {
         if (self.pos + digits > self.input.len) return ParseError.InvalidUnicode;
 
-        var value: u21 = 0;
+        var value: u32 = 0;
         for (0..digits) |_| {
             const c = self.input[self.pos];
             const digit = std.fmt.charToDigit(c, 16) catch return ParseError.InvalidUnicode;
-            value = value * 16 + digit;
+            value = (value << 4) | @as(u32, digit);
             self.pos += 1;
         }
-
-        return value;
+        if (value > 0x10FFFF or (value >= 0xD800 and value <= 0xDFFF)) {
+            return ParseError.InvalidUnicode;
+        }
+        return @intCast(value);
     }
 
     fn parseArray(self: *Parser) ParseError![]Value {
@@ -987,10 +1084,17 @@ const Parser = struct {
             if (self.pos < self.input.len and self.input[self.pos] == ',') {
                 self.pos += 1;
                 self.skipWhitespaceAndComments();
+            } else if (self.pos < self.input.len and self.input[self.pos] == ']') {
+                break;
+            } else {
+                return ParseError.UnexpectedCharacter;
             }
         }
 
-        if (self.pos < self.input.len) self.pos += 1; // Skip ]
+        if (self.pos >= self.input.len or self.input[self.pos] != ']') {
+            return ParseError.UnexpectedEndOfInput;
+        }
+        self.pos += 1; // Skip ]
 
         return items.toOwnedSlice();
     }
@@ -1035,10 +1139,20 @@ const Parser = struct {
             if (self.pos < self.input.len and self.input[self.pos] == ',') {
                 self.pos += 1;
                 self.skipWhitespace();
+                if (self.pos < self.input.len and self.input[self.pos] == '}') {
+                    return ParseError.UnexpectedCharacter;
+                }
+            } else if (self.pos < self.input.len and self.input[self.pos] == '}') {
+                break;
+            } else {
+                return ParseError.UnexpectedCharacter;
             }
         }
 
-        if (self.pos < self.input.len) self.pos += 1; // Skip }
+        if (self.pos >= self.input.len or self.input[self.pos] != '}') {
+            return ParseError.UnexpectedEndOfInput;
+        }
+        self.pos += 1; // Skip }
 
         return table;
     }
@@ -1148,10 +1262,24 @@ const Parser = struct {
         var pos: usize = 0;
 
         // Parse date part (YYYY-MM-DD)
+        var has_date = false;
         if (token.len >= 10 and token[4] == '-' and token[7] == '-') {
-            dt.year = std.fmt.parseInt(u16, token[0..4], 10) catch return ParseError.InvalidDateTime;
-            dt.month = std.fmt.parseInt(u8, token[5..7], 10) catch return ParseError.InvalidDateTime;
-            dt.day = std.fmt.parseInt(u8, token[8..10], 10) catch return ParseError.InvalidDateTime;
+            const year = std.fmt.parseInt(u16, token[0..4], 10) catch return ParseError.InvalidDateTime;
+            const month = std.fmt.parseInt(u8, token[5..7], 10) catch return ParseError.InvalidDateTime;
+            const day = std.fmt.parseInt(u8, token[8..10], 10) catch return ParseError.InvalidDateTime;
+            if (month < 1 or month > 12) return ParseError.InvalidDateTime;
+            const is_leap = (year % 4 == 0 and year % 100 != 0) or (year % 400 == 0);
+            const max_day: u8 = switch (month) {
+                1, 3, 5, 7, 8, 10, 12 => 31,
+                4, 6, 9, 11 => 30,
+                2 => if (is_leap) 29 else 28,
+                else => return ParseError.InvalidDateTime,
+            };
+            if (day < 1 or day > max_day) return ParseError.InvalidDateTime;
+            dt.year = year;
+            dt.month = month;
+            dt.day = day;
+            has_date = true;
             pos = 10;
 
             // Skip 'T' or ' '
@@ -1161,13 +1289,20 @@ const Parser = struct {
         }
 
         // Parse time part (HH:MM:SS)
+        var has_time = false;
         if (pos + 5 <= token.len and token[pos + 2] == ':') {
-            dt.hour = std.fmt.parseInt(u8, token[pos .. pos + 2], 10) catch return ParseError.InvalidDateTime;
-            dt.minute = std.fmt.parseInt(u8, token[pos + 3 .. pos + 5], 10) catch return ParseError.InvalidDateTime;
+            const hour = std.fmt.parseInt(u8, token[pos .. pos + 2], 10) catch return ParseError.InvalidDateTime;
+            const minute = std.fmt.parseInt(u8, token[pos + 3 .. pos + 5], 10) catch return ParseError.InvalidDateTime;
+            if (hour > 23 or minute > 59) return ParseError.InvalidDateTime;
+            dt.hour = hour;
+            dt.minute = minute;
+            has_time = true;
             pos += 5;
 
             if (pos + 3 <= token.len and token[pos] == ':') {
-                dt.second = std.fmt.parseInt(u8, token[pos + 1 .. pos + 3], 10) catch return ParseError.InvalidDateTime;
+                const second = std.fmt.parseInt(u8, token[pos + 1 .. pos + 3], 10) catch return ParseError.InvalidDateTime;
+                if (second > 60) return ParseError.InvalidDateTime;
+                dt.second = second;
                 pos += 3;
 
                 // Fractional seconds
@@ -1177,6 +1312,7 @@ const Parser = struct {
                     while (pos < token.len and std.ascii.isDigit(token[pos])) {
                         pos += 1;
                     }
+                    if (pos == frac_start) return ParseError.InvalidDateTime;
                     const frac = token[frac_start..pos];
                     var ns: u32 = 0;
                     for (frac, 0..) |c, i| {
@@ -1192,12 +1328,15 @@ const Parser = struct {
             }
         }
 
+        if (!has_date and !has_time) return ParseError.InvalidDateTime;
+
         // Parse timezone
         if (pos < token.len) {
-            if (token[pos] == 'Z') {
+            if (token[pos] == 'Z' or token[pos] == 'z') {
                 dt.is_local = false;
                 dt.offset_hours = 0;
                 dt.offset_minutes = 0;
+                pos += 1;
             } else if (token[pos] == '+' or token[pos] == '-') {
                 dt.is_local = false;
                 const sign: i8 = if (token[pos] == '-') -1 else 1;
@@ -1205,16 +1344,24 @@ const Parser = struct {
                 if (pos + 5 <= token.len and token[pos + 2] == ':') {
                     const hours = std.fmt.parseInt(i8, token[pos .. pos + 2], 10) catch return ParseError.InvalidDateTime;
                     const mins = std.fmt.parseInt(u8, token[pos + 3 .. pos + 5], 10) catch return ParseError.InvalidDateTime;
+                    if (hours < 0 or hours > 23 or mins > 59) return ParseError.InvalidDateTime;
                     dt.offset_hours = sign * hours;
                     dt.offset_minutes = mins;
+                    pos += 5;
+                } else {
+                    return ParseError.InvalidDateTime;
                 }
+            } else {
+                return ParseError.InvalidDateTime;
             }
         }
+        if (pos != token.len) return ParseError.InvalidDateTime;
 
         return dt;
     }
 
     fn getOrCreateTable(self: *Parser, root: *Table, segments: []const []u8) ParseError!*Table {
+        if (segments.len == 0 or segments.len > max_depth) return ParseError.InvalidTable;
         var current = root;
 
         for (segments) |segment| {
@@ -1239,7 +1386,7 @@ const Parser = struct {
     fn getOrCreateArrayTable(self: *Parser, root: *Table, segments: []const []u8) ParseError!*Table {
         var current = root;
 
-        if (segments.len == 0) return ParseError.InvalidTable;
+        if (segments.len == 0 or segments.len > max_depth) return ParseError.InvalidTable;
 
         // Navigate to parent
         for (segments[0 .. segments.len - 1]) |segment| {
@@ -1265,28 +1412,45 @@ const Parser = struct {
             }
         }
 
-        // Handle last segment as array
+        // Handle last segment as array-of-tables (reject static inline arrays; grow geometrically!)
         const last_segment = segments[segments.len - 1];
         if (current.entries.getPtr(last_segment)) |existing| {
             if (existing.* == .array) {
-                // Add new table to array
-                var new_array = self.allocator.alloc(Value, existing.array.len + 1) catch return ParseError.OutOfMemory;
-                @memcpy(new_array[0..existing.array.len], existing.array);
-                new_array[existing.array.len] = .{ .table = Table.init(self.allocator) };
-                self.allocator.free(existing.array);
-                existing.array = new_array;
-                return &new_array[new_array.len - 1].table;
+                const old_ptr_key = @intFromPtr(existing.array.ptr);
+                const old_cap = self.array_table_caps.get(old_ptr_key) orelse return ParseError.InvalidTable;
+                const old_len = existing.array.len;
+                if (old_len < old_cap) {
+                    const extended = existing.array.ptr[0 .. old_len + 1];
+                    extended[old_len] = .{ .table = Table.init(self.allocator) };
+                    existing.array = extended;
+                    return &existing.array[old_len].table;
+                }
+                const new_cap = @max(old_cap * 2, old_len + 1);
+                const new_buf = self.allocator.alloc(Value, new_cap) catch return ParseError.OutOfMemory;
+                @memcpy(new_buf[0..old_len], existing.array);
+                new_buf[old_len] = .{ .table = Table.init(self.allocator) };
+                self.array_table_caps.put(self.allocator, @intFromPtr(new_buf.ptr), new_cap) catch {
+                    self.allocator.free(new_buf);
+                    return ParseError.OutOfMemory;
+                };
+                _ = self.array_table_caps.remove(old_ptr_key);
+                self.allocator.free(existing.array.ptr[0..old_cap]);
+                existing.array = new_buf[0 .. old_len + 1];
+                return &existing.array[old_len].table;
             } else {
                 return ParseError.InvalidTable;
             }
         } else {
-            // Create new array with one table
-            const arr = self.allocator.alloc(Value, 1) catch return ParseError.OutOfMemory;
-            errdefer self.allocator.free(arr);
-            arr[0] = .{ .table = Table.init(self.allocator) };
+            // Create new array-of-tables with initial capacity 4
+            const init_cap: usize = 4;
+            const buf = self.allocator.alloc(Value, init_cap) catch return ParseError.OutOfMemory;
+            errdefer self.allocator.free(buf);
+            buf[0] = .{ .table = Table.init(self.allocator) };
+            self.array_table_caps.put(self.allocator, @intFromPtr(buf.ptr), init_cap) catch return ParseError.OutOfMemory;
+            errdefer _ = self.array_table_caps.remove(@intFromPtr(buf.ptr));
             const key = self.allocator.dupe(u8, last_segment) catch return ParseError.OutOfMemory;
             errdefer self.allocator.free(key);
-            current.entries.put(self.allocator, key, .{ .array = arr }) catch return ParseError.OutOfMemory;
+            current.entries.put(self.allocator, key, .{ .array = buf[0..1] }) catch return ParseError.OutOfMemory;
             return &current.entries.getPtr(last_segment).?.array[0].table;
         }
     }

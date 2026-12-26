@@ -113,15 +113,20 @@ pub const Regex = struct {
 
         // Parse the pattern
         var parser = Parser.init(allocator, pattern, flags);
-        const ast = parser.parse() catch return RegexError.InvalidPattern;
-        defer ast.deinit(allocator);
+        var ast = parser.parse() catch return RegexError.InvalidPattern;
+        defer ast.deinit();
 
         // Detect if backtracking is needed
         const needs_backtracking = requiresBacktracking(ast.root);
 
         // Compile to NFA
         var compiler = Compiler.init(allocator);
-        const nfa = compiler.compile(ast) catch return RegexError.InvalidPattern;
+        var nfa = compiler.compile(ast) catch |err| switch (err) {
+            error.PatternTooComplex => return RegexError.PatternTooComplex,
+            error.OutOfMemory => return RegexError.OutOfMemory,
+            else => return RegexError.InvalidPattern,
+        };
+        errdefer nfa.deinit();
 
         // Store pattern copy
         const owned_pattern = allocator.dupe(u8, pattern) catch return RegexError.OutOfMemory;
@@ -152,7 +157,12 @@ pub const Regex = struct {
 
     /// Check if the pattern matches anywhere in the input string
     pub fn contains(self: *const Regex, input: []const u8) !bool {
-        return (try self.find(input)) != null;
+        if (try self.find(input)) |match_val| {
+            var mut_match = match_val;
+            mut_match.deinit();
+            return true;
+        }
+        return false;
     }
 
     /// Find the first match in the input string
@@ -276,13 +286,15 @@ pub const Regex = struct {
         // Calculate result size
         var result_len: usize = input.len;
         var expanded_replacements = try allocator.alloc([]u8, matches.len);
+        var initialized: usize = 0;
         defer {
-            for (expanded_replacements) |r| allocator.free(r);
+            for (expanded_replacements[0..initialized]) |r| allocator.free(r);
             allocator.free(expanded_replacements);
         }
 
         for (matches, 0..) |match_result, i| {
             expanded_replacements[i] = try expandReplacement(allocator, replacement, match_result.captures);
+            initialized = i + 1;
             result_len = result_len - (match_result.end - match_result.start) + expanded_replacements[i].len;
         }
 
@@ -352,6 +364,7 @@ pub const Regex = struct {
             var vm = VM.init(self.regex.allocator, &self.regex.nfa, self.regex.capture_count, self.regex.flags);
 
             if (try vm.findAt(self.input, self.pos)) |result| {
+                defer self.regex.allocator.free(result.captures);
                 var captures_list = std.ArrayList([]const u8).init(allocator);
                 errdefer captures_list.deinit();
 
@@ -504,42 +517,48 @@ const ASTNode = struct {
 };
 
 const AST = struct {
+    arena: std.heap.ArenaAllocator,
     root: *ASTNode,
     capture_count: usize,
 
-    fn deinit(self: *const AST, allocator: std.mem.Allocator) void {
-        freeNode(allocator, self.root);
-    }
-
-    fn freeNode(allocator: std.mem.Allocator, node: *ASTNode) void {
-        if (node.child) |c| freeNode(allocator, c);
-        if (node.left) |l| freeNode(allocator, l);
-        if (node.right) |r| freeNode(allocator, r);
-        if (node.chars.len > 0) allocator.free(node.chars);
-        allocator.destroy(node);
+    fn deinit(self: *AST) void {
+        self.arena.deinit();
     }
 };
 
 const Parser = struct {
     allocator: std.mem.Allocator,
+    arena: std.heap.ArenaAllocator,
     pattern: []const u8,
     pos: usize,
     flags: CompileFlags,
     capture_count: usize,
+    depth: u32 = 0,
+
+    const MAX_DEPTH: u32 = 64;
 
     fn init(allocator: std.mem.Allocator, pattern: []const u8, flags: CompileFlags) Parser {
         return .{
             .allocator = allocator,
+            .arena = std.heap.ArenaAllocator.init(allocator),
             .pattern = pattern,
             .pos = 0,
             .flags = flags,
             .capture_count = 0,
+            .depth = 0,
         };
     }
 
+    fn astAlloc(self: *Parser) std.mem.Allocator {
+        return self.arena.allocator();
+    }
+
     fn parse(self: *Parser) !AST {
+        errdefer self.arena.deinit();
         const root = try self.parseAlternation();
+        if (self.pos != self.pattern.len) return error.InvalidPattern;
         return AST{
+            .arena = self.arena,
             .root = root,
             .capture_count = self.capture_count,
         };
@@ -552,7 +571,7 @@ const Parser = struct {
             self.pos += 1;
             const right = try self.parseConcat();
 
-            const node = try self.allocator.create(ASTNode);
+            const node = try self.astAlloc().create(ASTNode);
             node.* = .{
                 .node_type = .alternation,
                 .left = left,
@@ -576,7 +595,7 @@ const Parser = struct {
             if (left == null) {
                 left = atom;
             } else {
-                const node = try self.allocator.create(ASTNode);
+                const node = try self.astAlloc().create(ASTNode);
                 node.* = .{
                     .node_type = .concat,
                     .left = left,
@@ -587,7 +606,7 @@ const Parser = struct {
         }
 
         if (left == null) {
-            const node = try self.allocator.create(ASTNode);
+            const node = try self.astAlloc().create(ASTNode);
             node.* = .{ .node_type = .empty };
             return node;
         }
@@ -604,7 +623,7 @@ const Parser = struct {
             switch (c) {
                 '*' => {
                     self.pos += 1;
-                    const star = try self.allocator.create(ASTNode);
+                    const star = try self.astAlloc().create(ASTNode);
                     star.* = .{
                         .node_type = .star,
                         .child = node,
@@ -614,7 +633,7 @@ const Parser = struct {
                 },
                 '+' => {
                     self.pos += 1;
-                    const plus = try self.allocator.create(ASTNode);
+                    const plus = try self.astAlloc().create(ASTNode);
                     plus.* = .{
                         .node_type = .plus,
                         .child = node,
@@ -624,7 +643,7 @@ const Parser = struct {
                 },
                 '?' => {
                     self.pos += 1;
-                    const opt = try self.allocator.create(ASTNode);
+                    const opt = try self.astAlloc().create(ASTNode);
                     opt.* = .{
                         .node_type = .optional,
                         .child = node,
@@ -645,7 +664,7 @@ const Parser = struct {
 
     fn parsePrimary(self: *Parser) !*ASTNode {
         if (self.pos >= self.pattern.len) {
-            const node = try self.allocator.create(ASTNode);
+            const node = try self.astAlloc().create(ASTNode);
             node.* = .{ .node_type = .empty };
             return node;
         }
@@ -657,26 +676,26 @@ const Parser = struct {
             '[' => return self.parseCharClass(),
             '.' => {
                 self.pos += 1;
-                const node = try self.allocator.create(ASTNode);
+                const node = try self.astAlloc().create(ASTNode);
                 node.* = .{ .node_type = .any };
                 return node;
             },
             '^' => {
                 self.pos += 1;
-                const node = try self.allocator.create(ASTNode);
+                const node = try self.astAlloc().create(ASTNode);
                 node.* = .{ .node_type = .anchor, .anchor_type = .start };
                 return node;
             },
             '$' => {
                 self.pos += 1;
-                const node = try self.allocator.create(ASTNode);
+                const node = try self.astAlloc().create(ASTNode);
                 node.* = .{ .node_type = .anchor, .anchor_type = .end };
                 return node;
             },
             '\\' => return self.parseEscape(),
             else => {
                 self.pos += 1;
-                const node = try self.allocator.create(ASTNode);
+                const node = try self.astAlloc().create(ASTNode);
                 node.* = .{ .node_type = .literal, .char = c };
                 return node;
             },
@@ -684,6 +703,9 @@ const Parser = struct {
     }
 
     fn parseGroup(self: *Parser) !*ASTNode {
+        if (self.depth >= MAX_DEPTH) return error.InvalidPattern;
+        self.depth += 1;
+        defer self.depth -= 1;
         self.pos += 1; // Skip '('
 
         var is_capturing = true;
@@ -719,6 +741,8 @@ const Parser = struct {
                                 // Named capture
                                 name = try self.parseGroupName();
                             }
+                        } else {
+                            return error.InvalidPattern;
                         }
                     },
                     'P' => {
@@ -726,10 +750,14 @@ const Parser = struct {
                         if (self.pos < self.pattern.len and self.pattern[self.pos] == '<') {
                             self.pos += 1;
                             name = try self.parseGroupName();
+                        } else {
+                            return error.InvalidPattern;
                         }
                     },
-                    else => {},
+                    else => return error.InvalidPattern,
                 }
+            } else {
+                return error.InvalidPattern;
             }
         }
 
@@ -740,11 +768,12 @@ const Parser = struct {
 
         const child = try self.parseAlternation();
 
-        if (self.pos < self.pattern.len and self.pattern[self.pos] == ')') {
-            self.pos += 1;
+        if (self.pos >= self.pattern.len or self.pattern[self.pos] != ')') {
+            return error.InvalidPattern;
         }
+        self.pos += 1;
 
-        const node = try self.allocator.create(ASTNode);
+        const node = try self.astAlloc().create(ASTNode);
         node.* = .{
             .node_type = .group,
             .child = child,
@@ -757,11 +786,12 @@ const Parser = struct {
     fn parseLookahead(self: *Parser, positive: bool) !*ASTNode {
         const child = try self.parseAlternation();
 
-        if (self.pos < self.pattern.len and self.pattern[self.pos] == ')') {
-            self.pos += 1;
+        if (self.pos >= self.pattern.len or self.pattern[self.pos] != ')') {
+            return error.InvalidPattern;
         }
+        self.pos += 1;
 
-        const node = try self.allocator.create(ASTNode);
+        const node = try self.astAlloc().create(ASTNode);
         node.* = .{
             .node_type = .lookahead,
             .child = child,
@@ -773,11 +803,12 @@ const Parser = struct {
     fn parseLookbehind(self: *Parser, positive: bool) !*ASTNode {
         const child = try self.parseAlternation();
 
-        if (self.pos < self.pattern.len and self.pattern[self.pos] == ')') {
-            self.pos += 1;
+        if (self.pos >= self.pattern.len or self.pattern[self.pos] != ')') {
+            return error.InvalidPattern;
         }
+        self.pos += 1;
 
-        const node = try self.allocator.create(ASTNode);
+        const node = try self.astAlloc().create(ASTNode);
         node.* = .{
             .node_type = .lookbehind,
             .child = child,
@@ -791,8 +822,9 @@ const Parser = struct {
         while (self.pos < self.pattern.len and self.pattern[self.pos] != '>') {
             self.pos += 1;
         }
+        if (self.pos >= self.pattern.len or self.pos == start) return error.InvalidPattern;
         const name = self.pattern[start..self.pos];
-        if (self.pos < self.pattern.len) self.pos += 1; // Skip '>'
+        self.pos += 1; // Skip '>'
         return name;
     }
 
@@ -805,8 +837,7 @@ const Parser = struct {
             self.pos += 1;
         }
 
-        var chars = std.ArrayList(u8).init(self.allocator);
-        errdefer chars.deinit();
+        var chars = std.ArrayList(u8).init(self.astAlloc());
 
         while (self.pos < self.pattern.len and self.pattern[self.pos] != ']') {
             const c = self.pattern[self.pos];
@@ -832,9 +863,12 @@ const Parser = struct {
             }
         }
 
-        if (self.pos < self.pattern.len) self.pos += 1; // Skip ']'
+        if (self.pos >= self.pattern.len or self.pattern[self.pos] != ']') {
+            return error.InvalidPattern;
+        }
+        self.pos += 1; // Skip ']'
 
-        const node = try self.allocator.create(ASTNode);
+        const node = try self.astAlloc().create(ASTNode);
         node.* = .{
             .node_type = .char_class,
             .chars = try chars.toOwnedSlice(),
@@ -847,7 +881,7 @@ const Parser = struct {
         self.pos += 1; // Skip '\'
 
         if (self.pos >= self.pattern.len) {
-            const node = try self.allocator.create(ASTNode);
+            const node = try self.astAlloc().create(ASTNode);
             node.* = .{ .node_type = .literal, .char = '\\' };
             return node;
         }
@@ -855,26 +889,26 @@ const Parser = struct {
         const c = self.pattern[self.pos];
         self.pos += 1;
 
+        const a = self.astAlloc();
         switch (c) {
             'd' => {
                 // Digit class [0-9]
-                var chars = try self.allocator.alloc(u8, 10);
+                var chars = try a.alloc(u8, 10);
                 for (0..10) |i| chars[i] = '0' + @as(u8, @intCast(i));
-                const node = try self.allocator.create(ASTNode);
+                const node = try a.create(ASTNode);
                 node.* = .{ .node_type = .char_class, .chars = chars };
                 return node;
             },
             'D' => {
-                var chars = try self.allocator.alloc(u8, 10);
+                var chars = try a.alloc(u8, 10);
                 for (0..10) |i| chars[i] = '0' + @as(u8, @intCast(i));
-                const node = try self.allocator.create(ASTNode);
+                const node = try a.create(ASTNode);
                 node.* = .{ .node_type = .char_class, .chars = chars, .negated = true };
                 return node;
             },
             'w' => {
                 // Word character [a-zA-Z0-9_]
-                var chars = std.ArrayList(u8).init(self.allocator);
-                errdefer chars.deinit();
+                var chars = std.ArrayList(u8).init(a);
                 var ch: u8 = 'a';
                 while (ch <= 'z') : (ch += 1) try chars.append(ch);
                 ch = 'A';
@@ -882,13 +916,12 @@ const Parser = struct {
                 ch = '0';
                 while (ch <= '9') : (ch += 1) try chars.append(ch);
                 try chars.append('_');
-                const node = try self.allocator.create(ASTNode);
+                const node = try a.create(ASTNode);
                 node.* = .{ .node_type = .char_class, .chars = try chars.toOwnedSlice() };
                 return node;
             },
             'W' => {
-                var chars = std.ArrayList(u8).init(self.allocator);
-                errdefer chars.deinit();
+                var chars = std.ArrayList(u8).init(a);
                 var ch: u8 = 'a';
                 while (ch <= 'z') : (ch += 1) try chars.append(ch);
                 ch = 'A';
@@ -896,57 +929,57 @@ const Parser = struct {
                 ch = '0';
                 while (ch <= '9') : (ch += 1) try chars.append(ch);
                 try chars.append('_');
-                const node = try self.allocator.create(ASTNode);
+                const node = try a.create(ASTNode);
                 node.* = .{ .node_type = .char_class, .chars = try chars.toOwnedSlice(), .negated = true };
                 return node;
             },
             's' => {
                 // Whitespace
-                const chars = try self.allocator.dupe(u8, " \t\n\r\x0C");
-                const node = try self.allocator.create(ASTNode);
+                const chars = try a.dupe(u8, " \t\n\r\x0C");
+                const node = try a.create(ASTNode);
                 node.* = .{ .node_type = .char_class, .chars = chars };
                 return node;
             },
             'S' => {
-                const chars = try self.allocator.dupe(u8, " \t\n\r\x0C");
-                const node = try self.allocator.create(ASTNode);
+                const chars = try a.dupe(u8, " \t\n\r\x0C");
+                const node = try a.create(ASTNode);
                 node.* = .{ .node_type = .char_class, .chars = chars, .negated = true };
                 return node;
             },
             'b' => {
-                const node = try self.allocator.create(ASTNode);
+                const node = try a.create(ASTNode);
                 node.* = .{ .node_type = .anchor, .anchor_type = .word_boundary };
                 return node;
             },
             'B' => {
-                const node = try self.allocator.create(ASTNode);
+                const node = try a.create(ASTNode);
                 node.* = .{ .node_type = .anchor, .anchor_type = .non_word_boundary };
                 return node;
             },
             '0'...'9' => {
                 // Backref
                 const idx = c - '0';
-                const node = try self.allocator.create(ASTNode);
+                const node = try a.create(ASTNode);
                 node.* = .{ .node_type = .backref, .backref_index = idx };
                 return node;
             },
             'n' => {
-                const node = try self.allocator.create(ASTNode);
+                const node = try a.create(ASTNode);
                 node.* = .{ .node_type = .literal, .char = '\n' };
                 return node;
             },
             'r' => {
-                const node = try self.allocator.create(ASTNode);
+                const node = try a.create(ASTNode);
                 node.* = .{ .node_type = .literal, .char = '\r' };
                 return node;
             },
             't' => {
-                const node = try self.allocator.create(ASTNode);
+                const node = try a.create(ASTNode);
                 node.* = .{ .node_type = .literal, .char = '\t' };
                 return node;
             },
             else => {
-                const node = try self.allocator.create(ASTNode);
+                const node = try a.create(ASTNode);
                 node.* = .{ .node_type = .literal, .char = c };
                 return node;
             },
@@ -999,11 +1032,12 @@ const Parser = struct {
             max = min;
         }
 
-        if (self.pos < self.pattern.len and self.pattern[self.pos] == '}') {
-            self.pos += 1;
+        if (self.pos >= self.pattern.len or self.pattern[self.pos] != '}') {
+            return error.InvalidPattern;
         }
+        self.pos += 1;
 
-        const node = try self.allocator.create(ASTNode);
+        const node = try self.astAlloc().create(ASTNode);
         node.* = .{
             .node_type = .repeat,
             .child = child,
@@ -1075,7 +1109,10 @@ const NFA = struct {
         self.states.deinit();
     }
 
+    const MAX_NFA_STATES: usize = 65_536;
+
     fn addState(self: *NFA) !usize {
+        if (self.states.items.len >= MAX_NFA_STATES) return RegexError.PatternTooComplex;
         const idx = self.states.items.len;
         try self.states.append(.{
             .transitions = std.ArrayList(Transition).init(self.allocator),
@@ -1101,6 +1138,7 @@ const Compiler = struct {
 
     fn compile(self: *Compiler, ast: AST) !NFA {
         var nfa = NFA.init(self.allocator);
+        errdefer nfa.deinit();
 
         const start = try nfa.addState();
         const result = try self.compileNode(&nfa, ast.root);
@@ -1233,9 +1271,10 @@ const Compiler = struct {
             .group => {
                 return self.compileNode(nfa, node.child.?);
             },
-            else => {
-                const state = try nfa.addState();
-                return .{ .start = state, .end = state };
+            .lookahead, .lookbehind, .backref => {
+                // Fail closed: do NOT silently compile lookarounds or backreferences
+                // into always-true epsilon transitions (security bypass on e.g. `^(?!admin).*$`).
+                return RegexError.InvalidPattern;
             },
         }
     }
@@ -1278,7 +1317,7 @@ const VM = struct {
         var next_states = std.ArrayList(usize).init(self.allocator);
         defer next_states.deinit();
 
-        try self.addEpsilonClosure(&current_states, self.nfa.start_state);
+        try self.addEpsilonClosure(&current_states, self.nfa.start_state, input, 0);
 
         for (input, 0..) |c, pos| {
             next_states.clearRetainingCapacity();
@@ -1286,7 +1325,7 @@ const VM = struct {
             for (current_states.items) |state| {
                 for (self.nfa.states.items[state].transitions.items) |trans| {
                     if (self.matches(trans.match, c, input, pos)) {
-                        try self.addEpsilonClosure(&next_states, trans.target);
+                        try self.addEpsilonClosure(&next_states, trans.target, input, pos + 1);
                     }
                 }
             }
@@ -1304,16 +1343,17 @@ const VM = struct {
     }
 
     fn find(self: *VM, input: []const u8) !?MatchResult {
-        for (0..input.len + 1) |start| {
-            if (try self.matchAt(input, start)) |result| {
+        return self.findAt(input, 0);
+    }
+
+    fn findAt(self: *VM, input: []const u8, start: usize) !?MatchResult {
+        var pos = start;
+        while (pos <= input.len) : (pos += 1) {
+            if (try self.matchAt(input, pos)) |result| {
                 return result;
             }
         }
         return null;
-    }
-
-    fn findAt(self: *VM, input: []const u8, start: usize) !?MatchResult {
-        return self.matchAt(input, start);
     }
 
     fn matchAt(self: *VM, input: []const u8, start: usize) !?MatchResult {
@@ -1322,7 +1362,7 @@ const VM = struct {
         var next_states = std.ArrayList(usize).init(self.allocator);
         defer next_states.deinit();
 
-        try self.addEpsilonClosure(&current_states, self.nfa.start_state);
+        try self.addEpsilonClosure(&current_states, self.nfa.start_state, input, start);
 
         var last_match: ?usize = null;
 
@@ -1340,7 +1380,7 @@ const VM = struct {
             for (current_states.items) |state| {
                 for (self.nfa.states.items[state].transitions.items) |trans| {
                     if (self.matches(trans.match, input[pos], input, pos)) {
-                        try self.addEpsilonClosure(&next_states, trans.target);
+                        try self.addEpsilonClosure(&next_states, trans.target, input, pos + 1);
                     }
                 }
             }
@@ -1362,7 +1402,13 @@ const VM = struct {
 
         if (last_match) |end| {
             const captures = try self.allocator.alloc(Capture, self.capture_count);
-            for (captures) |*cap| cap.* = .{ .text = "", .start = 0, .end = 0 };
+            for (captures, 0..) |*cap, i| {
+                if (i == 0) {
+                    cap.* = .{ .text = input[start..end], .start = start, .end = end };
+                } else {
+                    cap.* = .{ .text = "", .start = 0, .end = 0 };
+                }
+            }
             return .{
                 .start = start,
                 .end = end,
@@ -1373,23 +1419,50 @@ const VM = struct {
         return null;
     }
 
-    fn addEpsilonClosure(self: *VM, states: *std.ArrayList(usize), state: usize) !void {
+    fn anchorMatches(self: *const VM, anchor: NFA.AnchorKind, input: []const u8, pos: usize) bool {
+        return switch (anchor) {
+            .start => pos == 0 or (self.flags.multiline and pos > 0 and input[pos - 1] == '\n'),
+            .end => pos == input.len or (self.flags.multiline and pos < input.len and input[pos] == '\n'),
+            .word_boundary => self.isWordBoundary(input, pos),
+            .non_word_boundary => !self.isWordBoundary(input, pos),
+        };
+    }
+
+    fn addEpsilonClosure(self: *VM, states: *std.ArrayList(usize), state: usize, input: []const u8, pos: usize) !void {
         for (states.items) |s| {
             if (s == state) return;
         }
-
+        const start_idx = states.items.len;
         try states.append(state);
 
-        for (self.nfa.states.items[state].transitions.items) |trans| {
-            if (trans.match == .epsilon) {
-                try self.addEpsilonClosure(states, trans.target);
+        // Iterative BFS epsilon-closure avoids unbounded stack recursion on long epsilon chains.
+        var idx = start_idx;
+        while (idx < states.items.len) : (idx += 1) {
+            const curr = states.items[idx];
+            for (self.nfa.states.items[curr].transitions.items) |trans| {
+                const should_follow = switch (trans.match) {
+                    .epsilon => true,
+                    .anchor => |anchor| self.anchorMatches(anchor, input, pos),
+                    else => false,
+                };
+                if (!should_follow) continue;
+                var seen = false;
+                for (states.items) |s| {
+                    if (s == trans.target) {
+                        seen = true;
+                        break;
+                    }
+                }
+                if (!seen) try states.append(trans.target);
             }
         }
     }
 
     fn matches(self: *const VM, match: NFA.TransitionMatch, c: u8, input: []const u8, pos: usize) bool {
+        _ = input;
+        _ = pos;
         switch (match) {
-            .epsilon => return false,
+            .epsilon, .anchor => return false,
             .literal => |lit| {
                 if (self.flags.case_insensitive) {
                     return std.ascii.toLower(c) == std.ascii.toLower(lit);
@@ -1413,14 +1486,6 @@ const VM = struct {
                     }
                 }
                 return if (cc.negated) !found else found;
-            },
-            .anchor => |anchor| {
-                switch (anchor) {
-                    .start => return pos == 0 or (self.flags.multiline and pos > 0 and input[pos - 1] == '\n'),
-                    .end => return pos == input.len or (self.flags.multiline and c == '\n'),
-                    .word_boundary => return self.isWordBoundary(input, pos),
-                    .non_word_boundary => return !self.isWordBoundary(input, pos),
-                }
             },
         }
     }
@@ -1485,6 +1550,7 @@ pub fn split(allocator: std.mem.Allocator, pattern: []const u8, input: []const u
 pub fn escapePattern(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
     const meta = "\\^$.|?*+()[]{}";
     var result = std.ArrayList(u8).init(allocator);
+    errdefer result.deinit();
     for (input) |ch| {
         if (std.mem.indexOfScalar(u8, meta, ch) != null) {
             try result.append('\\');

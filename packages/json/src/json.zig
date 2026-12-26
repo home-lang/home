@@ -109,10 +109,10 @@ pub const Parser = struct {
     }
 
     pub fn parse(self: *Parser) ParseError!Value {
-        self.skipWhitespace();
+        try self.skipWhitespace();
         const value = try self.parseValue();
         errdefer value.deinit(self.allocator);
-        self.skipWhitespace();
+        try self.skipWhitespace();
         if (self.pos != self.source.len) {
             return error.UnexpectedCharacter;
         }
@@ -120,7 +120,7 @@ pub const Parser = struct {
     }
 
     fn parseValue(self: *Parser) ParseError!Value {
-        self.skipWhitespace();
+        try self.skipWhitespace();
 
         if (self.pos >= self.source.len) {
             return error.UnexpectedEndOfInput;
@@ -175,30 +175,49 @@ pub const Parser = struct {
             neg = true;
             p += 1;
         }
+        if (p >= src.len or src[p] < '0' or src[p] > '9') return error.InvalidToken;
 
-        // Single-pass scan: accumulate integer value inline and track fractional/exponent markers.
+        // RFC 8259 integer part: single '0' or [1-9][0-9]*
         var int_acc: u64 = 0;
         var digit_count: usize = 0;
-        var has_frac = false;
-        while (p < src.len) : (p += 1) {
-            const c = src[p];
-            if (c >= '0' and c <= '9') {
-                if (!has_frac and digit_count < 18) {
-                    int_acc = int_acc * 10 + (c - '0');
+        if (src[p] == '0') {
+            p += 1;
+            digit_count = 1;
+            if (p < src.len and src[p] >= '0' and src[p] <= '9') return error.InvalidToken; // leading zero
+        } else {
+            while (p < src.len and src[p] >= '0' and src[p] <= '9') : (p += 1) {
+                if (digit_count < 18) {
+                    int_acc = int_acc * 10 + (src[p] - '0');
                 }
                 digit_count += 1;
-            } else if (c == '.' or c == 'e' or c == 'E') {
-                has_frac = true;
-            } else if (c == '+' or c == '-') {
-                has_frac = true;
-            } else {
-                break;
             }
         }
+
+        // Optional fractional part: '.' [0-9]+
+        var has_frac = false;
+        if (p < src.len and src[p] == '.') {
+            has_frac = true;
+            p += 1;
+            const frac_start = p;
+            while (p < src.len and src[p] >= '0' and src[p] <= '9') : (p += 1) {}
+            if (p == frac_start) return error.InvalidToken;
+        }
+
+        // Optional exponent part: [eE] [+-]? [0-9]+
+        if (p < src.len and (src[p] == 'e' or src[p] == 'E')) {
+            has_frac = true;
+            p += 1;
+            if (p < src.len and (src[p] == '+' or src[p] == '-')) p += 1;
+            const exp_start = p;
+            while (p < src.len and src[p] >= '0' and src[p] <= '9') : (p += 1) {}
+            if (p == exp_start) return error.InvalidToken;
+        }
+
         self.pos = p;
         const num_str = src[start..p];
 
         if (!has_frac and digit_count > 0 and digit_count <= 18) {
+            if (neg and int_acc == 0) return .{ .number_value = -0.0 };
             const signed: i64 = if (neg) -@as(i64, @intCast(int_acc)) else @as(i64, @intCast(int_acc));
             return .{ .number_value = @floatFromInt(signed) };
         }
@@ -208,6 +227,7 @@ pub const Parser = struct {
             } else |_| {}
         }
         const value = try std.fmt.parseFloat(f64, num_str);
+        if (!std.math.isFinite(value)) return error.InvalidToken;
         return .{ .number_value = value };
     }
 
@@ -218,13 +238,14 @@ pub const Parser = struct {
         const start = self.pos;
         var p = start;
 
-        // Fast SIMD scan for closing '"' or escape '\\' (unescaped strings = 1 exact alloc + memcpy).
+        // Fast SIMD scan for closing '"', escape '\\', or unescaped control char (< 0x20).
         const Vec = @Vector(16, u8);
         const q_vec: Vec = @splat('"');
         const b_vec: Vec = @splat('\\');
+        const ctrl_vec: Vec = @splat(0x20);
         while (p + 16 <= src.len) {
             const chunk: Vec = src[p..][0..16].*;
-            const mask = (chunk == q_vec) | (chunk == b_vec);
+            const mask = (chunk == q_vec) | (chunk == b_vec) | (chunk < ctrl_vec);
             const bits: u16 = @bitCast(mask);
             if (bits != 0) {
                 p += @ctz(bits);
@@ -232,8 +253,9 @@ pub const Parser = struct {
             }
             p += 16;
         }
-        while (p < src.len and src[p] != '"' and src[p] != '\\') : (p += 1) {}
+        while (p < src.len and src[p] != '"' and src[p] != '\\' and src[p] >= 0x20) : (p += 1) {}
         if (p >= src.len) return error.UnterminatedString;
+        if (src[p] < 0x20) return error.InvalidToken;
 
         if (src[p] == '"') {
             self.pos = p + 1;
@@ -253,6 +275,7 @@ pub const Parser = struct {
                 self.pos += 1;
                 return .{ .string_value = try buf.toOwnedSlice(self.allocator) };
             }
+            if (ch < 0x20) return error.InvalidToken;
             if (ch == '\\') {
                 self.pos += 1;
                 if (self.pos >= src.len) return error.UnterminatedString;
@@ -291,12 +314,12 @@ pub const Parser = struct {
                         const len = std.unicode.utf8Encode(cp, &enc) catch return error.InvalidToken;
                         try buf.appendSlice(self.allocator, enc[0..len]);
                     },
-                    else => try buf.append(self.allocator, esc),
+                    else => return error.InvalidToken,
                 }
             } else {
                 const run_start = self.pos;
                 var rp = run_start + 1;
-                while (rp < src.len and src[rp] != '"' and src[rp] != '\\') : (rp += 1) {}
+                while (rp < src.len and src[rp] != '"' and src[rp] != '\\' and src[rp] >= 0x20) : (rp += 1) {}
                 try buf.appendSlice(self.allocator, src[run_start..rp]);
                 self.pos = rp;
             }
@@ -320,7 +343,7 @@ pub const Parser = struct {
             items.deinit(self.allocator);
         }
 
-        self.skipWhitespace();
+        try self.skipWhitespace();
 
         // Empty array
         if (self.pos < self.source.len and self.source[self.pos] == ']') {
@@ -330,9 +353,10 @@ pub const Parser = struct {
 
         while (true) {
             const value = try self.parseValue();
+            errdefer value.deinit(self.allocator);
             try items.append(self.allocator, value);
 
-            self.skipWhitespace();
+            try self.skipWhitespace();
             if (self.pos >= self.source.len) return error.UnexpectedEndOfInput;
 
             if (self.source[self.pos] == ']') {
@@ -342,7 +366,7 @@ pub const Parser = struct {
 
             if (self.source[self.pos] != ',') return error.ExpectedComma;
             self.pos += 1;
-            self.skipWhitespace();
+            try self.skipWhitespace();
 
             // JSONC: Allow trailing comma
             if (self.pos < self.source.len and self.source[self.pos] == ']') {
@@ -362,7 +386,7 @@ pub const Parser = struct {
         var obj = Value.Object.init(self.allocator);
         errdefer obj.deinit();
 
-        self.skipWhitespace();
+        try self.skipWhitespace();
 
         // Empty object
         if (self.pos < self.source.len and self.source[self.pos] == '}') {
@@ -372,7 +396,7 @@ pub const Parser = struct {
 
         while (true) {
             // Parse key
-            self.skipWhitespace();
+            try self.skipWhitespace();
             if (self.pos >= self.source.len) return error.UnexpectedEndOfInput;
             if (self.source[self.pos] != '"') return error.ExpectedQuote;
 
@@ -380,7 +404,7 @@ pub const Parser = struct {
             const key = key_value.string_value;
             errdefer self.allocator.free(key);
 
-            self.skipWhitespace();
+            try self.skipWhitespace();
             if (self.pos >= self.source.len or self.source[self.pos] != ':') {
                 return error.ExpectedColon;
             }
@@ -388,9 +412,10 @@ pub const Parser = struct {
 
             // Parse value
             const value = try self.parseValue();
+            errdefer value.deinit(self.allocator);
             try obj.putOwned(key, value);
 
-            self.skipWhitespace();
+            try self.skipWhitespace();
             if (self.pos >= self.source.len) return error.UnexpectedEndOfInput;
 
             if (self.source[self.pos] == '}') {
@@ -400,7 +425,7 @@ pub const Parser = struct {
 
             if (self.source[self.pos] != ',') return error.ExpectedComma;
             self.pos += 1;
-            self.skipWhitespace();
+            try self.skipWhitespace();
 
             // JSONC: Allow trailing comma
             if (self.pos < self.source.len and self.source[self.pos] == '}') {
@@ -410,7 +435,7 @@ pub const Parser = struct {
         }
     }
 
-    fn skipWhitespace(self: *Parser) void {
+    fn skipWhitespace(self: *Parser) ParseError!void {
         while (self.pos < self.source.len) {
             const c = self.source[self.pos];
             if (c == ' ' or c == '\t' or c == '\n' or c == '\r') {
@@ -429,13 +454,16 @@ pub const Parser = struct {
                 // JSONC: Skip block comments (/* */)
                 if (self.source[self.pos + 1] == '*') {
                     self.pos += 2;
+                    var closed = false;
                     while (self.pos + 1 < self.source.len) {
                         if (self.source[self.pos] == '*' and self.source[self.pos + 1] == '/') {
                             self.pos += 2;
+                            closed = true;
                             break;
                         }
                         self.pos += 1;
                     }
+                    if (!closed) return error.UnexpectedEndOfInput;
                     continue;
                 }
             }
@@ -565,7 +593,7 @@ pub const Stringifier = struct {
     fn stringifyObject(self: *Stringifier, obj: Value.Object) Allocator.Error!void {
         try self.buffer.append(self.allocator, '{');
 
-        if (self.pretty) {
+        if (self.pretty and obj.map.count() > 0) {
             self.indent_level += 1;
         }
 

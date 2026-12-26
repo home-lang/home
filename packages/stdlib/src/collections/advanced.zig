@@ -94,13 +94,15 @@ pub fn PersistentVector(comptime T: type) type {
                 errdefer self.allocator.free(new_tail);
                 new_tail[0] = value;
 
-                // Tree overflow check: when `(len >> SHIFT) > (1 << shift)`, add a root level.
+                // Tree overflow check: when `(tail_idx >> SHIFT) >= (1 << shift)`, add a root level
+                // (at `len == 1056`, `tail_idx == 1024`, `tail_idx >> 5 == 32 == 1 << 5`).
                 const tail_idx = self.len - self.tail.len;
-                if ((tail_idx >> SHIFT) > (@as(usize, 1) << @intCast(self.shift))) {
+                if ((tail_idx >> SHIFT) >= (@as(usize, 1) << @intCast(self.shift))) {
                     const new_root = try self.allocator.create(Node);
                     errdefer self.allocator.destroy(new_root);
                     new_root.* = .{ .ref_count = 1, .kind = .{ .Internal = @splat(null) } };
                     new_root.kind.Internal[0] = retainNode(self.root);
+                    errdefer if (new_root.kind.Internal[0]) |old| releaseNode(self.allocator, old);
                     new_root.kind.Internal[1] = try self.newPath(self.shift, leaf);
                     new.root = new_root;
                     new.shift = self.shift + SHIFT;
@@ -180,6 +182,7 @@ pub fn PersistentVector(comptime T: type) type {
 
 /// Bloom Filter for probabilistic set membership
 pub fn BloomFilter(comptime max_items: usize) type {
+    if (max_items == 0) @compileError("BloomFilter max_items must be > 0");
     return struct {
         const Self = @This();
         const BITS_PER_ITEM = 10;
@@ -255,6 +258,11 @@ pub fn SkipList(comptime K: type, comptime V: type) type {
         };
 
         pub fn init(allocator: std.mem.Allocator) !Self {
+            const ts_bits: u64 = @truncate(@as(u96, @bitCast(std.Io.Timestamp.now(std.Io.Threaded.global_single_threaded.io(), .real).nanoseconds)));
+            return initWithSeed(allocator, ts_bits ^ 0x9e3779b97f4a7c15);
+        }
+
+        pub fn initWithSeed(allocator: std.mem.Allocator, seed: u64) !Self {
             const head = try allocator.create(Node);
             head.* = .{
                 .key = undefined,
@@ -267,7 +275,7 @@ pub fn SkipList(comptime K: type, comptime V: type) type {
                 .head = head,
                 .level = 0,
                 .len = 0,
-                .rng = std.Random.DefaultPrng.init(0),
+                .rng = std.Random.DefaultPrng.init(seed ^ @as(u64, @intFromPtr(head))),
             };
         }
 
@@ -297,7 +305,13 @@ pub fn SkipList(comptime K: type, comptime V: type) type {
                 update[i - 1] = current;
             }
 
-            current = current.forward[0] orelse self.head;
+            // Update existing node in place if key is already present
+            if (current.forward[0]) |existing| {
+                if (std.math.order(existing.key, key) == .eq) {
+                    existing.value = value;
+                    return;
+                }
+            }
 
             const new_level = self.randomLevel();
             const new_node = try self.allocator.create(Node);
@@ -383,12 +397,30 @@ pub const Trie = struct {
         }
 
         fn deinit(self: *Node, allocator: std.mem.Allocator) void {
-            var it = self.children.iterator();
-            while (it.next()) |entry| {
-                entry.value_ptr.*.deinit(allocator);
-                allocator.destroy(entry.value_ptr.*);
+            // Iterative post-order teardown to prevent stack overflow on deep keys.
+            var stack = std.ArrayList(*Node).init(allocator);
+            defer stack.deinit();
+            var it = self.children.valueIterator();
+            while (it.next()) |child_ptr| {
+                stack.append(child_ptr.*) catch {
+                    // Fallback on OOM during teardown
+                    child_ptr.*.deinit(allocator);
+                    allocator.destroy(child_ptr.*);
+                };
             }
             self.children.deinit();
+
+            while (stack.pop()) |curr| {
+                var cit = curr.children.valueIterator();
+                while (cit.next()) |child_ptr| {
+                    stack.append(child_ptr.*) catch {
+                        child_ptr.*.deinit(allocator);
+                        allocator.destroy(child_ptr.*);
+                    };
+                }
+                curr.children.deinit();
+                allocator.destroy(curr);
+            }
         }
     };
 
@@ -470,18 +502,33 @@ pub const Trie = struct {
         try self.collectWords(current, prefix, results);
     }
 
-    fn collectWords(self: *Self, node: *Node, prefix: []const u8, results: *std.ArrayList([]const u8)) !void {
-        if (node.is_end) {
-            const word = try self.allocator.dupe(u8, prefix);
-            errdefer self.allocator.free(word);
-            try results.append(word);
+    fn collectWords(self: *Self, root: *Node, prefix: []const u8, results: *std.ArrayList([]const u8)) !void {
+        const Frame = struct {
+            node: *Node,
+            path: []u8,
+        };
+        var stack = std.ArrayList(Frame).init(self.allocator);
+        defer {
+            for (stack.items) |frame| self.allocator.free(frame.path);
+            stack.deinit();
         }
+        const initial_path = try self.allocator.dupe(u8, prefix);
+        errdefer self.allocator.free(initial_path);
+        try stack.append(.{ .node = root, .path = initial_path });
 
-        var it = node.children.iterator();
-        while (it.next()) |entry| {
-            const new_prefix = try std.mem.concat(self.allocator, u8, &[_][]const u8{ prefix, &[_]u8{entry.key_ptr.*} });
-            defer self.allocator.free(new_prefix);
-            try self.collectWords(entry.value_ptr.*, new_prefix, results);
+        while (stack.pop()) |frame| {
+            defer self.allocator.free(frame.path);
+            if (frame.node.is_end) {
+                const word = try self.allocator.dupe(u8, frame.path);
+                errdefer self.allocator.free(word);
+                try results.append(word);
+            }
+            var it = frame.node.children.iterator();
+            while (it.next()) |entry| {
+                const child_path = try std.mem.concat(self.allocator, u8, &[_][]const u8{ frame.path, &[_]u8{entry.key_ptr.*} });
+                errdefer self.allocator.free(child_path);
+                try stack.append(.{ .node = entry.value_ptr.*, .path = child_path });
+            }
         }
     }
 };
@@ -497,6 +544,7 @@ pub const Rope = struct {
 
     const Node = struct {
         ref_count: usize = 1,
+        height: u32 = 0,
         kind: union(enum) {
             Leaf: []const u8,
             Branch: struct {
@@ -564,9 +612,16 @@ pub const Rope = struct {
 
     pub fn concat(self: *Self, other: *Self) !Self {
         var new_rope = Self.init(self.allocator);
+        const same_alloc = (self.allocator.ptr == other.allocator.ptr and self.allocator.vtable == other.allocator.vtable);
 
         if (self.root == null) {
-            new_rope.root = retainNode(other.root);
+            if (same_alloc) {
+                new_rope.root = retainNode(other.root);
+            } else if (other.root != null) {
+                const flat = try other.toString();
+                defer other.allocator.free(flat);
+                return Self.fromString(self.allocator, flat);
+            }
             return new_rope;
         }
         if (other.root == null) {
@@ -576,41 +631,48 @@ pub const Rope = struct {
 
         const self_len = self.length();
         const other_len = other.length();
+        const total_len = std.math.add(usize, self_len, other_len) catch return error.OutOfMemory;
 
-        // For short ropes, flatten into a single leaf to prevent degenerate
-        // trees from repeated small concatenations.
-        if (self_len + other_len <= JOIN_LENGTH) {
+        // If allocators differ or total length is small, flatten into a single owned leaf
+        // so `new_rope.deinit()` never frees nodes allocated by `other.allocator`.
+        if (!same_alloc or total_len <= JOIN_LENGTH) {
             var buffer = std.ArrayList(u8).init(self.allocator);
             errdefer buffer.deinit();
             try self.appendToBuffer(self.root.?, &buffer);
-            try self.appendToBuffer(other.root.?, &buffer);
+            try other.appendToBuffer(other.root.?, &buffer);
             const leaf_data = try buffer.toOwnedSlice();
             errdefer self.allocator.free(leaf_data);
             const leaf = try self.allocator.create(Node);
-            leaf.* = .{ .ref_count = 1, .kind = .{ .Leaf = leaf_data } };
+            leaf.* = .{ .ref_count = 1, .height = 0, .kind = .{ .Leaf = leaf_data } };
             new_rope.root = leaf;
             return new_rope;
         }
 
+        const left_n = retainNode(self.root).?;
+        const right_n = retainNode(other.root).?;
         const branch_node = try self.allocator.create(Node);
         branch_node.* = .{
             .ref_count = 1,
+            .height = 1 + @max(left_n.height, right_n.height),
             .kind = .{
                 .Branch = .{
-                    .left = retainNode(self.root).?,
-                    .right = retainNode(other.root).?,
+                    .left = left_n,
+                    .right = right_n,
                     .weight = self_len,
                 },
             },
         };
 
         new_rope.root = branch_node;
+        errdefer if (new_rope.root) |r| {
+            new_rope.freeNode(r);
+            new_rope.root = null;
+        };
 
         // Rebalance if the tree is significantly unbalanced.
         // Release `new_rope`'s reference (caller handles keep their own ref_counts!)
         // and free `flat` once the balanced tree is constructed.
         const depth = new_rope.treeDepth(new_rope.root.?);
-        const total_len = self_len + other_len;
         const max_depth: usize = if (total_len <= SPLIT_LENGTH) 1 else @as(usize, @intFromFloat(@log2(@as(f64, @floatFromInt(total_len / SPLIT_LENGTH + 1))))) + 3;
         if (depth > max_depth) {
             const flat = try new_rope.toString();
@@ -624,10 +686,8 @@ pub const Rope = struct {
     }
 
     fn treeDepth(self: *Self, node: *Node) usize {
-        return switch (node.kind) {
-            .Leaf => 0,
-            .Branch => |b| 1 + @max(self.treeDepth(b.left), self.treeDepth(b.right)),
-        };
+        _ = self;
+        return node.height;
     }
 
     fn buildBalanced(self: *Self, text: []const u8, start: usize, end: usize) !*Node {
@@ -650,6 +710,7 @@ pub const Rope = struct {
         const branch = try self.allocator.create(Node);
         branch.* = .{
             .ref_count = 1,
+            .height = 1 + @max(left.height, right.height),
             .kind = .{
                 .Branch = .{
                     .left = left,
@@ -695,6 +756,7 @@ pub fn CircularBuffer(comptime T: type) type {
         allocator: std.mem.Allocator,
 
         pub fn init(allocator: std.mem.Allocator, capacity: usize) !Self {
+            if (capacity == 0) return error.InvalidCapacity;
             return .{
                 .buffer = try allocator.alloc(T, capacity),
                 .read_pos = 0,

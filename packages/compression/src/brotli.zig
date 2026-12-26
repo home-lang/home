@@ -146,8 +146,8 @@ const BitWriter = struct {
 /// Decodes RFC 7932 streams.
 pub const BrotliDecompressor = struct {
     allocator: std.mem.Allocator,
-    /// Decoding fails with `error.OutputTooLarge` past this many bytes.
-    max_output: usize = std.math.maxInt(usize),
+    /// Decoding fails with `error.OutputTooLarge` past this many bytes (default 64 MiB).
+    max_output: usize = 64 * 1024 * 1024,
 
     pub fn init(allocator: std.mem.Allocator) Brotli.Error!BrotliDecompressor {
         return .{ .allocator = allocator };
@@ -535,8 +535,9 @@ const Decoder = struct {
             if (mlen > self.max_output - self.out.items.len) return error.OutputTooLarge;
 
             if (!is_last and try self.br.read(1) == 1) {
-                // Uncompressed meta-block.
+                // Uncompressed meta-block: validate remaining input BEFORE reserving up to 16 MiB.
                 try self.br.alignToByte();
+                if (mlen > self.br.data.len -| self.br.consumed()) return error.Truncated;
                 try self.out.ensureUnusedCapacity(self.gpa, mlen);
                 for (0..mlen) |_| self.out.appendAssumeCapacity(@intCast(try self.br.read(8)));
                 continue;
@@ -588,7 +589,11 @@ const Decoder = struct {
         const distance_codes = try scratch.alloc(PrefixCode, distance_trees);
         for (distance_codes) |*c| c.* = try readPrefixCode(br, scratch, distance_alphabet);
 
-        try self.out.ensureUnusedCapacity(self.gpa, mlen);
+        // Bound eager pre-allocation proportionally to remaining input bytes so a
+        // tiny malformed header cannot trigger a 16 MiB allocation before decoding.
+        const avail = self.br.data.len -| self.br.consumed();
+        const initial_cap = @min(mlen, @max(@as(usize, 256), avail *| 8));
+        try self.out.ensureUnusedCapacity(self.gpa, initial_cap);
         var remaining = mlen;
         while (remaining > 0) {
             try command_blocks.next(br);
