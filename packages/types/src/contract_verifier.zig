@@ -359,7 +359,7 @@ pub const Interval = struct {
     max: i128,
 
     pub const min_bound: i128 = std.math.minInt(i64);
-    pub const max_bound: i128 = std.math.maxInt(i64);
+    pub const max_bound: i128 = std.math.maxInt(u64);
 
     pub fn unbounded() Interval {
         return .{ .min = min_bound, .max = max_bound };
@@ -1848,8 +1848,8 @@ const Verifier = struct {
             try state.assumeCondition(clause.condition, false);
         }
 
-        const always_returns = try self.verifyBlock(fn_decl.body, &state);
-        if (!always_returns and fn_decl.ensures_clauses.len > 0) {
+        const flow = try self.verifyBlock(fn_decl.body, &state, null);
+        if (flow != .returned and fn_decl.ensures_clauses.len > 0) {
             // Implicit void fallthrough return path.
             try self.checkEnsuresAtReturn(fn_decl, null, &state, fn_decl.node.loc);
         }
@@ -1898,20 +1898,41 @@ const Verifier = struct {
         }
     }
 
-    fn verifyBlock(self: *Verifier, block: *const ast.BlockStmt, state: *FactState) std.mem.Allocator.Error!bool {
-        for (block.statements) |stmt| {
-            if (state.unreachable_path) return true;
-            if (try self.verifyStmt(stmt, state)) {
-                return true;
-            }
+    const FlowOutcome = enum { normal, broke, continued, returned };
+
+    fn mergeBreakState(break_join: ?*?FactState, state: *const FactState) std.mem.Allocator.Error!void {
+        const slot = break_join orelse return;
+        if (state.unreachable_path) return;
+        if (slot.*) |*existing| {
+            try existing.joinWith(state);
+        } else {
+            slot.* = try state.clone();
         }
-        return false;
     }
 
-    /// Returns `true` if `stmt` unconditionally exits the current function via `return`.
-    fn verifyStmt(self: *Verifier, stmt: ast.Stmt, state: *FactState) std.mem.Allocator.Error!bool {
+    fn verifyBlock(
+        self: *Verifier,
+        block: *const ast.BlockStmt,
+        state: *FactState,
+        break_join: ?*?FactState,
+    ) std.mem.Allocator.Error!FlowOutcome {
+        for (block.statements) |stmt| {
+            if (state.unreachable_path) return .returned;
+            const out = try self.verifyStmt(stmt, state, break_join);
+            if (out != .normal) return out;
+        }
+        return .normal;
+    }
+
+    /// Soundly models normal fallthrough, `break`, `continue`, and function `return`.
+    fn verifyStmt(
+        self: *Verifier,
+        stmt: ast.Stmt,
+        state: *FactState,
+        break_join: ?*?FactState,
+    ) std.mem.Allocator.Error!FlowOutcome {
         switch (stmt) {
-            .BlockStmt => |b| return self.verifyBlock(b, state),
+            .BlockStmt => |b| return self.verifyBlock(b, state, break_join),
             .LetDecl => |decl| {
                 if (decl.value) |val| {
                     try self.verifyExpr(val, state);
@@ -1934,18 +1955,22 @@ const Verifier = struct {
                         }
                     }
                 }
-                return false;
+                return .normal;
             },
             .ExprStmt => |expr| {
                 try self.verifyExpr(expr, state);
-                return self.isNeverCall(expr);
+                return if (self.isNeverCall(expr)) .returned else .normal;
             },
             .AssertStmt => |a| {
                 try self.verifyExpr(a.condition, state);
                 try state.assumeCondition(a.condition, false);
-                return false;
+                return .normal;
             },
-            .BreakStmt, .ContinueStmt => return true,
+            .BreakStmt => {
+                try mergeBreakState(break_join, state);
+                return .broke;
+            },
+            .ContinueStmt => return .continued,
             .ReturnStmt => |ret| {
                 if (ret.value) |val| {
                     try self.verifyExpr(val, state);
@@ -1955,7 +1980,7 @@ const Verifier = struct {
                         try self.checkEnsuresAtReturn(fn_decl, ret.value, state, ret.node.loc);
                     }
                 }
-                return true;
+                return .returned;
             },
             .IfStmt => |if_stmt| {
                 try self.verifyExpr(if_stmt.condition, state);
@@ -1963,41 +1988,45 @@ const Verifier = struct {
                 var then_state = try state.clone();
                 defer then_state.deinit();
                 try then_state.assumeCondition(if_stmt.condition, false);
-                const then_returns = try self.verifyBlock(if_stmt.then_block, &then_state);
+                const then_out = try self.verifyBlock(if_stmt.then_block, &then_state, break_join);
 
                 var else_state = try state.clone();
                 defer else_state.deinit();
                 try else_state.assumeCondition(if_stmt.condition, true);
-                const else_returns = if (if_stmt.else_block) |eb|
-                    try self.verifyBlock(eb, &else_state)
+                const else_out: FlowOutcome = if (if_stmt.else_block) |eb|
+                    try self.verifyBlock(eb, &else_state, break_join)
                 else
-                    false;
+                    .normal;
 
-                if (then_returns and else_returns) {
-                    state.unreachable_path = true;
-                    return true;
+                if (then_out != .normal and else_out != .normal) {
+                    if (then_out == .returned and else_out == .returned) {
+                        state.unreachable_path = true;
+                        return .returned;
+                    }
+                    if (then_out == .broke or else_out == .broke) return .broke;
+                    return .continued;
                 }
-                if (then_returns and !else_returns) {
+                if (then_out != .normal and else_out == .normal) {
                     state.deinit();
                     state.* = try else_state.clone();
-                    return false;
+                    return .normal;
                 }
-                if (!then_returns and else_returns) {
+                if (then_out == .normal and else_out != .normal) {
                     state.deinit();
                     state.* = try then_state.clone();
-                    return false;
+                    return .normal;
                 }
                 try then_state.joinWith(&else_state);
                 state.deinit();
                 state.* = try then_state.clone();
-                return false;
+                return .normal;
             },
             .WhileStmt => |w| {
-                // Save pre-loop intervals of variables modified in the loop so we
-                // can soundly retain inductive invariants (e.g. `h = (h + 1) & MASK`).
+                // Save pre-loop intervals of variables modified in the loop (including continue_expr!).
                 var modified = std.StringHashMap(void).init(self.allocator);
                 defer modified.deinit();
                 try collectAssignedVarsInBlock(w.body, &modified);
+                if (w.continue_expr) |ce| try collectAssignedVarsInExpr(ce, &modified);
 
                 var pre_intervals = std.StringHashMap(Interval).init(self.allocator);
                 defer pre_intervals.deinit();
@@ -2015,9 +2044,9 @@ const Verifier = struct {
                 var it = modified.iterator();
                 while (it.next()) |e| state.havoc(e.key_ptr.*);
 
-                // If the loop condition or body contains a call, any non-shadowed
-                // mutable global may change between iterations — havoc them up front.
-                if (exprHasCall(w.condition) or blockHasCall(w.body)) {
+                // If the loop condition, continue_expr, or body contains a call, havoc non-shadowed mutable globals.
+                const has_cont_call = if (w.continue_expr) |ce| exprHasCall(ce) else false;
+                if (exprHasCall(w.condition) or has_cont_call or blockHasCall(w.body)) {
                     var mg_it = self.mutable_globals.iterator();
                     while (mg_it.next()) |e| {
                         const gname = e.key_ptr.*;
@@ -2027,16 +2056,14 @@ const Verifier = struct {
                     }
                 }
 
-                // Sound inductive invariant synthesis: if a modified variable `v`
-                // starts in `pre_iv` and every assignment to `v` in the loop body
-                // evaluates (even under the havoc'd state) to a bounded interval,
-                // then `pre_iv ⊔ ⋃ rhs_iv` holds inductively across all iterations.
+                // Sound inductive invariant synthesis (skip when continue_expr also mutates the variable).
                 {
                     var inv_it = pre_intervals.iterator();
                     while (inv_it.next()) |e| {
                         const vname = e.key_ptr.*;
                         if (self.mutable_globals.contains(vname) and !self.local_names.contains(vname)) continue;
                         if (varAddressTakenInBlock(w.body, vname)) continue;
+                        if (w.continue_expr != null) continue;
                         if (try computeInductiveLoopInterval(w.body, vname, e.value_ptr.*, state)) |inv_iv| {
                             try state.tightenInterval(vname, inv_iv);
                         }
@@ -2048,7 +2075,10 @@ const Verifier = struct {
                 var body_state = try state.clone();
                 defer body_state.deinit();
                 try body_state.assumeCondition(w.condition, false);
-                _ = try self.verifyBlock(w.body, &body_state);
+                var loop_breaks: ?FactState = null;
+                defer if (loop_breaks) |*lb| lb.deinit();
+                _ = try self.verifyBlock(w.body, &body_state, &loop_breaks);
+                if (w.continue_expr) |ce| try self.verifyExpr(ce, &body_state);
 
                 // Post-loop state: modified variables remain havoced (retaining
                 // any sound inductive interval proved above).
@@ -2067,7 +2097,7 @@ const Verifier = struct {
                         try state.tightenInterval(e.key_ptr.*, e.value_ptr.*);
                     }
                 }
-                return false;
+                return .normal;
             },
             .ForStmt => |f| {
                 try self.verifyExpr(f.iterable, state);
@@ -2114,8 +2144,10 @@ const Verifier = struct {
                         }
                     }
                 }
-                _ = try self.verifyBlock(f.body, &body_state);
-                return false;
+                var loop_breaks: ?FactState = null;
+                defer if (loop_breaks) |*lb| lb.deinit();
+                _ = try self.verifyBlock(f.body, &body_state, &loop_breaks);
+                return .normal;
             },
             .DoWhileStmt => |dw| {
                 var modified = std.StringHashMap(void).init(self.allocator);
@@ -2138,12 +2170,14 @@ const Verifier = struct {
 
                 var body_state = try state.clone();
                 defer body_state.deinit();
-                _ = try self.verifyBlock(dw.body, &body_state);
+                var loop_breaks: ?FactState = null;
+                defer if (loop_breaks) |*lb| lb.deinit();
+                _ = try self.verifyBlock(dw.body, &body_state, &loop_breaks);
                 try self.verifyExpr(dw.condition, &body_state);
 
                 var it2 = modified.iterator();
                 while (it2.next()) |e| state.havoc(e.key_ptr.*);
-                return false;
+                return .normal;
             },
             .SwitchStmt => |sw| {
                 try self.verifyExpr(sw.value, state);
@@ -2166,25 +2200,39 @@ const Verifier = struct {
                         try case_state.assumeComparison(.Equal, sw.value, case_clause.patterns[0]);
                     }
 
-                    var case_returns = false;
+                    var case_breaks: ?FactState = null;
+                    defer if (case_breaks) |*cb| cb.deinit();
+                    var case_out: FlowOutcome = .normal;
                     for (case_clause.body) |body_stmt| {
                         if (case_state.unreachable_path) {
-                            case_returns = true;
+                            case_out = .returned;
                             break;
                         }
-                        if (try self.verifyStmt(body_stmt, &case_state)) {
-                            case_returns = true;
+                        const st_out = try self.verifyStmt(body_stmt, &case_state, &case_breaks);
+                        if (st_out != .normal) {
+                            case_out = st_out;
                             break;
                         }
                     }
 
-                    if (!case_returns) {
+                    // Any `break` inside the switch case exits the switch normally (NOT function return!).
+                    if (case_breaks) |*cb| {
+                        all_return = false;
+                        if (joined) |*j| {
+                            try j.joinWith(cb);
+                        } else {
+                            joined = try cb.clone();
+                        }
+                    }
+                    if (case_out == .normal) {
                         all_return = false;
                         if (joined) |*j| {
                             try j.joinWith(&case_state);
                         } else {
                             joined = try case_state.clone();
                         }
+                    } else if (case_out == .continued) {
+                        all_return = false;
                     }
                 }
 
@@ -2199,13 +2247,13 @@ const Verifier = struct {
 
                 if (all_return and has_default) {
                     state.unreachable_path = true;
-                    return true;
+                    return .returned;
                 }
                 if (joined) |*j| {
                     state.deinit();
                     state.* = try j.clone();
                 }
-                return false;
+                return .normal;
             },
             .IfLetStmt => |il| {
                 try self.verifyExpr(il.value, state);
@@ -2215,39 +2263,77 @@ const Verifier = struct {
                 if (il.binding) |bname| {
                     then_state.havoc(bname);
                 }
-                const then_returns = try self.verifyBlock(il.then_block, &then_state);
+                const then_out = try self.verifyBlock(il.then_block, &then_state, break_join);
 
                 var else_state = try state.clone();
                 defer else_state.deinit();
-                const else_returns = if (il.else_block) |eb|
-                    try self.verifyBlock(eb, &else_state)
+                const else_out: FlowOutcome = if (il.else_block) |eb|
+                    try self.verifyBlock(eb, &else_state, break_join)
                 else
-                    false;
+                    .normal;
 
-                if (then_returns and else_returns) {
-                    state.unreachable_path = true;
-                    return true;
+                if (then_out != .normal and else_out != .normal) {
+                    if (then_out == .returned and else_out == .returned) {
+                        state.unreachable_path = true;
+                        return .returned;
+                    }
+                    if (then_out == .broke or else_out == .broke) return .broke;
+                    return .continued;
                 }
-                if (then_returns and !else_returns) {
+                if (then_out != .normal and else_out == .normal) {
                     state.deinit();
                     state.* = try else_state.clone();
-                    return false;
+                    return .normal;
                 }
-                if (!then_returns and else_returns) {
+                if (then_out == .normal and else_out != .normal) {
                     state.deinit();
                     state.* = try then_state.clone();
-                    return false;
+                    return .normal;
                 }
                 try then_state.joinWith(&else_state);
                 state.deinit();
                 state.* = try then_state.clone();
-                return false;
+                return .normal;
             },
             .DeferStmt => |d| {
                 try self.verifyExpr(d.body, state);
-                return false;
+                return .normal;
             },
-            else => return false,
+            .TryStmt => |ts| {
+                var modified = std.StringHashMap(void).init(self.allocator);
+                defer modified.deinit();
+                try collectAssignedVarsInBlock(ts.try_block, &modified);
+                for (ts.catch_clauses) |cc| try collectAssignedVarsInBlock(cc.body, &modified);
+                if (ts.finally_block) |fb| try collectAssignedVarsInBlock(fb, &modified);
+
+                var try_state = try state.clone();
+                defer try_state.deinit();
+                _ = try self.verifyBlock(ts.try_block, &try_state, break_join);
+
+                var it = modified.iterator();
+                while (it.next()) |e| state.havoc(e.key_ptr.*);
+
+                for (ts.catch_clauses) |cc| {
+                    var cstate = try state.clone();
+                    defer cstate.deinit();
+                    if (cc.error_name) |en| cstate.havoc(en);
+                    _ = try self.verifyBlock(cc.body, &cstate, break_join);
+                }
+                if (ts.finally_block) |fb| {
+                    _ = try self.verifyBlock(fb, state, break_join);
+                }
+                return .normal;
+            },
+            .TupleDestructureDecl => |td| {
+                try self.verifyExpr(td.value, state);
+                for (td.names) |n| {
+                    try self.local_names.put(n, {});
+                    state.clearTypeInterval(n);
+                    state.havoc(n);
+                }
+                return .normal;
+            },
+            else => return .normal,
         }
     }
 
@@ -2496,7 +2582,7 @@ const Verifier = struct {
                 var sub = try state.clone();
                 defer sub.deinit();
                 for (be.statements) |s| {
-                    if (try self.verifyStmt(s, &sub)) break;
+                    if ((try self.verifyStmt(s, &sub, null)) != .normal) break;
                 }
             },
             .TernaryExpr => |t| {
@@ -2539,26 +2625,146 @@ const Verifier = struct {
                     }
                 }
             },
+            .StaticCallExpr => |sc| {
+                for (sc.args) |arg| try self.verifyExpr(arg, state);
+                for (sc.named_args) |na| try self.verifyExpr(na.value, state);
+                var mg_it = self.mutable_globals.iterator();
+                while (mg_it.next()) |e| {
+                    const gname = e.key_ptr.*;
+                    if (!self.local_names.contains(gname) and !self.global_array_lens.contains(gname)) {
+                        state.havoc(gname);
+                    }
+                }
+            },
+            .SliceExpr => |sl| {
+                try self.verifyExpr(sl.array, state);
+                if (sl.start) |s| try self.verifyExpr(s, state);
+                if (sl.end) |e| try self.verifyExpr(e, state);
+            },
+            .PipeExpr => |pe| {
+                try self.verifyExpr(pe.left, state);
+                try self.verifyExpr(pe.right, state);
+            },
+            .NullCoalesceExpr => |nc| {
+                try self.verifyExpr(nc.left, state);
+                var rhs_s = try state.clone();
+                defer rhs_s.deinit();
+                try self.verifyExpr(nc.right, &rhs_s);
+            },
+            .ElvisExpr => |el| {
+                try self.verifyExpr(el.left, state);
+                var rhs_s = try state.clone();
+                defer rhs_s.deinit();
+                try self.verifyExpr(el.right, &rhs_s);
+            },
+            .SafeNavExpr => |sn| try self.verifyExpr(sn.object, state),
+            .SafeIndexExpr => |si| {
+                try self.verifyExpr(si.object, state);
+                try self.verifyExpr(si.index, state);
+            },
+            .TryExpr => |te| {
+                try self.verifyExpr(te.operand, state);
+                if (te.else_branch) |eb| {
+                    var else_s = try state.clone();
+                    defer else_s.deinit();
+                    try self.verifyExpr(eb, &else_s);
+                }
+            },
+            .ReturnExpr => |re| {
+                if (re.value) |v| try self.verifyExpr(v, state);
+                if (self.current_fn) |cur_fn| {
+                    try self.checkEnsuresAtReturn(cur_fn, re.value, state, re.node.loc);
+                }
+            },
+            .MatchExpr => |me| {
+                try self.verifyExpr(me.value, state);
+                var joined: ?FactState = null;
+                defer if (joined) |*j| j.deinit();
+                for (me.arms) |arm| {
+                    var arm_s = try state.clone();
+                    defer arm_s.deinit();
+                    if (arm.guard) |g| {
+                        try self.verifyExpr(g, &arm_s);
+                        try arm_s.assumeCondition(g, false);
+                    }
+                    try self.verifyExpr(arm.body, &arm_s);
+                    if (joined) |*j| {
+                        try j.joinWith(&arm_s);
+                    } else {
+                        joined = try arm_s.clone();
+                    }
+                }
+                if (joined) |*j| {
+                    state.deinit();
+                    state.* = try j.clone();
+                }
+            },
             else => {},
         }
+    }
+
+    fn inferOperandTypeInterval(expr: *const ast.Expr, state: *const FactState) ?Interval {
+        return switch (expr.*) {
+            .Identifier => |id| state.type_intervals.get(id.name),
+            .UnaryExpr => |u| inferOperandTypeInterval(u.operand, state),
+            .BinaryExpr => |b| blk: {
+                const lt = inferOperandTypeInterval(b.left, state);
+                const rt = inferOperandTypeInterval(b.right, state);
+                if (lt != null and rt != null) {
+                    if (lt.?.min == rt.?.min and lt.?.max == rt.?.max) break :blk lt;
+                    break :blk null; // mismatched widths -> fail closed
+                }
+                if (lt != null and b.right.* == .IntegerLiteral) break :blk lt;
+                if (rt != null and b.left.* == .IntegerLiteral) break :blk rt;
+                break :blk null;
+            },
+            else => null,
+        };
+    }
+
+    fn integerInfoFromInterval(iv: Interval) ?overflow_detection.IntegerInfo {
+        if (iv.min == 0) {
+            if (iv.max == std.math.maxInt(u8)) return .{ .is_signed = false, .bit_width = 8, .min_value = 0, .max_value = std.math.maxInt(u8) };
+            if (iv.max == std.math.maxInt(u16)) return .{ .is_signed = false, .bit_width = 16, .min_value = 0, .max_value = std.math.maxInt(u16) };
+            if (iv.max == std.math.maxInt(u32)) return .{ .is_signed = false, .bit_width = 32, .min_value = 0, .max_value = std.math.maxInt(u32) };
+            if (iv.max == std.math.maxInt(u64)) return .{ .is_signed = false, .bit_width = 64, .min_value = 0, .max_value = std.math.maxInt(u64) };
+        } else {
+            if (iv.min == std.math.minInt(i8) and iv.max == std.math.maxInt(i8)) return .{ .is_signed = true, .bit_width = 8, .min_value = std.math.minInt(i8), .max_value = std.math.maxInt(i8) };
+            if (iv.min == std.math.minInt(i16) and iv.max == std.math.maxInt(i16)) return .{ .is_signed = true, .bit_width = 16, .min_value = std.math.minInt(i16), .max_value = std.math.maxInt(i16) };
+            if (iv.min == std.math.minInt(i32) and iv.max == std.math.maxInt(i32)) return .{ .is_signed = true, .bit_width = 32, .min_value = std.math.minInt(i32), .max_value = std.math.maxInt(i32) };
+            if (iv.min == std.math.minInt(i64) and iv.max == std.math.maxInt(i64)) return .{ .is_signed = true, .bit_width = 64, .min_value = std.math.minInt(i64), .max_value = std.math.maxInt(i64) };
+        }
+        return null;
     }
 
     fn proveCheckedBinaryOverflowFree(self: *Verifier, bin: *const ast.BinaryExpr, state: *const FactState) std.mem.Allocator.Error!bool {
         _ = self;
         const l = (try state.evalInterval(bin.left)) orelse return false;
         const r = (try state.evalInterval(bin.right)) orelse return false;
-        const i64_info = overflow_detection.IntegerInfo{
-            .is_signed = true,
-            .bit_width = 64,
-            .min_value = std.math.minInt(i64),
-            .max_value = std.math.maxInt(i64),
+        // Resolve the actual machine integer width of the checked binary operation!
+        // Never assume i64 for narrower types (u8/i8/u16/i16/u32/i32/u64) — fail closed if width is unknown!
+        const info: overflow_detection.IntegerInfo = blk: {
+            if (bin.left.* == .IntegerLiteral and bin.right.* == .IntegerLiteral) {
+                break :blk .{ .is_signed = true, .bit_width = 64, .min_value = std.math.minInt(i64), .max_value = std.math.maxInt(i64) };
+            }
+            const lt = inferOperandTypeInterval(bin.left, state);
+            const rt = inferOperandTypeInterval(bin.right, state);
+            const target_iv: Interval = if (lt != null and rt != null)
+                (if (lt.?.min == rt.?.min and lt.?.max == rt.?.max) lt.? else return false)
+            else if (lt != null and bin.right.* == .IntegerLiteral)
+                lt.?
+            else if (rt != null and bin.left.* == .IntegerLiteral)
+                rt.?
+            else
+                return false;
+            break :blk integerInfoFromInterval(target_iv) orelse return false;
         };
         const lr = overflow_detection.ValueRange.init(l.min, l.max);
         const rr = overflow_detection.ValueRange.init(r.min, r.max);
         return switch (bin.op) {
-            .CheckedAdd => !lr.canOverflowAdd(rr, i64_info),
-            .CheckedSub => !lr.canOverflowSub(rr, i64_info),
-            .CheckedMul => !lr.canOverflowMul(rr, i64_info),
+            .CheckedAdd => !lr.canOverflowAdd(rr, info),
+            .CheckedSub => !lr.canOverflowSub(rr, info),
+            .CheckedMul => !lr.canOverflowMul(rr, info),
             else => false,
         };
     }
@@ -3408,6 +3614,46 @@ fn collectAssignedVarsInExpr(expr: *const ast.Expr, out: *std.StringHashMap(void
         },
         .BlockExpr => |be| {
             for (be.statements) |s| try collectAssignedVarsInStmt(s, out);
+        },
+        .StaticCallExpr => |sc| {
+            for (sc.args) |arg| try collectAssignedVarsInExpr(arg, out);
+            for (sc.named_args) |na| try collectAssignedVarsInExpr(na.value, out);
+        },
+        .SliceExpr => |sl| {
+            try collectAssignedVarsInExpr(sl.array, out);
+            if (sl.start) |s| try collectAssignedVarsInExpr(s, out);
+            if (sl.end) |e| try collectAssignedVarsInExpr(e, out);
+        },
+        .PipeExpr => |pe| {
+            try collectAssignedVarsInExpr(pe.left, out);
+            try collectAssignedVarsInExpr(pe.right, out);
+        },
+        .NullCoalesceExpr => |nc| {
+            try collectAssignedVarsInExpr(nc.left, out);
+            try collectAssignedVarsInExpr(nc.right, out);
+        },
+        .ElvisExpr => |el| {
+            try collectAssignedVarsInExpr(el.left, out);
+            try collectAssignedVarsInExpr(el.right, out);
+        },
+        .SafeNavExpr => |sn| try collectAssignedVarsInExpr(sn.object, out),
+        .SafeIndexExpr => |si| {
+            try collectAssignedVarsInExpr(si.object, out);
+            try collectAssignedVarsInExpr(si.index, out);
+        },
+        .TryExpr => |te| {
+            try collectAssignedVarsInExpr(te.operand, out);
+            if (te.else_branch) |eb| try collectAssignedVarsInExpr(eb, out);
+        },
+        .ReturnExpr => |re| {
+            if (re.value) |v| try collectAssignedVarsInExpr(v, out);
+        },
+        .MatchExpr => |me| {
+            try collectAssignedVarsInExpr(me.value, out);
+            for (me.arms) |arm| {
+                if (arm.guard) |g| try collectAssignedVarsInExpr(g, out);
+                try collectAssignedVarsInExpr(arm.body, out);
+            }
         },
         else => {},
     }

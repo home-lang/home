@@ -717,8 +717,71 @@ test "verifier discharges short-circuit &&/|| guards and diverging : never calls
     );
     defer prog.deinit(allocator);
     var rep = try home.types.contract_verifier.verifyProgram(allocator, "short_circuit.home", prog, .{});
-    defer rep.deinit();
+    defer rep.deinit(allocator);
     try std.testing.expect(rep.allDischarged());
     try std.testing.expectEqual(@as(usize, 2), rep.summary().elided_div_checks);
     try std.testing.expectEqual(@as(usize, 1), rep.summary().elided_bounds_checks);
+}
+
+test "contract verifier soundness: u8 checked add is NOT proved overflow-free via i64 and switch break does NOT mark post-switch unreachable" {
+    const allocator = std.testing.allocator;
+    // 1. u8 +! u8 can overflow 255 even though [0,255]+[0,255]=[0,510] fits in i64!
+    {
+        const prog = try parseSource(allocator,
+            \\fn add_u8(a: u8, b: u8): u8 {
+            \\  return a +! b
+            \\}
+        );
+        defer prog.deinit(allocator);
+        var rep = try home.types.contract_verifier.verifyProgram(allocator, "u8_overflow.home", prog, .{});
+        defer rep.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 0), rep.summary().elided_overflow_checks);
+    }
+    // 2. Bounded u8 +! u8 that DOES fit in [0, 255] IS proved overflow-free!
+    {
+        const prog = try parseSource(allocator,
+            \\fn add_u8_safe(a: u8, b: u8): u8
+            \\  requires a <= 100
+            \\  requires b <= 100
+            \\{
+            \\  return a +! b
+            \\}
+        );
+        defer prog.deinit(allocator);
+        var rep = try home.types.contract_verifier.verifyProgram(allocator, "u8_safe.home", prog, .{});
+        defer rep.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 1), rep.summary().elided_overflow_checks);
+    }
+    // 3. Switch with `break` in all cases MUST NOT mark post-switch div-by-zero unreachable!
+    {
+        const prog = try parseSource(allocator,
+            \\fn sw_break(k: i64, d: i64): i64 {
+            \\  let mut x: i64 = 1
+            \\  switch (k) {
+            \\    case 1: { x = 2; break }
+            \\    default: { x = 3; break }
+            \\  }
+            \\  return x / d
+            \\}
+        );
+        defer prog.deinit(allocator);
+        var rep = try home.types.contract_verifier.verifyProgram(allocator, "sw_break.home", prog, .{});
+        defer rep.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 0), rep.summary().elided_div_checks);
+    }
+    // 4. u64 > maxInt(i64) MUST NOT be treated as unreachable!
+    {
+        const prog = try parseSource(allocator,
+            \\fn u64_high(x: u64, d: u64): u64 {
+            \\  if x > 9223372036854775807 {
+            \\    return x / d
+            \\  }
+            \\  return 0
+            \\}
+        );
+        defer prog.deinit(allocator);
+        var rep = try home.types.contract_verifier.verifyProgram(allocator, "u64_high.home", prog, .{});
+        defer rep.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 0), rep.summary().elided_div_checks);
+    }
 }
