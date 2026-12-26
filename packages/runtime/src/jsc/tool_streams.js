@@ -882,6 +882,13 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         get needReadable() { return !r.eof && r.length < r.highWaterMark; },
         get pipes() { return (pipes.get(self) || []).map(p => p.destination); },
         get pipesCount() { return (pipes.get(self) || []).length; },
+        get awaitDrainWriters() {
+          const pCount = (pipes.get(self) || []).length;
+          if (!r.awaitDrain || r.awaitDrain.size === 0) return null;
+          if (pCount > 1 || r.awaitDrain.size > 1) return r.awaitDrain;
+          return r.awaitDrain.values().next().value;
+        },
+        get multiAwaitDrain() { return Boolean(r.awaitDrain && r.awaitDrain.size > 1); },
         get errored() { return l ? l.error : null; },
         get errorEmitted() { return l ? l.errorEmitted : false; },
       };

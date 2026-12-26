@@ -9795,8 +9795,30 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }));
     };
 
-    Duplex.toWeb = function toWeb(nodeDuplex) {
-      return { readable: Readable.toWeb(nodeDuplex), writable: Writable.toWeb(nodeDuplex) };
+    Duplex.toWeb = function toWeb(nodeDuplex, options) {
+      let readableType;
+      if (options !== undefined && options !== null) {
+        if (typeof options !== 'object') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+        }
+        if (options.type !== undefined) {
+          if (typeof process !== 'undefined' && typeof process.emitWarning === 'function') {
+            process.emitWarning(
+              "Passing 'options.type' to Duplex.toWeb() is deprecated. Use 'options.readableType' instead.",
+              'DeprecationWarning',
+              'DEP0201'
+            );
+          }
+          readableType = options.type;
+        }
+        if (options.readableType !== undefined) {
+          readableType = options.readableType;
+        }
+      }
+      return {
+        readable: Readable.toWeb(nodeDuplex, readableType ? { type: readableType } : undefined),
+        writable: Writable.toWeb(nodeDuplex),
+      };
     };
 
     Duplex.fromWeb = function fromWeb(pair, options) {
@@ -9925,6 +9947,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return d;
       }
       if (typeof body === 'function') {
+        const fnCtorName = body.constructor && body.constructor.name;
+        const isGen = fnCtorName === 'GeneratorFunction' || fnCtorName === 'AsyncGeneratorFunction';
+        const isAsyncFn = fnCtorName === 'AsyncFunction';
+        if (!isGen && !isAsyncFn && body.length === 0) {
+          const ret = body();
+          if (ret === undefined || ret === null) {
+            throw nodeErr('ERR_INVALID_RETURN_VALUE', 'Expected readable stream, iterable, or promise to be returned from function', TypeError);
+          }
+          return Duplex.from(ret);
+        }
         const input = new PassThrough({ objectMode: true });
         const output = new PassThrough({ objectMode: true });
         let started = false;
@@ -9942,6 +9974,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           }).catch((e) => output.destroy(e));
         };
         const d = Duplex.from({ readable: output, writable: input });
+        if (isAsyncFn && !isGen) {
+          d._isAsyncSinkFn = true;
+        }
         const origWrite = d.write.bind(d);
         d.write = function(...args) { start(); return origWrite(...args); };
         const origEnd = d.end.bind(d);
@@ -9974,9 +10009,39 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       const head = stages[0];
       const tail = stages[stages.length - 1];
-      if (head.writable === false) return Duplex.from(tail);
-      if (tail.readable === false) return Duplex.from({ writable: head });
-      return Duplex.from({ readable: tail, writable: head });
+      const isWritableHead = head.writable !== false;
+      const isReadableTail = tail.readable !== false && !tail._isAsyncSinkFn;
+      const composed = new Duplex({
+        objectMode: Boolean(head.writableObjectMode || tail.readableObjectMode),
+        readableObjectMode: Boolean(tail.readableObjectMode),
+        writableObjectMode: Boolean(head.writableObjectMode),
+        read() { if (isReadableTail && typeof tail.resume === 'function') tail.resume(); },
+        write(chunk, enc, cb) { if (isWritableHead) head.write(chunk, enc, cb); else cb(); },
+        final(cb) { if (isWritableHead) head.end(cb); else cb(); },
+        destroy(err, cb) {
+          for (let i = 0; i < stages.length; i++) {
+            if (typeof stages[i].destroy === 'function') stages[i].destroy(err);
+          }
+          cb(err);
+        },
+      });
+      if (!isWritableHead) composed.writable = false;
+      if (!isReadableTail) composed.readable = false;
+      if (isReadableTail) {
+        tail.on('data', (c) => { if (!composed.push(c) && typeof tail.pause === 'function') tail.pause(); });
+        tail.once('end', () => composed.push(null));
+      } else {
+        tail.once('end', () => {
+          composed.emit('finish');
+          if (!composed.destroyed) composed.destroy();
+        });
+        tail.once('finish', () => {
+          if (!composed.writableFinished) composed.emit('finish');
+        });
+      }
+      tail.once('error', (e) => composed.destroy(e));
+      head.once('error', (e) => composed.destroy(e));
+      return composed;
     };
 
     Readable.prototype.compose = function composeMethod(target, options) {
@@ -10005,15 +10070,39 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       ));
     }
 
-    async function enhancedFinishedPromise(s, options) {
-      const opts = options === undefined ? {} : options;
-      if (opts === null || typeof opts !== 'object') {
+    function isValidFinishedStream(s) {
+      if (!s || (typeof s !== 'object' && typeof s !== 'function')) return false;
+      if (isWebStreamLike(s)) return true;
+      if (s instanceof stream.Stream) return true;
+      return typeof s.on === 'function' && (
+        typeof s.pipe === 'function' ||
+        typeof s.write === 'function' ||
+        typeof s.read === 'function' ||
+        typeof s.destroy === 'function' ||
+        typeof s.end === 'function' ||
+        typeof s.resume === 'function'
+      );
+    }
+
+    function enhancedFinishedPromise(s, options) {
+      if (!isValidFinishedStream(s)) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "stream" argument must be an instance of Stream, ReadableStream, or WritableStream.', TypeError);
+      }
+      const opts = (options === undefined || options === null) ? {} : options;
+      if (typeof opts !== 'object') {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+      }
+      if (opts.cleanup !== undefined && typeof opts.cleanup !== 'boolean') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.cleanup" property must be of type boolean.', TypeError);
       }
       const signal = opts.signal;
       if (signal !== undefined && (signal === null || typeof signal !== 'object' || typeof signal.aborted !== 'boolean' || typeof signal.addEventListener !== 'function')) {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.signal" property must be an instance of AbortSignal.', TypeError);
       }
+      return enhancedFinishedPromiseInner(s, opts, signal);
+    }
+
+    async function enhancedFinishedPromiseInner(s, opts, signal) {
       if (signal && signal.aborted) {
         throw makeStreamAbortError(signal);
       }
@@ -10122,7 +10211,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
 
     function enhancedFinished(s, options, cb) {
-      if (typeof options === 'function') { cb = options; options = {}; }
+      if (!isValidFinishedStream(s)) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "stream" argument must be an instance of Stream, ReadableStream, or WritableStream.', TypeError);
+      }
+      if (arguments.length === 2) {
+        cb = options;
+        options = {};
+      } else if (typeof options === 'function') {
+        cb = options;
+        options = {};
+      } else if (options !== undefined && options !== null && typeof options !== 'object') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+      }
       if (typeof cb !== 'function') {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
       }
@@ -10159,8 +10259,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (signal && signal.aborted) {
         throw makeStreamAbortError(signal);
       }
-      if (stages.length < 2) {
-        throw nodeErr('ERR_MISSING_ARGS', 'pipeline requires at least two streams', TypeError);
+      if (stages.length === 0) {
+        throw nodeErr('ERR_MISSING_ARGS', 'The "streams" argument must be specified', TypeError);
+      }
+      if (stages.length === 1) {
+        const single = stages[0];
+        if (typeof single === 'function') {
+          await single();
+          return;
+        }
+        const d = (single instanceof stream.Stream) ? single : Duplex.from(single);
+        if (typeof d.resume === 'function' && d.readable !== false) d.resume();
+        return await enhancedFinishedPromise(d, opts);
       }
       const allOwned = !signal && opts.end === undefined && stages.every((s, idx) =>
         (s instanceof stream.Stream) &&
@@ -12254,12 +12364,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     if (builtins.stream) {
       const sp = builtins['stream/promises'] || (builtins.stream && builtins.stream.promises);
       if (typeof builtins.stream.finished === 'function' && sp && typeof sp.finished === 'function') {
-        const fnFin = function finished(...a) { return sp.finished(...a); };
-        builtins.stream.finished[kCustomPromisified] = fnFin;
+        builtins.stream.finished[kCustomPromisified] = sp.finished;
       }
       if (typeof builtins.stream.pipeline === 'function' && sp && typeof sp.pipeline === 'function') {
-        const fnPipe = function pipeline(...a) { return sp.pipeline(...a); };
-        builtins.stream.pipeline[kCustomPromisified] = fnPipe;
+        builtins.stream.pipeline[kCustomPromisified] = sp.pipeline;
       }
     }
 
