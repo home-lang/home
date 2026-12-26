@@ -215,6 +215,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       this.statusMessage = null;
       this.destroyed = false;
       this.readableEnded = false;
+      this.readableHighWaterMark = (globalThis.process && globalThis.process.platform === 'win32') ? 16 * 1024 : 64 * 1024;
       this._chunks = [];
       this._encoding = null;
       this._decoder = null;
@@ -244,6 +245,11 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     get connection() { return this.socket; }
     set connection(val) { this.socket = val; }
     get readable() { return !this.destroyed && !this.readableEnded; }
+    get readableLength() {
+      let total = 0;
+      for (let i = 0; i < this._chunks.length; i++) total += this._chunks[i].byteLength;
+      return total;
+    }
 
     _addHeaderLine(field, value, dest) {
       const lower = String(field).toLowerCase();
@@ -1256,9 +1262,23 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       this.requireHostHeader = opts.requireHostHeader !== false;
       this.joinDuplicateHeaders = Boolean(opts.joinDuplicateHeaders);
       this[kConnectionsCheckingInterval] = { _destroyed: false };
+      if (!builtins._httpPlainServerPorts) builtins._httpPlainServerPorts = new Set();
       this.on('listening', () => {
         if (this[kConnectionsCheckingInterval]) this[kConnectionsCheckingInterval]._destroyed = true;
         this[kConnectionsCheckingInterval] = { _destroyed: false };
+        if (!this._isHttpsServer) {
+          const addr = typeof this.address === 'function' ? this.address() : null;
+          if (addr && addr.port) {
+            this._plainHttpPort = addr.port;
+            builtins._httpPlainServerPorts.add(addr.port);
+          }
+        }
+      });
+      this.on('close', () => {
+        if (this._plainHttpPort && builtins._httpPlainServerPorts) {
+          builtins._httpPlainServerPorts.delete(this._plainHttpPort);
+          this._plainHttpPort = 0;
+        }
       });
       this._idleSockets = new Set();
       this._allSockets = new Set();
@@ -2020,10 +2040,27 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         if (opts.family !== undefined) connOpts.family = opts.family;
         if (opts.localAddress !== undefined) connOpts.localAddress = opts.localAddress;
         if (opts.localPort !== undefined) connOpts.localPort = opts.localPort;
+        if (opts.lookup !== undefined) connOpts.lookup = opts.lookup;
       }
+      const agentOpts = (this._agent && this._agent.options) ? this._agent.options : null;
+      const tlsKeys = [
+        'ca', 'cert', 'key', 'pfx', 'passphrase', 'ciphers', 'rejectUnauthorized',
+        'servername', 'minVersion', 'maxVersion', 'secureProtocol', 'crl',
+        'honorCipherOrder', 'ecdhCurve', 'dhparam', 'secureOptions', 'sessionIdContext',
+        'sigalgs', 'privateKeyIdentifier', 'privateKeyEngine', 'clientCertEngine',
+        'checkServerIdentity', 'session', 'ALPNProtocols', 'secureContext',
+      ];
+      for (let i = 0; i < tlsKeys.length; i++) {
+        const k = tlsKeys[i];
+        if (opts[k] !== undefined) connOpts[k] = opts[k];
+        else if (agentOpts && agentOpts[k] !== undefined) connOpts[k] = agentOpts[k];
+      }
+      if (opts._defaultProtocol !== undefined) connOpts._defaultProtocol = opts._defaultProtocol;
+      this._highWaterMark = opts.highWaterMark;
       this.maxHeadersCount = null;
       this._connOpts = connOpts;
       this._agentKey = this._agent ? this._agent.getName(connOpts) : null;
+      if (this._agentKey) connOpts._agentKey = this._agentKey;
       this._res = null;
       this._queuedBuffers = [];
       this._closeEmitted = false;
@@ -2363,6 +2400,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           const resConn = String(parsed.headers.connection || '').toLowerCase();
           this.shouldKeepAlive = (major === 1 && minor >= 1) ? resConn !== 'close' : resConn === 'keep-alive';
           const res = new IncomingMessage(sock);
+          if (this._highWaterMark !== undefined) res.readableHighWaterMark = this._highWaterMark;
           this._res = res;
           res.httpVersionMajor = major;
           res.httpVersionMinor = minor;
