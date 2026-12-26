@@ -911,12 +911,36 @@ pub const WasmCodegen = struct {
                             self.block_depth += 1;
                             const loop_depth = self.block_depth;
 
-                            // Exit condition: if iter >= end (or iter > end for inclusive)
+                            // Step == 0 exits immediately to avoid an infinite loop.
+                            try self.code.append(self.cg.allocator, Op.local_get);
+                            try writeUleb128(&self.code, self.cg.allocator, step_idx);
+                            try self.code.append(self.cg.allocator, Op.i64_eqz);
+                            try self.code.append(self.cg.allocator, Op.br_if);
+                            try writeUleb128(&self.code, self.cg.allocator, self.block_depth - break_depth);
+
+                            // Direction-aware exit condition:
+                            //   step > 0: exit when iter > end (inclusive) or iter >= end (exclusive)
+                            //   step < 0: exit when iter < end (inclusive) or iter <= end (exclusive)
+                            try self.code.append(self.cg.allocator, Op.local_get);
+                            try writeUleb128(&self.code, self.cg.allocator, step_idx);
+                            try self.code.append(self.cg.allocator, Op.i64_const);
+                            try writeSleb128(&self.code, self.cg.allocator, 0);
+                            try self.code.append(self.cg.allocator, Op.i64_gt_s);
+                            try self.code.appendSlice(self.cg.allocator, &.{ Op.if_op, ValType.t_i32 });
+                            self.block_depth += 1;
                             try self.code.append(self.cg.allocator, Op.local_get);
                             try writeUleb128(&self.code, self.cg.allocator, iter_idx);
                             try self.code.append(self.cg.allocator, Op.local_get);
                             try writeUleb128(&self.code, self.cg.allocator, end_idx);
                             try self.code.append(self.cg.allocator, if (rng.inclusive) Op.i64_gt_s else Op.i64_ge_s);
+                            try self.code.append(self.cg.allocator, Op.else_op);
+                            try self.code.append(self.cg.allocator, Op.local_get);
+                            try writeUleb128(&self.code, self.cg.allocator, iter_idx);
+                            try self.code.append(self.cg.allocator, Op.local_get);
+                            try writeUleb128(&self.code, self.cg.allocator, end_idx);
+                            try self.code.append(self.cg.allocator, if (rng.inclusive) Op.i64_lt_s else Op.i64_le_s);
+                            try self.code.append(self.cg.allocator, Op.end);
+                            self.block_depth -= 1;
                             try self.code.append(self.cg.allocator, Op.br_if);
                             try writeUleb128(&self.code, self.cg.allocator, self.block_depth - break_depth);
 
@@ -935,6 +959,50 @@ pub const WasmCodegen = struct {
 
                             try self.code.append(self.cg.allocator, Op.end); // end $continue
                             self.block_depth -= 1;
+
+                            // For inclusive ranges, break before incrementing when `iter == end`
+                            // (or when `iter + step` would overflow past `INT64_MAX`/`INT64_MIN`).
+                            if (rng.inclusive) {
+                                try self.code.append(self.cg.allocator, Op.local_get);
+                                try writeUleb128(&self.code, self.cg.allocator, iter_idx);
+                                try self.code.append(self.cg.allocator, Op.local_get);
+                                try writeUleb128(&self.code, self.cg.allocator, end_idx);
+                                try self.code.append(self.cg.allocator, Op.i64_eq);
+                                try self.code.append(self.cg.allocator, Op.br_if);
+                                try writeUleb128(&self.code, self.cg.allocator, self.block_depth - break_depth);
+                            }
+
+                            // Guard signed overflow on `iter + step` before updating `iter`.
+                            try self.code.append(self.cg.allocator, Op.local_get);
+                            try writeUleb128(&self.code, self.cg.allocator, step_idx);
+                            try self.code.append(self.cg.allocator, Op.i64_const);
+                            try writeSleb128(&self.code, self.cg.allocator, 0);
+                            try self.code.append(self.cg.allocator, Op.i64_gt_s);
+                            try self.code.appendSlice(self.cg.allocator, &.{ Op.if_op, ValType.t_i32 });
+                            self.block_depth += 1;
+                            // step > 0: overflow if iter > maxInt(i64) - step
+                            try self.code.append(self.cg.allocator, Op.local_get);
+                            try writeUleb128(&self.code, self.cg.allocator, iter_idx);
+                            try self.code.append(self.cg.allocator, Op.i64_const);
+                            try writeSleb128(&self.code, self.cg.allocator, std.math.maxInt(i64));
+                            try self.code.append(self.cg.allocator, Op.local_get);
+                            try writeUleb128(&self.code, self.cg.allocator, step_idx);
+                            try self.code.append(self.cg.allocator, Op.i64_sub);
+                            try self.code.append(self.cg.allocator, Op.i64_gt_s);
+                            try self.code.append(self.cg.allocator, Op.else_op);
+                            // step < 0: overflow if iter < minInt(i64) - step
+                            try self.code.append(self.cg.allocator, Op.local_get);
+                            try writeUleb128(&self.code, self.cg.allocator, iter_idx);
+                            try self.code.append(self.cg.allocator, Op.i64_const);
+                            try writeSleb128(&self.code, self.cg.allocator, std.math.minInt(i64));
+                            try self.code.append(self.cg.allocator, Op.local_get);
+                            try writeUleb128(&self.code, self.cg.allocator, step_idx);
+                            try self.code.append(self.cg.allocator, Op.i64_sub);
+                            try self.code.append(self.cg.allocator, Op.i64_lt_s);
+                            try self.code.append(self.cg.allocator, Op.end);
+                            self.block_depth -= 1;
+                            try self.code.append(self.cg.allocator, Op.br_if);
+                            try writeUleb128(&self.code, self.cg.allocator, self.block_depth - break_depth);
 
                             // iter = iter + step
                             try self.code.append(self.cg.allocator, Op.local_get);
@@ -1040,8 +1108,15 @@ pub const WasmCodegen = struct {
         fn emitExpr(self: *FuncCompiler, expr: *const ast.Expr) WasmError!ValKind {
             switch (expr.*) {
                 .IntegerLiteral => |lit| {
+                    if (lit.value < std.math.minInt(i64) or lit.value > std.math.maxInt(u64)) {
+                        return WasmError.UnsupportedExpression;
+                    }
+                    const val_i64: i64 = if (lit.value > std.math.maxInt(i64))
+                        @bitCast(@as(u64, @intCast(lit.value)))
+                    else
+                        @intCast(lit.value);
                     try self.code.append(self.cg.allocator, Op.i64_const);
-                    try writeSleb128(&self.code, self.cg.allocator, @truncate(lit.value));
+                    try writeSleb128(&self.code, self.cg.allocator, val_i64);
                     return .int;
                 },
                 .BooleanLiteral => |lit| {
@@ -1065,6 +1140,7 @@ pub const WasmCodegen = struct {
                 },
                 .UnaryExpr => |un| {
                     const k = try self.emitExpr(un.operand);
+                    if (k == .void_val) return WasmError.UnsupportedExpression;
                     switch (un.op) {
                         .Neg => {
                             // 0 - x: swap via temp local
@@ -1097,6 +1173,7 @@ pub const WasmCodegen = struct {
                         .Identifier => |id| {
                             const info = self.locals.get(id.name) orelse return WasmError.UndefinedVariable;
                             const vk = try self.emitExpr(asgn.value);
+                            if (vk == .void_val) return WasmError.UnsupportedExpression;
                             try self.code.append(self.cg.allocator, Op.local_tee);
                             try writeUleb128(&self.code, self.cg.allocator, info.index);
                             return vk;
@@ -1110,6 +1187,7 @@ pub const WasmCodegen = struct {
                             .Identifier => |id| {
                                 const info = self.locals.get(id.name) orelse return WasmError.UndefinedVariable;
                                 const vk = try self.emitExpr(bin.right);
+                                if (vk == .void_val) return WasmError.UnsupportedExpression;
                                 try self.code.append(self.cg.allocator, Op.local_tee);
                                 try writeUleb128(&self.code, self.cg.allocator, info.index);
                                 return vk;
@@ -1120,13 +1198,13 @@ pub const WasmCodegen = struct {
 
                     // Short-circuiting logical `&&` and `||` with boolean normalization (`1 && 2 == 1`).
                     if (bin.op == .And) {
-                        _ = try self.emitExpr(bin.left);
+                        if ((try self.emitExpr(bin.left)) == .void_val) return WasmError.UnsupportedExpression;
                         try self.code.append(self.cg.allocator, Op.i64_const);
                         try writeSleb128(&self.code, self.cg.allocator, 0);
                         try self.code.append(self.cg.allocator, Op.i64_ne);
                         try self.code.appendSlice(self.cg.allocator, &.{ Op.if_op, ValType.t_i64 });
                         self.block_depth += 1;
-                        _ = try self.emitExpr(bin.right);
+                        if ((try self.emitExpr(bin.right)) == .void_val) return WasmError.UnsupportedExpression;
                         try self.code.append(self.cg.allocator, Op.i64_const);
                         try writeSleb128(&self.code, self.cg.allocator, 0);
                         try self.code.append(self.cg.allocator, Op.i64_ne);
@@ -1139,7 +1217,7 @@ pub const WasmCodegen = struct {
                         return .bool_val;
                     }
                     if (bin.op == .Or) {
-                        _ = try self.emitExpr(bin.left);
+                        if ((try self.emitExpr(bin.left)) == .void_val) return WasmError.UnsupportedExpression;
                         try self.code.append(self.cg.allocator, Op.i64_const);
                         try writeSleb128(&self.code, self.cg.allocator, 0);
                         try self.code.append(self.cg.allocator, Op.i64_ne);
@@ -1148,7 +1226,7 @@ pub const WasmCodegen = struct {
                         try self.code.append(self.cg.allocator, Op.i64_const);
                         try writeSleb128(&self.code, self.cg.allocator, 1);
                         try self.code.append(self.cg.allocator, Op.else_op);
-                        _ = try self.emitExpr(bin.right);
+                        if ((try self.emitExpr(bin.right)) == .void_val) return WasmError.UnsupportedExpression;
                         try self.code.append(self.cg.allocator, Op.i64_const);
                         try writeSleb128(&self.code, self.cg.allocator, 0);
                         try self.code.append(self.cg.allocator, Op.i64_ne);
@@ -1158,8 +1236,8 @@ pub const WasmCodegen = struct {
                         return .bool_val;
                     }
 
-                    _ = try self.emitExpr(bin.left);
-                    _ = try self.emitExpr(bin.right);
+                    if ((try self.emitExpr(bin.left)) == .void_val) return WasmError.UnsupportedExpression;
+                    if ((try self.emitExpr(bin.right)) == .void_val) return WasmError.UnsupportedExpression;
 
                     switch (bin.op) {
                         .Add => {

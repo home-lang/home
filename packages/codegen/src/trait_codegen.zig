@@ -43,6 +43,9 @@ pub const TraitCodegen = struct {
             while (it.next()) |entry| {
                 allocator.free(entry.key_ptr.*);
                 allocator.free(entry.value_ptr.name);
+                for (entry.value_ptr.param_types) |pt| {
+                    allocator.free(pt);
+                }
                 allocator.free(entry.value_ptr.param_types);
                 if (entry.value_ptr.return_type) |rt| {
                     allocator.free(rt);
@@ -83,6 +86,10 @@ pub const TraitCodegen = struct {
         var impl_it = self.trait_impls.iterator();
         while (impl_it.next()) |entry| {
             self.allocator.free(entry.key_ptr.*);
+            for (entry.value_ptr.items) |impl_info| {
+                self.allocator.free(impl_info.type_name);
+                self.allocator.free(impl_info.trait_name);
+            }
             entry.value_ptr.deinit(self.allocator);
         }
         self.trait_impls.deinit();
@@ -462,14 +469,20 @@ pub const TraitCodegen = struct {
 
     /// Register a trait implementation
     fn registerImpl(self: *TraitCodegen, type_name: []const u8, trait_name: []const u8, impl_decl: *ImplDecl) !void {
-        const gop = try self.trait_impls.getOrPut(try self.allocator.dupe(u8, type_name));
+        const gop = try self.trait_impls.getOrPut(type_name);
         if (!gop.found_existing) {
+            errdefer _ = self.trait_impls.remove(type_name);
+            gop.key_ptr.* = try self.allocator.dupe(u8, type_name);
             gop.value_ptr.* = std.ArrayList(ImplInfo).init(self.allocator);
         }
 
+        const owned_type = try self.allocator.dupe(u8, type_name);
+        errdefer self.allocator.free(owned_type);
+        const owned_trait = try self.allocator.dupe(u8, trait_name);
+        errdefer self.allocator.free(owned_trait);
         try gop.value_ptr.append(.{
-            .type_name = try self.allocator.dupe(u8, type_name),
-            .trait_name = try self.allocator.dupe(u8, trait_name),
+            .type_name = owned_type,
+            .trait_name = owned_trait,
             .impl_decl = impl_decl,
             .vtable_ptr = null,
         });
@@ -478,19 +491,23 @@ pub const TraitCodegen = struct {
     /// Helper: Collect parameter types from trait method
     fn collectParamTypes(self: *TraitCodegen, params: []const TraitMethod.FnParam) ![]const []const u8 {
         var types = try self.allocator.alloc([]const u8, params.len);
+        var initialized: usize = 0;
+        errdefer {
+            for (types[0..initialized]) |t| self.allocator.free(t);
+            self.allocator.free(types);
+        }
 
         for (params, 0..) |param, i| {
             types[i] = try self.typeExprToString(param.type_expr);
+            initialized += 1;
         }
 
         return types;
     }
 
-    /// Helper: Convert type expression to string
+    /// Helper: Convert type expression to owned string so `VTable.deinit` never frees AST slices.
     fn typeExprToString(self: *TraitCodegen, type_expr: *ast.TypeExpr) ![]const u8 {
-        _ = self;
-        // Simplified - would need full type expression handling
-        return type_expr.name;
+        return try self.allocator.dupe(u8, type_expr.name);
     }
 
     /// Helper: Write type expression

@@ -121,6 +121,7 @@ pub const ClosureCodegen = struct {
             while (it.next()) |entry| {
                 const capture = entry.value_ptr.*;
                 const field_type = try self.getCaptureType(capture);
+                defer self.allocator.free(field_type);
                 try writer.print("    {s}: {s},\n", .{ capture.name, field_type });
             }
         } else {
@@ -222,6 +223,7 @@ pub const ClosureCodegen = struct {
             while (it.next()) |entry| {
                 const capture = entry.value_ptr.*;
                 const field_type = try self.getCaptureType(capture);
+                defer self.allocator.free(field_type);
                 try writer.print(", {s}: {s}", .{ capture.name, field_type });
             }
         }

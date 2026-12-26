@@ -711,6 +711,8 @@ pub const NativeCodegen = struct {
     /// Optional statically verified obligation facts from `types.contract_verifier`.
     /// When set, proven division-by-zero and checked-overflow guards are elided.
     verified_checks: ?*const VerifiedChecks = null,
+    /// Active function's `ensures` clauses enforced at return sites.
+    current_ensures_clauses: []const ast.ContractClause = &.{},
     /// Number of runtime division-by-zero checks elided via static proofs.
     elided_div_checks: usize = 0,
     /// Number of runtime checked-arithmetic overflow checks elided via static proofs.
@@ -1080,11 +1082,12 @@ pub const NativeCodegen = struct {
         }
         self.module_sources.deinit(self.allocator);
 
-        // Free loop context stacks
+        // Free loop context stacks and defer stack
         for (self.loop_stack.items) |*loop_ctx| {
             loop_ctx.break_fixups.deinit(self.allocator);
         }
         self.loop_stack.deinit(self.allocator);
+        self.defer_stack.deinit(self.allocator);
     }
 
     /// Run move semantics checking on the program.
@@ -1177,29 +1180,10 @@ pub const NativeCodegen = struct {
         return false;
     }
 
-    /// Helper to generate mov [reg + offset], src_reg
+    /// Helper to generate mov [reg + offset], src_reg (delegates to assembler so
+    /// RSP/R12 SIB byte emission and REX encoding are always correct).
     fn generateMovMemReg(self: *NativeCodegen, base: x64.Register, offset: i32, src: x64.Register) !void {
-        // REX.W + 89 /r ModRM + disp32
-        // This is the reverse of movRegMem
-        // REX.W is always required for 64-bit store operations.
-        {
-            var rex: u8 = 0x48; // REX.W
-            if (src.needsRexPrefix()) rex |= 0x04; // REX.R
-            if (base.needsRexPrefix()) rex |= 0x01; // REX.B
-            try self.assembler.code.append(self.allocator, rex);
-        }
-
-        // Opcode: 89 (mov r/m64, r64)
-        try self.assembler.code.append(self.allocator, 0x89);
-
-        // ModRM: mod=10 (32-bit disp), reg=src, r/m=base
-        const modrm = (0b10 << 6) | ((@intFromEnum(src) & 0x7) << 3) | (@intFromEnum(base) & 0x7);
-        try self.assembler.code.append(self.allocator, modrm);
-
-        // Write displacement
-        var bytes: [4]u8 = undefined;
-        std.mem.writeInt(i32, &bytes, offset, .little);
-        try self.assembler.code.appendSlice(self.allocator, &bytes);
+        try self.assembler.movMemReg(base, offset, src);
     }
 
     /// Register a string literal and return its offset in the data section
@@ -3678,6 +3662,55 @@ pub const NativeCodegen = struct {
                     try self.generateExpr(value);
                 } else {
                     try self.assembler.movRegImm64(.rax, 0);
+                }
+
+                // Enforce runtime `ensures` postconditions before returning.
+                if (self.current_ensures_clauses.len > 0) {
+                    try self.assembler.pushReg(.rax); // preserve return value
+                    const result_offset = self.next_local_offset;
+                    self.next_local_offset += 1;
+                    var prev_result_entry: ?@TypeOf(self.locals.get("result")) = null;
+                    if (self.locals.get("result")) |existing| {
+                        prev_result_entry = existing;
+                    }
+                    const result_key = try self.allocator.dupe(u8, "result");
+                    var owns_result_key = true;
+                    if (self.locals.fetchRemove("result")) |old| {
+                        self.allocator.free(old.key);
+                    }
+                    self.locals.put(result_key, .{
+                        .offset = result_offset,
+                        .type_name = "int",
+                        .size = 8,
+                    }) catch |err| {
+                        self.allocator.free(result_key);
+                        return err;
+                    };
+                    owns_result_key = false;
+                    // Store rax into `[rbp - result_offset*8]` so `result` identifier resolves to it.
+                    try self.assembler.movMemReg(.rbp, -@as(i32, @intCast(result_offset * 8)), .rax);
+                    for (self.current_ensures_clauses) |clause| {
+                        try self.generateExpr(clause.condition);
+                        try self.assembler.testRegReg(.rax, .rax);
+                        const jnz_ok = self.assembler.getPosition();
+                        try self.assembler.jnzRel32(0);
+                        try self.emitRuntimePanic("panic: contract postcondition (`ensures`) violated");
+                        const ok_pos = self.assembler.getPosition();
+                        try self.assembler.patchJnzRel32(
+                            jnz_ok,
+                            @as(i32, @intCast(ok_pos)) - @as(i32, @intCast(jnz_ok + 6)),
+                        );
+                    }
+                    if (self.locals.fetchRemove("result")) |removed| {
+                        self.allocator.free(removed.key);
+                    }
+                    if (prev_result_entry) |prev_opt| {
+                        if (prev_opt) |prev| {
+                            const restored_key = try self.allocator.dupe(u8, "result");
+                            try self.locals.put(restored_key, prev);
+                        }
+                    }
+                    try self.assembler.popReg(.rax);
                 }
 
                 // Save return value, drain deferred expressions in LIFO order (without clearing
@@ -7003,9 +7036,11 @@ pub const NativeCodegen = struct {
     ///   mov   rax, [rdi+24]; load result
     ///   pop   rdi
     fn emitBlockOn(self: *NativeCodegen) !void {
-        // Save future pointer on the stack so it survives the call.
+        // Save future pointer on the stack with 16-byte SysV ABI alignment
+        // preserved across `callReg(.r11)`.
         try self.assembler.movRegReg(.rdi, .rax);
-        try self.assembler.pushReg(.rdi);
+        try self.assembler.subRegImm(.rsp, 16);
+        try self.assembler.movMemReg(.rsp, 0, .rdi);
 
         const loop_start = self.assembler.getPosition();
         try self.assembler.movRegMem(.rdi, .rsp, 0);
@@ -7048,10 +7083,10 @@ pub const NativeCodegen = struct {
         const done_pos = self.assembler.getPosition();
         try self.assembler.patchJneRel32(jnz_done, @as(i32, @intCast(done_pos)) - @as(i32, @intCast(jnz_done + 6)));
 
-        // Ready: load result into rax.
+        // Ready: load result into rax and release the 16-byte frame slot.
         try self.assembler.movRegMem(.rdi, .rsp, 0);
         try self.assembler.movRegMem(.rax, .rdi, STATE_OFF_RESULT);
-        try self.assembler.popReg(.rdi);
+        try self.assembler.addRegImm(.rsp, 16);
     }
 
     fn emitFutureWrap(self: *NativeCodegen) !void {
@@ -7112,26 +7147,71 @@ pub const NativeCodegen = struct {
         }
         const idx = slot_index orelse return false;
 
-        // Push args (skip arg 0 — that's `self`, supplied by the receiver).
+        // Evaluate the receiver FIRST and spill it across argument evaluation so
+        // evaluating `receiver_expr` never clobbers `rsi..r9`.
+        const arg_regs = [_]x64.Register{ .rsi, .rdx, .rcx, .r8, .r9 };
+        const reg_arg_count = @min(args.len, arg_regs.len);
+        const stack_arg_count = if (args.len > arg_regs.len) args.len - arg_regs.len else 0;
+
+        // Maintain 16-byte stack alignment for any spilled SysV stack arguments.
+        const total_saved_slots = 1 + args.len; // receiver + all args
+        const aligned_stack_args = (stack_arg_count + 1) & ~@as(usize, 1);
+        const needs_align_pad = stack_arg_count == 0 and false;
+        _ = needs_align_pad;
+
+        try self.generateExpr(receiver_expr);
+        try self.assembler.pushReg(.rax); // receiver at [rsp + args.len * 8] after all args pushed
+
         for (args) |arg| {
             try self.generateExpr(arg);
             try self.assembler.pushReg(.rax);
         }
 
-        // Pop args into rsi/rdx/rcx/r8/r9 in reverse order.
-        const arg_regs = [_]x64.Register{ .rsi, .rdx, .rcx, .r8, .r9 };
-        const reg_arg_count = @min(args.len, arg_regs.len);
-        var j: usize = reg_arg_count;
-        while (j > 0) {
-            j -= 1;
-            try self.assembler.popReg(arg_regs[j]);
-        }
+        if (stack_arg_count == 0) {
+            // Pop args into rsi/rdx/rcx/r8/r9 in reverse order, then pop receiver into rax.
+            var j: usize = reg_arg_count;
+            while (j > 0) {
+                j -= 1;
+                try self.assembler.popReg(arg_regs[j]);
+            }
+            try self.assembler.popReg(.rax);
+            try self.emitVirtualDispatch(idx);
+        } else {
+            // Stack currently holds (from top to bottom):
+            //   [rsp + 0]                       = args[args.len - 1]
+            //   [rsp + (args.len - 1 - k) * 8]  = args[k]
+            //   [rsp + args.len * 8]            = receiver
+            // Reserve 16-byte-aligned outgoing stack argument area below current rsp.
+            const out_bytes: i32 = @intCast(aligned_stack_args * 8);
+            const pad_slots: usize = if ((total_saved_slots % 2) == 1) 1 else 0;
+            const total_sub: i32 = out_bytes + @as(i32, @intCast(pad_slots * 8));
+            try self.assembler.subRegImm(.rsp, total_sub);
 
-        // Evaluate the receiver — gives us the trait-object header pointer
-        // in rax. emitVirtualDispatch handles the rest (load vtable, load
-        // function ptr, call indirect).
-        try self.generateExpr(receiver_expr);
-        try self.emitVirtualDispatch(idx);
+            // Copy args[5..args.len] into outgoing stack slots [rsp + 0 .. (stack_arg_count-1)*8].
+            var s: usize = 0;
+            while (s < stack_arg_count) : (s += 1) {
+                const arg_idx = arg_regs.len + s;
+                const src_off: i32 = total_sub + @as(i32, @intCast((args.len - 1 - arg_idx) * 8));
+                const dst_off: i32 = @intCast(s * 8);
+                try self.assembler.movRegMem(.rax, .rsp, src_off);
+                try self.assembler.movMemReg(.rsp, dst_off, .rax);
+            }
+
+            // Load register arguments args[0..5] into rsi..r9.
+            for (arg_regs, 0..) |reg, k| {
+                const src_off: i32 = total_sub + @as(i32, @intCast((args.len - 1 - k) * 8));
+                try self.assembler.movRegMem(reg, .rsp, src_off);
+            }
+
+            // Load receiver into rax and dispatch.
+            const recv_off: i32 = total_sub + @as(i32, @intCast(args.len * 8));
+            try self.assembler.movRegMem(.rax, .rsp, recv_off);
+            try self.emitVirtualDispatch(idx);
+
+            // Clean up outgoing stack arguments and saved slots.
+            const cleanup_bytes: i32 = total_sub + @as(i32, @intCast(total_saved_slots * 8));
+            try self.assembler.addRegImm(.rsp, cleanup_bytes);
+        }
         return true;
     }
 
@@ -7510,6 +7590,26 @@ pub const NativeCodegen = struct {
                 };
             }
         }
+
+        // Enforce runtime `requires` preconditions on function entry before executing body.
+        // Without entry enforcement, eliding downstream div/overflow checks proved from
+        // `requires` clauses would permit unsound UB on unchecked call sites.
+        for (func.requires_clauses) |clause| {
+            try self.generateExpr(clause.condition);
+            try self.assembler.testRegReg(.rax, .rax);
+            const jnz_req = self.assembler.getPosition();
+            try self.assembler.jnzRel32(0);
+            try self.emitRuntimePanic("panic: contract precondition (`requires`) violated");
+            const req_ok = self.assembler.getPosition();
+            try self.assembler.patchJnzRel32(
+                jnz_req,
+                @as(i32, @intCast(req_ok)) - @as(i32, @intCast(jnz_req + 6)),
+            );
+        }
+
+        const prev_ensures = self.current_ensures_clauses;
+        self.current_ensures_clauses = func.ensures_clauses;
+        defer self.current_ensures_clauses = prev_ensures;
 
         // Generate function body with dead code elimination
         for (func.body.statements, 0..) |stmt, i| {
@@ -7929,8 +8029,8 @@ pub const NativeCodegen = struct {
                     .Add => std.math.add(i64, left, right) catch null,
                     .Sub => std.math.sub(i64, left, right) catch null,
                     .Mul => std.math.mul(i64, left, right) catch null,
-                    .Div => if (right != 0) @divTrunc(left, right) else null,
-                    .Mod => if (right != 0) @rem(left, right) else null,
+                    .Div => if (right != 0 and !(left == std.math.minInt(i64) and right == -1)) @divTrunc(left, right) else null,
+                    .Mod => if (right != 0 and !(left == std.math.minInt(i64) and right == -1)) @rem(left, right) else null,
                     .BitAnd => left & right,
                     .BitOr => left | right,
                     .BitXor => left ^ right,
@@ -7951,7 +8051,7 @@ pub const NativeCodegen = struct {
                 const operand = self.tryFoldConstant(un.operand) orelse return null;
 
                 return switch (un.op) {
-                    .Neg => -operand,
+                    .Neg => if (operand != std.math.minInt(i64)) -operand else null,
                     .Not => if (operand == 0) 1 else 0,
                     .BitNot => ~operand,
                     else => null,
@@ -8254,6 +8354,51 @@ pub const NativeCodegen = struct {
                     }
                 }
 
+                // Short-circuit logical `&&` and `||` BEFORE evaluating `binary.right`
+                // so guards like `b != 0 && (a / b) > 0` never evaluate the RHS when short-circuited.
+                if (binary.op == .And) {
+                    try self.generateExpr(binary.left);
+                    try self.assembler.testRegReg(.rax, .rax);
+                    const je_false = self.assembler.getPosition();
+                    try self.assembler.jeRel32(0);
+
+                    try self.generateExpr(binary.right);
+                    try self.assembler.testRegReg(.rax, .rax);
+                    try self.assembler.setneReg(.rax);
+                    try self.assembler.movzxReg64Reg8(.rax, .rax);
+                    const jmp_end = self.assembler.getPosition();
+                    try self.assembler.jmpRel32(0);
+
+                    const false_pos = self.assembler.getPosition();
+                    try self.assembler.patchJeRel32(je_false, @as(i32, @intCast(false_pos)) - @as(i32, @intCast(je_false + 6)));
+                    try self.assembler.xorRegReg(.rax, .rax);
+
+                    const end_pos = self.assembler.getPosition();
+                    try self.assembler.patchJmpRel32(jmp_end, @as(i32, @intCast(end_pos)) - @as(i32, @intCast(jmp_end + 5)));
+                    return;
+                }
+                if (binary.op == .Or) {
+                    try self.generateExpr(binary.left);
+                    try self.assembler.testRegReg(.rax, .rax);
+                    const jne_true = self.assembler.getPosition();
+                    try self.assembler.jneRel32(0);
+
+                    try self.generateExpr(binary.right);
+                    try self.assembler.testRegReg(.rax, .rax);
+                    try self.assembler.setneReg(.rax);
+                    try self.assembler.movzxReg64Reg8(.rax, .rax);
+                    const jmp_end = self.assembler.getPosition();
+                    try self.assembler.jmpRel32(0);
+
+                    const true_pos = self.assembler.getPosition();
+                    try self.assembler.patchJneRel32(jne_true, @as(i32, @intCast(true_pos)) - @as(i32, @intCast(jne_true + 6)));
+                    try self.assembler.movRegImm64(.rax, 1);
+
+                    const end_pos = self.assembler.getPosition();
+                    try self.assembler.patchJmpRel32(jmp_end, @as(i32, @intCast(end_pos)) - @as(i32, @intCast(jmp_end + 5)));
+                    return;
+                }
+
                 // Evaluate left operand first, then right operand (strict left-to-right order).
                 try self.generateExpr(binary.left);
                 try self.assembler.pushReg(.rax);
@@ -8470,11 +8615,9 @@ pub const NativeCodegen = struct {
                         }
                     },
                     .CheckedDiv => {
-                        if (if (self.verified_checks) |vc| vc.isDivNonZeroProved(binary) else false) {
+                        const div_nz_proved = if (self.verified_checks) |vc| vc.isDivNonZeroProved(binary) else false;
+                        if (div_nz_proved) {
                             self.elided_div_checks += 1;
-                            // Sign-extend rax into rdx, then divide directly.
-                            try self.assembler.cqo();
-                            try self.assembler.idivReg(.rcx);
                         } else {
                             // Check for division by zero before dividing. We
                             // also capture the dividend so the panic path can
@@ -8495,22 +8638,23 @@ pub const NativeCodegen = struct {
                             );
                             // Drop the two pushed operands from the happy path.
                             try self.assembler.addRegImm(.rsp, 16);
-                            // Also guard `INT64_MIN / -1` overflow in checked div!
-                            try self.assembler.cmpRegImm(.rcx, -1);
-                            const jne_chk_ok1 = self.assembler.getPosition();
-                            try self.assembler.jneRel32(0);
-                            try self.assembler.movRegImm64(.r11, std.math.minInt(i64));
-                            try self.assembler.cmpRegReg(.rax, .r11);
-                            const jne_chk_ok2 = self.assembler.getPosition();
-                            try self.assembler.jneRel32(0);
-                            try self.emitRuntimePanic("panic: signed integer overflow in checked div (i64::MIN / -1)");
-                            const chk_div_ok = self.assembler.getPosition();
-                            try self.assembler.patchJneRel32(jne_chk_ok1, @as(i32, @intCast(chk_div_ok)) - @as(i32, @intCast(jne_chk_ok1 + 6)));
-                            try self.assembler.patchJneRel32(jne_chk_ok2, @as(i32, @intCast(chk_div_ok)) - @as(i32, @intCast(jne_chk_ok2 + 6)));
-                            // Perform division (rax already holds dividend; cqo sign-extends).
-                            try self.assembler.cqo();
-                            try self.assembler.idivReg(.rcx);
                         }
+                        // Always guard `INT64_MIN / -1` overflow in checked div even when
+                        // `rhs != 0` was statically proved (div-nonzero does not discharge MIN/-1).
+                        try self.assembler.cmpRegImm(.rcx, -1);
+                        const jne_chk_ok1 = self.assembler.getPosition();
+                        try self.assembler.jneRel32(0);
+                        try self.assembler.movRegImm64(.r11, std.math.minInt(i64));
+                        try self.assembler.cmpRegReg(.rax, .r11);
+                        const jne_chk_ok2 = self.assembler.getPosition();
+                        try self.assembler.jneRel32(0);
+                        try self.emitRuntimePanic("panic: signed integer overflow in checked div (i64::MIN / -1)");
+                        const chk_div_ok = self.assembler.getPosition();
+                        try self.assembler.patchJneRel32(jne_chk_ok1, @as(i32, @intCast(chk_div_ok)) - @as(i32, @intCast(jne_chk_ok1 + 6)));
+                        try self.assembler.patchJneRel32(jne_chk_ok2, @as(i32, @intCast(chk_div_ok)) - @as(i32, @intCast(jne_chk_ok2 + 6)));
+                        // Perform division (rax already holds dividend; cqo sign-extends).
+                        try self.assembler.cqo();
+                        try self.assembler.idivReg(.rcx);
                     },
                     // Saturating arithmetic — on overflow, clamp at i64::MAX
                     // or i64::MIN based on the sign of the mathematically
@@ -9047,9 +9191,8 @@ pub const NativeCodegen = struct {
 
                     // string.substring(start, end) or array.slice(start, end)
                     if (std.mem.eql(u8, method_name, "substring") or std.mem.eql(u8, method_name, "slice")) {
-                        // Real implementation: copy bytes [start, end) into a fresh
-                        // heap buffer and NUL-terminate. start/end clamped at >= 0
-                        // by caller; we don't bounds-check yet.
+                        // Bounds-checked substring/slice: clamp 0 <= start <= end <= strlen(src)
+                        // so `end < start` cannot underflow into an OOB heapAlloc/memcpy.
                         if (call.args.len < 2) {
                             try self.generateExpr(member.object);
                             return;
@@ -9063,7 +9206,48 @@ pub const NativeCodegen = struct {
                         try self.assembler.popReg(.rcx); // rcx = start
                         try self.assembler.popReg(.rdx); // rdx = end
 
-                        // length = end - start
+                        // Compute src_len = strlen(src) in r9 without clobbering rax/rcx/rdx.
+                        try self.assembler.movRegImm64(.r9, 0);
+                        const slen_loop = self.assembler.getPosition();
+                        try self.assembler.movRegReg(.r11, .rax);
+                        try self.assembler.addRegReg(.r11, .r9);
+                        try self.assembler.movzxReg64Mem8(.r8, .r11, 0);
+                        try self.assembler.testRegReg(.r8, .r8);
+                        const slen_done_jz = self.assembler.getPosition();
+                        try self.assembler.jzRel32(0);
+                        try self.assembler.addRegImm(.r9, 1);
+                        const back_off = @as(i32, @intCast(slen_loop)) - @as(i32, @intCast(self.assembler.getPosition() + 5));
+                        try self.assembler.jmpRel32(back_off);
+                        const slen_done = self.assembler.getPosition();
+                        try self.assembler.patchJzRel32(slen_done_jz, @as(i32, @intCast(slen_done)) - @as(i32, @intCast(slen_done_jz + 6)));
+
+                        // Clamp start: if start < 0 -> 0; if start > src_len -> src_len
+                        try self.assembler.movRegImm64(.r11, 0);
+                        try self.assembler.testRegReg(.rcx, .rcx);
+                        try self.assembler.cmovsRegReg(.rcx, .r11);
+                        try self.assembler.cmpRegReg(.rcx, .r9);
+                        const start_ok = self.assembler.getPosition();
+                        try self.assembler.jleRel32(0);
+                        try self.assembler.movRegReg(.rcx, .r9);
+                        const start_done = self.assembler.getPosition();
+                        try self.assembler.patchJleRel32(start_ok, @as(i32, @intCast(start_done)) - @as(i32, @intCast(start_ok + 6)));
+
+                        // Clamp end: if end < start -> start; if end > src_len -> src_len
+                        try self.assembler.cmpRegReg(.rdx, .rcx);
+                        const end_ge_start = self.assembler.getPosition();
+                        try self.assembler.jgeRel32(0);
+                        try self.assembler.movRegReg(.rdx, .rcx);
+                        const end_lo_done = self.assembler.getPosition();
+                        try self.assembler.patchJgeRel32(end_ge_start, @as(i32, @intCast(end_lo_done)) - @as(i32, @intCast(end_ge_start + 6)));
+
+                        try self.assembler.cmpRegReg(.rdx, .r9);
+                        const end_le_len = self.assembler.getPosition();
+                        try self.assembler.jleRel32(0);
+                        try self.assembler.movRegReg(.rdx, .r9);
+                        const end_hi_done = self.assembler.getPosition();
+                        try self.assembler.patchJleRel32(end_le_len, @as(i32, @intCast(end_hi_done)) - @as(i32, @intCast(end_le_len + 6)));
+
+                        // Safe length = end - start (>= 0, <= src_len)
                         try self.assembler.subRegReg(.rdx, .rcx);
                         try self.assembler.movRegReg(.r8, .rdx); // r8 = len
 

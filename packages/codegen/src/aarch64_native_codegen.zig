@@ -791,16 +791,46 @@ pub const Aarch64NativeCodegen = struct {
 
     fn exprMayAssign(expr: *const ast.Expr) bool {
         return switch (expr.*) {
-            .AssignmentExpr => true,
+            .IntegerLiteral, .FloatLiteral, .StringLiteral, .CharLiteral, .BooleanLiteral, .NullLiteral, .Identifier => false,
             .BinaryExpr => |b| exprMayAssign(b.left) or exprMayAssign(b.right),
             .UnaryExpr => |u| exprMayAssign(u.operand),
             .CallExpr => |c| blk: {
+                if (exprMayAssign(c.callee)) break :blk true;
                 for (c.args) |a| if (exprMayAssign(a)) break :blk true;
                 break :blk false;
             },
+            .StaticCallExpr => |sc| blk: {
+                for (sc.args) |a| if (exprMayAssign(a)) break :blk true;
+                break :blk false;
+            },
             .IndexExpr => |ix| exprMayAssign(ix.array) or exprMayAssign(ix.index),
-            .MatchExpr => true,
-            else => false,
+            .MemberExpr => |m| exprMayAssign(m.object),
+            .IfExpr => |ie| exprMayAssign(ie.condition) or exprMayAssign(ie.then_branch) or exprMayAssign(ie.else_branch),
+            .TernaryExpr => |te| exprMayAssign(te.condition) or exprMayAssign(te.true_val) or exprMayAssign(te.false_val),
+            .NullCoalesceExpr => |nc| exprMayAssign(nc.left) or exprMayAssign(nc.right),
+            .ElvisExpr => |ee| exprMayAssign(ee.left) or exprMayAssign(ee.right),
+            .PipeExpr => |pe| exprMayAssign(pe.left) or exprMayAssign(pe.right),
+            .SafeNavExpr => |sn| exprMayAssign(sn.object),
+            .SafeIndexExpr => |si| exprMayAssign(si.object) or exprMayAssign(si.index),
+            .RangeExpr => |re| exprMayAssign(re.start) or exprMayAssign(re.end) or (if (re.step) |s| exprMayAssign(s) else false),
+            .SliceExpr => |se| exprMayAssign(se.array) or (if (se.start) |s| exprMayAssign(s) else false) or (if (se.end) |e| exprMayAssign(e) else false),
+            .TypeCastExpr => |tc| exprMayAssign(tc.value),
+            .IsExpr => |ie| exprMayAssign(ie.value),
+            .TryExpr => |te| exprMayAssign(te.operand) or (if (te.else_branch) |eb| exprMayAssign(eb) else false),
+            .ArrayLiteral => |arr| blk: {
+                for (arr.elements) |el| if (exprMayAssign(el)) break :blk true;
+                break :blk false;
+            },
+            .TupleExpr => |tup| blk: {
+                for (tup.elements) |el| if (exprMayAssign(el)) break :blk true;
+                break :blk false;
+            },
+            .StructLiteral => |sl| blk: {
+                for (sl.fields) |f| if (exprMayAssign(f.value)) break :blk true;
+                break :blk false;
+            },
+            // Fail closed for BlockExpr, MatchExpr, AssignmentExpr, ClosureExpr, and any unhandled variants.
+            else => true,
         };
     }
 
@@ -1186,6 +1216,10 @@ pub const Aarch64NativeCodegen = struct {
         }
 
         self.owned_heap_locals.clearRetainingCapacity();
+        // Enforce runtime `requires` preconditions on function entry before running body.
+        for (func.requires_clauses) |clause| {
+            try self.emitAssertCond(clause.condition);
+        }
         for (func.body.statements) |stmt| {
             try self.generateStmt(stmt);
         }
@@ -1228,8 +1262,11 @@ pub const Aarch64NativeCodegen = struct {
         if (uninitialized) {
             const type_name = decl.type_name orelse return error.NotImplemented;
             const slot_count = declaredTypeSlotCount(type_name, &self.struct_layouts, &self.enum_layouts);
+            const bytes = std.math.mul(i32, @intCast(slot_count), 8) catch return error.FrameTooLarge;
+            const new_next = std.math.add(i32, self.next_slot, bytes) catch return error.FrameTooLarge;
+            if (new_next > self.frame_size) return error.FrameTooLarge;
             const base_slot = self.next_slot;
-            self.next_slot += slot_count * 8;
+            self.next_slot = new_next;
             try self.locals.put(decl.name, base_slot);
             if (fixedArrayLength(type_name)) |len| {
                 try self.local_array_lens.put(decl.name, len);
@@ -2198,7 +2235,7 @@ pub const Aarch64NativeCodegen = struct {
                                         emitted_direct = true;
                                     },
                                     .Div, .IntDiv => {
-                                        try self.assembler.divRegReg(dest_reg, lr, rr);
+                                        try self.emitGuardedDiv(dest_reg, lr, rr);
                                         emitted_direct = true;
                                     },
                                     else => {},
@@ -2341,12 +2378,53 @@ pub const Aarch64NativeCodegen = struct {
         }
     }
 
+    /// Guarded signed 64-bit division: exits with code 1 on `rhs == 0` (AArch64 SDIV
+    /// otherwise silently returns 0) and on `INT64_MIN / -1` overflow.
+    fn emitGuardedDiv(
+        self: *Aarch64NativeCodegen,
+        dest: arm64.Assembler.Register,
+        lhs: arm64.Assembler.Register,
+        rhs: arm64.Assembler.Register,
+    ) CodegenError!void {
+        // Check rhs != 0
+        try self.assembler.cmpRegImm(rhs, 0);
+        const b_nz = self.assembler.getPosition();
+        try self.assembler.bcond(.ne, 0);
+        try self.assembler.movRegImm64(.x0, 1);
+        try self.emitOsExit();
+        const nz_pos = self.assembler.getPosition();
+        try self.assembler.patchBcond(b_nz, .ne, nz_pos);
+
+        // Check !(rhs == -1 && lhs == INT64_MIN)
+        try self.assembler.movRegImm64(.x15, -1);
+        try self.assembler.cmpRegReg(rhs, .x15);
+        const b_not_neg1 = self.assembler.getPosition();
+        try self.assembler.bcond(.ne, 0);
+        try self.assembler.movRegImm64(.x15, std.math.minInt(i64));
+        try self.assembler.cmpRegReg(lhs, .x15);
+        const b_not_min = self.assembler.getPosition();
+        try self.assembler.bcond(.ne, 0);
+        try self.assembler.movRegImm64(.x0, 1);
+        try self.emitOsExit();
+        const ok_pos = self.assembler.getPosition();
+        try self.assembler.patchBcond(b_not_neg1, .ne, ok_pos);
+        try self.assembler.patchBcond(b_not_min, .ne, ok_pos);
+
+        try self.assembler.divRegReg(dest, lhs, rhs);
+    }
+
     fn emitBinaryRegs(self: *Aarch64NativeCodegen, op: ast.BinaryOp, lhs: arm64.Assembler.Register, rhs: arm64.Assembler.Register) CodegenError!void {
         switch (op) {
             .Add => try self.assembler.addRegReg(.x0, lhs, rhs),
             .Sub => try self.assembler.subRegReg(.x0, lhs, rhs),
             .Mul => try self.assembler.mulRegReg(.x0, lhs, rhs),
-            .Div, .IntDiv => try self.assembler.divRegReg(.x0, lhs, rhs),
+            .Div, .IntDiv => try self.emitGuardedDiv(.x0, lhs, rhs),
+            .Mod => {
+                // a % b = a - (a / b) * b using guarded division.
+                try self.emitGuardedDiv(.x14, lhs, rhs);
+                try self.assembler.mulRegReg(.x14, .x14, rhs);
+                try self.assembler.subRegReg(.x0, lhs, .x14);
+            },
             .Equal => {
                 try self.assembler.cmpRegReg(lhs, rhs);
                 try self.assembler.cset(.x0, .eq);

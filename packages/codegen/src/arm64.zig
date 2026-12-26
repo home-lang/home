@@ -729,6 +729,8 @@ pub const Assembler = struct {
 
     /// CBNZ Wt, #offset — branch if 32-bit register is non-zero (used for STXR/STLXR status).
     pub fn cbnzW(self: *Assembler, reg: Register, offset: i32) !void {
+        if ((offset & 3) != 0) return error.InvalidOffset;
+        if (offset < -(1 << 20) or offset >= (1 << 20)) return error.OffsetOutOfRange;
         const imm19 = @as(u32, @bitCast(offset >> 2)) & 0x7FFFF;
         const instr: u32 = 0x35000000 | (imm19 << 5) | @intFromEnum(reg);
         try self.emitU32(instr);
@@ -853,10 +855,16 @@ pub const Assembler = struct {
         try self.ldxr(old_dst, addr, width, acq);
         switch (width) {
             .w64 => try self.cmpRegReg(old_dst, expected),
-            .w32, .w8 => {
+            .w32 => {
                 // CMP W(old_dst), W(expected)
                 const cmp_w: u32 = 0x6B00001F | (@as(u32, @intFromEnum(expected)) << 16) | (@as(u32, @intFromEnum(old_dst)) << 5);
                 try self.emitU32(cmp_w);
+            },
+            .w8 => {
+                // CMP W(old_dst), W(expected), UXTB (SUBS WZR, Wn, Wm, UXTB)
+                // Masks `expected` to its low 8 bits so sign-extended i8 values match `ldxrb`.
+                const cmp_uxtb: u32 = 0x6B20001F | (@as(u32, @intFromEnum(expected)) << 16) | (@as(u32, @intFromEnum(old_dst)) << 5);
+                try self.emitU32(cmp_uxtb);
             },
         }
         const bne_pos = self.getPosition();

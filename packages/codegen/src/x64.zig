@@ -2691,11 +2691,14 @@ pub const Assembler = struct {
     }
 
     /// XCHG [addr], reg — atomic swap (implicit LOCK prefix on memory operand).
-    /// Writes `reg` to `[addr]` and returns the previous value in `reg`.
+    /// Writes `reg` to `[addr]` and returns the previous value in `reg` (zero-extended for 8-bit).
     pub fn xchgMemReg(self: *Assembler, addr: Register, reg: Register, width: AtomicWidth) !void {
         try self.emitAtomicRex(width, reg, addr);
         try self.code.append(self.allocator, if (width == .w8) 0x86 else 0x87);
         try self.emitZeroDispMem(reg.encodeModRM(), addr);
+        if (width == .w8) {
+            try self.movzxReg64Reg8(reg, reg);
+        }
     }
 
     /// Atomic swap: swaps `[addr]` with `reg`, leaving previous value in `reg`.
@@ -2704,23 +2707,31 @@ pub const Assembler = struct {
         try self.xchgMemReg(addr, reg, width);
     }
 
-    /// LOCK XADD [addr], reg — atomically adds `reg` to `[addr]`, returning old value in `reg`.
+    /// LOCK XADD [addr], reg — atomically adds `reg` to `[addr]`, returning old value in `reg`
+    /// (zero-extended to 64 bits for 8-bit ops so upper 56 bits never hold stale garbage).
     pub fn lockXaddMemReg(self: *Assembler, addr: Register, reg: Register, width: AtomicWidth) !void {
         try self.code.append(self.allocator, 0xF0); // LOCK prefix
         try self.emitAtomicRex(width, reg, addr);
         try self.code.append(self.allocator, 0x0F);
         try self.code.append(self.allocator, if (width == .w8) 0xC0 else 0xC1);
         try self.emitZeroDispMem(reg.encodeModRM(), addr);
+        if (width == .w8) {
+            try self.movzxReg64Reg8(reg, reg);
+        }
     }
 
     /// LOCK CMPXCHG [addr], desired — compares `[addr]` against RAX/EAX/AL;
     /// if equal writes `desired` to `[addr]` (ZF=1), else loads `[addr]` into RAX (ZF=0).
+    /// Zero-extends RAX for 8-bit ops so upper 56 bits are clean.
     pub fn lockCmpxchgMemReg(self: *Assembler, addr: Register, desired: Register, width: AtomicWidth) !void {
         try self.code.append(self.allocator, 0xF0); // LOCK prefix
         try self.emitAtomicRex(width, desired, addr);
         try self.code.append(self.allocator, 0x0F);
         try self.code.append(self.allocator, if (width == .w8) 0xB0 else 0xB1);
         try self.emitZeroDispMem(desired.encodeModRM(), addr);
+        if (width == .w8) {
+            try self.movzxReg64Reg8(.rax, .rax);
+        }
     }
 
     /// Atomic fetch_add: atomically adds `delta` to `[addr]` and returns old value in `delta`.
