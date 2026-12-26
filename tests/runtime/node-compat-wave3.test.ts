@@ -467,6 +467,10 @@ describe('Node.js compatibility wave 3', () => {
     expect(workerThreads.isInternalThread).toBe(false);
     const obj = { secret: 1 };
     expect(() => workerThreads.markAsUncloneable(obj)).not.toThrow();
+    expect(typeof (workerThreads as any).locks?.request).toBe('function');
+    expect(typeof (sqlite as any).backup).toBe('function');
+    expect(typeof (constants as any).OPENSSL_VERSION_NUMBER).toBe('number');
+    expect(typeof (constants as any).DH_CHECK_P_NOT_SAFE_PRIME).toBe('number');
   });
 
   test('fs.cpSync and fs.promises.cp support symlinks, dereference, verbatimSymlinks, and preserveTimestamps', async () => {

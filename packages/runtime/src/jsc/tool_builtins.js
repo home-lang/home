@@ -2981,7 +2981,19 @@
         SQLITE_COPY: 0,
         SQLITE_RECURSIVE: 33,
       });
-      builtins['node:sqlite'] = { DatabaseSync, StatementSync, constants: sqliteConstants };
+      async function backup(sourceDb, pathArg, options) {
+        if (!(sourceDb instanceof DatabaseSync)) {
+          throw sqliteTypeErr('ERR_INVALID_ARG_TYPE', 'The "sourceDb" argument must be an instance of DatabaseSync.');
+        }
+        const dest = normalizeSqliteLocation(pathArg);
+        const escaped = dest.replace(/'/g, "''");
+        sourceDb.exec(`VACUUM INTO '${escaped}'`);
+        if (options && typeof options.progress === 'function') {
+          options.progress({ totalPages: 1, remainingPages: 0 });
+        }
+        return 1;
+      }
+      builtins['node:sqlite'] = { DatabaseSync, StatementSync, constants: sqliteConstants, backup };
     }
     if (!builtins.dns && builtins['node:dns/promises']) {
       const dnsP = builtins['node:dns/promises'];

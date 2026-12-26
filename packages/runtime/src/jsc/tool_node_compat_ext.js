@@ -13410,17 +13410,35 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       UV_FS_SYMLINK_DIR: 1, UV_FS_SYMLINK_JUNCTION: 2,
       UV_DIRENT_UNKNOWN: 0, UV_DIRENT_FILE: 1, UV_DIRENT_DIR: 2, UV_DIRENT_LINK: 3,
       UV_DIRENT_FIFO: 4, UV_DIRENT_SOCKET: 5, UV_DIRENT_CHAR: 6, UV_DIRENT_BLOCK: 7,
-      UV_FS_O_FILEMAP: 0,
+      UV_FS_O_FILEMAP: 0, UV_FS_O_TEMPORARY: 0, UV_FS_O_SHORT_LIVED: 0,
+      UV_FS_O_SEQUENTIAL: 0, UV_FS_O_RANDOM: 0,
     };
     const tlsCryptoConsts = {
+      OPENSSL_VERSION_NUMBER: 0x30500000,
       TLS1_VERSION: 0x0301, TLS1_1_VERSION: 0x0302, TLS1_2_VERSION: 0x0303, TLS1_3_VERSION: 0x0304,
       POINT_CONVERSION_COMPRESSED: 2, POINT_CONVERSION_UNCOMPRESSED: 4, POINT_CONVERSION_HYBRID: 6,
       RSA_PKCS1_PADDING: 1, RSA_SSLV23_PADDING: 2, RSA_NO_PADDING: 3, RSA_PKCS1_OAEP_PADDING: 4,
       RSA_X931_PADDING: 5, RSA_PKCS1_PSS_PADDING: 6,
-      SSL_OP_ALL: 0x80000050, SSL_OP_NO_SSLv2: 0, SSL_OP_NO_SSLv3: 0x02000000,
-      SSL_OP_NO_TLSv1: 0x04000000, SSL_OP_NO_TLSv1_1: 0x10000000, SSL_OP_NO_TLSv1_2: 0x08000000,
-      SSL_OP_NO_TLSv1_3: 0x20000000, SSL_OP_NO_COMPRESSION: 0x00020000, SSL_OP_NO_TICKET: 0x00004000,
-      SSL_OP_CIPHER_SERVER_PREFERENCE: 0x00400000,
+      SSL_OP_ALL: 0x80000050, SSL_OP_ALLOW_NO_DHE_KEX: 0x00000400,
+      SSL_OP_ALLOW_UNSAFE_LEGACY_RENEGOTIATION: 0x00040000,
+      SSL_OP_CIPHER_SERVER_PREFERENCE: 0x00400000, SSL_OP_CISCO_ANYCONNECT: 0x00008000,
+      SSL_OP_COOKIE_EXCHANGE: 0x00002000, SSL_OP_CRYPTOPRO_TLSEXT_BUG: 0x80000000,
+      SSL_OP_DONT_INSERT_EMPTY_FRAGMENTS: 0x00000800, SSL_OP_LEGACY_SERVER_CONNECT: 0x00000004,
+      SSL_OP_NO_COMPRESSION: 0x00020000, SSL_OP_NO_ENCRYPT_THEN_MAC: 0x00080000,
+      SSL_OP_NO_QUERY_MTU: 0x00001000, SSL_OP_NO_RENEGOTIATION: 0x40000000,
+      SSL_OP_NO_SESSION_RESUMPTION_ON_RENEGOTIATION: 0x00010000,
+      SSL_OP_NO_SSLv2: 0, SSL_OP_NO_SSLv3: 0x02000000, SSL_OP_NO_TICKET: 0x00004000,
+      SSL_OP_NO_TLSv1: 0x04000000, SSL_OP_NO_TLSv1_1: 0x10000000,
+      SSL_OP_NO_TLSv1_2: 0x08000000, SSL_OP_NO_TLSv1_3: 0x20000000,
+      SSL_OP_PRIORITIZE_CHACHA: 0x00200000, SSL_OP_TLS_ROLLBACK_BUG: 0x00800000,
+      ENGINE_METHOD_RSA: 1, ENGINE_METHOD_DSA: 2, ENGINE_METHOD_DH: 4, ENGINE_METHOD_RAND: 8,
+      ENGINE_METHOD_EC: 2048, ENGINE_METHOD_CIPHERS: 64, ENGINE_METHOD_DIGESTS: 128,
+      ENGINE_METHOD_PKEY_METHS: 512, ENGINE_METHOD_PKEY_ASN1_METHS: 1024,
+      ENGINE_METHOD_ALL: 65535, ENGINE_METHOD_NONE: 0,
+      DH_CHECK_P_NOT_SAFE_PRIME: 2, DH_CHECK_P_NOT_PRIME: 1,
+      DH_UNABLE_TO_CHECK_GENERATOR: 4, DH_NOT_SUITABLE_GENERATOR: 8,
+      defaultCoreCipherList: 'TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-GCM-SHA384',
+      defaultCipherList: 'TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-GCM-SHA384',
     };
     if (builtins.os && builtins.os.constants) {
       const osC = builtins.os.constants;
@@ -13490,6 +13508,29 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         '--trace-deprecation', '--trace-uncaught', '--trace-warnings',
         '--unhandled-rejections', '--use-openssl-ca', '--use-system-ca',
       ]);
+    }
+    if (!Array.isArray(proc.moduleLoadList)) proc.moduleLoadList = [];
+    if (typeof proc.threadCpuUsage !== 'function') {
+      proc.threadCpuUsage = function threadCpuUsage(prev) {
+        return typeof proc.cpuUsage === 'function' ? proc.cpuUsage(prev) : { user: 0, system: 0 };
+      };
+    }
+    if (typeof proc.addUncaughtExceptionCaptureCallback !== 'function' && typeof proc.setUncaughtExceptionCaptureCallback === 'function') {
+      proc.addUncaughtExceptionCaptureCallback = proc.setUncaughtExceptionCaptureCallback;
+    }
+    if (!proc.finalization) {
+      const finMap = new Map();
+      proc.finalization = {
+        register(ref, callback) {
+          if (typeof callback !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+          finMap.set(ref, callback);
+        },
+        registerBeforeExit(ref, callback) {
+          if (typeof callback !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+          finMap.set(ref, callback);
+        },
+        unregister(ref) { finMap.delete(ref); },
+      };
     }
   }
 
@@ -15973,9 +16014,120 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       };
       wt._isMarkedUncloneable = (obj) => Boolean(obj && uncloneableSet.has(obj));
     }
+    if (typeof wt.postMessageToThread !== 'function') {
+      wt.postMessageToThread = async function postMessageToThread(threadId, value) {
+        if (typeof threadId !== 'number' || !Number.isInteger(threadId) || threadId < 0) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "threadId" argument must be a non-negative integer.', TypeError);
+        }
+        if (threadId === (wt.threadId || 0) && globalThis.process && typeof globalThis.process.emit === 'function') {
+          queueMicrotask(() => globalThis.process.emit('workerMessage', value, threadId));
+          return;
+        }
+        throw nodeErr('ERR_WORKER_MESSAGING_FAILED', `Target thread ${threadId} is not available.`);
+      };
+    }
+    if (!wt.locks) {
+      const heldLocks = new Map();
+      const pendingLocks = [];
+      const canGrant = (name, mode) => {
+        const list = heldLocks.get(name);
+        if (!list || list.length === 0) return true;
+        return mode === 'shared' && list.every((l) => l.mode === 'shared');
+      };
+      const drainLocks = () => {
+        for (let i = 0; i < pendingLocks.length; ) {
+          const req = pendingLocks[i];
+          if (canGrant(req.name, req.mode)) {
+            pendingLocks.splice(i, 1);
+            req.grant();
+          } else {
+            i++;
+          }
+        }
+      };
+      wt.locks = {
+        request(name, optionsOrCb, maybeCb) {
+          const cb = typeof optionsOrCb === 'function' ? optionsOrCb : maybeCb;
+          const opts = typeof optionsOrCb === 'function' ? {} : (optionsOrCb || {});
+          if (typeof name !== 'string') return Promise.reject(nodeErr('ERR_INVALID_ARG_TYPE', 'The "name" argument must be of type string.', TypeError));
+          if (typeof cb !== 'function') return Promise.reject(nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError));
+          const mode = opts.mode || 'exclusive';
+          if (mode !== 'exclusive' && mode !== 'shared') {
+            return Promise.reject(nodeErr('ERR_INVALID_ARG_VALUE', `Invalid lock mode: ${mode}`, TypeError));
+          }
+          if (opts.ifAvailable && !canGrant(name, mode)) {
+            return Promise.resolve().then(() => cb(null));
+          }
+          return new Promise((resolve, reject) => {
+            const grant = () => {
+              const lockObj = { name, mode };
+              let list = heldLocks.get(name);
+              if (!list) { list = []; heldLocks.set(name, list); }
+              list.push(lockObj);
+              Promise.resolve().then(() => cb(lockObj)).then(
+                (res) => {
+                  const arr = heldLocks.get(name);
+                  if (arr) {
+                    const idx = arr.indexOf(lockObj);
+                    if (idx !== -1) arr.splice(idx, 1);
+                    if (arr.length === 0) heldLocks.delete(name);
+                  }
+                  drainLocks();
+                  resolve(res);
+                },
+                (err) => {
+                  const arr = heldLocks.get(name);
+                  if (arr) {
+                    const idx = arr.indexOf(lockObj);
+                    if (idx !== -1) arr.splice(idx, 1);
+                    if (arr.length === 0) heldLocks.delete(name);
+                  }
+                  drainLocks();
+                  reject(err);
+                },
+              );
+            };
+            if (canGrant(name, mode)) grant();
+            else pendingLocks.push({ name, mode, grant });
+          });
+        },
+        async query() {
+          const held = [];
+          for (const list of heldLocks.values()) {
+            for (const l of list) held.push({ name: l.name, mode: l.mode });
+          }
+          return { held, pending: pendingLocks.map((p) => ({ name: p.name, mode: p.mode })) };
+        },
+      };
+    }
     if (builtins['node:worker_threads'] && builtins['node:worker_threads'] !== wt) {
       builtins['node:worker_threads'].isInternalThread = wt.isInternalThread;
       builtins['node:worker_threads'].markAsUncloneable = wt.markAsUncloneable;
+      builtins['node:worker_threads'].postMessageToThread = wt.postMessageToThread;
+      builtins['node:worker_threads'].locks = wt.locks;
+    }
+  }
+
+  // Ensure stream/web exposes all standard WHATWG controller/writer/tee exports
+  if (builtins['stream/web']) {
+    const sw = builtins['stream/web'];
+    if (!sw.ReadableStreamTee && typeof globalThis.ReadableStream === 'function') {
+      sw.ReadableStreamTee = (stream) => stream.tee();
+    }
+    for (const [k, fallbackName] of [
+      ['ReadableStreamDefaultController', 'ReadableStreamDefaultController'],
+      ['WritableStreamDefaultController', 'WritableStreamDefaultController'],
+      ['WritableStreamDefaultWriter', 'WritableStreamDefaultWriter'],
+      ['TransformStreamDefaultController', 'TransformStreamDefaultController'],
+    ]) {
+      if (!sw[k]) {
+        sw[k] = typeof globalThis[fallbackName] === 'function'
+          ? globalThis[fallbackName]
+          : class { constructor() { throw new TypeError('Illegal constructor'); } };
+      }
+    }
+    if (builtins['node:stream/web'] && builtins['node:stream/web'] !== sw) {
+      Object.assign(builtins['node:stream/web'], sw);
     }
   }
 
