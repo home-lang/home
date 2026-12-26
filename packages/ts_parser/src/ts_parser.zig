@@ -14389,6 +14389,11 @@ pub const Parser = struct {
                     false,
                 );
                 if (key_expr != hir_mod.none_node_id) try self.builder.setInterfaceMemberKeyExpr(member, key_expr);
+                try self.builder.setInterfaceMemberAccessor(member, .{
+                    .is_getter = is_getter,
+                    .name_span = name_span,
+                    .param = if (!is_getter and params.len > 0) params[0] else hir_mod.none_node_id,
+                });
                 try duplicate_members.append(self.gpa, .{
                     .name = name_id,
                     .display_name = display_name,
