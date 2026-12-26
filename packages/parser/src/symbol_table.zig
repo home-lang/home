@@ -66,6 +66,8 @@ pub const SymbolTable = struct {
     global_symbols: std.StringHashMap(Symbol),
     /// Selective imports: maps symbol name to (module_path, original_name)
     selective_imports: std.StringHashMap(SelectiveImportInfo),
+    /// Owned copies of scanned symbol names so temporary source buffers can be freed safely.
+    owned_names: std.ArrayList([]u8),
     /// Optional I/O handle for filesystem operations
     io: ?Io = null,
 
@@ -75,10 +77,13 @@ pub const SymbolTable = struct {
             .modules = std.StringHashMap(Module).init(allocator),
             .global_symbols = std.StringHashMap(Symbol).init(allocator),
             .selective_imports = std.StringHashMap(SelectiveImportInfo).init(allocator),
+            .owned_names = std.ArrayList([]u8).empty,
         };
     }
 
     pub fn deinit(self: *SymbolTable) void {
+        for (self.owned_names.items) |n| self.allocator.free(n);
+        self.owned_names.deinit(self.allocator);
         var it = self.modules.valueIterator();
         while (it.next()) |module| {
             module.deinit(self.allocator);
@@ -293,8 +298,12 @@ pub const SymbolTable = struct {
                     i += 1;
                 }
                 if (i > name_start) {
-                    const name = source[name_start..i];
-                    self.addSymbol(module_path, name, .Type, null, true) catch {};
+                    const owned = self.allocator.dupe(u8, source[name_start..i]) catch continue;
+                    self.owned_names.append(self.allocator, owned) catch {
+                        self.allocator.free(owned);
+                        continue;
+                    };
+                    self.addSymbol(module_path, owned, .Type, null, true) catch {};
                 }
             } else if (i + 4 < source.len and std.mem.eql(u8, source[i .. i + 4], "enum")) {
                 i += 4;
@@ -306,8 +315,12 @@ pub const SymbolTable = struct {
                     i += 1;
                 }
                 if (i > name_start) {
-                    const name = source[name_start..i];
-                    self.addSymbol(module_path, name, .Type, null, true) catch {};
+                    const owned = self.allocator.dupe(u8, source[name_start..i]) catch continue;
+                    self.owned_names.append(self.allocator, owned) catch {
+                        self.allocator.free(owned);
+                        continue;
+                    };
+                    self.addSymbol(module_path, owned, .Type, null, true) catch {};
                 }
             } else if (i + 2 < source.len and std.mem.eql(u8, source[i .. i + 2], "fn")) {
                 i += 2;
@@ -319,8 +332,12 @@ pub const SymbolTable = struct {
                     i += 1;
                 }
                 if (i > name_start) {
-                    const name = source[name_start..i];
-                    self.addSymbol(module_path, name, .Function, null, true) catch {};
+                    const owned = self.allocator.dupe(u8, source[name_start..i]) catch continue;
+                    self.owned_names.append(self.allocator, owned) catch {
+                        self.allocator.free(owned);
+                        continue;
+                    };
+                    self.addSymbol(module_path, owned, .Function, null, true) catch {};
                 }
             } else if (i + 5 < source.len and std.mem.eql(u8, source[i .. i + 5], "const")) {
                 i += 5;
@@ -332,8 +349,12 @@ pub const SymbolTable = struct {
                     i += 1;
                 }
                 if (i > name_start) {
-                    const name = source[name_start..i];
-                    self.addSymbol(module_path, name, .Constant, null, true) catch {};
+                    const owned = self.allocator.dupe(u8, source[name_start..i]) catch continue;
+                    self.owned_names.append(self.allocator, owned) catch {
+                        self.allocator.free(owned);
+                        continue;
+                    };
+                    self.addSymbol(module_path, owned, .Constant, null, true) catch {};
                 }
             } else {
                 i += 1;

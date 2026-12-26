@@ -11,6 +11,8 @@ const Parser = @import("parser.zig").Parser;
 pub const CompiledModule = struct {
     /// Module file path
     file_path: []const u8,
+    /// Owned source text buffer backing AST lexeme slices
+    source: ?[]const u8 = null,
     /// Module path segments (e.g., ["engine", "entity"])
     path_segments: []const []const u8,
     /// Parsed AST
@@ -21,9 +23,13 @@ pub const CompiledModule = struct {
     allocator: std.mem.Allocator,
 
     pub fn deinit(self: *CompiledModule) void {
-        // Don't free file_path or path_segments - owned by resolver cache
-        // Program will be freed by caller
-        _ = self;
+        if (self.source) |src| {
+            self.allocator.free(src);
+            self.source = null;
+        }
+        if (self.file_path.len > 0) {
+            self.allocator.free(self.file_path);
+        }
     }
 };
 
@@ -72,7 +78,7 @@ pub const CompilationUnit = struct {
         const io_val = self.io orelse return error.ParseFailed;
         const cwd = Io.Dir.cwd();
         const source = try cwd.readFileAlloc(io_val, self.allocator, file_path, 10 * 1024 * 1024);
-        defer self.allocator.free(source);
+        errdefer self.allocator.free(source);
 
         // Lex
         var lexer = Lexer.init(self.allocator, source);
@@ -94,10 +100,11 @@ pub const CompilationUnit = struct {
             return error.ParseFailed;
         }
 
-        // Create compiled module
+        // Create compiled module (transfers ownership of `source` so AST lexeme slices stay valid).
         const module = try self.allocator.create(CompiledModule);
         module.* = .{
             .file_path = try self.allocator.dupe(u8, file_path),
+            .source = source,
             .path_segments = &.{},  // Will be set by caller
             .program = program,
             .is_zig = false,

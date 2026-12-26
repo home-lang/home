@@ -21,17 +21,17 @@ const TokenType = @import("lexer").TokenType;
 pub fn parseClosureExpr(self: *Parser) !*ast.Expr {
     const start_token = self.peek();
 
-    // Check for 'async' keyword.
-    // Save position so we can backtrack if the identifier isn't 'async'.
-    const saved_pos = self.current;
-    const is_async = if (self.match(&.{.Identifier})) blk: {
-        if (std.mem.eql(u8, self.previous().lexeme, "async")) {
-            break :blk true;
+    // Check for 'async' keyword (tokenized as `.Async`, with identifier fallback).
+    const is_async = if (self.match(&.{.Async})) true else blk: {
+        const saved_pos = self.current;
+        if (self.match(&.{.Identifier})) {
+            if (std.mem.eql(u8, self.previous().lexeme, "async")) {
+                break :blk true;
+            }
+            self.current = saved_pos;
         }
-        // Consumed an identifier that wasn't 'async' — put it back.
-        self.current = saved_pos;
         break :blk false;
-    } else false;
+    };
 
     // Check for 'move' keyword with proper backtracking.
     const move_saved = self.current;
@@ -78,9 +78,9 @@ pub fn parseClosureExpr(self: *Parser) !*ast.Expr {
         _ = try self.expect(.Pipe, "Expected '|' after closure parameters");
     }
     
-    // Optional return type (TypeScript-style with colon)
+    // Optional return type (`: ReturnType` or `-> ReturnType`)
     var return_type: ?*ast.closure_nodes.TypeExpr = null;
-    if (self.match(&.{.Colon})) {
+    if (self.match(&.{ .Colon, .Arrow })) {
         return_type = try parseClosureTypeExpr(self);
     }
     

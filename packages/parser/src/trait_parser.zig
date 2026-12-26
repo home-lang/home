@@ -266,14 +266,35 @@ pub fn parseImplDeclaration(self: *Parser) !ast.Stmt {
     var trait_name: ?[]const u8 = null;
     var for_type: *ast.TypeExpr = undefined;
     
-    // Look ahead to determine if this is "impl Trait for Type" or "impl Type"
+    // Look ahead to determine if this is "impl Trait[<Args>] for Type" or "impl Type"
     if (self.check(.Identifier)) {
         const checkpoint = self.current;
         const first_ident = self.advance();
-        
+        // Skip optional generic trait arguments (`impl Add<i32> for Vec2`) during lookahead.
+        if (self.match(&.{.Less})) {
+            var angle_depth: usize = 1;
+            while (angle_depth > 0 and !self.isAtEnd()) {
+                if (self.match(&.{.Less})) {
+                    angle_depth += 1;
+                } else if (self.match(&.{.RightShift})) {
+                    angle_depth -|= 2;
+                } else if (self.match(&.{.Greater})) {
+                    angle_depth -= 1;
+                } else {
+                    _ = self.advance();
+                }
+            }
+        }
         if (self.check(.For)) {
-            // This is "impl Trait for Type"
-            trait_name = try self.allocator.dupe(u8, first_ident.lexeme);
+            // Reconstruct trait name (including generic args if present)
+            var tbuf = std.ArrayList(u8).empty;
+            defer tbuf.deinit(self.allocator);
+            var ti = checkpoint;
+            while (ti < self.current) : (ti += 1) {
+                try tbuf.appendSlice(self.allocator, self.tokens[ti].lexeme);
+            }
+            trait_name = try tbuf.toOwnedSlice(self.allocator);
+            _ = first_ident;
             errdefer if (trait_name) |tn| self.allocator.free(tn);
             _ = self.advance(); // consume 'for'
             for_type = try self.parseTypeExpr();
@@ -299,13 +320,15 @@ pub fn parseImplDeclaration(self: *Parser) !ast.Stmt {
     defer methods.deinit(self.allocator);
     
     while (!self.check(.RightBrace) and !self.isAtEnd()) {
-        // Parse method (must be a function)
-        // functionDeclaration expects `fn` to already be consumed
-        _ = self.match(&.{.Async}); // optional async
+        // Parse method (must be a function), preserving `pub` and `async` modifiers!
+        const is_pub = self.match(&.{.Pub});
+        const is_async = self.match(&.{.Async});
         _ = try self.expect(.Fn, "Expected 'fn' in impl block");
 
         const method_stmt = try self.functionDeclaration(false, false);
         if (method_stmt == .FnDecl) {
+            method_stmt.FnDecl.is_public = is_pub;
+            method_stmt.FnDecl.is_async = is_async;
             try methods.append(self.allocator, method_stmt.FnDecl);
         }
     }
@@ -382,12 +405,15 @@ pub fn parseExtendDeclaration(self: *Parser) !ast.Stmt {
     defer methods.deinit(self.allocator);
 
     while (!self.check(.RightBrace) and !self.isAtEnd()) {
-        // Parse method (must be a function)
-        _ = self.match(&.{.Async}); // optional async
+        // Parse method (must be a function), preserving `pub` and `async` modifiers!
+        const is_pub = self.match(&.{.Pub});
+        const is_async = self.match(&.{.Async});
         _ = try self.expect(.Fn, "Expected 'fn' in extend block");
 
         const method_stmt = try self.functionDeclaration(false, false);
         if (method_stmt == .FnDecl) {
+            method_stmt.FnDecl.is_public = is_pub;
+            method_stmt.FnDecl.is_async = is_async;
             try methods.append(self.allocator, method_stmt.FnDecl);
         }
     }
@@ -454,7 +480,15 @@ pub fn parseWhereClause(self: *Parser) !*ast.WhereClause {
 
 /// Parse a type expression
 pub fn parseTypeExpr(self: *Parser) !*ast.TypeExpr {
+    self.recursion_depth += 1;
+    defer self.recursion_depth -= 1;
+    if (self.recursion_depth > 256) {
+        try self.reportError("Type expression nesting exceeds maximum depth (256)");
+        return error.Overflow;
+    }
+
     const type_expr = try self.allocator.create(ast.TypeExpr);
+    errdefer self.allocator.destroy(type_expr);
     
     // Handle dyn Trait (trait object)
     if (self.match(&.{.Dyn})) {
@@ -529,19 +563,26 @@ pub fn parseTypeExpr(self: *Parser) !*ast.TypeExpr {
     const name_token = try self.expect(.Identifier, "Expected type name");
     const type_name = try self.allocator.dupe(u8, name_token.lexeme);
     
-    // Check for generic arguments
+    // Check for generic arguments (supports nested `>>` via `pending_greater`)
     if (self.match(&.{.Less})) {
         var args = std.ArrayList(*ast.TypeExpr).empty;
         defer args.deinit(self.allocator);
 
-        while (!self.check(.Greater) and !self.isAtEnd()) {
+        while (!self.check(.Greater) and !self.check(.RightShift) and self.pending_greater == 0 and !self.isAtEnd()) {
             const arg = try self.parseTypeExpr();
             try args.append(self.allocator, arg);
 
-            if (!self.match(&.{.Comma})) break;
+            if (self.pending_greater > 0 or !self.match(&.{.Comma})) break;
         }
 
-        _ = try self.expect(.Greater, "Expected '>' after generic arguments");
+        if (self.check(.RightShift)) {
+            self.pending_greater += 1;
+            _ = self.advance();
+        } else if (self.pending_greater > 0) {
+            self.pending_greater -= 1;
+        } else {
+            _ = try self.expect(.Greater, "Expected '>' after generic arguments");
+        }
 
         type_expr.* = .{ .Generic = .{
             .base = type_name,
@@ -551,8 +592,8 @@ pub fn parseTypeExpr(self: *Parser) !*ast.TypeExpr {
         type_expr.* = .{ .Named = type_name };
     }
 
-    // Check for nullable suffix (Type?)
-    if (self.match(&.{.Question})) {
+    // Check for nullable suffix (Type?) only when not mid-`>>` split
+    if (self.pending_greater == 0 and self.match(&.{.Question})) {
         const nullable_expr = try self.allocator.create(ast.TypeExpr);
         nullable_expr.* = .{ .Nullable = type_expr };
         return nullable_expr;

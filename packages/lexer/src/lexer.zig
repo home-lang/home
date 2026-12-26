@@ -38,10 +38,9 @@ pub const Lexer = struct {
     start_column: usize,
     /// Memory allocator for token list
     allocator: std.mem.Allocator,
-    /// Track if we're inside an interpolated string
-    in_interpolation: bool,
-    /// Track brace depth inside interpolation expressions
-    interpolation_brace_depth: usize,
+    /// Stack of active brace depths for nested interpolated strings (max 32 deep).
+    interp_stack: [32]usize = @splat(0),
+    interp_depth: usize = 0,
 
     /// Initialize a new lexer for Home source code
     ///
@@ -62,8 +61,8 @@ pub const Lexer = struct {
             .column = 1,
             .start_column = 1,
             .allocator = allocator,
-            .in_interpolation = false,
-            .interpolation_brace_depth = 0,
+            .interp_stack = @splat(0),
+            .interp_depth = 0,
         };
     }
 
@@ -231,8 +230,11 @@ pub const Lexer = struct {
             if (c == '$' and self.current + 1 < self.source.len and self.source[self.current + 1] == '{') {
                 _ = self.advance(); // consume $
                 _ = self.advance(); // consume {
-                self.in_interpolation = true;
-                self.interpolation_brace_depth = 1;
+                if (self.interp_depth >= self.interp_stack.len) {
+                    return self.makeToken(.Invalid);
+                }
+                self.interp_stack[self.interp_depth] = 1;
+                self.interp_depth += 1;
                 return self.makeToken(.StringInterpolationStart);
             }
             if (c == '\\') {
@@ -585,8 +587,11 @@ pub const Lexer = struct {
         if (self.peek() == '$' and self.peekNext() == '{') {
             _ = self.advance(); // consume $
             _ = self.advance(); // consume {
-            self.in_interpolation = true;
-            self.interpolation_brace_depth = 1;
+            if (self.interp_depth >= self.interp_stack.len) {
+                return self.makeToken(.Invalid);
+            }
+            self.interp_stack[self.interp_depth] = 1;
+            self.interp_depth += 1;
             return self.makeToken(.StringInterpolationStart);
         } else {
             // Must be closing "
@@ -677,18 +682,21 @@ pub const Lexer = struct {
         }
 
         if (self.isAtEnd()) {
+            if (self.interp_depth > 0) self.interp_depth -= 1;
             return self.makeToken(.UnterminatedString);
         }
 
         if (self.peek() == '$' and self.peekNext() == '{') {
             _ = self.advance(); // consume $
             _ = self.advance(); // consume {
-            self.interpolation_brace_depth = 1;
+            if (self.interp_depth > 0) {
+                self.interp_stack[self.interp_depth - 1] = 1;
+            }
             return self.makeToken(.StringInterpolationMid);
         } else {
             // Closing "
             _ = self.advance();
-            self.in_interpolation = false;
+            if (self.interp_depth > 0) self.interp_depth -= 1;
             return self.makeToken(.StringInterpolationEnd);
         }
     }
@@ -854,16 +862,14 @@ pub const Lexer = struct {
 
                 // Exponent digits (required)
                 if (!std.ascii.isDigit(self.peek())) {
-                    // Invalid scientific notation - but we already consumed the 'e',
-                    // so just continue and let parser deal with it
-                } else {
-                    while (std.ascii.isDigit(self.peek()) or self.peek() == '_') {
-                        if (self.peek() == '_') {
-                            _ = self.advance();
-                            continue;
-                        }
+                    return self.makeToken(.Invalid);
+                }
+                while (std.ascii.isDigit(self.peek()) or self.peek() == '_') {
+                    if (self.peek() == '_') {
                         _ = self.advance();
+                        continue;
                     }
+                    _ = self.advance();
                 }
             }
 
@@ -883,20 +889,21 @@ pub const Lexer = struct {
             }
 
             // Exponent digits (required)
-            if (std.ascii.isDigit(self.peek())) {
-                while (std.ascii.isDigit(self.peek()) or self.peek() == '_') {
-                    if (self.peek() == '_') {
-                        _ = self.advance();
-                        continue;
-                    }
-                    _ = self.advance();
-                }
-
-                // Check for float type suffix (f32, f64)
-                self.parseTypeSuffix();
-
-                return self.makeToken(.Float);
+            if (!std.ascii.isDigit(self.peek())) {
+                return self.makeToken(.Invalid);
             }
+            while (std.ascii.isDigit(self.peek()) or self.peek() == '_') {
+                if (self.peek() == '_') {
+                    _ = self.advance();
+                    continue;
+                }
+                _ = self.advance();
+            }
+
+            // Check for float type suffix (f32, f64)
+            self.parseTypeSuffix();
+
+            return self.makeToken(.Float);
         }
 
         // Check for integer type suffix
@@ -1112,8 +1119,23 @@ pub const Lexer = struct {
                 const lc = self.source[look];
                 if (lc == '\n') break;
                 if (lc == '\\' and look + 1 < self.source.len) {
-                    // Escape sequence: counts as one content byte, skip both.
-                    look += 2;
+                    // Escape sequence counts as one character, including \xHH, \uHHHH, \u{...}.
+                    const esc = self.source[look + 1];
+                    if (esc == 'x' and look + 3 < self.source.len) {
+                        look += 4;
+                    } else if (esc == 'u' and look + 2 < self.source.len) {
+                        if (self.source[look + 2] == '{') {
+                            var end_b = look + 3;
+                            while (end_b < self.source.len and self.source[end_b] != '}' and self.source[end_b] != '\n') : (end_b += 1) {}
+                            look = if (end_b < self.source.len and self.source[end_b] == '}') end_b + 1 else look + 2;
+                        } else if (look + 5 < self.source.len) {
+                            look += 6;
+                        } else {
+                            look += 2;
+                        }
+                    } else {
+                        look += 2;
+                    }
                     content_bytes += 1;
                     continue;
                 }
@@ -1149,17 +1171,23 @@ pub const Lexer = struct {
             '(' => self.makeToken(.LeftParen),
             ')' => self.makeToken(.RightParen),
             '{' => blk: {
-                if (self.in_interpolation) {
-                    self.interpolation_brace_depth += 1;
+                if (self.interp_depth > 0) {
+                    self.interp_stack[self.interp_depth - 1] += 1;
                 }
                 break :blk self.makeToken(.LeftBrace);
             },
             '}' => blk: {
-                if (self.in_interpolation) {
-                    self.interpolation_brace_depth -= 1;
-                    if (self.interpolation_brace_depth == 0) {
-                        // End of interpolation expression, continue string
-                        return self.continueInterpolatedString();
+                if (self.interp_depth > 0) {
+                    if (self.interp_stack[self.interp_depth - 1] > 1) {
+                        self.interp_stack[self.interp_depth - 1] -= 1;
+                    } else {
+                        // Closing brace of the innermost interpolation expression; resume string.
+                        // Pop if continueInterpolatedString encounters an invalid escape before closing.
+                        const tok = self.continueInterpolatedString();
+                        if (tok.type == .Invalid and self.interp_depth > 0) {
+                            self.interp_depth -= 1;
+                        }
+                        return tok;
                     }
                 }
                 break :blk self.makeToken(.RightBrace);

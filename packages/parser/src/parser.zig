@@ -815,7 +815,7 @@ pub const Parser = struct {
         return null;
     }
 
-    fn reportError(self: *Parser, message: []const u8) !void {
+    pub fn reportError(self: *Parser, message: []const u8) !void {
         if (self.panic_mode) return; // Don't report cascading errors
 
         const token = self.peek();
@@ -867,6 +867,7 @@ pub const Parser = struct {
     /// stopping at the first one.
     fn synchronize(self: *Parser) void {
         self.panic_mode = false;
+        self.pending_greater = 0;
 
         while (!self.isAtEnd()) {
             // If we just passed a semicolon, we're at a statement boundary
@@ -2879,6 +2880,13 @@ pub const Parser = struct {
 
     /// Parse a type annotation (supports arrays, generics, nullable, etc.)
     pub fn parseTypeAnnotation(self: *Parser) ![]const u8 {
+        self.recursion_depth += 1;
+        defer self.recursion_depth -= 1;
+        if (self.recursion_depth > MAX_RECURSION_DEPTH) {
+            try self.reportError("Type annotation is too deeply nested (maximum depth is 256)");
+            return error.Overflow;
+        }
+
         // Check for mut type modifier: mut T
         if (self.match(&.{.Mut})) {
             const inner_type = try self.parseTypeAnnotation();
@@ -3492,22 +3500,16 @@ pub const Parser = struct {
             result = try full_type.toOwnedSlice(self.allocator);
         }
 
-        // Check for nullable suffix: Type?
-        if (self.match(&.{.Question})) {
+        // Check for nullable suffix: Type? — only when `pending_greater == 0` so a `>>`
+        // closing an outer generic (`Vec<Vec<i32>>?`) doesn't attach `?` to the inner type!
+        if (self.pending_greater == 0 and self.match(&.{.Question})) {
             const nullable_type = try std.fmt.allocPrint(self.allocator, "{s}?", .{result});
             self.allocator.free(result);
             result = nullable_type;
         }
 
-        // Zig-style postfix error-union: `ErrorSet!Payload`. After parsing
-        // a complete type expression, if a `!` follows that itself looks
-        // like the start of a type, consume it and recurse for the payload.
-        // Encoded as `Result<Payload, ErrorSet>` to match the prefix `!T`
-        // convention above (which encodes as `Result<T, AnyError>`). This
-        // is only reached in type position — `parseTypeAnnotation` is
-        // never called from expression position — so it does not
-        // conflict with the unary `!` boolean-not operator. (Issue #61.)
-        if (self.check(.Bang) and self.isReturnTypeStartAt(self.current + 1)) {
+        // Zig-style postfix error-union: `ErrorSet!Payload`.
+        if (self.pending_greater == 0 and self.check(.Bang) and self.isReturnTypeStartAt(self.current + 1)) {
             _ = self.advance(); // consume `!`
             const payload = try self.parseTypeAnnotation();
             defer self.allocator.free(payload);
@@ -3965,6 +3967,13 @@ pub const Parser = struct {
 
     /// Parse a statement
     fn statement(self: *Parser) !ast.Stmt {
+        self.recursion_depth += 1;
+        defer self.recursion_depth -= 1;
+        if (self.recursion_depth > MAX_RECURSION_DEPTH) {
+            try self.reportError("Statement nesting exceeds maximum depth (256)");
+            return error.Overflow;
+        }
+
         // Check for labeled loop: 'label: while/for/loop
         if (self.check(.Identifier) and self.peek().lexeme.len > 0 and self.peek().lexeme[0] == '\'') {
             const label_token = self.advance();
@@ -5778,6 +5787,13 @@ pub const Parser = struct {
 
     /// Parse a block statement
     pub fn blockStatement(self: *Parser) !*ast.BlockStmt {
+        self.recursion_depth += 1;
+        defer self.recursion_depth -= 1;
+        if (self.recursion_depth > MAX_RECURSION_DEPTH) {
+            try self.reportError("Block nesting exceeds maximum depth (256)");
+            return error.Overflow;
+        }
+
         // Expect the opening brace (or use previous if already consumed)
         const start_token = if (self.previous().type == .LeftBrace)
             self.previous()
@@ -5892,11 +5908,12 @@ pub const Parser = struct {
                 const checkpoint = self.current;
                 _ = self.advance(); // consume '{'
                 if (self.isStructLiteralLookahead()) {
+                    const expr_loc = expr.getLocation();
                     const dotted = try self.flattenDottedType(expr);
                     // Free the original expression tree — we adopted its
                     // identifier chain into `dotted`.
                     ast.Program.deinitExpr(expr, self.allocator);
-                    expr = try self.finishStructLiteralOwned(dotted, expr.getLocation());
+                    expr = try self.finishStructLiteralOwned(dotted, expr_loc);
                     continue;
                 }
                 self.current = checkpoint;
@@ -6081,14 +6098,16 @@ pub const Parser = struct {
     pub fn foldIntegerBinary(op: ast.BinaryOp, left: *ast.Expr, right: *ast.Expr) ?i128 {
         if (left.* != .IntegerLiteral) return null;
         if (right.* != .IntegerLiteral) return null;
+        // Preserve typed integer literals (`255u8 + 1u8`) so type checking & overflow rules apply!
+        if (left.IntegerLiteral.type_suffix != null or right.IntegerLiteral.type_suffix != null) return null;
         const a = left.IntegerLiteral.value;
         const b = right.IntegerLiteral.value;
         return switch (op) {
             .Add => std.math.add(i128, a, b) catch null,
             .Sub => std.math.sub(i128, a, b) catch null,
             .Mul => std.math.mul(i128, a, b) catch null,
-            .Div => if (b == 0) null else @divTrunc(a, b),
-            .Mod => if (b == 0) null else @rem(a, b),
+            .Div => if (b == 0 or (a == std.math.minInt(i128) and b == -1)) null else @divTrunc(a, b),
+            .Mod => if (b == 0 or (a == std.math.minInt(i128) and b == -1)) null else @rem(a, b),
             .BitAnd => a & b,
             .BitOr => a | b,
             .BitXor => a ^ b,
@@ -8151,8 +8170,11 @@ pub const Parser = struct {
             return try self.tryElseExpr();
         }
 
-        // Closure expression: |params| body or || body (zero params)
-        if (self.check(.Pipe) or self.check(.PipePipe)) {
+        // Closure expression: |params| body, || body, move |params| body, async |params| body
+        if (self.check(.Pipe) or self.check(.PipePipe) or
+            (self.check(.Async) and (self.peekNext().type == .Pipe or self.peekNext().type == .PipePipe or (self.peekNext().type == .Identifier and std.mem.eql(u8, self.peekNext().lexeme, "move")))) or
+            (self.check(.Identifier) and std.mem.eql(u8, self.peek().lexeme, "move") and (self.peekNext().type == .Pipe or self.peekNext().type == .PipePipe)))
+        {
             return try self.parseClosureExpr();
         }
 
@@ -9463,7 +9485,10 @@ pub const Parser = struct {
         while (true) {
             // Parse the expression inside {}
             const expr = try self.expression();
+            errdefer self.allocator.destroy(expr);
             try exprs_list.append(self.allocator, expr.*);
+            // Ownership of any inner heap pointers moved into `exprs_list`; free the outer box.
+            self.allocator.destroy(expr);
 
             // Skip format specifier if present (e.g., :30, :7.3, :.2f)
             // Format specifiers start with : and contain digits, dots, and format chars
