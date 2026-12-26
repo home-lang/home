@@ -6398,6 +6398,8 @@ pub const Checker = struct {
     /// files. Borrowed from the driver/program while checking this file.
     program_exported_classes: []const ProgramExportedClass = &.{},
     program_generic_definitions: std.HashMapUnmanaged(*const ProgramClassSchema.Declaration, TypeId, ProgramDeclarationContext, 80) = .empty,
+    /// Program declarations are immutable while a file is checked.
+    program_supported_declarations: ProgramClassSchema.SupportCache = .empty,
     program_declaration_this_types: std.HashMapUnmanaged(*const ProgramClassSchema.Declaration, TypeId, ProgramDeclarationContext, 80) = .empty,
     program_contextual_declarations: std.AutoHashMapUnmanaged(*const ProgramClassSchema.Declaration, *const ProgramClassSchema.Declaration) = .empty,
     program_contextual_declarations_active: std.AutoHashMapUnmanaged(*const ProgramClassSchema.Declaration, void) = .empty,
@@ -7395,6 +7397,7 @@ pub const Checker = struct {
         self.program_import_resolutions.deinit(self.gpa);
         self.clearProgramGenericInstances();
         self.program_generic_definitions.deinit(self.gpa);
+        self.program_supported_declarations.deinit(self.gpa);
         self.program_declaration_this_types.deinit(self.gpa);
         self.program_contextual_declarations.deinit(self.gpa);
         self.program_contextual_declarations_active.deinit(self.gpa);
@@ -29558,7 +29561,11 @@ pub const Checker = struct {
             }
 
             try self.scanNestedUnreachableStatements(stmt);
-            if (reachable and self.statementDefinitelyTransfersControl(stmt)) {
+            // The transfer helper covers `break`/`continue`; the exit helper
+            // covers calls returning `never`, failed assertions and endless loops.
+            if (reachable and (self.statementDefinitelyTransfersControl(stmt) or
+                self.statementDefinitelyExits(stmt)))
+            {
                 reachable = false;
                 reported_run = false;
             }
@@ -65217,6 +65224,8 @@ pub const Checker = struct {
         else blk: {
             if (self.hir.kindOf(callee) != .identifier) break :blk false;
             if (self.calleeIdentifierIsParenthesized(callee)) break :blk false;
+            // Only JavaScript files treat a bare `require()` as an import.
+            if (!self.sourcePositionIsJsLike(self.hir.spanOf(node).start)) break :blk false;
             const id = hir_mod.identifierOf(self.hir, callee);
             break :blk std.mem.eql(u8, self.string_interner.get(id.name), "require");
         };
@@ -125266,6 +125275,13 @@ pub const Checker = struct {
         return result;
     }
 
+    fn programDeclarationSupported(self: *Checker, declaration: *const ProgramClassSchema.Declaration) error{OutOfMemory}!bool {
+        if (self.program_supported_declarations.get(declaration)) |known| return known;
+        const supported = try ProgramClassSchema.Schema.declarationSupportedWithCache(declaration, self.gpa, &self.program_supported_declarations);
+        try self.program_supported_declarations.put(self.gpa, declaration, supported);
+        return supported;
+    }
+
     fn programGenericDefinition(self: *Checker, declaration: *const ProgramClassSchema.Declaration) ProgramTypeError!TypeId {
         if (self.program_generic_definitions.get(declaration)) |definition| return definition;
         const watermark = self.interner.pool.typeCount();
@@ -126435,7 +126451,7 @@ pub const Checker = struct {
                     );
                 };
                 if (!contextual_projection and declaration.contextual_only and
-                    !try ProgramClassSchema.Schema.declarationSupported(ref.declaration, self.gpa))
+                    !try self.programDeclarationSupported(ref.declaration))
                     return types.Primitive.any;
                 const target = if (contextual_projection)
                     try self.contextualProgramDeclaration(ref.declaration)
@@ -155840,6 +155856,7 @@ pub const Checker = struct {
             if (self.assignedFunctionExpressionEffectiveThis(node)) |this_t| return this_t;
         }
         if (is_this and
+            self.strict_flags.no_implicit_this and
             !self.sourceHasStrictFalseDirective() and
             self.thisInsideClassFieldFunctionExpression(node) and
             !self.thisIsPrivateMemberReceiverInsideClass(node))
@@ -242873,6 +242890,7 @@ test "checker: unbound this expression emits TS2683" {
     );
     defer destroySetup(s);
     s.checker.setHomeRuleOptions(.{ .list_unmodeled_any = true });
+    s.checker.setStrictFlags(.{ .no_implicit_this = true });
     try s.checker.checkSourceFile(s.root);
     try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.this_implicitly_any));
     try T.expectEqual(@as(usize, 1), checkerCountCode(s, 9002));
@@ -256969,16 +256987,24 @@ test "checker: literal union argument diagnostics render every target member" {
     const s = try newSetup(
         \\type Digits = 0 | 1;
         \\declare function takeDigit(value: Digits): void;
+        \\declare function takeInline(value: 0 | 1): void;
         \\takeDigit(2);
+        \\takeInline(2);
     );
     defer destroySetup(s);
     try s.checker.checkSourceFile(s.root);
+    // A named union keeps its alias; an inline one spells out its members.
+    try T.expect(checkerHasCodeAndMessage(
+        s,
+        TsCodes.argument_type_mismatch,
+        "Argument of type '2' is not assignable to parameter of type 'Digits'.",
+    ));
     try T.expect(checkerHasCodeAndMessage(
         s,
         TsCodes.argument_type_mismatch,
         "Argument of type '2' is not assignable to parameter of type '0 | 1'.",
     ));
-    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.argument_type_mismatch));
+    try T.expectEqual(@as(usize, 2), checkerCountCode(s, TsCodes.argument_type_mismatch));
 }
 
 test "checker: unconstrained string literal generic calls widen return to string" {
@@ -273439,6 +273465,7 @@ test "checker: this in namespace body emits both TS2331 and TS2683" {
     );
     defer destroySetup(s);
     s.checker.setHomeRuleOptions(.{ .list_unmodeled_any = true });
+    s.checker.setStrictFlags(.{ .no_implicit_this = true });
     try s.checker.checkSourceFile(s.root);
     var saw_2331 = false;
     var saw_2683 = false;
@@ -273480,6 +273507,7 @@ test "checker: this in namespace decorator emits TS2331 and TS2683" {
         \\}
     );
     defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .no_implicit_this = true });
     try s.checker.checkSourceFile(s.root);
     var saw_2331 = false;
     var saw_2683 = false;
@@ -285255,18 +285283,28 @@ test "checker: class extending dynamic import member inherits instance methods" 
 }
 
 test "checker: rewriteRelativeImportExtensions reports unresolved loader specifier" {
-    const s = try newSetup(
+    // `import()` is a module reference everywhere; a bare `require()` is one
+    // only in JavaScript files.
+    const calls =
         \\// @rewriteRelativeImportExtensions: true
+        \\declare var require: any;
         \\require("./missing.ts");
         \\import("./also-missing.ts");
-    );
-    defer destroySetup(s);
-    try s.checker.checkSourceFile(s.root);
-    var found: usize = 0;
-    for (s.checker.diagnostics.items) |d| {
-        if (d.code == TsCodes.cannot_find_module) found += 1;
+    ;
+    const js_calls =
+        \\// @rewriteRelativeImportExtensions: true
+        \\// @checkJs: true
+        \\require("./missing.ts");
+        \\import("./also-missing.ts");
+    ;
+    inline for (.{ .{ calls, 1 }, .{ js_calls, 2 } }) |case| {
+        const s = try newSetup(case[0]);
+        defer destroySetup(s);
+        var stub = NeverResolveExternalResolver{};
+        s.checker.setExternalResolver(.{ .ptr = &stub, .vtable = &NeverResolveExternalResolver.vtable });
+        try s.checker.checkSourceFile(s.root);
+        try T.expectEqual(@as(usize, case[1]), checkerCountCode(s, TsCodes.cannot_find_module));
     }
-    try T.expectEqual(@as(usize, 2), found);
 }
 
 test "checker: rewriteRelativeImportExtensions rejects index resolution for import equals" {
@@ -303614,6 +303652,7 @@ test "checker: TS2738 related info points at function shadowing class this" {
         \\}
     );
     defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .no_implicit_this = true });
     try s.checker.checkSourceFile(s.root);
     var found = false;
     for (s.checker.diagnostics.items) |d| {
@@ -303642,6 +303681,7 @@ test "checker: TS2738 follows arrow boundaries back to outer class this" {
         \\}
     );
     defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .no_implicit_this = true });
     try s.checker.checkSourceFile(s.root);
     var found = false;
     for (s.checker.diagnostics.items) |d| {
@@ -303653,6 +303693,18 @@ test "checker: TS2738 follows arrow boundaries back to outer class this" {
     try T.expect(found);
 }
 
+test "checker: class field function this needs noImplicitThis for TS2683" {
+    inline for (.{ false, true }) |enabled| {
+        const s = try newSetup(
+            \\class K { q = function () { return this; }; }
+        );
+        defer destroySetup(s);
+        s.checker.setStrictFlags(.{ .no_implicit_this = enabled });
+        try s.checker.checkSourceFile(s.root);
+        try T.expectEqual(@as(usize, if (enabled) 1 else 0), checkerCountCode(s, TsCodes.this_implicitly_any));
+    }
+}
+
 test "checker: TS2738 stays absent for top-level plain function this" {
     const s = try newSetup(
         \\function f() {
@@ -303660,6 +303712,7 @@ test "checker: TS2738 stays absent for top-level plain function this" {
         \\}
     );
     defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .no_implicit_this = true });
     try s.checker.checkSourceFile(s.root);
     var saw_2683 = false;
     for (s.checker.diagnostics.items) |d| {
@@ -308955,7 +309008,7 @@ test "checker: plain function without this-parameter still implicit-any (TS2683)
         \\function f() { return this.n; }
     );
     defer destroyBoundSetup(b);
-    b.base.checker.setStrictFlags(.{ .no_implicit_any = true });
+    b.base.checker.setStrictFlags(.{ .no_implicit_any = true, .no_implicit_this = true });
     try b.base.checker.checkSourceFile(b.base.root);
     try T.expect(checkerHasCode(b, TsCodes.this_implicitly_any));
 }
@@ -308968,7 +309021,7 @@ test "checker: checked JS constructor declared after its prototype use keeps TS2
         \\function OOOrder() { this.x = 1; }
     );
     defer destroySetup(s);
-    s.checker.setStrictFlags(.{ .no_implicit_any = true });
+    s.checker.setStrictFlags(.{ .no_implicit_any = true, .no_implicit_this = true });
     try s.checker.checkSourceFile(s.root);
     try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.this_implicitly_any));
 }
@@ -308986,7 +309039,7 @@ test "checker: class lexical this bindings do not report TS2683" {
         \\}
     );
     defer destroyBoundSetup(b);
-    b.base.checker.setStrictFlags(.{ .no_implicit_any = true });
+    b.base.checker.setStrictFlags(.{ .no_implicit_any = true, .no_implicit_this = true });
     try b.base.checker.checkSourceFile(b.base.root);
     try T.expectEqual(@as(usize, 1), checkerCountCode(b.base, TsCodes.this_implicitly_any));
 }

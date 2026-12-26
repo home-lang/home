@@ -211,6 +211,9 @@ pub const Declaration = struct {
     contextual_projection: bool = false,
 };
 
+/// Whether each declaration's whole graph can be instantiated.
+pub const SupportCache = std.AutoHashMapUnmanaged(*const Declaration, bool);
+
 pub const Schema = struct {
     /// Owns the expression graph. Paths and string bytes remain borrowed from
     /// the prepared source owners, which must outlive this schema.
@@ -251,7 +254,7 @@ pub const Schema = struct {
     pub fn declarationSupportedWithCache(
         declaration: *const Declaration,
         gpa: std.mem.Allocator,
-        cache: ?*const std.AutoHashMapUnmanaged(*const Declaration, bool),
+        cache: ?*const SupportCache,
     ) !bool {
         var pending: std.ArrayListUnmanaged(*const Expression) = .empty;
         defer pending.deinit(gpa);
@@ -342,7 +345,7 @@ pub const Schema = struct {
         visited: *std.AutoHashMapUnmanaged(*const Expression, void),
         allow_opaque: bool,
         allow_readonly_record: bool,
-        cache: ?*const std.AutoHashMapUnmanaged(*const Declaration, bool),
+        cache: ?*const SupportCache,
     ) !bool {
         while (pending.pop()) |expr| {
             const entry = try visited.getOrPut(gpa, expr);

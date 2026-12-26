@@ -14010,7 +14010,11 @@ test "tsc_main: empty files list retains wildcard admission context" {
             try std.testing.expectEqualSlices(usize, &.{ 1, 1 }, origins.items);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, AllocationProbe.run, .{config});
+    // The shared testing allocator's resize behavior varies between
+    // iterations; see testLspConstructionAllocations.
+    var check_gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer std.debug.assert(check_gpa.deinit() == .ok);
+    try std.testing.checkAllAllocationFailures(check_gpa.allocator(), AllocationProbe.run, .{config});
 }
 
 test "tsc_main: include diagnostics follow admitted pattern indices" {
@@ -14348,7 +14352,7 @@ test "LspProject: changed checked-JS owner republishes open importer diagnostics
     {
         var config = try tmp.dir.createFile(io, "tsconfig.json", .{ .truncate = true });
         defer config.close(io);
-        try config.writeStreamingAll(io, "{\"compilerOptions\":{\"allowJs\":true,\"checkJs\":true,\"strict\":true,\"noEmit\":true}}");
+        try config.writeStreamingAll(io, "{\"compilerOptions\":{\"types\":[],\"allowJs\":true,\"checkJs\":true,\"strict\":true,\"noEmit\":true}}");
     }
     const js_source = "// @ts-check\n/** @type {string} */ export const value = 'old';\n";
     {
@@ -14438,7 +14442,7 @@ test "LspProject: edited TypeScript imports admit and retire unopened JavaScript
     {
         var config = try tmp.dir.createFile(io, "tsconfig.json", .{ .truncate = true });
         defer config.close(io);
-        try config.writeStreamingAll(io, "{\"compilerOptions\":{\"allowJs\":true,\"strict\":true,\"noEmit\":true}}");
+        try config.writeStreamingAll(io, "{\"compilerOptions\":{\"types\":[],\"allowJs\":true,\"strict\":true,\"noEmit\":true}}");
     }
     {
         var owner = try tmp.dir.createFile(io, "owner.js", .{ .truncate = true });
@@ -14501,7 +14505,7 @@ test "LspProject: explicit JavaScript config root survives importer removal" {
     defer tmp.cleanup();
     const io = std.testing.io;
     // checkJs implies allowJs, including for config-listed JavaScript roots.
-    const config_source = "{\"compilerOptions\":{\"checkJs\":true,\"strict\":true,\"noEmit\":true},\"files\":[\"main.ts\",\"owner.js\"]}";
+    const config_source = "{\"compilerOptions\":{\"types\":[],\"checkJs\":true,\"strict\":true,\"noEmit\":true},\"files\":[\"main.ts\",\"owner.js\"]}";
     const owner_source = "/** @type {number} */ export const value = 'wrong';\n";
     const imported_source = "import { value } from './owner.js';\nconst wrong: string = value;\n";
     const detached_source = "export const local: number = 1;\n";
@@ -14566,7 +14570,7 @@ test "LspProject: missing config root publishes TS6053 and clears on creation" {
     {
         var config = try tmp.dir.createFile(io, "tsconfig.json", .{ .truncate = true });
         defer config.close(io);
-        try config.writeStreamingAll(io, "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true},\"files\":[\"main.ts\",\"missing.ts\"]}");
+        try config.writeStreamingAll(io, "{\"compilerOptions\":{\"types\":[],\"strict\":true,\"noEmit\":true},\"files\":[\"main.ts\",\"missing.ts\"]}");
         var main_file = try tmp.dir.createFile(io, "main.ts", .{ .truncate = true });
         defer main_file.close(io);
         try main_file.writeStreamingAll(io, "export const value: number = 1;\n");
@@ -14632,7 +14636,7 @@ test "LspProject: disallowed JavaScript config root publishes TS6504" {
     {
         var config = try tmp.dir.createFile(io, "tsconfig.json", .{ .truncate = true });
         defer config.close(io);
-        try config.writeStreamingAll(io, "{\"compilerOptions\":{\"allowJs\":false,\"checkJs\":false,\"noEmit\":true},\"files\":[\"main.ts\",\"owner.js\"]}");
+        try config.writeStreamingAll(io, "{\"compilerOptions\":{\"types\":[],\"allowJs\":false,\"checkJs\":false,\"noEmit\":true},\"files\":[\"main.ts\",\"owner.js\"]}");
         var main_file = try tmp.dir.createFile(io, "main.ts", .{ .truncate = true });
         defer main_file.close(io);
         try main_file.writeStreamingAll(io, "export const value: number = 1;\n");
@@ -14671,7 +14675,7 @@ test "LspProject: watched config changes JavaScript root admission and clears er
     {
         var config_file = try tmp.dir.createFile(io, "tsconfig.json", .{ .truncate = true });
         defer config_file.close(io);
-        try config_file.writeStreamingAll(io, "{\"compilerOptions\":{\"allowJs\":false,\"noEmit\":true},\"files\":[\"owner.js\"]}");
+        try config_file.writeStreamingAll(io, "{\"compilerOptions\":{\"types\":[],\"allowJs\":false,\"noEmit\":true},\"files\":[\"owner.js\"]}");
         var owner_file = try tmp.dir.createFile(io, "owner.js", .{ .truncate = true });
         defer owner_file.close(io);
         try owner_file.writeStreamingAll(io, "export const value = 1;\n");
@@ -14695,7 +14699,7 @@ test "LspProject: watched config changes JavaScript root admission and clears er
     {
         var config_file = try tmp.dir.createFile(io, "tsconfig.json", .{ .truncate = true });
         defer config_file.close(io);
-        try config_file.writeStreamingAll(io, "{\"compilerOptions\":{\"allowJs\":true,\"noEmit\":true},\"files\":[\"owner.js\"]}");
+        try config_file.writeStreamingAll(io, "{\"compilerOptions\":{\"types\":[],\"allowJs\":true,\"noEmit\":true},\"files\":[\"owner.js\"]}");
     }
     const enabled = try project.handle(event);
     try std.testing.expectEqual(@as(usize, 0), enabled.len);
@@ -14710,7 +14714,7 @@ test "LspProject: watched config changes JavaScript root admission and clears er
     {
         var config_file = try tmp.dir.createFile(io, "tsconfig.json", .{ .truncate = true });
         defer config_file.close(io);
-        try config_file.writeStreamingAll(io, "{\"compilerOptions\":{\"allowJs\":false,\"noEmit\":true},\"files\":[\"owner.js\"]}");
+        try config_file.writeStreamingAll(io, "{\"compilerOptions\":{\"types\":[],\"allowJs\":false,\"noEmit\":true},\"files\":[\"owner.js\"]}");
     }
     const disabled = try project.handle(event);
     try std.testing.expectEqual(@as(usize, 0), disabled.len);
@@ -14734,7 +14738,7 @@ test "LspProject: watched config changes JavaScript root admission and clears er
     {
         var config_file = try tmp.dir.createFile(io, "tsconfig.json", .{ .truncate = true });
         defer config_file.close(io);
-        try config_file.writeStreamingAll(io, "{\"compilerOptions\":{\"allowJs\":true,\"noEmit\":true},\"files\":[\"owner.js\"]}");
+        try config_file.writeStreamingAll(io, "{\"compilerOptions\":{\"types\":[],\"allowJs\":true,\"noEmit\":true},\"files\":[\"owner.js\"]}");
     }
     const created_event = try std.json.Stringify.valueAlloc(a, .{ .jsonrpc = "2.0", .method = "workspace/didChangeWatchedFiles", .params = .{ .changes = .{.{ .uri = config_uri, .type = 1 }} } }, .{});
     defer a.free(created_event);
@@ -14755,7 +14759,7 @@ test "LspProject: config revisions change JavaScript package depth without losin
     {
         var config = try tmp.dir.createFile(io, "tsconfig.json", .{ .truncate = true });
         defer config.close(io);
-        try config.writeStreamingAll(io, "{\"compilerOptions\":{\"checkJs\":true,\"strict\":true,\"noEmit\":true,\"module\":\"node16\",\"moduleResolution\":\"node16\"},\"files\":[\"main.ts\"]}");
+        try config.writeStreamingAll(io, "{\"compilerOptions\":{\"types\":[],\"checkJs\":true,\"strict\":true,\"noEmit\":true,\"module\":\"node16\",\"moduleResolution\":\"node16\"},\"files\":[\"main.ts\"]}");
         var importer = try tmp.dir.createFile(io, "main.ts", .{ .truncate = true });
         defer importer.close(io);
         try importer.writeStreamingAll(io, "import value from 'untyped-package';\nconst typed: number = value;\nvoid typed;\n");
@@ -14801,10 +14805,10 @@ test "LspProject: config revisions change JavaScript package depth without losin
     const event = try std.json.Stringify.valueAlloc(a, .{ .jsonrpc = "2.0", .method = "workspace/didChangeWatchedFiles", .params = .{ .changes = .{.{ .uri = config_uri, .type = 2 }} } }, .{});
     defer a.free(event);
     inline for (.{
-        .{ "{\"compilerOptions\":{\"checkJs\":true,\"strict\":true,\"noEmit\":true,\"module\":\"node16\",\"moduleResolution\":\"node16\",\"maxNodeModuleJsDepth\":1},\"files\":[\"main.ts\"]}", @as(i64, 2322), true, true },
-        .{ "{\"compilerOptions\":{\"allowJs\":true,\"checkJs\":false,\"strict\":true,\"noEmit\":true,\"module\":\"node16\",\"moduleResolution\":\"node16\",\"maxNodeModuleJsDepth\":1},\"files\":[\"main.ts\"]}", @as(i64, 2322), true, false },
-        .{ "{\"compilerOptions\":{\"allowJs\":true,\"checkJs\":false,\"strict\":true,\"noEmit\":true,\"module\":\"node16\",\"moduleResolution\":\"node16\",\"maxNodeModuleJsDepth\":0},\"files\":[\"main.ts\"]}", @as(i64, 7016), false, false },
-        .{ "{\"compilerOptions\":{\"allowJs\":false,\"checkJs\":false,\"strict\":true,\"noEmit\":true,\"module\":\"node16\",\"moduleResolution\":\"node16\",\"maxNodeModuleJsDepth\":1},\"files\":[\"main.ts\"]}", @as(i64, 7016), false, false },
+        .{ "{\"compilerOptions\":{\"types\":[],\"checkJs\":true,\"strict\":true,\"noEmit\":true,\"module\":\"node16\",\"moduleResolution\":\"node16\",\"maxNodeModuleJsDepth\":1},\"files\":[\"main.ts\"]}", @as(i64, 2322), true, true },
+        .{ "{\"compilerOptions\":{\"types\":[],\"allowJs\":true,\"checkJs\":false,\"strict\":true,\"noEmit\":true,\"module\":\"node16\",\"moduleResolution\":\"node16\",\"maxNodeModuleJsDepth\":1},\"files\":[\"main.ts\"]}", @as(i64, 2322), true, false },
+        .{ "{\"compilerOptions\":{\"types\":[],\"allowJs\":true,\"checkJs\":false,\"strict\":true,\"noEmit\":true,\"module\":\"node16\",\"moduleResolution\":\"node16\",\"maxNodeModuleJsDepth\":0},\"files\":[\"main.ts\"]}", @as(i64, 7016), false, false },
+        .{ "{\"compilerOptions\":{\"types\":[],\"allowJs\":false,\"checkJs\":false,\"strict\":true,\"noEmit\":true,\"module\":\"node16\",\"moduleResolution\":\"node16\",\"maxNodeModuleJsDepth\":1},\"files\":[\"main.ts\"]}", @as(i64, 7016), false, false },
     }) |revision| {
         {
             var config = try tmp.dir.createFile(io, "tsconfig.json", .{ .truncate = true });
@@ -14833,7 +14837,7 @@ test "LspProject: config reload preserves unsaved editor source and republishes 
     {
         var config_file = try tmp.dir.createFile(io, "tsconfig.json", .{ .truncate = true });
         defer config_file.close(io);
-        try config_file.writeStreamingAll(io, "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true},\"files\":[\"main.ts\"]}");
+        try config_file.writeStreamingAll(io, "{\"compilerOptions\":{\"types\":[],\"strict\":true,\"noEmit\":true},\"files\":[\"main.ts\"]}");
         var source_file = try tmp.dir.createFile(io, "main.ts", .{ .truncate = true });
         defer source_file.close(io);
         try source_file.writeStreamingAll(io, "export const saved: number = 1;\n");
@@ -14859,7 +14863,7 @@ test "LspProject: config reload preserves unsaved editor source and republishes 
     {
         var config_file = try tmp.dir.createFile(io, "tsconfig.json", .{ .truncate = true });
         defer config_file.close(io);
-        try config_file.writeStreamingAll(io, "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"allowJs\":true},\"files\":[\"main.ts\"]}");
+        try config_file.writeStreamingAll(io, "{\"compilerOptions\":{\"types\":[],\"strict\":true,\"noEmit\":true,\"allowJs\":true},\"files\":[\"main.ts\"]}");
     }
     const event = try std.json.Stringify.valueAlloc(a, .{ .jsonrpc = "2.0", .method = "workspace/didChangeWatchedFiles", .params = .{ .changes = .{.{ .uri = config_uri, .type = 2 }} } }, .{});
     defer a.free(event);
@@ -14883,7 +14887,7 @@ test "LspProject: watched unopened JavaScript changes refresh open importer" {
     {
         var config = try tmp.dir.createFile(io, "tsconfig.json", .{ .truncate = true });
         defer config.close(io);
-        try config.writeStreamingAll(io, "{\"compilerOptions\":{\"allowJs\":true,\"strict\":true,\"noEmit\":true}}");
+        try config.writeStreamingAll(io, "{\"compilerOptions\":{\"types\":[],\"allowJs\":true,\"strict\":true,\"noEmit\":true}}");
     }
     const string_owner = "export const value = 'old';\n";
     {
@@ -14984,7 +14988,7 @@ test "LspProject: watched transitive JavaScript revision refreshes open importer
         {
             var config = try tmp.dir.createFile(io, "tsconfig.json", .{ .truncate = true });
             defer config.close(io);
-            try config.writeStreamingAll(io, "{\"compilerOptions\":{\"allowJs\":true,\"checkJs\":" ++ (if (check_js) "true" else "false") ++ ",\"strict\":true,\"noEmit\":true},\"files\":[\"main.ts\"]}");
+            try config.writeStreamingAll(io, "{\"compilerOptions\":{\"types\":[],\"allowJs\":true,\"checkJs\":" ++ (if (check_js) "true" else "false") ++ ",\"strict\":true,\"noEmit\":true},\"files\":[\"main.ts\"]}");
             var importer = try tmp.dir.createFile(io, "main.ts", .{ .truncate = true });
             defer importer.close(io);
             try importer.writeStreamingAll(io, "import { value } from './bridge.js';\nconst expected: string = value;\nvoid expected;\n");
@@ -15090,7 +15094,7 @@ test "LspProject: watched JavaScript default expression refreshes a re-export im
         {
             var config = try tmp.dir.createFile(io, "tsconfig.json", .{ .truncate = true });
             defer config.close(io);
-            try config.writeStreamingAll(io, "{\"compilerOptions\":{\"allowJs\":true,\"checkJs\":" ++ (if (check_js) "true" else "false") ++ ",\"strict\":true,\"noEmit\":true},\"files\":[\"main.ts\"]}");
+            try config.writeStreamingAll(io, "{\"compilerOptions\":{\"types\":[],\"allowJs\":true,\"checkJs\":" ++ (if (check_js) "true" else "false") ++ ",\"strict\":true,\"noEmit\":true},\"files\":[\"main.ts\"]}");
             var importer = try tmp.dir.createFile(io, "main.ts", .{ .truncate = true });
             defer importer.close(io);
             try importer.writeStreamingAll(io, "import settings from './bridge.js';\nconst expected: string = settings.count;\nvoid expected;\n");
@@ -15165,7 +15169,7 @@ test "LspProject: watched anonymous default JavaScript function refreshes re-exp
         {
             var config = try tmp.dir.createFile(io, "tsconfig.json", .{ .truncate = true });
             defer config.close(io);
-            try config.writeStreamingAll(io, "{\"compilerOptions\":{\"allowJs\":true,\"checkJs\":" ++ (if (check_js) "true" else "false") ++ ",\"strict\":true,\"noEmit\":true},\"files\":[\"main.ts\"]}");
+            try config.writeStreamingAll(io, "{\"compilerOptions\":{\"types\":[],\"allowJs\":true,\"checkJs\":" ++ (if (check_js) "true" else "false") ++ ",\"strict\":true,\"noEmit\":true},\"files\":[\"main.ts\"]}");
             var importer = try tmp.dir.createFile(io, "main.ts", .{ .truncate = true });
             defer importer.close(io);
             try importer.writeStreamingAll(io, importer_source);
@@ -15239,7 +15243,7 @@ test "LspProject: package metadata revisions refresh an admitted JavaScript impo
     {
         var config = try tmp.dir.createFile(io, "tsconfig.json", .{ .truncate = true });
         defer config.close(io);
-        try config.writeStreamingAll(io, "{\"compilerOptions\":{\"allowJs\":true,\"checkJs\":true,\"strict\":true,\"noEmit\":true,\"module\":\"node16\",\"moduleResolution\":\"node16\",\"maxNodeModuleJsDepth\":1},\"files\":[\"main.ts\"]}");
+        try config.writeStreamingAll(io, "{\"compilerOptions\":{\"types\":[],\"allowJs\":true,\"checkJs\":true,\"strict\":true,\"noEmit\":true,\"module\":\"node16\",\"moduleResolution\":\"node16\",\"maxNodeModuleJsDepth\":1},\"files\":[\"main.ts\"]}");
         var importer = try tmp.dir.createFile(io, "main.ts", .{ .truncate = true });
         defer importer.close(io);
         try importer.writeStreamingAll(io, source);
@@ -15333,7 +15337,7 @@ test "LspProject: package exports revisions replace admitted JavaScript owners" 
     {
         var config = try tmp.dir.createFile(io, "tsconfig.json", .{ .truncate = true });
         defer config.close(io);
-        try config.writeStreamingAll(io, "{\"compilerOptions\":{\"allowJs\":true,\"checkJs\":true,\"strict\":true,\"noEmit\":true,\"module\":\"node16\",\"moduleResolution\":\"node16\",\"maxNodeModuleJsDepth\":1},\"files\":[\"main.ts\"]}");
+        try config.writeStreamingAll(io, "{\"compilerOptions\":{\"types\":[],\"allowJs\":true,\"checkJs\":true,\"strict\":true,\"noEmit\":true,\"module\":\"node16\",\"moduleResolution\":\"node16\",\"maxNodeModuleJsDepth\":1},\"files\":[\"main.ts\"]}");
         var importer = try tmp.dir.createFile(io, "main.ts", .{ .truncate = true });
         defer importer.close(io);
         try importer.writeStreamingAll(io, source);
@@ -15418,7 +15422,7 @@ test "LspProject: package exports revisions replace admitted JavaScript owners" 
     {
         var config = try tmp.dir.createFile(io, "tsconfig.json", .{ .truncate = true });
         defer config.close(io);
-        try config.writeStreamingAll(io, "{\"compilerOptions\":{\"allowJs\":true,\"checkJs\":true,\"strict\":true,\"noEmit\":true,\"module\":\"node16\",\"moduleResolution\":\"node16\",\"maxNodeModuleJsDepth\":0},\"files\":[\"main.ts\"]}");
+        try config.writeStreamingAll(io, "{\"compilerOptions\":{\"types\":[],\"allowJs\":true,\"checkJs\":true,\"strict\":true,\"noEmit\":true,\"module\":\"node16\",\"moduleResolution\":\"node16\",\"maxNodeModuleJsDepth\":0},\"files\":[\"main.ts\"]}");
     }
     const config_event = try std.json.Stringify.valueAlloc(a, .{ .jsonrpc = "2.0", .method = "workspace/didChangeWatchedFiles", .params = .{ .changes = .{.{ .uri = config_uri, .type = 2 }} } }, .{});
     defer a.free(config_event);
@@ -15463,7 +15467,7 @@ test "LspProject: watched creation admits a previously missing JavaScript import
     {
         var config = try tmp.dir.createFile(io, "tsconfig.json", .{ .truncate = true });
         defer config.close(io);
-        try config.writeStreamingAll(io, "{\"compilerOptions\":{\"allowJs\":true,\"strict\":true,\"noEmit\":true}}");
+        try config.writeStreamingAll(io, "{\"compilerOptions\":{\"types\":[],\"allowJs\":true,\"strict\":true,\"noEmit\":true}}");
     }
     {
         var owner = try tmp.dir.createFile(io, "owner.js", .{ .truncate = true });
@@ -15598,7 +15602,10 @@ fn testLspConstructionAllocations(relative: bool, with_paths: bool) !void {
     };
     const cwd = try std.process.currentPathAlloc(io, allocator);
     defer allocator.free(cwd);
-    const relative_config_path = try std.fs.path.relativeAlloc(allocator, cwd, null, cwd, config_path);
+    const relative_config_path = if (comptime @hasDecl(std.fs.path, "relativeAlloc"))
+        try std.fs.path.relativeAlloc(allocator, cwd, null, cwd, config_path)
+    else
+        try std.fs.path.relative(allocator, cwd, null, cwd, config_path);
     defer allocator.free(relative_config_path);
     // Zig 0.17's global testing SafeAllocator uses a persistent bump-bucket
     // whose growingResizeBucket outcome varies across iterations of

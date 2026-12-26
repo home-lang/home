@@ -79,6 +79,7 @@ pub const Registry = struct {
     nodes: std.ArrayListUnmanaged(NodeKey) = .empty,
     node_ids: std.AutoHashMapUnmanaged(NodeKey, hir.NodeId) = .empty,
     target_types: std.AutoHashMapUnmanaged(*const checker.Interner, TargetTypes) = .empty,
+    row_indexes: std.AutoHashMapUnmanaged(OwnerId, *RowIndex) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) Registry {
         return .{ .allocator = allocator };
@@ -88,6 +89,9 @@ pub const Registry = struct {
         var targets = self.target_types.valueIterator();
         while (targets.next()) |target| target.deinit(self.allocator);
         self.target_types.deinit(self.allocator);
+        var indexes = self.row_indexes.valueIterator();
+        while (indexes.next()) |index| self.destroyRowIndex(index.*);
+        self.row_indexes.deinit(self.allocator);
         self.node_ids.deinit(self.allocator);
         self.nodes.deinit(self.allocator);
         self.owners.deinit(self.allocator);
@@ -114,7 +118,26 @@ pub const Registry = struct {
     pub fn unregister(self: *Registry, id: OwnerId) Error!void {
         const view = try self.source(id);
         self.forgetTarget(view.types);
+        if (self.row_indexes.fetchRemove(id)) |entry| self.destroyRowIndex(entry.value);
         self.owners.items[@backingInt(id) - 1] = null;
+    }
+
+    /// The owner's metadata rows, indexed on first use. Registered owners are
+    /// immutable, so the result stays valid until the owner is unregistered.
+    pub fn rowIndex(self: *Registry, id: OwnerId) Error!*const RowIndex {
+        const view = try self.source(id);
+        if (self.row_indexes.get(id)) |index| return index;
+        try self.row_indexes.ensureUnusedCapacity(self.allocator, 1);
+        const index = try self.allocator.create(RowIndex);
+        errdefer self.allocator.destroy(index);
+        index.* = try RowIndex.init(self.allocator, view.checked);
+        self.row_indexes.putAssumeCapacityNoClobber(id, index);
+        return index;
+    }
+
+    fn destroyRowIndex(self: *Registry, index: *RowIndex) void {
+        index.deinit(self.allocator);
+        self.allocator.destroy(index);
     }
 
     /// Call before destroying an importing pool, including a failed/unregistered
@@ -175,6 +198,7 @@ pub const Registry = struct {
     /// unused strings/capacity on failure; no type or declaration refers to
     /// them until success. Registered owners themselves are not unregistered.
     pub const Selection = checker.checked_transfer.Selection;
+    pub const RowIndex = checker.checked_transfer.RowIndex;
 
     pub fn importOwner(
         self: *Registry,

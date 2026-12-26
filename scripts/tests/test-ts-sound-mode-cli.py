@@ -190,9 +190,37 @@ def main() -> int:
         (
             "hm9008-unverified-type-predicate",
             "export function isString(x: unknown): x is string {\n"
-            "  return typeof x === 'string';\n"
+            "  return true;\n"
             "}\n",
             ["HM9008"],
+        ),
+        (
+            "hm9008-negated-type-predicate",
+            "export function isString(x: unknown): x is string {\n"
+            "  return typeof x !== 'string';\n"
+            "}\n",
+            ["HM9008"],
+        ),
+        (
+            "hm9008-wrong-type-predicate",
+            "export function isString(x: unknown): x is string {\n"
+            "  return typeof x === 'number';\n"
+            "}\n",
+            ["HM9008"],
+        ),
+        (
+            "hm9008-other-parameter-type-predicate",
+            "export function isString(x: unknown, y: unknown): x is string {\n"
+            "  return typeof y === 'string';\n"
+            "}\n",
+            ["HM9008"],
+        ),
+        (
+            "hm9008-verified-typeof-predicate",
+            "export function isString(x: unknown): x is string {\n"
+            "  return typeof x === 'string';\n"
+            "}\n",
+            [],
         ),
         (
             "sound-escape-hatches-allowed",

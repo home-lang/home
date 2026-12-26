@@ -72,8 +72,14 @@ const OwnerMutex = struct {
     state: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
     fn lock(self: *OwnerMutex) void {
+        // Copying a provider's types can hold this for milliseconds, so stop
+        // spinning after a short burst and let the holder run.
+        var spins: u32 = 0;
         while (self.state.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
-            std.atomic.spinLoopHint();
+            if (spins < 128) {
+                spins += 1;
+                std.atomic.spinLoopHint();
+            } else std.Thread.yield() catch std.atomic.spinLoopHint();
         }
     }
 
@@ -2395,11 +2401,18 @@ pub const Program = struct {
                     else => error.EmitError,
                 };
             };
+            const row_index = self.owners.rowIndex(owner_file.owner) catch |err| {
+                self.owners_mutex.unlock();
+                return switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    else => error.EmitError,
+                };
+            };
             self.owners_mutex.unlock();
-            var preselected = source_owners.Registry.Selection.init(
+            var preselected = source_owners.Registry.Selection.initIndexed(
                 self.gpa,
                 owner_view.types,
-                owner_view.checked,
+                row_index,
                 .{ .types = roots.types.items, .names = roots.names.items, .declarations = roots.declarations.items },
             ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,

@@ -286,34 +286,191 @@ pub const Roots = struct {
 
 const Table = std.meta.FieldEnum(check.CheckedTypes);
 
+/// One owner's metadata rows, grouped by the type, name and declaration
+/// identities that can select them. Every consumer of a provider needs the same
+/// grouping, so a registry builds it once per immutable owner and shares it.
+/// Rows borrow the source tables, which must not change while this is alive.
+pub const RowIndex = struct {
+    checked: *const check.CheckedTypes,
+    rows: std.ArrayListUnmanaged(Row) = .empty,
+    /// First row of each table. Rows keep table declaration order, then the
+    /// table's own iteration order.
+    first: std.enums.EnumArray(Table, usize) = .initFill(0),
+    links: std.ArrayListUnmanaged(Link) = .empty,
+    types: Chains = .empty,
+    names: Chains = .empty,
+    declarations: Chains = .empty,
+
+    const Row = struct { key: *const anyopaque, value: *const anyopaque };
+    const Link = struct { row: u32, next: u32 };
+    const Chains = std.AutoHashMapUnmanaged(u32, u32);
+    const last_link = std.math.maxInt(u32);
+
+    pub fn init(allocator: std.mem.Allocator, checked: *const check.CheckedTypes) error{OutOfMemory}!RowIndex {
+        @setEvalBranchQuota(50000);
+        var self: RowIndex = .{ .checked = checked };
+        errdefer self.deinit(allocator);
+        inline for (comptime std.meta.fieldNames(check.CheckedTypes)) |name| {
+            const field = @field(Table, name);
+            const shape = comptime tableShape(field);
+            self.first.set(field, self.rows.items.len);
+            try self.rows.ensureUnusedCapacity(allocator, @field(checked, name).count());
+            var entries = @field(checked, name).iterator();
+            while (entries.next()) |entry| {
+                const row: u32 = @intCast(self.rows.items.len);
+                const has_value = comptime @TypeOf(entry.value_ptr.*) != void;
+                self.rows.appendAssumeCapacity(.{
+                    .key = @ptrCast(entry.key_ptr),
+                    .value = if (has_value) @ptrCast(entry.value_ptr) else @ptrCast(entry.key_ptr),
+                });
+                try self.link(allocator, shape.key, entry.key_ptr.*, row);
+                if (comptime reversesName(shape)) try self.link(allocator, shape.value, entry.value_ptr.*, row);
+            }
+        }
+        return self;
+    }
+
+    pub fn deinit(self: *RowIndex, allocator: std.mem.Allocator) void {
+        self.rows.deinit(allocator);
+        self.links.deinit(allocator);
+        self.types.deinit(allocator);
+        self.names.deinit(allocator);
+        self.declarations.deinit(allocator);
+    }
+
+    /// Name-keyed types are selected by either side of the row.
+    fn reversesName(comptime shape: MapShape) bool {
+        return shape.key == .string_id and shape.value == .type_id;
+    }
+
+    fn link(self: *RowIndex, allocator: std.mem.Allocator, comptime shape: Shape, value: anytype, row: u32) error{OutOfMemory}!void {
+        const chains = switch (shape) {
+            .type_id => if (value < @import("types.zig").Primitive.first_dynamic) return else &self.types,
+            .node_id => &self.declarations,
+            .string_id => &self.names,
+            .fields => |fields| {
+                inline for (fields) |field| try self.link(allocator, field.shape, @field(value, field.name), row);
+                return;
+            },
+            else => return,
+        };
+        try self.links.ensureUnusedCapacity(allocator, 1);
+        const head = try chains.getOrPut(allocator, value);
+        self.links.appendAssumeCapacity(.{ .row = row, .next = if (head.found_existing) head.value_ptr.* else last_link });
+        head.value_ptr.* = @intCast(self.links.items.len - 1);
+    }
+
+    fn end(self: *const RowIndex, comptime field: Table) usize {
+        return self.first.get(field) + @field(self.checked, @tagName(field)).count();
+    }
+
+    fn Key(comptime field: Table) type {
+        return @TypeOf(@as(@FieldType(check.CheckedTypes, @tagName(field)).KV, undefined).key);
+    }
+
+    fn Value(comptime field: Table) type {
+        return @TypeOf(@as(@FieldType(check.CheckedTypes, @tagName(field)).KV, undefined).value);
+    }
+
+    fn key(self: *const RowIndex, comptime field: Table, row: usize) Key(field) {
+        const typed: *const Key(field) = @ptrCast(@alignCast(self.rows.items[row].key));
+        return typed.*;
+    }
+
+    fn valueOf(self: *const RowIndex, comptime field: Table, row: usize) Value(field) {
+        if (comptime Value(field) == void) return {};
+        const typed: *const Value(field) = @ptrCast(@alignCast(self.rows.items[row].value));
+        return typed.*;
+    }
+};
+
+const RowSet = struct {
+    words: []u64 = &.{},
+
+    fn init(allocator: std.mem.Allocator, count: usize) error{OutOfMemory}!RowSet {
+        const words = try allocator.alloc(u64, std.math.divCeil(usize, count, 64) catch unreachable);
+        @memset(words, 0);
+        return .{ .words = words };
+    }
+
+    fn deinit(self: *RowSet, allocator: std.mem.Allocator) void {
+        allocator.free(self.words);
+    }
+
+    fn bit(row: usize) u64 {
+        return @as(u64, 1) << @intCast(row % 64);
+    }
+
+    fn contains(self: RowSet, row: usize) bool {
+        return self.words[row / 64] & bit(row) != 0;
+    }
+
+    fn add(self: RowSet, row: usize) void {
+        self.words[row / 64] |= bit(row);
+    }
+
+    fn remove(self: RowSet, row: usize) void {
+        self.words[row / 64] &= ~bit(row);
+    }
+
+    /// The first member in `[from, limit)`.
+    fn next(self: RowSet, from: usize, limit: usize) ?usize {
+        if (from >= limit) return null;
+        var word = from / 64;
+        var bits = self.words[word] & ~(bit(from) - 1);
+        while (bits == 0) {
+            word += 1;
+            if (word * 64 >= limit) return null;
+            bits = self.words[word];
+        }
+        const found = word * 64 + @ctz(bits);
+        return if (found < limit) found else null;
+    }
+};
+
 pub const Selection = struct {
     allocator: std.mem.Allocator,
     payloads: transfer.Reachability,
     checked_source: *const check.CheckedTypes,
+    index: *const RowIndex,
+    owned_index: ?*RowIndex = null,
     names: std.AutoHashMapUnmanaged(u32, void) = .empty,
     declarations: std.AutoHashMapUnmanaged(u32, void) = .empty,
-    rows: std.enums.EnumArray(Table, std.ArrayListUnmanaged(bool)) = .initFill(.empty),
-    selected_rows: usize = 0,
+    /// Rows a selected identity reaches that have not been visited yet.
+    eligible: RowSet = .{},
+    included: RowSet = .{},
     payload_cursor: usize = 0,
+    linked_payloads: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator, source: *const @import("interner.zig").Interner, checked: *const check.CheckedTypes, roots: Roots) Error!Selection {
+        const index = try allocator.create(RowIndex);
+        errdefer allocator.destroy(index);
+        index.* = try RowIndex.init(allocator, checked);
+        errdefer index.deinit(allocator);
+        var self = try initIndexed(allocator, source, index, roots);
+        self.owned_index = index;
+        return self;
+    }
+
+    /// Select from an owner whose rows are already indexed. The index must
+    /// outlive this selection.
+    pub fn initIndexed(allocator: std.mem.Allocator, source: *const @import("interner.zig").Interner, index: *const RowIndex, roots: Roots) Error!Selection {
         @setEvalBranchQuota(50000);
-        var self: Selection = .{ .allocator = allocator, .payloads = try transfer.Reachability.init(allocator, source), .checked_source = checked };
+        var self: Selection = .{
+            .allocator = allocator,
+            .payloads = try transfer.Reachability.init(allocator, source),
+            .checked_source = index.checked,
+            .index = index,
+        };
         errdefer self.deinit();
+        self.eligible = try RowSet.init(allocator, index.rows.items.len);
+        self.included = try RowSet.init(allocator, index.rows.items.len);
         for (roots.names) |name| try self.addName(name);
         for (roots.declarations) |node| try self.addDeclaration(node);
-        try self.payloads.include(roots.types);
-        inline for (comptime std.meta.fieldNames(check.CheckedTypes)) |name| {
-            const count = @field(checked, name).count();
-            if (count != 0) {
-                const field = @field(Table, name);
-                const list = self.rows.getPtr(field);
-                try list.resize(allocator, count);
-                @memset(list.items, false);
-            }
-        }
+        try self.addTypes(roots.types);
+        // Type IDs are assigned in selection order, so visit rows in ascending
+        // passes: a row reached behind the cursor waits for the next pass.
         while (true) {
-            const before = self.payloads.ids.items.len + self.names.count() + self.declarations.count() + self.selected_rows;
             while (self.payload_cursor < self.payloads.ids.items.len) : (self.payload_cursor += 1) {
                 const id = self.payloads.ids.items[self.payload_cursor];
                 try self.addDeclaration(source.typeSymbol(id));
@@ -322,38 +479,34 @@ pub const Selection = struct {
                     for (source.objectMembers(id)) |member_value| try self.addDeclaration(member_value.decl_node);
                 }
             }
+            var visited = false;
             inline for (comptime std.meta.fieldNames(check.CheckedTypes)) |name| {
                 const field = @field(Table, name);
-                const included = self.rows.getPtr(field).items;
-                if (included.len != 0) {
-                    const shape = comptime tableShape(field);
-                    var entries = @field(checked, name).iterator();
-                    var index: usize = 0;
-                    while (entries.next()) |entry| : (index += 1) {
-                        if (included[index]) continue;
-                        const reverse_name = comptime shape.key == .string_id and shape.value == .type_id;
-                        if (!self.matches(shape.key, entry.key_ptr.*) and
-                            !(reverse_name and self.matches(shape.value, entry.value_ptr.*))) continue;
-                        included[index] = true;
-                        self.selected_rows += 1;
-                        try self.collect(shape.key, entry.key_ptr.*);
-                        try self.collect(shape.value, entry.value_ptr.*);
-                        // Only declaration identity names participate in selection.
-                        // Parameter/member spellings still transfer, but must not
-                        // select unrelated same-spelled globals.
-                        if (comptime shape.key == .string_id) try self.addName(entry.key_ptr.*);
-                        if (comptime field == .class_name_by_instance or field == .class_name_by_static or
-                            field == .named_type_by_id or field == .enum_nominal_names or
-                            field == .substituted_interface_display_names or field == .synthetic_program_class_origins or
-                            field == .class_parent or field == .interface_extends_visibility_class)
-                        {
-                            try self.addName(entry.value_ptr.*);
-                        }
+                const shape = comptime tableShape(field);
+                const limit = index.end(field);
+                var position = index.first.get(field);
+                while (self.eligible.next(position, limit)) |row| : (position = row + 1) {
+                    visited = true;
+                    self.eligible.remove(row);
+                    self.included.add(row);
+                    const key = index.key(field, row);
+                    const value = index.valueOf(field, row);
+                    try self.collect(shape.key, key);
+                    try self.collect(shape.value, value);
+                    // Only declaration identity names participate in selection.
+                    // Parameter/member spellings still transfer, but must not
+                    // select unrelated same-spelled globals.
+                    if (comptime shape.key == .string_id) try self.addName(key);
+                    if (comptime field == .class_name_by_instance or field == .class_name_by_static or
+                        field == .named_type_by_id or field == .enum_nominal_names or
+                        field == .substituted_interface_display_names or field == .synthetic_program_class_origins or
+                        field == .class_parent or field == .interface_extends_visibility_class)
+                    {
+                        try self.addName(value);
                     }
                 }
             }
-            const after = self.payloads.ids.items.len + self.names.count() + self.declarations.count() + self.selected_rows;
-            if (after == before) break;
+            if (!visited and self.payload_cursor == self.payloads.ids.items.len) break;
         }
         return self;
     }
@@ -362,35 +515,44 @@ pub const Selection = struct {
         self.payloads.deinit();
         self.names.deinit(self.allocator);
         self.declarations.deinit(self.allocator);
-        inline for (comptime std.meta.fieldNames(check.CheckedTypes)) |name| self.rows.getPtr(@field(Table, name)).deinit(self.allocator);
+        self.eligible.deinit(self.allocator);
+        self.included.deinit(self.allocator);
+        if (self.owned_index) |index| {
+            index.deinit(self.allocator);
+            self.allocator.destroy(index);
+        }
+    }
+
+    fn reach(self: *Selection, chains: *const RowIndex.Chains, id: u32) void {
+        var next = chains.get(id) orelse return;
+        while (next != RowIndex.last_link) {
+            const link = self.index.links.items[next];
+            if (!self.included.contains(link.row)) self.eligible.add(link.row);
+            next = link.next;
+        }
+    }
+
+    fn addTypes(self: *Selection, ids: []const u32) Error!void {
+        try self.payloads.include(ids);
+        while (self.linked_payloads < self.payloads.ids.items.len) : (self.linked_payloads += 1) {
+            self.reach(&self.index.types, self.payloads.ids.items[self.linked_payloads]);
+        }
     }
 
     fn addName(self: *Selection, name: u32) Error!void {
-        if (name != 0) try self.names.put(self.allocator, name, {});
+        if (name == 0) return;
+        if (!(try self.names.getOrPut(self.allocator, name)).found_existing) self.reach(&self.index.names, name);
     }
 
     fn addDeclaration(self: *Selection, node: u32) Error!void {
-        if (node != 0 and node != @import("hir").none_node_id) try self.declarations.put(self.allocator, node, {});
-    }
-
-    fn matches(self: *const Selection, comptime shape: Shape, value: anytype) bool {
-        return switch (shape) {
-            .scalar => false,
-            .type_id => value >= @import("types.zig").Primitive.first_dynamic and self.payloads.contains(value),
-            .node_id => self.declarations.contains(value),
-            .string_id => self.names.contains(value),
-            .fields => |fields| blk: {
-                inline for (fields) |field| if (self.matches(field.shape, @field(value, field.name))) break :blk true;
-                break :blk false;
-            },
-            else => false,
-        };
+        if (node == 0 or node == @import("hir").none_node_id) return;
+        if (!(try self.declarations.getOrPut(self.allocator, node)).found_existing) self.reach(&self.index.declarations, node);
     }
 
     fn collect(self: *Selection, comptime shape: Shape, value: anytype) Error!void {
         switch (shape) {
             .scalar, .string_id => {},
-            .type_id => try self.payloads.include(&.{value}),
+            .type_id => try self.addTypes(&.{value}),
             .node_id => try self.addDeclaration(value),
             .slice => |element| for (value) |item| try self.collect(element.*, item),
             .list => |element| for (value.items) |item| try self.collect(element.*, item),
@@ -420,36 +582,33 @@ pub fn appendSelection(target: *@import("interner.zig").Interner, source: *const
     defer pending.deinit();
     var metadata = std.heap.ArenaAllocator.init(target.gpa);
     errdefer metadata.deinit();
-    const copied = try cloneSelected(metadata.allocator(), checked, pending.ids(), names, selection);
+    const copied = try cloneSelected(metadata.allocator(), pending.ids(), names, selection);
     return .{ .ids = pending.commit(), .checked = copied, .metadata = metadata.state };
 }
 
-fn cloneSelected(allocator: std.mem.Allocator, source: *const check.CheckedTypes, ids: transfer.Relocation, names: transfer.Names, selection: *const Selection) Error!check.CheckedTypes {
+fn cloneSelected(allocator: std.mem.Allocator, ids: transfer.Relocation, names: transfer.Names, selection: *const Selection) Error!check.CheckedTypes {
     @setEvalBranchQuota(50000);
     const copier: Copier = .{ .allocator = allocator, .ids = ids, .names = names };
     var result: check.CheckedTypes = .{};
     errdefer result.deinit(allocator);
     inline for (comptime std.meta.fieldNames(check.CheckedTypes)) |name| {
-        const included = selection.rows.get(@field(Table, name)).items;
-        if (included.len != 0) {
-            var count: u32 = 0;
-            for (included) |yes| if (yes) {
-                count += 1;
-            };
-            if (count != 0) {
-                const shape = comptime tableShape(@field(Table, name));
-                const destination = &@field(result, name);
-                try destination.ensureTotalCapacity(allocator, count);
-                var entries = @field(source, name).iterator();
-                var index: usize = 0;
-                while (entries.next()) |entry| : (index += 1) {
-                    if (!included[index]) continue;
-                    const key = try copier.copy(@TypeOf(entry.key_ptr.*), shape.key, entry.key_ptr.*);
-                    errdefer release(allocator, @TypeOf(key), shape.key, key);
-                    if (destination.contains(key)) return error.MetadataCollision;
-                    const value = try copier.copy(@TypeOf(entry.value_ptr.*), shape.value, entry.value_ptr.*);
-                    destination.putAssumeCapacityNoClobber(key, value);
-                }
+        const field = @field(Table, name);
+        const first = selection.index.first.get(field);
+        const limit = selection.index.end(field);
+        var count: u32 = 0;
+        var position = first;
+        while (selection.included.next(position, limit)) |row| : (position = row + 1) count += 1;
+        if (count != 0) {
+            const shape = comptime tableShape(field);
+            const destination = &@field(result, name);
+            try destination.ensureTotalCapacity(allocator, count);
+            position = first;
+            while (selection.included.next(position, limit)) |row| : (position = row + 1) {
+                const key = try copier.copy(RowIndex.Key(field), shape.key, selection.index.key(field, row));
+                errdefer release(allocator, @TypeOf(key), shape.key, key);
+                if (destination.contains(key)) return error.MetadataCollision;
+                const value = try copier.copy(RowIndex.Value(field), shape.value, selection.index.valueOf(field, row));
+                destination.putAssumeCapacityNoClobber(key, value);
             }
         }
     }
@@ -1033,4 +1192,38 @@ test "checked transfer: selection rejects another metadata owner before mutation
     var names: TestNames = .{};
     try T.expectError(error.InvalidTypeGraph, appendSelection(&target, &source, &other, names.callbacks(), &selected));
     try T.expectEqualDeep(before, poolLengths(&target.pool));
+}
+
+test "checked transfer: a shared row index selects the same rows for every consumer" {
+    var source = try sampleInterner();
+    defer source.deinit();
+    var checked = try sampleTables();
+    defer checked.deinit(T.allocator);
+    var index = try RowIndex.init(T.allocator, &checked);
+    defer index.deinit(T.allocator);
+    const roots: Roots = .{ .types = &.{27}, .names = &.{27}, .declarations = &.{27} };
+    var alone = try Selection.init(T.allocator, &source, &checked, roots);
+    defer alone.deinit();
+    for (0..2) |_| {
+        var shared = try Selection.initIndexed(T.allocator, &source, &index, roots);
+        defer shared.deinit();
+        try T.expectEqualSlices(u64, alone.included.words, shared.included.words);
+        try T.expectEqualSlices(check.TypeId, alone.payloads.ids.items, shared.payloads.ids.items);
+    }
+    var empty = try Selection.initIndexed(T.allocator, &source, &index, .{});
+    defer empty.deinit();
+    try T.expectEqual(@as(?usize, null), empty.included.next(0, index.rows.items.len));
+}
+
+test "checked transfer: row sets find members within a range" {
+    var set = try RowSet.init(T.allocator, 130);
+    defer set.deinit(T.allocator);
+    for ([_]usize{ 0, 63, 64, 129 }) |row| set.add(row);
+    try T.expectEqual(@as(?usize, 0), set.next(0, 130));
+    try T.expectEqual(@as(?usize, 63), set.next(1, 130));
+    try T.expectEqual(@as(?usize, null), set.next(1, 63));
+    try T.expectEqual(@as(?usize, 129), set.next(65, 130));
+    try T.expectEqual(@as(?usize, null), set.next(130, 130));
+    set.remove(64);
+    try T.expect(!set.contains(64) and set.contains(63));
 }
