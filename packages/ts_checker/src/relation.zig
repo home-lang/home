@@ -69,9 +69,10 @@ fn orderTypeId(context: TypeId, item: TypeId) std.math.Order {
 
 /// Layout: `rel:8 | source:28 | target:28`.
 pub fn packKey(rel: Relation, src: TypeId, tgt: TypeId) u64 {
+    std.debug.assert(src < (@as(TypeId, 1) << 28) and tgt < (@as(TypeId, 1) << 28));
     return (@as(u64, @backingInt(rel)) << 56) |
-        (@as(u64, src) << 28) |
-        @as(u64, tgt);
+        (@as(u64, src & 0x0fff_ffff) << 28) |
+        @as(u64, tgt & 0x0fff_ffff);
 }
 
 /// L1 capacity — per-worker, lockless, sized to fit the hot working
@@ -156,27 +157,15 @@ pub const L1Cache = struct {
 
     /// Insert/overwrite; evicts the oldest half on overflow.
     pub fn insert(self: *L1Cache, key: u64, r: Result) !void {
-        // Resolve the slot once. `getPtr` followed by `put` hashes every new
-        // relation twice on this hot path.
-        const entry = try self.table.getOrPut(self.gpa, key);
-        entry.value_ptr.* = r;
-        // Updating an existing key keeps insertion order — no eviction.
-        if (entry.found_existing) return;
-        if (self.ring_len >= self.cap) {
-            // Evict the oldest half of the ring in FIFO order.
-            const drop = self.cap / 2;
-            var i: u32 = 0;
-            while (i < drop) : (i += 1) {
-                const evict_key = self.ring[self.ring_head];
-                _ = self.table.remove(evict_key);
-                self.ring_head = (self.ring_head + 1) % self.cap;
-                self.ring_len -= 1;
-            }
-            // FIFO churn otherwise fills the open-addressed table with
-            // tombstones, making misses probe the entire backing capacity.
-            // Rehash in place after the batch; no entry pointers escape here.
-            self.table.rehash(std.hash_map.AutoContext(u64){});
-        } else if (self.ring_len >= self.ring.len) {
+        if (self.cap == 0) return;
+        // Fast path: updating an existing key never needs ring growth or eviction.
+        if (self.table.getPtr(key)) |existing| {
+            existing.* = r;
+            return;
+        }
+        // Grow the ring BEFORE inserting into `self.table` so OOM leaves
+        // `table` and `ring` completely synchronized!
+        if (self.ring_len < self.cap and self.ring_len >= self.ring.len) {
             const initial: u32 = @min(self.cap, 256);
             const grown: u32 = if (self.ring.len == 0)
                 initial
@@ -194,6 +183,24 @@ pub const L1Cache = struct {
             if (self.ring.len > 0) self.gpa.free(self.ring);
             self.ring = new_ring;
             self.ring_head = 0;
+        }
+        const entry = try self.table.getOrPut(self.gpa, key);
+        entry.value_ptr.* = r;
+        if (entry.found_existing) return;
+        if (self.ring_len >= self.cap) {
+            // Evict the oldest half of the ring in FIFO order (at least 1 for cap == 1).
+            const drop = @max(@as(u32, 1), self.cap / 2);
+            var i: u32 = 0;
+            while (i < drop) : (i += 1) {
+                const evict_key = self.ring[self.ring_head];
+                _ = self.table.remove(evict_key);
+                self.ring_head = (self.ring_head + 1) % self.cap;
+                self.ring_len -= 1;
+            }
+            // FIFO churn otherwise fills the open-addressed table with
+            // tombstones, making misses probe the entire backing capacity.
+            // Rehash in place after the batch; no entry pointers escape here.
+            self.table.rehash(std.hash_map.AutoContext(u64){});
         }
         const tail = (self.ring_head + self.ring_len) % @as(u32, @intCast(self.ring.len));
         self.ring[tail] = key;
@@ -254,6 +261,7 @@ pub const L2Cache = struct {
     }
 
     pub fn insert(self: *L2Cache, key: u64, r: Result) !void {
+        if (self.cap == 0) return;
         self.mu.lock();
         defer self.mu.unlock();
         if (self.ring.len == 0) {
@@ -264,7 +272,7 @@ pub const L2Cache = struct {
         self.has_entries.store(true, .release);
         if (entry.found_existing) return;
         if (self.ring_len >= self.cap) {
-            const drop = self.cap / 2;
+            const drop = @max(@as(u32, 1), self.cap / 2);
             var i: u32 = 0;
             while (i < drop) : (i += 1) {
                 const evict_key = self.ring[self.ring_head];
@@ -299,6 +307,9 @@ pub const L2Cache = struct {
 pub const TwoLevelCache = struct {
     l1: L1Cache,
     l2: L2Cache,
+    /// Non-evictable set of in-flight `.pending` cycle markers so deep
+    /// recursive type graphs can never lose an active cycle marker to L1 FIFO eviction.
+    active_pending: std.AutoHashMapUnmanaged(u64, void) = .empty,
     /// Counts L1 inserts; promotes to L2 when `% stride == 0`.
     promotion_counter: u32 = 0,
     promotion_stride: u32 = L2_PROMOTION_STRIDE,
@@ -320,14 +331,16 @@ pub const TwoLevelCache = struct {
     }
 
     pub fn deinit(self: *TwoLevelCache) void {
+        self.active_pending.deinit(self.l1.gpa);
         self.l1.deinit();
         self.l2.deinit();
     }
 
-    /// Probe L1, then L2. On L2 hit, repopulate L1 (lockless after
-    /// this call) so subsequent lookups on this worker stay fast.
+    /// Probe active pending set, then L1, then L2. On L2 hit, repopulate L1
+    /// (lockless after this call) so subsequent lookups on this worker stay fast.
     pub fn lookup(self: *TwoLevelCache, rel: Relation, src: TypeId, tgt: TypeId) Result {
         const key = packKey(rel, src, tgt);
+        if (self.active_pending.count() > 0 and self.active_pending.contains(key)) return .pending;
         const l1_hit = self.l1.lookup(key);
         if (l1_hit != .miss) return l1_hit;
         if (!self.enable_l2) return .miss;
@@ -342,13 +355,16 @@ pub const TwoLevelCache = struct {
 
     pub fn put(self: *TwoLevelCache, rel: Relation, src: TypeId, tgt: TypeId, r: Result) !void {
         const key = packKey(rel, src, tgt);
+        if (r == .pending) {
+            try self.active_pending.put(self.l1.gpa, key, {});
+            return;
+        }
+        _ = self.active_pending.remove(key);
         try self.l1.insert(key, r);
         if (!self.enable_l2) return;
         self.promotion_counter +%= 1;
-        // Promote every Nth insert to L2. `pending` markers are
-        // transient and would just be overwritten — skip them so L2
-        // doesn't fill with mid-computation noise.
-        if (r != .pending and self.promotion_counter % self.promotion_stride == 0) {
+        // Promote every Nth insert to L2.
+        if (self.promotion_counter % self.promotion_stride == 0) {
             try self.l2.insert(key, r);
         }
     }
@@ -357,7 +373,7 @@ pub const TwoLevelCache = struct {
     /// Note: L1 ⊂ L2 is *not* guaranteed (entries can be evicted from
     /// either independently), so this is an upper bound on uniques.
     pub fn count(self: *TwoLevelCache) u32 {
-        return self.l1.count() + self.l2.count();
+        return self.l1.count() + self.l2.count() + self.active_pending.count();
     }
 };
 
@@ -6002,4 +6018,25 @@ test "Engine: sound mode rejects mutable array covariance and method bivariance 
     try T.expectEqual(Engine.SoundViolation.unsound_variance, e_sound.consumeSoundViolation());
     try T.expect(!try e_sound.isAssignableTo(sub_handler, base_handler));
     try T.expectEqual(Engine.SoundViolation.unsound_variance, e_sound.consumeSoundViolation());
+}
+
+test "L1Cache cap == 1 and TwoLevelCache non-evictable pending markers" {
+    var l1 = try L1Cache.initWithCapacity(T.allocator, 1);
+    defer l1.deinit();
+    try l1.insert(packKey(.assignable, 1, 2), .yes);
+    try l1.insert(packKey(.assignable, 3, 4), .no);
+    try T.expectEqual(@as(u32, 1), l1.count());
+    try T.expectEqual(Result.no, l1.lookup(packKey(.assignable, 3, 4)));
+
+    var cache = try TwoLevelCache.init(T.allocator);
+    defer cache.deinit();
+    try cache.put(.assignable, 99999, 100000, .pending);
+    var k: u32 = 1;
+    while (k < L1_CAPACITY + 32) : (k += 1) {
+        try cache.put(.assignable, k, k + 1, .yes);
+    }
+    // Active pending cycle marker must survive full L1 FIFO churn.
+    try T.expectEqual(Result.pending, cache.lookup(.assignable, 99999, 100000));
+    try cache.put(.assignable, 99999, 100000, .yes);
+    try T.expectEqual(Result.yes, cache.lookup(.assignable, 99999, 100000));
 }

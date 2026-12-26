@@ -83,6 +83,16 @@ fn appendEscapedStringLiteral(
     }
 }
 
+fn isSimpleIdent(name: []const u8) bool {
+    if (name.len == 0) return false;
+    const c0 = name[0];
+    if (!((c0 >= 'a' and c0 <= 'z') or (c0 >= 'A' and c0 <= 'Z') or c0 == '_' or c0 == '$')) return false;
+    for (name[1..]) |c| {
+        if (!((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_' or c == '$')) return false;
+    }
+    return true;
+}
+
 /// Append the TS source representation of `id` to `buf`.
 pub fn renderTypeInto(
     buf: *std.ArrayListUnmanaged(u8),
@@ -119,18 +129,63 @@ fn renderTypeIntoCtx(
     defer {
         if (tracks_children) _ = ctx.stack.pop();
     }
-    // Union flags OR-merge their constituents, so guard the
-    // primitive shortcuts against `is_union` — otherwise a union
-    // like `string | null` would render as `null` here. The union
-    // branch below handles each constituent recursively.
-    if (!flags.is_union and !flags.is_intersection) {
-        if (flags.is_any) return buf.appendSlice(gpa, "any");
-        if (flags.is_unknown) return buf.appendSlice(gpa, "unknown");
-        if (flags.is_never) return buf.appendSlice(gpa, "never");
-        if (flags.is_void) return buf.appendSlice(gpa, "void");
-        if (flags.is_null) return buf.appendSlice(gpa, "null");
-        if (flags.is_undefined) return buf.appendSlice(gpa, "undefined");
+    // Union and intersection flags OR-merge their constituents' flags, so
+    // dispatch compound types BEFORE checking `is_literal`, `is_object_type`,
+    // `is_signature`, or primitive flags (otherwise a union like `"a" | "b"`
+    // or `{ x: number } | null` would index into the wrong payload table!).
+    if (flags.is_union) {
+        // Render order mirrors tsc: regular members in their
+        // interner order first, then `null`, then `undefined`.
+        const members = ti.unionMembers(id);
+        var first = true;
+        var has_null = false;
+        var has_undefined = false;
+        for (members) |m| {
+            const mf = ti.pool.flagsOf(m);
+            if (mf.is_null and !mf.is_union and !mf.is_intersection) {
+                has_null = true;
+                continue;
+            }
+            if (mf.is_undefined and !mf.is_union and !mf.is_intersection) {
+                has_undefined = true;
+                continue;
+            }
+            if (!first) try buf.appendSlice(gpa, " | ");
+            const needs_parens = (mf.is_signature and !mf.is_union and !mf.is_intersection);
+            if (needs_parens) try buf.append(gpa, '(');
+            try renderTypeIntoCtx(buf, gpa, ti, sint, m, depth + 1, ctx);
+            if (needs_parens) try buf.append(gpa, ')');
+            first = false;
+        }
+        if (has_null) {
+            if (!first) try buf.appendSlice(gpa, " | ");
+            try buf.appendSlice(gpa, "null");
+            first = false;
+        }
+        if (has_undefined) {
+            if (!first) try buf.appendSlice(gpa, " | ");
+            try buf.appendSlice(gpa, "undefined");
+        }
+        return;
     }
+    if (flags.is_intersection) {
+        const members = ti.intersectionMembers(id);
+        for (members, 0..) |m, i| {
+            if (i > 0) try buf.appendSlice(gpa, " & ");
+            const mf = ti.pool.flagsOf(m);
+            const needs_parens = mf.is_union or (mf.is_signature and !mf.is_intersection);
+            if (needs_parens) try buf.append(gpa, '(');
+            try renderTypeIntoCtx(buf, gpa, ti, sint, m, depth + 1, ctx);
+            if (needs_parens) try buf.append(gpa, ')');
+        }
+        return;
+    }
+    if (flags.is_any) return buf.appendSlice(gpa, "any");
+    if (flags.is_unknown) return buf.appendSlice(gpa, "unknown");
+    if (flags.is_never) return buf.appendSlice(gpa, "never");
+    if (flags.is_void) return buf.appendSlice(gpa, "void");
+    if (flags.is_null) return buf.appendSlice(gpa, "null");
+    if (flags.is_undefined) return buf.appendSlice(gpa, "undefined");
     if (flags.is_literal) {
         // Enum-member literals (`Choice.Yes`) display by their
         // qualified name, not their underlying value — matching tsc's
@@ -197,7 +252,13 @@ fn renderTypeIntoCtx(
                 continue;
             }
             if (m.is_readonly) try buf.appendSlice(gpa, "readonly ");
-            try buf.appendSlice(gpa, member_name);
+            if (isSimpleIdent(member_name)) {
+                try buf.appendSlice(gpa, member_name);
+            } else {
+                try buf.append(gpa, '"');
+                try appendEscapedStringLiteral(buf, gpa, member_name);
+                try buf.append(gpa, '"');
+            }
             if (m.is_optional) try buf.append(gpa, '?');
             // Render method-shorthand members as `name(params): ret`
             // so error messages mirror upstream tsc — `{ f(): void }`
@@ -225,11 +286,21 @@ fn renderTypeIntoCtx(
         return;
     }
     if (flags.is_signature) {
+        const sig_payload = ti.pool.signature_payloads.items[ti.pool.payloadOf(id)];
+        if (sig_payload.is_abstract_construct) try buf.appendSlice(gpa, "abstract ");
+        if (sig_payload.is_construct) try buf.appendSlice(gpa, "new ");
         try buf.append(gpa, '(');
+        var param_emitted = false;
+        if (sig_payload.has_this_type and sig_payload.this_type != types.Primitive.none) {
+            try buf.appendSlice(gpa, "this: ");
+            try renderTypeIntoCtx(buf, gpa, ti, sint, sig_payload.this_type, depth + 1, ctx);
+            param_emitted = true;
+        }
         const params = ti.signatureParams(id);
-        for (params, 0..) |p, i| {
-            if (i > 0) try buf.appendSlice(gpa, ", ");
+        for (params) |p| {
+            if (param_emitted) try buf.appendSlice(gpa, ", ");
             try renderTypeIntoCtx(buf, gpa, ti, sint, p, depth + 1, ctx);
+            param_emitted = true;
         }
         try buf.appendSlice(gpa, ") => ");
         if (ti.signatureReturn(id)) |ret| {
@@ -239,47 +310,100 @@ fn renderTypeIntoCtx(
         }
         return;
     }
-    if (flags.is_union) {
-        // Render order mirrors tsc: regular members in their
-        // interner order first, then `null`, then `undefined`.
-        // Without this, `T | undefined` parameter targets render as
-        // `undefined | T` because `undefined`'s primitive TypeId is
-        // numerically smaller. Fixture: `callWithSpread5.ts(6,4)`.
-        const members = ti.unionMembers(id);
-        var first = true;
-        var has_null = false;
-        var has_undefined = false;
-        for (members) |m| {
-            const mf = ti.pool.flagsOf(m);
-            if (mf.is_null) {
-                has_null = true;
-                continue;
+    if (flags.is_tuple) {
+        const pi = ti.pool.payloadOf(id);
+        if (pi < ti.pool.tuple_payloads.items.len) {
+            const tp = ti.pool.tuple_payloads.items[pi];
+            const elems = ti.pool.tuple_element_pool.items[tp.elements_start .. tp.elements_start + tp.elements_len];
+            try buf.append(gpa, '[');
+            for (elems, 0..) |e, i| {
+                if (i > 0) try buf.appendSlice(gpa, ", ");
+                if (e.is_rest) try buf.appendSlice(gpa, "...");
+                try renderTypeIntoCtx(buf, gpa, ti, sint, e.type, depth + 1, ctx);
+                if (e.is_optional) try buf.append(gpa, '?');
             }
-            if (mf.is_undefined) {
-                has_undefined = true;
-                continue;
+            try buf.append(gpa, ']');
+            return;
+        }
+    }
+    if (flags.is_keyof) {
+        const pi = ti.pool.payloadOf(id);
+        if (pi < ti.pool.keyof_payloads.items.len) {
+            try buf.appendSlice(gpa, "keyof ");
+            try renderTypeIntoCtx(buf, gpa, ti, sint, ti.pool.keyof_payloads.items[pi].operand, depth + 1, ctx);
+            return;
+        }
+    }
+    if (flags.is_indexed_access) {
+        const pi = ti.pool.payloadOf(id);
+        if (pi < ti.pool.indexed_access_payloads.items.len) {
+            const ia = ti.pool.indexed_access_payloads.items[pi];
+            try renderTypeIntoCtx(buf, gpa, ti, sint, ia.object, depth + 1, ctx);
+            try buf.append(gpa, '[');
+            try renderTypeIntoCtx(buf, gpa, ti, sint, ia.index, depth + 1, ctx);
+            try buf.append(gpa, ']');
+            return;
+        }
+    }
+    if (flags.is_conditional) {
+        if (ti.conditionalPayloadOrNull(id)) |c| {
+            try renderTypeIntoCtx(buf, gpa, ti, sint, c.check_type, depth + 1, ctx);
+            try buf.appendSlice(gpa, " extends ");
+            try renderTypeIntoCtx(buf, gpa, ti, sint, c.extends_type, depth + 1, ctx);
+            try buf.appendSlice(gpa, " ? ");
+            try renderTypeIntoCtx(buf, gpa, ti, sint, c.true_branch, depth + 1, ctx);
+            try buf.appendSlice(gpa, " : ");
+            try renderTypeIntoCtx(buf, gpa, ti, sint, c.false_branch, depth + 1, ctx);
+            return;
+        }
+    }
+    if (flags.is_mapped) {
+        if (ti.mappedPayloadOrNull(id)) |m| {
+            try buf.appendSlice(gpa, "{ ");
+            if (m.readonly == .add) try buf.appendSlice(gpa, "readonly ") else if (m.readonly == .remove) try buf.appendSlice(gpa, "-readonly ");
+            try buf.append(gpa, '[');
+            if (m.key_parameter != types.Primitive.none and ti.pool.flagsOf(m.key_parameter).is_type_parameter) {
+                const kp = ti.pool.type_parameter_payloads.items[ti.pool.payloadOf(m.key_parameter)];
+                try buf.appendSlice(gpa, sint.get(kp.name));
+            } else {
+                try buf.append(gpa, 'K');
             }
-            if (!first) try buf.appendSlice(gpa, " | ");
-            try renderTypeIntoCtx(buf, gpa, ti, sint, m, depth + 1, ctx);
-            first = false;
+            try buf.appendSlice(gpa, " in ");
+            try renderTypeIntoCtx(buf, gpa, ti, sint, m.constraint, depth + 1, ctx);
+            try buf.append(gpa, ']');
+            if (m.optional == .add) try buf.append(gpa, '?') else if (m.optional == .remove) try buf.appendSlice(gpa, "-?");
+            try buf.appendSlice(gpa, ": ");
+            try renderTypeIntoCtx(buf, gpa, ti, sint, m.template, depth + 1, ctx);
+            try buf.appendSlice(gpa, " }");
+            return;
         }
-        if (has_null) {
-            if (!first) try buf.appendSlice(gpa, " | ");
-            try buf.appendSlice(gpa, "null");
-            first = false;
+    }
+    if (flags.is_template_literal) {
+        const texts = ti.templateLiteralTexts(id);
+        const tys = ti.templateLiteralTypes(id);
+        try buf.append(gpa, '`');
+        for (texts, 0..) |tid, i| {
+            try buf.appendSlice(gpa, sint.get(tid));
+            if (i < tys.len) {
+                try buf.appendSlice(gpa, "${");
+                try renderTypeIntoCtx(buf, gpa, ti, sint, tys[i], depth + 1, ctx);
+                try buf.append(gpa, '}');
+            }
         }
-        if (has_undefined) {
-            if (!first) try buf.appendSlice(gpa, " | ");
-            try buf.appendSlice(gpa, "undefined");
-        }
+        try buf.append(gpa, '`');
         return;
     }
-    if (flags.is_intersection) {
-        const members = ti.intersectionMembers(id);
-        for (members, 0..) |m, i| {
-            if (i > 0) try buf.appendSlice(gpa, " & ");
-            try renderTypeIntoCtx(buf, gpa, ti, sint, m, depth + 1, ctx);
-        }
+    if (flags.is_string_mapping) {
+        const sm = ti.stringMappingPayload(id);
+        const name = switch (sm.kind) {
+            .uppercase => "Uppercase<",
+            .lowercase => "Lowercase<",
+            .capitalize => "Capitalize<",
+            .uncapitalize => "Uncapitalize<",
+        };
+        try buf.appendSlice(gpa, name);
+        try renderTypeIntoCtx(buf, gpa, ti, sint, sm.inner, depth + 1, ctx);
+        try buf.append(gpa, '>');
         return;
     }
     if (flags.is_string) return buf.appendSlice(gpa, "string");
@@ -497,4 +621,30 @@ test "renderType: signature" {
     const out = try renderType(T.allocator, &ti, &sint, sig);
     defer T.allocator.free(out);
     try T.expectEqualStrings("(number, string) => boolean", out);
+}
+
+test "renderType: union of literals and parenthesized signatures/unions" {
+    var ti = try interner_mod.Interner.init(T.allocator);
+    defer ti.deinit();
+    var sint = try string_interner.Interner.init(T.allocator);
+    defer sint.deinit();
+
+    const s_a = try ti.internStringLiteral(try sint.intern("a"));
+    const s_b = try ti.internStringLiteral(try sint.intern("b"));
+    const u_lits = try ti.internUnion(&.{ s_a, s_b });
+    const out_lits = try renderType(T.allocator, &ti, &sint, u_lits);
+    defer T.allocator.free(out_lits);
+    try T.expectEqualStrings("\"a\" | \"b\"", out_lits);
+
+    const sig = try ti.internSignature(&.{}, types.Primitive.void_t, false);
+    const sig_or_null = try ti.internUnion(&.{ sig, types.Primitive.null_t });
+    const out_sig = try renderType(T.allocator, &ti, &sint, sig_or_null);
+    defer T.allocator.free(out_sig);
+    try T.expectEqualStrings("(() => void) | null", out_sig);
+
+    const a_or_b = try ti.internUnion(&.{ types.Primitive.string_t, types.Primitive.number_t });
+    const inter = try ti.internIntersection(&.{ a_or_b, types.Primitive.object_t });
+    const out_inter = try renderType(T.allocator, &ti, &sint, inter);
+    defer T.allocator.free(out_inter);
+    try T.expectEqualStrings("object & (string | number)", out_inter);
 }

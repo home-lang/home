@@ -8613,7 +8613,12 @@ pub const Checker = struct {
             if (expr_t == types.Primitive.none or target_t == types.Primitive.none) continue;
             // `as unknown` is a safe widening upcast; `as any` is already flagged by HM9001.
             if (target_t == types.Primitive.unknown or types.Primitive.isAnyLike(target_t)) continue;
-            if (self.engine.isAssignableTo(expr_t, target_t) catch return error.OutOfMemory) continue;
+            // `any as T` is an UNCHECKED downcast (even though `any` is assignable to `T` in TS).
+            if (!types.Primitive.isAnyLike(expr_t) and
+                (self.engine.isAssignableTo(expr_t, target_t) catch return error.OutOfMemory))
+            {
+                continue;
+            }
             try self.appendHomeRuleDiagnostic(node, null, definition);
         }
     }
@@ -8637,6 +8642,55 @@ pub const Checker = struct {
         }
     }
 
+    /// Verify whether a `x is T` type predicate function is a simple, statically
+    /// sound primitive `typeof` guard (`return typeof x === "string"` etc.).
+    fn isVerifiedSimpleTypeGuard(self: *const Checker, pred_node: NodeId) bool {
+        const pred = hir_mod.typePredicateOf(self.hir, pred_node);
+        if (pred.is_asserts) return false;
+        if (pred.target_type == hir_mod.none_node_id or self.hir.kindOf(pred.target_type) != .type_ref) return false;
+        const target_ref = hir_mod.typeRefOf(self.hir, pred.target_type);
+        if (target_ref.qualifier_len != 0 or target_ref.args_len != 0) return false;
+        const expected_typeof = self.string_interner.get(target_ref.name);
+        const valid_typeof = std.mem.eql(u8, expected_typeof, "string") or
+            std.mem.eql(u8, expected_typeof, "number") or
+            std.mem.eql(u8, expected_typeof, "boolean") or
+            std.mem.eql(u8, expected_typeof, "bigint") or
+            std.mem.eql(u8, expected_typeof, "symbol") or
+            std.mem.eql(u8, expected_typeof, "undefined");
+        if (!valid_typeof) return false;
+
+        const parent = self.hir.parentOf(pred_node);
+        if (parent == hir_mod.none_node_id) return false;
+        const body_expr: NodeId = switch (self.hir.kindOf(parent)) {
+            .fn_decl => blk: {
+                const body = hir_mod.fnDeclOf(self.hir, parent).body;
+                if (body == hir_mod.none_node_id or self.hir.kindOf(body) != .block_stmt) return false;
+                const stmts = hir_mod.blockStmts(self.hir, body);
+                if (stmts.len != 1 or self.hir.kindOf(stmts[0]) != .return_stmt) return false;
+                break :blk hir_mod.returnOf(self.hir, stmts[0]).value;
+            },
+            else => return false,
+        };
+        if (body_expr == hir_mod.none_node_id or self.hir.kindOf(body_expr) != .binary_op) return false;
+        const bin = hir_mod.binopOf(self.hir, body_expr);
+        if (bin.op != .eq_strict and bin.op != .eq) return false;
+        // Match `typeof <param> === "<expected>"` or `"<expected>" === typeof <param>`.
+        const pairs = [_][2]NodeId{ .{ bin.lhs, bin.rhs }, .{ bin.rhs, bin.lhs } };
+        for (pairs) |pair| {
+            const left = pair[0];
+            const right = pair[1];
+            if (left == hir_mod.none_node_id or right == hir_mod.none_node_id) continue;
+            if (self.hir.kindOf(left) != .unary_op or self.hir.kindOf(right) != .literal_string) continue;
+            const un = hir_mod.unaryOf(self.hir, left);
+            if (un.op != .typeof or un.operand == hir_mod.none_node_id) continue;
+            if (self.hir.kindOf(un.operand) != .identifier) continue;
+            if (hir_mod.identifierOf(self.hir, un.operand).name != pred.param_name) continue;
+            const lit_str = self.string_interner.get(hir_mod.literalStringOf(self.hir, right).value);
+            if (std.mem.eql(u8, lit_str, expected_typeof)) return true;
+        }
+        return false;
+    }
+
     /// HM9008: reject unverified user-defined type predicates (`x is T`, `asserts x is T`) in sound mode.
     fn checkNoUnverifiedTypePredicateRule(self: *Checker, definition: HomeRuleDefinition) CheckError!void {
         const total = self.hir.nodeCount();
@@ -8645,6 +8699,7 @@ pub const Checker = struct {
             if (self.hir.kindOf(node) != .type_predicate_type) continue;
             const span = self.hir.spanOf(node);
             if (span.start >= span.end) continue;
+            if (self.isVerifiedSimpleTypeGuard(node)) continue;
             try self.appendHomeRuleDiagnostic(node, null, definition);
         }
     }
@@ -8660,15 +8715,57 @@ pub const Checker = struct {
         return lower.MachineNumericKind.parse(self.string_interner.get(r.name));
     }
 
+    fn enclosingScopeForMachineNumeric(self: *const Checker, node: NodeId) NodeId {
+        var cur = self.hir.parentOf(node);
+        var depth: usize = 0;
+        while (cur != hir_mod.none_node_id and depth < 64) : (depth += 1) {
+            switch (self.hir.kindOf(cur)) {
+                .fn_decl, .fn_expr, .arrow_fn, .block_stmt => return cur,
+                else => {},
+            }
+            const p = self.hir.parentOf(cur);
+            if (p == cur) break;
+            cur = p;
+        }
+        return hir_mod.none_node_id;
+    }
+
+    const MachineNumericScopeKey = struct {
+        scope: NodeId,
+        name: hir_mod.StringId,
+    };
+
+    fn lookupScopedMachineNumeric(
+        self: *const Checker,
+        use_node: NodeId,
+        name: hir_mod.StringId,
+        bindings: *const std.AutoHashMapUnmanaged(MachineNumericScopeKey, lower.MachineNumericKind),
+    ) ?lower.MachineNumericKind {
+        var cur = use_node;
+        var depth: usize = 0;
+        while (cur != hir_mod.none_node_id and depth < 64) : (depth += 1) {
+            switch (self.hir.kindOf(cur)) {
+                .fn_decl, .fn_expr, .arrow_fn, .block_stmt => {
+                    if (bindings.get(.{ .scope = cur, .name = name })) |mk| return mk;
+                },
+                else => {},
+            }
+            const p = self.hir.parentOf(cur);
+            if (p == cur) break;
+            cur = p;
+        }
+        return bindings.get(.{ .scope = hir_mod.none_node_id, .name = name });
+    }
+
     fn machineNumericKindOfExpr(
         self: *const Checker,
         node: NodeId,
-        bindings: *const std.AutoHashMapUnmanaged(hir_mod.StringId, lower.MachineNumericKind),
+        bindings: *const std.AutoHashMapUnmanaged(MachineNumericScopeKey, lower.MachineNumericKind),
         fn_returns: *const std.AutoHashMapUnmanaged(hir_mod.StringId, lower.MachineNumericKind),
     ) ?lower.MachineNumericKind {
         if (node == hir_mod.none_node_id) return null;
         return switch (self.hir.kindOf(node)) {
-            .identifier => bindings.get(hir_mod.identifierOf(self.hir, node).name),
+            .identifier => self.lookupScopedMachineNumeric(node, hir_mod.identifierOf(self.hir, node).name, bindings),
             .binary_op => blk: {
                 const b = hir_mod.binopOf(self.hir, node);
                 const lk = self.machineNumericKindOfExpr(b.lhs, bindings, fn_returns);
@@ -8691,10 +8788,10 @@ pub const Checker = struct {
     }
 
     /// HM9009: enforce distinct machine numeric types (`i8`..`i64`, `u8`..`u64`,
-    /// `f32`, `f64`) under Home sound mode (#817).
+    /// `f32`, `f64`) under Home sound mode (#817), scoped lexically per block/function.
     fn checkMachineNumericTypesRule(self: *Checker, definition: HomeRuleDefinition) CheckError!void {
         const total = self.hir.nodeCount();
-        var bindings: std.AutoHashMapUnmanaged(hir_mod.StringId, lower.MachineNumericKind) = .empty;
+        var bindings: std.AutoHashMapUnmanaged(MachineNumericScopeKey, lower.MachineNumericKind) = .empty;
         defer bindings.deinit(self.gpa);
         var fn_returns: std.AutoHashMapUnmanaged(hir_mod.StringId, lower.MachineNumericKind) = .empty;
         defer fn_returns.deinit(self.gpa);
@@ -8713,7 +8810,8 @@ pub const Checker = struct {
                     const v = hir_mod.varDeclOf(self.hir, node);
                     if (v.name != hir_mod.none_node_id and self.hir.kindOf(v.name) == .identifier) {
                         if (self.machineNumericKindOfTypeNode(v.type_annotation)) |mk| {
-                            try bindings.put(self.gpa, hir_mod.identifierOf(self.hir, v.name).name, mk);
+                            const scope = self.enclosingScopeForMachineNumeric(node);
+                            try bindings.put(self.gpa, .{ .scope = scope, .name = hir_mod.identifierOf(self.hir, v.name).name }, mk);
                         }
                     }
                 },
@@ -8721,7 +8819,8 @@ pub const Checker = struct {
                     const p = hir_mod.parameterOf(self.hir, node);
                     if (p.name != hir_mod.none_node_id and self.hir.kindOf(p.name) == .identifier) {
                         if (self.machineNumericKindOfTypeNode(p.type_annotation)) |mk| {
-                            try bindings.put(self.gpa, hir_mod.identifierOf(self.hir, p.name).name, mk);
+                            const scope = self.enclosingScopeForMachineNumeric(node);
+                            try bindings.put(self.gpa, .{ .scope = scope, .name = hir_mod.identifierOf(self.hir, p.name).name }, mk);
                         }
                     }
                 },

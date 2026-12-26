@@ -192,12 +192,14 @@ pub const TypeKey = union(Kind) {
             .indexed_access => |ia| return mix64((tag << 56) ^ (@as(u64, ia.object) << 32) ^ @as(u64, ia.index)),
             .conditional => |c| return mix64(
                 mix64((tag << 56) ^ (@as(u64, c.check_type) << 32) ^ @as(u64, c.extends_type)) ^
-                    ((@as(u64, c.true_branch) << 32) ^ @as(u64, c.false_branch)),
+                    ((@as(u64, c.true_branch) << 32) ^ @as(u64, c.false_branch)) ^
+                    (@as(u64, @intFromBool(c.is_distributive)) << 63),
             ),
             .mapped => |m| return mix64(
-                (tag << 56) ^
+                mix64((tag << 56) ^
                     (@as(u64, m.constraint) << 32) ^
-                    @as(u64, m.template) ^
+                    @as(u64, m.template)) ^
+                    @as(u64, m.key_parameter) ^
                     (@as(u64, @backingInt(m.readonly)) << 48) ^
                     (@as(u64, @backingInt(m.optional)) << 50),
             ),
@@ -257,10 +259,12 @@ pub const TypeKey = union(Kind) {
                 hasher.update(std.mem.asBytes(&c.extends_type));
                 hasher.update(std.mem.asBytes(&c.true_branch));
                 hasher.update(std.mem.asBytes(&c.false_branch));
+                hasher.update(&[_]u8{@intFromBool(c.is_distributive)});
             },
             .mapped => |m| {
                 hasher.update(std.mem.asBytes(&m.constraint));
                 hasher.update(std.mem.asBytes(&m.template));
+                hasher.update(std.mem.asBytes(&m.key_parameter));
                 hasher.update(std.mem.asBytes(&@backingInt(m.readonly)));
                 hasher.update(std.mem.asBytes(&@backingInt(m.optional)));
             },
@@ -336,12 +340,14 @@ pub const TypeKey = union(Kind) {
                 return a.check_type == b.check_type and
                     a.extends_type == b.extends_type and
                     a.true_branch == b.true_branch and
-                    a.false_branch == b.false_branch;
+                    a.false_branch == b.false_branch and
+                    a.is_distributive == b.is_distributive;
             },
             .mapped => |a| {
                 const b = other.mapped;
                 return a.constraint == b.constraint and
                     a.template == b.template and
+                    a.key_parameter == b.key_parameter and
                     a.readonly == b.readonly and
                     a.optional == b.optional;
             },
@@ -1381,6 +1387,22 @@ pub const Interner = struct {
         return self.internObjectTypeWithIndexAndSymbolOrigin(&members, types.Primitive.none, element, types.Primitive.none, true);
     }
 
+    pub fn internReadonlyArrayType(
+        self: *Interner,
+        sint: anytype,
+        element: TypeId,
+    ) !TypeId {
+        const length_id = try sint.intern("length");
+        const members = [_]types.ObjectMember{.{
+            .name = length_id,
+            .type = types.Primitive.number_t,
+            .is_optional = false,
+            .is_readonly = true,
+            .is_method = false,
+        }};
+        return self.internObjectTypeWithIndexAndSymbolOrigin(&members, types.Primitive.none, element, types.Primitive.none, true);
+    }
+
     pub fn objectIsArrayType(self: *const Interner, id: TypeId) bool {
         if (id >= self.pool.typeCount()) return false;
         const flags = self.pool.flagsOf(id);
@@ -1750,18 +1772,19 @@ pub const Interner = struct {
     }
 
     pub fn literalOf(self: *const Interner, id: TypeId) types.LiteralData {
-        std.debug.assert(self.pool.flagsOf(id).is_literal);
+        const flags = self.pool.flagsOf(id);
+        std.debug.assert(flags.is_literal and !flags.is_union and !flags.is_intersection);
         return self.pool.literal_payloads.items[self.pool.payloadOf(id)];
     }
 
     /// Bounds-checked variant for callers that receive arbitrary type ids
-    /// (e.g. assignment sources funneled into suggestion heuristics). A type
-    /// can carry the `is_literal` flag while its payload index points outside
-    /// `literal_payloads` (substituted/cached types whose flags and payload
-    /// column diverge); the unchecked `literalOf` would index out of bounds.
+    /// (e.g. assignment sources funneled into suggestion heuristics). A union
+    /// or intersection aggregates constituent flags (`is_literal` may be set)
+    /// while owning a union/intersection payload, so exclude compound types!
     pub fn literalOfOrNull(self: *const Interner, id: TypeId) ?types.LiteralData {
         if (id >= self.pool.typeCount()) return null;
-        if (!self.pool.flagsOf(id).is_literal) return null;
+        const flags = self.pool.flagsOf(id);
+        if (!flags.is_literal or flags.is_union or flags.is_intersection) return null;
         const idx: usize = self.pool.payloadOf(id);
         if (idx >= self.pool.literal_payloads.items.len) return null;
         return self.pool.literal_payloads.items[idx];
@@ -2467,4 +2490,25 @@ test "Interner: conditional metadata lookup rejects aggregate union flags" {
     try T.expect(i.conditionalPayloadOrNull(conditional) != null);
     try T.expect(i.conditionalPayloadOrNull(union_t) == null);
     try T.expect(i.conditionalPayloadOrNull(intersection) == null);
+}
+
+test "Interner: conditional is_distributive, mapped key_parameter, and union literalOfOrNull" {
+    var i = try Interner.init(T.allocator);
+    defer i.deinit();
+
+    const dist = try i.internConditionalWithDistribution(Primitive.string_t, Primitive.string_t, Primitive.number_t, Primitive.boolean_t, true);
+    const nondist = try i.internConditionalWithDistribution(Primitive.string_t, Primitive.string_t, Primitive.number_t, Primitive.boolean_t, false);
+    try T.expect(dist != nondist);
+
+    const kp1 = try i.internTypeParameter(10, Primitive.string_t, Primitive.none);
+    const kp2 = try i.internTypeParameter(11, Primitive.string_t, Primitive.none);
+    const m1 = try i.internMappedWithParameter(Primitive.string_t, Primitive.number_t, kp1, .none, .none);
+    const m2 = try i.internMappedWithParameter(Primitive.string_t, Primitive.number_t, kp2, .none, .none);
+    try T.expect(m1 != m2);
+
+    const lit1 = try i.internNumberLiteral(1);
+    const lit2 = try i.internNumberLiteral(2);
+    const u_lits = try i.internUnion(&.{ lit1, lit2 });
+    try T.expect(i.literalOfOrNull(lit1) != null);
+    try T.expect(i.literalOfOrNull(u_lits) == null);
 }

@@ -141,7 +141,14 @@ pub const Lowerer = struct {
             .keyof_type => try self.lowerKeyof(node),
             .indexed_access_type => try self.lowerIndexedAccess(node),
             .typeof_type => types.Primitive.unknown, // requires symbol resolution
-            .readonly_type => try self.lower(hir_mod.readonlyTypeOf(self.hir, node).operand),
+            .readonly_type => blk: {
+                const operand = hir_mod.readonlyTypeOf(self.hir, node).operand;
+                if (operand != hir_mod.none_node_id and self.hir.kindOf(operand) == .array_type) {
+                    const elem = try self.lower(hir_mod.arrayTypeOf(self.hir, operand).element);
+                    break :blk self.interner.internReadonlyArrayType(self.string_interner, elem) catch error.OutOfMemory;
+                }
+                break :blk try self.lower(operand);
+            },
             .conditional_type => try self.lowerConditional(node),
             .infer_type => try self.lowerInferType(node),
             .type_literal => try self.lowerLiteralType(node),
@@ -256,6 +263,9 @@ pub const Lowerer = struct {
         {
             const args = hir_mod.typeRefArgs(self.hir, node);
             const inner = try self.lower(args[0]);
+            if (std.mem.eql(u8, name, "ReadonlyArray")) {
+                return self.interner.internReadonlyArrayType(self.string_interner, inner) catch error.OutOfMemory;
+            }
             return self.interner.internArrayType(self.string_interner, inner) catch error.OutOfMemory;
         }
         // Non-primitive named refs require symbol resolution against
