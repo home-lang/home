@@ -1,11 +1,285 @@
 {
-  "generated_at": "2026-12-08 05:23 UTC",
-  "git_sha": "02f1c8c9a",
+  "generated_at": "2026-12-26 00:51 UTC",
+  "git_sha": "3f6465ec9",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 6567,
     "projects": 198,
     "transpile": 22
+  },
+  "node_api_surface": {
+    "node_version": "v26.13.1",
+    "modules_checked": 53,
+    "covered_exports": 1219,
+    "total_exports": 1243,
+    "surface_pct": 98.1,
+    "per_module": {
+      "node:assert": {
+        "covered": 21,
+        "total": 21,
+        "pct": 100
+      },
+      "node:assert/strict": {
+        "covered": 21,
+        "total": 21,
+        "pct": 100
+      },
+      "node:async_hooks": {
+        "covered": 7,
+        "total": 7,
+        "pct": 100
+      },
+      "node:buffer": {
+        "covered": 14,
+        "total": 14,
+        "pct": 100
+      },
+      "node:child_process": {
+        "covered": 8,
+        "total": 8,
+        "pct": 100
+      },
+      "node:cluster": {
+        "covered": 13,
+        "total": 13,
+        "pct": 100
+      },
+      "node:console": {
+        "covered": 25,
+        "total": 25,
+        "pct": 100
+      },
+      "node:constants": {
+        "covered": 236,
+        "total": 236,
+        "pct": 100
+      },
+      "node:crypto": {
+        "covered": 70,
+        "total": 73,
+        "pct": 95.9
+      },
+      "node:dgram": {
+        "covered": 2,
+        "total": 2,
+        "pct": 100
+      },
+      "node:diagnostics_channel": {
+        "covered": 8,
+        "total": 8,
+        "pct": 100
+      },
+      "node:dns": {
+        "covered": 50,
+        "total": 50,
+        "pct": 100
+      },
+      "node:dns/promises": {
+        "covered": 46,
+        "total": 46,
+        "pct": 100
+      },
+      "node:domain": {
+        "covered": 4,
+        "total": 4,
+        "pct": 100
+      },
+      "node:events": {
+        "covered": 15,
+        "total": 15,
+        "pct": 100
+      },
+      "node:fs": {
+        "covered": 103,
+        "total": 104,
+        "pct": 99
+      },
+      "node:fs/promises": {
+        "covered": 33,
+        "total": 33,
+        "pct": 100
+      },
+      "node:http": {
+        "covered": 24,
+        "total": 24,
+        "pct": 100
+      },
+      "node:https": {
+        "covered": 6,
+        "total": 6,
+        "pct": 100
+      },
+      "node:http2": {
+        "covered": 10,
+        "total": 11,
+        "pct": 90.9
+      },
+      "node:inspector": {
+        "covered": 6,
+        "total": 9,
+        "pct": 66.7
+      },
+      "node:module": {
+        "covered": 19,
+        "total": 19,
+        "pct": 100
+      },
+      "node:net": {
+        "covered": 15,
+        "total": 16,
+        "pct": 93.8
+      },
+      "node:os": {
+        "covered": 23,
+        "total": 23,
+        "pct": 100
+      },
+      "node:path": {
+        "covered": 16,
+        "total": 16,
+        "pct": 100
+      },
+      "node:path/posix": {
+        "covered": 16,
+        "total": 16,
+        "pct": 100
+      },
+      "node:path/win32": {
+        "covered": 16,
+        "total": 16,
+        "pct": 100
+      },
+      "node:perf_hooks": {
+        "covered": 15,
+        "total": 15,
+        "pct": 100
+      },
+      "node:process": {
+        "covered": 61,
+        "total": 68,
+        "pct": 89.7
+      },
+      "node:punycode": {
+        "covered": 6,
+        "total": 6,
+        "pct": 100
+      },
+      "node:querystring": {
+        "covered": 7,
+        "total": 7,
+        "pct": 100
+      },
+      "node:readline": {
+        "covered": 8,
+        "total": 8,
+        "pct": 100
+      },
+      "node:readline/promises": {
+        "covered": 3,
+        "total": 3,
+        "pct": 100
+      },
+      "node:repl": {
+        "covered": 7,
+        "total": 7,
+        "pct": 100
+      },
+      "node:sqlite": {
+        "covered": 7,
+        "total": 7,
+        "pct": 100
+      },
+      "node:stream": {
+        "covered": 20,
+        "total": 20,
+        "pct": 100
+      },
+      "node:stream/consumers": {
+        "covered": 6,
+        "total": 6,
+        "pct": 100
+      },
+      "node:stream/promises": {
+        "covered": 2,
+        "total": 2,
+        "pct": 100
+      },
+      "node:stream/web": {
+        "covered": 18,
+        "total": 18,
+        "pct": 100
+      },
+      "node:string_decoder": {
+        "covered": 1,
+        "total": 1,
+        "pct": 100
+      },
+      "node:timers": {
+        "covered": 7,
+        "total": 7,
+        "pct": 100
+      },
+      "node:timers/promises": {
+        "covered": 4,
+        "total": 4,
+        "pct": 100
+      },
+      "node:tls": {
+        "covered": 19,
+        "total": 19,
+        "pct": 100
+      },
+      "node:trace_events": {
+        "covered": 2,
+        "total": 2,
+        "pct": 100
+      },
+      "node:tty": {
+        "covered": 3,
+        "total": 3,
+        "pct": 100
+      },
+      "node:url": {
+        "covered": 14,
+        "total": 14,
+        "pct": 100
+      },
+      "node:util": {
+        "covered": 35,
+        "total": 35,
+        "pct": 100
+      },
+      "node:util/types": {
+        "covered": 43,
+        "total": 43,
+        "pct": 100
+      },
+      "node:v8": {
+        "covered": 25,
+        "total": 25,
+        "pct": 100
+      },
+      "node:vm": {
+        "covered": 10,
+        "total": 10,
+        "pct": 100
+      },
+      "node:wasi": {
+        "covered": 1,
+        "total": 1,
+        "pct": 100
+      },
+      "node:worker_threads": {
+        "covered": 21,
+        "total": 21,
+        "pct": 100
+      },
+      "node:zlib": {
+        "covered": 47,
+        "total": 55,
+        "pct": 85.5
+      }
+    }
   },
   "suites": {
     "ts_cli": {
