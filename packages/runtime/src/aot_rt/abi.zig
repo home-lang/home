@@ -5994,8 +5994,9 @@ fn formatDigestBytes(bytes: []const u8, enc: i64) ?*SimpleStr {
         out.* = .{ .ptr = dst, .len = out_len };
         return out;
     }
-    // enc == 1: standard base64 with `=`; enc == 2: base64url without `=`
-    const url_safe = (enc == 2);
+    // enc: 1=base64+pad, 2=base64url(no pad), 3=base64url+pad, 4=base64(no pad)
+    const url_safe = (enc == 2 or enc == 3);
+    const omit_pad = (enc == 2 or enc == 4);
     const tbl = if (url_safe)
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
     else
@@ -6006,7 +6007,7 @@ fn formatDigestBytes(bytes: []const u8, enc: i64) ?*SimpleStr {
         2 => 1,
         else => 0,
     };
-    const out_len = if (url_safe) full_len - pad_count else full_len;
+    const out_len = if (omit_pad) full_len - pad_count else full_len;
     const mem = g_nursery.allocUninit(@sizeOf(SimpleStr) + @max(out_len, 1)) orelse return null;
     const out: *SimpleStr = @ptrCast(mem);
     const dst: [*]u8 = @as([*]u8, @ptrCast(mem)) + @sizeOf(SimpleStr);
@@ -6023,14 +6024,14 @@ fn formatDigestBytes(bytes: []const u8, enc: i64) ?*SimpleStr {
         if (i + 1 < bytes.len) {
             dst[o] = tbl[(triple >> 6) & 0x3F];
             o += 1;
-        } else if (!url_safe) {
+        } else if (!omit_pad) {
             dst[o] = '=';
             o += 1;
         }
         if (i + 2 < bytes.len) {
             dst[o] = tbl[triple & 0x3F];
             o += 1;
-        } else if (!url_safe) {
+        } else if (!omit_pad) {
             dst[o] = '=';
             o += 1;
         }
@@ -6203,7 +6204,7 @@ pub export fn __home_rt_u8_from_hex(s_opt: ?*const SimpleStr) callconv(.c) ?*Pac
     return out;
 }
 
-pub export fn __home_rt_u8_to_base64(arr_opt: ?*const PackedArray, url_safe_i: i64) callconv(.c) ?*SimpleStr {
+pub export fn __home_rt_u8_to_base64(arr_opt: ?*const PackedArray, flags: i64) callconv(.c) ?*SimpleStr {
     const arr = arr_opt orelse return __home_rt_str_from_lit("", 0);
     const n: usize = @intCast(arr.len);
     if (n == 0) return __home_rt_str_from_lit("", 0);
@@ -6217,7 +6218,10 @@ pub export fn __home_rt_u8_to_base64(arr_opt: ?*const PackedArray, url_safe_i: i
         break :blk hb;
     };
     for (0..n) |i| bytes[i] = @truncate(data[i]);
-    return formatDigestBytes(bytes, if (url_safe_i != 0) 2 else 1);
+    const url_safe = (flags & 1) != 0;
+    const omit_pad = (flags & 2) != 0;
+    const enc: i64 = if (url_safe) (if (omit_pad) 2 else 3) else (if (omit_pad) 4 else 1);
+    return formatDigestBytes(bytes, enc);
 }
 
 fn b64ValUrl(c: u8, url_safe: bool) ?u8 {

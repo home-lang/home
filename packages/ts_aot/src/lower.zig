@@ -5703,7 +5703,7 @@ const FnBuilder = struct {
                             return self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .js_string_t, .symbol = try self.f.internSymbol("__home_rt_u8_to_hex"), .args_start = sp.start, .args_len = sp.len });
                         }
                         if (std.mem.eql(u8, mname, "toBase64")) {
-                            var url_safe: i64 = 0;
+                            var b64_flags: i64 = 0; // bit 0 = base64url, bit 1 = omitPadding
                             if (args_hir.len >= 1 and self.hir.kindOf(args_hir[0]) == .object_literal) {
                                 const ol = hir_mod.objectLiteralOf(self.hir, args_hir[0]);
                                 for (self.hir.childSlice(ol.props_start, ol.props_len)) |pid| {
@@ -5712,13 +5712,15 @@ const FnBuilder = struct {
                                     if (identText(self.hir, self.sint, op.key)) |kn| {
                                         if (std.mem.eql(u8, kn, "alphabet") and self.hir.kindOf(op.value) == .literal_string) {
                                             const av_s = self.sint.get(hir_mod.literalStringOf(self.hir, op.value).value);
-                                            if (std.mem.eql(u8, av_s, "base64url")) url_safe = 1;
+                                            if (std.mem.eql(u8, av_s, "base64url")) b64_flags |= 1;
+                                        } else if (std.mem.eql(u8, kn, "omitPadding") and self.hir.kindOf(op.value) == .literal_bool) {
+                                            if (hir_mod.literalBoolOf(self.hir, op.value)) b64_flags |= 2;
                                         }
                                     }
                                 }
                             }
-                            const uv = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = url_safe });
-                            const sp = try self.f.emitCallArgs(&.{ recv, uv });
+                            const fv = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = b64_flags });
+                            const sp = try self.f.emitCallArgs(&.{ recv, fv });
                             return self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .js_string_t, .symbol = try self.f.internSymbol("__home_rt_u8_to_base64"), .args_start = sp.start, .args_len = sp.len });
                         }
                         if (std.mem.eql(u8, mname, "toReversed")) {
