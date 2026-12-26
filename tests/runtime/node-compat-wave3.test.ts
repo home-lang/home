@@ -1206,4 +1206,99 @@ describe('Node.js compatibility wave 3', () => {
     expect(util.promisify(timers.setTimeout)).toBe((timers as any).promises.setTimeout);
     expect(util.promisify(timers.setImmediate)).toBe((timers as any).promises.setImmediate);
   });
+
+  test('Waves F63-F76: zlib Zstd/Brotli, fs.cp/fs validation, http Agent/OutgoingMessage/signal, http2 altsvc/respondWithFile/trailers, diagnostics_channel, worker_threads, timers, util, assert', async () => {
+    const http = require('node:http');
+    const http2 = require('node:http2');
+    const httpCommon = require('_http_common');
+    const wt = require('node:worker_threads');
+    const assertMod = require('node:assert');
+    const dc = require('node:diagnostics_channel');
+
+    // Waves F63-F64: zlib Zstd framing + Brotli info + NaN level/strategy + _processChunk
+    const zPayload = Buffer.from('hello wave f63-f64 zstd payload '.repeat(12));
+    const zComp = (zlib as any).zstdCompressSync(zPayload);
+    expect((zlib as any).zstdDecompressSync(zComp).equals(zPayload)).toBe(true);
+    const brInfo = (zlib as any).brotliCompressSync(zPayload, { info: true });
+    expect(brInfo.engine instanceof (zlib as any).BrotliCompress).toBe(true);
+    const defNan = zlib.createDeflate({ level: NaN, strategy: NaN });
+    expect((defNan as any)._level).toBe(-1);
+    expect((defNan as any)._strategy).toBe(0);
+    expect(() => (zlib as any).zstdCompressSync(zPayload, { params: { 999999: 1 } })).toThrow(/ERR_ZSTD_INVALID_PARAM/);
+
+    // Waves F65-F66: fs.cp validation + fs fchmod/fchown/open/read/truncate/symlink/stat-bigint
+    expect(() => fs.cpSync('/tmp/a', '/tmp/b', { dereference: true, verbatimSymlinks: true })).toThrow(/ERR_INCOMPATIBLE_OPTION_PAIR/);
+    expect(() => fs.cpSync('/tmp/a', '/tmp/b', { mode: 99 })).toThrow(/ERR_OUT_OF_RANGE/);
+    expect(() => fs.fchmodSync(1, '123x' as any)).toThrow(/ERR_INVALID_ARG_VALUE/);
+    expect(() => fs.fchmodSync(NaN, 0o666)).toThrow(/It must be an integer/);
+    expect(() => fs.fchownSync(Infinity, 0, 0)).toThrow(/It must be an integer/);
+    expect(() => fs.openSync(__filename, 'r', 'boom' as any)).toThrow(/ERR_INVALID_ARG_VALUE/);
+    expect(() => fs.symlinkSync('', '', 'invalidType' as any)).toThrow(/ERR_INVALID_ARG_VALUE/);
+    expect(() => fs.truncateSync('/nonexistent', 1.5)).toThrow(/It must be an integer/);
+    const bigSt = fs.statSync(__filename, { bigint: true });
+    expect(typeof bigSt.mode).toBe('bigint');
+    expect(bigSt.isFile()).toBe(true);
+    expect(bigSt.isDirectory()).toBe(false);
+
+    // Waves F67-F69: http OutgoingMessage, _http_common, METHODS QUERY, setMaxIdleHTTPParsers, IncomingMessage.signal, writeInformation
+    expect(http.METHODS.includes('QUERY')).toBe(true);
+    expect(httpCommon._checkIsHttpToken('content-type')).toBe(true);
+    expect(httpCommon._checkIsHttpToken('bad header')).toBe(false);
+    expect(httpCommon._checkInvalidHeaderChar('ok')).toBe(false);
+    expect(httpCommon._checkInvalidHeaderChar('bad\r\n')).toBe(true);
+    expect(() => http.setMaxIdleHTTPParsers(0)).toThrow(/ERR_OUT_OF_RANGE/);
+    const outMsg = new http.OutgoingMessage();
+    (outMsg as any)._implicitHeader = () => {};
+    expect(outMsg.writableObjectMode).toBe(false);
+    expect(outMsg.write('abc')).toBe(true);
+    expect(outMsg.writableLength).toBe(3);
+    outMsg.destroy();
+    expect(outMsg.destroyed).toBe(true);
+    const inMsg = new http.IncomingMessage(null as any);
+    inMsg.destroy();
+    expect(inMsg.signal.aborted).toBe(true);
+
+    // Waves F70-F74: http2 promisify connect, altsvc/setLocalWindowSize, sentHeaders, respondWithFile, trailers, diagnostics_channel
+    const h2DcCh = dc.channel('http2.client.stream.bodyChunkSent');
+    expect(typeof h2DcCh.subscribe).toBe('function');
+    const h2Server = http2.createServer();
+    h2Server.on('stream', (s: any) => {
+      s.session.altsvc('h2=":8000"', s.id);
+      s.respond({ ':status': 200, 'x-wave': 'f74' }, { waitForTrailers: true });
+      s.on('wantTrailers', () => s.sendTrailers({ 'x-trailer': 'ok' }));
+      s.end('hello-h2');
+    });
+    await new Promise<void>((resolve) => h2Server.listen(0, resolve));
+    const h2Port = (h2Server.address() as any).port;
+    const h2Client = await util.promisify(http2.connect)(`http://localhost:${h2Port}`);
+    h2Client.setLocalWindowSize(20);
+    expect(h2Client.state.effectiveLocalWindowSize).toBe(20);
+    const h2Req = h2Client.request({ ':path': '/test' });
+    expect(h2Req.sentHeaders[':method']).toBe('GET');
+    expect(h2Req.sentHeaders[':path']).toBe('/test');
+    let h2Trailer = '';
+    h2Req.on('trailers', (t: any) => { h2Trailer = t['x-trailer']; });
+    let h2Body = '';
+    h2Req.setEncoding('utf8');
+    h2Req.on('data', (c: string) => { h2Body += c; });
+    await new Promise<void>((resolve) => h2Req.on('end', resolve));
+    expect(h2Body).toBe('hello-h2');
+    expect(h2Trailer).toBe('ok');
+    h2Client.close();
+    await new Promise<void>((resolve) => h2Server.close(() => resolve()));
+
+    // Waves F75-F76: worker_threads receiveMessageOnPort/duplicate transfer, timers.close, util.parseEnv, util.callbackify, assert.rejects
+    expect(() => wt.receiveMessageOnPort({} as any)).toThrow(/must be a MessagePort instance/);
+    const mc = new wt.MessageChannel();
+    const dupBuf = new Uint8Array(4);
+    expect(() => mc.port1.postMessage(dupBuf, [dupBuf.buffer, dupBuf.buffer])).toThrow(/duplicate ArrayBuffer/);
+    mc.port1.close();
+    expect(() => new wt.Worker(123 as any)).toThrow(/ERR_INVALID_ARG_TYPE/);
+    const tInt = setInterval(() => {}, 1000);
+    expect(typeof (tInt as any).close).toBe('function');
+    (tInt as any).close();
+    expect(Object.getPrototypeOf((util as any).parseEnv('A=1'))).toBe(Object.prototype);
+    expect(() => util.callbackify('not-a-fn' as any)).toThrow(/Received type string \('not-a-fn'\)/);
+    await expect(assertMod.rejects({ then: (r: any) => r() } as any, {})).rejects.toMatchObject({ code: 'ERR_INVALID_ARG_TYPE' });
+  });
 });
