@@ -10469,6 +10469,10 @@ pub const Parser = struct {
             // *declaration* (no statement-terminator) — those have
             // their own statement parser; otherwise it's an
             // expression value.
+            const outer_export_declaration = self.in_export_declaration;
+            // In a `.d.ts` file the `export` modifier covers the declaration.
+            if (default_starts_declaration and self.isAmbientContextAt(start.span.start)) self.in_export_declaration = true;
+            defer self.in_export_declaration = outer_export_declaration;
             const decl = switch (self.peek().kind) {
                 .kw_class => try self.parseClassDeclaration(),
                 .kw_function => try self.parseFunctionDeclaration(false, false),
@@ -33540,6 +33544,17 @@ test "parser: declaration-file top-level var requires declare or export" {
     _ = try s.parser.parseSourceFile();
     try T.expectEqual(@as(usize, 1), s.parser.diagnostics.items.len);
     try T.expectEqual(@as(u32, 1046), s.parser.diagnostics.items[0].code);
+}
+
+test "parser: declaration-file default exports carry their export modifier" {
+    var s = try newTestSetup("export default function d(): void; export default interface I {} function f(): void;");
+    defer destroyTestSetup(s);
+    s.parser.is_declaration_file = true;
+
+    _ = try s.parser.parseSourceFile();
+    try T.expectEqual(@as(usize, 1), s.parser.diagnostics.items.len);
+    try T.expectEqual(@as(u32, 1046), s.parser.diagnostics.items[0].code);
+    try T.expectEqual(@as(u32, 65), s.parser.diagnostics.items[0].pos);
 }
 
 test "parser: declaration-file top-level var check respects virtual filenames" {
