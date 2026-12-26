@@ -315,6 +315,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     isModuleNamespaceObject(v) { return Boolean(v && typeof v === 'object' && objToString.call(v) === '[object Module]'); },
     isProxy() { return false; },
     isExternal() { return false; },
+    isEventTarget(v) { return Boolean(v && typeof v === 'object' && ((typeof EventTarget === 'function' && v instanceof EventTarget) || (typeof v.addEventListener === 'function' && typeof v.dispatchEvent === 'function'))); },
     isCryptoKey(v) { return Boolean(v && typeof v === 'object' && objToString.call(v) === '[object CryptoKey]'); },
     isKeyObject(v) { return Boolean(v && typeof v === 'object' && (v instanceof KeyObject || typeof v.asymmetricKeyType !== 'undefined' || v.type === 'secret' || v.type === 'public' || v.type === 'private')); },
   };

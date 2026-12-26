@@ -635,10 +635,13 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         return this;
       }
 
-      if (opts.path) {
-        const res = parseJson(native.ipcConnect(String(opts.path)));
+      if (opts.path !== undefined) {
+        if (typeof opts.path !== 'string') {
+          throw makeNodeError('ERR_INVALID_ARG_TYPE', 'The "options.path" property must be of type string.', TypeError);
+        }
+        const res = parseJson(native.ipcConnect(opts.path));
         if (!res || res.errno !== undefined) {
-          const err = makeSysError(res ? res.code : 'ENOENT', 'connect', { address: String(opts.path) });
+          const err = makeSysError(res ? res.code : 'ENOENT', 'connect', { address: opts.path });
           queueMicrotask(() => this.destroy(err));
           return this;
         }
@@ -656,39 +659,67 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         return this;
       }
 
-      const port = validatePort(opts.port, 'port', false);
+      const port = validatePort(opts.port, 'port', true);
       const host = opts.host || 'localhost';
       const family = opts.family === 4 || opts.family === 6 ? opts.family : 0;
       const localAddr = opts.localAddress || '';
       const localPort = opts.localPort ? validatePort(opts.localPort, 'localPort', true) : 0;
 
-      const res = parseJson(native.tcpConnect(String(host), port, family, String(localAddr), localPort));
-      if (!res || res.errno !== undefined) {
-        const err = makeSysError(res ? res.code : 'ECONNREFUSED', 'connect', { address: String(host), port });
-        queueMicrotask(() => this.destroy(err));
+      if (opts.lookup !== undefined && typeof opts.lookup !== 'function') {
+        throw makeNodeError('ERR_INVALID_ARG_TYPE', 'The "options.lookup" property must be of type function.', TypeError);
+      }
+
+      const doTcpConnect = (targetHost, targetFamily) => {
+        if (this._destroyed || this._aborted) return;
+        const res = parseJson(native.tcpConnect(String(targetHost), port, targetFamily, String(localAddr), localPort));
+        if (!res || res.errno !== undefined) {
+          const err = makeSysError(res ? res.code : 'ECONNREFUSED', 'connect', { address: String(targetHost), port });
+          queueMicrotask(() => this.destroy(err));
+          return;
+        }
+
+        if (opts.noDelay) native.setOpt(res.fd, 'noDelay', 1);
+        if (opts.keepAlive) native.setOpt(res.fd, 'keepAlive', 1);
+
+        // Keep connecting=true until the async connect microtask fires so
+        // synchronous writes right after net.connect() queue cleanly (Node semantics).
+        const alreadyConnected = !res.connecting;
+        this.connecting = true;
+        this._attachFd(res.fd, res);
+        if (alreadyConnected) {
+          queueMicrotask(() => {
+            if (!this._destroyed && this.connecting) {
+              this.connecting = false;
+              this.pending = false;
+              this.emit('connect');
+              this.emit('ready');
+              this._flushWrites();
+              scheduleBurst();
+            }
+          });
+        }
+      };
+
+      if (typeof opts.lookup === 'function') {
+        this.connecting = true;
+        const lookupOpts = { family, hints: opts.hints || 0 };
+        if (opts.autoSelectFamily) lookupOpts.all = true;
+        opts.lookup(String(host), lookupOpts, (err, address, resolvedFamily) => {
+          if (this._destroyed || this._aborted) return;
+          if (err) {
+            this.connecting = false;
+            this.destroy(err);
+            return;
+          }
+          const addr = Array.isArray(address) ? (address[0] && address[0].address) : address;
+          const fam = Array.isArray(address) ? (address[0] && address[0].family) : (resolvedFamily || family);
+          this.emit('lookup', null, addr, fam, String(host));
+          doTcpConnect(addr || host, fam || family);
+        });
         return this;
       }
 
-      if (opts.noDelay) native.setOpt(res.fd, 'noDelay', 1);
-      if (opts.keepAlive) native.setOpt(res.fd, 'keepAlive', 1);
-
-      // Keep connecting=true until the async connect microtask fires so
-      // synchronous writes right after net.connect() queue cleanly (Node semantics).
-      const alreadyConnected = !res.connecting;
-      this.connecting = true;
-      this._attachFd(res.fd, res);
-      if (alreadyConnected) {
-        queueMicrotask(() => {
-          if (!this._destroyed && this.connecting) {
-            this.connecting = false;
-            this.pending = false;
-            this.emit('connect');
-            this.emit('ready');
-            this._flushWrites();
-            scheduleBurst();
-          }
-        });
-      }
+      doTcpConnect(host, family);
       return this;
     }
 

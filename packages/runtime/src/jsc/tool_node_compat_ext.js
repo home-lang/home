@@ -5811,16 +5811,26 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   // process uncaughtExceptionCaptureCallback
   if (globalThis.process && typeof globalThis.process.hasUncaughtExceptionCaptureCallback !== 'function') {
     let captureCb = null;
-    globalThis.process.setUncaughtExceptionCaptureCallback = function(fn) {
+    const fmtProcRecv = (v) => {
+      if (v === null) return ' Received null';
+      if (v === undefined) return ' Received undefined';
+      if (typeof v === 'string') return ` Received type string ('${v}')`;
+      if (typeof v === 'number' || typeof v === 'boolean') return ` Received type ${typeof v} (${v})`;
+      if (typeof v === 'bigint') return ` Received type bigint (${v}n)`;
+      if (typeof v === 'symbol') return ` Received type symbol (${String(v)})`;
+      if (typeof v === 'function') return ` Received function ${v.name}`;
+      return ` Received an instance of ${(v.constructor && v.constructor.name) || 'Object'}`;
+    };
+    globalThis.process.setUncaughtExceptionCaptureCallback = function setUncaughtExceptionCaptureCallback(fn) {
       if (fn !== null && typeof fn !== 'function') {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "fn" argument must be of type function or null.', TypeError);
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "fn" argument must be of type function or null.${fmtProcRecv(fn)}`, TypeError);
       }
       if (fn !== null && captureCb !== null) {
-        throw nodeErr('ERR_UNCAUGHT_EXCEPTION_CAPTURE_ALREADY_SET', 'process.setUncaughtExceptionCaptureCallback() was called while a capture callback was already active');
+        throw nodeErr('ERR_UNCAUGHT_EXCEPTION_CAPTURE_ALREADY_SET', 'process.setupUncaughtExceptionCapture() was called while a capture callback was already active');
       }
       captureCb = fn;
     };
-    globalThis.process.hasUncaughtExceptionCaptureCallback = function() {
+    globalThis.process.hasUncaughtExceptionCaptureCallback = function hasUncaughtExceptionCaptureCallback() {
       return captureCb !== null;
     };
   }
@@ -7973,6 +7983,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   if (globalThis.process) {
     if (!globalThis.process.config || typeof globalThis.process.config !== 'object') {
       globalThis.process.config = Object.freeze({ target_defaults: Object.freeze({}), variables: Object.freeze({}) });
+    } else {
+      if (globalThis.process.config.target_defaults && typeof globalThis.process.config.target_defaults === 'object') {
+        try { Object.freeze(globalThis.process.config.target_defaults); } catch {}
+      }
+      if (globalThis.process.config.variables && typeof globalThis.process.config.variables === 'object') {
+        try { Object.freeze(globalThis.process.config.variables); } catch {}
+      }
+      try { Object.freeze(globalThis.process.config); } catch {}
     }
     if (typeof globalThis.process.abort !== 'function') {
       globalThis.process.abort = () => { globalThis.process.exit(134); };
@@ -11842,7 +11860,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     };
 
     vmMod.runInContext = function runInContext(code, contextifiedObject, options) {
-      if (contextifiedObject === null || typeof contextifiedObject !== 'object' || !contextMap.has(contextifiedObject)) {
+      if (contextifiedObject === null || typeof contextifiedObject !== 'object') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "contextifiedObject" argument must be of type object.${vmReceived(contextifiedObject)}`, TypeError);
+      }
+      if (!contextMap.has(contextifiedObject)) {
         throw nodeErr('ERR_INVALID_ARG_TYPE', `The "contextifiedObject" argument must be an vm.Context.${vmReceived(contextifiedObject)}`, TypeError);
       }
       const cOpts = parseScriptConstructOpts(options, true);
@@ -11921,7 +11942,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return origRunInThis(this._code, { filename: this._filename });
       }
       runInContext(contextifiedObject, options) {
-        if (contextifiedObject === null || typeof contextifiedObject !== 'object' || !contextMap.has(contextifiedObject)) {
+        if (contextifiedObject === null || typeof contextifiedObject !== 'object') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "contextifiedObject" argument must be of type object.${vmReceived(contextifiedObject)}`, TypeError);
+        }
+        if (!contextMap.has(contextifiedObject)) {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "contextifiedObject" argument must be an vm.Context.${vmReceived(contextifiedObject)}`, TypeError);
         }
         const e = parseScriptExecOpts(options, false);
@@ -12920,15 +12944,31 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return { kMaxLength: 0x7fffffff, kStringMaxLength: 0x1fffffe8 };
       }
       if (name === 'util') {
-        return {
-          kPending: 0,
-          kFulfilled: 1,
-          kRejected: 2,
-          safeGetenv(key) { return globalThis.process.env ? globalThis.process.env[key] : undefined; },
-          getPromiseDetails() { return []; },
-          getProxyDetails() { return undefined; },
-          previewEntries() { return [[], false]; },
-        };
+        const typesObj = (builtins.util && builtins.util.types) || {};
+        const keys = [
+          'isAnyArrayBuffer', 'isArgumentsObject', 'isArrayBuffer', 'isArrayBufferView',
+          'isAsyncFunction', 'isBigInt64Array', 'isBigIntObject', 'isBigUint64Array',
+          'isBooleanObject', 'isBoxedPrimitive', 'isCryptoKey', 'isDataView',
+          'isDate', 'isEventTarget', 'isExternal', 'isFloat16Array',
+          'isFloat32Array', 'isFloat64Array', 'isGeneratorFunction', 'isGeneratorObject',
+          'isInt16Array', 'isInt32Array', 'isInt8Array', 'isKeyObject',
+          'isMap', 'isMapIterator', 'isModuleNamespaceObject', 'isNativeError',
+          'isNumberObject', 'isPromise', 'isProxy', 'isRegExp',
+          'isSet', 'isSetIterator', 'isSharedArrayBuffer', 'isStringObject',
+          'isSymbolObject', 'isTypedArray', 'isUint16Array', 'isUint32Array',
+          'isUint8Array', 'isUint8ClampedArray', 'isWeakMap', 'isWeakSet',
+        ];
+        const out = {};
+        for (let i = 0; i < keys.length; i++) {
+          const k = keys[i];
+          if (typeof typesObj[k] !== 'function') {
+            typesObj[k] = k === 'isEventTarget'
+              ? (v) => Boolean(v && typeof v === 'object' && ((typeof EventTarget === 'function' && v instanceof EventTarget) || (typeof v.addEventListener === 'function' && typeof v.dispatchEvent === 'function')))
+              : () => false;
+          }
+          out[k] = typesObj[k];
+        }
+        return out;
       }
       if (name === 'icu') {
         // RFC 3492 Punycode encode/decode for IDNA ToASCII / ToUnicode (#862)
