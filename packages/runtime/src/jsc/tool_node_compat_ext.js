@@ -24,6 +24,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     const origClearImmediate = globalThis.clearImmediate;
 
     const handleMap = new WeakMap();
+    const idToWrapper = new Map();
+    let nextTimerNumericId = 1;
     function wrapTimer(kind, fn, delay, args) {
       if (typeof fn !== 'function') {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
@@ -47,9 +49,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
       }
       const effDelay = Number.isFinite(d) && d > 0 && d <= 2147483647 ? Math.trunc(d) : 1;
+      const numericId = kind === 'immediate' ? 0 : nextTimerNumericId++;
       const wrappedFn = kind === 'interval'
-        ? (...cbArgs) => fn(...cbArgs)
-        : (...cbArgs) => { wrapper._destroyed = true; return fn(...cbArgs); };
+        ? (...cbArgs) => fn.apply(wrapper, cbArgs)
+        : (...cbArgs) => {
+            wrapper._destroyed = true;
+            if (numericId) idToWrapper.delete(numericId);
+            return fn.apply(wrapper, cbArgs);
+          };
       const createInner = () => (kind === 'interval'
         ? origSetInterval(wrappedFn, effDelay, ...args)
         : kind === 'immediate'
@@ -57,7 +64,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           : origSetTimeout(wrappedFn, Number.isFinite(d) && d >= 0 && d <= 2147483647 ? Math.trunc(d) : 1, ...args));
       let inner = createInner();
       let refd = true;
-      const entry = { inner, kind };
+      const entry = { inner, kind, numericId };
       const wrapper = {
         _destroyed: false,
         ref() {
@@ -78,6 +85,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           else if (kind === 'immediate') origClearImmediate(inner);
           else origClearTimeout(inner);
           wrapper._destroyed = false;
+          if (numericId) idToWrapper.set(numericId, wrapper);
           inner = createInner();
           entry.inner = inner;
           if (!refd && inner && typeof inner.unref === 'function') inner.unref();
@@ -85,16 +93,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           return wrapper;
         },
         [Symbol.toPrimitive]() {
-          return typeof inner === 'number' ? inner : (inner && typeof inner[Symbol.toPrimitive] === 'function' ? Number(inner) : 0);
+          return numericId;
         },
         [Symbol.dispose]() {
           wrapper._destroyed = true;
+          if (numericId) idToWrapper.delete(numericId);
           if (kind === 'interval') origClearInterval(inner);
           else if (kind === 'immediate') origClearImmediate(inner);
           else origClearTimeout(inner);
         },
       };
       handleMap.set(wrapper, entry);
+      if (numericId) idToWrapper.set(numericId, wrapper);
       return wrapper;
     }
 
@@ -102,47 +112,69 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (id === null || id === undefined) return;
       if (typeof id === 'object' && handleMap.has(id)) {
         const entry = handleMap.get(id);
+        if (isImmediate ? entry.kind !== 'immediate' : entry.kind === 'immediate') return;
         id._destroyed = true;
+        if (entry.numericId) idToWrapper.delete(entry.numericId);
         if (entry.kind === 'immediate') return origClearImmediate(entry.inner);
         if (entry.kind === 'interval') return origClearInterval(entry.inner);
         return origClearTimeout(entry.inner);
+      }
+      if (!isImmediate && (typeof id === 'number' || (typeof id === 'string' && id.trim() !== '' && !Number.isNaN(Number(id))))) {
+        const num = Number(id);
+        const w = idToWrapper.get(num);
+        if (w) {
+          const entry = handleMap.get(w);
+          idToWrapper.delete(num);
+          w._destroyed = true;
+          if (entry) {
+            if (entry.kind === 'interval') return origClearInterval(entry.inner);
+            return origClearTimeout(entry.inner);
+          }
+          return;
+        }
       }
       if (isImmediate) return origClearImmediate(id);
       origClearTimeout(id);
       try { origClearInterval(id); } catch {}
     }
 
-    globalThis.setTimeout = function setTimeout(fn, delay, ...args) {
+    const wrappedSetTimeout = function setTimeout(fn, delay, ...args) {
       return wrapTimer('timeout', fn, delay, args);
     };
-    globalThis.clearTimeout = function clearTimeout(id) {
+    const wrappedClearTimeout = function clearTimeout(id) {
       return clearTimerAny(id, false);
     };
-    globalThis.setInterval = function setInterval(fn, delay, ...args) {
+    const wrappedSetInterval = function setInterval(fn, delay, ...args) {
       return wrapTimer('interval', fn, delay, args);
     };
-    globalThis.clearInterval = function clearInterval(id) {
+    const wrappedClearInterval = function clearInterval(id) {
       return clearTimerAny(id, false);
     };
-    globalThis.setImmediate = function setImmediate(fn, ...args) {
+    const wrappedSetImmediate = function setImmediate(fn, ...args) {
       return wrapTimer('immediate', fn, 0, args);
     };
-    globalThis.clearImmediate = function clearImmediate(id) {
+    const wrappedClearImmediate = function clearImmediate(id) {
       return clearTimerAny(id, true);
     };
+    globalThis.setTimeout = wrappedSetTimeout;
+    globalThis.clearTimeout = wrappedClearTimeout;
+    globalThis.setInterval = wrappedSetInterval;
+    globalThis.clearInterval = wrappedClearInterval;
+    globalThis.setImmediate = wrappedSetImmediate;
+    globalThis.clearImmediate = wrappedClearImmediate;
     if (builtins.timers) {
-      builtins.timers.setTimeout = globalThis.setTimeout;
-      builtins.timers.clearTimeout = globalThis.clearTimeout;
-      builtins.timers.setInterval = globalThis.setInterval;
-      builtins.timers.clearInterval = globalThis.clearInterval;
-      builtins.timers.setImmediate = globalThis.setImmediate;
-      builtins.timers.clearImmediate = globalThis.clearImmediate;
+      builtins.timers.setTimeout = wrappedSetTimeout;
+      builtins.timers.clearTimeout = wrappedClearTimeout;
+      builtins.timers.setInterval = wrappedSetInterval;
+      builtins.timers.clearInterval = wrappedClearInterval;
+      builtins.timers.setImmediate = wrappedSetImmediate;
+      builtins.timers.clearImmediate = wrappedClearImmediate;
     }
 
     // node:timers/promises (setTimeout, setImmediate, setInterval, scheduler)
     const promisifyCustomSym = Symbol.for('nodejs.util.promisify.custom');
-    function makeAbortErr(signal) {
-      const e = new Error('The operation was aborted');
+    function makeAbortErr(signal, msg) {
+      const e = new Error(msg || 'The operation was aborted');
       e.name = 'AbortError';
       e.code = 'ABORT_ERR';
       if (signal && signal.reason !== undefined && signal.reason !== null) {
@@ -150,25 +182,41 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       return e;
     }
+    function validateTimersPromiseOpts(options) {
+      if (options === undefined) return {};
+      if (typeof options !== 'object' || options === null) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+      }
+      if (options.signal !== undefined) {
+        const s = options.signal;
+        if (typeof s !== 'object' || s === null || typeof s.aborted !== 'boolean' || typeof s.addEventListener !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.signal" property must be an instance of AbortSignal.', TypeError);
+        }
+      }
+      if (options.ref !== undefined && typeof options.ref !== 'boolean') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.ref" property must be of type boolean.', TypeError);
+      }
+      return options;
+    }
     function timersPromiseSetTimeout(delay = 1, value, options) {
-      if (options !== undefined && (typeof options !== 'object' || options === null)) {
-        return Promise.reject(nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError));
+      if (typeof delay !== 'number') {
+        return Promise.reject(nodeErr('ERR_INVALID_ARG_TYPE', 'The "delay" argument must be of type number.', TypeError));
       }
-      const signal = options && options.signal;
-      if (signal !== undefined && (typeof signal !== 'object' || signal === null || !('aborted' in signal))) {
-        return Promise.reject(nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.signal" property must be an instance of AbortSignal.', TypeError));
-      }
+      let opts;
+      try { opts = validateTimersPromiseOpts(options); }
+      catch (err) { return Promise.reject(err); }
+      const signal = opts.signal;
       if (signal && signal.aborted) return Promise.reject(makeAbortErr(signal));
       return new Promise((resolve, reject) => {
         let onAbort = null;
-        const t = globalThis.setTimeout(() => {
+        const t = wrappedSetTimeout(() => {
           if (signal && onAbort && typeof signal.removeEventListener === 'function') signal.removeEventListener('abort', onAbort);
           resolve(value);
         }, delay);
-        if (options && options.ref === false && t && typeof t.unref === 'function') t.unref();
+        if (opts.ref === false && t && typeof t.unref === 'function') t.unref();
         if (signal && typeof signal.addEventListener === 'function') {
           onAbort = () => {
-            globalThis.clearTimeout(t);
+            wrappedClearTimeout(t);
             reject(makeAbortErr(signal));
           };
           signal.addEventListener('abort', onAbort, { once: true });
@@ -176,21 +224,21 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       });
     }
     function timersPromiseSetImmediate(value, options) {
-      if (options !== undefined && (typeof options !== 'object' || options === null)) {
-        return Promise.reject(nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError));
-      }
-      const signal = options && options.signal;
+      let opts;
+      try { opts = validateTimersPromiseOpts(options); }
+      catch (err) { return Promise.reject(err); }
+      const signal = opts.signal;
       if (signal && signal.aborted) return Promise.reject(makeAbortErr(signal));
       return new Promise((resolve, reject) => {
         let onAbort = null;
-        const t = globalThis.setImmediate(() => {
+        const t = wrappedSetImmediate(() => {
           if (signal && onAbort && typeof signal.removeEventListener === 'function') signal.removeEventListener('abort', onAbort);
           resolve(value);
         });
-        if (options && options.ref === false && t && typeof t.unref === 'function') t.unref();
+        if (opts.ref === false && t && typeof t.unref === 'function') t.unref();
         if (signal && typeof signal.addEventListener === 'function') {
           onAbort = () => {
-            globalThis.clearImmediate(t);
+            wrappedClearImmediate(t);
             reject(makeAbortErr(signal));
           };
           signal.addEventListener('abort', onAbort, { once: true });
@@ -198,20 +246,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       });
     }
     async function* timersPromiseSetInterval(delay = 1, value, options) {
-      if (options !== undefined && (typeof options !== 'object' || options === null)) {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+      if (typeof delay !== 'number') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "delay" argument must be of type number.', TypeError);
       }
-      const signal = options && options.signal;
-      if (signal !== undefined && (typeof signal !== 'object' || signal === null || !('aborted' in signal))) {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.signal" property must be an instance of AbortSignal.', TypeError);
-      }
+      const opts = validateTimersPromiseOpts(options);
+      const signal = opts.signal;
       if (signal && signal.aborted) throw makeAbortErr(signal);
       let notYielded = 0;
       let waitingResolve = null;
       let waitingReject = null;
       let aborted = false;
       let abortError = null;
-      const timer = globalThis.setInterval(() => {
+      const timer = wrappedSetInterval(() => {
         notYielded++;
         if (waitingResolve) {
           const r = waitingResolve;
@@ -221,11 +267,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           r();
         }
       }, delay);
-      if (options && options.ref === false && timer && typeof timer.unref === 'function') timer.unref();
+      if (opts.ref === false && timer && typeof timer.unref === 'function') timer.unref();
       const onAbort = () => {
         aborted = true;
         abortError = makeAbortErr(signal);
-        globalThis.clearInterval(timer);
+        wrappedClearInterval(timer);
         if (waitingReject) {
           const rj = waitingReject;
           waitingResolve = null;
@@ -249,7 +295,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         throw abortError;
       } finally {
-        globalThis.clearInterval(timer);
+        wrappedClearInterval(timer);
         if (signal && typeof signal.removeEventListener === 'function') {
           signal.removeEventListener('abort', onAbort);
         }
@@ -260,7 +306,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       setImmediate: timersPromiseSetImmediate,
       setInterval: timersPromiseSetInterval,
       scheduler: {
-        wait: (delay = 0, options) => timersPromiseSetTimeout(delay, undefined, options),
+        wait: (delay = 0, options) => timersPromiseSetTimeout(delay, undefined, options).catch((e) => {
+          if (e && e.code === 'ABORT_ERR' && e.message === 'The operation was aborted') {
+            e.message = 'The operation was aborted.';
+          }
+          throw e;
+        }),
         yield: () => timersPromiseSetImmediate(undefined),
       },
     };
@@ -282,7 +333,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "msecs" is out of range.', RangeError);
           }
           if (item[kIdleTimer]) {
-            globalThis.clearTimeout(item[kIdleTimer]);
+            wrappedClearTimeout(item[kIdleTimer]);
             item[kIdleTimer] = null;
           }
           item[kIdleTimeout] = msecs;
@@ -292,7 +343,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         builtins.timers.unenroll = function unenroll(item) {
           if (!item) return;
           if (item[kIdleTimer]) {
-            globalThis.clearTimeout(item[kIdleTimer]);
+            wrappedClearTimeout(item[kIdleTimer]);
             item[kIdleTimer] = null;
           }
           item[kIdleTimeout] = -1;
@@ -301,8 +352,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (typeof builtins.timers.active !== 'function') {
         builtins.timers.active = function active(item) {
           if (!item || typeof item[kIdleTimeout] !== 'number' || item[kIdleTimeout] < 0) return;
-          if (item[kIdleTimer]) globalThis.clearTimeout(item[kIdleTimer]);
-          item[kIdleTimer] = globalThis.setTimeout(() => {
+          if (item[kIdleTimer]) wrappedClearTimeout(item[kIdleTimer]);
+          item[kIdleTimer] = wrappedSetTimeout(() => {
             item[kIdleTimer] = null;
             if (typeof item._onTimeout === 'function') item._onTimeout();
           }, item[kIdleTimeout]);
@@ -320,8 +371,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         Object.assign(builtins['node:timers'], builtins.timers);
       }
     }
-    globalThis.setTimeout[promisifyCustomSym] = timersPromiseSetTimeout;
-    globalThis.setImmediate[promisifyCustomSym] = timersPromiseSetImmediate;
+    wrappedSetTimeout[promisifyCustomSym] = timersPromiseSetTimeout;
+    wrappedSetImmediate[promisifyCustomSym] = timersPromiseSetImmediate;
   }
 
   // ---- 2. process POSIX identity & helpers ----
@@ -13658,59 +13709,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
   }
 
-  // 25d. Timers [Symbol.dispose] on setTimeout / setInterval / setImmediate handles
-  if (typeof Symbol.dispose === 'symbol' && typeof globalThis.setTimeout === 'function') {
-    const attachDispose = (handle, clearFn) => {
-      if (handle && typeof handle === 'object') {
-        if (handle._destroyed === undefined) handle._destroyed = false;
-        const origDisp = handle[Symbol.dispose];
-        handle[Symbol.dispose] = function() {
-          this._destroyed = true;
-          if (typeof origDisp === 'function') origDisp.call(this);
-          else clearFn(this);
-        };
-      }
-      return handle;
-    };
-    const origCT = globalThis.clearTimeout;
-    const origCI = globalThis.clearInterval;
-    const origCIm = globalThis.clearImmediate;
-    if (typeof origCT === 'function') {
-      const wrappedCT = function clearTimeout(h) { if (h && typeof h === 'object') h._destroyed = true; return origCT.apply(this, arguments); };
-      globalThis.clearTimeout = wrappedCT;
-      if (builtins.timers) builtins.timers.clearTimeout = wrappedCT;
-    }
-    if (typeof origCI === 'function') {
-      const wrappedCI = function clearInterval(h) { if (h && typeof h === 'object') h._destroyed = true; return origCI.apply(this, arguments); };
-      globalThis.clearInterval = wrappedCI;
-      if (builtins.timers) builtins.timers.clearInterval = wrappedCI;
-    }
-    if (typeof origCIm === 'function') {
-      const wrappedCIm = function clearImmediate(h) { if (h && typeof h === 'object') h._destroyed = true; return origCIm.apply(this, arguments); };
-      globalThis.clearImmediate = wrappedCIm;
-      if (builtins.timers) builtins.timers.clearImmediate = wrappedCIm;
-    }
-    const origST = globalThis.setTimeout;
-    const origSI = globalThis.setInterval;
-    const origSIm = globalThis.setImmediate;
-    const wrappedST = function setTimeout(...args) { return attachDispose(origST.apply(this, args), globalThis.clearTimeout); };
-    const wrappedSI = function setInterval(...args) { return attachDispose(origSI.apply(this, args), globalThis.clearInterval); };
-    const wrappedSIm = function setImmediate(...args) { return attachDispose(origSIm.apply(this, args), globalThis.clearImmediate); };
-    if (origST[Symbol.for('nodejs.util.promisify.custom')]) {
-      wrappedST[Symbol.for('nodejs.util.promisify.custom')] = origST[Symbol.for('nodejs.util.promisify.custom')];
-    }
-    if (origSIm && origSIm[Symbol.for('nodejs.util.promisify.custom')]) {
-      wrappedSIm[Symbol.for('nodejs.util.promisify.custom')] = origSIm[Symbol.for('nodejs.util.promisify.custom')];
-    }
-    globalThis.setTimeout = wrappedST;
-    globalThis.setInterval = wrappedSI;
-    if (typeof origSIm === 'function') globalThis.setImmediate = wrappedSIm;
-    if (builtins.timers) {
-      builtins.timers.setTimeout = wrappedST;
-      builtins.timers.setInterval = wrappedSI;
-      if (typeof origSIm === 'function') builtins.timers.setImmediate = wrappedSIm;
-    }
-  }
+  // 25d. Timers [Symbol.dispose] is already installed in section 1 (preserve single wrapper identity)
 
   // 25e. PerformanceObserver on globalThis and perf_hooks
   if (typeof globalThis.PerformanceObserver !== 'function') {
