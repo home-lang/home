@@ -87,6 +87,13 @@ pub const DebugState = enum {
 /// The debugger communicates via JSON messages over stdio:
 /// - Input: Debug commands from DAP client
 /// - Output: Debug events and responses
+pub const StepMode = enum {
+    None,
+    StepIn,
+    StepOver,
+    StepOut,
+};
+
 pub const Debugger = struct {
     allocator: std.mem.Allocator,
     breakpoints: std.ArrayList(Breakpoint),
@@ -97,6 +104,8 @@ pub const Debugger = struct {
     stop_on_entry: bool,
     command_queue: std.ArrayList(DebugCommand),
     event_queue: std.ArrayList(DebugEvent),
+    /// Active stepping mode (`None` during `Continue` so only breakpoints pause execution).
+    step_mode: StepMode = .None,
     /// Stack depth when step over/out was initiated
     step_target_depth: ?usize,
     /// Line number when step over was initiated
@@ -114,6 +123,7 @@ pub const Debugger = struct {
             .stop_on_entry = false,
             .command_queue = std.ArrayList(DebugCommand).init(allocator),
             .event_queue = std.ArrayList(DebugEvent).init(allocator),
+            .step_mode = .None,
             .step_target_depth = null,
             .step_over_line = null,
         };
@@ -162,34 +172,31 @@ pub const Debugger = struct {
     pub fn shouldStop(self: *Debugger, file: []const u8, line: usize) bool {
         if (self.state != .Running) return false;
 
-        // Check step operations first
+        // Check step operations first based on explicit `step_mode`
         const current_depth = self.call_stack.items.len;
-
-        // Step over: stop when we're on a different line at same or shallower depth
-        if (self.step_over_line) |target_line| {
-            if (self.step_target_depth) |target_depth| {
-                if (current_depth <= target_depth and line != target_line) {
+        switch (self.step_mode) {
+            .StepOver => {
+                if (self.step_target_depth) |target_depth| {
+                    if (self.step_over_line) |target_line| {
+                        if (current_depth <= target_depth and line != target_line) {
+                            return true;
+                        }
+                    }
+                }
+            },
+            .StepOut => {
+                if (self.step_target_depth) |target_depth| {
+                    if (current_depth <= target_depth) {
+                        return true;
+                    }
+                }
+            },
+            .StepIn => {
+                if (line != self.current_line or !std.mem.eql(u8, file, self.current_file)) {
                     return true;
                 }
-            }
-        }
-
-        // Step out: stop when stack depth is shallower than target
-        if (self.step_target_depth) |target_depth| {
-            if (self.step_over_line == null) {
-                // Only for step out (not step over)
-                if (current_depth <= target_depth) {
-                    return true;
-                }
-            }
-        }
-
-        // Step in: stop at any new line (handled by always stopping if no target set)
-        if (self.step_target_depth == null and self.step_over_line == null) {
-            // Step in mode - stop at first line change
-            if (line != self.current_line or !std.mem.eql(u8, file, self.current_file)) {
-                return true;
-            }
+            },
+            .None => {},
         }
 
         // Check breakpoints
@@ -203,13 +210,15 @@ pub const Debugger = struct {
         return false;
     }
 
-    /// Update current location
+    /// Update current location (check `shouldStop` against previous location before overwriting it!)
     pub fn updateLocation(self: *Debugger, file: []const u8, line: usize) !void {
+        const stopped = self.shouldStop(file, line);
         self.current_file = file;
         self.current_line = line;
 
-        if (self.shouldStop(file, line)) {
+        if (stopped) {
             self.state = .Stopped;
+            self.step_mode = .None;
             try self.event_queue.append(.{ .Breakpoint = .{
                 .file = file,
                 .line = line,
@@ -293,6 +302,7 @@ pub const Debugger = struct {
         switch (command) {
             .Continue => {
                 self.state = .Running;
+                self.step_mode = .None;
                 self.step_target_depth = null;
                 self.step_over_line = null;
             },
@@ -300,13 +310,15 @@ pub const Debugger = struct {
                 // Step over: execute until next line at same or shallower stack depth
                 // Don't enter function calls
                 self.state = .Running;
+                self.step_mode = .StepOver;
                 self.step_target_depth = self.call_stack.items.len;
                 self.step_over_line = self.current_line;
             },
             .StepIn => {
                 // Step in: execute one statement, entering function calls
-                // Simply stop at the very next line
+                // Stop at the very next line change
                 self.state = .Running;
+                self.step_mode = .StepIn;
                 self.step_target_depth = null;
                 self.step_over_line = null;
             },
@@ -314,6 +326,7 @@ pub const Debugger = struct {
                 // Step out: execute until we return from current function
                 // Stop when stack depth decreases
                 self.state = .Running;
+                self.step_mode = .StepOut;
                 if (self.call_stack.items.len > 0) {
                     self.step_target_depth = self.call_stack.items.len - 1;
                 } else {

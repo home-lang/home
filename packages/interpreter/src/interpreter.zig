@@ -447,6 +447,10 @@ pub const Interpreter = struct {
                 }
             },
             .ForStmt => |for_stmt| {
+                // Push loop label so labeled `break`/`continue` inside `for` resolves accurately.
+                try self.loop_labels.append(self.allocator, for_stmt.label);
+                defer _ = self.loop_labels.pop();
+
                 // Evaluate the iterable
                 const iterable_value = try self.evaluateExpression(for_stmt.iterable, env);
 
@@ -552,11 +556,11 @@ pub const Interpreter = struct {
                     }
                     var current = range.start;
                     var idx: i64 = 0;
-                    const end_condition = if (range.inclusive and range.step > 0) range.end + 1 else if (range.inclusive and range.step < 0) range.end - 1 else range.end;
-                    outer_range: while (if (range.step > 0) current < end_condition else current > end_condition) : ({
-                        current += range.step;
-                        idx += 1;
-                    }) {
+                    outer_range: while (if (range.step > 0)
+                        (if (range.inclusive) current <= range.end else current < range.end)
+                    else
+                        (if (range.inclusive) current >= range.end else current > range.end))
+                    {
                         var iter_env = Environment.init(self.arena.allocator(), env);
                         defer iter_env.deinit();
 
@@ -591,6 +595,8 @@ pub const Interpreter = struct {
                             }
                             if (err == error.Continue) {
                                 if (try self.shouldContinueHere(for_stmt.label)) {
+                                    current = std.math.add(i64, current, range.step) catch break :outer_range;
+                                    idx += 1;
                                     continue :outer_range;
                                 } else {
                                     return err;
@@ -598,6 +604,8 @@ pub const Interpreter = struct {
                             }
                             return err;
                         }
+                        current = std.math.add(i64, current, range.step) catch break :outer_range;
+                        idx += 1;
                     }
                 } else if (iterable_value == .String) {
                     // String iteration - iterate over characters as integers (char codes)
@@ -2472,15 +2480,11 @@ pub const Interpreter = struct {
                             },
                         };
 
-                        // Create new map with updated entry
-                        var new_entries = std.StringHashMap(Value).init(self.arena.allocator());
-                        var iter = container_value.Map.entries.iterator();
-                        while (iter.next()) |entry| {
-                            try new_entries.put(entry.key_ptr.*, entry.value_ptr.*);
-                        }
-                        try new_entries.put(key_str, value);
+                        // Update map entry in place (O(1) amortized instead of O(N) full-map copy per write).
+                        var updated_entries = container_value.Map.entries;
+                        try updated_entries.put(key_str, value);
 
-                        try env.set(id.name, Value{ .Map = .{ .entries = new_entries } });
+                        try env.set(id.name, Value{ .Map = .{ .entries = updated_entries } });
                         return value;
                     }
 
@@ -2510,15 +2514,8 @@ pub const Interpreter = struct {
                         return error.RuntimeError;
                     }
 
-                    // Create a mutable copy of the array
-                    const new_arr = try self.arena.allocator().alloc(Value, arr.len);
-                    @memcpy(new_arr, arr);
-
-                    // Update the element
-                    new_arr[idx] = value;
-
-                    // Store the new array back
-                    try env.set(id.name, Value{ .Array = new_arr });
+                    // Update element in place (O(1) instead of O(N) full-array copy per write).
+                    @constCast(arr)[idx] = value;
                     return value;
                 }
 
@@ -8685,9 +8682,11 @@ pub const Interpreter = struct {
         worker.loop_labels.deinit(worker.allocator);
 
         // Hand off the worker's arena to `SpawnedTask` so `result` stays valid until joined.
+        // On OOM, still signal task completion with `failed = true` so joiners never deadlock!
         const handed_arena = concurrency.page_alloc.create(std.heap.ArenaAllocator) catch {
             worker.arena.deinit();
             concurrency.page_alloc.destroy(worker);
+            payload.task.complete(Value.Void, null, true);
             return;
         };
         handed_arena.* = worker.arena;
@@ -11590,7 +11589,9 @@ pub const Interpreter = struct {
         // invocations don't accidentally inherit it.
         self.return_value = null;
 
-        var func_env = Environment.init(self.arena.allocator(), parent_env);
+        // Use lexical top-level scope (`&self.global_env`) rather than the caller's dynamic
+        // environment so functions cannot accidentally read/clobber caller-local variables.
+        var func_env = Environment.init(self.arena.allocator(), &self.global_env);
         defer func_env.deinit();
 
         // Track which parameters have been bound
@@ -11665,6 +11666,17 @@ pub const Interpreter = struct {
             };
         }
 
+        // Capture the return value BEFORE running defers so deferred function calls
+        // (which clear/overwrite `self.return_value`) cannot clobber it into null!
+        const saved_ret: ?Value = if (func_err) |err| blk_sr: {
+            if (err == error.Return) {
+                const v = self.return_value orelse Value.Void;
+                self.return_value = null;
+                break :blk_sr v;
+            }
+            break :blk_sr null;
+        } else null;
+
         // Execute defers in reverse order before returning
         const defers = func_env.getDefers();
         var i: usize = defers.len;
@@ -11676,9 +11688,7 @@ pub const Interpreter = struct {
         // Handle return or error
         const ret_value: Value = if (func_err) |err| blk: {
             if (err == error.Return) {
-                const v = self.return_value.?;
-                self.return_value = null;
-                break :blk v;
+                break :blk saved_ret orelse Value.Void;
             }
             return err;
         } else Value.Void;
@@ -12299,6 +12309,7 @@ pub const Interpreter = struct {
             .Int => |l| switch (right) {
                 .Int => |r| {
                     if ((op == .Div or op == .IntDiv or op == .Mod) and r == 0) return error.DivisionByZero;
+                    if ((op == .Div or op == .IntDiv) and l == std.math.minInt(i64) and r == -1) return error.RuntimeError;
                     const result: i64 = switch (op) {
                         .Sub => std.math.sub(i64, l, r) catch return error.RuntimeError,
                         .Mul => std.math.mul(i64, l, r) catch return error.RuntimeError,
@@ -12307,7 +12318,7 @@ pub const Interpreter = struct {
                         // Use truncated remainder (@rem) for consistency with TypeScript/C/Java
                         // semantics where the sign of the result matches the dividend:
                         //   -7 % 3 == -1 (not 2 as with floored @mod)
-                        .Mod => @rem(l, r),
+                        .Mod => if (l == std.math.minInt(i64) and r == -1) 0 else @rem(l, r),
                         else => return error.InvalidOperation,
                     };
                     return Value{ .Int = result };
@@ -12316,7 +12327,9 @@ pub const Interpreter = struct {
                     if ((op == .Div or op == .IntDiv or op == .Mod) and r == 0.0) return error.DivisionByZero;
                     const lf = @as(f64, @floatFromInt(l));
                     if (op == .IntDiv) {
-                        return Value{ .Int = @as(i64, @intFromFloat(@trunc(lf / r))) };
+                        const q = @trunc(lf / r);
+                        if (!std.math.isFinite(q) or q < -9223372036854775808.0 or q >= 9223372036854775808.0) return error.RuntimeError;
+                        return Value{ .Int = @as(i64, @intFromFloat(q)) };
                     }
                     return Value{ .Float = switch (op) {
                         .Sub => lf - r,
@@ -12333,7 +12346,9 @@ pub const Interpreter = struct {
                     const rf = @as(f64, @floatFromInt(r));
                     if ((op == .Div or op == .IntDiv or op == .Mod) and rf == 0.0) return error.DivisionByZero;
                     if (op == .IntDiv) {
-                        return Value{ .Int = @as(i64, @intFromFloat(@trunc(l / rf))) };
+                        const q = @trunc(l / rf);
+                        if (!std.math.isFinite(q) or q < -9223372036854775808.0 or q >= 9223372036854775808.0) return error.RuntimeError;
+                        return Value{ .Int = @as(i64, @intFromFloat(q)) };
                     }
                     return Value{ .Float = switch (op) {
                         .Sub => l - rf,
@@ -12346,7 +12361,9 @@ pub const Interpreter = struct {
                 .Float => |r| {
                     if ((op == .Div or op == .IntDiv or op == .Mod) and r == 0.0) return error.DivisionByZero;
                     if (op == .IntDiv) {
-                        return Value{ .Int = @as(i64, @intFromFloat(@trunc(l / r))) };
+                        const q = @trunc(l / r);
+                        if (!std.math.isFinite(q) or q < -9223372036854775808.0 or q >= 9223372036854775808.0) return error.RuntimeError;
+                        return Value{ .Int = @as(i64, @intFromFloat(q)) };
                     }
                     return Value{ .Float = switch (op) {
                         .Sub => l - r,
@@ -12453,7 +12470,7 @@ pub const Interpreter = struct {
             .SaturatingAdd => std.math.add(i64, l, r) catch null,
             .SaturatingSub => std.math.sub(i64, l, r) catch null,
             .SaturatingMul => std.math.mul(i64, l, r) catch null,
-            .SaturatingDiv => if (r == 0) null else @divTrunc(l, r),
+            .SaturatingDiv => if (r == 0 or (l == std.math.minInt(i64) and r == -1)) null else @divTrunc(l, r),
             else => null,
         };
 
@@ -12486,8 +12503,8 @@ pub const Interpreter = struct {
 
         // Perform saturating arithmetic (clamp to bounds on overflow)
         const result: i64 = switch (op) {
-            .ClampAdd => std.math.add(i64, l, r) catch if (l > 0) std.math.maxInt(i64) else std.math.minInt(i64),
-            .ClampSub => std.math.sub(i64, l, r) catch if (l > 0) std.math.maxInt(i64) else std.math.minInt(i64),
+            .ClampAdd => std.math.add(i64, l, r) catch if (r >= 0) std.math.maxInt(i64) else std.math.minInt(i64),
+            .ClampSub => std.math.sub(i64, l, r) catch if (r < 0) std.math.maxInt(i64) else std.math.minInt(i64),
             .ClampMul => std.math.mul(i64, l, r) catch if ((l > 0) == (r > 0)) std.math.maxInt(i64) else std.math.minInt(i64),
             else => l,
         };
@@ -12522,6 +12539,9 @@ pub const Interpreter = struct {
             },
             .CheckedDiv => if (r == 0) {
                 std.debug.print("Division by zero in checked division\n", .{});
+                return error.RuntimeError;
+            } else if (l == std.math.minInt(i64) and r == -1) {
+                std.debug.print("Integer overflow in checked division\n", .{});
                 return error.RuntimeError;
             } else @divTrunc(l, r),
             else => l,

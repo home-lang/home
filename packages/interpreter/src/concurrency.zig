@@ -107,7 +107,7 @@ pub const SpawnedTask = struct {
         return self;
     }
 
-    pub fn complete(self: *SpawnedTask, val: Value, arena: *std.heap.ArenaAllocator, failed: bool) void {
+    pub fn complete(self: *SpawnedTask, val: Value, arena: ?*std.heap.ArenaAllocator, failed: bool) void {
         self.mutex.lock() catch {};
         self.result = val;
         self.result_arena = arena;
@@ -219,7 +219,12 @@ pub const SharedMutex = struct {
     pub fn setValue(self: *SharedMutex, val: Value) !void {
         self.mutex.lock() catch {};
         defer self.mutex.unlock() catch {};
-        self.value = try cloneValue(val, self.arena.allocator());
+        var next_arena = std.heap.ArenaAllocator.init(page_alloc);
+        errdefer next_arena.deinit();
+        const cloned = try cloneValue(val, next_arena.allocator());
+        self.arena.deinit();
+        self.arena = next_arena;
+        self.value = cloned;
     }
 
     pub fn addInt(self: *SharedMutex, delta: i64) i64 {
@@ -289,11 +294,13 @@ pub const SharedChannel = struct {
         if (self.head >= self.queue.items.len) return null;
         const item = self.queue.items[self.head];
         self.head += 1;
+        const out = try cloneValue(item, dst_alloc);
         if (self.head == self.queue.items.len) {
             self.queue.clearRetainingCapacity();
             self.head = 0;
+            _ = self.arena.reset(.retain_capacity);
         }
-        return try cloneValue(item, dst_alloc);
+        return out;
     }
 
     pub fn close(self: *SharedChannel) void {
