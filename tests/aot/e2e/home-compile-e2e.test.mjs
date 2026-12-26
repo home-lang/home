@@ -1459,3 +1459,68 @@ console.log(bufFsOsDemorganAndCodegen(-10, 4, 9));
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('home compile AOT matches Node.js on zlib gzip/deflate/crc32, crypto PBKDF2/HKDF, Buffer lastIndexOf/varInt, string/min-max opts, and zero/imm32 stores', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'home-compile-zlib-kdf-'))
+  try {
+    const src = `import zlib from "node:zlib";
+import crypto from "node:crypto";
+
+function zlibKdfBufAndOpts(a: number, b: number, sa: string, sb: string): string {
+  const payload = Buffer.from("Home AOT native zlib compression round-trip payload! ".repeat(6));
+  const gz = zlib.gzipSync(payload);
+  const gzOut = zlib.gunzipSync(gz).toString("utf8");
+  const df = zlib.deflateSync(payload);
+  const dfOut = zlib.inflateSync(df).toString("utf8");
+  const dr = zlib.deflateRawSync(payload);
+  const drOut = zlib.inflateRawSync(dr).toString("utf8");
+  const c1 = zlib.crc32("hello");
+  const c2 = zlib.crc32(" world", c1);
+  const c3 = zlib.crc32(Buffer.from("hello"));
+  const zInfo = \`\${gz.length < payload.length ? 1 : 0}:\${gzOut === payload.toString("utf8") ? 1 : 0}:\${dfOut === payload.toString("utf8") ? 1 : 0}:\${drOut === payload.toString("utf8") ? 1 : 0}|\${c1}:\${c2}:\${c3}\`;
+
+  const pbk = crypto.pbkdf2Sync("password", "salt", 100, 16, "sha256").toString("hex");
+  const hk = Buffer.from(crypto.hkdfSync("sha256", "secret", "salt", "info", 16)).toString("hex");
+  const kdfInfo = \`\${pbk}:\${hk}\`;
+
+  const raw = Buffer.from([0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc]);
+  const abra = Buffer.from("abracadabra");
+  const bufNeedle = Buffer.from("bra");
+  const bufInfo = \`\${raw.readUIntBE(0, 3)}:\${raw.readIntBE(3, 3)}:\${raw.readUIntLE(0, 3)}:\${raw.readIntLE(3, 3)}|\${abra.lastIndexOf("abra")}:\${abra.lastIndexOf("abra", 6)}:\${abra.lastIndexOf(97)}:\${abra.lastIndexOf(97, 5)}:\${abra.lastIndexOf(bufNeedle)}:\${abra.lastIndexOf("xyz")}\`;
+
+  const oddEq = (a * 3 === b * 3) ? 1 : 0;
+  const notSub = (~a) - (~b);
+  const negSub = (-a) - (-b);
+  const clampA = Math.min(Math.min(a, 100), 50);
+  const clampB = Math.min(Math.max(a, 100), 50);
+  const clampC = Math.max(Math.max(b, -10), 20);
+  const repLen = sa.repeat(3).length + sa.repeat(0).length;
+  const catChecks = ((sa + sb).endsWith(sb) ? 1 : 0) + ((sa + sb).indexOf(sa) === 0 ? 2 : 0);
+  const arr = [10, 20, 30, 40];
+  arr[1] = 0;
+  for (let i = 2; i < arr.length; i++) {
+    arr[i] = 0;
+  }
+  const obj = { count: 99, flag: 1 };
+  obj.count = 0;
+  obj.flag = 42;
+  const optInfo = \`\${oddEq}:\${notSub}:\${negSub}:\${clampA}:\${clampB}:\${clampC}:\${repLen}:\${catChecks}:\${arr[0]},\${arr[1]},\${arr[2]},\${arr[3]}:\${obj.count},\${obj.flag}\`;
+  return [zInfo, kdfInfo, bufInfo, optInfo].join("##");
+}
+console.log(zlibKdfBufAndOpts(75, 75, "home", "aot"));
+console.log(zlibKdfBufAndOpts(-12, 5, "xy", "z"));
+`
+    const tsFile = join(dir, 'zlib_kdf_buf.ts')
+    const outBin = join(dir, 'zlib_kdf_buf_aot')
+    writeFileSync(tsFile, src)
+
+    const nodeOut = runCmd(process.execPath, [tsFile], dir)
+    assert.equal(nodeOut.status, 0, nodeOut.stderr)
+
+    const { run } = compileAndRunAot(tsFile, outBin, ['--no-eval'])
+    assert.equal(run.stdout, nodeOut.stdout, 'AOT output must match Node.js byte-for-byte')
+  }
+  finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

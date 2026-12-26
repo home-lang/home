@@ -2355,3 +2355,108 @@ test "AOT native binary matches Node.js on Buffer swap/copy/write/indexOf, fs sy
     ;
     try testing.expectEqualStrings(expected_stdout, aot_run.stdout);
 }
+
+test "AOT native ARM64 E2E matches Node.js on zlib gzip/deflate/crc32, crypto PBKDF2/HKDF, Buffer lastIndexOf/varInt, string/min-max opts, and zero/imm32 stores" {
+    if (builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return;
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var threaded = std.Io.Threaded.init(alloc, .{ .environ = std.testing.environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    Io.Dir.cwd().access(io, "zig-out/lib/libhome-aot-rt.a", .{}) catch return;
+
+    const dir = "/tmp/home_aot_zlib_kdf_e2e_test";
+    Io.Dir.cwd().deleteTree(io, dir) catch {};
+    try Io.Dir.cwd().createDirPath(io, dir);
+    defer Io.Dir.cwd().deleteTree(io, dir) catch {};
+
+    const src =
+        \\import zlib from "node:zlib";
+        \\import crypto from "node:crypto";
+        \\
+        \\function zlibKdfBufAndOpts(a: number, b: number, sa: string, sb: string): string {
+        \\  const payload = Buffer.from("Home AOT native zlib compression round-trip payload! ".repeat(6));
+        \\  const gz = zlib.gzipSync(payload);
+        \\  const gzOut = zlib.gunzipSync(gz).toString("utf8");
+        \\  const df = zlib.deflateSync(payload);
+        \\  const dfOut = zlib.inflateSync(df).toString("utf8");
+        \\  const dr = zlib.deflateRawSync(payload);
+        \\  const drOut = zlib.inflateRawSync(dr).toString("utf8");
+        \\  const c1 = zlib.crc32("hello");
+        \\  const c2 = zlib.crc32(" world", c1);
+        \\  const c3 = zlib.crc32(Buffer.from("hello"));
+        \\  const zInfo = `${gz.length < payload.length ? 1 : 0}:${gzOut === payload.toString("utf8") ? 1 : 0}:${dfOut === payload.toString("utf8") ? 1 : 0}:${drOut === payload.toString("utf8") ? 1 : 0}|${c1}:${c2}:${c3}`;
+        \\
+        \\  const pbk = crypto.pbkdf2Sync("password", "salt", 100, 16, "sha256").toString("hex");
+        \\  const hk = Buffer.from(crypto.hkdfSync("sha256", "secret", "salt", "info", 16)).toString("hex");
+        \\  const kdfInfo = `${pbk}:${hk}`;
+        \\
+        \\  const raw = Buffer.from([0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc]);
+        \\  const abra = Buffer.from("abracadabra");
+        \\  const bufNeedle = Buffer.from("bra");
+        \\  const bufInfo = `${raw.readUIntBE(0, 3)}:${raw.readIntBE(3, 3)}:${raw.readUIntLE(0, 3)}:${raw.readIntLE(3, 3)}|${abra.lastIndexOf("abra")}:${abra.lastIndexOf("abra", 6)}:${abra.lastIndexOf(97)}:${abra.lastIndexOf(97, 5)}:${abra.lastIndexOf(bufNeedle)}:${abra.lastIndexOf("xyz")}`;
+        \\
+        \\  const oddEq = (a * 3 === b * 3) ? 1 : 0;
+        \\  const notSub = (~a) - (~b);
+        \\  const negSub = (-a) - (-b);
+        \\  const clampA = Math.min(Math.min(a, 100), 50);
+        \\  const clampB = Math.min(Math.max(a, 100), 50);
+        \\  const clampC = Math.max(Math.max(b, -10), 20);
+        \\  const repLen = sa.repeat(3).length + sa.repeat(0).length;
+        \\  const catChecks = ((sa + sb).endsWith(sb) ? 1 : 0) + ((sa + sb).indexOf(sa) === 0 ? 2 : 0);
+        \\  const arr = [10, 20, 30, 40];
+        \\  arr[1] = 0;
+        \\  for (let i = 2; i < arr.length; i++) {
+        \\    arr[i] = 0;
+        \\  }
+        \\  const obj = { count: 99, flag: 1 };
+        \\  obj.count = 0;
+        \\  obj.flag = 42;
+        \\  const optInfo = `${oddEq}:${notSub}:${negSub}:${clampA}:${clampB}:${clampC}:${repLen}:${catChecks}:${arr[0]},${arr[1]},${arr[2]},${arr[3]}:${obj.count},${obj.flag}`;
+        \\  return [zInfo, kdfInfo, bufInfo, optInfo].join("##");
+        \\}
+        \\console.log(zlibKdfBufAndOpts(75, 75, "home", "aot"));
+        \\console.log(zlibKdfBufAndOpts(-12, 5, "xy", "z"));
+    ;
+    const entry_path = dir ++ "/zlib_kdf_buf.ts";
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = entry_path, .data = src });
+
+    const mg = @import("module_graph.zig");
+    const sema_mod = @import("sema.zig");
+    const cp_mod = @import("const_pool.zig");
+    const lower_mod = @import("lower.zig");
+
+    var graph = try mg.ModuleGraph.loadFromEntry(alloc, io, entry_path);
+    defer graph.deinit();
+    var sema = try sema_mod.ProgramSema.analyze(alloc, &graph);
+    defer sema.deinit();
+    var pool = cp_mod.ConstPool.init(alloc);
+    defer pool.deinit();
+    var mod_ir = try lower_mod.LowerContext.lowerGraph(alloc, &graph, &sema, &pool);
+    defer mod_ir.deinit();
+    _ = try opt_mod.optimizeModule(alloc, &mod_ir, .O2);
+    try mod_ir.verify();
+
+    const opts = LinkOptions{
+        .cache_dir = dir ++ "/cache",
+        .runtime_archive = "zig-out/lib/libhome-aot-rt.a",
+    };
+    var cached = try emitCachedObject(alloc, io, &mod_ir, src, entry_path, opts);
+    defer cached.deinit(alloc);
+
+    const exe_out = dir ++ "/zlib_kdf_buf_bin";
+    try linkExecutable(alloc, io, &.{cached.obj_path}, exe_out, opts);
+
+    const aot_run = try std.process.run(alloc, io, .{ .argv = &.{exe_out} });
+    defer alloc.free(aot_run.stdout);
+    defer alloc.free(aot_run.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, aot_run.term);
+
+    const expected_stdout =
+        \\1:1:1:1|907060870:222957957:907060870##07e6997180cf7f12904f04100d405d34:f6d2fcc47cb939deafe3853a1e641a27##1193046:7903932:5649426:-4416904|7:0:10:5:8:-1##1:0:0:50:50:75:12:3:10,0,0,0:0,42
+        \\1:1:1:1|907060870:222957957:907060870##07e6997180cf7f12904f04100d405d34:f6d2fcc47cb939deafe3853a1e641a27##1193046:7903932:5649426:-4416904|7:0:10:5:8:-1##0:17:17:-12:50:20:6:3:10,0,0,0:0,42
+        \\
+    ;
+    try testing.expectEqualStrings(expected_stdout, aot_run.stdout);
+}
