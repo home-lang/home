@@ -71,16 +71,20 @@ globalThis.__home_tool_function_mocks_factory = function() {
     if (entries && entries.has(key)) {
       const active = entries.get(key);
       if (found.value === active) return active;
-      unsupported('An active Home spy was replaced externally');
+      // External code overwrote target[key] directly (e.g. `console.log = orig`);
+      // retire the stale entry and install a new spy on the current method.
+      entries.delete(key);
     }
     // Preserve the complete own descriptor, or remove the shadow when the
     // method was inherited. No getter is invoked to discover the method.
     let restored = false;
     const fn = create(found.value, () => {
       if (restored) return;
+      restored = true;
+      if (entries.get(key) !== fn) return;
       if (own) define(target, key, own);
       else if (!delete target[key]) throw new TypeError('Cannot restore inherited spy');
-      restored = true; entries.delete(key);
+      entries.delete(key);
     });
     define(target, key, own ? { ...own, value: fn } : { configurable: true, writable: true, enumerable: found.enumerable, value: fn });
     if (!entries) { entries = new Map(); spies.set(target, entries); }

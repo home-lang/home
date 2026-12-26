@@ -3218,7 +3218,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this.protocol = '';
         this.extensions = '';
         this.bufferedAmount = 0;
-        this.binaryType = 'blob';
+        this.binaryType = 'nodebuffer';
         this.readyState = 0; // CONNECTING
         this.onopen = null;
         this.onmessage = null;
@@ -3357,7 +3357,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                 ? finalPayload.toString('utf8')
                 : (this.binaryType === 'arraybuffer'
                     ? finalPayload.buffer.slice(finalPayload.byteOffset, finalPayload.byteOffset + finalPayload.byteLength)
-                    : (this.binaryType === 'nodebuffer' ? finalPayload : new Blob([finalPayload])));
+                    : (this.binaryType === 'uint8array'
+                        ? new Uint8Array(finalPayload.buffer, finalPayload.byteOffset, finalPayload.byteLength)
+                        : (this.binaryType === 'nodebuffer' ? finalPayload : new Blob([finalPayload]))));
               const ev = new MessageEvent('message', { data });
               runInWsScope(() => {
                 if (typeof this.onmessage === 'function') this.onmessage(ev);
@@ -23306,6 +23308,30 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         throw err;
       };
     }
+  }
+
+  // Expose standard globalThis.navigator (matching Node 21+ and Bun).
+  if (typeof globalThis.navigator === 'undefined') {
+    const cpuCount = builtins.os && typeof builtins.os.cpus === 'function'
+      ? Math.max(1, (builtins.os.cpus() || []).length)
+      : 1;
+    const plat = typeof process !== 'undefined' && process.platform
+      ? (process.platform === 'darwin' ? 'MacIntel' : (process.platform === 'win32' ? 'Win32' : process.platform))
+      : '';
+    Object.defineProperty(globalThis, 'navigator', {
+      value: {
+        userAgent: 'Home/1.0',
+        hardwareConcurrency: cpuCount,
+        platform: plat,
+        language: 'en-US',
+        languages: Object.freeze(['en-US']),
+        onLine: true,
+        maxTouchPoints: 0,
+      },
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
   }
 
   // Done.

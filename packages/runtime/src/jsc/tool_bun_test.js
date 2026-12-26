@@ -400,8 +400,25 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
     const proc = globalThis.process;
     if (!fs || !path || !proc || typeof proc.cwd !== 'function') return [];
     const cwd = proc.cwd();
-    const bunfigPath = customConfigPath ? path.resolve(cwd, String(customConfigPath)) : path.join(cwd, 'bunfig.toml');
-    if (!fs.existsSync(bunfigPath)) return [];
+    let bunfigPath = '';
+    if (customConfigPath) {
+      bunfigPath = path.resolve(cwd, String(customConfigPath));
+      if (!fs.existsSync(bunfigPath)) return [];
+    } else {
+      let dir = cwd;
+      while (true) {
+        const cand = path.join(dir, 'bunfig.toml');
+        if (fs.existsSync(cand)) {
+          bunfigPath = cand;
+          break;
+        }
+        const parent = path.dirname(dir);
+        if (parent === dir) break;
+        dir = parent;
+      }
+      if (!bunfigPath) return [];
+    }
+    const bunfigDir = path.dirname(bunfigPath);
     let content;
     try { content = fs.readFileSync(bunfigPath, 'utf8'); } catch { return []; }
     const lines = content.split(/\r?\n/);
@@ -463,9 +480,9 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
         } catch {}
       }
       if (spec.startsWith('.') || spec.startsWith('/')) {
-        resolved.push(path.resolve(cwd, spec));
+        resolved.push(path.resolve(bunfigDir, spec));
       } else {
-        const localCand = path.resolve(cwd, spec);
+        const localCand = path.resolve(bunfigDir, spec);
         resolved.push(fs.existsSync(localCand) ? localCand : spec);
       }
     }
@@ -759,13 +776,24 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
         const msg = err && err.message !== undefined ? String(err.message) : String(err);
         return buildMatchers(msg, negated).toMatchSnapshot(hint);
       },
-      toMatchInlineSnapshot(expected) {
+      toMatchInlineSnapshot(propOrExpected, maybeExpected) {
+        let propMatchers = null;
+        let expected = propOrExpected;
+        if (maybeExpected !== undefined || (propOrExpected && typeof propOrExpected === 'object')) {
+          propMatchers = propOrExpected;
+          expected = maybeExpected;
+        }
+        if (propMatchers) {
+          check(matchSubset(actual, propMatchers), `Expected ${fmt(actual)} to match snapshot property matchers ${fmt(propMatchers)}`);
+        }
         if (expected === undefined) return;
         const normExp = normalizeInlineSnapshot(expected);
-        const serialized = typeof actual === 'string' ? JSON.stringify(actual) : fmt(actual);
-        const rawQuoted = typeof actual === 'string' ? `"${actual}"` : serialized;
-        const ok = serialized === normExp || rawQuoted === normExp || (typeof actual === 'string' && actual === normExp);
-        check(ok, `Inline snapshot mismatch:\n  Expected: ${normExp}\n  Received: ${rawQuoted}`);
+        const effectiveVal = propMatchers ? applyPropertyMatchers(actual, propMatchers) : actual;
+        const bunSnap = formatBunSnapshot(effectiveVal).trim();
+        const serialized = typeof effectiveVal === 'string' ? JSON.stringify(effectiveVal) : fmt(effectiveVal);
+        const rawQuoted = typeof effectiveVal === 'string' ? `"${effectiveVal}"` : serialized;
+        const ok = bunSnap === normExp || serialized === normExp || rawQuoted === normExp || (typeof effectiveVal === 'string' && effectiveVal === normExp);
+        check(ok, `Inline snapshot mismatch:\n  Expected: ${normExp}\n  Received: ${bunSnap}`);
       },
     };
     for (const [k, fn] of Object.entries(customMatchers)) {
