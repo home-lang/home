@@ -30,8 +30,33 @@ fn monotonicMilliseconds() i64 {
     return @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), 1_000_000);
 }
 
-// Module-level PRNG for random number generation (Zig 0.16: std.crypto.random removed)
+// Module-level PRNG synchronized with a mutex so spawned OS threads never race.
+var g_prng_mutex: threading.StaticMutex = .{};
 var g_prng = std.Random.DefaultPrng.init(0x853c49e6748fea9b);
+
+fn nextRandomU64() u64 {
+    g_prng_mutex.lock();
+    defer g_prng_mutex.unlock();
+    return g_prng.random().int(u64);
+}
+
+fn nextRandomUsize() usize {
+    g_prng_mutex.lock();
+    defer g_prng_mutex.unlock();
+    return g_prng.random().int(usize);
+}
+
+fn nextRandomRange(min: i64, max: i64) i64 {
+    g_prng_mutex.lock();
+    defer g_prng_mutex.unlock();
+    return g_prng.random().intRangeAtMost(i64, min, max);
+}
+
+fn nextRandomBytes(buf: []u8) void {
+    g_prng_mutex.lock();
+    defer g_prng_mutex.unlock();
+    g_prng.random().bytes(buf);
+}
 
 pub const InterpreterError = error{
     RuntimeError,
@@ -1131,14 +1156,21 @@ pub const Interpreter = struct {
     /// trivially; arrays, structs and maps get new allocations, with
     /// their elements/fields recursively cloned so nested containers
     /// are truly independent.
+    const MAX_VALUE_DEPTH: usize = 64;
+
     fn deepCloneValue(self: *Interpreter, value: Value) InterpreterError!Value {
+        return self.deepCloneValueDepth(value, 0);
+    }
+
+    fn deepCloneValueDepth(self: *Interpreter, value: Value, depth: usize) InterpreterError!Value {
+        if (depth >= MAX_VALUE_DEPTH) return error.RuntimeError;
         return switch (value) {
             .Int, .Float, .Bool, .Void, .Range, .EnumType => value,
             .String => |s| Value{ .String = try self.arena.allocator().dupe(u8, s) },
             .Array => |arr| blk: {
                 const new_arr = try self.arena.allocator().alloc(Value, arr.len);
                 for (arr, 0..) |elem, i| {
-                    new_arr[i] = try self.deepCloneValue(elem);
+                    new_arr[i] = try self.deepCloneValueDepth(elem, depth + 1);
                 }
                 break :blk Value{ .Array = new_arr };
             },
@@ -1146,7 +1178,7 @@ pub const Interpreter = struct {
                 var new_fields = std.StringHashMap(Value).init(self.arena.allocator());
                 var it = sv.fields.iterator();
                 while (it.next()) |entry| {
-                    const cloned = try self.deepCloneValue(entry.value_ptr.*);
+                    const cloned = try self.deepCloneValueDepth(entry.value_ptr.*, depth + 1);
                     try new_fields.put(entry.key_ptr.*, cloned);
                 }
                 break :blk Value{ .Struct = .{
@@ -1158,7 +1190,7 @@ pub const Interpreter = struct {
                 var new_map = std.StringHashMap(Value).init(self.arena.allocator());
                 var it = m.entries.iterator();
                 while (it.next()) |entry| {
-                    const cloned = try self.deepCloneValue(entry.value_ptr.*);
+                    const cloned = try self.deepCloneValueDepth(entry.value_ptr.*, depth + 1);
                     try new_map.put(entry.key_ptr.*, cloned);
                 }
                 break :blk Value{ .Map = .{ .entries = new_map } };
@@ -1250,8 +1282,10 @@ pub const Interpreter = struct {
                 var result = std.ArrayList(u8).empty;
                 defer result.deinit(self.arena.allocator());
 
-                // Add first part
-                try result.appendSlice(self.arena.allocator(), interp.parts[0]);
+                // Add first part if present
+                if (interp.parts.len > 0) {
+                    try result.appendSlice(self.arena.allocator(), interp.parts[0]);
+                }
 
                 // Interleave expressions and remaining parts
                 for (interp.expressions, 0..) |interp_expr, i| {
@@ -3687,8 +3721,11 @@ pub const Interpreter = struct {
                 const val = try self.evaluateExpression(call.args[0], env);
                 if (val == .Float) {
                     const rounded = @round(val.Float);
-                    if (rounded >= @as(f64, @floatFromInt(std.math.minInt(i64))) and
-                        rounded <= @as(f64, @floatFromInt(std.math.maxInt(i64))))
+                    // maxInt(i64) rounds UP to 2^63 (9223372036854775808.0) in f64,
+                    // which is out of range for i64 — require strict `< 2^63`.
+                    if (!std.math.isNan(rounded) and
+                        rounded >= -9223372036854775808.0 and
+                        rounded < 9223372036854775808.0)
                     {
                         return Value{ .Int = @intFromFloat(rounded) };
                     }
@@ -3710,12 +3747,11 @@ pub const Interpreter = struct {
                 }
                 const min: i64 = min_val.Int;
                 const max: i64 = max_val.Int;
-                const range_size: u64 = @intCast(max - min + 1);
-                const random_value: i64 = @intCast(g_prng.random().int(u64) % range_size);
-                return Value{ .Int = min + random_value };
+                if (min > max) return error.InvalidArguments;
+                return Value{ .Int = nextRandomRange(min, max) };
             } else if (std.mem.eql(u8, func_name, "random_float")) {
                 // random_float() - random float between 0 and 1
-                const rand_int = g_prng.random().int(u64);
+                const rand_int = nextRandomU64();
                 const max_val: f64 = @floatFromInt(std.math.maxInt(u64));
                 return Value{ .Float = @as(f64, @floatFromInt(rand_int)) / max_val };
             } else if (std.mem.eql(u8, func_name, "export_prometheus")) {
@@ -6259,7 +6295,7 @@ pub const Interpreter = struct {
         } else if (std.mem.eql(u8, method, "generate_state") or std.mem.eql(u8, method, "generateState")) {
             // Generate a random state string for CSRF protection (at least 32 chars)
             var rand_bytes: [16]u8 = undefined;
-            g_prng.random().bytes(&rand_bytes);
+            nextRandomBytes(&rand_bytes);
             var hex_buf: [32]u8 = undefined;
             _ = std.fmt.bufPrint(&hex_buf, "{x:0>32}", .{std.mem.readInt(u128, &rand_bytes, .big)}) catch unreachable;
             const state = try self.arena.allocator().dupe(u8, &hex_buf);
@@ -8683,6 +8719,9 @@ pub const Interpreter = struct {
 
         // Hand off the worker's arena to `SpawnedTask` so `result` stays valid until joined.
         // On OOM, still signal task completion with `failed = true` so joiners never deadlock!
+        // Release the worker's refcount on `payload.task` AFTER `complete()` returns so
+        // detached tasks are cleanly freed once finished.
+        defer payload.task.release();
         const handed_arena = concurrency.page_alloc.create(std.heap.ArenaAllocator) catch {
             worker.arena.deinit();
             concurrency.page_alloc.destroy(worker);
@@ -8696,13 +8735,18 @@ pub const Interpreter = struct {
     }
 
     fn spawnBackgroundExpr(self: *Interpreter, expr: *ast.Expr, env: *Environment) InterpreterError!*concurrency.SpawnedTask {
+        // Reserve task-list slot BEFORE spawning so `appendAssumeCapacity` cannot fail
+        // after the worker thread is already running.
+        try self.spawned_tasks.ensureUnusedCapacity(self.allocator, 1);
+
+        var spawned = false;
         const task = try concurrency.SpawnedTask.create();
-        errdefer task.joinAndDestroy();
+        errdefer if (!spawned) task.joinAndDestroy();
 
         const cap_arena = try concurrency.page_alloc.create(std.heap.ArenaAllocator);
-        errdefer concurrency.page_alloc.destroy(cap_arena);
+        errdefer if (!spawned) concurrency.page_alloc.destroy(cap_arena);
         cap_arena.* = std.heap.ArenaAllocator.init(concurrency.page_alloc);
-        errdefer cap_arena.deinit();
+        errdefer if (!spawned) cap_arena.deinit();
         const cap_alloc = cap_arena.allocator();
 
         // Snapshot lexical scopes from innermost to outermost (innermost wins).
@@ -8733,6 +8777,7 @@ pub const Interpreter = struct {
         }
 
         const payload = try concurrency.page_alloc.create(SpawnWorkerPayload);
+        errdefer if (!spawned) concurrency.page_alloc.destroy(payload);
         payload.* = .{
             .program = self.program,
             .expr = expr,
@@ -8742,14 +8787,16 @@ pub const Interpreter = struct {
             .capture_values = vals.items,
         };
 
+        // Hold a worker refcount across thread execution so detached tasks stay alive
+        // until `workerRunExpr` finishes and releases it.
+        task.retain();
         const thread = threading.Thread.spawn(concurrency.page_alloc, workerRunExpr, .{payload}) catch {
-            cap_arena.deinit();
-            concurrency.page_alloc.destroy(cap_arena);
-            concurrency.page_alloc.destroy(payload);
+            task.release();
             return error.RuntimeError;
         };
+        spawned = true;
         task.thread = thread;
-        try self.spawned_tasks.append(self.allocator, task);
+        self.spawned_tasks.appendAssumeCapacity(task);
         return task;
     }
 
@@ -10897,10 +10944,13 @@ pub const Interpreter = struct {
             }
             const allocator = self.arena.allocator();
             const n: usize = @intCast(@min(n_val.Int, @as(i64, @intCast(arr.len))));
+            if (n == 0 or arr.len == 0) {
+                return Value{ .Array = &.{} };
+            }
             var result = try allocator.alloc(Value, n);
-            // Simple reservoir sampling
+            // Simple sampling
             for (0..n) |i| {
-                const idx = g_prng.random().int(usize) % arr.len;
+                const idx = nextRandomUsize() % arr.len;
                 result[i] = arr[idx];
             }
             return Value{ .Array = result };
@@ -10915,7 +10965,7 @@ pub const Interpreter = struct {
             var i: usize = arr.len;
             while (i > 1) {
                 i -= 1;
-                const j = g_prng.random().int(usize) % (i + 1);
+                const j = nextRandomUsize() % (i + 1);
                 const tmp = result[i];
                 result[i] = result[j];
                 result[j] = tmp;
@@ -11818,6 +11868,14 @@ pub const Interpreter = struct {
             };
         }
 
+        // Snapshot and clear `self.return_value` BEFORE running defers so any deferred
+        // function call cannot clobber the return value or trigger a null unwrap.
+        const saved_return: ?Value = if (method_err != null and method_err.? == error.Return) blk: {
+            const v = self.return_value;
+            self.return_value = null;
+            break :blk v;
+        } else null;
+
         // Execute defers in reverse order before returning
         const defers = method_env.getDefers();
         var i: usize = defers.len;
@@ -11829,9 +11887,7 @@ pub const Interpreter = struct {
         // Handle return or error
         const ret_value: Value = if (method_err) |err| blk: {
             if (err == error.Return) {
-                const v = self.return_value.?;
-                self.return_value = null;
-                break :blk v;
+                break :blk saved_return orelse Value.Void;
             }
             return err;
         } else Value.Void;
@@ -11874,6 +11930,13 @@ pub const Interpreter = struct {
             };
         }
 
+        // Snapshot and clear `self.return_value` BEFORE running defers.
+        const saved_return: ?Value = if (method_err != null and method_err.? == error.Return) blk: {
+            const v = self.return_value;
+            self.return_value = null;
+            break :blk v;
+        } else null;
+
         // Execute defers in reverse order before returning
         const defers = method_env.getDefers();
         var i: usize = defers.len;
@@ -11885,10 +11948,7 @@ pub const Interpreter = struct {
         // Handle return or error
         if (method_err) |err| {
             if (err == error.Return) {
-                // Return statement was executed
-                const ret_value = self.return_value.?;
-                self.return_value = null;
-                return ret_value;
+                return saved_return orelse Value.Void;
             }
             return err;
         }
@@ -12551,6 +12611,11 @@ pub const Interpreter = struct {
     }
 
     fn areEqual(self: *Interpreter, left: Value, right: Value) InterpreterError!bool {
+        return self.areEqualDepth(left, right, 0);
+    }
+
+    fn areEqualDepth(self: *Interpreter, left: Value, right: Value, depth: usize) InterpreterError!bool {
+        if (depth >= MAX_VALUE_DEPTH) return error.RuntimeError;
         switch (left) {
             .Int => |l| switch (right) {
                 .Int => |r| return l == r,
@@ -12574,7 +12639,7 @@ pub const Interpreter = struct {
                 .Array => |r_arr| {
                     if (l_arr.len != r_arr.len) return false;
                     for (l_arr, r_arr) |l_elem, r_elem| {
-                        if (!try self.areEqual(l_elem, r_elem)) return false;
+                        if (!try self.areEqualDepth(l_elem, r_elem, depth + 1)) return false;
                     }
                     return true;
                 },
@@ -12590,7 +12655,7 @@ pub const Interpreter = struct {
                     var iter = l.fields.iterator();
                     while (iter.next()) |entry| {
                         const r_val = r.fields.get(entry.key_ptr.*) orelse return false;
-                        if (!try self.areEqual(entry.value_ptr.*, r_val)) return false;
+                        if (!try self.areEqualDepth(entry.value_ptr.*, r_val, depth + 1)) return false;
                     }
                     return true;
                 },

@@ -18,14 +18,25 @@ pub const page_alloc = std.heap.page_allocator;
 /// as an `Int` field (`__ptr` / `__task_ptr`), so cloning preserves handle
 /// identity across OS threads while deep-copying all owned strings, arrays,
 /// structs, maps, and closure captures.
+const MAX_CLONE_DEPTH: usize = 64;
+
 pub fn cloneValue(val: Value, dst_alloc: std.mem.Allocator) std.mem.Allocator.Error!Value {
+    return cloneValueDepth(val, dst_alloc, 0);
+}
+
+fn cloneValueDepth(val: Value, dst_alloc: std.mem.Allocator, depth: usize) std.mem.Allocator.Error!Value {
+    if (depth >= MAX_CLONE_DEPTH) return error.OutOfMemory;
     return switch (val) {
-        .Int, .Float, .Bool, .Void, .Range, .Function, .EnumType, .Reference => val,
+        .Int, .Float, .Bool, .Void, .Range, .Function, .EnumType => val,
+        .Reference => |r| Value{ .Reference = .{
+            .var_name = try dst_alloc.dupe(u8, r.var_name),
+            .is_mutable = r.is_mutable,
+        } },
         .String => |s| Value{ .String = try dst_alloc.dupe(u8, s) },
         .Array => |items| blk: {
             const copy = try dst_alloc.alloc(Value, items.len);
             for (items, 0..) |item, i| {
-                copy[i] = try cloneValue(item, dst_alloc);
+                copy[i] = try cloneValueDepth(item, dst_alloc, depth + 1);
             }
             break :blk Value{ .Array = copy };
         },
@@ -34,7 +45,7 @@ pub fn cloneValue(val: Value, dst_alloc: std.mem.Allocator) std.mem.Allocator.Er
             var it = sv.fields.iterator();
             while (it.next()) |entry| {
                 const k = try dst_alloc.dupe(u8, entry.key_ptr.*);
-                const v = try cloneValue(entry.value_ptr.*, dst_alloc);
+                const v = try cloneValueDepth(entry.value_ptr.*, dst_alloc, depth + 1);
                 try fields.put(k, v);
             }
             break :blk Value{ .Struct = .{
@@ -47,7 +58,7 @@ pub fn cloneValue(val: Value, dst_alloc: std.mem.Allocator) std.mem.Allocator.Er
             var it = mv.entries.iterator();
             while (it.next()) |entry| {
                 const k = try dst_alloc.dupe(u8, entry.key_ptr.*);
-                const v = try cloneValue(entry.value_ptr.*, dst_alloc);
+                const v = try cloneValueDepth(entry.value_ptr.*, dst_alloc, depth + 1);
                 try entries.put(k, v);
             }
             break :blk Value{ .Map = .{ .entries = entries } };
@@ -58,7 +69,7 @@ pub fn cloneValue(val: Value, dst_alloc: std.mem.Allocator) std.mem.Allocator.Er
             const cnames = try dst_alloc.alloc([]const u8, cl.captured_names.len);
             const cvals = try dst_alloc.alloc(Value, cl.captured_values.len);
             for (cl.captured_names, 0..) |n, i| cnames[i] = try dst_alloc.dupe(u8, n);
-            for (cl.captured_values, 0..) |v, i| cvals[i] = try cloneValue(v, dst_alloc);
+            for (cl.captured_values, 0..) |v, i| cvals[i] = try cloneValueDepth(v, dst_alloc, depth + 1);
             break :blk Value{ .Closure = .{
                 .param_names = pnames,
                 .body_expr = cl.body_expr,
@@ -70,7 +81,7 @@ pub fn cloneValue(val: Value, dst_alloc: std.mem.Allocator) std.mem.Allocator.Er
         .Future => |fv| blk: {
             if (fv.resolved) |rp| {
                 const slot = try dst_alloc.create(Value);
-                slot.* = try cloneValue(rp.*, dst_alloc);
+                slot.* = try cloneValueDepth(rp.*, dst_alloc, depth + 1);
                 break :blk Value{ .Future = .{ .resolved = slot, .is_resolved = fv.is_resolved, .task = fv.task } };
             }
             break :blk Value{ .Future = .{ .resolved = null, .is_resolved = fv.is_resolved, .task = fv.task } };
@@ -79,11 +90,14 @@ pub fn cloneValue(val: Value, dst_alloc: std.mem.Allocator) std.mem.Allocator.Er
 }
 
 /// Handle to a task executing on a real OS thread.
+/// Reference-counted so concurrent `joinAndClone` and `joinAndDestroy` callers
+/// never trigger a cross-thread UAF on `self.mutex`.
 pub const SpawnedTask = struct {
     thread: ?threading.Thread = null,
     mutex: threading.Mutex,
     cond: threading.CondVar,
     done: std.atomic.Value(bool),
+    ref_count: std.atomic.Value(usize),
     joined: bool = false,
     detached: bool = false,
     failed: bool = false,
@@ -98,6 +112,7 @@ pub const SpawnedTask = struct {
             .mutex = threading.Mutex.init() catch return error.OutOfMemory,
             .cond = threading.CondVar.init() catch return error.OutOfMemory,
             .done = std.atomic.Value(bool).init(false),
+            .ref_count = std.atomic.Value(usize).init(1),
             .joined = false,
             .detached = false,
             .failed = false,
@@ -105,6 +120,23 @@ pub const SpawnedTask = struct {
             .result_arena = null,
         };
         return self;
+    }
+
+    pub fn retain(self: *SpawnedTask) void {
+        _ = self.ref_count.fetchAdd(1, .monotonic);
+    }
+
+    pub fn release(self: *SpawnedTask) void {
+        if (self.ref_count.fetchSub(1, .acq_rel) == 1) {
+            if (self.result_arena) |arena| {
+                arena.deinit();
+                page_alloc.destroy(arena);
+                self.result_arena = null;
+            }
+            self.cond.deinit();
+            self.mutex.deinit();
+            page_alloc.destroy(self);
+        }
     }
 
     pub fn complete(self: *SpawnedTask, val: Value, arena: ?*std.heap.ArenaAllocator, failed: bool) void {
@@ -122,8 +154,11 @@ pub const SpawnedTask = struct {
     }
 
     /// Block until the OS thread completes, then clone the result into `dst_alloc`.
-    /// Safe to call multiple times (subsequent calls return the cached result).
+    /// Safe to call multiple times or concurrently with `joinAndDestroy`.
     pub fn joinAndClone(self: *SpawnedTask, dst_alloc: std.mem.Allocator) !Value {
+        self.retain();
+        defer self.release();
+
         var thread_to_join: ?threading.Thread = null;
         self.mutex.lock() catch {};
         if (!self.joined and !self.detached) {
@@ -162,28 +197,31 @@ pub const SpawnedTask = struct {
 
     pub fn joinAndDestroy(self: *SpawnedTask) void {
         var thread_to_join: ?threading.Thread = null;
+        var is_detached = false;
         self.mutex.lock() catch {};
+        is_detached = self.detached;
         if (!self.joined and !self.detached) {
             thread_to_join = self.thread;
             self.thread = null;
             self.joined = true;
         }
         self.mutex.unlock() catch {};
+
         if (thread_to_join) |t| {
             t.join() catch {};
         }
-        if (self.detached) {
-            // Detached thread may still reference this struct; skip free.
-            return;
+
+        // Wait for the worker to signal completion even if another thread already
+        // claimed `self.joined = true`, so the caller never frees the AST under a
+        // still-running worker thread.
+        if (!is_detached) {
+            self.mutex.lock() catch {};
+            while (!self.done.load(.acquire)) {
+                self.cond.wait(&self.mutex) catch break;
+            }
+            self.mutex.unlock() catch {};
         }
-        if (self.result_arena) |arena| {
-            arena.deinit();
-            page_alloc.destroy(arena);
-            self.result_arena = null;
-        }
-        self.cond.deinit();
-        self.mutex.deinit();
-        page_alloc.destroy(self);
+        self.release();
     }
 };
 
@@ -192,14 +230,25 @@ pub const SharedMutex = struct {
     mutex: threading.Mutex,
     arena: std.heap.ArenaAllocator,
     value: Value,
+    /// Backing capacity when `value == .Array`, avoiding O(N^2) arena copies on pushArray.
+    array_cap: usize = 0,
 
     pub fn create(initial: Value) !*SharedMutex {
         const self = try page_alloc.create(SharedMutex);
         errdefer page_alloc.destroy(self);
         self.mutex = threading.Mutex.init() catch return error.OutOfMemory;
+        errdefer self.mutex.deinit();
         self.arena = std.heap.ArenaAllocator.init(page_alloc);
+        errdefer self.arena.deinit();
         self.value = try cloneValue(initial, self.arena.allocator());
+        self.array_cap = if (self.value == .Array) self.value.Array.len else 0;
         return self;
+    }
+
+    pub fn deinit(self: *SharedMutex) void {
+        self.arena.deinit();
+        self.mutex.deinit();
+        page_alloc.destroy(self);
     }
 
     pub fn lock(self: *SharedMutex) void {
@@ -225,13 +274,14 @@ pub const SharedMutex = struct {
         self.arena.deinit();
         self.arena = next_arena;
         self.value = cloned;
+        self.array_cap = if (self.value == .Array) self.value.Array.len else 0;
     }
 
     pub fn addInt(self: *SharedMutex, delta: i64) i64 {
         self.mutex.lock() catch {};
         defer self.mutex.unlock() catch {};
         if (self.value == .Int) {
-            self.value = Value{ .Int = self.value.Int + delta };
+            self.value = Value{ .Int = self.value.Int +% delta };
             return self.value.Int;
         }
         return 0;
@@ -240,14 +290,21 @@ pub const SharedMutex = struct {
     pub fn pushArray(self: *SharedMutex, item: Value) !void {
         self.mutex.lock() catch {};
         defer self.mutex.unlock() catch {};
+        if (self.value != .Array) return;
         const alloc = self.arena.allocator();
         const cloned_item = try cloneValue(item, alloc);
-        if (self.value == .Array) {
-            const old = self.value.Array;
-            const next = try alloc.alloc(Value, old.len + 1);
-            @memcpy(next[0..old.len], old);
-            next[old.len] = cloned_item;
-            self.value = Value{ .Array = next };
+        const old = self.value.Array;
+        if (old.len < self.array_cap) {
+            const full_ptr = @constCast(old.ptr)[0 .. old.len + 1];
+            full_ptr[old.len] = cloned_item;
+            self.value = Value{ .Array = full_ptr };
+        } else {
+            const new_cap = @max(old.len * 2, 8);
+            const buf = try alloc.alloc(Value, new_cap);
+            @memcpy(buf[0..old.len], old);
+            buf[old.len] = cloned_item;
+            self.array_cap = new_cap;
+            self.value = Value{ .Array = buf[0 .. old.len + 1] };
         }
     }
 };
@@ -275,6 +332,14 @@ pub const SharedChannel = struct {
         return self;
     }
 
+    pub fn deinit(self: *SharedChannel) void {
+        self.queue.deinit(page_alloc);
+        self.arena.deinit();
+        self.not_empty.deinit();
+        self.mutex.deinit();
+        page_alloc.destroy(self);
+    }
+
     pub fn send(self: *SharedChannel, val: Value) !bool {
         self.mutex.lock() catch return false;
         defer self.mutex.unlock() catch {};
@@ -299,6 +364,12 @@ pub const SharedChannel = struct {
             self.queue.clearRetainingCapacity();
             self.head = 0;
             _ = self.arena.reset(.retain_capacity);
+        } else if (self.head >= 1024 and self.head * 2 >= self.queue.items.len) {
+            // Compact consumed prefix so queue memory stays bounded even under steady stream.
+            const rem = self.queue.items.len - self.head;
+            std.mem.copyForwards(Value, self.queue.items[0..rem], self.queue.items[self.head..]);
+            self.queue.items.len = rem;
+            self.head = 0;
         }
         return out;
     }
@@ -320,6 +391,11 @@ pub const SharedSemaphore = struct {
         errdefer page_alloc.destroy(self);
         self.sem = threading.Semaphore.init(initial) catch return error.OutOfMemory;
         return self;
+    }
+
+    pub fn deinit(self: *SharedSemaphore) void {
+        self.sem.deinit();
+        page_alloc.destroy(self);
     }
 
     pub fn acquire(self: *SharedSemaphore) void {
@@ -348,6 +424,12 @@ pub const SharedRuntime = struct {
         return self;
     }
 
+    pub fn deinit(self: *SharedRuntime) void {
+        self.tasks.deinit(page_alloc);
+        self.mutex.deinit();
+        page_alloc.destroy(self);
+    }
+
     pub fn addTask(self: *SharedRuntime, task: *SpawnedTask) !void {
         self.mutex.lock() catch return;
         defer self.mutex.unlock() catch {};
@@ -363,8 +445,14 @@ pub const SharedRuntime = struct {
         self.tasks = .empty;
         self.mutex.unlock() catch {};
 
+        // Always join every spawned task before returning any error so no
+        // worker threads are left running after teardown.
+        var first_err: ?anyerror = null;
         for (list.items) |task| {
-            _ = try task.joinAndClone(dst_alloc);
+            _ = task.joinAndClone(dst_alloc) catch |err| {
+                if (first_err == null) first_err = err;
+            };
         }
+        if (first_err) |err| return err;
     }
 };

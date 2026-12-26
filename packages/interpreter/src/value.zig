@@ -162,7 +162,17 @@ pub const Value = union(enum) {
     /// Parameters:
     ///   - self: The value to format
     ///   - writer: Output writer
+    const MAX_FORMAT_DEPTH: usize = 64;
+
     pub fn format(self: Value, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        return self.formatDepth(writer, 0);
+    }
+
+    fn formatDepth(self: Value, writer: *std.Io.Writer, depth: usize) std.Io.Writer.Error!void {
+        if (depth >= MAX_FORMAT_DEPTH) {
+            try writer.writeAll("...");
+            return;
+        }
         switch (self) {
             .Int => |v| try writer.print("{d}", .{v}),
             .Float => |v| try writer.print("{d}", .{v}),
@@ -172,7 +182,7 @@ pub const Value = union(enum) {
                 try writer.writeAll("[");
                 for (arr, 0..) |elem, i| {
                     if (i > 0) try writer.writeAll(", ");
-                    try elem.format(writer);
+                    try elem.formatDepth(writer, depth + 1);
                 }
                 try writer.writeAll("]");
             },
@@ -207,7 +217,7 @@ pub const Value = union(enum) {
                     if (!first) try writer.writeAll(", ");
                     first = false;
                     try writer.print("\"{s}\": ", .{entry.key_ptr.*});
-                    try entry.value_ptr.format(writer);
+                    try entry.value_ptr.formatDepth(writer, depth + 1);
                 }
                 try writer.writeAll("}");
             },
