@@ -2242,3 +2242,101 @@ test "AOT native binary matches Node.js on fs stat/mkdtemp/rm-recursive, path.pa
     ;
     try testing.expectEqualStrings(expected_stdout, aot_run.stdout);
 }
+
+test "AOT native binary matches Node.js on Buffer swap/copy/write/indexOf, fs symlink/chmod/truncate, os/process sysinfo, and De Morgan/telescoping/VRP opts" {
+    const testing = std.testing;
+    if (builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+
+    const alloc = testing.allocator;
+    const io = testing.io;
+    const dir = "/tmp/home_aot_buf_link_demorgan_test";
+    if (Io.Dir.cwd().openDir(io, dir, .{})) |d| {
+        var mut_d = d;
+        mut_d.close(io);
+        Io.Dir.cwd().deleteTree(io, dir) catch {};
+    } else |_| {}
+    defer Io.Dir.cwd().deleteTree(io, dir) catch {};
+    try Io.Dir.cwd().createDirPath(io, dir);
+
+    const src =
+        \\import fs from "node:fs";
+        \\import os from "node:os";
+        \\import path from "node:path";
+        \\function bufFsOsDemorganAndCodegen(a: number, b: number, c: number): string {
+        \\  const s16 = Buffer.from([1, 2, 3, 4]).swap16();
+        \\  const s32 = Buffer.from([1, 2, 3, 4]).swap32();
+        \\  const s64 = Buffer.from([1, 2, 3, 4, 5, 6, 7, 8]).swap64();
+        \\  const dst = Buffer.alloc(6, 0x2e);
+        \\  const cpN = Buffer.from("abcdef").copy(dst, 1, 2, 5);
+        \\  const wr = Buffer.alloc(6, 0x5f);
+        \\  const wrN = wr.write("Hi!", 2);
+        \\  const hay = Buffer.from("hello world hello");
+        \\  const subHex = hay.subarray(0, 5).toString("hex");
+        \\  const needle = Buffer.from("world");
+        \\  const bufInfo = `${s16.toString("hex")}:${s32.toString("hex")}:${s64.toString("hex")}|${cpN}:${dst.toString("utf8")}:${wrN}:${wr.toString("utf8")}|${hay.indexOf("world")}:${hay.indexOf("hello", -5)}:${hay.indexOf(111)}:${hay.indexOf(needle)}:${hay.includes("world") ? 1 : 0}:${hay.includes("xyz") ? 1 : 0}:${subHex}`;
+        \\  const td = fs.mkdtempSync("/tmp/home_aot_link_native_");
+        \\  const tf = path.join(td, "target.txt");
+        \\  const lf = path.join(td, "sym.txt");
+        \\  fs.writeFileSync(tf, "0123456789");
+        \\  fs.chmodSync(tf, 420);
+        \\  fs.truncateSync(tf, 5);
+        \\  const truncStr = fs.readFileSync(tf, "utf8");
+        \\  fs.symlinkSync(tf, lf);
+        \\  const linkTarget = fs.readlinkSync(lf);
+        \\  const isSym = fs.lstatSync(lf).isSymbolicLink() ? 1 : 0;
+        \\  const linkBody = fs.readFileSync(lf, "utf8");
+        \\  fs.rmSync(td, { recursive: true });
+        \\  const fsInfo = `${truncStr}:${isSym}:${linkTarget === tf ? 1 : 0}:${linkBody}`;
+        \\  const sysInfo = `${os.endianness()}:${os.type().length > 0 ? 1 : 0}:${os.totalmem() > 0 ? 1 : 0}:${process.pid > 0 ? 1 : 0}:${process.ppid > 0 ? 1 : 0}`;
+        \\  const obj = { x: 42, y: 7 };
+        \\  obj.x = 0;
+        \\  const dmV = (~((~a) & (~b))) + (~((~a) | 7));
+        \\  const teleV = ((a - b) + (b - c)) + ((a ^ b) ^ (b ^ c));
+        \\  const vrpSh = (((((a & 7) << 3) | 1) < 100) ? 1 : 0) + (((((a & 7) << 3) | 1) > 0) ? 2 : 0);
+        \\  const optInfo = `${obj.x}:${obj.y}:${dmV}:${teleV}:${vrpSh}`;
+        \\  return [bufInfo, fsInfo, sysInfo, optInfo].join("##");
+        \\}
+        \\console.log(bufFsOsDemorganAndCodegen(25, 13, 6));
+        \\console.log(bufFsOsDemorganAndCodegen(-10, 4, 9));
+    ;
+    const entry_path = dir ++ "/buf_link_demorgan.ts";
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = entry_path, .data = src });
+
+    const mg = @import("module_graph.zig");
+    const sema_mod = @import("sema.zig");
+    const cp_mod = @import("const_pool.zig");
+    const lower_mod = @import("lower.zig");
+
+    var graph = try mg.ModuleGraph.loadFromEntry(alloc, io, entry_path);
+    defer graph.deinit();
+    var sema = try sema_mod.ProgramSema.analyze(alloc, &graph);
+    defer sema.deinit();
+    var pool = cp_mod.ConstPool.init(alloc);
+    defer pool.deinit();
+    var mod_ir = try lower_mod.LowerContext.lowerGraph(alloc, &graph, &sema, &pool);
+    defer mod_ir.deinit();
+    _ = try opt_mod.optimizeModule(alloc, &mod_ir, .O2);
+    try mod_ir.verify();
+
+    const opts = LinkOptions{
+        .cache_dir = dir ++ "/cache",
+        .runtime_archive = "zig-out/lib/libhome-aot-rt.a",
+    };
+    var cached = try emitCachedObject(alloc, io, &mod_ir, src, entry_path, opts);
+    defer cached.deinit(alloc);
+
+    const exe_out = dir ++ "/buf_link_demorgan_bin";
+    try linkExecutable(alloc, io, &.{cached.obj_path}, exe_out, opts);
+
+    const aot_run = try std.process.run(alloc, io, .{ .argv = &.{exe_out} });
+    defer alloc.free(aot_run.stdout);
+    defer alloc.free(aot_run.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, aot_run.term);
+
+    const expected_stdout =
+        \\02010403:04030201:0807060504030201|3:.cde..:3:__Hi!_|6:12:4:6:1:0:68656c6c6f##01234:1:1:01234##LE:1:1:1:1##0:7:53:50:3
+        \\02010403:04030201:0807060504030201|3:.cde..:3:__Hi!_|6:12:4:6:1:0:68656c6c6f##01234:1:1:01234##LE:1:1:1:1##0:7:-26:-20:3
+        \\
+    ;
+    try testing.expectEqualStrings(expected_stdout, aot_run.stdout);
+}

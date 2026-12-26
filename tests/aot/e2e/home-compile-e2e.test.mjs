@@ -1400,3 +1400,62 @@ console.log(fsStatPathParseWithAndCodegen(-5, -8.0));
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('home compile AOT matches Node.js on Buffer swap/copy/write/indexOf, fs symlink/chmod/truncate, os/process sysinfo, and De Morgan/telescoping/VRP opts', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'home-compile-buf-link-dm-'))
+  try {
+    const src = `import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+function bufFsOsDemorganAndCodegen(a: number, b: number, c: number): string {
+  const s16 = Buffer.from([1, 2, 3, 4]).swap16();
+  const s32 = Buffer.from([1, 2, 3, 4]).swap32();
+  const s64 = Buffer.from([1, 2, 3, 4, 5, 6, 7, 8]).swap64();
+  const dst = Buffer.alloc(6, 0x2e);
+  const cpN = Buffer.from("abcdef").copy(dst, 1, 2, 5);
+  const wr = Buffer.alloc(6, 0x5f);
+  const wrN = wr.write("Hi!", 2);
+  const hay = Buffer.from("hello world hello");
+  const subHex = hay.subarray(0, 5).toString("hex");
+  const needle = Buffer.from("world");
+  const bufInfo = \`\${s16.toString("hex")}:\${s32.toString("hex")}:\${s64.toString("hex")}|\${cpN}:\${dst.toString("utf8")}:\${wrN}:\${wr.toString("utf8")}|\${hay.indexOf("world")}:\${hay.indexOf("hello", -5)}:\${hay.indexOf(111)}:\${hay.indexOf(needle)}:\${hay.includes("world") ? 1 : 0}:\${hay.includes("xyz") ? 1 : 0}:\${subHex}\`;
+  const td = fs.mkdtempSync("/tmp/home_aot_link_e2e_");
+  const tf = path.join(td, "target.txt");
+  const lf = path.join(td, "sym.txt");
+  fs.writeFileSync(tf, "0123456789");
+  fs.chmodSync(tf, 420);
+  fs.truncateSync(tf, 5);
+  const truncStr = fs.readFileSync(tf, "utf8");
+  fs.symlinkSync(tf, lf);
+  const linkTarget = fs.readlinkSync(lf);
+  const isSym = fs.lstatSync(lf).isSymbolicLink() ? 1 : 0;
+  const linkBody = fs.readFileSync(lf, "utf8");
+  fs.rmSync(td, { recursive: true });
+  const fsInfo = \`\${truncStr}:\${isSym}:\${linkTarget === tf ? 1 : 0}:\${linkBody}\`;
+  const sysInfo = \`\${os.endianness()}:\${os.type().length > 0 ? 1 : 0}:\${os.totalmem() > 0 ? 1 : 0}:\${process.pid > 0 ? 1 : 0}:\${process.ppid > 0 ? 1 : 0}\`;
+  const obj = { x: 42, y: 7 };
+  obj.x = 0;
+  const dmV = (~((~a) & (~b))) + (~((~a) | 7));
+  const teleV = ((a - b) + (b - c)) + ((a ^ b) ^ (b ^ c));
+  const vrpSh = (((((a & 7) << 3) | 1) < 100) ? 1 : 0) + (((((a & 7) << 3) | 1) > 0) ? 2 : 0);
+  const optInfo = \`\${obj.x}:\${obj.y}:\${dmV}:\${teleV}:\${vrpSh}\`;
+  return [bufInfo, fsInfo, sysInfo, optInfo].join("##");
+}
+console.log(bufFsOsDemorganAndCodegen(25, 13, 6));
+console.log(bufFsOsDemorganAndCodegen(-10, 4, 9));
+`
+    const tsFile = join(dir, 'buf_link_demorgan.ts')
+    const outBin = join(dir, 'buf_link_demorgan_aot')
+    writeFileSync(tsFile, src)
+
+    const nodeOut = runCmd(process.execPath, [tsFile], dir)
+    assert.equal(nodeOut.status, 0, nodeOut.stderr)
+
+    const { run } = compileAndRunAot(tsFile, outBin, ['--no-eval'])
+    assert.equal(run.stdout, nodeOut.stdout, 'AOT output must match Node.js byte-for-byte')
+  }
+  finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
