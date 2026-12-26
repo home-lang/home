@@ -577,11 +577,74 @@ def status_badge(passed: int, total: int, skipped: int = 0, mod_name: str = "") 
     return "🔴 Planned"
 
 
+def measure_node_api_surface() -> dict | None:
+    """Measure live Node.js core module export surface coverage across tool_*.js shims."""
+    node_bin = shutil.which("node")
+    if not node_bin:
+        return None
+    probe = r"""
+const fs = require("fs");
+const path = require("path");
+const jscDir = path.join(process.cwd(), "packages/runtime/src/jsc");
+const allJs = fs.readdirSync(jscDir)
+  .filter((f) => f.startsWith("tool_") && f.endsWith(".js"))
+  .map((f) => fs.readFileSync(path.join(jscDir, f), "utf8"))
+  .join("\n");
+const modules = [
+  "assert", "assert/strict", "async_hooks", "buffer", "child_process", "cluster",
+  "console", "constants", "crypto", "dgram", "diagnostics_channel", "dns", "dns/promises",
+  "domain", "events", "fs", "fs/promises", "http", "https", "http2", "inspector",
+  "module", "net", "os", "path", "path/posix", "path/win32", "perf_hooks", "process",
+  "punycode", "querystring", "readline", "readline/promises", "repl", "sqlite",
+  "stream", "stream/consumers", "stream/promises", "stream/web", "string_decoder",
+  "timers", "timers/promises", "tls", "trace_events", "tty", "url", "util", "util/types",
+  "v8", "vm", "wasi", "worker_threads", "zlib",
+];
+let totalKeys = 0, coveredKeys = 0;
+const perModule = {};
+for (const modName of modules) {
+  let mod;
+  try { mod = require("node:" + modName); } catch { continue; }
+  const keys = Object.keys(mod).filter((k) => !k.startsWith("_"));
+  let cov = 0;
+  for (const k of keys) {
+    const esc = k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const re = new RegExp("(\\." + esc + "\\b|\\x27" + esc + "\\x27|\"" + esc + "\"|\\b(?:class|function)\\s+" + esc + "\\b|\\b" + esc + "\\s*[:(])");
+    if (re.test(allJs)) cov++;
+  }
+  totalKeys += keys.length;
+  coveredKeys += cov;
+  perModule["node:" + modName] = { covered: cov, total: keys.length, pct: keys.length ? Number((100 * cov / keys.length).toFixed(1)) : 100.0 };
+}
+console.log(JSON.stringify({
+  node_version: process.version,
+  modules_checked: Object.keys(perModule).length,
+  covered_exports: coveredKeys,
+  total_exports: totalKeys,
+  surface_pct: totalKeys ? Number((100 * coveredKeys / totalKeys).toFixed(1)) : 0.0,
+  per_module: perModule,
+}));
+"""
+    rc, stdout, _stderr, _to = run_process_group(
+        [node_bin, "--no-warnings", "-e", probe],
+        cwd=ROOT,
+        env=os.environ.copy(),
+        timeout_sec=15.0,
+    )
+    if rc != 0 or not stdout.strip():
+        return None
+    try:
+        return json.loads(stdout.strip().splitlines()[-1])
+    except Exception:
+        return None
+
+
 def render_node_parity_markdown(report: dict) -> str:
     suites = report.get("suites", {})
     node_par = suites.get("node_parallel", {})
     node_seq = suites.get("node_sequential", {})
     bun_node = suites.get("bun_node", {})
+    api_surface = report.get("node_api_surface") or {}
 
     node_pass = node_par.get("passed", 0) + node_seq.get("passed", 0) + bun_node.get("passed", 0)
     node_skip = node_par.get("skipped", 0) + node_seq.get("skipped", 0) + bun_node.get("skipped", 0)
@@ -600,7 +663,15 @@ def render_node_parity_markdown(report: dict) -> str:
         "",
         f"_Automatically updated on {report['generated_at']} against commit `{report['git_sha']}` (`zig-js@{report.get('zig_js_version', '0.2.4')}`) from the official `nodejs/node` (`test/parallel`, `test/sequential`) and Bun `js/node` test suites._",
         "",
-        f"> **Overall Node.js Parity:** **{node_run_pct:.1f}%** runnable pass rate ({node_pass:,} / {node_runnable:,} runnable tests) · **{node_cov:.1f}%** overall 100%-denominator progress ({node_pass:,} / {node_total:,} total, {node_skip:,} skipped) {pct_bar(node_cov)}",
+        f"> **Overall Node.js Test Parity:** **{node_run_pct:.1f}%** runnable pass rate ({node_pass:,} / {node_runnable:,} runnable tests) · **{node_cov:.1f}%** overall 100%-denominator progress ({node_pass:,} / {node_total:,} total, {node_skip:,} skipped) {pct_bar(node_cov)}",
+    ]
+    if api_surface.get("total_exports"):
+        sp = api_surface["surface_pct"]
+        lines.extend([
+            ">",
+            f"> **Core API Export Surface ({api_surface.get('node_version', 'Node.js')}):** **{sp:.1f}%** ({api_surface['covered_exports']:,} / {api_surface['total_exports']:,} core exports across {api_surface['modules_checked']} `node:*` modules) {pct_bar(sp)}",
+        ])
+    lines.extend([
         "",
         "See the cross-ecosystem dashboard in [Compatibility & 100% Coverage Roadmap](/docs/COMPATIBILITY_STATUS).",
         "",
@@ -608,7 +679,7 @@ def render_node_parity_markdown(report: dict) -> str:
         "",
         "| Suite | Source | Passed | Skipped | Failed | Total | Runnable Pass % | Overall Progress |",
         "|---|---|---:|---:|---:|---:|---:|---|",
-    ]
+    ])
     for s in (node_par, node_seq, bun_node):
         if not s:
             continue
@@ -620,11 +691,12 @@ def render_node_parity_markdown(report: dict) -> str:
         "",
         f"## Core Built-in Modules ({len(NODE_CORE_MODULES)} Modules)",
         "",
-        "| Module | Status | `test/parallel` (Pass / Skip / Total) | Bun `js/node` (Pass / Total) | Runnable Pass % | Progress | Notes |",
-        "|---|---|---:|---:|---:|---|---|",
+        "| Module | Status | API Surface % | `test/parallel` (Pass / Skip / Total) | Bun `js/node` (Pass / Total) | Runnable Pass % | Progress | Notes |",
+        "|---|---|---:|---:|---:|---:|---|---|",
     ])
     np_cats = node_par.get("categories", {})
     bn_cats = bun_node.get("categories", {})
+    surf_mods = api_surface.get("per_module", {})
     for mod_name, np_key, bn_key, roadmap_note in NODE_CORE_MODULES:
         np_st = np_cats.get(np_key, {"passed": 0, "skipped": 0, "failed": 0, "total": 0})
         bn_st = bn_cats.get(bn_key, {"passed": 0, "skipped": 0, "failed": 0, "total": 0}) if bn_key != "(root)" else {"passed": 0, "skipped": 0, "failed": 0, "total": 0}
@@ -634,11 +706,13 @@ def render_node_parity_markdown(report: dict) -> str:
         tot_r = tot_t - tot_s
         pct = (100.0 * tot_p / tot_r) if tot_r > 0 else 0.0
         badge = status_badge(tot_p, tot_t, tot_s, mod_name)
+        s_info = surf_mods.get(mod_name)
+        surf_cell = f"**{s_info['pct']:.1f}%** ({s_info['covered']}/{s_info['total']})" if s_info else "—"
         np_cell = f"{np_st['passed']} / {np_st.get('skipped', 0)} / {np_st['total']}" if np_st["total"] else "—"
         bn_cell = f"{bn_st['passed']} / {bn_st['total']}" if bn_st["total"] else "—"
         pct_cell = f"**{pct:.1f}%**" if tot_r > 0 else "—"
         bar_cell = pct_bar(pct) if tot_r > 0 else "—"
-        lines.append(f"| `{mod_name}` | {badge} | {np_cell} | {bn_cell} | {pct_cell} | {bar_cell} | {roadmap_note} |")
+        lines.append(f"| `{mod_name}` | {badge} | {surf_cell} | {np_cell} | {bn_cell} | {pct_cell} | {bar_cell} | {roadmap_note} |")
 
     if node_par and node_par.get("top_errors"):
         lines.extend([
@@ -930,6 +1004,7 @@ def main() -> int:
     ap.add_argument("--md-out", default="docs/docs/COMPATIBILITY_STATUS.md")
     ap.add_argument("--node-md-out", default="")
     ap.add_argument("--also-md", default="")
+    ap.add_argument("--surface-only", action="store_true", help="Refresh live Node.js API export surface % and regenerate docs without running heavy test suites")
     ap.add_argument("--update-passing", action="store_true")
     args = ap.parse_args()
 
@@ -972,7 +1047,9 @@ def main() -> int:
         "bun_config": ("Bun Config (config/)", "packages/runtime/test/test/config/**", True, lambda: discover_bun_dir(RUNTIME_TEST_ROOT / "config")),
     }
 
-    if args.suites.strip() == "all":
+    if args.surface_only:
+        wanted = set()
+    elif args.suites.strip() == "all":
         wanted = {"ts_conformance", "ts_compiler", *js_suite_defs.keys()}
     else:
         wanted = {s.strip() for s in args.suites.split(",") if s.strip()}
@@ -995,6 +1072,9 @@ def main() -> int:
     report["git_sha"] = git_sha
     report["zig_js_version"] = "0.2.4"
     report["ts_unwired_corpora"] = count_ts_unwired_corpora()
+    surface_info = measure_node_api_surface()
+    if surface_info:
+        report["node_api_surface"] = surface_info
 
     if "ts_conformance" in wanted:
         if not TS_CONFORMANCE_BIN.exists():
@@ -1038,6 +1118,7 @@ def main() -> int:
         "git_sha": report["git_sha"],
         "zig_js_version": report.get("zig_js_version", "0.2.4"),
         "ts_unwired_corpora": report["ts_unwired_corpora"],
+        "node_api_surface": report.get("node_api_surface"),
         "suites": {},
     }
     for k, v in report["suites"].items():
