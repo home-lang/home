@@ -2392,7 +2392,8 @@ pub const Arm64SsaBackend = struct {
             .alloc_aot_obj => {
                 const slots: i64 = if (inst.imm_i64 > 0) inst.imm_i64 else 4;
                 try self.asm_buf.movRegImm64(.x0, slots);
-                try self.emitCallSymbol("__home_rt_obj_alloc_simple");
+                try self.asm_buf.movRegImm64(.x1, inst.shape_id);
+                try self.emitCallSymbol("__home_rt_obj_alloc_shaped");
                 try self.storeRegToVal(plan, inst.id, .x0);
             },
             .load_field => {

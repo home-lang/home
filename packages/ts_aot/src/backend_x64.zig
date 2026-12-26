@@ -1406,13 +1406,14 @@ pub const X64SsaBackend = struct {
             .alloc_aot_obj => {
                 const slots: i64 = if (inst.imm_i64 > 0) inst.imm_i64 else 4;
                 try self.asm_buf.movRegImm64(self.argReg(0), slots);
+                try self.asm_buf.movRegImm64(self.argReg(1), inst.shape_id);
                 try self.asm_buf.code.append(self.asm_buf.allocator, 0xE8);
                 const rel_pos = self.asm_buf.code.items.len;
                 try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0, 0, 0, 0 });
                 try self.pending_calls.append(self.allocator, .{
                     .rel32_pos = rel_pos,
                     .next_ip = self.asm_buf.code.items.len,
-                    .symbol = try self.allocator.dupe(u8, "__home_rt_obj_alloc_simple"),
+                    .symbol = try self.allocator.dupe(u8, "__home_rt_obj_alloc_shaped"),
                 });
                 try self.storeRegToVal(plan, inst.id, .rax);
             },

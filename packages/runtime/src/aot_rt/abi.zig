@@ -885,7 +885,7 @@ pub export fn __home_rt_obj_alloc_shaped(slot_count: u32, shape_id: u32) callcon
     const total = cs.AotObjectHeader.SLOTS_OFFSET + slots * @sizeOf(u64);
     const ptr = g_nursery.alloc(total) orelse return null;
     const hdr: *cs.AotObjectHeader = @ptrCast(@alignCast(ptr));
-    hdr.gc = nb.GcHeader.init(.object, @intCast(total), false);
+    hdr.gc = nb.GcHeader.init(.aot_object, @intCast(total), false);
     hdr.gc.word |= (@as(u64, shape_id) << 32);
     return @ptrCast(ptr);
 }
