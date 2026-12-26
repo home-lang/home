@@ -2460,3 +2460,111 @@ test "AOT native ARM64 E2E matches Node.js on zlib gzip/deflate/crc32, crypto PB
     ;
     try testing.expectEqualStrings(expected_stdout, aot_run.stdout);
 }
+
+test "AOT native ARM64 E2E matches Node.js on Buffer writeVarInt/byteLength/equals, crypto hash/scryptSync, fs access/utimes, os release/machine/uptime, and distributive/bounds opts" {
+    if (builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return;
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var threaded = std.Io.Threaded.init(alloc, .{ .environ = std.testing.environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    Io.Dir.cwd().access(io, "zig-out/lib/libhome-aot-rt.a", .{}) catch return;
+
+    const dir = "/tmp/home_aot_scrypt_fs_opts_e2e_test";
+    Io.Dir.cwd().deleteTree(io, dir) catch {};
+    try Io.Dir.cwd().createDirPath(io, dir);
+    defer Io.Dir.cwd().deleteTree(io, dir) catch {};
+
+    const src =
+        \\import crypto from "node:crypto";
+        \\import fs from "node:fs";
+        \\import os from "node:os";
+        \\import path from "node:path";
+        \\
+        \\function scryptBufFsOsAndOpts(a: number, b: number, sa: string, sb: string): string {
+        \\  const wb = Buffer.alloc(6);
+        \\  const w1 = wb.writeUIntBE(0x123456, 0, 3);
+        \\  const w2 = wb.writeIntLE(-4416904, 3, 3);
+        \\  const eq1 = wb.equals(Buffer.from("123456789abc", "hex")) ? 1 : 0;
+        \\  const cmp1 = Buffer.from("abc").compare(Buffer.from("abd"));
+        \\  const bl = `${Buffer.byteLength("hi€")}:${Buffer.byteLength("hi€", "latin1")}:${Buffer.byteLength("hi€", "utf16le")}:${Buffer.byteLength("4869", "hex")}:${Buffer.byteLength("SGk=", "base64")}`;
+        \\  const bufInfo = `${w1}:${w2}:${wb.toString("hex")}:${eq1}:${cmp1}|${bl}`;
+        \\
+        \\  const hHex = crypto.hash("sha256", "hello", "hex");
+        \\  const hBuf = crypto.hash("sha256", Buffer.from("hello")).toString("hex");
+        \\  const sc = crypto.scryptSync("password", "salt", 16, { N: 1024, r: 8, p: 1 }).toString("hex");
+        \\  const cryptoInfo = `${hHex === hBuf ? 1 : 0}:${hHex.slice(0, 12)}:${sc}`;
+        \\
+        \\  const td = fs.mkdtempSync("/tmp/home_aot_access_utimes_");
+        \\  const tf = path.join(td, "f.txt");
+        \\  fs.writeFileSync(tf, "ok");
+        \\  fs.accessSync(tf);
+        \\  let accessThrew = 0;
+        \\  try {
+        \\    fs.accessSync(path.join(td, "missing.txt"));
+        \\  } catch {
+        \\    accessThrew = 1;
+        \\  }
+        \\  fs.utimesSync(tf, 1700000000, 1700000100);
+        \\  const mtimeSec = Math.floor(fs.statSync(tf).mtimeMs / 1000);
+        \\  fs.rmSync(td, { recursive: true });
+        \\  const fsOsInfo = `${accessThrew}:${mtimeSec}:${os.release().length > 0 ? 1 : 0}:${os.machine().length > 0 ? 1 : 0}:${os.uptime() > 0 ? 1 : 0}`;
+        \\
+        \\  const xorPair = (a & b) ^ (a | b);
+        \\  const distBit = ((a & 3) | (a & 12)) + ((b | 5) & (b | 3)) + ((a & 7) ^ (a & 3));
+        \\  const distMul = ((b * 3) + (b * 5)) + ((a * 5) + a) + ((a * 7) - a);
+        \\  const idxVrp = (sa.indexOf(sb) >= -1) ? 1 : 0;
+        \\  const catEq1 = ((sa + sb) === sa) ? 1 : 0;
+        \\  const catEq2 = ((sa + "") === sa) ? 1 : 0;
+        \\  const repCheck = (sa.repeat(3).endsWith(sa) ? 1 : 0) + (sa.repeat(2).indexOf(sa) === 0 ? 2 : 0);
+        \\  const arr = [10, 20, 30];
+        \\  arr[0] = a + b;
+        \\  const e0 = arr[0];
+        \\  const optInfo = `${xorPair}:${distBit}:${distMul}:${idxVrp}:${catEq1}:${catEq2}:${repCheck}:${e0}`;
+        \\  return [bufInfo, cryptoInfo, fsOsInfo, optInfo].join("##");
+        \\}
+        \\console.log(scryptBufFsOsAndOpts(19, 7, "home", "aot"));
+        \\console.log(scryptBufFsOsAndOpts(-8, 12, "xy", ""));
+    ;
+    const entry_path = dir ++ "/scrypt_fs_opts.ts";
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = entry_path, .data = src });
+
+    const mg = @import("module_graph.zig");
+    const sema_mod = @import("sema.zig");
+    const cp_mod = @import("const_pool.zig");
+    const lower_mod = @import("lower.zig");
+
+    var graph = try mg.ModuleGraph.loadFromEntry(alloc, io, entry_path);
+    defer graph.deinit();
+    var sema = try sema_mod.ProgramSema.analyze(alloc, &graph);
+    defer sema.deinit();
+    var pool = cp_mod.ConstPool.init(alloc);
+    defer pool.deinit();
+    var mod_ir = try lower_mod.LowerContext.lowerGraph(alloc, &graph, &sema, &pool);
+    defer mod_ir.deinit();
+    _ = try opt_mod.optimizeModule(alloc, &mod_ir, .O2);
+    try mod_ir.verify();
+
+    const opts = LinkOptions{
+        .cache_dir = dir ++ "/cache",
+        .runtime_archive = "zig-out/lib/libhome-aot-rt.a",
+    };
+    var cached = try emitCachedObject(alloc, io, &mod_ir, src, entry_path, opts);
+    defer cached.deinit(alloc);
+
+    const exe_out = dir ++ "/scrypt_fs_opts_bin";
+    try linkExecutable(alloc, io, &.{cached.obj_path}, exe_out, opts);
+
+    const aot_run = try std.process.run(alloc, io, .{ .argv = &.{exe_out} });
+    defer alloc.free(aot_run.stdout);
+    defer alloc.free(aot_run.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, aot_run.term);
+
+    const expected_stdout =
+        \\3:6:123456789abc:1:-1|5:3:6:2:2##1:2cf24dba5fb0:16dbc8906763c7f048977a68f9d305f7##1:1700000100:1:1:1##20:10:284:1:0:1:3:26
+        \\3:6:123456789abc:1:-1|5:3:6:2:2##1:2cf24dba5fb0:16dbc8906763c7f048977a68f9d305f7##1:1700000100:1:1:1##-12:21:0:1:1:1:3:4
+        \\
+    ;
+    try testing.expectEqualStrings(expected_stdout, aot_run.stdout);
+}
