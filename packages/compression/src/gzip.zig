@@ -56,6 +56,8 @@ pub const Gzip = struct {
         return .{ .io = io, .allocator = allocator, .level = level };
     }
 
+    pub const default_max_output: usize = 64 * 1024 * 1024;
+
     pub fn compress(self: *Gzip, data: []const u8) ![]u8 {
         var output = try std.Io.Writer.Allocating.initCapacity(self.allocator, 4096);
         defer output.deinit();
@@ -74,6 +76,10 @@ pub const Gzip = struct {
     }
 
     pub fn decompress(self: *Gzip, data: []const u8) ![]u8 {
+        return self.decompressWithLimit(data, default_max_output);
+    }
+
+    pub fn decompressWithLimit(self: *Gzip, data: []const u8, max_output: usize) ![]u8 {
         var input: std.Io.Reader = .fixed(data);
         var decompressor = try GzipDecompressor.init(self.allocator, &input);
         defer decompressor.deinit();
@@ -81,9 +87,12 @@ pub const Gzip = struct {
         var output: std.Io.Writer.Allocating = .init(self.allocator);
         defer output.deinit();
         var buffer: [8192]u8 = undefined;
+        var total_written: usize = 0;
         while (true) {
             const count = try decompressor.read(&buffer);
             if (count == 0) break;
+            if (count > max_output - total_written) return error.OutputTooLarge;
+            total_written += count;
             try output.writer.writeAll(buffer[0..count]);
         }
         return output.toOwnedSlice();

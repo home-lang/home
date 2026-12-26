@@ -299,6 +299,8 @@ pub const SnappyDecompressor = struct {
         // Read uncompressed length
         var pos: usize = 0;
         const uncompressed_len = try self.readVarint(input, &pos);
+        const max_output_size: usize = 64 * 1024 * 1024;
+        if (uncompressed_len > max_output_size) return Snappy.Error.InvalidLength;
 
         // Pre-allocate output, capped relative to the compressed input so
         // a malicious length field can't trigger a huge allocation.

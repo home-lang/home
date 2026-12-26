@@ -115,7 +115,8 @@ pub const LZ4 = struct {
             ip += 2;
             if (offset == 0 or offset > out.items.len - floor) return Error.InvalidOffset;
 
-            const match_length = try readLength(block, &ip, token & 15) + MIN_MATCH;
+            const match_extra = try readLength(block, &ip, token & 15);
+            const match_length = std.math.add(usize, match_extra, MIN_MATCH) catch return Error.InvalidLength;
             if (match_length > max_len - (out.items.len - start)) return Error.OutputTooLarge;
             try out.ensureUnusedCapacity(allocator, match_length);
             const from = out.items.len - offset;

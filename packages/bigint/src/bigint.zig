@@ -456,7 +456,7 @@ pub const BigInt = struct {
 
         var remainder = try self.clone();
         remainder.negative = false;
-        errdefer remainder.deinit();
+        defer remainder.deinit();
 
         var divisor = try other.clone();
         divisor.negative = false;
@@ -468,61 +468,69 @@ pub const BigInt = struct {
         defer shifted_divisor.deinit();
 
         while (shifted_divisor.compareAbs(&remainder) != .gt) {
-            var doubled = try shifted_divisor.addAbs(&shifted_divisor, false);
+            const doubled = try shifted_divisor.addAbs(&shifted_divisor, false);
             shifted_divisor.deinit();
             shifted_divisor = doubled;
             shift += 1;
+        }
+
+        // Pre-allocate quotient limbs once so each bit set is O(1) instead of O(shift) allocations
+        const quotient_limbs = if (shift == 0) 1 else ((shift - 1) / 64) + 1;
+        if (quotient_limbs > quotient.digits.len) {
+            const new_digits = try self.allocator.alloc(u64, quotient_limbs);
+            @memset(new_digits, 0);
+            self.allocator.free(quotient.digits);
+            quotient.digits = new_digits;
         }
 
         // Perform division
         while (shift > 0) {
             shift -= 1;
 
-            // Halve the shifted divisor
-            var half = try self.allocator.alloc(u64, shifted_divisor.digits.len);
+            // Halve the shifted divisor in-place
             var carry: u64 = 0;
             var i = shifted_divisor.digits.len;
             while (i > 0) {
                 i -= 1;
                 const val: u128 = @as(u128, carry) << 64 | shifted_divisor.digits[i];
-                half[i] = @truncate(val >> 1);
+                shifted_divisor.digits[i] = @truncate(val >> 1);
                 carry = @truncate(val & 1);
             }
 
-            self.allocator.free(shifted_divisor.digits);
-            shifted_divisor.digits = half;
-
-            // Remove leading zeros
-            var len = half.len;
-            while (len > 1 and half[len - 1] == 0) {
+            // Trim leading zero limb if present
+            var len = shifted_divisor.digits.len;
+            while (len > 1 and shifted_divisor.digits[len - 1] == 0) {
                 len -= 1;
             }
-            if (len < half.len) {
-                var trimmed = try self.allocator.alloc(u64, len);
-                @memcpy(trimmed, half[0..len]);
-                self.allocator.free(half);
+            if (len < shifted_divisor.digits.len) {
+                const trimmed = try self.allocator.alloc(u64, len);
+                @memcpy(trimmed, shifted_divisor.digits[0..len]);
+                self.allocator.free(shifted_divisor.digits);
                 shifted_divisor.digits = trimmed;
             }
 
             if (shifted_divisor.compareAbs(&remainder) != .gt) {
-                var new_remainder = try remainder.subtractAbs(&shifted_divisor);
+                const new_remainder = try remainder.subtractAbs(&shifted_divisor);
                 remainder.deinit();
                 remainder = new_remainder;
 
-                // Add 2^shift to quotient
-                var bit = try fromInt(self.allocator, 1);
-                defer bit.deinit();
-
-                for (0..shift) |_| {
-                    var doubled = try bit.addAbs(&bit, false);
-                    bit.deinit();
-                    bit = doubled;
-                }
-
-                var new_quotient = try quotient.add(&bit);
-                quotient.deinit();
-                quotient = new_quotient;
+                // Set 2^shift directly in quotient limbs in O(1)
+                const limb_idx = shift / 64;
+                const bit_idx: u6 = @intCast(shift % 64);
+                quotient.digits[limb_idx] |= @as(u64, 1) << bit_idx;
             }
+        }
+
+        // Trim leading zero limbs from quotient
+        var qlen = quotient.digits.len;
+        while (qlen > 1 and quotient.digits[qlen - 1] == 0) {
+            qlen -= 1;
+        }
+        if (qlen < quotient.digits.len) {
+            const trimmed = try self.allocator.alloc(u64, qlen);
+            @memcpy(trimmed, quotient.digits[0..qlen]);
+            self.allocator.free(quotient.digits);
+            quotient.digits = trimmed;
         }
 
         quotient.negative = self.negative != other.negative;
@@ -835,20 +843,26 @@ pub const BigDecimal = struct {
     pub fn divide(self: *const BigDecimal, other: *const BigDecimal, precision: i32) !BigDecimal {
         if (other.unscaled.isZero()) return error.DivisionByZero;
 
-        // Scale up dividend for precision
         var dividend = try self.clone();
         defer dividend.deinit();
 
+        var divisor = try other.clone();
+        defer divisor.deinit();
+
         const extra_scale = precision + other.scale - self.scale;
         if (extra_scale > 0) {
-            var scaled = try dividend.adjustScale(self.scale + extra_scale);
+            const scaled = try dividend.adjustScale(self.scale + extra_scale);
             dividend.deinit();
             dividend = scaled;
+        } else if (extra_scale < 0) {
+            const scaled = try divisor.adjustScale(other.scale - extra_scale);
+            divisor.deinit();
+            divisor = scaled;
         }
 
         return .{
             .allocator = self.allocator,
-            .unscaled = try dividend.unscaled.divide(&other.unscaled),
+            .unscaled = try dividend.unscaled.divide(&divisor.unscaled),
             .scale = precision,
         };
     }
@@ -915,24 +929,27 @@ pub const BigDecimal = struct {
         var rounding_digit = try temp.mod(&ten);
         defer rounding_digit.deinit();
 
+        // Preserve original sign because dividing e.g. -6 by 10 produces 0 (negative = false)
+        const was_negative = self.unscaled.negative;
+
         // Divide to target scale
         for (0..@intCast(self.scale - scale)) |_| {
-            var divided = try result.unscaled.divide(&ten);
+            const divided = try result.unscaled.divide(&ten);
             result.unscaled.deinit();
             result.unscaled = divided;
         }
 
-        // Round half up
+        // Round half away from zero
         if (!rounding_digit.isZero() and rounding_digit.digits[0] >= 5) {
             var one = try BigInt.fromInt(self.allocator, 1);
             defer one.deinit();
 
-            if (result.unscaled.negative) {
-                var subtracted = try result.unscaled.subtract(&one);
+            if (was_negative) {
+                const subtracted = try result.unscaled.subtract(&one);
                 result.unscaled.deinit();
                 result.unscaled = subtracted;
             } else {
-                var added = try result.unscaled.add(&one);
+                const added = try result.unscaled.add(&one);
                 result.unscaled.deinit();
                 result.unscaled = added;
             }

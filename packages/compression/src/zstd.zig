@@ -17,10 +17,10 @@ const zstd_std = std.compress.zstd;
 pub const Zstd = struct {
     allocator: std.mem.Allocator,
     level: CompressionLevel,
-    /// Frames whose window is larger than this are refused.
-    max_window: u32 = 1 << 27,
-    /// Decoding fails with `error.OutputTooLarge` past this many bytes.
-    max_output: usize = std.math.maxInt(usize),
+    /// Frames whose window is larger than this are refused (default 8 MiB to prevent DoS).
+    max_window: u32 = 8 * 1024 * 1024,
+    /// Decoding fails with `error.OutputTooLarge` past this many bytes (default 64 MiB).
+    max_output: usize = 64 * 1024 * 1024,
 
     pub const CompressionLevel = enum(i8) {
         fastest = 1,
@@ -96,6 +96,10 @@ pub const Zstd = struct {
         if (header.dictionary_id != 0) return error.DictionaryUnsupported;
         const window = header.window orelse return error.InvalidFrame;
         if (window > self.max_window) return error.WindowTooLarge;
+        const remaining_output_budget = self.max_output - out.items.len;
+        if (header.content_size) |cs| {
+            if (cs > remaining_output_budget) return error.OutputTooLarge;
+        }
 
         // Walk the block headers to find the end of the frame.
         var pos = header.len;
@@ -119,7 +123,10 @@ pub const Zstd = struct {
             break :blk std.mem.readInt(u32, data[pos..][0..4], .little);
         } else null;
 
-        const window_len: u32 = @intCast(@max(window, 1 << 10));
+        // Cap window allocation by known content size when present so tiny frames
+        // with large window headers cannot force multi-MiB allocations.
+        const effective_window: u64 = if (header.content_size) |cs| @min(window, cs) else window;
+        const window_len: u32 = @intCast(@max(effective_window, 1 << 10));
         const buffer = try self.allocator.alloc(u8, window_len + zstd_std.block_size_max);
         defer self.allocator.free(buffer);
         var input: std.Io.Reader = .fixed(data[0..pos]);
@@ -471,6 +478,8 @@ const Encoder = struct {
         var anchor = start;
         var ip = start;
         var misses: usize = 0;
+        // Hash table stores 32-bit 1-based positions; fall back to raw block past 4 GiB.
+        if (end >= std.math.maxInt(u32)) return false;
         while (end - ip >= min_match + 8) {
             const word = std.mem.readInt(u32, data[ip..][0..4], .little);
             const hash = (word *% 2654435761) >> (32 - hash_log);
