@@ -7692,7 +7692,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (stdoutOrOpts.ignoreErrors !== undefined) ignoreErrors = Boolean(stdoutOrOpts.ignoreErrors);
         if (stdoutOrOpts.colorMode !== undefined) {
           if (typeof stdoutOrOpts.colorMode !== 'boolean' && stdoutOrOpts.colorMode !== 'auto') {
-            throw nodeErr('ERR_INVALID_ARG_VALUE', `The property 'options.colorMode' is invalid. Received ${String(stdoutOrOpts.colorMode)}`, TypeError);
+            const received = typeof utilMod.inspect === 'function' ? utilMod.inspect(stdoutOrOpts.colorMode) : String(stdoutOrOpts.colorMode);
+            throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'colorMode' must be one of: 'auto', true, false. Received ${received}`, TypeError);
           }
           colorMode = stdoutOrOpts.colorMode;
         }
@@ -7708,6 +7709,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (stdoutOrOpts.inspectOptions !== undefined) {
           if (stdoutOrOpts.inspectOptions === null || typeof stdoutOrOpts.inspectOptions !== 'object') {
             throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.inspectOptions" property must be of type object.', TypeError);
+          }
+          if (stdoutOrOpts.colorMode !== undefined && stdoutOrOpts.inspectOptions.colors !== undefined) {
+            throw nodeErr('ERR_INCOMPATIBLE_OPTION_PAIR', 'Option "options.inspectOptions.color" cannot be used in combination with option "colorMode"', TypeError);
           }
           inspectOptions = Object.assign({}, stdoutOrOpts.inspectOptions);
         }
@@ -7728,7 +7732,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       this._times = new Map();
       this._counts = new Map();
       for (const fn of ['log', 'info', 'debug', 'warn', 'error', 'dir', 'dirxml', 'trace', 'assert', 'clear', 'count', 'countReset', 'group', 'groupCollapsed', 'groupEnd', 'time', 'timeEnd', 'timeLog', 'table']) {
-        if (typeof this[fn] === 'function') this[fn] = this[fn].bind(this);
+        const impl = this[fn];
+        if (typeof impl === 'function') {
+          const bound = (...args) => impl.apply(this, args);
+          Object.defineProperty(bound, 'name', { value: fn, configurable: true });
+          this[fn] = bound;
+        }
       }
     }
     Object.defineProperty(NodeConsole, 'name', { value: 'Console', configurable: true });
@@ -7836,9 +7845,20 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     NodeConsole.prototype.table = function table(data) { this.log(data); };
     builtins.console.Console = NodeConsole;
     const defaultConsole = new NodeConsole(globalThis.process.stdout, globalThis.process.stderr, true);
-    for (const m of ['clear', 'dirxml', 'group', 'groupCollapsed', 'groupEnd', 'table', 'time', 'timeEnd', 'timeLog', 'count', 'countReset', 'dir', 'trace', 'assert']) {
+    const consoleMethods = ['log', 'info', 'debug', 'warn', 'error', 'clear', 'dirxml', 'group', 'groupCollapsed', 'groupEnd', 'table', 'time', 'timeEnd', 'timeLog', 'count', 'countReset', 'dir', 'trace', 'assert'];
+    for (const m of consoleMethods) {
       if (typeof builtins.console[m] !== 'function') builtins.console[m] = defaultConsole[m];
-      if (globalThis.console && typeof globalThis.console[m] !== 'function') globalThis.console[m] = defaultConsole[m];
+      if (globalThis.console) {
+        const cur = globalThis.console[m];
+        if (typeof cur !== 'function') {
+          globalThis.console[m] = defaultConsole[m];
+        } else {
+          const origCur = cur;
+          const wrapped = (...args) => origCur.apply(globalThis.console, args);
+          Object.defineProperty(wrapped, 'name', { value: m, configurable: true });
+          globalThis.console[m] = wrapped;
+        }
+      }
     }
     if (globalThis.console && typeof globalThis.console === 'object') {
       globalThis.console.Console = NodeConsole;

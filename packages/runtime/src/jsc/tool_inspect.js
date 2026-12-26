@@ -1145,6 +1145,7 @@ globalThis.__home_tool_inspect_factory = function(deps) {
         return;
       }
       if (depth > maxDepth) return;
+      try { ObjectGetPrototypeOf(val); } catch { return; }
       if (isDateValue(val) || isRegExpValue(val) || isWeakMapValue(val) || isWeakSetValue(val) || isPromiseValue(val) || isTypedArrayValue(val) || isArrayBufferValue(val) || (BufferCtor && BufferCtor.isBuffer && BufferCtor.isBuffer(val))) {
         return;
       }
@@ -1204,6 +1205,7 @@ globalThis.__home_tool_inspect_factory = function(deps) {
     if (t === 'symbol') return utilStylize(SymbolPrototypeToString.call(val), 'symbol', opts);
     if (t === 'string') return utilStylize(formatUtilString(val, maxStringLength), 'string', opts);
     if (t === 'function') return utilStylize(formatFunctionTag(val, false), 'special', opts);
+    try { ObjectGetPrototypeOf(val); } catch { return 'Proxy [ <revoked> ]'; }
 
     if (customInspect) {
       let fn = null;
