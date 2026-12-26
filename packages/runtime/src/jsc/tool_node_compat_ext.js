@@ -15547,25 +15547,60 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     // Node v26 PKZIP Archive API (ZipEntry, ZipFile, ZipBuffer, createZipArchiveSync/Async, zipFiles, maxZipContentSize)
     if (typeof zlib.ZipBuffer !== 'function') {
       let maxZipContentSize = 268435456; // 256 MiB
-      const getMaxZipContentSize = () => maxZipContentSize;
-      const setMaxZipContentSize = (size) => {
-        if (typeof size !== 'number' || !Number.isInteger(size) || size < 0) {
-          throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "size" is out of range.', RangeError);
+      function getMaxZipContentSize() { return maxZipContentSize; }
+      function setMaxZipContentSize(size) {
+        if (typeof size !== 'number') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "size" argument must be of type number. Received type ${typeof size}`, TypeError);
+        }
+        if (!Number.isInteger(size) || size < 0 || size > Number.MAX_SAFE_INTEGER) {
+          throw nodeErr('ERR_OUT_OF_RANGE', `The value of "size" is out of range. Received ${size}`, RangeError);
         }
         maxZipContentSize = size;
-      };
+      }
 
       class ZipEntry {
         constructor(meta, rawData) {
           this.name = meta.name;
+          this.nameBuffer = Buffer.from(meta.name, 'utf8');
+          this.comment = meta.comment || '';
           this.size = meta.size;
           this.compressedSize = meta.compressedSize;
           this.crc32 = meta.crc32;
           this.compressionMethod = meta.compressionMethod;
+          this.method = meta.compressionMethod;
+          this.compressed = meta.compressionMethod !== 0;
+          this.flags = meta.flags || 0x0800;
+          this.mode = meta.mode || 0o644;
+          this.modified = meta.modified || new Date(0);
           this.isDirectory = meta.name.endsWith('/');
+          this.isSymlink = Boolean(meta.isSymlink);
+          this.isFile = !this.isDirectory && !this.isSymlink;
+          this.rawContent = rawData;
           this._raw = rawData;
         }
-        readSync() {
+        static createSync(name, data, options = {}) {
+          const raw = data === undefined || data === null
+            ? Buffer.alloc(0)
+            : (Buffer.isBuffer(data) ? data : (typeof data === 'string' ? Buffer.from(data, 'utf8') : Buffer.from(data)));
+          const crc = typeof zlib.crc32 === 'function' ? (zlib.crc32(raw) >>> 0) : 0;
+          const compress = !(options && options.compress === false);
+          const comp = compress && raw.length > 0 ? zlib.deflateRawSync(raw) : raw;
+          const useDeflate = compress && raw.length > 0 && comp.length < raw.length;
+          const payload = useDeflate ? comp : raw;
+          return new ZipEntry({
+            name: String(name),
+            size: raw.length,
+            compressedSize: payload.length,
+            crc32: crc,
+            compressionMethod: useDeflate ? 8 : 0,
+            comment: options && options.comment ? String(options.comment) : '',
+            mode: options && typeof options.mode === 'number' ? options.mode : 0o644,
+          }, payload);
+        }
+        static async create(name, data, options = {}) {
+          return ZipEntry.createSync(name, data, options);
+        }
+        contentSync() {
           if (this.isDirectory) return Buffer.alloc(0);
           if (this.size > maxZipContentSize) {
             throw nodeErr('ERR_BUFFER_TOO_LARGE', `Zip entry size ${this.size} exceeds maxZipContentSize ${maxZipContentSize}`, RangeError);
@@ -15574,8 +15609,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (this.compressionMethod === 8) return zlib.inflateRawSync(this._raw);
           throw new Error(`Unsupported ZIP compression method: ${this.compressionMethod}`);
         }
-        async read() { return this.readSync(); }
-        text() { return this.read().then((b) => b.toString('utf8')); }
+        async content() { return this.contentSync(); }
+        readSync() { return this.contentSync(); }
+        async read() { return this.contentSync(); }
+        text() { return this.content().then((b) => b.toString('utf8')); }
       }
 
       function parseZipBuffer(buf) {
@@ -15676,8 +15713,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           this._entries = parseZipBuffer(buffer);
           this._byName = new Map(this._entries.map((e) => [e.name, e]));
         }
+        get entryCount() { return this._entries.length; }
         entries() { return this._entries.slice(); }
         getEntry(name) { return this._byName.get(String(name)); }
+        readEntrySync(name) {
+          const entry = this.getEntry(name);
+          if (!entry) throw nodeErr('ENOENT', `ZIP entry not found: ${name}`);
+          return entry.contentSync();
+        }
+        async readEntry(name) { return this.readEntrySync(name); }
         [Symbol.iterator]() { return this._entries[Symbol.iterator](); }
         close() {}
       }
@@ -15689,6 +15733,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           super(fsApi.readFileSync(filePath));
           this.path = String(filePath);
         }
+        static openSync(filePath) { return new ZipFile(filePath); }
+        static async open(filePath) { return new ZipFile(filePath); }
       }
 
       function createZipArchiveSync(entries, options) {
@@ -16768,8 +16814,20 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   // net.BoundSocket & http2.performServerHandshake
   if (builtins.net && typeof builtins.net.BoundSocket !== 'function' && typeof builtins.net.Socket === 'function') {
     class BoundSocket extends builtins.net.Socket {
-      constructor(options) {
+      constructor(options = {}) {
         super(options);
+        this._boundAddress = options && options.address ? Object.assign({}, options.address) : null;
+        this._boundFd = options && typeof options.fd === 'number' ? options.fd : -1;
+        this._isPipe = Boolean(options && options.isPipe);
+        this.destroyed = false;
+      }
+      get fd() { return this._boundFd; }
+      get isPipe() { return this._isPipe; }
+      address() { return this._boundAddress ? Object.assign({}, this._boundAddress) : {}; }
+      close() {
+        this.destroyed = true;
+        this._boundFd = -1;
+        if (typeof this.destroy === 'function') this.destroy();
       }
     }
     builtins.net.BoundSocket = BoundSocket;
@@ -16833,6 +16891,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         builtins[alias].DOMStorage = insp.DOMStorage;
       }
     }
+  }
+
+  // process.noProcessWarnings flag
+  if (typeof globalThis.process === 'object' && globalThis.process && typeof globalThis.process.noProcessWarnings !== 'boolean') {
+    globalThis.process.noProcessWarnings = Boolean(globalThis.process.env && globalThis.process.env.NODE_NO_WARNINGS === '1');
   }
 
   // process POSIX identity setters (setuid, setgid, seteuid, setegid, setgroups, initgroups)

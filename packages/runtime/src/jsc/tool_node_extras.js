@@ -6363,8 +6363,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         });
         return;
       }
-      const kObj = (key && key._rsa) ? key : cryptoApi.createPublicKey(key);
-      if (!kObj || !kObj._rsa) argError('ERR_CRYPTO_INVALID_KEYTYPE', 'encapsulate requires a supported public key');
+      const kObj = (key && (key._rsa || key.type === 'public')) ? key : cryptoApi.createPublicKey(key);
+      if (!kObj || (!kObj._rsa && kObj.asymmetricKeyType !== 'rsa')) argError('ERR_CRYPTO_INVALID_KEYTYPE', 'encapsulate requires a supported public key');
       const sharedKey = cryptoApi.randomBytes(32);
       const ciphertext = cryptoApi.publicEncrypt(kObj, sharedKey);
       return { sharedKey, ciphertext };
@@ -6379,8 +6379,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         });
         return;
       }
-      const kObj = (key && key._rsa && key.type === 'private') ? key : cryptoApi.createPrivateKey(key);
-      if (!kObj || !kObj._rsa) argError('ERR_CRYPTO_INVALID_KEYTYPE', 'decapsulate requires a supported private key');
+      const kObj = (key && key.type === 'private' && (key._rsa || key.asymmetricKeyType === 'rsa')) ? key : cryptoApi.createPrivateKey(key);
+      if (!kObj || (!kObj._rsa && kObj.asymmetricKeyType !== 'rsa')) argError('ERR_CRYPTO_INVALID_KEYTYPE', 'decapsulate requires a supported private key');
       return cryptoApi.privateDecrypt(kObj, ciphertext);
     };
   }
