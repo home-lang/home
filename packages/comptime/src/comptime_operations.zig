@@ -199,14 +199,28 @@ pub const StringOps = struct {
         return result.toOwnedSlice(allocator);
     }
 
-    /// Split string by delimiter
+    /// Split string by delimiter (handles empty delimiter by splitting into single-byte strings)
     pub fn split(allocator: std.mem.Allocator, s: []const u8, delimiter: []const u8) ![][]const u8 {
         var parts = std.ArrayList([]const u8).fromOwnedSlice(&[_][]const u8{});
-        defer parts.deinit(allocator);
+        errdefer {
+            for (parts.items) |p| allocator.free(p);
+            parts.deinit(allocator);
+        }
+
+        if (delimiter.len == 0) {
+            for (s) |byte| {
+                const one = try allocator.dupe(u8, &[_]u8{byte});
+                errdefer allocator.free(one);
+                try parts.append(allocator, one);
+            }
+            return parts.toOwnedSlice(allocator);
+        }
 
         var iter = std.mem.splitSequence(u8, s, delimiter);
         while (iter.next()) |part| {
-            try parts.append(allocator, try allocator.dupe(u8, part));
+            const dup = try allocator.dupe(u8, part);
+            errdefer allocator.free(dup);
+            try parts.append(allocator, dup);
         }
 
         return parts.toOwnedSlice(allocator);
@@ -419,7 +433,7 @@ pub const ArrayOps = struct {
         for (array) |elem| {
             switch (elem) {
                 .int => |v| {
-                    int_sum += v;
+                    int_sum = std.math.add(i64, int_sum, v) catch return error.IntegerOverflow;
                     has_int = true;
                 },
                 .float => |v| {

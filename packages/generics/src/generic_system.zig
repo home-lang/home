@@ -153,8 +153,10 @@ pub const GenericInstantiation = struct {
     pub fn getMonomorphizedName(self: *GenericInstantiation) ![]const u8 {
         var name = std.ArrayList(u8).empty;
         errdefer name.deinit(self.allocator);
-        try name.appendSlice(self.allocator, self.generic_name);
-        try name.append(self.allocator, '_');
+        try self.appendLengthPrefixed(&name, self.generic_name);
+        const arg_count_tag = try std.fmt.allocPrint(self.allocator, "_a{d}_", .{self.type_args.len});
+        defer self.allocator.free(arg_count_tag);
+        try name.appendSlice(self.allocator, arg_count_tag);
 
         for (self.type_args, 0..) |arg, i| {
             if (i > 0) try name.append(self.allocator, '_');
@@ -162,6 +164,12 @@ pub const GenericInstantiation = struct {
         }
 
         return name.toOwnedSlice(self.allocator);
+    }
+
+    fn appendLengthPrefixed(self: *GenericInstantiation, out: *std.ArrayList(u8), ident: []const u8) !void {
+        const prefix = try std.fmt.allocPrint(self.allocator, "{d}_{s}", .{ ident.len, ident });
+        defer self.allocator.free(prefix);
+        try out.appendSlice(self.allocator, prefix);
     }
 
     fn appendTypeName(self: *GenericInstantiation, out: *std.ArrayList(u8), typ: types.Type, depth: usize) !void {
@@ -195,16 +203,16 @@ pub const GenericInstantiation = struct {
                 try out.appendSlice(self.allocator, piece);
             },
             .Struct => |st| {
-                try out.appendSlice(self.allocator, "struct_");
-                try out.appendSlice(self.allocator, st.name);
+                try out.appendSlice(self.allocator, "S");
+                try self.appendLengthPrefixed(out, st.name);
             },
             .Enum => |en| {
-                try out.appendSlice(self.allocator, "enum_");
-                try out.appendSlice(self.allocator, en.name);
+                try out.appendSlice(self.allocator, "E");
+                try self.appendLengthPrefixed(out, en.name);
             },
             .Generic => |gen| {
-                try out.appendSlice(self.allocator, "gen_");
-                try out.appendSlice(self.allocator, gen.name);
+                try out.appendSlice(self.allocator, "G");
+                try self.appendLengthPrefixed(out, gen.name);
             },
             .Array => |arr| {
                 try out.appendSlice(self.allocator, "arr_");
@@ -239,14 +247,18 @@ pub const GenericInstantiation = struct {
                 try self.appendTypeName(out, res.err_type.*, depth + 1);
             },
             .Tuple => |tup| {
-                try out.appendSlice(self.allocator, "tup");
+                const tag = try std.fmt.allocPrint(self.allocator, "tup{d}", .{tup.element_types.len});
+                defer self.allocator.free(tag);
+                try out.appendSlice(self.allocator, tag);
                 for (tup.element_types) |et| {
                     try out.append(self.allocator, '_');
                     try self.appendTypeName(out, et, depth + 1);
                 }
             },
             .Function => |func| {
-                try out.appendSlice(self.allocator, "fn");
+                const tag = try std.fmt.allocPrint(self.allocator, "fn{d}", .{func.params.len});
+                defer self.allocator.free(tag);
+                try out.appendSlice(self.allocator, tag);
                 for (func.params) |p| {
                     try out.append(self.allocator, '_');
                     try self.appendTypeName(out, p, depth + 1);
@@ -321,13 +333,13 @@ pub const GenericSystem = struct {
             return error.UnknownGeneric;
         };
 
-        // Check parameter count
-        if (type_args.len != decl.params.len) {
+        // Check parameter count and fill omitted trailing parameters from `default_type`.
+        if (type_args.len > decl.params.len) {
             try self.addError(.{
                 .kind = .WrongNumberOfTypeArgs,
                 .message = try std.fmt.allocPrint(
                     self.allocator,
-                    "expected {d} type arguments, got {d}",
+                    "expected at most {d} type arguments, got {d}",
                     .{ decl.params.len, type_args.len },
                 ),
                 .loc = loc,
@@ -335,9 +347,30 @@ pub const GenericSystem = struct {
             return error.WrongNumberOfTypeArgs;
         }
 
+        const effective_args = try self.allocator.alloc(types.Type, decl.params.len);
+        defer self.allocator.free(effective_args);
+        for (decl.params, 0..) |param, i| {
+            if (i < type_args.len) {
+                effective_args[i] = type_args[i];
+            } else if (param.default_type) |def_ty| {
+                effective_args[i] = def_ty;
+            } else {
+                try self.addError(.{
+                    .kind = .WrongNumberOfTypeArgs,
+                    .message = try std.fmt.allocPrint(
+                        self.allocator,
+                        "expected {d} type arguments, got {d}",
+                        .{ decl.params.len, type_args.len },
+                    ),
+                    .loc = loc,
+                });
+                return error.WrongNumberOfTypeArgs;
+            }
+        }
+
         // Check trait bounds for each type argument
         for (decl.params, 0..) |param, i| {
-            const type_arg = type_args[i];
+            const type_arg = effective_args[i];
 
             for (param.bounds) |*bound| {
                 if (!try self.trait_system.checkTraitBounds(type_arg, &[_]traits.TraitBound{bound.*})) {
@@ -355,24 +388,30 @@ pub const GenericSystem = struct {
             }
         }
 
-        // Check where clauses
-        for (decl.where_clauses) |*clause| {
-            // Substitute generic parameters with concrete types
-            const concrete_type = try self.substituteType(clause.type_expr, decl.params, type_args);
+        // Check where clauses (use a scoped arena for temporary substituted type boxes)
+        if (decl.where_clauses.len > 0) {
+            var where_arena = std.heap.ArenaAllocator.init(self.allocator);
+            defer where_arena.deinit();
+            const where_alloc = where_arena.allocator();
 
-            // Check if the substituted type satisfies the bounds
-            for (clause.bounds) |trait_name| {
-                if (!self.trait_system.implementsTrait(concrete_type, trait_name)) {
-                    try self.addError(.{
-                        .kind = .UnsatisfiedWhereClause,
-                        .message = try std.fmt.allocPrint(
-                            self.allocator,
-                            "where clause not satisfied: type does not implement '{s}'",
-                            .{trait_name},
-                        ),
-                        .loc = loc,
-                    });
-                    return error.UnsatisfiedWhereClause;
+            for (decl.where_clauses) |*clause| {
+                // Substitute generic parameters with concrete types
+                const concrete_type = try self.substituteTypeWithAlloc(where_alloc, clause.type_expr, decl.params, effective_args);
+
+                // Check if the substituted type satisfies the bounds
+                for (clause.bounds) |trait_name| {
+                    if (!self.trait_system.implementsTrait(concrete_type, trait_name)) {
+                        try self.addError(.{
+                            .kind = .UnsatisfiedWhereClause,
+                            .message = try std.fmt.allocPrint(
+                                self.allocator,
+                                "where clause not satisfied: type does not implement '{s}'",
+                                .{trait_name},
+                            ),
+                            .loc = loc,
+                        });
+                        return error.UnsatisfiedWhereClause;
+                    }
                 }
             }
         }
@@ -380,14 +419,14 @@ pub const GenericSystem = struct {
         // Check if this instantiation already exists
         for (self.instantiations.items) |inst| {
             if (std.mem.eql(u8, inst.generic_name, generic_name) and
-                self.typeArgsEqual(inst.type_args, type_args))
+                self.typeArgsEqual(inst.type_args, effective_args))
             {
                 return inst; // Return existing instantiation
             }
         }
 
-        // Create new instantiation (owns its cloned copy of `type_args`)
-        const inst = try GenericInstantiation.init(self.allocator, generic_name, type_args, loc);
+        // Create new instantiation (owns its cloned copy of `effective_args`)
+        const inst = try GenericInstantiation.init(self.allocator, generic_name, effective_args, loc);
         errdefer inst.deinit();
         try self.instantiations.append(self.allocator, inst);
 
@@ -430,10 +469,27 @@ pub const GenericSystem = struct {
     /// Substitute generic type parameters recursively with concrete types.
     /// Uses a caller-provided arena when nested allocations are required.
     fn substituteType(self: *GenericSystem, typ: types.Type, params: []*GenericParam, args: []types.Type) !types.Type {
-        return self.substituteTypeDepth(typ, params, args, 0);
+        return self.substituteTypeWithAlloc(self.allocator, typ, params, args);
     }
 
-    fn substituteTypeDepth(self: *GenericSystem, typ: types.Type, params: []*GenericParam, args: []types.Type, depth: usize) !types.Type {
+    fn substituteTypeWithAlloc(
+        self: *GenericSystem,
+        alloc: std.mem.Allocator,
+        typ: types.Type,
+        params: []*GenericParam,
+        args: []types.Type,
+    ) !types.Type {
+        return self.substituteTypeDepth(alloc, typ, params, args, 0);
+    }
+
+    fn substituteTypeDepth(
+        self: *GenericSystem,
+        alloc: std.mem.Allocator,
+        typ: types.Type,
+        params: []*GenericParam,
+        args: []types.Type,
+        depth: usize,
+    ) !types.Type {
         if (depth > 32) return typ;
         switch (typ) {
             .Generic => |gen| {
@@ -445,32 +501,83 @@ pub const GenericSystem = struct {
                 return typ;
             },
             .Optional => |inner| {
-                const sub = try self.substituteTypeDepth(inner.*, params, args, depth + 1);
+                const sub = try self.substituteTypeDepth(alloc, inner.*, params, args, depth + 1);
                 if (typesStructurallyEqual(sub, inner.*, 0)) return typ;
-                const box = try self.allocator.create(types.Type);
+                const box = try alloc.create(types.Type);
                 box.* = sub;
                 return .{ .Optional = box };
             },
             .Reference => |inner| {
-                const sub = try self.substituteTypeDepth(inner.*, params, args, depth + 1);
+                const sub = try self.substituteTypeDepth(alloc, inner.*, params, args, depth + 1);
                 if (typesStructurallyEqual(sub, inner.*, 0)) return typ;
-                const box = try self.allocator.create(types.Type);
+                const box = try alloc.create(types.Type);
                 box.* = sub;
                 return .{ .Reference = box };
             },
             .MutableReference => |inner| {
-                const sub = try self.substituteTypeDepth(inner.*, params, args, depth + 1);
+                const sub = try self.substituteTypeDepth(alloc, inner.*, params, args, depth + 1);
                 if (typesStructurallyEqual(sub, inner.*, 0)) return typ;
-                const box = try self.allocator.create(types.Type);
+                const box = try alloc.create(types.Type);
                 box.* = sub;
                 return .{ .MutableReference = box };
             },
+            .Future => |inner| {
+                const sub = try self.substituteTypeDepth(alloc, inner.*, params, args, depth + 1);
+                if (typesStructurallyEqual(sub, inner.*, 0)) return typ;
+                const box = try alloc.create(types.Type);
+                box.* = sub;
+                return .{ .Future = box };
+            },
             .Array => |arr| {
-                const sub = try self.substituteTypeDepth(arr.element_type.*, params, args, depth + 1);
+                const sub = try self.substituteTypeDepth(alloc, arr.element_type.*, params, args, depth + 1);
                 if (typesStructurallyEqual(sub, arr.element_type.*, 0)) return typ;
-                const box = try self.allocator.create(types.Type);
+                const box = try alloc.create(types.Type);
                 box.* = sub;
                 return .{ .Array = .{ .element_type = box } };
+            },
+            .Map => |m| {
+                const sub_k = try self.substituteTypeDepth(alloc, m.key_type.*, params, args, depth + 1);
+                const sub_v = try self.substituteTypeDepth(alloc, m.value_type.*, params, args, depth + 1);
+                if (typesStructurallyEqual(sub_k, m.key_type.*, 0) and typesStructurallyEqual(sub_v, m.value_type.*, 0)) return typ;
+                const k_box = try alloc.create(types.Type);
+                k_box.* = sub_k;
+                const v_box = try alloc.create(types.Type);
+                v_box.* = sub_v;
+                return .{ .Map = .{ .key_type = k_box, .value_type = v_box } };
+            },
+            .Result => |r| {
+                const sub_ok = try self.substituteTypeDepth(alloc, r.ok_type.*, params, args, depth + 1);
+                const sub_err = try self.substituteTypeDepth(alloc, r.err_type.*, params, args, depth + 1);
+                if (typesStructurallyEqual(sub_ok, r.ok_type.*, 0) and typesStructurallyEqual(sub_err, r.err_type.*, 0)) return typ;
+                const ok_box = try alloc.create(types.Type);
+                ok_box.* = sub_ok;
+                const err_box = try alloc.create(types.Type);
+                err_box.* = sub_err;
+                return .{ .Result = .{ .ok_type = ok_box, .err_type = err_box } };
+            },
+            .Tuple => |t| {
+                const elems = try alloc.alloc(types.Type, t.element_types.len);
+                var changed = false;
+                for (t.element_types, 0..) |e, i| {
+                    elems[i] = try self.substituteTypeDepth(alloc, e, params, args, depth + 1);
+                    if (!typesStructurallyEqual(elems[i], e, 0)) changed = true;
+                }
+                if (!changed) return typ;
+                return .{ .Tuple = .{ .element_types = elems } };
+            },
+            .Function => |f| {
+                const new_params = try alloc.alloc(types.Type, f.params.len);
+                var changed = false;
+                for (f.params, 0..) |p, i| {
+                    new_params[i] = try self.substituteTypeDepth(alloc, p, params, args, depth + 1);
+                    if (!typesStructurallyEqual(new_params[i], p, 0)) changed = true;
+                }
+                const new_ret = try self.substituteTypeDepth(alloc, f.return_type.*, params, args, depth + 1);
+                if (!typesStructurallyEqual(new_ret, f.return_type.*, 0)) changed = true;
+                if (!changed) return typ;
+                const ret_box = try alloc.create(types.Type);
+                ret_box.* = new_ret;
+                return .{ .Function = .{ .params = new_params, .return_type = ret_box } };
             },
             else => return typ,
         }
@@ -509,6 +616,7 @@ pub const GenericSystem = struct {
                 }
                 break :blk typesStructurallyEqual(f.return_type.*, b.Function.return_type.*, depth + 1);
             },
+            .Union => |u| std.mem.eql(u8, u.name, b.Union.name),
             else => std.meta.eql(a, b),
         };
     }

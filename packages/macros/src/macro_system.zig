@@ -104,7 +104,11 @@ pub const MacroFragment = union(enum) {
     pub fn deinit(self: *MacroFragment) void {
         switch (self.*) {
             .Repetition => |*rep| rep.deinit(),
-            .Optional => |pattern| pattern.deinit(),
+            .Optional => |pattern| {
+                const alloc = pattern.allocator;
+                pattern.deinit();
+                alloc.destroy(pattern);
+            },
             else => {},
         }
     }
@@ -159,6 +163,9 @@ pub const MacroTemplate = struct {
     }
 
     pub fn deinit(self: *MacroTemplate) void {
+        for (self.fragments) |*frag| {
+            frag.deinit(self.allocator);
+        }
         if (self.fragments.len > 0) {
             self.allocator.free(self.fragments);
         }
@@ -173,6 +180,20 @@ pub const TemplateFragment = union(enum) {
         fragments: []TemplateFragment,
         separator: ?[]const u8,
     },
+
+    pub fn deinit(self: *TemplateFragment, allocator: std.mem.Allocator) void {
+        switch (self.*) {
+            .Repetition => |*rep| {
+                for (rep.fragments) |*sub| {
+                    sub.deinit(allocator);
+                }
+                if (rep.fragments.len > 0) {
+                    allocator.free(rep.fragments);
+                }
+            },
+            else => {},
+        }
+    }
 };
 
 /// Manages all macros and expansion
@@ -369,10 +390,17 @@ pub const MacroSystem = struct {
                     var items = std.ArrayList([]const u8).empty;
                     defer items.deinit(self.allocator);
                     if (rest.len > 0) {
-                        var split_it = std.mem.splitSequence(u8, rest, sep);
-                        while (split_it.next()) |part| {
-                            const trimmed = std.mem.trim(u8, part, " \t\r\n");
-                            if (trimmed.len > 0) try items.append(self.allocator, trimmed);
+                        if (sep.len == 0) {
+                            var tok_it = std.mem.tokenizeAny(u8, rest, " \t\r\n");
+                            while (tok_it.next()) |part| {
+                                try items.append(self.allocator, part);
+                            }
+                        } else {
+                            var split_it = std.mem.splitSequence(u8, rest, sep);
+                            while (split_it.next()) |part| {
+                                const trimmed = std.mem.trim(u8, part, " \t\r\n");
+                                if (trimmed.len > 0) try items.append(self.allocator, trimmed);
+                            }
                         }
                     }
                     if (rep.kind == .OneOrMore and items.items.len == 0) {
@@ -387,7 +415,12 @@ pub const MacroSystem = struct {
                     for (rep.pattern.fragments) |inner| {
                         if (inner == .Variable) {
                             try captures.values.put(inner.Variable.name, rest);
-                            try captures.repeated.put(inner.Variable.name, try items.toOwnedSlice(self.allocator));
+                            const owned_items = try items.toOwnedSlice(self.allocator);
+                            errdefer self.allocator.free(owned_items);
+                            if (captures.repeated.fetchRemove(inner.Variable.name)) |old| {
+                                self.allocator.free(old.value);
+                            }
+                            try captures.repeated.put(inner.Variable.name, owned_items);
                             break;
                         }
                     }

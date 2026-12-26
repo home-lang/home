@@ -113,9 +113,10 @@ pub const Diagnostic = struct {
             // Underline/caret pointing to error location
             std.debug.print("   {s}|{s} ", .{ Color.Blue.code(), Color.Reset.code() });
 
-            // Add spaces up to the column, respecting tabs in the source line.
+            // Add spaces up to the 1-based column (column 1 -> 0 leading spaces), respecting tabs.
+            const caret_col = if (col_num > 0) col_num - 1 else 0;
             var i: usize = 0;
-            while (i < col_num and i < source.len) : (i += 1) {
+            while (i < caret_col and i < source.len) : (i += 1) {
                 if (source[i] == '\t') {
                     std.debug.print("\t", .{});
                 } else {
@@ -123,7 +124,7 @@ pub const Diagnostic = struct {
                 }
             }
             // Remaining columns beyond source length just use spaces.
-            while (i < col_num) : (i += 1) {
+            while (i < caret_col) : (i += 1) {
                 std.debug.print(" ", .{});
             }
 
@@ -181,8 +182,15 @@ pub const DiagnosticReporter = struct {
         self.source_lines.deinit();
     }
 
-    /// Load source code for displaying in diagnostics
+    /// Load source code for displaying in diagnostics (frees any previously loaded source)
     pub fn loadSource(self: *DiagnosticReporter, source: []const u8) !void {
+        var old_it = self.source_lines.iterator();
+        while (old_it.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
+            self.allocator.free(entry.value_ptr.*);
+        }
+        self.source_lines.clearRetainingCapacity();
+
         var line_num: usize = 1;
         var line_start: usize = 0;
 
@@ -190,7 +198,9 @@ pub const DiagnosticReporter = struct {
             if (c == '\n') {
                 const line = source[line_start..i];
                 const line_copy = try self.allocator.dupe(u8, line);
+                errdefer self.allocator.free(line_copy);
                 const key = try std.fmt.allocPrint(self.allocator, "{d}", .{line_num});
+                errdefer self.allocator.free(key);
                 try self.source_lines.put(key, line_copy);
 
                 line_num += 1;
@@ -202,7 +212,9 @@ pub const DiagnosticReporter = struct {
         if (line_start < source.len) {
             const line = source[line_start..];
             const line_copy = try self.allocator.dupe(u8, line);
+            errdefer self.allocator.free(line_copy);
             const key = try std.fmt.allocPrint(self.allocator, "{d}", .{line_num});
+            errdefer self.allocator.free(key);
             try self.source_lines.put(key, line_copy);
         }
     }
@@ -214,7 +226,9 @@ pub const DiagnosticReporter = struct {
         suggestion: ?[]const u8,
     ) !void {
         const msg_copy = try self.allocator.dupe(u8, message);
+        errdefer self.allocator.free(msg_copy);
         const sugg_copy = if (suggestion) |s| try self.allocator.dupe(u8, s) else null;
+        errdefer if (sugg_copy) |s| self.allocator.free(s);
 
         const source_line = blk: {
             const key = try std.fmt.allocPrint(self.allocator, "{d}", .{location.line});
@@ -238,7 +252,9 @@ pub const DiagnosticReporter = struct {
         suggestion: ?[]const u8,
     ) !void {
         const msg_copy = try self.allocator.dupe(u8, message);
+        errdefer self.allocator.free(msg_copy);
         const sugg_copy = if (suggestion) |s| try self.allocator.dupe(u8, s) else null;
+        errdefer if (sugg_copy) |s| self.allocator.free(s);
 
         const source_line = blk: {
             const key = try std.fmt.allocPrint(self.allocator, "{d}", .{location.line});
@@ -348,15 +364,18 @@ pub const RichDiagnostic = struct {
         while (current_line <= max_line) : (current_line += 1) {
             const line_content = self.getSourceLine(source, current_line) orelse continue;
 
-            // Line number and content
-            try writer.print(" {s}{d:>[width]}{s} {s}|{s} {s}\n", .{
-                Color.Blue.code(),
+            // Line number and content (manually right-aligned to `line_width`)
+            const cur_width = std.fmt.count("{d}", .{current_line});
+            try writer.writeByte(' ');
+            try writer.writeAll(Color.Blue.code());
+            var pad: usize = cur_width;
+            while (pad < line_width) : (pad += 1) try writer.writeByte(' ');
+            try writer.print("{d}{s} {s}|{s} {s}\n", .{
                 current_line,
                 Color.Reset.code(),
                 Color.Blue.code(),
                 Color.Reset.code(),
                 line_content,
-                .{ .width = line_width },
             });
 
             // Primary label underline

@@ -31,11 +31,18 @@ pub const ComptimeContext = struct {
         }
         self.values.deinit();
         self.types_evaluated.deinit();
+        for (self.errors.items) |err| {
+            self.allocator.free(err.message);
+        }
         self.errors.deinit();
     }
 
-    /// Store a compile-time value
+    /// Store a compile-time value (freeing any overwritten previous value)
     pub fn setValue(self: *ComptimeContext, name: []const u8, value: ComptimeValue) !void {
+        if (self.values.fetchRemove(name)) |old| {
+            var prev = old.value;
+            prev.deinit(self.allocator);
+        }
         try self.values.put(name, value);
     }
 
@@ -256,7 +263,7 @@ pub const ComptimeExecutor = struct {
         }
 
         // Evaluate the type argument and return its size.
-        const type_val = try self.evaluateExpr(&args[0]);
+        const type_val = try self.execute(args[0]);
         if (type_val == .Type) {
             const size: i64 = switch (type_val.Type) {
                 .Bool => 1,
@@ -281,7 +288,7 @@ pub const ComptimeExecutor = struct {
         }
 
         // Evaluate the expression and infer its type from the result value.
-        const val = try self.evaluateExpr(&args[0]);
+        const val = try self.execute(args[0]);
         const inferred_type: types.Type = switch (val) {
             .Int => .Int,
             .Float => .Float,
@@ -289,6 +296,7 @@ pub const ComptimeExecutor = struct {
             .String => .String,
             .Type => |t| t,
             .Array => .{ .Array = .{ .element_type = &types.Type.Int } },
+            .Struct, .Function => .Unknown,
             .Null => .Void,
         };
         return ComptimeValue{ .Type = inferred_type };
@@ -300,10 +308,9 @@ pub const ComptimeExecutor = struct {
             return error.InvalidArgCount;
         }
 
-        _ = self;
-        _ = args;
         // Would return a struct with type information
         var info = std.StringHashMap(ComptimeValue).init(self.allocator);
+        errdefer info.deinit();
         try info.put("name", ComptimeValue{ .String = "int" });
         try info.put("size", ComptimeValue{ .Int = 8 });
 
@@ -326,9 +333,11 @@ pub const ComptimeExecutor = struct {
             return error.ExpectedString;
         }
 
+        const msg_copy = try self.allocator.dupe(u8, message_value.String);
+        errdefer self.allocator.free(msg_copy);
         try self.context.addError(.{
             .kind = .UserError,
-            .message = message_value.String,
+            .message = msg_copy,
             .loc = ast.SourceLocation{ .line = 0, .column = 0 },
         });
 
@@ -339,14 +348,22 @@ pub const ComptimeExecutor = struct {
     fn evaluateBinaryOp(self: *ComptimeExecutor, left: ComptimeValue, op: ast.BinaryOperator, right: ComptimeValue) !ComptimeValue {
         _ = self;
 
-        // Integer operations
+        // Integer operations (overflow- and divide-by-zero-checked)
         if (left == .Int and right == .Int) {
             return switch (op) {
-                .Add => ComptimeValue{ .Int = left.Int + right.Int },
-                .Subtract => ComptimeValue{ .Int = left.Int - right.Int },
-                .Multiply => ComptimeValue{ .Int = left.Int * right.Int },
-                .Divide => ComptimeValue{ .Int = @divTrunc(left.Int, right.Int) },
-                .Modulo => ComptimeValue{ .Int = @mod(left.Int, right.Int) },
+                .Add => ComptimeValue{ .Int = std.math.add(i64, left.Int, right.Int) catch return error.IntegerOverflow },
+                .Subtract => ComptimeValue{ .Int = std.math.sub(i64, left.Int, right.Int) catch return error.IntegerOverflow },
+                .Multiply => ComptimeValue{ .Int = std.math.mul(i64, left.Int, right.Int) catch return error.IntegerOverflow },
+                .Divide => blk: {
+                    if (right.Int == 0) return error.DivisionByZero;
+                    if (left.Int == std.math.minInt(i64) and right.Int == -1) return error.IntegerOverflow;
+                    break :blk ComptimeValue{ .Int = @divTrunc(left.Int, right.Int) };
+                },
+                .Modulo => blk: {
+                    if (right.Int == 0) return error.DivisionByZero;
+                    if (left.Int == std.math.minInt(i64) and right.Int == -1) return error.IntegerOverflow;
+                    break :blk ComptimeValue{ .Int = @rem(left.Int, right.Int) };
+                },
                 .Equal => ComptimeValue{ .Bool = left.Int == right.Int },
                 .NotEqual => ComptimeValue{ .Bool = left.Int != right.Int },
                 .LessThan => ComptimeValue{ .Bool = left.Int < right.Int },
@@ -377,7 +394,10 @@ pub const ComptimeExecutor = struct {
 
         return switch (op) {
             .Negate => switch (operand) {
-                .Int => |i| ComptimeValue{ .Int = -i },
+                .Int => |i| blk: {
+                    if (i == std.math.minInt(i64)) return error.IntegerOverflow;
+                    break :blk ComptimeValue{ .Int = -i };
+                },
                 .Float => |f| ComptimeValue{ .Float = -f },
                 else => error.TypeMismatch,
             },

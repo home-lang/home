@@ -171,6 +171,12 @@ pub const MacroExpander = struct {
             }
         }
 
+        // Reject trailing unmatched arguments
+        if (arg_idx != args.len) {
+            bindings.deinit();
+            return null;
+        }
+
         return bindings;
     }
 
@@ -199,13 +205,41 @@ pub const MacroExpander = struct {
         loc: ast.SourceLocation,
     ) ![]ast.Stmt {
         var result = std.ArrayList(ast.Stmt).empty;
-        errdefer result.deinit(self.allocator);
+        errdefer {
+            for (result.items) |stmt| {
+                ast.Program.deinitStmt(stmt, self.allocator);
+            }
+            result.deinit(self.allocator);
+        }
+
+        try self.hygiene_ctx.enterScope();
+        defer self.hygiene_ctx.exitScope();
 
         for (template.fragments) |frag| {
-            try self.expandTemplateFragment(&result, frag, bindings, loc);
+            try self.expandTemplateFragment(&result, frag, bindings, loc, null);
+        }
+
+        for (result.items) |*stmt| {
+            try self.applyHygiene(stmt);
         }
 
         return try result.toOwnedSlice(self.allocator);
+    }
+
+    fn findRepetitionLength(fragments: []const macro_system.TemplateFragment, bindings: MacroBindings) usize {
+        for (fragments) |sub| {
+            switch (sub) {
+                .Variable => |var_name| {
+                    if (bindings.get(var_name)) |exprs| return exprs.len;
+                },
+                .Repetition => |nested| {
+                    const n = findRepetitionLength(nested.fragments, bindings);
+                    if (n > 0) return n;
+                },
+                .Literal => {},
+            }
+        }
+        return 0;
     }
 
     fn expandTemplateFragment(
@@ -214,7 +248,8 @@ pub const MacroExpander = struct {
         frag: macro_system.TemplateFragment,
         bindings: MacroBindings,
         loc: ast.SourceLocation,
-    ) !void {
+        rep_idx: ?usize,
+    ) anyerror!void {
         switch (frag) {
             .Literal => |lit| {
                 const stmt = try self.tokenToStmt(lit, loc);
@@ -222,25 +257,38 @@ pub const MacroExpander = struct {
             },
             .Variable => |var_name| {
                 if (bindings.get(var_name)) |exprs| {
-                    for (exprs) |expr| {
-                        const stmt = try self.exprToStmt(expr, loc);
-                        if (stmt) |s| try result.append(self.allocator, s);
+                    if (rep_idx) |idx| {
+                        if (idx < exprs.len) {
+                            const stmt = try self.exprToStmt(exprs[idx], loc);
+                            if (stmt) |s| try result.append(self.allocator, s);
+                        }
+                    } else {
+                        for (exprs) |expr| {
+                            const stmt = try self.exprToStmt(expr, loc);
+                            if (stmt) |s| try result.append(self.allocator, s);
+                        }
                     }
                 }
             },
             .Repetition => |rep| {
-                for (rep.fragments) |sub| {
-                    try self.expandTemplateFragment(result, sub, bindings, loc);
+                const count = findRepetitionLength(rep.fragments, bindings);
+                var idx: usize = 0;
+                while (idx < count) : (idx += 1) {
+                    for (rep.fragments) |sub| {
+                        try self.expandTemplateFragment(result, sub, bindings, loc, idx);
+                    }
                 }
             },
         }
     }
 
     fn tokenToStmt(self: *MacroExpander, token: []const u8, loc: ast.SourceLocation) !?ast.Stmt {
-        _ = self;
-        _ = token;
-        _ = loc;
-        return null;
+        const trimmed = std.mem.trim(u8, token, " \t\r\n");
+        if (trimmed.len == 0) return null;
+        const heap_expr = try self.allocator.create(ast.Expr);
+        errdefer self.allocator.destroy(heap_expr);
+        heap_expr.* = ast.Expr{ .Identifier = ast.Identifier.init(trimmed, loc) };
+        return ast.Stmt{ .ExprStmt = heap_expr };
     }
 
     fn exprToStmt(self: *MacroExpander, expr: ast.Expr, loc: ast.SourceLocation) !?ast.Stmt {
@@ -250,9 +298,8 @@ pub const MacroExpander = struct {
         return ast.Stmt{ .ExprStmt = heap_expr };
     }
 
-    /// Apply hygiene to prevent variable capture
-    fn applyHygiene(self: *MacroExpander, stmt: *ast.Stmt) !void {
-        // Walk the AST and rename local variables to prevent capture
+    /// Apply hygiene to prevent variable capture across all statement & expression forms
+    fn applyHygiene(self: *MacroExpander, stmt: *ast.Stmt) anyerror!void {
         switch (stmt.*) {
             .LetDecl => |let_stmt| {
                 if (let_stmt.value) |val| {
@@ -269,6 +316,34 @@ pub const MacroExpander = struct {
                     try self.applyHygiene(child);
                 }
             },
+            .IfStmt => |if_stmt| {
+                try self.applyHygieneExpr(if_stmt.condition);
+                var then_s = ast.Stmt{ .BlockStmt = if_stmt.then_block };
+                try self.applyHygiene(&then_s);
+                if (if_stmt.else_block) |eb| {
+                    var else_s = ast.Stmt{ .BlockStmt = eb };
+                    try self.applyHygiene(&else_s);
+                }
+            },
+            .WhileStmt => |while_stmt| {
+                try self.applyHygieneExpr(while_stmt.condition);
+                var body_s = ast.Stmt{ .BlockStmt = while_stmt.body };
+                try self.applyHygiene(&body_s);
+            },
+            .ForStmt => |for_stmt| {
+                try self.applyHygieneExpr(for_stmt.iterable);
+                try self.hygiene_ctx.enterScope();
+                defer self.hygiene_ctx.exitScope();
+                const hyg_iter = try self.generateHygienicName(for_stmt.iterator);
+                try self.hygiene_ctx.addRename(for_stmt.iterator, hyg_iter);
+                for_stmt.iterator = hyg_iter;
+                for (for_stmt.body.statements) |*child| {
+                    try self.applyHygiene(child);
+                }
+            },
+            .ReturnStmt => |ret_stmt| {
+                if (ret_stmt.value) |val| try self.applyHygieneExpr(val);
+            },
             .ExprStmt => |expr| {
                 try self.applyHygieneExpr(expr);
             },
@@ -276,7 +351,7 @@ pub const MacroExpander = struct {
         }
     }
 
-    fn applyHygieneExpr(self: *MacroExpander, expr: *ast.Expr) !void {
+    fn applyHygieneExpr(self: *MacroExpander, expr: *ast.Expr) anyerror!void {
         switch (expr.*) {
             .Identifier => |*id| {
                 if (self.hygiene_ctx.getRename(id.name)) |new_name| {
@@ -292,6 +367,39 @@ pub const MacroExpander = struct {
             .BinaryExpr => |bin| {
                 try self.applyHygieneExpr(bin.left);
                 try self.applyHygieneExpr(bin.right);
+            },
+            .UnaryExpr => |un| {
+                try self.applyHygieneExpr(un.operand);
+            },
+            .AssignmentExpr => |assign| {
+                try self.applyHygieneExpr(assign.target);
+                try self.applyHygieneExpr(assign.value);
+            },
+            .MemberExpr => |m| {
+                try self.applyHygieneExpr(m.object);
+            },
+            .IndexExpr => |idx| {
+                try self.applyHygieneExpr(idx.array);
+                try self.applyHygieneExpr(idx.index);
+            },
+            .ArrayLiteral => |arr| {
+                for (arr.elements) |el| try self.applyHygieneExpr(el);
+            },
+            .TupleExpr => |tup| {
+                for (tup.elements) |el| try self.applyHygieneExpr(el);
+            },
+            .StructLiteral => |sl| {
+                for (sl.fields) |f| try self.applyHygieneExpr(f.value);
+            },
+            .IfExpr => |ie| {
+                try self.applyHygieneExpr(ie.condition);
+                try self.applyHygieneExpr(ie.then_branch);
+                try self.applyHygieneExpr(ie.else_branch);
+            },
+            .BlockExpr => |be| {
+                try self.hygiene_ctx.enterScope();
+                defer self.hygiene_ctx.exitScope();
+                for (be.statements) |*s| try self.applyHygiene(@constCast(s));
             },
             else => {},
         }
@@ -480,34 +588,43 @@ pub const BuiltinMacros = struct {
     /// vec! macro for creating vectors
     pub fn vec(allocator: std.mem.Allocator) !*Macro {
         const macro = try Macro.init(allocator, "vec", .Declarative, .{ .line = 0, .column = 0 });
+        errdefer macro.deinit();
 
         // Rule: vec!($($x:expr),*) => { ... }
-        // Creates a Vec and pushes all expressions into it
-        const pattern = MacroPattern{
-            .fragments = &[_]MacroFragment{
-                .{ .Repetition = .{
-                    .name = "x",
-                    .fragment_type = .Expr,
-                    .separator = ",",
-                    .kind = .ZeroOrMore,
-                } },
-            },
-        };
+        var inner_pattern = MacroPattern.init(allocator);
+        try inner_pattern.addFragment(.{ .Variable = .{
+            .name = "x",
+            .kind = .Expr,
+        } });
+
+        var pattern = MacroPattern.init(allocator);
+        try pattern.addFragment(.{ .Repetition = .{
+            .pattern = inner_pattern,
+            .separator = ",",
+            .kind = .ZeroOrMore,
+            .allocator = allocator,
+        } });
+
+        const rep_frags = try allocator.alloc(macro_system.TemplateFragment, 3);
+        rep_frags[0] = .{ .Literal = "v.push(" };
+        rep_frags[1] = .{ .Variable = "x" };
+        rep_frags[2] = .{ .Literal = ");" };
+
+        const template_frags = try allocator.alloc(macro_system.TemplateFragment, 5);
+        template_frags[0] = .{ .Literal = "{" };
+        template_frags[1] = .{ .Literal = "let mut v = Vec::new();" };
+        template_frags[2] = .{ .Repetition = .{
+            .fragments = rep_frags,
+            .separator = null,
+        } };
+        template_frags[3] = .{ .Literal = "v" };
+        template_frags[4] = .{ .Literal = "}" };
 
         const rule = MacroRule{
             .pattern = pattern,
             .template = .{
-                .tokens = &[_]macro_system.MacroToken{
-                    .{ .Literal = "{" },
-                    .{ .Literal = "let mut v = Vec::new();" },
-                    .{ .Repetition = .{ .var_name = "x", .separator = null, .template = &[_]macro_system.MacroToken{
-                        .{ .Literal = "v.push(" },
-                        .{ .Variable = "x" },
-                        .{ .Literal = ");" },
-                    } } },
-                    .{ .Literal = "v" },
-                    .{ .Literal = "}" },
-                },
+                .fragments = template_frags,
+                .allocator = allocator,
             },
         };
 

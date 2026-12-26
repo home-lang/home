@@ -40,6 +40,7 @@ pub const ComptimeValue = union(enum) {
     pub const FunctionValue = struct {
         params: []const []const u8,
         body: *ast.Expr,
+        defining_scope: ?*ComptimeExecutor.Scope = null,
     };
 
     pub fn format(
@@ -127,6 +128,18 @@ pub const ComptimeExecutor = struct {
             self.bindings.deinit();
         }
 
+        pub fn deinitOwnedValues(self: *Scope, allocator: std.mem.Allocator) void {
+            var it = self.bindings.valueIterator();
+            while (it.next()) |val| {
+                switch (val.*) {
+                    .array => |arr| allocator.free(arr),
+                    .@"struct" => |*sv| sv.fields.deinit(),
+                    else => {},
+                }
+            }
+            self.bindings.deinit();
+        }
+
         pub fn get(self: *Scope, name: []const u8) ?ComptimeValue {
             if (self.bindings.get(name)) |value| {
                 return value;
@@ -178,27 +191,51 @@ pub const ComptimeExecutor = struct {
     }
 
     pub fn deinit(self: *ComptimeExecutor) void {
-        self.scope.deinit();
+        self.scope.deinitOwnedValues(self.allocator);
         self.type_registry.deinit();
     }
 
     fn registerBuiltinTypes(self: *ComptimeExecutor) !void {
-        // Register primitive types
-        try self.type_registry.registerType(.{
-            .name = "int",
-            .kind = .Integer,
-            .size = @sizeOf(i64),
-            .alignment = @alignOf(i64),
-            .fields = null,
-        });
+        // Register primitive and sized machine types so `@sizeOf`/`@alignOf` work on all Home scalar types.
+        const builtin_ints = [_]struct { name: []const u8, size: usize, align_val: usize }{
+            .{ .name = "int", .size = @sizeOf(i64), .align_val = @alignOf(i64) },
+            .{ .name = "i8", .size = @sizeOf(i8), .align_val = @alignOf(i8) },
+            .{ .name = "i16", .size = @sizeOf(i16), .align_val = @alignOf(i16) },
+            .{ .name = "i32", .size = @sizeOf(i32), .align_val = @alignOf(i32) },
+            .{ .name = "i64", .size = @sizeOf(i64), .align_val = @alignOf(i64) },
+            .{ .name = "i128", .size = @sizeOf(i128), .align_val = @alignOf(i128) },
+            .{ .name = "isize", .size = @sizeOf(isize), .align_val = @alignOf(isize) },
+            .{ .name = "u8", .size = @sizeOf(u8), .align_val = @alignOf(u8) },
+            .{ .name = "u16", .size = @sizeOf(u16), .align_val = @alignOf(u16) },
+            .{ .name = "u32", .size = @sizeOf(u32), .align_val = @alignOf(u32) },
+            .{ .name = "u64", .size = @sizeOf(u64), .align_val = @alignOf(u64) },
+            .{ .name = "u128", .size = @sizeOf(u128), .align_val = @alignOf(u128) },
+            .{ .name = "usize", .size = @sizeOf(usize), .align_val = @alignOf(usize) },
+        };
+        for (builtin_ints) |bi| {
+            try self.type_registry.registerType(.{
+                .name = bi.name,
+                .kind = .Integer,
+                .size = bi.size,
+                .alignment = bi.align_val,
+                .fields = null,
+            });
+        }
 
-        try self.type_registry.registerType(.{
-            .name = "float",
-            .kind = .Float,
-            .size = @sizeOf(f64),
-            .alignment = @alignOf(f64),
-            .fields = null,
-        });
+        const builtin_floats = [_]struct { name: []const u8, size: usize, align_val: usize }{
+            .{ .name = "float", .size = @sizeOf(f64), .align_val = @alignOf(f64) },
+            .{ .name = "f32", .size = @sizeOf(f32), .align_val = @alignOf(f32) },
+            .{ .name = "f64", .size = @sizeOf(f64), .align_val = @alignOf(f64) },
+        };
+        for (builtin_floats) |bf| {
+            try self.type_registry.registerType(.{
+                .name = bf.name,
+                .kind = .Float,
+                .size = bf.size,
+                .alignment = bf.align_val,
+                .fields = null,
+            });
+        }
 
         try self.type_registry.registerType(.{
             .name = "bool",
@@ -227,10 +264,7 @@ pub const ComptimeExecutor = struct {
 
         return switch (expr.*) {
             .IntegerLiteral => |lit| ComptimeValue{
-                // ComptimeValue.int is i64; AST stores values as i128 to
-                // preserve full u64 range. Truncate by bit pattern so
-                // values that fit u64 survive intact.
-                .int = @bitCast(@as(u64, @truncate(@as(u128, @bitCast(lit.value))))),
+                .int = std.math.cast(i64, lit.value) orelse return error.IntegerOverflow,
             },
             .FloatLiteral => |lit| ComptimeValue{ .float = lit.value },
             .BooleanLiteral => |lit| ComptimeValue{ .bool = lit.value },
@@ -441,6 +475,35 @@ pub const ComptimeExecutor = struct {
                 }
                 return error.TypeMismatch;
             },
+            .BitAnd => blk: {
+                if (left == .int and right == .int) break :blk ComptimeValue{ .int = left.int & right.int };
+                return error.TypeMismatch;
+            },
+            .BitOr => blk: {
+                if (left == .int and right == .int) break :blk ComptimeValue{ .int = left.int | right.int };
+                return error.TypeMismatch;
+            },
+            .BitXor => blk: {
+                if (left == .int and right == .int) break :blk ComptimeValue{ .int = left.int ^ right.int };
+                return error.TypeMismatch;
+            },
+            .LeftShift => blk: {
+                if (left == .int and right == .int) {
+                    if (right.int < 0 or right.int >= 64) return error.IntegerOverflow;
+                    const shift: u6 = @intCast(right.int);
+                    const bits: u64 = @bitCast(left.int);
+                    break :blk ComptimeValue{ .int = @bitCast(bits << shift) };
+                }
+                return error.TypeMismatch;
+            },
+            .RightShift => blk: {
+                if (left == .int and right == .int) {
+                    if (right.int < 0 or right.int >= 64) return error.IntegerOverflow;
+                    const shift: u6 = @intCast(right.int);
+                    break :blk ComptimeValue{ .int = left.int >> shift };
+                }
+                return error.TypeMismatch;
+            },
             else => error.UnsupportedBinaryOp,
         };
     }
@@ -465,7 +528,13 @@ pub const ComptimeExecutor = struct {
                 }
                 return error.TypeMismatch;
             },
-            .BitNot, .Deref, .AddressOf, .Borrow, .BorrowMut => error.UnsupportedComptimeExpression,
+            .BitNot => blk: {
+                if (operand == .int) {
+                    break :blk ComptimeValue{ .int = ~operand.int };
+                }
+                return error.TypeMismatch;
+            },
+            .Deref, .AddressOf, .Borrow, .BorrowMut => error.UnsupportedComptimeExpression,
         };
     }
 
@@ -493,14 +562,20 @@ pub const ComptimeExecutor = struct {
             try args.append(self.allocator, value);
         }
 
-        // Bind parameters in a fresh child scope whose parent points to `saved_parent`
-        // (never `&self.scope`, avoiding self-cyclic parent chains and double-frees).
+        // Bind parameters in a fresh child scope rooted at the function's defining
+        // lexical scope (or the global root scope if none was captured) — never
+        // dynamically capturing the caller's local variables.
         if (func.params.len != args.items.len) {
             return error.ArgumentCountMismatch;
         }
 
         var saved_parent = self.scope;
-        self.scope = Scope.init(self.allocator, &saved_parent);
+        const lexical_parent: *Scope = func.defining_scope orelse blk: {
+            var root: *Scope = &saved_parent;
+            while (root.parent) |p| root = p;
+            break :blk root;
+        };
+        self.scope = Scope.init(self.allocator, lexical_parent);
         defer {
             self.scope.deinit();
             self.scope = saved_parent;

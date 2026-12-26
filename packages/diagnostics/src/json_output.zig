@@ -55,15 +55,17 @@ pub const JsonDiagnosticWriter = struct {
         // Source
         try writer.writeAll("      \"source\": \"home\",\n");
 
-        // Location/Range
+        // Location/Range (LSP positions are 0-based; SourceLocation is 1-based)
+        const lsp_line = if (diag.location.line > 0) diag.location.line - 1 else 0;
+        const lsp_col = if (diag.location.column > 0) diag.location.column - 1 else 0;
         try writer.writeAll("      \"range\": {\n");
         try writer.writeAll("        \"start\": {\n");
-        try writer.print("          \"line\": {d},\n", .{diag.location.line});
-        try writer.print("          \"character\": {d}\n", .{diag.location.column});
+        try writer.print("          \"line\": {d},\n", .{lsp_line});
+        try writer.print("          \"character\": {d}\n", .{lsp_col});
         try writer.writeAll("        },\n");
         try writer.writeAll("        \"end\": {\n");
-        try writer.print("          \"line\": {d},\n", .{diag.location.line});
-        try writer.print("          \"character\": {d}\n", .{diag.location.column + 1});
+        try writer.print("          \"line\": {d},\n", .{lsp_line});
+        try writer.print("          \"character\": {d}\n", .{lsp_col + 1});
         try writer.writeAll("        }\n");
         try writer.writeAll("      }");
 
@@ -118,15 +120,23 @@ pub const JsonDiagnosticWriter = struct {
         try writer.writeByte('"');
         for (s) |c| {
             switch (c) {
-                '"' => try self.writer.writeAll("\\\""),
-                '\\' => try self.writer.writeAll("\\\\"),
-                '\n' => try self.writer.writeAll("\\n"),
-                '\r' => try self.writer.writeAll("\\r"),
-                '\t' => try self.writer.writeAll("\\t"),
-                else => try self.writer.writeByte(c),
+                '"' => try writer.writeAll("\\\""),
+                '\\' => try writer.writeAll("\\\\"),
+                '\n' => try writer.writeAll("\\n"),
+                '\r' => try writer.writeAll("\\r"),
+                '\t' => try writer.writeAll("\\t"),
+                0x08 => try writer.writeAll("\\b"),
+                0x0C => try writer.writeAll("\\f"),
+                else => {
+                    if (c < 0x20) {
+                        try writer.print("\\u{x:0>4}", .{c});
+                    } else {
+                        try writer.writeByte(c);
+                    }
+                },
             }
         }
-        try self.writer.writeByte('"');
+        try writer.writeByte('"');
     }
 };
 
@@ -140,6 +150,7 @@ pub const CompactJsonWriter = struct {
 
     pub fn write(self: *CompactJsonWriter, diags: []diagnostics.Diagnostic) ![]const u8 {
         var buffer = std.ArrayList(u8).init(self.allocator);
+        errdefer buffer.deinit();
         var writer = buffer.writer();
 
         try writer.writeAll("{\"diagnostics\":[");
@@ -187,7 +198,15 @@ pub const CompactJsonWriter = struct {
                 '\n' => try writer.writeAll("\\n"),
                 '\r' => try writer.writeAll("\\r"),
                 '\t' => try writer.writeAll("\\t"),
-                else => try writer.writeByte(c),
+                0x08 => try writer.writeAll("\\b"),
+                0x0C => try writer.writeAll("\\f"),
+                else => {
+                    if (c < 0x20) {
+                        try writer.print("\\u{x:0>4}", .{c});
+                    } else {
+                        try writer.writeByte(c);
+                    }
+                },
             }
         }
     }
@@ -203,6 +222,7 @@ pub const SarifWriter = struct {
 
     pub fn write(self: *SarifWriter, diags: []diagnostics.Diagnostic, file_path: []const u8) ![]const u8 {
         var buffer = std.ArrayList(u8).init(self.allocator);
+        errdefer buffer.deinit();
         var writer = buffer.writer();
 
         try writer.writeAll("{\n");
@@ -295,8 +315,9 @@ pub const SarifWriter = struct {
         try writer.writeAll("\n");
         try writer.writeAll("            },\n");
         try writer.writeAll("            \"region\": {\n");
-        try writer.print("              \"startLine\": {d},\n", .{diag.location.line + 1});
-        try writer.print("              \"startColumn\": {d}\n", .{diag.location.column + 1});
+        // SARIF regions are 1-based (matching SourceLocation).
+        try writer.print("              \"startLine\": {d},\n", .{@max(diag.location.line, 1)});
+        try writer.print("              \"startColumn\": {d}\n", .{@max(diag.location.column, 1)});
         try writer.writeAll("            }\n");
         try writer.writeAll("          }\n");
         try writer.writeAll("        }]\n");
