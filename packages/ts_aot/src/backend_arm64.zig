@@ -2826,6 +2826,25 @@ pub const Arm64SsaBackend = struct {
                         try self.storeRegToVal(plan, inst.id, dst);
                         return;
                     }
+                    // 2-instruction 24-bit `ADD`/`SUB` (`hi<<12 + lo`) for `65536 <= |imm| <= 16_777_215` (saves `movz+movk` + scratch reg!).
+                    if (inst.op == .add_i64 or inst.op == .sub_i64) {
+                        const is_sub_eff = (inst.op == .sub_i64 and imm > 0) or (inst.op == .add_i64 and imm < 0);
+                        const mag: i64 = if (imm < 0) -%imm else imm;
+                        if (mag >= 65_536 and mag <= 16_777_215 and (mag & 4095) != 0) {
+                            const ra = try self.loadValToReg(plan, inst.a, .x16);
+                            const hi: u32 = @intCast(mag >> 12);
+                            const lo: u12 = @intCast(mag & 4095);
+                            const base_hi: u32 = if (is_sub_eff) 0xD1400000 else 0x91400000;
+                            try self.emitRaw32(base_hi | (hi << 10) | (@as(u32, @intFromEnum(ra)) << 5) | @as(u32, @intFromEnum(dst)));
+                            if (is_sub_eff) {
+                                try self.asm_buf.subRegImm(dst, dst, lo);
+                            } else {
+                                try self.asm_buf.addRegImm(dst, dst, lo);
+                            }
+                            try self.storeRegToVal(plan, inst.id, dst);
+                            return;
+                        }
+                    }
                     // Signed power-of-2 & Granlund-Montgomery magic-multiplier `div_i64` / `mod_i64` (for ALL `|imm| >= 2`!)
                     if ((inst.op == .div_i64 or inst.op == .mod_i64) and imm != std.math.minInt(i64) and (imm >= 2 or imm <= -2)) {
                         const neg_div = (imm < 0 and inst.op == .div_i64);
@@ -2991,6 +3010,31 @@ pub const Arm64SsaBackend = struct {
                                 const ra = try self.loadValToReg(plan, inst.a, .x16);
                                 const ra_enc: u32 = @intFromEnum(ra);
                                 try self.emitRaw32(0xCB000000 | (ra_enc << 16) | (s << 10) | (ra_enc << 5) | @as(u32, @intFromEnum(dst)));
+                                try self.storeRegToVal(plan, inst.id, dst);
+                                return;
+                            }
+                        }
+                        // Shifted negative Fermat/Mersenne multiplies `-(2^a ± 1) * 2^b` (`-6, -10, -12, -14, -20, -24, ...`):
+                        const ntz: u6 = @intCast(@ctz(neg_u));
+                        if (ntz >= 1) {
+                            const nodd = neg_u >> ntz;
+                            if (nodd >= 3 and ((nodd - 1) & (nodd - 2)) == 0) {
+                                const a_sh: u32 = @ctz(nodd - 1);
+                                const ra = try self.loadValToReg(plan, inst.a, .x16);
+                                const ra_enc: u32 = @intFromEnum(ra);
+                                // add x17, ra, ra, lsl #a; neg dst, x17, lsl #b
+                                try self.emitRaw32(0x8B000000 | (ra_enc << 16) | (a_sh << 10) | (ra_enc << 5) | 17);
+                                try self.emitRaw32(0xCB0003E0 | (@as(u32, 17) << 16) | (@as(u32, ntz) << 10) | @as(u32, @intFromEnum(dst)));
+                                try self.storeRegToVal(plan, inst.id, dst);
+                                return;
+                            }
+                            if (nodd >= 7 and nodd < std.math.maxInt(u64) and ((nodd + 1) & nodd) == 0) {
+                                const a_sh: u32 = @ctz(nodd + 1);
+                                const ra = try self.loadValToReg(plan, inst.a, .x16);
+                                const ra_enc: u32 = @intFromEnum(ra);
+                                // sub x17, ra, ra, lsl #a; lsl dst, x17, #b
+                                try self.emitRaw32(0xCB000000 | (ra_enc << 16) | (a_sh << 10) | (ra_enc << 5) | 17);
+                                try self.asm_buf.lslRegImm(dst, .x17, ntz);
                                 try self.storeRegToVal(plan, inst.id, dst);
                                 return;
                             }
@@ -3270,17 +3314,56 @@ pub const Arm64SsaBackend = struct {
                 const dst = destReg(plan, inst.id, .x16);
                 if (inst.b != ir.NONE_VAL and plan.locs[inst.b] == .inline_const) {
                     const imm = plan.locs[inst.b].inline_const;
+                    const ra_enc: u32 = @intFromEnum(ra);
+                    const dst_enc: u32 = @intFromEnum(dst);
                     if (imm > 0 and imm <= 0x8000_0000 and ((@as(u64, @intCast(imm)) & (@as(u64, @intCast(imm)) - 1)) == 0)) {
                         const k: u32 = @ctz(@as(u64, @intCast(imm)));
                         if (k == 0) {
-                            try self.emitRaw32(0x93407C00 | (@as(u32, @intFromEnum(ra)) << 5) | @as(u32, @intFromEnum(dst))); // sxtw xd, wa
+                            try self.emitRaw32(0x93407C00 | (ra_enc << 5) | dst_enc); // sxtw xd, wa
                         } else {
                             // 1-cycle `lsl wd, wa, #k` (`ubfm wd, wa, #(32-k), #(31-k)`) + `sxtw xd, wd`!
-                            try self.emitRaw32(0x53000000 | ((32 - k) << 16) | ((31 - k) << 10) | (@as(u32, @intFromEnum(ra)) << 5) | @as(u32, @intFromEnum(dst)));
-                            try self.emitRaw32(0x93407C00 | (@as(u32, @intFromEnum(dst)) << 5) | @as(u32, @intFromEnum(dst)));
+                            try self.emitRaw32(0x53000000 | ((32 - k) << 16) | ((31 - k) << 10) | (ra_enc << 5) | dst_enc);
+                            try self.emitRaw32(0x93407C00 | (dst_enc << 5) | dst_enc);
                         }
                         try self.storeRegToVal(plan, inst.id, dst);
                         return;
+                    }
+                    // 1-cycle `ADD Wd, Wa, Wa, LSL #s` + `SXTW Xd, Wd` for `2^s + 1` (`3, 5, 9, 17, 33, ...`)!
+                    if (imm >= 3 and imm <= 0x4000_0001) {
+                        const u: u64 = @intCast(imm);
+                        if (((u - 1) & (u - 2)) == 0) {
+                            const s: u32 = @ctz(u - 1);
+                            try self.emitRaw32(0x0B000000 | (ra_enc << 16) | (s << 10) | (ra_enc << 5) | dst_enc);
+                            try self.emitRaw32(0x93407C00 | (dst_enc << 5) | dst_enc);
+                            try self.storeRegToVal(plan, inst.id, dst);
+                            return;
+                        }
+                    }
+                    // 1-cycle `NEG Wd, Wa, LSL #s` / `SUB Wd, Wa, Wa, LSL #s` + `SXTW Xd, Wd` for `-1, -2^s, 1-2^s`!
+                    if (imm == -1) {
+                        try self.emitRaw32(0x4B0003E0 | (ra_enc << 16) | dst_enc); // neg wd, wa
+                        try self.emitRaw32(0x93407C00 | (dst_enc << 5) | dst_enc);
+                        try self.storeRegToVal(plan, inst.id, dst);
+                        return;
+                    }
+                    if (imm < -1 and imm >= -0x8000_0000) {
+                        const neg_u: u64 = @intCast(-imm);
+                        if ((neg_u & (neg_u - 1)) == 0) {
+                            const s: u32 = @ctz(neg_u);
+                            try self.emitRaw32(0x4B0003E0 | (ra_enc << 16) | (s << 10) | dst_enc); // neg wd, wa, lsl #s
+                            try self.emitRaw32(0x93407C00 | (dst_enc << 5) | dst_enc);
+                            try self.storeRegToVal(plan, inst.id, dst);
+                            return;
+                        }
+                        if (neg_u >= 3 and ((neg_u + 1) & neg_u) == 0) {
+                            const s: u32 = @ctz(neg_u + 1);
+                            if (s <= 31) {
+                                try self.emitRaw32(0x4B000000 | (ra_enc << 16) | (s << 10) | (ra_enc << 5) | dst_enc); // sub wd, wa, wa, lsl #s
+                                try self.emitRaw32(0x93407C00 | (dst_enc << 5) | dst_enc);
+                                try self.storeRegToVal(plan, inst.id, dst);
+                                return;
+                            }
+                        }
                     }
                 }
                 const rb = try self.loadValToReg(plan, inst.b, .x17);
@@ -5538,4 +5621,75 @@ test "Arm64SsaBackend emits bit-63 TBZ and immediate-offset constant-index packe
         if ((w & 0xFFFFFFE0) == 0xF9400E20) saw_imm_ldr3 = true;
     }
     try testing.expect(saw_imm_ldr3);
+}
+
+test "Arm64SsaBackend executes 24-bit add/sub, shifted neg-mul, and shift-based math_imul natively" {
+    const testing = std.testing;
+    const builtin = @import("builtin");
+    if (builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    const io = testing.io;
+    var mod = ir.ModuleIr.init(testing.allocator);
+    defer mod.deinit();
+
+    {
+        var f = try ir.FunctionIr.init(testing.allocator, "immAluFast", .i64_t);
+        try f.param_types.append(testing.allocator, .i64_t);
+        const b0 = try f.addBlock();
+        const x = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 0 });
+        const k100k = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 100_000 });
+        const km10 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = -10 });
+        const km14 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = -14 });
+        const k5 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 5 });
+        const km4 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = -4 });
+        const km7 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = -7 });
+        const a1 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = x, .b = k100k }); // 100007
+        const a2 = try f.emit(b0, .{ .id = 0, .op = .sub_i64, .ty = .i64_t, .a = a1, .b = k100k }); // 7
+        const m1 = try f.emit(b0, .{ .id = 0, .op = .mul_i64, .ty = .i64_t, .a = x, .b = km10 }); // -70
+        const m2 = try f.emit(b0, .{ .id = 0, .op = .mul_i64, .ty = .i64_t, .a = x, .b = km14 }); // -98
+        const im1 = try f.emit(b0, .{ .id = 0, .op = .math_imul, .ty = .i64_t, .a = x, .b = k5 }); // 35
+        const im2 = try f.emit(b0, .{ .id = 0, .op = .math_imul, .ty = .i64_t, .a = x, .b = km4 }); // -28
+        const im3 = try f.emit(b0, .{ .id = 0, .op = .math_imul, .ty = .i64_t, .a = x, .b = km7 }); // -49
+        // 7 + (-70) + (-98) + 35 + (-28) + (-49) = -203
+        const s1 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = a2, .b = m1 });
+        const s2 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s1, .b = m2 });
+        const s3 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s2, .b = im1 });
+        const s4 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s3, .b = im2 });
+        const tot = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s4, .b = im3 });
+        _ = try f.emit(b0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = tot });
+        try mod.functions.append(testing.allocator, f);
+    }
+    {
+        var f = try ir.FunctionIr.init(testing.allocator, "main", .i64_t);
+        const b0 = try f.addBlock();
+        const c7 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 7 });
+        const args = try f.emitCallArgs(&.{c7});
+        const res = try f.emit(b0, .{ .id = 0, .op = .call_static, .ty = .i64_t, .symbol = try f.internSymbol("immAluFast"), .args_start = args.start, .args_len = args.len });
+        const exp = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = -203 });
+        const diff = try f.emit(b0, .{ .id = 0, .op = .sub_i64, .ty = .i64_t, .a = res, .b = exp });
+        _ = try f.emit(b0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = diff });
+        try mod.functions.append(testing.allocator, f);
+    }
+    try mod.verify();
+
+    const obj_path = "/tmp/home_aot_arm64_imm_alu_test.o";
+    const exe_path = "/tmp/home_aot_arm64_imm_alu_test";
+    defer Io.Dir.cwd().deleteFile(io, obj_path) catch {};
+    defer Io.Dir.cwd().deleteFile(io, exe_path) catch {};
+
+    var be = Arm64SsaBackend.init(testing.allocator, .macho);
+    defer be.deinit();
+    var out = try be.emitModuleObject(io, &mod, obj_path, "imm_alu.ts");
+    defer out.deinit(testing.allocator);
+
+    const cc = try std.process.run(testing.allocator, io, .{ .argv = &.{ "cc", obj_path, "-o", exe_path } });
+    defer testing.allocator.free(cc.stdout);
+    defer testing.allocator.free(cc.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, cc.term);
+    const sign = try std.process.run(testing.allocator, io, .{ .argv = &.{ "codesign", "--sign", "-", "--force", exe_path } });
+    defer testing.allocator.free(sign.stdout);
+    defer testing.allocator.free(sign.stderr);
+    const run = try std.process.run(testing.allocator, io, .{ .argv = &.{exe_path} });
+    defer testing.allocator.free(run.stdout);
+    defer testing.allocator.free(run.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, run.term);
 }

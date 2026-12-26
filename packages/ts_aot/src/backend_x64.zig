@@ -1997,6 +1997,31 @@ pub const X64SsaBackend = struct {
                         try self.storeRegToVal(plan, inst.id, work);
                         return;
                     }
+                    // Non-destructive 3-operand `IMUL work, ra, imm8/imm32` (zero `mov work, ra`, compact 4-byte `imm8`!).
+                    if (inst.op == .mul_i64 and fitsI32(imm) and imm != 0 and imm != 1 and imm != -1) {
+                        // Skip power-of-2 & shifted-LEA constants handled by faster 1-cycle shift/LEA paths below.
+                        const is_pos_p2 = (imm > 0 and ((@as(u64, @intCast(imm)) & (@as(u64, @intCast(imm)) - 1)) == 0));
+                        const is_neg_p2 = (imm < 0 and ((@as(u64, @bitCast(-%imm)) & (@as(u64, @bitCast(-%imm)) - 1)) == 0));
+                        const is_sh_lea = (imm > 0 and blk_sl: {
+                            const u: u64 = @intCast(imm);
+                            const tz: u6 = @intCast(@ctz(u));
+                            const odd = u >> tz;
+                            break :blk_sl (tz >= 1 and (odd == 3 or odd == 5 or odd == 9));
+                        });
+                        if (!is_pos_p2 and !is_neg_p2 and !is_sh_lea) {
+                            const rex: u8 = 0x48 | (if (work.needsRexPrefix()) @as(u8, 0x04) else 0) | (if (ra.needsRexPrefix()) @as(u8, 0x01) else 0);
+                            const modrm: u8 = 0xC0 | (@as(u8, work.encodeModRM()) << 3) | ra.encodeModRM();
+                            if (imm >= -128 and imm <= 127) {
+                                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ rex, 0x6B, modrm, @bitCast(@as(i8, @intCast(imm))) });
+                            } else {
+                                var imm_bytes: [4]u8 = undefined;
+                                std.mem.writeInt(i32, &imm_bytes, @intCast(imm), .little);
+                                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ rex, 0x69, modrm, imm_bytes[0], imm_bytes[1], imm_bytes[2], imm_bytes[3] });
+                            }
+                            try self.storeRegToVal(plan, inst.id, work);
+                            return;
+                        }
+                    }
                     // 2-instruction `LEA + SHL` for `(3|5|9) * 2^b` (`6, 10, 12, 18, 20, 24, 36, 40, 48, 72, ...`, 2 cycles vs 3-cycle `imul`!)
                     if (inst.op == .mul_i64 and ra != .rsp and imm >= 6) {
                         const u_m: u64 = @intCast(imm);
@@ -2084,6 +2109,20 @@ pub const X64SsaBackend = struct {
                             return;
                         } else if (k >= 2 and k <= 63) {
                             try self.asm_buf.shlRegImm8(work, k);
+                            try self.storeRegToVal(plan, inst.id, work);
+                            return;
+                        }
+                    }
+                    if (inst.op == .mul_i64 and imm < -1 and ((@as(u64, @bitCast(-%imm)) & (@as(u64, @bitCast(-%imm)) - 1)) == 0)) {
+                        const k: u8 = @intCast(@ctz(@as(u64, @bitCast(-%imm))));
+                        if (k >= 1 and k <= 63) {
+                            if (k == 1) {
+                                const rex: u8 = if (work.needsRexPrefix()) 0x49 else 0x48;
+                                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ rex, 0xD1, 0xE0 | work.encodeModRM() });
+                            } else {
+                                try self.asm_buf.shlRegImm8(work, k);
+                            }
+                            try self.asm_buf.negReg(work);
                             try self.storeRegToVal(plan, inst.id, work);
                             return;
                         }
@@ -2645,10 +2684,52 @@ pub const X64SsaBackend = struct {
             },
             .math_imul => {
                 if (plan.locs[inst.id] == .none) return;
-                // Direct `dst`-targeted 32-bit wrapped multiply + sign-extend: `imul work32, rb32; movsxd work64, work32`!
+                // Direct `dst`-targeted 32-bit wrapped multiply + sign-extend!
                 const dst: x64.Register = if (plan.locs[inst.id] == .reg) plan.locs[inst.id].reg else .rax;
                 const rb_loc = if (inst.b != ir.NONE_VAL and inst.b < plan.locs.len) plan.locs[inst.b] else ValLoc.none;
                 const work: x64.Register = if (rb_loc == .reg and rb_loc.reg == dst) .rax else dst;
+                if (rb_loc == .inline_const) {
+                    const imm = rb_loc.inline_const;
+                    const ra = try self.loadValToReg(plan, inst.a, work);
+                    const rex_sx: u8 = 0x48 | (if (work.needsRexPrefix()) @as(u8, 0x05) else 0);
+                    const modrm_sx: u8 = 0xC0 | (@as(u8, work.encodeModRM()) << 3) | work.encodeModRM();
+                    if (imm == 1) {
+                        const rex_sx_ra: u8 = 0x48 | (if (work.needsRexPrefix()) @as(u8, 0x04) else 0) | (if (ra.needsRexPrefix()) @as(u8, 0x01) else 0);
+                        const modrm_sx_ra: u8 = 0xC0 | (@as(u8, work.encodeModRM()) << 3) | ra.encodeModRM();
+                        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ rex_sx_ra, 0x63, modrm_sx_ra }); // movsxd work64, ra32
+                        try self.storeRegToVal(plan, inst.id, work);
+                        return;
+                    }
+                    if (imm > 0 and imm <= 0x8000_0000 and ((@as(u64, @intCast(imm)) & (@as(u64, @intCast(imm)) - 1)) == 0)) {
+                        const k: u8 = @intCast(@ctz(@as(u64, @intCast(imm))));
+                        if (ra != work) try self.asm_buf.movRegReg(work, ra);
+                        if (work.needsRexPrefix()) try self.asm_buf.code.append(self.asm_buf.allocator, 0x41);
+                        if (k == 1) {
+                            try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0xD1, 0xE0 | work.encodeModRM() }); // shl work32, 1
+                        } else {
+                            try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0xC1, 0xE0 | work.encodeModRM(), k }); // shl work32, k
+                        }
+                        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ rex_sx, 0x63, modrm_sx }); // movsxd work64, work32
+                        try self.storeRegToVal(plan, inst.id, work);
+                        return;
+                    }
+                    if (fitsI32(imm)) {
+                        // Non-destructive 3-operand 32-bit `imul work32, ra32, imm8/imm32` + `movsxd work64, work32`!
+                        const rex32: u8 = 0x40 | (if (work.needsRexPrefix()) @as(u8, 0x04) else 0) | (if (ra.needsRexPrefix()) @as(u8, 0x01) else 0);
+                        const modrm32: u8 = 0xC0 | (@as(u8, work.encodeModRM()) << 3) | ra.encodeModRM();
+                        if (rex32 != 0x40) try self.asm_buf.code.append(self.asm_buf.allocator, rex32);
+                        if (imm >= -128 and imm <= 127) {
+                            try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x6B, modrm32, @bitCast(@as(i8, @intCast(imm))) });
+                        } else {
+                            var imm_bytes: [4]u8 = undefined;
+                            std.mem.writeInt(i32, &imm_bytes, @intCast(imm), .little);
+                            try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x69, modrm32, imm_bytes[0], imm_bytes[1], imm_bytes[2], imm_bytes[3] });
+                        }
+                        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ rex_sx, 0x63, modrm_sx });
+                        try self.storeRegToVal(plan, inst.id, work);
+                        return;
+                    }
+                }
                 const ra = try self.loadValToReg(plan, inst.a, work);
                 if (ra != work) try self.asm_buf.movRegReg(work, ra);
                 const rb = try self.loadValToReg(plan, inst.b, .r10);
@@ -3934,4 +4015,36 @@ test "X64SsaBackend emits immediate-offset constant-index packed array load/stor
     try testing.expect(std.mem.indexOf(u8, code, &.{ 0x49, 0x89, 0x04, 0xCA }) == null);
     // Uses `jbe` (`0x76`) for `len <= idx` bounds check!
     try testing.expect(std.mem.indexOf(u8, code, &.{0x76}) != null);
+}
+
+test "X64SsaBackend emits compact 3-operand IMUL imm8 and shift/imm32 math_imul without scratch r10" {
+    const testing = std.testing;
+    var mod = ir.ModuleIr.init(testing.allocator);
+    defer mod.deinit();
+
+    var f = try ir.FunctionIr.init(testing.allocator, "imul3Op", .i64_t);
+    try f.param_types.append(testing.allocator, .i64_t);
+    const b0 = try f.addBlock();
+    const x = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 0 });
+    const k7 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 7 });
+    const km8 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = -8 });
+    const k8 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 8 });
+    const k13 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 13 });
+    const m7 = try f.emit(b0, .{ .id = 0, .op = .mul_i64, .ty = .i64_t, .a = x, .b = k7 }); // 3-op IMUL imm8 (6B)
+    const mm8 = try f.emit(b0, .{ .id = 0, .op = .mul_i64, .ty = .i64_t, .a = x, .b = km8 }); // shl 3 + neg
+    const im8 = try f.emit(b0, .{ .id = 0, .op = .math_imul, .ty = .i64_t, .a = x, .b = k8 }); // shl32 3 + movsxd
+    const im13 = try f.emit(b0, .{ .id = 0, .op = .math_imul, .ty = .i64_t, .a = x, .b = k13 }); // 3-op 32-bit IMUL imm8 (6B) + movsxd
+    const s1 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = m7, .b = mm8 });
+    const s2 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s1, .b = im8 });
+    const tot = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s2, .b = im13 });
+    _ = try f.emit(b0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = tot });
+    try mod.functions.append(testing.allocator, f);
+    try mod.verify();
+
+    var be = X64SsaBackend.init(testing.allocator, .sysv, .elf);
+    defer be.deinit();
+    try be.emitFunction(&mod.functions.items[0], &mod);
+    const code = be.asm_buf.code.items;
+    try testing.expect(std.mem.indexOf(u8, code, &.{0x6B}) != null); // compact 3-op IMUL imm8!
+    try testing.expect(std.mem.indexOf(u8, code, &.{ 0x0F, 0xAF }) == null); // zero 2-op reg-reg IMUL!
 }
