@@ -861,7 +861,7 @@ pub const Arm64SsaBackend = struct {
                         if (b_const != a_const) {
                             const mask_i = if (b_const) f.insts.items[and_i.b].imm_i64 else f.insts.items[and_i.a].imm_i64;
                             const base_v = if (b_const) and_i.a else and_i.b;
-                            if (mask_i > 0 and !fused_shift[base_v] and !fused_bitnot[base_v]) {
+                            if (mask_i > 0 and !fused_shift[base_v] and !fused_bitnot[base_v] and !fused_ubfx[base_v] and !fused_ubfiz[base_v] and !fused_sbfx[base_v]) {
                                 const mask_u: u64 = @intCast(mask_i);
                                 if (mask_u < std.math.maxInt(u64) and ((mask_u + 1) & mask_u) == 0) {
                                     const w: u32 = @ctz(mask_u + 1);

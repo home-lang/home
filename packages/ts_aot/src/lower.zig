@@ -8668,7 +8668,7 @@ const FnBuilder = struct {
             if (std.mem.eql(u8, mname, "clz32")) {
                 return try self.f.emit(self.cur_block, .{ .id = 0, .op = .math_clz32, .ty = .i64_t, .a = args[0] });
             }
-            if (std.mem.eql(u8, mname, "hypot")) {
+            if (args.len == 1 and std.mem.eql(u8, mname, "hypot")) {
                 return try self.f.emit(self.cur_block, .{ .id = 0, .op = .math_abs, .ty = .f64_t, .a = try self.toF64(args[0]) });
             }
         }
