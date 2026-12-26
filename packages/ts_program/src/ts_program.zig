@@ -1564,6 +1564,31 @@ pub const Program = struct {
         return if (self.files.items[id].present) id else null;
     }
 
+    /// Lets an export query read the sources this program already bound,
+    /// ambient module files included.
+    pub fn exportSourceLookup(self: *const Program) export_origins.Query.CompilationLookup {
+        return .{ .context = self, .lookup = boundSource, .nextAmbientSource = nextAmbientSource };
+    }
+
+    fn boundSource(context: *const anyopaque, path: []const u8) ?*ts_driver.Compilation {
+        const self: *const Program = @ptrCast(@alignCast(context));
+        const file = self.fileById(self.lookupPath(path) orelse return null);
+        if (!file.present or file.redirect_target != null) return null;
+        return file.compilation;
+    }
+
+    fn nextAmbientSource(context: *const anyopaque, cursor: *usize) ?[]const u8 {
+        const self: *const Program = @ptrCast(@alignCast(context));
+        while (cursor.* < self.files.items.len) {
+            const file = self.files.items[cursor.*];
+            cursor.* += 1;
+            if (!file.present or file.redirect_target != null) continue;
+            const compilation = file.compilation orelse continue;
+            if (compilation.source_markers.contains("module") and compilation.source_markers.contains("declare")) return file.path;
+        }
+        return null;
+    }
+
     fn prepareSourceMarkers(self: *Program) void {
         for (self.files.items) |file| {
             file.source_markers = if (!file.present or file.redirect_target != null)
@@ -10489,6 +10514,79 @@ test "Program: merged ambient namespaces retain exact function and variable rout
     }
 }
 
+test "Program: export stars forward types from packages, folders and ambient modules" {
+    const main =
+        \\import { I, F, k, Root, Amb, v, Missing } from "./barrel";
+        \\let i: I = { a: 1 }; let f: F<1> = 1; k; let r: Root = { r: 1 }; let m: Amb = v; m.b;
+    ;
+    const barrel = "export * from \"core\"; export * from \"..\"; export * from \"am\";";
+    const ambient = "declare module \"am\" { export interface Amb { b: 1 } export const v: Amb; }";
+    const core = "export interface I { a: 1 } export type F<T> = T; export declare const k: 1;";
+    const root = "export interface Root { r: 1 }";
+    var vfs = ts_resolver.VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    try vfs.addFile("/proj/node_modules/core/package.json", "{ \"name\": \"core\", \"types\": \"index.d.ts\" }");
+    try vfs.addFile("/proj/node_modules/core/index.d.ts", core);
+    try vfs.addFile("/proj/index.ts", root);
+    try vfs.addFile("/proj/am.d.ts", ambient);
+    try vfs.addFile("/proj/sub/barrel.ts", barrel);
+    try vfs.addFile("/proj/sub/main.ts", main);
+    var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+    defer resolver.deinit();
+    var program = Program.init(T.allocator, &resolver);
+    defer program.deinit();
+    _ = try program.add("/proj/node_modules/core/index.d.ts", core);
+    _ = try program.add("/proj/index.ts", root);
+    _ = try program.add("/proj/am.d.ts", ambient);
+    _ = try program.add("/proj/sub/barrel.ts", barrel);
+    const main_id = try program.add("/proj/sub/main.ts", main);
+    try compileWithSourceExports(&program, &resolver);
+    const diagnostics = program.fileById(main_id).compilation.?.diagnostics.items;
+    try T.expectEqual(@as(usize, 1), diagnostics.len);
+    try T.expectEqual(@as(u32, 2305), diagnostics[0].code);
+}
+
+test "Program: import aliases reach namespaces of other modules" {
+    const lib = "export namespace A { export namespace B { export interface I { x: number } export const v = 1; } export type S = string; }";
+    const alias =
+        \\import { A } from "./lib";
+        \\import X = A.B;
+        \\export import Y = A.B;
+        \\export import lib = require("./lib");
+        \\export const i: X.I = { x: 1 };
+    ;
+    const main =
+        \\import { Y, lib, nope } from "./alias";
+        \\import { v, T } from "./other";
+        \\const i: Y.I = { x: 1 };
+        \\import S = lib.A.S;
+        \\import NoSpace = v.x;
+        \\import OnlyType = T.x;
+    ;
+    const other = "export const v = 1; export interface T { x: number }";
+    var vfs = ts_resolver.VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    try vfs.addFile("/lib.ts", lib);
+    try vfs.addFile("/alias.ts", alias);
+    try vfs.addFile("/other.ts", other);
+    try vfs.addFile("/main.ts", main);
+    var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+    defer resolver.deinit();
+    var program = Program.init(T.allocator, &resolver);
+    defer program.deinit();
+    _ = try program.add("/lib.ts", lib);
+    const alias_id = try program.add("/alias.ts", alias);
+    _ = try program.add("/other.ts", other);
+    const main_id = try program.add("/main.ts", main);
+    try compileWithSourceExports(&program, &resolver);
+    try T.expectEqual(@as(usize, 0), program.fileById(alias_id).compilation.?.diagnostics.items.len);
+    var codes: std.ArrayListUnmanaged(u32) = .empty;
+    defer codes.deinit(T.allocator);
+    for (program.fileById(main_id).compilation.?.diagnostics.items) |diagnostic| try codes.append(T.allocator, diagnostic.code);
+    std.mem.sort(u32, codes.items, {}, std.sort.asc(u32));
+    try T.expectEqualSlices(u32, &.{ 2305, 2503, 2713 }, codes.items);
+}
+
 test "Program: an imported destructured name is not typed as its whole initializer" {
     const lib =
         \\export const { p, q: [r] } = { p: 1, q: ["s"] };
@@ -12736,6 +12834,9 @@ fn moduleExportsTypeOnlyNamespaceNameFromCompilation(
 pub const ModuleExportFacts = struct {
     exported_type: bool = false,
     exported_value: bool = false,
+    /// The name is a member of the module's `export =` target, which the
+    /// export table does not list.
+    export_assignment_member: bool = false,
     direct_export: bool = false,
     namespace_meaning: ?bool = null,
     exported_value_readonly: bool = false,
@@ -13032,10 +13133,9 @@ fn moduleRootTypeNameIsPrivate(
 }
 
 /// Resolve direct and export-star-projected facts for `name` from an already
-/// resolved module. Explicit relative subpaths are followed recursively;
-/// directory/index back-references are not, because a `typesVersions` package
-/// entry such as `export * from "../"` resolves back through the package map
-/// and does not expose the original entry point.
+/// resolved module. Stars are followed through every module the resolver finds.
+/// In a `typesVersions` package, `export * from "../"` resolves back through the
+/// package map, so it does not expose the original entry point.
 pub fn moduleExportFactsFromResolvedModule(
     gpa: std.mem.Allocator,
     resolver: *ts_resolver.Resolver,
@@ -13404,6 +13504,7 @@ fn evaluateModuleExportFacts(
         compilation.root,
         name,
     )) {
+        facts.export_assignment_member = !facts.exported_value;
         facts.exported_value = true;
     }
     if (compilation.interner.lookup(name)) |name_id| {
@@ -13459,6 +13560,24 @@ fn evaluateModuleExportFacts(
     var has_direct_export = facts.exported_type or facts.exported_value;
     const queried_name = compilation.interner.lookup(name);
     for (hir_mod_ns.blockStmts(&compilation.hir, compilation.root)) |stmt| {
+        if (compilation.hir.kindOf(stmt) == .import_decl) {
+            // `export import X = ...` exports whatever its target means.
+            const import = hir_mod_ns.importOf(&compilation.hir, stmt);
+            if (!import.is_export or queried_name == null or import.default_binding == hir_mod_ns.none_node_id or
+                compilation.hir.kindOf(import.default_binding) != .identifier or
+                hir_mod_ns.identifierOf(&compilation.hir, import.default_binding).name != queried_name.?) continue;
+            has_direct_export = true;
+            const known = resolved_origins.complete and !resolved_origins.ambiguous;
+            // The alias declaration reports a target it cannot resolve.
+            facts.exported_type = facts.exported_type or !known or resolved_origins.type != null or resolved_origins.namespace != null;
+            facts.exported_value = facts.exported_value or !known or resolved_origins.value != null or resolved_origins.type_only_value != null;
+            facts.cannot_be_named = false;
+            if (resolved_origins.value orelse resolved_origins.type_only_value) |origin| {
+                facts.generic_function = facts.generic_function or origin.generic_function;
+                facts.call_only_function = facts.call_only_function or origin.call_only_function;
+            }
+            continue;
+        }
         if (compilation.hir.kindOf(stmt) != .export_decl) continue;
         const ex = hir_mod_ns.exportOf(&compilation.hir, stmt);
         const specifier = compilation.interner.get(ex.module);
@@ -13535,6 +13654,11 @@ fn evaluateModuleExportFacts(
                     )) facts.generic_function = true;
                     continue;
                 }
+                if (try origin_query.hasAmbientModule(specifier)) {
+                    addAmbientReexportFacts(&facts, resolved_origins, compilation.hir.spanOf(spec_node).start);
+                    if (facts.exported_type or facts.exported_value) has_direct_export = true;
+                    continue;
+                }
                 const target = resolver.resolve(specifier, module_path) catch continue;
                 const imported_name = compilation.interner.get(export_spec.imported);
                 const nested = try traversal.reference(target.path, imported_name);
@@ -13563,8 +13687,13 @@ fn evaluateModuleExportFacts(
         if (!ex.is_namespace or compilation.interner.get(ex.namespace_alias).len != 0) continue;
         // ECMAScript star exports forward named exports, never the default.
         if (std.mem.eql(u8, name, "default")) continue;
-        if (!std.mem.startsWith(u8, specifier, ".") or exportStarTargetPrefersIndex(specifier)) continue;
+        if (try origin_query.hasAmbientModule(specifier)) {
+            addAmbientReexportFacts(&facts, resolved_origins, compilation.hir.spanOf(stmt).start);
+            continue;
+        }
         const target = resolver.resolve(specifier, module_path) catch continue;
+        // An untyped JavaScript package contributes no names.
+        if (try origin_query.compilation(target.path) == null) continue;
         const nested = try traversal.reference(target.path, name);
         if (ex.is_type_only) {
             if (nested.exported_type) {
@@ -13658,6 +13787,19 @@ fn moduleRootHasDefaultValueExport(hir: *const hir_mod_ns.Hir, root: hir_mod_ns.
         };
     }
     return false;
+}
+
+/// An ambient module has no file to visit, but the origin walk has already
+/// entered its body.
+fn addAmbientReexportFacts(facts: *ModuleExportFacts, origins: export_origins.Origins, position: u32) void {
+    if (origins.ambiguous) return;
+    facts.exported_type = facts.exported_type or origins.type != null or origins.namespace != null;
+    facts.exported_value = facts.exported_value or origins.value != null or origins.type_only_value != null;
+    if (origins.value orelse origins.type_only_value) |origin| {
+        facts.generic_function = facts.generic_function or origin.generic_function;
+        facts.call_only_function = facts.call_only_function or origin.call_only_function;
+    }
+    if (origins.value == null and origins.restriction != null and facts.type_only_pos == null) facts.type_only_pos = position;
 }
 
 fn moduleRootExportAssignmentHasValueMember(
@@ -13931,15 +14073,6 @@ fn moduleObjectLiteralContainsMember(
         if (std.mem.eql(u8, interner.get(key_name), member_name)) return true;
     }
     return false;
-}
-
-fn exportStarTargetPrefersIndex(specifier: []const u8) bool {
-    return std.mem.eql(u8, specifier, ".") or
-        std.mem.eql(u8, specifier, "./") or
-        std.mem.eql(u8, specifier, "..") or
-        std.mem.eql(u8, specifier, "../") or
-        std.mem.endsWith(u8, specifier, "/.") or
-        std.mem.endsWith(u8, specifier, "/..");
 }
 
 pub fn ambientModuleExportFacts(
@@ -14949,18 +15082,29 @@ const SourceExportResolver = struct {
     fn moduleExport(ptr: *anyopaque, specifier: []const u8, containing_file: []const u8, name: []const u8) ?ts_driver.ExternalResolver.ModuleExport {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         const result = self.resolver.resolve(specifier, containing_file) catch return null;
-        const facts = moduleExportFactsFromResolvedModule(self.arena.allocator(), self.resolver, result.path, name);
+        const gpa = self.arena.allocator();
+        var query = export_origins.Query.init(gpa, self.resolver);
+        defer query.deinit();
+        if (self.program) |program| query.compilation_lookup = program.exportSourceLookup();
+        var traversal = ExportFactTraversal.init(gpa, self.resolver, &query);
+        defer traversal.deinit();
+        const facts: ModuleExportFacts = traversal.run(result.path, name) catch .{};
+        const origins: export_origins.Origins = query.resolve(result.path, name) catch .{};
+        const known = origins.complete and !origins.ambiguous;
         return .{
             .module_name = "fixture",
             .exported_type = facts.exported_type,
             .exported_value = facts.exported_value,
-            .runtime_value = facts.exported_value,
+            .direct_export = facts.direct_export,
+            .namespace_meaning = facts.namespace_meaning,
+            .runtime_value = if (facts.export_assignment_member) facts.exported_value else if (known) origins.value != null else if (facts.exported_value) true else null,
             .type_only_export = facts.type_only_pos != null,
             .type_only_import = facts.type_only_import,
             .type_only_value = facts.type_only_value,
             .generic_function = facts.generic_function,
             .call_only_function = facts.call_only_function,
             .module_is_external = facts.module_is_external,
+            .default_import_info = facts.default_import_info,
         };
     }
 
@@ -14970,6 +15114,21 @@ const SourceExportResolver = struct {
         return moduleExportNamesFromResolvedModule(self.arena.allocator(), self.resolver, result.path) catch null;
     }
 };
+
+/// Check a program whose imports resolve against its own sources.
+fn compileWithSourceExports(program: *Program, resolver: *ts_resolver.Resolver) !void {
+    var source_exports = SourceExportResolver{
+        .resolver = resolver,
+        .program = program,
+        .arena = std.heap.ArenaAllocator.init(T.allocator),
+    };
+    defer source_exports.arena.deinit();
+    try program.compileAll(.{
+        .no_emit = true,
+        .strict = true,
+        .external_resolver = .{ .ptr = &source_exports, .vtable = &SourceExportResolver.vtable },
+    });
+}
 
 test "program filename identity follows the filesystem host policy" {
     const Case = struct { first: []const u8, second: []const u8, alias: bool };
@@ -23575,6 +23734,9 @@ test "ambient export assignment projects qualified namespace values" {
 test "module export facts follow explicit typesVersions back-references" {
     var vfs = ts_resolver.VirtualFs.init(T.allocator);
     defer vfs.deinit();
+    try vfs.addFile("/node_modules/ext/package.json",
+        \\{ "name": "ext", "types": "index", "typesVersions": { ">=3.1.0-0": { "*": ["ts3.1/*"] } } }
+    );
     try vfs.addFile("/node_modules/ext/index.d.ts", "export function fa(): void;");
     try vfs.addFile("/node_modules/ext/other.d.ts", "export function fb(): void;");
     try vfs.addFile("/node_modules/ext/ts3.1/index.d.ts", "export * from \"../\";");
@@ -23821,6 +23983,33 @@ test "module export facts follow named reexports and destructured bindings" {
     try T.expect(named.exported_type);
     try T.expect(named.exported_value);
     try T.expect(destructured.exported_value);
+}
+
+test "module export facts include export import aliases" {
+    var vfs = ts_resolver.VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    try vfs.addFile("/lib.ts", "export const v = 1;");
+    try vfs.addFile("/a.ts",
+        \\namespace A { export interface I { x: number } export namespace B { export const v = 1; } }
+        \\export import Shape = A.I;
+        \\export import Inner = A.B;
+        \\export import lib = require("./lib");
+        \\export import Gone = A.Nope;
+        \\import Hidden = A.B;
+    );
+    var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+    defer resolver.deinit();
+    var query = export_origins.Query.init(T.allocator, &resolver);
+    defer query.deinit();
+    const compilation = (try query.compilation("/a.ts")).?;
+    const shape = moduleExportFactsFromCompilationWithQuery(T.allocator, &resolver, "/a.ts", compilation, "Shape", &query);
+    try T.expect(shape.direct_export and shape.exported_type and !shape.exported_value);
+    for ([_][]const u8{ "Inner", "lib", "Gone" }) |name| {
+        const facts = moduleExportFactsFromCompilationWithQuery(T.allocator, &resolver, "/a.ts", compilation, name, &query);
+        try T.expect(facts.direct_export and facts.exported_value);
+    }
+    const hidden = moduleExportFactsFromCompilationWithQuery(T.allocator, &resolver, "/a.ts", compilation, "Hidden", &query);
+    try T.expect(!hidden.direct_export and !hidden.exported_type and !hidden.exported_value);
 }
 
 test "module export facts retain namespace alias meaning" {

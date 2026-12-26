@@ -710,8 +710,8 @@ pub const ImportPayload = struct {
     /// True for `import type ...`.
     is_type_only: bool,
     /// True for an import-equals declaration carrying the `export`
-    /// modifier (`export import Foo = ns.Foo;`). Only meaningful when
-    /// `import_equals != none_node_id`. Used by the checker to surface
+    /// modifier (`export import Foo = ns.Foo;` or `export import Foo =
+    /// require("m");`). Used by the checker to surface
     /// TS1269 ("Cannot use 'export import' on a type or type-only
     /// namespace …") when the alias target resolves to a type.
     is_export: bool = false,

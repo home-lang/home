@@ -67105,6 +67105,30 @@ pub const Checker = struct {
         if (self.importEqualsAliasDeclaredBefore(node, root_name)) return;
         if (try self.moduleNamespaceTypeForLocalImport(root_name, node)) |_| return;
         const root_text = self.string_interner.get(root_name);
+        if (try self.localImportModuleInfo(root_name, node)) |import| {
+            // An imported root is only at fault when the module is known to
+            // export something under that name that is not a namespace. An
+            // unresolved module or a missing export has its own error.
+            const exported = import.exported_root orelse return;
+            const resolver = self.external_resolver orelse return;
+            const spec = self.string_interner.get(import.specifier);
+            const info = resolver.moduleExport(spec, self.importer_path, self.string_interner.get(exported)) orelse
+                self.programAmbientModuleExportInfo(spec, exported) orelse return;
+            if (info.namespace_meaning orelse true) return;
+            if (!info.exported_type and !info.exported_value) return;
+            if (info.exported_type) {
+                const text = self.string_interner.get(r.name);
+                try self.diagnostics.append(self.gpa, .{
+                    .node = imp.import_equals,
+                    .code = if (info.exported_value or qualifiers.len != 1) TsCodes.type_used_as_namespace else TsCodes.cannot_access_type_as_namespace,
+                    .message = if (info.exported_value or qualifiers.len != 1)
+                        try std.fmt.allocPrint(self.diag_arena.allocator(), "'{s}' only refers to a type, but is being used as a namespace here.", .{root_text})
+                    else
+                        try std.fmt.allocPrint(self.diag_arena.allocator(), "Cannot access '{s}.{s}' because '{s}' is a type, but not a namespace. Did you mean to retrieve the type of the property '{s}' in '{s}' with '{s}[\"{s}\"]'?", .{ root_text, text, root_text, text, root_text, root_text, text }),
+                });
+                return;
+            }
+        }
         const msg = try std.fmt.allocPrint(
             self.diag_arena.allocator(),
             "Cannot find namespace '{s}'.",

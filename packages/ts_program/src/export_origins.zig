@@ -111,7 +111,8 @@ const Entry = struct { compilation: *driver.Compilation, owned: bool };
 const ImportEdge = struct {
     node: hir.NodeId,
     specifier: hir.NodeId = 0,
-    kind: enum { default, namespace, named },
+    /// `entity` is `import X = A.B`.
+    kind: enum { default, namespace, named, entity },
 };
 const ExportEdge = struct {
     node: hir.NodeId,
@@ -147,6 +148,9 @@ const SourceIndex = struct {
     }
 };
 
+const EntityKey = struct { owner: *const driver.Compilation, node: hir.NodeId };
+const TraverseError = driver.CompileError || std.mem.Allocator.Error;
+
 const ScopedOwner = struct { path: []const u8, node: hir.NodeId, default_visible: bool = true };
 const IndexKey = struct { owner: *const driver.Compilation, scope: hir.NodeId };
 
@@ -158,6 +162,9 @@ pub const Query = struct {
     pub const CompilationLookup = struct {
         context: *const anyopaque,
         lookup: *const fn (*const anyopaque, []const u8) ?*driver.Compilation,
+        /// Path of the next source that may declare ambient modules, from the
+        /// cursor on. No import names such a file by its path.
+        nextAmbientSource: ?*const fn (*const anyopaque, *usize) ?[]const u8 = null,
     };
     const ResolveKey = struct {
         path: []const u8,
@@ -191,11 +198,14 @@ pub const Query = struct {
     indexes: std.AutoHashMapUnmanaged(IndexKey, *const SourceIndex) = .empty,
     ambient_indexed: std.AutoHashMapUnmanaged(*const driver.Compilation, void) = .empty,
     ambient_indexed_count: usize = 0,
+    ambient_source_cursor: usize = 0,
     ambient_modules: std.StringHashMapUnmanaged(std.ArrayListUnmanaged(ScopedOwner)) = .empty,
     resolve_cache: std.HashMapUnmanaged(ResolveKey, Origins, ResolveKeyContext, 80) = .empty,
     pending: std.ArrayListUnmanaged(State) = .empty,
     visited: std.HashMapUnmanaged(State, void, StateContext, 80) = .empty,
     result: Origins = .{},
+    /// Import aliases being followed, so `import a = b; import b = a` ends.
+    entities_in_progress: std.AutoHashMapUnmanaged(EntityKey, void) = .empty,
     // Algorithmic regression accounting only; absent from production builds.
     stats: if (builtin.is_test) struct { source_statements: usize = 0 } else struct {} = .{},
 
@@ -211,6 +221,7 @@ pub const Query = struct {
         self.index_arena.deinit();
         self.pending.deinit(self.gpa);
         self.visited.deinit(self.gpa);
+        self.entities_in_progress.deinit(self.gpa);
         var entries = self.files.valueIterator();
         while (entries.next()) |entry| {
             if (!entry.owned) continue;
@@ -282,6 +293,12 @@ pub const Query = struct {
     }
 
     fn indexAmbientModules(self: *Query) !void {
+        if (self.compilation_lookup) |provider| if (provider.nextAmbientSource) |next| {
+            while (next(provider.context, &self.ambient_source_cursor)) |path| {
+                if (self.files.contains(path) or !self.sourceAllowed(path)) continue;
+                if (provider.lookup(provider.context, path)) |source| try self.borrow(path, source);
+            }
+        };
         if (self.ambient_indexed_count == self.ordered_files.items.len) return;
         const arena = self.index_arena.allocator();
         while (self.ambient_indexed_count < self.ordered_files.items.len) {
@@ -425,7 +442,15 @@ pub const Query = struct {
             if (builtin.is_test) self.stats.source_statements += 1;
             if (c.hir.kindOf(node) == .import_decl) {
                 const import = hir.importOf(&c.hir, node);
-                if (c.interner.get(import.module).len == 0) continue;
+                if (import.is_export and import.default_binding != 0 and c.hir.kindOf(import.default_binding) == .identifier) {
+                    // `export import X = ...` exports the alias it declares.
+                    try result.addExport(arena, c, hir.identifierOf(&c.hir, import.default_binding).name, .{ .node = node, .order = order, .kind = .implicit });
+                }
+                if (c.interner.get(import.module).len == 0) {
+                    if (import.import_equals != 0 and import.default_binding != 0 and c.hir.kindOf(import.default_binding) == .identifier)
+                        try result.addImport(arena, hir.identifierOf(&c.hir, import.default_binding).name, .{ .node = node, .kind = .entity });
+                    continue;
+                }
                 if (import.default_binding != 0 and c.hir.kindOf(import.default_binding) == .identifier)
                     try result.addImport(arena, hir.identifierOf(&c.hir, import.default_binding).name, .{ .node = node, .kind = .default });
                 if (import.namespace_binding != 0 and c.hir.kindOf(import.namespace_binding) == .identifier)
@@ -543,6 +568,50 @@ pub const Query = struct {
         self.result = .{};
         try self.enqueue(.{ .path = path, .scope = scope, .name = name });
         return self.finish();
+    }
+
+    /// Resolve a name as the module's own statements see it.
+    pub fn resolveLocal(self: *Query, path: []const u8, name: []const u8) !Origins {
+        self.pending.clearRetainingCapacity();
+        self.visited.clearRetainingCapacity();
+        self.result = .{};
+        try self.enqueue(.{ .path = path, .name = name, .local = true });
+        return self.finish();
+    }
+
+    /// Resolve a name as the statements of one ambient module block see it.
+    pub fn resolveLocalInNamespace(self: *Query, path: []const u8, scope: hir.NodeId, name: []const u8) !Origins {
+        self.pending.clearRetainingCapacity();
+        self.visited.clearRetainingCapacity();
+        self.result = .{};
+        try self.enqueue(.{ .path = path, .scope = scope, .name = name, .local = true });
+        return self.finish();
+    }
+
+    /// Resolve an export of the namespace that `owner` declares, in any of its
+    /// blocks. Null means the namespace does not export the name.
+    pub fn resolveNamespaceMember(self: *Query, owner: Origin, name: []const u8) !?Origins {
+        const unknown: Origins = .{ .complete = false };
+        if (owner.kind == .namespace) {
+            if (owner.position != 0) return unknown;
+            const member = try self.resolve(owner.path, name);
+            const found = member.value != null or member.type_only_value != null or member.type != null or member.namespace != null;
+            return if (found or !member.complete) member else null;
+        }
+        const c = try self.compilation(owner.path) orelse return unknown;
+        for (c.module.scopes.items) |candidate| {
+            const node = candidate.introducing_node;
+            if (node == 0 or c.hir.kindOf(node) != .namespace_decl or c.hir.spanOf(node).start != owner.position) continue;
+            var complete = true;
+            var blocks = NamespaceBlocks.init(c, node);
+            while (blocks.next()) |block| {
+                if (try self.entityMember(owner.path, c, block, &.{name}, false)) |origins| return origins;
+                const bindings = try self.index(c, block);
+                if (bindings.unknown_exports or bindings.stars.items.len != 0) complete = false;
+            }
+            return if (complete) null else unknown;
+        }
+        return unknown;
     }
 
     pub const ExportNames = struct { names: []const []const u8, complete: bool };
@@ -675,10 +744,14 @@ pub const Query = struct {
             const import = hir.importOf(&c.hir, edge.node);
             const specifier = c.interner.get(import.module);
             if (edge.kind == .default and import.is_require_equals) {
-                self.result.complete = false;
+                try self.requireAlias(specifier, state);
                 return;
             }
             switch (edge.kind) {
+                .entity => {
+                    try self.entityAlias(c, edge.node, state);
+                    return;
+                },
                 .default => try self.enqueueModule(specifier, state.path, .{
                     .path = state.path,
                     .name = "default",
@@ -742,6 +815,212 @@ pub const Query = struct {
         // A declared alias can target a global or an invalid/recovered name.
         // Failure to resolve that target is not proof the export is absent.
         if (!found_local) self.result.complete = false;
+    }
+
+    /// `import X = require("m")` names the module itself, unless the module
+    /// assigns `export =`; that target is not an export-table entry.
+    fn requireAlias(self: *Query, specifier: []const u8, state: State) !void {
+        if (try self.hasAmbientModule(specifier)) {
+            self.result.complete = false;
+            return;
+        }
+        const path = try self.target(specifier, state.path) orelse return;
+        const c = try self.compilation(path) orelse {
+            self.result.complete = false;
+            return;
+        };
+        if (c.hir.kindOf(c.root) != .block_stmt) {
+            self.result.complete = false;
+            return;
+        }
+        const bindings = try self.index(c, 0);
+        if (bindings.unknown_exports or
+            (bindings.exports.count() == 0 and bindings.defaults.items.len == 0 and bindings.stars.items.len == 0))
+        {
+            self.result.complete = false;
+            return;
+        }
+        self.namespace(path, 0, state.values, state.restriction);
+    }
+
+    /// Follow `import X = A.B.C` to the declarations the last name has. A path
+    /// that cannot be followed leaves the query incomplete, never empty.
+    fn entityAlias(self: *Query, c: *const driver.Compilation, node: hir.NodeId, state: State) TraverseError!void {
+        const key: EntityKey = .{ .owner = c, .node = node };
+        if (self.entities_in_progress.contains(key)) {
+            self.result.complete = false;
+            return;
+        }
+        const target_ref = hir.importOf(&c.hir, node).import_equals;
+        if (c.hir.kindOf(target_ref) != .type_ref) {
+            self.result.complete = false;
+            return;
+        }
+        var segments: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer segments.deinit(self.gpa);
+        for (hir.typeRefQualifier(&c.hir, target_ref)) |qualifier| {
+            if (c.hir.kindOf(qualifier) != .identifier) {
+                self.result.complete = false;
+                return;
+            }
+            try segments.append(self.gpa, c.interner.get(hir.identifierOf(&c.hir, qualifier).name));
+        }
+        try segments.append(self.gpa, c.interner.get(hir.typeRefOf(&c.hir, target_ref).name));
+
+        try self.entities_in_progress.put(self.gpa, key, {});
+        defer _ = self.entities_in_progress.remove(key);
+        var scope = state.scope;
+        const found: Origins = while (true) {
+            if (try self.entityMember(state.path, c, scope, segments.items, true)) |origins| break origins;
+            if (scope == 0) break .{ .complete = false };
+            // Another block of the same namespace shares its exports.
+            var blocks = NamespaceBlocks.init(c, scope);
+            const sibling = while (blocks.next()) |block| {
+                if (block == scope) continue;
+                if (try self.entityMember(state.path, c, block, segments.items, false)) |origins| break origins;
+            } else null;
+            if (sibling) |origins| break origins;
+            scope = enclosingNamespace(c, scope);
+        };
+        if (!found.complete) self.result.complete = false;
+        if (found.ambiguous) self.result.ambiguous = true;
+        if (found.value) |origin| {
+            if (state.values) self.result.include("value", origin) else self.result.include("type_only_value", origin);
+        }
+        if (found.type_only_value) |origin| self.result.include("type_only_value", origin);
+        if (found.type) |origin| self.result.include("type", origin);
+        if (found.namespace) |origin| self.result.include("namespace", origin);
+        if (self.result.restriction == null) self.result.restriction = state.restriction orelse found.restriction;
+    }
+
+    fn enclosingNamespace(c: *const driver.Compilation, scope: hir.NodeId) hir.NodeId {
+        var current = c.hir.parentOf(scope);
+        while (current != 0 and current != c.root) : (current = c.hir.parentOf(current)) {
+            if (c.hir.kindOf(current) == .namespace_decl) return current;
+        }
+        return 0;
+    }
+
+    /// The blocks that declare the same namespace in the same body.
+    pub const NamespaceBlocks = struct {
+        c: *const driver.Compilation,
+        body: []const hir.NodeId,
+        name: hir.StringId,
+        cursor: usize = 0,
+
+        pub fn init(c: *const driver.Compilation, node: hir.NodeId) NamespaceBlocks {
+            return .{ .c = c, .body = statements(c, enclosingNamespace(c, node)), .name = namespaceName(c, node) orelse 0 };
+        }
+
+        pub fn next(self: *NamespaceBlocks) ?hir.NodeId {
+            while (self.cursor < self.body.len) {
+                const raw = self.body[self.cursor];
+                self.cursor += 1;
+                const node = if (self.c.hir.kindOf(raw) == .export_decl) hir.exportOf(&self.c.hir, raw).decl else raw;
+                if (node == 0 or self.c.hir.kindOf(node) != .namespace_decl) continue;
+                if (self.name != 0 and namespaceName(self.c, node) == self.name) return node;
+            }
+            return null;
+        }
+    };
+
+    /// A dotted header keeps its whole path in one name: `namespace A.B {}`.
+    fn namespaceName(c: *const driver.Compilation, node: hir.NodeId) ?hir.StringId {
+        const name = hir.namespaceOf(&c.hir, node).name;
+        if (name == 0 or c.hir.kindOf(name) != .identifier) return null;
+        return hir.identifierOf(&c.hir, name).name;
+    }
+
+    /// Resolve one state without disturbing the query that asked for it.
+    fn resolveNested(self: *Query, state: State) TraverseError!Origins {
+        const pending = self.pending;
+        const visited = self.visited;
+        const result = self.result;
+        self.pending = .empty;
+        self.visited = .empty;
+        self.result = .{};
+        defer {
+            self.pending.deinit(self.gpa);
+            self.visited.deinit(self.gpa);
+            self.pending = pending;
+            self.visited = visited;
+            self.result = result;
+        }
+        try self.enqueue(state);
+        return self.finish();
+    }
+
+    /// Follow `segments` from one scope. `lexical` also sees names the scope
+    /// does not export. Null means the scope does not declare the first name.
+    fn entityMember(
+        self: *Query,
+        path: []const u8,
+        c: *const driver.Compilation,
+        scope: hir.NodeId,
+        segments: []const []const u8,
+        lexical: bool,
+    ) TraverseError!?Origins {
+        const bindings = try self.index(c, scope);
+        const first = c.interner.lookup(segments[0]);
+        var declared = false;
+        if (first) |name| {
+            declared = bindings.exports.contains(name);
+            if (lexical and !declared) {
+                const bound = boundScope(c, scope).?;
+                declared = bindings.imports.contains(name) or bound.namespaces.contains(name) or
+                    (segments.len == 1 and (bound.values.contains(name) or bound.types.contains(name)));
+            }
+        }
+        if (segments.len == 1) {
+            if (!declared) return null;
+            return try self.resolveNested(.{ .path = path, .scope = scope, .name = segments[0], .local = lexical });
+        }
+        const ambient = scope != 0 and hir.namespaceOf(&c.hir, scope).is_ambient;
+        for (statements(c, scope)) |raw| {
+            const wrapped = c.hir.kindOf(raw) == .export_decl;
+            if (!wrapped and !lexical and !ambient and !c.is_declaration_file) continue;
+            const node = if (wrapped) hir.exportOf(&c.hir, raw).decl else raw;
+            if (node == 0 or c.hir.kindOf(node) != .namespace_decl) continue;
+            const text = c.interner.get(namespaceName(c, node) orelse continue);
+            var used: usize = 0;
+            var parts = std.mem.splitScalar(u8, text, '.');
+            const prefix = while (parts.next()) |part| : (used += 1) {
+                if (used == segments.len or !std.mem.eql(u8, part, segments[used])) break false;
+            } else true;
+            if (!prefix) continue;
+            declared = true;
+            if (used == segments.len) {
+                const origin: Origin = .{ .path = path, .position = c.hir.spanOf(node).start, .kind = .declaration };
+                return .{ .namespace = origin, .value = if (program.namespaceBodyHasRuntimeValue(&c.hir, node)) origin else null };
+            }
+            if (try self.entityMember(path, c, node, segments[used..], false)) |origins| return origins;
+        }
+        if (!declared) return null;
+        // The first name can itself be an import, an alias or a re-export.
+        const owner = try self.resolveNested(.{ .path = path, .scope = scope, .name = segments[0], .local = lexical });
+        const unknown: Origins = .{ .complete = false };
+        if (!owner.complete or owner.ambiguous) return unknown;
+        const namespace_origin = owner.namespace orelse return unknown;
+        const target_c = try self.compilation(namespace_origin.path) orelse return unknown;
+        if (target_c.hir.kindOf(target_c.root) != .block_stmt) return unknown;
+        if (namespace_origin.kind == .namespace) {
+            // Re-exports through `export *` have no entry of their own here.
+            if (segments.len == 2) {
+                const member = try self.resolveNested(.{ .path = namespace_origin.path, .name = segments[1] });
+                return if (member.value == null and member.type_only_value == null and member.type == null and member.namespace == null) unknown else member;
+            }
+            return try self.entityMember(namespace_origin.path, target_c, 0, segments[1..], false) orelse unknown;
+        }
+        for (target_c.module.scopes.items) |candidate| {
+            const node = candidate.introducing_node;
+            if (node == 0 or target_c.hir.kindOf(node) != .namespace_decl or
+                target_c.hir.spanOf(node).start != namespace_origin.position) continue;
+            var blocks = NamespaceBlocks.init(target_c, node);
+            while (blocks.next()) |block| {
+                if (try self.entityMember(namespace_origin.path, target_c, block, segments[1..], false)) |origins| return origins;
+            }
+        }
+        return unknown;
     }
 
     const FirstAmbientOwner = struct {
@@ -1088,6 +1367,56 @@ test "export origins: default namespace and type-only aliases preserve owner and
     try T.expect(exported_type.value == null and exported_type.type_only_value != null);
     try T.expectEqual(.export_type, exported_type.restriction.?.kind);
     try T.expectEqualStrings("/function-export-type.ts", exported_type.restriction.?.path);
+}
+
+test "export origins: import aliases follow namespace paths" {
+    var vfs = resolver_mod.VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    try vfs.addFile("/lib.ts",
+        \\export namespace A { export namespace B { export interface I { x: number } export const v = 1; } export type T = string; }
+        \\export namespace A { export interface Late { y: number } }
+        \\export namespace P.Q { export interface Deep { z: number } }
+    );
+    try vfs.addFile("/user.ts",
+        \\import { A } from "./lib";
+        \\import * as L from "./lib";
+        \\export import Y = A.B;
+        \\export import I = L.A.B.I;
+        \\export import Late = A.Late;
+        \\export import M = require("./lib");
+        \\export import Gone = A.Nope;
+        \\export import Loop = Other; import Other = Loop;
+        \\import Hidden = A.T;
+        \\import Named = A.T; export { Named };
+        \\namespace N { namespace In { export interface R { r: number } } export import S = In.R; }
+        \\export import S = N.S;
+    );
+    try vfs.addFile("/dotted.ts", "import { P } from './lib'; export { P }; namespace D.E { export interface F { f: number } } export import F = D.E.F; export import E = D.E;");
+    try vfs.addFile("/barrel.ts", "export * from './user';");
+    var resolver = resolver_mod.Resolver.init(T.allocator, vfs.fs(), .{});
+    defer resolver.deinit();
+    var query = Query.init(T.allocator, &resolver);
+    defer query.deinit();
+    const y = try query.resolve("/user.ts", "Y");
+    try T.expect(y.complete and y.namespace != null and y.value != null and y.type == null);
+    try T.expectEqualStrings("/lib.ts", y.namespace.?.path);
+    try T.expect(y.sameDeclaration(try query.resolve("/barrel.ts", "Y")));
+    for ([_][]const u8{ "I", "Late", "Named", "S" }) |name| {
+        const alias = try query.resolve("/user.ts", name);
+        try T.expect(alias.complete and !alias.ambiguous and alias.type != null and alias.value == null);
+    }
+    const module = try query.resolve("/user.ts", "M");
+    try T.expectEqual(.namespace, module.namespace.?.kind);
+    // An alias that cannot be followed is declared but unknown.
+    for ([_][]const u8{ "Gone", "Loop" }) |name| {
+        try T.expect(!(try query.resolve("/user.ts", name)).complete);
+        try T.expect(try query.hasExplicitExport("/user.ts", name));
+    }
+    try T.expect(!try query.hasExplicitExport("/user.ts", "Hidden"));
+    const f = try query.resolve("/dotted.ts", "F");
+    try T.expect(f.complete and f.type != null);
+    const e = try query.resolve("/dotted.ts", "E");
+    try T.expect(e.complete and e.namespace != null and e.value == null);
 }
 
 test "export origins: deep re-export chains do not impose an arbitrary depth cutoff" {

@@ -6559,21 +6559,13 @@ const CheckerResolverAdapter = struct {
             .{ .context = program, .allows = programSourceAllowed }
         else
             null;
-        self.export_origin_query.compilation_lookup = .{ .context = program, .lookup = programCompilationLookup };
+        self.export_origin_query.compilation_lookup = program.exportSourceLookup();
         self.js_sources_enabled = options.allow_js or options.check_js;
     }
 
     fn programSourceAllowed(context: *const anyopaque, path: []const u8) bool {
         const program: *const ts_program.Program = @ptrCast(@alignCast(context));
         return !program.no_resolve or program.lookupPath(path) != null;
-    }
-
-    fn programCompilationLookup(context: *const anyopaque, path: []const u8) ?*ts_driver.Compilation {
-        const program: *const ts_program.Program = @ptrCast(@alignCast(context));
-        const id = program.lookupPath(path) orelse return null;
-        const file = program.fileById(id);
-        if (!file.present or file.redirect_target != null) return null;
-        return file.compilation;
     }
 
     fn sourceAllowed(self: *const CheckerResolverAdapter, path: []const u8) bool {
@@ -6933,7 +6925,7 @@ const CheckerResolverAdapter = struct {
                 else
                     "",
                 .namespace_module_path = namespaceExportOwner(origins) orelse "",
-                .runtime_value = runtimeValueFromExportFacts(origins, facts.exported_value),
+                .runtime_value = if (facts.export_assignment_member) facts.exported_value else runtimeValueFromExportFacts(origins, facts.exported_value),
                 .exported_value_readonly = facts.exported_value_readonly,
                 .ambient_const_enum = facts.ambient_const_enum,
                 .cannot_be_named = cannot_be_named,
@@ -7021,7 +7013,7 @@ const CheckerResolverAdapter = struct {
                 else
                     "",
                 .namespace_module_path = namespaceExportOwner(origins) orelse "",
-                .runtime_value = runtimeValueFromExportFacts(origins, facts.exported_value),
+                .runtime_value = if (facts.export_assignment_member) facts.exported_value else runtimeValueFromExportFacts(origins, facts.exported_value),
                 .ambient_const_enum = facts.ambient_const_enum,
                 .type_only_export = type_only_pos != null,
                 .type_only_import = facts.type_only_import,
