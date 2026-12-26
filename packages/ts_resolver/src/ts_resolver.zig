@@ -1849,6 +1849,7 @@ pub const Resolver = struct {
         // Try package.json first.
         const pkg_path = try self.joinPath(trimmed, "package.json");
         if (self.fs.fileExists(pkg_path)) {
+            if (try self.resolveDirectoryTypesVersions(trimmed, pkg_path)) |r| return r;
             if (try self.resolvePackageMain(trimmed, pkg_path)) |r| return r;
         }
         // Fall back to index.X.
@@ -1868,6 +1869,41 @@ pub const Resolver = struct {
             if (try self.tryModuleSuffixedFile(stem, ext, .index_file)) |resolution| return resolution;
         }
         return null;
+    }
+
+    /// A path that names a package's directory (`export * from "../"`) follows
+    /// the package's `typesVersions` mapping, exactly as its bare name does.
+    fn resolveDirectoryTypesVersions(self: *Resolver, dir: []const u8, pkg_path: []const u8) ResolveError!?Resolution {
+        const bytes = self.fs.readFile(self.gpa, pkg_path) catch return null;
+        defer self.gpa.free(bytes);
+        var parsed = std.json.parseFromSlice(std.json.Value, self.gpa, bytes, .{}) catch return null;
+        defer parsed.deinit();
+        if (parsed.value != .object) return null;
+        const obj = parsed.value.object;
+        if (obj.get("typesVersions") == null) return null;
+        const entry_name = try self.packageEntryName(dir, obj) orelse return null;
+        const entry = try self.selectTypesVersionsEntry(obj, entry_name) orelse return null;
+        const resolution = try self.matchTypesVersions(dir, entry.map, entry_name) orelse return null;
+        if (self.alternate_mode and !resolution.is_declaration) return null;
+        var out = resolution;
+        out.source = .package_main;
+        return out;
+    }
+
+    /// The module name `typesVersions` maps for a package's root: its entry
+    /// file relative to the package, or `index` when it names none. An entry
+    /// outside the package is never mapped.
+    fn packageEntryName(self: *Resolver, dir: []const u8, obj: std.json.ObjectMap) ResolveError!?[]const u8 {
+        for ([_][]const u8{ "types", "typings", "main" }) |field| {
+            const value = obj.get(field) orelse continue;
+            if (value != .string or value.string.len == 0) continue;
+            const joined = try self.joinPath(dir, value.string);
+            const entry = std.mem.trimEnd(u8, joined, "/");
+            if (std.mem.eql(u8, entry, dir)) return "index";
+            if (entry.len <= dir.len + 1 or !std.mem.startsWith(u8, entry, dir) or entry[dir.len] != '/') return null;
+            return entry[dir.len + 1 ..];
+        }
+        return "index";
     }
 
     fn resolvePackageMain(self: *Resolver, dir: []const u8, pkg_path: []const u8) ResolveError!?Resolution {
@@ -2766,10 +2802,14 @@ pub const Resolver = struct {
         //    semver range). Mirror tsc's trace sequence from
         //    packagejson.GetVersionPaths, then resolve through the first
         //    entry that matches the compiler version.
-        if (try self.selectTypesVersionsEntry(obj, subpath)) |entry| {
-            if (try self.matchTypesVersions(pkg_dir, entry.map, subpath)) |r| {
-                try self.tracePackagePeerDependencies(pkg_dir, obj);
-                return .{ .resolved = r };
+        const is_root = std.mem.eql(u8, subpath, ".") or subpath.len == 0;
+        const mapped_name: ?[]const u8 = if (is_root) try self.packageEntryName(pkg_dir, obj) else subpath;
+        if (mapped_name) |name| {
+            if (try self.selectTypesVersionsEntry(obj, name)) |entry| {
+                if (try self.matchTypesVersions(pkg_dir, entry.map, name)) |r| {
+                    try self.tracePackagePeerDependencies(pkg_dir, obj);
+                    return .{ .resolved = r };
+                }
             }
         }
 
@@ -3118,7 +3158,8 @@ pub const Resolver = struct {
                 if (t != .string) continue;
                 const joined = try self.joinPath(pkg_dir, t.string);
                 if (try self.tryFileWithExtensions(joined)) |r| return r;
-                if (try self.tryDirectoryIndex(joined)) |r| return r;
+                // A mapped directory never consults a nested package.json.
+                if (try self.tryDirectoryIndexNoPkg(std.mem.trimEnd(u8, joined, "/"))) |r| return r;
             }
             return null;
         }
@@ -3153,7 +3194,8 @@ pub const Resolver = struct {
                 const expanded = try substituteFirstStar(self.ar(), t.string, best_captured);
                 const joined = try self.joinPath(pkg_dir, expanded);
                 if (try self.tryFileWithExtensions(joined)) |r| return r;
-                if (try self.tryDirectoryIndex(joined)) |r| return r;
+                // A mapped directory never consults a nested package.json.
+                if (try self.tryDirectoryIndexNoPkg(std.mem.trimEnd(u8, joined, "/"))) |r| return r;
             }
         }
         return null;
@@ -6081,6 +6123,33 @@ test "Resolver: typesVersions — multi-file, root + subpath both go through ts3
     try T.expectEqualStrings("/node_modules/ext/ts3.1/index.d.ts", root.path);
     const sub = try r.resolve("ext/other", "/main.ts");
     try T.expectEqualStrings("/node_modules/ext/ts3.1/other.d.ts", sub.path);
+}
+
+test "Resolver: typesVersions maps a relative package directory and its entry name" {
+    var vfs = VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    try vfs.addFile("/node_modules/ext/package.json",
+        \\{ "name": "ext", "typesVersions": { ">=3.1.0-0": { "*": ["ts3.1/*"] } } }
+    );
+    try vfs.addFile("/node_modules/ext/index.d.ts", "");
+    try vfs.addFile("/node_modules/ext/ts3.1/index.d.ts", "");
+    try vfs.addFile("/node_modules/built/package.json",
+        \\{ "name": "built", "main": "./dist/main.js", "typesVersions": { "*": { "dist/*": ["types/*"] } } }
+    );
+    try vfs.addFile("/node_modules/built/dist/main.d.ts", "");
+    try vfs.addFile("/node_modules/built/types/main.d.ts", "");
+    try vfs.addFile("/plain/index.d.ts", "");
+    try vfs.addFile("/plain/sub/a.ts", "");
+    try vfs.addFile("/main.ts", "");
+
+    var r = Resolver.init(T.allocator, vfs.fs(), .{});
+    defer r.deinit();
+    const back = try r.resolve("../", "/node_modules/ext/ts3.1/index.d.ts");
+    try T.expectEqualStrings("/node_modules/ext/ts3.1/index.d.ts", back.path);
+    const built = try r.resolve("built", "/main.ts");
+    try T.expectEqualStrings("/node_modules/built/types/main.d.ts", built.path);
+    const plain = try r.resolve("../", "/plain/sub/a.ts");
+    try T.expectEqualStrings("/plain/index.d.ts", plain.path);
 }
 
 test "Resolver: typesVersions — exact key beats wildcard pattern" {
