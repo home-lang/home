@@ -8420,6 +8420,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         readable.removeListener('end', onEnd);
         readable.removeListener('error', onError);
         readable.removeListener('close', onClose);
+        if (readable.destroyed && !readable.closed && readable.errored) {
+          readable.once('error', () => {});
+        }
       };
       if (!ended && !closed) {
         readable.on('data', onData);
@@ -8519,6 +8522,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.signal" property must be an instance of AbortSignal.', TypeError);
         }
       }
+      if (options.highWaterMark !== undefined) {
+        const h = Number(options.highWaterMark);
+        if (typeof options.highWaterMark !== 'number' || Number.isNaN(h) || h < 0 || !Number.isInteger(h)) {
+          if (typeof options.highWaterMark !== 'number') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.highWaterMark" property must be of type number.', TypeError);
+          }
+          throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.highWaterMark" is out of range. Received ${options.highWaterMark}`, RangeError);
+        }
+      }
       return options;
     }
     function validateHelperFn(fn) {
@@ -8551,6 +8563,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     Readable.prototype.map = function map(fn, options) {
       validateHelperFn(fn);
       const opts = validateHelperOpts(options);
+      const concurrency = opts.concurrency !== undefined ? Math.floor(Number(opts.concurrency)) : 1;
+      const hwm = opts.highWaterMark !== undefined ? Math.floor(Number(opts.highWaterMark)) : Math.max(1, concurrency - 1);
       const src = this;
       const ac = new AbortController();
       if (opts.signal) {
@@ -8559,11 +8573,78 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       async function* gen() {
         checkHelperSignal(ac.signal);
-        for await (const chunk of src) {
+        if (concurrency <= 1) {
+          for await (const chunk of src) {
+            checkHelperSignal(ac.signal);
+            const mapped = await fn(chunk, { signal: ac.signal });
+            if (mapped === null) throw nodeErr('ERR_STREAM_NULL_VALUES', 'May not yield null values');
+            yield mapped;
+          }
+          return;
+        }
+        const iter = src[Symbol.asyncIterator]();
+        const queue = [];
+        let inFlight = 0;
+        let done = false;
+        let filling = false;
+        let iterErr = null;
+        let wake = null;
+        const notify = () => { if (wake) { const w = wake; wake = null; w(); } };
+        const maxBuffered = concurrency + hwm;
+        const fill = () => {
+          if (filling || done || iterErr) return;
+          filling = true;
+          (async () => {
+            try {
+              while (!done && !iterErr && !ac.signal.aborted && inFlight < concurrency && queue.length < maxBuffered) {
+                const next = await iter.next();
+                if (next.done) { done = true; break; }
+                const val = next.value;
+                inFlight++;
+                const slot = { settled: false, value: undefined, rejected: false, error: null };
+                queue.push(slot);
+                Promise.resolve().then(() => fn(val, { signal: ac.signal })).then(
+                  (res) => {
+                    inFlight--;
+                    slot.settled = true;
+                    slot.value = res;
+                    notify();
+                    fill();
+                  },
+                  (err) => {
+                    inFlight--;
+                    slot.settled = true;
+                    slot.rejected = true;
+                    slot.error = err;
+                    notify();
+                  },
+                );
+              }
+            } catch (e) {
+              iterErr = e;
+            } finally {
+              filling = false;
+              notify();
+            }
+          })();
+        };
+        if (ac.signal && typeof ac.signal.addEventListener === 'function') {
+          ac.signal.addEventListener('abort', notify, { once: true });
+        }
+        fill();
+        while (true) {
           checkHelperSignal(ac.signal);
-          const mapped = await fn(chunk, { signal: ac.signal });
-          if (mapped === null) throw nodeErr('ERR_STREAM_NULL_VALUES', 'May not yield null values');
-          yield mapped;
+          if (queue.length > 0 && queue[0].settled) {
+            const slot = queue.shift();
+            fill();
+            if (slot.rejected) throw slot.error;
+            if (slot.value === null) throw nodeErr('ERR_STREAM_NULL_VALUES', 'May not yield null values');
+            yield slot.value;
+            continue;
+          }
+          if (iterErr) throw iterErr;
+          if (done && queue.length === 0) break;
+          await new Promise((r) => { wake = r; });
         }
       }
       return Readable.from(gen(), { objectMode: true, signal: opts.signal });
@@ -8789,24 +8870,45 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const hasInitial = arguments.length >= 2;
       const opts = validateHelperOpts(options);
       const ac = new AbortController();
+      let onAbortReject = null;
+      const abortPromise = new Promise((_, reject) => { onAbortReject = reject; });
+      abortPromise.catch(() => {});
+      const triggerAbort = () => {
+        const err = makeHelperAbortErr(opts.signal);
+        ac.abort(opts.signal ? opts.signal.reason : undefined);
+        if (typeof this.destroy === 'function') this.destroy();
+        if (onAbortReject) onAbortReject(err);
+      };
       if (opts.signal) {
-        if (opts.signal.aborted) ac.abort(opts.signal.reason);
-        else opts.signal.addEventListener('abort', () => ac.abort(opts.signal.reason), { once: true });
+        if (opts.signal.aborted) {
+          triggerAbort();
+          throw makeHelperAbortErr(opts.signal);
+        }
+        opts.signal.addEventListener('abort', triggerAbort, { once: true });
       }
-      checkHelperSignal(ac.signal);
       let acc = initial;
       let initialized = hasInitial;
-      for await (const chunk of this) {
+      try {
+        for await (const chunk of this) {
+          checkHelperSignal(ac.signal);
+          if (!initialized) {
+            acc = chunk;
+            initialized = true;
+          } else {
+            acc = await Promise.race([Promise.resolve().then(() => fn(acc, chunk, { signal: ac.signal })), abortPromise]);
+          }
+        }
         checkHelperSignal(ac.signal);
-        if (!initialized) {
-          acc = chunk;
-          initialized = true;
-        } else {
-          acc = await fn(acc, chunk, { signal: ac.signal });
+      } catch (err) {
+        if (typeof this.destroy === 'function' && !this.destroyed) this.destroy();
+        throw err;
+      } finally {
+        if (opts.signal && typeof opts.signal.removeEventListener === 'function') {
+          opts.signal.removeEventListener('abort', triggerAbort);
         }
       }
       if (!initialized) {
-        throw new TypeError('Reduce of empty stream with no initial value');
+        throw nodeErr('ERR_INVALID_ARG_VALUE', 'Reduce of empty stream with no initial value', TypeError);
       }
       return acc;
     };
@@ -9212,8 +9314,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     stream.compose = function compose(...streams) {
       if (streams.length === 0) throw nodeErr('ERR_MISSING_ARGS', 'The "streams" argument must be specified', TypeError);
       if (streams.length === 1 && Array.isArray(streams[0])) streams = streams[0];
+      if (streams.length === 0) throw nodeErr('ERR_MISSING_ARGS', 'The "streams" argument must be specified', TypeError);
       if (streams.length === 1) return Duplex.from(streams[0]);
       const stages = streams.map(s => Duplex.from(s));
+      for (let i = 0; i < stages.length; i++) {
+        if (i < stages.length - 1 && stages[i].readable === false) {
+          throw nodeErr('ERR_INVALID_ARG_VALUE', 'The argument \'streams\' is not readable', TypeError);
+        }
+        if (i > 0 && stages[i].writable === false) {
+          throw nodeErr('ERR_INVALID_ARG_VALUE', 'The argument \'streams\' is not writable', TypeError);
+        }
+      }
       for (let i = 0; i < stages.length - 1; i++) {
         stages[i].pipe(stages[i + 1]);
         stages[i].on('error', (e) => stages[stages.length - 1].destroy(e));

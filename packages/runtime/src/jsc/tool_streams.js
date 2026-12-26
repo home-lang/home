@@ -222,8 +222,27 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         state.error = cleanupError;
       }
       tick(function() {
+        if (isTestMode) {
+          const emitErr = cleanupError;
+          state.closed = true;
+          for (const cb of state.destroyCallbacks.splice(0))
+            cb(emitErr || null);
+          try {
+            if (emitErr !== null && emitErr !== undefined) {
+              state.errorEmitted = true;
+              stream.emit('error', emitErr);
+            }
+          }
+          finally {
+            if (state.emitClose !== false)
+              stream.emit('close');
+            for (const notify of state.closeWaiters.splice(0))
+              notify();
+          }
+          return;
+        }
         try {
-          const emitErr = isTestMode ? cleanupError : state.error;
+          const emitErr = state.error;
           if (emitErr !== null && emitErr !== undefined && state.destroyCallbacks.length === 0) {
             state.errorEmitted = true;
             stream.emit('error', emitErr);
@@ -232,7 +251,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         finally {
           state.closed = true;
           for (const cb of state.destroyCallbacks.splice(0))
-            cb((isTestMode ? cleanupError : state.error) || null);
+            cb(state.error || null);
           if (state.emitClose !== false)
             stream.emit('close');
           for (const notify of state.closeWaiters.splice(0))
