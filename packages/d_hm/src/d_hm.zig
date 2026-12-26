@@ -640,12 +640,40 @@ pub const HirEmitter = struct {
             try self.indent();
             try self.write("fn ");
             try self.write(self.interner.get(im.name));
-            try self.write("()");
-            try self.write(" -> ");
-            if (im.type_node != hir_mod.none_node_id) {
-                try self.emitTypeNode(im.type_node);
+            if (im.type_node != hir_mod.none_node_id and
+                (self.hir.kindOf(im.type_node) == .fn_type or self.hir.kindOf(im.type_node) == .constructor_type))
+            {
+                const ft = hir_mod.fnTypeOf(self.hir, im.type_node);
+                try self.write("(");
+                var pi: u32 = 0;
+                while (pi < ft.params_len) : (pi += 1) {
+                    if (pi > 0) try self.write(", ");
+                    const p = self.hir.child_pool.items[ft.params_start + pi];
+                    if (self.hir.kindOf(p) != .parameter) continue;
+                    const pp = hir_mod.parameterOf(self.hir, p);
+                    if (pp.name != hir_mod.none_node_id) {
+                        try self.emitIdentifier(pp.name);
+                        try self.write(": ");
+                    }
+                    if (pp.type_annotation != hir_mod.none_node_id) {
+                        try self.emitTypeNode(pp.type_annotation);
+                    } else {
+                        try self.write("unknown");
+                    }
+                }
+                try self.write(") -> ");
+                if (ft.return_type != hir_mod.none_node_id) {
+                    try self.emitTypeNode(ft.return_type);
+                } else {
+                    try self.write("void");
+                }
             } else {
-                try self.write("void");
+                try self.write("() -> ");
+                if (im.type_node != hir_mod.none_node_id) {
+                    try self.emitTypeNode(im.type_node);
+                } else {
+                    try self.write("void");
+                }
             }
             try self.write(";");
             try self.write(self.options.newline);
@@ -706,11 +734,32 @@ pub const HirEmitter = struct {
         try self.write(self.options.newline);
     }
 
+    fn writeEscapedQuotedString(self: *HirEmitter, text: []const u8) !void {
+        try self.write("\"");
+        for (text) |ch| {
+            switch (ch) {
+                '"' => try self.write("\\\""),
+                '\\' => try self.write("\\\\"),
+                '\n' => try self.write("\\n"),
+                '\r' => try self.write("\\r"),
+                '\t' => try self.write("\\t"),
+                else => try self.write(&[_]u8{ch}),
+            }
+        }
+        try self.write("\"");
+    }
+
     fn emitNamespaceAsModule(self: *HirEmitter, node: NodeId) !void {
         const n = hir_mod.namespaceOf(self.hir, node);
-        try self.write("declare module \"");
-        try self.write(self.interner.get(hir_mod.identifierOf(self.hir, n.name).name));
-        try self.write("\" {");
+        if (n.name == hir_mod.none_node_id) return;
+        const mod_name: []const u8 = switch (self.hir.kindOf(n.name)) {
+            .identifier => self.interner.get(hir_mod.identifierOf(self.hir, n.name).name),
+            .literal_string => self.interner.get(hir_mod.literalStringOf(self.hir, n.name).value),
+            else => return,
+        };
+        try self.write("declare module ");
+        try self.writeEscapedQuotedString(mod_name);
+        try self.write(" {");
         const body = hir_mod.namespaceBody(self.hir, node);
         if (body.len == 0) {
             try self.write("}");
@@ -724,6 +773,7 @@ pub const HirEmitter = struct {
             try self.emitDeclaration(s);
         }
         self.depth -= 1;
+        try self.indent();
         try self.write("}");
         try self.write(self.options.newline);
     }
@@ -860,9 +910,7 @@ pub const HirEmitter = struct {
                 switch (self.hir.kindOf(lt.literal)) {
                     .literal_string => {
                         const s = hir_mod.literalStringOf(self.hir, lt.literal);
-                        try self.write("\"");
-                        try self.write(self.interner.get(s.value));
-                        try self.write("\"");
+                        try self.writeEscapedQuotedString(self.interner.get(s.value));
                     },
                     .literal_number => {
                         var nbuf: [32]u8 = undefined;
@@ -1256,6 +1304,9 @@ pub fn mapHomeTypeToTs(gpa: std.mem.Allocator, raw: []const u8) anyerror![]u8 {
     if (t[0] == '?') {
         const inner = try mapHomeTypeToTs(gpa, t[1..]);
         defer gpa.free(inner);
+        if (std.mem.indexOf(u8, inner, "=>") != null) {
+            return std.fmt.allocPrint(gpa, "({s}) | undefined", .{inner});
+        }
         return std.fmt.allocPrint(gpa, "{s} | undefined", .{inner});
     }
 
@@ -1274,7 +1325,7 @@ pub fn mapHomeTypeToTs(gpa: std.mem.Allocator, raw: []const u8) anyerror![]u8 {
     }
     if (t[0] == '[' and t[t.len - 1] == ']') {
         const inner_raw = std.mem.trim(u8, t[1 .. t.len - 1], " \t\r\n");
-        const elem_raw = if (std.mem.indexOfScalar(u8, inner_raw, ';')) |semi|
+        const elem_raw = if (findTopLevelArrow(inner_raw, ";")) |semi|
             inner_raw[0..semi]
         else
             inner_raw;
@@ -1350,6 +1401,9 @@ pub fn mapHomeTypeToTs(gpa: std.mem.Allocator, raw: []const u8) anyerror![]u8 {
             if (std.mem.eql(u8, base, "Option") and args.items.len == 1) {
                 const inner = try mapHomeTypeToTs(gpa, args.items[0]);
                 defer gpa.free(inner);
+                if (std.mem.indexOf(u8, inner, "=>") != null) {
+                    return std.fmt.allocPrint(gpa, "({s}) | undefined", .{inner});
+                }
                 return std.fmt.allocPrint(gpa, "{s} | undefined", .{inner});
             }
             if (std.mem.eql(u8, base, "Result")) {
@@ -1578,36 +1632,40 @@ pub fn mapTsTypeToHome(gpa: std.mem.Allocator, raw: []const u8) anyerror![]u8 {
         return out.toOwnedSlice(gpa);
     }
 
-    // Object literal `{ x: number; y: string }`
+    // Object literal `{ x: number; y: string }` or `{ x: number, y: string }`
     if (t[0] == '{' and t[t.len - 1] == '}') {
         const inner = std.mem.trim(u8, t[1 .. t.len - 1], " \t\r\n");
         if (inner.len == 0) return gpa.dupe(u8, "{}");
         var out: std.ArrayListUnmanaged(u8) = .empty;
         errdefer out.deinit(gpa);
         try out.appendSlice(gpa, "{ ");
-        var fields = try splitTopLevel(gpa, inner, ';');
-        defer fields.deinit(gpa);
+        var semi_fields = try splitTopLevel(gpa, inner, ';');
+        defer semi_fields.deinit(gpa);
         var emitted: usize = 0;
-        for (fields.items) |f| {
-            const trimmed = std.mem.trim(u8, f, " \t\r\n,");
-            if (trimmed.len == 0) continue;
-            if (emitted > 0) try out.appendSlice(gpa, ", ");
-            if (findTopLevelArrow(trimmed, ":")) |colon| {
-                const raw_name = std.mem.trim(u8, trimmed[0..colon], " \t\r\n");
-                const is_opt = raw_name.len > 0 and raw_name[raw_name.len - 1] == '?';
-                const fname = if (is_opt) raw_name[0 .. raw_name.len - 1] else raw_name;
-                const fty = try mapTsTypeToHome(gpa, trimmed[colon + 1 ..]);
-                defer gpa.free(fty);
-                try out.appendSlice(gpa, fname);
-                try out.appendSlice(gpa, ": ");
-                if (is_opt) {
-                    try out.appendSlice(gpa, "Option<");
-                    try out.appendSlice(gpa, fty);
-                    try out.append(gpa, '>');
-                } else {
-                    try out.appendSlice(gpa, fty);
+        for (semi_fields.items) |sf| {
+            var comma_fields = try splitTopLevel(gpa, sf, ',');
+            defer comma_fields.deinit(gpa);
+            for (comma_fields.items) |f| {
+                const trimmed = std.mem.trim(u8, f, " \t\r\n,;");
+                if (trimmed.len == 0) continue;
+                if (emitted > 0) try out.appendSlice(gpa, ", ");
+                if (findTopLevelArrow(trimmed, ":")) |colon| {
+                    const raw_name = std.mem.trim(u8, trimmed[0..colon], " \t\r\n");
+                    const is_opt = raw_name.len > 0 and raw_name[raw_name.len - 1] == '?';
+                    const fname = if (is_opt) raw_name[0 .. raw_name.len - 1] else raw_name;
+                    const fty = try mapTsTypeToHome(gpa, trimmed[colon + 1 ..]);
+                    defer gpa.free(fty);
+                    try out.appendSlice(gpa, fname);
+                    try out.appendSlice(gpa, ": ");
+                    if (is_opt) {
+                        try out.appendSlice(gpa, "Option<");
+                        try out.appendSlice(gpa, fty);
+                        try out.append(gpa, '>');
+                    } else {
+                        try out.appendSlice(gpa, fty);
+                    }
+                    emitted += 1;
                 }
-                emitted += 1;
             }
         }
         try out.appendSlice(gpa, " }");

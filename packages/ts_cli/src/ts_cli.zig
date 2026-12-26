@@ -696,12 +696,12 @@ pub fn parseArgsCtx(gpa: std.mem.Allocator, args: []const []const u8, ctx: *Pars
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
-        if (optionIs(a, "--noEmit")) {
-            opts.no_emit = parseOptionalBooleanArg(args, &i);
-        } else if (optionIs(a, "--noCheck")) {
-            opts.no_check = parseOptionalBooleanArg(args, &i);
-        } else if (optionIs(a, "--incremental") or std.mem.eql(u8, a, "-i")) {
-            opts.incremental = parseOptionalBooleanArg(args, &i);
+        if (parseBooleanFlag(args, &i, "--noEmit")) |v| {
+            opts.no_emit = v;
+        } else if (parseBooleanFlag(args, &i, "--noCheck")) |v| {
+            opts.no_check = v;
+        } else if (parseBooleanFlag(args, &i, "--incremental") orelse if (std.mem.eql(u8, a, "-i")) parseOptionalBooleanArg(args, &i) else null) |v| {
+            opts.incremental = v;
         } else if (optionIs(a, "--tsBuildInfoFile")) {
             i += 1;
             if (i >= args.len) {
@@ -709,10 +709,10 @@ pub fn parseArgsCtx(gpa: std.mem.Allocator, args: []const []const u8, ctx: *Pars
                 return error.MissingValue;
             }
             opts.ts_buildinfo_file = args[i];
-        } else if (optionIs(a, "--noEmitOnError")) {
-            opts.no_emit_on_error = parseOptionalBooleanArg(args, &i);
-        } else if (optionIs(a, "--noLib")) {
-            opts.no_lib = parseOptionalBooleanArg(args, &i);
+        } else if (parseBooleanFlag(args, &i, "--noEmitOnError")) |v| {
+            opts.no_emit_on_error = v;
+        } else if (parseBooleanFlag(args, &i, "--noLib")) |v| {
+            opts.no_lib = v;
         } else if (optionIs(a, "--lib")) {
             i += 1;
             if (i >= args.len or (args[i].len > 0 and args[i][0] == '-')) {
@@ -729,68 +729,68 @@ pub fn parseArgsCtx(gpa: std.mem.Allocator, args: []const []const u8, ctx: *Pars
                 }
             }
             opts.lib = args[i];
-        } else if (optionIs(a, "--noResolve")) {
-            opts.no_resolve = parseOptionalBooleanArg(args, &i);
-        } else if (optionIs(a, "--resolveJsonModule")) {
-            opts.resolve_json_module = parseOptionalBooleanArg(args, &i);
-        } else if (optionIs(a, "--skipLibCheck")) {
-            opts.skip_lib_check = parseOptionalBooleanArg(args, &i);
-        } else if (optionIs(a, "--ignoreConfig")) {
-            opts.ignore_config = parseOptionalBooleanArg(args, &i);
-        } else if (optionIs(a, "--watch")) {
-            opts.watch = parseOptionalBooleanArg(args, &i);
-        } else if (optionIs(a, "--pretty")) {
-            opts.pretty = parseOptionalBooleanArg(args, &i);
+        } else if (parseBooleanFlag(args, &i, "--noResolve")) |v| {
+            opts.no_resolve = v;
+        } else if (parseBooleanFlag(args, &i, "--resolveJsonModule")) |v| {
+            opts.resolve_json_module = v;
+        } else if (parseBooleanFlag(args, &i, "--skipLibCheck")) |v| {
+            opts.skip_lib_check = v;
+        } else if (parseBooleanFlag(args, &i, "--ignoreConfig")) |v| {
+            opts.ignore_config = v;
+        } else if (parseBooleanFlag(args, &i, "--watch")) |v| {
+            opts.watch = v;
+        } else if (parseBooleanFlag(args, &i, "--pretty")) |v| {
+            opts.pretty = v;
         } else if (optionIs(a, "--no-pretty")) {
             opts.pretty = false;
-        } else if (optionIs(a, "--preserveWatchOutput")) {
-            opts.preserve_watch_output = parseOptionalBooleanArg(args, &i);
+        } else if (parseBooleanFlag(args, &i, "--preserveWatchOutput")) |v| {
+            opts.preserve_watch_output = v;
         } else if (optionIs(a, "--no-preserveWatchOutput")) {
             opts.preserve_watch_output = false;
-        } else if (optionIs(a, "--traceResolution")) {
-            opts.trace_resolution = parseOptionalBooleanArg(args, &i);
+        } else if (parseBooleanFlag(args, &i, "--traceResolution")) |v| {
+            opts.trace_resolution = v;
         } else if (optionIs(a, "--no-traceResolution")) {
             opts.trace_resolution = false;
-        } else if (optionIs(a, "--listFiles")) {
-            opts.list_files = parseOptionalBooleanArg(args, &i);
-        } else if (optionIs(a, "--listFilesOnly")) {
-            opts.list_files_only = parseOptionalBooleanArg(args, &i);
-        } else if (optionIs(a, "--listEmittedFiles")) {
-            opts.list_emitted_files = parseOptionalBooleanArg(args, &i);
-        } else if (optionIs(a, "--explainFiles")) {
-            opts.explain_files = parseOptionalBooleanArg(args, &i);
-        } else if (optionIs(a, "--diagnostics")) {
-            opts.diagnostics = parseOptionalBooleanArg(args, &i);
+        } else if (parseBooleanFlag(args, &i, "--listFiles")) |v| {
+            opts.list_files = v;
+        } else if (parseBooleanFlag(args, &i, "--listFilesOnly")) |v| {
+            opts.list_files_only = v;
+        } else if (parseBooleanFlag(args, &i, "--listEmittedFiles")) |v| {
+            opts.list_emitted_files = v;
+        } else if (parseBooleanFlag(args, &i, "--explainFiles")) |v| {
+            opts.explain_files = v;
+        } else if (parseBooleanFlag(args, &i, "--diagnostics")) |v| {
+            opts.diagnostics = v;
         } else if (optionIs(a, "--no-diagnostics")) {
             opts.diagnostics = false;
-        } else if (optionIs(a, "--extendedDiagnostics")) {
-            opts.extended_diagnostics = parseOptionalBooleanArg(args, &i);
+        } else if (parseBooleanFlag(args, &i, "--extendedDiagnostics")) |v| {
+            opts.extended_diagnostics = v;
         } else if (optionIs(a, "--no-extendedDiagnostics")) {
             opts.extended_diagnostics = false;
-        } else if (optionIs(a, "--showConfig")) {
-            opts.show_config = parseOptionalBooleanArg(args, &i);
-        } else if (optionIs(a, "--init")) {
-            opts.init_config = parseOptionalBooleanArg(args, &i);
-        } else if (optionIs(a, "--version")) {
-            opts.show_version = parseOptionalBooleanArg(args, &i);
-        } else if (optionIs(a, "--help")) {
-            opts.show_help = parseOptionalBooleanArg(args, &i);
-        } else if (optionIs(a, "--all")) {
-            opts.show_all_help = parseOptionalBooleanArg(args, &i);
+        } else if (parseBooleanFlag(args, &i, "--showConfig")) |v| {
+            opts.show_config = v;
+        } else if (parseBooleanFlag(args, &i, "--init")) |v| {
+            opts.init_config = v;
+        } else if (parseBooleanFlag(args, &i, "--version")) |v| {
+            opts.show_version = v;
+        } else if (parseBooleanFlag(args, &i, "--help")) |v| {
+            opts.show_help = v;
+        } else if (parseBooleanFlag(args, &i, "--all")) |v| {
+            opts.show_all_help = v;
         } else if (parseStrictOptionOverride(args, &i, &opts)) {
             // The shared option map preserves explicit individual values.
-        } else if (optionIs(a, "--strict")) {
-            opts.strict = parseOptionalBooleanArg(args, &i);
-        } else if (optionIs(a, "--verbatimModuleSyntax")) {
-            opts.verbatim_module_syntax = parseOptionalBooleanArg(args, &i);
+        } else if (parseBooleanFlag(args, &i, "--strict")) |v| {
+            opts.strict = v;
+        } else if (parseBooleanFlag(args, &i, "--verbatimModuleSyntax")) |v| {
+            opts.verbatim_module_syntax = v;
         } else if (optionIs(a, "--no-verbatimModuleSyntax")) {
             opts.verbatim_module_syntax = false;
-        } else if (optionIs(a, "--isolatedModules")) {
-            opts.isolated_modules = parseOptionalBooleanArg(args, &i);
-        } else if (optionIs(a, "--allowJs")) {
-            opts.allow_js = parseOptionalBooleanArg(args, &i);
-        } else if (optionIs(a, "--checkJs")) {
-            opts.check_js = parseOptionalBooleanArg(args, &i);
+        } else if (parseBooleanFlag(args, &i, "--isolatedModules")) |v| {
+            opts.isolated_modules = v;
+        } else if (parseBooleanFlag(args, &i, "--allowJs")) |v| {
+            opts.allow_js = v;
+        } else if (parseBooleanFlag(args, &i, "--checkJs")) |v| {
+            opts.check_js = v;
         } else if (optionIs(a, "--maxNodeModuleJsDepth")) {
             i += 1;
             if (i >= args.len) {
@@ -994,10 +994,10 @@ pub fn parseArgsCtx(gpa: std.mem.Allocator, args: []const []const u8, ctx: *Pars
                 ctx.config_only_option = "rootDirs";
                 return error.ConfigOnlyOption;
             }
-        } else if (optionIs(a, "--declaration")) {
-            opts.declaration = parseOptionalBooleanArg(args, &i);
-        } else if (optionIs(a, "--emitDeclarationOnly")) {
-            opts.emit_declaration_only = parseOptionalBooleanArg(args, &i);
+        } else if (parseBooleanFlag(args, &i, "--declaration")) |v| {
+            opts.declaration = v;
+        } else if (parseBooleanFlag(args, &i, "--emitDeclarationOnly")) |v| {
+            opts.emit_declaration_only = v;
         } else if (optionIs(a, "--declarationDir")) {
             i += 1;
             if (i >= args.len) {
@@ -1009,12 +1009,12 @@ pub fn parseArgsCtx(gpa: std.mem.Allocator, args: []const []const u8, ctx: *Pars
             opts.declaration_dir = value;
         } else if (optionIs(a, "--no-declaration")) {
             opts.declaration = false;
-        } else if (optionIs(a, "--sourceMap")) {
-            opts.source_map = parseOptionalBooleanArg(args, &i);
-        } else if (optionIs(a, "--inlineSourceMap")) {
-            opts.inline_source_map = parseOptionalBooleanArg(args, &i);
-        } else if (optionIs(a, "--inlineSources")) {
-            opts.inline_sources = parseOptionalBooleanArg(args, &i);
+        } else if (parseBooleanFlag(args, &i, "--sourceMap")) |v| {
+            opts.source_map = v;
+        } else if (parseBooleanFlag(args, &i, "--inlineSourceMap")) |v| {
+            opts.inline_source_map = v;
+        } else if (parseBooleanFlag(args, &i, "--inlineSources")) |v| {
+            opts.inline_sources = v;
         } else if (optionIs(a, "--sourceRoot") or optionIs(a, "--mapRoot")) {
             const source_root = optionIs(a, "--sourceRoot");
             i += 1;
@@ -1268,6 +1268,23 @@ fn parseNumberOption(value: []const u8, option: []const u8, ctx: *ParseContext) 
         return error.InvalidNumber;
     }
     return number;
+}
+
+/// Match `--flag` (consuming optional `true`/`false` next arg) as well as
+/// `--flag=true` / `--flag=false` (case-insensitive flag name and boolean value).
+fn parseBooleanFlag(args: []const []const u8, index: *usize, canonical_flag: []const u8) ?bool {
+    const a = args[index.*];
+    if (optionIs(a, canonical_flag)) {
+        return parseOptionalBooleanArg(args, index);
+    }
+    if (std.mem.indexOfScalar(u8, a, '=')) |eq| {
+        if (optionIs(a[0..eq], canonical_flag)) {
+            const val = a[eq + 1 ..];
+            if (std.ascii.eqlIgnoreCase(val, "true")) return true;
+            if (std.ascii.eqlIgnoreCase(val, "false")) return false;
+        }
+    }
+    return null;
 }
 
 /// TypeScript boolean options default to true when present, but consume an
@@ -2048,8 +2065,34 @@ pub fn tokenizeResponseFile(gpa: std.mem.Allocator, contents: []const u8) !Respo
             }
         } else {
             const start = pos;
-            while (pos < n and contents[pos] > ' ') pos += 1;
-            try args.append(gpa, contents[start..pos]);
+            var has_mid_quote = false;
+            while (pos < n and contents[pos] > ' ') {
+                if (contents[pos] == '"') {
+                    has_mid_quote = true;
+                    pos += 1;
+                    while (pos < n and contents[pos] != '"') pos += 1;
+                    if (pos < n) {
+                        pos += 1;
+                    } else {
+                        unterminated = true;
+                        break;
+                    }
+                } else {
+                    pos += 1;
+                }
+            }
+            if (unterminated) break;
+            if (!has_mid_quote) {
+                try args.append(gpa, contents[start..pos]);
+            } else {
+                // Strip embedded double quotes (e.g. `--outDir="my dir"` -> `--outDir=my dir`).
+                var cleaned: std.ArrayListUnmanaged(u8) = .empty;
+                errdefer cleaned.deinit(gpa);
+                for (contents[start..pos]) |ch| {
+                    if (ch != '"') try cleaned.append(gpa, ch);
+                }
+                try args.append(gpa, try cleaned.toOwnedSlice(gpa));
+            }
         }
     }
     return .{ .args = try args.toOwnedSlice(gpa), .unterminated = unterminated };
@@ -2216,6 +2259,7 @@ pub const BuildCompilerOverrides = struct {
 const BuildOptions = struct {
     compiler_overrides: BuildCompilerOverrides = .{},
     watch: bool = false,
+    help: bool = false,
     pretty: ?bool = null,
     preserve_watch_output: bool = false,
     verbose: bool = false,
@@ -2383,6 +2427,8 @@ pub fn parseBuildArgs(gpa: std.mem.Allocator, args: []const []const u8) !BuildPa
         }
         if (std.mem.eql(u8, name, "watch")) {
             opts.watch = boolean_value;
+        } else if (std.mem.eql(u8, name, "help")) {
+            opts.help = boolean_value;
         } else if (std.mem.eql(u8, name, "pretty")) {
             opts.pretty = boolean_value;
         } else if (std.mem.eql(u8, name, "preserveWatchOutput")) {
@@ -2398,11 +2444,15 @@ pub fn parseBuildArgs(gpa: std.mem.Allocator, args: []const []const u8) !BuildPa
         } else if (std.mem.eql(u8, name, "stopBuildOnErrors")) {
             opts.stop_build_on_errors = boolean_value;
         } else if (std.mem.eql(u8, name, "builders")) {
-            // Number option: needs a numeric value.
+            // Number option: needs a numeric value. Consume an invalid
+            // non-flag argument so it does not leak into `projects`.
             if (i + 1 < args.len and std.fmt.parseInt(u32, args[i + 1], 10) catch null != null) {
                 opts.builders = std.fmt.parseInt(u32, args[i + 1], 10) catch unreachable;
                 i += 1;
             } else {
+                if (i + 1 < args.len and (args[i + 1].len == 0 or args[i + 1][0] != '-')) {
+                    i += 1;
+                }
                 const code: u32 = 5073;
                 try diags.append(gpa, try std.fmt.allocPrint(gpa, "error TS{d}: Build option '{s}' requires a value of type number.", .{ code, name }));
             }

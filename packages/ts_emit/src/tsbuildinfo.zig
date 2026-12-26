@@ -123,12 +123,9 @@ pub fn emit(
     }
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     errdefer buf.deinit(gpa);
-    try buf.appendSlice(gpa, "{\n");
-    {
-        const line = try std.fmt.allocPrint(gpa, "  \"version\": \"{s}\",\n", .{options.compiler_version});
-        defer gpa.free(line);
-        try buf.appendSlice(gpa, line);
-    }
+    try buf.appendSlice(gpa, "{\n  \"version\": ");
+    try appendQuoted(gpa, &buf, options.compiler_version);
+    try buf.appendSlice(gpa, ",\n");
     try buf.appendSlice(gpa, "  \"fileNames\": [");
     for (file_names, 0..) |name, i| {
         if (i > 0) try buf.appendSlice(gpa, ", ");
@@ -463,14 +460,34 @@ pub fn read(gpa: std.mem.Allocator, json_bytes: []const u8) ReadError!BuildInfo 
         if (value != .array) return error.InvalidJson;
         break :blk value.array.items;
     } else &.{};
-    const root_file_ids = try gpa.alloc(usize, roots_src.len);
-    errdefer gpa.free(root_file_ids);
-    for (roots_src, 0..) |entry, i| {
-        if (entry != .integer or entry.integer < 1) return error.InvalidFileInfoIndex;
-        const index: usize = @intCast(entry.integer);
-        if (index > file_names.len) return error.InvalidFileInfoIndex;
-        root_file_ids[i] = index;
+    var root_ids_list: std.ArrayListUnmanaged(usize) = .empty;
+    errdefer root_ids_list.deinit(gpa);
+    for (roots_src) |entry| {
+        if (entry == .integer) {
+            if (entry.integer < 1) return error.InvalidFileInfoIndex;
+            const index: usize = @intCast(entry.integer);
+            if (index > file_names.len) return error.InvalidFileInfoIndex;
+            try root_ids_list.append(gpa, index);
+        } else if (entry == .array and entry.array.items.len == 2 and
+            entry.array.items[0] == .integer and entry.array.items[1] == .integer)
+        {
+            // Official tsc compresses consecutive root file ids as `[start, end]` inclusive ranges.
+            const start_i = entry.array.items[0].integer;
+            const end_i = entry.array.items[1].integer;
+            if (start_i < 1 or end_i < start_i) return error.InvalidFileInfoIndex;
+            const start_u: usize = @intCast(start_i);
+            const end_u: usize = @intCast(end_i);
+            if (end_u > file_names.len) return error.InvalidFileInfoIndex;
+            var cur = start_u;
+            while (cur <= end_u) : (cur += 1) {
+                try root_ids_list.append(gpa, cur);
+            }
+        } else {
+            return error.InvalidFileInfoIndex;
+        }
     }
+    const root_file_ids = try root_ids_list.toOwnedSlice(gpa);
+    errdefer gpa.free(root_file_ids);
 
     const pending_ids: ?[]usize = if (root.get("affectedFilesPendingEmit")) |value| blk: {
         if (value != .array) break :blk null;

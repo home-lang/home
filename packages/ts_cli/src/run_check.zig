@@ -139,7 +139,10 @@ fn readFileLimited(gpa: std.mem.Allocator, io: std.Io, path: []const u8, max_byt
         if (n == 0) break;
         read_total += n;
     }
-    return buf[0..read_total];
+    if (read_total < size) {
+        return try gpa.realloc(buf, read_total);
+    }
+    return buf;
 }
 
 fn fileExists(io: std.Io, path: []const u8) bool {

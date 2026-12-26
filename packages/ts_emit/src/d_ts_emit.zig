@@ -2686,6 +2686,43 @@ pub const Emitter = struct {
             .const_decl => "const ",
             else => unreachable,
         };
+        // Destructured variable declarations (`export const { a, b } = ...` or
+        // `export const [x, y] = ...`) must emit one declaration per bound
+        // identifier rather than an empty name (`export declare const : ...`).
+        if (v.name != hir_mod.none_node_id and
+            (self.hir.kindOf(v.name) == .object_pattern or self.hir.kindOf(v.name) == .array_pattern))
+        {
+            var bound_names: std.ArrayListUnmanaged(NodeId) = .empty;
+            defer bound_names.deinit(self.gpa);
+            try self.collectPatternIdentifiers(v.name, &bound_names);
+            for (bound_names.items, 0..) |ident, bi| {
+                if (bi > 0) {
+                    try self.write(self.options.newline);
+                    try self.indent();
+                    if (self.namespace_depth == 0) try self.write("export ");
+                }
+                if (self.namespace_depth == 0) try self.write("declare ");
+                try self.write(kw);
+                try self.emitIdentifier(ident);
+                if (self.type_interner != null) {
+                    const bind_t = self.hir.typeOf(ident);
+                    if (bind_t != 0) {
+                        const widen = self.options.is_js_source or kind != .const_decl;
+                        if (try self.renderInferredType(node, ident, bind_t, widen, false, self.isAsConstExpr(v.init))) |rendered| {
+                            defer self.gpa.free(rendered);
+                            try self.write(": ");
+                            try self.write(rendered);
+                        }
+                    } else {
+                        try self.write(": any");
+                    }
+                } else {
+                    try self.write(": any");
+                }
+                try self.write(";");
+            }
+            return;
+        }
         if (self.namespace_depth == 0) try self.write("declare ");
         try self.mapAt(self.hir.spanOf(node).start);
         try self.write(kw);
@@ -3360,6 +3397,20 @@ pub const Emitter = struct {
             .namespace_decl => try self.emitNamespace(node),
             .var_decl, .let_decl, .const_decl => try self.emitVarDecl(node),
             .identifier => try self.emitReference(node),
+            else => {},
+        }
+    }
+
+    fn collectPatternIdentifiers(self: *const Emitter, node: NodeId, out: *std.ArrayListUnmanaged(NodeId)) !void {
+        if (node == hir_mod.none_node_id) return;
+        switch (self.hir.kindOf(node)) {
+            .identifier => try out.append(self.gpa, node),
+            .object_pattern, .array_pattern => {
+                for (hir_mod.patternElements(self.hir, node)) |el| {
+                    if (self.hir.kindOf(el) != .parameter) continue;
+                    try self.collectPatternIdentifiers(hir_mod.parameterOf(self.hir, el).name, out);
+                }
+            },
             else => {},
         }
     }

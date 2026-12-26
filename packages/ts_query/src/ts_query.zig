@@ -76,6 +76,9 @@ pub const QueryProgram = struct {
     /// Bumped on every `query()` call so callers can correlate stats
     /// across runs.
     revision: u32,
+    /// Preserved from the most recent `query()` call so `recompileIfChanged`
+    /// does not discard caller compiler options (e.g. strict/target/JSX).
+    last_options: ts_driver.CompileOptions = .{},
 
     pub fn init(gpa: std.mem.Allocator, program: *ts_program.Program) QueryProgram {
         return .{
@@ -83,6 +86,7 @@ pub const QueryProgram = struct {
             .program = program,
             .entries = .empty,
             .revision = 0,
+            .last_options = .{},
         };
     }
 
@@ -98,6 +102,7 @@ pub const QueryProgram = struct {
     /// place. New / dirty / never-compiled files run through the
     /// per-file driver.
     pub fn query(self: *QueryProgram, options: ts_driver.CompileOptions) QueryError!QueryStats {
+        self.last_options = options;
         self.revision += 1;
         var compiled: u32 = 0;
         var skipped: u32 = 0;
@@ -213,7 +218,7 @@ pub const QueryProgram = struct {
         // compare the new export surface hash against the captured
         // pre-change value. Only invalidate dependents if the
         // exported surface actually shifted.
-        _ = try self.query(.{});
+        _ = try self.query(self.last_options);
         const new_entry = self.entries.get(id) orelse return true;
         if (old_export_hash) |old_h| {
             if (old_h == new_entry.export_surface_hash) {
@@ -225,8 +230,8 @@ pub const QueryProgram = struct {
         // Exported surface shifted (or first compile). Invalidate
         // transitive dependents, then re-run the pipeline to bring
         // them current.
-        self.invalidateDependents(id);
-        _ = try self.query(.{});
+        try self.invalidateDependents(id);
+        _ = try self.query(self.last_options);
         return true;
     }
 
@@ -238,13 +243,13 @@ pub const QueryProgram = struct {
     ///
     /// Also nulls out each dependent file's `compilation` so the
     /// next `query()` pass re-runs the per-file driver.
-    fn invalidateDependents(self: *QueryProgram, changed: ts_program.FileId) void {
+    fn invalidateDependents(self: *QueryProgram, changed: ts_program.FileId) QueryError!void {
         // BFS over reverse-dependency edges. We rebuild the reverse
         // graph from the snapshot each call — the cache is small and
         // this keeps the data structure simple.
         var dirty: std.AutoHashMapUnmanaged(ts_program.FileId, void) = .empty;
         defer dirty.deinit(self.gpa);
-        dirty.put(self.gpa, changed, {}) catch return;
+        try dirty.put(self.gpa, changed, {});
 
         var changed_count_prev: usize = 0;
         while (dirty.count() != changed_count_prev) {
@@ -255,7 +260,7 @@ pub const QueryProgram = struct {
                 if (dirty.contains(file_id)) continue;
                 for (kv.value_ptr.dependencies.items) |dep| {
                     if (dirty.contains(dep)) {
-                        dirty.put(self.gpa, file_id, {}) catch return;
+                        try dirty.put(self.gpa, file_id, {});
                         break;
                     }
                 }

@@ -120,6 +120,13 @@ pub const SourceMap = struct {
             self.gen_scan_line = 0;
             self.gen_scan_col = 0;
         }
+        // If the previous scan ended on `\r` and the next chunk starts with `\n`,
+        // consume the `\n` as part of that CRLF instead of incrementing `line` twice.
+        if (self.gen_scan_offset > 0 and self.gen_scan_offset < generated.len and
+            generated[self.gen_scan_offset - 1] == '\r' and generated[self.gen_scan_offset] == '\n')
+        {
+            self.gen_scan_offset += 1;
+        }
         const gen = advanceTextPosition(generated, self.gen_scan_offset, generated.len, self.gen_scan_line, self.gen_scan_col);
         self.gen_scan_offset = generated.len;
         self.gen_scan_line = gen.line;

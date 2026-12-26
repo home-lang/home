@@ -321,6 +321,9 @@ const RealFs = struct {
             if (n == 0) break;
             read_total += n;
         }
+        if (read_total < size) {
+            return try gpa.realloc(buf, read_total);
+        }
         return buf;
     }
 
@@ -351,31 +354,39 @@ fn expandResponseFiles(
     raw: []const []const u8,
     out: *std.ArrayListUnmanaged([]const u8),
     depth: usize,
-) void {
+) bool {
+    var had_error = false;
     for (raw) |a| {
         if (a.len > 1 and a[0] == '@' and depth <= 32) {
             const fname = a[1..];
-            const contents = RealFs.read(arena, fname) catch "";
-            if (contents.len == 0) {
+            const contents = RealFs.read(arena, fname) catch {
+                had_error = true;
                 const msg = ts_cli.cannotReadFileDiagnostic(gpa, fname) catch continue;
                 defer gpa.free(msg);
                 printStdout("{s}\n", .{msg});
                 continue;
-            }
-            const toks = ts_cli.tokenizeResponseFile(gpa, contents) catch continue;
-            defer gpa.free(toks.args);
+            };
+            if (contents.len == 0) continue;
+            const toks = ts_cli.tokenizeResponseFile(arena, contents) catch {
+                had_error = true;
+                continue;
+            };
             if (toks.unterminated) {
+                had_error = true;
                 const msg = ts_cli.unterminatedResponseFileStringDiagnostic(gpa, fname) catch null;
                 if (msg) |m| {
                     defer gpa.free(m);
                     printStdout("{s}\n", .{m});
                 }
             }
-            expandResponseFiles(gpa, arena, toks.args, out, depth + 1);
+            if (expandResponseFiles(gpa, arena, toks.args, out, depth + 1)) {
+                had_error = true;
+            }
         } else {
             out.append(gpa, a) catch {};
         }
     }
+    return had_error;
 }
 
 /// Resolve a project reference (a `references[].path`, or the `tsc -b`
@@ -7249,15 +7260,17 @@ fn runCompilation(environ: *const std.process.Environ.Map, args: []const [:0]con
 
     var argv: std.ArrayListUnmanaged([]const u8) = .empty;
     defer argv.deinit(gpa);
+    var response_file_err = false;
     if (is_build_mode) {
         if (args.len > 1) {
-            expandResponseFiles(gpa, args_arena.allocator(), args[1..], &argv, 0);
+            response_file_err = expandResponseFiles(gpa, args_arena.allocator(), args[1..], &argv, 0);
         }
     } else if (args.len > 0) {
         // Expand `@response-file` args (TS5083 / TS6045 on failure) before
         // option parsing, the way tsc does.
-        expandResponseFiles(gpa, args_arena.allocator(), args, &argv, 0);
+        response_file_err = expandResponseFiles(gpa, args_arena.allocator(), args, &argv, 0);
     }
+    if (response_file_err) std.process.exit(@backingInt(ts_cli.ExitCode.type_errors));
 
     if (argv.items.len > 0 and std.mem.eql(u8, argv.items[0], "--edit-config-source")) {
         runEditConfigSource(gpa);
@@ -7279,6 +7292,10 @@ fn runCompilation(environ: *const std.process.Environ.Map, args: []const [:0]con
             had_build_err = true;
         }
         if (had_build_err) std.process.exit(@backingInt(ts_cli.ExitCode.type_errors));
+        if (bp.options.help) {
+            printStdout("{s}\n", .{ts_cli.helpText});
+            return;
+        }
         if (bp.options.watch) return runSolutionWatch(gpa, bp, default_pretty);
         // Resolve the project reference graph, check for cycles (TS6202),
         // then build every project in dependency order. "." / a directory

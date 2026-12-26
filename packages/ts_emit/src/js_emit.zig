@@ -2929,7 +2929,10 @@ pub const Printer = struct {
                 self.out.items.len = save_len;
                 self.gen_line = save_line;
                 self.gen_col = save_col;
-                if (self.options.source_map) |sm| sm.mappings.items.len = save_map_len;
+                if (self.options.source_map) |sm| {
+                    sm.mappings.items.len = save_map_len;
+                    sm.invalidateGeneratedCursor();
+                }
             }
         }
         // §4.A.31 — flush any module-level temps (`var _a, _b;`) after imports.
@@ -13036,11 +13039,13 @@ pub const Printer = struct {
                     try self.write("n");
                 } else {
                     // Below ES2020 there is no BigInt literal syntax.
-                    // Lower to a `BigInt("123")` call — matches tsc's
-                    // downlevel shape and preserves arbitrary-precision
-                    // semantics.
+                    // Lower to a `BigInt("123")` call, stripping numeric
+                    // separators (`_`) because `BigInt("1_000")` throws
+                    // SyntaxError at runtime.
                     try self.write("BigInt(\"");
-                    try self.write(digits);
+                    for (digits) |ch| {
+                        if (ch != '_') try self.write(&[_]u8{ch});
+                    }
                     try self.write("\")");
                 }
             },
@@ -13637,14 +13642,14 @@ pub const Printer = struct {
         const exprs = hir_mod.templateLiteralExprs(self.hir, node);
 
         if (self.options.es_target == .es5) {
-            // No substitutions ⇒ just emit `"text"` (no concat needed).
+            // No substitutions ⇒ just emit a properly escaped `"text"`.
             if (exprs.len == 0) {
-                try self.write("\"");
                 if (texts.len == 1) {
                     const s = hir_mod.literalStringOf(self.hir, texts[0]);
-                    try self.write(self.interner.get(s.value));
+                    try self.printQuotedStringWithQuote(self.interner.get(s.value), false, '"');
+                } else {
+                    try self.write("\"\"");
                 }
-                try self.write("\"");
                 return;
             }
             // `"t0" + e0 + "t1" + e1 + … + "tN"`. We elide empty text
@@ -13660,15 +13665,13 @@ pub const Printer = struct {
                 const txt = self.interner.get(s.value);
                 if (txt.len > 0) {
                     if (emitted_any) try self.write(" + ");
-                    try self.write("\"");
-                    try self.write(txt);
-                    try self.write("\"");
+                    try self.printQuotedStringWithQuote(txt, false, '"');
                     emitted_any = true;
                 }
                 if (i < exprs.len) {
                     if (emitted_any) {
                         try self.write(" + ");
-                        try self.printExpression(exprs[i]);
+                        try self.printExpr(exprs[i], .add);
                     } else {
                         try self.write("String(");
                         try self.printExpression(exprs[i]);
@@ -13807,7 +13810,8 @@ pub const Printer = struct {
             // `-2 ** 3` is a SyntaxError, so force `(-2) ** 3`. (Bun forces
             // the left operand to `.call` for unary/await/signed-number
             // left operands; Home models a signed number as a unary.)
-            if (self.hir.kindOf(p.lhs) == .unary_op or self.hir.kindOf(p.lhs) == .await_expr) left_level = .call;
+            const lhs_unwrapped = self.unwrapErasedExpr(p.lhs);
+            if (self.hir.kindOf(lhs_unwrapped) == .unary_op or self.hir.kindOf(lhs_unwrapped) == .await_expr) left_level = .call;
         } else if (p.op != .comma) {
             right_level = e_level;
         }
@@ -13848,13 +13852,27 @@ pub const Printer = struct {
         // expressions is a Phase 4 follow-up.
         if (p.op == .nullish and !self.options.es_target.supportsNullishAndOptional()) {
             try self.write("(");
-            try self.printExpression(p.lhs);
-            try self.write(" !== null && ");
-            try self.printExpression(p.lhs);
-            try self.write(" !== void 0 ? ");
-            try self.printExpression(p.lhs);
+            if (self.isSimplePureExpr(p.lhs)) {
+                try self.printExpr(p.lhs, .equals);
+                try self.write(" !== null && ");
+                try self.printExpr(p.lhs, .equals);
+                try self.write(" !== void 0 ? ");
+                try self.printExpr(p.lhs, .yield);
+            } else {
+                var tbuf: [16]u8 = undefined;
+                const tmp = self.allocTemp(&tbuf);
+                try self.write(tmp);
+                try self.write(" = ");
+                try self.printExpr(p.lhs, .comma);
+                try self.write(", ");
+                try self.write(tmp);
+                try self.write(" !== null && ");
+                try self.write(tmp);
+                try self.write(" !== void 0 ? ");
+                try self.write(tmp);
+            }
             try self.write(" : ");
-            try self.printExpression(p.rhs);
+            try self.printExpr(p.rhs, .yield);
             try self.write(")");
             return;
         }
@@ -13882,11 +13900,59 @@ pub const Printer = struct {
         if (wrap) try self.write(")");
     }
 
+    /// Unwrap type-only expression wrappers (`as`, `satisfies`, `!`) that emit
+    /// no JS tokens of their own so precedence & syntax guards see the actual
+    /// emitted child node.
+    fn unwrapErasedExpr(self: *const Printer, node: NodeId) NodeId {
+        var cur = node;
+        var steps: usize = 0;
+        while (cur != hir_mod.none_node_id and steps < 64) : (steps += 1) {
+            switch (self.hir.kindOf(cur)) {
+                .as_expr, .satisfies_expr, .type_assertion, .non_null_expr => cur = hir_mod.asExpressionOf(self.hir, cur).expr,
+                else => break,
+            }
+        }
+        return cur;
+    }
+
+    /// True when `node` can be safely evaluated multiple times with no side
+    /// effects (identifiers, `this`, and primitive literals).
+    fn isSimplePureExpr(self: *const Printer, node: NodeId) bool {
+        const cur = self.unwrapErasedExpr(node);
+        return switch (self.hir.kindOf(cur)) {
+            .identifier, .this_expr, .literal_number, .literal_string, .literal_bool, .literal_null, .literal_undefined, .literal_bigint => true,
+            else => false,
+        };
+    }
+
+    /// True when `node` is a plain base-10 integer literal whose unparenthesized
+    /// emission followed by `.` would be parsed as a decimal point (`1.toString()`).
+    fn isDecimalIntegerLiteral(self: *const Printer, node: NodeId) bool {
+        const cur = self.unwrapErasedExpr(node);
+        if (self.hir.kindOf(cur) != .literal_number) return false;
+        if (self.source) |src| {
+            const sp = self.hir.spanOf(cur);
+            if (sp.start < sp.end and sp.end <= src.len) {
+                const raw = src[sp.start..sp.end];
+                if (raw.len >= 2 and raw[0] == '0' and
+                    (raw[1] == 'x' or raw[1] == 'X' or raw[1] == 'b' or raw[1] == 'B' or raw[1] == 'o' or raw[1] == 'O'))
+                {
+                    return false;
+                }
+                if (std.mem.indexOfAny(u8, raw, ".eE") != null) return false;
+                return true;
+            }
+        }
+        const v = hir_mod.literalNumberOf(self.hir, cur);
+        return std.math.isFinite(v) and v >= 0 and @floor(v) == v;
+    }
+
     /// True when `node` is a `&&` / `||` logical expression — the operands
     /// that must be parenthesized when nested directly inside `??`.
     fn logicalChildIsAndOr(self: *const Printer, node: NodeId) bool {
-        if (self.hir.kindOf(node) != .logical_op) return false;
-        const op = hir_mod.logicalOf(self.hir, node).op;
+        const cur = self.unwrapErasedExpr(node);
+        if (self.hir.kindOf(cur) != .logical_op) return false;
+        const op = hir_mod.logicalOf(self.hir, cur).op;
         return op == .@"and" or op == .@"or";
     }
 
@@ -13926,6 +13992,13 @@ pub const Printer = struct {
         if (hir_mod.literalNumberOf(self.hir, p.value) != 1.0) return null;
         const value_span = self.hir.spanOf(p.value);
         if (value_span.end - value_span.start != 2) return null;
+        if (self.source) |src| {
+            if (value_span.end <= src.len) {
+                const tok = src[value_span.start..value_span.end];
+                const expected: []const u8 = if (op == .add) "++" else "--";
+                if (!std.mem.eql(u8, tok, expected)) return null;
+            }
+        }
         const target_span = self.hir.spanOf(p.target);
         const node_span = self.hir.spanOf(node);
         const is_prefix_shape = value_span.start == node_span.start and
@@ -14888,11 +14961,25 @@ pub const Printer = struct {
         // when targeting below ES2020.
         if (p.optional and !self.options.es_target.supportsNullishAndOptional()) {
             try self.write("(");
-            try self.printExpression(p.object);
-            try self.write(" === null || ");
-            try self.printExpression(p.object);
-            try self.write(" === void 0 ? void 0 : ");
-            try self.printExpression(p.object);
+            if (self.isSimplePureExpr(p.object)) {
+                try self.printExpr(p.object, .equals);
+                try self.write(" === null || ");
+                try self.printExpr(p.object, .equals);
+                try self.write(" === void 0 ? void 0 : ");
+                try self.printExpr(p.object, .postfix);
+            } else {
+                var tbuf: [16]u8 = undefined;
+                const tmp = self.allocTemp(&tbuf);
+                try self.write(tmp);
+                try self.write(" = ");
+                try self.printExpr(p.object, .comma);
+                try self.write(", ");
+                try self.write(tmp);
+                try self.write(" === null || ");
+                try self.write(tmp);
+                try self.write(" === void 0 ? void 0 : ");
+                try self.write(tmp);
+            }
             try self.write(".");
             try self.write(self.interner.get(p.name));
             try self.write(")");
@@ -14900,15 +14987,12 @@ pub const Printer = struct {
         }
         // The member target binds at `.postfix`, so a looser object (binary,
         // conditional, …) is parenthesized: `(a + b).c`, `(a ? b : c).d`.
-        //
-        // KNOWN LIMITATION: `(a?.b).c` is emitted as `a?.b.c`. These differ
-        // when `a` is nullish (`(a?.b).c` throws; `a?.b.c` short-circuits to
-        // undefined), but the HIR collapses both to the same shape — it has
-        // no optional-chain-boundary marker (Bun's `optional_chain`
-        // start/continue + `has_non_optional_chain_parent`). Fixing it needs
-        // that marker threaded through the parser's postfix loop and the
-        // member/element/call payloads; deferred as a rare case.
+        // Plain base-10 integer literals also require parens before `.` so
+        // `(1).toString()` does not emit invalid `1.toString()`.
+        const wrap_int_lit = !p.optional and self.isDecimalIntegerLiteral(p.object);
+        if (wrap_int_lit) try self.write("(");
         try self.printExpr(p.object, .postfix);
+        if (wrap_int_lit) try self.write(")");
         try self.write(if (p.optional) "?." else ".");
         const prop_name = self.interner.get(p.name);
         const span = self.hir.spanOf(node);
@@ -14926,11 +15010,25 @@ pub const Printer = struct {
         const p = hir_mod.elementOf(self.hir, node);
         if (p.optional and !self.options.es_target.supportsNullishAndOptional()) {
             try self.write("(");
-            try self.printExpression(p.object);
-            try self.write(" === null || ");
-            try self.printExpression(p.object);
-            try self.write(" === void 0 ? void 0 : ");
-            try self.printExpression(p.object);
+            if (self.isSimplePureExpr(p.object)) {
+                try self.printExpr(p.object, .equals);
+                try self.write(" === null || ");
+                try self.printExpr(p.object, .equals);
+                try self.write(" === void 0 ? void 0 : ");
+                try self.printExpr(p.object, .postfix);
+            } else {
+                var tbuf: [16]u8 = undefined;
+                const tmp = self.allocTemp(&tbuf);
+                try self.write(tmp);
+                try self.write(" = ");
+                try self.printExpr(p.object, .comma);
+                try self.write(", ");
+                try self.write(tmp);
+                try self.write(" === null || ");
+                try self.write(tmp);
+                try self.write(" === void 0 ? void 0 : ");
+                try self.write(tmp);
+            }
             try self.write("[");
             try self.printExpression(p.index);
             try self.write("])");
@@ -14955,7 +15053,7 @@ pub const Printer = struct {
             self.hir.kindOf(elements[0]) == .spread)
         {
             const sp = hir_mod.spreadOf(self.hir, elements[0]);
-            try self.printExpression(sp.expression);
+            try self.printExpr(sp.expression, .postfix);
             try self.write(".slice()");
             return;
         }

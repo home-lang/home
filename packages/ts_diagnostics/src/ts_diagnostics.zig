@@ -396,15 +396,59 @@ fn trimTrailingCr(line: []const u8) []const u8 {
     return line;
 }
 
+fn lineBreakLen(source: []const u8, i: usize) usize {
+    if (i >= source.len) return 0;
+    if (source[i] == '\n') return 1;
+    if (source[i] == '\r') return if (i + 1 < source.len and source[i + 1] == '\n') 2 else 1;
+    // UTF-8 Line Separator (U+2028 = E2 80 A8) and Paragraph Separator (U+2029 = E2 80 A9).
+    if (source[i] == 0xE2 and i + 2 < source.len and source[i + 1] == 0x80 and
+        (source[i + 2] == 0xA8 or source[i + 2] == 0xA9))
+    {
+        return 3;
+    }
+    return 0;
+}
+
+/// Convert a 0-based UTF-16 code-unit column within `line` into a byte offset.
+fn utf16ColToByteOffset(line: []const u8, utf16_col: usize) usize {
+    var i: usize = 0;
+    var units: usize = 0;
+    while (i < line.len and units < utf16_col) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(line[i]) catch 1;
+        const step: usize = if (i + seq_len <= line.len) seq_len else 1;
+        units += if (step == 4) 2 else 1;
+        i += step;
+    }
+    return i;
+}
+
+/// Count UTF-16 code units in `slice`.
+fn utf16Len(slice: []const u8) usize {
+    var i: usize = 0;
+    var units: usize = 0;
+    while (i < slice.len) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(slice[i]) catch 1;
+        const step: usize = if (i + seq_len <= slice.len) seq_len else 1;
+        units += if (step == 4) 2 else 1;
+        i += step;
+    }
+    return units;
+}
+
 fn lineStartOffset(source: []const u8, line_no: u32) ?usize {
     if (line_no == 0) return null;
     if (line_no == 1) return 0;
     var current_line: u32 = 1;
-    for (source, 0..) |b, i| {
-        if (b == '\n') {
+    var i: usize = 0;
+    while (i < source.len) {
+        const brk = lineBreakLen(source, i);
+        if (brk > 0) {
+            i += brk;
             current_line += 1;
-            if (current_line == line_no) return i + 1;
+            if (current_line == line_no) return i;
+            continue;
         }
+        i += 1;
     }
     return null;
 }
@@ -467,15 +511,16 @@ fn writeExcerptLine(
     try buf.append(gpa, '\n');
 
     try writeBlankGutter(buf, gpa, indent, gutter_width, color);
+    const line_units = utf16Len(clean_line);
     const squig_start: usize = if (ln == start_line) start_col else 0;
     const squig_len: usize = if (start_line == end_line)
         @max(@as(usize, 1), single_line_len)
     else if (ln == start_line)
-        @max(@as(usize, 1), clean_line.len -| start_col)
+        @max(@as(usize, 1), line_units -| start_col)
     else if (ln == end_line)
         @max(@as(usize, 1), end_col)
     else
-        @max(@as(usize, 1), clean_line.len);
+        @max(@as(usize, 1), line_units);
 
     if (color) try buf.appendSlice(gpa, squiggle_ansi);
     var i: usize = 0;
@@ -504,25 +549,29 @@ fn writeSourceExcerpt(
 
     if (span_len > 0) {
         if (lineStartOffset(src, line)) |line_off| {
-            const start_off = @min(src.len, line_off + start_col);
+            const line_text = extractLine(src, line) orelse "";
+            const start_byte_in_line = utf16ColToByteOffset(line_text, start_col);
+            const start_off = @min(src.len, line_off + start_byte_in_line);
             const end_off = @min(src.len, start_off + span_len);
             var cur_line: u32 = line;
             var cur_col: usize = start_col;
             var i: usize = start_off;
-            while (i < end_off) : (i += 1) {
-                const b = src[i];
-                if (b == '\n') {
+            while (i < end_off) {
+                const brk = lineBreakLen(src, i);
+                if (brk > 0) {
                     cur_line += 1;
                     cur_col = 0;
-                } else if (b == '\r' and i + 1 < src.len and src[i + 1] == '\n') {
-                    // Ignore CR before LF.
-                } else {
-                    cur_col += 1;
+                    i += brk;
+                    continue;
                 }
+                const seq_len = std.unicode.utf8ByteSequenceLength(src[i]) catch 1;
+                const step: usize = if (i + seq_len <= end_off) seq_len else 1;
+                cur_col += if (step == 4) 2 else 1;
+                i += step;
             }
             if (cur_line > line and cur_col == 0) {
                 cur_line -= 1;
-                cur_col = trimTrailingCr(extractLine(src, cur_line) orelse "").len;
+                cur_col = utf16Len(trimTrailingCr(extractLine(src, cur_line) orelse ""));
             }
             end_line = cur_line;
             end_col = cur_col;
@@ -608,19 +657,26 @@ fn writeCode(buf: *std.ArrayListUnmanaged(u8), gpa: std.mem.Allocator, prefix: D
 /// Extract `line_no` (1-based) from `source`. Returns null if the
 /// line is past EOF.
 fn extractLine(source: []const u8, line_no: u32) ?[]const u8 {
+    if (line_no == 0) return null;
     var current_line: u32 = 1;
     var line_start: usize = 0;
     var i: usize = 0;
-    while (i < source.len) : (i += 1) {
-        if (source[i] == '\n') {
+    var ended_with_break = false;
+    while (i < source.len) {
+        const brk = lineBreakLen(source, i);
+        if (brk > 0) {
             if (current_line == line_no) {
                 return source[line_start..i];
             }
             current_line += 1;
-            line_start = i + 1;
+            i += brk;
+            line_start = i;
+            ended_with_break = (i == source.len);
+            continue;
         }
+        i += 1;
     }
-    if (current_line == line_no and (line_start < source.len or (line_start == source.len and source.len > 0 and source[source.len - 1] == '\n'))) {
+    if (current_line == line_no and (line_start < source.len or ended_with_break)) {
         return source[line_start..source.len];
     }
     return null;
@@ -634,10 +690,11 @@ pub fn positionToLineCol(source: []const u8, pos: u32) struct { line: u32, col: 
     const limit: usize = @min(@as(usize, pos), source.len);
     var i: usize = 0;
     while (i < limit) {
-        if (source[i] == '\n') {
+        const brk = lineBreakLen(source, i);
+        if (brk > 0) {
             line += 1;
             col = 1;
-            i += 1;
+            i += brk;
             continue;
         }
         const seq_len = std.unicode.utf8ByteSequenceLength(source[i]) catch 1;

@@ -54,11 +54,10 @@ pub fn emit(gpa: std.mem.Allocator, source: []const u8) EmitError![]u8 {
         false,
         &default_import_order,
     ) catch return error.InternalError;
-    // Re-dupe into a buffer matching `out.len`, then free the
-    // upstream allocation using its actual size.
-    const copy = gpa.dupe(u8, out) catch return error.OutOfMemory;
-    gpa.free(out.ptr[0 .. out.len + 1]);
-    return copy;
+    // Always free the upstream null-terminated allocation using its actual size,
+    // even if `gpa.dupe` fails with OutOfMemory.
+    defer gpa.free(out.ptr[0 .. out.len + 1]);
+    return gpa.dupe(u8, out) catch error.OutOfMemory;
 }
 
 // =============================================================================
