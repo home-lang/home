@@ -39,47 +39,52 @@ pub const Address = struct {
 
     /// Parse from string (RFC 5952 format)
     pub fn parse(str: []const u8) !Address {
-        var addr: Address = undefined;
-        @memset(&addr.octets, 0);
+        if (str.len == 0) return error.InvalidAddress;
+        var addr: Address = .{ .octets = @splat(0) };
 
         // Handle :: compression
         const double_colon_pos = std.mem.indexOf(u8, str, "::");
 
         if (double_colon_pos) |pos| {
-            // Parse before ::
-            var before_parts = std.mem.splitScalar(u8, str[0..pos], ':');
-            var idx: usize = 0;
+            // Reject multiple "::" occurrences
+            if (std.mem.indexOf(u8, str[pos + 2 ..], "::") != null) return error.InvalidAddress;
 
-            while (before_parts.next()) |part| {
-                if (part.len == 0) continue;
-                const value = try std.fmt.parseInt(u16, part, 16);
-                addr.octets[idx] = @intCast(value >> 8);
-                addr.octets[idx + 1] = @intCast(value & 0xFF);
-                idx += 2;
+            var before_segs: [8]u16 = undefined;
+            var before_count: usize = 0;
+            if (pos > 0) {
+                var before_parts = std.mem.splitScalar(u8, str[0..pos], ':');
+                while (before_parts.next()) |part| {
+                    if (part.len == 0 or part.len > 4) return error.InvalidAddress;
+                    if (before_count >= 7) return error.InvalidAddress;
+                    before_segs[before_count] = try std.fmt.parseInt(u16, part, 16);
+                    before_count += 1;
+                }
             }
 
-            // Parse after ::
+            var after_segs: [8]u16 = undefined;
+            var after_count: usize = 0;
             if (pos + 2 < str.len) {
                 var after_parts = std.mem.splitScalar(u8, str[pos + 2 ..], ':');
-                var after_values = std.ArrayList(u16).empty;
-                defer after_values.deinit(std.heap.page_allocator);
-
                 while (after_parts.next()) |part| {
-                    if (part.len == 0) continue;
-                    const value = try std.fmt.parseInt(u16, part, 16);
-                    try after_values.append(std.heap.page_allocator, value);
+                    if (part.len == 0 or part.len > 4) return error.InvalidAddress;
+                    if (after_count >= 7) return error.InvalidAddress;
+                    after_segs[after_count] = try std.fmt.parseInt(u16, part, 16);
+                    after_count += 1;
                 }
+            }
 
-                // Fill from the end
-                var end_idx: usize = 16;
-                var i: usize = after_values.items.len;
-                while (i > 0) {
-                    i -= 1;
-                    const value = after_values.items[i];
-                    end_idx -= 2;
-                    addr.octets[end_idx] = @intCast(value >> 8);
-                    addr.octets[end_idx + 1] = @intCast(value & 0xFF);
-                }
+            // "::" must compress at least one 16-bit group
+            if (before_count + after_count >= 8) return error.InvalidAddress;
+
+            for (before_segs[0..before_count], 0..) |value, i| {
+                addr.octets[i * 2] = @intCast(value >> 8);
+                addr.octets[i * 2 + 1] = @intCast(value & 0xFF);
+            }
+            const tail_start = 8 - after_count;
+            for (after_segs[0..after_count], 0..) |value, i| {
+                const seg_idx = tail_start + i;
+                addr.octets[seg_idx * 2] = @intCast(value >> 8);
+                addr.octets[seg_idx * 2 + 1] = @intCast(value & 0xFF);
             }
         } else {
             // No compression, parse all 8 segments
@@ -87,6 +92,7 @@ pub const Address = struct {
             var idx: usize = 0;
 
             while (parts.next()) |part| {
+                if (part.len == 0 or part.len > 4) return error.InvalidAddress;
                 if (idx >= 16) return error.InvalidAddress;
                 const value = try std.fmt.parseInt(u16, part, 16);
                 addr.octets[idx] = @intCast(value >> 8);
@@ -273,16 +279,19 @@ pub const Prefix = struct {
         const full_bytes = self.length / 8;
         const remaining_bits = self.length % 8;
 
+        if (full_bytes >= 16) return addr;
+
         // Zero out host bits
         if (remaining_bits > 0) {
             const shift_amount: u3 = @intCast(8 - remaining_bits);
             const mask: u8 = @as(u8, 0xFF) << shift_amount;
             addr.octets[full_bytes] &= mask;
-        }
-
-        // Zero remaining bytes
-        if (full_bytes + 1 < 16) {
-            @memset(addr.octets[full_bytes + 1 ..], 0);
+            if (full_bytes + 1 < 16) {
+                @memset(addr.octets[full_bytes + 1 ..], 0);
+            }
+        } else {
+            // Byte-aligned prefix (/0, /8, /16, ..., /64): zero from full_bytes onward
+            @memset(addr.octets[full_bytes..], 0);
         }
 
         return addr;

@@ -217,7 +217,7 @@ pub fn computeChecksum(
     return ~@as(u16, @intCast(sum));
 }
 
-/// Verify ICMPv6 checksum
+/// Verify ICMPv6 checksum (zero heap allocation — computes checksum skipping checksum field)
 pub fn verifyChecksum(
     source: ipv6.Address,
     destination: ipv6.Address,
@@ -225,20 +225,38 @@ pub fn verifyChecksum(
 ) bool {
     if (payload.len < 4) return false;
 
-    // Save original checksum
     const original_checksum = (@as(u16, payload[2]) << 8) | @as(u16, payload[3]);
 
-    // Create copy with zero checksum
-    var buffer = std.heap.page_allocator.alloc(u8, payload.len) catch return false;
-    defer std.heap.page_allocator.free(buffer);
+    var sum: u32 = 0;
 
-    @memcpy(buffer, payload);
-    buffer[2] = 0;
-    buffer[3] = 0;
+    // Pseudo-header: source & destination addresses
+    for (0..8) |idx| {
+        sum +%= (@as(u16, source.octets[idx * 2]) << 8) | @as(u16, source.octets[idx * 2 + 1]);
+        sum +%= (@as(u16, destination.octets[idx * 2]) << 8) | @as(u16, destination.octets[idx * 2 + 1]);
+    }
 
-    // Compute checksum
-    const computed = computeChecksum(source, destination, buffer);
+    // Upper-layer packet length (32-bit) & next header (ICMPv6 = 58)
+    const length: u32 = @intCast(payload.len);
+    sum +%= length >> 16;
+    sum +%= length & 0xFFFF;
+    sum +%= @intFromEnum(ipv6.Protocol.icmpv6);
 
+    // Payload in 16-bit words, treating bytes [2..4] (checksum field) as zero
+    var i: usize = 0;
+    while (i + 1 < payload.len) : (i += 2) {
+        if (i == 2) continue;
+        const word = (@as(u16, payload[i]) << 8) | @as(u16, payload[i + 1]);
+        sum +%= word;
+    }
+    if (i < payload.len) {
+        sum +%= @as(u16, payload[i]) << 8;
+    }
+
+    while (sum >> 16 != 0) {
+        sum = (sum & 0xFFFF) +% (sum >> 16);
+    }
+
+    const computed = ~@as(u16, @intCast(sum));
     return computed == original_checksum;
 }
 

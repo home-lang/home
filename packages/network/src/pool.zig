@@ -26,6 +26,7 @@ pub const ConnectionPool = struct {
     pub const PooledConnection = struct {
         stream: TcpStream,
         address: Address,
+        port: u16,
         created_at: i64,
         last_used: i64,
         in_use: bool = false,
@@ -75,11 +76,11 @@ pub const ConnectionPool = struct {
         // Clean up expired connections first
         try self.cleanupExpired();
 
-        // Try to reuse existing connection
+        // Try to reuse existing connection matching BOTH host and port
         const now = compat.milliTimestamp(self.io);
-        if (self.connections.get(host)) |pool| {
+        if (self.connections.getPtr(host)) |pool| {
             for (pool.items) |*conn| {
-                if (!conn.in_use and !conn.isExpired(self.config.max_idle_time_ms, now)) {
+                if (!conn.in_use and conn.port == port and !conn.isExpired(self.config.max_idle_time_ms, now)) {
                     conn.in_use = true;
                     conn.last_used = now;
                     return conn.stream;
@@ -132,6 +133,7 @@ pub const ConnectionPool = struct {
         const pooled_connection = PooledConnection{
             .stream = stream,
             .address = address,
+            .port = port,
             .created_at = now,
             .last_used = now,
             .in_use = true,
@@ -151,14 +153,15 @@ pub const ConnectionPool = struct {
         return stream;
     }
 
-    /// Clean up expired connections
+    /// Clean up expired IDLE connections (never close active in_use sockets!)
     fn cleanupExpired(self: *ConnectionPool) !void {
         const now = compat.milliTimestamp(self.io);
         var it = self.connections.iterator();
         while (it.next()) |entry| {
             var i: usize = 0;
             while (i < entry.value_ptr.items.len) {
-                if (entry.value_ptr.items[i].isExpired(self.config.max_idle_time_ms, now)) {
+                const item = entry.value_ptr.items[i];
+                if (!item.in_use and item.isExpired(self.config.max_idle_time_ms, now)) {
                     var conn = entry.value_ptr.orderedRemove(i);
                     conn.stream.close();
                 } else {
@@ -168,17 +171,21 @@ pub const ConnectionPool = struct {
         }
     }
 
-    /// Close all connections for a specific host
+    /// Close all idle connections for a specific host (leave in-use connections
+    /// out of pool to avoid closing active caller sockets out from under them)
     pub fn closeHost(self: *ConnectionPool, host: []const u8) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
         if (self.connections.fetchRemove(host)) |entry| {
+            var list = entry.value;
             self.allocator.free(entry.key);
-            for (entry.value.items) |*conn| {
-                conn.stream.close();
+            for (list.items) |*conn| {
+                if (!conn.in_use) {
+                    conn.stream.close();
+                }
             }
-            entry.value.deinit(self.allocator);
+            list.deinit(self.allocator);
         }
     }
 

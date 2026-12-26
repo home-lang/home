@@ -111,14 +111,19 @@ pub const RoutingTable = struct {
             }
         }
 
-        // Find best match (longest prefix match)
+        // Find best match (longest prefix match, lowest metric tie-breaker)
         var best_match: ?Route = null;
-        var best_length: u8 = 0;
 
         for (self.routes.items) |route| {
-            if (route.matches(addr) and route.destination.length >= best_length) {
+            if (!route.matches(addr)) continue;
+            if (best_match) |current| {
+                if (route.destination.length > current.destination.length or
+                    (route.destination.length == current.destination.length and route.metric < current.metric))
+                {
+                    best_match = route;
+                }
+            } else {
                 best_match = route;
-                best_length = route.destination.length;
             }
         }
 
@@ -140,7 +145,9 @@ pub const RoutingTable = struct {
     }
 
     /// Get route count
-    pub fn getRouteCount(self: *const RoutingTable) usize {
+    pub fn getRouteCount(self: *RoutingTable) usize {
+        self.mutex.lockUncancelable(compat.io());
+        defer self.mutex.unlock(compat.io());
         return self.routes.items.len;
     }
 

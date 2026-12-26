@@ -62,44 +62,59 @@ pub const Address = union(enum) {
 
     /// Parse IPv6 from string "::1" or "2001:db8::1"
     pub fn parseIp6(ip_str: []const u8, port: u16) !Address {
+        if (ip_str.len == 0) return error.InvalidIpAddress;
         var addr: [16]u8 = @splat(0);
 
         // Handle :: notation (zero compression)
         if (std.mem.indexOf(u8, ip_str, "::")) |double_colon_pos| {
+            // Reject multiple "::"
+            if (std.mem.indexOf(u8, ip_str[double_colon_pos + 2 ..], "::") != null) {
+                return error.InvalidIpAddress;
+            }
             const before = ip_str[0..double_colon_pos];
             const after = ip_str[double_colon_pos + 2 ..];
 
-            var before_parts = std.mem.splitScalar(u8, before, ':');
-            var i: usize = 0;
-            while (before_parts.next()) |part| {
-                if (part.len == 0) continue;
-                const value = try std.fmt.parseInt(u16, part, 16);
-                addr[i * 2] = @intCast((value >> 8) & 0xFF);
-                addr[i * 2 + 1] = @intCast(value & 0xFF);
-                i += 1;
+            var before_segs: [8]u16 = undefined;
+            var before_count: usize = 0;
+            if (before.len > 0) {
+                var before_parts = std.mem.splitScalar(u8, before, ':');
+                while (before_parts.next()) |part| {
+                    if (part.len == 0 or part.len > 4) return error.InvalidIpAddress;
+                    if (before_count >= 7) return error.InvalidIpAddress;
+                    before_segs[before_count] = try std.fmt.parseInt(u16, part, 16);
+                    before_count += 1;
+                }
             }
 
-            var after_parts = std.mem.splitScalar(u8, after, ':');
-            var j: usize = 15;
-            var after_list: std.ArrayList(u16) = .empty;
-            defer after_list.deinit(std.heap.page_allocator);
-            while (after_parts.next()) |part| {
-                if (part.len == 0) continue;
-                const value = try std.fmt.parseInt(u16, part, 16);
-                try after_list.append(std.heap.page_allocator, value);
+            var after_segs: [8]u16 = undefined;
+            var after_count: usize = 0;
+            if (after.len > 0) {
+                var after_parts = std.mem.splitScalar(u8, after, ':');
+                while (after_parts.next()) |part| {
+                    if (part.len == 0 or part.len > 4) return error.InvalidIpAddress;
+                    if (after_count >= 7) return error.InvalidIpAddress;
+                    after_segs[after_count] = try std.fmt.parseInt(u16, part, 16);
+                    after_count += 1;
+                }
             }
-            var k = after_list.items.len;
-            while (k > 0) {
-                k -= 1;
-                const value = after_list.items[k];
-                addr[j - 1] = @intCast(value & 0xFF);
-                addr[j - 2] = @intCast((value >> 8) & 0xFF);
-                j -= 2;
+
+            if (before_count + after_count >= 8) return error.InvalidIpAddress;
+
+            for (before_segs[0..before_count], 0..) |value, idx| {
+                addr[idx * 2] = @intCast((value >> 8) & 0xFF);
+                addr[idx * 2 + 1] = @intCast(value & 0xFF);
+            }
+            const tail_start = 8 - after_count;
+            for (after_segs[0..after_count], 0..) |value, idx| {
+                const seg_idx = tail_start + idx;
+                addr[seg_idx * 2] = @intCast((value >> 8) & 0xFF);
+                addr[seg_idx * 2 + 1] = @intCast(value & 0xFF);
             }
         } else {
             var parts = std.mem.splitScalar(u8, ip_str, ':');
             var i: usize = 0;
             while (parts.next()) |part| : (i += 1) {
+                if (part.len == 0 or part.len > 4) return error.InvalidIpAddress;
                 if (i >= 8) return error.InvalidIpAddress;
                 const value = try std.fmt.parseInt(u16, part, 16);
                 addr[i * 2] = @intCast((value >> 8) & 0xFF);
@@ -176,19 +191,19 @@ pub const Address = union(enum) {
         };
     }
 
-    /// Convert to posix sockaddr
-    pub fn toSockAddr(self: Address) posix.sockaddr {
-        var addr: posix.sockaddr = undefined;
+    /// Convert to posix sockaddr.storage (large enough & aligned for both IPv4 and IPv6)
+    pub fn toSockAddr(self: Address) posix.sockaddr.storage {
+        var storage: posix.sockaddr.storage = std.mem.zeroes(posix.sockaddr.storage);
         switch (self) {
             .ipv4 => |ipv4| {
-                const addr_in = @as(*posix.sockaddr.in, @ptrCast(@alignCast(&addr)));
+                const addr_in: *posix.sockaddr.in = @ptrCast(@alignCast(&storage));
                 addr_in.family = posix.AF.INET;
                 addr_in.port = std.mem.nativeToBig(u16, ipv4.port);
-                @memcpy(&addr_in.addr, &ipv4.addr);
+                @memcpy(std.mem.asBytes(&addr_in.addr), &ipv4.addr);
                 @memset(std.mem.asBytes(&addr_in.zero), 0);
             },
             .ipv6 => |ipv6| {
-                const addr_in6 = @as(*posix.sockaddr.in6, @ptrCast(@alignCast(&addr)));
+                const addr_in6: *posix.sockaddr.in6 = @ptrCast(@alignCast(&storage));
                 addr_in6.family = posix.AF.INET6;
                 addr_in6.port = std.mem.nativeToBig(u16, ipv6.port);
                 addr_in6.flowinfo = ipv6.flowinfo;
@@ -196,7 +211,7 @@ pub const Address = union(enum) {
                 addr_in6.scope_id = ipv6.scope_id;
             },
         }
-        return addr;
+        return storage;
     }
 
     /// Get sockaddr size

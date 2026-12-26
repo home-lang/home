@@ -91,7 +91,7 @@ pub const DnsResolver = struct {
             const addr_len = @as(std.c.socklen_t, @intCast(address.getSockAddrSize()));
 
             const ret = std.c.getnameinfo(
-                &addr,
+                @ptrCast(&addr),
                 addr_len,
                 &hostname_buf,
                 hostname_buf.len,
@@ -137,7 +137,7 @@ pub const AsyncDnsResolver = struct {
             .resolver = &self.resolver,
             .result = null,
             .error_value = null,
-            .completed = false,
+            .completed = std.atomic.Value(bool).init(false),
         };
 
         return task;
@@ -149,7 +149,7 @@ pub const AsyncDnsResolver = struct {
         resolver: *DnsResolver,
         result: ?[]Address,
         error_value: ?anyerror,
-        completed: bool,
+        completed: std.atomic.Value(bool),
 
         pub fn start(self: *LookupTask) !std.Thread {
             return try std.Thread.spawn(.{}, run, .{self});
@@ -158,18 +158,18 @@ pub const AsyncDnsResolver = struct {
         fn run(self: *LookupTask) void {
             self.result = self.resolver.lookup(self.hostname) catch |err| {
                 self.error_value = err;
-                self.completed = true;
+                self.completed.store(true, .release);
                 return;
             };
-            self.completed = true;
+            self.completed.store(true, .release);
         }
 
         pub fn isComplete(self: *const LookupTask) bool {
-            return self.completed;
+            return self.completed.load(.acquire);
         }
 
         pub fn getResult(self: *LookupTask) ![]Address {
-            if (!self.completed) {
+            if (!self.completed.load(.acquire)) {
                 return error.NotComplete;
             }
 

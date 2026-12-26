@@ -133,12 +133,15 @@ pub const RouterAdvertisement = struct {
     options: std.ArrayList(OptionHeader),
     allocator: std.mem.Allocator,
 
-    pub const Flags = packed struct {
+    // RFC 4861 §4.2 + RFC 4191 §2.2 + RFC 6275 §7.1 wire layout (MSB -> LSB):
+    // bit 7: M (managed_config), bit 6: O (other_config), bit 5: H (home_agent),
+    // bits 4..3: Prf (router preference), bits 2..0: reserved/proxy
+    pub const Flags = packed struct(u8) {
         reserved: u3 = 0,
-        home_agent: bool, // H flag
-        other_config: bool, // O flag
-        managed_config: bool, // M flag
-        prf: u2, // Router preference
+        prf: u2 = 0, // Router preference
+        home_agent: bool = false, // H flag
+        other_config: bool = false, // O flag
+        managed_config: bool = false, // M flag
 
         pub fn toU8(self: Flags) u8 {
             return @bitCast(self);
@@ -271,6 +274,8 @@ pub const NeighborEntry = struct {
 
 /// Neighbor cache
 pub const NeighborCache = struct {
+    pub const MAX_ENTRIES: usize = 4096;
+
     entries: std.AutoHashMap(ipv6.Address, NeighborEntry),
     mutex: std.Io.Mutex,
     allocator: std.mem.Allocator,
@@ -287,10 +292,28 @@ pub const NeighborCache = struct {
         self.entries.deinit();
     }
 
+    fn evictOldestLocked(self: *NeighborCache) void {
+        var oldest_key: ?ipv6.Address = null;
+        var oldest_ts: i64 = std.math.maxInt(i64);
+        var it = self.entries.iterator();
+        while (it.next()) |entry| {
+            if (entry.value_ptr.last_update < oldest_ts) {
+                oldest_ts = entry.value_ptr.last_update;
+                oldest_key = entry.key_ptr.*;
+            }
+        }
+        if (oldest_key) |k| {
+            _ = self.entries.remove(k);
+        }
+    }
+
     pub fn add(self: *NeighborCache, address: ipv6.Address, link_layer: [6]u8) !void {
         self.mutex.lockUncancelable(compat.io());
         defer self.mutex.unlock(compat.io());
 
+        if (!self.entries.contains(address) and self.entries.count() >= MAX_ENTRIES) {
+            self.evictOldestLocked();
+        }
         const entry = NeighborEntry.init(address, link_layer);
         try self.entries.put(address, entry);
     }
@@ -311,6 +334,9 @@ pub const NeighborCache = struct {
             entry.is_router = is_router;
             entry.markReachable();
         } else {
+            if (self.entries.count() >= MAX_ENTRIES) {
+                self.evictOldestLocked();
+            }
             var entry = NeighborEntry.init(address, link_layer);
             entry.is_router = is_router;
             try self.entries.put(address, entry);
@@ -324,7 +350,9 @@ pub const NeighborCache = struct {
         return self.entries.remove(address);
     }
 
-    pub fn getEntryCount(self: *const NeighborCache) usize {
+    pub fn getEntryCount(self: *NeighborCache) usize {
+        self.mutex.lockUncancelable(compat.io());
+        defer self.mutex.unlock(compat.io());
         return self.entries.count();
     }
 };
