@@ -623,11 +623,64 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     return merged;
   }
 
+  function cryptoRecv(val) {
+    if (val === null) return ' Received null';
+    if (val === undefined) return ' Received undefined';
+    const t = typeof val;
+    if (t === 'string') return ` Received type string ('${val}')`;
+    if (t === 'number' || t === 'boolean') return ` Received type ${t} (${val})`;
+    if (t === 'bigint') return ` Received type bigint (${val}n)`;
+    if (t === 'symbol') return ` Received type symbol (${String(val)})`;
+    if (t === 'function') return ` Received function ${val.name || ''}`.trimEnd();
+    const ctor = val.constructor && val.constructor.name ? val.constructor.name : 'Object';
+    return ` Received an instance of ${ctor}`;
+  }
+  const kHashBrand = Symbol('kCryptoHash');
+  const kHmacBrand = Symbol('kCryptoHmac');
+  const kCipherivBrand = Symbol('kCryptoCipheriv');
+  const kDecipherivBrand = Symbol('kCryptoDecipheriv');
+  const kSignBrand = Symbol('kCryptoSign');
+  const kVerifyBrand = Symbol('kCryptoVerify');
+  const HASH_BYTE_LEN = { 1: 20, 2: 32, 3: 48, 4: 64, 5: 16, 6: 32, 7: 48, 8: 64, 9: 64, 10: 32 };
+  const K_MAX_BUFFER_LEN = 2 ** 31 - 1;
+
+  function toCryptoKeyBytes(val, name) {
+    if (val && typeof val === 'object' && typeof val.export === 'function') {
+      const exported = val.export();
+      if (exported instanceof Uint8Array || ArrayBuffer.isView(exported)) {
+        return new Uint8Array(exported.buffer, exported.byteOffset, exported.byteLength);
+      }
+      if (typeof exported === 'string') return new Uint8Array(Buffer.from(exported, 'utf8'));
+    }
+    if (val && typeof val === 'object' && val._raw instanceof Uint8Array) {
+      return val._raw;
+    }
+    if (typeof val === 'string') return new Uint8Array(Buffer.from(val, 'utf8'));
+    if (ArrayBuffer.isView(val)) return new Uint8Array(val.buffer, val.byteOffset, val.byteLength);
+    if (val instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && val instanceof SharedArrayBuffer)) {
+      return new Uint8Array(val);
+    }
+    argError('ERR_INVALID_ARG_TYPE', `The "${name}" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, DataView, or KeyObject.${cryptoRecv(val)}`);
+  }
+
+  function toCryptoInputBytes(val, name) {
+    if (typeof val === 'string') return new Uint8Array(Buffer.from(val, 'utf8'));
+    if (ArrayBuffer.isView(val)) return new Uint8Array(val.buffer, val.byteOffset, val.byteLength);
+    if (val instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && val instanceof SharedArrayBuffer)) {
+      return new Uint8Array(val);
+    }
+    argError('ERR_INVALID_ARG_TYPE', `The "${name}" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView.${cryptoRecv(val)}`);
+  }
+
   const origCreateHash = cryptoApi.createHash;
   cryptoApi.createHash = function createHash(algorithm, options) {
-    if (typeof algorithm !== 'string') argError('ERR_INVALID_ARG_TYPE', 'Hash algorithm must be a string');
+    if (typeof algorithm !== 'string') argError('ERR_INVALID_ARG_TYPE', `The "algorithm" argument must be of type string.${cryptoRecv(algorithm)}`);
     const norm = algorithm.toLowerCase();
-    if (norm === 'sha256' || norm === 'sha-256') return origCreateHash('sha256', options);
+    if (norm === 'sha256' || norm === 'sha-256') {
+      const h = origCreateHash('sha256', options);
+      if (h && typeof h === 'object') h[kHashBrand] = true;
+      return h;
+    }
     const algId = ALG_MAP[norm];
     if (!algId) {
       const err = new Error(`Digest method not supported: ${algorithm}`);
@@ -637,6 +690,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     let chunks = [];
     let finalized = false;
     const hashObj = {
+      [kHashBrand]: true,
       update(data, inputEncoding) {
         if (finalized) { const e = new Error('Digest already called'); e.code = 'ERR_CRYPTO_HASH_FINALIZED'; throw e; }
         const bytes = toBytes(data, inputEncoding);
@@ -645,13 +699,17 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       },
       digest(encoding) {
         if (finalized) { const e = new Error('Digest already called'); e.code = 'ERR_CRYPTO_HASH_FINALIZED'; throw e; }
+        let enc = encoding;
+        if (enc !== undefined && enc !== null && enc !== 'buffer') {
+          enc = String(enc);
+        }
         finalized = true;
         const raw = nativeHash(algId, concatChunks(chunks));
         chunks = null;
         if (!(raw instanceof Uint8Array)) throw new Error('Native hash digest failed');
         const buf = Buffer.from(raw);
-        if (typeof encoding !== 'string' || encoding === '' || encoding === 'buffer') return buf;
-        return buf.toString(encoding);
+        if (!enc || enc === 'buffer') return buf;
+        return buf.toString(enc);
       },
       copy() {
         if (finalized) { const e = new Error('Digest already called'); e.code = 'ERR_CRYPTO_HASH_FINALIZED'; throw e; }
@@ -664,13 +722,16 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   };
 
   cryptoApi.createHmac = function createHmac(algorithm, key) {
-    if (typeof algorithm !== 'string') argError('ERR_INVALID_ARG_TYPE', 'HMAC algorithm must be a string');
+    if (typeof algorithm !== 'string') {
+      argError('ERR_INVALID_ARG_TYPE', `The "hmac" argument must be of type string.${cryptoRecv(algorithm)}`);
+    }
+    const keyBytes = new Uint8Array(toCryptoKeyBytes(key, 'key'));
     const algId = ALG_MAP[algorithm.toLowerCase()];
     if (!algId) { const e = new Error(`Unsupported HMAC algorithm: ${algorithm}`); e.code = 'ERR_CRYPTO_HASH_UNKNOWN'; throw e; }
-    const keyBytes = new Uint8Array(toBytes(key));
     let chunks = [];
     let finalized = false;
     const hmacObj = {
+      [kHmacBrand]: true,
       update(data, inputEncoding) {
         if (finalized) { const e = new Error('Digest already called'); e.code = 'ERR_CRYPTO_HASH_FINALIZED'; throw e; }
         chunks.push(new Uint8Array(toBytes(data, inputEncoding)));
@@ -678,13 +739,17 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       },
       digest(encoding) {
         if (finalized) { const e = new Error('Digest already called'); e.code = 'ERR_CRYPTO_HASH_FINALIZED'; throw e; }
+        let enc = encoding;
+        if (enc !== undefined && enc !== null && enc !== 'buffer') {
+          enc = String(enc);
+        }
         finalized = true;
         const raw = nativeHmac(algId, keyBytes, concatChunks(chunks));
         chunks = null;
         if (!(raw instanceof Uint8Array)) throw new Error('Native HMAC digest failed');
         const buf = Buffer.from(raw);
-        if (typeof encoding !== 'string' || encoding === '' || encoding === 'buffer') return buf;
-        return buf.toString(encoding);
+        if (!enc || enc === 'buffer') return buf;
+        return buf.toString(enc);
       },
     };
     return hmacObj;
@@ -708,29 +773,105 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     return Buffer.from(raw);
   };
 
+  function validateHkdfArgs(digest, ikm, salt, info, keylen) {
+    if (typeof digest !== 'string') {
+      argError('ERR_INVALID_ARG_TYPE', `The "digest" argument must be of type string.${cryptoRecv(digest)}`);
+    }
+    const ikmBytes = toCryptoKeyBytes(ikm, 'ikm');
+    const saltBytes = toCryptoInputBytes(salt, 'salt');
+    const infoBytes = toCryptoInputBytes(info, 'info');
+    if (typeof keylen !== 'number') {
+      argError('ERR_INVALID_ARG_TYPE', `The "length" argument must be of type number.${cryptoRecv(keylen)}`);
+    }
+    if (!Number.isInteger(keylen) || keylen < 0 || keylen > K_MAX_BUFFER_LEN) {
+      argError('ERR_OUT_OF_RANGE', `The value of "length" is out of range. It must be >= 0 and <= ${K_MAX_BUFFER_LEN}. Received ${keylen}`, true);
+    }
+    if (infoBytes.byteLength > 1024) {
+      argError('ERR_OUT_OF_RANGE', 'The byte length of "info" is out of range. It must be <= 1024.', true);
+    }
+    const algId = ALG_MAP[digest.toLowerCase()];
+    if (algId !== 1 && algId !== 2 && algId !== 3 && algId !== 4) {
+      argError('ERR_CRYPTO_INVALID_DIGEST', `Invalid HKDF digest: ${digest}`);
+    }
+    const maxKeyLen = (HASH_BYTE_LEN[algId] || 32) * 255;
+    if (keylen > maxKeyLen) {
+      const e = new RangeError(`Invalid key length: ${keylen} exceeds maximum ${maxKeyLen}`);
+      e.code = 'ERR_CRYPTO_INVALID_KEYLEN';
+      throw e;
+    }
+    return { algId, ikmBytes, saltBytes, infoBytes };
+  }
+
   cryptoApi.hkdfSync = function hkdfSync(digest, ikm, salt, info, keylen) {
-    const algId = ALG_MAP[String(digest || 'sha256').toLowerCase()];
-    if (algId !== 1 && algId !== 2 && algId !== 3 && algId !== 4) argError('ERR_CRYPTO_INVALID_DIGEST', `Invalid HKDF digest: ${digest}`);
-    const raw = nativeHkdf(algId, toBytes(ikm), toBytes(salt), toBytes(info), keylen);
+    const { algId, ikmBytes, saltBytes, infoBytes } = validateHkdfArgs(digest, ikm, salt, info, keylen);
+    const raw = nativeHkdf(algId, ikmBytes, saltBytes, infoBytes, keylen);
     if (!(raw instanceof Uint8Array)) throw new Error('Native HKDF failed');
     return raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
   };
 
   cryptoApi.hkdf = function hkdf(digest, ikm, salt, info, keylen, callback) {
-    if (typeof callback !== 'function') argError('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function');
-    let derived;
-    try {
-      derived = cryptoApi.hkdfSync(digest, ikm, salt, info, keylen);
-    } catch (err) {
-      queueMicrotask(() => callback(err));
-      return;
+    const { algId, ikmBytes, saltBytes, infoBytes } = validateHkdfArgs(digest, ikm, salt, info, keylen);
+    if (typeof callback !== 'function') {
+      argError('ERR_INVALID_ARG_TYPE', `The "callback" argument must be of type function.${cryptoRecv(callback)}`);
     }
-    queueMicrotask(() => callback(null, derived));
+    queueMicrotask(() => {
+      try {
+        const raw = nativeHkdf(algId, ikmBytes, saltBytes, infoBytes, keylen);
+        if (!(raw instanceof Uint8Array)) throw new Error('Native HKDF failed');
+        callback(null, raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength));
+      } catch (err) {
+        callback(err);
+      }
+    });
   };
 
+  function validateRandomBytesSize(size) {
+    if (typeof size !== 'number') {
+      argError('ERR_INVALID_ARG_TYPE', `The "size" argument must be of type number.${cryptoRecv(size)}`);
+    }
+    if (!Number.isFinite(size) || size < 0 || size > K_MAX_BUFFER_LEN) {
+      argError('ERR_OUT_OF_RANGE', `The value of "size" is out of range. It must be >= 0 and <= ${K_MAX_BUFFER_LEN}. Received ${size}`, true);
+    }
+    return Math.floor(size);
+  }
+
+  const origRandomBytes = typeof cryptoApi.randomBytes === 'function' ? cryptoApi.randomBytes.bind(cryptoApi) : null;
+  cryptoApi.randomBytes = function randomBytes(size, callback) {
+    const n = validateRandomBytesSize(size);
+    if (callback !== undefined && typeof callback !== 'function') {
+      argError('ERR_INVALID_ARG_TYPE', `The "callback" argument must be of type function.${cryptoRecv(callback)}`);
+    }
+    const produce = () => {
+      const buf = Buffer.allocUnsafe(n);
+      if (n > 0) {
+        if (typeof nativeRandomBytes === 'function') {
+          if (!nativeRandomBytes(buf)) throw new Error('Native crypto entropy source failed');
+        } else if (origRandomBytes) {
+          return origRandomBytes(n);
+        }
+      }
+      return buf;
+    };
+    if (typeof callback === 'function') {
+      queueMicrotask(() => {
+        try { callback(null, produce()); }
+        catch (err) { callback(err); }
+      });
+      return;
+    }
+    return produce();
+  };
+  cryptoApi.pseudoRandomBytes = cryptoApi.randomBytes;
+
   cryptoApi.randomFillSync = function randomFillSync(buffer, offset = 0, size) {
-    if (!ArrayBuffer.isView(buffer)) argError('ERR_INVALID_ARG_TYPE', 'buffer must be an ArrayBufferView');
-    const view = new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+    let view;
+    if (ArrayBuffer.isView(buffer)) {
+      view = new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+    } else if (buffer instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && buffer instanceof SharedArrayBuffer)) {
+      view = new Uint8Array(buffer);
+    } else {
+      argError('ERR_INVALID_ARG_TYPE', `The "buffer" argument must be an instance of ArrayBuffer, Buffer, TypedArray, or DataView.${cryptoRecv(buffer)}`);
+    }
     const len = size === undefined ? view.byteLength - offset : size;
     if (offset < 0 || len < 0 || offset + len > view.byteLength) argError('ERR_OUT_OF_RANGE', 'offset/size out of range', true);
     const sub = view.subarray(offset, offset + len);
@@ -1793,10 +1934,23 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
 
   // ---- node:crypto one-shot hash + async pbkdf2/hkdf + WebCrypto crypto.subtle ----
   if (typeof cryptoApi.hash !== 'function') {
-    cryptoApi.hash = function hash(algorithm, data, outputEncoding = 'hex') {
+    cryptoApi.hash = function hash(algorithm, data, outputEncoding) {
+      if (typeof algorithm !== 'string') {
+        argError('ERR_INVALID_ARG_TYPE', `The "algorithm" argument must be of type string.${cryptoRecv(algorithm)}`);
+      }
+      if (typeof data !== 'string' && !ArrayBuffer.isView(data)) {
+        argError('ERR_INVALID_ARG_TYPE', `The "data" argument must be of type string or an instance of Buffer, TypedArray, or DataView.${cryptoRecv(data)}`);
+      }
+      if (outputEncoding !== undefined && typeof outputEncoding !== 'string') {
+        argError('ERR_INVALID_ARG_TYPE', `The "outputEncoding" argument must be of type string.${cryptoRecv(outputEncoding)}`);
+      }
+      const enc = outputEncoding === undefined ? 'hex' : outputEncoding;
+      if (enc !== 'buffer' && !Buffer.isEncoding(enc)) {
+        argError('ERR_INVALID_ARG_VALUE', `The argument 'outputEncoding' is invalid. Received '${enc}'`);
+      }
       const h = cryptoApi.createHash(algorithm);
       h.update(data);
-      return h.digest(outputEncoding);
+      return h.digest(enc);
     };
   }
   if (typeof cryptoApi.pbkdf2 !== 'function') {
@@ -2689,10 +2843,27 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     'aes-256-gcm': { keyLen: 32, ivLen: 12, kind: 'gcm', aead: true },
     'chacha20-poly1305': { keyLen: 32, ivLen: 12, kind: 'chacha', aead: true },
     'aes-128-cbc': { keyLen: 16, ivLen: 16, kind: 'cbc', aead: false },
+    'aes-192-cbc': { keyLen: 24, ivLen: 16, kind: 'cbc', aead: false },
     'aes-256-cbc': { keyLen: 32, ivLen: 16, kind: 'cbc', aead: false },
     'aes-128-ctr': { keyLen: 16, ivLen: 16, kind: 'ctr', aead: false },
+    'aes-192-ctr': { keyLen: 24, ivLen: 16, kind: 'ctr', aead: false },
     'aes-256-ctr': { keyLen: 32, ivLen: 16, kind: 'ctr', aead: false },
+    'des-ede3-cbc': { keyLen: 24, ivLen: 8, kind: 'des3', aead: false },
   };
+  function normCipherEnc(enc) {
+    if (enc === undefined || enc === null || enc === 'buffer') return null;
+    const s = String(enc);
+    if (!Buffer.isEncoding(s)) {
+      const e = new TypeError(`Unknown encoding: ${s}`);
+      e.code = 'ERR_UNKNOWN_ENCODING';
+      throw e;
+    }
+    const lower = s.toLowerCase();
+    if (lower === 'utf-8' || lower === 'utf8') return 'utf8';
+    if (lower === 'binary' || lower === 'latin1') return 'latin1';
+    if (lower === 'ucs-2' || lower === 'ucs2' || lower === 'utf-16le' || lower === 'utf16le') return 'utf16le';
+    return lower;
+  }
   function makeCipherivInstance(algorithm, key, iv, options, isDecipher) {
     const alg = String(algorithm || '').toLowerCase();
     const spec = CIPHER_SPECS[alg];
@@ -2732,6 +2903,17 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     let authTag = null;
     let autoPadding = true;
     let finalized = false;
+    let lastOutputEncoding = null;
+    function checkOutputEncoding(outputEncoding) {
+      const norm = normCipherEnc(outputEncoding);
+      if (norm !== null) {
+        if (lastOutputEncoding !== null && lastOutputEncoding !== norm) {
+          throw new Error('Cannot change encoding');
+        }
+        lastOutputEncoding = norm;
+      }
+      return norm;
+    }
 
     function advanceCtr128(ctr, blocks) {
       let carry = blocks;
@@ -2792,6 +2974,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       },
       update(data, inputEncoding, outputEncoding) {
         if (finalized) throw new Error('Cipher/Decipher already finalized');
+        const outEnc = checkOutputEncoding(outputEncoding);
         const buf = typeof data === 'string'
           ? Buffer.from(data, inputEncoding || 'utf8')
           : (data instanceof ArrayBuffer ? Buffer.from(data) : Buffer.from(toBytes(data)));
@@ -2806,7 +2989,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
                 ? (pending.byteLength - (pending.byteLength % 16))
                 : (pending.byteLength > 16 ? Math.floor((pending.byteLength - 1) / 16) * 16 : 0));
           if (emitLen === 0) {
-            return outputEncoding ? '' : Buffer.alloc(0);
+            return outEnc ? '' : Buffer.alloc(0);
           }
           const blockSlice = pending.subarray(0, emitLen);
           pending = pending.subarray(emitLen);
@@ -2816,12 +2999,12 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           if (!(res instanceof Uint8Array)) throw new Error(isDecipher ? 'bad decrypt' : `${alg} encryption failed`);
           cbcIv = isDecipher ? nextIv : new Uint8Array(res.subarray(res.byteLength - 16));
           const outBuf = Buffer.from(res);
-          return outputEncoding ? outBuf.toString(outputEncoding) : outBuf;
+          return outEnc ? outBuf.toString(outEnc) : outBuf;
         }
         if (spec.kind === 'ctr') {
           if (typeof nativeCipher !== 'function') throw new Error('Native AES-CTR unavailable');
           if (buf.byteLength === 0) {
-            return outputEncoding ? '' : Buffer.alloc(0);
+            return outEnc ? '' : Buffer.alloc(0);
           }
           let inU8;
           if (ctrOffset > 0) {
@@ -2838,13 +3021,14 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           if (blocksAdvanced > 0) advanceCtr128(ctrIv, blocksAdvanced);
           ctrOffset = total % 16;
           const outBuf = Buffer.from(outSlice);
-          return outputEncoding ? outBuf.toString(outputEncoding) : outBuf;
+          return outEnc ? outBuf.toString(outEnc) : outBuf;
         }
         if (buf.byteLength > 0) chunks.push(buf);
-        return outputEncoding ? '' : Buffer.alloc(0);
+        return outEnc ? '' : Buffer.alloc(0);
       },
       final(outputEncoding) {
         if (finalized) throw new Error('Cipher/Decipher already finalized');
+        const outEnc = checkOutputEncoding(outputEncoding);
         finalized = true;
         let outBuf;
         if (spec.kind === 'gcm' || spec.kind === 'chacha') {
@@ -2916,9 +3100,10 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         } else {
           outBuf = Buffer.alloc(0);
         }
-        return outputEncoding ? outBuf.toString(outputEncoding) : outBuf;
+        return outEnc ? outBuf.toString(outEnc) : outBuf;
       },
     });
+    inst[isDecipher ? kDecipherivBrand : kCipherivBrand] = true;
     return inst;
   }
   cryptoApi.createCipheriv = function createCipheriv(algorithm, key, iv, options) {
@@ -6364,10 +6549,20 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         : cipherByName.get(nameOrNid.toLowerCase());
       if (!entry) return undefined;
       if (options) {
-        if (options.keyLength !== undefined && options.keyLength !== entry.keyLength) return undefined;
+        if (options.keyLength !== undefined) {
+          if (typeof options.keyLength !== 'number') {
+            argError('ERR_INVALID_ARG_TYPE', `The "options.keyLength" property must be of type number.${cryptoRecv(options.keyLength)}`);
+          }
+          if (options.keyLength !== entry.keyLength) return undefined;
+        }
         if (options.ivLength !== undefined) {
-          if (entry.mode === 'gcm' || entry.mode === 'ocb') {
+          if (typeof options.ivLength !== 'number') {
+            argError('ERR_INVALID_ARG_TYPE', `The "options.ivLength" property must be of type number.${cryptoRecv(options.ivLength)}`);
+          }
+          if (entry.mode === 'gcm') {
             if (options.ivLength < 1) return undefined;
+          } else if (entry.mode === 'ocb') {
+            if (options.ivLength < 1 || options.ivLength >= 16) return undefined;
           } else if (entry.mode === 'ccm') {
             if (options.ivLength < 7 || options.ivLength > 13) return undefined;
           } else if (options.ivLength !== entry.ivLength) {
@@ -7065,21 +7260,57 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   }
   if (typeof cryptoApi.Hash !== 'function' && typeof cryptoApi.createHash === 'function') {
     cryptoApi.Hash = function Hash(algorithm, options) { return cryptoApi.createHash(algorithm, options); };
+    Object.defineProperty(cryptoApi.Hash, Symbol.hasInstance, {
+      configurable: true,
+      value(v) { return Boolean(v && typeof v === 'object' && (v[kHashBrand] || (typeof v.update === 'function' && typeof v.digest === 'function' && typeof v.copy === 'function'))); },
+    });
   }
   if (typeof cryptoApi.Hmac !== 'function' && typeof cryptoApi.createHmac === 'function') {
     cryptoApi.Hmac = function Hmac(hmac, key, options) { return cryptoApi.createHmac(hmac, key, options); };
+    Object.defineProperty(cryptoApi.Hmac, Symbol.hasInstance, {
+      configurable: true,
+      value(v) { return Boolean(v && typeof v === 'object' && v[kHmacBrand]); },
+    });
   }
   if (typeof cryptoApi.Sign !== 'function' && typeof cryptoApi.createSign === 'function') {
+    const origCreateSign = cryptoApi.createSign;
+    cryptoApi.createSign = function createSign(algorithm, options) {
+      const inst = origCreateSign.call(this, algorithm, options);
+      if (inst && typeof inst === 'object') inst[kSignBrand] = true;
+      return inst;
+    };
     cryptoApi.Sign = function Sign(algorithm, options) { return cryptoApi.createSign(algorithm, options); };
+    Object.defineProperty(cryptoApi.Sign, Symbol.hasInstance, {
+      configurable: true,
+      value(v) { return Boolean(v && typeof v === 'object' && v[kSignBrand]); },
+    });
   }
   if (typeof cryptoApi.Verify !== 'function' && typeof cryptoApi.createVerify === 'function') {
+    const origCreateVerify = cryptoApi.createVerify;
+    cryptoApi.createVerify = function createVerify(algorithm, options) {
+      const inst = origCreateVerify.call(this, algorithm, options);
+      if (inst && typeof inst === 'object') inst[kVerifyBrand] = true;
+      return inst;
+    };
     cryptoApi.Verify = function Verify(algorithm, options) { return cryptoApi.createVerify(algorithm, options); };
+    Object.defineProperty(cryptoApi.Verify, Symbol.hasInstance, {
+      configurable: true,
+      value(v) { return Boolean(v && typeof v === 'object' && v[kVerifyBrand]); },
+    });
   }
   if (typeof cryptoApi.Cipheriv !== 'function' && typeof cryptoApi.createCipheriv === 'function') {
     cryptoApi.Cipheriv = function Cipheriv(cipher, key, iv, options) { return cryptoApi.createCipheriv(cipher, key, iv, options); };
+    Object.defineProperty(cryptoApi.Cipheriv, Symbol.hasInstance, {
+      configurable: true,
+      value(v) { return Boolean(v && typeof v === 'object' && v[kCipherivBrand]); },
+    });
   }
   if (typeof cryptoApi.Decipheriv !== 'function' && typeof cryptoApi.createDecipheriv === 'function') {
     cryptoApi.Decipheriv = function Decipheriv(cipher, key, iv, options) { return cryptoApi.createDecipheriv(cipher, key, iv, options); };
+    Object.defineProperty(cryptoApi.Decipheriv, Symbol.hasInstance, {
+      configurable: true,
+      value(v) { return Boolean(v && typeof v === 'object' && v[kDecipherivBrand]); },
+    });
   }
 
   // ---- http header validators & WebSocket/CloseEvent/MessageEvent re-exports ----
