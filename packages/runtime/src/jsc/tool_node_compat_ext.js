@@ -76,7 +76,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               wrapper.close();
               return;
             }
-            const res = fn.apply(wrapper, cbArgs);
+            const res = Reflect.apply(fn, wrapper, cbArgs);
             if (wrapper._destroyed || wrapper._idleTimeout === -1 || wrapper._onTimeout === null) {
               wrapper.close();
             }
@@ -87,9 +87,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               wrapper.close();
               return;
             }
+            const res = Reflect.apply(fn, wrapper, cbArgs);
+            if (kind === 'timeout' && !wrapper._destroyed && wrapper._idleTimeout !== -1 && wrapper._onTimeout !== null && wrapper._repeat && Number(wrapper._repeat) > 0) {
+              const repDelay = Math.max(1, Math.trunc(Number(wrapper._repeat)));
+              inner = origSetTimeout(wrappedFn, repDelay, ...args);
+              entry.inner = inner;
+              if (!refd && inner && typeof inner.unref === 'function') inner.unref();
+              return res;
+            }
             wrapper._destroyed = true;
             if (numericId) idToWrapper.delete(numericId);
-            return fn.apply(wrapper, cbArgs);
+            return res;
           };
       const createInner = () => (kind === 'interval'
         ? origSetInterval(wrappedFn, effDelay, ...args)
@@ -103,6 +111,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         _destroyed: false,
         _idleTimeout: kind === 'immediate' ? -1 : effDelay,
         _onTimeout: fn,
+        _repeat: kind === 'interval' ? effDelay : null,
         close() {
           wrapper._destroyed = true;
           wrapper._idleTimeout = -1;
