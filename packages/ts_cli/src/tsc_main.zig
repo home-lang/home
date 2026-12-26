@@ -3476,7 +3476,7 @@ fn compiledOutputsAreCurrent(
             else => return false,
         };
         const ext_ptr: ?*const std.StringHashMapUnmanaged(ts_emit.ConstEnumTable) = if (external_const_enums.count() > 0) &external_const_enums else null;
-        const expected = try renderDeclarationOutput(arena, compilation, newlineForConfig(cfg), co.strip_internal == true, co.emit_bom == true, forceModuleDtsForFile(co, file.path), CheckerResolverAdapter.javaScriptPath(file.path), ext_ptr);
+        const expected = try renderDeclarationOutput(arena, compilation, file.path, newlineForConfig(cfg), co.strip_internal == true, co.emit_bom == true, forceModuleDtsForFile(co, file.path), CheckerResolverAdapter.javaScriptPath(file.path), ext_ptr);
         if (!std.mem.eql(u8, actual, expected)) return false;
     }
     return true;
@@ -3594,7 +3594,7 @@ fn unaffectedEmitClosure(
                     if (!std.mem.eql(u8, prior_sig, actual_sig)) break :blk;
                     var ext_ce = try collectExternalConstEnumsForFile(arena, arena, program, file);
                     const ext_ptr: ?*const std.StringHashMapUnmanaged(ts_emit.ConstEnumTable) = if (ext_ce.count() > 0) &ext_ce else null;
-                    const new_body = try renderDeclarationOutput(arena, compilation, newline, strip_internal, emit_bom, false, CheckerResolverAdapter.javaScriptPath(file.path), ext_ptr);
+                    const new_body = try renderDeclarationOutput(arena, compilation, file.path, newline, strip_internal, emit_bom, false, CheckerResolverAdapter.javaScriptPath(file.path), ext_ptr);
                     if (std.mem.eql(u8, declarationBodyWithoutMapUrl(old_dts), new_body)) {
                         propagates_clean_signature[i] = true;
                     }
@@ -9570,6 +9570,7 @@ fn forceModuleDtsForFile(co: tsconfig_mod.CompilerOptions, file_path: []const u8
 fn renderDeclarationOutput(
     gpa: std.mem.Allocator,
     compilation: *const ts_driver.Compilation,
+    source_path: []const u8,
     newline: []const u8,
     strip_internal: bool,
     emit_bom: bool,
@@ -9585,7 +9586,9 @@ fn renderDeclarationOutput(
         .force_module_emit = force_module_emit,
         .is_js_source = is_js_source,
         .external_const_enums = external_const_enums,
+        .checked_types = if (compilation.checked_types_ready) &compilation.checked_types else null,
         .strict_null_checks = compilation.strict_null_checks,
+        .source_path = source_path,
     });
     defer emitter.deinit();
     emitter.setSource(compilation.source);
@@ -9989,7 +9992,9 @@ fn emitProgramOutputs(
                 .force_module_emit = dts_force_module,
                 .is_js_source = CheckerResolverAdapter.javaScriptPath(f.path),
                 .external_const_enums = ext_const_enums_ptr,
+                .checked_types = if (c.checked_types_ready) &c.checked_types else null,
                 .strict_null_checks = c.strict_null_checks,
+                .source_path = f.path,
             });
             defer emitter.deinit();
             emitter.setSource(f.source);
@@ -17093,6 +17098,58 @@ fn expectProjectCodes(case: ProjectCheckCase) !void {
     for (diagnostics) |diagnostic| try actual.append(gpa, diagnostic.code);
     std.mem.sort(u32, actual.items, {}, std.sort.asc(u32));
     try std.testing.expectEqualSlices(u32, case.codes, actual.items);
+}
+
+test "tsc_main: declarations name another file's types only with their type arguments" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var config = try tsconfig_mod.parseString(gpa, arena.allocator(), "{\"compilerOptions\":{\"declaration\":true,\"target\":\"es2022\",\"types\":[],\"module\":\"esnext\",\"moduleResolution\":\"bundler\"}}");
+    config.file_path = "/proj/tsconfig.json";
+    var vfs = ts_resolver.VirtualFs.init(gpa);
+    defer vfs.deinit();
+    try vfs.addFile("/proj/box.ts",
+        \\export interface Box<T> { v: T }
+        \\export class Cls<T> { c!: T }
+        \\export function mkBox(): Box<number> { return { v: 1 }; }
+        \\export function mkCls() { return new Cls<string>(); }
+    );
+    const source =
+        \\import { Box, Cls as Renamed, mkBox, mkCls } from "./box";
+        \\export const a = mkBox();
+        \\export const c = mkCls();
+        \\export const K = Renamed;
+        \\export const inst = new Renamed<number>();
+        \\export function f(x: Box<string>) { return { x }; }
+    ;
+    try vfs.addFile("/proj/use.ts", source);
+    var resolver = ts_resolver.Resolver.init(gpa, vfs.fs(), try resolverConfigFromConfig(arena.allocator(), config, null));
+    defer resolver.deinit();
+    var program = ts_program.Program.init(gpa, &resolver);
+    defer program.deinit();
+    const id = try program.add("/proj/use.ts", source);
+    var adapter = CheckerResolverAdapter.init(gpa, &resolver);
+    defer adapter.deinit();
+    var options = ts_driver.optionsFromConfig(&config);
+    adapter.setProgramSources(&program, options);
+    options.external_resolver = .{ .ptr = &adapter, .vtable = &CheckerResolverAdapter.vtable };
+    _ = try program.loadImportClosure(options);
+    try program.compileAll(options);
+    const file = program.fileById(id);
+    const out = try renderDeclarationOutput(arena.allocator(), file.compilation.?, file.path, "\n", false, false, false, false, null);
+    for ([_][]const u8{
+        "const a: Box<number>;",
+        "const K: typeof Renamed;",
+        "const inst: Renamed<number>;",
+        "x: Box<string>;",
+    }) |expected| {
+        if (std.mem.indexOf(u8, out, expected) == null) {
+            std.debug.print("missing {s} in:\n{s}\n", .{ expected, out });
+            return error.TestUnexpectedResult;
+        }
+    }
+    // `Renamed` alone would not be a valid type here.
+    try std.testing.expect(std.mem.indexOf(u8, out, "const c: Renamed;") == null);
 }
 
 test "tsc_main: dynamic import accepts the built-in Promise when no library is installed" {

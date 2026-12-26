@@ -124,6 +124,10 @@ const readonly_index_domains: Shape = .{ .fields = &.{
     .{ .name = "symbol", .shape = scalar },
     .{ .name = "pattern", .shape = scalar },
 } };
+const program_name: Shape = .{ .fields = &.{
+    .{ .name = "name", .shape = string_id },
+    .{ .name = "origin", .shape = string_id },
+} };
 const generator: Shape = .{ .fields = &.{
     .{ .name = "yield_type", .shape = type_id },
     .{ .name = "return_type", .shape = type_id },
@@ -162,6 +166,7 @@ fn tableShape(comptime field: std.meta.FieldEnum(check.CheckedTypes)) MapShape {
         .signature_decl_nodes,
         .type_parameter_decl_nodes,
         .class_decl_by_instance,
+        .local_alias_origins,
         .local_named_type_decl_by_id,
         .enum_nominal_decls,
         => .{ .key = type_id, .value = node_id },
@@ -197,6 +202,7 @@ fn tableShape(comptime field: std.meta.FieldEnum(check.CheckedTypes)) MapShape {
         .tuple_trailing_rest_types,
         .tuple_trailing_variadic_types,
         .module_augmented_interface_types,
+        .generic_instance_origins,
         => .{ .key = type_id, .value = type_id },
         .signature_nullish_array_defaults,
         .jsdoc_constraint_display_names,
@@ -239,7 +245,9 @@ fn tableShape(comptime field: std.meta.FieldEnum(check.CheckedTypes)) MapShape {
         .named_type_by_id,
         .enum_nominal_names,
         .synthetic_program_class_origins,
+        .program_type_display_names,
         => .{ .key = type_id, .value = string_id },
+        .program_definition_names => .{ .key = type_id, .value = program_name },
         .interface_extends_visibility_class, .class_parent => .{ .key = string_id, .value = string_id },
         .class_accessor_setter_types => .{ .key = accessor, .value = type_id },
         .last_iface_decl_for_name => .{ .key = string_id, .value = node_id },

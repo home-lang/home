@@ -4491,6 +4491,14 @@ const PriorJsDocPropertyAssignment = struct {
     section: usize,
 };
 
+/// The name of a generic definition from another file, and the declaration
+/// behind it: one declaration can have several definitions, and two
+/// declarations can share a name.
+pub const ProgramDefinitionName = struct {
+    name: hir_mod.StringId,
+    origin: hir_mod.StringId,
+};
+
 /// Canonical collection identities, distinct from user-defined type aliases.
 pub const BuiltinGenericKind = enum {
     map,
@@ -4710,6 +4718,13 @@ pub const CheckedTypes = struct {
     substituted_interface_display_names: std.AutoHashMapUnmanaged(TypeId, hir_mod.StringId) = .empty,
     substituted_interface_display_args: std.AutoHashMapUnmanaged(TypeId, []const TypeId) = .empty,
     builtin_object_names: std.AutoHashMapUnmanaged(TypeId, []const u8) = .empty,
+    /// The generic definition each materialized instance came from, and that
+    /// definition's local declaration or imported name. Declaration emit
+    /// prints `Name<Args>` from these.
+    generic_instance_origins: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty,
+    local_alias_origins: std.AutoHashMapUnmanaged(TypeId, NodeId) = .empty,
+    program_definition_names: std.AutoHashMapUnmanaged(TypeId, ProgramDefinitionName) = .empty,
+    program_type_display_names: std.AutoHashMapUnmanaged(TypeId, hir_mod.StringId) = .empty,
 
     // Checker borrows these values from its arena, source, interner, or
     // program inputs. CheckedTypes owns independent copies of every slice.
@@ -6432,7 +6447,7 @@ pub const Checker = struct {
     /// Display-only names for Program generic definitions and the concrete
     /// zero-argument object types resolved from them. These never participate
     /// in consumer name lookup or structural identity.
-    program_definition_names: std.AutoHashMapUnmanaged(TypeId, hir_mod.StringId) = .empty,
+    program_definition_names: std.AutoHashMapUnmanaged(TypeId, ProgramDefinitionName) = .empty,
     /// A union alias imported through Program keeps its source declaration
     /// identity even when another alias has identical members.
     program_definition_union_aliases: std.AutoHashMapUnmanaged(TypeId, hir_mod.StringId) = .empty,
@@ -7878,6 +7893,7 @@ pub const Checker = struct {
         };
         self.engine.setRestSignatures(&destination.rest_signatures);
         self.engine.implicit_index_excluded_types = &destination.implicit_index_excluded_types;
+        if (self.engine.generic_instance_origins != null) self.engine.generic_instance_origins = &destination.generic_instance_origins;
     }
 
     /// Check a complete source file. The HIR root must be a
@@ -125416,7 +125432,7 @@ pub const Checker = struct {
         var result = try self.resolveGenericType(substituted);
         if (self.program_definition_union_aliases.get(reference.origin)) |origin| {
             if (result < self.interner.pool.typeCount() and self.interner.pool.flagsOf(result).is_union) {
-                const name = self.program_definition_names.get(reference.origin) orelse definition.name;
+                const name = if (self.program_definition_names.get(reference.origin)) |known| known.name else definition.name;
                 result = try self.interner.internAliasedUnion(result, .{ .name = name, .origin = origin });
             }
         }
@@ -125428,7 +125444,7 @@ pub const Checker = struct {
         // as its origin would make recursion identity depend on lookup order.
         if (self.interner.pool.flagsOf(definition.body).is_object_type and result == substituted) {
             try self.generic_instance_origins.put(self.gpa, result, reference.origin);
-            const definition_name = self.program_definition_names.get(reference.origin) orelse definition.name;
+            const definition_name = if (self.program_definition_names.get(reference.origin)) |known| known.name else definition.name;
             if (definition_name != 0) {
                 const name = definition_name;
                 if (args.len == 0) {
@@ -125497,11 +125513,10 @@ pub const Checker = struct {
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidTypeGraph => return error.UnsupportedProgramType,
         };
-        try self.program_definition_names.put(
-            self.gpa,
-            definition,
-            self.string_interner.intern(declaration.name) catch return error.OutOfMemory,
-        );
+        try self.program_definition_names.put(self.gpa, definition, .{
+            .name = self.string_interner.intern(declaration.name) catch return error.OutOfMemory,
+            .origin = try self.programSchemaDeclarationOrigin(declaration),
+        });
         if (declaration.is_type_alias and declaration.body != null and declaration.body.?.* == .union_type) {
             try self.program_definition_union_aliases.put(self.gpa, definition, try self.programSchemaDeclarationOrigin(declaration));
         }
@@ -127098,7 +127113,10 @@ pub const Checker = struct {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.InvalidTypeGraph => return error.UnsupportedProgramType,
             };
-            try self.program_definition_names.put(self.gpa, definition, class_name);
+            try self.program_definition_names.put(self.gpa, definition, .{
+                .name = class_name,
+                .origin = try self.programSchemaDeclarationOrigin(declaration),
+            });
             try self.program_definition_classes.put(self.gpa, definition, .{
                 .name = class_name,
                 .origin = try self.programSchemaDeclarationOrigin(declaration),
@@ -219040,7 +219058,13 @@ pub const Checker = struct {
         try buf.append(arena, '<');
         for (args, 0..) |a, i| {
             if (i > 0) try buf.appendSlice(arena, ", ");
-            const arg_name = (try self.allocSimpleTypeName(a)) orelse return;
+            const arg_name = (try self.allocSimpleTypeName(a)) orelse {
+                // There is no text for this argument yet; keep the recipe.
+                if (!result_flags.is_object_type or self.substituted_interface_display_names.contains(t)) return;
+                try self.substituted_interface_display_names.put(self.gpa, t, alias_name);
+                try self.substituted_interface_display_args.put(self.gpa, t, try arena.dupe(TypeId, args));
+                return;
+            };
             try buf.appendSlice(arena, arg_name);
         }
         try buf.append(arena, '>');

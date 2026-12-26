@@ -45,7 +45,12 @@ pub const Options = struct {
     is_js_source: bool = false,
     max_inferred_type_serialization_len: usize = 1_000_000,
     external_const_enums: ?*const std.StringHashMapUnmanaged(js_emit.ConstEnumTable) = null,
+    /// What the checker recorded about each type: names, type arguments,
+    /// parameter names and tuple layouts. Types print by structure without it.
+    checked_types: ?*const ts_checker.CheckedTypes = null,
     strict_null_checks: bool = true,
+    /// The checker's path for this file, to recognize its own declarations.
+    source_path: []const u8 = "",
 };
 
 pub const Diagnostic = struct {
@@ -77,6 +82,18 @@ pub const Emitter = struct {
     source: ?[]const u8 = null,
     import_uses: std.StringHashMapUnmanaged(void) = .empty,
     type_names: std.AutoHashMapUnmanaged(ts_checker.TypeId, []const u8) = .empty,
+    /// Type → the declaration it is the declared type of.
+    type_decls: std.AutoHashMapUnmanaged(ts_checker.TypeId, NodeId) = .empty,
+    /// Names the file's top level gives a type, with the declaration, or
+    /// `none_node_id` for an import or a namespace.
+    file_types: std.StringHashMapUnmanaged(NodeId) = .empty,
+    /// Exported name → the name this file imports it as.
+    imported_types: std.StringHashMapUnmanaged([]const u8) = .empty,
+    /// Type declaration in a namespace → `N.` or `N.M.`.
+    qualifiers: std.AutoHashMapUnmanaged(NodeId, []const u8) = .empty,
+    owned_qualifiers: std.ArrayListUnmanaged([]const u8) = .empty,
+    /// The namespaces being printed, outermost first.
+    namespace_path: std.ArrayListUnmanaged([]const u8) = .empty,
     kept_locals: std.AutoHashMapUnmanaged(NodeId, void) = .empty,
     /// Members of namespace bodies that belong in the output.
     kept_namespace_members: std.AutoHashMapUnmanaged(NodeId, void) = .empty,
@@ -138,6 +155,13 @@ pub const Emitter = struct {
     pub fn deinit(self: *Emitter) void {
         self.import_uses.deinit(self.gpa);
         self.type_names.deinit(self.gpa);
+        self.type_decls.deinit(self.gpa);
+        self.file_types.deinit(self.gpa);
+        self.imported_types.deinit(self.gpa);
+        self.namespace_path.deinit(self.gpa);
+        self.qualifiers.deinit(self.gpa);
+        for (self.owned_qualifiers.items) |text| self.gpa.free(text);
+        self.owned_qualifiers.deinit(self.gpa);
         self.kept_locals.deinit(self.gpa);
         self.kept_namespace_members.deinit(self.gpa);
         if (self.signature_decls) |*decls| decls.deinit(self.gpa);
@@ -333,6 +357,101 @@ pub const Emitter = struct {
         }
     }
 
+    /// Record what `stmts` declare for `renderNamedTypeInto`, namespaces included.
+    fn indexTypeDeclarations(self: *Emitter, stmts: []const NodeId, top_level: bool, qualifier: []const u8) error{OutOfMemory}!void {
+        for (stmts) |raw| {
+            const node = if (self.hir.kindOf(raw) == .export_decl) blk: {
+                const decl = hir_mod.exportOf(self.hir, raw).decl;
+                break :blk if (decl == hir_mod.none_node_id) continue else decl;
+            } else raw;
+            switch (self.hir.kindOf(node)) {
+                .class_decl, .interface_decl, .type_alias_decl, .enum_decl => {
+                    const name_node = self.typeDeclarationName(node) orelse continue;
+                    if (top_level) try self.file_types.put(self.gpa, self.identifierText(name_node), node);
+                    if (qualifier.len > 0) try self.qualifiers.put(self.gpa, node, qualifier);
+                    for ([_]ts_checker.TypeId{ self.hir.typeOf(node), self.hir.typeOf(name_node) }) |t| {
+                        if (t < ts_checker.types.Primitive.first_dynamic or t >= self.type_interner.?.pool.typeCount()) continue;
+                        const flags = self.type_interner.?.pool.flagsOf(t);
+                        // `type F = () => void` names its signature; `type F = typeof f` does not.
+                        const names_signature = flags.is_signature and self.hir.kindOf(node) == .type_alias_decl and
+                            self.isFunctionTypeNode(hir_mod.typeAliasOf(self.hir, node).aliased);
+                        if (!flags.is_object_type and !flags.is_union and !flags.is_intersection and !names_signature) continue;
+                        const entry = try self.type_decls.getOrPut(self.gpa, t);
+                        if (!entry.found_existing) entry.value_ptr.* = node;
+                    }
+                },
+                .namespace_decl => {
+                    const n = hir_mod.namespaceOf(self.hir, node);
+                    if (top_level and !self.isAmbientModuleBlock(node) and self.hir.kindOf(n.name) == .identifier) {
+                        const entry = try self.file_types.getOrPut(self.gpa, self.identifierText(n.name));
+                        if (!entry.found_existing) entry.value_ptr.* = hir_mod.none_node_id;
+                    }
+                    if (n.is_string_named or self.hir.kindOf(n.name) != .identifier) continue;
+                    var inner = qualifier;
+                    if (!self.isGlobalAugmentation(node)) {
+                        inner = try std.fmt.allocPrint(self.gpa, "{s}{s}.", .{ qualifier, self.identifierText(n.name) });
+                        errdefer self.gpa.free(inner);
+                        try self.owned_qualifiers.append(self.gpa, inner);
+                    }
+                    try self.indexTypeDeclarations(hir_mod.namespaceBody(self.hir, node), false, inner);
+                },
+                .import_decl => if (top_level) {
+                    const imp = hir_mod.importOf(self.hir, node);
+                    if (imp.default_binding != hir_mod.none_node_id and self.hir.kindOf(imp.default_binding) == .identifier) {
+                        try self.file_types.put(self.gpa, self.identifierText(imp.default_binding), hir_mod.none_node_id);
+                    }
+                    for (hir_mod.importNamed(self.hir, node)) |spec| {
+                        if (self.hir.kindOf(spec) != .import_specifier) continue;
+                        const sp = hir_mod.importSpecifierOf(self.hir, spec);
+                        try self.file_types.put(self.gpa, self.interner.get(sp.local), hir_mod.none_node_id);
+                        try self.imported_types.put(self.gpa, self.interner.get(sp.imported), self.interner.get(sp.local));
+                    }
+                },
+                else => {},
+            }
+        }
+    }
+
+    fn identifierText(self: *const Emitter, node: NodeId) []const u8 {
+        return self.interner.get(hir_mod.identifierOf(self.hir, node).name);
+    }
+
+    fn isFunctionTypeNode(self: *const Emitter, node: NodeId) bool {
+        if (node == hir_mod.none_node_id) return false;
+        const kind = self.hir.kindOf(node);
+        return kind == .fn_type or kind == .constructor_type;
+    }
+
+    fn typeDeclarationName(self: *const Emitter, node: NodeId) ?NodeId {
+        const name = switch (self.hir.kindOf(node)) {
+            .class_decl => hir_mod.classOf(self.hir, node).name,
+            .interface_decl => hir_mod.interfaceOf(self.hir, node).name,
+            .type_alias_decl => hir_mod.typeAliasOf(self.hir, node).name,
+            .enum_decl => hir_mod.enumOf(self.hir, node).name,
+            else => return null,
+        };
+        if (name == hir_mod.none_node_id or self.hir.kindOf(name) != .identifier) return null;
+        return name;
+    }
+
+    fn typeDeclarationParameters(self: *const Emitter, node: NodeId) []const NodeId {
+        return switch (self.hir.kindOf(node)) {
+            .class_decl => blk: {
+                const c = hir_mod.classOf(self.hir, node);
+                break :blk self.hir.childSlice(c.type_params_start, c.type_params_len);
+            },
+            .interface_decl => blk: {
+                const i = hir_mod.interfaceOf(self.hir, node);
+                break :blk self.hir.childSlice(i.type_params_start, i.type_params_len);
+            },
+            .type_alias_decl => blk: {
+                const a = hir_mod.typeAliasOf(self.hir, node);
+                break :blk self.hir.childSlice(a.type_params_start, a.type_params_len);
+            },
+            else => &.{},
+        };
+    }
+
     fn populateTypeNames(self: *Emitter, stmts: []const NodeId) !void {
         if (self.type_interner == null) return;
         for (stmts) |raw| {
@@ -459,6 +578,7 @@ pub const Emitter = struct {
         }
         try js_emit.collectConstEnums(self.gpa, self.hir, self.interner, root, &self.local_const_enums, self.options.external_const_enums, false);
         try self.populateTypeNames(stmts);
+        if (self.type_interner != null) try self.indexTypeDeclarations(stmts, true, "");
         var has_import = false;
         var is_module = self.options.force_module_emit;
         var has_namespace = false;
@@ -481,6 +601,7 @@ pub const Emitter = struct {
             collector.collect_import_uses = true;
             try js_emit.collectConstEnums(self.gpa, self.hir, self.interner, root, &collector.local_const_enums, self.options.external_const_enums, false);
             try collector.populateTypeNames(stmts);
+            if (self.type_interner != null) try collector.indexTypeDeclarations(stmts, true, "");
             for (stmts) |node| {
                 // Without a module marker every top-level declaration is public.
                 if (!self.isExport(node) and !self.isAmbientModuleBlock(node) and
@@ -1089,12 +1210,14 @@ pub const Emitter = struct {
             try buf.appendSlice(self.gpa, "any");
             return;
         }
-        if (self.nominalNameOf(ti, id)) |nominal| {
+        const flags = ti.pool.flagsOf(id);
+        if (self.options.checked_types) |checked| {
+            if (try self.renderNamedTypeInto(buf, ti, checked, id, rec_depth, indent_depth, stack)) return;
+        } else if (self.nominalNameOf(ti, id)) |nominal| {
             try self.noteImportUse(nominal);
             try buf.appendSlice(self.gpa, nominal);
             return;
         }
-        const flags = ti.pool.flagsOf(id);
         const tracks = flags.is_object_type or flags.is_signature or flags.is_union or flags.is_intersection or flags.is_tuple;
         if (tracks) {
             for (stack.items) |seen| {
@@ -1234,6 +1357,9 @@ pub const Emitter = struct {
             return;
         }
         if (flags.is_object_type and !flags.is_union and !flags.is_intersection) {
+            if (self.options.checked_types) |checked| {
+                if (try self.renderCheckedTupleInto(buf, ti, checked, id, rec_depth, indent_depth, stack)) return;
+            }
             if (ti.objectIsArrayType(id)) {
                 const members = ti.objectMembers(id);
                 var is_ro = false;
@@ -1466,7 +1592,7 @@ pub const Emitter = struct {
             if (is_construct_sig) try buf.appendSlice(self.gpa, "new ");
             return self.renderSignatureInto(buf, ti, m.type, decl.signature, ": ", rec_depth, indent_depth, stack);
         }
-        if (m.is_readonly and !m.is_namespace_export) try buf.appendSlice(self.gpa, "readonly ");
+        if ((m.is_readonly and !m.is_namespace_export) or self.isGetterOnly(m.decl_node)) try buf.appendSlice(self.gpa, "readonly ");
         if (decl.written_name == null and std.mem.startsWith(u8, member_name, "Symbol.")) {
             // The checker names a `[Symbol.iterator]` member "Symbol.iterator",
             // and one keyed by a unique symbol `key` "[computed:key]".
@@ -1490,6 +1616,369 @@ pub const Emitter = struct {
             return self.renderSignatureInto(buf, ti, m.type, decl.signature, " => ", rec_depth, indent_depth, stack);
         }
         try self.renderTypeIdInto(buf, ti, m.type, rec_depth + 1, indent_depth, stack, false, false, false);
+    }
+
+    /// Library types an inferred type may be printed as. A generic type the
+    /// checker names but this file neither declares nor imports prints by
+    /// structure unless it is one of these.
+    const library_types = std.StaticStringMap(void).initComptime(blk: {
+        const names = ts_checker.ProgramClassSchema.builtin_object_type_names ++
+            ts_checker.ProgramClassSchema.builtin_generic_type_names ++ [_][]const u8{
+            "WeakRef",        "MapIterator",         "SetIterator",          "ArrayIterator", "StringIterator",
+            "Record",         "Partial",             "Required",             "Readonly",      "Pick",
+            "Omit",           "Exclude",             "Extract",              "NonNullable",   "Awaited",
+            "IteratorResult", "IteratorYieldResult", "IteratorReturnResult",
+        };
+        var entries: [names.len]struct { []const u8 } = undefined;
+        for (names, 0..) |name, i| entries[i] = .{name};
+        break :blk entries;
+    });
+
+    const TypeArguments = []const ts_checker.TypeId;
+
+    /// Print a type the way TypeScript names it, `Name<Args>`, when the
+    /// checker knows its name and the declaration file can see that name.
+    /// Prints nothing and returns false otherwise.
+    fn renderNamedTypeInto(
+        self: *Emitter,
+        buf: *std.ArrayListUnmanaged(u8),
+        ti: *const ts_checker.Interner,
+        checked: *const ts_checker.CheckedTypes,
+        id: ts_checker.TypeId,
+        rec_depth: u32,
+        indent_depth: u32,
+        stack: *std.ArrayListUnmanaged(ts_checker.TypeId),
+    ) TypeRenderErr!bool {
+        if (id < ts_checker.types.Primitive.first_dynamic) return false;
+        const flags = ti.pool.flagsOf(id);
+        const is_compound = flags.is_union or flags.is_intersection;
+        var name: TypeReference = undefined;
+        var args: TypeArguments = &.{};
+        if (flags.is_instantiation and !is_compound) {
+            const reference = ti.pool.instantiation_payloads.items[ti.pool.payloadOf(id)];
+            args = ti.pool.type_arg_pool.items[reference.args_start..][0..reference.args_len];
+            name = self.definitionReference(checked, reference.origin, args.len) orelse return false;
+        } else if (!flags.is_object_type and !is_compound and !flags.is_signature and !flags.is_mapped and !flags.is_conditional) {
+            return false;
+        } else if (flags.is_object_type and !is_compound and ti.objectIsArrayType(id)) {
+            return false;
+        } else if (self.genericReference(checked, id)) |generic| {
+            name = generic.name;
+            args = generic.args;
+        } else if (checked.alias_type_args.contains(id) and !self.type_decls.contains(id)) {
+            // Its name without the type arguments would be a different type.
+            return false;
+        } else if (self.plainReference(ti, checked, id)) |plain| {
+            name = plain;
+        } else return false;
+
+        if (name.is_shadowed) try buf.appendSlice(self.gpa, "globalThis.") else {
+            const head = if (name.qualifier.len > 0) name.qualifier[0..std.mem.indexOfScalar(u8, name.qualifier, '.').?] else name.text;
+            try self.noteImportUse(head);
+        }
+        if (name.is_value) try buf.appendSlice(self.gpa, "typeof ");
+        try buf.appendSlice(self.gpa, name.qualifier);
+        try buf.appendSlice(self.gpa, name.text);
+        if (args.len == 0) {
+            if (name.own_parameters.len == 0) return true;
+            try buf.append(self.gpa, '<');
+            for (name.own_parameters, 0..) |node, i| {
+                if (i > 0) try buf.appendSlice(self.gpa, ", ");
+                try buf.appendSlice(self.gpa, self.interner.get(hir_mod.typeParameterOf(self.hir, node).name));
+            }
+            try buf.append(self.gpa, '>');
+            return true;
+        }
+        try buf.append(self.gpa, '<');
+        for (args, 0..) |arg, i| {
+            if (i > 0) try buf.appendSlice(self.gpa, ", ");
+            try self.renderTypeIdInto(buf, ti, arg, rec_depth + 1, indent_depth, stack, false, false, false);
+        }
+        try buf.append(self.gpa, '>');
+        return true;
+    }
+
+    const TypeReference = struct {
+        /// `N.` or `N.M.`, empty at the top level.
+        qualifier: []const u8 = "",
+        text: []const u8,
+        /// The class value itself, `typeof C`.
+        is_value: bool = false,
+        /// A library type whose plain name means something else in this file.
+        is_shadowed: bool = false,
+        /// Set for a generic declaration's own type, `Box<T>` inside `Box`.
+        own_parameters: []const NodeId = &.{},
+    };
+
+    fn genericReference(self: *Emitter, checked: *const ts_checker.CheckedTypes, id: ts_checker.TypeId) ?struct { name: TypeReference, args: TypeArguments } {
+        if (checked.builtin_generic_kinds.get(id)) |kind| {
+            const args = checked.alias_type_args.get(id) orelse checked.substituted_interface_display_args.get(id) orelse return null;
+            // The checker reads a file's own `Map<K, V>` as the library's.
+            const own = self.file_types.get(kind.name()) orelse hir_mod.none_node_id;
+            if (own != hir_mod.none_node_id and self.argumentsFit(own, args.len)) return .{ .name = .{ .text = kind.name() }, .args = args };
+            return .{ .name = self.libraryReference(kind.name()) orelse return null, .args = args };
+        }
+        var args = checked.alias_type_args.get(id) orelse checked.substituted_interface_display_args.get(id) orelse return null;
+        if (args.len == 0) return null;
+        const alias_text: ?[]const u8 = if (checked.alias_display_names.get(id)) |text| genericNameOf(text) else null;
+        const text = alias_text orelse blk: {
+            const name_id = checked.substituted_interface_display_names.get(id) orelse
+                checked.class_name_by_instance.get(id) orelse return null;
+            args = checked.substituted_interface_display_args.get(id) orelse args;
+            break :blk self.interner.get(name_id);
+        };
+        // The Promise shape has its own rendering.
+        if (std.mem.eql(u8, text, "Promise") and !self.file_types.contains("Promise")) return null;
+        const decls = [_]?NodeId{
+            if (checked.generic_instance_origins.get(id)) |origin| checked.local_alias_origins.get(origin) else null,
+            checked.generic_interface_decl_by_instance.get(id),
+            checked.class_decl_by_instance.get(id),
+        };
+        for (decls) |maybe| {
+            const decl = maybe orelse continue;
+            const reference = self.declarationReference(decl) orelse continue;
+            if (std.mem.eql(u8, reference.text, text)) {
+                return if (self.argumentsFit(decl, args.len)) .{ .name = reference, .args = args } else null;
+            }
+        }
+        if (checked.generic_instance_origins.get(id)) |origin| if (checked.program_definition_names.get(origin)) |definition| {
+            const reference = self.ownDefinitionReference(definition, args.len) orelse self.importedReference(checked, text) orelse return null;
+            return .{ .name = reference, .args = args };
+        };
+        if (self.file_types.get(text)) |decl| {
+            if (decl != hir_mod.none_node_id) {
+                const reference = self.declarationReference(decl) orelse return null;
+                return if (self.argumentsFit(decl, args.len)) .{ .name = reference, .args = args } else null;
+            }
+        }
+        if (self.importedReference(checked, text)) |reference| return .{ .name = reference, .args = args };
+        return .{ .name = self.libraryReference(text) orelse return null, .args = args };
+    }
+
+    /// The name of a type that has no type arguments of its own.
+    fn plainReference(self: *Emitter, ti: *const ts_checker.Interner, checked: *const ts_checker.CheckedTypes, id: ts_checker.TypeId) ?TypeReference {
+        if (self.type_decls.get(id)) |decl| {
+            var reference = self.declarationReference(decl) orelse return null;
+            reference.own_parameters = self.typeDeclarationParameters(decl);
+            return reference;
+        }
+        // An import binding's own type, and enums.
+        if (self.type_names.get(id)) |text| return .{ .text = text };
+        for ([_]?NodeId{ checked.class_decl_by_instance.get(id), checked.local_named_type_decl_by_id.get(id), checked.generic_interface_decl_by_instance.get(id) }) |maybe| {
+            const decl = maybe orelse continue;
+            const reference = self.declarationReference(decl) orelse return null;
+            return if (self.typeDeclarationParameters(decl).len == 0) reference else null;
+        }
+        if (checked.class_name_by_static.get(id)) |name| {
+            const text = self.interner.get(name);
+            const decl = self.file_types.get(text) orelse hir_mod.none_node_id;
+            var reference: ?TypeReference = if (decl == hir_mod.none_node_id)
+                self.importedReference(checked, text)
+            else if (self.hir.kindOf(decl) == .class_decl) self.declarationReference(decl) else null;
+            if (reference) |*r| r.is_value = true;
+            return reference;
+        }
+        for ([_]?string_interner.StringId{ checked.program_type_display_names.get(id), checked.class_name_by_instance.get(id) }) |maybe| {
+            const name = maybe orelse continue;
+            // A generic type whose arguments are not recorded has no short name.
+            var definitions = checked.program_definition_names.iterator();
+            while (definitions.next()) |entry| {
+                if (entry.value_ptr.name != name) continue;
+                const definition = ti.genericDefinition(entry.key_ptr.*) orelse return null;
+                if (definition.parameters_len > 0) return null;
+            }
+            // Another file's `new C<string>()` arrives as a `C` without parameters.
+            if (checked.class_name_by_instance.contains(id) and self.importedClassIsGeneric(ti, checked, name)) return null;
+            return self.importedReference(checked, self.interner.get(name));
+        }
+        if (!ti.pool.flagsOf(id).is_object_type or ti.objectMembers(id).len == 0) return null;
+        return self.libraryReference(checked.builtin_object_names.get(id) orelse return null);
+    }
+
+    fn definitionReference(self: *Emitter, checked: *const ts_checker.CheckedTypes, origin: ts_checker.TypeId, arg_count: usize) ?TypeReference {
+        if (checked.local_alias_origins.get(origin)) |decl| {
+            return if (self.argumentsFit(decl, arg_count)) self.declarationReference(decl) else null;
+        }
+        const definition = checked.program_definition_names.get(origin) orelse return null;
+        return self.ownDefinitionReference(definition, arg_count) orelse self.importedReference(checked, self.interner.get(definition.name));
+    }
+
+    /// A declaration of this file that the checker reached through the program.
+    fn ownDefinitionReference(self: *const Emitter, definition: anytype, arg_count: usize) ?TypeReference {
+        const decl = self.file_types.get(self.interner.get(definition.name)) orelse return null;
+        if (decl == hir_mod.none_node_id or !self.argumentsFit(decl, arg_count)) return null;
+        // The origin ends in `path:position`.
+        const origin = self.interner.get(definition.origin);
+        const colon = std.mem.lastIndexOfScalar(u8, origin, ':') orelse return null;
+        const position = std.fmt.parseInt(u32, origin[colon + 1 ..], 10) catch return null;
+        if (position != self.hir.spanOf(decl).start or !std.mem.endsWith(u8, origin[0..colon], self.options.source_path)) return null;
+        return self.declarationReference(decl);
+    }
+
+    /// `Name` from the checker's `Name<…>` display text.
+    fn genericNameOf(text: []const u8) ?[]const u8 {
+        const open = std.mem.indexOfScalar(u8, text, '<') orelse return null;
+        if (open == 0 or !std.mem.endsWith(u8, text, ">")) return null;
+        for (text[0..open]) |c| if (!isAsciiIdentByte(c) and c < 0x80) return null;
+        return text[0..open];
+    }
+
+    fn argumentsFit(self: *const Emitter, decl: NodeId, count: usize) bool {
+        const parameters = self.typeDeclarationParameters(decl);
+        if (count > parameters.len) return false;
+        for (parameters[count..]) |node| {
+            if (hir_mod.typeParameterOf(self.hir, node).default == hir_mod.none_node_id) return false;
+        }
+        return true;
+    }
+
+    fn libraryReference(self: *const Emitter, text: []const u8) ?TypeReference {
+        if (!library_types.has(text)) return null;
+        return .{ .text = text, .is_shadowed = self.file_types.contains(text) };
+    }
+
+    /// The local name for a type another file declares as `text`. Two types of
+    /// that name reached this file, so the name alone cannot tell them apart.
+    fn importedReference(self: *const Emitter, checked: *const ts_checker.CheckedTypes, text: []const u8) ?TypeReference {
+        const local = self.imported_types.get(text) orelse return null;
+        var first: ?[]const u8 = null;
+        var names = checked.program_definition_names.valueIterator();
+        while (names.next()) |entry| {
+            if (!std.mem.eql(u8, self.interner.get(entry.name), text)) continue;
+            const key = self.interner.get(entry.origin);
+            // `decl:` or `value:`, then the path and position.
+            const origin = key[(std.mem.indexOfScalar(u8, key, ':') orelse return null)..];
+            if (first) |known| {
+                if (!std.mem.eql(u8, known, origin)) return null;
+            } else first = origin;
+        }
+        return .{ .text = local };
+    }
+
+    /// Whether another file's class takes type arguments, going by its
+    /// constructor. True when its constructor is not known here.
+    fn importedClassIsGeneric(self: *const Emitter, ti: *const ts_checker.Interner, checked: *const ts_checker.CheckedTypes, name: string_interner.StringId) bool {
+        var is_known = false;
+        var statics = checked.class_name_by_static.iterator();
+        while (statics.next()) |entry| {
+            if (entry.value_ptr.* != name) continue;
+            for (ti.objectMembers(entry.key_ptr.*)) |member| {
+                if (!std.mem.eql(u8, self.interner.get(member.name), "__construct")) continue;
+                is_known = true;
+                if (checked.generic_signature_params.contains(member.type)) return true;
+                if (!ti.pool.flagsOf(member.type).is_intersection) continue;
+                for (ti.intersectionMembers(member.type)) |signature| {
+                    if (checked.generic_signature_params.contains(signature)) return true;
+                }
+            }
+        }
+        return !is_known;
+    }
+
+    /// How code at the current position names `decl`, or null when it cannot:
+    /// inside a function, an ambient module, or unexported from a namespace.
+    fn declarationReference(self: *const Emitter, decl: NodeId) ?TypeReference {
+        if (decl == hir_mod.none_node_id or decl >= self.hir.nodeCount()) return null;
+        const name_node = self.typeDeclarationName(decl) orelse return null;
+        const text = self.identifierText(name_node);
+        var names: [16][]const u8 = undefined;
+        var count: usize = 0;
+        var exported = true;
+        var child = decl;
+        var cur = self.hir.parentOf(decl);
+        while (cur != hir_mod.none_node_id) : ({
+            child = cur;
+            cur = self.hir.parentOf(cur);
+        }) switch (self.hir.kindOf(cur)) {
+            .export_decl => {},
+            .block_stmt => if (self.hir.parentOf(cur) != hir_mod.none_node_id and self.hir.kindOf(self.hir.parentOf(cur)) != .namespace_decl) return null,
+            .namespace_decl => {
+                const n = hir_mod.namespaceOf(self.hir, cur);
+                if (self.isGlobalAugmentation(cur)) break;
+                if (n.is_string_named or count == names.len or self.hir.kindOf(n.name) != .identifier) return null;
+                if (count == 0) exported = n.is_ambient or self.hir.kindOf(child) == .export_decl;
+                names[count] = self.identifierText(n.name);
+                count += 1;
+            },
+            else => return null,
+        };
+        if (count == 0) return .{ .text = text };
+        std.mem.reverse([]const u8, names[0..count]);
+        const inside = count <= self.namespace_path.items.len and for (names[0..count], self.namespace_path.items[0..count]) |a, b| {
+            if (!std.mem.eql(u8, a, b)) break false;
+        } else true;
+        if (inside) return .{ .text = text };
+        if (!exported) return null;
+        const qualifier = self.qualifiers.get(decl) orelse return null;
+        return .{ .qualifier = qualifier, .text = text };
+    }
+
+    /// `[A, B?, ...C[]]` for a tuple the checker stores as an object with
+    /// positional members.
+    fn renderCheckedTupleInto(
+        self: *Emitter,
+        buf: *std.ArrayListUnmanaged(u8),
+        ti: *const ts_checker.Interner,
+        checked: *const ts_checker.CheckedTypes,
+        id: ts_checker.TypeId,
+        rec_depth: u32,
+        indent_depth: u32,
+        stack: *std.ArrayListUnmanaged(ts_checker.TypeId),
+    ) TypeRenderErr!bool {
+        if (!checked.tuple_origin_types.contains(id)) return false;
+        if (checked.symbolic_tuple_layouts.get(id)) |segments| {
+            try buf.append(self.gpa, '[');
+            for (segments, 0..) |segment, i| {
+                if (i > 0) try buf.appendSlice(self.gpa, ", ");
+                if (segment.is_variadic) try buf.appendSlice(self.gpa, "...");
+                try self.renderTypeIdInto(buf, ti, segment.type, rec_depth + 1, indent_depth, stack, false, false, false);
+            }
+            try buf.append(self.gpa, ']');
+            return true;
+        }
+        const members = ti.objectMembers(id);
+        var count: usize = 0;
+        var is_readonly = true;
+        for (members) |m| {
+            const index = std.fmt.parseInt(usize, self.interner.get(m.name), 10) catch continue;
+            if (index != count) return false;
+            count += 1;
+            is_readonly = is_readonly and m.is_readonly;
+        }
+        if (count == 0) is_readonly = checked.readonly_index_types.contains(id);
+        if (is_readonly) try buf.appendSlice(self.gpa, "readonly ");
+        try buf.append(self.gpa, '[');
+        var index: usize = 0;
+        for (members) |m| {
+            _ = std.fmt.parseInt(usize, self.interner.get(m.name), 10) catch continue;
+            if (index > 0) try buf.appendSlice(self.gpa, ", ");
+            index += 1;
+            const start = buf.items.len;
+            try self.renderTypeIdInto(buf, ti, m.type, rec_depth + 1, indent_depth, stack, false, false, false);
+            if (!m.is_optional) continue;
+            const flags = ti.pool.flagsOf(m.type);
+            if (flags.is_signature or std.mem.indexOf(u8, buf.items[start..], " | ") != null) {
+                try buf.insert(self.gpa, start, '(');
+                try buf.append(self.gpa, ')');
+            }
+            try buf.append(self.gpa, '?');
+        }
+        if (checked.tuple_trailing_rest_types.get(id)) |rest| {
+            if (index > 0) try buf.appendSlice(self.gpa, ", ");
+            try buf.appendSlice(self.gpa, "...");
+            const flags = ti.pool.flagsOf(rest);
+            const needs_parens = flags.is_union or flags.is_intersection or flags.is_signature;
+            if (needs_parens) try buf.append(self.gpa, '(');
+            try self.renderTypeIdInto(buf, ti, rest, rec_depth + 1, indent_depth, stack, false, false, false);
+            if (needs_parens) try buf.append(self.gpa, ')');
+            try buf.appendSlice(self.gpa, "[]");
+        } else if (checked.tuple_trailing_variadic_types.get(id)) |rest| {
+            if (index > 0) try buf.appendSlice(self.gpa, ", ");
+            try buf.appendSlice(self.gpa, "...");
+            try self.renderTypeIdInto(buf, ti, rest, rec_depth + 1, indent_depth, stack, false, false, false);
+        }
+        try buf.append(self.gpa, ']');
+        return true;
     }
 
     const computed_name_prefix = "[computed:";
@@ -1565,6 +2054,38 @@ pub const Emitter = struct {
         return if (spelled == name) self.sourceSlice(self.hir.spanOf(key)) else null;
     }
 
+    /// Whether `node` is a getter in an object literal or class that has no
+    /// setter of that name.
+    fn isGetterOnly(self: *const Emitter, node: NodeId) bool {
+        const getter = self.accessorOf(node) orelse return false;
+        if (!getter.flags.is_getter) return false;
+        const owner = self.hir.parentOf(node);
+        if (owner == hir_mod.none_node_id) return false;
+        const siblings = switch (self.hir.kindOf(owner)) {
+            .object_literal => hir_mod.objectLiteralProps(self.hir, owner),
+            .class_decl, .class_expr => hir_mod.classMembers(self.hir, owner),
+            else => return false,
+        };
+        for (siblings) |sibling| {
+            const other = self.accessorOf(sibling) orelse continue;
+            if (other.flags.is_setter and other.flags.is_static == getter.flags.is_static and self.sameKey(other.name, getter.name)) return false;
+        }
+        return true;
+    }
+
+    /// The getter or setter function `member` declares.
+    fn accessorOf(self: *const Emitter, member: NodeId) ?hir_mod.FnDeclPayload {
+        if (member == hir_mod.none_node_id or member >= self.hir.nodeCount()) return null;
+        const node = switch (self.hir.kindOf(member)) {
+            .fn_decl, .fn_expr, .arrow_fn => member,
+            .object_property => hir_mod.objectPropertyOf(self.hir, member).value,
+            else => return null,
+        };
+        if (!self.isFunctionNode(node)) return null;
+        const f = hir_mod.fnDeclOf(self.hir, node);
+        return if (f.flags.is_getter or f.flags.is_setter) f else null;
+    }
+
     fn fnSignatureDecl(self: *const Emitter, node: NodeId) SignatureDecl {
         const has_local_types = self.isBesideLocalTypes(node);
         return .{
@@ -1609,11 +2130,75 @@ pub const Emitter = struct {
                 }
             }
         }
-        const node = self.signature_decls.?.get(id) orelse return null;
+        const node = self.signature_decls.?.get(id) orelse self.checkedSignatureNode(id);
         if (node == hir_mod.none_node_id) return null;
-        var decl = self.fnSignatureDecl(node);
+        var decl = if (self.isFunctionNode(node)) self.fnSignatureDecl(node) else self.fnTypeSignatureDecl(node);
         decl.types_apply = false;
         return decl;
+    }
+
+    /// The function or function type the checker built this signature from.
+    fn checkedSignatureNode(self: *const Emitter, id: ts_checker.TypeId) NodeId {
+        const checked = self.options.checked_types orelse return hir_mod.none_node_id;
+        var node = checked.signature_decl_nodes.get(id) orelse hir_mod.none_node_id;
+        if (node == hir_mod.none_node_id) if (checked.signature_param_nodes.get(id)) |params| {
+            if (params.len > 0 and params[0] < self.hir.nodeCount()) node = self.hir.parentOf(params[0]);
+        };
+        if (node == hir_mod.none_node_id or node >= self.hir.nodeCount()) return hir_mod.none_node_id;
+        return if (self.isFunctionNode(node) or self.isFunctionTypeNode(node)) node else hir_mod.none_node_id;
+    }
+
+    fn fnTypeSignatureDecl(self: *const Emitter, node: NodeId) SignatureDecl {
+        const ft = hir_mod.fnTypeOf(self.hir, node);
+        return .{
+            .type_params = self.hir.childSlice(ft.type_params_start, ft.type_params_len),
+            .params = self.hir.childSlice(ft.params_start, ft.params_len),
+            .return_type = ft.return_type,
+            // It may come from an instantiated generic type.
+            .types_apply = false,
+            .has_local_types = self.isBesideLocalTypes(node),
+        };
+    }
+
+    /// `x is T` for a type guard, whose checked return type is only `boolean`.
+    fn renderPredicateInto(
+        self: *Emitter,
+        buf: *std.ArrayListUnmanaged(u8),
+        ti: *const ts_checker.Interner,
+        signature: ts_checker.TypeId,
+        decl: ?SignatureDecl,
+        rec_depth: u32,
+        indent_depth: u32,
+        stack: *std.ArrayListUnmanaged(ts_checker.TypeId),
+    ) TypeRenderErr!bool {
+        const checked = self.options.checked_types orelse return false;
+        const predicate = checked.signature_predicates.get(signature) orelse return false;
+        var name: []const u8 = "this";
+        if (predicate.param_index != 0xFFFF) {
+            name = blk: {
+                if (decl) |d| {
+                    var index: usize = 0;
+                    for (d.params) |node| {
+                        const p = hir_mod.parameterOf(self.hir, node);
+                        if (self.isThisParameter(p)) continue;
+                        if (index == predicate.param_index and p.name != hir_mod.none_node_id and self.hir.kindOf(p.name) == .identifier) break :blk self.identifierText(p.name);
+                        index += 1;
+                    }
+                } else if (checked.signature_param_names.get(signature)) |names| {
+                    if (predicate.param_index < names.len) break :blk self.interner.get(names[predicate.param_index]);
+                }
+                return false;
+            };
+        }
+        const has_target = predicate.target_type != ts_checker.types.Primitive.none;
+        if (!has_target and !predicate.is_asserts) return false;
+        if (predicate.is_asserts) try buf.appendSlice(self.gpa, "asserts ");
+        try buf.appendSlice(self.gpa, name);
+        if (has_target) {
+            try buf.appendSlice(self.gpa, " is ");
+            try self.renderTypeIdInto(buf, ti, predicate.target_type, rec_depth + 1, indent_depth, stack, false, false, false);
+        }
+        return true;
     }
 
     fn sameParameterNames(self: *const Emitter, a: NodeId, b: NodeId) bool {
@@ -1665,13 +2250,15 @@ pub const Emitter = struct {
             if (payload.is_abstract_construct) try buf.appendSlice(self.gpa, "abstract ");
             if (payload.is_construct) try buf.appendSlice(self.gpa, "new ");
         }
-        if (decl) |d| {
+        // An instantiated signature keeps its declaration but not its type parameters.
+        const is_generic = if (self.options.checked_types) |checked| checked.generic_signature_params.contains(signature) else true;
+        if (decl) |d| if (is_generic) {
             if (d.has_local_types) {
                 try self.renderTypeParametersInto(buf, ti, d.type_params, rec_depth, indent_depth, stack);
             } else {
                 try self.appendEmitted(buf, indent_depth, emitTypeParameters, d.type_params);
             }
-        }
+        };
         try buf.append(self.gpa, '(');
         if (decl) |d| {
             var index: usize = 0;
@@ -1679,10 +2266,12 @@ pub const Emitter = struct {
                 if (i > 0) try buf.appendSlice(self.gpa, ", ");
                 const p = hir_mod.parameterOf(self.hir, node);
                 const is_this = self.isThisParameter(p);
-                const is_optional = self.parameterIsOptional(p);
+                const form = self.parameterForm(d.params[i..]);
+                const is_optional = form.is_optional;
                 if (p.flags.is_rest) try buf.appendSlice(self.gpa, "...");
                 if (p.name != hir_mod.none_node_id) try self.appendEmitted(buf, indent_depth, emitBindingName, p.name);
                 try buf.appendSlice(self.gpa, if (is_optional) "?: " else ": ");
+                const type_start = buf.items.len;
                 if (is_this and !d.types_apply and payload.has_this_type) {
                     try self.renderTypeIdInto(buf, ti, payload.this_type, rec_depth + 1, indent_depth, stack, false, false, false);
                 } else if (p.type_annotation != hir_mod.none_node_id and (d.types_apply or is_this)) {
@@ -1692,6 +2281,7 @@ pub const Emitter = struct {
                 } else {
                     try self.renderTypeIdInto(buf, ti, param_types[index], rec_depth + 1, indent_depth, stack, false, is_optional, false);
                 }
+                if (form.adds_undefined) try self.appendUndefined(buf, type_start);
                 if (!is_this) index += 1;
             }
         } else {
@@ -1699,10 +2289,22 @@ pub const Emitter = struct {
                 try buf.appendSlice(self.gpa, "this: ");
                 try self.renderTypeIdInto(buf, ti, payload.this_type, rec_depth + 1, indent_depth, stack, false, false, false);
             }
+            const checked = self.options.checked_types;
+            const names: []const string_interner.StringId = if (checked) |c| c.signature_param_names.get(signature) orelse &.{} else &.{};
+            const minimum = if (checked) |c| c.signature_min_args.get(signature) orelse param_types.len else param_types.len;
+            const has_rest = if (checked) |c| c.rest_signatures.contains(signature) else false;
             for (param_types, 0..) |p, i| {
                 if (i > 0 or payload.has_this_type) try buf.appendSlice(self.gpa, ", ");
-                try buf.print(self.gpa, "arg{d}: ", .{i});
-                try self.renderTypeIdInto(buf, ti, p, rec_depth + 1, indent_depth, stack, false, false, false);
+                const is_rest = has_rest and i + 1 == param_types.len;
+                const is_optional = i >= minimum and !is_rest;
+                if (is_rest) try buf.appendSlice(self.gpa, "...");
+                if (names.len == param_types.len) {
+                    try buf.appendSlice(self.gpa, self.interner.get(names[i]));
+                } else {
+                    try buf.print(self.gpa, "arg{d}", .{i});
+                }
+                try buf.appendSlice(self.gpa, if (is_optional) "?: " else ": ");
+                try self.renderTypeIdInto(buf, ti, p, rec_depth + 1, indent_depth, stack, false, is_optional, false);
             }
         }
         try buf.append(self.gpa, ')');
@@ -1712,6 +2314,7 @@ pub const Emitter = struct {
                 return self.appendEmitted(buf, indent_depth, emitTypeNode, d.return_type);
             }
         }
+        if (try self.renderPredicateInto(buf, ti, signature, decl, rec_depth, indent_depth, stack)) return;
         const ret = ti.signatureReturn(signature) orelse return buf.appendSlice(self.gpa, "void");
         try self.renderTypeIdInto(buf, ti, ret, rec_depth + 1, indent_depth, stack, false, false, false);
     }
@@ -2669,6 +3272,11 @@ pub const Emitter = struct {
         }
         try self.write(" {");
         const body = hir_mod.namespaceBody(self.hir, node);
+        const outer_path = self.namespace_path.items.len;
+        defer self.namespace_path.shrinkRetainingCapacity(outer_path);
+        if (!n.is_string_named and !is_global and self.hir.kindOf(n.name) == .identifier) {
+            try self.namespace_path.append(self.gpa, self.identifierText(n.name));
+        }
         const is_ambient = n.is_ambient or is_global;
         const saved_ambient = self.in_ambient_namespace;
         defer self.in_ambient_namespace = saved_ambient;
@@ -5217,7 +5825,14 @@ fn expectInferred(src: []const u8, expected: []const u8) !void {
     var checker = ts_checker.Checker.init(T.allocator, &s.hir, &ti, &s.sint, &engine);
     defer checker.deinit();
     try checker.checkSourceFile(s.root);
-    var em = Emitter.initWithTypes(T.allocator, &s.hir, &s.sint, &ti, .{ .indent = "    ", .multiline_object_types = true });
+    var checked: ts_checker.CheckedTypes = .{};
+    defer checked.deinit(T.allocator);
+    try checker.takeCheckedTypes(&checked);
+    var em = Emitter.initWithTypes(T.allocator, &s.hir, &s.sint, &ti, .{
+        .indent = "    ",
+        .multiline_object_types = true,
+        .checked_types = &checked,
+    });
     defer em.deinit();
     em.setSource(src);
     try em.emitSourceFile(s.root);
@@ -5266,24 +5881,6 @@ test "d.ts: inferred promises print as Promise" {
         \\export declare const o: {
         \\    m(x: string): Promise<string[]>;
         \\};
-        \\
-    );
-}
-
-test "d.ts: a quoted accessor signature is read by its unquoted name" {
-    try expectInferred(
-        \\export interface I { get "x-y"(): number; get 'z'(): string }
-        \\declare const a: I;
-        \\export const v = a["x-y"];
-        \\export const w = a.z;
-        \\
-    ,
-        \\export interface I {
-        \\    get "x-y"(): number;
-        \\    get 'z'(): string;
-        \\}
-        \\export declare const v: number;
-        \\export declare const w: string;
         \\
     );
 }
@@ -5337,6 +5934,7 @@ test "d.ts: a default before a required parameter is not optional" {
         \\export function g(a: string | undefined = "", b: string) {}
         \\export function r(a = 1, ...b: string[]) {}
         \\export const f = (a: () => void = () => {}, b: number) => b;
+        \\export const o = { m(a = 1, b: string) {} };
         \\
     ,
         \\export declare function d(a: number | undefined, b: string, c?: number): void;
@@ -5344,6 +5942,128 @@ test "d.ts: a default before a required parameter is not optional" {
         \\export declare function g(a: string | undefined, b: string): void;
         \\export declare function r(a?: number, ...b: string[]): void;
         \\export declare const f: (a: (() => void) | undefined, b: number) => number;
+        \\export declare const o: {
+        \\    m(a: number | undefined, b: string): void;
+        \\};
+        \\
+    );
+}
+
+test "d.ts: inferred types print by name with their type arguments" {
+    try expectInferred(
+        \\export const m = new Map<string, Set<number>>();
+        \\export const dt = new Date();
+        \\export function* gen() { yield 1; }
+        \\export interface Box<T> { v: T }
+        \\export function boxes(x: Box<number>[]) { return { x, y: x[0] }; }
+        \\class Gen<T> { v!: T; }
+        \\export function mk() { return new Gen<string>(); }
+        \\export namespace N {
+        \\    export interface In<T> { b: T }
+        \\    export function f(x: In<string>) { return x; }
+        \\}
+        \\export function outer(x: N.In<string>) { return x; }
+        \\
+    ,
+        \\export declare const m: Map<string, Set<number>>;
+        \\export declare const dt: Date;
+        \\export declare function gen(): Generator<number, void, unknown>;
+        \\export interface Box<T> {
+        \\    v: T;
+        \\}
+        \\export declare function boxes(x: Box<number>[]): {
+        \\    x: Box<number>[];
+        \\    y: Box<number>;
+        \\};
+        \\declare class Gen<T> {
+        \\    v: T;
+        \\}
+        \\export declare function mk(): Gen<string>;
+        \\export declare namespace N {
+        \\    interface In<T> {
+        \\        b: T;
+        \\    }
+        \\    function f(x: In<string>): In<string>;
+        \\}
+        \\export declare function outer(x: N.In<string>): N.In<string>;
+        \\export {};
+        \\
+    );
+}
+
+test "d.ts: a name that means something else here is not used for an inferred type" {
+    try expectInferred(
+        \\export interface Map<K, V> { mine: K; other: V }
+        \\export function a(x: Map<string, number>) { return x; }
+        \\export function local() { class L { x = 1; } return new L(); }
+        \\
+    ,
+        \\export interface Map<K, V> {
+        \\    mine: K;
+        \\    other: V;
+        \\}
+        \\export declare function a(x: Map<string, number>): Map<string, number>;
+        \\export declare function local(): {
+        \\    x: number;
+        \\};
+        \\
+    );
+}
+
+test "d.ts: tuples, spreads, getters and function types keep their form" {
+    try expectInferred(
+        \\export interface P { a: number; b: string }
+        \\export function sp(p: P) { return { ...p }; }
+        \\export const o = { get r() { return 1; }, get w() { return 1; }, set w(v) {} };
+        \\export function tt(x: readonly [number, string], y: [number, ...string[]]) { return { x, y }; }
+        \\export const k = {
+        \\    f: null! as (x: number, ...y: string[]) => string,
+        \\    h: null! as <T>(x?: T) => T,
+        \\    c: null! as new (x: string) => P,
+        \\};
+        \\export function guard() { return (x: unknown): x is string => true; }
+        \\
+    ,
+        \\export interface P {
+        \\    a: number;
+        \\    b: string;
+        \\}
+        \\export declare function sp(p: P): {
+        \\    a: number;
+        \\    b: string;
+        \\};
+        \\export declare const o: {
+        \\    readonly r: number;
+        \\    w: number;
+        \\};
+        \\export declare function tt(x: readonly [number, string], y: [number, ...string[]]): {
+        \\    x: readonly [number, string];
+        \\    y: [number, ...string[]];
+        \\};
+        \\export declare const k: {
+        \\    f: (x: number, ...y: string[]) => string;
+        \\    h: <T>(x?: T) => T;
+        \\    c: new (x: string) => P;
+        \\};
+        \\export declare function guard(): (x: unknown) => x is string;
+        \\
+    );
+}
+
+test "d.ts: a quoted accessor signature is read by its unquoted name" {
+    try expectInferred(
+        \\export interface I { get "x-y"(): number; get 'z'(): string }
+        \\declare const a: I;
+        \\export const v = a["x-y"];
+        \\export const w = a.z;
+        \\
+    ,
+        \\export interface I {
+        \\    get "x-y"(): number;
+        \\    get 'z'(): string;
+        \\}
+        \\export declare const v: number;
+        \\export declare const w: string;
         \\
     );
 }
