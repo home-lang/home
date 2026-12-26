@@ -4180,38 +4180,38 @@ const FnBuilder = struct {
                             self.cur_block = e_bb;
                             return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t });
                         }
-                        // ES2026 `map.getOrInsertComputed(key, callbackFn)`: lazy zero-closure inline callback on cache miss!
-                        if (std.mem.eql(u8, mname, "getOrInsertComputed") and args_hir.len >= 2 and
-                            (self.hir.kindOf(args_hir[1]) == .arrow_fn or self.hir.kindOf(args_hir[1]) == .fn_expr))
-                        {
-                            const recv_m = try self.lowerExpr(mp.object);
-                            if (self.f.insts.items[recv_m].ty == .raw_ptr_t and self.map_val_types.contains(recv_m)) {
-                                const k = try self.lowerExpr(args_hir[0]);
-                                const kty = self.f.insts.items[k].ty;
-                                const is_str_k = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = if (kty == .js_string_t) 1 else 0 });
-                                if (kty == .js_string_t) try self.map_key_types.put(recv_m, .js_string_t);
-                                const vty = self.map_val_types.get(recv_m) orelse .i64_t;
-                                const sp_h = try self.f.emitCallArgs(&.{ recv_m, k, is_str_k });
-                                const has_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .bool_t, .symbol = try self.f.internSymbol("__home_rt_map_has"), .args_start = sp_h.start, .args_len = sp_h.len });
-                                const res_slot = try self.f.emit(self.cur_block, .{ .id = 0, .op = .alloc_local, .ty = vty, .imm_i64 = 1 });
-                                const hit_bb = try self.f.addBlock();
-                                const miss_bb = try self.f.addBlock();
-                                const done_bb = try self.f.addBlock();
-                                _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br_if, .ty = .void_t, .a = has_v, .target_block = hit_bb, .else_block = miss_bb });
-                                self.cur_block = hit_bb;
-                                const sp_g = try self.f.emitCallArgs(&.{ recv_m, k, is_str_k });
-                                const got_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = vty, .symbol = try self.f.internSymbol("__home_rt_map_get"), .args_start = sp_g.start, .args_len = sp_g.len });
-                                _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = res_slot, .b = got_v });
-                                _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = done_bb });
-                                self.cur_block = miss_bb;
-                                const comp_v = try self.evalInlineCallback(args_hir[1], &.{k}, vty);
-                                const sp_s = try self.f.emitCallArgs(&.{ recv_m, k, comp_v, is_str_k });
-                                _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .raw_ptr_t, .symbol = try self.f.internSymbol("__home_rt_map_set"), .args_start = sp_s.start, .args_len = sp_s.len });
-                                _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = res_slot, .b = comp_v });
-                                _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = done_bb });
-                                self.cur_block = done_bb;
-                                return self.f.emit(self.cur_block, .{ .id = 0, .op = .load_local, .ty = vty, .a = res_slot });
-                            }
+                    }
+                    // ES2026 `map.getOrInsertComputed(key, callbackFn)`: lazy zero-closure inline callback on cache miss!
+                    if (std.mem.eql(u8, mname, "getOrInsertComputed") and args_hir.len >= 2 and
+                        (self.hir.kindOf(args_hir[1]) == .arrow_fn or self.hir.kindOf(args_hir[1]) == .fn_expr))
+                    {
+                        const recv_m = try self.lowerExpr(mp.object);
+                        if (self.f.insts.items[recv_m].ty == .raw_ptr_t and self.map_val_types.contains(recv_m)) {
+                            const k = try self.lowerExpr(args_hir[0]);
+                            const kty = self.f.insts.items[k].ty;
+                            const is_str_k = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = if (kty == .js_string_t) 1 else 0 });
+                            if (kty == .js_string_t) try self.map_key_types.put(recv_m, .js_string_t);
+                            const vty = self.map_val_types.get(recv_m) orelse .i64_t;
+                            const sp_h = try self.f.emitCallArgs(&.{ recv_m, k, is_str_k });
+                            const has_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .bool_t, .symbol = try self.f.internSymbol("__home_rt_map_has"), .args_start = sp_h.start, .args_len = sp_h.len });
+                            const res_slot = try self.f.emit(self.cur_block, .{ .id = 0, .op = .alloc_local, .ty = vty, .imm_i64 = 1 });
+                            const hit_bb = try self.f.addBlock();
+                            const miss_bb = try self.f.addBlock();
+                            const done_bb = try self.f.addBlock();
+                            _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br_if, .ty = .void_t, .a = has_v, .target_block = hit_bb, .else_block = miss_bb });
+                            self.cur_block = hit_bb;
+                            const sp_g = try self.f.emitCallArgs(&.{ recv_m, k, is_str_k });
+                            const got_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = vty, .symbol = try self.f.internSymbol("__home_rt_map_get"), .args_start = sp_g.start, .args_len = sp_g.len });
+                            _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = res_slot, .b = got_v });
+                            _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = done_bb });
+                            self.cur_block = miss_bb;
+                            const comp_v = try self.evalInlineCallback(args_hir[1], &.{k}, vty);
+                            const sp_s = try self.f.emitCallArgs(&.{ recv_m, k, comp_v, is_str_k });
+                            _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .raw_ptr_t, .symbol = try self.f.internSymbol("__home_rt_map_set"), .args_start = sp_s.start, .args_len = sp_s.len });
+                            _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = res_slot, .b = comp_v });
+                            _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = done_bb });
+                            self.cur_block = done_bb;
+                            return self.f.emit(self.cur_block, .{ .id = 0, .op = .load_local, .ty = vty, .a = res_slot });
                         }
                     }
                     // Spread call-argument fast paths (`Math.min(...arr)`, `Math.max(...arr)`, `arr.push(...other)`)!
