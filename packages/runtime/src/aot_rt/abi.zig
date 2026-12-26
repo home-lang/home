@@ -2669,6 +2669,53 @@ fn writeDecPad(dst: [*]u8, val: u64, width: usize) void {
     }
 }
 
+pub export fn __home_rt_date_to_utc_string(ms: i64) callconv(.c) ?*SimpleStr {
+    const days = @divFloor(ms, 86_400_000);
+    const tod: u64 = @intCast(@mod(ms, 86_400_000));
+    const cd = civilFromDays(days);
+    const dow: usize = @intCast(@mod(days + 4, 7));
+    const hr = tod / 3_600_000;
+    const min = (tod / 60_000) % 60;
+    const sec = (tod / 1000) % 60;
+    const day_names = [_][]const u8{ "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+    const mon_names = [_][]const u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+    // Format: "Mon, 01 Jun 2026 08:30:05 GMT" (29 bytes for 4-digit years)
+    var tmp: [40]u8 = undefined;
+    var w: usize = 0;
+    @memcpy(tmp[w .. w + 3], day_names[dow]);
+    w += 3;
+    tmp[w] = ',';
+    tmp[w + 1] = ' ';
+    w += 2;
+    writeDecPad(tmp[w..].ptr, @intCast(cd.d), 2);
+    w += 2;
+    tmp[w] = ' ';
+    w += 1;
+    const mi: usize = @intCast(std.math.clamp(cd.m, 0, 11));
+    @memcpy(tmp[w .. w + 3], mon_names[mi]);
+    w += 3;
+    tmp[w] = ' ';
+    w += 1;
+    if (cd.y >= 0 and cd.y <= 9999) {
+        writeDecPad(tmp[w..].ptr, @intCast(cd.y), 4);
+        w += 4;
+    } else {
+        const y_s = std.fmt.bufPrint(tmp[w..], "{d}", .{cd.y}) catch "";
+        w += y_s.len;
+    }
+    tmp[w] = ' ';
+    w += 1;
+    writeDecPad(tmp[w..].ptr, hr, 2);
+    tmp[w + 2] = ':';
+    writeDecPad(tmp[w + 3 ..].ptr, min, 2);
+    tmp[w + 5] = ':';
+    writeDecPad(tmp[w + 6 ..].ptr, sec, 2);
+    w += 8;
+    @memcpy(tmp[w .. w + 4], " GMT");
+    w += 4;
+    return strCopyNursery(tmp[0..w]);
+}
+
 pub export fn __home_rt_date_to_iso(ms: i64) callconv(.c) ?*SimpleStr {
     const days = @divFloor(ms, 86_400_000);
     const tod: u64 = @intCast(@mod(ms, 86_400_000));
@@ -6330,6 +6377,54 @@ pub export fn __home_rt_url_can_parse(href_opt: ?*const SimpleStr, base_opt: ?*c
     return if (isValidAbsoluteUrl(base_s)) 1 else 0;
 }
 
+pub export fn __home_rt_url_try_parse(href_opt: ?*const SimpleStr, base_opt: ?*const SimpleStr) callconv(.c) ?*AotUrl {
+    if (__home_rt_url_can_parse(href_opt, base_opt) == 0) return null;
+    return __home_rt_url_parse(href_opt, base_opt);
+}
+
+pub export fn __home_rt_buf_alloc(len_raw: i64, fill_raw: i64) callconv(.c) ?*PackedArray {
+    const n: usize = if (len_raw <= 0) 0 else @intCast(len_raw);
+    const out = __home_rt_packed_arr_new(@intCast(@max(n, 1))) orelse return null;
+    const bval: u64 = @as(u8, @truncate(@as(u64, @bitCast(fill_raw))));
+    if (n > 0) {
+        if (out.data) |d| {
+            @memset(d[0..n], bval);
+            out.len = @intCast(n);
+        }
+    }
+    return out;
+}
+
+pub export fn __home_rt_buf_concat(list_opt: ?*const PackedArray) callconv(.c) ?*PackedArray {
+    const list = list_opt orelse return __home_rt_packed_arr_new(0);
+    const count: usize = @intCast(list.len);
+    const items = list.data orelse return __home_rt_packed_arr_new(0);
+    var total: usize = 0;
+    for (0..count) |i| {
+        const ptr_u = items[i];
+        if (ptr_u == 0) continue;
+        const sub: *const PackedArray = @ptrFromInt(ptr_u);
+        total += @intCast(sub.len);
+    }
+    const out = __home_rt_packed_arr_new(@intCast(@max(total, 1))) orelse return null;
+    const dst = out.data orelse return out;
+    var w: usize = 0;
+    for (0..count) |i| {
+        const ptr_u = items[i];
+        if (ptr_u == 0) continue;
+        const sub: *const PackedArray = @ptrFromInt(ptr_u);
+        const sn: usize = @intCast(sub.len);
+        if (sn > 0) {
+            if (sub.data) |sd| {
+                @memcpy(dst[w .. w + sn], sd[0..sn]);
+                w += sn;
+            }
+        }
+    }
+    out.len = @intCast(w);
+    return out;
+}
+
 // ---- 29 Feature-Gated Modular Builtin Shim Entrypoints (#109, `feature_mask.BUILTIN_SHIMS`) ----
 
 fn shimGate(rt: ?*AotRuntime, feat: fm.Feature) i64 {
@@ -6516,4 +6611,15 @@ test "AOT runtime multi-alg crypto hash/hmac, randomInt, timingSafeEqual, Uint8A
     try testing.expectEqual(@as(i64, 0), __home_rt_url_can_parse(__home_rt_str_from_lit("not-a-url", 9), null));
     try testing.expectEqual(@as(i64, 1), __home_rt_url_can_parse(__home_rt_str_from_lit("/rel", 4), __home_rt_str_from_lit("https://example.com", 19)));
     try testing.expectEqual(@as(i64, 0), __home_rt_url_can_parse(__home_rt_str_from_lit("https://example.com:99999", 25), null));
+    // URL.tryParse, Date.toUTCString, Buffer.alloc / Buffer.concat
+    try testing.expect(__home_rt_url_try_parse(__home_rt_str_from_lit("not-a-url", 9), null) == null);
+    const u_ok = __home_rt_url_try_parse(__home_rt_str_from_lit("https://example.com:8443/api", 28), null).?;
+    try testing.expectEqualStrings("example.com:8443", __home_rt_url_part(u_ok, 5).?.slice());
+    try testing.expectEqualStrings("Mon, 01 Jun 2026 08:30:05 GMT", __home_rt_date_to_utc_string(__home_rt_date_utc(2026, 5, 1, 8, 30, 5, 0)).?.slice());
+    const b_fill = __home_rt_buf_alloc(4, 0x41).?;
+    const b_list = __home_rt_packed_arr_new(2).?;
+    _ = __home_rt_packed_arr_push(b_list, @intFromPtr(u8_a));
+    _ = __home_rt_packed_arr_push(b_list, @intFromPtr(b_fill));
+    const b_cat = __home_rt_buf_concat(b_list).?;
+    try testing.expectEqualStrings("HomeAAAA", __home_rt_utf8_decode(b_cat).?.slice());
 }
