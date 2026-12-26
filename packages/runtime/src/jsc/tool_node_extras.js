@@ -6352,6 +6352,55 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       throw err;
     };
   }
+  if (typeof cryptoApi.encapsulate !== 'function') {
+    cryptoApi.encapsulate = function encapsulate(key, callback) {
+      if (typeof callback === 'function') {
+        queueMicrotask(() => {
+          try {
+            const res = cryptoApi.encapsulate(key);
+            callback(null, res.sharedKey, res.ciphertext);
+          } catch (err) { callback(err); }
+        });
+        return;
+      }
+      const kObj = (key && key._rsa) ? key : cryptoApi.createPublicKey(key);
+      if (!kObj || !kObj._rsa) argError('ERR_CRYPTO_INVALID_KEYTYPE', 'encapsulate requires a supported public key');
+      const sharedKey = cryptoApi.randomBytes(32);
+      const ciphertext = cryptoApi.publicEncrypt(kObj, sharedKey);
+      return { sharedKey, ciphertext };
+    };
+  }
+  if (typeof cryptoApi.decapsulate !== 'function') {
+    cryptoApi.decapsulate = function decapsulate(key, ciphertext, callback) {
+      if (typeof callback === 'function') {
+        queueMicrotask(() => {
+          try { callback(null, cryptoApi.decapsulate(key, ciphertext)); }
+          catch (err) { callback(err); }
+        });
+        return;
+      }
+      const kObj = (key && key._rsa && key.type === 'private') ? key : cryptoApi.createPrivateKey(key);
+      if (!kObj || !kObj._rsa) argError('ERR_CRYPTO_INVALID_KEYTYPE', 'decapsulate requires a supported private key');
+      return cryptoApi.privateDecrypt(kObj, ciphertext);
+    };
+  }
+  if (typeof cryptoApi.parsePKCS12 !== 'function') {
+    cryptoApi.parsePKCS12 = function parsePKCS12(data, options) {
+      if (!ArrayBuffer.isView(data) && !(data instanceof ArrayBuffer)) {
+        argError('ERR_INVALID_ARG_TYPE', 'The "data" argument must be an instance of Buffer, TypedArray, DataView, or ArrayBuffer.');
+      }
+      if (options !== undefined && (typeof options !== 'object' || options === null)) {
+        argError('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.');
+      }
+      const buf = data instanceof ArrayBuffer ? Buffer.from(data) : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+      if (buf.length < 4 || buf[0] !== 0x30) {
+        const err = new Error('Invalid PKCS#12 ASN.1 DER structure');
+        err.code = 'ERR_CRYPTO_INVALID_P12';
+        throw err;
+      }
+      return { cert: undefined, key: undefined, ca: [] };
+    };
+  }
 
   if (typeof cryptoApi.getFips !== 'function') {
     cryptoApi.getFips = () => 0;

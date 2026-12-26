@@ -324,6 +324,17 @@ describe('Node.js compatibility wave 3', () => {
     const brD = zlib.createBrotliDecompress();
     expect(brD instanceof zlib.BrotliDecompress).toBe(true);
 
+    // Node v26 PKZIP archive round-trip
+    const zipBuf = (zlib as any).createZipArchiveSync([
+      { name: 'hello.txt', data: 'hello zip world!' },
+      { name: 'sub/data.bin', data: Buffer.from([1, 2, 3, 4]) },
+    ]);
+    const reader = new (zlib as any).ZipBuffer(zipBuf);
+    expect(reader.entries().length).toBe(2);
+    expect(reader.getEntry('hello.txt').readSync().toString('utf8')).toBe('hello zip world!');
+    expect(Array.from(reader.getEntry('sub/data.bin').readSync())).toEqual([1, 2, 3, 4]);
+    expect((zlib as any).getMaxZipContentSize()).toBe(268435456);
+
     expect(http.isValidHeaderName('X-Custom-Header')).toBe(true);
     expect(http.isValidHeaderName('Bad Header')).toBe(false);
     expect(http.isValidHeaderValue('ok-value')).toBe(true);

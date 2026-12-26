@@ -15543,6 +15543,184 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     } else {
       try { zlib.constants = Object.freeze(Object.assign({}, zlib.constants, brotliConsts)); } catch {}
     }
+
+    // Node v26 PKZIP Archive API (ZipEntry, ZipFile, ZipBuffer, createZipArchiveSync/Async, zipFiles, maxZipContentSize)
+    if (typeof zlib.ZipBuffer !== 'function') {
+      let maxZipContentSize = 268435456; // 256 MiB
+      const getMaxZipContentSize = () => maxZipContentSize;
+      const setMaxZipContentSize = (size) => {
+        if (typeof size !== 'number' || !Number.isInteger(size) || size < 0) {
+          throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "size" is out of range.', RangeError);
+        }
+        maxZipContentSize = size;
+      };
+
+      class ZipEntry {
+        constructor(meta, rawData) {
+          this.name = meta.name;
+          this.size = meta.size;
+          this.compressedSize = meta.compressedSize;
+          this.crc32 = meta.crc32;
+          this.compressionMethod = meta.compressionMethod;
+          this.isDirectory = meta.name.endsWith('/');
+          this._raw = rawData;
+        }
+        readSync() {
+          if (this.isDirectory) return Buffer.alloc(0);
+          if (this.size > maxZipContentSize) {
+            throw nodeErr('ERR_BUFFER_TOO_LARGE', `Zip entry size ${this.size} exceeds maxZipContentSize ${maxZipContentSize}`, RangeError);
+          }
+          if (this.compressionMethod === 0) return Buffer.from(this._raw);
+          if (this.compressionMethod === 8) return zlib.inflateRawSync(this._raw);
+          throw new Error(`Unsupported ZIP compression method: ${this.compressionMethod}`);
+        }
+        async read() { return this.readSync(); }
+        text() { return this.read().then((b) => b.toString('utf8')); }
+      }
+
+      function parseZipBuffer(buf) {
+        const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+        let eocd = -1;
+        for (let i = b.length - 22; i >= Math.max(0, b.length - 65557); i--) {
+          if (b.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
+        }
+        if (eocd === -1) throw new Error('Invalid ZIP archive: End of Central Directory not found');
+        const entryCount = b.readUInt16LE(eocd + 10);
+        let cdOff = b.readUInt32LE(eocd + 16);
+        const entries = [];
+        for (let i = 0; i < entryCount; i++) {
+          if (cdOff + 46 > b.length || b.readUInt32LE(cdOff) !== 0x02014b50) {
+            throw new Error('Invalid ZIP archive: corrupt Central Directory header');
+          }
+          const method = b.readUInt16LE(cdOff + 10);
+          const crc = b.readUInt32LE(cdOff + 16);
+          const compSize = b.readUInt32LE(cdOff + 20);
+          const uncompSize = b.readUInt32LE(cdOff + 24);
+          const nameLen = b.readUInt16LE(cdOff + 28);
+          const extraLen = b.readUInt16LE(cdOff + 30);
+          const commentLen = b.readUInt16LE(cdOff + 32);
+          const localOff = b.readUInt32LE(cdOff + 42);
+          const name = b.subarray(cdOff + 46, cdOff + 46 + nameLen).toString('utf8');
+          cdOff += 46 + nameLen + extraLen + commentLen;
+          if (localOff + 30 > b.length || b.readUInt32LE(localOff) !== 0x04034b50) {
+            throw new Error('Invalid ZIP archive: corrupt Local File Header');
+          }
+          const lNameLen = b.readUInt16LE(localOff + 26);
+          const lExtraLen = b.readUInt16LE(localOff + 28);
+          const dataStart = localOff + 30 + lNameLen + lExtraLen;
+          const rawData = b.subarray(dataStart, dataStart + compSize);
+          entries.push(new ZipEntry({ name, size: uncompSize, compressedSize: compSize, crc32: crc, compressionMethod: method }, rawData));
+        }
+        return entries;
+      }
+
+      function buildZipBuffer(entriesInput, options = {}) {
+        const compress = !(options && options.compress === false);
+        const localParts = [];
+        const cdParts = [];
+        let offset = 0;
+        const list = Array.isArray(entriesInput)
+          ? entriesInput
+          : Object.entries(entriesInput || {}).map(([name, data]) => ({ name, data }));
+        for (let i = 0; i < list.length; i++) {
+          const item = list[i];
+          const name = String(item.name);
+          const nameBuf = Buffer.from(name, 'utf8');
+          const raw = item.data === undefined || item.data === null
+            ? Buffer.alloc(0)
+            : (Buffer.isBuffer(item.data) ? item.data : (typeof item.data === 'string' ? Buffer.from(item.data, 'utf8') : Buffer.from(item.data)));
+          const crc = typeof zlib.crc32 === 'function' ? (zlib.crc32(raw) >>> 0) : 0;
+          const comp = compress && raw.length > 0 ? zlib.deflateRawSync(raw) : raw;
+          const useDeflate = compress && raw.length > 0 && comp.length < raw.length;
+          const payload = useDeflate ? comp : raw;
+          const method = useDeflate ? 8 : 0;
+
+          const lfh = Buffer.alloc(30);
+          lfh.writeUInt32LE(0x04034b50, 0);
+          lfh.writeUInt16LE(20, 4);
+          lfh.writeUInt16LE(0x0800, 6);
+          lfh.writeUInt16LE(method, 8);
+          lfh.writeUInt32LE(crc, 14);
+          lfh.writeUInt32LE(payload.length, 18);
+          lfh.writeUInt32LE(raw.length, 22);
+          lfh.writeUInt16LE(nameBuf.length, 26);
+          localParts.push(lfh, nameBuf, payload);
+
+          const cdh = Buffer.alloc(46);
+          cdh.writeUInt32LE(0x02014b50, 0);
+          cdh.writeUInt16LE(20, 4);
+          cdh.writeUInt16LE(20, 6);
+          cdh.writeUInt16LE(0x0800, 8);
+          cdh.writeUInt16LE(method, 10);
+          cdh.writeUInt32LE(crc, 16);
+          cdh.writeUInt32LE(payload.length, 20);
+          cdh.writeUInt32LE(raw.length, 24);
+          cdh.writeUInt16LE(nameBuf.length, 28);
+          cdh.writeUInt32LE(offset, 42);
+          cdParts.push(cdh, nameBuf);
+
+          offset += lfh.length + nameBuf.length + payload.length;
+        }
+        const cdBuf = Buffer.concat(cdParts);
+        const eocd = Buffer.alloc(22);
+        eocd.writeUInt32LE(0x06054b50, 0);
+        eocd.writeUInt16LE(list.length, 8);
+        eocd.writeUInt16LE(list.length, 10);
+        eocd.writeUInt32LE(cdBuf.length, 12);
+        eocd.writeUInt32LE(offset, 16);
+        return Buffer.concat([...localParts, cdBuf, eocd]);
+      }
+
+      class ZipBuffer {
+        constructor(buffer) {
+          this._entries = parseZipBuffer(buffer);
+          this._byName = new Map(this._entries.map((e) => [e.name, e]));
+        }
+        entries() { return this._entries.slice(); }
+        getEntry(name) { return this._byName.get(String(name)); }
+        [Symbol.iterator]() { return this._entries[Symbol.iterator](); }
+        close() {}
+      }
+
+      class ZipFile extends ZipBuffer {
+        constructor(filePath) {
+          const fsApi = builtins.fs;
+          if (!fsApi) throw new Error('fs module unavailable');
+          super(fsApi.readFileSync(filePath));
+          this.path = String(filePath);
+        }
+      }
+
+      function createZipArchiveSync(entries, options) {
+        return buildZipBuffer(entries, options);
+      }
+      async function createZipArchive(entries, options) {
+        return buildZipBuffer(entries, options);
+      }
+      async function zipFiles(files, destPath, options) {
+        const fsApi = builtins.fs;
+        const pathApi = builtins.path;
+        const list = [];
+        for (const f of Array.isArray(files) ? files : [files]) {
+          const fp = String(f);
+          const name = pathApi ? pathApi.basename(fp) : fp;
+          list.push({ name, data: fsApi.readFileSync(fp) });
+        }
+        const zipBuf = buildZipBuffer(list, options);
+        if (destPath !== undefined && fsApi) fsApi.writeFileSync(destPath, zipBuf);
+        return zipBuf;
+      }
+
+      const zipExports = {
+        ZipEntry, ZipFile, ZipBuffer,
+        createZipArchive, createZipArchiveSync, zipFiles,
+        getMaxZipContentSize, setMaxZipContentSize,
+      };
+      Object.assign(zlib, zipExports);
+      if (builtins['node:zlib'] && builtins['node:zlib'] !== zlib) {
+        Object.assign(builtins['node:zlib'], zipExports);
+      }
+    }
   }
 
   // #858 & #512: Ensure ReadableStream.prototype.tee and direct-reader cancel(reason) conform strictly
