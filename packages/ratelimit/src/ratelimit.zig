@@ -138,7 +138,12 @@ pub const RateLimiter = struct {
 
     /// Set a custom rate limit for a specific route
     pub fn forRoute(self: *Self, route: []const u8, config: RateLimitConfig) !void {
+        if (self.route_configs.getPtr(route)) |existing| {
+            existing.* = config;
+            return;
+        }
         const key = try self.allocator.dupe(u8, route);
+        errdefer self.allocator.free(key);
         try self.route_configs.put(key, config);
     }
 
@@ -272,16 +277,25 @@ pub const TokenBucket = struct {
 
     pub fn refill(self: *TokenBucket) void {
         const now = getTimestampMs(self.io);
+        // Guard against wall-clock regression (NTP step backwards) so
+        // `self.tokens` never becomes negative and `@intFromFloat` cannot UB.
+        if (now <= self.last_update) {
+            self.last_update = now;
+            return;
+        }
         const elapsed_ms = now - self.last_update;
         const elapsed_seconds = @as(f64, @floatFromInt(elapsed_ms)) / 1000.0;
+        const rate = if (std.math.isFinite(self.refill_rate) and self.refill_rate > 0.0) self.refill_rate else 0.0;
 
-        self.tokens = @min(self.max_tokens, self.tokens + (elapsed_seconds * self.refill_rate));
+        self.tokens = @max(0.0, @min(self.max_tokens, self.tokens + (elapsed_seconds * rate)));
         self.last_update = now;
     }
 
     pub fn availableTokens(self: *TokenBucket) u32 {
         self.refill();
-        return @intFromFloat(self.tokens);
+        if (!std.math.isFinite(self.tokens) or self.tokens <= 0.0) return 0;
+        const clamped = @min(self.tokens, @as(f64, @floatFromInt(std.math.maxInt(u32))));
+        return @intFromFloat(clamped);
     }
 };
 

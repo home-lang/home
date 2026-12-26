@@ -173,6 +173,7 @@ pub const Auth = struct {
     pub fn rememberUser(self: *Self) !?[]const u8 {
         if (self.current_user) |u| {
             const token = try self.generateRememberToken();
+            errdefer self.allocator.free(token);
             try u.setRememberToken(token);
             return token;
         }
@@ -243,10 +244,15 @@ pub const TestUser = struct {
 
     pub fn init(allocator: std.mem.Allocator, id: u64, email: []const u8, password_hash: []const u8) !*Self {
         const user = try allocator.create(Self);
+        errdefer allocator.destroy(user);
+        const email_copy = try allocator.dupe(u8, email);
+        errdefer allocator.free(email_copy);
+        const hash_copy = try allocator.dupe(u8, password_hash);
+        errdefer allocator.free(hash_copy);
         user.* = .{
             .id = id,
-            .email = try allocator.dupe(u8, email),
-            .password_hash = try allocator.dupe(u8, password_hash),
+            .email = email_copy,
+            .password_hash = hash_copy,
             .remember_token = null,
             .allocator = allocator,
         };
@@ -289,8 +295,11 @@ pub const TestUser = struct {
 
     fn setRememberToken(ptr: *anyopaque, token: ?[]const u8) anyerror!void {
         const self: *Self = @ptrCast(@alignCast(ptr));
-        if (self.remember_token) |t| self.allocator.free(t);
-        self.remember_token = if (token) |t| try self.allocator.dupe(u8, t) else null;
+        // Duplicate the new token BEFORE freeing the old one so an OOM error
+        // cannot leave `self.remember_token` pointing at freed memory.
+        const new_token = if (token) |t| try self.allocator.dupe(u8, t) else null;
+        if (self.remember_token) |old| self.allocator.free(old);
+        self.remember_token = new_token;
     }
 
     const vtable = Authenticatable.VTable{

@@ -47,10 +47,44 @@ pub const CookieDriver = struct {
 
     /// Set cookie data received from client
     pub fn setCookieData(self: *Self, data: []const u8) !void {
+        const duped = try self.allocator.dupe(u8, data);
         if (self.pending_data) |old| {
             self.allocator.free(old);
         }
-        self.pending_data = try self.allocator.dupe(u8, data);
+        self.pending_data = duped;
+    }
+
+    fn appendEscapedField(allocator: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
+        for (s) |c| {
+            switch (c) {
+                '\\' => try out.appendSlice(allocator, "\\\\"),
+                '\n' => try out.appendSlice(allocator, "\\n"),
+                '\r' => try out.appendSlice(allocator, "\\r"),
+                '=' => try out.appendSlice(allocator, "\\e"),
+                else => try out.append(allocator, c),
+            }
+        }
+    }
+
+    fn unescapeField(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
+        var out = std.ArrayList(u8).empty;
+        errdefer out.deinit(allocator);
+        var i: usize = 0;
+        while (i < s.len) : (i += 1) {
+            if (s[i] == '\\' and i + 1 < s.len) {
+                i += 1;
+                switch (s[i]) {
+                    '\\' => try out.append(allocator, '\\'),
+                    'n' => try out.append(allocator, '\n'),
+                    'r' => try out.append(allocator, '\r'),
+                    'e' => try out.append(allocator, '='),
+                    else => try out.append(allocator, s[i]),
+                }
+            } else {
+                try out.append(allocator, s[i]);
+            }
+        }
+        return out.toOwnedSlice(allocator);
     }
 
     fn read(ptr: *anyopaque, id: []const u8) anyerror!?session.SessionData {
@@ -111,18 +145,21 @@ pub const CookieDriver = struct {
             const type_str = rest[0..colon_pos];
             const value_str = rest[colon_pos + 1 ..];
 
-            const key_copy = try self.allocator.dupe(u8, key);
+            const key_copy = try unescapeField(self.allocator, key);
             errdefer self.allocator.free(key_copy);
 
             const value: session.SessionData.Value = if (std.mem.eql(u8, type_str, "s")) blk: {
-                break :blk .{ .string = try self.allocator.dupe(u8, value_str) };
+                break :blk .{ .string = try unescapeField(self.allocator, value_str) };
             } else if (std.mem.eql(u8, type_str, "i")) blk: {
                 break :blk .{ .int = std.fmt.parseInt(i64, value_str, 10) catch 0 };
             } else if (std.mem.eql(u8, type_str, "b")) blk: {
                 break :blk .{ .bool = std.mem.eql(u8, value_str, "true") };
+            } else if (std.mem.eql(u8, type_str, "f")) blk: {
+                break :blk .{ .float = std.fmt.parseFloat(f64, value_str) catch 0.0 };
             } else blk: {
                 break :blk .null;
             };
+            errdefer if (value == .string) self.allocator.free(value.string);
 
             try data.data.put(key_copy, value);
         }
@@ -134,31 +171,30 @@ pub const CookieDriver = struct {
         const self: *Self = @ptrCast(@alignCast(ptr));
         _ = id;
 
-        // Serialize session data
-        var plaintext_buf: [8192]u8 = undefined;
-        var pos: usize = 0;
+        // Serialize session data dynamically with escaping to prevent newline
+        // key-value injection and fixed-buffer truncation.
+        var plaintext_list = std.ArrayList(u8).empty;
+        defer plaintext_list.deinit(self.allocator);
 
-        // Metadata
-        const created = try std.fmt.bufPrint(plaintext_buf[pos..], "__created_at={d}\n", .{data.created_at});
-        pos += created.len;
+        try plaintext_list.print(self.allocator, "__created_at={d}\n__last_activity={d}\n", .{ data.created_at, data.last_activity });
 
-        const activity = try std.fmt.bufPrint(plaintext_buf[pos..], "__last_activity={d}\n", .{data.last_activity});
-        pos += activity.len;
-
-        // Data
         var iter = data.data.iterator();
         while (iter.next()) |entry| {
-            const line = switch (entry.value_ptr.*) {
-                .string => |s| try std.fmt.bufPrint(plaintext_buf[pos..], "{s}=s:{s}\n", .{ entry.key_ptr.*, s }),
-                .int => |i| try std.fmt.bufPrint(plaintext_buf[pos..], "{s}=i:{d}\n", .{ entry.key_ptr.*, i }),
-                .bool => |b| try std.fmt.bufPrint(plaintext_buf[pos..], "{s}=b:{s}\n", .{ entry.key_ptr.*, if (b) "true" else "false" }),
-                .float => |f| try std.fmt.bufPrint(plaintext_buf[pos..], "{s}=f:{d}\n", .{ entry.key_ptr.*, f }),
-                .null => try std.fmt.bufPrint(plaintext_buf[pos..], "{s}=n:\n", .{entry.key_ptr.*}),
-            };
-            pos += line.len;
+            try appendEscapedField(self.allocator, &plaintext_list, entry.key_ptr.*);
+            switch (entry.value_ptr.*) {
+                .string => |s| {
+                    try plaintext_list.appendSlice(self.allocator, "=s:");
+                    try appendEscapedField(self.allocator, &plaintext_list, s);
+                    try plaintext_list.append(self.allocator, '\n');
+                },
+                .int => |i| try plaintext_list.print(self.allocator, "=i:{d}\n", .{i}),
+                .bool => |b| try plaintext_list.print(self.allocator, "=b:{s}\n", .{if (b) "true" else "false"}),
+                .float => |f| try plaintext_list.print(self.allocator, "=f:{d}\n", .{f}),
+                .null => try plaintext_list.appendSlice(self.allocator, "=n:\n"),
+            }
         }
 
-        const plaintext = plaintext_buf[0..pos];
+        const plaintext = plaintext_list.items;
 
         // Encrypt
         var nonce: [12]u8 = undefined;

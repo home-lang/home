@@ -41,7 +41,46 @@ pub const FileDriver = struct {
     }
 
     fn getFilePath(self: *Self, id: []const u8) ![]const u8 {
+        if (id.len == 0 or id.len > 128) return error.InvalidSessionId;
+        for (id) |c| {
+            const ok = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or
+                (c >= '0' and c <= '9') or c == '-' or c == '_';
+            if (!ok) return error.InvalidSessionId;
+        }
         return std.fmt.allocPrint(self.allocator, "{s}/sess_{s}", .{ self.path, id });
+    }
+
+    fn appendEscapedField(allocator: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
+        for (s) |c| {
+            switch (c) {
+                '\\' => try out.appendSlice(allocator, "\\\\"),
+                '\n' => try out.appendSlice(allocator, "\\n"),
+                '\r' => try out.appendSlice(allocator, "\\r"),
+                '=' => try out.appendSlice(allocator, "\\e"),
+                else => try out.append(allocator, c),
+            }
+        }
+    }
+
+    fn unescapeField(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
+        var out = std.ArrayList(u8).empty;
+        errdefer out.deinit(allocator);
+        var i: usize = 0;
+        while (i < s.len) : (i += 1) {
+            if (s[i] == '\\' and i + 1 < s.len) {
+                i += 1;
+                switch (s[i]) {
+                    '\\' => try out.append(allocator, '\\'),
+                    'n' => try out.append(allocator, '\n'),
+                    'r' => try out.append(allocator, '\r'),
+                    'e' => try out.append(allocator, '='),
+                    else => try out.append(allocator, s[i]),
+                }
+            } else {
+                try out.append(allocator, s[i]);
+            }
+        }
+        return out.toOwnedSlice(allocator);
     }
 
     fn read(ptr: *anyopaque, id: []const u8) anyerror!?session.SessionData {
@@ -95,18 +134,21 @@ pub const FileDriver = struct {
             const type_str = rest[0..colon_pos];
             const value_str = rest[colon_pos + 1 ..];
 
-            const key_copy = try self.allocator.dupe(u8, key);
+            const key_copy = try unescapeField(self.allocator, key);
             errdefer self.allocator.free(key_copy);
 
             const value: session.SessionData.Value = if (std.mem.eql(u8, type_str, "s")) blk: {
-                break :blk .{ .string = try self.allocator.dupe(u8, value_str) };
+                break :blk .{ .string = try unescapeField(self.allocator, value_str) };
             } else if (std.mem.eql(u8, type_str, "i")) blk: {
                 break :blk .{ .int = std.fmt.parseInt(i64, value_str, 10) catch 0 };
             } else if (std.mem.eql(u8, type_str, "b")) blk: {
                 break :blk .{ .bool = std.mem.eql(u8, value_str, "true") };
+            } else if (std.mem.eql(u8, type_str, "f")) blk: {
+                break :blk .{ .float = std.fmt.parseFloat(f64, value_str) catch 0.0 };
             } else blk: {
                 break :blk .null;
             };
+            errdefer if (value == .string) self.allocator.free(value.string);
 
             try data.data.put(key_copy, value);
         }
@@ -120,33 +162,41 @@ pub const FileDriver = struct {
         const file_path = try self.getFilePath(id);
         defer self.allocator.free(file_path);
 
-        const io = compat.io();
-        const file = try std.Io.Dir.createFileAbsolute(io, file_path, .{ .truncate = true });
-        defer file.close(io);
+        var out = std.ArrayList(u8).empty;
+        defer out.deinit(self.allocator);
+        try out.print(self.allocator, "__created_at={d}\n__last_activity={d}\n", .{ data.created_at, data.last_activity });
 
-        // Write metadata
-        var meta_buf: [128]u8 = undefined;
-        const created = try std.fmt.bufPrint(&meta_buf, "__created_at={d}\n", .{data.created_at});
-        try file.writeStreamingAll(io, created);
-
-        const activity = try std.fmt.bufPrint(&meta_buf, "__last_activity={d}\n", .{data.last_activity});
-        try file.writeStreamingAll(io, activity);
-
-        // Write data
         var iter = data.data.iterator();
         while (iter.next()) |entry| {
-            var line_buf: [4096]u8 = undefined;
-
-            const line = switch (entry.value_ptr.*) {
-                .string => |s| try std.fmt.bufPrint(&line_buf, "{s}=s:{s}\n", .{ entry.key_ptr.*, s }),
-                .int => |i| try std.fmt.bufPrint(&line_buf, "{s}=i:{d}\n", .{ entry.key_ptr.*, i }),
-                .bool => |b| try std.fmt.bufPrint(&line_buf, "{s}=b:{s}\n", .{ entry.key_ptr.*, if (b) "true" else "false" }),
-                .float => |f| try std.fmt.bufPrint(&line_buf, "{s}=f:{d}\n", .{ entry.key_ptr.*, f }),
-                .null => try std.fmt.bufPrint(&line_buf, "{s}=n:\n", .{entry.key_ptr.*}),
-            };
-
-            try file.writeStreamingAll(io, line);
+            try appendEscapedField(self.allocator, &out, entry.key_ptr.*);
+            switch (entry.value_ptr.*) {
+                .string => |s| {
+                    try out.appendSlice(self.allocator, "=s:");
+                    try appendEscapedField(self.allocator, &out, s);
+                    try out.append(self.allocator, '\n');
+                },
+                .int => |i| try out.print(self.allocator, "=i:{d}\n", .{i}),
+                .bool => |b| try out.print(self.allocator, "=b:{s}\n", .{if (b) "true" else "false"}),
+                .float => |f| try out.print(self.allocator, "=f:{d}\n", .{f}),
+                .null => try out.appendSlice(self.allocator, "=n:\n"),
+            }
         }
+
+        // Write atomically via temp file with owner-only permissions (0600).
+        const tmp_path = try std.fmt.allocPrint(self.allocator, "{s}.tmp", .{file_path});
+        defer self.allocator.free(tmp_path);
+
+        const io = compat.io();
+        {
+            const file = try std.Io.Dir.createFileAbsolute(io, tmp_path, .{
+                .truncate = true,
+                .permissions = .fromMode(0o600),
+            });
+            errdefer std.Io.Dir.deleteFileAbsolute(io, tmp_path) catch {};
+            defer file.close(io);
+            try file.writeStreamingAll(io, out.items);
+        }
+        try std.Io.Dir.renameAbsolute(tmp_path, file_path, io);
     }
 
     fn destroy(ptr: *anyopaque, id: []const u8) anyerror!void {

@@ -13,11 +13,14 @@ pub const Env = struct {
             // On Linux without libc, std.c.getenv is unavailable
             return null;
         } else {
-            // key must be null-terminated for C getenv; since Home strings
-            // from the parser are typically backed by source buffers that
-            // have null terminators, we try a direct sentinel cast first.
-            const key_z: [*:0]const u8 = @ptrCast(key.ptr);
-            const val_ptr = std.c.getenv(key_z) orelse return null;
+            // Copy into a null-terminated stack buffer so we never cast an
+            // arbitrary non-sentinel slice to `[*:0]const u8` (OOB read / UB).
+            if (key.len == 0 or key.len >= 256) return null;
+            if (std.mem.indexOfScalar(u8, key, 0) != null) return null;
+            var key_buf: [256:0]u8 = undefined;
+            @memcpy(key_buf[0..key.len], key);
+            key_buf[key.len] = 0;
+            const val_ptr = std.c.getenv(&key_buf) orelse return null;
             return std.mem.span(val_ptr);
         }
     }
@@ -240,9 +243,17 @@ pub const ConfigLoader = struct {
     /// Parse TOML content (simplified parser)
     pub fn parseToml(self: *ConfigLoader, content: []const u8) !std.StringHashMap(TomlValue) {
         var result = std.StringHashMap(TomlValue).init(self.allocator);
-        errdefer result.deinit();
+        errdefer {
+            var it = result.iterator();
+            while (it.next()) |e| {
+                self.allocator.free(e.key_ptr.*);
+                if (e.value_ptr.* == .string) self.allocator.free(e.value_ptr.string);
+            }
+            result.deinit();
+        }
 
         var current_section: ?[]const u8 = null;
+        defer if (current_section) |sec| self.allocator.free(sec);
         var lines = std.mem.splitScalar(u8, content, '\n');
 
         while (lines.next()) |line| {
@@ -254,7 +265,9 @@ pub const ConfigLoader = struct {
             // Check for section headers
             if (trimmed[0] == '[' and trimmed[trimmed.len - 1] == ']') {
                 const section = trimmed[1 .. trimmed.len - 1];
-                current_section = try self.allocator.dupe(u8, section);
+                const new_section = try self.allocator.dupe(u8, section);
+                if (current_section) |old_sec| self.allocator.free(old_sec);
+                current_section = new_section;
                 continue;
             }
 
@@ -267,6 +280,7 @@ pub const ConfigLoader = struct {
                 try std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ section, key })
             else
                 try self.allocator.dupe(u8, key);
+            errdefer self.allocator.free(full_key);
 
             // Determine value type
             const toml_value = if (std.mem.eql(u8, value, "true"))
@@ -277,8 +291,14 @@ pub const ConfigLoader = struct {
                 TomlValue{ .integer = int_val }
             else |_|
                 TomlValue{ .string = try self.allocator.dupe(u8, value) };
+            errdefer if (toml_value == .string) self.allocator.free(toml_value.string);
 
-            try result.put(full_key, toml_value);
+            try result.ensureUnusedCapacity(1);
+            if (result.fetchRemove(full_key)) |old| {
+                self.allocator.free(old.key);
+                if (old.value == .string) self.allocator.free(old.value.string);
+            }
+            result.putAssumeCapacity(full_key, toml_value);
         }
 
         return result;
@@ -305,7 +325,10 @@ pub fn getConfigValue(
         if (ConfigLoader.getJsonField(obj, key)) |value| {
             return switch (T) {
                 []const u8 => ConfigLoader.getJsonString(value) orelse default,
-                i64, i32, usize => @intCast(ConfigLoader.getJsonInt(value) orelse default),
+                i64, i32, usize => blk: {
+                    const iv = ConfigLoader.getJsonInt(value) orelse break :blk default;
+                    break :blk std.math.cast(T, iv) orelse default;
+                },
                 bool => ConfigLoader.getJsonBool(value) orelse default,
                 else => default,
             };
@@ -317,7 +340,7 @@ pub fn getConfigValue(
         if (map.get(key)) |value| {
             return switch (T) {
                 []const u8 => if (value == .string) value.string else default,
-                i64, i32, usize => if (value == .integer) @intCast(value.integer) else default,
+                i64, i32, usize => if (value == .integer) (std.math.cast(T, value.integer) orelse default) else default,
                 bool => if (value == .boolean) value.boolean else default,
                 else => default,
             };

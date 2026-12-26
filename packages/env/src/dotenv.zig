@@ -228,10 +228,15 @@ pub const DotEnv = struct {
 
         var iter = self.vars.iterator();
         while (iter.next()) |entry| {
-            // Quote values that contain spaces or special characters
+            // Reject control characters / `=` in keys that would inject new entries.
+            for (entry.key_ptr.*) |kc| {
+                if (kc == '\n' or kc == '\r' or kc == '=' or kc == 0) return error.InvalidEnvKey;
+            }
+            // Quote values that contain spaces, newlines, or special characters
+            // so multiline values cannot inject extra KEY=VALUE lines.
             const needs_quotes = blk: {
                 for (entry.value_ptr.*) |c| {
-                    if (c == ' ' or c == '\t' or c == '"' or c == '\'' or c == '#') {
+                    if (c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == '"' or c == '\'' or c == '#' or c == '\\') {
                         break :blk true;
                     }
                 }
@@ -257,7 +262,10 @@ pub const DotEnv = struct {
             }
         }
 
-        const file = try Io.Dir.cwd().createFile(io, path, .{});
+        const file = try Io.Dir.cwd().createFile(io, path, .{
+            .truncate = true,
+            .permissions = .fromMode(0o600),
+        });
         defer file.close(io);
         try file.writeStreamingAll(io, output.written());
     }

@@ -348,11 +348,15 @@ pub const GuardGenerator = struct {
             return;
         }
         if (std.mem.eql(u8, name, "Record") and type_args.len == 2) {
-            var item_buf: [24]u8 = undefined;
-            const iv = self.nextVar(&item_buf);
-            try out.print(self.allocator, "(typeof {s} === \"object\" && {s} !== null && !Array.isArray({s}) && Object.values({s}).every(({s}) => ", .{ val, val, val, val, iv });
-            try self.emitCheckExpr(out, type_args[1], iv, depth + 1);
-            try out.appendSlice(self.allocator, "))");
+            var key_buf: [24]u8 = undefined;
+            var val_buf: [24]u8 = undefined;
+            const kv = self.nextVar(&key_buf);
+            const vv = self.nextVar(&val_buf);
+            try out.print(self.allocator, "(typeof {s} === \"object\" && {s} !== null && !Array.isArray({s}) && Object.entries({s}).every(([{s}, {s}]) => (", .{ val, val, val, val, kv, vv });
+            try self.emitCheckExpr(out, type_args[0], kv, depth + 1);
+            try out.appendSlice(self.allocator, " && ");
+            try self.emitCheckExpr(out, type_args[1], vv, depth + 1);
+            try out.appendSlice(self.allocator, ")))");
             return;
         }
 
@@ -406,21 +410,47 @@ pub const GuardGenerator = struct {
         try out.append(self.allocator, ')');
     }
 
+    fn appendJsEscapedString(allocator: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
+        try out.append(allocator, '"');
+        for (s) |c| {
+            switch (c) {
+                '"' => try out.appendSlice(allocator, "\\\""),
+                '\\' => try out.appendSlice(allocator, "\\\\"),
+                '\n' => try out.appendSlice(allocator, "\\n"),
+                '\r' => try out.appendSlice(allocator, "\\r"),
+                '\t' => try out.appendSlice(allocator, "\\t"),
+                else => if (c < 0x20) {
+                    try out.print(allocator, "\\u{x:0>4}", .{c});
+                } else {
+                    try out.append(allocator, c);
+                },
+            }
+        }
+        try out.append(allocator, '"');
+    }
+
     fn emitMemberListChecks(self: *GuardGenerator, out: *std.ArrayList(u8), members: []const NodeId, val: []const u8, depth: usize) GeneratorError!void {
         for (members) |mid| {
             if (self.hir.kindOf(mid) != .interface_member) continue;
             const mp = self.hir.interface_member_payloads.items[self.hir.payloads.items[mid]];
             if (mp.is_method) continue;
             const prop = self.sint.get(mp.name);
-            const prop_expr = try std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ val, prop });
+            // Always escape property name as a JS string literal and guard
+            // with `Object.prototype.hasOwnProperty.call(...)` to prevent JS
+            // code injection AND prototype-chain bypass (`toString`, `__proto__`).
+            var key_lit = std.ArrayList(u8).empty;
+            defer key_lit.deinit(self.allocator);
+            try appendJsEscapedString(self.allocator, &key_lit, prop);
+
+            const prop_expr = try std.fmt.allocPrint(self.allocator, "{s}[{s}]", .{ val, key_lit.items });
             defer self.allocator.free(prop_expr);
 
             if (mp.is_optional) {
-                try out.print(self.allocator, " && ({s} === undefined || ", .{prop_expr});
+                try out.print(self.allocator, " && (!Object.prototype.hasOwnProperty.call({s}, {s}) || {s} === undefined || ", .{ val, key_lit.items, prop_expr });
                 try self.emitCheckExpr(out, mp.type_node, prop_expr, depth + 1);
                 try out.append(self.allocator, ')');
             } else {
-                try out.appendSlice(self.allocator, " && ");
+                try out.print(self.allocator, " && Object.prototype.hasOwnProperty.call({s}, {s}) && ", .{ val, key_lit.items });
                 try self.emitCheckExpr(out, mp.type_node, prop_expr, depth + 1);
             }
         }
@@ -465,6 +495,11 @@ pub const GuardGenerator = struct {
 
     /// Resolve a member node down to an object/interface member slice for discriminant analysis.
     fn resolveMembersForDiscriminant(self: *const GuardGenerator, node: NodeId) ?[]const NodeId {
+        return self.resolveMembersForDiscriminantDepth(node, 0);
+    }
+
+    fn resolveMembersForDiscriminantDepth(self: *const GuardGenerator, node: NodeId, depth: usize) ?[]const NodeId {
+        if (depth >= 32) return null;
         return switch (self.hir.kindOf(node)) {
             .object_type => blk: {
                 const op = self.hir.object_type_payloads.items[self.hir.payloads.items[node]];
@@ -475,7 +510,7 @@ pub const GuardGenerator = struct {
                 const decl = self.decls.get(name) orelse break :blk null;
                 break :blk switch (decl) {
                     .interface_decl => |iid| hir_mod.interfaceMembers(self.hir, iid),
-                    .type_alias => |aliased| self.resolveMembersForDiscriminant(aliased),
+                    .type_alias => |aliased| self.resolveMembersForDiscriminantDepth(aliased, depth + 1),
                 };
             },
             else => null,

@@ -65,7 +65,12 @@ pub const Request = struct {
     }
 
     pub fn getHeader(self: *const Request, name: []const u8) ?[]const u8 {
-        return self.headers.get(name);
+        if (self.headers.get(name)) |v| return v;
+        var it = self.headers.iterator();
+        while (it.next()) |entry| {
+            if (std.ascii.eqlIgnoreCase(entry.key_ptr.*, name)) return entry.value_ptr.*;
+        }
+        return null;
     }
 
     pub fn getParam(self: *const Request, name: []const u8) ?[]const u8 {
@@ -82,6 +87,7 @@ pub const Request = struct {
 pub const Response = struct {
     status_code: u16 = 200,
     headers: std.StringHashMapUnmanaged([]const u8),
+    owned_header_values: std.ArrayListUnmanaged([]u8) = .empty,
     body: std.ArrayListUnmanaged(u8),
     allocator: std.mem.Allocator,
     sent: bool = false,
@@ -89,6 +95,7 @@ pub const Response = struct {
     pub fn init(allocator: std.mem.Allocator) Response {
         return .{
             .headers = .empty,
+            .owned_header_values = .empty,
             .body = .empty,
             .allocator = allocator,
         };
@@ -96,6 +103,8 @@ pub const Response = struct {
 
     pub fn deinit(self: *Response) void {
         self.headers.deinit(self.allocator);
+        for (self.owned_header_values.items) |v| self.allocator.free(v);
+        self.owned_header_values.deinit(self.allocator);
         self.body.deinit(self.allocator);
     }
 
@@ -106,6 +115,17 @@ pub const Response = struct {
 
     pub fn setHeader(self: *Response, name: []const u8, value: []const u8) !*Response {
         try self.headers.put(self.allocator, name, value);
+        return self;
+    }
+
+    /// Store a heap-owned copy of `value` tied to the `Response` lifetime so
+    /// formatted stack buffers (e.g. ETag, RequestId, joined CORS headers)
+    /// never become dangling stack pointers.
+    pub fn setHeaderDuped(self: *Response, name: []const u8, value: []const u8) !*Response {
+        const owned = try self.allocator.dupe(u8, value);
+        errdefer self.allocator.free(owned);
+        try self.owned_header_values.append(self.allocator, owned);
+        try self.headers.put(self.allocator, name, owned);
         return self;
     }
 
@@ -172,6 +192,8 @@ pub const Context = struct {
     allocator: std.mem.Allocator,
     state: std.StringHashMapUnmanaged(*anyopaque),
     aborted: bool = false,
+    active_chain: ?*anyopaque = null,
+    active_chain_next: ?*const fn (*anyopaque, *Context) anyerror!void = null,
 
     pub fn init(allocator: std.mem.Allocator, request: *Request, response: *Response) Context {
         return .{
@@ -250,12 +272,25 @@ pub const Pipeline = struct {
             .middlewares = self.middlewares.items,
             .index = 0,
         };
+        const prev_chain = ctx.active_chain;
+        const prev_next = ctx.active_chain_next;
+        ctx.active_chain = &chain;
+        ctx.active_chain_next = Chain.step;
+        defer {
+            ctx.active_chain = prev_chain;
+            ctx.active_chain_next = prev_next;
+        }
         try chain.next(ctx);
     }
 
     const Chain = struct {
         middlewares: []const MiddlewareFn,
         index: usize,
+
+        fn step(ptr: *anyopaque, ctx: *Context) anyerror!void {
+            const self: *Chain = @ptrCast(@alignCast(ptr));
+            try self.next(ctx);
+        }
 
         fn next(self: *Chain, ctx: *Context) anyerror!void {
             if (ctx.isAborted()) return;
@@ -266,15 +301,18 @@ pub const Pipeline = struct {
 
             const next_fn = struct {
                 fn call(c: *Context) anyerror!void {
-                    // This is a simplified version - real impl would capture chain state
-                    _ = c;
+                    if (c.isAborted()) return;
+                    if (c.active_chain) |chain_ptr| {
+                        if (c.active_chain_next) |step_fn| {
+                            try step_fn(chain_ptr, c);
+                        }
+                    }
                 }
             }.call;
 
+            // Only advance downstream when the middleware explicitly invokes `next(ctx)`
+            // so auth guards, preflight handlers, and `Recovery` wrappers actually work.
             try middleware(ctx, next_fn);
-
-            // Continue to next middleware
-            try self.next(ctx);
         }
     };
 };
@@ -305,30 +343,82 @@ pub const Cors = struct {
     config: CorsConfig,
 
     const Self = @This();
+    threadlocal var active_config: CorsConfig = .{};
 
     pub fn init(config: CorsConfig) Self {
         return .{ .config = config };
     }
 
+    pub fn apply(self: *const Self, ctx: *Context, next: NextFn) anyerror!void {
+        try applyConfig(self.config, ctx, next);
+    }
+
     pub fn middleware(self: *const Self) MiddlewareFn {
-        _ = self;
+        active_config = self.config;
         return struct {
             fn handle(ctx: *Context, next: NextFn) anyerror!void {
-                // Set CORS headers
-                _ = try ctx.response.setHeader("Access-Control-Allow-Origin", "*");
-                _ = try ctx.response.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, PATCH, OPTIONS");
-                _ = try ctx.response.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
-
-                // Handle preflight
-                if (ctx.request.method == .OPTIONS) {
-                    _ = ctx.response.setStatus(204);
-                    ctx.abort();
-                    return;
-                }
-
-                try next(ctx);
+                try applyConfig(active_config, ctx, next);
             }
         }.handle;
+    }
+
+    fn applyConfig(cfg: CorsConfig, ctx: *Context, next: NextFn) anyerror!void {
+        const req_origin = ctx.request.getHeader("Origin");
+        var matched_origin: ?[]const u8 = null;
+        var allow_wildcard = false;
+
+        for (cfg.allowed_origins) |allowed| {
+            if (std.mem.eql(u8, allowed, "*")) {
+                allow_wildcard = true;
+                if (req_origin != null and cfg.allow_credentials) {
+                    matched_origin = req_origin;
+                }
+            } else if (req_origin) |orig| {
+                if (std.mem.eql(u8, allowed, orig)) {
+                    matched_origin = orig;
+                    break;
+                }
+            }
+        }
+
+        if (matched_origin) |orig| {
+            _ = try ctx.response.setHeaderDuped("Access-Control-Allow-Origin", orig);
+            _ = try ctx.response.setHeader("Vary", "Origin");
+        } else if (allow_wildcard and !cfg.allow_credentials) {
+            _ = try ctx.response.setHeader("Access-Control-Allow-Origin", "*");
+        }
+
+        if (cfg.allow_credentials and matched_origin != null) {
+            _ = try ctx.response.setHeader("Access-Control-Allow-Credentials", "true");
+        }
+
+        if (cfg.allowed_methods.len > 0) {
+            const joined = try std.mem.join(ctx.response.allocator, ", ", cfg.allowed_methods);
+            defer ctx.response.allocator.free(joined);
+            _ = try ctx.response.setHeaderDuped("Access-Control-Allow-Methods", joined);
+        }
+        if (cfg.allowed_headers.len > 0) {
+            const joined = try std.mem.join(ctx.response.allocator, ", ", cfg.allowed_headers);
+            defer ctx.response.allocator.free(joined);
+            _ = try ctx.response.setHeaderDuped("Access-Control-Allow-Headers", joined);
+        }
+        if (cfg.exposed_headers.len > 0) {
+            const joined = try std.mem.join(ctx.response.allocator, ", ", cfg.exposed_headers);
+            defer ctx.response.allocator.free(joined);
+            _ = try ctx.response.setHeaderDuped("Access-Control-Expose-Headers", joined);
+        }
+
+        // Handle preflight
+        if (ctx.request.method == .OPTIONS) {
+            var age_buf: [24]u8 = undefined;
+            const age_str = std.fmt.bufPrint(&age_buf, "{d}", .{cfg.max_age}) catch "86400";
+            _ = try ctx.response.setHeaderDuped("Access-Control-Max-Age", age_str);
+            _ = ctx.response.setStatus(204);
+            ctx.abort();
+            return;
+        }
+
+        try next(ctx);
     }
 };
 
@@ -347,18 +437,17 @@ pub const Logger = struct {
 
 /// Request ID middleware
 pub const RequestId = struct {
+    var counter: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
+
     pub fn middleware() MiddlewareFn {
         return struct {
-            var counter: u64 = 0;
-
             fn handle(ctx: *Context, next: NextFn) anyerror!void {
-                // Generate simple request ID
-                counter += 1;
+                const seq = counter.fetchAdd(1, .monotonic) + 1;
                 var buf: [32]u8 = undefined;
-                const id = std.fmt.bufPrint(&buf, "req-{d}", .{counter}) catch "req-unknown";
-                _ = id;
+                const id = std.fmt.bufPrint(&buf, "req-{d}", .{seq}) catch "req-unknown";
 
-                _ = try ctx.response.setHeader("X-Request-ID", "req-id");
+                _ = try ctx.response.setHeaderDuped("X-Request-ID", id);
+                ctx.request.id = ctx.response.headers.get("X-Request-ID");
 
                 try next(ctx);
             }
@@ -463,7 +552,7 @@ pub const ETag = struct {
                     var etag_buf: [32]u8 = undefined;
                     const etag = std.fmt.bufPrint(&etag_buf, "\"{x}\"", .{hash}) catch return;
 
-                    _ = try ctx.response.setHeader("ETag", etag);
+                    _ = try ctx.response.setHeaderDuped("ETag", etag);
 
                     // Check If-None-Match
                     if (ctx.request.getHeader("If-None-Match")) |client_etag| {

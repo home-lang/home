@@ -34,6 +34,7 @@ pub const Hash = struct {
 
     /// Hash with a specific salt (for testing)
     pub fn hashWithSalt(self: *Self, password: []const u8, salt: []const u8) ![]const u8 {
+        if (salt.len < 16) return error.InvalidSalt;
         var hash: [32]u8 = undefined;
 
         // Use Argon2id
@@ -131,39 +132,54 @@ fn parseHashString(hash_str: []const u8) ?HashParams {
 
     var parts = std.mem.splitScalar(u8, hash_str[1..], '$');
 
-    // Skip "argon2id"
-    _ = parts.next() orelse return null;
+    const algo = parts.next() orelse return null;
+    if (!std.mem.eql(u8, algo, "argon2id")) return null;
 
-    // Skip version "v=19"
-    _ = parts.next() orelse return null;
+    const version = parts.next() orelse return null;
+    if (!std.mem.eql(u8, version, "v=19")) return null;
 
-    // Parse parameters "m=65536,t=3,p=4"
+    // Parse and strictly bound parameters to prevent OOM/CPU DoS from attacker hashes.
     const params_str = parts.next() orelse return null;
-    var m: u32 = 65536;
-    var t: u32 = 3;
-    var p: u8 = 4;
+    var m: ?u32 = null;
+    var t: ?u32 = null;
+    var p: ?u8 = null;
 
     var param_iter = std.mem.splitScalar(u8, params_str, ',');
     while (param_iter.next()) |param| {
         if (std.mem.startsWith(u8, param, "m=")) {
-            m = std.fmt.parseInt(u32, param[2..], 10) catch 65536;
+            m = std.fmt.parseInt(u32, param[2..], 10) catch return null;
         } else if (std.mem.startsWith(u8, param, "t=")) {
-            t = std.fmt.parseInt(u32, param[2..], 10) catch 3;
+            t = std.fmt.parseInt(u32, param[2..], 10) catch return null;
         } else if (std.mem.startsWith(u8, param, "p=")) {
-            p = std.fmt.parseInt(u8, param[2..], 10) catch 4;
+            p = std.fmt.parseInt(u8, param[2..], 10) catch return null;
+        } else {
+            return null;
         }
     }
 
+    const m_val = m orelse return null;
+    const t_val = t orelse return null;
+    const p_val = p orelse return null;
+    // Enforce Argon2id RFC bounds and upper DoS caps (max 256 MiB, t<=16, p<=16).
+    if (p_val < 1 or p_val > 16) return null;
+    if (t_val < 1 or t_val > 16) return null;
+    if (m_val < @as(u32, p_val) * 8 or m_val > 262144) return null;
+
     // Get salt
     const salt = parts.next() orelse return null;
+    if (salt.len == 0 or salt.len > 128) return null;
 
     // Get hash
     const hash = parts.next() orelse return null;
+    if (hash.len == 0 or hash.len > 256) return null;
+
+    // Reject trailing extra segments
+    if (parts.next() != null) return null;
 
     return HashParams{
-        .m = m,
-        .t = t,
-        .p = p,
+        .m = m_val,
+        .t = t_val,
+        .p = p_val,
         .salt = salt,
         .hash = hash,
     };
@@ -179,6 +195,7 @@ fn base64Encode(allocator: std.mem.Allocator, data: []const u8) ![]const u8 {
 fn base64Decode(allocator: std.mem.Allocator, data: []const u8) ![]const u8 {
     const decoded_len = std.base64.standard.Decoder.calcSizeForSlice(data) catch return error.InvalidBase64;
     const decoded = try allocator.alloc(u8, decoded_len);
+    errdefer allocator.free(decoded);
     std.base64.standard.Decoder.decode(decoded, data) catch return error.InvalidBase64;
     return decoded;
 }

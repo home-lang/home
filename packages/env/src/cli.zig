@@ -298,6 +298,11 @@ fn cmdRotate(allocator: std.mem.Allocator, io: Io, options: CliOptions, writer: 
         }
     }
 
+    // Persist the new key FIRST before overwriting the encrypted file so a
+    // crash or IO error mid-rotation never leaves an encrypted file whose key
+    // was never written to disk.
+    try new_key.saveToFileWithIo(io, new_key_file);
+
     // Save backup of old file
     const backup_file = try std.fmt.allocPrint(allocator, "{s}.backup", .{encrypted_file});
     defer allocator.free(backup_file);
@@ -306,9 +311,6 @@ fn cmdRotate(allocator: std.mem.Allocator, io: Io, options: CliOptions, writer: 
 
     // Save new encrypted file
     try secure_env_new.saveToFileWithIo(io, encrypted_file);
-
-    // Save new key
-    try new_key.saveToFileWithIo(io, new_key_file);
 
     try writer.print("✓ Rotated encryption for {d} variables\n", .{count});
     try writer.print("✓ New key saved to: {s}\n", .{new_key_file});

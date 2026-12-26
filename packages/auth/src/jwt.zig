@@ -90,46 +90,38 @@ pub const Jwt = struct {
         // Build header JSON
         const header_json = "{\"alg\":\"HS256\",\"typ\":\"JWT\"}";
 
-        // Build payload JSON
-        var payload_buf: [4096]u8 = undefined;
-        var pos: usize = 0;
+        // Build payload JSON dynamically with full JSON escaping to prevent
+        // claim injection and fixed-buffer overflow panics.
+        var payload_list = std.ArrayList(u8).empty;
+        defer payload_list.deinit(self.allocator);
 
-        // Start object
-        payload_buf[pos] = '{';
-        pos += 1;
-
-        // Subject
-        const sub_part = try std.fmt.bufPrint(payload_buf[pos..], "\"sub\":\"{s}\"", .{subject});
-        pos += sub_part.len;
-
-        // Issued at
-        const iat_part = try std.fmt.bufPrint(payload_buf[pos..], ",\"iat\":{d}", .{now});
-        pos += iat_part.len;
-
-        // Expiration
-        const exp_part = try std.fmt.bufPrint(payload_buf[pos..], ",\"exp\":{d}", .{now + self.default_ttl});
-        pos += exp_part.len;
+        try payload_list.appendSlice(self.allocator, "{\"sub\":");
+        try appendJsonEscapedString(self.allocator, &payload_list, subject);
+        try payload_list.print(self.allocator, ",\"iat\":{d},\"exp\":{d}", .{ now, now + self.default_ttl });
 
         // Issuer
         if (self.issuer) |iss| {
-            const iss_part = try std.fmt.bufPrint(payload_buf[pos..], ",\"iss\":\"{s}\"", .{iss});
-            pos += iss_part.len;
+            try payload_list.appendSlice(self.allocator, ",\"iss\":");
+            try appendJsonEscapedString(self.allocator, &payload_list, iss);
         }
 
-        // Custom claims
+        // Custom claims (reject reserved claim overrides)
         if (custom_claims) |claims| {
             var iter = claims.iterator();
             while (iter.next()) |entry| {
-                const claim_part = try std.fmt.bufPrint(payload_buf[pos..], ",\"{s}\":\"{s}\"", .{ entry.key_ptr.*, entry.value_ptr.* });
-                pos += claim_part.len;
+                const k = entry.key_ptr.*;
+                if (std.mem.eql(u8, k, "sub") or std.mem.eql(u8, k, "iat") or
+                    std.mem.eql(u8, k, "exp") or std.mem.eql(u8, k, "iss") or
+                    std.mem.eql(u8, k, "nbf")) continue;
+                try payload_list.append(self.allocator, ',');
+                try appendJsonEscapedString(self.allocator, &payload_list, k);
+                try payload_list.append(self.allocator, ':');
+                try appendJsonEscapedString(self.allocator, &payload_list, entry.value_ptr.*);
             }
         }
 
-        // End object
-        payload_buf[pos] = '}';
-        pos += 1;
-
-        const payload_json = payload_buf[0..pos];
+        try payload_list.append(self.allocator, '}');
+        const payload_json = payload_list.items;
 
         // Base64url encode header and payload
         const header_b64 = try base64UrlEncode(self.allocator, header_json);
@@ -162,7 +154,7 @@ pub const Jwt = struct {
         // Verify no extra parts
         if (parts.next() != null) return error.InvalidToken;
 
-        // Verify signature
+        // Verify signature first (constant time)
         const signing_input = try std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ header_b64, payload_b64 });
         defer self.allocator.free(signing_input);
 
@@ -173,37 +165,72 @@ pub const Jwt = struct {
             return error.InvalidSignature;
         }
 
-        // Decode payload
-        const payload_json = try base64UrlDecode(self.allocator, payload_b64);
-        defer self.allocator.free(payload_json);
-
-        // Parse payload (simple parsing)
-        var result = VerifyResult{
-            .valid = true,
-            .subject = null,
-            .expires_at = null,
-            .issued_at = null,
-        };
-
-        // Extract subject
-        if (extractJsonString(payload_json, "sub")) |sub| {
-            result.subject = try self.allocator.dupe(u8, sub);
+        // Decode and validate header algorithm (`alg` must be strictly "HS256").
+        const header_json = try base64UrlDecode(self.allocator, header_b64);
+        defer self.allocator.free(header_json);
+        var parsed_header = std.json.parseFromSlice(std.json.Value, self.allocator, header_json, .{}) catch return error.InvalidToken;
+        defer parsed_header.deinit();
+        if (parsed_header.value != .object) return error.InvalidToken;
+        const alg_val = parsed_header.value.object.get("alg") orelse return error.InvalidToken;
+        if (alg_val != .string or !std.mem.eql(u8, alg_val.string, "HS256")) {
+            return error.InvalidToken;
         }
 
-        // Extract expiration
-        if (extractJsonNumber(payload_json, "exp")) |exp| {
-            result.expires_at = exp;
+        // Decode and strictly parse payload JSON
+        const payload_json = try base64UrlDecode(self.allocator, payload_b64);
+        defer self.allocator.free(payload_json);
+        var parsed_payload = std.json.parseFromSlice(std.json.Value, self.allocator, payload_json, .{}) catch return error.InvalidToken;
+        defer parsed_payload.deinit();
+        if (parsed_payload.value != .object) return error.InvalidToken;
+        const obj = parsed_payload.value.object;
 
-            // Check if expired
-            const now = getTimestamp();
-            if (exp < now) {
-                return error.TokenExpired;
+        const now = getTimestamp();
+
+        // Enforce issuer match when configured
+        if (self.issuer) |expected_iss| {
+            const iss_val = obj.get("iss") orelse return error.InvalidToken;
+            if (iss_val != .string or !std.mem.eql(u8, iss_val.string, expected_iss)) {
+                return error.InvalidToken;
             }
         }
 
-        // Extract issued at
-        if (extractJsonNumber(payload_json, "iat")) |iat| {
-            result.issued_at = iat;
+        // Enforce not-before (`nbf`) when present
+        if (obj.get("nbf")) |nbf_val| {
+            const nbf: i64 = switch (nbf_val) {
+                .integer => |v| v,
+                else => return error.InvalidToken,
+            };
+            if (now < nbf) return error.InvalidToken;
+        }
+
+        // Require and enforce expiration (`exp`)
+        const exp_val = obj.get("exp") orelse return error.TokenExpired;
+        const exp: i64 = switch (exp_val) {
+            .integer => |v| v,
+            else => return error.InvalidToken,
+        };
+        if (exp < now) {
+            return error.TokenExpired;
+        }
+
+        var result = VerifyResult{
+            .valid = true,
+            .subject = null,
+            .expires_at = exp,
+            .issued_at = null,
+        };
+        errdefer if (result.subject) |s| self.allocator.free(s);
+
+        if (obj.get("sub")) |sub_val| {
+            if (sub_val == .string) {
+                result.subject = try self.allocator.dupe(u8, sub_val.string);
+            }
+        }
+
+        if (obj.get("iat")) |iat_val| {
+            if (iat_val == .integer) {
+                result.issued_at = iat_val.integer;
+            }
         }
 
         return result;
@@ -250,9 +277,31 @@ fn base64UrlEncode(allocator: std.mem.Allocator, data: []const u8) ![]const u8 {
 fn base64UrlDecode(allocator: std.mem.Allocator, data: []const u8) ![]const u8 {
     const decoded_len = std.base64.url_safe_no_pad.Decoder.calcSizeForSlice(data) catch return error.InvalidEncoding;
     const decoded = try allocator.alloc(u8, decoded_len);
+    errdefer allocator.free(decoded);
 
     std.base64.url_safe_no_pad.Decoder.decode(decoded, data) catch return error.InvalidEncoding;
     return decoded;
+}
+
+fn appendJsonEscapedString(allocator: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
+    try out.append(allocator, '"');
+    for (s) |c| {
+        switch (c) {
+            '"' => try out.appendSlice(allocator, "\\\""),
+            '\\' => try out.appendSlice(allocator, "\\\\"),
+            '\n' => try out.appendSlice(allocator, "\\n"),
+            '\r' => try out.appendSlice(allocator, "\\r"),
+            '\t' => try out.appendSlice(allocator, "\\t"),
+            0x08 => try out.appendSlice(allocator, "\\b"),
+            0x0c => try out.appendSlice(allocator, "\\f"),
+            else => if (c < 0x20) {
+                try out.print(allocator, "\\u{x:0>4}", .{c});
+            } else {
+                try out.append(allocator, c);
+            },
+        }
+    }
+    try out.append(allocator, '"');
 }
 
 /// Extract a string value from simple JSON

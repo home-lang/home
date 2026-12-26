@@ -47,8 +47,27 @@ pub const MemoryStore = struct {
         };
     }
 
+    const max_entries: usize = 100_000;
+
+    fn evictExpiredLocked(self: *Self, window_start: i64) void {
+        var expired = std.ArrayList([]const u8).empty;
+        defer expired.deinit(self.allocator);
+        var iter = self.entries.iterator();
+        while (iter.next()) |entry| {
+            if (entry.value_ptr.window_start < window_start) {
+                expired.append(self.allocator, entry.key_ptr.*) catch break;
+            }
+        }
+        for (expired.items) |k| {
+            if (self.entries.fetchRemove(k)) |removed| {
+                self.allocator.free(removed.key);
+            }
+        }
+    }
+
     fn hit(ptr: *anyopaque, key: []const u8, config: ratelimit.RateLimitConfig) anyerror!ratelimit.RateLimitResult {
         const self: *Self = @ptrCast(@alignCast(ptr));
+        if (config.window_seconds <= 0) return error.InvalidWindow;
 
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -56,6 +75,10 @@ pub const MemoryStore = struct {
         const now = getTimestamp(self.io);
         const window_start = now - @mod(now, config.window_seconds);
         const reset_at = window_start + config.window_seconds;
+
+        if (config.max_requests == 0) {
+            return ratelimit.RateLimitResult.deny(0, reset_at, @max(@as(i64, 0), reset_at - now));
+        }
 
         // Get or create entry. When the key already exists we must NOT
         // dupe a fresh key on every update — std.StringHashMap.put keeps
@@ -69,7 +92,7 @@ pub const MemoryStore = struct {
 
             // Same window, check limit
             if (entry_ptr.count >= config.max_requests) {
-                const retry_after = reset_at - now;
+                const retry_after = @max(@as(i64, 0), reset_at - now);
                 return ratelimit.RateLimitResult.deny(config.max_requests, reset_at, retry_after);
             }
 
@@ -78,6 +101,14 @@ pub const MemoryStore = struct {
 
             const remaining = config.max_requests - entry_ptr.count;
             return ratelimit.RateLimitResult.allow(remaining, config.max_requests, reset_at);
+        }
+
+        // Bound map growth against key-flooding memory exhaustion DoS.
+        if (self.entries.count() >= max_entries) {
+            self.evictExpiredLocked(window_start);
+            if (self.entries.count() >= max_entries) {
+                return ratelimit.RateLimitResult.deny(config.max_requests, reset_at, @max(@as(i64, 0), reset_at - now));
+            }
         }
 
         // First request — only now do we need to own the key.
@@ -100,6 +131,7 @@ pub const MemoryStore = struct {
 
     fn getRemaining(ptr: *anyopaque, key: []const u8, config: ratelimit.RateLimitConfig) anyerror!u32 {
         const self: *Self = @ptrCast(@alignCast(ptr));
+        if (config.window_seconds <= 0) return error.InvalidWindow;
 
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);

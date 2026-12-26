@@ -10,6 +10,7 @@ fn getTimestamp() i64 {
 pub const MemoryDriver = struct {
     allocator: std.mem.Allocator,
     sessions: std.StringHashMap(StoredSession),
+    mutex: std.Io.Mutex = .init,
 
     const Self = @This();
 
@@ -47,6 +48,8 @@ pub const MemoryDriver = struct {
 
     fn read(ptr: *anyopaque, id: []const u8) anyerror!?session.SessionData {
         const self: *Self = @ptrCast(@alignCast(ptr));
+        self.mutex.lockUncancelable(compat.io());
+        defer self.mutex.unlock(compat.io());
 
         const stored = self.sessions.get(id) orelse return null;
 
@@ -61,23 +64,29 @@ pub const MemoryDriver = struct {
             return null;
         }
 
-        return stored.data;
+        // Return an owned clone matching FileDriver/CookieDriver ownership so
+        // callers cleanly own and `deinit()` the returned `SessionData`.
+        return try stored.data.clone(self.allocator);
     }
 
     fn write(ptr: *anyopaque, id: []const u8, data: session.SessionData) anyerror!void {
         const self: *Self = @ptrCast(@alignCast(ptr));
+        self.mutex.lockUncancelable(compat.io());
+        defer self.mutex.unlock(compat.io());
 
-        // Remove old entry if exists
+        const id_copy = try self.allocator.dupe(u8, id);
+        errdefer self.allocator.free(id_copy);
+        var data_copy = try data.clone(self.allocator);
+        errdefer data_copy.deinit();
+
+        try self.sessions.ensureUnusedCapacity(1);
         if (self.sessions.fetchRemove(id)) |removed| {
             self.allocator.free(removed.key);
             var old_data = removed.value.data;
             old_data.deinit();
         }
 
-        const id_copy = try self.allocator.dupe(u8, id);
-        const data_copy = try data.clone(self.allocator);
-
-        try self.sessions.put(id_copy, .{
+        self.sessions.putAssumeCapacity(id_copy, .{
             .data = data_copy,
             .expires_at = getTimestamp() + 7200, // 2 hour default
         });
@@ -85,6 +94,8 @@ pub const MemoryDriver = struct {
 
     fn destroy(ptr: *anyopaque, id: []const u8) anyerror!void {
         const self: *Self = @ptrCast(@alignCast(ptr));
+        self.mutex.lockUncancelable(compat.io());
+        defer self.mutex.unlock(compat.io());
 
         if (self.sessions.fetchRemove(id)) |removed| {
             self.allocator.free(removed.key);
@@ -95,6 +106,8 @@ pub const MemoryDriver = struct {
 
     fn gc(ptr: *anyopaque, max_lifetime: i64) anyerror!void {
         const self: *Self = @ptrCast(@alignCast(ptr));
+        self.mutex.lockUncancelable(compat.io());
+        defer self.mutex.unlock(compat.io());
         const now = getTimestamp();
         const cutoff = now - max_lifetime;
 
@@ -155,7 +168,8 @@ test "memory driver basic operations" {
     data.deinit();
 
     // Read
-    const read_data = try d.read("test-session-id");
+    var read_data = try d.read("test-session-id");
+    defer if (read_data) |*rd| rd.deinit();
     try std.testing.expect(read_data != null);
 
     const value = read_data.?.data.get("user_id");

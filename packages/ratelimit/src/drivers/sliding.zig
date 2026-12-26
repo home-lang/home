@@ -49,40 +49,60 @@ pub const SlidingWindowStore = struct {
         };
     }
 
+    const max_entries: usize = 100_000;
+
     fn calculateWeight(now: i64, window_start: i64, window_seconds: i64) f64 {
-        const elapsed = now - window_start;
+        if (window_seconds <= 0) return 0.0;
+        const elapsed = @max(@as(i64, 0), now - window_start);
         const progress = @as(f64, @floatFromInt(elapsed)) / @as(f64, @floatFromInt(window_seconds));
         return @max(0.0, 1.0 - progress);
     }
 
+    fn evictExpiredLocked(self: *Self, cutoff_window: i64) void {
+        var expired = std.ArrayList([]const u8).empty;
+        defer expired.deinit(self.allocator);
+        var iter = self.entries.iterator();
+        while (iter.next()) |entry| {
+            if (entry.value_ptr.current_window_start < cutoff_window) {
+                expired.append(self.allocator, entry.key_ptr.*) catch break;
+            }
+        }
+        for (expired.items) |k| {
+            if (self.entries.fetchRemove(k)) |removed| {
+                self.allocator.free(removed.key);
+            }
+        }
+    }
+
     fn hit(ptr: *anyopaque, key: []const u8, config: ratelimit.RateLimitConfig) anyerror!ratelimit.RateLimitResult {
         const self: *Self = @ptrCast(@alignCast(ptr));
+        const window_seconds = config.window_seconds;
+        if (window_seconds <= 0) return error.InvalidWindow;
 
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
         const now = getTimestamp(self.io);
-        const window_seconds = config.window_seconds;
         const current_window_start = now - @mod(now, window_seconds);
         const reset_at = current_window_start + window_seconds;
 
+        if (config.max_requests == 0) {
+            return ratelimit.RateLimitResult.deny(0, reset_at, @max(@as(i64, 0), reset_at - now));
+        }
+
+        const existing_ptr = self.entries.getPtr(key);
         var entry: WindowEntry = undefined;
-        var key_owned: []const u8 = undefined;
 
-        if (self.entries.get(key)) |existing| {
-            entry = existing;
-            key_owned = key;
-
+        if (existing_ptr) |e| {
+            entry = e.*;
             // Check if we've moved to a new window
             if (entry.current_window_start < current_window_start - window_seconds) {
-                // Two or more windows have passed, reset everything
                 entry = WindowEntry{
                     .current_count = 0,
                     .previous_count = 0,
                     .current_window_start = current_window_start,
                 };
             } else if (entry.current_window_start < current_window_start) {
-                // Moved to next window, shift counts
                 entry = WindowEntry{
                     .current_count = 0,
                     .previous_count = entry.current_count,
@@ -90,8 +110,12 @@ pub const SlidingWindowStore = struct {
                 };
             }
         } else {
-            // New key
-            key_owned = try self.allocator.dupe(u8, key);
+            if (self.entries.count() >= max_entries) {
+                self.evictExpiredLocked(current_window_start - window_seconds);
+                if (self.entries.count() >= max_entries) {
+                    return ratelimit.RateLimitResult.deny(config.max_requests, reset_at, @max(@as(i64, 0), reset_at - now));
+                }
+            }
             entry = WindowEntry{
                 .current_count = 0,
                 .previous_count = 0,
@@ -106,14 +130,22 @@ pub const SlidingWindowStore = struct {
 
         // Check if limit exceeded
         if (estimated_count >= @as(f64, @floatFromInt(config.max_requests))) {
-            const retry_after = reset_at - now;
-            try self.entries.put(key_owned, entry);
+            const retry_after = @max(@as(i64, 0), reset_at - now);
+            if (existing_ptr) |e| {
+                e.* = entry;
+            }
             return ratelimit.RateLimitResult.deny(config.max_requests, reset_at, retry_after);
         }
 
         // Increment and allow
         entry.current_count += 1;
-        try self.entries.put(key_owned, entry);
+        if (existing_ptr) |e| {
+            e.* = entry;
+        } else {
+            const new_key = try self.allocator.dupe(u8, key);
+            errdefer self.allocator.free(new_key);
+            try self.entries.put(new_key, entry);
+        }
 
         const new_estimated = weighted_previous + @as(f64, @floatFromInt(entry.current_count));
         const remaining_float = @as(f64, @floatFromInt(config.max_requests)) - new_estimated;

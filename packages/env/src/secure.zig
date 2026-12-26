@@ -171,6 +171,16 @@ pub fn encryptWithIo(
     plaintext: []const u8,
     key: *const SecureKey,
 ) !EncryptedValue {
+    return encryptWithAadAndIo(allocator, io, plaintext, "", key);
+}
+
+pub fn encryptWithAadAndIo(
+    allocator: std.mem.Allocator,
+    io: Io,
+    plaintext: []const u8,
+    aad: []const u8,
+    key: *const SecureKey,
+) !EncryptedValue {
     // Generate random nonce
     var nonce: [nonce_len]u8 = undefined;
     try io.randomSecure(&nonce);
@@ -181,8 +191,8 @@ pub fn encryptWithIo(
 
     var tag: [tag_len]u8 = undefined;
 
-    // Encrypt with authenticated encryption
-    Cipher.encrypt(ciphertext, &tag, plaintext, "", nonce, key.key);
+    // Encrypt with authenticated encryption binding `aad` (e.g. variable name)
+    Cipher.encrypt(ciphertext, &tag, plaintext, aad, nonce, key.key);
 
     return .{
         .nonce = nonce,
@@ -193,11 +203,15 @@ pub fn encryptWithIo(
 
 // Decrypt a ciphertext value
 pub fn decrypt(allocator: std.mem.Allocator, encrypted: *const EncryptedValue, key: *const SecureKey) ![]u8 {
+    return decryptWithAad(allocator, encrypted, "", key);
+}
+
+pub fn decryptWithAad(allocator: std.mem.Allocator, encrypted: *const EncryptedValue, aad: []const u8, key: *const SecureKey) ![]u8 {
     const plaintext = try allocator.alloc(u8, encrypted.ciphertext.len);
     errdefer allocator.free(plaintext);
 
-    // Decrypt and verify authentication tag
-    Cipher.decrypt(plaintext, encrypted.ciphertext, encrypted.tag, "", encrypted.nonce, key.key) catch {
+    // Decrypt and verify authentication tag against `aad`
+    Cipher.decrypt(plaintext, encrypted.ciphertext, encrypted.tag, aad, encrypted.nonce, key.key) catch {
         return error.DecryptionFailed;
     };
 
@@ -317,7 +331,8 @@ pub const SecureEnv = struct {
     pub fn setWithIo(self: *Self, io: Io, key_name: []const u8, plaintext: []const u8) !void {
         if (self.key == null) return error.InvalidKey;
 
-        var encrypted = try encryptWithIo(self.allocator, io, plaintext, &self.key.?);
+        // Bind `key_name` as AEAD AAD so ciphertexts cannot be swapped across variables.
+        var encrypted = try encryptWithAadAndIo(self.allocator, io, plaintext, key_name, &self.key.?);
         defer encrypted.deinit(self.allocator);
 
         const encoded = try encodeEncrypted(self.allocator, &encrypted);
@@ -342,7 +357,8 @@ pub const SecureEnv = struct {
         var encrypted = try decodeEncrypted(self.allocator, encoded);
         defer encrypted.deinit(self.allocator);
 
-        return try decrypt(self.allocator, &encrypted, &self.key.?);
+        // Verify AEAD tag bound to `key_name` to block cross-variable ciphertext swapping.
+        return try decryptWithAad(self.allocator, &encrypted, key_name, &self.key.?);
     }
 
     // Load from encrypted .env file

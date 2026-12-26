@@ -233,7 +233,13 @@ pub const Validate = struct {
 
         for (keys) |key| {
             const value = try require(allocator, key);
-            try map.put(key, value);
+            errdefer allocator.free(value);
+            if (map.getPtr(key)) |old| {
+                allocator.free(old.*);
+                old.* = value;
+            } else {
+                try map.put(key, value);
+            }
         }
 
         return map;

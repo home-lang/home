@@ -21,6 +21,7 @@ pub fn isFloat(value: []const u8) bool {
     if (value.len == 0) return false;
 
     var has_dot = false;
+    var has_digit = false;
     var start: usize = 0;
 
     if (value[0] == '-' or value[0] == '+') {
@@ -32,11 +33,13 @@ pub fn isFloat(value: []const u8) bool {
         if (c == '.') {
             if (has_dot) return false;
             has_dot = true;
-        } else if (c < '0' or c > '9') {
+        } else if (c >= '0' and c <= '9') {
+            has_digit = true;
+        } else {
             return false;
         }
     }
-    return true;
+    return has_digit;
 }
 
 /// Check if value is a valid boolean
@@ -49,18 +52,37 @@ pub fn isBoolean(value: []const u8) bool {
 
 /// Check if value is a valid email (basic check)
 pub fn isEmail(value: []const u8) bool {
-    if (value.len < 3) return false;
+    if (value.len < 3 or value.len > 254) return false;
 
-    const at_pos = std.mem.indexOf(u8, value, "@") orelse return false;
+    const at_pos = std.mem.indexOfScalar(u8, value, '@') orelse return false;
     if (at_pos == 0 or at_pos == value.len - 1) return false;
+    // Reject multiple '@' signs.
+    if (std.mem.indexOfScalarPos(u8, value, at_pos + 1, '@') != null) return false;
+
+    const local = value[0..at_pos];
+    if (local[0] == '.' or local[local.len - 1] == '.') return false;
+    var prev_dot = false;
+    for (local) |c| {
+        if (!isValidEmailChar(c)) return false;
+        if (c == '.') {
+            if (prev_dot) return false;
+            prev_dot = true;
+        } else {
+            prev_dot = false;
+        }
+    }
 
     const domain = value[at_pos + 1 ..];
-    const dot_pos = std.mem.indexOf(u8, domain, ".") orelse return false;
-    if (dot_pos == 0 or dot_pos == domain.len - 1) return false;
-
-    // Check for valid characters
-    for (value[0..at_pos]) |c| {
-        if (!isValidEmailChar(c)) return false;
+    if (std.mem.indexOfScalar(u8, domain, '.') == null) return false;
+    var labels = std.mem.splitScalar(u8, domain, '.');
+    while (labels.next()) |label| {
+        if (label.len == 0 or label.len > 63) return false;
+        if (label[0] == '-' or label[label.len - 1] == '-') return false;
+        for (label) |c| {
+            const ok = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or
+                (c >= '0' and c <= '9') or c == '-';
+            if (!ok) return false;
+        }
     }
 
     return true;
@@ -73,10 +95,40 @@ fn isValidEmailChar(c: u8) bool {
         c == '.' or c == '_' or c == '-' or c == '+';
 }
 
-/// Check if value is a valid URL (basic check)
+/// Check if value is a valid HTTP(S) URL
 pub fn isUrl(value: []const u8) bool {
-    return std.mem.startsWith(u8, value, "http://") or
-        std.mem.startsWith(u8, value, "https://");
+    const rest = if (std.mem.startsWith(u8, value, "https://"))
+        value["https://".len..]
+    else if (std.mem.startsWith(u8, value, "http://"))
+        value["http://".len..]
+    else
+        return false;
+
+    if (rest.len == 0) return false;
+    // Reject whitespace and control characters anywhere in the URL.
+    for (rest) |c| {
+        if (c <= 0x20 or c == 0x7f) return false;
+    }
+    const auth_end = std.mem.indexOfAny(u8, rest, "/?#") orelse rest.len;
+    const authority = rest[0..auth_end];
+    if (authority.len == 0) return false;
+    // Strip optional userinfo (`user@host`) and validate non-empty host.
+    const host_port = if (std.mem.lastIndexOfScalar(u8, authority, '@')) |at|
+        authority[at + 1 ..]
+    else
+        authority;
+    if (host_port.len == 0) return false;
+    if (host_port[0] == '[') {
+        const close = std.mem.indexOfScalar(u8, host_port, ']') orelse return false;
+        return close > 1;
+    }
+    const host = if (std.mem.indexOfScalar(u8, host_port, ':')) |colon| blk: {
+        const port_str = host_port[colon + 1 ..];
+        if (port_str.len == 0) return false;
+        _ = std.fmt.parseInt(u16, port_str, 10) catch return false;
+        break :blk host_port[0..colon];
+    } else host_port;
+    return host.len > 0 and host[0] != '.' and host[host.len - 1] != '.';
 }
 
 /// Check if value contains only alphabetic characters
@@ -152,15 +204,19 @@ pub fn matchesGlob(value: []const u8, pattern: []const u8) bool {
 /// - Quantifiers `*`, `+`, `?`, `{n}`, `{n,}`, `{n,m}`
 /// - Grouping `(...)` and alternation `a|b`
 /// Unanchored patterns search anywhere in `value` (matching JS/POSIX regex semantics).
+const max_regex_steps: usize = 100_000;
+
 pub fn matchesRegex(value: []const u8, pattern: []const u8) bool {
     if (pattern.len == 0) return true;
+    var steps: usize = 0;
     const anchored_start = pattern[0] == '^' and !hasTopLevelAlt(pattern);
     if (anchored_start) {
-        return regexMatchBranch(value, 0, pattern[1..], 0) != null;
+        return regexMatchBranch(value, 0, pattern[1..], 0, &steps) != null;
     }
     var pos: usize = 0;
     while (pos <= value.len) : (pos += 1) {
-        if (regexMatchBranch(value, pos, pattern, 0) != null) return true;
+        if (steps >= max_regex_steps) return false;
+        if (regexMatchBranch(value, pos, pattern, 0, &steps) != null) return true;
         if (pos == value.len) break;
     }
     return false;
@@ -303,8 +359,9 @@ fn parseQuantifier(pat: []const u8, idx: usize) Quantifier {
     };
 }
 
-fn regexMatchBranch(value: []const u8, pos: usize, pat: []const u8, depth: usize) ?usize {
-    if (depth > 64) return null;
+fn regexMatchBranch(value: []const u8, pos: usize, pat: []const u8, depth: usize, steps: *usize) ?usize {
+    if (depth > 64 or steps.* >= max_regex_steps) return null;
+    steps.* += 1;
     // Split on top-level `|` alternations.
     var alt_start: usize = 0;
     var paren_depth: usize = 0;
@@ -337,7 +394,7 @@ fn regexMatchBranch(value: []const u8, pos: usize, pat: []const u8, depth: usize
         if (i == pat.len or (pat[i] == '|' and paren_depth == 0)) {
             if (i < pat.len) saw_alt = true;
             if (saw_alt) {
-                if (regexMatchSeq(value, pos, pat[alt_start..i], 0, depth + 1)) |end_pos| {
+                if (regexMatchSeq(value, pos, pat[alt_start..i], 0, depth + 1, steps)) |end_pos| {
                     return end_pos;
                 }
                 alt_start = i + 1;
@@ -345,20 +402,21 @@ fn regexMatchBranch(value: []const u8, pos: usize, pat: []const u8, depth: usize
         }
     }
     if (saw_alt) return null;
-    return regexMatchSeq(value, pos, pat, 0, depth + 1);
+    return regexMatchSeq(value, pos, pat, 0, depth + 1, steps);
 }
 
-fn regexMatchSeq(value: []const u8, pos: usize, pat: []const u8, pi: usize, depth: usize) ?usize {
-    if (depth > 128) return null;
+fn regexMatchSeq(value: []const u8, pos: usize, pat: []const u8, pi: usize, depth: usize, steps: *usize) ?usize {
+    if (depth > 128 or steps.* >= max_regex_steps) return null;
+    steps.* += 1;
     if (pi >= pat.len) return pos;
 
     if (pat[pi] == '^') {
         if (pos != 0) return null;
-        return regexMatchSeq(value, pos, pat, pi + 1, depth + 1);
+        return regexMatchSeq(value, pos, pat, pi + 1, depth + 1, steps);
     }
     if (pat[pi] == '$') {
         if (pos != value.len) return null;
-        return regexMatchSeq(value, pos, pat, pi + 1, depth + 1);
+        return regexMatchSeq(value, pos, pat, pi + 1, depth + 1, steps);
     }
 
     // Parse single atom at pat[pi].
@@ -397,7 +455,7 @@ fn regexMatchSeq(value: []const u8, pos: usize, pat: []const u8, pi: usize, dept
 
     switch (atom) {
         .group => |inner| {
-            return matchGroupRepeat(value, pos, inner, q.min, q.max, 0, pat, next_pi, depth + 1);
+            return matchGroupRepeat(value, pos, inner, q.min, q.max, 0, pat, next_pi, depth + 1, steps);
         },
         else => {
             // Collect greedy single-char positions up to q.max, then backtrack down to q.min.
@@ -419,7 +477,8 @@ fn regexMatchSeq(value: []const u8, pos: usize, pat: []const u8, pi: usize, dept
             if (count < q.min) return null;
             var try_count: usize = count;
             while (true) {
-                if (regexMatchSeq(value, pos + try_count, pat, next_pi, depth + 1)) |end_pos| {
+                if (steps.* >= max_regex_steps) return null;
+                if (regexMatchSeq(value, pos + try_count, pat, next_pi, depth + 1, steps)) |end_pos| {
                     return end_pos;
                 }
                 if (try_count == q.min) break;
@@ -440,8 +499,10 @@ fn matchGroupRepeat(
     pat: []const u8,
     next_pi: usize,
     depth: usize,
+    steps: *usize,
 ) ?usize {
-    if (depth > 128) return null;
+    if (depth > 128 or steps.* >= max_regex_steps) return null;
+    steps.* += 1;
     // Try each top-level alternation branch of `inner` with full backtracking into the remainder.
     if (matched < max) {
         var alt_start: usize = 0;
@@ -449,6 +510,7 @@ fn matchGroupRepeat(
         var in_class = false;
         var i: usize = 0;
         while (i <= inner.len) : (i += 1) {
+            if (steps.* >= max_regex_steps) return null;
             if (i < inner.len) {
                 if (inner[i] == '\\' and i + 1 < inner.len) {
                     i += 1;
@@ -473,9 +535,9 @@ fn matchGroupRepeat(
             }
             if (i == inner.len or (inner[i] == '|' and pdepth == 0)) {
                 const branch = inner[alt_start..i];
-                if (regexMatchSeq(value, pos, branch, 0, depth + 1)) |next_pos| {
+                if (regexMatchSeq(value, pos, branch, 0, depth + 1, steps)) |next_pos| {
                     if (next_pos > pos) {
-                        if (matchGroupRepeat(value, next_pos, inner, min, max, matched + 1, pat, next_pi, depth + 1)) |end_pos| {
+                        if (matchGroupRepeat(value, next_pos, inner, min, max, matched + 1, pat, next_pi, depth + 1, steps)) |end_pos| {
                             return end_pos;
                         }
                     }
@@ -485,7 +547,7 @@ fn matchGroupRepeat(
         }
     }
     if (matched >= min) {
-        return regexMatchSeq(value, pos, pat, next_pi, depth + 1);
+        return regexMatchSeq(value, pos, pat, next_pi, depth + 1, steps);
     }
     return null;
 }
@@ -553,17 +615,19 @@ pub fn isIp(value: []const u8) bool {
 /// Check if value is a valid IPv4 address
 pub fn isIpv4(value: []const u8) bool {
     var parts: usize = 0;
-    var current: u16 = 0;
+    var current: u32 = 0;
     var has_digit = false;
 
     for (value) |c| {
         if (c == '.') {
             if (!has_digit or current > 255) return false;
             parts += 1;
+            if (parts > 3) return false;
             current = 0;
             has_digit = false;
         } else if (c >= '0' and c <= '9') {
             current = current * 10 + (c - '0');
+            if (current > 255) return false;
             has_digit = true;
         } else {
             return false;
@@ -616,18 +680,16 @@ pub fn isIpv6(value: []const u8) bool {
     return groups == 8;
 }
 
-/// Check if value is valid JSON
+/// Check if value is syntactically valid JSON
 pub fn isJson(value: []const u8) bool {
-    if (value.len == 0) return false;
+    const trimmed = std.mem.trim(u8, value, " \t\r\n");
+    if (trimmed.len == 0) return false;
 
-    // Very basic check: starts with { or [ and ends with } or ]
-    const first = value[0];
-    const last = value[value.len - 1];
-
-    if (first == '{' and last == '}') return true;
-    if (first == '[' and last == ']') return true;
-
-    return false;
+    var scanner = std.json.Scanner.initCompleteInput(std.heap.page_allocator, trimmed);
+    defer scanner.deinit();
+    scanner.skipValue() catch return false;
+    const next_tok = scanner.next() catch return false;
+    return next_tok == .end_of_document;
 }
 
 /// Check if value is accepted (true, "true", "yes", "on", "1")

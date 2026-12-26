@@ -180,6 +180,7 @@ pub const Session = struct {
     data: ?SessionData,
     started: bool,
     regenerated: bool,
+    pulled_strings: std.ArrayListUnmanaged([]const u8) = .empty,
 
     const Self = @This();
 
@@ -192,6 +193,7 @@ pub const Session = struct {
             .data = null,
             .started = false,
             .regenerated = false,
+            .pulled_strings = .empty,
         };
     }
 
@@ -202,22 +204,57 @@ pub const Session = struct {
         if (self.data) |*data| {
             data.deinit();
         }
+        for (self.pulled_strings.items) |s| {
+            self.allocator.free(s);
+        }
+        self.pulled_strings.deinit(self.allocator);
+    }
+
+    fn isValidSessionId(id: []const u8) bool {
+        if (id.len == 0 or id.len > 128) return false;
+        for (id) |c| {
+            const ok = (c >= 'a' and c <= 'z') or
+                (c >= 'A' and c <= 'Z') or
+                (c >= '0' and c <= '9') or
+                c == '-' or c == '_';
+            if (!ok) return false;
+        }
+        return true;
     }
 
     /// Start or resume a session
     pub fn start(self: *Self, session_id: ?[]const u8) !void {
         if (self.started) return;
 
+        const now = getTimestamp();
         if (session_id) |id| {
-            // Try to load existing session
-            self.id = try self.allocator.dupe(u8, id);
-            if (try self.driver.read(id)) |data| {
-                self.data = try data.clone(self.allocator);
-                // Update last activity
-                self.data.?.last_activity = getTimestamp();
+            if (isValidSessionId(id)) {
+                if (try self.driver.read(id)) |loaded_raw| {
+                    var loaded = loaded_raw;
+                    // Enforce session expiration on load.
+                    if (now - loaded.last_activity <= self.config.lifetime) {
+                        self.id = try self.allocator.dupe(u8, id);
+                        loaded.last_activity = now;
+                        self.data = loaded;
+                    } else {
+                        loaded.deinit();
+                        self.driver.destroy(id) catch {};
+                        // Expired session: generate a fresh ID to prevent fixation.
+                        self.id = try self.generateId();
+                        self.data = SessionData.init(self.allocator);
+                        self.regenerated = true;
+                    }
+                } else {
+                    // Unknown client-supplied session ID: NEVER adopt it
+                    // (session fixation); issue a freshly generated ID instead.
+                    self.id = try self.generateId();
+                    self.data = SessionData.init(self.allocator);
+                    self.regenerated = true;
+                }
             } else {
-                // Session not found, create new
+                self.id = try self.generateId();
                 self.data = SessionData.init(self.allocator);
+                self.regenerated = true;
             }
         } else {
             // Generate new session ID
@@ -266,47 +303,53 @@ pub const Session = struct {
     /// Set a string value
     pub fn put(self: *Self, key: []const u8, value: []const u8) !void {
         if (self.data) |*data| {
-            // Remove old key if exists
+            const key_copy = try self.allocator.dupe(u8, key);
+            errdefer self.allocator.free(key_copy);
+            const value_copy = try self.allocator.dupe(u8, value);
+            errdefer self.allocator.free(value_copy);
+
+            try data.data.ensureUnusedCapacity(1);
             if (data.data.fetchRemove(key)) |old| {
                 self.allocator.free(old.key);
                 if (old.value == .string) {
                     self.allocator.free(old.value.string);
                 }
             }
-
-            const key_copy = try self.allocator.dupe(u8, key);
-            const value_copy = try self.allocator.dupe(u8, value);
-            try data.data.put(key_copy, .{ .string = value_copy });
+            data.data.putAssumeCapacity(key_copy, .{ .string = value_copy });
         }
     }
 
     /// Set an integer value
     pub fn putInt(self: *Self, key: []const u8, value: i64) !void {
         if (self.data) |*data| {
+            const key_copy = try self.allocator.dupe(u8, key);
+            errdefer self.allocator.free(key_copy);
+
+            try data.data.ensureUnusedCapacity(1);
             if (data.data.fetchRemove(key)) |old| {
                 self.allocator.free(old.key);
                 if (old.value == .string) {
                     self.allocator.free(old.value.string);
                 }
             }
-
-            const key_copy = try self.allocator.dupe(u8, key);
-            try data.data.put(key_copy, .{ .int = value });
+            data.data.putAssumeCapacity(key_copy, .{ .int = value });
         }
     }
 
     /// Set a boolean value
     pub fn putBool(self: *Self, key: []const u8, value: bool) !void {
         if (self.data) |*data| {
+            const key_copy = try self.allocator.dupe(u8, key);
+            errdefer self.allocator.free(key_copy);
+
+            try data.data.ensureUnusedCapacity(1);
             if (data.data.fetchRemove(key)) |old| {
                 self.allocator.free(old.key);
                 if (old.value == .string) {
                     self.allocator.free(old.value.string);
                 }
             }
-
-            const key_copy = try self.allocator.dupe(u8, key);
-            try data.data.put(key_copy, .{ .bool = value });
+            data.data.putAssumeCapacity(key_copy, .{ .bool = value });
         }
     }
 
@@ -330,13 +373,22 @@ pub const Session = struct {
         }
     }
 
-    /// Get and remove a value (flash data pattern)
+    /// Get and remove a value (flash data pattern). String payloads are
+    /// retained on `self.pulled_strings` until `Session.deinit()` so the
+    /// returned slice stays valid instead of being a Use-After-Free.
     pub fn pull(self: *Self, key: []const u8) ?SessionData.Value {
-        const value = self.get(key);
-        if (value != null) {
-            self.forget(key);
+        if (self.data) |*data| {
+            const removed = data.data.fetchRemove(key) orelse return null;
+            self.allocator.free(removed.key);
+            if (removed.value == .string) {
+                self.pulled_strings.append(self.allocator, removed.value.string) catch {
+                    self.allocator.free(removed.value.string);
+                    return null;
+                };
+            }
+            return removed.value;
         }
-        return value;
+        return null;
     }
 
     /// Clear all session data
@@ -356,15 +408,14 @@ pub const Session = struct {
     /// Regenerate session ID (for security after login)
     pub fn regenerate(self: *Self, destroy_old: bool) !void {
         const old_id = self.id;
-
-        // Generate new ID
-        self.id = try self.generateId();
+        const new_id = try self.generateId();
+        self.id = new_id;
         self.regenerated = true;
 
-        if (destroy_old) {
-            if (old_id) |id| {
+        if (old_id) |id| {
+            defer self.allocator.free(id);
+            if (destroy_old) {
                 try self.driver.destroy(id);
-                self.allocator.free(id);
             }
         }
     }
@@ -396,52 +447,45 @@ pub const Session = struct {
         return self.regenerated;
     }
 
+    fn containsHeaderUnsafeChars(s: []const u8) bool {
+        for (s) |c| {
+            if (c == '\r' or c == '\n' or c == ';' or c == 0) return true;
+        }
+        return false;
+    }
+
     /// Generate session cookie header value
     pub fn getCookieHeader(self: *Self) ![]const u8 {
         const id = self.id orelse return error.SessionNotStarted;
-
-        var buf: [512]u8 = undefined;
-        var pos: usize = 0;
-
-        // Cookie name and value
-        const name_val = try std.fmt.bufPrint(buf[pos..], "{s}={s}", .{ self.config.cookie_name, id });
-        pos += name_val.len;
-
-        // Path
-        const path_part = try std.fmt.bufPrint(buf[pos..], "; Path={s}", .{self.config.cookie_path});
-        pos += path_part.len;
-
-        // Domain
+        if (containsHeaderUnsafeChars(self.config.cookie_name) or
+            containsHeaderUnsafeChars(id) or
+            containsHeaderUnsafeChars(self.config.cookie_path))
+        {
+            return error.InvalidCookieHeader;
+        }
         if (self.config.cookie_domain) |domain| {
-            const domain_part = try std.fmt.bufPrint(buf[pos..], "; Domain={s}", .{domain});
-            pos += domain_part.len;
+            if (containsHeaderUnsafeChars(domain)) return error.InvalidCookieHeader;
         }
 
-        // Max-Age
+        var out = std.ArrayList(u8).empty;
+        errdefer out.deinit(self.allocator);
+
+        try out.print(self.allocator, "{s}={s}; Path={s}", .{ self.config.cookie_name, id, self.config.cookie_path });
+        if (self.config.cookie_domain) |domain| {
+            try out.print(self.allocator, "; Domain={s}", .{domain});
+        }
         if (!self.config.expire_on_close) {
-            const age_part = try std.fmt.bufPrint(buf[pos..], "; Max-Age={d}", .{self.config.lifetime});
-            pos += age_part.len;
+            try out.print(self.allocator, "; Max-Age={d}", .{self.config.lifetime});
         }
-
-        // Secure
         if (self.config.cookie_secure) {
-            const secure_part = "; Secure";
-            @memcpy(buf[pos .. pos + secure_part.len], secure_part);
-            pos += secure_part.len;
+            try out.appendSlice(self.allocator, "; Secure");
         }
-
-        // HttpOnly
         if (self.config.cookie_http_only) {
-            const http_only_part = "; HttpOnly";
-            @memcpy(buf[pos .. pos + http_only_part.len], http_only_part);
-            pos += http_only_part.len;
+            try out.appendSlice(self.allocator, "; HttpOnly");
         }
+        try out.print(self.allocator, "; SameSite={s}", .{self.config.cookie_same_site.toString()});
 
-        // SameSite
-        const same_site_part = try std.fmt.bufPrint(buf[pos..], "; SameSite={s}", .{self.config.cookie_same_site.toString()});
-        pos += same_site_part.len;
-
-        return try self.allocator.dupe(u8, buf[0..pos]);
+        return out.toOwnedSlice(self.allocator);
     }
 
     fn generateId(self: *Self) ![]const u8 {
@@ -556,15 +600,14 @@ pub const Flash = struct {
         return self.session.getString(flash_key);
     }
 
-    /// Get and remove a flashed message
+    /// Get and remove a flashed message without UAF
     pub fn pull(self: *Self, key: []const u8) ?[]const u8 {
-        const value = self.get(key);
-        if (value) |_| {
-            var flash_key_buf: [256]u8 = undefined;
-            const flash_key = std.fmt.bufPrint(&flash_key_buf, "_flash.{s}", .{key}) catch return value;
-            self.session.forget(flash_key);
+        var flash_key_buf: [256]u8 = undefined;
+        const flash_key = std.fmt.bufPrint(&flash_key_buf, "_flash.{s}", .{key}) catch return null;
+        if (self.session.pull(flash_key)) |val| {
+            return val.asString();
         }
-        return value;
+        return null;
     }
 
     /// Keep flash data for another request

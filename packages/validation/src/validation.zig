@@ -136,10 +136,10 @@ pub const ValidationContext = struct {
     }
 
     pub fn enterRecursion(self: *ValidationContext) ValidationError!void {
-        self.current_recursion_depth += 1;
-        if (self.current_recursion_depth > self.config.max_recursion_depth) {
+        if (self.current_recursion_depth >= self.config.max_recursion_depth) {
             return ValidationError.RecursionDepthExceeded;
         }
+        self.current_recursion_depth += 1;
     }
 
     pub fn exitRecursion(self: *ValidationContext) void {
@@ -157,8 +157,10 @@ pub const ValidationContext = struct {
     }
 
     pub fn enterImport(self: *ValidationContext) ValidationError!void {
+        if (self.import_depth >= self.config.max_import_depth) {
+            return ValidationError.ImportDepthExceeded;
+        }
         self.import_depth += 1;
-        if (self.import_depth > self.config.max_import_depth) return ValidationError.ImportDepthExceeded;
     }
 
     pub fn exitImport(self: *ValidationContext) void {
