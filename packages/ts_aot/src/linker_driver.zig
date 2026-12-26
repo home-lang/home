@@ -1535,3 +1535,109 @@ test "AOT end-to-end compiles and runs BigInt, String.raw, materialized Object.e
     ;
     try testing.expectEqualStrings(expected_stdout, aot_run.stdout);
 }
+
+test "AOT end-to-end compiles and runs crypto SHA-256/HMAC, DataView BigInt64, ArrayBuffer.slice, URLSearchParams keys/values, overflow-safe hypot, and UBFX/string opts" {
+    const testing = std.testing;
+    if (builtin.cpu.arch != .aarch64 or builtin.os.tag != .macos) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    var threaded = Io.Threaded.init(alloc, .{ .environ = std.testing.environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    Io.Dir.cwd().access(io, "zig-out/lib/libhome-aot-rt.a", .{}) catch return error.SkipZigTest;
+
+    const dir = "/tmp/home_aot_crypto_dv64_ubfx_e2e";
+    {
+        const rm = std.process.run(alloc, io, .{ .argv = &.{ "rm", "-rf", dir } }) catch null;
+        if (rm) |r| {
+            alloc.free(r.stdout);
+            alloc.free(r.stderr);
+        }
+    }
+    defer {
+        const rm = std.process.run(alloc, io, .{ .argv = &.{ "rm", "-rf", dir } }) catch null;
+        if (rm) |r| {
+            alloc.free(r.stdout);
+            alloc.free(r.stderr);
+        }
+    }
+    try Io.Dir.cwd().createDirPath(io, dir);
+
+    const src =
+        \\function cryptoDataViewHypotAndOpt(x: number, y: number, s: string): string {
+        \\  const sha = crypto.createHash("sha256").update("hello ").update("world").digest("hex");
+        \\  const hmac = crypto.createHmac("sha256", "secret").update("message").digest("hex");
+        \\  const ab = new ArrayBuffer(16);
+        \\  const dv = new DataView(ab);
+        \\  dv.setBigInt64(0, 0x0102030405060708n, false);
+        \\  dv.setBigInt64(8, -9876543210123n, true);
+        \\  const be64 = dv.getBigInt64(0, false);
+        \\  const le64 = dv.getBigInt64(8, true);
+        \\  const sl = ab.slice(8, 16);
+        \\  const dvSl = new DataView(sl);
+        \\  const abCl = structuredClone(ab);
+        \\  const dvCl = new DataView(abCl);
+        \\  dvCl.setBigInt64(0, 99n, false);
+        \\  const p = new URLSearchParams("k1=v1&k2=v2&k1=v3");
+        \\  const pKeys = [...p.keys()].join(",");
+        \\  const pVals = [...p.values()].join(",");
+        \\  const d = new Date(Date.UTC(2026, 0, 15, 12, 0, 0));
+        \\  const dCl = structuredClone(d);
+        \\  const h0 = Math.hypot();
+        \\  const h1 = Math.hypot(-7);
+        \\  const h3 = Math.hypot(3, 4, 12);
+        \\  const hBig = Math.hypot(1e200, 1e200) > 1e200 && Number.isFinite(Math.hypot(1e200, 1e200)) ? 1 : 0;
+        \\  const absV = (x < 0 ? -x : x) + Math.abs(-y);
+        \\  const optV = (x * 7 === 0 ? 1 : 0) + (x - (x + y)) + ((x & 0x0F) ^ (x & 0x33)) + ((x ^ 0xF0) & 0x0F);
+        \\  const ubfxV = ((x >>> 4) & 0xF) + ((x >> 8) & 0xFF) + Math.max(y, 0) + Math.min(y, 1) + Math.max(-15, -1);
+        \\  const strV = `${s.endsWith("") ? 1 : 0}:${s.indexOf(s)}:${"a" + ("b" + s.slice(0, s.length).toLowerCase().toUpperCase())}`;
+        \\  return [
+        \\    `${sha}:${hmac}`,
+        \\    `${typeof be64}:${String(be64)}:${String(le64)}:${sl.byteLength}:${String(dvSl.getBigInt64(0, true))}:${String(dv.getBigInt64(0, false))}:${String(dvCl.getBigInt64(0, false))}`,
+        \\    `${pKeys}|${pVals}|${dCl.toISOString()}`,
+        \\    `${h0}:${h1}:${h3}:${hBig}:${(255n).toString(16)}:${(42).valueOf()}:${"ok".valueOf()}`,
+        \\    `${absV}:${optV}:${ubfxV}:${strV}`,
+        \\  ].join("##");
+        \\}
+        \\console.log(cryptoDataViewHypotAndOpt(0x1FE, 5, "Home"));
+    ;
+    const entry_path = dir ++ "/crypto_dv64_ubfx.ts";
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = entry_path, .data = src });
+
+    const mg = @import("module_graph.zig");
+    const sema_mod = @import("sema.zig");
+    const cp_mod = @import("const_pool.zig");
+    const lower_mod = @import("lower.zig");
+
+    var graph = try mg.ModuleGraph.loadFromEntry(alloc, io, entry_path);
+    defer graph.deinit();
+    var sema = try sema_mod.ProgramSema.analyze(alloc, &graph);
+    defer sema.deinit();
+    var pool = cp_mod.ConstPool.init(alloc);
+    defer pool.deinit();
+    var mod_ir = try lower_mod.LowerContext.lowerGraph(alloc, &graph, &sema, &pool);
+    defer mod_ir.deinit();
+    _ = try opt_mod.optimizeModule(alloc, &mod_ir, .O2);
+    try mod_ir.verify();
+
+    const opts = LinkOptions{
+        .cache_dir = dir ++ "/cache",
+        .runtime_archive = "zig-out/lib/libhome-aot-rt.a",
+    };
+    var cached = try emitCachedObject(alloc, io, &mod_ir, src, entry_path, opts);
+    defer cached.deinit(alloc);
+
+    const exe_out = dir ++ "/crypto_dv64_ubfx_bin";
+    try linkExecutable(alloc, io, &.{cached.obj_path}, exe_out, opts);
+
+    const aot_run = try std.process.run(alloc, io, .{ .argv = &.{exe_out} });
+    defer alloc.free(aot_run.stdout);
+    defer alloc.free(aot_run.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, aot_run.term);
+
+    const expected_stdout =
+        \\b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9:8b5f48702995c1598c573db1e21866a9b825d4a794d169d7060a03605796360b##bigint:72623859790382856:-9876543210123:8:-9876543210123:72623859790382856:99##k1,k2,k1|v1,v2,v3|2026-01-15T12:00:00.000Z##0:7:13:1:ff:42:ok##515:69:21:1:0:abHOME
+        \\
+    ;
+    try testing.expectEqualStrings(expected_stdout, aot_run.stdout);
+}

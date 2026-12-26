@@ -1060,3 +1060,55 @@ console.log(123n, -7n);
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('home compile AOT matches Node.js on DataView BigInt64, ArrayBuffer.slice, URLSearchParams keys/values, overflow-safe Math.hypot, structuredClone, and UBFX/string opts', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'home-compile-dv64-ubfx-'))
+  try {
+    const src = `function dataViewHypotAndOpt(x: number, y: number, s: string): string {
+  const ab = new ArrayBuffer(16);
+  const dv = new DataView(ab);
+  dv.setBigInt64(0, 0x0102030405060708n, false);
+  dv.setBigInt64(8, -9876543210123n, true);
+  const be64 = dv.getBigInt64(0, false);
+  const le64 = dv.getBigInt64(8, true);
+  const sl = ab.slice(8, 16);
+  const dvSl = new DataView(sl);
+  const abCl = structuredClone(ab);
+  const dvCl = new DataView(abCl);
+  dvCl.setBigInt64(0, 99n, false);
+  const p = new URLSearchParams("k1=v1&k2=v2&k1=v3");
+  const pKeys = [...p.keys()].join(",");
+  const pVals = [...p.values()].join(",");
+  const d = new Date(Date.UTC(2026, 0, 15, 12, 0, 0));
+  const dCl = structuredClone(d);
+  const h0 = Math.hypot();
+  const h1 = Math.hypot(-7);
+  const h3 = Math.hypot(3, 4, 12);
+  const hBig = Math.hypot(1e200, 1e200) > 1e200 && Number.isFinite(Math.hypot(1e200, 1e200)) ? 1 : 0;
+  const absV = (x < 0 ? -x : x) + Math.abs(-y);
+  const optV = (x * 7 === 0 ? 1 : 0) + (x - (x + y)) + ((x & 0x0F) ^ (x & 0x33)) + ((x ^ 0xF0) & 0x0F);
+  const ubfxV = ((x >>> 4) & 0xF) + ((x >> 8) & 0xFF) + Math.max(y, 0) + Math.min(y, 1) + Math.max(-15, -1);
+  const strV = \`\${s.endsWith("") ? 1 : 0}:\${s.indexOf(s)}:\${"a" + ("b" + s.slice(0, s.length).toLowerCase().toUpperCase())}\`;
+  return [
+    \`\${typeof be64}:\${String(be64)}:\${String(le64)}:\${sl.byteLength}:\${String(dvSl.getBigInt64(0, true))}:\${String(dv.getBigInt64(0, false))}:\${String(dvCl.getBigInt64(0, false))}\`,
+    \`\${pKeys}|\${pVals}|\${dCl.toISOString()}\`,
+    \`\${h0}:\${h1}:\${h3}:\${hBig}:\${(255n).toString(16)}:\${(42).valueOf()}:\${"ok".valueOf()}\`,
+    \`\${absV}:\${optV}:\${ubfxV}:\${strV}\`,
+  ].join("##");
+}
+console.log("dv64_hypot_ubfx_opt", dataViewHypotAndOpt(0x1FE, 5, "Home"));
+`
+    const tsFile = join(dir, 'dv64_ubfx.ts')
+    const outBin = join(dir, 'dv64_ubfx_aot')
+    writeFileSync(tsFile, src)
+
+    const nodeOut = runCmd(process.execPath, [tsFile], dir)
+    assert.equal(nodeOut.status, 0, nodeOut.stderr)
+
+    const { run } = compileAndRunAot(tsFile, outBin, ['--no-eval'])
+    assert.equal(run.stdout, nodeOut.stdout, 'AOT output must match Node.js byte-for-byte')
+  }
+  finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
