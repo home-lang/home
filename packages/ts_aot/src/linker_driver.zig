@@ -1340,3 +1340,90 @@ test "linker_driver Wave 12A: cache_salt invalidation, Windows /OPT:REF /SUBSYST
     std.mem.writeInt(u32, fake_macho[32..36], 0x19, .little); // LC_SEGMENT_64 only
     try testing.expect(!hasMachoCodeSignature(&fake_macho));
 }
+
+test "AOT Wave 12C native parity: ECMA toFixed/toExp/toPrec, UTF-16 strings, console.error stderr, process, and crypto.randomUUID" {
+    if (builtin.cpu.arch != .aarch64 or builtin.os.tag != .macos) return error.SkipZigTest;
+
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var threaded = std.Io.Threaded.init(alloc, .{ .environ = std.testing.environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    Io.Dir.cwd().access(io, "zig-out/lib/libhome-aot-rt.a", .{}) catch return error.SkipZigTest;
+
+    const dir = "/tmp/home_aot_wave12c_e2e";
+    {
+        const rm = std.process.run(alloc, io, .{ .argv = &.{ "rm", "-rf", dir } }) catch null;
+        if (rm) |r| {
+            alloc.free(r.stdout);
+            alloc.free(r.stderr);
+        }
+    }
+    defer {
+        const rm = std.process.run(alloc, io, .{ .argv = &.{ "rm", "-rf", dir } }) catch null;
+        if (rm) |r| {
+            alloc.free(r.stdout);
+            alloc.free(r.stderr);
+        }
+    }
+    try Io.Dir.cwd().createDirPath(io, dir);
+
+    const src =
+        \\console.log((1e150).toFixed(0), (3.14).toFixed(25));
+        \\console.log((123456).toExponential(2), (123.456).toPrecision(4));
+        \\const euro = "Hi!€";
+        \\const emo = "a😀b";
+        \\console.log(euro.length, euro.charCodeAt(3), euro.slice(3, 4));
+        \\console.log(emo.length, emo.charCodeAt(1), emo.charCodeAt(2), emo.indexOf("b"));
+        \\console.log(process.platform, process.arch, process.cwd().length > 0);
+        \\const u = crypto.randomUUID();
+        \\console.log(u.length, u.charCodeAt(8), u.charCodeAt(14));
+        \\console.error("stderr-ok", 42);
+    ;
+    const entry_path = dir ++ "/w12c_entry.ts";
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = entry_path, .data = src });
+
+    const mg = @import("module_graph.zig");
+    const sema_mod = @import("sema.zig");
+    const cp_mod = @import("const_pool.zig");
+    const lower_mod = @import("lower.zig");
+
+    var graph = try mg.ModuleGraph.loadFromEntry(alloc, io, entry_path);
+    defer graph.deinit();
+    var sema = try sema_mod.ProgramSema.analyze(alloc, &graph);
+    defer sema.deinit();
+    var pool = cp_mod.ConstPool.init(alloc);
+    defer pool.deinit();
+    var mod_ir = try lower_mod.LowerContext.lowerGraph(alloc, &graph, &sema, &pool);
+    defer mod_ir.deinit();
+    _ = try opt_mod.optimizeModule(alloc, &mod_ir, .O2);
+    try mod_ir.verify();
+
+    const opts = LinkOptions{
+        .cache_dir = dir ++ "/cache",
+        .runtime_archive = "zig-out/lib/libhome-aot-rt.a",
+    };
+    var cached = try emitCachedObject(alloc, io, &mod_ir, src, entry_path, opts);
+    defer cached.deinit(alloc);
+
+    const exe_out = dir ++ "/w12c_bin";
+    try linkExecutable(alloc, io, &.{cached.obj_path}, exe_out, opts);
+
+    const aot_run = try std.process.run(alloc, io, .{ .argv = &.{exe_out} });
+    defer alloc.free(aot_run.stdout);
+    defer alloc.free(aot_run.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, aot_run.term);
+
+    const expected_stdout =
+        \\1e+150 3.1400000000000001243449788
+        \\1.23e+5 123.5
+        \\4 8364 €
+        \\4 55357 56832 3
+        \\darwin arm64 true
+        \\36 45 52
+        \\
+    ;
+    try testing.expectEqualStrings(expected_stdout, aot_run.stdout);
+    try testing.expectEqualStrings("stderr-ok 42\n", aot_run.stderr);
+}

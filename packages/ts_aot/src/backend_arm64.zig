@@ -307,6 +307,7 @@ pub const Arm64SsaBackend = struct {
             .print_nl,
             .alloc_aot_obj,
             .const_str,
+            .str_len,
             .str_concat,
             .str_eq,
             .str_char_code_at,
@@ -3304,13 +3305,20 @@ pub const Arm64SsaBackend = struct {
                 try self.emitCallSymbol("__home_rt_packed_arr_push");
                 try self.asm_buf.patchB(br_done, self.asm_buf.getPosition());
             },
-            .array_len, .str_len => {
+            .array_len => {
                 if (plan.locs[inst.id] == .none) return;
                 const ra = try self.loadValToReg(plan, inst.a, .x16);
                 const dst = destReg(plan, inst.id, .x16);
-                // Both `PackedArray.len` and `SimpleStr.len` live at byte offset +8!
+                // `PackedArray.len` lives at byte offset +8!
                 try self.asm_buf.ldrRegMem(dst, ra, 8);
                 try self.storeRegToVal(plan, inst.id, dst);
+            },
+            .str_len => {
+                if (plan.locs[inst.id] == .none) return;
+                const ra = try self.loadValToReg(plan, inst.a, .x0);
+                if (ra != .x0) try self.asm_buf.movRegReg(.x0, ra);
+                try self.emitCallSymbol("__home_rt_str_len");
+                try self.storeRegToVal(plan, inst.id, .x0);
             },
             .get_packed_elem => {
                 if (plan.locs[inst.id] == .none) return;

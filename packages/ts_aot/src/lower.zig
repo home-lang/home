@@ -3244,6 +3244,16 @@ const FnBuilder = struct {
                         if (std.mem.eql(u8, fname, "MIN_VALUE")) {
                             return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_f64, .ty = .f64_t, .imm_f64 = 5e-324 });
                         }
+                    } else if (std.mem.eql(u8, oname, "process")) {
+                        if (std.mem.eql(u8, fname, "platform")) {
+                            return self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .js_string_t, .symbol = try self.f.internSymbol("__home_rt_process_platform") });
+                        }
+                        if (std.mem.eql(u8, fname, "arch")) {
+                            return self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .js_string_t, .symbol = try self.f.internSymbol("__home_rt_process_arch") });
+                        }
+                        if (std.mem.eql(u8, fname, "exitCode")) {
+                            return self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .i64_t, .symbol = try self.f.internSymbol("__home_rt_process_get_exit_code") });
+                        }
                     }
                 }
 
@@ -3884,6 +3894,67 @@ const FnBuilder = struct {
                                 }
                             }
                             return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t });
+                        }
+
+                        // 1b. `console.error(...)` / `console.warn(...)` -> stderr (`fd 2`)!
+                        if (std.mem.eql(u8, oname, "console") and (std.mem.eql(u8, mname, "error") or std.mem.eql(u8, mname, "warn"))) {
+                            if (lowered_args.items.len == 0) {
+                                _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .void_t, .symbol = try self.f.internSymbol("__home_rt_console_err_write_nl") });
+                            } else {
+                                for (lowered_args.items, 0..) |av, ai| {
+                                    if (ai > 0) {
+                                        _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .void_t, .symbol = try self.f.internSymbol("__home_rt_console_err_write_space") });
+                                    }
+                                    const is_last = (ai + 1 == lowered_args.items.len);
+                                    const aty = self.f.insts.items[av].ty;
+                                    const arg_v = if (aty == .bool_t)
+                                        try self.f.emit(self.cur_block, .{ .id = 0, .op = .bool_to_str, .ty = .js_string_t, .a = av })
+                                    else
+                                        av;
+                                    const eff_ty = self.f.insts.items[arg_v].ty;
+                                    const sym_name: []const u8 = if (is_last) switch (eff_ty) {
+                                        .i64_t, .i32_t => "__home_rt_console_err_i64",
+                                        .f64_t => "__home_rt_console_err_f64",
+                                        else => "__home_rt_console_err_str",
+                                    } else switch (eff_ty) {
+                                        .i64_t, .i32_t => "__home_rt_console_err_write_i64",
+                                        .f64_t => "__home_rt_console_err_write_f64",
+                                        else => "__home_rt_console_err_write_str",
+                                    };
+                                    const sp = try self.f.emitCallArgs(&.{arg_v});
+                                    _ = try self.f.emit(self.cur_block, .{
+                                        .id = 0,
+                                        .op = .call_static,
+                                        .ty = .void_t,
+                                        .symbol = try self.f.internSymbol(sym_name),
+                                        .args_start = sp.start,
+                                        .args_len = sp.len,
+                                    });
+                                }
+                            }
+                            return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t });
+                        }
+
+                        // 1c. `process.cwd()`, `process.exit(code)`, `crypto.randomUUID()`!
+                        if (std.mem.eql(u8, oname, "process")) {
+                            if (std.mem.eql(u8, mname, "cwd")) {
+                                return self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .js_string_t, .symbol = try self.f.internSymbol("__home_rt_process_cwd") });
+                            }
+                            if (std.mem.eql(u8, mname, "exit")) {
+                                const code_v = if (lowered_args.items.len >= 1) blk_c: {
+                                    const raw_c = lowered_args.items[0];
+                                    break :blk_c if (self.f.insts.items[raw_c].ty == .f64_t)
+                                        try self.f.emit(self.cur_block, .{ .id = 0, .op = .f64_to_i64, .ty = .i64_t, .a = raw_c })
+                                    else
+                                        raw_c;
+                                } else try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+                                const sp = try self.f.emitCallArgs(&.{code_v});
+                                _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .void_t, .symbol = try self.f.internSymbol("__home_rt_process_exit"), .args_start = sp.start, .args_len = sp.len });
+                                return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t });
+                            }
+                        }
+                        if (std.mem.eql(u8, oname, "crypto") and std.mem.eql(u8, mname, "randomUUID")) {
+                            return self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .js_string_t, .symbol = try self.f.internSymbol("__home_rt_crypto_random_uuid") });
                         }
 
                         // 2. Hardware `Math.*` and `Number.*` intrinsics!

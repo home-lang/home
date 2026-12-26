@@ -5132,6 +5132,79 @@ fn markColdBlocks(f: *ir.FunctionIr) void {
     }
 }
 
+fn utf16LenOpt(bytes: []const u8) usize {
+    var units: usize = 0;
+    var i: usize = 0;
+    while (i < bytes.len) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(bytes[i]) catch {
+            units += 1;
+            i += 1;
+            continue;
+        };
+        if (i + seq_len > bytes.len) {
+            units += 1;
+            i += 1;
+            continue;
+        }
+        units += if (seq_len == 4) 2 else 1;
+        i += seq_len;
+    }
+    return units;
+}
+
+fn utf16ToByteOffOpt(bytes: []const u8, target_u16: usize) usize {
+    var u16_pos: usize = 0;
+    var i: usize = 0;
+    while (i < bytes.len and u16_pos < target_u16) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(bytes[i]) catch {
+            u16_pos += 1;
+            i += 1;
+            continue;
+        };
+        if (i + seq_len > bytes.len) {
+            u16_pos += 1;
+            i += 1;
+            continue;
+        }
+        u16_pos += if (seq_len == 4) 2 else 1;
+        i += seq_len;
+    }
+    return i;
+}
+
+fn utf16CharCodeAtOpt(bytes: []const u8, idx_raw: i64) i64 {
+    if (idx_raw < 0) return -1;
+    const target: usize = @intCast(idx_raw);
+    var u16_pos: usize = 0;
+    var i: usize = 0;
+    while (i < bytes.len) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(bytes[i]) catch {
+            if (u16_pos == target) return bytes[i];
+            u16_pos += 1;
+            i += 1;
+            continue;
+        };
+        if (i + seq_len > bytes.len) {
+            if (u16_pos == target) return bytes[i];
+            u16_pos += 1;
+            i += 1;
+            continue;
+        }
+        const cp = std.unicode.utf8Decode(bytes[i .. i + seq_len]) catch bytes[i];
+        if (cp <= 0xFFFF) {
+            if (u16_pos == target) return @intCast(cp);
+            u16_pos += 1;
+        } else {
+            const adj = cp - 0x10000;
+            if (u16_pos == target) return @intCast(0xD800 + (adj >> 10));
+            if (u16_pos + 1 == target) return @intCast(0xDC00 + (adj & 0x3FF));
+            u16_pos += 2;
+        }
+        i += seq_len;
+    }
+    return -1;
+}
+
 /// Module-level compile-time constant string folding & string peepholes: collapses `str_len`,
 /// `str_eq`, `str_ends_with`, `str_index_of`, `str_char_code_at`, `str_concat`, `str_trim`,
 /// `str_to_upper`, `str_to_lower`, `str_repeat`, `str_slice`, `str_substring`, `i64_to_str`,
@@ -5178,10 +5251,27 @@ fn foldConstStrings(allocator: std.mem.Allocator, mod: *ir.ModuleIr, stats: *Opt
                         const src = f.insts.items[inst.a];
                         if (src.op == .const_str and src.imm_i64 >= 0 and @as(usize, @intCast(src.imm_i64)) < mod.strings.items.len) {
                             const s = mod.strings.items[@intCast(src.imm_i64)];
+                            // Count UTF-16 code units matching ECMAScript `String.prototype.length`!
+                            var u16_len: usize = 0;
+                            var si: usize = 0;
+                            while (si < s.len) {
+                                const seq_len = std.unicode.utf8ByteSequenceLength(s[si]) catch {
+                                    u16_len += 1;
+                                    si += 1;
+                                    continue;
+                                };
+                                if (si + seq_len > s.len) {
+                                    u16_len += 1;
+                                    si += 1;
+                                    continue;
+                                }
+                                u16_len += if (seq_len == 4) 2 else 1;
+                                si += seq_len;
+                            }
                             inst.op = .const_i64;
                             inst.ty = .i64_t;
                             inst.a = ir.NONE_VAL;
-                            inst.imm_i64 = @intCast(s.len);
+                            inst.imm_i64 = @intCast(u16_len);
                             stats.constants_folded += 1;
                         } else if (src.op == .str_concat and src.a != ir.NONE_VAL and src.b != ir.NONE_VAL and
                             f.insts.items[src.a].ty == .js_string_t and f.insts.items[src.b].ty == .js_string_t)
@@ -5226,7 +5316,10 @@ fn foldConstStrings(allocator: std.mem.Allocator, mod: *ir.ModuleIr, stats: *Opt
                             if (inst.op == .str_index_of) {
                                 inst.op = .const_i64;
                                 inst.ty = .i64_t;
-                                inst.imm_i64 = if (std.mem.indexOf(u8, sa, sb)) |p| @intCast(p) else -1;
+                                inst.imm_i64 = if (std.mem.indexOf(u8, sa, sb)) |p|
+                                    @intCast(utf16LenOpt(sa[0..p]))
+                                else
+                                    -1;
                             } else {
                                 const ok = if (inst.op == .str_eq) std.mem.eql(u8, sa, sb) else std.mem.endsWith(u8, sa, sb);
                                 inst.op = .const_bool;
@@ -5269,10 +5362,7 @@ fn foldConstStrings(allocator: std.mem.Allocator, mod: *ir.ModuleIr, stats: *Opt
                             inst.ty = .i64_t;
                             inst.a = ir.NONE_VAL;
                             inst.b = ir.NONE_VAL;
-                            inst.imm_i64 = if (lb.imm_i64 >= 0 and @as(usize, @intCast(lb.imm_i64)) < sa.len)
-                                sa[@intCast(lb.imm_i64)]
-                            else
-                                -1;
+                            inst.imm_i64 = utf16CharCodeAtOpt(sa, lb.imm_i64);
                             stats.constants_folded += 1;
                         }
                     },
@@ -5448,7 +5538,7 @@ fn foldConstStrings(allocator: std.mem.Allocator, mod: *ir.ModuleIr, stats: *Opt
                             la.imm_i64 >= 0 and @as(usize, @intCast(la.imm_i64)) < mod.strings.items.len)
                         {
                             const sa = mod.strings.items[@intCast(la.imm_i64)];
-                            const len_i: i64 = @intCast(sa.len);
+                            const len_i: i64 = @intCast(utf16LenOpt(sa));
                             var a_idx: usize = 0;
                             var b_idx: usize = 0;
                             if (inst.op == .str_substring) {
@@ -5459,7 +5549,9 @@ fn foldConstStrings(allocator: std.mem.Allocator, mod: *ir.ModuleIr, stats: *Opt
                                 a_idx = @intCast(std.math.clamp(if (lb.imm_i64 < 0) len_i + lb.imm_i64 else lb.imm_i64, 0, len_i));
                                 b_idx = @intCast(std.math.clamp(if (lc.imm_i64 < 0) len_i + lc.imm_i64 else lc.imm_i64, 0, len_i));
                             }
-                            const piece = if (b_idx > a_idx) sa[a_idx..b_idx] else "";
+                            const b_start = utf16ToByteOffOpt(sa, a_idx);
+                            const b_end = utf16ToByteOffOpt(sa, b_idx);
+                            const piece = if (b_end > b_start) sa[b_start..b_end] else "";
                             inst.op = .const_str;
                             inst.ty = .js_string_t;
                             inst.a = ir.NONE_VAL;

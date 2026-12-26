@@ -303,6 +303,7 @@ pub const X64SsaBackend = struct {
             .print_nl,
             .alloc_aot_obj,
             .const_str,
+            .str_len,
             .str_concat,
             .str_eq,
             .str_char_code_at,
@@ -2494,12 +2495,20 @@ pub const X64SsaBackend = struct {
                 try self.emitMovqRaxFromXmm(0);
                 try self.storeRegToVal(plan, inst.id, .rax);
             },
-            .array_len, .str_len => {
+            .array_len => {
                 if (plan.locs[inst.id] == .none) return;
                 const dst: x64.Register = if (plan.locs[inst.id] == .reg) plan.locs[inst.id].reg else .rax;
                 const ra = try self.loadValToReg(plan, inst.a, .rax);
                 try self.asm_buf.movRegMem(dst, ra, 8);
                 try self.storeRegToVal(plan, inst.id, dst);
+            },
+            .str_len => {
+                if (plan.locs[inst.id] == .none) return;
+                const a0 = self.argReg(0);
+                const ra = try self.loadValToReg(plan, inst.a, a0);
+                if (ra != a0) try self.asm_buf.movRegReg(a0, ra);
+                _ = try self.emitCallSymbol("__home_rt_str_len");
+                try self.storeRegToVal(plan, inst.id, .rax);
             },
             .alloc_packed_array => {
                 try self.asm_buf.movRegImm64(self.argReg(0), if (inst.imm_i64 > 0) inst.imm_i64 else 8);
