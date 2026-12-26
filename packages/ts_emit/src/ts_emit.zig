@@ -11,6 +11,8 @@
 pub const js_emit = @import("js_emit.zig");
 pub const source_map = @import("source_map.zig");
 pub const d_ts_emit = @import("d_ts_emit.zig");
+/// The syntax tree the emitters read.
+pub const hir = @import("hir");
 pub const d_ts_fast = @import("d_ts_fast.zig");
 pub const tsbuildinfo = @import("tsbuildinfo.zig");
 

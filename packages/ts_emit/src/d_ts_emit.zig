@@ -34,6 +34,55 @@ const SourceMap = @import("source_map.zig").SourceMap;
 pub const NodeId = hir_mod.NodeId;
 pub const Hir = hir_mod.Hir;
 
+/// How this file refers to a type that another file declares.
+pub const ImportedName = struct {
+    /// The specifier in `import("…")`. Empty for a global or an own import.
+    module: []const u8,
+    /// `path` starts with a name this file imports.
+    is_local: bool = false,
+    /// `Name`, `default` or `NS.Name`.
+    path: []const u8,
+    /// How many type arguments it takes.
+    least_arguments: usize = 0,
+    most_arguments: usize = 0,
+
+    pub fn setParameters(self: *ImportedName, hir: *const Hir, declaration: NodeId) void {
+        const parameters = typeParametersOf(hir, declaration);
+        self.most_arguments = parameters.len;
+        self.least_arguments = 0;
+        for (parameters) |node| {
+            if (hir_mod.typeParameterOf(hir, node).default == hir_mod.none_node_id) self.least_arguments += 1;
+        }
+    }
+};
+
+/// Finds names for types this file does not import. Null when there is none.
+pub const ImportedNames = struct {
+    context: *anyopaque,
+    /// The type declared at a byte position of another file.
+    declaredAt: *const fn (context: *anyopaque, path: []const u8, position: u32) error{OutOfMemory}!?ImportedName,
+    /// An enum, by its name and the block that declares it when known.
+    enumNamed: *const fn (context: *anyopaque, name: []const u8, container: ?u32) error{OutOfMemory}!?ImportedName,
+};
+
+fn typeParametersOf(hir: *const Hir, node: NodeId) []const NodeId {
+    return switch (hir.kindOf(node)) {
+        .class_decl => blk: {
+            const c = hir_mod.classOf(hir, node);
+            break :blk hir.childSlice(c.type_params_start, c.type_params_len);
+        },
+        .interface_decl => blk: {
+            const i = hir_mod.interfaceOf(hir, node);
+            break :blk hir.childSlice(i.type_params_start, i.type_params_len);
+        },
+        .type_alias_decl => blk: {
+            const a = hir_mod.typeAliasOf(hir, node);
+            break :blk hir.childSlice(a.type_params_start, a.type_params_len);
+        },
+        else => &.{},
+    };
+}
+
 pub const Options = struct {
     source_map: ?*SourceMap = null,
     source_map_src_idx: u32 = 0,
@@ -51,6 +100,9 @@ pub const Options = struct {
     strict_null_checks: bool = true,
     /// The checker's path for this file, to recognize its own declarations.
     source_path: []const u8 = "",
+    /// Names for types from files this one does not import by name. Without
+    /// it they print by structure.
+    imported_names: ?ImportedNames = null,
 };
 
 pub const Diagnostic = struct {
@@ -435,21 +487,7 @@ pub const Emitter = struct {
     }
 
     fn typeDeclarationParameters(self: *const Emitter, node: NodeId) []const NodeId {
-        return switch (self.hir.kindOf(node)) {
-            .class_decl => blk: {
-                const c = hir_mod.classOf(self.hir, node);
-                break :blk self.hir.childSlice(c.type_params_start, c.type_params_len);
-            },
-            .interface_decl => blk: {
-                const i = hir_mod.interfaceOf(self.hir, node);
-                break :blk self.hir.childSlice(i.type_params_start, i.type_params_len);
-            },
-            .type_alias_decl => blk: {
-                const a = hir_mod.typeAliasOf(self.hir, node);
-                break :blk self.hir.childSlice(a.type_params_start, a.type_params_len);
-            },
-            else => &.{},
-        };
+        return typeParametersOf(self.hir, node);
     }
 
     fn populateTypeNames(self: *Emitter, stmts: []const NodeId) !void {
@@ -1327,10 +1365,9 @@ pub const Emitter = struct {
                     }
                 }
                 if (!first) try buf.appendSlice(self.gpa, " | ");
-                const needs_parens = mf.is_signature and !mf.is_union and !mf.is_intersection;
-                if (needs_parens) try buf.append(self.gpa, '(');
+                const start = buf.items.len;
                 try self.renderTypeIdInto(buf, ti, m, rec_depth + 1, indent_depth, stack, false, false, false);
-                if (needs_parens) try buf.append(self.gpa, ')');
+                if (mf.is_signature and !mf.is_union and !mf.is_intersection) try self.wrapCompound(buf, start);
                 first = false;
             }
             if (has_null) {
@@ -1349,10 +1386,9 @@ pub const Emitter = struct {
             for (members, 0..) |m, idx| {
                 if (idx > 0) try buf.appendSlice(self.gpa, " & ");
                 const mf = ti.pool.flagsOf(m);
-                const needs_parens = mf.is_union or (mf.is_signature and !mf.is_intersection);
-                if (needs_parens) try buf.append(self.gpa, '(');
+                const start = buf.items.len;
                 try self.renderTypeIdInto(buf, ti, m, rec_depth + 1, indent_depth, stack, false, false, false);
-                if (needs_parens) try buf.append(self.gpa, ')');
+                if (mf.is_union or (mf.is_signature and !mf.is_intersection)) try self.wrapCompound(buf, start);
             }
             return;
         }
@@ -1366,8 +1402,20 @@ pub const Emitter = struct {
             if (flags.is_enum_literal) {
                 if (ti.enumLiteralInfo(id)) |info| {
                     const enum_name = self.interner.get(info.enum_name);
-                    try self.noteImportUse(enum_name);
-                    try buf.appendSlice(self.gpa, enum_name);
+                    const foreign: ?ImportedName = if (self.file_types.contains(enum_name)) null else if (self.options.imported_names) |names|
+                        try names.enumNamed(names.context, enum_name, null)
+                    else
+                        null;
+                    if (self.imported_types.get(enum_name)) |local| {
+                        try self.noteImportUse(local);
+                        try buf.appendSlice(self.gpa, local);
+                    } else if (foreign) |name| {
+                        if (name.module.len > 0) try self.appendImportType(buf, name.module);
+                        try buf.appendSlice(self.gpa, name.path);
+                    } else {
+                        try self.noteImportUse(enum_name);
+                        try buf.appendSlice(self.gpa, enum_name);
+                    }
                     try buf.append(self.gpa, '.');
                     try buf.appendSlice(self.gpa, self.interner.get(info.member_name));
                     return;
@@ -1408,7 +1456,7 @@ pub const Emitter = struct {
             if (self.options.checked_types) |checked| {
                 if (try self.renderCheckedTupleInto(buf, ti, checked, id, rec_depth, indent_depth, stack)) return;
             }
-            if (ti.objectIsArrayType(id)) {
+            if (ti.objectIsArrayType(id) or self.isReadonlyArray(ti, id)) {
                 const members = ti.objectMembers(id);
                 var is_ro = false;
                 for (members) |m| {
@@ -1419,11 +1467,9 @@ pub const Emitter = struct {
                 }
                 if (is_ro) try buf.appendSlice(self.gpa, "readonly ");
                 const elem = ti.objectNumberIndex(id);
-                const ef = if (elem < ti.pool.typeCount()) ti.pool.flagsOf(elem) else ts_checker.types.TypeFlags{};
-                const needs_parens = ef.is_union or ef.is_intersection or ef.is_signature;
-                if (needs_parens) try buf.append(self.gpa, '(');
+                const start = buf.items.len;
                 try self.renderTypeIdInto(buf, ti, elem, rec_depth + 1, indent_depth, stack, false, false, false);
-                if (needs_parens) try buf.append(self.gpa, ')');
+                try self.wrapCompound(buf, start);
                 try buf.appendSlice(self.gpa, "[]");
                 return;
             }
@@ -1622,6 +1668,41 @@ pub const Emitter = struct {
         try buf.appendSlice(self.gpa, "any");
     }
 
+    /// Put parentheses around the type printed since `start`, so that `[]`,
+    /// `&` or `|` can follow, unless it is one term like `Name<A>` or `{ … }`.
+    fn wrapCompound(self: *Emitter, buf: *std.ArrayListUnmanaged(u8), start: usize) error{OutOfMemory}!void {
+        var depth: usize = 0;
+        var quote: ?u8 = null;
+        for (buf.items[start..], start..) |byte, i| {
+            if (quote) |open| {
+                if (byte == open and buf.items[i - 1] != '\\') quote = null;
+                continue;
+            }
+            switch (byte) {
+                '"', '\'', '`' => quote = byte,
+                '(', '[', '{', '<' => depth += 1,
+                ')', ']', '}' => depth -|= 1,
+                '>' => if (buf.items[i - 1] != '=') {
+                    depth -|= 1;
+                },
+                ' ' => if (depth == 0) break,
+                else => {},
+            }
+        } else return;
+        try buf.insert(self.gpa, start, '(');
+        try buf.append(self.gpa, ')');
+    }
+
+    /// Another file's `readonly T[]` arrives as an object with a length and a
+    /// readonly number index.
+    fn isReadonlyArray(self: *const Emitter, ti: *const ts_checker.Interner, id: ts_checker.TypeId) bool {
+        const checked = self.options.checked_types orelse return false;
+        const members = ti.objectMembers(id);
+        return members.len == 1 and members[0].is_readonly and std.mem.eql(u8, self.interner.get(members[0].name), "length") and
+            checked.readonly_index_types.contains(id) and ti.objectStringIndex(id) == ts_checker.types.Primitive.none and
+            ti.objectNumberIndex(id) != ts_checker.types.Primitive.none;
+    }
+
     fn renderObjectMemberInto(
         self: *Emitter,
         buf: *std.ArrayListUnmanaged(u8),
@@ -1705,26 +1786,40 @@ pub const Emitter = struct {
         if (flags.is_instantiation and !is_compound) {
             const reference = ti.pool.instantiation_payloads.items[ti.pool.payloadOf(id)];
             args = ti.pool.type_arg_pool.items[reference.args_start..][0..reference.args_len];
-            name = self.definitionReference(checked, reference.origin, args.len) orelse return false;
+            name = try self.definitionReference(checked, reference.origin, args.len) orelse {
+                // It has no name here, so print what it stands for.
+                const definition = ti.genericDefinition(reference.origin) orelse return false;
+                if (args.len > 0 or definition.body < ts_checker.types.Primitive.first_dynamic) return false;
+                try self.renderTypeIdInto(buf, ti, definition.body, rec_depth + 1, indent_depth, stack, false, false, false);
+                return true;
+            };
         } else if (!flags.is_object_type and !is_compound and !flags.is_signature and !flags.is_mapped and !flags.is_conditional) {
             return false;
         } else if (flags.is_object_type and !is_compound and ti.objectIsArrayType(id)) {
             return false;
-        } else if (self.genericReference(checked, id)) |generic| {
+        } else if (try self.enumReference(ti, id)) |found| {
+            name = found;
+        } else if (try self.unionAliasReference(ti, id)) |alias| {
+            name = alias;
+        } else if (try self.genericReference(ti, checked, id)) |generic| {
             name = generic.name;
             args = generic.args;
         } else if (checked.alias_type_args.contains(id) and !self.type_decls.contains(id)) {
             // Its name without the type arguments would be a different type.
             return false;
-        } else if (self.plainReference(ti, checked, id)) |plain| {
+        } else if (try self.plainReference(ti, checked, id)) |plain| {
             name = plain;
         } else return false;
 
-        if (name.is_shadowed) try buf.appendSlice(self.gpa, "globalThis.") else {
-            const head = if (name.qualifier.len > 0) name.qualifier[0..std.mem.indexOfScalar(u8, name.qualifier, '.').?] else name.text;
-            try self.noteImportUse(head);
-        }
         if (name.is_value) try buf.appendSlice(self.gpa, "typeof ");
+        if (name.is_shadowed) {
+            try buf.appendSlice(self.gpa, "globalThis.");
+        } else if (name.module.len > 0) {
+            try self.appendImportType(buf, name.module);
+        } else {
+            const first = if (name.qualifier.len > 0) name.qualifier else name.text;
+            try self.noteImportUse(first[0 .. std.mem.indexOfScalar(u8, first, '.') orelse first.len]);
+        }
         try buf.appendSlice(self.gpa, name.qualifier);
         try buf.appendSlice(self.gpa, name.text);
         if (args.len == 0) {
@@ -1746,7 +1841,15 @@ pub const Emitter = struct {
         return true;
     }
 
+    fn appendImportType(self: *Emitter, buf: *std.ArrayListUnmanaged(u8), module: []const u8) error{OutOfMemory}!void {
+        try buf.appendSlice(self.gpa, "import(");
+        try appendEscapedDoubleQuoted(buf, self.gpa, module);
+        try buf.appendSlice(self.gpa, ").");
+    }
+
     const TypeReference = struct {
+        /// The module to name it through, `import("module").`.
+        module: []const u8 = "",
         /// `N.` or `N.M.`, empty at the top level.
         qualifier: []const u8 = "",
         text: []const u8,
@@ -1758,7 +1861,69 @@ pub const Emitter = struct {
         own_parameters: []const NodeId = &.{},
     };
 
-    fn genericReference(self: *Emitter, checked: *const ts_checker.CheckedTypes, id: ts_checker.TypeId) ?struct { name: TypeReference, args: TypeArguments } {
+    /// `import("./box").Name` for a declaration of another file, given its
+    /// checker origin, which ends in `path:position`.
+    fn foreignReference(self: *const Emitter, origin: string_interner.StringId, arg_count: usize) error{OutOfMemory}!?TypeReference {
+        const names = self.options.imported_names orelse return null;
+        const place = originOf(self.interner.get(origin)) orelse return null;
+        const name = try names.declaredAt(names.context, place.path, place.position) orelse return null;
+        if (arg_count < name.least_arguments or arg_count > name.most_arguments) return null;
+        return self.referenceTo(name);
+    }
+
+    fn referenceTo(self: *const Emitter, name: ImportedName) ?TypeReference {
+        if (name.module.len > 0) return .{ .module = name.module, .text = name.path };
+        // A global that a declaration of this file hides.
+        const head = name.path[0 .. std.mem.indexOfScalar(u8, name.path, '.') orelse name.path.len];
+        return .{ .text = name.path, .is_shadowed = !name.is_local and self.file_types.contains(head) };
+    }
+
+    /// The path and position in `decl:<length>:<path>:<position>`.
+    fn originOf(text: []const u8) ?struct { path: []const u8, position: u32 } {
+        const kind_end = std.mem.indexOfScalar(u8, text, ':') orelse return null;
+        const length_end = std.mem.indexOfScalarPos(u8, text, kind_end + 1, ':') orelse return null;
+        const length = std.fmt.parseInt(usize, text[kind_end + 1 .. length_end], 10) catch return null;
+        const path_end = length_end + 1 + length;
+        if (path_end >= text.len or text[path_end] != ':') return null;
+        const digits = std.mem.sliceTo(text[path_end + 1 ..], ':');
+        return .{ .path = text[length_end + 1 .. path_end], .position = std.fmt.parseInt(u32, digits, 10) catch return null };
+    }
+
+    /// The checker marks an enum's type with a `__enum:<block>:<Name>` member.
+    fn enumReference(self: *const Emitter, ti: *const ts_checker.Interner, id: ts_checker.TypeId) error{OutOfMemory}!?TypeReference {
+        if (!ti.pool.flagsOf(id).is_intersection or self.type_names.contains(id) or self.type_decls.contains(id)) return null;
+        const prefix = "__enum:";
+        for (ti.intersectionMembers(id)) |part| {
+            if (part < ts_checker.types.Primitive.first_dynamic or !ti.pool.flagsOf(part).is_object_type) continue;
+            const members = ti.objectMembers(part);
+            if (members.len != 1) continue;
+            const mark = self.interner.get(members[0].name);
+            if (!std.mem.startsWith(u8, mark, prefix)) continue;
+            const colon = std.mem.indexOfScalarPos(u8, mark, prefix.len, ':');
+            const container = if (colon) |at| std.fmt.parseInt(u32, mark[prefix.len..at], 10) catch null else null;
+            const text = mark[if (colon) |at| at + 1 else prefix.len..];
+            if (self.imported_types.get(text)) |local| return .{ .text = local };
+            if (self.options.imported_names) |names| {
+                if (try names.enumNamed(names.context, text, container)) |name| return self.referenceTo(name);
+            }
+            // The mark is the checker's own; no file can write it.
+            return .{ .text = if (self.file_types.contains(text)) text else "number" };
+        }
+        return null;
+    }
+
+    /// `type U = "a" | "b"` of another file, which the checker keeps on the union.
+    fn unionAliasReference(self: *Emitter, ti: *const ts_checker.Interner, id: ts_checker.TypeId) error{OutOfMemory}!?TypeReference {
+        if (!ti.pool.flagsOf(id).is_union or self.type_names.contains(id) or self.type_decls.contains(id)) return null;
+        // Checking is over, so nothing moves the table while it is read.
+        const alias = ti.union_alias_info.get(id) orelse return null;
+        if (alias.origin == 0) return null;
+        if (self.ownDefinitionReference(.{ .name = alias.name, .origin = alias.origin }, 0)) |own| return own;
+        // The union does not record type arguments, so rule out `U<T>` first.
+        return self.foreignReference(alias.origin, 0);
+    }
+
+    fn genericReference(self: *Emitter, ti: *const ts_checker.Interner, checked: *const ts_checker.CheckedTypes, id: ts_checker.TypeId) error{OutOfMemory}!?struct { name: TypeReference, args: TypeArguments } {
         if (checked.builtin_generic_kinds.get(id)) |kind| {
             const args = checked.alias_type_args.get(id) orelse checked.substituted_interface_display_args.get(id) orelse return null;
             // The checker reads a file's own `Map<K, V>` as the library's.
@@ -1790,7 +1955,9 @@ pub const Emitter = struct {
             }
         }
         if (checked.generic_instance_origins.get(id)) |origin| if (checked.program_definition_names.get(origin)) |definition| {
-            const reference = self.ownDefinitionReference(definition, args.len) orelse self.importedReference(checked, text) orelse return null;
+            const reference = self.ownDefinitionReference(definition, args.len) orelse
+                try self.foreignReference(definition.origin, args.len) orelse
+                self.importedReference(checked, text) orelse return null;
             return .{ .name = reference, .args = args };
         };
         if (self.file_types.get(text)) |decl| {
@@ -1798,6 +1965,9 @@ pub const Emitter = struct {
                 const reference = self.declarationReference(decl) orelse return null;
                 return if (self.argumentsFit(decl, args.len)) .{ .name = reference, .args = args } else null;
             }
+        }
+        if (self.classOrigin(ti, checked, id)) |origin| {
+            if (try self.foreignReference(origin, args.len)) |reference| return .{ .name = reference, .args = args };
         }
         if (self.importedReference(checked, text)) |reference| return .{ .name = reference, .args = args };
         // `new Renamed<A>()` is recorded under the name this file wrote.
@@ -1810,7 +1980,7 @@ pub const Emitter = struct {
     }
 
     /// The name of a type that has no type arguments of its own.
-    fn plainReference(self: *Emitter, ti: *const ts_checker.Interner, checked: *const ts_checker.CheckedTypes, id: ts_checker.TypeId) ?TypeReference {
+    fn plainReference(self: *Emitter, ti: *const ts_checker.Interner, checked: *const ts_checker.CheckedTypes, id: ts_checker.TypeId) error{OutOfMemory}!?TypeReference {
         if (self.type_decls.get(id)) |decl| {
             var reference = self.declarationReference(decl) orelse return null;
             reference.own_parameters = self.typeDeclarationParameters(decl);
@@ -1827,10 +1997,18 @@ pub const Emitter = struct {
             const text = self.interner.get(name);
             const decl = self.file_types.get(text) orelse hir_mod.none_node_id;
             var reference: ?TypeReference = if (decl == hir_mod.none_node_id)
-                self.importedReference(checked, text)
+                try self.foreignClassValue(ti, checked, id) orelse self.importedReference(checked, text)
             else if (self.hir.kindOf(decl) == .class_decl) self.declarationReference(decl) else null;
             if (reference) |*r| r.is_value = true;
             return reference;
+        }
+        if (checked.generic_instance_origins.get(id)) |origin| if (checked.program_definition_names.contains(origin)) {
+            const definition = ti.genericDefinition(origin) orelse return null;
+            return if (definition.parameters_len == 0) self.definitionReference(checked, origin, 0) else null;
+        };
+        if (self.classOrigin(ti, checked, id)) |origin| {
+            // Rules out a generic class whose arguments are not recorded.
+            if (try self.foreignReference(origin, 0)) |foreign| return foreign;
         }
         for ([_]?string_interner.StringId{ checked.program_type_display_names.get(id), checked.class_name_by_instance.get(id) }) |maybe| {
             const name = maybe orelse continue;
@@ -1849,12 +2027,55 @@ pub const Emitter = struct {
         return self.libraryReference(checked.builtin_object_names.get(id) orelse return null);
     }
 
-    fn definitionReference(self: *Emitter, checked: *const ts_checker.CheckedTypes, origin: ts_checker.TypeId, arg_count: usize) ?TypeReference {
+    fn foreignClassValue(self: *const Emitter, ti: *const ts_checker.Interner, checked: *const ts_checker.CheckedTypes, id: ts_checker.TypeId) error{OutOfMemory}!?TypeReference {
+        const names = self.options.imported_names orelse return null;
+        const origin = self.constructedOrigin(ti, checked, id) orelse return null;
+        const place = originOf(self.interner.get(origin)) orelse return null;
+        return self.referenceTo(try names.declaredAt(names.context, place.path, place.position) orelse return null);
+    }
+
+    /// Where the class of the instance type `id` was declared. An instance
+    /// made here, `new C<number>()`, records only the class's name, so look
+    /// for the one class value of that name.
+    fn classOrigin(self: *const Emitter, ti: *const ts_checker.Interner, checked: *const ts_checker.CheckedTypes, id: ts_checker.TypeId) ?string_interner.StringId {
+        if (checked.synthetic_program_class_origins.get(id)) |origin| return origin;
+        const name = checked.class_name_by_instance.get(id) orelse return null;
+        if (checked.class_decl_by_instance.contains(id)) return null;
+        var found: ?string_interner.StringId = null;
+        var statics = checked.class_name_by_static.iterator();
+        while (statics.next()) |entry| {
+            if (entry.value_ptr.* != name) continue;
+            const origin = self.constructedOrigin(ti, checked, entry.key_ptr.*) orelse return null;
+            if (found != null and found.? != origin) return null;
+            found = origin;
+        }
+        return found;
+    }
+
+    /// Where the class whose value is `id` was declared, by what it constructs.
+    fn constructedOrigin(self: *const Emitter, ti: *const ts_checker.Interner, checked: *const ts_checker.CheckedTypes, id: ts_checker.TypeId) ?string_interner.StringId {
+        for (ti.objectMembers(id)) |member| {
+            if (!std.mem.eql(u8, self.interner.get(member.name), "__construct") or !ti.isSignature(member.type)) continue;
+            const instance = ti.signatureReturn(member.type) orelse return null;
+            if (checked.synthetic_program_class_origins.get(instance)) |origin| return origin;
+            const flags = ti.pool.flagsOf(instance);
+            const definition = if (flags.is_instantiation and !flags.is_union and !flags.is_intersection)
+                ti.pool.instantiation_payloads.items[ti.pool.payloadOf(instance)].origin
+            else
+                checked.generic_instance_origins.get(instance) orelse return null;
+            return (checked.program_definition_names.get(definition) orelse return null).origin;
+        }
+        return null;
+    }
+
+    fn definitionReference(self: *Emitter, checked: *const ts_checker.CheckedTypes, origin: ts_checker.TypeId, arg_count: usize) error{OutOfMemory}!?TypeReference {
         if (checked.local_alias_origins.get(origin)) |decl| {
             return if (self.argumentsFit(decl, arg_count)) self.declarationReference(decl) else null;
         }
         const definition = checked.program_definition_names.get(origin) orelse return null;
-        return self.ownDefinitionReference(definition, arg_count) orelse self.importedReference(checked, self.interner.get(definition.name));
+        return self.ownDefinitionReference(definition, arg_count) orelse
+            try self.foreignReference(definition.origin, arg_count) orelse
+            self.importedReference(checked, self.interner.get(definition.name));
     }
 
     /// A declaration of this file that the checker reached through the program.
@@ -2020,11 +2241,9 @@ pub const Emitter = struct {
         if (checked.tuple_trailing_rest_types.get(id)) |rest| {
             if (index > 0) try buf.appendSlice(self.gpa, ", ");
             try buf.appendSlice(self.gpa, "...");
-            const flags = ti.pool.flagsOf(rest);
-            const needs_parens = flags.is_union or flags.is_intersection or flags.is_signature;
-            if (needs_parens) try buf.append(self.gpa, '(');
+            const start = buf.items.len;
             try self.renderTypeIdInto(buf, ti, rest, rec_depth + 1, indent_depth, stack, false, false, false);
-            if (needs_parens) try buf.append(self.gpa, ')');
+            try self.wrapCompound(buf, start);
             try buf.appendSlice(self.gpa, "[]");
         } else if (checked.tuple_trailing_variadic_types.get(id)) |rest| {
             if (index > 0) try buf.appendSlice(self.gpa, ", ");

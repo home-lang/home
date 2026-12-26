@@ -24,6 +24,7 @@ const d_hm = @import("d_hm");
 const ts_lsp = @import("ts_lsp");
 const ts_lsp_server = @import("ts_lsp_server");
 const config_diagnostics = @import("config_diagnostics.zig");
+const ImportNames = @import("import_names.zig").ImportNames;
 
 /// Watch every source admitted to the program, not only command-line roots.
 /// The resolver can add a transitive dependency after the roots are loaded;
@@ -3476,7 +3477,10 @@ fn compiledOutputsAreCurrent(
             else => return false,
         };
         const ext_ptr: ?*const std.StringHashMapUnmanaged(ts_emit.ConstEnumTable) = if (external_const_enums.count() > 0) &external_const_enums else null;
-        const expected = try renderDeclarationOutput(arena, compilation, file.path, newlineForConfig(cfg), co.strip_internal == true, co.emit_bom == true, forceModuleDtsForFile(co, file.path), CheckerResolverAdapter.javaScriptPath(file.path), ext_ptr);
+        var import_names = ImportNames.init(arena, program);
+        defer import_names.deinit();
+        var import_view: ImportNames.View = .{ .names = &import_names, .file = file };
+        const expected = try renderDeclarationOutput(arena, compilation, file.path, newlineForConfig(cfg), co.strip_internal == true, co.emit_bom == true, forceModuleDtsForFile(co, file.path), CheckerResolverAdapter.javaScriptPath(file.path), ext_ptr, import_view.lookup());
         if (!std.mem.eql(u8, actual, expected)) return false;
     }
     return true;
@@ -3572,6 +3576,8 @@ fn unaffectedEmitClosure(
     @memset(propagates_clean_signature, false);
 
     var global_changed = false;
+    var import_names = ImportNames.init(arena, program);
+    defer import_names.deinit();
     for (program.files.items, 0..) |file, i| {
         const version = try sourceSha1Hex(arena, file.source);
         const version_same = if (previous_versions.get(file.path)) |old| std.mem.eql(u8, old, version) else false;
@@ -3594,7 +3600,8 @@ fn unaffectedEmitClosure(
                     if (!std.mem.eql(u8, prior_sig, actual_sig)) break :blk;
                     var ext_ce = try collectExternalConstEnumsForFile(arena, arena, program, file);
                     const ext_ptr: ?*const std.StringHashMapUnmanaged(ts_emit.ConstEnumTable) = if (ext_ce.count() > 0) &ext_ce else null;
-                    const new_body = try renderDeclarationOutput(arena, compilation, file.path, newline, strip_internal, emit_bom, false, CheckerResolverAdapter.javaScriptPath(file.path), ext_ptr);
+                    var import_view: ImportNames.View = .{ .names = &import_names, .file = file };
+                    const new_body = try renderDeclarationOutput(arena, compilation, file.path, newline, strip_internal, emit_bom, false, CheckerResolverAdapter.javaScriptPath(file.path), ext_ptr, import_view.lookup());
                     if (std.mem.eql(u8, declarationBodyWithoutMapUrl(old_dts), new_body)) {
                         propagates_clean_signature[i] = true;
                     }
@@ -9569,6 +9576,7 @@ fn renderDeclarationOutput(
     force_module_emit: bool,
     is_js_source: bool,
     external_const_enums: ?*const std.StringHashMapUnmanaged(ts_emit.ConstEnumTable),
+    imported_names: ?ts_emit.d_ts_emit.ImportedNames,
 ) ![]u8 {
     var emitter = ts_emit.DtsEmitter.initWithTypes(gpa, &compilation.hir, &compilation.interner, &compilation.type_interner, .{
         .indent = "    ",
@@ -9581,6 +9589,7 @@ fn renderDeclarationOutput(
         .checked_types = if (compilation.checked_types_ready) &compilation.checked_types else null,
         .strict_null_checks = compilation.strict_null_checks,
         .source_path = source_path,
+        .imported_names = imported_names,
     });
     defer emitter.deinit();
     emitter.setSource(compilation.source);
@@ -9769,6 +9778,8 @@ fn emitProgramOutputs(
     var scratch_state = std.heap.ArenaAllocator.init(gpa);
     defer scratch_state.deinit();
     const scratch = scratch_state.allocator();
+    var import_names = ImportNames.init(gpa, program);
+    defer import_names.deinit();
     const unaffected: ?[]const bool = blk: {
         if (!write_policy.preserve_unaffected_sources) break :blk null;
         const cfg = compile_opts.pub_tsconfig orelse break :blk null;
@@ -9974,6 +9985,7 @@ fn emitProgramOutputs(
             map.source_root = layout.source_root;
             const source_index = try map.addSource(layout.source_path, f.source);
             const dts_force_module = ts_driver.resolveFileEmitOptions(compile_opts.emit, compile_opts, f.path, f.package_type_module).force_module_emit;
+            var import_view: ImportNames.View = .{ .names = &import_names, .file = f };
             var emitter = ts_emit.DtsEmitter.initWithTypes(gpa, &c.hir, &c.interner, &c.type_interner, .{
                 .source_map = if (emit_decl_map) &map else null,
                 .source_map_src_idx = source_index,
@@ -9987,6 +9999,7 @@ fn emitProgramOutputs(
                 .checked_types = if (c.checked_types_ready) &c.checked_types else null,
                 .strict_null_checks = c.strict_null_checks,
                 .source_path = f.path,
+                .imported_names = import_view.lookup(),
             });
             defer emitter.deinit();
             emitter.setSource(f.source);
@@ -15877,9 +15890,7 @@ test "tsc_main: multi-file incremental build info retains errors, pending emit, 
     ts_driver.applyTargetOption(&compile_opts, .esnext);
     try program.compileAll(compile_opts);
 
-    const cfg = try tsconfig_mod.parseString(
-        allocator,
-        arena.allocator(),
+    const cfg = try tsconfig_mod.parseString(allocator, arena.allocator(),
         \\{ "compilerOptions": { "incremental": true, "noEmit": true, "tsBuildInfoFile": "cache/custom.tsbuildinfo" } }
     );
     const bi_path = (try projectBuildInfoFilePath(arena.allocator(), "/proj/tsconfig.json", cfg)).?;
@@ -17128,7 +17139,7 @@ test "tsc_main: declarations name another file's types only with their type argu
     _ = try program.loadImportClosure(options);
     try program.compileAll(options);
     const file = program.fileById(id);
-    const out = try renderDeclarationOutput(arena.allocator(), file.compilation.?, file.path, "\n", false, false, false, false, null);
+    const out = try renderDeclarationOutput(arena.allocator(), file.compilation.?, file.path, "\n", false, false, false, false, null, null);
     for ([_][]const u8{
         "const a: Box<number>;",
         "const K: typeof Renamed;",
@@ -17142,6 +17153,144 @@ test "tsc_main: declarations name another file's types only with their type argu
     }
     // `Renamed` alone would not be a valid type here.
     try std.testing.expect(std.mem.indexOf(u8, out, "const c: Renamed;") == null);
+}
+
+/// Checks `files` (absolute path, source) and returns the declarations of the last one.
+fn declarationsOfLast(arena: std.mem.Allocator, options_json: []const u8, files: []const [2][]const u8) ![]const u8 {
+    const gpa = std.testing.allocator;
+    const text = try std.fmt.allocPrint(arena, "{{\"compilerOptions\":{{\"declaration\":true,\"strict\":true,\"types\":[],{s}}}}}", .{options_json});
+    var config = try tsconfig_mod.parseString(gpa, arena, text);
+    config.file_path = "/proj/tsconfig.json";
+    var vfs = ts_resolver.VirtualFs.init(gpa);
+    defer vfs.deinit();
+    for (files) |file| try vfs.addFile(file[0], file[1]);
+    var resolver = ts_resolver.Resolver.init(gpa, vfs.fs(), try resolverConfigFromConfig(arena, config, null));
+    defer resolver.deinit();
+    var program = ts_program.Program.init(gpa, &resolver);
+    defer program.deinit();
+    const last = files[files.len - 1];
+    const id = try program.add(last[0], last[1]);
+    var adapter = CheckerResolverAdapter.init(gpa, &resolver);
+    defer adapter.deinit();
+    var options = ts_driver.optionsFromConfig(&config);
+    adapter.setProgramSources(&program, options);
+    options.external_resolver = .{ .ptr = &adapter, .vtable = &CheckerResolverAdapter.vtable };
+    _ = try program.loadImportClosure(options);
+    try program.compileAll(options);
+    const file = program.fileById(id);
+    var names = ImportNames.init(gpa, &program);
+    defer names.deinit();
+    var view: ImportNames.View = .{ .names = &names, .file = file };
+    return renderDeclarationOutput(arena, file.compilation.?, file.path, "\n", false, false, false, false, null, view.lookup());
+}
+
+fn expectDeclarations(out: []const u8, expected: []const []const u8) !void {
+    for (expected) |line| if (std.mem.indexOf(u8, out, line) == null) {
+        std.debug.print("missing {s} in:\n{s}\n", .{ line, out });
+        return error.TestUnexpectedResult;
+    };
+}
+
+test "tsc_main: declarations name types from files that are not imported by name" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const out = try declarationsOfLast(arena.allocator(), "\"target\":\"es2022\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\"", &.{
+        .{
+            "/proj/box.ts",
+            \\export interface Box<T> { v: T }
+            \\export class Cls<T> { c!: T }
+            \\export type Uni = "a" | "b" | 3;
+            \\export enum Color { Red, Blue }
+            \\export interface Plain { p: 1 }
+            \\interface Hidden { h: 1 }
+            \\interface Late { l: 1 }
+            \\export { Late as Later };
+            \\export default interface Def { d: 1 }
+            \\export namespace NS { export interface In { i: 1 } }
+            \\export function mkBox(): Box<Plain> { return null!; }
+            \\export function mkCls() { return new Cls<string>(); }
+            \\export function mkClsP() { return new Cls<Plain>(); }
+            \\export function mkUni(): Uni { return 3; }
+            \\export function mkColor(): Color { return Color.Red; }
+            \\export function mkPlain(): Plain { return { p: 1 }; }
+            \\export function mkHidden(): Hidden[] { return []; }
+            \\export function mkLate(): Late { return { l: 1 }; }
+            \\export function mkDef(): Def { return { d: 1 }; }
+            \\export function mkIn(): NS.In { return { i: 1 }; }
+            \\export function mkList(): Uni[] { return []; }
+            \\export function mkFixed(): readonly Plain[] { return []; }
+        },
+        .{
+            "/proj/use.ts",
+            \\import { mkBox, mkCls, mkClsP, mkUni, mkColor, mkPlain, mkHidden, mkLate, mkDef, mkIn, mkList, mkFixed } from "./box";
+            \\export const box = mkBox();
+            \\export const cls = mkCls();
+            \\export const clsP = mkClsP();
+            \\export const uni = mkUni();
+            \\export const color = mkColor();
+            \\export const plain = mkPlain();
+            \\export const hidden = mkHidden();
+            \\export const late = mkLate();
+            \\export const def = mkDef();
+            \\export const inner = mkIn();
+            \\export const list = mkList();
+            \\export const fixed = mkFixed();
+            \\export class K { p = mkPlain(); }
+            ,
+        },
+    });
+    try expectDeclarations(out, &.{
+        "const box: import(\"./box\").Box<import(\"./box\").Plain>;",
+        "const cls: import(\"./box\").Cls<string>;",
+        "const clsP: import(\"./box\").Cls<import(\"./box\").Plain>;",
+        "const uni: import(\"./box\").Uni;",
+        "const color: import(\"./box\").Color;",
+        "const plain: import(\"./box\").Plain;",
+        "const late: import(\"./box\").Later;",
+        "const def: import(\"./box\").default;",
+        "const inner: import(\"./box\").NS.In;",
+        "const list: import(\"./box\").Uni[];",
+        "const fixed: readonly import(\"./box\").Plain[];",
+        "    p: import(\"./box\").Plain;",
+        // No other file can name `Hidden`, so it prints by structure.
+        "const hidden: {\n    h: 1;\n}[];",
+    });
+}
+
+test "tsc_main: import() types use the module name TypeScript would" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const files = [_][2][]const u8{
+        .{ "/proj/node_modules/pkg/package.json", "{\"name\":\"pkg\",\"version\":\"1.0.0\",\"types\":\"lib/index.d.ts\"}" },
+        .{ "/proj/node_modules/pkg/lib/index.d.ts", "export interface PkgT { q: 1 }" },
+        .{ "/proj/dir/index.ts", "export interface Ind { x: 1 }\nexport const ind: Ind = { x: 1 };" },
+        .{ "/proj/box.ts", "export interface Plain { p: 1 }\nexport declare function mk(): Plain;" },
+        .{ "/proj/again.ts", "import { PkgT } from 'pkg';\nimport { mk } from './box';\nexport { Plain as Again } from './box';\nexport const plain = mk();\nexport { ind } from './dir';\nexport declare const pkg: PkgT;" },
+        .{ "/proj/sub/use.ts", "import { plain, ind, pkg } from '../again';\nexport const a = plain;\nexport const b = ind;\nexport const c = pkg;" },
+    };
+    const out = try declarationsOfLast(arena.allocator(), "\"target\":\"es2022\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\"", &files);
+    try expectDeclarations(out, &.{
+        "const a: import(\"../box\").Plain;",
+        "const b: import(\"../dir\").Ind;",
+        "const c: import(\"pkg\").PkgT;",
+    });
+}
+
+test "tsc_main: declarations use the names this file imports" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const files = [_][2][]const u8{
+        .{ "/proj/box.ts", "export class Cls<T> { c!: T }\nexport class Plain { p = 1 }\nexport default class Main { m = 1 }\nexport interface Other { o: 1 }\nexport function other(): Other { return { o: 1 }; }" },
+        .{ "/proj/again.ts", "export { Plain as Again } from './box';" },
+        .{ "/proj/use.ts", "import Top, { Cls as Renamed } from './box';\nimport { Again } from './again';\nimport * as all from './box';\nexport const a = new Renamed<number>();\nexport const b = new Again();\nexport const c = new Top();\nexport const d = all.other();" },
+    };
+    const out = try declarationsOfLast(arena.allocator(), "\"target\":\"es2022\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\"", &files);
+    try expectDeclarations(out, &.{
+        "const a: Renamed<number>;",
+        "const b: Again;",
+        "const c: Top;",
+        "const d: all.Other;",
+    });
 }
 
 test "tsc_main: another file's inferred class instances keep their own type arguments" {
