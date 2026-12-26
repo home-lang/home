@@ -8046,11 +8046,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
       }
       if (options.concurrency !== undefined) {
-        if (typeof options.concurrency !== 'number') {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.concurrency" property must be of type number.', TypeError);
+        const c = Math.floor(Number(options.concurrency));
+        if (Number.isNaN(c) || c < 1) {
+          throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.concurrency" is out of range. Received ${options.concurrency}`, RangeError);
         }
-        if (!Number.isInteger(options.concurrency) || options.concurrency < 1) {
-          throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "options.concurrency" is out of range.', RangeError);
+      }
+      if (options.signal !== undefined) {
+        const s = options.signal;
+        if (typeof s !== 'object' || s === null || typeof s.aborted !== 'boolean' || typeof s.addEventListener !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.signal" property must be an instance of AbortSignal.', TypeError);
         }
       }
       return options;
@@ -8186,15 +8190,49 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     Readable.prototype.forEach = async function forEach(fn, options) {
       validateHelperFn(fn);
       const opts = validateHelperOpts(options);
+      const concurrency = opts.concurrency !== undefined ? Math.floor(Number(opts.concurrency)) : 1;
       const ac = new AbortController();
+      let onAbortReject = null;
+      const abortPromise = new Promise((_, reject) => { onAbortReject = reject; });
+      abortPromise.catch(() => {});
+      const triggerAbort = () => {
+        const err = makeHelperAbortErr(opts.signal);
+        ac.abort(opts.signal ? opts.signal.reason : undefined);
+        if (onAbortReject) onAbortReject(err);
+      };
       if (opts.signal) {
-        if (opts.signal.aborted) ac.abort(opts.signal.reason);
-        else opts.signal.addEventListener('abort', () => ac.abort(opts.signal.reason), { once: true });
+        if (opts.signal.aborted) {
+          triggerAbort();
+          throw makeHelperAbortErr(opts.signal);
+        }
+        opts.signal.addEventListener('abort', triggerAbort, { once: true });
       }
-      checkHelperSignal(ac.signal);
-      for await (const chunk of this) {
-        checkHelperSignal(ac.signal);
-        await fn(chunk, { signal: ac.signal });
+      try {
+        if (concurrency <= 1) {
+          for await (const chunk of this) {
+            checkHelperSignal(ac.signal);
+            await Promise.race([Promise.resolve().then(() => fn(chunk, { signal: ac.signal })), abortPromise]);
+          }
+        } else {
+          const inFlight = new Set();
+          for await (const chunk of this) {
+            checkHelperSignal(ac.signal);
+            const p = Promise.resolve().then(() => fn(chunk, { signal: ac.signal }));
+            inFlight.add(p);
+            p.finally(() => inFlight.delete(p));
+            p.catch(() => {});
+            if (inFlight.size >= concurrency) {
+              await Promise.race([...inFlight, abortPromise]);
+            }
+          }
+          if (inFlight.size > 0) {
+            await Promise.race([Promise.all([...inFlight]), abortPromise]);
+          }
+        }
+      } finally {
+        if (opts.signal && typeof opts.signal.removeEventListener === 'function') {
+          opts.signal.removeEventListener('abort', triggerAbort);
+        }
       }
     };
 
@@ -8540,34 +8578,61 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     // 20f. Duplex.from & stream.compose & Readable.prototype.compose
     Duplex.from = function duplexFrom(body) {
       if (body instanceof Duplex) return body;
-      if (body && typeof body === 'object' && body.readable && body.writable) {
-        if (typeof body.readable.getReader === 'function' && typeof body.writable.getWriter === 'function') {
-          return Duplex.fromWeb(body);
+      if (body && typeof body === 'object' && ('readable' in body || 'writable' in body) && !(body instanceof Readable) && !(body instanceof Writable)) {
+        const hasR = Boolean(body.readable);
+        const hasW = Boolean(body.writable);
+        if (hasR && hasW) {
+          if (typeof body.readable.getReader === 'function' && typeof body.writable.getWriter === 'function') {
+            return Duplex.fromWeb(body);
+          }
+          const r = body.readable;
+          const w = body.writable;
+          const d = new Duplex({
+            objectMode: Boolean(r.readableObjectMode || w.writableObjectMode),
+            readableObjectMode: Boolean(r.readableObjectMode),
+            writableObjectMode: Boolean(w.writableObjectMode),
+            read() { if (typeof r.resume === 'function') r.resume(); },
+            write(chunk, enc, cb) { w.write(chunk, enc, cb); },
+            final(cb) { w.end(cb); },
+            destroy(err, cb) {
+              if (typeof r.destroy === 'function') r.destroy(err);
+              if (typeof w.destroy === 'function') w.destroy(err);
+              cb(err);
+            },
+          });
+          if (r.readable === false) d.readable = false;
+          if (w.writable === false) d.writable = false;
+          if (d.readable !== false) {
+            r.on('data', (c) => { if (!d.push(c) && typeof r.pause === 'function') r.pause(); });
+            r.once('end', () => d.push(null));
+          }
+          r.once('error', (e) => d.destroy(e));
+          w.once('error', (e) => d.destroy(e));
+          return d;
         }
-        const r = body.readable;
-        const w = body.writable;
-        const d = new Duplex({
-          objectMode: Boolean(r.readableObjectMode || w.writableObjectMode),
-          readableObjectMode: Boolean(r.readableObjectMode),
-          writableObjectMode: Boolean(w.writableObjectMode),
-          read() { if (typeof r.resume === 'function') r.resume(); },
-          write(chunk, enc, cb) { w.write(chunk, enc, cb); },
-          final(cb) { w.end(cb); },
-          destroy(err, cb) {
-            if (typeof r.destroy === 'function') r.destroy(err);
-            if (typeof w.destroy === 'function') w.destroy(err);
-            cb(err);
-          },
-        });
-        r.on('data', (c) => { if (!d.push(c) && typeof r.pause === 'function') r.pause(); });
-        r.once('end', () => d.push(null));
-        r.once('error', (e) => d.destroy(e));
-        w.once('error', (e) => d.destroy(e));
+        if (hasR) return Duplex.from(body.readable);
+        if (hasW) return Duplex.from(body.writable);
+      }
+      if (typeof globalThis.Blob === 'function' && body instanceof globalThis.Blob) {
+        const d = new Duplex({ objectMode: false, read() {}, write(_c, _e, cb) { cb(); } });
+        d.writable = false;
+        body.arrayBuffer().then((ab) => {
+          if (ab.byteLength > 0) d.push(Buffer.from(ab));
+          d.push(null);
+        }, (e) => d.destroy(e));
         return d;
       }
+      if (body && typeof body.getReader === 'function') {
+        return Duplex.from(Readable.fromWeb(body));
+      }
+      if (body && typeof body.getWriter === 'function') {
+        return Duplex.from(Writable.fromWeb(body));
+      }
       if (typeof body === 'string' || Buffer.isBuffer(body) || body instanceof Uint8Array) {
-        const d = new PassThrough();
-        d.end(body);
+        const d = new Duplex({ objectMode: false, read() {}, write(_c, _e, cb) { cb(); } });
+        d.writable = false;
+        d.push(body);
+        d.push(null);
         return d;
       }
       if (body instanceof Readable) {
@@ -8577,6 +8642,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           write(_c, _e, cb) { cb(); },
           destroy(err, cb) { body.destroy(err); cb(err); },
         });
+        d.writable = false;
         body.on('data', (c) => { if (!d.push(c)) body.pause(); });
         body.once('end', () => d.push(null));
         body.once('error', (e) => d.destroy(e));
@@ -8585,16 +8651,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (body instanceof Writable) {
         const d = new Duplex({
           objectMode: body.writableObjectMode,
-          read() { d.push(null); },
+          read() {},
           write(c, e, cb) { body.write(c, e, cb); },
           final(cb) { body.end(cb); },
           destroy(err, cb) { body.destroy(err); cb(err); },
         });
+        d.readable = false;
         body.once('error', (e) => d.destroy(e));
         return d;
       }
       if (body && typeof body.then === 'function') {
         const d = new Duplex({ objectMode: true, read() {}, write(_c, _e, cb) { cb(); } });
+        d.writable = false;
         body.then((val) => { if (val !== null && val !== undefined) d.push(val); d.push(null); }, (e) => d.destroy(e));
         return d;
       }
@@ -8637,7 +8705,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         stages[i].pipe(stages[i + 1]);
         stages[i].on('error', (e) => stages[stages.length - 1].destroy(e));
       }
-      return Duplex.from({ readable: stages[stages.length - 1], writable: stages[0] });
+      const head = stages[0];
+      const tail = stages[stages.length - 1];
+      if (head.writable === false) return Duplex.from(tail);
+      if (tail.readable === false) return Duplex.from({ writable: head });
+      return Duplex.from({ readable: tail, writable: head });
     };
 
     Readable.prototype.compose = function composeMethod(target, options) {
