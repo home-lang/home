@@ -1058,8 +1058,14 @@ fn kindCodeFromDirent(dtype: u8, full_path_z: ?[:0]const u8) u8 {
         std.c.DT.SOCK => 's',
         else => blk: {
             if (full_path_z) |pz| {
-                var st: std.c.Stat = undefined;
-                if (std.c.fstatat(std.c.AT.FDCWD, pz.ptr, &st, std.c.AT.SYMLINK_NOFOLLOW) == 0) {
+                // Zig omits the libc-specific Linux stat ABI; see descriptorStat.
+                const native_linux = builtin.os.tag == .linux;
+                var st: DescriptorStat = undefined;
+                const status = if (native_linux)
+                    std.c.statx(std.c.AT.FDCWD, pz.ptr, std.c.AT.SYMLINK_NOFOLLOW, .{ .TYPE = true, .MODE = true }, &st)
+                else
+                    std.c.fstatat(std.c.AT.FDCWD, pz.ptr, &st, std.c.AT.SYMLINK_NOFOLLOW);
+                if (status == 0) {
                     const fmt = st.mode & std.c.S.IFMT;
                     if (fmt == std.c.S.IFREG) break :blk 'f';
                     if (fmt == std.c.S.IFDIR) break :blk 'd';
