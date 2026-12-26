@@ -52,6 +52,17 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     return e;
   }
 
+  function fmtHttpReceived(val) {
+    if (val === undefined) return ' Received undefined';
+    if (val === null) return ' Received null';
+    if (typeof val === 'string') return ` Received type string ('${val}')`;
+    if (typeof val === 'number' || typeof val === 'boolean' || typeof val === 'bigint') return ` Received type ${typeof val} (${typeof val === 'bigint' ? `${val}n` : val})`;
+    if (typeof val === 'symbol') return ` Received type symbol (${String(val)})`;
+    if (typeof val === 'function') return ` Received function ${val.name}`;
+    if (Array.isArray(val)) return ' Received an instance of Array';
+    return ` Received an instance of ${(val && val.constructor && val.constructor.name) || 'Object'}`;
+  }
+
   const TOKEN_CHAR = new Uint8Array(128);
   {
     const allowed = "^_`abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-0123456789!#$%&'*+.|~";
@@ -163,8 +174,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
   class IncomingMessage extends EventEmitter {
     constructor(socket) {
       super();
-      this.socket = socket || null;
-      this.connection = this.socket;
+      this.socket = socket;
       this.httpVersionMajor = 1;
       this.httpVersionMinor = 1;
       this.httpVersion = '1.1';
@@ -192,6 +202,8 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       this._pipes = [];
     }
 
+    get connection() { return this.socket; }
+    set connection(val) { this.socket = val; }
     get readable() { return !this.destroyed && !this.readableEnded; }
 
     setEncoding(enc) {
@@ -521,13 +533,25 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     }
 
     writeEarlyHints(hints, cb) {
-      if (this.socket && !this.socket.destroyed && hints && typeof hints === 'object') {
-        let head = 'HTTP/1.1 103 Early Hints\r\n';
-        for (const [k, v] of Object.entries(hints)) {
-          const arr = Array.isArray(v) ? v : [v];
-          for (const item of arr) head += `${k}: ${item}\r\n`;
+      if (!hints || typeof hints !== 'object' || Array.isArray(hints)) {
+        throw makeErr('ERR_INVALID_ARG_TYPE', `The "hints" argument must be of type object.${fmtHttpReceived(hints)}`, TypeError);
+      }
+      let head = 'HTTP/1.1 103 Early Hints\r\n';
+      for (const [k, v] of Object.entries(hints)) {
+        validateHeaderName(k);
+        const arr = Array.isArray(v) ? v : [v];
+        const isLink = k.toLowerCase() === 'link';
+        for (const item of arr) {
+          validateHeaderValue(k, item);
+          const s = String(item);
+          if (isLink && !/^<[^>]+>(?:\s*;\s*[^;=\s]+(?:=(?:"[^"]*"|[^;\s]+))?)+$/.test(s.trim())) {
+            throw makeErr('ERR_INVALID_ARG_VALUE', `The property 'hints.link' is invalid. Received '${s}'`, TypeError);
+          }
+          head += `${k}: ${s}\r\n`;
         }
-        head += '\r\n';
+      }
+      head += '\r\n';
+      if (this.socket && !this.socket.destroyed) {
         this.socket.write(head, cb);
       } else if (typeof cb === 'function') {
         queueMicrotask(cb);
@@ -1437,13 +1461,13 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         if (typeof options === 'function') { cb = options; }
         else if (options && typeof options === 'object') { opts = Object.assign(opts, options); }
       } else if (input && typeof input === 'object') {
-        opts = Object.assign({}, input);
+        opts = Object.assign(Object.create(null), input);
         if (typeof options === 'function') cb = options;
       }
 
       if (opts.method !== undefined && opts.method !== null) {
         if (typeof opts.method !== 'string') {
-          throw makeErr('ERR_INVALID_ARG_TYPE', 'The "options.method" property must be of type string.', TypeError);
+          throw makeErr('ERR_INVALID_ARG_TYPE', `The "options.method" property must be of type string.${fmtHttpReceived(opts.method)}`, TypeError);
         }
         if (opts.method.length === 0) {
           this.method = 'GET';
@@ -1460,7 +1484,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         this.method = 'GET';
       }
       this.path = opts.path || '/';
-      if (typeof this.path === 'string' && /[^\t\x21-\x7e\x80-\xff]/.test(this.path)) {
+      if (typeof this.path === 'string' && /[^\x21-\x7e\x80-\xff]/.test(this.path)) {
         const e = new TypeError('Request path contains unescaped characters');
         e.code = 'ERR_UNESCAPED_CHARACTERS';
         throw e;
@@ -1470,6 +1494,12 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         const e = new TypeError(`Protocol "${this.protocol}" not supported. Expected "http:"`);
         e.code = 'ERR_INVALID_PROTOCOL';
         throw e;
+      }
+      if (opts.hostname !== undefined && opts.hostname !== null && typeof opts.hostname !== 'string') {
+        throw makeErr('ERR_INVALID_ARG_TYPE', `The "options.hostname" property must be of type string, undefined, or null.${fmtHttpReceived(opts.hostname)}`, TypeError);
+      }
+      if (opts.host !== undefined && opts.host !== null && typeof opts.host !== 'string') {
+        throw makeErr('ERR_INVALID_ARG_TYPE', `The "options.host" property must be of type string, undefined, or null.${fmtHttpReceived(opts.host)}`, TypeError);
       }
       const rawHost = opts.hostname || opts.host || 'localhost';
       const bareHost = typeof rawHost === 'string' && rawHost.startsWith('[') && rawHost.endsWith(']')
@@ -1486,6 +1516,11 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         this._port = opts.defaultPort || 80;
       }
       this._socketPath = opts.socketPath;
+      if (opts.agent !== undefined && opts.agent !== null && opts.agent !== false) {
+        if (typeof opts.agent !== 'object' || typeof opts.agent.addRequest !== 'function') {
+          throw makeErr('ERR_INVALID_ARG_TYPE', `The "options.agent" property must be of type Agent-like Object, undefined, or false.${fmtHttpReceived(opts.agent)}`, TypeError);
+        }
+      }
       this._agent = (opts.agent === false || (opts.createConnection && opts.agent === undefined)) ? null : (opts.agent || globalAgent);
       this._createConnection = opts.createConnection || (this._agent ? this._agent.createConnection.bind(this._agent) : net.createConnection);
       this.reusedSocket = false;
@@ -1513,15 +1548,24 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         }
       }
 
+      this._setDefaultHeaders = opts.setDefaultHeaders !== false;
+      this._rawArrayHeaders = null;
       const headersIsArray = Array.isArray(opts.headers);
       if (opts.headers && typeof opts.headers === 'object') {
         if (headersIsArray) {
+          this._rawArrayHeaders = [];
           if (opts.headers.length > 0 && Array.isArray(opts.headers[0])) {
             for (const pair of opts.headers) {
-              if (Array.isArray(pair) && pair.length >= 2) this.appendHeader(String(pair[0]), pair[1]);
+              if (Array.isArray(pair) && pair.length >= 2) {
+                this.appendHeader(String(pair[0]), pair[1]);
+                this._rawArrayHeaders.push([String(pair[0]), String(pair[1])]);
+              }
             }
           } else {
-            for (let i = 0; i + 1 < opts.headers.length; i += 2) this.appendHeader(String(opts.headers[i]), opts.headers[i + 1]);
+            for (let i = 0; i + 1 < opts.headers.length; i += 2) {
+              this.appendHeader(String(opts.headers[i]), opts.headers[i + 1]);
+              this._rawArrayHeaders.push([String(opts.headers[i]), String(opts.headers[i + 1])]);
+            }
           }
         } else {
           for (const [k, v] of Object.entries(opts.headers)) {
@@ -1529,7 +1573,8 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           }
         }
       }
-      if (!headersIsArray && opts.setHost !== false && !this.hasHeader('host')) {
+      const shouldSetHost = this._setDefaultHeaders ? (opts.setHost !== false) : (opts.setHost === true);
+      if (!headersIsArray && shouldSetHost && !this.hasHeader('host')) {
         const hdrHost = bareHost.includes(':') ? `[${bareHost}]` : bareHost;
         const hostHeader = (this._port && this._port !== 80 && this._port !== 443) ? `${hdrHost}:${this._port}` : hdrHost;
         this._headers.set('host', { name: 'Host', value: hostHeader });
@@ -1537,7 +1582,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (!headersIsArray && opts.auth && !this.hasHeader('authorization')) {
         this._headers.set('authorization', { name: 'Authorization', value: 'Basic ' + Buffer.from(opts.auth).toString('base64') });
       }
-      if (!this.hasHeader('connection')) {
+      if (this._setDefaultHeaders && !this.hasHeader('connection')) {
         this._headers.set('connection', { name: 'Connection', value: (this._agent && this._agent.keepAlive) ? 'keep-alive' : 'close' });
       }
 
@@ -1845,7 +1890,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     _sendHead(knownLength) {
       if (this.headersSent) return;
       this.headersSent = true;
-      if (!this.hasHeader('content-length') && !this.hasHeader('transfer-encoding')) {
+      if (this._setDefaultHeaders && !this.hasHeader('content-length') && !this.hasHeader('transfer-encoding')) {
         if (typeof knownLength === 'number') {
           if (knownLength > 0 || (this.method !== 'GET' && this.method !== 'HEAD' && this.method !== 'DELETE' && this.method !== 'OPTIONS')) {
             this._headers.set('content-length', { name: 'Content-Length', value: String(knownLength) });
@@ -1860,11 +1905,27 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       }
 
       let head = `${this.method} ${this.path} HTTP/1.1\r\n`;
-      for (const { name, value } of this._headers.values()) {
-        if (Array.isArray(value)) {
-          for (const v of value) head += `${name}: ${v}\r\n`;
-        } else {
-          head += `${name}: ${value}\r\n`;
+      if (this._rawArrayHeaders) {
+        const emittedLower = new Set();
+        for (const [k, v] of this._rawArrayHeaders) {
+          head += `${k}: ${v}\r\n`;
+          emittedLower.add(k.toLowerCase());
+        }
+        for (const [lower, { name, value }] of this._headers.entries()) {
+          if (emittedLower.has(lower)) continue;
+          if (Array.isArray(value)) {
+            for (const v of value) head += `${name}: ${v}\r\n`;
+          } else {
+            head += `${name}: ${value}\r\n`;
+          }
+        }
+      } else {
+        for (const { name, value } of this._headers.values()) {
+          if (Array.isArray(value)) {
+            for (const v of value) head += `${name}: ${v}\r\n`;
+          } else {
+            head += `${name}: ${value}\r\n`;
+          }
         }
       }
       head += '\r\n';
