@@ -916,4 +916,100 @@ describe('Node.js compatibility wave 3', () => {
     expect(abortedErr?.code).toBe('ABORT_ERR');
     expect(abortedErr?.cause).toBe('stop-net');
   });
+
+  test('Waves F29-F39: zlib, readline, timers, console, buffer, fs/url/events, dgram, util, assert, http', async () => {
+    // Wave F29: zlib option/params/Brotli validation, zero windowBits, objectMode write, early error
+    expect(() => zlib.createGzip({ windowBits: 0 })).toThrow(/must be >= 9 and <= 15/);
+    expect(zlib.createGunzip({ windowBits: 0 }) instanceof zlib.Gunzip).toBe(true);
+    expect(() => new zlib.Deflate().params('bad' as any, 0, () => {})).toThrow(/must be of type number/);
+    expect(() => (zlib.BrotliCompress as any)({ params: { [zlib.constants.BROTLI_PARAM_MODE]: 'lol' } })).toThrow();
+    expect(() => zlib.deflateSync(null as any)).toThrow(/The "buffer" argument/);
+    const gzObj = new zlib.Gunzip({ objectMode: true } as any);
+    expect(() => gzObj.write({} as any)).toThrow();
+
+    // Wave F30: readline CSI, getStringWidth, getCursorPos, escapeCodeTimeout
+    const rlInternals = (readline as any)[Symbol.for('__BUN_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED__')];
+    expect(rlInternals.CSI.kClearLine).toBe('\x1b[2K');
+    expect(rlInternals.utils.getStringWidth('丁')).toBe(2);
+    expect(() => new readline.Interface({ input: new stream.PassThrough(), escapeCodeTimeout: '50' as any })).toThrow();
+    const rlPos = readline.createInterface({ input: new stream.PassThrough(), terminal: true, prompt: '' });
+    rlPos.write('a\u0301丁');
+    expect(rlPos.getCursorPos().cols).toBe(3);
+    rlPos.close();
+
+    // Wave F31: timers callback this-binding, numeric/string clearTimeout, clearImmediate guard
+    let thisMatched = false;
+    await new Promise<void>((resolve) => {
+      const handle = setTimeout(function(this: any) {
+        thisMatched = this === handle;
+        resolve();
+      }, 1);
+      clearImmediate(handle as any); // must be noop
+    });
+    expect(thisMatched).toBe(true);
+    const tNum = setTimeout(() => { throw new Error('should be cleared'); }, 50);
+    clearTimeout(`${tNum}` as any);
+
+    // Wave F32: console non-constructible methods, colorMode validation, revoked proxy inspect
+    const { Console } = console;
+    const cInst = new Console(process.stdout);
+    expect(cInst.log.name).toBe('log');
+    expect(() => new (cInst.log as any)()).toThrow(TypeError);
+    expect(() => new Console({ stdout: process.stdout, colorMode: true, inspectOptions: { colors: false } })).toThrow();
+    const rev = Proxy.revocable({}, {});
+    rev.revoke();
+    expect(typeof util.inspect(rev.proxy)).toBe('string');
+
+    // Wave F33: Buffer byteLength/write/equals messages, *Write/*Slice, custom inspect extra props
+    expect(() => Buffer.byteLength(32 as any, 'latin1')).toThrow(/The "string" argument/);
+    expect(() => Buffer.alloc(9).write('foo', -1)).toThrow(/must be >= 0 and <= 9/);
+    expect(() => Buffer.alloc(1).equals('abc' as any)).toThrow(/The "otherBuffer" argument/);
+    const bExtra: any = Buffer.alloc(0);
+    bExtra.prop = 123;
+    expect(util.inspect(bExtra)).toBe('<Buffer prop: 123>');
+
+    // Wave F34: fs.open flags/mode range, URLSearchParams iterator proto tag, URL invalid this
+    expect(() => fs.openSync(__filename, 4_294_967_296)).toThrow();
+    expect(() => fs.openSync(__filename, 0, 4_294_967_296)).toThrow();
+    const spIter = new URL('http://example.org/?a=1').searchParams.entries();
+    expect(Object.getPrototypeOf(spIter)[Symbol.toStringTag]).toBe('URLSearchParams Iterator');
+    expect(() => Reflect.get(URL.prototype, 'href', {})).toThrow(/can only be used on instances of URL/);
+
+    // Wave F35: dgram sendto, setBroadcast EBADF, setTTL, membership validation
+    const udp = dgram.createSocket('udp4');
+    expect(() => (udp as any).sendto()).toThrow(/The "offset" argument/);
+    expect(() => udp.setBroadcast(true)).toThrow(/EBADF/);
+    expect(() => udp.setTTL('foo' as any)).toThrow();
+    expect(() => (udp as any).addMembership()).toThrow(/multicastAddress/);
+    udp.close();
+
+    // Wave F36: util.deprecate/inherits messages, promisify custom names, util/types
+    expect(() => util.deprecate(() => {}, 'msg', 1 as any)).toThrow(/The "code" argument/);
+    expect(() => util.inherits(function A() {}, null as any)).toThrow(/The "superCtor" argument/);
+    expect(util.promisify(timers.setTimeout).name).toBe('setTimeout');
+    expect(util.promisify(timers.setImmediate).name).toBe('setImmediate');
+    expect(util.promisify(fs.exists).name).toBe('exists');
+    expect(util.promisify(readline.Interface.prototype.question).name).toBe('question');
+
+    // Wave F37: assert.fail generatedMessage & NodeAssertionError Symbol formatting
+    let failErr: any = null;
+    try { assertMod.fail(''); } catch (e) { failErr = e; }
+    expect(failErr?.code).toBe('ERR_ASSERTION');
+    expect(failErr?.generatedMessage).toBe(false);
+    const aeSym = new assertMod.AssertionError({ actual: Symbol('s'), expected: Object.create(null), operator: 'strictEqual' });
+    expect(aeSym.message).toContain('Symbol(s)');
+
+    // Wave F38-F39: http ClientRequest validations, IncomingMessage.connection setter, writeEarlyHints
+    const imConn = new http.IncomingMessage(undefined as any);
+    expect(imConn.connection).toBeUndefined();
+    (imConn as any).connection = 'conn-val';
+    expect(imConn.socket).toBe('conn-val' as any);
+    expect(() => http.get({ path: 'a\tb' })).toThrow(/unescaped characters/);
+    expect(() => http.request({ method: 1 as any, path: '/' })).toThrow(/options\.method/);
+    expect(() => http.request({ hostname: 123 as any })).toThrow(/options\.hostname/);
+    expect(() => http.request({ host: '127.0.0.1', port: 80, agent: {} as any })).toThrow(/options\.agent/);
+    const sr = new http.ServerResponse(new http.IncomingMessage(undefined as any));
+    expect(() => sr.writeEarlyHints('bad' as any)).toThrow();
+    expect(() => sr.writeEarlyHints({ link: 'invalid' })).toThrow();
+  });
 });
