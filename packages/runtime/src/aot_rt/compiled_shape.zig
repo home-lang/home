@@ -403,17 +403,51 @@ fn safeFloatToI64(n: f64) i64 {
         return keys.toOwnedSlice(allocator);
     }
 
-    /// Append this object's JSON directly into `out` in O(F) with zero key-list allocation,
-    /// zero per-field re-hashing, and zero intermediate nested-object buffers.
-    pub fn stringifyJsonInto(self: *const AotObjectHeader, allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8)) std.mem.Allocator.Error!void {
-        try self.stringifyJsonDepth(allocator, out, 0);
+    pub const JsonStringifyError = std.mem.Allocator.Error || error{CircularReference};
+
+    /// Append this object's JSON directly into `out` in O(F) with true cycle detection
+    /// (returning `error.CircularReference` instead of silently emitting `"null"`).
+    pub fn stringifyJsonInto(self: *const AotObjectHeader, allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8)) JsonStringifyError!void {
+        var ancestors: std.ArrayListUnmanaged(usize) = .empty;
+        defer ancestors.deinit(allocator);
+        try self.stringifyJsonRec(allocator, out, "", 0, &ancestors);
     }
 
-    fn stringifyJsonDepth(self: *const AotObjectHeader, allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), depth: u32) std.mem.Allocator.Error!void {
-        if (depth >= 64) {
-            try out.appendSlice(allocator, "null");
-            return;
+    /// Serialize to JSON with optional pretty-print `space` indentation (clamped to 10 bytes per ECMA-262)
+    /// and true circular-reference detection (`error.CircularReference`).
+    pub fn stringifyJsonWithSpace(self: *const AotObjectHeader, allocator: std.mem.Allocator, space: []const u8) JsonStringifyError![]u8 {
+        var out: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer out.deinit(allocator);
+        var ancestors: std.ArrayListUnmanaged(usize) = .empty;
+        defer ancestors.deinit(allocator);
+        const clamped = if (space.len > 10) space[0..10] else space;
+        try self.stringifyJsonRec(allocator, &out, clamped, 0, &ancestors);
+        return out.toOwnedSlice(allocator);
+    }
+
+    fn appendIndent(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), space: []const u8, depth: u32) std.mem.Allocator.Error!void {
+        if (space.len == 0) return;
+        try out.append(allocator, '\n');
+        for (0..depth) |_| {
+            try out.appendSlice(allocator, space);
         }
+    }
+
+    fn stringifyJsonRec(
+        self: *const AotObjectHeader,
+        allocator: std.mem.Allocator,
+        out: *std.ArrayListUnmanaged(u8),
+        space: []const u8,
+        depth: u32,
+        ancestors: *std.ArrayListUnmanaged(usize),
+    ) JsonStringifyError!void {
+        const self_addr = @intFromPtr(self);
+        for (ancestors.items) |a| {
+            if (a == self_addr) return error.CircularReference;
+        }
+        try ancestors.append(allocator, self_addr);
+        defer _ = ancestors.pop();
+
         try out.append(allocator, '{');
         var first = true;
         const ov_opt = self.overflow;
@@ -433,9 +467,11 @@ fn safeFloatToI64(n: f64) i64 {
             if (v.tag() == .undefined or v.tag() == .closure) continue;
             if (!first) try out.append(allocator, ',');
             first = false;
+            try appendIndent(allocator, out, space, depth + 1);
             try appendJsonString(allocator, out, f.name.slice());
             try out.append(allocator, ':');
-            try appendJsonValue(allocator, out, v, depth + 1);
+            if (space.len > 0) try out.append(allocator, ' ');
+            try appendJsonValue(allocator, out, v, space, depth + 1, ancestors);
         }
         if (ov_opt) |ov| {
             for (ov.entries.items) |e| {
@@ -443,16 +479,19 @@ fn safeFloatToI64(n: f64) i64 {
                 if (e.value.tag() == .undefined or e.value.tag() == .closure) continue;
                 if (!first) try out.append(allocator, ',');
                 first = false;
+                try appendIndent(allocator, out, space, depth + 1);
                 try appendJsonString(allocator, out, e.key);
                 try out.append(allocator, ':');
-                try appendJsonValue(allocator, out, e.value, depth + 1);
+                if (space.len > 0) try out.append(allocator, ' ');
+                try appendJsonValue(allocator, out, e.value, space, depth + 1, ancestors);
             }
         }
+        if (!first) try appendIndent(allocator, out, space, depth);
         try out.append(allocator, '}');
     }
 
     /// Serialize to compact JSON matching `JSON.stringify` for AOT objects.
-    pub fn stringifyJson(self: *const AotObjectHeader, allocator: std.mem.Allocator) std.mem.Allocator.Error![]u8 {
+    pub fn stringifyJson(self: *const AotObjectHeader, allocator: std.mem.Allocator) JsonStringifyError![]u8 {
         var out: std.ArrayListUnmanaged(u8) = .empty;
         errdefer out.deinit(allocator);
         try self.stringifyJsonInto(allocator, &out);
@@ -610,7 +649,14 @@ pub fn formatJsF64Into(buf: []u8, v: f64, newline: bool) ?[]const u8 {
     return buf[0..pos];
 }
 
-fn appendJsonValue(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), v: Value, depth: u32) std.mem.Allocator.Error!void {
+fn appendJsonValue(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayListUnmanaged(u8),
+    v: Value,
+    space: []const u8,
+    depth: u32,
+    ancestors: *std.ArrayListUnmanaged(usize),
+) AotObjectHeader.JsonStringifyError!void {
     if (v.isNumber()) {
         const n = v.asNumber();
         if (std.math.isNan(n) or std.math.isInf(n)) {
@@ -626,18 +672,22 @@ fn appendJsonValue(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8
         .null, .undefined => try out.appendSlice(allocator, "null"),
         .boolean => try out.appendSlice(allocator, if (v.asBool()) "true" else "false"),
         .string => try appendJsonString(allocator, out, v.asPtr(StrCell).slice()),
-        .object => try v.asPtr(AotObjectHeader).stringifyJsonDepth(allocator, out, depth),
+        .object => try v.asPtr(AotObjectHeader).stringifyJsonRec(allocator, out, space, depth, ancestors),
         .array => {
-            if (depth >= 64) {
-                try out.appendSlice(allocator, "null");
-                return;
-            }
             const arr = v.asPtr(JsonArrayCell);
+            const addr = @intFromPtr(arr);
+            for (ancestors.items) |a| {
+                if (a == addr) return error.CircularReference;
+            }
+            try ancestors.append(allocator, addr);
+            defer _ = ancestors.pop();
             try out.append(allocator, '[');
             for (0..arr.len) |i| {
                 if (i > 0) try out.append(allocator, ',');
-                try appendJsonValue(allocator, out, arr.data.?[i], depth + 1);
+                try AotObjectHeader.appendIndent(allocator, out, space, depth + 1);
+                try appendJsonValue(allocator, out, arr.data.?[i], space, depth + 1, ancestors);
             }
+            if (arr.len > 0) try AotObjectHeader.appendIndent(allocator, out, space, depth);
             try out.append(allocator, ']');
         },
         .closure => try out.appendSlice(allocator, "null"),
@@ -722,4 +772,13 @@ test "CompiledShape + AotObject fixed-offset access, unboxed_bitmap GC skipping,
     defer allocator.free(json2);
     try testing.expect(std.mem.indexOf(u8, json2, "\"nums\":[1,2]") != null);
     try testing.expect(std.mem.indexOf(u8, json2, "\"ctrl\":\"a\\u0001\\bb\"") != null);
+
+    // 5. Wave 12C: pretty-print `space` indentation and true CircularReference detection!
+    const pretty = try obj.stringifyJsonWithSpace(allocator, "  ");
+    defer allocator.free(pretty);
+    try testing.expect(std.mem.indexOf(u8, pretty, "\n  \"x\": 42,") != null);
+    try testing.expect(std.mem.indexOf(u8, pretty, "\n    1,\n    2\n  ]") != null);
+
+    try testing.expect(try obj.setProperty(allocator, "self", Value.fromObjectPtr(obj)));
+    try testing.expectError(error.CircularReference, obj.stringifyJson(allocator));
 }

@@ -989,9 +989,72 @@ pub export fn __home_rt_str_from_lit(ptr: [*]const u8, len: u64) callconv(.c) ?*
     return s;
 }
 
+/// Vectorized 8-byte SWAR ASCII check: returns `true` iff every byte is `< 0x80`.
+/// Enables O(1)-per-word fast path for UTF-16 string length, indexing, and slicing!
+inline fn isAllAscii(bytes: []const u8) bool {
+    var i: usize = 0;
+    while (i + 8 <= bytes.len) : (i += 8) {
+        const w = std.mem.readInt(u64, bytes[i..][0..8], .little);
+        if ((w & 0x8080_8080_8080_8080) != 0) return false;
+    }
+    while (i < bytes.len) : (i += 1) {
+        if ((bytes[i] & 0x80) != 0) return false;
+    }
+    return true;
+}
+
+/// Count UTF-16 code units in a UTF-8 byte slice (ASCII fast path -> `bytes.len`).
+pub fn utf16CodeUnitLen(bytes: []const u8) usize {
+    if (isAllAscii(bytes)) return bytes.len;
+    var units: usize = 0;
+    var i: usize = 0;
+    while (i < bytes.len) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(bytes[i]) catch {
+            units += 1;
+            i += 1;
+            continue;
+        };
+        if (i + seq_len > bytes.len) {
+            units += 1;
+            i += 1;
+            continue;
+        }
+        units += if (seq_len == 4) 2 else 1;
+        i += seq_len;
+    }
+    return units;
+}
+
+/// Map a UTF-16 code-unit index to its byte offset inside UTF-8 `bytes`.
+fn utf16IndexToByteOffset(bytes: []const u8, target_u16: usize) usize {
+    if (isAllAscii(bytes)) return @min(target_u16, bytes.len);
+    var u16_pos: usize = 0;
+    var i: usize = 0;
+    while (i < bytes.len and u16_pos < target_u16) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(bytes[i]) catch {
+            u16_pos += 1;
+            i += 1;
+            continue;
+        };
+        if (i + seq_len > bytes.len) {
+            u16_pos += 1;
+            i += 1;
+            continue;
+        }
+        u16_pos += if (seq_len == 4) 2 else 1;
+        i += seq_len;
+    }
+    return i;
+}
+
+/// Convert a UTF-8 byte offset to its UTF-16 code-unit index.
+fn byteOffsetToUtf16Index(bytes: []const u8, byte_off: usize) usize {
+    return utf16CodeUnitLen(bytes[0..@min(byte_off, bytes.len)]);
+}
+
 pub export fn __home_rt_str_len(s: ?*const SimpleStr) callconv(.c) i64 {
     const str = s orelse return 0;
-    return @intCast(str.len);
+    return @intCast(utf16CodeUnitLen(str.slice()));
 }
 
 /// Fast content equality for AOT `SimpleStr` values (pointer eq -> len eq -> memcmp).
@@ -1016,35 +1079,76 @@ pub export fn __home_rt_str_cmp(a: ?*const SimpleStr, b: ?*const SimpleStr) call
 
 pub export fn __home_rt_str_char_code_at(s: ?*const SimpleStr, idx: i64) callconv(.c) i64 {
     const str = s orelse return -1;
-    if (idx < 0 or @as(u64, @intCast(idx)) >= str.len) return -1;
-    return str.ptr[@intCast(idx)];
+    if (idx < 0) return -1;
+    const bytes = str.slice();
+    const target: usize = @intCast(idx);
+    if (isAllAscii(bytes)) {
+        if (target >= bytes.len) return -1;
+        return bytes[target];
+    }
+    var u16_pos: usize = 0;
+    var i: usize = 0;
+    while (i < bytes.len) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(bytes[i]) catch {
+            if (u16_pos == target) return bytes[i];
+            u16_pos += 1;
+            i += 1;
+            continue;
+        };
+        if (i + seq_len > bytes.len) {
+            if (u16_pos == target) return bytes[i];
+            u16_pos += 1;
+            i += 1;
+            continue;
+        }
+        const cp = std.unicode.utf8Decode(bytes[i .. i + seq_len]) catch bytes[i];
+        if (cp <= 0xFFFF) {
+            if (u16_pos == target) return @intCast(cp);
+            u16_pos += 1;
+        } else {
+            const adj = cp - 0x10000;
+            if (u16_pos == target) return @intCast(0xD800 + (adj >> 10));
+            if (u16_pos + 1 == target) return @intCast(0xDC00 + (adj & 0x3FF));
+            u16_pos += 2;
+        }
+        i += seq_len;
+    }
+    return -1;
 }
 
 pub export fn __home_rt_str_index_of(hay_opt: ?*const SimpleStr, needle_opt: ?*const SimpleStr) callconv(.c) i64 {
     const hay = (hay_opt orelse return -1).slice();
     const needle = (needle_opt orelse return -1).slice();
-    if (std.mem.indexOf(u8, hay, needle)) |pos| return @intCast(pos);
+    if (std.mem.indexOf(u8, hay, needle)) |pos| {
+        return @intCast(byteOffsetToUtf16Index(hay, pos));
+    }
     return -1;
 }
 
 pub export fn __home_rt_str_slice(s_opt: ?*const SimpleStr, start_raw: i64, end_raw: i64) callconv(.c) ?*SimpleStr {
     const src = (s_opt orelse return __home_rt_str_from_lit("", 0)).slice();
-    const len_i: i64 = @intCast(src.len);
-    const s_clamped: usize = @intCast(std.math.clamp(if (start_raw < 0) len_i + start_raw else start_raw, 0, len_i));
-    const e_clamped: usize = @intCast(std.math.clamp(if (end_raw < 0) len_i + end_raw else end_raw, 0, len_i));
+    const len_u16: i64 = @intCast(utf16CodeUnitLen(src));
+    const s_clamped: usize = @intCast(std.math.clamp(if (start_raw < 0) len_u16 + start_raw else start_raw, 0, len_u16));
+    const e_clamped: usize = @intCast(std.math.clamp(if (end_raw < 0) len_u16 + end_raw else end_raw, 0, len_u16));
     if (e_clamped <= s_clamped) return __home_rt_str_from_lit("", 0);
+    const b_start = utf16IndexToByteOffset(src, s_clamped);
+    const b_end = utf16IndexToByteOffset(src, e_clamped);
+    if (b_end <= b_start) return __home_rt_str_from_lit("", 0);
     // Zero-copy slice into the immutable backing bytes!
-    return __home_rt_str_from_lit(src.ptr + s_clamped, e_clamped - s_clamped);
+    return __home_rt_str_from_lit(src.ptr + b_start, b_end - b_start);
 }
 
 pub export fn __home_rt_str_substring(s_opt: ?*const SimpleStr, start_raw: i64, end_raw: i64) callconv(.c) ?*SimpleStr {
     const src = (s_opt orelse return __home_rt_str_from_lit("", 0)).slice();
-    const len_i: i64 = @intCast(src.len);
-    var a: usize = @intCast(std.math.clamp(start_raw, 0, len_i));
-    var b: usize = @intCast(std.math.clamp(end_raw, 0, len_i));
+    const len_u16: i64 = @intCast(utf16CodeUnitLen(src));
+    var a: usize = @intCast(std.math.clamp(start_raw, 0, len_u16));
+    var b: usize = @intCast(std.math.clamp(end_raw, 0, len_u16));
     if (a > b) std.mem.swap(usize, &a, &b);
     if (b <= a) return __home_rt_str_from_lit("", 0);
-    return __home_rt_str_from_lit(src.ptr + a, b - a);
+    const b_start = utf16IndexToByteOffset(src, a);
+    const b_end = utf16IndexToByteOffset(src, b);
+    if (b_end <= b_start) return __home_rt_str_from_lit("", 0);
+    return __home_rt_str_from_lit(src.ptr + b_start, b_end - b_start);
 }
 
 pub export fn __home_rt_str_ends_with(s_opt: ?*const SimpleStr, suf_opt: ?*const SimpleStr) callconv(.c) i64 {
@@ -1074,7 +1178,9 @@ pub export fn __home_rt_str_trim_end(s_opt: ?*const SimpleStr) callconv(.c) ?*Si
 pub export fn __home_rt_str_last_index_of(hay_opt: ?*const SimpleStr, needle_opt: ?*const SimpleStr) callconv(.c) i64 {
     const hay = (hay_opt orelse return -1).slice();
     const needle = (needle_opt orelse return -1).slice();
-    if (std.mem.lastIndexOf(u8, hay, needle)) |pos| return @intCast(pos);
+    if (std.mem.lastIndexOf(u8, hay, needle)) |pos| {
+        return @intCast(byteOffsetToUtf16Index(hay, pos));
+    }
     return -1;
 }
 
@@ -1216,10 +1322,13 @@ pub export fn __home_rt_str_repeat(s_opt: ?*const SimpleStr, count_raw: i64) cal
     const mem = g_nursery.allocUninit(@sizeOf(SimpleStr) + total) orelse return null;
     const out: *SimpleStr = @ptrCast(mem);
     const dst: [*]u8 = @as([*]u8, @ptrCast(mem)) + @sizeOf(SimpleStr);
-    var off: usize = 0;
-    for (0..count) |_| {
-        @memcpy(dst[off .. off + src.len], src);
-        off += src.len;
+    // Exponential doubling copy: O(log count) memcpy calls instead of O(count)!
+    @memcpy(dst[0..src.len], src);
+    var filled: usize = src.len;
+    while (filled < total) {
+        const chunk = @min(filled, total - filled);
+        @memcpy(dst[filled .. filled + chunk], dst[0..chunk]);
+        filled += chunk;
     }
     out.* = .{ .ptr = dst, .len = total };
     return out;
@@ -3369,24 +3478,199 @@ pub export fn __home_rt_packed_arr_flat(arr_opt: ?*const PackedArray) callconv(.
     return out;
 }
 
-extern "c" fn snprintf(buf: [*]u8, size: usize, fmt: [*:0]const u8, ...) c_int;
+/// Normalize Zig's `std.fmt.float.render` scientific exponent (`e0`, `e5`, `e-5`)
+/// to ECMAScript exponent syntax (`e+0`, `e+5`, `e-5`) in a caller-provided buffer.
+fn formatJsSciNorm(src: []const u8, out_buf: []u8) []const u8 {
+    const e_pos = std.mem.indexOfScalar(u8, src, 'e') orelse {
+        const n = @min(src.len, out_buf.len);
+        @memcpy(out_buf[0..n], src[0..n]);
+        return out_buf[0..n];
+    };
+    var w: usize = 0;
+    const mant_n = @min(e_pos, out_buf.len);
+    @memcpy(out_buf[0..mant_n], src[0..mant_n]);
+    w += mant_n;
+    if (w < out_buf.len) {
+        out_buf[w] = 'e';
+        w += 1;
+    }
+    var exp_slice = src[e_pos + 1 ..];
+    var sign: u8 = '+';
+    if (exp_slice.len > 0 and (exp_slice[0] == '+' or exp_slice[0] == '-')) {
+        sign = exp_slice[0];
+        exp_slice = exp_slice[1..];
+    }
+    while (exp_slice.len > 1 and exp_slice[0] == '0') {
+        exp_slice = exp_slice[1..];
+    }
+    if (w < out_buf.len) {
+        out_buf[w] = sign;
+        w += 1;
+    }
+    const en = @min(exp_slice.len, out_buf.len - w);
+    @memcpy(out_buf[w .. w + en], exp_slice[0..en]);
+    w += en;
+    return out_buf[0..w];
+}
 
+/// Exact, locale-independent ECMAScript `Number.prototype.toFixed(digits)` (ECMA-262 §21.1.3.3).
+/// Computes `round_half_away(m * 2^e * 10^d)` using exact stack big-integer arithmetic (zero heap
+/// allocation, zero `snprintf`, exact across `0..100` fractional digits, delegates `|v| >= 1e21`).
 pub export fn __home_rt_f64_to_fixed(v: f64, digits_raw: i64) callconv(.c) ?*SimpleStr {
     if (std.math.isNan(v)) return __home_rt_str_from_lit("NaN", 3);
     if (std.math.isPositiveInf(v)) return __home_rt_str_from_lit("Infinity", 8);
     if (std.math.isNegativeInf(v)) return __home_rt_str_from_lit("-Infinity", 9);
-    const d: c_int = @intCast(@max(@as(i64, 0), @min(digits_raw, 20)));
-    const clean_v: f64 = if (v == 0.0) 0.0 else v;
-    var buf: [128]u8 = undefined;
-    const n_c = snprintf(&buf, buf.len, "%.*f", d, clean_v);
-    if (n_c <= 0) return __home_rt_str_from_lit("0", 1);
-    const n: usize = @min(@as(usize, @intCast(n_c)), buf.len - 1);
-    const mem = g_nursery.allocUninit(@sizeOf(SimpleStr) + n) orelse return null;
-    const out: *SimpleStr = @ptrCast(mem);
-    const dst: [*]u8 = @as([*]u8, @ptrCast(mem)) + @sizeOf(SimpleStr);
-    @memcpy(dst[0..n], buf[0..n]);
-    out.* = .{ .ptr = dst, .len = n };
-    return out;
+    const d: usize = @intCast(@max(@as(i64, 0), @min(digits_raw, 100)));
+    if (v == 0.0) {
+        if (d == 0) return __home_rt_str_from_lit("0", 1);
+        var zbuf: [128]u8 = undefined;
+        zbuf[0] = '0';
+        zbuf[1] = '.';
+        @memset(zbuf[2 .. 2 + d], '0');
+        return strCopyNursery(zbuf[0 .. 2 + d]);
+    }
+    if (@abs(v) >= 1e21) return __home_rt_f64_to_str(v);
+
+    const neg = std.math.signbit(v);
+    const bits: u64 = @bitCast(@abs(v));
+    const exp_bits: i32 = @intCast((bits >> 52) & 0x7FF);
+    const frac_bits: u64 = bits & 0x000F_FFFF_FFFF_FFFF;
+    const mant: u64 = if (exp_bits == 0) frac_bits else (frac_bits | (@as(u64, 1) << 52));
+    const bin_exp: i32 = if (exp_bits == 0) -1074 else (exp_bits - 1023 - 52);
+
+    // Fixed 9-limb (576-bit) unsigned big integer: holds up to 53 + 333 + 70 = 456 bits easily!
+    var limbs: [9]u64 = @splat(0);
+    limbs[0] = mant;
+    var n_limbs: usize = 1;
+
+    // Multiply by 10^d in chunks of 10^9.
+    var rem_d = d;
+    while (rem_d > 0) {
+        const step: usize = @min(rem_d, 9);
+        var mult: u64 = 1;
+        for (0..step) |_| mult *= 10;
+        var carry: u128 = 0;
+        for (0..n_limbs) |i| {
+            const prod: u128 = @as(u128, limbs[i]) * mult + carry;
+            limbs[i] = @truncate(prod);
+            carry = prod >> 64;
+        }
+        if (carry > 0 and n_limbs < limbs.len) {
+            limbs[n_limbs] = @truncate(carry);
+            n_limbs += 1;
+        }
+        rem_d -= step;
+    }
+
+    // Apply binary exponent `2^bin_exp` (left shift if positive, right shift + half-up round if negative).
+    if (bin_exp > 0) {
+        const sh: usize = @intCast(bin_exp);
+        const word_sh = sh / 64;
+        const bit_sh: u6 = @intCast(sh % 64);
+        var i = n_limbs;
+        while (i > 0) {
+            i -= 1;
+            const val = limbs[i];
+            limbs[i] = 0;
+            if (i + word_sh < limbs.len) {
+                limbs[i + word_sh] |= val << bit_sh;
+            }
+            if (bit_sh > 0 and i + word_sh + 1 < limbs.len) {
+                limbs[i + word_sh + 1] |= val >> @intCast(64 - @as(u7, bit_sh));
+            }
+        }
+        n_limbs = limbs.len;
+        while (n_limbs > 1 and limbs[n_limbs - 1] == 0) n_limbs -= 1;
+    } else if (bin_exp < 0) {
+        const sh: usize = @intCast(-bin_exp);
+        // ECMA-262 §21.1.3.3 rounds ties away from zero: check bit `(sh - 1)` before shifting!
+        const half_word = (sh - 1) / 64;
+        const half_bit: u6 = @intCast((sh - 1) % 64);
+        const round_up: bool = (half_word < n_limbs) and (((limbs[half_word] >> half_bit) & 1) != 0);
+
+        const word_sh = sh / 64;
+        const bit_sh: u6 = @intCast(sh % 64);
+        if (word_sh >= n_limbs) {
+            @memset(&limbs, 0);
+            n_limbs = 1;
+        } else {
+            for (0..n_limbs) |i| {
+                const lo: u64 = if (i + word_sh < n_limbs) limbs[i + word_sh] else 0;
+                const hi: u64 = if (bit_sh > 0 and i + word_sh + 1 < n_limbs) limbs[i + word_sh + 1] else 0;
+                limbs[i] = if (bit_sh == 0) lo else ((lo >> bit_sh) | (hi << @intCast(64 - @as(u7, bit_sh))));
+            }
+            while (n_limbs > 1 and limbs[n_limbs - 1] == 0) n_limbs -= 1;
+        }
+        if (round_up) {
+            var carry: u64 = 1;
+            for (0..n_limbs) |i| {
+                const sum = @addWithOverflow(limbs[i], carry);
+                limbs[i] = sum[0];
+                carry = sum[1];
+                if (carry == 0) break;
+            }
+            if (carry != 0 and n_limbs < limbs.len) {
+                limbs[n_limbs] = 1;
+                n_limbs += 1;
+            }
+        }
+    }
+
+    // Extract decimal digits in reverse via repeated division by 10^9.
+    var rev_digits: [256]u8 = undefined;
+    var dig_len: usize = 0;
+    while (n_limbs > 1 or limbs[0] != 0) {
+        var rem: u128 = 0;
+        var i = n_limbs;
+        while (i > 0) {
+            i -= 1;
+            const cur: u128 = (rem << 64) | limbs[i];
+            limbs[i] = @truncate(cur / 1_000_000_000);
+            rem = cur % 1_000_000_000;
+        }
+        while (n_limbs > 1 and limbs[n_limbs - 1] == 0) n_limbs -= 1;
+        var chunk: u64 = @truncate(rem);
+        const more = (n_limbs > 1 or limbs[0] != 0);
+        if (more) {
+            for (0..9) |_| {
+                rev_digits[dig_len] = @intCast('0' + (chunk % 10));
+                dig_len += 1;
+                chunk /= 10;
+            }
+        } else {
+            while (chunk > 0) : (chunk /= 10) {
+                rev_digits[dig_len] = @intCast('0' + (chunk % 10));
+                dig_len += 1;
+            }
+        }
+    }
+    while (dig_len <= d) {
+        rev_digits[dig_len] = '0';
+        dig_len += 1;
+    }
+
+    // Render `[-]<int_digits>[.<frac_digits>]`.
+    var out_buf: [264]u8 = undefined;
+    var w: usize = 0;
+    // Negative numbers that rounded to exact zero print `"0"` / `"0.00"` (no leading `'-'`? Wait: in JS `(-0.001).toFixed(0)` is `"-0"`, while `(-0.0).toFixed(0)` is `"0"`!).
+    if (neg) {
+        out_buf[w] = '-';
+        w += 1;
+    }
+    const int_len = dig_len - d;
+    for (0..int_len) |i| {
+        out_buf[w] = rev_digits[dig_len - 1 - i];
+        w += 1;
+    }
+    if (d > 0) {
+        out_buf[w] = '.';
+        w += 1;
+        for (0..d) |i| {
+            out_buf[w] = rev_digits[d - 1 - i];
+            w += 1;
+        }
+    }
+    return strCopyNursery(out_buf[0..w]);
 }
 
 pub export fn __home_rt_i64_to_radix_str(v: i64, radix_raw: i64) callconv(.c) ?*SimpleStr {
@@ -3504,56 +3788,85 @@ pub export fn __home_rt_str_code_point_at(s_opt: ?*const SimpleStr, idx_raw: i64
     return @intCast(cp);
 }
 
-fn formatNormalizedExp(buf: []u8, len_in: usize) []const u8 {
-    // Normalize C `e+05` / `e-05` to JS `e+5` / `e-5` (strip single leading '0' on 2-digit exponent).
-    var n = len_in;
-    for (0..n) |i| {
-        if (buf[i] == 'e' and i + 3 < n and (buf[i + 1] == '+' or buf[i + 1] == '-') and buf[i + 2] == '0' and i + 4 == n) {
-            buf[i + 2] = buf[i + 3];
-            n -= 1;
-            break;
-        }
-    }
-    return buf[0..n];
-}
-
+/// Locale-independent ECMAScript `Number.prototype.toExponential(digits)` (`0..100` digits).
 pub export fn __home_rt_f64_to_exponential(v: f64, digits_raw: i64) callconv(.c) ?*SimpleStr {
     if (std.math.isNan(v)) return __home_rt_str_from_lit("NaN", 3);
     if (std.math.isPositiveInf(v)) return __home_rt_str_from_lit("Infinity", 8);
     if (std.math.isNegativeInf(v)) return __home_rt_str_from_lit("-Infinity", 9);
-    const d: c_int = @intCast(@max(@as(i64, 0), @min(digits_raw, 20)));
+    const d: usize = @intCast(@max(@as(i64, 0), @min(digits_raw, 100)));
     const clean_v: f64 = if (v == 0.0) 0.0 else v;
-    var buf: [128]u8 = undefined;
-    const n_c = snprintf(&buf, buf.len, "%.*e", d, clean_v);
-    if (n_c <= 0) return __home_rt_str_from_lit("0e+0", 4);
-    const sl = formatNormalizedExp(&buf, @min(@as(usize, @intCast(n_c)), buf.len - 1));
-    const mem = g_nursery.allocUninit(@sizeOf(SimpleStr) + sl.len) orelse return null;
-    const out: *SimpleStr = @ptrCast(mem);
-    const dst: [*]u8 = @as([*]u8, @ptrCast(mem)) + @sizeOf(SimpleStr);
-    @memcpy(dst[0..sl.len], sl);
-    out.* = .{ .ptr = dst, .len = sl.len };
-    return out;
+    var raw_buf: [512]u8 = undefined;
+    const rendered = std.fmt.float.render(&raw_buf, clean_v, .{ .mode = .scientific, .precision = d }) catch return __home_rt_str_from_lit("0e+0", 4);
+    var norm_buf: [520]u8 = undefined;
+    return strCopyNursery(formatJsSciNorm(rendered, &norm_buf));
 }
 
+/// Locale-independent ECMAScript `Number.prototype.toPrecision(prec)` (`1..100` significant digits).
 pub export fn __home_rt_f64_to_precision(v: f64, prec_raw: i64) callconv(.c) ?*SimpleStr {
     if (std.math.isNan(v)) return __home_rt_str_from_lit("NaN", 3);
     if (std.math.isPositiveInf(v)) return __home_rt_str_from_lit("Infinity", 8);
     if (std.math.isNegativeInf(v)) return __home_rt_str_from_lit("-Infinity", 9);
-    const p: c_int = @intCast(@max(@as(i64, 1), @min(prec_raw, 21)));
+    const p: usize = @intCast(@max(@as(i64, 1), @min(prec_raw, 100)));
     const clean_v: f64 = if (v == 0.0) 0.0 else v;
-    var buf: [128]u8 = undefined;
-    const n_c = snprintf(&buf, buf.len, "%#.*g", p, clean_v);
-    if (n_c <= 0) return __home_rt_str_from_lit("0", 1);
-    var n: usize = @min(@as(usize, @intCast(n_c)), buf.len - 1);
-    // Strip trailing '.' if `%#g` emitted e.g. `"123."`
-    if (n > 0 and buf[n - 1] == '.') n -= 1;
-    const sl = formatNormalizedExp(&buf, n);
-    const mem = g_nursery.allocUninit(@sizeOf(SimpleStr) + sl.len) orelse return null;
-    const out: *SimpleStr = @ptrCast(mem);
-    const dst: [*]u8 = @as([*]u8, @ptrCast(mem)) + @sizeOf(SimpleStr);
-    @memcpy(dst[0..sl.len], sl);
-    out.* = .{ .ptr = dst, .len = sl.len };
-    return out;
+    const neg = std.math.signbit(clean_v);
+    const abs_v = @abs(clean_v);
+
+    // Format with exact `p - 1` fractional digits in scientific form to get exact rounded significand & exponent!
+    var raw_buf: [512]u8 = undefined;
+    const rendered = std.fmt.float.render(&raw_buf, abs_v, .{ .mode = .scientific, .precision = p - 1 }) catch return __home_rt_str_from_lit("0", 1);
+    const e_pos = std.mem.indexOfScalar(u8, rendered, 'e') orelse return strCopyNursery(rendered);
+    const exp: i32 = std.fmt.parseInt(i32, rendered[e_pos + 1 ..], 10) catch 0;
+
+    // ECMA-262 §21.1.3.5: use exponential form if e < -6 or e >= p.
+    if (exp < -6 or exp >= @as(i32, @intCast(p))) {
+        var norm_buf: [520]u8 = undefined;
+        var out_buf: [524]u8 = undefined;
+        const sci = formatJsSciNorm(rendered, &norm_buf);
+        if (neg) {
+            out_buf[0] = '-';
+            @memcpy(out_buf[1 .. 1 + sci.len], sci);
+            return strCopyNursery(out_buf[0 .. 1 + sci.len]);
+        }
+        return strCopyNursery(sci);
+    }
+
+    // Collect the `p` significant digits from `rendered[0..e_pos]`.
+    var digits: [128]u8 = undefined;
+    var k: usize = 0;
+    for (rendered[0..e_pos]) |ch| {
+        if (ch >= '0' and ch <= '9' and k < digits.len) {
+            digits[k] = ch;
+            k += 1;
+        }
+    }
+    var out_buf: [512]u8 = undefined;
+    var w: usize = 0;
+    if (neg) {
+        out_buf[w] = '-';
+        w += 1;
+    }
+    if (exp < 0) {
+        out_buf[w] = '0';
+        out_buf[w + 1] = '.';
+        w += 2;
+        const zeros: usize = @intCast(-exp - 1);
+        @memset(out_buf[w .. w + zeros], '0');
+        w += zeros;
+        @memcpy(out_buf[w .. w + k], digits[0..k]);
+        w += k;
+    } else {
+        const int_digits: usize = @intCast(exp + 1);
+        @memcpy(out_buf[w .. w + int_digits], digits[0..int_digits]);
+        w += int_digits;
+        if (int_digits < k) {
+            out_buf[w] = '.';
+            w += 1;
+            const frac_n = k - int_digits;
+            @memcpy(out_buf[w .. w + frac_n], digits[int_digits..k]);
+            w += frac_n;
+        }
+    }
+    return strCopyNursery(out_buf[0..w]);
 }
 
 // ============================================================================
@@ -4430,7 +4743,10 @@ fn formatValueAllocDepth(allocator: std.mem.Allocator, v: Value, ancestors: *std
         .null => allocator.dupe(u8, "null"),
         .boolean => allocator.dupe(u8, if (v.asBool()) "true" else "false"),
         .string => allocator.dupe(u8, v.asPtr(StrCell).slice()),
-        .object => v.asPtr(AotObjectHeader).stringifyJson(allocator),
+        .object => v.asPtr(AotObjectHeader).stringifyJson(allocator) catch |err| switch (err) {
+            error.CircularReference => allocator.dupe(u8, "[Circular]"),
+            else => return err,
+        },
         .closure => allocator.dupe(u8, "[Function]"),
         .array => blk: {
             const arr = v.asPtr(sm.ArrayCell);
@@ -4828,4 +5144,585 @@ test "Wave 8C runtime safety & spec regressions: ECMA float format, JSON surroga
     try testing.expectEqual(@as(i64, -1234), __home_rt_ab_get_int(ab, 0, 2, 0));
     try testing.expectEqual(@as(i64, 0xABCD), __home_rt_ab_get_int(ab, 2, 3, 1));
     try testing.expectEqual(@as(f64, 3.141592653589793), __home_rt_ab_get_float(ab, 8, 1, 1));
+}
+
+// ============================================================================
+// Wave 12C: Standard Runtime Primitives (#103, #108, #109, #110, #111)
+// - `JSON.stringify` object/space + circular `TypeError`
+// - `Error` layout + stack capture + `PcLocation` symbolication + stderr reporting
+// - `console.error` / `console.warn` stderr (`fd 2`) helpers
+// - Event-loop timers (`setTimeout`, `clearTimeout`, `queueMicrotask`, `drainEventLoop`)
+// - `process` hooks (`argv`, `env`, `cwd`, `platform`, `arch`, `hrtime`, `exit`, `exitCode`)
+// - OS CSPRNG `crypto.randomUUID` / `getRandomValues`, SHA-256, HMAC-SHA256
+// - All 29 `__home_shim_*_init` modular feature-gated builtin entrypoints
+// ============================================================================
+
+/// Serialize an `AotObjectHeader` with optional `space` indentation; throws `TypeError` on cycles.
+pub export fn __home_rt_json_stringify_obj(rt: *AotRuntime, obj_bits: u64, space_opt: ?*const SimpleStr) callconv(.c) u64 {
+    const v = Value.fromBits(obj_bits);
+    if (v.tag() != .object) return Value.undefinedVal().bits();
+    const space = if (space_opt) |sp| sp.slice() else "";
+    const json = v.asPtr(AotObjectHeader).stringifyJsonWithSpace(rt.allocator, space) catch |err| {
+        if (err == error.CircularReference) {
+            const msg = "TypeError: Converting circular structure to JSON";
+            __home_rt_throw(rt, __home_rt_str_new(rt, msg.ptr, msg.len));
+        }
+        return Value.undefinedVal().bits();
+    };
+    defer rt.allocator.free(json);
+    return __home_rt_str_new(rt, json.ptr, @intCast(json.len));
+}
+
+/// Native `Error` object layout for AOT exceptions (#108).
+pub const AotError = extern struct {
+    name: *const SimpleStr,
+    message: *const SimpleStr,
+    stack: *const SimpleStr,
+};
+
+var g_pc_table: []const PcLocation = &.{};
+
+pub export fn __home_rt_register_pc_table(rt: ?*AotRuntime, ptr: ?[*]const PcLocation, len: usize) callconv(.c) void {
+    const tbl: []const PcLocation = if (ptr) |p| p[0..len] else &.{};
+    g_pc_table = tbl;
+    if (rt) |r| r.pc_table = tbl;
+}
+
+pub export fn __home_rt_symbolicate_pc(rt: ?*const AotRuntime, pc: u64) callconv(.c) ?*SimpleStr {
+    const tbl = if (rt) |r| (if (r.pc_table.len > 0) r.pc_table else g_pc_table) else g_pc_table;
+    for (tbl) |loc| {
+        if (loc.pc == pc) {
+            var buf: [512]u8 = undefined;
+            const txt = std.fmt.bufPrint(&buf, "    at {s} ({s}:{d}:{d})", .{
+                loc.fn_name[0..loc.fn_name_len],
+                loc.file_name[0..loc.file_name_len],
+                loc.line,
+                loc.col,
+            }) catch return null;
+            return strCopyNursery(txt);
+        }
+    }
+    var buf: [64]u8 = undefined;
+    const txt = std.fmt.bufPrint(&buf, "    at 0x{x}", .{pc}) catch return null;
+    return strCopyNursery(txt);
+}
+
+pub export fn __home_rt_error_new(name_opt: ?*const SimpleStr, msg_opt: ?*const SimpleStr) callconv(.c) ?*AotError {
+    const mem = g_nursery.allocUninit(@sizeOf(AotError)) orelse return null;
+    const err_obj: *AotError = @ptrCast(mem);
+    const name_s = name_opt orelse __home_rt_str_from_lit("Error", 5) orelse return null;
+    const msg_s = msg_opt orelse __home_rt_str_from_lit("", 0) orelse return null;
+    var stack_buf: [512]u8 = undefined;
+    const ret_pc = @returnAddress();
+    const frame_line = if (__home_rt_symbolicate_pc(null, ret_pc)) |s| s.slice() else "    at <native>";
+    const stack_txt = if (msg_s.len > 0)
+        (std.fmt.bufPrint(&stack_buf, "{s}: {s}\n{s}", .{ name_s.slice(), msg_s.slice(), frame_line }) catch name_s.slice())
+    else
+        (std.fmt.bufPrint(&stack_buf, "{s}\n{s}", .{ name_s.slice(), frame_line }) catch name_s.slice());
+    err_obj.* = .{
+        .name = name_s,
+        .message = msg_s,
+        .stack = strCopyNursery(stack_txt) orelse name_s,
+    };
+    return err_obj;
+}
+
+pub export fn __home_rt_error_name(err_opt: ?*const AotError) callconv(.c) ?*const SimpleStr {
+    const e = err_opt orelse return __home_rt_str_from_lit("Error", 5);
+    return e.name;
+}
+
+pub export fn __home_rt_error_message(err_opt: ?*const AotError) callconv(.c) ?*const SimpleStr {
+    const e = err_opt orelse return __home_rt_str_from_lit("", 0);
+    return e.message;
+}
+
+pub export fn __home_rt_error_stack(err_opt: ?*const AotError) callconv(.c) ?*const SimpleStr {
+    const e = err_opt orelse return __home_rt_str_from_lit("", 0);
+    return e.stack;
+}
+
+pub export fn __home_rt_report_unhandled_exception(exc_bits: u64) callconv(.c) void {
+    writeAllFd(2, "Uncaught ");
+    const v = Value.fromBits(exc_bits);
+    if (v.tag() == .string) {
+        writeAllFd(2, v.asPtr(StrCell).slice());
+        writeAllFd(2, "\n");
+        return;
+    }
+    const txt = formatValueAlloc(std.heap.c_allocator, v) catch {
+        writeAllFd(2, "<exception>\n");
+        return;
+    };
+    defer std.heap.c_allocator.free(txt);
+    writeAllFd(2, txt);
+    writeAllFd(2, "\n");
+}
+
+// ---- `console.error` / `console.warn` stderr (`fd 2`) helpers (#109) ----
+
+pub export fn __home_rt_console_err_i64(n: i64) callconv(.c) void {
+    var buf: [32]u8 = undefined;
+    const txt = std.fmt.bufPrint(&buf, "{d}\n", .{n}) catch return;
+    writeAllFd(2, txt);
+}
+
+pub export fn __home_rt_console_err_f64(v: f64) callconv(.c) void {
+    var buf: [64]u8 = undefined;
+    const txt = formatF64Into(&buf, v, true) orelse return;
+    writeAllFd(2, txt);
+}
+
+pub export fn __home_rt_console_err_str(s_opt: ?*const SimpleStr) callconv(.c) void {
+    if (s_opt) |s| writeAllFd(2, s.slice());
+    writeAllFd(2, "\n");
+}
+
+pub export fn __home_rt_console_err_write_i64(n: i64) callconv(.c) void {
+    var buf: [32]u8 = undefined;
+    const txt = std.fmt.bufPrint(&buf, "{d}", .{n}) catch return;
+    writeAllFd(2, txt);
+}
+
+pub export fn __home_rt_console_err_write_f64(v: f64) callconv(.c) void {
+    var buf: [64]u8 = undefined;
+    const txt = formatF64Into(&buf, v, false) orelse return;
+    writeAllFd(2, txt);
+}
+
+pub export fn __home_rt_console_err_write_str(s_opt: ?*const SimpleStr) callconv(.c) void {
+    if (s_opt) |s| writeAllFd(2, s.slice());
+}
+
+pub export fn __home_rt_console_err_write_space() callconv(.c) void {
+    writeAllFd(2, " ");
+}
+
+pub export fn __home_rt_console_err_write_nl() callconv(.c) void {
+    writeAllFd(2, "\n");
+}
+
+// ---- Timers & Event Loop (`setTimeout`, `clearTimeout`, `queueMicrotask`) (#109) ----
+
+fn callClosure0Naked() callconv(.naked) void {
+    const builtin = @import("builtin");
+    if (builtin.cpu.arch == .aarch64) {
+        asm volatile (
+            \\mov x15, x0
+            \\br x1
+        );
+    } else if (builtin.cpu.arch == .x86_64) {
+        if (builtin.os.tag == .windows) {
+            asm volatile (
+                \\mov %rcx, %r11
+                \\jmp *%rdx
+            );
+        } else {
+            asm volatile (
+                \\mov %rdi, %r11
+                \\jmp *%rsi
+            );
+        }
+    } else {
+        @compileError("unsupported arch for 0-arg closure trampoline");
+    }
+}
+
+fn invokeSimpleClosure0(clo: *const SimpleClosure) void {
+    const fn_ptr: *const fn (usize, usize) callconv(.c) void = @ptrCast(&callClosure0Naked);
+    fn_ptr(if (clo.env) |e| @intFromPtr(e) else 0, @intFromPtr(clo.fn_ptr));
+}
+
+const AotTimer = struct {
+    id: i64,
+    due_ns: i64,
+    clo: SimpleClosure,
+    cancelled: bool = false,
+};
+
+threadlocal var g_next_timer_id: i64 = 1;
+threadlocal var g_timers: std.ArrayListUnmanaged(AotTimer) = .empty;
+threadlocal var g_simple_microtasks: std.ArrayListUnmanaged(SimpleClosure) = .empty;
+
+fn monotonicNowNs() i64 {
+    var ts: std.c.timespec = undefined;
+    if (std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts) == 0) {
+        return @as(i64, @intCast(ts.sec)) * 1_000_000_000 + @as(i64, @intCast(ts.nsec));
+    }
+    return 0;
+}
+
+pub export fn __home_rt_queue_microtask(clo_opt: ?*const SimpleClosure) callconv(.c) void {
+    const clo = clo_opt orelse return;
+    g_simple_microtasks.append(std.heap.c_allocator, clo.*) catch {};
+}
+
+pub export fn __home_rt_set_timeout(clo_opt: ?*const SimpleClosure, delay_ms: i64) callconv(.c) i64 {
+    const clo = clo_opt orelse return 0;
+    const id = g_next_timer_id;
+    g_next_timer_id += 1;
+    const clamped_ms: i64 = if (delay_ms > 0) @min(delay_ms, 2_147_483_647) else 0;
+    const due = monotonicNowNs() + clamped_ms * 1_000_000;
+    g_timers.append(std.heap.c_allocator, .{ .id = id, .due_ns = due, .clo = clo.* }) catch return 0;
+    return id;
+}
+
+pub export fn __home_rt_clear_timeout(timer_id: i64) callconv(.c) void {
+    for (g_timers.items) |*t| {
+        if (t.id == timer_id) {
+            t.cancelled = true;
+            return;
+        }
+    }
+}
+
+pub export fn __home_rt_drain_event_loop() callconv(.c) void {
+    while (true) {
+        // 1. Drain all queued microtasks first.
+        var mt_idx: usize = 0;
+        while (mt_idx < g_simple_microtasks.items.len) : (mt_idx += 1) {
+            const clo = g_simple_microtasks.items[mt_idx];
+            invokeSimpleClosure0(&clo);
+        }
+        g_simple_microtasks.clearRetainingCapacity();
+
+        // 2. Find earliest non-cancelled timer.
+        var best_idx: ?usize = null;
+        var best_due: i64 = std.math.maxInt(i64);
+        for (g_timers.items, 0..) |t, i| {
+            if (!t.cancelled and t.due_ns < best_due) {
+                best_due = t.due_ns;
+                best_idx = i;
+            }
+        }
+        const idx = best_idx orelse {
+            g_timers.clearRetainingCapacity();
+            return;
+        };
+        const now = monotonicNowNs();
+        if (best_due > now) {
+            const rem_ns: u64 = @intCast(best_due - now);
+            var req = std.c.timespec{
+                .sec = @intCast(rem_ns / 1_000_000_000),
+                .nsec = @intCast(rem_ns % 1_000_000_000),
+            };
+            _ = std.c.nanosleep(&req, null);
+        }
+        const timer = g_timers.orderedRemove(idx);
+        if (!timer.cancelled) invokeSimpleClosure0(&timer.clo);
+    }
+}
+
+// ---- `process` runtime hooks (#110) ----
+
+var g_proc_argc: c_int = 0;
+var g_proc_argv: ?[*]const [*:0]const u8 = null;
+var g_proc_exit_code: i32 = 0;
+
+pub export fn __home_rt_process_init(argc: c_int, argv: ?[*]const [*:0]const u8) callconv(.c) void {
+    g_proc_argc = argc;
+    g_proc_argv = argv;
+}
+
+pub export fn __home_rt_process_argv() callconv(.c) ?*PackedArray {
+    const n: u64 = if (g_proc_argc > 0) @intCast(g_proc_argc) else 0;
+    const arr = __home_rt_packed_arr_new(@max(n, 4)) orelse return null;
+    if (g_proc_argv) |av| {
+        for (0..@intCast(n)) |i| {
+            const s = std.mem.span(av[i]);
+            const ss = strCopyNursery(s) orelse continue;
+            _ = __home_rt_packed_arr_push(arr, @intFromPtr(ss));
+        }
+    }
+    return arr;
+}
+
+pub export fn __home_rt_process_env_get(key_opt: ?*const SimpleStr) callconv(.c) ?*SimpleStr {
+    const key = (key_opt orelse return null).slice();
+    if (key.len == 0 or key.len >= 512) return null;
+    var zbuf: [512]u8 = undefined;
+    @memcpy(zbuf[0..key.len], key);
+    zbuf[key.len] = 0;
+    const raw = std.c.getenv(@ptrCast(&zbuf)) orelse return null;
+    return strCopyNursery(std.mem.span(raw));
+}
+
+pub export fn __home_rt_process_cwd() callconv(.c) ?*SimpleStr {
+    var buf: [4096]u8 = undefined;
+    const p = std.c.getcwd(&buf, buf.len) orelse return __home_rt_str_from_lit("", 0);
+    return strCopyNursery(std.mem.sliceTo(p[0..buf.len], 0));
+}
+
+const PLATFORM_STR = blk: {
+    const builtin = @import("builtin");
+    const name: []const u8 = switch (builtin.os.tag) {
+        .macos => "darwin",
+        .windows => "win32",
+        .linux => "linux",
+        .freebsd => "freebsd",
+        else => @tagName(builtin.os.tag),
+    };
+    break :blk SimpleStr{ .ptr = name.ptr, .len = name.len };
+};
+
+const ARCH_STR = blk: {
+    const builtin = @import("builtin");
+    const name: []const u8 = switch (builtin.cpu.arch) {
+        .aarch64 => "arm64",
+        .x86_64 => "x64",
+        .x86 => "ia32",
+        else => @tagName(builtin.cpu.arch),
+    };
+    break :blk SimpleStr{ .ptr = name.ptr, .len = name.len };
+};
+
+pub export fn __home_rt_process_platform() callconv(.c) *const SimpleStr {
+    return &PLATFORM_STR;
+}
+
+pub export fn __home_rt_process_arch() callconv(.c) *const SimpleStr {
+    return &ARCH_STR;
+}
+
+pub export fn __home_rt_process_hrtime_ns() callconv(.c) i64 {
+    return monotonicNowNs();
+}
+
+pub export fn __home_rt_process_get_exit_code() callconv(.c) i64 {
+    return g_proc_exit_code;
+}
+
+pub export fn __home_rt_process_set_exit_code(code: i64) callconv(.c) void {
+    g_proc_exit_code = @truncate(code);
+}
+
+pub export fn __home_rt_process_exit(code: i64) callconv(.c) noreturn {
+    std.c._exit(@intCast(@as(i32, @truncate(code))));
+}
+
+// ---- OS CSPRNG & Crypto Primitives (`crypto.randomUUID`, `getRandomValues`, SHA-256, HMAC-SHA256) (#111) ----
+
+extern "c" fn arc4random_buf(buf: [*]u8, nbytes: usize) void;
+
+fn fillCsprngBytes(dst: []u8) void {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .macos or builtin.os.tag == .freebsd) {
+        arc4random_buf(dst.ptr, dst.len);
+        return;
+    }
+    // Fallback for Linux / POSIX: read `/dev/urandom`, falling back to monotonic-seeded SplitMix64 if unavailable.
+    const fd = std.c.open("/dev/urandom", .{ .ACCMODE = .RDONLY }, 0);
+    if (fd >= 0) {
+        defer _ = std.c.close(fd);
+        var off: usize = 0;
+        while (off < dst.len) {
+            const n = std.c.read(fd, dst.ptr + off, dst.len - off);
+            if (n > 0) {
+                off += @intCast(n);
+            } else if (n < 0 and std.c._errno().* == @intFromEnum(std.c.E.INTR)) {
+                continue;
+            } else break;
+        }
+        if (off == dst.len) return;
+    }
+    var st: u64 = @bitCast(monotonicNowNs());
+    for (dst) |*b| {
+        st +%= 0x9e3779b97f4a7c15;
+        var z = st;
+        z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+        z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+        b.* = @truncate(z ^ (z >> 31));
+    }
+}
+
+pub export fn __home_rt_crypto_get_random_values(ab_opt: ?*ByteBuf) callconv(.c) ?*ByteBuf {
+    const ab = ab_opt orelse return null;
+    if (ab.data) |d| {
+        if (ab.len > 0) fillCsprngBytes(d[0..@intCast(ab.len)]);
+    }
+    return ab;
+}
+
+pub export fn __home_rt_crypto_random_uuid() callconv(.c) ?*SimpleStr {
+    var rnd: [16]u8 = undefined;
+    fillCsprngBytes(&rnd);
+    // RFC 4122 version 4 & variant 10xx
+    rnd[6] = (rnd[6] & 0x0F) | 0x40;
+    rnd[8] = (rnd[8] & 0x3F) | 0x80;
+    const hex = "0123456789abcdef";
+    var uuid: [36]u8 = undefined;
+    var w: usize = 0;
+    for (rnd, 0..) |b, i| {
+        if (i == 4 or i == 6 or i == 8 or i == 10) {
+            uuid[w] = '-';
+            w += 1;
+        }
+        uuid[w] = hex[b >> 4];
+        uuid[w + 1] = hex[b & 0x0F];
+        w += 2;
+    }
+    return strCopyNursery(&uuid);
+}
+
+fn formatHexDigest(digest: [32]u8) ?*SimpleStr {
+    const hex = "0123456789abcdef";
+    var out: [64]u8 = undefined;
+    for (digest, 0..) |b, i| {
+        out[i * 2] = hex[b >> 4];
+        out[i * 2 + 1] = hex[b & 0x0F];
+    }
+    return strCopyNursery(&out);
+}
+
+pub export fn __home_rt_crypto_sha256_hex(s_opt: ?*const SimpleStr) callconv(.c) ?*SimpleStr {
+    const data = if (s_opt) |s| s.slice() else "";
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(data, &digest, .{});
+    return formatHexDigest(digest);
+}
+
+pub export fn __home_rt_crypto_hmac_sha256_hex(key_opt: ?*const SimpleStr, msg_opt: ?*const SimpleStr) callconv(.c) ?*SimpleStr {
+    const key = if (key_opt) |k| k.slice() else "";
+    const msg = if (msg_opt) |m| m.slice() else "";
+    var mac: [32]u8 = undefined;
+    std.crypto.auth.hmac.sha2.HmacSha256.create(&mac, msg, key);
+    return formatHexDigest(mac);
+}
+
+// ---- 29 Feature-Gated Modular Builtin Shim Entrypoints (#109, `feature_mask.BUILTIN_SHIMS`) ----
+
+fn shimGate(rt: ?*AotRuntime, feat: fm.Feature) i64 {
+    if (rt) |r| {
+        if (!r.features.has(feat)) {
+            _ = __home_rt_feature_removed(r, @intFromEnum(feat));
+            return 0;
+        }
+    }
+    return 1;
+}
+
+pub export fn __home_shim_events_init(rt: ?*AotRuntime) callconv(.c) i64 { return shimGate(rt, .events); }
+pub export fn __home_shim_buffer_init(rt: ?*AotRuntime) callconv(.c) i64 { return shimGate(rt, .buffer); }
+pub export fn __home_shim_string_decoder_init(rt: ?*AotRuntime) callconv(.c) i64 { return shimGate(rt, .buffer); }
+pub export fn __home_shim_tty_init(rt: ?*AotRuntime) callconv(.c) i64 { return shimGate(rt, .tty); }
+pub export fn __home_shim_streams_init(rt: ?*AotRuntime) callconv(.c) i64 { return shimGate(rt, .streams); }
+pub export fn __home_shim_zlib_init(rt: ?*AotRuntime) callconv(.c) i64 { return shimGate(rt, .zlib); }
+pub export fn __home_shim_glob_init(rt: ?*AotRuntime) callconv(.c) i64 { return shimGate(rt, .glob); }
+pub export fn __home_shim_file_init(rt: ?*AotRuntime) callconv(.c) i64 { return shimGate(rt, .fs); }
+pub export fn __home_shim_async_hooks_init(rt: ?*AotRuntime) callconv(.c) i64 { return shimGate(rt, .async_hooks); }
+pub export fn __home_shim_performance_init(rt: ?*AotRuntime) callconv(.c) i64 { return shimGate(rt, .process); }
+pub export fn __home_shim_markdown_init(rt: ?*AotRuntime) callconv(.c) i64 { return shimGate(rt, .markdown); }
+pub export fn __home_shim_timers_init(rt: ?*AotRuntime) callconv(.c) i64 { return shimGate(rt, .timers); }
+pub export fn __home_shim_spawn_init(rt: ?*AotRuntime) callconv(.c) i64 { return shimGate(rt, .spawn); }
+pub export fn __home_shim_exec_init(rt: ?*AotRuntime) callconv(.c) i64 { return shimGate(rt, .spawn); }
+pub export fn __home_shim_sqlite_init(rt: ?*AotRuntime) callconv(.c) i64 { return shimGate(rt, .sqlite); }
+pub export fn __home_shim_v8_init(rt: ?*AotRuntime) callconv(.c) i64 { return shimGate(rt, .v8_compat); }
+pub export fn __home_shim_net_init(rt: ?*AotRuntime) callconv(.c) i64 { return shimGate(rt, .sockets); }
+pub export fn __home_shim_dns_init(rt: ?*AotRuntime) callconv(.c) i64 { return shimGate(rt, .dns); }
+pub export fn __home_shim_path_win32_init(rt: ?*AotRuntime) callconv(.c) i64 { return shimGate(rt, .path); }
+pub export fn __home_shim_vm_init(rt: ?*AotRuntime) callconv(.c) i64 { return shimGate(rt, .vm); }
+pub export fn __home_shim_parse_args_init(rt: ?*AotRuntime) callconv(.c) i64 { return shimGate(rt, .process); }
+pub export fn __home_shim_node_extras_init(rt: ?*AotRuntime) callconv(.c) i64 { return shimGate(rt, .process); }
+pub export fn __home_shim_bun_extras_init(rt: ?*AotRuntime) callconv(.c) i64 { return shimGate(rt, .process); }
+pub export fn __home_shim_net_dgram_init(rt: ?*AotRuntime) callconv(.c) i64 { return shimGate(rt, .sockets); }
+pub export fn __home_shim_http_wire_init(rt: ?*AotRuntime) callconv(.c) i64 { return shimGate(rt, .http); }
+pub export fn __home_shim_node_compat_ext_init(rt: ?*AotRuntime) callconv(.c) i64 { return shimGate(rt, .process); }
+pub export fn __home_shim_yaml_init(rt: ?*AotRuntime) callconv(.c) i64 { return shimGate(rt, .yaml); }
+pub export fn __home_shim_crypto_init(rt: ?*AotRuntime) callconv(.c) i64 { return shimGate(rt, .crypto); }
+pub export fn __home_shim_builtins_core_init(rt: ?*AotRuntime) callconv(.c) i64 { return shimGate(rt, .console); }
+
+test "Wave 12C runtime: ECMA toFixed/toExp/toPrec, UTF-16 strings, Error/PcLocation, timers, process, crypto, and 29 shims" {
+    const testing = std.testing;
+
+    // 1. Locale-independent ECMA toFixed / toExponential / toPrecision (>20 digits & >= 1e21!)
+    try testing.expectEqualStrings("1e+150", __home_rt_f64_to_fixed(1e150, 0).?.slice());
+    try testing.expectEqualStrings("3.1400000000000001243449788", __home_rt_f64_to_fixed(3.14, 25).?.slice());
+    try testing.expectEqualStrings("0.0000000000000000000000000", __home_rt_f64_to_fixed(-0.0, 25).?.slice());
+    try testing.expectEqualStrings("1.23e+5", __home_rt_f64_to_exponential(123456.0, 2).?.slice());
+    try testing.expectEqualStrings("0.00e+0", __home_rt_f64_to_exponential(0.0, 2).?.slice());
+    try testing.expectEqualStrings("1.2e+5", __home_rt_f64_to_precision(123456.0, 2).?.slice());
+    try testing.expectEqualStrings("123.5", __home_rt_f64_to_precision(123.456, 4).?.slice());
+    try testing.expectEqualStrings("0.00123", __home_rt_f64_to_precision(0.001234, 3).?.slice());
+
+    // 2. UTF-16 code-unit string indexing + exponential-doubling repeat
+    const euro = __home_rt_str_from_lit("Hi!€", 6).?;
+    try testing.expectEqual(@as(i64, 4), __home_rt_str_len(euro));
+    try testing.expectEqual(@as(i64, 0x20AC), __home_rt_str_char_code_at(euro, 3));
+    try testing.expectEqualStrings("€", __home_rt_str_slice(euro, 3, 4).?.slice());
+
+    const emoji = __home_rt_str_from_lit("a\xF0\x9F\x98\x80b", 6).?; // "a😀b"
+    try testing.expectEqual(@as(i64, 4), __home_rt_str_len(emoji));
+    try testing.expectEqual(@as(i64, 0xD83D), __home_rt_str_char_code_at(emoji, 1));
+    try testing.expectEqual(@as(i64, 0xDE00), __home_rt_str_char_code_at(emoji, 2));
+    try testing.expectEqual(@as(i64, 'b'), __home_rt_str_char_code_at(emoji, 3));
+    try testing.expectEqual(@as(i64, 3), __home_rt_str_index_of(emoji, __home_rt_str_from_lit("b", 1)));
+
+    const rep = __home_rt_str_repeat(__home_rt_str_from_lit("xy", 2), 1000).?;
+    try testing.expectEqual(@as(usize, 2000), rep.len);
+    try testing.expectEqualStrings("xyxy", rep.slice()[1996..2000]);
+
+    // 3. Error + PcLocation symbolication + JSON.stringify circular TypeError
+    var rt = try AotRuntime.create(testing.allocator, fm.RuntimeFeatureMask.minimal());
+    defer rt.destroy();
+    const pcs = [_]PcLocation{
+        .{ .pc = 0xCAFE, .fn_name = "boom", .fn_name_len = 4, .file_name = "app.ts", .file_name_len = 6, .line = 42, .col = 7 },
+    };
+    __home_rt_register_pc_table(rt, &pcs, pcs.len);
+    try testing.expectEqualStrings("    at boom (app.ts:42:7)", __home_rt_symbolicate_pc(rt, 0xCAFE).?.slice());
+    const err_obj = __home_rt_error_new(__home_rt_str_from_lit("TypeError", 9), __home_rt_str_from_lit("bad arg", 7)).?;
+    try testing.expectEqualStrings("TypeError", __home_rt_error_name(err_obj).?.slice());
+    try testing.expect(std.mem.indexOf(u8, __home_rt_error_stack(err_obj).?.slice(), "TypeError: bad arg") != null);
+
+    // 4. Timers & microtask ordering
+    const TimerState = struct {
+        var order: [4]u8 = @splat(0);
+        var count: usize = 0;
+        fn onMicro() callconv(.c) void {
+            order[count] = 'M';
+            count += 1;
+        }
+        fn onTimer1() callconv(.c) void {
+            order[count] = '1';
+            count += 1;
+        }
+        fn onTimer2() callconv(.c) void {
+            order[count] = '2';
+            count += 1;
+        }
+    };
+    TimerState.count = 0;
+    const c_m = SimpleClosure{ .fn_ptr = &TimerState.onMicro, .env = null };
+    const c_1 = SimpleClosure{ .fn_ptr = &TimerState.onTimer1, .env = null };
+    const c_2 = SimpleClosure{ .fn_ptr = &TimerState.onTimer2, .env = null };
+    const tid_cancel = __home_rt_set_timeout(&c_2, 0);
+    _ = __home_rt_set_timeout(&c_1, 0);
+    __home_rt_clear_timeout(tid_cancel);
+    __home_rt_queue_microtask(&c_m);
+    __home_rt_drain_event_loop();
+    try testing.expectEqualStrings("M1", TimerState.order[0..TimerState.count]);
+
+    // 5. process hooks + crypto CSPRNG UUID & SHA-256 / HMAC-SHA256 + feature-gated shims
+    try testing.expect(__home_rt_process_platform().len > 0);
+    try testing.expect(__home_rt_process_arch().len > 0);
+    try testing.expect(__home_rt_process_cwd().?.len > 0);
+    try testing.expect(__home_rt_process_hrtime_ns() > 0);
+    const uuid = __home_rt_crypto_random_uuid().?.slice();
+    try testing.expectEqual(@as(usize, 36), uuid.len);
+    try testing.expectEqual(@as(u8, '-'), uuid[8]);
+    try testing.expectEqual(@as(u8, '4'), uuid[14]);
+    try testing.expectEqualStrings(
+        "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+        __home_rt_crypto_sha256_hex(__home_rt_str_from_lit("hello", 5)).?.slice(),
+    );
+    try testing.expectEqualStrings(
+        "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8",
+        __home_rt_crypto_hmac_sha256_hex(
+            __home_rt_str_from_lit("key", 3),
+            __home_rt_str_from_lit("The quick brown fox jumps over the lazy dog", 43),
+        ).?.slice(),
+    );
+    try testing.expectEqual(@as(i64, 1), __home_shim_builtins_core_init(rt));
+    try testing.expectEqual(@as(i64, 0), __home_shim_sqlite_init(rt)); // trimmed in minimal mask!
+    try testing.expectEqual(@as(u8, 1), __home_rt_has_exception(rt));
+    _ = __home_rt_take_exception(rt);
 }
