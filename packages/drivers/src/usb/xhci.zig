@@ -1,11 +1,28 @@
 // Home Programming Language - XHCI (USB 3.0) Controller Driver
 // eXtensible Host Controller Interface
 
+const builtin = @import("builtin");
 const Basics = @import("basics");
 const usb = @import("usb.zig");
 const pci = @import("pci");
 const dma = @import("dma");
 const sync = @import("sync");
+
+inline fn dmaWriteBarrier() void {
+    switch (comptime builtin.cpu.arch) {
+        .aarch64, .aarch64_be => asm volatile ("dmb st" ::: .{ .memory = true }),
+        .x86_64, .x86 => asm volatile ("sfence" ::: .{ .memory = true }),
+        else => asm volatile ("" ::: .{ .memory = true }),
+    }
+}
+
+inline fn dmaReadBarrier() void {
+    switch (comptime builtin.cpu.arch) {
+        .aarch64, .aarch64_be => asm volatile ("dmb ld" ::: .{ .memory = true }),
+        .x86_64, .x86 => asm volatile ("lfence" ::: .{ .memory = true }),
+        else => asm volatile ("" ::: .{ .memory = true }),
+    }
+}
 
 // ============================================================================
 // XHCI Capability Registers
@@ -104,6 +121,8 @@ pub const XhciPortRegs = extern struct {
     pub const PORTSC_CSC = 1 << 17; // Connect Status Change
     pub const PORTSC_WRC = 1 << 19; // Warm Port Reset Change
     pub const PORTSC_PRC = 1 << 21; // Port Reset Change
+    // RW1CS bits that must be masked out on read-modify-write (PED + CSC..CEC)
+    pub const PORTSC_RW1CS_MASK: u32 = PORTSC_PED | (0x7F << 17);
 
     pub fn isConnected(self: *volatile XhciPortRegs) bool {
         return (self.portsc & PORTSC_CCS) != 0;
@@ -118,11 +137,11 @@ pub const XhciPortRegs = extern struct {
     }
 
     pub fn reset(self: *volatile XhciPortRegs) void {
-        self.portsc |= PORTSC_PR;
+        self.portsc = (self.portsc & ~PORTSC_RW1CS_MASK) | PORTSC_PR;
     }
 
     pub fn clearStatusChange(self: *volatile XhciPortRegs) void {
-        self.portsc |= PORTSC_CSC | PORTSC_PRC | PORTSC_WRC;
+        self.portsc = (self.portsc & ~PORTSC_RW1CS_MASK) | PORTSC_CSC | PORTSC_PRC | PORTSC_WRC;
     }
 };
 
@@ -227,10 +246,14 @@ pub const XhciRing = struct {
 
     pub fn enqueue(self: *XhciRing, trb: Trb) !void {
         if (self.enqueue_index >= self.trbs.len - 1) {
-            // Add link TRB
-            var link = Trb.init(.Link, self.physical_addr, 0, 0);
+            // Link TRB with TC (Toggle Cycle, bit 1) so controller flips PCS on wrap
+            var link = Trb.init(.Link, self.physical_addr, 0, 1 << 1);
             link.setCycle(self.cycle_state);
-            self.trbs[self.enqueue_index] = link;
+            const link_slot: *volatile Trb = &self.trbs[self.enqueue_index];
+            link_slot.parameter = link.parameter;
+            link_slot.status = link.status;
+            dmaWriteBarrier();
+            link_slot.control = link.control;
 
             self.enqueue_index = 0;
             self.cycle_state = !self.cycle_state;
@@ -238,7 +261,11 @@ pub const XhciRing = struct {
 
         var new_trb = trb;
         new_trb.setCycle(self.cycle_state);
-        self.trbs[self.enqueue_index] = new_trb;
+        const slot: *volatile Trb = &self.trbs[self.enqueue_index];
+        slot.parameter = new_trb.parameter;
+        slot.status = new_trb.status;
+        dmaWriteBarrier();
+        slot.control = new_trb.control;
         self.enqueue_index += 1;
     }
 
@@ -313,13 +340,30 @@ pub const XhciEventRing = struct {
             self.cycle_state = !self.cycle_state;
         }
 
-        const trb = self.segments[self.dequeue_index];
-        if (trb.getCycle() != self.cycle_state) {
+        // Volatile read so compiler does not hoist Event Ring polling out of loops
+        const slot: *const volatile Trb = &self.segments[self.dequeue_index];
+        const control = slot.control;
+        const cycle = (control & 1) != 0;
+        if (cycle != self.cycle_state) {
             return null;
         }
+        dmaReadBarrier();
+        const trb = Trb{
+            .parameter = slot.parameter,
+            .status = slot.status,
+            .control = control,
+        };
 
         self.dequeue_index += 1;
+        if (self.dequeue_index >= self.segments.len) {
+            self.dequeue_index = 0;
+            self.cycle_state = !self.cycle_state;
+        }
         return trb;
+    }
+
+    pub fn getDequeuePhysicalAddr(self: *const XhciEventRing) u64 {
+        return self.physical_addr + @as(u64, self.dequeue_index) * @sizeOf(Trb);
     }
 };
 
@@ -350,12 +394,13 @@ pub const XhciController = struct {
     event_ring: *XhciEventRing,
     transfer_rings: Basics.ArrayList(*XhciRing),
 
-    device_context_array: []?*DeviceContext,
+    device_context_array: []align(64) ?*DeviceContext,
     dcbaa_physical: u64,
 
     // Error handling
     error_count: u32 = 0,
     last_error: ?anyerror = null,
+    last_completed_slot_id: u8 = 0,
     device_stall_count: [256]u8 = @splat(0), // Per-device stall counters
 
     max_slots: u8,
@@ -403,8 +448,8 @@ pub const XhciController = struct {
 
         const max_slots = cap_regs.getMaxSlots();
 
-        // Allocate device context base address array
-        const dcbaa = try allocator.alloc(?*DeviceContext, max_slots + 1);
+        // Allocate 64-byte aligned device context base address array (xHCI §6.1)
+        const dcbaa = try allocator.alignedAlloc(?*DeviceContext, 64, @as(usize, max_slots) + 1);
         errdefer allocator.free(dcbaa);
         @memset(dcbaa, null);
 
@@ -684,9 +729,9 @@ pub const XhciController = struct {
 
         try self.waitForCommandCompletion(.DisableSlot);
 
-        // Clear device context
-        if (slot_id > 0 and slot_id <= self.device_context_array.len) {
-            self.device_context_array[slot_id - 1] = null;
+        // Clear device context (DCBAA index 0 is scratchpad; slots are 1..max_slots)
+        if (slot_id > 0 and slot_id < self.device_context_array.len) {
+            self.device_context_array[slot_id] = null;
         }
     }
 
@@ -757,23 +802,24 @@ pub const XhciController = struct {
                 );
                 try ring.enqueue(setup_trb);
 
-                // Data stage TRB (if data)
+                // Data stage TRB (if data) — DIR is bit 16 (1=IN, 0=OUT) per xHCI §6.4.1.2.2
                 if (urb.buffer_length > 0) {
                     const data_trb = Trb.init(
                         .Data,
                         @intFromPtr(urb.buffer.ptr),
                         urb.buffer_length,
-                        (1 << 16) | @as(u32, if (urb.direction == .In) 1 else 0),
+                        if (urb.direction == .In) (@as(u32, 1) << 16) else 0,
                     );
                     try ring.enqueue(data_trb);
                 }
 
-                // Status stage TRB
+                // Status stage TRB — IOC=bit 5, DIR=bit 16 (opposite of data stage; IN if no data stage)
+                const status_dir: u32 = if (urb.buffer_length > 0 and urb.direction == .In) 0 else (@as(u32, 1) << 16);
                 const status_trb = Trb.init(
                     .Status,
                     0,
                     0,
-                    (1 << 5) | @as(u32, if (urb.direction == .In) 0 else 1), // Direction opposite of data
+                    (1 << 5) | status_dir,
                 );
                 try ring.enqueue(status_trb);
             },
@@ -794,6 +840,12 @@ pub const XhciController = struct {
         self.doorbell_array[slot_id] = endpoint_id;
     }
 
+    fn acknowledgeEventRing(self: *XhciController) void {
+        const interrupter: *volatile InterrupterRegs = @ptrCast(@alignCast(self.runtime_regs + 0x20));
+        // Advance ERDP and clear EHB (Event Handler Busy, bit 3, RW1C)
+        interrupter.erdp = self.event_ring.getDequeuePhysicalAddr() | (@as(u64, 1) << 3);
+    }
+
     /// Wait for command completion with timeout
     fn waitForCommandCompletion(self: *XhciController, expected_type: TrbType) !void {
         // Approximate 5 seconds timeout
@@ -802,9 +854,11 @@ pub const XhciController = struct {
 
         while (iterations < timeout_iterations) : (iterations += 1) {
             if (self.event_ring.dequeue()) |event| {
+                self.acknowledgeEventRing();
                 const event_type = event.getType();
 
                 if (event_type == .CommandComplete) {
+                    self.last_completed_slot_id = @truncate((event.control >> 24) & 0xFF);
                     // Check completion code (bits 24-31 of status)
                     const completion_code = (event.status >> 24) & 0xFF;
 
@@ -911,6 +965,7 @@ pub const XhciController = struct {
 
         while (iterations < timeout_iterations) : (iterations += 1) {
             if (self.event_ring.dequeue()) |event| {
+                self.acknowledgeEventRing();
                 const event_type = event.getType();
 
                 if (event_type == .TransferEvent) {
@@ -1023,5 +1078,5 @@ test "TRB structure" {
 }
 
 test "XHCI register sizes" {
-    try Basics.testing.expectEqual(@as(usize, 64), @sizeOf(Trb));
+    try Basics.testing.expectEqual(@as(usize, 16), @sizeOf(Trb));
 }

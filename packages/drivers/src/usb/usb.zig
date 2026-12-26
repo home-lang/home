@@ -1,6 +1,7 @@
 // Home Programming Language - USB Subsystem
 // Universal Serial Bus infrastructure
 
+const std = @import("std");
 const Basics = @import("basics");
 const sync = @import("sync");
 
@@ -168,12 +169,12 @@ pub const UsbSetupPacket = extern struct {
 // USB Transfer Request Block (URB)
 // ============================================================================
 
-pub const UrbStatus = enum {
-    Pending,
-    Completed,
-    Error,
-    Stalled,
-    Timeout,
+pub const UrbStatus = enum(u8) {
+    Pending = 0,
+    Completed = 1,
+    Error = 2,
+    Stalled = 3,
+    Timeout = 4,
 };
 
 pub const Urb = struct {
@@ -183,7 +184,7 @@ pub const Urb = struct {
     direction: EndpointDirection,
     buffer: []u8,
     actual_length: usize,
-    status: UrbStatus,
+    status: std.atomic.Value(UrbStatus),
     callback: ?*const fn (*Urb) void,
     context: ?*anyopaque,
 
@@ -195,15 +196,19 @@ pub const Urb = struct {
             .direction = direction,
             .buffer = buffer,
             .actual_length = 0,
-            .status = .Pending,
+            .status = std.atomic.Value(UrbStatus).init(.Pending),
             .callback = null,
             .context = null,
         };
     }
 
+    pub fn getStatus(self: *const Urb) UrbStatus {
+        return self.status.load(.acquire);
+    }
+
     pub fn complete(self: *Urb, status: UrbStatus, actual_length: usize) void {
-        self.status = status;
         self.actual_length = actual_length;
+        self.status.store(status, .release);
 
         if (self.callback) |cb| {
             cb(self);
@@ -261,12 +266,18 @@ pub const UsbDevice = struct {
         // Submit to controller
         try self.controller.submitUrb(&urb);
 
-        // Wait for completion with yield
-        while (urb.status == .Pending) {
-            asm volatile ("pause"); // Yield CPU while waiting
+        // Wait for completion using atomic acquire load with bounded timeout
+        const max_spins: u64 = 10_000_000;
+        var spins: u64 = 0;
+        while (urb.getStatus() == .Pending) : (spins += 1) {
+            if (spins >= max_spins) {
+                self.controller.cancelUrb(&urb) catch {};
+                return error.Timeout;
+            }
+            std.atomic.spinLoopHint();
         }
 
-        if (urb.status != .Completed) {
+        if (urb.getStatus() != .Completed) {
             return error.TransferFailed;
         }
 
@@ -282,14 +293,14 @@ pub const UsbDevice = struct {
             @sizeOf(UsbDeviceDescriptor),
         );
 
-        var buffer: [@sizeOf(UsbDeviceDescriptor)]u8 = undefined;
+        var buffer: [@sizeOf(UsbDeviceDescriptor)]u8 align(@alignOf(UsbDeviceDescriptor)) = undefined;
         const len = try self.controlTransfer(setup, &buffer);
 
         if (len < @sizeOf(UsbDeviceDescriptor)) {
             return error.InvalidDescriptor;
         }
 
-        self.device_descriptor = @as(*const UsbDeviceDescriptor, @ptrCast(@alignCast(&buffer))).*;
+        self.device_descriptor = std.mem.bytesToValue(UsbDeviceDescriptor, &buffer);
     }
 
     pub fn setAddress(self: *UsbDevice, address: u8) !void {
@@ -373,6 +384,7 @@ pub const UsbHub = struct {
 
     pub fn init(allocator: Basics.Allocator, device: *UsbDevice, num_ports: u8) !*UsbHub {
         const hub = try allocator.create(UsbHub);
+        errdefer allocator.destroy(hub);
         const ports = try allocator.alloc(UsbHubPort, num_ports);
 
         for (ports, 0..) |*port, i| {

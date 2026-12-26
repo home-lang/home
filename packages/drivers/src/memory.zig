@@ -2,6 +2,7 @@
 // Memory management utilities for device drivers
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 /// Physical memory region
 pub const PhysicalRegion = struct {
@@ -18,11 +19,12 @@ pub const PhysicalRegion = struct {
     }
 
     pub fn contains(self: PhysicalRegion, addr: u64) bool {
-        return addr >= self.base and addr < self.base + self.size;
+        const end_addr = std.math.add(u64, self.base, @as(u64, self.size)) catch std.math.maxInt(u64);
+        return addr >= self.base and addr < end_addr;
     }
 
     pub fn end(self: PhysicalRegion) u64 {
-        return self.base + self.size;
+        return std.math.add(u64, self.base, @as(u64, self.size)) catch std.math.maxInt(u64);
     }
 };
 
@@ -43,6 +45,7 @@ pub const MemoryMapping = struct {
     }
 
     pub fn readU8(self: MemoryMapping, offset: usize) u8 {
+        if (offset >= self.size) return 0;
         if (self.virtual) |virt| {
             return virt[offset];
         }
@@ -50,13 +53,17 @@ pub const MemoryMapping = struct {
     }
 
     pub fn writeU8(self: MemoryMapping, offset: usize, value: u8) void {
+        if (offset >= self.size) return;
         if (self.virtual) |virt| {
             virt[offset] = value;
         }
     }
 
     pub fn readU32(self: MemoryMapping, offset: usize) u32 {
+        if (offset > self.size or self.size - offset < @sizeOf(u32)) return 0;
         if (self.virtual) |virt| {
+            const addr = @intFromPtr(&virt[offset]);
+            if (addr % @alignOf(u32) != 0) return 0;
             const ptr: *const volatile u32 = @ptrCast(@alignCast(&virt[offset]));
             return ptr.*;
         }
@@ -64,14 +71,20 @@ pub const MemoryMapping = struct {
     }
 
     pub fn writeU32(self: MemoryMapping, offset: usize, value: u32) void {
+        if (offset > self.size or self.size - offset < @sizeOf(u32)) return;
         if (self.virtual) |virt| {
+            const addr = @intFromPtr(&virt[offset]);
+            if (addr % @alignOf(u32) != 0) return;
             const ptr: *volatile u32 = @ptrCast(@alignCast(&virt[offset]));
             ptr.* = value;
         }
     }
 
     pub fn readU64(self: MemoryMapping, offset: usize) u64 {
+        if (offset > self.size or self.size - offset < @sizeOf(u64)) return 0;
         if (self.virtual) |virt| {
+            const addr = @intFromPtr(&virt[offset]);
+            if (addr % @alignOf(u64) != 0) return 0;
             const ptr: *const volatile u64 = @ptrCast(@alignCast(&virt[offset]));
             return ptr.*;
         }
@@ -79,7 +92,10 @@ pub const MemoryMapping = struct {
     }
 
     pub fn writeU64(self: MemoryMapping, offset: usize, value: u64) void {
+        if (offset > self.size or self.size - offset < @sizeOf(u64)) return;
         if (self.virtual) |virt| {
+            const addr = @intFromPtr(&virt[offset]);
+            if (addr % @alignOf(u64) != 0) return;
             const ptr: *volatile u64 = @ptrCast(@alignCast(&virt[offset]));
             ptr.* = value;
         }
@@ -118,35 +134,53 @@ pub const IoPort = struct {
     }
 };
 
-/// Memory barrier operations
+/// Hardware memory barrier operations
 pub fn memoryBarrier() void {
-    std.atomic.compilerFence(.seq_cst);
+    switch (comptime builtin.cpu.arch) {
+        .aarch64, .aarch64_be => asm volatile ("dmb sy" ::: .{ .memory = true }),
+        .x86_64, .x86 => asm volatile ("mfence" ::: .{ .memory = true }),
+        else => asm volatile ("" ::: .{ .memory = true }),
+    }
 }
 
 pub fn readBarrier() void {
-    std.atomic.compilerFence(.acquire);
+    switch (comptime builtin.cpu.arch) {
+        .aarch64, .aarch64_be => asm volatile ("dmb ld" ::: .{ .memory = true }),
+        .x86_64, .x86 => asm volatile ("lfence" ::: .{ .memory = true }),
+        else => asm volatile ("" ::: .{ .memory = true }),
+    }
 }
 
 pub fn writeBarrier() void {
-    std.atomic.compilerFence(.release);
+    switch (comptime builtin.cpu.arch) {
+        .aarch64, .aarch64_be => asm volatile ("dmb st" ::: .{ .memory = true }),
+        .x86_64, .x86 => asm volatile ("sfence" ::: .{ .memory = true }),
+        else => asm volatile ("" ::: .{ .memory = true }),
+    }
 }
 
-/// Allocate physically contiguous memory
+/// Allocate physically contiguous memory honoring power-of-two alignment
 pub fn allocatePhysical(allocator: std.mem.Allocator, size: usize, alignment: usize) !PhysicalRegion {
-    _ = alignment;
-    // In a real implementation, would allocate physically contiguous memory
-    const memory = try allocator.alloc(u8, size);
-    return PhysicalRegion.init(
-        @intFromPtr(memory.ptr),
-        size,
-    );
+    const eff_align: usize = if (alignment == 0) 1 else alignment;
+    if (!std.math.isPowerOfTwo(eff_align) or eff_align > std.math.maxInt(u32)) {
+        return error.InvalidAlignment;
+    }
+    const mem_align = std.mem.Alignment.fromByteUnits(eff_align);
+    const ptr = allocator.rawAlloc(size, mem_align, @returnAddress()) orelse return error.OutOfMemory;
+    return PhysicalRegion{
+        .base = @intFromPtr(ptr),
+        .size = size,
+        .flags = @intCast(eff_align),
+    };
 }
 
 /// Free physically contiguous memory
 pub fn freePhysical(allocator: std.mem.Allocator, region: PhysicalRegion) void {
-    // In a real implementation, would properly free physical memory
+    if (region.size == 0) return;
+    const eff_align: usize = if (region.flags != 0 and std.math.isPowerOfTwo(region.flags)) region.flags else 1;
+    const mem_align = std.mem.Alignment.fromByteUnits(eff_align);
     const ptr: [*]u8 = @ptrFromInt(region.base);
-    allocator.free(ptr[0..region.size]);
+    allocator.rawFree(ptr[0..region.size], mem_align, @returnAddress());
 }
 
 test "physical region operations" {

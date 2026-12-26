@@ -1,6 +1,7 @@
 // Home Programming Language - USB HID (Human Interface Device) Driver
 // Keyboard, mouse, and other HID device support
 
+const std = @import("std");
 const Basics = @import("basics");
 const input = @import("input.zig");
 
@@ -268,23 +269,36 @@ pub const KeyboardHandler = struct {
             return error.InvalidReportSize;
         }
 
-        const report: *const KeyboardReport = @ptrCast(@alignCast(data.ptr));
+        var report: KeyboardReport = undefined;
+        @memcpy(std.mem.asBytes(&report), data[0..@sizeOf(KeyboardReport)]);
 
-        // Check for modifier changes
+        // Check for all 8 modifier changes using current report modifiers
         const prev_mods = self.prev_report.modifiers;
         const curr_mods = report.modifiers;
 
         if (prev_mods.left_ctrl != curr_mods.left_ctrl) {
-            self.handleKeyEvent(.LeftCtrl, curr_mods.left_ctrl);
+            self.handleKeyEvent(.LeftCtrl, curr_mods.left_ctrl, curr_mods);
         }
         if (prev_mods.left_shift != curr_mods.left_shift) {
-            self.handleKeyEvent(.LeftShift, curr_mods.left_shift);
+            self.handleKeyEvent(.LeftShift, curr_mods.left_shift, curr_mods);
         }
         if (prev_mods.left_alt != curr_mods.left_alt) {
-            self.handleKeyEvent(.LeftAlt, curr_mods.left_alt);
+            self.handleKeyEvent(.LeftAlt, curr_mods.left_alt, curr_mods);
         }
         if (prev_mods.left_gui != curr_mods.left_gui) {
-            self.handleKeyEvent(.LeftGui, curr_mods.left_gui);
+            self.handleKeyEvent(.LeftGui, curr_mods.left_gui, curr_mods);
+        }
+        if (prev_mods.right_ctrl != curr_mods.right_ctrl) {
+            self.handleKeyEvent(.RightCtrl, curr_mods.right_ctrl, curr_mods);
+        }
+        if (prev_mods.right_shift != curr_mods.right_shift) {
+            self.handleKeyEvent(.RightShift, curr_mods.right_shift, curr_mods);
+        }
+        if (prev_mods.right_alt != curr_mods.right_alt) {
+            self.handleKeyEvent(.RightAlt, curr_mods.right_alt, curr_mods);
+        }
+        if (prev_mods.right_gui != curr_mods.right_gui) {
+            self.handleKeyEvent(.RightGui, curr_mods.right_gui, curr_mods);
         }
 
         // Check for key presses/releases
@@ -301,7 +315,7 @@ pub const KeyboardHandler = struct {
             }
 
             if (!found) {
-                self.handleKeyCodeEvent(keycode, true);
+                self.handleKeyCodeEvent(keycode, true, curr_mods);
                 Basics.debug.print("HID Keyboard: Key pressed: 0x{x}\n", .{keycode});
             }
         }
@@ -319,12 +333,12 @@ pub const KeyboardHandler = struct {
             }
 
             if (!found) {
-                self.handleKeyCodeEvent(prev_key, false);
+                self.handleKeyCodeEvent(prev_key, false, curr_mods);
                 Basics.debug.print("HID Keyboard: Key released: 0x{x}\n", .{prev_key});
             }
         }
 
-        self.prev_report = report.*;
+        self.prev_report = report;
     }
 
     const KeyEvent = enum {
@@ -332,6 +346,10 @@ pub const KeyboardHandler = struct {
         LeftShift,
         LeftAlt,
         LeftGui,
+        RightCtrl,
+        RightShift,
+        RightAlt,
+        RightGui,
         KeyPress,
         KeyRelease,
     };
@@ -400,20 +418,20 @@ pub const KeyboardHandler = struct {
         };
     }
 
-    fn handleKeyEvent(self: *KeyboardHandler, event: KeyEvent, pressed: bool) void {
+    fn handleKeyEvent(self: *KeyboardHandler, event: KeyEvent, pressed: bool, curr_mods: KeyboardModifiers) void {
         const queue = self.event_queue orelse return;
 
         // Build modifiers from current report
-        var modifiers = input.KeyModifiers{
-            .shift = self.prev_report.modifiers.left_shift or self.prev_report.modifiers.right_shift,
-            .ctrl = self.prev_report.modifiers.left_ctrl or self.prev_report.modifiers.right_ctrl,
-            .alt = self.prev_report.modifiers.left_alt or self.prev_report.modifiers.right_alt,
-            .super = self.prev_report.modifiers.left_gui or self.prev_report.modifiers.right_gui,
+        const modifiers = input.KeyModifiers{
+            .shift = curr_mods.left_shift or curr_mods.right_shift,
+            .ctrl = curr_mods.left_ctrl or curr_mods.right_ctrl,
+            .alt = curr_mods.left_alt or curr_mods.right_alt,
+            .super = curr_mods.left_gui or curr_mods.right_gui,
         };
 
         // Create and send input event
         const input_event: input.InputEvent = switch (event) {
-            .LeftCtrl => blk: {
+            .LeftCtrl, .RightCtrl => blk: {
                 const key_event = input.KeyEvent{
                     .code = .left_ctrl,
                     .scancode = 0x1D,
@@ -431,7 +449,16 @@ pub const KeyboardHandler = struct {
                 };
                 break :blk if (pressed) .{ .key_press = key_event } else .{ .key_release = key_event };
             },
-            .LeftAlt => blk: {
+            .RightShift => blk: {
+                const key_event = input.KeyEvent{
+                    .code = .right_shift,
+                    .scancode = 0x36,
+                    .modifiers = modifiers,
+                    .character = null,
+                };
+                break :blk if (pressed) .{ .key_press = key_event } else .{ .key_release = key_event };
+            },
+            .LeftAlt, .RightAlt => blk: {
                 const key_event = input.KeyEvent{
                     .code = .left_alt,
                     .scancode = 0x38,
@@ -440,8 +467,7 @@ pub const KeyboardHandler = struct {
                 };
                 break :blk if (pressed) .{ .key_press = key_event } else .{ .key_release = key_event };
             },
-            .LeftGui => blk: {
-                // No direct mapping for Super key in input subsystem, use escape as placeholder
+            .LeftGui, .RightGui => blk: {
                 const key_event = input.KeyEvent{
                     .code = .escape,
                     .scancode = 0x01,
@@ -496,18 +522,18 @@ pub const KeyboardHandler = struct {
         };
     }
 
-    fn handleKeyCodeEvent(self: *KeyboardHandler, hid_code: u8, pressed: bool) void {
+    fn handleKeyCodeEvent(self: *KeyboardHandler, hid_code: u8, pressed: bool, curr_mods: KeyboardModifiers) void {
         const queue = self.event_queue orelse return;
 
         // Map HID keycode to input keycode
         const key_code = mapHidToInputKeyCode(hid_code) orelse return;
 
-        const shift = self.prev_report.modifiers.left_shift or self.prev_report.modifiers.right_shift;
-        var modifiers = input.KeyModifiers{
+        const shift = curr_mods.left_shift or curr_mods.right_shift;
+        const modifiers = input.KeyModifiers{
             .shift = shift,
-            .ctrl = self.prev_report.modifiers.left_ctrl or self.prev_report.modifiers.right_ctrl,
-            .alt = self.prev_report.modifiers.left_alt or self.prev_report.modifiers.right_alt,
-            .super = self.prev_report.modifiers.left_gui or self.prev_report.modifiers.right_gui,
+            .ctrl = curr_mods.left_ctrl or curr_mods.right_ctrl,
+            .alt = curr_mods.left_alt or curr_mods.right_alt,
+            .super = curr_mods.left_gui or curr_mods.right_gui,
         };
 
         const key_event = input.KeyEvent{

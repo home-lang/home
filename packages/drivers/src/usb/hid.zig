@@ -1,6 +1,7 @@
 // Home Programming Language - USB HID (Human Interface Device) Driver
 // Keyboard, Mouse, and other HID devices
 
+const std = @import("std");
 const Basics = @import("basics");
 const usb = @import("usb.zig");
 const sync = @import("sync");
@@ -13,6 +14,12 @@ pub const HidSubclass = enum(u8) {
     None = 0,
     Boot = 1,
     _,
+};
+
+/// USB HID SET_PROTOCOL wValue per USB HID 1.11 §7.2.6
+pub const HidProtocolMode = enum(u16) {
+    Boot = 0,
+    Report = 1,
 };
 
 pub const HidProtocol = enum(u8) {
@@ -116,7 +123,7 @@ pub const HidKeyboard = struct {
         self.allocator.destroy(self);
     }
 
-    pub fn setProtocol(self: *HidKeyboard, protocol: HidProtocol) !void {
+    pub fn setProtocol(self: *HidKeyboard, protocol: HidProtocolMode) !void {
         const setup = usb.UsbSetupPacket.init(
             .{ .recipient = 1, .request_type = 1, .direction = 0 }, // Class, Interface, Out
             @enumFromInt(@intFromEnum(HidRequest.SetProtocol)),
@@ -146,18 +153,24 @@ pub const HidKeyboard = struct {
 
         self.previous_report = self.current_report;
 
-        var buffer: [@sizeOf(KeyboardReport)]u8 = undefined;
+        var buffer: [@sizeOf(KeyboardReport)]u8 align(@alignOf(KeyboardReport)) = undefined;
         var urb = usb.Urb.init(self.device, self.endpoint, .Interrupt, .In, &buffer);
 
         try self.device.controller.submitUrb(&urb);
 
-        // Wait for completion with yield
-        while (urb.status == .Pending) {
-            asm volatile ("pause"); // Yield CPU while waiting
+        // Wait for completion via atomic acquire load with bounded timeout
+        const max_spins: u64 = 10_000_000;
+        var spins: u64 = 0;
+        while (urb.getStatus() == .Pending) : (spins += 1) {
+            if (spins >= max_spins) {
+                self.device.controller.cancelUrb(&urb) catch {};
+                return error.Timeout;
+            }
+            std.atomic.spinLoopHint();
         }
 
-        if (urb.status == .Completed and urb.actual_length >= @sizeOf(KeyboardReport)) {
-            self.current_report = @as(*const KeyboardReport, @ptrCast(@alignCast(&buffer))).*;
+        if (urb.getStatus() == .Completed and urb.actual_length >= @sizeOf(KeyboardReport)) {
+            self.current_report = std.mem.bytesToValue(KeyboardReport, &buffer);
         }
     }
 
@@ -245,7 +258,7 @@ pub const HidMouse = struct {
         self.allocator.destroy(self);
     }
 
-    pub fn setProtocol(self: *HidMouse, protocol: HidProtocol) !void {
+    pub fn setProtocol(self: *HidMouse, protocol: HidProtocolMode) !void {
         const setup = usb.UsbSetupPacket.init(
             .{ .recipient = 1, .request_type = 1, .direction = 0 },
             @enumFromInt(@intFromEnum(HidRequest.SetProtocol)),
@@ -263,18 +276,24 @@ pub const HidMouse = struct {
 
         self.previous_report = self.current_report;
 
-        var buffer: [@sizeOf(MouseReport)]u8 = undefined;
+        var buffer: [@sizeOf(MouseReport)]u8 align(@alignOf(MouseReport)) = undefined;
         var urb = usb.Urb.init(self.device, self.endpoint, .Interrupt, .In, &buffer);
 
         try self.device.controller.submitUrb(&urb);
 
-        // Wait for completion with yield
-        while (urb.status == .Pending) {
-            asm volatile ("pause"); // Yield CPU while waiting
+        // Wait for completion via atomic acquire load with bounded timeout
+        const max_spins: u64 = 10_000_000;
+        var spins: u64 = 0;
+        while (urb.getStatus() == .Pending) : (spins += 1) {
+            if (spins >= max_spins) {
+                self.device.controller.cancelUrb(&urb) catch {};
+                return error.Timeout;
+            }
+            std.atomic.spinLoopHint();
         }
 
-        if (urb.status == .Completed and urb.actual_length >= @sizeOf(MouseReport)) {
-            self.current_report = @as(*const MouseReport, @ptrCast(@alignCast(&buffer))).*;
+        if (urb.getStatus() == .Completed and urb.actual_length >= @sizeOf(MouseReport)) {
+            self.current_report = std.mem.bytesToValue(MouseReport, &buffer);
 
             // Update cursor position
             self.cursor_x += self.current_report.x;
@@ -320,7 +339,19 @@ pub const HidMouse = struct {
 // HID Device Initialization
 // ============================================================================
 
-pub fn initHidDevice(allocator: Basics.Allocator, device: *usb.UsbDevice, interface: *usb.UsbInterfaceDescriptor, endpoint: *usb.UsbEndpointDescriptor) !void {
+pub const HidDevice = union(enum) {
+    keyboard: *HidKeyboard,
+    mouse: *HidMouse,
+
+    pub fn deinit(self: HidDevice) void {
+        switch (self) {
+            .keyboard => |kbd| kbd.deinit(),
+            .mouse => |mouse| mouse.deinit(),
+        }
+    }
+};
+
+pub fn initHidDevice(allocator: Basics.Allocator, device: *usb.UsbDevice, interface: *usb.UsbInterfaceDescriptor, endpoint: *usb.UsbEndpointDescriptor) !HidDevice {
     const protocol: HidProtocol = @enumFromInt(interface.b_interface_protocol);
 
     switch (protocol) {
@@ -328,26 +359,24 @@ pub fn initHidDevice(allocator: Basics.Allocator, device: *usb.UsbDevice, interf
             const keyboard = try HidKeyboard.init(allocator, device, endpoint.getNumber(), endpoint.b_interval);
             errdefer keyboard.deinit();
 
-            // Set boot protocol
-            try keyboard.setProtocol(.Keyboard);
+            // Set Boot Protocol (wValue = 0 per USB HID 1.11 §7.2.6)
+            try keyboard.setProtocol(.Boot);
 
             // Set idle rate (0 = infinite, only report on change)
             try keyboard.setIdle(0);
 
-            // Keyboard initialized and ready for input events
             Basics.debug.print("USB HID: Keyboard initialized\n", .{});
-            _ = keyboard;
+            return .{ .keyboard = keyboard };
         },
         .Mouse => {
             const mouse = try HidMouse.init(allocator, device, endpoint.getNumber(), endpoint.b_interval);
             errdefer mouse.deinit();
 
-            // Set boot protocol
-            try mouse.setProtocol(.Mouse);
+            // Set Boot Protocol (wValue = 0 per USB HID 1.11 §7.2.6)
+            try mouse.setProtocol(.Boot);
 
-            // Mouse initialized and ready for input events
             Basics.debug.print("USB HID: Mouse initialized\n", .{});
-            _ = mouse;
+            return .{ .mouse = mouse };
         },
         else => {
             // Unknown HID device

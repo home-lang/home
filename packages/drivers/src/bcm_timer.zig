@@ -75,7 +75,7 @@ pub const ArmTimer = struct {
         if (comptime !isARM64()) return;
         var ctrl: u64 = 0;
         if (enable) ctrl |= 1 << 0; // ENABLE
-        if (!mask_irq) ctrl |= 1 << 1; // IMASK (inverted)
+        if (mask_irq) ctrl |= 1 << 1; // IMASK (1 = mask interrupt, 0 = unmask)
         asm volatile ("msr cntp_ctl_el0, %[ctrl]"
             :
             : [ctrl] "r" (ctrl),
@@ -111,7 +111,7 @@ pub const ArmTimer = struct {
         if (comptime !isARM64()) return;
         var ctrl: u64 = 0;
         if (enable) ctrl |= 1 << 0; // ENABLE
-        if (!mask_irq) ctrl |= 1 << 1; // IMASK (inverted)
+        if (mask_irq) ctrl |= 1 << 1; // IMASK (1 = mask interrupt, 0 = unmask)
         asm volatile ("msr cntv_ctl_el0, %[ctrl]"
             :
             : [ctrl] "r" (ctrl),
@@ -198,20 +198,20 @@ pub const SystemTimer = struct {
     /// Busy wait for microseconds
     pub fn delayMicroseconds(self: *SystemTimer, us: u64) void {
         const start = self.readCounter();
-        while ((self.readCounter() - start) < us) {
+        while ((self.readCounter() -% start) < us) {
             asm volatile ("nop");
         }
     }
 
     /// Busy wait for milliseconds
     pub fn delayMilliseconds(self: *SystemTimer, ms: u64) void {
-        self.delayMicroseconds(ms * 1000);
+        self.delayMicroseconds(ms *| 1000);
     }
 
     /// Set up periodic timer interrupt
     pub fn setupPeriodicTimer(self: *SystemTimer, channel: u2, interval_us: u32) void {
         const current = @as(u32, @truncate(self.readCounter()));
-        self.setCompare(channel, current + interval_us);
+        self.setCompare(channel, current +% interval_us);
     }
 
     /// Acknowledge and reschedule periodic timer
@@ -223,7 +223,7 @@ pub const SystemTimer = struct {
             2 => self.regs.compare2,
             3 => self.regs.compare3,
         };
-        self.setCompare(channel, compare_value + interval_us);
+        self.setCompare(channel, compare_value +% interval_us);
     }
 };
 
@@ -237,29 +237,32 @@ pub const TimerDriver = struct {
     use_arm_timer: bool,
 
     pub fn init(base_addr: u64) TimerDriver {
+        const freq = ArmTimer.getFrequency();
         return .{
             .system_timer = SystemTimer.init(base_addr),
-            .arm_timer_freq = ArmTimer.getFrequency(),
-            .use_arm_timer = true, // Prefer ARM generic timer when available
+            .arm_timer_freq = freq,
+            .use_arm_timer = freq > 0, // Prefer ARM generic timer when available
         };
     }
 
     /// Get current timestamp in nanoseconds
     pub fn getNanoseconds(self: *TimerDriver) u64 {
-        if (self.use_arm_timer) {
+        if (self.use_arm_timer and self.arm_timer_freq > 0) {
             const count = ArmTimer.readCounter();
-            // Convert to nanoseconds: (count * 1_000_000_000) / frequency
-            return (count * 1_000_000_000) / self.arm_timer_freq;
+            // Compute in u128 so count * 1_000_000_000 cannot overflow u64
+            const ns = (@as(u128, count) * 1_000_000_000) / self.arm_timer_freq;
+            return @intCast(@min(ns, std.math.maxInt(u64)));
         } else {
-            return self.system_timer.getMicroseconds() * 1000;
+            return self.system_timer.getMicroseconds() *| 1000;
         }
     }
 
     /// Get current timestamp in microseconds
     pub fn getMicroseconds(self: *TimerDriver) u64 {
-        if (self.use_arm_timer) {
+        if (self.use_arm_timer and self.arm_timer_freq > 0) {
             const count = ArmTimer.readCounter();
-            return (count * 1_000_000) / self.arm_timer_freq;
+            const us = (@as(u128, count) * 1_000_000) / self.arm_timer_freq;
+            return @intCast(@min(us, std.math.maxInt(u64)));
         } else {
             return self.system_timer.getMicroseconds();
         }
@@ -267,9 +270,10 @@ pub const TimerDriver = struct {
 
     /// Get current timestamp in milliseconds
     pub fn getMilliseconds(self: *TimerDriver) u64 {
-        if (self.use_arm_timer) {
+        if (self.use_arm_timer and self.arm_timer_freq > 0) {
             const count = ArmTimer.readCounter();
-            return (count * 1000) / self.arm_timer_freq;
+            const ms = (@as(u128, count) * 1000) / self.arm_timer_freq;
+            return @intCast(@min(ms, std.math.maxInt(u64)));
         } else {
             return self.system_timer.getMilliseconds();
         }
@@ -277,10 +281,10 @@ pub const TimerDriver = struct {
 
     /// Busy wait for microseconds
     pub fn delayMicroseconds(self: *TimerDriver, us: u64) void {
-        if (self.use_arm_timer) {
-            const ticks = (us * self.arm_timer_freq) / 1_000_000;
+        if (self.use_arm_timer and self.arm_timer_freq > 0) {
+            const ticks: u64 = @intCast(@min((@as(u128, us) * self.arm_timer_freq) / 1_000_000, std.math.maxInt(u64)));
             const start = ArmTimer.readCounter();
-            while ((ArmTimer.readCounter() - start) < ticks) {
+            while ((ArmTimer.readCounter() -% start) < ticks) {
                 asm volatile ("nop");
             }
         } else {
@@ -290,30 +294,33 @@ pub const TimerDriver = struct {
 
     /// Busy wait for milliseconds
     pub fn delayMilliseconds(self: *TimerDriver, ms: u64) void {
-        self.delayMicroseconds(ms * 1000);
+        self.delayMicroseconds(ms *| 1000);
     }
 
     /// Set up one-shot timer interrupt (ARM generic timer)
     pub fn setupOneShotTimer(self: *TimerDriver, delay_us: u64) void {
-        const ticks = (delay_us * self.arm_timer_freq) / 1_000_000;
-        const target = ArmTimer.readCounter() + ticks;
+        if (self.arm_timer_freq == 0) return;
+        const ticks: u64 = @intCast(@min((@as(u128, delay_us) * self.arm_timer_freq) / 1_000_000, std.math.maxInt(u64)));
+        const target = ArmTimer.readCounter() +% ticks;
         ArmTimer.setPhysicalCompare(target);
         ArmTimer.setPhysicalControl(true, false); // Enable, don't mask IRQ
     }
 
     /// Set up periodic timer interrupt (ARM generic timer)
     pub fn setupPeriodicArmTimer(self: *TimerDriver, period_us: u64) void {
-        const ticks = (period_us * self.arm_timer_freq) / 1_000_000;
-        const target = ArmTimer.readCounter() + ticks;
+        if (self.arm_timer_freq == 0) return;
+        const ticks: u64 = @intCast(@min((@as(u128, period_us) * self.arm_timer_freq) / 1_000_000, std.math.maxInt(u64)));
+        const target = ArmTimer.readCounter() +% ticks;
         ArmTimer.setPhysicalCompare(target);
         ArmTimer.setPhysicalControl(true, false);
     }
 
     /// Acknowledge periodic ARM timer and reschedule
     pub fn acknowledgeArmTimer(self: *TimerDriver, period_us: u64) void {
-        const ticks = (period_us * self.arm_timer_freq) / 1_000_000;
+        if (self.arm_timer_freq == 0) return;
+        const ticks: u64 = @intCast(@min((@as(u128, period_us) * self.arm_timer_freq) / 1_000_000, std.math.maxInt(u64)));
         const current_target = ArmTimer.readCounter();
-        ArmTimer.setPhysicalCompare(current_target + ticks);
+        ArmTimer.setPhysicalCompare(current_target +% ticks);
     }
 
     /// Disable ARM timer
@@ -346,7 +353,8 @@ pub fn calibrateBusyWait(timer: *TimerDriver) u64 {
         asm volatile ("nop");
     }
 
-    const elapsed = timer.getMicroseconds() - start;
+    const elapsed = timer.getMicroseconds() -% start;
+    if (elapsed == 0) return iterations;
     return iterations / elapsed; // iterations per microsecond
 }
 

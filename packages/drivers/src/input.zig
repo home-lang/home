@@ -342,6 +342,10 @@ pub const PS2Mouse = struct {
 
     pub fn handleIRQ(self: *PS2Mouse) void {
         const byte = self.inb(self.data_port);
+        // PS/2 packet byte 0 must have bit 3 set (always-1 sync bit); discard out-of-sync bytes
+        if (self.packet_index == 0 and (byte & 0x08) == 0) {
+            return;
+        }
         self.packet[self.packet_index] = byte;
         self.packet_index += 1;
 
@@ -353,12 +357,18 @@ pub const PS2Mouse = struct {
 
     fn processPacket(self: *PS2Mouse) void {
         const flags = self.packet[0];
-        const dx: i16 = @bitCast(@as(u16, self.packet[1]));
-        const dy: i16 = @bitCast(@as(u16, self.packet[2]));
+        // Drop packets with X or Y overflow bits set (bits 6 & 7)
+        if ((flags & 0xC0) != 0) return;
+
+        // 9-bit two's complement sign extension using flags bits 4 (X sign) and 5 (Y sign)
+        const raw_dx: u16 = self.packet[1];
+        const raw_dy: u16 = self.packet[2];
+        const dx: i16 = @bitCast(if ((flags & 0x10) != 0) (raw_dx | 0xFF00) else raw_dx);
+        const dy: i16 = @bitCast(if ((flags & 0x20) != 0) (raw_dy | 0xFF00) else raw_dy);
 
         // Update position
-        self.x += dx;
-        self.y -= dy; // Y is inverted
+        self.x +|= dx;
+        self.y -|= dy; // Y is inverted
 
         // Update buttons
         const old_buttons = self.buttons;
@@ -427,13 +437,15 @@ pub const PS2Mouse = struct {
     }
 
     fn waitWrite(self: *PS2Mouse) void {
-        while ((self.inb(self.status_port) & 0x02) != 0) {
+        var timeout: u32 = 100_000;
+        while ((self.inb(self.status_port) & 0x02) != 0 and timeout > 0) : (timeout -= 1) {
             asm volatile ("pause");
         }
     }
 
     fn waitRead(self: *PS2Mouse) void {
-        while ((self.inb(self.status_port) & 0x01) == 0) {
+        var timeout: u32 = 100_000;
+        while ((self.inb(self.status_port) & 0x01) == 0 and timeout > 0) : (timeout -= 1) {
             asm volatile ("pause");
         }
     }
@@ -457,54 +469,55 @@ pub const PS2Mouse = struct {
 };
 
 // ============================================================================
-// Input Event Queue
+// Input Event Queue (Fixed-size IRQ-safe lock-free SPSC ring buffer)
 // ============================================================================
 
-fn lockMutex(mutex: *std.atomic.Mutex) void {
-    while (!mutex.tryLock()) std.atomic.spinLoopHint();
-}
-
 pub const InputEventQueue = struct {
-    queue: std.ArrayList(InputEvent),
-    mutex: std.atomic.Mutex,
+    pub const CAPACITY: usize = 256;
+
+    buffer: [CAPACITY]InputEvent,
+    head: std.atomic.Value(usize),
+    tail: std.atomic.Value(usize),
 
     pub fn init(allocator: std.mem.Allocator) InputEventQueue {
+        _ = allocator;
         return .{
-            .queue = std.ArrayList(InputEvent).init(allocator),
-            .mutex = .unlocked,
+            .buffer = undefined,
+            .head = std.atomic.Value(usize).init(0),
+            .tail = std.atomic.Value(usize).init(0),
         };
     }
 
     pub fn deinit(self: *InputEventQueue) void {
-        self.queue.deinit();
+        _ = self;
     }
 
     pub fn push(self: *InputEventQueue, event: InputEvent) !void {
-        lockMutex(&self.mutex);
-        defer self.mutex.unlock();
-        try self.queue.append(event);
+        const tail = self.tail.load(.monotonic);
+        const next_tail = (tail + 1) % CAPACITY;
+        if (next_tail == self.head.load(.acquire)) {
+            return error.QueueFull;
+        }
+        self.buffer[tail] = event;
+        self.tail.store(next_tail, .release);
     }
 
     pub fn pop(self: *InputEventQueue) ?InputEvent {
-        lockMutex(&self.mutex);
-        defer self.mutex.unlock();
-
-        if (self.queue.items.len == 0) return null;
-        return self.queue.orderedRemove(0);
+        const head = self.head.load(.monotonic);
+        if (head == self.tail.load(.acquire)) return null;
+        const event = self.buffer[head];
+        self.head.store((head + 1) % CAPACITY, .release);
+        return event;
     }
 
     pub fn peek(self: *InputEventQueue) ?InputEvent {
-        lockMutex(&self.mutex);
-        defer self.mutex.unlock();
-
-        if (self.queue.items.len == 0) return null;
-        return self.queue.items[0];
+        const head = self.head.load(.monotonic);
+        if (head == self.tail.load(.acquire)) return null;
+        return self.buffer[head];
     }
 
     pub fn clear(self: *InputEventQueue) void {
-        lockMutex(&self.mutex);
-        defer self.mutex.unlock();
-        self.queue.clearRetainingCapacity();
+        self.head.store(self.tail.load(.acquire), .release);
     }
 };
 

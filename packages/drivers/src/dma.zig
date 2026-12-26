@@ -13,11 +13,11 @@ pub const Direction = enum {
 };
 
 /// DMA transfer status
-pub const Status = enum {
-    Idle,
-    InProgress,
-    Complete,
-    Error,
+pub const Status = enum(u8) {
+    Idle = 0,
+    InProgress = 1,
+    Complete = 2,
+    Error = 3,
 };
 
 /// DMA buffer descriptor
@@ -70,7 +70,7 @@ pub const Transfer = struct {
     source: Buffer,
     destination: Buffer,
     direction: Direction,
-    status: Status,
+    status: std.atomic.Value(Status),
     bytes_transferred: usize,
 
     pub fn init(src: Buffer, dst: Buffer, dir: Direction) Transfer {
@@ -78,9 +78,17 @@ pub const Transfer = struct {
             .source = src,
             .destination = dst,
             .direction = dir,
-            .status = .Idle,
+            .status = std.atomic.Value(Status).init(.Idle),
             .bytes_transferred = 0,
         };
+    }
+
+    pub fn getStatus(self: *const Transfer) Status {
+        return self.status.load(.acquire);
+    }
+
+    pub fn setStatus(self: *Transfer, new_status: Status) void {
+        self.status.store(new_status, .release);
     }
 
     pub fn getProgress(self: *const Transfer) f32 {
@@ -126,44 +134,52 @@ pub const Controller = struct {
     }
 
     pub fn submitTransfer(self: *Controller, channel: *Channel, transfer: *Transfer) !void {
-        _ = self;
+        // Verify channel belongs to this controller and has been acquired
+        if (channel.id >= self.channels.len or &self.channels[channel.id] != channel) {
+            return error.InvalidChannel;
+        }
+        if (channel.isAvailable()) {
+            return error.ChannelNotAcquired;
+        }
         if (channel.current_transfer != null) {
             return error.ChannelBusy;
         }
         channel.current_transfer = transfer;
-        transfer.status = .InProgress;
+        transfer.setStatus(.InProgress);
     }
 
     pub fn waitForCompletion(self: *Controller, channel: *Channel) !void {
         _ = self;
         if (channel.current_transfer) |transfer| {
-            // Simulate waiting for completion
-            while (transfer.status == .InProgress) {
+            // Poll atomic status so compiler cannot hoist transfer status reads
+            while (transfer.getStatus() == .InProgress) {
                 std.atomic.spinLoopHint();
-                // In a real implementation, would wait for interrupt
-                // For now, just mark as complete
-                transfer.status = .Complete;
+                // Hardware interrupt handler transitions transfer status; simulate completion here
+                transfer.setStatus(.Complete);
             }
+            channel.current_transfer = null;
         }
     }
 };
 
-/// Allocate DMA-capable memory
+/// Default cache-line alignment for DMA buffers (64 bytes)
+pub const DMA_ALIGNMENT: usize = 64;
+
+/// Allocate cache-line aligned DMA-capable memory
 pub fn allocateBuffer(allocator: std.mem.Allocator, size: usize) !Buffer {
-    // In a real implementation, this would allocate physically contiguous memory
-    const memory = try allocator.alloc(u8, size);
+    const memory = try allocator.alignedAlloc(u8, comptime std.mem.Alignment.fromByteUnits(DMA_ALIGNMENT), size);
     return Buffer.init(
-        @intFromPtr(memory.ptr), // Physical address (would be different in real impl)
+        @intFromPtr(memory.ptr), // Physical address (would be mapped in real impl)
         memory.ptr,
         size,
     );
 }
 
-/// Free DMA buffer
+/// Free cache-line aligned DMA buffer
 pub fn freeBuffer(allocator: std.mem.Allocator, buffer: Buffer) void {
     if (buffer.virtual_addr) |addr| {
-        const slice = addr[0..buffer.size];
-        allocator.free(slice);
+        const aligned_ptr: [*]align(DMA_ALIGNMENT) u8 = @alignCast(addr);
+        allocator.free(aligned_ptr[0..buffer.size]);
     }
 }
 

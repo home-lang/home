@@ -26,7 +26,8 @@ pub const BlockDeviceFlags = packed struct(u32) {
     rotational: bool = false,
     supports_trim: bool = false,
     supports_flush: bool = true,
-    _padding: u27 = 0,
+    valid: bool = true,
+    _padding: u26 = 0,
 };
 
 // ============================================================================
@@ -136,7 +137,7 @@ pub const RequestQueue = struct {
     }
 
     pub fn isEmpty(self: *const RequestQueue) bool {
-        return self.head == null;
+        return self.count.load(.acquire) == 0;
     }
 
     pub fn len(self: *const RequestQueue) usize {
@@ -154,6 +155,7 @@ pub const BlockDeviceOps = struct {
     flush: *const fn (*BlockDevice) anyerror!void,
     trim: ?*const fn (*BlockDevice, u64, u32) anyerror!void,
     ioctl: ?*const fn (*BlockDevice, u32, ?*anyopaque) anyerror!usize,
+    cleanup: ?*const fn (*BlockDevice) void = null,
 };
 
 // ============================================================================
@@ -187,8 +189,8 @@ pub const BlockDevice = struct {
         total_sectors: u64,
         ops: BlockDeviceOps,
     ) BlockDevice {
-        var device_name: [32]u8 = undefined;
-        const len = std.math.min(name.len, 31);
+        var device_name: [32]u8 = @splat(0);
+        const len = @min(name.len, 31);
         @memcpy(device_name[0..len], name[0..len]);
 
         return .{
@@ -216,16 +218,20 @@ pub const BlockDevice = struct {
     }
 
     pub fn getCapacity(self: *const BlockDevice) u64 {
-        return self.total_sectors * self.sector_size;
+        return std.math.mul(u64, self.total_sectors, self.sector_size) catch std.math.maxInt(u64);
     }
 
     /// Read sectors from device
     pub fn read(self: *BlockDevice, sector: u64, count: u32, buffer: []u8) !void {
-        if (sector + count > self.total_sectors) {
+        if (self.sector_size == 0) return error.InvalidSectorSize;
+        if (sector > self.total_sectors or count > self.total_sectors - sector) {
             return error.OutOfBounds;
         }
 
-        if (buffer.len < count * self.sector_size) {
+        const required_u64 = std.math.mul(u64, @as(u64, count), @as(u64, self.sector_size)) catch
+            return error.Overflow;
+        const required_bytes = std.math.cast(usize, required_u64) orelse return error.Overflow;
+        if (buffer.len < required_bytes) {
             return error.BufferTooSmall;
         }
 
@@ -237,15 +243,19 @@ pub const BlockDevice = struct {
 
     /// Write sectors to device
     pub fn write(self: *BlockDevice, sector: u64, count: u32, buffer: []const u8) !void {
+        if (self.sector_size == 0) return error.InvalidSectorSize;
         if (self.flags.read_only) {
             return error.ReadOnly;
         }
 
-        if (sector + count > self.total_sectors) {
+        if (sector > self.total_sectors or count > self.total_sectors - sector) {
             return error.OutOfBounds;
         }
 
-        if (buffer.len < count * self.sector_size) {
+        const required_u64 = std.math.mul(u64, @as(u64, count), @as(u64, self.sector_size)) catch
+            return error.Overflow;
+        const required_bytes = std.math.cast(usize, required_u64) orelse return error.Overflow;
+        if (buffer.len < required_bytes) {
             return error.BufferTooSmall;
         }
 
@@ -268,6 +278,10 @@ pub const BlockDevice = struct {
     pub fn trim(self: *BlockDevice, sector: u64, count: u32) !void {
         if (!self.flags.supports_trim) {
             return error.NotSupported;
+        }
+
+        if (sector > self.total_sectors or count > self.total_sectors - sector) {
+            return error.OutOfBounds;
         }
 
         if (self.ops.trim) |trim_fn| {
@@ -294,6 +308,8 @@ pub const BlockDevice = struct {
     pub fn release(self: *BlockDevice) void {
         const old = self.refcount.fetchSub(1, .release);
         if (old == 1) {
+            // Acquire barrier ensures all prior accesses by other holders happen-before cleanup.
+            _ = self.refcount.load(.acquire);
             // Last reference - perform device cleanup
             if (self.ops.cleanup) |cleanup_fn| {
                 cleanup_fn(self);
@@ -397,20 +413,20 @@ pub const Partition = struct {
     }
 
     pub fn read(self: *Partition, sector: u64, count: u32, buffer: []u8) !void {
-        if (sector + count > self.sector_count) {
+        if (sector > self.sector_count or count > self.sector_count - sector) {
             return error.OutOfBounds;
         }
 
-        const absolute_sector = self.start_sector + sector;
+        const absolute_sector = std.math.add(u64, self.start_sector, sector) catch return error.OutOfBounds;
         try self.parent.read(absolute_sector, count, buffer);
     }
 
     pub fn write(self: *Partition, sector: u64, count: u32, buffer: []const u8) !void {
-        if (sector + count > self.sector_count) {
+        if (sector > self.sector_count or count > self.sector_count - sector) {
             return error.OutOfBounds;
         }
 
-        const absolute_sector = self.start_sector + sector;
+        const absolute_sector = std.math.add(u64, self.start_sector, sector) catch return error.OutOfBounds;
         try self.parent.write(absolute_sector, count, buffer);
     }
 };
@@ -435,7 +451,7 @@ pub fn registerDevice(device: *BlockDevice) !u32 {
         return error.TooManyDevices;
     }
 
-    for (block_devices, 0..) |*slot, i| {
+    for (&block_devices, 0..) |*slot, i| {
         if (slot.* == null) {
             slot.* = device;
             device.acquire();
@@ -461,10 +477,15 @@ pub fn unregisterDevice(device_id: u32) void {
     }
 }
 
-/// Get block device by ID
+/// Get block device by ID (acquires reference under registry_lock to prevent UAF)
 pub fn getDevice(device_id: u32) ?*BlockDevice {
     if (device_id >= MAX_BLOCK_DEVICES) return null;
-    return block_devices[device_id];
+    registry_lock.acquire();
+    defer registry_lock.release();
+
+    const device = block_devices[device_id] orelse return null;
+    device.acquire();
+    return device;
 }
 
 /// Get device count

@@ -2,6 +2,7 @@
 // PCI/PCIe device enumeration, configuration, and management
 
 const std = @import("std");
+const builtin = @import("builtin");
 const drivers = @import("drivers.zig");
 
 // ============================================================================
@@ -175,7 +176,12 @@ pub const PCIDevice = struct {
         const bar = self.bars[bar_index];
         if (bar == 0) return null;
 
-        // Check if this is a 64-bit BAR
+        // Check I/O space BAR (bit 0 == 1) BEFORE checking 64-bit MMIO type bits
+        if ((bar & 0x01) != 0) {
+            return bar & 0xFFFFFFFC;
+        }
+
+        // Memory space BAR: check if this is a 64-bit BAR (bits 2:1 == 0b10)
         if ((bar & 0x06) == 0x04) {
             if (bar_index >= 5) return null; // Invalid 64-bit BAR at index 5
 
@@ -184,7 +190,7 @@ pub const PCIDevice = struct {
             return (@as(u64, high) << 32) | low;
         }
 
-        // 32-bit BAR
+        // 32-bit MMIO BAR
         return bar & 0xFFFFFFF0;
     }
 
@@ -195,17 +201,55 @@ pub const PCIDevice = struct {
 };
 
 // ============================================================================
-// PCI Configuration Space I/O
+// PCI Configuration Space I/O (IRQ-safe atomic 0xCF8/0xCFC pair)
 // ============================================================================
+
+var pci_config_lock = std.atomic.Value(bool).init(false);
+
+fn lockPciConfigIrqSave() u64 {
+    const saved_flags = saveAndDisableIrqs();
+    while (pci_config_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+        std.atomic.spinLoopHint();
+    }
+    return saved_flags;
+}
+
+fn unlockPciConfigIrqRestore(saved_flags: u64) void {
+    pci_config_lock.store(false, .release);
+    restoreIrqs(saved_flags);
+}
+
+inline fn saveAndDisableIrqs() u64 {
+    if (comptime builtin.cpu.arch == .x86_64) {
+        var flags: u64 = undefined;
+        asm volatile ("pushfq; pop %[flags]; cli"
+            : [flags] "=r" (flags),
+        );
+        return flags;
+    }
+    return 0;
+}
+
+inline fn restoreIrqs(flags: u64) void {
+    if (comptime builtin.cpu.arch == .x86_64) {
+        if ((flags & 0x200) != 0) {
+            asm volatile ("sti");
+        }
+    }
+}
 
 pub fn readConfigDword(bus: u8, device: u5, function: u3, offset: u8) u32 {
     const address = PCIAddress.encode(bus, device, function, offset);
+    const flags = lockPciConfigIrqSave();
+    defer unlockPciConfigIrqRestore(flags);
     outl(PCI_CONFIG_ADDRESS, address);
     return inl(PCI_CONFIG_DATA);
 }
 
 pub fn writeConfigDword(bus: u8, device: u5, function: u3, offset: u8, value: u32) void {
     const address = PCIAddress.encode(bus, device, function, offset);
+    const flags = lockPciConfigIrqSave();
+    defer unlockPciConfigIrqRestore(flags);
     outl(PCI_CONFIG_ADDRESS, address);
     outl(PCI_CONFIG_DATA, value);
 }
@@ -347,10 +391,16 @@ pub const PCIEnumerator = struct {
         var result = std.ArrayList(PCIDevice).init(self.allocator);
         for (self.devices.items) |device| {
             if (device.class_code == class_code) {
-                result.append(device) catch break;
+                result.append(device) catch {
+                    result.deinit();
+                    return &[_]PCIDevice{};
+                };
             }
         }
-        return result.toOwnedSlice() catch &[_]PCIDevice{};
+        return result.toOwnedSlice() catch {
+            result.deinit();
+            return &[_]PCIDevice{};
+        };
     }
 };
 

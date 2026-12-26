@@ -32,11 +32,16 @@ pub const GpioRegs = extern struct {
     reserved11: u32,
     gppud: u32, // Pull-up/down enable (BCM2835)
     gppudclk: [2]u32, // Pull-up/down clock (BCM2835)
-    reserved12: [4]u32,
+    reserved12: [17]u32, // Padding from 0xA0 to 0xE4
     // BCM2711 (RPi 4) has different pull-up/down registers at offset 0xE4
     gpio_pup_pdn_cntrl: [4]u32, // Pull-up/down control (BCM2711)
-    reserved13: [13]u32, // Padding to reach 0xF4 total size
 };
+
+comptime {
+    std.debug.assert(@offsetOf(GpioRegs, "gppud") == 0x94);
+    std.debug.assert(@offsetOf(GpioRegs, "gpio_pup_pdn_cntrl") == 0xE4);
+    std.debug.assert(@sizeOf(GpioRegs) == 0xF4);
+}
 
 // GPIO base addresses
 pub const BCM2835_GPIO_BASE = 0x3F200000; // Raspberry Pi 3
@@ -78,9 +83,13 @@ pub const GpioDriver = struct {
         };
     }
 
+    fn maxPins(self: *const GpioDriver) u8 {
+        return if (self.is_bcm2711) 58 else 54;
+    }
+
     /// Set GPIO pin function
     pub fn setFunction(self: *GpioDriver, pin: u8, function: GpioFunction) void {
-        if (pin >= 54) return; // BCM has 54 GPIO pins
+        if (pin >= self.maxPins()) return; // BCM2835 has 54 pins; BCM2711 has 58
 
         const reg_index = pin / 10;
         const bit_offset: u5 = @intCast((pin % 10) * 3);
@@ -99,7 +108,7 @@ pub const GpioDriver = struct {
 
     /// Set GPIO pin high
     pub fn setPin(self: *GpioDriver, pin: u8) void {
-        if (pin >= 54) return;
+        if (pin >= self.maxPins()) return;
 
         const reg_index = pin / 32;
         const bit_offset: u5 = @intCast(pin % 32);
@@ -109,7 +118,7 @@ pub const GpioDriver = struct {
 
     /// Set GPIO pin low
     pub fn clearPin(self: *GpioDriver, pin: u8) void {
-        if (pin >= 54) return;
+        if (pin >= self.maxPins()) return;
 
         const reg_index = pin / 32;
         const bit_offset: u5 = @intCast(pin % 32);
@@ -119,7 +128,7 @@ pub const GpioDriver = struct {
 
     /// Read GPIO pin level
     pub fn readPin(self: *GpioDriver, pin: u8) bool {
-        if (pin >= 54) return false;
+        if (pin >= self.maxPins()) return false;
 
         const reg_index = pin / 32;
         const bit_offset: u5 = @intCast(pin % 32);
@@ -138,16 +147,21 @@ pub const GpioDriver = struct {
 
     /// Set pull-up/down for a pin
     pub fn setPull(self: *GpioDriver, pin: u8, pull: GpioPull) void {
-        if (pin >= 54) return;
+        if (pin >= self.maxPins()) return;
 
         if (self.is_bcm2711) {
-            // BCM2711 (Raspberry Pi 4) method
+            // BCM2711 (Raspberry Pi 4) uses 0b00=None, 0b01=PullUp, 0b10=PullDown
+            const bcm2711_pull: u32 = switch (pull) {
+                .None => 0b00,
+                .PullUp => 0b01,
+                .PullDown => 0b10,
+            };
             const reg_index = pin / 16;
             const bit_offset: u5 = @intCast((pin % 16) * 2);
 
             var val = self.regs.gpio_pup_pdn_cntrl[reg_index];
             val &= ~(@as(u32, 0b11) << bit_offset);
-            val |= @as(u32, @intFromEnum(pull)) << bit_offset;
+            val |= bcm2711_pull << bit_offset;
             self.regs.gpio_pup_pdn_cntrl[reg_index] = val;
         } else {
             // BCM2835 (Raspberry Pi 3) method
@@ -176,7 +190,7 @@ pub const GpioDriver = struct {
 
     /// Enable rising edge detection
     pub fn enableRisingEdge(self: *GpioDriver, pin: u8) void {
-        if (pin >= 54) return;
+        if (pin >= self.maxPins()) return;
 
         const reg_index = pin / 32;
         const bit_offset: u5 = @intCast(pin % 32);
@@ -186,7 +200,7 @@ pub const GpioDriver = struct {
 
     /// Enable falling edge detection
     pub fn enableFallingEdge(self: *GpioDriver, pin: u8) void {
-        if (pin >= 54) return;
+        if (pin >= self.maxPins()) return;
 
         const reg_index = pin / 32;
         const bit_offset: u5 = @intCast(pin % 32);
@@ -196,7 +210,7 @@ pub const GpioDriver = struct {
 
     /// Check if event was detected
     pub fn eventDetected(self: *GpioDriver, pin: u8) bool {
-        if (pin >= 54) return false;
+        if (pin >= self.maxPins()) return false;
 
         const reg_index = pin / 32;
         const bit_offset: u5 = @intCast(pin % 32);
@@ -206,7 +220,7 @@ pub const GpioDriver = struct {
 
     /// Clear event detection status
     pub fn clearEvent(self: *GpioDriver, pin: u8) void {
-        if (pin >= 54) return;
+        if (pin >= self.maxPins()) return;
 
         const reg_index = pin / 32;
         const bit_offset: u5 = @intCast(pin % 32);

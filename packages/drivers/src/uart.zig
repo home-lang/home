@@ -109,8 +109,10 @@ pub const Driver = struct {
         // Enable DLAB to set baud rate
         self.writeReg(Registers.LCR, LCR.DLAB);
 
-        // Set baud rate divisor
-        const divisor = self.config.clock_freq / (16 * self.config.baud_rate);
+        // Set baud rate divisor using u64 arithmetic to prevent overflow and div-by-zero
+        if (self.config.baud_rate == 0) return error.InvalidBaudRate;
+        const divisor = @as(u64, self.config.clock_freq) / (@as(u64, 16) * @as(u64, self.config.baud_rate));
+        if (divisor == 0 or divisor > 0xFFFF) return error.InvalidBaudRate;
         self.writeReg(Registers.DLL, @intCast(divisor & 0xFF));
         self.writeReg(Registers.DLH, @intCast((divisor >> 8) & 0xFF));
 
@@ -255,15 +257,18 @@ pub const PL011 = struct {
         base_address: usize,
 
         pub fn init(base_address: usize, baud_rate: u32, clock_freq: u32) !PL011.Driver {
+            if (baud_rate == 0) return error.InvalidBaudRate;
+
+            // Calculate divisor in u64 to prevent clock_freq * 4 overflow
+            const divisor = (@as(u64, clock_freq) * 4) / @as(u64, baud_rate);
+            const ibrd = divisor / 64;
+            const fbrd = divisor % 64;
+            if (ibrd == 0 or ibrd > 0xFFFF) return error.InvalidBaudRate;
+
             var driver = PL011.Driver{ .base_address = base_address };
 
             // Disable UART
             driver.writeReg(PL011Registers.CR, 0);
-
-            // Calculate divisor
-            const divisor = (clock_freq * 4) / baud_rate;
-            const ibrd = divisor / 64;
-            const fbrd = divisor % 64;
 
             driver.writeReg(PL011Registers.IBRD, @intCast(ibrd));
             driver.writeReg(PL011Registers.FBRD, @intCast(fbrd));
@@ -300,14 +305,14 @@ pub const PL011 = struct {
             return null;
         }
 
-        fn writeReg(self: *PL011.Driver, offset: u16, value: u16) void {
+        fn writeReg(self: *PL011.Driver, offset: u16, value: u32) void {
             const addr = self.base_address + offset;
             @as(*volatile u32, @ptrFromInt(addr)).* = value;
         }
 
-        fn readReg(self: *PL011.Driver, offset: u16) u16 {
+        fn readReg(self: *PL011.Driver, offset: u16) u32 {
             const addr = self.base_address + offset;
-            return @intCast(@as(*volatile u32, @ptrFromInt(addr)).*);
+            return @as(*volatile u32, @ptrFromInt(addr)).*;
         }
 
         pub const Writer = std.io.Writer(*PL011.Driver, error{}, writeFn);

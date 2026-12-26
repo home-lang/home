@@ -90,7 +90,7 @@ pub const FramebufferInfo = struct {
     format: PixelFormat,
 
     pub fn size(self: FramebufferInfo) usize {
-        return self.pitch * self.height;
+        return @as(usize, self.pitch) * @as(usize, self.height);
     }
 };
 
@@ -113,22 +113,24 @@ pub const Framebuffer = struct {
     pub fn putPixel(self: *Framebuffer, x: u32, y: u32, color: Color) void {
         if (x >= self.info.width or y >= self.info.height) return;
 
-        const offset = y * self.info.pitch + x * self.info.format.bytesPerPixel();
+        const bpp: usize = self.info.format.bytesPerPixel();
+        const offset = @as(usize, y) * @as(usize, self.info.pitch) + @as(usize, x) * bpp;
+        if (offset + bpp > self.buffer.len) return;
         const pixel_value = color.toU32(self.info.format);
 
-        switch (self.info.format.bytesPerPixel()) {
-            1 => self.buffer[offset] = @truncate(pixel_value),
+        switch (bpp) {
+            1 => @as(*volatile u8, &self.buffer[offset]).* = @truncate(pixel_value),
             2 => {
-                const ptr: *u16 = @ptrCast(@alignCast(&self.buffer[offset]));
+                const ptr: *align(1) volatile u16 = @ptrCast(&self.buffer[offset]);
                 ptr.* = @truncate(pixel_value);
             },
             3 => {
-                self.buffer[offset] = @truncate(pixel_value);
-                self.buffer[offset + 1] = @truncate(pixel_value >> 8);
-                self.buffer[offset + 2] = @truncate(pixel_value >> 16);
+                @as(*volatile u8, &self.buffer[offset]).* = @truncate(pixel_value);
+                @as(*volatile u8, &self.buffer[offset + 1]).* = @truncate(pixel_value >> 8);
+                @as(*volatile u8, &self.buffer[offset + 2]).* = @truncate(pixel_value >> 16);
             },
             4 => {
-                const ptr: *u32 = @ptrCast(@alignCast(&self.buffer[offset]));
+                const ptr: *align(1) volatile u32 = @ptrCast(&self.buffer[offset]);
                 ptr.* = pixel_value;
             },
             else => {},
@@ -138,15 +140,17 @@ pub const Framebuffer = struct {
     pub fn getPixel(self: *Framebuffer, x: u32, y: u32) ?Color {
         if (x >= self.info.width or y >= self.info.height) return null;
 
-        const offset = y * self.info.pitch + x * self.info.format.bytesPerPixel();
+        const bpp: usize = self.info.format.bytesPerPixel();
+        const offset = @as(usize, y) * @as(usize, self.info.pitch) + @as(usize, x) * bpp;
+        if (offset + bpp > self.buffer.len) return null;
 
-        const value = switch (self.info.format.bytesPerPixel()) {
-            1 => @as(u32, self.buffer[offset]),
-            2 => @as(u32, @as(*const u16, @ptrCast(@alignCast(&self.buffer[offset]))).*),
-            3 => @as(u32, self.buffer[offset]) |
-                (@as(u32, self.buffer[offset + 1]) << 8) |
-                (@as(u32, self.buffer[offset + 2]) << 16),
-            4 => @as(*const u32, @ptrCast(@alignCast(&self.buffer[offset]))).*,
+        const value = switch (bpp) {
+            1 => @as(u32, @as(*const volatile u8, &self.buffer[offset]).*),
+            2 => @as(u32, @as(*const align(1) volatile u16, @ptrCast(&self.buffer[offset])).*),
+            3 => @as(u32, @as(*const volatile u8, &self.buffer[offset]).*) |
+                (@as(u32, @as(*const volatile u8, &self.buffer[offset + 1]).*) << 8) |
+                (@as(u32, @as(*const volatile u8, &self.buffer[offset + 2]).*) << 16),
+            4 => @as(*const align(1) volatile u32, @ptrCast(&self.buffer[offset])).*,
             else => return null,
         };
 
@@ -176,8 +180,8 @@ pub const Framebuffer = struct {
     }
 
     pub fn drawRect(self: *Framebuffer, x: u32, y: u32, width: u32, height: u32, color: Color) void {
-        const x_end = @min(x + width, self.info.width);
-        const y_end = @min(y + height, self.info.height);
+        const x_end = @min(x +| width, self.info.width);
+        const y_end = @min(y +| height, self.info.height);
 
         var py = y;
         while (py < y_end) : (py += 1) {
@@ -189,22 +193,25 @@ pub const Framebuffer = struct {
     }
 
     pub fn drawLine(self: *Framebuffer, x0: i32, y0: i32, x1: i32, y1: i32, color: Color) void {
-        // Bresenham's line algorithm
-        const dx = @abs(x1 - x0);
-        const dy = @abs(y1 - y0);
-        const sx: i32 = if (x0 < x1) 1 else -1;
-        const sy: i32 = if (y0 < y1) 1 else -1;
-        var err = dx - dy;
+        // Bresenham's line algorithm in signed i64 to prevent underflow/overflow
+        const lx0: i64 = x0;
+        const ly0: i64 = y0;
+        const lx1: i64 = x1;
+        const ly1: i64 = y1;
 
-        var x = x0;
-        var y = y0;
+        const dx: i64 = @intCast(@abs(lx1 - lx0));
+        const dy: i64 = @intCast(@abs(ly1 - ly0));
+        const sx: i64 = if (lx0 < lx1) 1 else -1;
+        const sy: i64 = if (ly0 < ly1) 1 else -1;
+        var err: i64 = dx - dy;
+
+        var x: i64 = lx0;
+        var y: i64 = ly0;
 
         while (true) {
-            if (x >= 0 and y >= 0) {
-                self.putPixel(@intCast(x), @intCast(y), color);
-            }
+            self.putPixelSafe64(x, y, color);
 
-            if (x == x1 and y == y1) break;
+            if (x == lx1 and y == ly1) break;
 
             const e2 = 2 * err;
             if (e2 > -dy) {
@@ -219,20 +226,22 @@ pub const Framebuffer = struct {
     }
 
     pub fn drawCircle(self: *Framebuffer, cx: i32, cy: i32, radius: u32, color: Color) void {
-        // Midpoint circle algorithm
-        var x: i32 = 0;
-        var y: i32 = @intCast(radius);
-        var d: i32 = @intCast(3 - 2 * radius);
+        // Midpoint circle algorithm in signed i64 (avoids u32 underflow on 3 - 2*radius)
+        const lcx: i64 = cx;
+        const lcy: i64 = cy;
+        var x: i64 = 0;
+        var y: i64 = @intCast(radius);
+        var d: i64 = 3 - 2 * y;
 
         while (x <= y) {
-            self.putPixelSafe(cx + x, cy + y, color);
-            self.putPixelSafe(cx - x, cy + y, color);
-            self.putPixelSafe(cx + x, cy - y, color);
-            self.putPixelSafe(cx - x, cy - y, color);
-            self.putPixelSafe(cx + y, cy + x, color);
-            self.putPixelSafe(cx - y, cy + x, color);
-            self.putPixelSafe(cx + y, cy - x, color);
-            self.putPixelSafe(cx - y, cy - x, color);
+            self.putPixelSafe64(lcx + x, lcy + y, color);
+            self.putPixelSafe64(lcx - x, lcy + y, color);
+            self.putPixelSafe64(lcx + x, lcy - y, color);
+            self.putPixelSafe64(lcx - x, lcy - y, color);
+            self.putPixelSafe64(lcx + y, lcy + x, color);
+            self.putPixelSafe64(lcx - y, lcy + x, color);
+            self.putPixelSafe64(lcx + y, lcy - x, color);
+            self.putPixelSafe64(lcx - y, lcy - x, color);
 
             if (d < 0) {
                 d = d + 4 * x + 6;
@@ -244,15 +253,17 @@ pub const Framebuffer = struct {
         }
     }
 
-    fn putPixelSafe(self: *Framebuffer, x: i32, y: i32, color: Color) void {
-        if (x >= 0 and y >= 0) {
+    fn putPixelSafe64(self: *Framebuffer, x: i64, y: i64, color: Color) void {
+        if (x >= 0 and y >= 0 and x < self.info.width and y < self.info.height) {
             self.putPixel(@intCast(x), @intCast(y), color);
         }
     }
 
     pub fn scroll(self: *Framebuffer, lines: u32) void {
-        const bytes_per_line = self.info.pitch;
-        const scroll_bytes = lines * bytes_per_line;
+        const scroll_bytes = std.math.mul(usize, @as(usize, lines), @as(usize, self.info.pitch)) catch {
+            @memset(self.buffer, 0);
+            return;
+        };
 
         if (scroll_bytes >= self.buffer.len) {
             // Scroll entire screen, just clear
@@ -260,10 +271,10 @@ pub const Framebuffer = struct {
             return;
         }
 
-        // Move data up
+        // Move overlapping regions safely with copyForwards (dest < src)
         const src = self.buffer[scroll_bytes..];
         const dest = self.buffer[0 .. self.buffer.len - scroll_bytes];
-        @memcpy(dest, src);
+        std.mem.copyForwards(u8, dest, src);
 
         // Clear bottom
         const clear_start = self.buffer.len - scroll_bytes;
