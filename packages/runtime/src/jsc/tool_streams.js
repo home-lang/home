@@ -128,6 +128,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       destroyed: false,
       closed: false,
       error: null,
+      errorEmitted: false,
       closeWaiters: [],
       destroyCallbacks: [],
       autoDestroy: isTestMode ? opts.autoDestroy !== false : true,
@@ -198,8 +199,10 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       tick(function() {
         try {
           const emitErr = isTestMode ? cleanupError : state.error;
-          if (emitErr !== null && emitErr !== undefined && state.destroyCallbacks.length === 0)
+          if (emitErr !== null && emitErr !== undefined && state.destroyCallbacks.length === 0) {
+            state.errorEmitted = true;
             stream.emit('error', emitErr);
+          }
         }
         finally {
           state.closed = true;
@@ -227,6 +230,45 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     }
     return this;
   };
+  function errorOrDestroy(stream, err) {
+    const l = lives.get(stream);
+    if (l && l.autoDestroy !== false) {
+      stream.destroy(err);
+    } else {
+      if (l) {
+        if (l.error === null) l.error = err;
+        l.errorEmitted = true;
+      }
+      stream.emit('error', err);
+    }
+  }
+  function computeNewHighWaterMark(n) {
+    if (n >= 0x40000000) return 0x40000000;
+    n--;
+    n |= n >>> 1;
+    n |= n >>> 2;
+    n |= n >>> 4;
+    n |= n >>> 8;
+    n |= n >>> 16;
+    n++;
+    return n;
+  }
+  function maybeReadMore(stream) {
+    const state = readers.get(stream);
+    if (!state || state.readingMore || state.eof || life(stream).destroyed) return;
+    state.readingMore = true;
+    tick(function() {
+      let prevLen = state.length;
+      let prevPushed = state.pushedCount;
+      while (!state.reading && !state.eof && !life(stream).destroyed && state.length < state.highWaterMark) {
+        requestRead(stream);
+        if (prevLen === state.length && (state.length > 0 || prevPushed === state.pushedCount)) break;
+        prevLen = state.length;
+        prevPushed = state.pushedCount;
+      }
+      state.readingMore = false;
+    });
+  }
   function autoDestroy(stream) {
     if (life(stream).autoDestroy === false) return;
     const reader = readers.get(stream), writer = writers.get(stream);
@@ -287,6 +329,8 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     const state = readers.get(stream);
     if (life(stream).destroyed)
       return;
+    if (isTestMode && state.flowing && !state.queue.length && !state.eof)
+      requestRead(stream);
     while (state.flowing && state.queue.length && !life(stream).destroyed) {
       const chunk = state.queue.shift();
       state.length -= state.objectMode ? 1 : (chunk && typeof chunk.byteLength === 'number' ? chunk.byteLength : String(chunk).length);
@@ -329,7 +373,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     }
     const SD = isTestMode ? globalThis.__home_string_decoder : null;
     readers.set(this, {
-      queue: [], length: 0, objectMode, highWaterMark: watermark(options, 'readable', objectMode, this instanceof Duplex), flowing: null, eof: false, endEmitted: false, reading: false, scheduled: false, notified: false, demand: false, didRead: false, readableEnabled: options.readable !== false, allowHalfOpen: options.allowHalfOpen !== false, encoding: initEnc, defaultEncoding: defaultEnc, decoder: (initEnc && typeof SD === 'function') ? new SD(initEnc) : null
+      queue: [], length: 0, objectMode, highWaterMark: watermark(options, 'readable', objectMode, this instanceof Duplex), flowing: null, eof: false, endEmitted: false, reading: false, readingMore: false, needReadable: false, pushedCount: 0, awaitDrain: new Set(), scheduled: false, notified: false, demand: false, didRead: false, readableEnabled: options.readable !== false, allowHalfOpen: options.allowHalfOpen !== false, encoding: initEnc, defaultEncoding: defaultEnc, decoder: (initEnc && typeof SD === 'function') ? new SD(initEnc) : null
     });
     if (options.read)
       this._read = options.read;
@@ -463,9 +507,9 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
           self[prop] = function(...args) { return oldStream[prop](...args); };
         }
       }
-      for (const ev of ['error', 'close', 'destroy']) {
-        oldStream.on(ev, (...args) => self.emit(ev, ...args));
-      }
+      oldStream.on('error', (err) => errorOrDestroy(self, err));
+      oldStream.on('close', () => self.destroy());
+      oldStream.on('destroy', () => self.destroy());
       self._read = function() {
         if (paused) {
           paused = false;
@@ -485,6 +529,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     if (life(this).destroyed)
       return false;
     if (chunk === null) {
+      const wasReading = state.reading;
       state.reading = false;
       if (isTestMode && state.decoder && !state.eof) {
         const rem = state.decoder.end();
@@ -493,8 +538,14 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
           state.length += rem.length;
         }
       }
+      const shouldEmitSyncReadable = isTestMode && !wasReading && state.length > 0 && state.needReadable && this.listenerCount('readable') > 0;
       state.eof = true;
-      notifyReadable(this);
+      state.needReadable = false;
+      if (shouldEmitSyncReadable) {
+        this.emit('readable');
+      } else {
+        notifyReadable(this);
+      }
       scheduleRead(this);
       return false;
     }
@@ -523,19 +574,28 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     state.reading = false;
     if (!state.objectMode && (typeof value === 'string' ? value.length === 0 : value.byteLength === 0))
       return state.length < state.highWaterMark;
+    state.pushedCount++;
     if (isTestMode && state.objectMode && state.encoding && (Buffer.isBuffer(value) || ArrayBuffer.isView(value))) {
       const b = Buffer.isBuffer(value) ? value : Buffer.from(value.buffer, value.byteOffset, value.byteLength);
       value = state.decoder ? state.decoder.write(b) : b.toString(state.encoding);
     }
     if (isTestMode && !state.objectMode && state.encoding && Buffer.isBuffer(value)) {
       value = state.decoder ? state.decoder.write(value) : value.toString(state.encoding);
-      if (value.length === 0) return state.length < state.highWaterMark;
+      if (value.length === 0) {
+        if ((state.demand || state.flowing || this.listenerCount('readable') > 0) && state.length < state.highWaterMark) {
+          maybeReadMore(this);
+        }
+        return state.length < state.highWaterMark;
+      }
     }
     state.queue.push(value);
     state.length += state.objectMode ? 1 : (typeof value === 'string' ? value.length : value.byteLength);
+    state.needReadable = false;
     notifyReadable(this);
     if (state.flowing)
       scheduleRead(this);
+    else if (isTestMode && (state.demand || this.listenerCount('readable') > 0) && state.length < state.highWaterMark)
+      maybeReadMore(this);
     return state.length < state.highWaterMark;
   };
   Readable.prototype.read = function(size) {
@@ -545,41 +605,70 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       return null;
     if (size !== undefined && (!Number.isInteger(size) || size < 0))
       throw error('ERR_INVALID_ARG_VALUE', 'read size must be a non-negative integer');
-    if (!state.queue.length)
+    if (isTestMode && !state.objectMode && size !== undefined && size > state.highWaterMark) {
+      state.highWaterMark = computeNewHighWaterMark(size);
+    }
+    if (!state.queue.length || (isTestMode && size === 0 && state.length < state.highWaterMark))
       requestRead(this);
     if (!state.objectMode && size !== undefined && size > state.length && !state.eof) {
       requestRead(this);
-      if (size > state.length && !state.eof)
+      if (size > state.length && !state.eof) {
+        state.needReadable = true;
+        if (isTestMode && !state.reading && state.length < state.highWaterMark)
+          maybeReadMore(this);
         return null;
+      }
     }
     if (!state.queue.length || size === 0) {
-      if (state.eof)
+      if (state.eof && !state.queue.length)
         scheduleRead(this);
+      else if (!state.eof && (!state.queue.length || state.length < state.highWaterMark))
+        state.needReadable = true;
       return null;
     }
-    if (isTestMode && !state.eof && !state.reading) {
-      const preWanted = size === undefined ? state.length : Math.min(size, state.length);
+    const binarySingleChunk = isTestMode && !state.objectMode && !state.encoding && size === undefined;
+    if (isTestMode && !binarySingleChunk && !state.eof && !state.reading) {
+      const preWanted = state.objectMode ? 1 : (size === undefined ? state.length : Math.min(size, state.length));
       if (state.length - preWanted < state.highWaterMark) {
         requestRead(this);
       }
+    }
+    if (!state.queue.length) {
+      if (state.eof)
+        scheduleRead(this);
+      return null;
     }
     let value;
     if (state.objectMode) {
       value = state.queue.shift();
       state.length--;
     }
+    else if (binarySingleChunk) {
+      value = state.queue.shift();
+      state.length -= value.byteLength;
+      if (!state.eof && !state.reading && state.length < state.highWaterMark) {
+        requestRead(this);
+      }
+    }
     else if (isTestMode && state.encoding) {
       const wanted = size === undefined ? state.length : Math.min(size, state.length);
       let out = '';
       let remaining = wanted;
-      while (remaining > 0 && state.queue.length > 0) {
-        let next = state.queue.shift();
+      let consumed = 0;
+      while (remaining > 0 && consumed < state.queue.length) {
+        let next = state.queue[consumed];
         if (Buffer.isBuffer(next)) next = next.toString(state.encoding);
         const count = Math.min(remaining, next.length);
         out += next.slice(0, count);
-        if (count < next.length) state.queue.unshift(next.slice(count));
+        if (count < next.length) {
+          state.queue[consumed] = next.slice(count);
+        } else {
+          consumed++;
+        }
         remaining -= count;
       }
+      if (consumed === state.queue.length) state.queue.length = 0;
+      else if (consumed > 0) state.queue.splice(0, consumed);
       state.length -= out.length;
       value = out;
     }
@@ -587,20 +676,26 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       const wanted = size === undefined ? state.length : Math.min(size, state.length);
       const chunks = [];
       let remaining = wanted;
-      while (remaining > 0) {
-        const next = state.queue.shift();
+      let consumed = 0;
+      while (remaining > 0 && consumed < state.queue.length) {
+        const next = state.queue[consumed];
         const count = Math.min(remaining, next.byteLength);
         chunks.push(Buffer.from(next.buffer, next.byteOffset, count));
-        if (count < next.byteLength)
-          state.queue.unshift(next.subarray(count));
+        if (count < next.byteLength) {
+          state.queue[consumed] = next.subarray(count);
+        } else {
+          consumed++;
+        }
         remaining -= count;
       }
+      if (consumed === state.queue.length) state.queue.length = 0;
+      else if (consumed > 0) state.queue.splice(0, consumed);
       state.length -= wanted;
-      value = Buffer.concat(chunks, wanted);
+      value = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, wanted);
     }
     if (state.eof && !state.queue.length)
       scheduleRead(this);
-    else if (state.length < state.highWaterMark)
+    else if (!isTestMode && state.length < state.highWaterMark)
       tick(() => requestRead(this));
     state.didRead = true;
     this.emit('data', value);
@@ -632,7 +727,14 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     }
     if (name === 'readable') {
       if (isTestMode && state.flowing !== true) state.flowing = false;
-      if (state.queue.length > 0 || state.eof) notifyReadable(this);
+      if ((state.queue.length > 0 && !state.needReadable) || state.eof) notifyReadable(this);
+      else if (isTestMode) {
+        const self = this;
+        tick(() => {
+          if (!life(self).destroyed && !state.reading && !state.eof && state.length < state.highWaterMark)
+            requestRead(self);
+        });
+      }
       else requestRead(this);
     }
     return this;
@@ -698,18 +800,29 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       const l = life(this);
       return Boolean(r && r.readableEnabled !== false && !r.endEmitted && (l.destroyed || l.error !== null));
     });
+    property(Readable.prototype, 'readableBuffer', function() {
+      return readers.get(this).queue;
+    });
     property(Readable.prototype, '_readableState', function() {
+      const self = this;
       const r = readers.get(this);
+      const l = lives.get(this);
       return {
         get objectMode() { return r.objectMode; },
         get highWaterMark() { return r.highWaterMark; },
         get length() { return r.length; },
+        get buffer() { return r.queue; },
         get ended() { return r.eof; },
         get endEmitted() { return r.endEmitted; },
         get reading() { return r.reading; },
         get flowing() { return r.flowing; },
         get encoding() { return r.encoding; },
         get resumeScheduled() { return r.scheduled; },
+        get needReadable() { return !r.eof && r.length < r.highWaterMark; },
+        get pipes() { return (pipes.get(self) || []).map(p => p.destination); },
+        get pipesCount() { return (pipes.get(self) || []).length; },
+        get errored() { return l ? l.error : null; },
+        get errorEmitted() { return l ? l.errorEmitted : false; },
       };
     });
   }
@@ -923,29 +1036,54 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       }
       if (isTestMode && inCall) {
           syncDone = true;
-          state.pendingCallbacks++;
-          tick(function() {
-            state.pendingCallbacks--;
-            let shouldDrain = false;
-            if (!failure && !life(stream).destroyed && state.needDrain && state.length === 0 && !state.ending) {
-              state.needDrain = false;
-              shouldDrain = true;
-            }
-            const callback = item.callback;
-            if (callback)
-              callback(failure || undefined);
-            if (failure) {
-              stream.destroy(failure);
-              return;
-            }
-            if (life(stream).destroyed)
-              return;
-            if (shouldDrain) {
-              stream.emit('drain');
-            }
+          const callback = item.callback;
+          if (!callback && !failure && !(state.needDrain && state.length === 0 && !state.ending)) {
             pumpWrite(stream);
             finishWritable(stream);
-          });
+          } else {
+            state.pendingCallbacks++;
+            tick(function() {
+              state.pendingCallbacks--;
+              let shouldDrain = false;
+              if (!failure && !life(stream).destroyed && state.needDrain && state.length === 0 && !state.ending) {
+                state.needDrain = false;
+                shouldDrain = true;
+              }
+              if (callback)
+                callback(failure || undefined);
+              if (failure) {
+                stream.destroy(failure);
+                return;
+              }
+              if (life(stream).destroyed)
+                return;
+              if (shouldDrain) {
+                stream.emit('drain');
+              }
+              pumpWrite(stream);
+              finishWritable(stream);
+            });
+          }
+        } else if (isTestMode) {
+          let shouldDrain = false;
+          if (!failure && !life(stream).destroyed && state.needDrain && state.length === 0 && !state.ending) {
+            state.needDrain = false;
+            shouldDrain = true;
+          }
+          const callback = item.callback;
+          if (callback)
+            callback(failure || undefined);
+          if (failure) {
+            stream.destroy(failure);
+            return;
+          }
+          if (life(stream).destroyed)
+            return;
+          if (shouldDrain) {
+            stream.emit('drain');
+          }
+          pumpWrite(stream);
+          finishWritable(stream);
         } else {
           state.pendingCallbacks++;
           tick(function() {
@@ -1109,11 +1247,15 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       const l = life(this);
       return Boolean(w && w.writableEnabled !== false && !w.finished && (l.destroyed || l.error !== null));
     });
+    property(Writable.prototype, 'writableBuffer', function() {
+      return writers.get(this).queue;
+    });
     property(Writable.prototype, 'writableDefaultEncoding', function() {
       return writers.get(this).defaultEncoding;
     });
     property(Writable.prototype, '_writableState', function() {
       const w = writers.get(this);
+      const l = lives.get(this);
       return {
         get objectMode() { return w.objectMode; },
         get highWaterMark() { return w.highWaterMark; },
@@ -1129,6 +1271,8 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         getBuffer() { return w.queue.slice(); },
         get defaultEncoding() { return w.defaultEncoding; },
         get decodeStrings() { return w.decodeStrings; },
+        get errored() { return l ? l.error : null; },
+        get errorEmitted() { return l ? l.errorEmitted : false; },
       };
     });
   }
@@ -1195,6 +1339,11 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
   for (const key of Reflect.ownKeys(Writable.prototype)) {
     if (key !== 'constructor')
       Object.defineProperty(Duplex.prototype, key, Object.getOwnPropertyDescriptor(Writable.prototype, key));
+  }
+  if (isTestMode) {
+    Writable.prototype.pipe = function pipe() {
+      errorOrDestroy(this, error('ERR_STREAM_CANNOT_PIPE', 'Cannot pipe, not readable'));
+    };
   }
   Object.defineProperty(Writable, Symbol.hasInstance, {
     value: function(value) {
@@ -1312,11 +1461,18 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       throw error('ERR_INVALID_ARG_TYPE', 'The "destination" argument must be an object.');
     }
     const source = this;
+    const srcState = readers.get(source);
     function ondata(chunk) {
-      if (typeof destination.write === 'function' && !destination.write(chunk))
+      if (typeof destination.write === 'function' && destination.write(chunk) === false) {
+        if (isTestMode && srcState) srcState.awaitDrain.add(destination);
         source.pause();
+      }
     }
     function ondrain() {
+      if (isTestMode && srcState) {
+        srcState.awaitDrain.delete(destination);
+        if (srcState.awaitDrain.size > 0) return;
+      }
       source.resume();
     }
     function onend() {
@@ -1324,30 +1480,42 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         destination.end();
     }
     function onerror(er) {
-      cleanup();
+      source.unpipe(destination);
       if (typeof destination.listenerCount === 'function' && destination.listenerCount('error') === 0) {
-        const dl = lives.get(destination);
-        if (dl && dl.autoDestroy !== false && typeof destination.destroy === 'function') {
-          destination.destroy(er);
-        } else {
-          destination.emit('error', er);
-        }
+        destination.emit('error', er);
       }
+    }
+    function onclose() {
+      source.unpipe(destination);
+    }
+    function onfinish() {
+      source.unpipe(destination);
     }
     function cleanup() {
       source.removeListener('data', ondata);
       source.removeListener('end', onend);
       if (typeof destination.removeListener === 'function') {
         destination.removeListener('drain', ondrain);
-        destination.removeListener('close', cleanup);
-        destination.removeListener('finish', cleanup);
+        destination.removeListener('close', onclose);
+        destination.removeListener('finish', onfinish);
         destination.removeListener('error', onerror);
       }
+      if (isTestMode && srcState) srcState.awaitDrain.delete(destination);
       const links = pipes.get(source);
       if (links) {
         const index = links.indexOf(link);
         if (index !== -1)
           links.splice(index, 1);
+        if (isTestMode && links.length === 0) {
+          if (srcState) {
+            srcState.flowing = false;
+            if (!srcState.eof && !srcState.reading && srcState.length < srcState.highWaterMark) {
+              maybeReadMore(source);
+            }
+          }
+        } else if (isTestMode && srcState && srcState.awaitDrain.size === 0 && srcState.flowing === false) {
+          source.resume();
+        }
       }
     }
     const link = {
@@ -1359,8 +1527,8 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     if (typeof destination.on === 'function') {
       destination.on('drain', ondrain);
       destination.on('error', onerror);
-      destination.once('close', cleanup);
-      destination.once('finish', cleanup);
+      destination.once('close', onclose);
+      destination.once('finish', onfinish);
     }
     source.once('end', onend);
     source.on('data', ondata);
