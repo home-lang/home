@@ -89,6 +89,9 @@ pub const Emitter = struct {
     strip_namespace_exports: bool = false,
     in_ambient_namespace: bool = false,
     current_fn_jsdoc: ?[]const u8 = null,
+    /// Signature type → the function that declares it, or `none_node_id` when
+    /// several functions with different parameter names share the type.
+    signature_decls: ?std.AutoHashMapUnmanaged(ts_checker.TypeId, NodeId) = null,
 
     pub fn init(
         gpa: std.mem.Allocator,
@@ -136,6 +139,7 @@ pub const Emitter = struct {
         self.type_names.deinit(self.gpa);
         self.kept_locals.deinit(self.gpa);
         self.kept_namespace_members.deinit(self.gpa);
+        if (self.signature_decls) |*decls| decls.deinit(self.gpa);
         js_emit.deinitConstEnumMap(self.gpa, &self.local_const_enums);
         for (self.diagnostics.items) |d| self.gpa.free(d.message);
         self.diagnostics.deinit(self.gpa);
@@ -1232,6 +1236,13 @@ pub const Emitter = struct {
                 return;
             }
             const members = ti.objectMembers(id);
+            for (members) |m| {
+                // The checker's own shape for `Promise<T>` records `T` here.
+                if (!std.mem.eql(u8, self.interner.get(m.name), "__home_promise_value")) continue;
+                try buf.appendSlice(self.gpa, "Promise<");
+                try self.renderTypeIdInto(buf, ti, m.type, rec_depth + 1, indent_depth, stack, false, false, false);
+                return buf.append(self.gpa, '>');
+            }
             if (readonly_tuple) {
                 var tuple_count: usize = 0;
                 var all_tuple = true;
@@ -1322,31 +1333,8 @@ pub const Emitter = struct {
             return;
         }
         if (flags.is_signature) {
-            const sig_payload = ti.pool.signature_payloads.items[ti.pool.payloadOf(id)];
-            if (sig_payload.is_abstract_construct) try buf.appendSlice(self.gpa, "abstract ");
-            if (sig_payload.is_construct) try buf.appendSlice(self.gpa, "new ");
-            try buf.append(self.gpa, '(');
-            var emitted = false;
-            if (sig_payload.has_this_type and sig_payload.this_type != ts_checker.types.Primitive.none) {
-                try buf.appendSlice(self.gpa, "this: ");
-                try self.renderTypeIdInto(buf, ti, sig_payload.this_type, rec_depth + 1, indent_depth, stack, false, false, false);
-                emitted = true;
-            }
-            const params = ti.signatureParams(id);
-            for (params, 0..) |p, pi| {
-                if (emitted) try buf.appendSlice(self.gpa, ", ");
-                var pbuf: [24]u8 = undefined;
-                try buf.appendSlice(self.gpa, std.fmt.bufPrint(&pbuf, "arg{d}: ", .{pi}) catch "arg: ");
-                try self.renderTypeIdInto(buf, ti, p, rec_depth + 1, indent_depth, stack, false, false, false);
-                emitted = true;
-            }
-            try buf.appendSlice(self.gpa, ") => ");
-            if (ti.signatureReturn(id)) |ret| {
-                try self.renderTypeIdInto(buf, ti, ret, rec_depth + 1, indent_depth, stack, false, false, false);
-            } else {
-                try buf.appendSlice(self.gpa, "void");
-            }
-            return;
+            const decl = try self.signatureDeclOf(ti, id);
+            return self.renderSignatureInto(buf, ti, id, decl, " => ", rec_depth, indent_depth, stack);
         }
         if (flags.is_keyof) {
             const pi = ti.pool.payloadOf(id);
@@ -1452,61 +1440,317 @@ pub const Emitter = struct {
         stack: *std.ArrayListUnmanaged(ts_checker.TypeId),
     ) TypeRenderErr!void {
         const member_name = self.interner.get(m.name);
+        const decl = self.memberDeclOf(m);
+        const is_signature = ti.isSignature(m.type);
         const is_call_sig = std.mem.eql(u8, member_name, "__call");
         const is_construct_sig = std.mem.eql(u8, member_name, "__construct");
-        if ((is_call_sig or is_construct_sig) and ti.isSignature(m.type)) {
+        if ((is_call_sig or is_construct_sig) and is_signature) {
             if (is_construct_sig) try buf.appendSlice(self.gpa, "new ");
-            try buf.append(self.gpa, '(');
-            const sig_params = ti.signatureParams(m.type);
-            for (sig_params, 0..) |p, pi| {
-                if (pi > 0) try buf.appendSlice(self.gpa, ", ");
-                var pbuf: [24]u8 = undefined;
-                try buf.appendSlice(self.gpa, std.fmt.bufPrint(&pbuf, "arg{d}: ", .{pi}) catch "arg: ");
-                try self.renderTypeIdInto(buf, ti, p, rec_depth + 1, indent_depth, stack, false, false, false);
-            }
-            try buf.appendSlice(self.gpa, "): ");
-            if (ti.signatureReturn(m.type)) |ret| {
-                try self.renderTypeIdInto(buf, ti, ret, rec_depth + 1, indent_depth, stack, false, false, false);
-            } else {
-                try buf.appendSlice(self.gpa, "void");
-            }
-            return;
+            return self.renderSignatureInto(buf, ti, m.type, decl.signature, ": ", rec_depth, indent_depth, stack);
         }
         if (m.is_readonly and !m.is_namespace_export) try buf.appendSlice(self.gpa, "readonly ");
-        const valid_ident = blk: {
-            if (member_name.len == 0) break :blk false;
-            const c0 = member_name[0];
-            if (!(std.ascii.isAlphabetic(c0) or c0 == '_' or c0 == '$')) break :blk false;
-            for (member_name[1..]) |ch| {
-                if (!(std.ascii.isAlphanumeric(ch) or ch == '_' or ch == '$')) break :blk false;
-            }
-            break :blk true;
-        };
-        if (valid_ident) {
-            try buf.appendSlice(self.gpa, member_name);
+        if (decl.written_name == null and std.mem.startsWith(u8, member_name, "Symbol.")) {
+            // The checker names a `[Symbol.iterator]` member "Symbol.iterator",
+            // and one keyed by a unique symbol `key` "[computed:key]".
+            try buf.print(self.gpa, "[{s}]", .{member_name});
+        } else if (decl.written_name == null and std.mem.startsWith(u8, member_name, computed_name_prefix)) {
+            const key = member_name[computed_name_prefix.len .. member_name.len - 1];
+            try self.noteImportUse(key[0 .. std.mem.indexOfScalar(u8, key, '.') orelse key.len]);
+            try buf.print(self.gpa, "[{s}]", .{key});
         } else {
-            try appendEscapedDoubleQuoted(buf, self.gpa, member_name);
+            try self.appendPropertyName(buf, member_name, decl.written_name);
         }
         if (m.is_optional) try buf.append(self.gpa, '?');
-        if (m.is_method and ti.isSignature(m.type)) {
-            try buf.append(self.gpa, '(');
-            const sig_params = ti.signatureParams(m.type);
-            for (sig_params, 0..) |p, pi| {
-                if (pi > 0) try buf.appendSlice(self.gpa, ", ");
-                var pbuf: [24]u8 = undefined;
-                try buf.appendSlice(self.gpa, std.fmt.bufPrint(&pbuf, "arg{d}: ", .{pi}) catch "arg: ");
-                try self.renderTypeIdInto(buf, ti, p, rec_depth + 1, indent_depth, stack, false, false, false);
+        if (m.is_method and is_signature) {
+            return self.renderSignatureInto(buf, ti, m.type, decl.signature, ": ", rec_depth, indent_depth, stack);
+        }
+        try buf.appendSlice(self.gpa, ": ");
+        if (is_signature and decl.signature != null) {
+            if (std.mem.indexOfScalar(ts_checker.TypeId, stack.items, m.type) != null) return error.CyclicStructure;
+            try stack.append(self.gpa, m.type);
+            defer _ = stack.pop();
+            return self.renderSignatureInto(buf, ti, m.type, decl.signature, " => ", rec_depth, indent_depth, stack);
+        }
+        try self.renderTypeIdInto(buf, ti, m.type, rec_depth + 1, indent_depth, stack, false, false, false);
+    }
+
+    const computed_name_prefix = "[computed:";
+
+    /// The syntax a signature type was declared with. A signature type itself
+    /// has no parameter names, type parameters or optional markers.
+    const SignatureDecl = struct {
+        type_params: []const NodeId,
+        params: []const NodeId,
+        return_type: NodeId,
+        /// The written types are the signature's own and may be printed as is.
+        /// Otherwise only the names are used.
+        types_apply: bool,
+        /// The syntax may name types the declaration file cannot see.
+        has_local_types: bool = false,
+    };
+
+    const MemberDecl = struct {
+        written_name: ?[]const u8 = null,
+        signature: ?SignatureDecl = null,
+    };
+
+    fn memberDeclOf(self: *const Emitter, m: ts_checker.types.ObjectMember) MemberDecl {
+        const node = m.decl_node;
+        if (node == hir_mod.none_node_id or node >= self.hir.nodeCount()) return .{};
+        switch (self.hir.kindOf(node)) {
+            .object_property => {
+                const op = hir_mod.objectPropertyOf(self.hir, node);
+                return .{
+                    .written_name = if (op.is_computed) null else self.writtenKey(op.key, m.name),
+                    .signature = if (self.isFunctionNode(op.value) and self.hir.typeOf(op.value) == m.type) self.fnSignatureDecl(op.value) else null,
+                };
+            },
+            .fn_decl => {
+                const f = hir_mod.fnDeclOf(self.hir, node);
+                return .{
+                    .written_name = if (f.flags.is_computed_name) null else self.writtenKey(f.name, m.name),
+                    .signature = if (self.hir.typeOf(node) == m.type) self.fnSignatureDecl(node) else null,
+                };
+            },
+            .interface_member => {
+                const im = hir_mod.interfaceMemberOf(self.hir, node);
+                if (im.name != m.name) return .{};
+                var decl: MemberDecl = .{};
+                if (hir_mod.interfaceMemberKeyExpr(self.hir, node) == hir_mod.none_node_id) {
+                    const accessor = hir_mod.interfaceMemberAccessor(self.hir, node);
+                    decl.written_name = self.sourceSlice(if (accessor) |a| a.name_span else self.hir.spanOf(node));
+                }
+                if (im.type_node != hir_mod.none_node_id and self.hir.kindOf(im.type_node) == .fn_type) {
+                    const ft = hir_mod.fnTypeOf(self.hir, im.type_node);
+                    decl.signature = .{
+                        .type_params = self.hir.childSlice(ft.type_params_start, ft.type_params_len),
+                        .params = self.hir.childSlice(ft.params_start, ft.params_len),
+                        .return_type = ft.return_type,
+                        // The member may come from an instantiated generic type.
+                        .types_apply = false,
+                    };
+                }
+                return decl;
+            },
+            else => return .{},
+        }
+    }
+
+    /// The source text of `key` when it spells the property `name`.
+    fn writtenKey(self: *const Emitter, key: NodeId, name: string_interner.StringId) ?[]const u8 {
+        if (key == hir_mod.none_node_id) return null;
+        const spelled = switch (self.hir.kindOf(key)) {
+            .identifier => hir_mod.identifierOf(self.hir, key).name,
+            .literal_string => hir_mod.literalStringOf(self.hir, key).value,
+            else => return null,
+        };
+        return if (spelled == name) self.sourceSlice(self.hir.spanOf(key)) else null;
+    }
+
+    fn fnSignatureDecl(self: *const Emitter, node: NodeId) SignatureDecl {
+        const has_local_types = self.isBesideLocalTypes(node);
+        return .{
+            .type_params = hir_mod.fnTypeParams(self.hir, node),
+            .params = hir_mod.fnParams(self.hir, node),
+            .return_type = hir_mod.fnDeclOf(self.hir, node).return_type,
+            .types_apply = !has_local_types,
+            .has_local_types = has_local_types,
+        };
+    }
+
+    /// Whether `node` is inside a block that declares types. Those names mean
+    /// nothing in the declaration file.
+    fn isBesideLocalTypes(self: *const Emitter, node: NodeId) bool {
+        var cur = self.hir.parentOf(node);
+        while (cur != hir_mod.none_node_id) : (cur = self.hir.parentOf(cur)) {
+            if (self.hir.kindOf(cur) != .block_stmt or self.hir.parentOf(cur) == hir_mod.none_node_id) continue;
+            for (hir_mod.blockStmts(self.hir, cur)) |stmt| switch (self.hir.kindOf(stmt)) {
+                .type_alias_decl, .interface_decl, .class_decl, .enum_decl => return true,
+                else => {},
+            };
+        }
+        return false;
+    }
+
+    /// The function a bare signature type comes from. Signature types are
+    /// shared by structure, so only its names are certain to fit.
+    fn signatureDeclOf(self: *Emitter, ti: *const ts_checker.Interner, id: ts_checker.TypeId) error{OutOfMemory}!?SignatureDecl {
+        if (self.signature_decls == null) {
+            self.signature_decls = .empty;
+            const decls = &self.signature_decls.?;
+            for (0..self.hir.nodeCount()) |index| {
+                const node: NodeId = @intCast(index);
+                if (node == hir_mod.none_node_id or !self.isFunctionNode(node)) continue;
+                const t = self.hir.typeOf(node);
+                if (t == 0 or !ti.isSignature(t)) continue;
+                const entry = try decls.getOrPut(self.gpa, t);
+                if (!entry.found_existing) {
+                    entry.value_ptr.* = node;
+                } else if (entry.value_ptr.* != hir_mod.none_node_id and !self.sameParameterNames(entry.value_ptr.*, node)) {
+                    entry.value_ptr.* = hir_mod.none_node_id;
+                }
             }
-            try buf.appendSlice(self.gpa, "): ");
-            if (ti.signatureReturn(m.type)) |ret| {
-                try self.renderTypeIdInto(buf, ti, ret, rec_depth + 1, indent_depth, stack, false, false, false);
+        }
+        const node = self.signature_decls.?.get(id) orelse return null;
+        if (node == hir_mod.none_node_id) return null;
+        var decl = self.fnSignatureDecl(node);
+        decl.types_apply = false;
+        return decl;
+    }
+
+    fn sameParameterNames(self: *const Emitter, a: NodeId, b: NodeId) bool {
+        const a_params = hir_mod.fnParams(self.hir, a);
+        const b_params = hir_mod.fnParams(self.hir, b);
+        if (a_params.len != b_params.len) return false;
+        for (a_params, b_params) |a_node, b_node| {
+            const x = hir_mod.parameterOf(self.hir, a_node);
+            const y = hir_mod.parameterOf(self.hir, b_node);
+            if (self.parameterIsOptional(x) != self.parameterIsOptional(y)) return false;
+            if (self.hir.kindOf(x.name) != .identifier or self.hir.kindOf(y.name) != .identifier) return false;
+            if (hir_mod.identifierOf(self.hir, x.name).name != hir_mod.identifierOf(self.hir, y.name).name) return false;
+        }
+        return true;
+    }
+
+    fn parameterIsOptional(_: *const Emitter, p: hir_mod.ParameterPayload) bool {
+        return (p.flags.is_optional or p.default_value != hir_mod.none_node_id) and !p.flags.is_rest;
+    }
+
+    fn isThisParameter(self: *const Emitter, p: hir_mod.ParameterPayload) bool {
+        return p.name != hir_mod.none_node_id and self.hir.kindOf(p.name) == .identifier and
+            std.mem.eql(u8, self.interner.get(hir_mod.identifierOf(self.hir, p.name).name), "this");
+    }
+
+    /// Render `<T>(x: T)`, `separator` and the return type.
+    fn renderSignatureInto(
+        self: *Emitter,
+        buf: *std.ArrayListUnmanaged(u8),
+        ti: *const ts_checker.Interner,
+        signature: ts_checker.TypeId,
+        declared: ?SignatureDecl,
+        separator: []const u8,
+        rec_depth: u32,
+        indent_depth: u32,
+        stack: *std.ArrayListUnmanaged(ts_checker.TypeId),
+    ) TypeRenderErr!void {
+        const param_types = ti.signatureParams(signature);
+        const decl: ?SignatureDecl = if (declared) |d| blk: {
+            var count: usize = 0;
+            for (d.params) |node| {
+                if (!self.isThisParameter(hir_mod.parameterOf(self.hir, node))) count += 1;
+            }
+            break :blk if (count == param_types.len) d else null;
+        } else null;
+        const payload = ti.pool.signature_payloads.items[ti.pool.payloadOf(signature)];
+        // A construct signature member has already printed its `new`.
+        if (std.mem.eql(u8, separator, " => ")) {
+            if (payload.is_abstract_construct) try buf.appendSlice(self.gpa, "abstract ");
+            if (payload.is_construct) try buf.appendSlice(self.gpa, "new ");
+        }
+        if (decl) |d| {
+            if (d.has_local_types) {
+                try self.renderTypeParametersInto(buf, ti, d.type_params, rec_depth, indent_depth, stack);
             } else {
-                try buf.appendSlice(self.gpa, "void");
+                try self.appendEmitted(buf, indent_depth, emitTypeParameters, d.type_params);
+            }
+        }
+        try buf.append(self.gpa, '(');
+        if (decl) |d| {
+            var index: usize = 0;
+            for (d.params, 0..) |node, i| {
+                if (i > 0) try buf.appendSlice(self.gpa, ", ");
+                const p = hir_mod.parameterOf(self.hir, node);
+                const is_this = self.isThisParameter(p);
+                const is_optional = self.parameterIsOptional(p);
+                if (p.flags.is_rest) try buf.appendSlice(self.gpa, "...");
+                if (p.name != hir_mod.none_node_id) try self.appendEmitted(buf, indent_depth, emitBindingName, p.name);
+                try buf.appendSlice(self.gpa, if (is_optional) "?: " else ": ");
+                if (is_this and !d.types_apply and payload.has_this_type) {
+                    try self.renderTypeIdInto(buf, ti, payload.this_type, rec_depth + 1, indent_depth, stack, false, false, false);
+                } else if (p.type_annotation != hir_mod.none_node_id and (d.types_apply or is_this)) {
+                    try self.appendEmitted(buf, indent_depth, emitTypeNode, p.type_annotation);
+                } else if (is_this) {
+                    try buf.appendSlice(self.gpa, "any");
+                } else {
+                    try self.renderTypeIdInto(buf, ti, param_types[index], rec_depth + 1, indent_depth, stack, false, is_optional, false);
+                }
+                if (!is_this) index += 1;
             }
         } else {
-            try buf.appendSlice(self.gpa, ": ");
-            try self.renderTypeIdInto(buf, ti, m.type, rec_depth + 1, indent_depth, stack, false, false, false);
+            if (payload.has_this_type) {
+                try buf.appendSlice(self.gpa, "this: ");
+                try self.renderTypeIdInto(buf, ti, payload.this_type, rec_depth + 1, indent_depth, stack, false, false, false);
+            }
+            for (param_types, 0..) |p, i| {
+                if (i > 0 or payload.has_this_type) try buf.appendSlice(self.gpa, ", ");
+                try buf.print(self.gpa, "arg{d}: ", .{i});
+                try self.renderTypeIdInto(buf, ti, p, rec_depth + 1, indent_depth, stack, false, false, false);
+            }
         }
+        try buf.append(self.gpa, ')');
+        try buf.appendSlice(self.gpa, separator);
+        if (decl) |d| {
+            if (d.types_apply and d.return_type != hir_mod.none_node_id) {
+                return self.appendEmitted(buf, indent_depth, emitTypeNode, d.return_type);
+            }
+        }
+        const ret = ti.signatureReturn(signature) orelse return buf.appendSlice(self.gpa, "void");
+        try self.renderTypeIdInto(buf, ti, ret, rec_depth + 1, indent_depth, stack, false, false, false);
+    }
+
+    /// Render type parameters from their checked types rather than their syntax.
+    fn renderTypeParametersInto(
+        self: *Emitter,
+        buf: *std.ArrayListUnmanaged(u8),
+        ti: *const ts_checker.Interner,
+        parameters: []const NodeId,
+        rec_depth: u32,
+        indent_depth: u32,
+        stack: *std.ArrayListUnmanaged(ts_checker.TypeId),
+    ) TypeRenderErr!void {
+        if (parameters.len == 0) return;
+        try buf.append(self.gpa, '<');
+        for (parameters, 0..) |node, i| {
+            if (i > 0) try buf.appendSlice(self.gpa, ", ");
+            const parameter = hir_mod.typeParameterOf(self.hir, node);
+            if (parameter.is_const) try buf.appendSlice(self.gpa, "const ");
+            try buf.appendSlice(self.gpa, self.interner.get(parameter.name));
+            const t = self.hir.typeOf(node);
+            if (t == 0 or t >= ti.pool.typeCount() or !ti.pool.flagsOf(t).is_type_parameter) continue;
+            const checked = ti.pool.type_parameter_payloads.items[ti.pool.payloadOf(t)];
+            if (parameter.constraint != hir_mod.none_node_id) {
+                try buf.appendSlice(self.gpa, " extends ");
+                try self.renderTypeIdInto(buf, ti, checked.constraint, rec_depth + 1, indent_depth, stack, false, false, false);
+            }
+            if (parameter.default != hir_mod.none_node_id) {
+                try buf.appendSlice(self.gpa, " = ");
+                try self.renderTypeIdInto(buf, ti, checked.default, rec_depth + 1, indent_depth, stack, false, false, false);
+            }
+        }
+        try buf.append(self.gpa, '>');
+    }
+
+    /// Run one of the syntax emitters with `buf` as its output.
+    fn appendEmitted(
+        self: *Emitter,
+        buf: *std.ArrayListUnmanaged(u8),
+        indent_depth: u32,
+        comptime emit: anytype,
+        arg: anytype,
+    ) error{OutOfMemory}!void {
+        const out = self.out;
+        const depth = self.depth;
+        const source_map = self.options.source_map;
+        self.out = buf.*;
+        self.depth = indent_depth;
+        self.options.source_map = null;
+        defer {
+            buf.* = self.out;
+            self.out = out;
+            self.depth = depth;
+            self.options.source_map = source_map;
+        }
+        emit(self, arg) catch return error.OutOfMemory;
     }
 
     fn renderInferredType(
@@ -4731,4 +4975,50 @@ fn expectInferred(src: []const u8, expected: []const u8) !void {
     em.setSource(src);
     try em.emitSourceFile(s.root);
     try T.expectEqualStrings(expected, em.out.items);
+}
+
+test "d.ts: inferred functions keep type parameters and parameter names" {
+    try expectInferred(
+        \\export const o = {
+        \\    f<T extends string>(x: T, y?: number, ...z: T[]): T { return x; },
+        \\    "a-b"({ p }: { p: number }, q = 1) { return p; },
+        \\    g: <U>(x: U) => x,
+        \\    is(x: unknown): x is string { return true; },
+        \\};
+        \\export function make() { return <T>(x: T) => x; }
+        \\export function local() {
+        \\    type Hidden = string;
+        \\    return { m(x: Hidden) {}, g<T extends Hidden>(x: T) {} };
+        \\}
+        \\
+    ,
+        \\export declare const o: {
+        \\    f<T extends string>(x: T, y?: number, ...z: T[]): T;
+        \\    "a-b"({ p }: {
+        \\        p: number;
+        \\    }, q?: number): number;
+        \\    g: <U>(x: U) => U;
+        \\    is(x: unknown): x is string;
+        \\};
+        \\export declare function make(): <T>(x: T) => T;
+        \\export declare function local(): {
+        \\    m(x: string): void;
+        \\    g<T extends string>(x: T): void;
+        \\};
+        \\
+    );
+}
+
+test "d.ts: inferred promises print as Promise" {
+    try expectInferred(
+        \\export const a = async () => 1;
+        \\export const o = { async m(x: string) { return [x]; } };
+        \\
+    ,
+        \\export declare const a: () => Promise<number>;
+        \\export declare const o: {
+        \\    m(x: string): Promise<string[]>;
+        \\};
+        \\
+    );
 }
