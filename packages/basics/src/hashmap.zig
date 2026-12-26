@@ -73,16 +73,35 @@ pub fn HashMap(comptime K: type, comptime V: type) type {
             return null;
         }
 
-        /// Remove a key-value pair
+        /// Remove a key-value pair using backward-shift deletion so open-addressing
+        /// linear-probing chains for colliding live keys remain intact.
         pub fn remove(self: *Self, key: K) ?V {
             const index = self.findSlot(key);
-            if (self.entries[index].occupied and self.keysEqual(self.entries[index].key, key)) {
-                const value = self.entries[index].value;
-                self.entries[index].occupied = false;
-                self.len -= 1;
-                return value;
+            if (!self.entries[index].occupied or !self.keysEqual(self.entries[index].key, key)) {
+                return null;
             }
-            return null;
+            const value = self.entries[index].value;
+            self.entries[index].occupied = false;
+            self.len -= 1;
+
+            // Backward-shift subsequent entries in the same cluster whose home
+            // bucket precedes or equals the newly vacated slot.
+            var hole = index;
+            var cur = (hole + 1) % self.capacity;
+            while (self.entries[cur].occupied) {
+                const home = self.hashKey(self.entries[cur].key) % self.capacity;
+                const should_shift = if (hole <= cur)
+                    (home <= hole or home > cur)
+                else
+                    (home <= hole and home > cur);
+                if (should_shift) {
+                    self.entries[hole] = self.entries[cur];
+                    self.entries[cur].occupied = false;
+                    hole = cur;
+                }
+                cur = (cur + 1) % self.capacity;
+            }
+            return value;
         }
 
         /// Check if key exists
@@ -150,11 +169,8 @@ pub fn HashMap(comptime K: type, comptime V: type) type {
 
         fn hashKey(self: *Self, key: K) usize {
             _ = self;
-            // Simple hash for different types
             return switch (@typeInfo(K)) {
-                .Int => blk: {
-                    // Cast via bitCast to unsigned of same width to avoid
-                    // panicking on negative values.
+                .int => blk: {
                     const U = std.meta.Int(.unsigned, @bitSizeOf(K));
                     const u: U = @bitCast(key);
                     if (@bitSizeOf(U) > @bitSizeOf(usize)) {
@@ -162,60 +178,66 @@ pub fn HashMap(comptime K: type, comptime V: type) type {
                     }
                     break :blk @as(usize, u);
                 },
-                .Pointer => |ptr_info| {
-                    if (ptr_info.child == u8) {
-                        // String hashing
-                        const str: []const u8 = @ptrCast(key);
-                        var hash: usize = 5381;
-                        for (str) |c| {
-                            hash = ((hash << 5) +% hash) +% c;
-                        }
-                        return hash;
+                .pointer => |ptr_info| {
+                    if (ptr_info.size == .slice and ptr_info.child == u8) {
+                        return @truncate(std.hash.Wyhash.hash(0, key));
                     }
                     return @intFromPtr(key);
                 },
-                else => @intFromPtr(&key),
+                else => blk: {
+                    var hasher = std.hash.Wyhash.init(0);
+                    std.hash.autoHashStrat(&hasher, key, .Shallow);
+                    break :blk @truncate(hasher.final());
+                },
             };
         }
 
         fn keysEqual(self: *Self, a: K, b: K) bool {
             _ = self;
             return switch (@typeInfo(K)) {
-                .Int, .Float, .Bool => a == b,
-                .Pointer => |ptr_info| {
-                    if (ptr_info.child == u8) {
-                        const str_a: []const u8 = @ptrCast(a);
-                        const str_b: []const u8 = @ptrCast(b);
-                        return std.mem.eql(u8, str_a, str_b);
+                .int, .float, .bool => a == b,
+                .pointer => |ptr_info| {
+                    if (ptr_info.size == .slice and ptr_info.child == u8) {
+                        return std.mem.eql(u8, a, b);
                     }
                     return a == b;
                 },
-                else => a == b,
+                else => std.meta.eql(a, b),
             };
         }
 
         fn resize(self: *Self) !void {
-            const new_capacity = self.capacity * 2;
+            const new_capacity = std.math.mul(usize, self.capacity, 2) catch return error.OutOfMemory;
             const new_entries = try self.allocator.alloc(Entry, new_capacity);
+            errdefer self.allocator.free(new_entries);
 
             for (new_entries) |*entry| {
                 entry.occupied = false;
             }
 
-            const old_entries = self.entries;
-            const old_capacity = self.capacity;
-
-            self.entries = new_entries;
-            self.capacity = new_capacity;
-            self.len = 0;
-
-            // Rehash all entries
-            for (old_entries[0..old_capacity]) |entry| {
+            // Rehash all existing entries into `new_entries` before swapping so
+            // OOM never leaves `self` in a corrupted state.
+            var new_len: usize = 0;
+            for (self.entries[0..self.capacity]) |entry| {
                 if (entry.occupied) {
-                    try self.insert(entry.key, entry.value);
+                    const hash = self.hashKey(entry.key);
+                    var index = hash % new_capacity;
+                    while (new_entries[index].occupied) {
+                        index = (index + 1) % new_capacity;
+                    }
+                    new_entries[index] = .{
+                        .key = entry.key,
+                        .value = entry.value,
+                        .occupied = true,
+                    };
+                    new_len += 1;
                 }
             }
 
+            const old_entries = self.entries;
+            self.entries = new_entries;
+            self.capacity = new_capacity;
+            self.len = new_len;
             self.allocator.free(old_entries);
         }
     };

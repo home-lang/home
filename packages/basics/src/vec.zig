@@ -128,9 +128,10 @@ pub fn Vec(comptime T: type) type {
         pub fn extendFromSlice(self: *Self, items: []const T) !void {
             if (items.len == 0) return;
 
-            const required = self.len + items.len;
+            const required = std.math.add(usize, self.len, items.len) catch return error.OutOfMemory;
             if (required > self.capacity) {
-                const new_capacity = @max(required, self.capacity * 2);
+                const doubled = std.math.mul(usize, self.capacity, 2) catch required;
+                const new_capacity = @max(required, doubled);
                 try self.resize(new_capacity);
             }
 
@@ -140,10 +141,11 @@ pub fn Vec(comptime T: type) type {
 
         /// Reserve capacity
         pub fn reserve(self: *Self, additional: usize) !void {
-            const required = self.len + additional;
+            const required = std.math.add(usize, self.len, additional) catch return error.OutOfMemory;
             if (required <= self.capacity) return;
 
-            const new_capacity = @max(required, self.capacity * 2);
+            const doubled = std.math.mul(usize, self.capacity, 2) catch required;
+            const new_capacity = @max(required, doubled);
             try self.resize(new_capacity);
         }
 
@@ -175,7 +177,10 @@ pub fn Vec(comptime T: type) type {
         };
 
         fn grow(self: *Self) !void {
-            const new_capacity = if (self.capacity == 0) 8 else self.capacity * 2;
+            const new_capacity = if (self.capacity == 0)
+                8
+            else
+                std.math.mul(usize, self.capacity, 2) catch return error.OutOfMemory;
             try self.resize(new_capacity);
         }
 

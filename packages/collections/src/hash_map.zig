@@ -71,10 +71,14 @@ pub fn HashMap(comptime K: type, comptime V: type) type {
             self.* = undefined;
         }
 
-        /// Hash function for the key
+        /// Hash function for the key (aligned with `keysEqual` strategy)
         fn hashKey(key: K) u64 {
             var hasher = std.hash.Wyhash.init(0);
-            std.hash.autoHashStrat(&hasher, key, .Deep);
+            if (K == []const u8 or K == []u8) {
+                hasher.update(key);
+            } else {
+                std.hash.autoHashStrat(&hasher, key, .Shallow);
+            }
             return hasher.final();
         }
 
@@ -169,7 +173,10 @@ pub fn HashMap(comptime K: type, comptime V: type) type {
         pub fn put(self: *Self, key: K, value: V) !void {
             // Resize if necessary
             if (self.needsResize()) {
-                const new_capacity = if (self.capacity == 0) INITIAL_CAPACITY else self.capacity * 2;
+                const new_capacity = if (self.capacity == 0)
+                    INITIAL_CAPACITY
+                else
+                    std.math.mul(usize, self.capacity, 2) catch return error.OutOfMemory;
                 try self.resize(new_capacity);
             }
 

@@ -93,10 +93,10 @@ pub const HMAC = struct {
         return result;
     }
 
-    /// Verify HMAC
+    /// Verify HMAC in constant time
     pub fn verifySha256(key: []const u8, message: []const u8, expected: [32]u8) bool {
         const actual = sha256(key, message);
-        return std.mem.eql(u8, &actual, &expected);
+        return std.crypto.timing_safe.eql([32]u8, actual, expected);
     }
 };
 
@@ -114,10 +114,11 @@ pub const Base64 = struct {
 
     /// Decode Base64 to data
     pub fn decode(allocator: std.mem.Allocator, encoded: []const u8) ![]u8 {
-        const max_decoded_len = try decoder.calcSizeForSlice(encoded);
-        const result = try allocator.alloc(u8, max_decoded_len);
-        const decoded_len = try decoder.decode(result, encoded);
-        return result[0..decoded_len];
+        const decoded_len = try decoder.calcSizeForSlice(encoded);
+        const result = try allocator.alloc(u8, decoded_len);
+        errdefer allocator.free(result);
+        try decoder.decode(result, encoded);
+        return result;
     }
 };
 
@@ -133,6 +134,7 @@ pub const Hex = struct {
         if (hex.len % 2 != 0) return error.InvalidHexLength;
 
         const result = try allocator.alloc(u8, hex.len / 2);
+        errdefer allocator.free(result);
         _ = try std.fmt.hexToBytes(result, hex);
         return result;
     }
@@ -381,15 +383,16 @@ pub const UUID = struct {
 
         var i: usize = 0;
         while (i < str.len) {
-            if (str[i] == '-') {
+            if (i == 8 or i == 13 or i == 18 or i == 23) {
+                if (str[i] != '-') return error.InvalidUUID;
                 i += 1;
                 continue;
             }
-
-            if (i + 1 >= str.len) return error.InvalidUUID;
+            if (str[i] == '-') return error.InvalidUUID;
+            if (i + 1 >= str.len or byte_idx >= 16) return error.InvalidUUID;
 
             const hex_pair = str[i .. i + 2];
-            uuid.bytes[byte_idx] = try std.fmt.parseInt(u8, hex_pair, 16);
+            uuid.bytes[byte_idx] = std.fmt.parseInt(u8, hex_pair, 16) catch return error.InvalidUUID;
             byte_idx += 1;
             i += 2;
         }
@@ -400,10 +403,27 @@ pub const UUID = struct {
     }
 };
 
-/// JWT token helpers (basic implementation)
+/// JWT token helpers (RFC 7515 base64url without padding)
 pub const JWT = struct {
+    const url_encoder = std.base64.url_safe_no_pad.Encoder;
+
+    fn encodeUrlSafe(allocator: std.mem.Allocator, data: []const u8) ![]u8 {
+        const encoded_len = url_encoder.calcSize(data.len);
+        const result = try allocator.alloc(u8, encoded_len);
+        return url_encoder.encode(result, data);
+    }
+
+    fn isValidAlg(alg: []const u8) bool {
+        if (alg.len == 0 or alg.len > 32) return false;
+        for (alg) |c| {
+            if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_') return false;
+        }
+        return true;
+    }
+
     /// Create a simple JWT header
     pub fn createHeader(allocator: std.mem.Allocator, alg: []const u8) ![]u8 {
+        if (!isValidAlg(alg)) return error.InvalidAlgorithm;
         const header = try std.fmt.allocPrint(
             allocator,
             "{{\"alg\":\"{s}\",\"typ\":\"JWT\"}}",
@@ -411,12 +431,12 @@ pub const JWT = struct {
         );
         defer allocator.free(header);
 
-        return Base64.encode(allocator, header);
+        return encodeUrlSafe(allocator, header);
     }
 
     /// Create JWT payload
     pub fn createPayload(allocator: std.mem.Allocator, claims: []const u8) ![]u8 {
-        return Base64.encode(allocator, claims);
+        return encodeUrlSafe(allocator, claims);
     }
 
     /// Sign JWT (HMAC-SHA256)
@@ -425,7 +445,7 @@ pub const JWT = struct {
         defer allocator.free(message);
 
         const signature = HMAC.sha256(secret, message);
-        return Base64.encode(allocator, &signature);
+        return encodeUrlSafe(allocator, &signature);
     }
 
     /// Create complete JWT token

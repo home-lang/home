@@ -93,21 +93,43 @@ pub const BigInt = struct {
         bi.digits = try allocator.alloc(u64, 1);
         bi.digits[0] = 0;
 
-        // Parse digits
+        // Parse digits in 19-digit base-10^19 chunks (19x fewer BigInt ops than per-digit)
+        var chunk_val: u64 = 0;
+        var chunk_mul: u64 = 1;
+        var chunk_digits: u8 = 0;
+        var saw_digit = false;
+
         for (str[start..]) |c| {
-            if (c < '0' or c > '9') {
-                if (c == '_') continue; // Allow underscores
-                return error.InvalidFormat;
+            if (c == '_') continue; // Allow underscores
+            if (c < '0' or c > '9') return error.InvalidFormat;
+
+            saw_digit = true;
+            chunk_val = chunk_val * 10 + (c - '0');
+            chunk_mul *= 10;
+            chunk_digits += 1;
+
+            if (chunk_digits == 19) {
+                var new_bi = try bi.multiplySmall(chunk_mul);
+                bi.deinit();
+                bi = new_bi;
+
+                new_bi = try bi.addSmall(chunk_val);
+                bi.deinit();
+                bi = new_bi;
+
+                chunk_val = 0;
+                chunk_mul = 1;
+                chunk_digits = 0;
             }
+        }
+        if (!saw_digit) return error.InvalidFormat;
 
-            const digit: u64 = c - '0';
-
-            // Multiply by 10 and add digit
-            var new_bi = try bi.multiplySmall(10);
+        if (chunk_digits > 0) {
+            var new_bi = try bi.multiplySmall(chunk_mul);
             bi.deinit();
             bi = new_bi;
 
-            new_bi = try bi.addSmall(digit);
+            new_bi = try bi.addSmall(chunk_val);
             bi.deinit();
             bi = new_bi;
         }
@@ -156,14 +178,14 @@ pub const BigInt = struct {
 
     /// Compare absolute values
     fn compareAbs(self: *const BigInt, other: *const BigInt) std.math.Order {
-        // Remove leading zeros conceptually
+        // Strip all leading zeros so empty `init()` and single-zero `fromInt(0)` compare equal.
         var self_len = self.digits.len;
-        while (self_len > 1 and self.digits[self_len - 1] == 0) {
+        while (self_len > 0 and self.digits[self_len - 1] == 0) {
             self_len -= 1;
         }
 
         var other_len = other.digits.len;
-        while (other_len > 1 and other.digits[other_len - 1] == 0) {
+        while (other_len > 0 and other.digits[other_len - 1] == 0) {
             other_len -= 1;
         }
 
@@ -316,10 +338,11 @@ pub const BigInt = struct {
             result_digits = trimmed;
         }
 
+        const is_zero = result_digits.len == 0 or (result_digits.len == 1 and result_digits[0] == 0);
         return .{
             .allocator = self.allocator,
             .digits = result_digits,
-            .negative = negative,
+            .negative = if (is_zero) false else negative,
         };
     }
 
@@ -567,13 +590,13 @@ pub const BigInt = struct {
         var e = exp;
         while (e > 0) {
             if (e & 1 == 1) {
-                var new_result = try result.multiply(&base);
+                const new_result = try result.multiply(&base);
                 result.deinit();
                 result = new_result;
             }
             e >>= 1;
             if (e > 0) {
-                var squared = try base.multiply(&base);
+                const squared = try base.multiply(&base);
                 base.deinit();
                 base = squared;
             }
@@ -598,52 +621,60 @@ pub const BigInt = struct {
         return result;
     }
 
-    /// Convert to string
+    /// In-place limb division by a single u64 divisor (`divisor > 0`), returning remainder.
+    fn divRemSmallInPlace(digits: []u64, divisor: u64) u64 {
+        var rem: u128 = 0;
+        var i: usize = digits.len;
+        while (i > 0) {
+            i -= 1;
+            const cur: u128 = (rem << 64) | @as(u128, digits[i]);
+            digits[i] = @intCast(cur / divisor);
+            rem = cur % divisor;
+        }
+        return @intCast(rem);
+    }
+
+    /// Convert to string in O(N^2) using in-place base-10^19 limb division (no per-digit heap allocs)
     pub fn toString(self: *const BigInt, allocator: std.mem.Allocator) ![]u8 {
         if (self.isZero()) {
             return allocator.dupe(u8, "0");
         }
 
+        const work = try allocator.dupe(u64, self.digits);
+        defer allocator.free(work);
+        var active_len = work.len;
+        while (active_len > 1 and work[active_len - 1] == 0) : (active_len -= 1) {}
+
+        var chunks = std.ArrayList(u64).init(allocator);
+        defer chunks.deinit();
+
+        const CHUNK_BASE: u64 = 10_000_000_000_000_000_000; // 10^19
+        while (active_len > 1 or work[0] != 0) {
+            const rem = divRemSmallInPlace(work[0..active_len], CHUNK_BASE);
+            try chunks.append(rem);
+            while (active_len > 1 and work[active_len - 1] == 0) : (active_len -= 1) {}
+        }
+
         var result = std.ArrayList(u8).init(allocator);
         errdefer result.deinit();
-
-        // Clone for division
-        var num = try self.clone();
-        num.negative = false;
-        defer num.deinit();
-
-        var ten = try fromInt(allocator, 10);
-        defer ten.deinit();
-
-        while (!num.isZero()) {
-            var remainder = try num.mod(&ten);
-            defer remainder.deinit();
-
-            const digit: u8 = @intCast(remainder.digits[0]);
-            try result.append('0' + digit);
-
-            var quotient = try num.divide(&ten);
-            num.deinit();
-            num = quotient;
-        }
 
         if (self.negative) {
             try result.append('-');
         }
 
-        // Reverse
-        const slice = try result.toOwnedSlice();
-        var i: usize = 0;
-        var j: usize = slice.len - 1;
-        while (i < j) {
-            const tmp = slice[i];
-            slice[i] = slice[j];
-            slice[j] = tmp;
-            i += 1;
-            j -= 1;
+        // Most significant chunk without leading zeros, remaining chunks zero-padded to 19 digits
+        var idx = chunks.items.len;
+        while (idx > 0) {
+            idx -= 1;
+            var buf: [20]u8 = undefined;
+            const formatted = if (idx == chunks.items.len - 1)
+                std.fmt.bufPrint(&buf, "{d}", .{chunks.items[idx]}) catch unreachable
+            else
+                std.fmt.bufPrint(&buf, "{d:0>19}", .{chunks.items[idx]}) catch unreachable;
+            try result.appendSlice(formatted);
         }
 
-        return slice;
+        return result.toOwnedSlice();
     }
 
     /// Convert to i64 (may overflow)
@@ -663,45 +694,14 @@ pub const BigInt = struct {
         return if (self.negative) -result else result;
     }
 
-    /// Format for printing
+    /// Format for printing without 256-digit truncation
     pub fn format(self: BigInt, comptime fmt: []const u8, options: std.fmt.FormatOptions, writer: anytype) !void {
         _ = fmt;
         _ = options;
 
-        if (self.isZero()) {
-            try writer.writeAll("0");
-            return;
-        }
-
-        var num = self.clone() catch return;
-        num.negative = false;
-        defer num.deinit();
-
-        var digits_buf: [256]u8 = undefined;
-        var pos: usize = digits_buf.len;
-
-        var ten = fromInt(self.allocator, 10) catch return;
-        defer ten.deinit();
-
-        while (!num.isZero()) {
-            // A BigInt can have more than 256 decimal digits; stop writing
-            // before pos underflows so we don't corrupt the stack buffer.
-            if (pos == 0) break;
-            var remainder = num.mod(&ten) catch return;
-            defer remainder.deinit();
-
-            pos -= 1;
-            digits_buf[pos] = '0' + @as(u8, @intCast(remainder.digits[0]));
-
-            var quotient = num.divide(&ten) catch return;
-            num.deinit();
-            num = quotient;
-        }
-
-        if (self.negative) {
-            try writer.writeAll("-");
-        }
-        try writer.writeAll(digits_buf[pos..]);
+        const str = self.toString(self.allocator) catch return;
+        defer self.allocator.free(str);
+        try writer.writeAll(str);
     }
 };
 
@@ -740,15 +740,21 @@ pub const BigDecimal = struct {
         }
 
         if (decimal_pos) |pos| {
-            // Has decimal point
+            // Has decimal point — count only decimal digits (not '_' separators) into `scale`
             var int_part = std.ArrayList(u8).init(allocator);
             defer int_part.deinit();
 
             try int_part.appendSlice(str[0..pos]);
-            try int_part.appendSlice(str[pos + 1 ..]);
+            var frac_digits: usize = 0;
+            for (str[pos + 1 ..]) |c| {
+                if (c == '_') continue;
+                if (c < '0' or c > '9') return error.InvalidFormat;
+                try int_part.append(c);
+                frac_digits += 1;
+            }
 
             bd.unscaled = try BigInt.fromString(allocator, int_part.items);
-            bd.scale = @intCast(str.len - pos - 1);
+            bd.scale = @intCast(frac_digits);
         } else {
             bd.unscaled = try BigInt.fromString(allocator, str);
             bd.scale = 0;
@@ -832,10 +838,11 @@ pub const BigDecimal = struct {
 
     /// Multiply two BigDecimals
     pub fn multiply(self: *const BigDecimal, other: *const BigDecimal) !BigDecimal {
+        const new_scale = std.math.add(i32, self.scale, other.scale) catch return error.Overflow;
         return .{
             .allocator = self.allocator,
             .unscaled = try self.unscaled.multiply(&other.unscaled),
-            .scale = self.scale + other.scale,
+            .scale = new_scale,
         };
     }
 
@@ -849,13 +856,15 @@ pub const BigDecimal = struct {
         var divisor = try other.clone();
         defer divisor.deinit();
 
-        const extra_scale = precision + other.scale - self.scale;
+        const extra_scale: i64 = @as(i64, precision) + @as(i64, other.scale) - @as(i64, self.scale);
         if (extra_scale > 0) {
-            const scaled = try dividend.adjustScale(self.scale + extra_scale);
+            const target = std.math.cast(i32, @as(i64, self.scale) + extra_scale) orelse return error.Overflow;
+            const scaled = try dividend.adjustScale(target);
             dividend.deinit();
             dividend = scaled;
         } else if (extra_scale < 0) {
-            const scaled = try divisor.adjustScale(other.scale - extra_scale);
+            const target = std.math.cast(i32, @as(i64, other.scale) - extra_scale) orelse return error.Overflow;
+            const scaled = try divisor.adjustScale(target);
             divisor.deinit();
             divisor = scaled;
         }
@@ -876,15 +885,16 @@ pub const BigDecimal = struct {
         var result = try self.clone();
         errdefer result.deinit();
 
-        const diff = new_scale - self.scale;
+        const diff: i64 = @as(i64, new_scale) - @as(i64, self.scale);
 
         if (diff > 0) {
             // Multiply by 10^diff
             var ten = try BigInt.fromInt(self.allocator, 10);
             defer ten.deinit();
 
-            for (0..@intCast(diff)) |_| {
-                var new_unscaled = try result.unscaled.multiply(&ten);
+            const steps: usize = @intCast(diff);
+            for (0..steps) |_| {
+                const new_unscaled = try result.unscaled.multiply(&ten);
                 result.unscaled.deinit();
                 result.unscaled = new_unscaled;
             }
@@ -893,8 +903,9 @@ pub const BigDecimal = struct {
             var ten = try BigInt.fromInt(self.allocator, 10);
             defer ten.deinit();
 
-            for (0..@intCast(-diff)) |_| {
-                var new_unscaled = try result.unscaled.divide(&ten);
+            const steps: usize = @intCast(-diff);
+            for (0..steps) |_| {
+                const new_unscaled = try result.unscaled.divide(&ten);
                 result.unscaled.deinit();
                 result.unscaled = new_unscaled;
             }
@@ -920,8 +931,10 @@ pub const BigDecimal = struct {
         var temp = try result.unscaled.clone();
         defer temp.deinit();
 
-        for (0..@intCast(self.scale - scale - 1)) |_| {
-            var divided = try temp.divide(&ten);
+        const scale_diff: u64 = @intCast(@as(i64, self.scale) - @as(i64, scale));
+        const pre_steps: usize = @intCast(scale_diff - 1);
+        for (0..pre_steps) |_| {
+            const divided = try temp.divide(&ten);
             temp.deinit();
             temp = divided;
         }
@@ -933,7 +946,8 @@ pub const BigDecimal = struct {
         const was_negative = self.unscaled.negative;
 
         // Divide to target scale
-        for (0..@intCast(self.scale - scale)) |_| {
+        const div_steps: usize = @intCast(scale_diff);
+        for (0..div_steps) |_| {
             const divided = try result.unscaled.divide(&ten);
             result.unscaled.deinit();
             result.unscaled = divided;
@@ -992,14 +1006,19 @@ pub const BigDecimal = struct {
 
     /// Convert to string
     pub fn toString(self: *const BigDecimal, allocator: std.mem.Allocator) ![]u8 {
+        if (self.unscaled.isZero()) {
+            return allocator.dupe(u8, "0");
+        }
+
         if (self.scale <= 0) {
-            var str = try self.unscaled.toString(allocator);
+            const str = try self.unscaled.toString(allocator);
             errdefer allocator.free(str);
 
             if (self.scale < 0) {
-                // Append zeros
-                const new_len = str.len + @as(usize, @intCast(-self.scale));
-                var new_str = try allocator.alloc(u8, new_len);
+                // Append zeros using unsigned abs to avoid -minInt(i32) overflow.
+                const extra_zeros: usize = @intCast(@as(u64, @abs(self.scale)));
+                const new_len = std.math.add(usize, str.len, extra_zeros) catch return error.OutOfMemory;
+                const new_str = try allocator.alloc(u8, new_len);
                 @memcpy(new_str[0..str.len], str);
                 @memset(new_str[str.len..], '0');
                 allocator.free(str);
@@ -1009,7 +1028,7 @@ pub const BigDecimal = struct {
             return str;
         }
 
-        var unscaled_str = try self.unscaled.toString(allocator);
+        const unscaled_str = try self.unscaled.toString(allocator);
         defer allocator.free(unscaled_str);
 
         var result = std.ArrayList(u8).init(allocator);

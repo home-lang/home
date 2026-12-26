@@ -64,7 +64,7 @@ pub fn Vec(comptime T: type) type {
 
         /// Reserve additional capacity
         pub fn reserve(self: *Self, additional: usize) !void {
-            const required = self.len + additional;
+            const required = std.math.add(usize, self.len, additional) catch return error.OutOfMemory;
             if (required <= self.capacity) return;
 
             try self.grow(required);
@@ -239,6 +239,7 @@ pub fn Vec(comptime T: type) type {
         /// the type doesn't change and you want to avoid the allocation.
         pub fn map(self: *const Self, comptime U: type, func: fn (T) U) !Vec(U) {
             var out = try Vec(U).withCapacity(self.allocator, self.len);
+            errdefer out.deinit();
             var i: usize = 0;
             while (i < self.len) : (i += 1) {
                 try out.push(func(self.data[i]));
@@ -249,6 +250,7 @@ pub fn Vec(comptime T: type) type {
         /// Return a new Vec containing only the elements for which `predicate` is true.
         pub fn filter(self: *const Self, predicate: fn (T) bool) !Vec(T) {
             var out = Vec(T).new(self.allocator);
+            errdefer out.deinit();
             var i: usize = 0;
             while (i < self.len) : (i += 1) {
                 if (predicate(self.data[i])) try out.push(self.data[i]);

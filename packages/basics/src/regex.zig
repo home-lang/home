@@ -10,11 +10,13 @@ pub const Regex = struct {
         const regex = try allocator.create(Regex);
         errdefer allocator.destroy(regex);
 
-        var compiled = try compilePattern(allocator, pattern);
-        errdefer compiled.deinit();
-
+        // Dupe pattern FIRST so CharClass slices borrow `owned_pattern` rather
+        // than the caller's temporary slice (prevents UAF).
         const owned_pattern = try allocator.dupe(u8, pattern);
         errdefer allocator.free(owned_pattern);
+
+        var compiled = try compilePattern(allocator, owned_pattern);
+        errdefer compiled.deinit();
 
         regex.* = .{
             .allocator = allocator,
@@ -108,6 +110,7 @@ pub const Regex = struct {
         defer self.allocator.free(matches);
 
         var parts = std.ArrayList([]const u8).init(self.allocator);
+        errdefer parts.deinit();
         var last_end: usize = 0;
 
         for (matches) |match| {
@@ -133,20 +136,44 @@ const CompiledRegex = struct {
     instructions: []Instruction,
 
     pub fn deinit(self: *CompiledRegex) void {
-        self.allocator.free(self.instructions);
+        freeInstructions(self.allocator, self.instructions);
     }
+};
+
+fn freeAtom(allocator: std.mem.Allocator, atom: Atom) void {
+    switch (atom) {
+        .Group => |sub| freeInstructions(allocator, sub),
+        else => {},
+    }
+}
+
+fn freeInstructions(allocator: std.mem.Allocator, instructions: []Instruction) void {
+    for (instructions) |inst| {
+        switch (inst) {
+            .Atom => |a| freeAtom(allocator, a),
+            .Repeat => |r| freeAtom(allocator, r.atom),
+            .Start, .End => {},
+        }
+    }
+    allocator.free(instructions);
+}
+
+const Atom = union(enum) {
+    Char: u8,
+    AnyChar: void,
+    CharClass: CharClass,
+    Digit: void,
+    Word: void,
+    Space: void,
+    Group: []Instruction,
 };
 
 /// Regex instructions (simplified NFA)
 const Instruction = union(enum) {
-    Char: u8,
-    AnyChar: void,
+    Atom: Atom,
     Start: void,
     End: void,
-    CharClass: CharClass,
     Repeat: RepeatInfo,
-    Branch: BranchInfo,
-    Capture: usize,
 };
 
 const CharClass = struct {
@@ -157,60 +184,120 @@ const CharClass = struct {
 const RepeatInfo = struct {
     min: usize,
     max: ?usize, // null = unbounded
-    instruction_index: usize,
+    atom: Atom,
 };
 
-const BranchInfo = struct {
-    alternative: usize,
-};
+fn attachQuantifier(instructions: *std.ArrayList(Instruction), min: usize, max: ?usize) !void {
+    if (instructions.items.len == 0) return error.InvalidQuantifier;
+    const prev = instructions.pop().?;
+    const atom = switch (prev) {
+        .Atom => |a| a,
+        else => return error.InvalidQuantifier,
+    };
+    try instructions.append(.{
+        .Repeat = .{
+            .min = min,
+            .max = max,
+            .atom = atom,
+        },
+    });
+}
 
-/// Pattern compiler
+/// Pattern compiler (supports parenthesized subexpressions up to bounded nesting)
 fn compilePattern(allocator: std.mem.Allocator, pattern: []const u8) !CompiledRegex {
-    var instructions = std.ArrayList(Instruction).init(allocator);
+    var pos: usize = 0;
+    const instructions = try compileSubpattern(allocator, pattern, &pos, 0);
+    if (pos != pattern.len) {
+        freeInstructions(allocator, instructions);
+        return error.UnmatchedParen;
+    }
+    return CompiledRegex{
+        .allocator = allocator,
+        .instructions = instructions,
+    };
+}
 
-    var i: usize = 0;
+fn compileSubpattern(
+    allocator: std.mem.Allocator,
+    pattern: []const u8,
+    pos: *usize,
+    depth: usize,
+) anyerror![]Instruction {
+    if (depth > 32) return error.PatternTooDeep;
+
+    var instructions = std.ArrayList(Instruction).init(allocator);
+    errdefer {
+        for (instructions.items) |inst| {
+            switch (inst) {
+                .Atom => |a| freeAtom(allocator, a),
+                .Repeat => |r| freeAtom(allocator, r.atom),
+                .Start, .End => {},
+            }
+        }
+        instructions.deinit();
+    }
+
+    var i: usize = pos.*;
     while (i < pattern.len) {
         const c = pattern[i];
 
         switch (c) {
-            '.' => try instructions.append(.AnyChar),
+            '(' => {
+                i += 1;
+                pos.* = i;
+                const sub = try compileSubpattern(allocator, pattern, pos, depth + 1);
+                errdefer freeInstructions(allocator, sub);
+                i = pos.*;
+                if (i >= pattern.len or pattern[i] != ')') {
+                    return error.UnmatchedParen;
+                }
+                try instructions.append(.{ .Atom = .{ .Group = sub } });
+            },
+            ')' => {
+                if (depth == 0) return error.UnmatchedParen;
+                pos.* = i;
+                return try instructions.toOwnedSlice();
+            },
+            '.' => try instructions.append(.{ .Atom = .AnyChar }),
             '^' => try instructions.append(.Start),
             '$' => try instructions.append(.End),
-            '*' => {
-                // Repeat previous 0 or more times
-                try instructions.append(.{
-                    .Repeat = .{
-                        .min = 0,
-                        .max = null,
-                        .instruction_index = instructions.items.len - 1,
-                    },
-                });
-            },
-            '+' => {
-                // Repeat previous 1 or more times
-                try instructions.append(.{
-                    .Repeat = .{
-                        .min = 1,
-                        .max = null,
-                        .instruction_index = instructions.items.len - 1,
-                    },
-                });
-            },
-            '?' => {
-                // Repeat previous 0 or 1 times
-                try instructions.append(.{
-                    .Repeat = .{
-                        .min = 0,
-                        .max = 1,
-                        .instruction_index = instructions.items.len - 1,
-                    },
-                });
+            '*' => try attachQuantifier(&instructions, 0, null),
+            '+' => try attachQuantifier(&instructions, 1, null),
+            '?' => try attachQuantifier(&instructions, 0, 1),
+            '{' => {
+                // Bounded quantifier {m}, {m,}, or {m,n}
+                const brace_start = i + 1;
+                var j = brace_start;
+                while (j < pattern.len and pattern[j] != '}') : (j += 1) {}
+                if (j >= pattern.len) {
+                    try instructions.append(.{ .Atom = .{ .Char = '{' } });
+                } else {
+                    const spec = pattern[brace_start..j];
+                    if (std.mem.indexOfScalar(u8, spec, ',')) |comma| {
+                        const min = std.fmt.parseInt(usize, spec[0..comma], 10) catch return error.InvalidQuantifier;
+                        const max_part = spec[comma + 1 ..];
+                        const max: ?usize = if (max_part.len == 0)
+                            null
+                        else
+                            std.fmt.parseInt(usize, max_part, 10) catch return error.InvalidQuantifier;
+                        if (max) |m| {
+                            if (m < min) return error.InvalidQuantifier;
+                        }
+                        try attachQuantifier(&instructions, min, max);
+                    } else {
+                        const exact = std.fmt.parseInt(usize, spec, 10) catch return error.InvalidQuantifier;
+                        try attachQuantifier(&instructions, exact, exact);
+                    }
+                    i = j;
+                }
             },
             '[' => {
-                // Character class
+                // Character class (supports ranges like a-z and escapes like \s)
                 i += 1;
                 const class_start = i;
-                while (i < pattern.len and pattern[i] != ']') : (i += 1) {}
+                while (i < pattern.len and pattern[i] != ']') : (i += 1) {
+                    if (pattern[i] == '\\' and i + 1 < pattern.len) i += 1;
+                }
                 if (i >= pattern.len) return error.UnterminatedCharClass;
                 if (class_start == i) return error.EmptyCharClass;
 
@@ -218,40 +305,49 @@ fn compilePattern(allocator: std.mem.Allocator, pattern: []const u8) !CompiledRe
                 const chars_start = if (negated) class_start + 1 else class_start;
 
                 try instructions.append(.{
-                    .CharClass = .{
-                        .chars = pattern[chars_start..i],
-                        .negated = negated,
+                    .Atom = .{
+                        .CharClass = .{
+                            .chars = pattern[chars_start..i],
+                            .negated = negated,
+                        },
                     },
                 });
             },
             '\\' => {
                 // Escape sequence
                 i += 1;
-                if (i < pattern.len) {
-                    const escaped = pattern[i];
-                    try instructions.append(.{ .Char = escaped });
-                }
+                if (i >= pattern.len) return error.InvalidEscape;
+                const escaped = pattern[i];
+                const atom: Atom = switch (escaped) {
+                    'd' => .Digit,
+                    'w' => .Word,
+                    's' => .Space,
+                    else => .{ .Char = escaped },
+                };
+                try instructions.append(.{ .Atom = atom });
             },
             else => {
-                try instructions.append(.{ .Char = c });
+                try instructions.append(.{ .Atom = .{ .Char = c } });
             },
         }
 
         i += 1;
     }
 
-    return CompiledRegex{
-        .allocator = allocator,
-        .instructions = try instructions.toOwnedSlice(),
-    };
+    pos.* = i;
+    return try instructions.toOwnedSlice();
 }
 
-/// Pattern matcher
+/// Pattern matcher with bounded backtracking budget + failure memoization to prevent ReDoS
 const Matcher = struct {
+    const MAX_STEPS: usize = 500_000;
+
     allocator: std.mem.Allocator,
     regex: *const CompiledRegex,
     text: []const u8,
     position: usize,
+    steps: usize = 0,
+    failed_states: std.AutoHashMap(u64, void),
 
     pub fn init(allocator: std.mem.Allocator, regex: *const CompiledRegex, text: []const u8) Matcher {
         return .{
@@ -259,26 +355,37 @@ const Matcher = struct {
             .regex = regex,
             .text = text,
             .position = 0,
+            .steps = 0,
+            .failed_states = std.AutoHashMap(u64, void).init(allocator),
         };
     }
 
     pub fn deinit(self: *Matcher) void {
-        _ = self;
+        self.failed_states.deinit();
     }
 
     pub fn matches(self: *Matcher) !bool {
-        return self.matchAt(0) != null;
+        self.steps = 0;
+        self.failed_states.clearRetainingCapacity();
+        if (self.matchSeq(self.regex.instructions, 0, 0, true)) |end| {
+            return end == self.text.len;
+        }
+        return false;
     }
 
     pub fn findNext(self: *Matcher) !?Match {
-        while (self.position < self.text.len) {
-            if (self.matchAt(self.position)) |end| {
+        while (self.position <= self.text.len) {
+            self.steps = 0;
+            self.failed_states.clearRetainingCapacity();
+            if (self.matchSeq(self.regex.instructions, self.position, 0, true)) |end| {
                 const match = Match{
                     .start = self.position,
                     .end = end,
                     .text = self.text[self.position..end],
                 };
-                self.position = end;
+                // Always advance by at least 1 byte on zero-length matches so
+                // `findAll` never loops infinitely.
+                self.position = if (end > self.position) end else self.position + 1;
                 return match;
             }
             self.position += 1;
@@ -286,74 +393,72 @@ const Matcher = struct {
         return null;
     }
 
-    fn matchAt(self: *Matcher, start: usize) ?usize {
-        var pos = start;
-        var inst_idx: usize = 0;
+    fn matchSeq(self: *Matcher, instructions: []const Instruction, start: usize, start_inst: usize, memoize: bool) ?usize {
+        if (self.steps >= MAX_STEPS) return null;
+        self.steps += 1;
 
-        while (inst_idx < self.regex.instructions.len) {
-            const inst = self.regex.instructions[inst_idx];
+        var memo_key: u64 = 0;
+        if (memoize) {
+            memo_key = (@as(u64, @truncate(start)) << 32) ^ @as(u64, @truncate(start_inst));
+            if (self.failed_states.contains(memo_key)) return null;
+        }
+
+        var pos = start;
+        var inst_idx = start_inst;
+
+        while (inst_idx < instructions.len) {
+            if (self.steps >= MAX_STEPS) return null;
+            const inst = instructions[inst_idx];
 
             switch (inst) {
-                .Char => |ch| {
-                    if (pos >= self.text.len or self.text[pos] != ch) {
+                .Atom => |atom| {
+                    if (!self.matchAtom(atom, &pos)) {
+                        if (memoize) self.failed_states.put(memo_key, {}) catch {};
                         return null;
                     }
-                    pos += 1;
-                },
-                .AnyChar => {
-                    if (pos >= self.text.len) {
-                        return null;
-                    }
-                    pos += 1;
                 },
                 .Start => {
                     if (pos != 0) {
+                        if (memoize) self.failed_states.put(memo_key, {}) catch {};
                         return null;
                     }
                 },
                 .End => {
                     if (pos != self.text.len) {
+                        if (memoize) self.failed_states.put(memo_key, {}) catch {};
                         return null;
                     }
-                },
-                .CharClass => |class| {
-                    if (pos >= self.text.len) {
-                        return null;
-                    }
-
-                    const ch = self.text[pos];
-                    const found = std.mem.indexOfScalar(u8, class.chars, ch) != null;
-
-                    if (found == class.negated) {
-                        return null;
-                    }
-
-                    pos += 1;
                 },
                 .Repeat => |repeat| {
-                    // Simplified repeat handling
+                    // Greedy match recording match end positions (supports multi-byte groups).
+                    const max = repeat.max orelse (self.text.len - pos + 1);
+                    var positions = std.ArrayList(usize).init(self.allocator);
+                    defer positions.deinit();
+                    positions.append(pos) catch return null;
+
+                    var cur_pos = pos;
                     var count: usize = 0;
-                    const max = repeat.max orelse 999999;
-
-                    while (count < max and pos < self.text.len) {
-                        const old_pos = pos;
-                        // Try to match the repeated instruction
-                        const repeated_inst = self.regex.instructions[repeat.instruction_index];
-
-                        if (!self.matchSingleInstruction(repeated_inst, &pos)) {
-                            break;
-                        }
-
+                    while (count < max) {
+                        var next_pos = cur_pos;
+                        if (!self.matchAtom(repeat.atom, &next_pos)) break;
+                        // Stop repeating zero-width group matches after reaching min
+                        if (next_pos == cur_pos and count >= repeat.min) break;
+                        cur_pos = next_pos;
                         count += 1;
-
-                        if (pos == old_pos) break; // Prevent infinite loop
+                        positions.append(cur_pos) catch return null;
                     }
-
-                    if (count < repeat.min) {
-                        return null;
+                    // Try longest match down to `repeat.min` so suffixes like `a*a` work.
+                    var k = count;
+                    while (k >= repeat.min) {
+                        if (self.matchSeq(instructions, positions.items[k], inst_idx + 1, memoize)) |end_pos| {
+                            return end_pos;
+                        }
+                        if (k == repeat.min) break;
+                        k -= 1;
                     }
+                    if (memoize) self.failed_states.put(memo_key, {}) catch {};
+                    return null;
                 },
-                else => {},
             }
 
             inst_idx += 1;
@@ -362,39 +467,65 @@ const Matcher = struct {
         return pos;
     }
 
-    fn matchSingleInstruction(self: *Matcher, inst: Instruction, pos: *usize) bool {
-        switch (inst) {
-            .Char => |ch| {
-                if (pos.* >= self.text.len or self.text[pos.*] != ch) {
-                    return false;
+    fn matchCharClass(class: CharClass, ch: u8) bool {
+        var matched = false;
+        var i: usize = 0;
+        while (i < class.chars.len) {
+            if (class.chars[i] == '\\' and i + 1 < class.chars.len) {
+                const esc = class.chars[i + 1];
+                const ok = switch (esc) {
+                    'd' => std.ascii.isDigit(ch),
+                    'w' => std.ascii.isAlphanumeric(ch) or ch == '_',
+                    's' => std.ascii.isWhitespace(ch),
+                    else => ch == esc,
+                };
+                if (ok) {
+                    matched = true;
+                    break;
                 }
-                pos.* += 1;
-                return true;
-            },
-            .AnyChar => {
-                if (pos.* >= self.text.len) {
-                    return false;
+                i += 2;
+                continue;
+            }
+            if (i + 2 < class.chars.len and class.chars[i + 1] == '-') {
+                if (ch >= class.chars[i] and ch <= class.chars[i + 2]) {
+                    matched = true;
+                    break;
                 }
-                pos.* += 1;
-                return true;
-            },
-            .CharClass => |class| {
-                if (pos.* >= self.text.len) {
-                    return false;
-                }
-
-                const ch = self.text[pos.*];
-                const found = std.mem.indexOfScalar(u8, class.chars, ch) != null;
-
-                if (found == class.negated) {
-                    return false;
-                }
-
-                pos.* += 1;
-                return true;
-            },
-            else => return false,
+                i += 3;
+                continue;
+            }
+            if (ch == class.chars[i]) {
+                matched = true;
+                break;
+            }
+            i += 1;
         }
+        return if (class.negated) !matched else matched;
+    }
+
+    fn matchAtom(self: *Matcher, atom: Atom, pos: *usize) bool {
+        if (atom == .Group) {
+            const sub = atom.Group;
+            if (self.matchSeq(sub, pos.*, 0, false)) |end_pos| {
+                pos.* = end_pos;
+                return true;
+            }
+            return false;
+        }
+        if (pos.* >= self.text.len) return false;
+        const ch = self.text[pos.*];
+        const ok = switch (atom) {
+            .Char => |expected| ch == expected,
+            .AnyChar => ch != '\n',
+            .Digit => std.ascii.isDigit(ch),
+            .Word => std.ascii.isAlphanumeric(ch) or ch == '_',
+            .Space => std.ascii.isWhitespace(ch),
+            .CharClass => |class| matchCharClass(class, ch),
+            .Group => unreachable,
+        };
+        if (!ok) return false;
+        pos.* += 1;
+        return true;
     }
 };
 

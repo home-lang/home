@@ -56,19 +56,65 @@ pub const Cookie = struct {
         self.allocator.free(self.value);
     }
 
+    fn hasCookieInjection(s: []const u8) bool {
+        for (s) |c| {
+            if (c == '\r' or c == '\n' or c == ';' or c == 0) return true;
+        }
+        return false;
+    }
+
+    fn formatRfc1123(ts: i64, buf: *[29]u8) []const u8 {
+        const days = @divFloor(ts, 86400);
+        const secs_in_day: u64 = @intCast(@mod(ts, 86400));
+        const hour: u32 = @intCast(secs_in_day / 3600);
+        const minute: u32 = @intCast((secs_in_day % 3600) / 60);
+        const second: u32 = @intCast(secs_in_day % 60);
+        // 1970-01-01 was Thursday (index 4).
+        const dow: usize = @intCast(@mod(days + 4, 7));
+        const dow_names = [_][]const u8{ "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+        const month_names = [_][]const u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+
+        const z: i64 = days + 719468;
+        const era: i64 = @divFloor(if (z >= 0) z else z - 146096, 146097);
+        const doe: i64 = z - era * 146097;
+        const yoe: i64 = @divFloor(doe - @divFloor(doe, 1460) + @divFloor(doe, 36524) - @divFloor(doe, 146096), 365);
+        const y_raw: i64 = yoe + era * 400;
+        const doy: i64 = doe - (365 * yoe + @divFloor(yoe, 4) - @divFloor(yoe, 100));
+        const mp: i64 = @divFloor(5 * doy + 2, 153);
+        const d: u32 = @intCast(doy - @divFloor(153 * mp + 2, 5) + 1);
+        const m: usize = @intCast(if (mp < 10) mp + 3 else mp - 9);
+        const y_clamped: i64 = std.math.clamp(y_raw + @as(i64, if (m <= 2) 1 else 0), 0, 9999);
+        const y: u32 = @intCast(y_clamped);
+
+        return std.fmt.bufPrint(buf, "{s}, {d:0>2} {s} {d:0>4} {d:0>2}:{d:0>2}:{d:0>2} GMT", .{
+            dow_names[dow],
+            d,
+            month_names[m - 1],
+            y,
+            hour,
+            minute,
+            second,
+        }) catch unreachable;
+    }
+
     /// Serialize cookie to Set-Cookie header format
     pub fn serialize(self: *Cookie) ![]const u8 {
-        // Build the result directly into a growing buffer so we don't
-        // leak per-attribute allocPrint strings when join() succeeds
-        // (the old implementation appended allocated strings to an
-        // ArrayList that was deinit'd without freeing its items).
+        if (hasCookieInjection(self.name) or hasCookieInjection(self.value) or
+            hasCookieInjection(self.options.path) or
+            (self.options.domain != null and hasCookieInjection(self.options.domain.?)))
+        {
+            return error.InvalidCookie;
+        }
         var buf: std.ArrayList(u8) = .empty;
         errdefer buf.deinit(self.allocator);
 
         try buf.print(self.allocator, "{s}={s}", .{ self.name, self.value });
 
         if (self.options.max_age) |age| try buf.print(self.allocator, "; Max-Age={d}", .{age});
-        if (self.options.expires) |exp| try buf.print(self.allocator, "; Expires={d}", .{exp});
+        if (self.options.expires) |exp| {
+            var date_buf: [29]u8 = undefined;
+            try buf.print(self.allocator, "; Expires={s}", .{formatRfc1123(exp, &date_buf)});
+        }
         try buf.print(self.allocator, "; Path={s}", .{self.options.path});
         if (self.options.domain) |domain| try buf.print(self.allocator, "; Domain={s}", .{domain});
         if (self.options.secure) try buf.appendSlice(self.allocator, "; Secure");
@@ -81,6 +127,7 @@ pub const Cookie = struct {
     /// Parse cookie from Cookie header
     pub fn parse(allocator: std.mem.Allocator, cookie_header: []const u8) !std.StringHashMap([]const u8) {
         var cookies = std.StringHashMap([]const u8).init(allocator);
+        errdefer cookies.deinit();
 
         var iter = std.mem.splitSequence(u8, cookie_header, "; ");
         while (iter.next()) |pair| {
@@ -514,8 +561,15 @@ pub fn sessionMiddleware(manager: *SessionManager) http_router.Middleware {
 
                 try next.call();
 
-                // Save session after handler completes
-                try session_manager.saveSession(res, &session);
+                // Reload live session from store if handler mutated it, so we
+                // never clobber handler mutations with our pre-handler snapshot.
+                if (try session_manager.store.get(session_manager.allocator, session.id)) |latest| {
+                    var live = latest;
+                    defer live.deinit();
+                    try session_manager.saveSession(res, &live);
+                } else {
+                    try session_manager.saveSession(res, &session);
+                }
             }
         }.middleware,
     };

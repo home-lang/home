@@ -27,6 +27,51 @@ pub const SyscallNumber = enum(usize) {
     // Custom Home OS syscalls
     home_log = 1000,
     home_debug = 1001,
+
+    /// Translate logical syscall enum to the host/target OS & architecture syscall number.
+    pub fn platformNumber(self: SyscallNumber) usize {
+        if (builtin.os.tag.isDarwin()) {
+            const bsd_num: usize = switch (self) {
+                .read => 3,
+                .write => 4,
+                .open => 5,
+                .close => 6,
+                .ioctl => 54,
+                .munmap => 73,
+                .mprotect => 74,
+                .fcntl => 92,
+                .stat => 188,
+                .fstat => 189,
+                .lstat => 190,
+                .mmap => 197,
+                .lseek => 199,
+                .poll => 230,
+                .home_log, .home_debug => return @intFromEnum(self),
+            };
+            // x86_64 Darwin encodes BSD class (2 << 24); arm64 Darwin takes raw BSD number in x16.
+            return if (builtin.cpu.arch == .x86_64) (0x2000000 | bsd_num) else bsd_num;
+        }
+        if (builtin.os.tag == .linux and (builtin.cpu.arch == .aarch64 or builtin.cpu.arch == .riscv64)) {
+            return switch (self) {
+                .fcntl => 25,
+                .ioctl => 29,
+                .open => 56, // openat
+                .close => 57,
+                .lseek => 62,
+                .read => 63,
+                .write => 64,
+                .poll => 73, // ppoll
+                .stat => 79, // fstatat
+                .fstat => 80,
+                .lstat => 79, // fstatat
+                .munmap => 215,
+                .mmap => 222,
+                .mprotect => 226,
+                .home_log, .home_debug => @intFromEnum(self),
+            };
+        }
+        return @intFromEnum(self);
+    }
 };
 
 // ============================================================================
@@ -35,20 +80,25 @@ pub const SyscallNumber = enum(usize) {
 
 /// Invoke syscall with 0 arguments
 pub fn syscall0(number: SyscallNumber) usize {
+    const num = number.platformNumber();
     return switch (builtin.cpu.arch) {
         .x86_64 => asm volatile ("syscall"
             : [ret] "={rax}" (-> usize),
-            : [number] "{rax}" (@intFromEnum(number)),
+            : [number] "{rax}" (num),
             : .{ .rcx = true, .r11 = true, .memory = true }
         ),
-        .aarch64 => asm volatile ("svc #0"
+        .aarch64 => if (builtin.os.tag.isDarwin()) asm volatile ("svc #0x80"
             : [ret] "={x0}" (-> usize),
-            : [number] "{x8}" (@intFromEnum(number)),
+            : [number] "{x16}" (num),
+            : .{ .memory = true }
+        ) else asm volatile ("svc #0"
+            : [ret] "={x0}" (-> usize),
+            : [number] "{x8}" (num),
             : .{ .memory = true }
         ),
         .riscv64 => asm volatile ("ecall"
             : [ret] "={a0}" (-> usize),
-            : [number] "{a7}" (@intFromEnum(number)),
+            : [number] "{a7}" (num),
             : .{ .memory = true }
         ),
         else => @compileError("Unsupported architecture for syscalls"),
@@ -57,22 +107,28 @@ pub fn syscall0(number: SyscallNumber) usize {
 
 /// Invoke syscall with 1 argument
 pub fn syscall1(number: SyscallNumber, arg1: usize) usize {
+    const num = number.platformNumber();
     return switch (builtin.cpu.arch) {
         .x86_64 => asm volatile ("syscall"
             : [ret] "={rax}" (-> usize),
-            : [number] "{rax}" (@intFromEnum(number)),
+            : [number] "{rax}" (num),
               [arg1] "{rdi}" (arg1),
             : .{ .rcx = true, .r11 = true, .memory = true }
         ),
-        .aarch64 => asm volatile ("svc #0"
+        .aarch64 => if (builtin.os.tag.isDarwin()) asm volatile ("svc #0x80"
             : [ret] "={x0}" (-> usize),
-            : [number] "{x8}" (@intFromEnum(number)),
+            : [number] "{x16}" (num),
+              [arg1] "{x0}" (arg1),
+            : .{ .memory = true }
+        ) else asm volatile ("svc #0"
+            : [ret] "={x0}" (-> usize),
+            : [number] "{x8}" (num),
               [arg1] "{x0}" (arg1),
             : .{ .memory = true }
         ),
         .riscv64 => asm volatile ("ecall"
             : [ret] "={a0}" (-> usize),
-            : [number] "{a7}" (@intFromEnum(number)),
+            : [number] "{a7}" (num),
               [arg1] "{a0}" (arg1),
             : .{ .memory = true }
         ),
@@ -82,24 +138,31 @@ pub fn syscall1(number: SyscallNumber, arg1: usize) usize {
 
 /// Invoke syscall with 2 arguments
 pub fn syscall2(number: SyscallNumber, arg1: usize, arg2: usize) usize {
+    const num = number.platformNumber();
     return switch (builtin.cpu.arch) {
         .x86_64 => asm volatile ("syscall"
             : [ret] "={rax}" (-> usize),
-            : [number] "{rax}" (@intFromEnum(number)),
+            : [number] "{rax}" (num),
               [arg1] "{rdi}" (arg1),
               [arg2] "{rsi}" (arg2),
             : .{ .rcx = true, .r11 = true, .memory = true }
         ),
-        .aarch64 => asm volatile ("svc #0"
+        .aarch64 => if (builtin.os.tag.isDarwin()) asm volatile ("svc #0x80"
             : [ret] "={x0}" (-> usize),
-            : [number] "{x8}" (@intFromEnum(number)),
+            : [number] "{x16}" (num),
+              [arg1] "{x0}" (arg1),
+              [arg2] "{x1}" (arg2),
+            : .{ .memory = true }
+        ) else asm volatile ("svc #0"
+            : [ret] "={x0}" (-> usize),
+            : [number] "{x8}" (num),
               [arg1] "{x0}" (arg1),
               [arg2] "{x1}" (arg2),
             : .{ .memory = true }
         ),
         .riscv64 => asm volatile ("ecall"
             : [ret] "={a0}" (-> usize),
-            : [number] "{a7}" (@intFromEnum(number)),
+            : [number] "{a7}" (num),
               [arg1] "{a0}" (arg1),
               [arg2] "{a1}" (arg2),
             : .{ .memory = true }
@@ -110,18 +173,26 @@ pub fn syscall2(number: SyscallNumber, arg1: usize, arg2: usize) usize {
 
 /// Invoke syscall with 3 arguments
 pub fn syscall3(number: SyscallNumber, arg1: usize, arg2: usize, arg3: usize) usize {
+    const num = number.platformNumber();
     return switch (builtin.cpu.arch) {
         .x86_64 => asm volatile ("syscall"
             : [ret] "={rax}" (-> usize),
-            : [number] "{rax}" (@intFromEnum(number)),
+            : [number] "{rax}" (num),
               [arg1] "{rdi}" (arg1),
               [arg2] "{rsi}" (arg2),
               [arg3] "{rdx}" (arg3),
             : .{ .rcx = true, .r11 = true, .memory = true }
         ),
-        .aarch64 => asm volatile ("svc #0"
+        .aarch64 => if (builtin.os.tag.isDarwin()) asm volatile ("svc #0x80"
             : [ret] "={x0}" (-> usize),
-            : [number] "{x8}" (@intFromEnum(number)),
+            : [number] "{x16}" (num),
+              [arg1] "{x0}" (arg1),
+              [arg2] "{x1}" (arg2),
+              [arg3] "{x2}" (arg3),
+            : .{ .memory = true }
+        ) else asm volatile ("svc #0"
+            : [ret] "={x0}" (-> usize),
+            : [number] "{x8}" (num),
               [arg1] "{x0}" (arg1),
               [arg2] "{x1}" (arg2),
               [arg3] "{x2}" (arg3),
@@ -129,7 +200,7 @@ pub fn syscall3(number: SyscallNumber, arg1: usize, arg2: usize, arg3: usize) us
         ),
         .riscv64 => asm volatile ("ecall"
             : [ret] "={a0}" (-> usize),
-            : [number] "{a7}" (@intFromEnum(number)),
+            : [number] "{a7}" (num),
               [arg1] "{a0}" (arg1),
               [arg2] "{a1}" (arg2),
               [arg3] "{a2}" (arg3),
@@ -141,19 +212,28 @@ pub fn syscall3(number: SyscallNumber, arg1: usize, arg2: usize, arg3: usize) us
 
 /// Invoke syscall with 4 arguments
 pub fn syscall4(number: SyscallNumber, arg1: usize, arg2: usize, arg3: usize, arg4: usize) usize {
+    const num = number.platformNumber();
     return switch (builtin.cpu.arch) {
         .x86_64 => asm volatile ("syscall"
             : [ret] "={rax}" (-> usize),
-            : [number] "{rax}" (@intFromEnum(number)),
+            : [number] "{rax}" (num),
               [arg1] "{rdi}" (arg1),
               [arg2] "{rsi}" (arg2),
               [arg3] "{rdx}" (arg3),
               [arg4] "{r10}" (arg4),
             : .{ .rcx = true, .r11 = true, .memory = true }
         ),
-        .aarch64 => asm volatile ("svc #0"
+        .aarch64 => if (builtin.os.tag.isDarwin()) asm volatile ("svc #0x80"
             : [ret] "={x0}" (-> usize),
-            : [number] "{x8}" (@intFromEnum(number)),
+            : [number] "{x16}" (num),
+              [arg1] "{x0}" (arg1),
+              [arg2] "{x1}" (arg2),
+              [arg3] "{x2}" (arg3),
+              [arg4] "{x3}" (arg4),
+            : .{ .memory = true }
+        ) else asm volatile ("svc #0"
+            : [ret] "={x0}" (-> usize),
+            : [number] "{x8}" (num),
               [arg1] "{x0}" (arg1),
               [arg2] "{x1}" (arg2),
               [arg3] "{x2}" (arg3),
@@ -162,7 +242,7 @@ pub fn syscall4(number: SyscallNumber, arg1: usize, arg2: usize, arg3: usize, ar
         ),
         .riscv64 => asm volatile ("ecall"
             : [ret] "={a0}" (-> usize),
-            : [number] "{a7}" (@intFromEnum(number)),
+            : [number] "{a7}" (num),
               [arg1] "{a0}" (arg1),
               [arg2] "{a1}" (arg2),
               [arg3] "{a2}" (arg3),
@@ -175,10 +255,11 @@ pub fn syscall4(number: SyscallNumber, arg1: usize, arg2: usize, arg3: usize, ar
 
 /// Invoke syscall with 5 arguments
 pub fn syscall5(number: SyscallNumber, arg1: usize, arg2: usize, arg3: usize, arg4: usize, arg5: usize) usize {
+    const num = number.platformNumber();
     return switch (builtin.cpu.arch) {
         .x86_64 => asm volatile ("syscall"
             : [ret] "={rax}" (-> usize),
-            : [number] "{rax}" (@intFromEnum(number)),
+            : [number] "{rax}" (num),
               [arg1] "{rdi}" (arg1),
               [arg2] "{rsi}" (arg2),
               [arg3] "{rdx}" (arg3),
@@ -186,9 +267,18 @@ pub fn syscall5(number: SyscallNumber, arg1: usize, arg2: usize, arg3: usize, ar
               [arg5] "{r8}" (arg5),
             : .{ .rcx = true, .r11 = true, .memory = true }
         ),
-        .aarch64 => asm volatile ("svc #0"
+        .aarch64 => if (builtin.os.tag.isDarwin()) asm volatile ("svc #0x80"
             : [ret] "={x0}" (-> usize),
-            : [number] "{x8}" (@intFromEnum(number)),
+            : [number] "{x16}" (num),
+              [arg1] "{x0}" (arg1),
+              [arg2] "{x1}" (arg2),
+              [arg3] "{x2}" (arg3),
+              [arg4] "{x3}" (arg4),
+              [arg5] "{x4}" (arg5),
+            : .{ .memory = true }
+        ) else asm volatile ("svc #0"
+            : [ret] "={x0}" (-> usize),
+            : [number] "{x8}" (num),
               [arg1] "{x0}" (arg1),
               [arg2] "{x1}" (arg2),
               [arg3] "{x2}" (arg3),
@@ -198,7 +288,7 @@ pub fn syscall5(number: SyscallNumber, arg1: usize, arg2: usize, arg3: usize, ar
         ),
         .riscv64 => asm volatile ("ecall"
             : [ret] "={a0}" (-> usize),
-            : [number] "{a7}" (@intFromEnum(number)),
+            : [number] "{a7}" (num),
               [arg1] "{a0}" (arg1),
               [arg2] "{a1}" (arg2),
               [arg3] "{a2}" (arg3),
@@ -212,10 +302,11 @@ pub fn syscall5(number: SyscallNumber, arg1: usize, arg2: usize, arg3: usize, ar
 
 /// Invoke syscall with 6 arguments
 pub fn syscall6(number: SyscallNumber, arg1: usize, arg2: usize, arg3: usize, arg4: usize, arg5: usize, arg6: usize) usize {
+    const num = number.platformNumber();
     return switch (builtin.cpu.arch) {
         .x86_64 => asm volatile ("syscall"
             : [ret] "={rax}" (-> usize),
-            : [number] "{rax}" (@intFromEnum(number)),
+            : [number] "{rax}" (num),
               [arg1] "{rdi}" (arg1),
               [arg2] "{rsi}" (arg2),
               [arg3] "{rdx}" (arg3),
@@ -224,9 +315,19 @@ pub fn syscall6(number: SyscallNumber, arg1: usize, arg2: usize, arg3: usize, ar
               [arg6] "{r9}" (arg6),
             : .{ .rcx = true, .r11 = true, .memory = true }
         ),
-        .aarch64 => asm volatile ("svc #0"
+        .aarch64 => if (builtin.os.tag.isDarwin()) asm volatile ("svc #0x80"
             : [ret] "={x0}" (-> usize),
-            : [number] "{x8}" (@intFromEnum(number)),
+            : [number] "{x16}" (num),
+              [arg1] "{x0}" (arg1),
+              [arg2] "{x1}" (arg2),
+              [arg3] "{x2}" (arg3),
+              [arg4] "{x3}" (arg4),
+              [arg5] "{x4}" (arg5),
+              [arg6] "{x5}" (arg6),
+            : .{ .memory = true }
+        ) else asm volatile ("svc #0"
+            : [ret] "={x0}" (-> usize),
+            : [number] "{x8}" (num),
               [arg1] "{x0}" (arg1),
               [arg2] "{x1}" (arg2),
               [arg3] "{x2}" (arg3),
@@ -237,7 +338,7 @@ pub fn syscall6(number: SyscallNumber, arg1: usize, arg2: usize, arg3: usize, ar
         ),
         .riscv64 => asm volatile ("ecall"
             : [ret] "={a0}" (-> usize),
-            : [number] "{a7}" (@intFromEnum(number)),
+            : [number] "{a7}" (num),
               [arg1] "{a0}" (arg1),
               [arg2] "{a1}" (arg2),
               [arg3] "{a2}" (arg3),
@@ -254,47 +355,63 @@ pub fn syscall6(number: SyscallNumber, arg1: usize, arg2: usize, arg3: usize, ar
 // Generic Variadic Syscall Wrapper
 // ============================================================================
 
+inline fn argToUsize(val: anytype) usize {
+    const T = @TypeOf(val);
+    return switch (@typeInfo(T)) {
+        .int => |info| if (info.signedness == .signed)
+            @as(usize, @bitCast(@as(isize, @intCast(val))))
+        else
+            @intCast(val),
+        .comptime_int => if (val < 0)
+            @as(usize, @bitCast(@as(isize, val)))
+        else
+            @as(usize, val),
+        .pointer => @intFromPtr(val),
+        else => @compileError("Unsupported syscall argument type: " ++ @typeName(T)),
+    };
+}
+
 /// Invoke syscall with variable arguments (type-safe)
 pub fn syscall(number: SyscallNumber, args: anytype) usize {
     const field_names = @typeInfo(@TypeOf(args)).@"struct".field_names;
 
     return switch (field_names.len) {
         0 => syscall0(number),
-        1 => syscall1(number, @intCast(@field(args, field_names[0]))),
+        1 => syscall1(number, argToUsize(@field(args, field_names[0]))),
         2 => syscall2(
             number,
-            @intCast(@field(args, field_names[0])),
-            @intCast(@field(args, field_names[1])),
+            argToUsize(@field(args, field_names[0])),
+            argToUsize(@field(args, field_names[1])),
         ),
         3 => syscall3(
             number,
-            @intCast(@field(args, field_names[0])),
-            @intCast(@field(args, field_names[1])),
-            @intCast(@field(args, field_names[2])),
+            argToUsize(@field(args, field_names[0])),
+            argToUsize(@field(args, field_names[1])),
+            argToUsize(@field(args, field_names[2])),
         ),
         4 => syscall4(
             number,
-            @intCast(@field(args, field_names[0])),
-            @intCast(@field(args, field_names[1])),
-            @intCast(@field(args, field_names[2])),
-            @intCast(@field(args, field_names[3])),
+            argToUsize(@field(args, field_names[0])),
+            argToUsize(@field(args, field_names[1])),
+            argToUsize(@field(args, field_names[2])),
+            argToUsize(@field(args, field_names[3])),
         ),
         5 => syscall5(
             number,
-            @intCast(@field(args, field_names[0])),
-            @intCast(@field(args, field_names[1])),
-            @intCast(@field(args, field_names[2])),
-            @intCast(@field(args, field_names[3])),
-            @intCast(@field(args, field_names[4])),
+            argToUsize(@field(args, field_names[0])),
+            argToUsize(@field(args, field_names[1])),
+            argToUsize(@field(args, field_names[2])),
+            argToUsize(@field(args, field_names[3])),
+            argToUsize(@field(args, field_names[4])),
         ),
         6 => syscall6(
             number,
-            @intCast(@field(args, field_names[0])),
-            @intCast(@field(args, field_names[1])),
-            @intCast(@field(args, field_names[2])),
-            @intCast(@field(args, field_names[3])),
-            @intCast(@field(args, field_names[4])),
-            @intCast(@field(args, field_names[5])),
+            argToUsize(@field(args, field_names[0])),
+            argToUsize(@field(args, field_names[1])),
+            argToUsize(@field(args, field_names[2])),
+            argToUsize(@field(args, field_names[3])),
+            argToUsize(@field(args, field_names[4])),
+            argToUsize(@field(args, field_names[5])),
         ),
         else => @compileError("Too many syscall arguments (max 6)"),
     };

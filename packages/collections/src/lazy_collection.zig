@@ -61,6 +61,7 @@ pub fn LazyCollection(comptime T: type) type {
         /// Materialize the lazy collection into a regular collection
         pub fn collect(self: *const Self) !Collection(T) {
             var result = Collection(T).init(self.allocator);
+            errdefer result.deinit();
 
             // Recursively evaluate the lazy chain
             try self.evaluate(&result);
@@ -104,6 +105,7 @@ pub fn LazyCollection(comptime T: type) type {
         /// Take first n items (short-circuits evaluation)
         pub fn take(self: *const Self, n: usize) !Collection(T) {
             var result = Collection(T).init(self.allocator);
+            errdefer result.deinit();
             try result.items.ensureTotalCapacity(n);
 
             var item_count: usize = 0;
@@ -141,9 +143,9 @@ pub fn LazyCollection(comptime T: type) type {
                     var temp = Collection(T).init(self.allocator);
                     defer temp.deinit();
 
-                    // Get more items than limit to account for filtering
-                    var temp_count: usize = 0;
-                    try f.base.evaluateWhile(&temp, &temp_count, limit * 2);
+                    // Evaluate the upstream source fully so sparse predicates never
+                    // silently truncate before `limit` matches are found.
+                    try f.base.evaluate(&temp);
 
                     for (temp.items.items) |item| {
                         if (item_count.* >= limit) return;

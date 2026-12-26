@@ -110,21 +110,21 @@ fn parseFormatSpec(fmt_slice: []const u8) ParseResult {
         }
     }
 
-    // Parse width
+    // Parse width (saturating so pathological widths never panic)
     if (i < fmt_slice.len and std.ascii.isDigit(fmt_slice[i])) {
         var width: u32 = 0;
         while (i < fmt_slice.len and std.ascii.isDigit(fmt_slice[i])) : (i += 1) {
-            width = width * 10 + (fmt_slice[i] - '0');
+            width = width *| 10 +| (fmt_slice[i] - '0');
         }
         spec.width = width;
     }
 
-    // Parse precision
+    // Parse precision (saturating)
     if (i < fmt_slice.len and fmt_slice[i] == '.') {
         i += 1;
         var precision: u32 = 0;
         while (i < fmt_slice.len and std.ascii.isDigit(fmt_slice[i])) : (i += 1) {
-            precision = precision * 10 + (fmt_slice[i] - '0');
+            precision = precision *| 10 +| (fmt_slice[i] - '0');
         }
         spec.precision = precision;
     }
@@ -215,7 +215,10 @@ fn writeFormatted(writer: anytype, arg: anytype, spec: variadic.FormatSpec) !usi
             bytes_written = try writeFloat(writer, arg, spec);
         },
         .Char => {
-            if (T == u8 or T == i8 or T == comptime_int) {
+            if (T == i8) {
+                try writer.writeByte(@as(u8, @bitCast(arg)));
+                bytes_written = 1;
+            } else if (T == u8 or T == comptime_int) {
                 try writer.writeByte(@as(u8, @intCast(arg)));
                 bytes_written = 1;
             }
@@ -229,7 +232,16 @@ fn writeFormatted(writer: anytype, arg: anytype, spec: variadic.FormatSpec) !usi
                 if (ptr_info.size == .slice) {
                     try writer.writeAll(arg);
                     bytes_written = arg.len;
-                } else if (ptr_info.size == .many or ptr_info.size == .c) {
+                } else if (ptr_info.size == .c) {
+                    if (arg == null) {
+                        try writer.writeAll("(null)");
+                        bytes_written = 6;
+                    } else {
+                        const str = std.mem.span(arg);
+                        try writer.writeAll(str);
+                        bytes_written = str.len;
+                    }
+                } else if (ptr_info.size == .many) {
                     const str = std.mem.span(arg);
                     try writer.writeAll(str);
                     bytes_written = str.len;
@@ -271,32 +283,36 @@ fn writeInteger(writer: anytype, value: anytype, spec: variadic.FormatSpec) !usi
     var buf: [65]u8 = undefined;
     const T = @TypeOf(value);
 
-    const int_value: i128 = switch (@typeInfo(T)) {
-        .int => @intCast(value),
-        .comptime_int => value,
+    const str: []const u8 = if (spec.specifier == .Unsigned) blk: {
+        // %u: preserve exact bit width (e.g. i32(-1) -> 4294967295) and support full u128.
+        const unsigned = try toUnsignedBits(value);
+        break :blk try std.fmt.bufPrint(&buf, "{d}", .{unsigned});
+    } else switch (@typeInfo(T)) {
+        .int => |info| if (info.signedness == .unsigned)
+            try std.fmt.bufPrint(&buf, "{d}", .{@as(u128, value)})
+        else
+            try std.fmt.bufPrint(&buf, "{d}", .{@as(i128, value)}),
+        .comptime_int => if (value >= 0)
+            try std.fmt.bufPrint(&buf, "{d}", .{@as(u128, value)})
+        else
+            try std.fmt.bufPrint(&buf, "{d}", .{@as(i128, value)}),
         else => return error.InvalidType,
     };
 
-    const str = if (spec.specifier == .Unsigned) blk: {
-        // %u: reinterpret the value as unsigned (two's complement bit-cast).
-        const unsigned: u128 = @bitCast(int_value);
-        break :blk try std.fmt.bufPrint(&buf, "{d}", .{unsigned});
-    } else if (int_value >= 0) blk: {
-        const unsigned: u128 = @intCast(int_value);
-        break :blk try std.fmt.bufPrint(&buf, "{d}", .{unsigned});
-    } else blk: {
-        break :blk try std.fmt.bufPrint(&buf, "{d}", .{int_value});
-    };
-
-    // Apply width padding
+    // Apply width padding, keeping '-' before zero-padding (`-0042`, not `00-42`).
     if (spec.width) |width| {
         if (str.len < width) {
-            const pad_char: u8 = if (spec.flags.zero_pad and !spec.flags.left_justify) '0' else ' ';
+            const zero_pad = spec.flags.zero_pad and !spec.flags.left_justify;
+            const pad_char: u8 = if (zero_pad) '0' else ' ';
             const pad_len = width - str.len;
 
             if (spec.flags.left_justify) {
                 try writer.writeAll(str);
                 try writer.splatByteAll(pad_char, pad_len);
+            } else if (zero_pad and str.len > 0 and (str[0] == '-' or str[0] == '+')) {
+                try writer.writeByte(str[0]);
+                try writer.splatByteAll('0', pad_len);
+                try writer.writeAll(str[1..]);
             } else {
                 try writer.splatByteAll(pad_char, pad_len);
                 try writer.writeAll(str);
@@ -309,21 +325,27 @@ fn writeInteger(writer: anytype, value: anytype, spec: variadic.FormatSpec) !usi
     return str.len;
 }
 
+fn toUnsignedBits(value: anytype) !u128 {
+    const T = @TypeOf(value);
+    return switch (@typeInfo(T)) {
+        .int => |info| if (info.signedness == .signed) blk: {
+            // Cast signed integer to same-width unsigned BEFORE widening to u128
+            // so e.g. i32(-1) becomes 0xFFFFFFFF instead of 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF.
+            const SameWidthU = @Int(.unsigned, info.bits);
+            const same_u: SameWidthU = @bitCast(value);
+            break :blk @as(u128, same_u);
+        } else @as(u128, @intCast(value)),
+        .comptime_int => if (value < 0)
+            @as(u128, @as(u64, @bitCast(@as(i64, value))))
+        else
+            @as(u128, value),
+        else => error.InvalidType,
+    };
+}
+
 fn writeHex(writer: anytype, value: anytype, spec: variadic.FormatSpec) !usize {
     var buf: [32]u8 = undefined;
-    const T = @TypeOf(value);
-
-    const int_value: u128 = switch (@typeInfo(T)) {
-        .int => |info| if (info.signedness == .signed)
-            @as(u128, @bitCast(@as(i128, @intCast(value))))
-        else
-            @intCast(value),
-        .comptime_int => if (value < 0)
-            @as(u128, @bitCast(@as(i128, value)))
-        else
-            value,
-        else => return error.InvalidType,
-    };
+    const int_value = try toUnsignedBits(value);
 
     const str = if (spec.specifier == .HexUpper)
         try std.fmt.bufPrint(&buf, "{X}", .{int_value})
@@ -345,20 +367,8 @@ fn writeHex(writer: anytype, value: anytype, spec: variadic.FormatSpec) !usize {
 }
 
 fn writeOctal(writer: anytype, value: anytype, spec: variadic.FormatSpec) !usize {
-    var buf: [32]u8 = undefined;
-    const T = @TypeOf(value);
-
-    const int_value: u128 = switch (@typeInfo(T)) {
-        .int => |info| if (info.signedness == .signed)
-            @as(u128, @bitCast(@as(i128, @intCast(value))))
-        else
-            @intCast(value),
-        .comptime_int => if (value < 0)
-            @as(u128, @bitCast(@as(i128, value)))
-        else
-            value,
-        else => return error.InvalidType,
-    };
+    var buf: [44]u8 = undefined; // u128 max in octal is 43 digits
+    const int_value = try toUnsignedBits(value);
 
     const str = try std.fmt.bufPrint(&buf, "{o}", .{int_value});
 
@@ -375,19 +385,7 @@ fn writeOctal(writer: anytype, value: anytype, spec: variadic.FormatSpec) !usize
 fn writeBinary(writer: anytype, value: anytype, spec: variadic.FormatSpec) !usize {
     _ = spec;
     var buf: [128]u8 = undefined;
-    const T = @TypeOf(value);
-
-    const int_value: u128 = switch (@typeInfo(T)) {
-        .int => |info| if (info.signedness == .signed)
-            @as(u128, @bitCast(@as(i128, @intCast(value))))
-        else
-            @intCast(value),
-        .comptime_int => if (value < 0)
-            @as(u128, @bitCast(@as(i128, value)))
-        else
-            value,
-        else => return error.InvalidType,
-    };
+    const int_value = try toUnsignedBits(value);
 
     const str = try std.fmt.bufPrint(&buf, "{b}", .{int_value});
 
@@ -407,16 +405,20 @@ fn writeFloat(writer: anytype, value: anytype, spec: variadic.FormatSpec) !usize
 
     const precision = spec.precision orelse 6;
 
-    var buf: [128]u8 = undefined;
-    const str = switch (precision) {
-        0 => try std.fmt.bufPrint(&buf, "{d:.0}", .{float_value}),
-        1 => try std.fmt.bufPrint(&buf, "{d:.1}", .{float_value}),
-        2 => try std.fmt.bufPrint(&buf, "{d:.2}", .{float_value}),
-        3 => try std.fmt.bufPrint(&buf, "{d:.3}", .{float_value}),
-        4 => try std.fmt.bufPrint(&buf, "{d:.4}", .{float_value}),
-        5 => try std.fmt.bufPrint(&buf, "{d:.5}", .{float_value}),
-        6 => try std.fmt.bufPrint(&buf, "{d:.6}", .{float_value}),
-        else => try std.fmt.bufPrint(&buf, "{d}", .{float_value}),
+    // Max f64 (~1.8e308) has 309 integer digits + sign + dot + fraction; 512 bytes handles all standard outputs safely.
+    var buf: [512]u8 = undefined;
+    const str = switch (spec.specifier) {
+        .Exponential, .ExpUpper => try std.fmt.bufPrint(&buf, "{e}", .{float_value}),
+        else => switch (precision) {
+            0 => try std.fmt.bufPrint(&buf, "{d:.0}", .{float_value}),
+            1 => try std.fmt.bufPrint(&buf, "{d:.1}", .{float_value}),
+            2 => try std.fmt.bufPrint(&buf, "{d:.2}", .{float_value}),
+            3 => try std.fmt.bufPrint(&buf, "{d:.3}", .{float_value}),
+            4 => try std.fmt.bufPrint(&buf, "{d:.4}", .{float_value}),
+            5 => try std.fmt.bufPrint(&buf, "{d:.5}", .{float_value}),
+            6 => try std.fmt.bufPrint(&buf, "{d:.6}", .{float_value}),
+            else => std.fmt.bufPrint(&buf, "{d}", .{float_value}) catch try std.fmt.bufPrint(&buf, "{e}", .{float_value}),
+        },
     };
 
     try writer.writeAll(str);

@@ -89,7 +89,14 @@ pub const Json = struct {
         return buffer.toOwnedSlice();
     }
 
+    const MAX_DEPTH: usize = 128;
+
     fn convertValue(self: *Json, value: std.json.Value) !Value {
+        return self.convertValueDepth(value, 0);
+    }
+
+    fn convertValueDepth(self: *Json, value: std.json.Value, depth: usize) anyerror!Value {
+        if (depth >= MAX_DEPTH) return error.MaxDepthExceeded;
         return switch (value) {
             .null => Value.Null,
             .bool => |b| Value{ .Bool = b },
@@ -112,7 +119,7 @@ pub const Json = struct {
                     self.allocator.free(values);
                 }
                 for (arr.items, 0..) |item, i| {
-                    values[i] = try self.convertValue(item);
+                    values[i] = try self.convertValueDepth(item, depth + 1);
                     converted = i + 1;
                 }
                 break :blk Value{ .Array = values };
@@ -134,7 +141,7 @@ pub const Json = struct {
                 while (iter.next()) |entry| {
                     const key = try self.allocator.dupe(u8, entry.key_ptr.*);
                     errdefer self.allocator.free(key);
-                    var val = try self.convertValue(entry.value_ptr.*);
+                    var val = try self.convertValueDepth(entry.value_ptr.*, depth + 1);
                     errdefer val.deinit(self.allocator);
                     try map.put(key, val);
                 }
@@ -169,11 +176,15 @@ pub const Json = struct {
         try writer.writeByte('"');
     }
 
-    fn writeValue(self: *Json, writer: *std.Io.Writer, value: Value, indent: usize) !void {
+    fn writeValue(self: *Json, writer: *std.Io.Writer, value: Value, indent: usize) anyerror!void {
+        if (indent / 2 >= MAX_DEPTH) return error.MaxDepthExceeded;
         switch (value) {
             .Null => try writer.writeAll("null"),
             .Bool => |b| try writer.writeAll(if (b) "true" else "false"),
-            .Number => |n| try writer.print("{d}", .{n}),
+            .Number => |n| if (std.math.isFinite(n))
+                try writer.print("{d}", .{n})
+            else
+                try writer.writeAll("null"),
             .String => |s| try writeEscapedString(writer, s),
             .Array => |arr| {
                 try writer.writeByte('[');
@@ -200,7 +211,8 @@ pub const Json = struct {
         }
     }
 
-    fn writeValuePretty(self: *Json, writer: *std.Io.Writer, value: Value, indent: usize) !void {
+    fn writeValuePretty(self: *Json, writer: *std.Io.Writer, value: Value, indent: usize) anyerror!void {
+        if (indent >= MAX_DEPTH) return error.MaxDepthExceeded;
         const indent_str = "                    "; // Max 10 levels
         const clamped = @min(indent, 10);
         const clamped_plus_1 = @min(indent + 1, 10);
@@ -208,7 +220,10 @@ pub const Json = struct {
         switch (value) {
             .Null => try writer.writeAll("null"),
             .Bool => |b| try writer.writeAll(if (b) "true" else "false"),
-            .Number => |n| try writer.print("{d}", .{n}),
+            .Number => |n| if (std.math.isFinite(n))
+                try writer.print("{d}", .{n})
+            else
+                try writer.writeAll("null"),
             .String => |s| try writeEscapedString(writer, s),
             .Array => |arr| {
                 if (arr.len == 0) {

@@ -13,22 +13,29 @@ pub fn ObjectPool(comptime T: type) type {
 
         objects: []T,
         free_list: []u32,
+        in_use: []bool,
         free_count: u32,
         capacity: u32,
         allocator: Allocator,
 
         pub fn init(allocator: Allocator, capacity: u32) !Self {
             const objects = try allocator.alloc(T, capacity);
+            errdefer allocator.free(objects);
             const free_list = try allocator.alloc(u32, capacity);
+            errdefer allocator.free(free_list);
+            const in_use = try allocator.alloc(bool, capacity);
+            errdefer allocator.free(in_use);
 
-            // Initialize free list
+            // Initialize free list & occupancy bitmap
             for (free_list, 0..) |*slot, i| {
                 slot.* = @intCast(i);
             }
+            @memset(in_use, false);
 
             return Self{
                 .objects = objects,
                 .free_list = free_list,
+                .in_use = in_use,
                 .free_count = capacity,
                 .capacity = capacity,
                 .allocator = allocator,
@@ -38,6 +45,7 @@ pub fn ObjectPool(comptime T: type) type {
         pub fn deinit(self: *Self) void {
             self.allocator.free(self.objects);
             self.allocator.free(self.free_list);
+            self.allocator.free(self.in_use);
         }
 
         pub fn acquire(self: *Self) ?*T {
@@ -45,6 +53,7 @@ pub fn ObjectPool(comptime T: type) type {
 
             self.free_count -= 1;
             const index = self.free_list[self.free_count];
+            self.in_use[index] = true;
             return &self.objects[index];
         }
 
@@ -59,8 +68,10 @@ pub fn ObjectPool(comptime T: type) type {
             const index = if (@sizeOf(T) == 0) 0 else byte_offset / @sizeOf(T);
 
             if (index >= self.capacity) return; // Invalid object
-            if (self.free_count >= self.capacity) return; // Double-free guard
+            if (!self.in_use[index]) return; // Double-release guard (prevents aliasing)
+            if (self.free_count >= self.capacity) return;
 
+            self.in_use[index] = false;
             self.free_list[self.free_count] = @intCast(index);
             self.free_count += 1;
         }
@@ -91,23 +102,34 @@ pub const MemoryPool = struct {
 
     block_size: u32,
     block_count: u32,
-    memory: []u8,
+    memory: []align(@alignOf(PoolNode)) u8,
+    occupied_bits: []u64,
     free_list: ?*PoolNode,
     allocations: u32,
     allocator: Allocator,
 
     pub fn init(allocator: Allocator, block_size: u32, block_count: u32) !MemoryPool {
-        // Ensure block size is at least pointer size
-        const actual_block_size = @max(block_size, @sizeOf(PoolNode));
-        const total_size = std.math.mul(u32, actual_block_size, block_count) catch return error.Overflow;
+        // Ensure block size is at least pointer size AND aligned to @alignOf(PoolNode)
+        const min_size = @max(block_size, @sizeOf(PoolNode));
+        if (min_size > std.math.maxInt(u32) - (@alignOf(PoolNode) - 1)) {
+            return error.Overflow;
+        }
+        const actual_block_size = std.mem.alignForward(u32, min_size, @alignOf(PoolNode));
+        const total_size = std.math.mul(usize, actual_block_size, block_count) catch return error.Overflow;
 
-        const memory = try allocator.alloc(u8, total_size);
+        const memory = try allocator.alignedAlloc(u8, .fromByteUnits(@alignOf(PoolNode)), total_size);
+        errdefer allocator.free(memory);
+
+        const bit_words = (@as(usize, block_count) + 63) / 64;
+        const occupied_bits = try allocator.alloc(u64, bit_words);
+        @memset(occupied_bits, 0);
 
         // Initialize free list
         var pool = MemoryPool{
             .block_size = actual_block_size,
             .block_count = block_count,
             .memory = memory,
+            .occupied_bits = occupied_bits,
             .free_list = null,
             .allocations = 0,
             .allocator = allocator,
@@ -116,7 +138,7 @@ pub const MemoryPool = struct {
         // Build free list
         var i: u32 = 0;
         while (i < block_count) : (i += 1) {
-            const offset = i * actual_block_size;
+            const offset = @as(usize, i) * @as(usize, actual_block_size);
             const node: *PoolNode = @ptrCast(@alignCast(memory[offset .. offset + @sizeOf(PoolNode)].ptr));
             node.next = pool.free_list;
             pool.free_list = node;
@@ -126,6 +148,7 @@ pub const MemoryPool = struct {
     }
 
     pub fn deinit(self: *MemoryPool) void {
+        self.allocator.free(self.occupied_bits);
         self.allocator.free(self.memory);
     }
 
@@ -134,12 +157,24 @@ pub const MemoryPool = struct {
 
         const node = self.free_list.?;
         self.free_list = node.next;
+        const idx = (@intFromPtr(node) - @intFromPtr(self.memory.ptr)) / self.block_size;
+        self.occupied_bits[idx / 64] |= (@as(u64, 1) << @intCast(idx % 64));
         self.allocations += 1;
 
         return @ptrCast(node);
     }
 
     pub fn free(self: *MemoryPool, ptr: *anyopaque) void {
+        if (!self.contains(ptr)) return;
+        const offset = @intFromPtr(ptr) - @intFromPtr(self.memory.ptr);
+        if (offset % self.block_size != 0) return;
+
+        const idx = offset / self.block_size;
+        const mask = @as(u64, 1) << @intCast(idx % 64);
+        // Reject double-frees so the free list never forms a cycle.
+        if ((self.occupied_bits[idx / 64] & mask) == 0) return;
+        self.occupied_bits[idx / 64] &= ~mask;
+
         const node: *PoolNode = @ptrCast(@alignCast(ptr));
         node.next = self.free_list;
         self.free_list = node;
@@ -186,10 +221,15 @@ pub const TieredAllocator = struct {
     peak_large: u32 = 0,
 
     pub fn init(allocator: Allocator) !TieredAllocator {
+        var small_pool = try MemoryPool.init(allocator, 32, 1024);
+        errdefer small_pool.deinit();
+        var medium_pool = try MemoryPool.init(allocator, 128, 512);
+        errdefer medium_pool.deinit();
+        const large_pool = try MemoryPool.init(allocator, 512, 256);
         return TieredAllocator{
-            .small_pool = try MemoryPool.init(allocator, 32, 1024),
-            .medium_pool = try MemoryPool.init(allocator, 128, 512),
-            .large_pool = try MemoryPool.init(allocator, 512, 256),
+            .small_pool = small_pool,
+            .medium_pool = medium_pool,
+            .large_pool = large_pool,
             .fallback_allocator = allocator,
         };
     }
@@ -222,11 +262,13 @@ pub const TieredAllocator = struct {
     }
 
     pub fn free(self: *TieredAllocator, ptr: *anyopaque, size: usize) void {
-        if (size <= 32 and self.small_pool.contains(ptr)) {
+        // Route strictly by pool ownership so a mismatched size never forwards
+        // a pool-owned pointer to `fallback_allocator.free`.
+        if (self.small_pool.contains(ptr)) {
             self.small_pool.free(ptr);
-        } else if (size <= 128 and self.medium_pool.contains(ptr)) {
+        } else if (self.medium_pool.contains(ptr)) {
             self.medium_pool.free(ptr);
-        } else if (size <= 512 and self.large_pool.contains(ptr)) {
+        } else if (self.large_pool.contains(ptr)) {
             self.large_pool.free(ptr);
         } else {
             // Fallback allocator

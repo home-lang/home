@@ -93,11 +93,18 @@ pub fn create_entry(handler: u64, selector: u16, gate_type: u4, dpl: u2) IdtEntr
     };
 }
 
-/// Dummy interrupt handler (does nothing)
-///
-/// Used for interrupts that don't have specific handlers yet.
+/// Dummy interrupt handler for interrupts without an error code
 export fn dummy_handler() callconv(.Naked) void {
     asm volatile (
+        \\iretq
+    );
+}
+
+/// Dummy interrupt handler for x86-64 exceptions that push an error code
+/// (vectors 8, 10, 11, 12, 17, 21, 30) so `iretq` pops the correct frame.
+export fn dummy_error_handler() callconv(.Naked) void {
+    asm volatile (
+        \\addq $8, %%rsp
         \\iretq
     );
 }
@@ -132,7 +139,7 @@ export fn general_protection_fault_handler() callconv(.Naked) void {
 /// Called by all interrupt stubs. Handles the interrupt and returns.
 export fn common_handler() callconv(.Naked) void {
     asm volatile (
-        // Save all registers
+        // Save all general-purpose registers
         \\pushq %%rax
         \\pushq %%rbx
         \\pushq %%rcx
@@ -149,10 +156,49 @@ export fn common_handler() callconv(.Naked) void {
         \\pushq %%r14
         \\pushq %%r15
         \\
+        // Preserve XMM0-XMM15 (SysV ABI / SSE state) and clear direction flag
+        \\subq $256, %%rsp
+        \\movups %%xmm0, 0(%%rsp)
+        \\movups %%xmm1, 16(%%rsp)
+        \\movups %%xmm2, 32(%%rsp)
+        \\movups %%xmm3, 48(%%rsp)
+        \\movups %%xmm4, 64(%%rsp)
+        \\movups %%xmm5, 80(%%rsp)
+        \\movups %%xmm6, 96(%%rsp)
+        \\movups %%xmm7, 112(%%rsp)
+        \\movups %%xmm8, 128(%%rsp)
+        \\movups %%xmm9, 144(%%rsp)
+        \\movups %%xmm10, 160(%%rsp)
+        \\movups %%xmm11, 176(%%rsp)
+        \\movups %%xmm12, 192(%%rsp)
+        \\movups %%xmm13, 208(%%rsp)
+        \\movups %%xmm14, 224(%%rsp)
+        \\movups %%xmm15, 240(%%rsp)
+        \\cld
+        \\
         // Handle interrupt (call Zig function)
         \\call handle_interrupt
         \\
-        // Restore all registers
+        // Restore XMM0-XMM15
+        \\movups 0(%%rsp), %%xmm0
+        \\movups 16(%%rsp), %%xmm1
+        \\movups 32(%%rsp), %%xmm2
+        \\movups 48(%%rsp), %%xmm3
+        \\movups 64(%%rsp), %%xmm4
+        \\movups 80(%%rsp), %%xmm5
+        \\movups 96(%%rsp), %%xmm6
+        \\movups 112(%%rsp), %%xmm7
+        \\movups 128(%%rsp), %%xmm8
+        \\movups 144(%%rsp), %%xmm9
+        \\movups 160(%%rsp), %%xmm10
+        \\movups 176(%%rsp), %%xmm11
+        \\movups 192(%%rsp), %%xmm12
+        \\movups 208(%%rsp), %%xmm13
+        \\movups 224(%%rsp), %%xmm14
+        \\movups 240(%%rsp), %%xmm15
+        \\addq $256, %%rsp
+        \\
+        // Restore all general-purpose registers
         \\popq %%r15
         \\popq %%r14
         \\popq %%r13
@@ -202,11 +248,19 @@ pub fn init_idt() void {
     idt[13] = create_entry(@intFromPtr(&general_protection_fault_handler), code_segment, 0xE, 0);
     idt[14] = create_entry(@intFromPtr(&page_fault_handler), code_segment, 0xE, 0);
 
-    // Set all other entries to dummy handler
+    // Set all other entries to dummy handlers (popping error codes for vectors that push one)
     var i: usize = 1;
     while (i < 256) : (i += 1) {
         if (i != 13 and i != 14) { // Skip ones we already set
-            idt[i] = create_entry(@intFromPtr(&dummy_handler), code_segment, 0xE, 0);
+            const pushes_error_code = switch (i) {
+                8, 10, 11, 12, 17, 21, 30 => true,
+                else => false,
+            };
+            const handler_addr = if (pushes_error_code)
+                @intFromPtr(&dummy_error_handler)
+            else
+                @intFromPtr(&dummy_handler);
+            idt[i] = create_entry(handler_addr, code_segment, 0xE, 0);
         }
     }
 

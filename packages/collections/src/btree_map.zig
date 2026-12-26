@@ -102,14 +102,15 @@ pub fn BTreeMap(comptime K: type, comptime V: type) type {
 
             // Check if root is full
             if (self.root.?.isFull()) {
-                // Create new root
+                // Create new root and split BEFORE publishing to `self.root` so OOM
+                // in `splitChild` never leaves a corrupt 0-key root.
                 const new_root = try self.allocator.create(Node);
+                errdefer self.allocator.destroy(new_root);
                 new_root.* = Node.init(false);
                 new_root.children[0] = self.root;
-                self.root = new_root;
 
-                // Split old root
                 try self.splitChild(new_root, 0);
+                self.root = new_root;
             }
 
             try self.insertNonFull(self.root.?, key, value);
@@ -452,12 +453,13 @@ pub fn BTreeMap(comptime K: type, comptime V: type) type {
                 sibling.values[i] = sibling.values[i + 1];
             }
 
-            // Shift sibling's children left
+            // Shift sibling's children left and null the vacated trailing slot
             if (!sibling.is_leaf) {
                 i = 0;
                 while (i < sibling.num_keys) : (i += 1) {
                     sibling.children[i] = sibling.children[i + 1];
                 }
+                sibling.children[sibling.num_keys] = null;
             }
 
             child.num_keys += 1;
@@ -497,11 +499,12 @@ pub fn BTreeMap(comptime K: type, comptime V: type) type {
                 parent.values[i] = parent.values[i + 1];
             }
 
-            // Shift parent's children left
+            // Shift parent's children left and null the vacated trailing slot
             i = idx + 1;
             while (i < parent.num_keys) : (i += 1) {
                 parent.children[i] = parent.children[i + 1];
             }
+            parent.children[parent.num_keys] = null;
 
             parent.num_keys -= 1;
             self.allocator.destroy(sibling);
@@ -640,12 +643,19 @@ pub fn BTreeMap(comptime K: type, comptime V: type) type {
     };
 }
 
-/// Compare two keys (supports int and float types)
+/// Compare two keys (supports int and float types with total float ordering for NaN)
 fn compareKeys(a: anytype, b: @TypeOf(a)) Order {
     const T = @TypeOf(a);
     return switch (@typeInfo(T)) {
         .int => if (a < b) .lt else if (a > b) .gt else .eq,
-        .float => if (a < b) .lt else if (a > b) .gt else .eq,
+        .float => blk: {
+            const a_nan = std.math.isNan(a);
+            const b_nan = std.math.isNan(b);
+            if (a_nan and b_nan) break :blk .eq;
+            if (a_nan) break :blk .gt;
+            if (b_nan) break :blk .lt;
+            break :blk if (a < b) .lt else if (a > b) .gt else .eq;
+        },
         else => @compileError("Unsupported key type for BTreeMap"),
     };
 }
