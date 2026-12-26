@@ -2153,31 +2153,33 @@ pub export fn __home_rt_date_to_iso(ms: i64) callconv(.c) ?*SimpleStr {
     const min = (tod / 60_000) % 60;
     const sec = (tod / 1000) % 60;
     const rem_ms = tod % 1000;
-    var buf: [32]u8 = undefined;
+    const total_len: usize = if (cd.y >= 0 and cd.y <= 9999) 24 else 27;
+    const raw = g_nursery.allocUninit(total_len) orelse return null;
+    const buf: [*]u8 = @ptrCast(raw);
     var off: usize = 0;
     if (cd.y >= 0 and cd.y <= 9999) {
-        writeDecPad(buf[0..].ptr, @intCast(cd.y), 4);
+        writeDecPad(buf, @intCast(cd.y), 4);
         off = 4;
     } else {
         buf[0] = if (cd.y < 0) '-' else '+';
         const ay: u64 = @intCast(if (cd.y < 0) -cd.y else cd.y);
-        writeDecPad(buf[1..].ptr, ay, 6);
+        writeDecPad(buf + 1, ay, 6);
         off = 7;
     }
     buf[off] = '-';
-    writeDecPad(buf[off + 1 ..].ptr, @intCast(cd.m + 1), 2);
+    writeDecPad(buf + off + 1, @intCast(cd.m + 1), 2);
     buf[off + 3] = '-';
-    writeDecPad(buf[off + 4 ..].ptr, @intCast(cd.d), 2);
+    writeDecPad(buf + off + 4, @intCast(cd.d), 2);
     buf[off + 6] = 'T';
-    writeDecPad(buf[off + 7 ..].ptr, hr, 2);
+    writeDecPad(buf + off + 7, hr, 2);
     buf[off + 9] = ':';
-    writeDecPad(buf[off + 10 ..].ptr, min, 2);
+    writeDecPad(buf + off + 10, min, 2);
     buf[off + 12] = ':';
-    writeDecPad(buf[off + 13 ..].ptr, sec, 2);
+    writeDecPad(buf + off + 13, sec, 2);
     buf[off + 15] = '.';
-    writeDecPad(buf[off + 16 ..].ptr, rem_ms, 3);
+    writeDecPad(buf + off + 16, rem_ms, 3);
     buf[off + 19] = 'Z';
-    return __home_rt_str_from_lit(&buf, off + 20);
+    return __home_rt_str_from_lit(buf, total_len);
 }
 
 fn parseDecN(s: []const u8, pos: *usize, n: usize) ?i64 {
