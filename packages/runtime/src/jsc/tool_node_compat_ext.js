@@ -1576,9 +1576,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
         }
         const hasMsg = options.message !== undefined;
+        const safeStr = (v) => {
+          if (typeof globalThis.__home_util_inspect === 'function') {
+            try { return globalThis.__home_util_inspect(v); } catch {}
+          }
+          try { return String(v); } catch { return '[Object]'; }
+        };
         const msg = hasMsg
           ? String(options.message)
-          : `Expected values to be ${options.operator || 'equal'}:\n${String(options.actual)} ${options.operator || '!=='} ${String(options.expected)}`;
+          : `Expected values to be ${options.operator || 'equal'}:\n${safeStr(options.actual)} ${options.operator || '!=='} ${safeStr(options.expected)}`;
         super(msg);
         this.name = 'AssertionError';
         this.code = 'ERR_ASSERTION';

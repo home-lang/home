@@ -73,11 +73,22 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     }
 
     if (a instanceof Date) {
-      const ta = a.getTime(), tb = b.getTime();
-      return strictMode ? Object.is(ta, tb) : (ta === tb || (Number.isNaN(ta) && Number.isNaN(tb)));
+      let ta, tb, isRealA = false, isRealB = false;
+      try { ta = Date.prototype.getTime.call(a); isRealA = true; } catch {}
+      try { tb = Date.prototype.getTime.call(b); isRealB = true; } catch {}
+      if (isRealA !== isRealB) return false;
+      if (isRealA) {
+        return strictMode ? Object.is(ta, tb) : (ta === tb || (Number.isNaN(ta) && Number.isNaN(tb)));
+      }
     }
     if (a instanceof RegExp) {
-      return a.source === b.source && a.flags === b.flags && (!strictMode || a.lastIndex === b.lastIndex);
+      let isRealA = false, isRealB = false, srcA, srcB, flgA, flgB;
+      try { srcA = Object.getOwnPropertyDescriptor(RegExp.prototype, 'source').get.call(a); flgA = Object.getOwnPropertyDescriptor(RegExp.prototype, 'flags').get.call(a); isRealA = true; } catch {}
+      try { srcB = Object.getOwnPropertyDescriptor(RegExp.prototype, 'source').get.call(b); flgB = Object.getOwnPropertyDescriptor(RegExp.prototype, 'flags').get.call(b); isRealB = true; } catch {}
+      if (isRealA !== isRealB) return false;
+      if (isRealA) {
+        return srcA === srcB && flgA === flgB && (!strictMode || a.lastIndex === b.lastIndex);
+      }
     }
     if (isBoxedPrimitive(a)) {
       if (a instanceof Number) return strictMode ? Object.is(a.valueOf(), b.valueOf()) : a.valueOf() === b.valueOf();
@@ -502,7 +513,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       if (actual instanceof Error) throw actual;
       const msg = typeof actual === 'string' ? actual : 'Failed';
       const err = new AssertionError({ actual: undefined, expected: undefined, operator: 'fail', message: msg });
-      if (typeof actual !== 'string') err.generatedMessage = true;
+      err.generatedMessage = typeof actual !== 'string';
       throw err;
     }
     if (message instanceof Error) throw message;
@@ -513,6 +524,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     err.generatedMessage = typeof message !== 'string';
     throw err;
   };
+  strict.fail = assert.fail;
   strict.deepEqual = assert.deepStrictEqual;
   strict.notDeepEqual = assert.notDeepStrictEqual;
   strict.deepStrictEqual = assert.deepStrictEqual;
