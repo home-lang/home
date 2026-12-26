@@ -139,35 +139,44 @@ pub const SharedHeap = struct {
     fn alloc(ctx: *anyopaque, len: usize, ptr_align: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
         const self: *SharedHeap = @ptrCast(@alignCast(ctx));
 
-        const alignment = ptr_align.toByteUnits();
-        const total_size = len + BLOCK_HEADER_SIZE;
+        const alignment = @max(ptr_align.toByteUnits(), @alignOf(FreeBlock));
+        const min_payload = if (@sizeOf(FreeBlock) > BLOCK_HEADER_SIZE) @sizeOf(FreeBlock) - BLOCK_HEADER_SIZE else 0;
+        const alloc_len = @max(len, min_payload);
+        const total_size = std.math.add(usize, alloc_len, BLOCK_HEADER_SIZE) catch return null;
 
         // Search free list for suitable block
         var current = &self.free_list;
         while (current.*) |block| {
             const block_addr = @intFromPtr(block);
             const aligned_addr = std.mem.alignForward(usize, block_addr + BLOCK_HEADER_SIZE, alignment);
-            const aligned_size = aligned_addr - block_addr + len;
+            const aligned_size = std.math.add(usize, aligned_addr - block_addr, alloc_len) catch {
+                current = &block.next;
+                continue;
+            };
 
             if (block.size >= aligned_size) {
                 // Remove from free list
                 current.* = block.next;
 
-                // Split block if remainder is large enough
-                const remainder = block.size - aligned_size;
-                if (remainder > @sizeOf(FreeBlock)) {
-                    const new_block: *FreeBlock = @ptrFromInt(block_addr + aligned_size);
-                    new_block.size = remainder;
+                // Split block only if the aligned remainder can hold a FreeBlock
+                const split_addr = std.mem.alignForward(usize, block_addr + aligned_size, @alignOf(FreeBlock));
+                const block_end = block_addr + block.size;
+                var consumed_total = block.size;
+                if (split_addr < block_end and block_end - split_addr >= @sizeOf(FreeBlock)) {
+                    const new_block: *FreeBlock = @ptrFromInt(split_addr);
+                    new_block.size = block_end - split_addr;
                     new_block.next = self.free_list;
                     self.free_list = new_block;
+                    consumed_total = split_addr - block_addr;
                 }
 
-                // Store block size
+                // Store actual reclaimable payload size from (aligned_addr - BLOCK_HEADER_SIZE)
+                const reclaimable_payload = (block_addr + consumed_total) - aligned_addr;
                 const size_ptr: *usize = @ptrFromInt(aligned_addr - BLOCK_HEADER_SIZE);
-                size_ptr.* = len;
+                size_ptr.* = reclaimable_payload;
 
                 self.stats.recordAlloc(len);
-                self.total_allocated += aligned_size;
+                self.total_allocated += reclaimable_payload + BLOCK_HEADER_SIZE;
 
                 return @ptrFromInt(aligned_addr);
             }
@@ -223,9 +232,11 @@ pub const SharedHeap = struct {
         const old_size = size_ptr.*;
 
         if (new_len <= old_size) {
-            // Shrinking - always succeeds
-            size_ptr.* = new_len;
-            self.stats.recordFree(old_size - new_len);
+            // Shrinking - succeeds in place without shrinking stored capacity
+            // (so free() always sees the full reserved block >= @sizeOf(FreeBlock)).
+            if (new_len < buf.len) {
+                self.stats.recordFree(buf.len - new_len);
+            }
             return true;
         }
 
@@ -239,18 +250,19 @@ pub const SharedHeap = struct {
         _ = buf_align;
         _ = ret_addr;
 
-        // Get block size
-        const size_ptr: *usize = @ptrFromInt(@intFromPtr(buf.ptr) - BLOCK_HEADER_SIZE);
+        // Get block size (guaranteed >= @sizeOf(FreeBlock) - BLOCK_HEADER_SIZE)
+        const header_addr = @intFromPtr(buf.ptr) - BLOCK_HEADER_SIZE;
+        const size_ptr: *usize = @ptrFromInt(header_addr);
         const size = size_ptr.*;
 
         // Add to free list
-        const block: *FreeBlock = @ptrFromInt(@intFromPtr(buf.ptr) - BLOCK_HEADER_SIZE);
+        const block: *FreeBlock = @ptrFromInt(header_addr);
         block.size = size + BLOCK_HEADER_SIZE;
         block.next = self.free_list;
         self.free_list = block;
 
-        self.stats.recordFree(size);
-        self.total_allocated -= block.size;
+        self.stats.recordFree(buf.len);
+        self.total_allocated -|= block.size;
     }
 
     pub fn getStats(self: *const SharedHeap) MemStats {

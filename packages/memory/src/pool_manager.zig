@@ -124,15 +124,17 @@ pub const PoolManager = struct {
         const self: *PoolManager = @ptrCast(@alignCast(ctx));
 
         // Check if allocation came from a pool
-        const old_pool = self.findPoolForPointer(buf.ptr);
-        const new_pool = self.findPool(new_len);
-
-        // If same pool and new size fits, allow resize
-        if (old_pool != null and old_pool.? == new_pool.? and new_len <= buf.len) {
-            return true;
+        if (self.findPoolForPointer(buf.ptr)) |old_idx| {
+            // Never pass a pool-allocated pointer to parent_allocator.rawResize!
+            if (self.findPool(new_len)) |new_idx| {
+                if (old_idx == new_idx and new_len <= self.pools.items[old_idx].config.block_size) {
+                    return true;
+                }
+            }
+            return false;
         }
 
-        // Try parent allocator resize
+        // Pointer came from parent allocator; delegate resize safely
         return self.parent_allocator.rawResize(buf, buf_align, new_len, ret_addr);
     }
 

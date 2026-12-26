@@ -120,21 +120,27 @@ pub const KernelHeap = struct {
                 continue;
             }
 
-            // Calculate aligned data address
+            // Calculate aligned data address with room for a back-pointer to BlockHeader
             const data_addr = @intFromPtr(block) + BLOCK_HEADER_SIZE;
-            const aligned_addr = std.mem.alignForward(usize, data_addr, actual_alignment);
+            const min_aligned = std.math.add(usize, data_addr, @sizeOf(usize)) catch {
+                current = block.next;
+                continue;
+            };
+            const aligned_addr = std.mem.alignForward(usize, min_aligned, actual_alignment);
             const alignment_offset = aligned_addr - data_addr;
-            const total_needed = len + alignment_offset;
+            const total_needed = std.math.add(usize, len, alignment_offset) catch {
+                current = block.next;
+                continue;
+            };
 
             if (block.size >= total_needed) {
-                // For simplicity, don't split blocks to avoid complex alignment issues
-                // Mark block as allocated
+                // Mark block as allocated and store header back-pointer immediately before aligned_addr
                 block.is_free = false;
+                const back_ptr: *align(1) usize = @ptrFromInt(aligned_addr - @sizeOf(usize));
+                back_ptr.* = @intFromPtr(block);
                 self.stats.recordAlloc(len);
 
-                // Return aligned address right after header
-                const result_addr = @intFromPtr(block) + BLOCK_HEADER_SIZE;
-                return @ptrFromInt(result_addr);
+                return @ptrFromInt(aligned_addr);
             }
 
             current = block.next;
@@ -142,9 +148,10 @@ pub const KernelHeap = struct {
 
         // No suitable block found - try to grow heap if enabled
         if (self.config.auto_grow and self.parent_allocator != null) {
-            const doubled = std.math.mul(usize, len, 2) catch return null;
+            const min_required = std.math.add(usize, len, BLOCK_HEADER_SIZE + actual_alignment + @sizeOf(usize)) catch return null;
+            const doubled = std.math.mul(usize, min_required, 2) catch min_required;
             const growth_size = @max(doubled, self.current_size / 2);
-            if (self.current_size + growth_size <= self.config.max_size) {
+            if (self.config.max_size == 0 or (growth_size <= self.config.max_size and self.current_size <= self.config.max_size - growth_size)) {
                 if (self.growHeap(growth_size)) {
                     // Retry allocation
                     return alloc(ctx, len, ptr_align, ret_addr);
@@ -167,6 +174,19 @@ pub const KernelHeap = struct {
         return false;
     }
 
+    fn isAddressInHeap(self: *const KernelHeap, addr: usize) bool {
+        var grown_total: usize = 0;
+        for (self.grown_segments.items) |seg| {
+            const seg_start = @intFromPtr(seg.ptr);
+            if (addr >= seg_start and addr + BLOCK_HEADER_SIZE <= seg_start + seg.len) {
+                return true;
+            }
+            grown_total += seg.len;
+        }
+        const initial_size = if (self.current_size >= grown_total) self.current_size - grown_total else 0;
+        return addr >= self.base_address and addr + BLOCK_HEADER_SIZE <= self.base_address + initial_size;
+    }
+
     fn free(ctx: *anyopaque, buf: []u8, buf_align: std.mem.Alignment, ret_addr: usize) void {
         const self: *KernelHeap = @ptrCast(@alignCast(ctx));
         _ = buf_align;
@@ -174,12 +194,14 @@ pub const KernelHeap = struct {
 
         if (buf.len == 0) return;
 
-        // Assume block header is directly before the data
+        // Read back-pointer stored immediately before the aligned data address
         const data_addr = @intFromPtr(buf.ptr);
-        const block_addr = data_addr - BLOCK_HEADER_SIZE;
+        if (data_addr < @sizeOf(usize)) return;
+        const back_ptr: *align(1) const usize = @ptrFromInt(data_addr - @sizeOf(usize));
+        const block_addr = back_ptr.*;
 
-        // Validate block is in heap range
-        if (block_addr < self.base_address or block_addr >= self.base_address + self.current_size) {
+        // Validate block is inside either the initial heap or a grown segment
+        if (!self.isAddressInHeap(block_addr) or (block_addr % @alignOf(BlockHeader)) != 0) {
             return; // Invalid pointer
         }
 
@@ -193,7 +215,7 @@ pub const KernelHeap = struct {
         block.is_free = true;
         self.stats.recordFree(buf.len);
 
-        // Coalesce with adjacent free blocks
+        // Coalesce with physically adjacent free blocks
         if (block.next) |next| {
             if (next.is_free) {
                 self.coalesceWithNext(block);
@@ -209,7 +231,8 @@ pub const KernelHeap = struct {
     fn coalesceWithNext(self: *KernelHeap, block: *BlockHeader) void {
         _ = self;
         if (block.next) |next| {
-            if (next.is_free) {
+            const block_end = @intFromPtr(block) + BLOCK_HEADER_SIZE + block.size;
+            if (next.is_free and block_end == @intFromPtr(next)) {
                 block.size += BLOCK_HEADER_SIZE + next.size;
                 block.next = next.next;
                 if (next.next) |next_next| {

@@ -78,13 +78,17 @@ pub const Arena = struct {
         const self: *Arena = @ptrCast(@alignCast(ctx));
 
         const alignment = ptr_align.toByteUnits();
-        const aligned_offset = std.mem.alignForward(usize, self.offset, alignment);
-        const new_offset = aligned_offset + len;
+        const base_addr = @intFromPtr(self.buffer.ptr);
+        const current_addr = std.math.add(usize, base_addr, self.offset) catch return null;
+        const aligned_addr = std.mem.alignForward(usize, current_addr, alignment);
+        const aligned_offset = aligned_addr - base_addr;
+        const new_offset = std.math.add(usize, aligned_offset, len) catch return null;
 
         if (new_offset > self.buffer.len) {
-            // Try to grow if enabled
+            // Try to grow if enabled (account for alignment padding in new buffer)
             if (self.config.auto_grow) {
-                const success = self.grow(len) catch return null;
+                const min_needed = std.math.add(usize, len, alignment) catch return null;
+                const success = self.grow(min_needed) catch return null;
                 if (success) {
                     // Retry allocation after growth
                     return alloc(ctx, len, ptr_align, ret_addr);
@@ -161,7 +165,17 @@ pub const Arena = struct {
     }
 
     pub fn reset(self: *Arena) void {
+        // Release grown segments so repeated reset() cycles do not leak memory.
+        var current = self.segments;
+        while (current) |seg| {
+            const next = seg.next;
+            self.parent_allocator.free(seg.buffer);
+            self.parent_allocator.destroy(seg);
+            current = next;
+        }
+        self.segments = null;
         self.offset = 0;
+        self.total_capacity = self.buffer.len;
         self.stats = MemStats.init();
     }
 

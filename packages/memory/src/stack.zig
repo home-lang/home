@@ -39,20 +39,34 @@ pub const StackAllocator = struct {
         };
     }
 
+    const AllocHeader = struct {
+        prev_offset: usize,
+        prev_alloc_offset: usize,
+    };
+
     fn alloc(ctx: *anyopaque, len: usize, ptr_align: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
         const self: *StackAllocator = @ptrCast(@alignCast(ctx));
         _ = ret_addr;
 
-        const alignment = ptr_align.toByteUnits();
-        const aligned_offset = std.mem.alignForward(usize, self.offset, alignment);
-        const new_offset = aligned_offset + len;
+        const alignment = @max(ptr_align.toByteUnits(), @alignOf(AllocHeader));
+        const base_addr = @intFromPtr(self.buffer.ptr);
+        const header_end_min = std.math.add(usize, base_addr + self.offset, @sizeOf(AllocHeader)) catch return null;
+        const aligned_addr = std.mem.alignForward(usize, header_end_min, alignment);
+        const data_offset = aligned_addr - base_addr;
+        const new_offset = std.math.add(usize, data_offset, len) catch return null;
 
         if (new_offset > self.buffer.len) {
             return null; // Stack overflow
         }
 
-        const result = self.buffer.ptr + aligned_offset;
-        self.prev_offset = self.offset;
+        const header_ptr: *align(1) AllocHeader = @ptrFromInt(aligned_addr - @sizeOf(AllocHeader));
+        header_ptr.* = .{
+            .prev_offset = self.offset,
+            .prev_alloc_offset = self.prev_offset,
+        };
+
+        const result = self.buffer.ptr + data_offset;
+        self.prev_offset = data_offset;
         self.offset = new_offset;
         self.stats.recordAlloc(len);
 
@@ -69,12 +83,11 @@ pub const StackAllocator = struct {
         const buffer_addr = @intFromPtr(self.buffer.ptr);
         const expected_addr = buffer_addr + self.prev_offset;
 
-        if (buf_addr != expected_addr) {
+        if (self.offset == 0 or buf_addr != expected_addr) {
             return false; // Not the top of stack
         }
 
-        const aligned_offset = std.mem.alignForward(usize, self.prev_offset, @alignOf(u8));
-        const new_offset = aligned_offset + new_len;
+        const new_offset = std.math.add(usize, self.prev_offset, new_len) catch return false;
 
         if (new_offset > self.buffer.len) {
             return false; // Would overflow
@@ -101,8 +114,10 @@ pub const StackAllocator = struct {
         const buffer_addr = @intFromPtr(self.buffer.ptr);
         const expected_addr = buffer_addr + self.prev_offset;
 
-        if (buf_addr == expected_addr) {
-            self.offset = self.prev_offset;
+        if (self.offset > 0 and buf_addr == expected_addr and self.prev_offset >= @sizeOf(AllocHeader)) {
+            const header_ptr: *align(1) const AllocHeader = @ptrFromInt(buf_addr - @sizeOf(AllocHeader));
+            self.offset = header_ptr.prev_offset;
+            self.prev_offset = header_ptr.prev_alloc_offset;
             self.stats.recordFree(buf.len);
         }
     }
