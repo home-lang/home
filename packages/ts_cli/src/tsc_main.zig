@@ -17144,6 +17144,17 @@ test "tsc_main: declarations name another file's types only with their type argu
     try std.testing.expect(std.mem.indexOf(u8, out, "const c: Renamed;") == null);
 }
 
+test "tsc_main: another file's inferred class instances keep their own type arguments" {
+    try expectProjectCodes(.{
+        .options = "\"module\":\"esnext\",\"moduleResolution\":\"bundler\"",
+        .files = &.{
+            .{ "/proj/box.ts", "export class Cls<T> { constructor(public c: T) {} }\nexport function text() { return new Cls<string>('a'); }\nexport function count() { return new Cls<number>(1); }" },
+            .{ "/proj/a.ts", "import { text, count } from './box';\nexport const s: string = text().c;\nexport const n: number = count().c;\nexport const wrong: string = count().c;" },
+        },
+        .codes = &.{2322},
+    });
+}
+
 test "tsc_main: dynamic import accepts the built-in Promise when no library is installed" {
     const files = [_][2][]const u8{ .{ "/proj/b.ts", "export const b = 1;" }, .{ "/proj/a.ts", "export const m = import('./b');" } };
     try expectProjectCodes(.{ .options = "\"module\":\"esnext\",\"moduleResolution\":\"bundler\"", .files = &files, .codes = &.{} });

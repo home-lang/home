@@ -1800,6 +1800,12 @@ pub const Emitter = struct {
             }
         }
         if (self.importedReference(checked, text)) |reference| return .{ .name = reference, .args = args };
+        // `new Renamed<A>()` is recorded under the name this file wrote.
+        if (checked.class_name_by_instance.get(id)) |name| {
+            if (self.importedReference(checked, self.interner.get(name))) |reference| {
+                if (std.mem.eql(u8, reference.text, text)) return .{ .name = reference, .args = args };
+            }
+        }
         return .{ .name = self.libraryReference(text) orelse return null, .args = args };
     }
 

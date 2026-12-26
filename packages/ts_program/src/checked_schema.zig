@@ -26,11 +26,13 @@ pub fn lowerTypeInArena(
     path: []const u8,
     compilation: *const driver.Compilation,
     typ: TypeId,
+    declared: ?*const Declared,
 ) !*const schema.Expression {
     var builder: Builder = .{
         .arena = arena,
         .path = path,
         .compilation = compilation,
+        .declared = declared,
     };
     return builder.lower(typ);
 }
@@ -43,19 +45,59 @@ pub fn lowerVisibleOverloadsInArena(
     path: []const u8,
     compilation: *const driver.Compilation,
     signatures: []const TypeId,
+    declared: ?*const Declared,
 ) !*const schema.Expression {
     if (signatures.len == 0) {
         var builder: Builder = .{ .arena = arena, .path = path, .compilation = compilation };
         return builder.unsupported();
     }
-    if (signatures.len == 1) return lowerVisibleSignatureInArena(arena, path, compilation, signatures[0]);
+    if (signatures.len == 1) return lowerVisibleSignatureInArena(arena, path, compilation, signatures[0], declared);
     const members = try arena.alloc(*const schema.Expression, signatures.len);
     for (signatures, members) |signature, *member| {
-        member.* = try lowerVisibleSignatureInArena(arena, path, compilation, signature);
+        member.* = try lowerVisibleSignatureInArena(arena, path, compilation, signature, declared);
     }
     const expression = try arena.create(schema.Expression);
     expression.* = .{ .intersection = members };
     return expression;
+}
+
+/// Where a declaration starts, which identifies it across the program.
+pub const DeclarationPlace = struct {
+    path: []const u8,
+    position: u32,
+
+    pub const Context = struct {
+        pub fn hash(_: Context, place: DeclarationPlace) u64 {
+            return std.hash.Wyhash.hash(place.position, place.path);
+        }
+        pub fn eql(_: Context, a: DeclarationPlace, b: DeclarationPlace) bool {
+            return a.position == b.position and std.mem.eql(u8, a.path, b.path);
+        }
+    };
+};
+pub const DeclarationIndex = std.HashMapUnmanaged(DeclarationPlace, *const schema.Declaration, DeclarationPlace.Context, 80);
+
+/// What one file's checked types can refer to.
+pub const Declared = struct {
+    /// Every type and class the program publishes.
+    index: *const DeclarationIndex,
+    /// This file's interfaces and aliases inside namespaces, by type. The
+    /// checker does not record a name for them.
+    namespaced: std.AutoHashMapUnmanaged(TypeId, hir.NodeId) = .empty,
+};
+
+/// The place in the checker's `decl:<length>:<path>:<position>`.
+fn placeOfOrigin(origin: []const u8) ?DeclarationPlace {
+    const prefix = "decl:";
+    if (!std.mem.startsWith(u8, origin, prefix)) return null;
+    const length_end = std.mem.indexOfScalarPos(u8, origin, prefix.len, ':') orelse return null;
+    const length = std.fmt.parseInt(usize, origin[prefix.len..length_end], 10) catch return null;
+    const path_end = length_end + 1 + length;
+    if (path_end >= origin.len or origin[path_end] != ':') return null;
+    return .{
+        .path = origin[length_end + 1 .. path_end],
+        .position = std.fmt.parseInt(u32, origin[path_end + 1 ..], 10) catch return null,
+    };
 }
 
 fn lowerVisibleSignatureInArena(
@@ -63,8 +105,9 @@ fn lowerVisibleSignatureInArena(
     path: []const u8,
     compilation: *const driver.Compilation,
     signature: TypeId,
+    declared: ?*const Declared,
 ) !*const schema.Expression {
-    var builder: Builder = .{ .arena = arena, .path = path, .compilation = compilation };
+    var builder: Builder = .{ .arena = arena, .path = path, .compilation = compilation, .declared = declared };
     const source_parameters = compilation.checked_types.generic_signature_params.get(signature) orelse return builder.lower(signature);
     if (source_parameters.len == 0) return builder.lower(signature);
     const parameters = try arena.alloc(schema.Parameter, source_parameters.len);
@@ -100,11 +143,13 @@ pub fn lowerGenericSignatureInArena(
     compilation: *const driver.Compilation,
     typ: TypeId,
     declaration: *const schema.Declaration,
+    declared: ?*const Declared,
 ) !*const schema.Expression {
     var builder: Builder = .{
         .arena = arena,
         .path = path,
         .compilation = compilation,
+        .declared = declared,
     };
     const generic_types = compilation.checked_types.generic_signature_params.get(typ) orelse return builder.unsupported();
     if (generic_types.len == 0 or generic_types.len != declaration.parameters.len) return builder.unsupported();
@@ -426,6 +471,9 @@ const Builder = struct {
     expressions: std.AutoHashMapUnmanaged(TypeId, *const schema.Expression) = .empty,
     active: std.AutoHashMapUnmanaged(TypeId, void) = .empty,
     declarations: std.AutoHashMapUnmanaged(TypeId, *schema.Declaration) = .empty,
+    /// The program's own declarations. A type that comes from one of them
+    /// refers to it, type arguments included, instead of copying its members.
+    declared: ?*const Declared = null,
     generic_signature: ?TypeId = null,
     generic_type_ids: []const TypeId = &.{},
     generic_parameters: []schema.Parameter = &.{},
@@ -493,6 +541,7 @@ const Builder = struct {
         if (typ > Primitive.none and typ < Primitive.first_dynamic) return self.expression(.{ .primitive = typ });
         if (typ < Primitive.first_dynamic or typ >= self.compilation.type_interner.pool.typeCount()) return self.unsupported();
 
+        if (try self.declaredReference(typ)) |reference| return reference;
         if (self.compilation.checked_types.class_decl_by_instance.get(typ) != null) {
             const declaration = (try self.classDeclaration(typ)) orelse return self.unsupported();
             return self.expression(.{ .reference = .{ .declaration = declaration, .arguments = &.{} } });
@@ -509,6 +558,73 @@ const Builder = struct {
         const value = try self.lowerUncached(typ);
         try self.expressions.put(self.arena, typ, value);
         return value;
+    }
+
+    /// `Box<string>` as a reference to the declaration of `Box`. Null when the
+    /// program does not publish that declaration or its arguments are unknown.
+    fn declaredReference(self: *Builder, typ: TypeId) error{OutOfMemory}!?*const schema.Expression {
+        const declared = self.declared orelse return null;
+        if (self.expressions.get(typ)) |existing| return if (existing.* == .reference) existing else null;
+        if (self.active.contains(typ)) return null;
+        const checked = &self.compilation.checked_types;
+        const pool = &self.compilation.type_interner.pool;
+        const flags = pool.flagsOf(typ);
+        var name: ?hir.StringId = null;
+        var arguments: []const TypeId = &.{};
+        const place: DeclarationPlace = place: {
+            // A union or intersection of instantiations has the flag as well.
+            if (flags.is_instantiation and !flags.is_union and !flags.is_intersection) {
+                const payload = pool.instantiation_payloads.items[pool.payloadOf(typ)];
+                arguments = pool.type_arg_pool.items[payload.args_start..][0..payload.args_len];
+                break :place self.definitionPlace(payload.origin) orelse return null;
+            }
+            if (!flags.is_object_type or flags.is_union or flags.is_intersection or
+                checked.builtin_generic_kinds.contains(typ)) return null;
+            if (checked.substituted_interface_display_args.get(typ)) |known| {
+                name = checked.substituted_interface_display_names.get(typ);
+                arguments = known;
+            } else if (checked.alias_type_args.get(typ)) |known| {
+                name = checked.class_name_by_instance.get(typ);
+                arguments = known;
+            }
+            if (checked.generic_instance_origins.get(typ)) |definition| {
+                if (self.definitionPlace(definition)) |known| break :place known;
+            }
+            for ([_]?hir.NodeId{ checked.class_decl_by_instance.get(typ), checked.generic_interface_decl_by_instance.get(typ), declared.namespaced.get(typ) }) |maybe| {
+                const node = maybe orelse continue;
+                if (node == hir.none_node_id or node >= self.compilation.hir.nodeCount()) continue;
+                break :place .{ .path = self.path, .position = self.compilation.hir.spanOf(node).start };
+            }
+            break :place placeOfOrigin(self.compilation.interner.get(checked.synthetic_program_class_origins.get(typ) orelse return null)) orelse return null;
+        };
+        // The rest of this file's own plain types already cross by name.
+        if (arguments.len == 0 and !declared.namespaced.contains(typ) and std.mem.eql(u8, place.path, self.path)) return null;
+        const declaration = declared.index.get(place) orelse return null;
+        if (arguments.len > declaration.parameters.len) return null;
+        for (declaration.parameters[arguments.len..]) |parameter| if (parameter.default == null) return null;
+        if (arguments.len > 0 and !flags.is_instantiation) {
+            // The arguments may belong to an alias of this type instead.
+            const known = name orelse return null;
+            if (!std.mem.eql(u8, self.compilation.interner.get(known), declaration.name)) return null;
+        }
+        try self.active.put(self.arena, typ, {});
+        defer _ = self.active.remove(typ);
+        const lowered = try self.arena.alloc(*const schema.Expression, arguments.len);
+        for (arguments, lowered) |argument, *out| {
+            out.* = try self.lower(argument);
+            if (out.*.* == .unsupported) return null;
+        }
+        const reference = try self.expression(.{ .reference = .{ .declaration = declaration, .arguments = lowered } });
+        try self.expressions.put(self.arena, typ, reference);
+        return reference;
+    }
+
+    fn definitionPlace(self: *const Builder, definition: TypeId) ?DeclarationPlace {
+        const checked = &self.compilation.checked_types;
+        if (checked.program_definition_names.get(definition)) |known| return placeOfOrigin(self.compilation.interner.get(known.origin));
+        const node = checked.local_alias_origins.get(definition) orelse return null;
+        if (node == hir.none_node_id or node >= self.compilation.hir.nodeCount()) return null;
+        return .{ .path = self.path, .position = self.compilation.hir.spanOf(node).start };
     }
 
     fn lowerUncached(self: *Builder, typ: TypeId) error{OutOfMemory}!*const schema.Expression {
@@ -537,6 +653,12 @@ const Builder = struct {
         }
         if (flags.is_union) return self.typeList(interner.unionMembers(typ), true);
         if (flags.is_intersection) return self.typeList(interner.intersectionMembers(typ), false);
+        if (flags.is_instantiation) {
+            // No published declaration to refer to, so copy its members.
+            const payload = interner.pool.instantiation_payloads.items[interner.pool.payloadOf(typ)];
+            const definition = interner.genericDefinition(payload.origin) orelse return self.unsupported();
+            return if (payload.args_len == 0) self.lower(definition.body) else self.unsupported();
+        }
         if (flags.is_literal) {
             const literal = interner.literalOfOrNull(typ) orelse return self.unsupported();
             return switch (literal) {
@@ -650,7 +772,7 @@ const Builder = struct {
             const name = self.compilation.interner.get(member.name);
             const member_type = if (generic_constructor and
                 self.compilation.checked_types.generic_signature_params.contains(member.type))
-                try lowerVisibleSignatureInArena(self.arena, self.path, self.compilation, member.type)
+                try lowerVisibleSignatureInArena(self.arena, self.path, self.compilation, member.type, self.declared)
             else if (function_constructor and std.mem.eql(u8, name, "prototype"))
                 try self.expression(.{ .primitive = Primitive.any })
             else

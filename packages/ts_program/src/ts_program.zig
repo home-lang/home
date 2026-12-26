@@ -2901,7 +2901,7 @@ pub const Program = struct {
             if (!needsCompilation(f, shared_options)) continue;
             try self.compileFileWithTypedGlobals(f, shared_options, &globals);
             try self.populateProgramCommonJsExportSchemas(f, @constCast(program_commonjs_exports));
-            try self.populateCheckedExportSchemas(f, &declarations);
+            try self.populateCheckedExportSchemas(f, &declarations, program_exported_classes);
             try self.populateCheckedJavaScriptClassMethods(f, program_exported_classes);
         }
         for (compilation_order) |file_index| {
@@ -2910,7 +2910,7 @@ pub const Program = struct {
             if (!needsCompilation(f, shared_options)) continue;
             try self.compileFileWithTypedGlobals(f, shared_options, &globals);
             try self.populateProgramCommonJsExportSchemas(f, @constCast(program_commonjs_exports));
-            try self.populateCheckedExportSchemas(f, &declarations);
+            try self.populateCheckedExportSchemas(f, &declarations, program_exported_classes);
             try self.populateCheckedJavaScriptClassMethods(f, program_exported_classes);
         }
 
@@ -3295,7 +3295,7 @@ pub const Program = struct {
             if (!needsCompilation(f, shared_options)) continue;
             try self.compileFileWithTypedGlobals(f, shared_options, &globals);
             try self.populateProgramCommonJsExportSchemas(f, @constCast(program_commonjs_exports));
-            try self.populateCheckedExportSchemas(f, &declarations);
+            try self.populateCheckedExportSchemas(f, &declarations, program_exported_classes);
             try self.populateCheckedJavaScriptClassMethods(f, program_exported_classes);
         }
         for (compilation_order) |file_index| {
@@ -3310,7 +3310,7 @@ pub const Program = struct {
             }
             try self.compileFileWithTypedGlobals(f, shared_options, &globals);
             try self.populateProgramCommonJsExportSchemas(f, @constCast(program_commonjs_exports));
-            try self.populateCheckedExportSchemas(f, &declarations);
+            try self.populateCheckedExportSchemas(f, &declarations, program_exported_classes);
             try self.populateCheckedJavaScriptClassMethods(f, program_exported_classes);
             callback(ctx, f.path, f.compilation.?.diagnostics.items);
         }
@@ -4139,10 +4139,41 @@ pub const Program = struct {
         return &declarations.checked_values_by_path.?;
     }
 
+    fn insideNamespace(hir: *const hir_mod_ns.Hir, node: hir_mod_ns.NodeId) bool {
+        var parent = hir.parentOf(node);
+        if (parent != hir_mod_ns.none_node_id and hir.kindOf(parent) == .export_decl) parent = hir.parentOf(parent);
+        return parent != hir_mod_ns.none_node_id and hir.kindOf(parent) == .namespace_decl;
+    }
+
+    /// Every type and class the program publishes, by where it is declared.
+    fn ensureDeclarationsByPlace(
+        self: *Program,
+        declarations: *declaration_graph.Graph,
+        exported_classes: []const ts_driver.ProgramExportedClass,
+    ) ProgramError!*const checked_schema.DeclarationIndex {
+        if (declarations.declarations_by_place) |*index| return index;
+        const arena = declarations.arena.allocator();
+        var index: checked_schema.DeclarationIndex = .empty;
+        for (exported_classes) |class| {
+            const schema = class.schema orelse continue;
+            if (class.schema_member_projection_only or !(schema.isSupported(self.gpa) catch return error.OutOfMemory)) continue;
+            const declaration = schema.declaration;
+            try index.put(arena, .{ .path = declaration.path, .position = declaration.position }, declaration);
+        }
+        for (declarations.types) |route| {
+            if (route.projection_only or route.contextual_only) continue;
+            const entry = try index.getOrPut(arena, .{ .path = route.declaration.path, .position = route.declaration.position });
+            if (!entry.found_existing) entry.value_ptr.* = route.declaration;
+        }
+        declarations.declarations_by_place = index;
+        return &declarations.declarations_by_place.?;
+    }
+
     fn populateCheckedExportSchemas(
         self: *Program,
         file: *File,
         declarations: *declaration_graph.Graph,
+        exported_classes: []const ts_driver.ProgramExportedClass,
     ) ProgramError!void {
         if (declarations.values.len == 0) return;
         const compilation = file.compilation orelse return;
@@ -4150,12 +4181,23 @@ pub const Program = struct {
         const is_javascript = jsdoc_types.isJavaScriptPath(file.path);
         const by_path = try self.ensureCheckedValuesByPath(declarations);
         const route_indices = by_path.get(file.path) orelse return;
+        var declarations_seen: checked_schema.Declared = .{ .index = try self.ensureDeclarationsByPlace(declarations, exported_classes) };
+        defer declarations_seen.namespaced.deinit(self.gpa);
+        const declared = &declarations_seen;
         var by_position: std.AutoHashMapUnmanaged(u32, hir_mod_ns.NodeId) = .empty;
         defer by_position.deinit(self.gpa);
         var node: hir_mod_ns.NodeId = 1;
         while (node < compilation.hir.nodeCount()) : (node += 1) {
             switch (compilation.hir.kindOf(node)) {
                 .fn_decl, .var_decl, .let_decl, .const_decl => {},
+                .interface_decl, .type_alias_decl => {
+                    const typ = compilation.hir.typeOf(node);
+                    if (typ < ts_driver.Primitive.first_dynamic or typ >= compilation.type_interner.pool.typeCount() or
+                        !compilation.type_interner.pool.flagsOf(typ).is_object_type or
+                        !insideNamespace(&compilation.hir, node)) continue;
+                    try declarations_seen.namespaced.put(self.gpa, typ, node);
+                    continue;
+                },
                 .export_decl => {
                     const exported = hir_mod_ns.exportOf(&compilation.hir, node);
                     if (!exported.is_default or exported.is_export_equals or
@@ -4181,6 +4223,7 @@ pub const Program = struct {
                     file.path,
                     compilation,
                     checked_type,
+                    declared,
                 ) catch return error.OutOfMemory;
                 if (!(ts_driver.ProgramClassSchema.Schema.expressionSupported(body, self.gpa) catch return error.OutOfMemory)) continue;
                 @constCast(declaration).body = body;
@@ -4202,6 +4245,7 @@ pub const Program = struct {
                             file.path,
                             compilation,
                             checked_type,
+                            declared,
                         ) catch return error.OutOfMemory;
                     },
                     // A function with an inferred return type (#1016). An
@@ -4223,6 +4267,7 @@ pub const Program = struct {
                                 compilation,
                                 checked_type,
                                 declaration,
+                                declared,
                             )
                         else
                             checked_schema.lowerTypeInArena(
@@ -4230,6 +4275,7 @@ pub const Program = struct {
                                 file.path,
                                 compilation,
                                 checked_type,
+                                declared,
                             )) catch return error.OutOfMemory;
                     },
                 };
@@ -4284,6 +4330,7 @@ pub const Program = struct {
                     file.path,
                     compilation,
                     overloads,
+                    declared,
                 )
             else if (route.kind == .function and declaration.parameters.len > 0 and
                 compilation.checked_types.generic_signature_params.contains(checked_type))
@@ -4293,6 +4340,7 @@ pub const Program = struct {
                     compilation,
                     checked_type,
                     declaration,
+                    declared,
                 )
             else
                 checked_schema.lowerTypeInArena(
@@ -4300,6 +4348,7 @@ pub const Program = struct {
                     file.path,
                     compilation,
                     checked_type,
+                    declared,
                 )) catch return error.OutOfMemory;
             if (!(ts_driver.ProgramClassSchema.Schema.expressionSupported(body, self.gpa) catch return error.OutOfMemory)) {
                 // Never expose the implementation's broad signature when a
@@ -4373,6 +4422,7 @@ pub const Program = struct {
                     file.path,
                     compilation,
                     consensus.?,
+                    null,
                 ) catch return error.OutOfMemory;
                 if (checked_type.* != .function or
                     !(ts_driver.ProgramClassSchema.Schema.expressionSupported(checked_type, self.gpa) catch return error.OutOfMemory)) continue;
@@ -4456,7 +4506,7 @@ pub const Program = struct {
                     } else consensus = candidate;
                 }
                 if (conflicting or consensus == null) continue;
-                const checked_type = checked_schema.lowerTypeInArena(arena, file.path, compilation, consensus.?) catch return error.OutOfMemory;
+                const checked_type = checked_schema.lowerTypeInArena(arena, file.path, compilation, consensus.?, null) catch return error.OutOfMemory;
                 if (checked_type.* != .function or
                     !(ts_driver.ProgramClassSchema.Schema.expressionSupported(checked_type, self.gpa) catch return error.OutOfMemory)) continue;
                 try additions.append(self.gpa, .{
@@ -5732,7 +5782,7 @@ pub const Program = struct {
                 if (!needsCompilation(f, shared_options)) continue;
                 try self.compileFileWithTypedGlobals(f, shared_options, &globals);
                 try self.populateProgramCommonJsExportSchemas(f, @constCast(program_commonjs_exports));
-                try self.populateCheckedExportSchemas(f, &declarations);
+                try self.populateCheckedExportSchemas(f, &declarations, program_exported_classes);
                 try self.populateCheckedJavaScriptClassMethods(f, program_exported_classes);
             }
         }
@@ -5788,7 +5838,7 @@ pub const Program = struct {
             if (head_file.compiler_library_root or fileContributesGlobals(globals, head_file)) {
                 try self.compileFileWithTypedGlobals(head_file, options, globals);
                 try self.populateProgramCommonJsExportSchemas(head_file, program_commonjs_exports);
-                try self.populateCheckedExportSchemas(head_file, declarations);
+                try self.populateCheckedExportSchemas(head_file, declarations, program_exported_classes);
                 try self.populateCheckedJavaScriptClassMethods(head_file, program_exported_classes);
                 completed[head_idx] = true;
                 pos += 1;
@@ -5827,7 +5877,7 @@ pub const Program = struct {
                 const f = self.files.items[idx];
                 completed[idx] = true;
                 try self.populateProgramCommonJsExportSchemas(f, program_commonjs_exports);
-                try self.populateCheckedExportSchemas(f, declarations);
+                try self.populateCheckedExportSchemas(f, declarations, program_exported_classes);
                 try self.populateCheckedJavaScriptClassMethods(f, program_exported_classes);
             }
         }
@@ -5881,7 +5931,7 @@ pub const Program = struct {
                     self.files.items[index],
                     program_commonjs_exports,
                 );
-                try self.populateCheckedExportSchemas(self.files.items[index], declarations);
+                try self.populateCheckedExportSchemas(self.files.items[index], declarations, options.program_exported_classes);
                 try self.populateCheckedJavaScriptClassMethods(self.files.items[index], options.program_exported_classes);
             }
         }

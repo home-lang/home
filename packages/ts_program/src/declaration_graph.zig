@@ -8,6 +8,7 @@ const resolver_mod = @import("ts_resolver");
 const schemas = @import("class_schema.zig");
 const export_origins = @import("export_origins.zig");
 const jsdoc_types = @import("jsdoc_types.zig");
+const checked_schema = @import("checked_schema.zig");
 
 pub const Source = schemas.Source;
 /// The namespace path that holds the members of an `export =` target. It is
@@ -43,6 +44,7 @@ pub const Graph = struct {
     global_type_declarations: []const driver.ProgramGlobalTypeDeclaration = &.{},
     ambient_modules: []const driver.ProgramAmbientModule = &.{},
     checked_values_by_path: ?std.StringHashMapUnmanaged([]usize) = null,
+    declarations_by_place: ?checked_schema.DeclarationIndex = null,
 
     pub fn init(gpa: std.mem.Allocator) Graph {
         return .{ .arena = std.heap.ArenaAllocator.init(gpa) };
