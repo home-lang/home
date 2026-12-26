@@ -1194,6 +1194,15 @@ pub const TypeParens = struct {
     span: Span,
 };
 
+/// How an `interface_member` written as `get x(): T` or `set x(v: T)` was
+/// spelled. The member itself only keeps the property type.
+pub const InterfaceAccessor = struct {
+    is_getter: bool,
+    name_span: Span,
+    /// The setter's parameter, or `none_node_id`.
+    param: NodeId,
+};
+
 /// Cold side-table for rare fields. Per Tier 1 §11.4: JSDoc text,
 /// original-source comments, debug strings — all kept off the hot path.
 pub const ColdData = struct {
@@ -1209,6 +1218,9 @@ pub const ColdData = struct {
     /// adding the field to the hot `InterfaceMemberPayload`. Mirrors
     /// `computedPropertyNames35_ES{5,6}`.
     interface_member_key_expr: std.AutoHashMapUnmanaged(NodeId, NodeId),
+    /// Maps `interface_member` NodeId → its accessor spelling, for members
+    /// declared with `get` or `set`.
+    interface_member_accessor: std.AutoHashMapUnmanaged(NodeId, InterfaceAccessor),
     /// Maps a type node → the grouping parentheses written around it.
     /// HIR drops the parentheses themselves, but a printer needs them:
     /// `(A | B)[]` and `A | B[]` are different types.
@@ -1219,6 +1231,7 @@ pub const ColdData = struct {
             .jsdoc = .empty,
             .debug_names = .empty,
             .interface_member_key_expr = .empty,
+            .interface_member_accessor = .empty,
             .type_parens = .empty,
         };
     }
@@ -1227,6 +1240,7 @@ pub const ColdData = struct {
         self.jsdoc.deinit(gpa);
         self.debug_names.deinit(gpa);
         self.interface_member_key_expr.deinit(gpa);
+        self.interface_member_accessor.deinit(gpa);
         self.type_parens.deinit(gpa);
     }
 };
@@ -3168,6 +3182,12 @@ pub const Builder = struct {
         entry.value_ptr.* = .{ .count = inner + 1, .span = span };
     }
 
+    /// Record that an `interface_member` was declared with `get` or `set`.
+    pub fn setInterfaceMemberAccessor(self: *Builder, member: NodeId, accessor: InterfaceAccessor) !void {
+        std.debug.assert(self.hir.kindOf(member) == .interface_member);
+        try self.hir.cold.interface_member_accessor.put(self.hir.gpa, member, accessor);
+    }
+
     /// Record the computed key-expression for an `interface_member`
     /// (declared with `[expr]:` form). Stored in `ColdData` rather
     /// than the hot payload because only a handful of interface
@@ -3790,6 +3810,11 @@ pub fn interfaceMemberOf(hir: *const Hir, id: NodeId) InterfaceMemberPayload {
 pub fn interfaceMemberKeyExpr(hir: *const Hir, id: NodeId) NodeId {
     if (hir.kindOf(id) != .interface_member) return none_node_id;
     return hir.cold.interface_member_key_expr.get(id) orelse none_node_id;
+}
+
+/// The accessor spelling of an interface member declared with `get` or `set`.
+pub fn interfaceMemberAccessor(hir: *const Hir, id: NodeId) ?InterfaceAccessor {
+    return hir.cold.interface_member_accessor.get(id);
 }
 
 /// Grouping parentheses written around a type node, if any.

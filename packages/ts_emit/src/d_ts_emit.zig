@@ -2023,6 +2023,32 @@ pub const Emitter = struct {
         if (self.hir.kindOf(node) != .interface_member) return;
         const m = hir_mod.interfaceMemberOf(self.hir, node);
         const name_span = self.hir.spanOf(node);
+        if (hir_mod.interfaceMemberAccessor(self.hir, node)) |accessor| {
+            try self.mapAt(name_span.start);
+            try self.write(if (accessor.is_getter) "get " else "set ");
+            try self.mapAt(accessor.name_span.start);
+            try self.emitInterfaceMemberName(node, accessor.name_span);
+            try self.mapAt(accessor.name_span.end);
+            try self.write("(");
+            if (accessor.param != hir_mod.none_node_id) try self.emitParameter(accessor.param);
+            try self.write(")");
+            if (accessor.is_getter) {
+                try self.write(": ");
+                if (m.type_node != hir_mod.none_node_id) try self.emitTypeNode(m.type_node) else try self.write("any");
+            }
+            try self.write(";");
+            try self.mapAt(name_span.end);
+            return;
+        }
+        if (m.is_method and self.hir.spanOf(m.type_node).end == name_span.end) {
+            // A call or construct signature: the member has no name of its own.
+            try self.mapAt(name_span.start);
+            if (hir_mod.fnTypeOf(self.hir, m.type_node).is_constructor) try self.write("new ");
+            try self.emitMemberSignature(m.type_node);
+            try self.write(";");
+            try self.mapAt(self.interfaceMemberEnd(name_span.end));
+            return;
+        }
         if (m.is_readonly) {
             if (self.source) |src| {
                 var pos = @min(@as(usize, name_span.start), src.len);
@@ -2040,26 +2066,46 @@ pub const Emitter = struct {
             }
         }
         try self.mapAt(name_span.start);
-        // The parser spells a `[key]` with a unique symbol as `[computed:key]`.
-        const computed_prefix = "[computed:";
-        const member_name = self.interner.get(m.name);
-        if (std.mem.startsWith(u8, member_name, computed_prefix)) {
-            try self.noteImportUse(member_name[computed_prefix.len .. member_name.len - 1]);
-        }
-        try self.write(member_name);
+        try self.emitInterfaceMemberName(node, name_span);
         try self.mapAt(name_span.end);
         if (m.is_optional) {
             try self.write("?");
             try self.mapAt(name_span.end + 1);
         }
         var after_type = name_span.end + @as(u32, if (m.is_optional) 1 else 0);
-        if (m.type_node != hir_mod.none_node_id) {
-            try self.write(": ");
-            try self.emitTypeNode(m.type_node);
+        if (m.type_node == hir_mod.none_node_id) {
+            try self.write(": any");
+        } else {
+            if (m.is_method) {
+                try self.emitMemberSignature(m.type_node);
+            } else {
+                try self.write(": ");
+                try self.emitTypeNode(m.type_node);
+            }
             after_type = self.hir.spanOf(m.type_node).end;
         }
         try self.write(";");
         try self.mapAt(self.interfaceMemberEnd(after_type));
+    }
+
+    fn emitInterfaceMemberName(self: *Emitter, node: NodeId, name_span: hir_mod.Span) !void {
+        const key = hir_mod.interfaceMemberKeyExpr(self.hir, node);
+        if (key != hir_mod.none_node_id) return self.emitPropertyKey(key, true);
+        const name = self.interner.get(hir_mod.interfaceMemberOf(self.hir, node).name);
+        try self.appendPropertyName(&self.out, name, self.sourceSlice(name_span));
+    }
+
+    /// Emit a method, call or construct signature: `<T>(x: T): T`.
+    fn emitMemberSignature(self: *Emitter, node: NodeId) !void {
+        const ft = hir_mod.fnTypeOf(self.hir, node);
+        try self.emitTypeParameters(self.hir.childSlice(ft.type_params_start, ft.type_params_len));
+        try self.write("(");
+        for (self.hir.childSlice(ft.params_start, ft.params_len), 0..) |p, i| {
+            if (i > 0) try self.write(", ");
+            try self.emitParameter(p);
+        }
+        try self.write("): ");
+        if (ft.return_type != hir_mod.none_node_id) try self.emitTypeNode(ft.return_type) else try self.write("any");
     }
 
     fn emitTypeAlias(self: *Emitter, node: NodeId) !void {
@@ -4552,6 +4598,43 @@ test "d.ts: class fields keep the type guard of a function initializer" {
     const out = try emitTestTyped("export class W { f = (x: unknown): x is string => typeof x === 'string'; }");
     defer T.allocator.free(out);
     try T.expectEqualStrings("export declare class W {\n  f: (x: unknown) => x is string;\n}\n", out);
+}
+
+test "d.ts: interface and object type members keep their declared form" {
+    try expectEmitUnchanged(
+        \\export interface I<U> {
+        \\    (x: number): string;
+        \\    new <T extends string>(x?: T): I<T>;
+        \\    "a-b": number;
+        \\    readonly 'single'?: string;
+        \\    0x10: number;
+        \\    [Symbol.iterator](): any;
+        \\    readonly [Symbol.toStringTag]: string;
+        \\    m?<T>(x: T, ...rest: U[]): T;
+        \\    prop: (x: number) => void;
+        \\    get g(): number;
+        \\    set g(value: number);
+        \\    get "q-g"(): string;
+        \\    get: number;
+        \\}
+        \\export type O = {
+        \\    (): void;
+        \\    "x y"(): void;
+        \\    get g(): number;
+        \\};
+        \\
+    );
+    const out = try emitTestSource("export interface I { noType; m(x, ...y); get g(); set g(v); }\n");
+    defer T.allocator.free(out);
+    try T.expectEqualStrings(
+        \\export interface I {
+        \\    noType: any;
+        \\    m(x: any, ...y: any[]): any;
+        \\    get g(): any;
+        \\    set g(v: any);
+        \\}
+        \\
+    , out);
 }
 
 test "d.ts: destructured parameters keep their pattern" {
