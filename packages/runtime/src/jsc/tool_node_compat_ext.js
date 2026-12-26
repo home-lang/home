@@ -13047,8 +13047,28 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       return origBinding(name);
     };
-    if (globalThis.process.versions && !globalThis.process.versions.icu) {
-      globalThis.process.versions.icu = '76.1';
+    if (globalThis.process.versions) {
+      const defaultVersions = {
+        icu: '76.1',
+        openssl: '3.5.0',
+        zlib: '1.3.1',
+        brotli: '1.1.0',
+        nghttp2: '1.64.0',
+        llhttp: '9.2.1',
+        uv: '1.50.0',
+        ares: '1.34.4',
+        modules: '137',
+        napi: '10',
+        unicode: '16.0',
+        cldr: '46.0',
+        tz: '2024b',
+        v8: '13.6.233.10-node.18',
+      };
+      for (const [k, v] of Object.entries(defaultVersions)) {
+        if (!globalThis.process.versions[k]) {
+          try { globalThis.process.versions[k] = v; } catch {}
+        }
+      }
     }
   }
 

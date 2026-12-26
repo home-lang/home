@@ -2961,7 +2961,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       e.code = 'ERR_CRYPTO_INVALID_IV';
       throw e;
     }
-    const authTagLength = options && options.authTagLength !== undefined ? Number(options.authTagLength) : 16;
+    const explicitAuthTagLength = options && options.authTagLength !== undefined ? Number(options.authTagLength) : null;
+    const authTagLength = explicitAuthTagLength !== null ? explicitAuthTagLength : 16;
     const keyU8 = new Uint8Array(keyBuf.buffer, keyBuf.byteOffset, keyBuf.byteLength);
     const ivU8 = new Uint8Array(ivBuf.buffer, ivBuf.byteOffset, ivBuf.byteLength);
     const chunks = [];
@@ -3029,7 +3030,13 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       setAuthTag(tag, encoding) {
         if (!isDecipher || !spec.aead) throw new Error('setAuthTag is only valid for AEAD decipher');
         if (finalized) throw new Error('Invalid state for setAuthTag');
-        authTag = typeof tag === 'string' ? Buffer.from(tag, encoding || 'utf8') : Buffer.from(toBytes(tag));
+        const tagBuf = typeof tag === 'string' ? Buffer.from(tag, encoding || 'utf8') : Buffer.from(toBytes(tag));
+        if (explicitAuthTagLength !== null && tagBuf.byteLength !== explicitAuthTagLength) {
+          const err = new TypeError(`Invalid authentication tag length: ${tagBuf.byteLength}`);
+          err.code = 'ERR_CRYPTO_INVALID_AUTH_TAG';
+          throw err;
+        }
+        authTag = tagBuf;
         return inst;
       },
       getAuthTag() {
@@ -6842,36 +6849,57 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     };
     const toDhBuf = (val, enc) => {
       if (Buffer.isBuffer(val)) return val;
-      if (typeof val === 'string') return Buffer.from(val, enc || 'utf8');
+      if (typeof val === 'string') return Buffer.from(val, (enc && enc !== 'buffer') ? enc : 'utf8');
       if (ArrayBuffer.isView(val)) return Buffer.from(val.buffer, val.byteOffset, val.byteLength);
       if (val instanceof ArrayBuffer) return Buffer.from(val);
       argError('ERR_INVALID_ARG_TYPE', 'Expected string, Buffer, TypedArray, or DataView.');
     };
-    const fmtDhOut = (buf, enc) => (enc ? buf.toString(enc) : Buffer.from(buf));
+    const fmtDhOut = (buf, enc) => (enc && enc !== 'buffer' ? buf.toString(enc) : Buffer.from(buf));
+    const validateDhGenerator = (genVal, genEnc) => {
+      if (genVal === undefined) {
+        return { gen: 2n, buf: Buffer.from([2]) };
+      }
+      if (typeof genVal === 'number') {
+        if (!Number.isInteger(genVal)) {
+          argError('ERR_OUT_OF_RANGE', `The value of "generator" is out of range. It must be an integer. Received ${genVal}`, true);
+        }
+        if (genVal < 2) {
+          throw Object.assign(new Error('bad generator'), { code: 'ERR_OSSL_DH_BAD_GENERATOR' });
+        }
+        const g = BigInt(genVal);
+        return { gen: g, buf: bigIntToBuffer(g) };
+      }
+      const buf = toDhBuf(genVal, typeof genEnc === 'string' ? genEnc : undefined);
+      const g = bytesToBigInt(buf);
+      if (g < 2n) {
+        throw Object.assign(new Error('bad generator'), { code: 'ERR_OSSL_DH_BAD_GENERATOR' });
+      }
+      return { gen: g, buf };
+    };
 
-    class DiffieHellman {
+    class DiffieHellmanImpl {
       constructor(sizeOrKey, keyEncoding, generator, genEncoding) {
         if (typeof sizeOrKey === 'number') {
+          if (!Number.isInteger(sizeOrKey)) {
+            argError('ERR_OUT_OF_RANGE', `The value of "sizeOrKey" is out of range. It must be an integer. Received ${sizeOrKey}`, true);
+          }
+          if (sizeOrKey < 2) {
+            throw Object.assign(new Error('modulus too small'), { code: 'ERR_OSSL_DH_MODULUS_TOO_SMALL' });
+          }
+          const gInfo = validateDhGenerator(keyEncoding, generator);
           this._prime = cryptoApi.generatePrimeSync(sizeOrKey, { bigint: true });
           this._primeBuf = bigIntToBuffer(this._prime, Math.ceil(sizeOrKey / 8));
-          const genVal = typeof keyEncoding === 'number' ? BigInt(keyEncoding) : (keyEncoding !== undefined ? bytesToBigInt(toDhBuf(keyEncoding, generator)) : 2n);
-          this._gen = genVal;
-          this._genBuf = bigIntToBuffer(genVal);
+          this._gen = gInfo.gen;
+          this._genBuf = gInfo.buf;
         } else {
-          this._primeBuf = toDhBuf(sizeOrKey, typeof keyEncoding === 'string' ? keyEncoding : undefined);
+          const hasKeyEnc = typeof keyEncoding === 'string';
+          this._primeBuf = toDhBuf(sizeOrKey, hasKeyEnc ? keyEncoding : undefined);
           this._prime = bytesToBigInt(this._primeBuf);
-          let genArg = typeof keyEncoding === 'string' ? generator : keyEncoding;
-          let genEnc = typeof keyEncoding === 'string' ? genEncoding : generator;
-          if (genArg === undefined) {
-            this._gen = 2n;
-            this._genBuf = Buffer.from([2]);
-          } else if (typeof genArg === 'number') {
-            this._gen = BigInt(genArg);
-            this._genBuf = bigIntToBuffer(this._gen);
-          } else {
-            this._genBuf = toDhBuf(genArg, typeof genEnc === 'string' ? genEnc : undefined);
-            this._gen = bytesToBigInt(this._genBuf);
-          }
+          const genArg = hasKeyEnc ? generator : keyEncoding;
+          const genEnc = hasKeyEnc ? genEncoding : generator;
+          const gInfo = validateDhGenerator(genArg, genEnc);
+          this._gen = gInfo.gen;
+          this._genBuf = gInfo.buf;
         }
         this._priv = null;
         this._privBuf = null;
@@ -6923,14 +6951,28 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       }
     }
 
-    class DiffieHellmanGroup extends DiffieHellman {
+    class DiffieHellmanGroupImpl extends DiffieHellmanImpl {
       constructor(name) {
         if (typeof name !== 'string') argError('ERR_INVALID_ARG_TYPE', 'The "name" argument must be of type string.');
         const hex = MODP_GROUPS[name];
-        if (!hex) argError('ERR_CRYPTO_UNKNOWN_DH_GROUP', `Unknown Diffie-Hellman group: ${name}`);
+        if (!hex) throw Object.assign(new Error('Unknown DH group'), { code: 'ERR_CRYPTO_UNKNOWN_DH_GROUP' });
         super(Buffer.from(hex, 'hex'), undefined, 2);
       }
     }
+
+    function DiffieHellman(sizeOrKey, keyEncoding, generator, genEncoding) {
+      return Reflect.construct(DiffieHellmanImpl, arguments, new.target || DiffieHellman);
+    }
+    DiffieHellman.prototype = DiffieHellmanImpl.prototype;
+    Object.setPrototypeOf(DiffieHellman, DiffieHellmanImpl);
+    DiffieHellmanImpl.prototype.constructor = DiffieHellman;
+
+    function DiffieHellmanGroup(name) {
+      return Reflect.construct(DiffieHellmanGroupImpl, arguments, new.target || DiffieHellmanGroup);
+    }
+    DiffieHellmanGroup.prototype = DiffieHellmanGroupImpl.prototype;
+    Object.setPrototypeOf(DiffieHellmanGroup, DiffieHellmanGroupImpl);
+    DiffieHellmanGroupImpl.prototype.constructor = DiffieHellmanGroup;
 
     cryptoApi.DiffieHellman = DiffieHellman;
     cryptoApi.DiffieHellmanGroup = DiffieHellmanGroup;
@@ -6981,7 +7023,10 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     };
     const EC_ALIASES = { 'p-256': 'prime256v1', secp256r1: 'prime256v1', 'p-384': 'secp384r1', 'p-521': 'secp521r1' };
     function getEcCurve(name) {
-      if (typeof name !== 'string') argError('ERR_INVALID_ARG_TYPE', 'The "curveName" argument must be of type string.');
+      if (typeof name !== 'string') {
+        const got = name === undefined ? 'undefined' : (name === null ? 'null' : `type ${typeof name}`);
+        argError('ERR_INVALID_ARG_TYPE', `The "curve" argument must be of type string. Received ${got}`);
+      }
       const key = EC_ALIASES[name.toLowerCase()] || name;
       const c = EC_CURVES[key];
       if (!c) argError('ERR_CRYPTO_INVALID_CURVE', `Invalid curve name: ${name}`);
@@ -7070,7 +7115,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       argError('ERR_INVALID_ARG_TYPE', 'Expected string, Buffer, TypedArray, or DataView.');
     }
 
-    class ECDH {
+    const fmtEcOut = (buf, enc) => (enc && enc !== 'buffer' ? buf.toString(enc) : buf);
+    class ECDHImpl {
       constructor(curveName) {
         this._curve = getEcCurve(curveName);
         this._priv = null;
@@ -7084,7 +7130,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         this._priv = d;
         this._pub = ecMul(d, [c.gx, c.gy], c);
         const out = ecEncodePoint(this._pub, c, format);
-        return encoding ? out.toString(encoding) : out;
+        return fmtEcOut(out, encoding);
       }
       computeSecret(otherPublicKey, inputEncoding, outputEncoding) {
         if (this._priv === null) throw new Error('Private key is not set');
@@ -7093,17 +7139,17 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         const shared = ecMul(this._priv, pt, c);
         if (!shared) throw new Error('Invalid EC shared secret');
         const out = bigIntToBuffer(shared[0], c.byteLen);
-        return outputEncoding ? out.toString(outputEncoding) : out;
+        return fmtEcOut(out, outputEncoding);
       }
       getPublicKey(encoding, format = 'uncompressed') {
         if (!this._pub) throw new Error('Failed to get ECDH public key');
         const out = ecEncodePoint(this._pub, this._curve, format);
-        return encoding ? out.toString(encoding) : out;
+        return fmtEcOut(out, encoding);
       }
       getPrivateKey(encoding) {
         if (this._priv === null) throw new Error('Failed to get ECDH private key');
         const out = bigIntToBuffer(this._priv, this._curve.byteLen);
-        return encoding ? out.toString(encoding) : out;
+        return fmtEcOut(out, encoding);
       }
       setPrivateKey(key, encoding) {
         const c = this._curve;
@@ -7121,9 +7167,16 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         const c = getEcCurve(curveName);
         const pt = ecDecodePoint(toEcBuf(key, inputEncoding), c);
         const out = ecEncodePoint(pt, c, format);
-        return outputEncoding ? out.toString(outputEncoding) : out;
+        return fmtEcOut(out, outputEncoding);
       }
     }
+
+    function ECDH(curveName) {
+      return Reflect.construct(ECDHImpl, arguments, new.target || ECDH);
+    }
+    ECDH.prototype = ECDHImpl.prototype;
+    Object.setPrototypeOf(ECDH, ECDHImpl);
+    ECDHImpl.prototype.constructor = ECDH;
 
     cryptoApi.ECDH = ECDH;
     cryptoApi.createECDH = (curveName) => new ECDH(curveName);
