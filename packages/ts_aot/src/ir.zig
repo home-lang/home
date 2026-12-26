@@ -163,6 +163,7 @@ pub const Opcode = enum(u8) {
     alloc_closure,
     call_closure,
     load_closure_env,
+    load_closure_fn,
     alloc_cell,
     load_cell,
     store_cell,
@@ -565,8 +566,23 @@ pub fn verifyFunction(f: *const FunctionIr) VerifyError!void {
     const n_insts: u32 = @intCast(f.insts.items.len);
     const n_blocks: u32 = @intCast(f.blocks.items.len);
 
+    // O(B) intra-block def-before-use tracking (replaces O(B^2) nested scan).
+    const blk_pos = f.allocator.alloc(u32, n_insts) catch null;
+    defer if (blk_pos) |bp| f.allocator.free(bp);
+    if (blk_pos) |bp| @memset(bp, NONE_VAL);
+
     for (f.blocks.items) |blk| {
         if (blk.is_dead) continue;
+        if (blk_pos) |bp| {
+            for (blk.insts.items, 0..) |iid, pos| {
+                if (iid < n_insts and !f.insts.items[iid].dead) bp[iid] = @intCast(pos);
+            }
+        }
+        defer if (blk_pos) |bp| {
+            for (blk.insts.items) |iid| {
+                if (iid < n_insts) bp[iid] = NONE_VAL;
+            }
+        };
         var saw_term = false;
         for (blk.insts.items, 0..) |iid, pos| {
             if (iid >= n_insts) return error.InvalidOperand;
@@ -579,7 +595,14 @@ pub fn verifyFunction(f: *const FunctionIr) VerifyError!void {
             // Self-referential operand is never legal in SSA.
             if (inst.a == iid or inst.b == iid or inst.c == iid) return error.InvalidOperand;
             // Intra-block def-before-use check: an operand defined later in the same block violates dominance.
-            if (inst.a != NONE_VAL or inst.b != NONE_VAL or inst.c != NONE_VAL) {
+            if (blk_pos) |bp| {
+                const p32: u32 = @intCast(pos);
+                inline for (.{ inst.a, inst.b, inst.c }) |opnd| {
+                    if (opnd != NONE_VAL and bp[opnd] != NONE_VAL and bp[opnd] > p32) {
+                        return error.InvalidOperand;
+                    }
+                }
+            } else if (inst.a != NONE_VAL or inst.b != NONE_VAL or inst.c != NONE_VAL) {
                 for (blk.insts.items[pos + 1 ..]) |later_id| {
                     if (later_id < n_insts and !f.insts.items[later_id].dead) {
                         if (later_id == inst.a or later_id == inst.b or later_id == inst.c) {
@@ -672,7 +695,7 @@ pub const ModuleIr = struct {
                 if (blk.is_dead) continue;
                 for (blk.insts.items) |iid| {
                     const inst = f.insts.items[iid];
-                    if (!inst.dead and inst.op == .const_str and inst.imm_i64 >= 0 and @as(usize, @intCast(inst.imm_i64)) < n_str) {
+                    if (!inst.dead and (inst.op == .const_str or inst.op == .get_prop_ic or inst.op == .set_prop_ic) and inst.imm_i64 >= 0 and @as(usize, @intCast(inst.imm_i64)) < n_str) {
                         used[@intCast(inst.imm_i64)] = true;
                     }
                 }
@@ -709,7 +732,7 @@ pub const ModuleIr = struct {
                 if (blk.is_dead) continue;
                 for (blk.insts.items) |iid| {
                     const inst = &f.insts.items[iid];
-                    if (!inst.dead and inst.op == .const_str and inst.imm_i64 >= 0 and @as(usize, @intCast(inst.imm_i64)) < n_str) {
+                    if (!inst.dead and (inst.op == .const_str or inst.op == .get_prop_ic or inst.op == .set_prop_ic) and inst.imm_i64 >= 0 and @as(usize, @intCast(inst.imm_i64)) < n_str) {
                         inst.imm_i64 = remap[@intCast(inst.imm_i64)];
                     }
                 }

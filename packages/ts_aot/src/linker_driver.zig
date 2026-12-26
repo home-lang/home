@@ -14,6 +14,8 @@ const arm64_be = @import("backend_arm64.zig");
 const x64_be = @import("backend_x64.zig");
 const coff = @import("coff.zig");
 
+var g_tmp_seq: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
+
 pub const TargetTriple = enum {
     aarch64_macos,
     x86_64_macos,
@@ -134,7 +136,19 @@ pub fn emitCachedObject(
         return .{ .obj_path = obj_path, .content_hash = hash, .cache_hit = true };
     } else |_| {}
 
-    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp.{s}", .{ obj_path, hash[32..40] });
+    const tmp_seq = g_tmp_seq.fetchAdd(1, .monotonic);
+    const pid_tag: u64 = if (@import("builtin").os.tag != .windows)
+        @intCast(@as(i64, std.c.getpid()))
+    else
+        0;
+    const rand_tag: u64 = @truncate(@as(u128, @bitCast(std.Io.Timestamp.now(io, .real).nanoseconds)));
+    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp.{s}.{x}.{x}.{x}", .{
+        obj_path,
+        hash[32..40],
+        pid_tag,
+        tmp_seq,
+        rand_tag,
+    });
     defer allocator.free(tmp_path);
     errdefer Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
 
@@ -177,9 +191,10 @@ pub fn emitCachedObject(
         },
     }
 
-    Io.Dir.cwd().rename(tmp_path, Io.Dir.cwd(), obj_path, io) catch {
-        // Fallback if another concurrent process populated `obj_path` simultaneously.
+    Io.Dir.cwd().rename(tmp_path, Io.Dir.cwd(), obj_path, io) catch |rename_err| {
         Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
+        // Only treat rename failure as benign if another concurrent process populated `obj_path`.
+        Io.Dir.cwd().access(io, obj_path, .{}) catch return rename_err;
     };
 
     return .{ .obj_path = obj_path, .content_hash = hash, .cache_hit = false };

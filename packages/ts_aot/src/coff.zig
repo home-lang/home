@@ -150,8 +150,8 @@ pub fn writeCoffObject(
 pub fn patchPeSubsystemGui(bytes: []u8) bool {
     if (bytes.len < 0x40) return false;
     if (bytes[0] != 'M' or bytes[1] != 'Z') return false;
-    const pe_off = std.mem.readInt(u32, bytes[0x3c..0x40], .little);
-    if (pe_off + 24 + 70 > bytes.len) return false;
+    const pe_off: usize = std.mem.readInt(u32, bytes[0x3c..0x40], .little);
+    if (bytes.len < 94 or pe_off > bytes.len - 94) return false;
     if (!std.mem.eql(u8, bytes[pe_off .. pe_off + 4], "PE\x00\x00")) return false;
     const opt_off = pe_off + 24;
     const magic = std.mem.readInt(u16, bytes[opt_off..][0..2], .little);

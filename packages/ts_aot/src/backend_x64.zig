@@ -102,9 +102,11 @@ fn computeSignedDivMagic64(d: i64) SignedDivMagic {
 const CALLEE_REGS = [_]x64.Register{ .rbx, .r12, .r13, .r14, .r15 };
 const LEAF_GPR_REGS = [_]x64.Register{ .r8, .r9, .r11, .rsi, .rdi };
 const SCRATCH_REGS = [_]x64.Register{ .r11, .r8, .r9 };
-// Caller-saved XMM pool: SysV uses xmm4..xmm15 (12 regs); Win64 caps at xmm4..xmm5 (never clobbering xmm6..xmm15!).
-const XMM_POOL_SYSV = [_]u4{ 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
-const XMM_POOL_WIN64 = [_]u4{ 4, 5 };
+// Caller-saved XMM pool:
+// - SysV reserves `xmm8` as dedicated `fp_scratch` for parallel-move cycle breaks (pool: xmm4..7, xmm9..15).
+// - Win64 reserves `xmm4` as dedicated `fp_scratch` (never clobbering xmm6..xmm15!) (pool: xmm5).
+const XMM_POOL_SYSV = [_]u4{ 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15 };
+const XMM_POOL_WIN64 = [_]u4{ 5 };
 
 const ValLoc = union(enum) {
     none,
@@ -163,6 +165,7 @@ pub const X64SsaBackend = struct {
     pending_leas: std.ArrayListUnmanaged(PendingRipLea) = .empty,
     stackmaps: std.ArrayListUnmanaged(aot_rt.stackmap.StackMapEntry) = .empty,
     active_plan: ?*const RegPlan = null,
+    has_sse41: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, abi: X64Abi, format: X64ObjFormat) X64SsaBackend {
         return .{
@@ -217,7 +220,7 @@ pub const X64SsaBackend = struct {
         for (self.pending_leas.items) |pl| {
             const target_pos: usize = switch (pl.kind) {
                 .string_lit => if (pl.str_idx < str_offsets.len) str_offsets[pl.str_idx] else pl.next_ip,
-                .local_fn => self.fn_offsets.get(pl.symbol) orelse pl.next_ip,
+                .local_fn => self.fn_offsets.get(pl.symbol) orelse return error.UndefinedClosureSymbol,
             };
             const delta: i32 = @intCast(@as(i64, @intCast(target_pos)) - @as(i64, @intCast(pl.next_ip)));
             std.mem.writeInt(i32, self.asm_buf.code.items[pl.rel32_pos..][0..4], delta, .little);
@@ -318,8 +321,9 @@ pub const X64SsaBackend = struct {
         };
     }
 
-    fn isInstCallLike(inst: ir.Inst) bool {
+    fn isInstCallLike(self: *const X64SsaBackend, inst: ir.Inst) bool {
         if (inst.op == .set_packed_elem and inst.shape_id == 1) return false;
+        if (!self.has_sse41 and (inst.op == .math_floor or inst.op == .math_ceil or inst.op == .math_trunc)) return true;
         return isCallLike(inst.op);
     }
 
@@ -330,6 +334,19 @@ pub const X64SsaBackend = struct {
             .call_rt,
             .get_prop_ic,
             .set_prop_ic,
+            .box_i64,
+            .box_f64,
+            .box_bool,
+            .unbox_i64,
+            .unbox_f64,
+            .unbox_bool,
+            .shape_guard,
+            .alloc_array,
+            .array_push,
+            .get_elem,
+            .set_elem,
+            .alloc_cell,
+            .gc_safepoint,
             .mod_f64,
             .print_i64,
             .print_f64,
@@ -601,7 +618,7 @@ pub const X64SsaBackend = struct {
                 def_block[iid] = bid;
                 def_pos[iid] = pos;
                 last_use_pos[iid] = pos;
-                if (isInstCallLike(inst) and !tail_call[iid]) {
+                if (self.isInstCallLike(inst) and !tail_call[iid]) {
                     has_calls = true;
                     try call_positions.append(self.allocator, pos);
                 }
@@ -1424,6 +1441,44 @@ pub const X64SsaBackend = struct {
         try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x3A, 0x0B, 0xC0 | (@as(u8, @truncate(dst)) << 3) | @as(u8, @truncate(src)), mode });
     }
 
+    /// Direct `movsd xmm, [rbp/rsp + disp]` (avoids bouncing spilled floats through `.rax`).
+    fn emitMovsdXmmMem(self: *X64SsaBackend, dst: u4, base: x64.Register, disp: i32) !void {
+        try self.asm_buf.code.append(self.asm_buf.allocator, 0xF2);
+        try self.emitRexXmm(false, dst >= 8, base.needsRexPrefix());
+        const reg_bits: u8 = @as(u8, @truncate(dst)) << 3;
+        const rm_bits: u8 = base.encodeModRM();
+        if (disp >= -128 and disp <= 127) {
+            try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x10, 0x40 | reg_bits | rm_bits });
+            if (base == .rsp or base == .r12) try self.asm_buf.code.append(self.asm_buf.allocator, 0x24);
+            try self.asm_buf.code.append(self.asm_buf.allocator, @bitCast(@as(i8, @intCast(disp))));
+        } else {
+            try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x10, 0x80 | reg_bits | rm_bits });
+            if (base == .rsp or base == .r12) try self.asm_buf.code.append(self.asm_buf.allocator, 0x24);
+            var buf: [4]u8 = undefined;
+            std.mem.writeInt(i32, &buf, disp, .little);
+            try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &buf);
+        }
+    }
+
+    /// Direct `movsd [rbp/rsp + disp], xmm` (avoids bouncing spilled floats through `.rax`).
+    fn emitMovsdMemXmm(self: *X64SsaBackend, base: x64.Register, disp: i32, src: u4) !void {
+        try self.asm_buf.code.append(self.asm_buf.allocator, 0xF2);
+        try self.emitRexXmm(false, src >= 8, base.needsRexPrefix());
+        const reg_bits: u8 = @as(u8, @truncate(src)) << 3;
+        const rm_bits: u8 = base.encodeModRM();
+        if (disp >= -128 and disp <= 127) {
+            try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x11, 0x40 | reg_bits | rm_bits });
+            if (base == .rsp or base == .r12) try self.asm_buf.code.append(self.asm_buf.allocator, 0x24);
+            try self.asm_buf.code.append(self.asm_buf.allocator, @bitCast(@as(i8, @intCast(disp))));
+        } else {
+            try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x11, 0x80 | reg_bits | rm_bits });
+            if (base == .rsp or base == .r12) try self.asm_buf.code.append(self.asm_buf.allocator, 0x24);
+            var buf: [4]u8 = undefined;
+            std.mem.writeInt(i32, &buf, disp, .little);
+            try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &buf);
+        }
+    }
+
     fn loadValToXmm(self: *X64SsaBackend, plan: *const RegPlan, id: ir.ValueId, tmp: u4) !u4 {
         if (id == ir.NONE_VAL or id >= plan.locs.len) {
             try self.emitXorpdXmm(tmp);
@@ -1436,8 +1491,7 @@ pub const X64SsaBackend = struct {
                 return tmp;
             },
             .spill => |off| {
-                try self.asm_buf.movRegMem(.rax, spillBase(plan), off);
-                try self.emitMovqGprToXmm(tmp, .rax);
+                try self.emitMovsdXmmMem(tmp, spillBase(plan), off);
                 return tmp;
             },
             .inline_const => |imm| {
@@ -1462,8 +1516,7 @@ pub const X64SsaBackend = struct {
             .xmm_reg => |x| try self.emitMovapdXmmXmm(x, src),
             .reg => |r| try self.emitMovqXmmToGpr(r, src),
             .spill => |off| {
-                try self.emitMovqXmmToGpr(.rax, src);
-                try self.asm_buf.movMemReg(spillBase(plan), off, .rax);
+                try self.emitMovsdMemXmm(spillBase(plan), off, src);
             },
             .inline_const, .none => {},
         }
@@ -1746,25 +1799,150 @@ pub const X64SsaBackend = struct {
                 stack_idx += 1;
             }
         }
-        // Pass 2: populate register arguments (Win64 strictly uses rcx/rdx/r8/r9 and xmm0..xmm3; never xmm6..xmm7!).
+        // Pass 2: populate register arguments using parallel-move resolution so live ABI
+        // registers (e.g., `swap(a, b) => target(b, a)` tail calls) are never clobbered.
+        const GprMove = struct { dst: x64.Register, src: x64.Register, done: bool };
+        const XmmMove = struct { dst: u4, src: u4, done: bool };
+        const DeferredLoad = struct { av: ir.ValueId, is_fp: bool, dst_gpr: x64.Register, dst_xmm: u4 };
+
+        var gpr_moves: [6]GprMove = undefined;
+        var n_gpr_moves: usize = 0;
+        var xmm_moves: [8]XmmMove = undefined;
+        var n_xmm_moves: usize = 0;
+        var deferred: [14]DeferredLoad = undefined;
+        var n_deferred: usize = 0;
+
+        // First move any `.f64_t` args currently held in a GPR into their target XMM register
+        // if that target XMM is not needed by another XMM-resident arg; otherwise defer.
         gpr_idx = 0;
         fp_idx = 0;
         for (args, 0..) |av, ai| {
             if (f.insts.items[av].ty == .f64_t) {
                 const slot_fp = if (self.abi == .win64) ai else fp_idx;
                 if (slot_fp < max_fp) {
-                    const xa = try self.loadValToXmm(plan, av, @intCast(slot_fp));
-                    try self.emitMovapdXmmXmm(@intCast(slot_fp), xa);
+                    const dst_x: u4 = @intCast(slot_fp);
+                    switch (plan.locs[av]) {
+                        .xmm_reg => |src_x| {
+                            if (src_x != dst_x) {
+                                xmm_moves[n_xmm_moves] = .{ .dst = dst_x, .src = src_x, .done = false };
+                                n_xmm_moves += 1;
+                            }
+                        },
+                        else => {
+                            deferred[n_deferred] = .{ .av = av, .is_fp = true, .dst_gpr = .rax, .dst_xmm = dst_x };
+                            n_deferred += 1;
+                        },
+                    }
                     fp_idx += 1;
                 }
             } else {
                 const slot_g = if (self.abi == .win64) ai else gpr_idx;
                 if (slot_g < max_gpr) {
                     const target_r = self.argReg(slot_g);
-                    const ar = try self.loadValToReg(plan, av, target_r);
-                    if (ar != target_r) try self.asm_buf.movRegReg(target_r, ar);
+                    switch (plan.locs[av]) {
+                        .reg => |src_r| {
+                            if (src_r != target_r) {
+                                gpr_moves[n_gpr_moves] = .{ .dst = target_r, .src = src_r, .done = false };
+                                n_gpr_moves += 1;
+                            }
+                        },
+                        else => {
+                            deferred[n_deferred] = .{ .av = av, .is_fp = false, .dst_gpr = target_r, .dst_xmm = 0 };
+                            n_deferred += 1;
+                        },
+                    }
                     gpr_idx += 1;
                 }
+            }
+        }
+
+        // Resolve XMM register-to-register parallel moves using a caller-saved non-arg scratch XMM.
+        const fp_scratch: u4 = if (self.abi == .win64) 4 else 8;
+        var rem_xmm = n_xmm_moves;
+        while (rem_xmm > 0) {
+            var progressed = false;
+            for (xmm_moves[0..n_xmm_moves]) |*m| {
+                if (m.done) continue;
+                var dst_needed = false;
+                for (xmm_moves[0..n_xmm_moves]) |other| {
+                    if (!other.done and other.src == m.dst) {
+                        dst_needed = true;
+                        break;
+                    }
+                }
+                if (!dst_needed) {
+                    try self.emitMovapdXmmXmm(m.dst, m.src);
+                    m.done = true;
+                    rem_xmm -= 1;
+                    progressed = true;
+                }
+            }
+            if (!progressed) {
+                for (xmm_moves[0..n_xmm_moves]) |*m| {
+                    if (!m.done) {
+                        const saved = m.src;
+                        try self.emitMovapdXmmXmm(fp_scratch, saved);
+                        for (xmm_moves[0..n_xmm_moves]) |*other| {
+                            if (!other.done and other.src == saved) other.src = fp_scratch;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Load any FP args residing in GPRs before GPR parallel moves might overwrite those GPRs.
+        for (deferred[0..n_deferred]) |*d| {
+            if (d.is_fp and plan.locs[d.av] == .reg) {
+                const xa = try self.loadValToXmm(plan, d.av, d.dst_xmm);
+                if (xa != d.dst_xmm) try self.emitMovapdXmmXmm(d.dst_xmm, xa);
+                d.av = ir.NONE_VAL;
+            }
+        }
+
+        // Resolve GPR register-to-register parallel moves using `.rax` (never an ABI arg register).
+        var rem_gpr = n_gpr_moves;
+        while (rem_gpr > 0) {
+            var progressed = false;
+            for (gpr_moves[0..n_gpr_moves]) |*m| {
+                if (m.done) continue;
+                var dst_needed = false;
+                for (gpr_moves[0..n_gpr_moves]) |other| {
+                    if (!other.done and other.src == m.dst) {
+                        dst_needed = true;
+                        break;
+                    }
+                }
+                if (!dst_needed) {
+                    try self.asm_buf.movRegReg(m.dst, m.src);
+                    m.done = true;
+                    rem_gpr -= 1;
+                    progressed = true;
+                }
+            }
+            if (!progressed) {
+                for (gpr_moves[0..n_gpr_moves]) |*m| {
+                    if (!m.done) {
+                        const saved = m.src;
+                        try self.asm_buf.movRegReg(.rax, saved);
+                        for (gpr_moves[0..n_gpr_moves]) |*other| {
+                            if (!other.done and other.src == saved) other.src = .rax;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Finally load remaining spilled / inline-const arguments directly into their ABI registers.
+        for (deferred[0..n_deferred]) |d| {
+            if (d.av == ir.NONE_VAL) continue;
+            if (d.is_fp) {
+                const xa = try self.loadValToXmm(plan, d.av, d.dst_xmm);
+                if (xa != d.dst_xmm) try self.emitMovapdXmmXmm(d.dst_xmm, xa);
+            } else {
+                const ar = try self.loadValToReg(plan, d.av, d.dst_gpr);
+                if (ar != d.dst_gpr) try self.asm_buf.movRegReg(d.dst_gpr, ar);
             }
         }
     }
@@ -2634,18 +2812,38 @@ pub const X64SsaBackend = struct {
                 }
                 try self.storeRegToVal(plan, inst.id, dst);
             },
-            .math_sqrt, .math_floor, .math_ceil, .math_trunc => {
+            .math_sqrt => {
                 if (plan.locs[inst.id] == .none) return;
                 const xa = try self.loadValToXmm(plan, inst.a, 0);
                 const dst_x: u4 = if (plan.locs[inst.id] == .xmm_reg) plan.locs[inst.id].xmm_reg else 0;
-                switch (inst.op) {
-                    .math_sqrt => try self.emitSse2SdOp(0x51, dst_x, xa),
-                    .math_floor => try self.emitRoundsd(dst_x, xa, 0x01),
-                    .math_ceil => try self.emitRoundsd(dst_x, xa, 0x02),
-                    .math_trunc => try self.emitRoundsd(dst_x, xa, 0x03),
-                    else => unreachable,
-                }
+                try self.emitSse2SdOp(0x51, dst_x, xa);
                 try self.storeXmmToVal(plan, inst.id, dst_x);
+            },
+            .math_floor, .math_ceil, .math_trunc => {
+                if (plan.locs[inst.id] == .none) return;
+                if (self.has_sse41) {
+                    const xa = try self.loadValToXmm(plan, inst.a, 0);
+                    const dst_x: u4 = if (plan.locs[inst.id] == .xmm_reg) plan.locs[inst.id].xmm_reg else 0;
+                    const mode: u8 = switch (inst.op) {
+                        .math_floor => 0x01,
+                        .math_ceil => 0x02,
+                        .math_trunc => 0x03,
+                        else => unreachable,
+                    };
+                    try self.emitRoundsd(dst_x, xa, mode);
+                    try self.storeXmmToVal(plan, inst.id, dst_x);
+                } else {
+                    const xa = try self.loadValToXmm(plan, inst.a, 0);
+                    if (xa != 0) try self.emitMovapdXmmXmm(0, xa);
+                    const sym = switch (inst.op) {
+                        .math_floor => "__home_rt_math_floor",
+                        .math_ceil => "__home_rt_math_ceil",
+                        .math_trunc => "__home_rt_math_trunc",
+                        else => unreachable,
+                    };
+                    _ = try self.emitCallSymbol(sym);
+                    try self.storeXmmToVal(plan, inst.id, 0);
+                }
             },
             .math_abs => {
                 if (plan.locs[inst.id] == .none) return;
@@ -3220,6 +3418,13 @@ pub const X64SsaBackend = struct {
                 if (plan.locs[inst.id] == .none) return;
                 try self.storeRegToVal(plan, inst.id, .r11);
             },
+            .load_closure_fn => {
+                if (plan.locs[inst.id] == .none) return;
+                const dst: x64.Register = if (plan.locs[inst.id] == .reg) plan.locs[inst.id].reg else .rax;
+                const ra = try self.loadValToReg(plan, inst.a, .rax);
+                try self.asm_buf.movRegMem(dst, ra, 0); // SimpleClosure.fn_ptr at +0
+                try self.storeRegToVal(plan, inst.id, dst);
+            },
             .throw_exc => {
                 const a0 = self.argReg(0);
                 const ra = try self.loadValToReg(plan, inst.a, a0);
@@ -3619,11 +3824,90 @@ pub const X64SsaBackend = struct {
                 }
                 try self.emitEpilogue(plan);
             },
-            else => {
-                if (inst.a != ir.NONE_VAL and inst.ty != .void_t and plan.locs[inst.id] != .none) {
-                    const ra = try self.loadValToReg(plan, inst.a, .rax);
-                    try self.storeRegToVal(plan, inst.id, ra);
+            .box_i64, .box_bool, .unbox_i64, .unbox_bool => {
+                if (plan.locs[inst.id] == .none) return;
+                const a0 = self.argReg(0);
+                const ra = try self.loadValToReg(plan, inst.a, a0);
+                if (ra != a0) try self.asm_buf.movRegReg(a0, ra);
+                const sym = switch (inst.op) {
+                    .box_i64 => "__home_rt_box_i64",
+                    .box_bool => "__home_rt_box_bool",
+                    .unbox_i64 => "__home_rt_unbox_i64",
+                    .unbox_bool => "__home_rt_unbox_bool",
+                    else => unreachable,
+                };
+                _ = try self.emitCallSymbol(sym);
+                try self.storeRegToVal(plan, inst.id, .rax);
+            },
+            .box_f64 => {
+                if (plan.locs[inst.id] == .none) return;
+                const xa = try self.loadValToXmm(plan, inst.a, 0);
+                if (xa != 0) try self.emitMovapdXmmXmm(0, xa);
+                _ = try self.emitCallSymbol("__home_rt_box_f64");
+                try self.storeRegToVal(plan, inst.id, .rax);
+            },
+            .unbox_f64 => {
+                if (plan.locs[inst.id] == .none) return;
+                const a0 = self.argReg(0);
+                const ra = try self.loadValToReg(plan, inst.a, a0);
+                if (ra != a0) try self.asm_buf.movRegReg(a0, ra);
+                _ = try self.emitCallSymbol("__home_rt_unbox_f64");
+                try self.storeXmmToVal(plan, inst.id, 0);
+            },
+            .shape_guard => {
+                const a0 = self.argReg(0);
+                const a1 = self.argReg(1);
+                const ra = try self.loadValToReg(plan, inst.a, a0);
+                if (ra != a0) try self.asm_buf.movRegReg(a0, ra);
+                try self.asm_buf.movRegImm64(a1, inst.shape_id);
+                _ = try self.emitCallSymbol("__home_rt_shape_guard");
+                if (plan.locs[inst.id] != .none) try self.storeRegToVal(plan, inst.id, .rax);
+            },
+            .alloc_array => {
+                try self.asm_buf.movRegImm64(self.argReg(0), if (inst.imm_i64 > 0) inst.imm_i64 else 8);
+                _ = try self.emitCallSymbol("__home_rt_packed_arr_new");
+                if (plan.locs[inst.id] != .none) try self.storeRegToVal(plan, inst.id, .rax);
+            },
+            .array_push => {
+                try self.emitCallArgsX64(f, plan, &.{ inst.a, inst.b });
+                _ = try self.emitCallSymbol("__home_rt_packed_arr_push");
+                if (plan.locs[inst.id] != .none) try self.storeRegToVal(plan, inst.id, .rax);
+            },
+            .get_elem => {
+                try self.emitCallArgsX64(f, plan, &.{ inst.a, inst.b });
+                _ = try self.emitCallSymbol("__home_rt_packed_arr_get");
+                if (plan.locs[inst.id] != .none) try self.storeRegToVal(plan, inst.id, .rax);
+            },
+            .set_elem => {
+                try self.emitCallArgsX64(f, plan, &.{ inst.a, inst.b, inst.c });
+                _ = try self.emitCallSymbol("__home_rt_packed_arr_set");
+                if (plan.locs[inst.id] != .none) try self.storeRegToVal(plan, inst.id, .rax);
+            },
+            .alloc_cell => {
+                const a0 = self.argReg(0);
+                if (inst.a != ir.NONE_VAL) {
+                    const ra = try self.loadValToReg(plan, inst.a, a0);
+                    if (ra != a0) try self.asm_buf.movRegReg(a0, ra);
+                } else {
+                    try self.asm_buf.xorReg32Reg32(a0, a0);
                 }
+                _ = try self.emitCallSymbol("__home_rt_cell_new_simple");
+                if (plan.locs[inst.id] != .none) try self.storeRegToVal(plan, inst.id, .rax);
+            },
+            .load_cell => {
+                if (plan.locs[inst.id] == .none) return;
+                const dst: x64.Register = if (plan.locs[inst.id] == .reg) plan.locs[inst.id].reg else .rax;
+                const ra = try self.loadValToReg(plan, inst.a, .rax);
+                try self.asm_buf.movRegMem(dst, ra, 0);
+                try self.storeRegToVal(plan, inst.id, dst);
+            },
+            .store_cell => {
+                const ra = try self.loadValToReg(plan, inst.a, .rax);
+                const rb = try self.loadValToReg(plan, inst.b, .r10);
+                try self.asm_buf.movMemReg(ra, 0, rb);
+            },
+            .gc_safepoint => {
+                _ = try self.emitCallSymbol("__home_rt_gc_safepoint");
             },
         }
     }

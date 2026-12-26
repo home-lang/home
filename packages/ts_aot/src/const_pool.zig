@@ -86,7 +86,10 @@ const RegexCompiler = struct {
     allocator: std.mem.Allocator,
     src: []const u8,
     pos: usize = 0,
+    depth: u32 = 0,
     bc: std.ArrayListUnmanaged(u8) = .empty,
+
+    const MAX_DEPTH: u32 = 64;
 
     fn deinit(self: *RegexCompiler) void {
         self.bc.deinit(self.allocator);
@@ -105,6 +108,7 @@ const RegexCompiler = struct {
     }
 
     fn parseAlt(self: *RegexCompiler) anyerror!void {
+        if (self.depth >= MAX_DEPTH) return error.RegexTooDeep;
         var jmps: std.ArrayListUnmanaged(usize) = .empty;
         defer jmps.deinit(self.allocator);
 
@@ -117,7 +121,7 @@ const RegexCompiler = struct {
             }
             // Reserve a SPLIT if there is another `|` at this nesting level (we'll know after scanning, or insert).
             // Simpler: compile branch into a temporary buffer so we know if `|` follows!
-            var sub = RegexCompiler{ .allocator = self.allocator, .src = self.src, .pos = self.pos };
+            var sub = RegexCompiler{ .allocator = self.allocator, .src = self.src, .pos = self.pos, .depth = self.depth + 1 };
             defer sub.deinit();
             try sub.parseSeq();
             self.pos = sub.pos;
@@ -153,7 +157,7 @@ const RegexCompiler = struct {
 
     fn parseQuant(self: *RegexCompiler) anyerror!void {
         // Compile one atom into a temp slice so quantifiers (*, +, ?, {m,n}) can wrap or repeat it cleanly.
-        var atom = RegexCompiler{ .allocator = self.allocator, .src = self.src, .pos = self.pos };
+        var atom = RegexCompiler{ .allocator = self.allocator, .src = self.src, .pos = self.pos, .depth = self.depth };
         defer atom.deinit();
         try atom.parseAtom();
         self.pos = atom.pos;
@@ -323,6 +327,8 @@ const RegexCompiler = struct {
                         return error.UnsupportedRegexFeature;
                     }
                 }
+                self.depth += 1;
+                defer self.depth -= 1;
                 try self.parseAlt();
                 if (self.pos < self.src.len and self.src[self.pos] == ')') self.pos += 1;
             },
@@ -385,6 +391,42 @@ const RegexCompiler = struct {
         }
     }
 
+    fn decodeCharClassAtom(self: *RegexCompiler) ?u8 {
+        if (self.pos >= self.src.len) return null;
+        const ch = self.src[self.pos];
+        self.pos += 1;
+        if (ch != '\\' or self.pos >= self.src.len) return ch;
+        const esc = self.src[self.pos];
+        self.pos += 1;
+        return switch (esc) {
+            'n' => '\n',
+            'r' => '\r',
+            't' => '\t',
+            'f' => 0x0C,
+            'v' => 0x0B,
+            '0' => 0,
+            'x' => blk: {
+                if (self.pos + 2 <= self.src.len) {
+                    if (std.fmt.parseInt(u8, self.src[self.pos .. self.pos + 2], 16)) |byte_v| {
+                        self.pos += 2;
+                        break :blk byte_v;
+                    } else |_| {}
+                }
+                break :blk 'x';
+            },
+            'u' => blk: {
+                if (self.pos + 4 <= self.src.len) {
+                    if (std.fmt.parseInt(u16, self.src[self.pos .. self.pos + 4], 16)) |cp| {
+                        self.pos += 4;
+                        if (cp <= 0xFF) break :blk @intCast(cp);
+                    } else |_| {}
+                }
+                break :blk 'u';
+            },
+            else => esc,
+        };
+    }
+
     fn parseCharClass(self: *RegexCompiler) !void {
         self.pos += 1; // skip '['
         var negated: u8 = 0;
@@ -397,54 +439,50 @@ const RegexCompiler = struct {
 
         while (self.pos < self.src.len and self.src[self.pos] != ']') {
             if (self.src[self.pos] == '\\' and self.pos + 1 < self.src.len) {
-                self.pos += 1;
-                const esc = self.src[self.pos];
-                self.pos += 1;
-                switch (esc) {
-                    'd' => try ranges.append(self.allocator, .{ '0', '9' }),
-                    'D' => {
-                        try ranges.append(self.allocator, .{ 0, '0' - 1 });
-                        try ranges.append(self.allocator, .{ '9' + 1, 255 });
-                    },
-                    'w' => {
-                        try ranges.append(self.allocator, .{ '0', '9' });
-                        try ranges.append(self.allocator, .{ 'A', 'Z' });
-                        try ranges.append(self.allocator, .{ 'a', 'z' });
-                        try ranges.append(self.allocator, .{ '_', '_' });
-                    },
-                    'W' => {
-                        try ranges.append(self.allocator, .{ 0, '0' - 1 });
-                        try ranges.append(self.allocator, .{ '9' + 1, 'A' - 1 });
-                        try ranges.append(self.allocator, .{ 'Z' + 1, '_' - 1 });
-                        try ranges.append(self.allocator, .{ '_' + 1, 'a' - 1 });
-                        try ranges.append(self.allocator, .{ 'z' + 1, 255 });
-                    },
-                    's' => {
-                        try ranges.append(self.allocator, .{ ' ', ' ' });
-                        try ranges.append(self.allocator, .{ '\t', '\r' });
-                    },
-                    'S' => {
-                        try ranges.append(self.allocator, .{ 0, '\t' - 1 });
-                        try ranges.append(self.allocator, .{ '\r' + 1, ' ' - 1 });
-                        try ranges.append(self.allocator, .{ ' ' + 1, 255 });
-                    },
-                    'n' => try ranges.append(self.allocator, .{ '\n', '\n' }),
-                    'r' => try ranges.append(self.allocator, .{ '\r', '\r' }),
-                    't' => try ranges.append(self.allocator, .{ '\t', '\t' }),
-                    else => try ranges.append(self.allocator, .{ esc, esc }),
+                const next_c = self.src[self.pos + 1];
+                const is_shorthand = switch (next_c) {
+                    'd', 'D', 'w', 'W', 's', 'S' => true,
+                    else => false,
+                };
+                if (is_shorthand) {
+                    self.pos += 2;
+                    switch (next_c) {
+                        'd' => try ranges.append(self.allocator, .{ '0', '9' }),
+                        'D' => {
+                            try ranges.append(self.allocator, .{ 0, '0' - 1 });
+                            try ranges.append(self.allocator, .{ '9' + 1, 255 });
+                        },
+                        'w' => {
+                            try ranges.append(self.allocator, .{ '0', '9' });
+                            try ranges.append(self.allocator, .{ 'A', 'Z' });
+                            try ranges.append(self.allocator, .{ 'a', 'z' });
+                            try ranges.append(self.allocator, .{ '_', '_' });
+                        },
+                        'W' => {
+                            try ranges.append(self.allocator, .{ 0, '0' - 1 });
+                            try ranges.append(self.allocator, .{ '9' + 1, 'A' - 1 });
+                            try ranges.append(self.allocator, .{ 'Z' + 1, '_' - 1 });
+                            try ranges.append(self.allocator, .{ '_' + 1, 'a' - 1 });
+                            try ranges.append(self.allocator, .{ 'z' + 1, 255 });
+                        },
+                        's' => {
+                            try ranges.append(self.allocator, .{ ' ', ' ' });
+                            try ranges.append(self.allocator, .{ '\t', '\r' });
+                        },
+                        'S' => {
+                            try ranges.append(self.allocator, .{ 0, '\t' - 1 });
+                            try ranges.append(self.allocator, .{ '\r' + 1, ' ' - 1 });
+                            try ranges.append(self.allocator, .{ ' ' + 1, 255 });
+                        },
+                        else => unreachable,
+                    }
+                    continue;
                 }
-                continue;
             }
-            const lo = self.src[self.pos];
-            self.pos += 1;
+            const lo = self.decodeCharClassAtom() orelse break;
             if (self.pos + 1 < self.src.len and self.src[self.pos] == '-' and self.src[self.pos + 1] != ']') {
                 self.pos += 1; // skip '-'
-                var hi = self.src[self.pos];
-                self.pos += 1;
-                if (hi == '\\' and self.pos < self.src.len) {
-                    hi = self.src[self.pos];
-                    self.pos += 1;
-                }
+                const hi = self.decodeCharClassAtom() orelse lo;
                 try ranges.append(self.allocator, .{ @min(lo, hi), @max(lo, hi) });
             } else {
                 try ranges.append(self.allocator, .{ lo, lo });
@@ -452,7 +490,8 @@ const RegexCompiler = struct {
         }
         if (self.pos < self.src.len and self.src[self.pos] == ']') self.pos += 1;
 
-        const cnt: u8 = @intCast(@min(ranges.items.len, 127));
+        if (ranges.items.len > 127) return error.RegexClassTooLarge;
+        const cnt: u8 = @intCast(ranges.items.len);
         try self.bc.appendSlice(self.allocator, &.{ RxOp.CLASS, negated, cnt });
         for (ranges.items[0..cnt]) |r| {
             try self.bc.appendSlice(self.allocator, &.{ r[0], r[1] });
@@ -487,12 +526,13 @@ pub const ConstPool = struct {
         const id: StringId = @intCast(self.strings.items.len);
         const owned = try self.allocator.dupe(u8, bytes);
         errdefer self.allocator.free(owned);
+        try self.str_dedup.ensureUnusedCapacity(1);
         try self.strings.append(self.allocator, .{
             .id = id,
             .bytes = owned,
             .hash = aot_rt.nanbox.fnv1a32(owned),
         });
-        try self.str_dedup.put(owned, id);
+        self.str_dedup.putAssumeCapacity(owned, id);
         return id;
     }
 

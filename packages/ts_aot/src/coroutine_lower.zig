@@ -170,6 +170,16 @@ pub fn lowerCoroutine(allocator: std.mem.Allocator, src: *const ir.FunctionIr) !
         }
     }
 
+    var is_generator = src.is_generator;
+    if (!is_generator) {
+        for (suspend_insts.items) |sid| {
+            if (src.insts.items[sid].imm_i64 == 1) {
+                is_generator = true;
+                break;
+            }
+        }
+    }
+
     // 3. Build `<name>__resume(rt_p, state_p, val_p, is_throw_p)`.
     const resume_name = try std.fmt.allocPrint(allocator, "{s}__resume", .{src.name});
     defer allocator.free(resume_name);
@@ -182,7 +192,15 @@ pub fn lowerCoroutine(allocator: std.mem.Allocator, src: *const ir.FunctionIr) !
     const state_p = try rf.emit(entry, .{ .id = 0, .op = .param, .ty = .raw_ptr_t, .imm_i64 = 1 });
     const val_p = try rf.emit(entry, .{ .id = 0, .op = .param, .ty = .nanbox_t, .imm_i64 = 2 });
     const is_throw_p = try rf.emit(entry, .{ .id = 0, .op = .param, .ty = .bool_t, .imm_i64 = 3 });
+    const state_id_v = try rf.emit(entry, .{
+        .id = 0,
+        .op = .load_field,
+        .ty = .i64_t,
+        .a = state_p,
+        .slot_index = 0,
+    });
 
+    const throw_dispatch_bb = try rf.addBlock();
     const reject_bb = try rf.addBlock();
     const dispatch_bb = try rf.addBlock();
     _ = try rf.emit(entry, .{
@@ -190,16 +208,8 @@ pub fn lowerCoroutine(allocator: std.mem.Allocator, src: *const ir.FunctionIr) !
         .op = .br_if,
         .ty = .void_t,
         .a = is_throw_p,
-        .target_block = reject_bb,
+        .target_block = throw_dispatch_bb,
         .else_block = dispatch_bb,
-    });
-
-    const state_id_v = try rf.emit(dispatch_bb, .{
-        .id = 0,
-        .op = .load_field,
-        .ty = .i64_t,
-        .a = state_p,
-        .slot_index = 0,
     });
 
     var state_blocks = try allocator.alloc(ir.BlockId, num_states);
@@ -209,25 +219,30 @@ pub fn lowerCoroutine(allocator: std.mem.Allocator, src: *const ir.FunctionIr) !
     }
     const done_bb = try rf.addBlock();
 
-    // Rejection path: mark state terminal (-1) and reject the coroutine's result promise.
+    // Rejection / uncaught throw path: mark state terminal (-1) and reject outer promise (async)
+    // or record thrown value in slot 1 (generator).
     const reject_sym = try rf.internSymbol("__home_rt_promise_reject");
     {
         const term_id = try rf.emit(reject_bb, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = -1 });
         _ = try rf.emit(reject_bb, .{ .id = 0, .op = .store_field, .ty = .void_t, .a = state_p, .b = term_id, .slot_index = 0 });
-        const prom = try rf.emit(reject_bb, .{ .id = 0, .op = .load_field, .ty = .raw_ptr_t, .a = state_p, .slot_index = 1 });
-        const rargs = try rf.emitCallArgs(&.{ rt_p, prom, val_p });
-        _ = try rf.emit(reject_bb, .{
-            .id = 0,
-            .op = .call_static,
-            .ty = .void_t,
-            .symbol = reject_sym,
-            .args_start = rargs.start,
-            .args_len = rargs.len,
-        });
+        if (is_generator) {
+            _ = try rf.emit(reject_bb, .{ .id = 0, .op = .store_field, .ty = .void_t, .a = state_p, .b = val_p, .slot_index = 1 });
+        } else {
+            const prom = try rf.emit(reject_bb, .{ .id = 0, .op = .load_field, .ty = .raw_ptr_t, .a = state_p, .slot_index = 1 });
+            const rargs = try rf.emitCallArgs(&.{ rt_p, prom, val_p });
+            _ = try rf.emit(reject_bb, .{
+                .id = 0,
+                .op = .call_static,
+                .ty = .void_t,
+                .symbol = reject_sym,
+                .args_start = rargs.start,
+                .args_len = rargs.len,
+            });
+        }
         _ = try rf.emit(reject_bb, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = done_bb });
     }
 
-    // Emit state dispatch chain starting from dispatch_bb.
+    // Emit normal state dispatch chain starting from dispatch_bb.
     var cur_dispatch = dispatch_bb;
     for (0..num_states) |si| {
         const c_idx = try rf.emit(cur_dispatch, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = @intCast(si) });
@@ -245,7 +260,7 @@ pub fn lowerCoroutine(allocator: std.mem.Allocator, src: *const ir.FunctionIr) !
     }
 
     // 4. Lower each state segment's real instructions, spilling/reloading cross-suspend values
-    //    and emitting `__home_rt_await_attach_val` (NaN-box safe) at suspends & `__home_rt_promise_resolve` at returns.
+    //    and emitting `__home_rt_await_attach_val` (async) or yield store (generator) at suspends.
     const attach_sym = try rf.internSymbol("__home_rt_await_attach_val");
     const resolve_sym = try rf.internSymbol("__home_rt_promise_resolve");
 
@@ -277,6 +292,43 @@ pub fn lowerCoroutine(allocator: std.mem.Allocator, src: *const ir.FunctionIr) !
                 }
             }
         }
+    }
+
+    // Emit per-state throw dispatch so rejected awaits inside `try { await p; } catch (e) { ... }`
+    // branch directly into the enclosing `catch_block` instead of unconditionally rejecting the outer promise.
+    {
+        var cur_throw_bb = throw_dispatch_bb;
+        for (suspend_insts.items, 0..) |sid, si| {
+            const s_ins = src.insts.items[sid];
+            const mapped_cb = if (s_ins.catch_block) |cb|
+                (if (cb < src_block_to_rf.len) src_block_to_rf[cb] else null)
+            else
+                null;
+            if (mapped_cb) |cb| {
+                const resume_state_id: i64 = @intCast(si + 1);
+                const c_idx = try rf.emit(cur_throw_bb, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = resume_state_id });
+                const cmp = try rf.emit(cur_throw_bb, .{ .id = 0, .op = .cmp_eq, .ty = .bool_t, .a = state_id_v, .b = c_idx });
+                const throw_hit_bb = try rf.addBlock();
+                const next_throw_bb = try rf.addBlock();
+                _ = try rf.emit(cur_throw_bb, .{
+                    .id = 0,
+                    .op = .br_if,
+                    .ty = .void_t,
+                    .a = cmp,
+                    .target_block = throw_hit_bb,
+                    .else_block = next_throw_bb,
+                });
+                _ = try rf.emit(throw_hit_bb, .{
+                    .id = 0,
+                    .op = .throw_exc,
+                    .ty = .void_t,
+                    .a = val_p,
+                    .catch_block = cb,
+                });
+                cur_throw_bb = next_throw_bb;
+            }
+        }
+        _ = try rf.emit(cur_throw_bb, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = reject_bb });
     }
 
     const val_map = try allocator.alloc(ir.ValueId, n_insts);
@@ -337,17 +389,29 @@ pub fn lowerCoroutine(allocator: std.mem.Allocator, src: *const ir.FunctionIr) !
                     val_p;
                 const next_id = try rf.emit(cur_bb, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = @intCast(cur_emit_seg + 1) });
                 _ = try rf.emit(cur_bb, .{ .id = 0, .op = .store_field, .ty = .void_t, .a = state_p, .b = next_id, .slot_index = 0 });
-                const resume_fn_p = try rf.emit(cur_bb, .{ .id = 0, .op = .load_field, .ty = .raw_ptr_t, .a = state_p, .slot_index = 2 });
-                // NaN-box-safe 4-arg C ABI: __home_rt_await_attach_val(rt, awaited_val, resume_fn, state_ptr)
-                const args = try rf.emitCallArgs(&.{ rt_p, if (awaited != ir.NONE_VAL) awaited else val_p, resume_fn_p, state_p });
-                _ = try rf.emit(cur_bb, .{
-                    .id = 0,
-                    .op = .call_static,
-                    .ty = .void_t,
-                    .symbol = attach_sym,
-                    .args_start = args.start,
-                    .args_len = args.len,
-                });
+                if (ins.imm_i64 == 1 or is_generator) {
+                    // Generator `yield`: store yielded value into state slot 1 and suspend back to caller.
+                    _ = try rf.emit(cur_bb, .{
+                        .id = 0,
+                        .op = .store_field,
+                        .ty = .void_t,
+                        .a = state_p,
+                        .b = if (awaited != ir.NONE_VAL) awaited else val_p,
+                        .slot_index = 1,
+                    });
+                } else {
+                    const resume_fn_p = try rf.emit(cur_bb, .{ .id = 0, .op = .load_field, .ty = .raw_ptr_t, .a = state_p, .slot_index = 2 });
+                    // NaN-box-safe 4-arg C ABI: __home_rt_await_attach_val(rt, awaited_val, resume_fn, state_ptr)
+                    const args = try rf.emitCallArgs(&.{ rt_p, if (awaited != ir.NONE_VAL) awaited else val_p, resume_fn_p, state_p });
+                    _ = try rf.emit(cur_bb, .{
+                        .id = 0,
+                        .op = .call_static,
+                        .ty = .void_t,
+                        .symbol = attach_sym,
+                        .args_start = args.start,
+                        .args_len = args.len,
+                    });
+                }
                 _ = try rf.emit(cur_bb, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = done_bb });
 
                 // Switch to the continuation state block and reset per-segment SSA value cache!
@@ -376,16 +440,27 @@ pub fn lowerCoroutine(allocator: std.mem.Allocator, src: *const ir.FunctionIr) !
                     val_p;
                 const term_id = try rf.emit(cur_bb, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = -1 });
                 _ = try rf.emit(cur_bb, .{ .id = 0, .op = .store_field, .ty = .void_t, .a = state_p, .b = term_id, .slot_index = 0 });
-                const prom = try rf.emit(cur_bb, .{ .id = 0, .op = .load_field, .ty = .raw_ptr_t, .a = state_p, .slot_index = 1 });
-                const rargs = try rf.emitCallArgs(&.{ rt_p, prom, if (ret_v != ir.NONE_VAL) ret_v else val_p });
-                _ = try rf.emit(cur_bb, .{
-                    .id = 0,
-                    .op = .call_static,
-                    .ty = .void_t,
-                    .symbol = resolve_sym,
-                    .args_start = rargs.start,
-                    .args_len = rargs.len,
-                });
+                if (is_generator) {
+                    _ = try rf.emit(cur_bb, .{
+                        .id = 0,
+                        .op = .store_field,
+                        .ty = .void_t,
+                        .a = state_p,
+                        .b = if (ret_v != ir.NONE_VAL) ret_v else val_p,
+                        .slot_index = 1,
+                    });
+                } else {
+                    const prom = try rf.emit(cur_bb, .{ .id = 0, .op = .load_field, .ty = .raw_ptr_t, .a = state_p, .slot_index = 1 });
+                    const rargs = try rf.emitCallArgs(&.{ rt_p, prom, if (ret_v != ir.NONE_VAL) ret_v else val_p });
+                    _ = try rf.emit(cur_bb, .{
+                        .id = 0,
+                        .op = .call_static,
+                        .ty = .void_t,
+                        .symbol = resolve_sym,
+                        .args_start = rargs.start,
+                        .args_len = rargs.len,
+                    });
+                }
                 _ = try rf.emit(cur_bb, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = done_bb });
                 continue;
             }
@@ -447,16 +522,21 @@ pub fn lowerCoroutine(allocator: std.mem.Allocator, src: *const ir.FunctionIr) !
         if (!isBlockTerminated(&rf, sb)) {
             const term_id = try rf.emit(sb, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = -1 });
             _ = try rf.emit(sb, .{ .id = 0, .op = .store_field, .ty = .void_t, .a = state_p, .b = term_id, .slot_index = 0 });
-            const prom = try rf.emit(sb, .{ .id = 0, .op = .load_field, .ty = .raw_ptr_t, .a = state_p, .slot_index = 1 });
-            const rargs = try rf.emitCallArgs(&.{ rt_p, prom, val_p });
-            _ = try rf.emit(sb, .{
-                .id = 0,
-                .op = .call_static,
-                .ty = .void_t,
-                .symbol = resolve_sym,
-                .args_start = rargs.start,
-                .args_len = rargs.len,
-            });
+            if (is_generator) {
+                const undef_v = try rf.emit(sb, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t });
+                _ = try rf.emit(sb, .{ .id = 0, .op = .store_field, .ty = .void_t, .a = state_p, .b = undef_v, .slot_index = 1 });
+            } else {
+                const prom = try rf.emit(sb, .{ .id = 0, .op = .load_field, .ty = .raw_ptr_t, .a = state_p, .slot_index = 1 });
+                const rargs = try rf.emitCallArgs(&.{ rt_p, prom, val_p });
+                _ = try rf.emit(sb, .{
+                    .id = 0,
+                    .op = .call_static,
+                    .ty = .void_t,
+                    .symbol = resolve_sym,
+                    .args_start = rargs.start,
+                    .args_len = rargs.len,
+                });
+            }
             _ = try rf.emit(sb, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = done_bb });
         }
     }
@@ -497,7 +577,7 @@ fn buildCoroutineEntryTrampoline(
     const zero_v = try entry_fn.emit(bb, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
     const resume_sym = try entry_fn.internSymbol(resume_sym_name);
     const resume_fn_clo = try entry_fn.emit(bb, .{ .id = 0, .op = .alloc_closure, .ty = .raw_ptr_t, .symbol = resume_sym });
-    const resume_fn_ptr = try entry_fn.emit(bb, .{ .id = 0, .op = .load_field, .ty = .raw_ptr_t, .a = resume_fn_clo, .slot_index = 0 });
+    const resume_fn_ptr = try entry_fn.emit(bb, .{ .id = 0, .op = .load_closure_fn, .ty = .raw_ptr_t, .a = resume_fn_clo });
 
     _ = try entry_fn.emit(bb, .{ .id = 0, .op = .store_field, .ty = .void_t, .a = state_p, .b = zero_v, .slot_index = 0 });
     _ = try entry_fn.emit(bb, .{ .id = 0, .op = .store_field, .ty = .void_t, .a = state_p, .b = prom_p, .slot_index = 1 });
@@ -506,18 +586,42 @@ fn buildCoroutineEntryTrampoline(
         _ = try entry_fn.emit(bb, .{ .id = 0, .op = .store_field, .ty = .void_t, .a = state_p, .b = pv, .slot_index = @intCast(3 + pi) });
     }
 
-    const undef_v = try entry_fn.emit(bb, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t });
-    const false_v = try entry_fn.emit(bb, .{ .id = 0, .op = .const_bool, .ty = .bool_t, .imm_i64 = 0 });
-    const call_args = try entry_fn.emitCallArgs(&.{ zero_v, state_p, undef_v, false_v });
-    _ = try entry_fn.emit(bb, .{
-        .id = 0,
-        .op = .call_static,
-        .ty = .void_t,
-        .symbol = resume_sym,
-        .args_start = call_args.start,
-        .args_len = call_args.len,
-    });
-    _ = try entry_fn.emit(bb, .{ .id = 0, .op = .ret, .ty = .void_t, .a = prom_p });
+    var is_generator = false;
+    for (orig.insts.items) |ins| {
+        if (!ins.dead and ins.op == .coro_suspend and ins.imm_i64 == 1) {
+            is_generator = true;
+            break;
+        }
+    }
+
+    if (is_generator) {
+        const gen_sym = try entry_fn.internSymbol("__home_rt_gen_new");
+        const gen_args = try entry_fn.emitCallArgs(&.{ state_p, resume_fn_ptr });
+        const gen_p = try entry_fn.emit(bb, .{
+            .id = 0,
+            .op = .call_static,
+            .ty = .raw_ptr_t,
+            .symbol = gen_sym,
+            .args_start = gen_args.start,
+            .args_len = gen_args.len,
+        });
+        _ = try entry_fn.emit(bb, .{ .id = 0, .op = .ret, .ty = .void_t, .a = gen_p });
+    } else {
+        const rt_sym = try entry_fn.internSymbol("__home_rt_default_runtime");
+        const rt_p = try entry_fn.emit(bb, .{ .id = 0, .op = .call_static, .ty = .raw_ptr_t, .symbol = rt_sym });
+        const undef_v = try entry_fn.emit(bb, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t });
+        const false_v = try entry_fn.emit(bb, .{ .id = 0, .op = .const_bool, .ty = .bool_t, .imm_i64 = 0 });
+        const call_args = try entry_fn.emitCallArgs(&.{ rt_p, state_p, undef_v, false_v });
+        _ = try entry_fn.emit(bb, .{
+            .id = 0,
+            .op = .call_static,
+            .ty = .void_t,
+            .symbol = resume_sym,
+            .args_start = call_args.start,
+            .args_len = call_args.len,
+        });
+        _ = try entry_fn.emit(bb, .{ .id = 0, .op = .ret, .ty = .void_t, .a = prom_p });
+    }
     try ir.verifyFunction(&entry_fn);
     return entry_fn;
 }

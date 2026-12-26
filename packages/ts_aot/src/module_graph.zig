@@ -540,6 +540,33 @@ pub const ModuleGraph = struct {
             var i: usize = 0;
             while (i < src.len) {
                 const c = src[i];
+                // Skip line comments, block comments, and string literals so comments/strings
+                // mentioning export names do not prevent tree-shaking dead exports.
+                if (c == '/' and i + 1 < src.len and src[i + 1] == '/') {
+                    i += 2;
+                    while (i < src.len and src[i] != '\n') : (i += 1) {}
+                    continue;
+                }
+                if (c == '/' and i + 1 < src.len and src[i + 1] == '*') {
+                    i += 2;
+                    while (i + 1 < src.len and !(src[i] == '*' and src[i + 1] == '/')) : (i += 1) {}
+                    i = @min(i + 2, src.len);
+                    continue;
+                }
+                if (c == '"' or c == '\'') {
+                    i += 1;
+                    while (i < src.len) : (i += 1) {
+                        if (src[i] == '\\') {
+                            i += 1;
+                            continue;
+                        }
+                        if (src[i] == c) {
+                            i += 1;
+                            break;
+                        }
+                    }
+                    continue;
+                }
                 if ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_' or c == '$') {
                     const start = i;
                     i += 1;
@@ -669,64 +696,125 @@ fn normalizePath(allocator: std.mem.Allocator, p: []const u8) ![]u8 {
 }
 
 fn hirHasTopLevelAwait(hir: *const Hir, node: NodeId) bool {
-    if (node == hir_mod.none_node_id) return false;
+    return hirHasTopLevelAwaitDepth(hir, node, 0);
+}
+
+fn hirHasTopLevelAwaitDepth(hir: *const Hir, node: NodeId, depth: u32) bool {
+    if (node == hir_mod.none_node_id or depth >= 128) return false;
+    const next_d = depth + 1;
     return switch (hir.kindOf(node)) {
         .await_expr => true,
         // Never descend into nested functions, arrows, or class methods!
         .fn_decl, .fn_expr, .arrow_fn, .class_decl, .class_expr => false,
         .block_stmt => blk: {
             for (hir_mod.blockStmts(hir, node)) |s| {
-                if (hirHasTopLevelAwait(hir, s)) break :blk true;
+                if (hirHasTopLevelAwaitDepth(hir, s, next_d)) break :blk true;
             }
             break :blk false;
         },
-        .export_decl => hirHasTopLevelAwait(hir, hir_mod.exportOf(hir, node).decl),
-        .let_decl, .const_decl, .var_decl => hirHasTopLevelAwait(hir, hir_mod.varDeclOf(hir, node).init),
+        .export_decl => hirHasTopLevelAwaitDepth(hir, hir_mod.exportOf(hir, node).decl, next_d),
+        .let_decl, .const_decl, .var_decl => hirHasTopLevelAwaitDepth(hir, hir_mod.varDeclOf(hir, node).init, next_d),
         .if_stmt => blk: {
             const ip = hir_mod.ifOf(hir, node);
-            break :blk hirHasTopLevelAwait(hir, ip.cond) or hirHasTopLevelAwait(hir, ip.then_branch) or hirHasTopLevelAwait(hir, ip.else_branch);
+            break :blk hirHasTopLevelAwaitDepth(hir, ip.cond, next_d) or
+                hirHasTopLevelAwaitDepth(hir, ip.then_branch, next_d) or
+                hirHasTopLevelAwaitDepth(hir, ip.else_branch, next_d);
         },
         .while_stmt, .do_while_stmt => blk: {
             const wp = hir_mod.whileOf(hir, node);
-            break :blk hirHasTopLevelAwait(hir, wp.cond) or hirHasTopLevelAwait(hir, wp.body);
+            break :blk hirHasTopLevelAwaitDepth(hir, wp.cond, next_d) or hirHasTopLevelAwaitDepth(hir, wp.body, next_d);
         },
         .for_stmt => blk: {
             const fp = hir_mod.forStmtOf(hir, node);
-            break :blk hirHasTopLevelAwait(hir, fp.init) or hirHasTopLevelAwait(hir, fp.cond) or hirHasTopLevelAwait(hir, fp.update) or hirHasTopLevelAwait(hir, fp.body);
+            break :blk hirHasTopLevelAwaitDepth(hir, fp.init, next_d) or
+                hirHasTopLevelAwaitDepth(hir, fp.cond, next_d) or
+                hirHasTopLevelAwaitDepth(hir, fp.update, next_d) or
+                hirHasTopLevelAwaitDepth(hir, fp.body, next_d);
         },
         .for_of_stmt, .for_in_stmt => blk: {
             const fp = hir_mod.forInOf(hir, node);
-            break :blk hirHasTopLevelAwait(hir, fp.source) or hirHasTopLevelAwait(hir, fp.body);
+            break :blk hirHasTopLevelAwaitDepth(hir, fp.source, next_d) or hirHasTopLevelAwaitDepth(hir, fp.body, next_d);
         },
-        .try_stmt => blk: {
-            const tp = hir_mod.tryOf(hir, node);
-            break :blk hirHasTopLevelAwait(hir, tp.block) or hirHasTopLevelAwait(hir, tp.catch_block) or hirHasTopLevelAwait(hir, tp.finally_block);
-        },
-        .binary_op => blk: {
-            const bp = hir_mod.binopOf(hir, node);
-            break :blk hirHasTopLevelAwait(hir, bp.lhs) or hirHasTopLevelAwait(hir, bp.rhs);
-        },
-        .unary_op => hirHasTopLevelAwait(hir, hir_mod.unaryOf(hir, node).operand),
-        .logical_op => blk: {
-            const lp = hir_mod.logicalOf(hir, node);
-            break :blk hirHasTopLevelAwait(hir, lp.lhs) or hirHasTopLevelAwait(hir, lp.rhs);
-        },
-        .conditional => blk: {
-            const cp = hir_mod.conditionalOf(hir, node);
-            break :blk hirHasTopLevelAwait(hir, cp.cond) or hirHasTopLevelAwait(hir, cp.then_branch) or hirHasTopLevelAwait(hir, cp.else_branch);
-        },
-        .assignment => blk: {
-            const ap = hir_mod.assignmentOf(hir, node);
-            break :blk hirHasTopLevelAwait(hir, ap.target) or hirHasTopLevelAwait(hir, ap.value);
-        },
-        .call_expr, .new_expr => blk: {
-            const cp = hir_mod.callOf(hir, node);
-            if (hirHasTopLevelAwait(hir, cp.callee)) break :blk true;
-            for (hir_mod.callArgs(hir, node)) |a| {
-                if (hirHasTopLevelAwait(hir, a)) break :blk true;
+        .switch_stmt => blk: {
+            const sp = hir_mod.switchOf(hir, node);
+            if (hirHasTopLevelAwaitDepth(hir, sp.discriminant, next_d)) break :blk true;
+            for (hir.childSlice(sp.cases_start, sp.cases_len)) |cid| {
+                const cp = hir_mod.switchCaseOf(hir, cid);
+                if (hirHasTopLevelAwaitDepth(hir, cp.value, next_d)) break :blk true;
+                for (hir.childSlice(cp.stmts_start, cp.stmts_len)) |st| {
+                    if (hirHasTopLevelAwaitDepth(hir, st, next_d)) break :blk true;
+                }
             }
             break :blk false;
         },
+        .labeled_stmt => hirHasTopLevelAwaitDepth(hir, hir_mod.labeledStmtOf(hir, node).body, next_d),
+        .return_stmt => hirHasTopLevelAwaitDepth(hir, hir_mod.returnOf(hir, node).value, next_d),
+        .throw_stmt => hirHasTopLevelAwaitDepth(hir, hir_mod.throwOf(hir, node).value, next_d),
+        .try_stmt => blk: {
+            const tp = hir_mod.tryOf(hir, node);
+            break :blk hirHasTopLevelAwaitDepth(hir, tp.block, next_d) or
+                hirHasTopLevelAwaitDepth(hir, tp.catch_block, next_d) or
+                hirHasTopLevelAwaitDepth(hir, tp.finally_block, next_d);
+        },
+        .binary_op => blk: {
+            const bp = hir_mod.binopOf(hir, node);
+            break :blk hirHasTopLevelAwaitDepth(hir, bp.lhs, next_d) or hirHasTopLevelAwaitDepth(hir, bp.rhs, next_d);
+        },
+        .unary_op => hirHasTopLevelAwaitDepth(hir, hir_mod.unaryOf(hir, node).operand, next_d),
+        .update_op => hirHasTopLevelAwaitDepth(hir, hir.update_payloads.items[hir.payloads.items[node]].operand, next_d),
+        .logical_op => blk: {
+            const lp = hir_mod.logicalOf(hir, node);
+            break :blk hirHasTopLevelAwaitDepth(hir, lp.lhs, next_d) or hirHasTopLevelAwaitDepth(hir, lp.rhs, next_d);
+        },
+        .conditional => blk: {
+            const cp = hir_mod.conditionalOf(hir, node);
+            break :blk hirHasTopLevelAwaitDepth(hir, cp.cond, next_d) or
+                hirHasTopLevelAwaitDepth(hir, cp.then_branch, next_d) or
+                hirHasTopLevelAwaitDepth(hir, cp.else_branch, next_d);
+        },
+        .assignment => blk: {
+            const ap = hir_mod.assignmentOf(hir, node);
+            break :blk hirHasTopLevelAwaitDepth(hir, ap.target, next_d) or hirHasTopLevelAwaitDepth(hir, ap.value, next_d);
+        },
+        .call_expr, .new_expr, .import_call => blk: {
+            const cp = hir_mod.callOf(hir, node);
+            if (hirHasTopLevelAwaitDepth(hir, cp.callee, next_d)) break :blk true;
+            for (hir_mod.callArgs(hir, node)) |a| {
+                if (hirHasTopLevelAwaitDepth(hir, a, next_d)) break :blk true;
+            }
+            break :blk false;
+        },
+        .array_literal => blk: {
+            for (hir_mod.arrayLiteralElements(hir, node)) |el| {
+                if (hirHasTopLevelAwaitDepth(hir, el, next_d)) break :blk true;
+            }
+            break :blk false;
+        },
+        .object_literal => blk: {
+            for (hir_mod.objectLiteralProps(hir, node)) |pid| {
+                if (hir.kindOf(pid) == .object_property) {
+                    const op = hir_mod.objectPropertyOf(hir, pid);
+                    if (hirHasTopLevelAwaitDepth(hir, op.key, next_d) or hirHasTopLevelAwaitDepth(hir, op.value, next_d)) break :blk true;
+                } else if (hirHasTopLevelAwaitDepth(hir, pid, next_d)) {
+                    break :blk true;
+                }
+            }
+            break :blk false;
+        },
+        .member_access => hirHasTopLevelAwaitDepth(hir, hir_mod.memberOf(hir, node).object, next_d),
+        .element_access => blk: {
+            const ep = hir_mod.elementOf(hir, node);
+            break :blk hirHasTopLevelAwaitDepth(hir, ep.object, next_d) or hirHasTopLevelAwaitDepth(hir, ep.index, next_d);
+        },
+        .template_literal => blk: {
+            for (hir_mod.templateLiteralExprs(hir, node)) |e| {
+                if (hirHasTopLevelAwaitDepth(hir, e, next_d)) break :blk true;
+            }
+            break :blk false;
+        },
+        .spread => hirHasTopLevelAwaitDepth(hir, hir_mod.spreadOf(hir, node).expression, next_d),
+        .as_expr, .type_assertion, .satisfies_expr, .non_null_expr => hirHasTopLevelAwaitDepth(hir, hir_mod.asExpressionOf(hir, node).expression, next_d),
+        .yield_expr => hirHasTopLevelAwaitDepth(hir, hir_mod.yieldExprOf(hir, node).expression, next_d),
         else => false,
     };
 }
