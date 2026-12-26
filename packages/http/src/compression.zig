@@ -39,17 +39,33 @@ pub const Compression = struct {
         };
     }
 
-    /// Decompress data using specified algorithm
+    /// Default maximum decompressed output size (16 MiB) to defend against decompression bombs.
+    pub const DEFAULT_MAX_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
+
+    /// Decompress data using specified algorithm with the default 16 MiB cap.
     pub fn decompress(
         allocator: std.mem.Allocator,
         data: []const u8,
         algorithm: Algorithm,
     ) ![]u8 {
+        return decompressBounded(allocator, data, algorithm, DEFAULT_MAX_DECOMPRESSED_BYTES);
+    }
+
+    /// Decompress data using specified algorithm with an explicit `max_bytes` ceiling.
+    pub fn decompressBounded(
+        allocator: std.mem.Allocator,
+        data: []const u8,
+        algorithm: Algorithm,
+        max_bytes: usize,
+    ) ![]u8 {
         return switch (algorithm) {
-            .None => try allocator.dupe(u8, data),
-            .Gzip => try decompressGzip(allocator, data),
-            .Deflate => try decompressDeflate(allocator, data),
-            .Brotli => try decompressBrotli(allocator, data),
+            .None => blk: {
+                if (data.len > max_bytes) return error.StreamTooLong;
+                break :blk try allocator.dupe(u8, data);
+            },
+            .Gzip => try decompressGzip(allocator, data, max_bytes),
+            .Deflate => try decompressDeflate(allocator, data, max_bytes),
+            .Brotli => try decompressBrotli(allocator, data, max_bytes),
         };
     }
 
@@ -65,15 +81,15 @@ pub const Compression = struct {
         return output.toOwnedSlice();
     }
 
-    /// Decompress using gzip
-    fn decompressGzip(allocator: std.mem.Allocator, data: []const u8) ![]u8 {
+    /// Decompress using gzip (bounded to prevent decompression bombs)
+    fn decompressGzip(allocator: std.mem.Allocator, data: []const u8, max_bytes: usize) ![]u8 {
         var stream = std.io.fixedBufferStream(data);
         var decompressor = try std.compress.gzip.decompressor(stream.reader());
 
         var output = std.ArrayList(u8).init(allocator);
         errdefer output.deinit();
 
-        try decompressor.reader().readAllArrayList(&output, std.math.maxInt(usize));
+        try decompressor.reader().readAllArrayList(&output, max_bytes);
 
         return output.toOwnedSlice();
     }
@@ -90,8 +106,8 @@ pub const Compression = struct {
         return output.toOwnedSlice();
     }
 
-    /// Decompress using deflate
-    fn decompressDeflate(allocator: std.mem.Allocator, data: []const u8) ![]u8 {
+    /// Decompress using deflate (bounded to prevent decompression bombs)
+    fn decompressDeflate(allocator: std.mem.Allocator, data: []const u8, max_bytes: usize) ![]u8 {
         var stream = std.io.fixedBufferStream(data);
         var decompressor = try std.compress.deflate.decompressor(allocator, stream.reader(), null);
         defer decompressor.deinit();
@@ -99,29 +115,24 @@ pub const Compression = struct {
         var output = std.ArrayList(u8).init(allocator);
         errdefer output.deinit();
 
-        try decompressor.reader().readAllArrayList(&output, std.math.maxInt(usize));
+        try decompressor.reader().readAllArrayList(&output, max_bytes);
 
         return output.toOwnedSlice();
     }
 
     /// Compress using Brotli (RFC 7932)
     fn compressBrotli(allocator: std.mem.Allocator, data: []const u8) ![]u8 {
-        // Use the Brotli implementation from the compression package
         const brotli = @import("../../compression/src/brotli.zig");
-
-        var compressor = brotli.BrotliCompressor.init(allocator);
-        defer compressor.deinit();
-
-        return try compressor.compress(data, .{ .quality = 6 });
+        var codec = try brotli.Brotli.init(allocator, 6, 22);
+        return try codec.compress(data);
     }
 
-    /// Decompress using Brotli
-    fn decompressBrotli(allocator: std.mem.Allocator, data: []const u8) ![]u8 {
+    /// Decompress using Brotli (bounded to prevent decompression bombs)
+    fn decompressBrotli(allocator: std.mem.Allocator, data: []const u8, max_bytes: usize) ![]u8 {
         const brotli = @import("../../compression/src/brotli.zig");
-
-        var decompressor = brotli.BrotliDecompressor.init(allocator);
+        var decompressor = try brotli.BrotliDecompressor.init(allocator);
         defer decompressor.deinit();
-
+        decompressor.max_output = max_bytes;
         return try decompressor.decompress(data);
     }
 
@@ -174,18 +185,17 @@ pub const StreamingCompressor = struct {
         self.buffer.deinit();
     }
 
-    /// Write data chunk
+    /// Write raw data chunk into buffer; `flush()` emits one valid compressed stream
+    /// rather than concatenating independent compressed frames.
     pub fn write(self: *StreamingCompressor, data: []const u8) !void {
-        // Compress chunk and add to buffer
-        const compressed = try Compression.compress(self.allocator, data, self.algorithm);
-        defer self.allocator.free(compressed);
-
-        try self.buffer.appendSlice(compressed);
+        try self.buffer.appendSlice(data);
     }
 
-    /// Flush and get all compressed data
+    /// Compress buffered chunks as a single stream and return owned compressed bytes.
     pub fn flush(self: *StreamingCompressor) ![]u8 {
-        return try self.buffer.toOwnedSlice();
+        const compressed = try Compression.compress(self.allocator, self.buffer.items, self.algorithm);
+        self.buffer.clearRetainingCapacity();
+        return compressed;
     }
 };
 

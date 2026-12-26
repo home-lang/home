@@ -64,14 +64,13 @@ pub const Headers = struct {
         const lower_name = try self.toLower(name);
         // If we fail anywhere below, free the just-allocated key.
         errdefer self.allocator.free(lower_name);
-        if (self.map.get(lower_name)) |existing| {
-            const combined = try std.mem.concat(self.allocator, u8, &.{ existing, ", ", value });
-            // Replace the old value with the combined one.
-            if (self.map.fetchRemove(lower_name)) |old| {
-                self.allocator.free(old.key);
-                self.allocator.free(old.value);
-            }
-            try self.map.put(lower_name, combined);
+        if (self.map.getPtr(lower_name)) |existing_ptr| {
+            const combined = try std.mem.concat(self.allocator, u8, &.{ existing_ptr.*, ", ", value });
+            errdefer self.allocator.free(combined);
+            const old_val = existing_ptr.*;
+            existing_ptr.* = combined;
+            self.allocator.free(old_val);
+            self.allocator.free(lower_name);
         } else {
             const owned_value = try self.allocator.dupe(u8, value);
             errdefer self.allocator.free(owned_value);

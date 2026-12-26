@@ -9,6 +9,7 @@ pub const Response = struct {
     status: Status,
     version: Version,
     headers: Headers,
+    set_cookies: std.ArrayListUnmanaged([]u8),
     body: std.ArrayListUnmanaged(u8),
     allocator: std.mem.Allocator,
 
@@ -18,6 +19,7 @@ pub const Response = struct {
             .status = .OK,
             .version = .HTTP_1_1,
             .headers = Headers.init(allocator),
+            .set_cookies = .empty,
             .body = .empty,
             .allocator = allocator,
         };
@@ -26,6 +28,8 @@ pub const Response = struct {
 
     pub fn deinit(self: *Response) void {
         self.headers.deinit();
+        for (self.set_cookies.items) |c| self.allocator.free(c);
+        self.set_cookies.deinit(self.allocator);
         self.body.deinit(self.allocator);
         self.allocator.destroy(self);
     }
@@ -123,7 +127,10 @@ pub const Response = struct {
             try cookie_value.print(self.allocator, "; SameSite={s}", .{@tagName(same_site)});
         }
 
-        _ = try self.setHeader("Set-Cookie", cookie_value.items);
+        // Preserve multiple Set-Cookie headers in insertion order instead of overwriting.
+        const owned_cookie = try cookie_value.toOwnedSlice(self.allocator);
+        errdefer self.allocator.free(owned_cookie);
+        try self.set_cookies.append(self.allocator, owned_cookie);
     }
 
     /// Append the serialized HTTP/1.x response directly into `out` (zero intermediate copies).
@@ -152,6 +159,11 @@ pub const Response = struct {
             try out.appendSlice(allocator, entry.key_ptr.*);
             try out.appendSlice(allocator, ": ");
             try out.appendSlice(allocator, entry.value_ptr.*);
+            try out.appendSlice(allocator, "\r\n");
+        }
+        for (self.set_cookies.items) |cookie_hdr| {
+            try out.appendSlice(allocator, "set-cookie: ");
+            try out.appendSlice(allocator, cookie_hdr);
             try out.appendSlice(allocator, "\r\n");
         }
 

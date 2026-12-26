@@ -61,9 +61,13 @@ pub const Cookie = struct {
                 const value = trimmed[eq_pos + 1 ..];
 
                 if (std.ascii.eqlIgnoreCase(key, "Domain")) {
-                    cookie.domain = try allocator.dupe(u8, value);
+                    const duped = try allocator.dupe(u8, value);
+                    if (cookie.domain) |old| allocator.free(old);
+                    cookie.domain = duped;
                 } else if (std.ascii.eqlIgnoreCase(key, "Path")) {
-                    cookie.path = try allocator.dupe(u8, value);
+                    const duped = try allocator.dupe(u8, value);
+                    if (cookie.path) |old| allocator.free(old);
+                    cookie.path = duped;
                 } else if (std.ascii.eqlIgnoreCase(key, "Max-Age")) {
                     cookie.max_age = std.fmt.parseInt(i64, value, 10) catch null;
                 } else if (std.ascii.eqlIgnoreCase(key, "SameSite")) {
@@ -87,9 +91,29 @@ pub const Cookie = struct {
         return cookie;
     }
 
-    /// Serialize cookie to Set-Cookie header
+    fn hasInvalidCookieChars(s: []const u8, allow_semicolon: bool) bool {
+        for (s) |c| {
+            if (c == '\r' or c == '\n' or c == 0) return true;
+            if (!allow_semicolon and c == ';') return true;
+        }
+        return false;
+    }
+
+    /// Serialize cookie to Set-Cookie header (rejects CR/LF/NUL/semicolon injection)
     pub fn toString(self: *const Cookie, allocator: std.mem.Allocator) ![]u8 {
+        if (self.name.len == 0 or hasInvalidCookieChars(self.name, false) or std.mem.indexOfScalar(u8, self.name, '=') != null) {
+            return error.InvalidCookieHeader;
+        }
+        if (hasInvalidCookieChars(self.value, false)) return error.InvalidCookieHeader;
+        if (self.domain) |d| {
+            if (hasInvalidCookieChars(d, false)) return error.InvalidCookieHeader;
+        }
+        if (self.path) |p| {
+            if (hasInvalidCookieChars(p, false)) return error.InvalidCookieHeader;
+        }
+
         var parts = std.ArrayList(u8).init(allocator);
+        errdefer parts.deinit();
         const writer = parts.writer();
 
         try writer.print("{s}={s}", .{ self.name, self.value });
@@ -153,10 +177,15 @@ pub const CookieJar = struct {
         self.cookies.deinit();
     }
 
-    /// Add cookie to jar
+    /// Add cookie to jar (frees any overwritten cookie with the same name)
     pub fn add(self: *CookieJar, cookie: Cookie) !void {
         const key = try self.allocator.dupe(u8, cookie.name);
         errdefer self.allocator.free(key);
+        if (self.cookies.fetchRemove(cookie.name)) |old| {
+            var old_cookie = old.value;
+            old_cookie.deinit(self.allocator);
+            self.allocator.free(old.key);
+        }
         try self.cookies.put(key, cookie);
     }
 

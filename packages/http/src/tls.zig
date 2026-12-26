@@ -79,12 +79,19 @@ pub const TLS = struct {
         defer self.allocator.free(content);
 
         // Parse certificate (simplified - would need full X.509 parser)
+        const common_name = try self.allocator.dupe(u8, "localhost");
+        errdefer self.allocator.free(common_name);
+        const issuer = try self.allocator.dupe(u8, "Self-Signed");
+        errdefer self.allocator.free(issuer);
+        const public_key = try self.allocator.dupe(u8, content);
+        errdefer self.allocator.free(public_key);
+
         const cert = Certificate{
-            .common_name = try self.allocator.dupe(u8, "localhost"),
-            .issuer = try self.allocator.dupe(u8, "Self-Signed"),
+            .common_name = common_name,
+            .issuer = issuer,
             .valid_from = std.time.timestamp(),
             .valid_until = std.time.timestamp() + 365 * 24 * 60 * 60,
-            .public_key = try self.allocator.dupe(u8, content),
+            .public_key = public_key,
             .private_key = null,
         };
 
@@ -174,20 +181,17 @@ pub fn generateSelfSignedCert(allocator: std.mem.Allocator, common_name: []const
     return error.TlsNotImplemented;
 }
 
-/// Verify certificate chain
+/// Verify certificate chain.
+/// Fails closed until backed by real cryptographic X.509 signature, hostname, and trust-store verification.
 pub fn verifyCertificateChain(certs: []const TLS.Certificate) !void {
-    // Simplified verification - would check:
-    // 1. Certificate signatures
-    // 2. Validity dates
-    // 3. Revocation status
-    // 4. Chain of trust
-
+    if (certs.len == 0) return error.InvalidCertificate;
+    const now = std.time.timestamp();
     for (certs) |cert| {
-        const now = std.time.timestamp();
         if (now < cert.valid_from or now > cert.valid_until) {
             return error.CertificateExpired;
         }
     }
+    return error.TlsNotImplemented;
 }
 
 test "TLS basic" {

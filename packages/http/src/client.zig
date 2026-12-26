@@ -150,8 +150,16 @@ pub const Url = struct {
             remaining = remaining[0..idx];
         }
 
-        // Parse host and port
-        if (std.mem.indexOf(u8, remaining, ":")) |idx| {
+        // Parse host and port (supporting bracketed IPv6 literals like `[::1]:8080`)
+        if (remaining.len > 0 and remaining[0] == '[') {
+            const close_idx = std.mem.indexOfScalar(u8, remaining, ']') orelse return error.InvalidUrl;
+            result.host = remaining[0 .. close_idx + 1];
+            const after = remaining[close_idx + 1 ..];
+            if (after.len > 0) {
+                if (after[0] != ':') return error.InvalidUrl;
+                result.port = std.fmt.parseInt(u16, after[1..], 10) catch return error.InvalidUrl;
+            }
+        } else if (std.mem.indexOf(u8, remaining, ":")) |idx| {
             result.host = remaining[0..idx];
             result.port = std.fmt.parseInt(u16, remaining[idx + 1 ..], 10) catch return error.InvalidUrl;
         } else {
@@ -257,21 +265,25 @@ pub const Client = struct {
 
     /// Execute a request using std.http.Client for HTTPS support
     fn execute(self: *Client, builder: *RequestBuilder) !Response {
-        const start_time = std.time.milliTimestamp();
+        if (builder.build_error) |err| return err;
+        var timer = std.time.Timer.start() catch null;
+
+        // Parse URL and restrict scheme strictly to http/https
+        const uri = try std.Uri.parse(builder.url);
+        if (!std.ascii.eqlIgnoreCase(uri.scheme, "http") and !std.ascii.eqlIgnoreCase(uri.scheme, "https")) {
+            return error.UnsupportedScheme;
+        }
 
         // Use std.http.Client for proper TLS support
         var http_client = std.http.Client{ .allocator = self.allocator };
         defer http_client.deinit();
-
-        // Parse URL
-        const uri = try std.Uri.parse(builder.url);
 
         // Collect headers
         var extra_headers: std.ArrayList(std.http.Header) = .empty;
         defer extra_headers.deinit(self.allocator);
 
         // Add default headers (omit sensitive credentials after cross-origin redirect)
-        var default_it = self.default_headers.entries.iterator();
+        var default_it = self.default_headers.map.iterator();
         while (default_it.next()) |entry| {
             if (builder.cross_origin_redirect and (std.ascii.eqlIgnoreCase(entry.key_ptr.*, "authorization") or
                 std.ascii.eqlIgnoreCase(entry.key_ptr.*, "cookie") or
@@ -279,13 +291,13 @@ pub const Client = struct {
             {
                 continue;
             }
-            if (!builder.headers.entries.contains(entry.key_ptr.*)) {
+            if (!builder.headers.map.contains(entry.key_ptr.*)) {
                 try extra_headers.append(self.allocator, .{ .name = entry.key_ptr.*, .value = entry.value_ptr.* });
             }
         }
 
         // Add request headers
-        var headers_it = builder.headers.entries.iterator();
+        var headers_it = builder.headers.map.iterator();
         while (headers_it.next()) |entry| {
             try extra_headers.append(self.allocator, .{ .name = entry.key_ptr.*, .value = entry.value_ptr.* });
         }
@@ -337,60 +349,178 @@ pub const Client = struct {
         // Read response body
         const body = try req.reader().readAllAlloc(self.allocator, 1024 * 1024 * 10); // 10MB max
 
-        // Build response
+        // Build response with errdefer cleanup and copy all response headers
         var response = Response.init(self.allocator);
+        errdefer response.deinit();
         response.status_code = @intFromEnum(req.status);
         response.body = body;
         response.url = try self.allocator.dupe(u8, builder.url);
-        response.elapsed_ms = @intCast(std.time.milliTimestamp() - start_time);
+        response.elapsed_ms = if (timer) |*t| t.read() / std.time.ns_per_ms else 0;
 
         // Copy status text
         const status_phrase = req.status.phrase() orelse "";
         response.status_text = try self.allocator.dupe(u8, status_phrase);
 
-        // Handle redirects (strip sensitive credentials on cross-origin redirects)
+        var resp_hdr_it = req.response.iterateHeaders();
+        while (resp_hdr_it.next()) |h| {
+            response.headers.append(h.name, h.value) catch {};
+        }
+
+        // Handle redirects (resolve relative Location, enforce RFC 9110 method/body transitions,
+        // strip credentials cross-origin, and block redirects to non-HTTP schemes or private/loopback IPs)
         if (response.isRedirect() and self.config.follow_redirects) {
-            if (builder.redirect_count < self.config.max_redirects) {
-                var header_it = req.response.iterateHeaders();
-                while (header_it.next()) |h| {
-                    if (std.ascii.eqlIgnoreCase(h.name, "location")) {
-                        const next_url = try self.allocator.dupe(u8, h.value);
-                        defer self.allocator.free(next_url);
+            if (builder.redirect_count >= self.config.max_redirects) {
+                return error.TooManyRedirects;
+            }
+            var header_it = req.response.iterateHeaders();
+            while (header_it.next()) |h| {
+                if (std.ascii.eqlIgnoreCase(h.name, "location")) {
+                    const old_host = if (uri.host) |ho| switch (ho) {
+                        .raw => |r| r,
+                        .percent_encoded => |p| p,
+                    } else "";
 
-                        const next_uri = std.Uri.parse(next_url) catch break;
-                        const same_scheme = std.ascii.eqlIgnoreCase(uri.scheme, next_uri.scheme);
-                        const old_host = if (uri.host) |ho| switch (ho) {
-                            .raw => |r| r,
-                            .percent_encoded => |p| p,
-                        } else "";
-                        const new_host = if (next_uri.host) |ho| switch (ho) {
-                            .raw => |r| r,
-                            .percent_encoded => |p| p,
-                        } else "";
-                        const same_host = std.ascii.eqlIgnoreCase(old_host, new_host);
-                        const same_port = uri.port == next_uri.port;
-
-                        if (!same_scheme or !same_host or !same_port) {
-                            // Cross-origin redirect: never leak credentials
-                            builder.headers.remove("Authorization");
-                            builder.headers.remove("authorization");
-                            builder.headers.remove("Cookie");
-                            builder.headers.remove("cookie");
-                            builder.headers.remove("Proxy-Authorization");
-                            builder.headers.remove("proxy-authorization");
-                            builder.cross_origin_redirect = true;
+                    const next_url = if (std.mem.indexOf(u8, h.value, "://") != null)
+                        try self.allocator.dupe(u8, h.value)
+                    else if (std.mem.startsWith(u8, h.value, "//"))
+                        try std.fmt.allocPrint(self.allocator, "{s}:{s}", .{ uri.scheme, h.value })
+                    else if (std.mem.startsWith(u8, h.value, "/")) blk: {
+                        if (uri.port) |p| {
+                            break :blk try std.fmt.allocPrint(self.allocator, "{s}://{s}:{d}{s}", .{ uri.scheme, old_host, p, h.value });
                         }
+                        break :blk try std.fmt.allocPrint(self.allocator, "{s}://{s}{s}", .{ uri.scheme, old_host, h.value });
+                    } else blk: {
+                        if (uri.port) |p| {
+                            break :blk try std.fmt.allocPrint(self.allocator, "{s}://{s}:{d}/{s}", .{ uri.scheme, old_host, p, h.value });
+                        }
+                        break :blk try std.fmt.allocPrint(self.allocator, "{s}://{s}/{s}", .{ uri.scheme, old_host, h.value });
+                    };
+                    defer self.allocator.free(next_url);
 
-                        builder.redirect_count += 1;
-                        response.deinit();
-                        builder.url = next_url;
-                        return self.execute(builder);
+                    const next_uri = std.Uri.parse(next_url) catch return error.BlockedRedirectTarget;
+                    if (!std.ascii.eqlIgnoreCase(next_uri.scheme, "http") and !std.ascii.eqlIgnoreCase(next_uri.scheme, "https")) {
+                        return error.BlockedRedirectTarget;
                     }
+                    const same_scheme = std.ascii.eqlIgnoreCase(uri.scheme, next_uri.scheme);
+                    const new_host = if (next_uri.host) |ho| switch (ho) {
+                        .raw => |r| r,
+                        .percent_encoded => |p| p,
+                    } else "";
+                    const same_host = std.ascii.eqlIgnoreCase(old_host, new_host);
+                    const same_port = uri.port == next_uri.port;
+
+                    // SSRF guard: block cross-origin redirects to loopback/private/link-local/CGNAT/IPv6 targets
+                    if (!same_host and isPrivateOrLoopbackHost(self.allocator, new_host)) {
+                        return error.BlockedRedirectTarget;
+                    }
+
+                    if (!same_scheme or !same_host or !same_port) {
+                        // Cross-origin redirect: never leak credentials
+                        builder.headers.remove("Authorization");
+                        builder.headers.remove("authorization");
+                        builder.headers.remove("Cookie");
+                        builder.headers.remove("cookie");
+                        builder.headers.remove("Proxy-Authorization");
+                        builder.headers.remove("proxy-authorization");
+                        builder.cross_origin_redirect = true;
+                    }
+
+                    // RFC 9110 §15.4: 303 switches non-GET/HEAD to GET; 301/302 switches POST to GET
+                    if (response.status_code == 303 and builder.method != .GET and builder.method != .HEAD) {
+                        builder.method = .GET;
+                        builder.clearBody();
+                    } else if ((response.status_code == 301 or response.status_code == 302) and builder.method == .POST) {
+                        builder.method = .GET;
+                        builder.clearBody();
+                    }
+
+                    builder.redirect_count += 1;
+                    response.deinit();
+                    builder.url = next_url;
+                    return self.execute(builder);
                 }
             }
         }
 
         return response;
+    }
+
+    fn isPrivateIpv4Bytes(b: [4]u8) bool {
+        if (b[0] == 127 or b[0] == 10 or b[0] == 0) return true; // loopback, RFC 1918, unspecified
+        if (b[0] == 169 and b[1] == 254) return true; // link-local / cloud metadata
+        if (b[0] == 192 and b[1] == 168) return true; // RFC 1918
+        if (b[0] == 172 and b[1] >= 16 and b[1] <= 31) return true; // RFC 1918
+        if (b[0] == 100 and b[1] >= 64 and b[1] <= 127) return true; // CGNAT 100.64.0.0/10
+        if (b[0] >= 224) return true; // multicast / reserved
+        return false;
+    }
+
+    fn isPrivateIpv6Bytes(b: [16]u8) bool {
+        // Unspecified (::) and loopback (::1)
+        var all_zero_prefix = true;
+        for (b[0..15]) |x| {
+            if (x != 0) {
+                all_zero_prefix = false;
+                break;
+            }
+        }
+        if (all_zero_prefix and (b[15] == 0 or b[15] == 1)) return true;
+        // IPv4-mapped IPv6 (::ffff:a.b.c.d)
+        var mapped = true;
+        for (b[0..10]) |x| {
+            if (x != 0) {
+                mapped = false;
+                break;
+            }
+        }
+        if (mapped and b[10] == 0xff and b[11] == 0xff) {
+            return isPrivateIpv4Bytes(.{ b[12], b[13], b[14], b[15] });
+        }
+        if ((b[0] & 0xfe) == 0xfc) return true; // ULA fc00::/7
+        if (b[0] == 0xfe and (b[1] & 0xc0) == 0x80) return true; // link-local fe80::/10
+        if (b[0] == 0xff) return true; // multicast ff00::/8
+        return false;
+    }
+
+    fn isPrivateOrLoopbackHost(allocator: std.mem.Allocator, raw_host: []const u8) bool {
+        if (raw_host.len == 0) return true;
+        // Strip IPv6 brackets `[...]` and trailing dot
+        var host = raw_host;
+        if (host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']') {
+            host = host[1 .. host.len - 1];
+        }
+        host = std.mem.trimEnd(u8, host, ".");
+        if (host.len == 0) return true;
+        if (std.ascii.eqlIgnoreCase(host, "localhost") or std.ascii.endsWithIgnoreCase(host, ".localhost")) {
+            return true;
+        }
+        // Reject integer/hex/octal shorthand IPv4 addresses (e.g. `2130706433`, `0x7f000001`, `0177.0.0.1`)
+        if (std.fmt.parseInt(u32, host, 0)) |ip_int| {
+            const b = [4]u8{
+                @truncate(ip_int >> 24),
+                @truncate(ip_int >> 16),
+                @truncate(ip_int >> 8),
+                @truncate(ip_int),
+            };
+            return isPrivateIpv4Bytes(b);
+        } else |_| {}
+        if (std.net.Address.parseIp4(host, 0)) |addr| {
+            return isPrivateIpv4Bytes(@bitCast(addr.in.sa.addr));
+        } else |_| {}
+        if (std.net.Address.parseIp6(host, 0)) |addr| {
+            return isPrivateIpv6Bytes(addr.in6.sa.addr);
+        } else |_| {}
+        // DNS resolution check to prevent DNS rebinding to private/loopback addresses
+        const list = std.net.getAddressList(allocator, host, 80) catch return false;
+        defer list.deinit();
+        for (list.addrs) |addr| {
+            switch (addr.any.family) {
+                std.posix.AF.INET => if (isPrivateIpv4Bytes(@bitCast(addr.in.sa.addr))) return true,
+                std.posix.AF.INET6 => if (isPrivateIpv6Bytes(addr.in6.sa.addr)) return true,
+                else => {},
+            }
+        }
+        return false;
     }
 
     /// Parse HTTP response
@@ -441,8 +571,10 @@ pub const RequestBuilder = struct {
     url: []const u8,
     headers: Headers,
     body: []const u8,
+    owns_body: bool = false,
     redirect_count: u8,
     cross_origin_redirect: bool = false,
+    build_error: ?anyerror = null,
 
     fn init(client: *Client, method: Method, url: []const u8) RequestBuilder {
         return .{
@@ -451,12 +583,23 @@ pub const RequestBuilder = struct {
             .url = url,
             .headers = Headers.init(client.allocator),
             .body = "",
+            .owns_body = false,
             .redirect_count = 0,
             .cross_origin_redirect = false,
+            .build_error = null,
         };
     }
 
+    fn clearBody(self: *RequestBuilder) void {
+        if (self.owns_body and self.body.len > 0) {
+            self.client.allocator.free(self.body);
+        }
+        self.body = "";
+        self.owns_body = false;
+    }
+
     pub fn deinit(self: *RequestBuilder) void {
+        self.clearBody();
         self.headers.deinit();
     }
 
@@ -476,47 +619,48 @@ pub const RequestBuilder = struct {
         return self.header("Accept", value);
     }
 
-    /// Set Authorization header (Bearer token)
+    /// Set Authorization header (Bearer token) — dynamically allocated so long JWTs never silently drop
     pub fn bearer(self: *RequestBuilder, token: []const u8) *RequestBuilder {
-        var buf: [1024]u8 = undefined;
-        const auth = std.fmt.bufPrint(&buf, "Bearer {s}", .{token}) catch return self;
-        return self.header("Authorization", auth);
+        const auth = std.fmt.allocPrint(self.client.allocator, "Bearer {s}", .{token}) catch |err| {
+            self.build_error = err;
+            return self;
+        };
+        defer self.client.allocator.free(auth);
+        self.headers.set("Authorization", auth) catch |err| {
+            self.build_error = err;
+        };
+        return self;
     }
 
-    /// Set basic auth
+    /// Set basic auth — dynamically allocated so long credentials never silently drop
     pub fn basicAuth(self: *RequestBuilder, username: []const u8, password: []const u8) *RequestBuilder {
-        // Build credentials string: "username:password"
-        var credentials_buf: [512]u8 = undefined;
-        const credentials = std.fmt.bufPrint(&credentials_buf, "{s}:{s}", .{ username, password }) catch return self;
+        const alloc = self.client.allocator;
+        const credentials = std.fmt.allocPrint(alloc, "{s}:{s}", .{ username, password }) catch |err| {
+            self.build_error = err;
+            return self;
+        };
+        defer alloc.free(credentials);
 
-        // Base64 encode the credentials
-        const base64_alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        var encoded_buf: [1024]u8 = undefined;
-        var encoded_len: usize = 0;
+        const encoded_len = std.base64.standard.Encoder.calcSize(credentials.len);
+        const auth = alloc.alloc(u8, "Basic ".len + encoded_len) catch |err| {
+            self.build_error = err;
+            return self;
+        };
+        defer alloc.free(auth);
+        @memcpy(auth[0.."Basic ".len], "Basic ");
+        _ = std.base64.standard.Encoder.encode(auth["Basic ".len..], credentials);
 
-        var i: usize = 0;
-        while (i < credentials.len) {
-            const b0 = credentials[i];
-            const b1 = if (i + 1 < credentials.len) credentials[i + 1] else 0;
-            const b2 = if (i + 2 < credentials.len) credentials[i + 2] else 0;
-
-            encoded_buf[encoded_len] = base64_alphabet[b0 >> 2];
-            encoded_buf[encoded_len + 1] = base64_alphabet[((b0 & 0x03) << 4) | (b1 >> 4)];
-            encoded_buf[encoded_len + 2] = if (i + 1 < credentials.len) base64_alphabet[((b1 & 0x0F) << 2) | (b2 >> 6)] else '=';
-            encoded_buf[encoded_len + 3] = if (i + 2 < credentials.len) base64_alphabet[b2 & 0x3F] else '=';
-            encoded_len += 4;
-            i += 3;
-        }
-
-        // Build "Basic <encoded>" header value
-        var auth_buf: [1100]u8 = undefined;
-        const auth = std.fmt.bufPrint(&auth_buf, "Basic {s}", .{encoded_buf[0..encoded_len]}) catch return self;
-        return self.header("Authorization", auth);
+        self.headers.set("Authorization", auth) catch |err| {
+            self.build_error = err;
+        };
+        return self;
     }
 
     /// Set request body as raw bytes
     pub fn setBody(self: *RequestBuilder, data: []const u8) *RequestBuilder {
+        self.clearBody();
         self.body = data;
+        self.owns_body = false;
         return self;
     }
 
@@ -525,8 +669,12 @@ pub const RequestBuilder = struct {
         _ = self.contentType("application/json");
 
         var list = std.ArrayList(u8).init(self.client.allocator);
+        defer list.deinit();
         std.json.stringify(value, .{}, list.writer()) catch return self;
-        self.body = list.toOwnedSlice() catch return self;
+        const owned = list.toOwnedSlice() catch return self;
+        self.clearBody();
+        self.body = owned;
+        self.owns_body = true;
 
         return self;
     }
@@ -536,6 +684,7 @@ pub const RequestBuilder = struct {
         _ = self.contentType("application/x-www-form-urlencoded");
 
         var list = std.ArrayList(u8).init(self.client.allocator);
+        defer list.deinit();
         const writer = list.writer();
 
         inline for (std.meta.fields(@TypeOf(fields)), 0..) |field, i| {
@@ -556,7 +705,10 @@ pub const RequestBuilder = struct {
             }
         }
 
-        self.body = list.toOwnedSlice() catch return self;
+        const owned = list.toOwnedSlice() catch return self;
+        self.clearBody();
+        self.body = owned;
+        self.owns_body = true;
         return self;
     }
 

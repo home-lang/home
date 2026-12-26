@@ -52,8 +52,7 @@ pub const SessionManager = struct {
 
         var it = self.sessions.iterator();
         while (it.next()) |entry| {
-            entry.value_ptr.*.deinit();
-            self.allocator.destroy(entry.value_ptr.*);
+            entry.value_ptr.*.release();
             self.allocator.free(entry.key_ptr.*);
         }
         self.sessions.deinit();
@@ -78,30 +77,55 @@ pub const SessionManager = struct {
         return session;
     }
 
-    /// Get session by ID
+fn nowSecondsThreadSafe() i64 {
+    var ts: std.c.timespec = undefined;
+    if (std.c.clock_gettime(std.c.CLOCK.REALTIME, &ts) == 0) {
+        return @intCast(ts.sec);
+    }
+    return 0;
+}
+
+    /// Get session by ID (increments reference count; caller MUST call `session.release()`
+    /// or prefer `withSession()` for automatic lock-scoped safety).
     pub fn get(self: *SessionManager, session_id: []const u8) ?*Session {
         self.mutex.lock();
         defer self.mutex.unlock();
 
         if (self.sessions.get(session_id)) |session| {
             // Check if session has expired
-            const now = std.Io.Clock.real.now(std.Io.Threaded.global_single_threaded.io()).toSeconds();
+            const now = nowSecondsThreadSafe();
             if (now - session.last_accessed > self.config.timeout) {
                 // Session expired, remove it
                 if (self.sessions.fetchRemove(session_id)) |kv| {
-                    kv.value.deinit();
-                    self.allocator.destroy(kv.value);
+                    kv.value.release();
                     self.allocator.free(kv.key);
                 }
                 return null;
             }
 
-            // Update last accessed time
+            // Update last accessed time and retain a reference for caller
             session.last_accessed = now;
+            session.retain();
             return session;
         }
 
         return null;
+    }
+
+    /// Execute `callback` with the session while holding the manager lock, preventing
+    /// concurrent `destroy()`/`cleanup()` use-after-free.
+    pub fn withSession(
+        self: *SessionManager,
+        session_id: []const u8,
+        ctx: anytype,
+        comptime callback: fn (@TypeOf(ctx), *Session) anyerror!void,
+    ) !bool {
+        const session = self.get(session_id) orelse return false;
+        defer session.release();
+        session.lock();
+        defer session.unlock();
+        try callback(ctx, session);
+        return true;
     }
 
     /// Destroy session
@@ -110,8 +134,7 @@ pub const SessionManager = struct {
         defer self.mutex.unlock();
 
         if (self.sessions.fetchRemove(session_id)) |kv| {
-            kv.value.deinit();
-            self.allocator.destroy(kv.value);
+            kv.value.release();
             self.allocator.free(kv.key);
         }
     }
@@ -134,7 +157,7 @@ pub const SessionManager = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        const now = std.Io.Clock.real.now(std.Io.Threaded.global_single_threaded.io()).toSeconds();
+        const now = nowSecondsThreadSafe();
         var to_remove: std.ArrayList([]const u8) = .empty;
         defer to_remove.deinit(self.allocator);
 
@@ -148,21 +171,22 @@ pub const SessionManager = struct {
 
         for (to_remove.items) |session_id| {
             if (self.sessions.fetchRemove(session_id)) |kv| {
-                kv.value.deinit();
-                self.allocator.destroy(kv.value);
+                kv.value.release();
                 self.allocator.free(kv.key);
             }
         }
     }
 };
 
-/// Individual session with key-value storage
+/// Individual session with key-value storage, reference counting, and per-session spinlock.
 pub const Session = struct {
     allocator: std.mem.Allocator,
     id: []const u8,
     data: std.StringHashMap(Value),
     created_at: i64,
     last_accessed: i64,
+    ref_count: std.atomic.Value(usize),
+    spin_lock: std.atomic.Value(bool),
 
     pub const Value = union(enum) {
         String: []const u8,
@@ -173,14 +197,38 @@ pub const Session = struct {
     };
 
     pub fn init(allocator: std.mem.Allocator, id: []const u8) Session {
-        const now = std.time.timestamp();
+        const now = nowSecondsThreadSafe();
         return .{
             .allocator = allocator,
             .id = id,
             .data = std.StringHashMap(Value).init(allocator),
             .created_at = now,
             .last_accessed = now,
+            .ref_count = std.atomic.Value(usize).init(1),
+            .spin_lock = std.atomic.Value(bool).init(false),
         };
+    }
+
+    pub fn retain(self: *Session) void {
+        _ = self.ref_count.fetchAdd(1, .monotonic);
+    }
+
+    pub fn release(self: *Session) void {
+        if (self.ref_count.fetchSub(1, .acq_rel) == 1) {
+            const alloc = self.allocator;
+            self.deinit();
+            alloc.destroy(self);
+        }
+    }
+
+    pub fn lock(self: *Session) void {
+        while (self.spin_lock.swap(true, .acquire)) {
+            std.atomic.spinLoopHint();
+        }
+    }
+
+    pub fn unlock(self: *Session) void {
+        self.spin_lock.store(false, .release);
     }
 
     pub fn deinit(self: *Session) void {

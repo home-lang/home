@@ -248,6 +248,7 @@ const ClientConn = struct {
     write_buf: std.ArrayListUnmanaged(u8) = .empty,
     write_pos: usize = 0,
     close_after_write: bool = false,
+    last_activity_ms: i64 = 0,
 
     fn deinit(self: *ClientConn, alloc: std.mem.Allocator) void {
         if (self.fd >= 0) {
@@ -258,6 +259,39 @@ const ClientConn = struct {
         self.write_buf.deinit(alloc);
     }
 };
+
+fn monotonicMillis() i64 {
+    var ts: std.c.timespec = undefined;
+    if (std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts) == 0) {
+        return @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), 1_000_000);
+    }
+    if (std.c.clock_gettime(std.c.CLOCK.REALTIME, &ts) == 0) {
+        return @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), 1_000_000);
+    }
+    return 0;
+}
+
+fn allocZ(alloc: std.mem.Allocator, s: []const u8) ![:0]u8 {
+    const buf = try alloc.allocSentinel(u8, s.len, 0);
+    @memcpy(buf, s);
+    return buf;
+}
+
+fn isHttpTokenChar(c: u8) bool {
+    return switch (c) {
+        '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~' => true,
+        '0'...'9', 'A'...'Z', 'a'...'z' => true,
+        else => false,
+    };
+}
+
+fn isAsciiDigitsOnly(s: []const u8) bool {
+    if (s.len == 0) return false;
+    for (s) |c| {
+        if (c < '0' or c > '9') return false;
+    }
+    return true;
+}
 
 const ParsedRequestHeader = struct {
     method: Method,
@@ -288,7 +322,12 @@ fn parseHeaderPrefix(buf: []const u8) !?ParsedRequestHeader {
     var parts = std.mem.splitScalar(u8, req_line, ' ');
     const method_str = parts.next() orelse return error.InvalidRequest;
     const uri = parts.next() orelse return error.InvalidRequest;
-    const version_str = parts.next() orelse "HTTP/1.1";
+    const version_str = parts.next() orelse return error.InvalidRequest;
+    // RFC 9112 §3: reject trailing tokens on request-line and unknown HTTP versions.
+    if (parts.next() != null or uri.len == 0) return error.InvalidRequest;
+    if (!std.mem.eql(u8, version_str, "HTTP/1.1") and !std.mem.eql(u8, version_str, "HTTP/1.0")) {
+        return error.InvalidRequest;
+    }
     const method = Method.fromString(method_str) orelse return error.InvalidMethod;
 
     var content_length: usize = 0;
@@ -300,15 +339,23 @@ fn parseHeaderPrefix(buf: []const u8) !?ParsedRequestHeader {
     while (lines.next()) |line| {
         if (line.len == 0) continue;
         const colon = std.mem.indexOfScalar(u8, line, ':') orelse return error.InvalidRequest;
-        const name = std.mem.trim(u8, line[0..colon], " \t");
+        // RFC 9112 §5.1: NO whitespace allowed between header field-name and colon; enforce tchar.
+        const name = line[0..colon];
+        if (name.len == 0) return error.InvalidRequest;
+        for (name) |ch| {
+            if (!isHttpTokenChar(ch)) return error.InvalidRequest;
+        }
         const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
         if (std.ascii.eqlIgnoreCase(name, "content-length")) {
-            // Reject duplicate or comma-separated Content-Length (RFC 9112 §6.3 smuggling)
+            // Reject non-digit (e.g. "+5"), duplicate, or comma-separated Content-Length (RFC 9112 §6.3)
+            if (!isAsciiDigitsOnly(val)) return error.InvalidContentLength;
             const parsed_cl = std.fmt.parseInt(usize, val, 10) catch return error.InvalidContentLength;
             if (has_content_length) return error.InvalidContentLength;
             has_content_length = true;
             content_length = parsed_cl;
         } else if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
+            // Reject duplicate Transfer-Encoding headers to prevent smuggling
+            if (has_transfer_encoding) return error.InvalidTransferEncoding;
             has_transfer_encoding = true;
             if (std.ascii.eqlIgnoreCase(val, "chunked")) {
                 is_chunked = true;
@@ -399,6 +446,9 @@ pub const Server = struct {
     bound_port: std.atomic.Value(u16),
     worker_count: usize,
     max_body_bytes: usize,
+    max_header_bytes: usize = 64 * 1024,
+    max_write_buf_bytes: usize = 16 * 1024 * 1024,
+    idle_timeout_ms: i64 = 30_000,
     is_running: bool,
     static_config: ?StaticConfig,
     websocket_handlers: std.StringHashMap(WebSocketHandler),
@@ -625,8 +675,29 @@ pub const Server = struct {
                 const target = next_worker;
                 next_worker = (next_worker + 1) % self.worker_count;
                 const fd_bytes = std.mem.toBytes(client_fd);
-                const w = c_sock.write(pipes[target][1], &fd_bytes, fd_bytes.len);
-                if (w != fd_bytes.len) {
+                // Complete partial 4-byte pipe frames so worker FD framing never misaligns.
+                var sent: usize = 0;
+                var retries: usize = 0;
+                while (sent < fd_bytes.len) {
+                    const w = c_sock.write(pipes[target][1], fd_bytes[sent..].ptr, fd_bytes.len - sent);
+                    if (w > 0) {
+                        sent += @intCast(w);
+                    } else {
+                        const err = c_sock.getErrno();
+                        if (err == .INTR) continue;
+                        if (err == .AGAIN) {
+                            // If 0 bytes written, safe to drop client without desyncing framing;
+                            // if partial bytes were written, finish the 4-byte frame!
+                            if (sent == 0) break;
+                            retries += 1;
+                            if (retries > 1000) break;
+                            c_sock.sleepMs(1);
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                if (sent != fd_bytes.len) {
                     _ = c_sock.close(client_fd);
                 }
             }
@@ -676,6 +747,10 @@ pub const Server = struct {
 
         const control_fd: c_int = if (listen_fd >= 0) listen_fd else handoff_pipe_rd;
         var read_chunk: [16384]u8 = undefined;
+        // Carryover buffer for partial c_int reads on the handoff pipe so FD framing never desyncs
+        var pipe_rem: [@sizeOf(c_int)]u8 = undefined;
+        var pipe_rem_len: usize = 0;
+        const max_worker_conns: usize = 4096;
 
         while (!self.shutdown_requested.load(.acquire)) {
             pollfds.clearRetainingCapacity();
@@ -685,8 +760,10 @@ pub const Server = struct {
                 .revents = 0,
             }) catch break;
 
+            const now_ms = monotonicMillis();
             for (conns.items) |*conn| {
-                var ev: i16 = c_sock.POLLIN;
+                // Apply backpressure: pause reading when write_buf exceeds ceiling.
+                var ev: i16 = if (conn.write_buf.items.len < self.max_write_buf_bytes) c_sock.POLLIN else 0;
                 if (conn.write_pos < conn.write_buf.items.len) {
                     ev |= c_sock.POLLOUT;
                 }
@@ -698,7 +775,21 @@ pub const Server = struct {
             }
 
             const ready = c_sock.poll(pollfds.items.ptr, @intCast(pollfds.items.len), 10);
-            if (ready <= 0) continue;
+            if (ready < 0) continue;
+            if (ready == 0) {
+                // Evict slow/stalled connections exceeding idle_timeout_ms.
+                var ti: usize = 0;
+                while (ti < conns.items.len) {
+                    if (self.idle_timeout_ms > 0 and now_ms - conns.items[ti].last_activity_ms > self.idle_timeout_ms) {
+                        var removed = conns.orderedRemove(ti);
+                        removed.deinit(worker_alloc);
+                        _ = self.active_connections.fetchSub(1, .monotonic);
+                    } else {
+                        ti += 1;
+                    }
+                }
+                continue;
+            }
 
             // 1. Accept waiting connections (direct listener or round-robin handoff pipe).
             if ((pollfds.items[0].revents & c_sock.POLLIN) != 0) {
@@ -706,34 +797,51 @@ pub const Server = struct {
                     while (true) {
                         const client_fd = c_sock.accept(listen_fd, null, null);
                         if (client_fd < 0) break;
+                        if (conns.items.len >= max_worker_conns) {
+                            _ = c_sock.close(client_fd);
+                            continue;
+                        }
                         if (!c_sock.setNonBlocking(client_fd)) {
                             _ = c_sock.close(client_fd);
                             continue;
                         }
                         const one: c_int = 1;
                         _ = c_sock.setsockopt(client_fd, c_sock.IPPROTO_TCP, c_sock.TCP_NODELAY, &one, @sizeOf(c_int));
-                        conns.append(worker_alloc, .{ .fd = client_fd }) catch {
+                        conns.append(worker_alloc, .{ .fd = client_fd, .last_activity_ms = now_ms }) catch {
                             _ = c_sock.close(client_fd);
                             continue;
                         };
                         _ = self.active_connections.fetchAdd(1, .monotonic);
                     }
                 } else {
-                    var fd_buf: [@sizeOf(c_int) * 32]u8 = undefined;
+                    var fd_buf: [@sizeOf(c_int) * 32 + @sizeOf(c_int)]u8 = undefined;
                     while (true) {
-                        const n = c_sock.read(handoff_pipe_rd, &fd_buf, fd_buf.len);
-                        if (n < @sizeOf(c_int)) break;
-                        const count: usize = @as(usize, @intCast(n)) / @sizeOf(c_int);
+                        if (pipe_rem_len > 0) {
+                            @memcpy(fd_buf[0..pipe_rem_len], pipe_rem[0..pipe_rem_len]);
+                        }
+                        const n = c_sock.read(handoff_pipe_rd, fd_buf[pipe_rem_len..].ptr, @sizeOf(c_int) * 32);
+                        if (n <= 0) break;
+                        const total_bytes: usize = pipe_rem_len + @as(usize, @intCast(n));
+                        const count: usize = total_bytes / @sizeOf(c_int);
+                        const rem: usize = total_bytes % @sizeOf(c_int);
                         var k: usize = 0;
                         while (k < count) : (k += 1) {
                             const off = k * @sizeOf(c_int);
                             const client_fd = std.mem.bytesToValue(c_int, fd_buf[off .. off + @sizeOf(c_int)]);
-                            conns.append(worker_alloc, .{ .fd = client_fd }) catch {
+                            if (conns.items.len >= max_worker_conns) {
+                                _ = c_sock.close(client_fd);
+                                continue;
+                            }
+                            conns.append(worker_alloc, .{ .fd = client_fd, .last_activity_ms = now_ms }) catch {
                                 _ = c_sock.close(client_fd);
                                 continue;
                             };
                             _ = self.active_connections.fetchAdd(1, .monotonic);
                         }
+                        if (rem > 0) {
+                            @memcpy(pipe_rem[0..rem], fd_buf[count * @sizeOf(c_int) .. total_bytes]);
+                        }
+                        pipe_rem_len = rem;
                     }
                 }
             }
@@ -745,6 +853,12 @@ pub const Server = struct {
             while (poll_idx < polled_count) : (poll_idx += 1) {
                 const rev = pollfds.items[poll_idx + 1].revents;
                 if (rev == 0) {
+                    if (self.idle_timeout_ms > 0 and now_ms - conns.items[idx].last_activity_ms > self.idle_timeout_ms) {
+                        var removed = conns.orderedRemove(idx);
+                        removed.deinit(worker_alloc);
+                        _ = self.active_connections.fetchSub(1, .monotonic);
+                        continue;
+                    }
                     idx += 1;
                     continue;
                 }
@@ -756,8 +870,9 @@ pub const Server = struct {
                     while (true) {
                         const n = c_sock.read(conn.fd, &read_chunk, read_chunk.len);
                         if (n > 0) {
+                            conn.last_activity_ms = now_ms;
                             const chunk_len: usize = @intCast(n);
-                            if (conn.read_buf.items.len + chunk_len > self.max_body_bytes + 65536) {
+                            if (conn.read_buf.items.len + chunk_len > self.max_body_bytes + self.max_header_bytes) {
                                 should_close = true;
                                 break;
                             }
@@ -790,6 +905,7 @@ pub const Server = struct {
                         const rem = conn.write_buf.items[conn.write_pos..];
                         const w = c_sock.write(conn.fd, rem.ptr, rem.len);
                         if (w > 0) {
+                            conn.last_activity_ms = now_ms;
                             conn.write_pos += @intCast(w);
                         } else if (w < 0) {
                             const err = c_sock.getErrno();
@@ -831,12 +947,26 @@ pub const Server = struct {
         should_close: *bool,
     ) void {
         while (conn.read_buf.items.len > 0) {
+            if (conn.write_buf.items.len >= self.max_write_buf_bytes) return;
             const parsed = parseHeaderPrefix(conn.read_buf.items) catch {
                 conn.write_buf.appendSlice(worker_alloc, "HTTP/1.1 400 Bad Request\r\nContent-Length: 11\r\nConnection: close\r\n\r\nBad Request") catch {};
                 conn.close_after_write = true;
                 conn.read_buf.clearRetainingCapacity();
                 return;
-            } orelse return; // Incomplete headers — wait for more chunks without blocking!
+            } orelse {
+                if (conn.read_buf.items.len > self.max_header_bytes) {
+                    conn.write_buf.appendSlice(worker_alloc, "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 23\r\nConnection: close\r\n\r\nRequest Headers Too Big") catch {};
+                    conn.close_after_write = true;
+                    conn.read_buf.clearRetainingCapacity();
+                }
+                return; // Incomplete headers — wait for more chunks without blocking!
+            };
+            if (parsed.header_end > self.max_header_bytes) {
+                conn.write_buf.appendSlice(worker_alloc, "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 23\r\nConnection: close\r\n\r\nRequest Headers Too Big") catch {};
+                conn.close_after_write = true;
+                conn.read_buf.clearRetainingCapacity();
+                return;
+            }
 
             if (parsed.content_length > self.max_body_bytes) {
                 conn.write_buf.appendSlice(worker_alloc, "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 17\r\nConnection: close\r\n\r\nPayload Too Large") catch {};
@@ -949,12 +1079,53 @@ pub const Server = struct {
         try res.writeInto(out_alloc, out_buf);
     }
 
+    fn percentDecodePath(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
+        var out = std.ArrayListUnmanaged(u8).empty;
+        errdefer out.deinit(allocator);
+        var i: usize = 0;
+        while (i < input.len) {
+            if (input[i] == '%') {
+                if (i + 2 >= input.len) return error.InvalidEncoding;
+                const hi = std.fmt.charToDigit(input[i + 1], 16) catch return error.InvalidEncoding;
+                const lo = std.fmt.charToDigit(input[i + 2], 16) catch return error.InvalidEncoding;
+                try out.append(allocator, (hi << 4) | lo);
+                i += 3;
+            } else {
+                try out.append(allocator, input[i]);
+                i += 1;
+            }
+        }
+        return out.toOwnedSlice(allocator);
+    }
+
+    fn guessStaticMimeType(path: []const u8) []const u8 {
+        const ext = std.fs.path.extension(path);
+        if (std.ascii.eqlIgnoreCase(ext, ".html") or std.ascii.eqlIgnoreCase(ext, ".htm")) return "text/html; charset=utf-8";
+        if (std.ascii.eqlIgnoreCase(ext, ".css")) return "text/css; charset=utf-8";
+        if (std.ascii.eqlIgnoreCase(ext, ".js") or std.ascii.eqlIgnoreCase(ext, ".mjs")) return "application/javascript; charset=utf-8";
+        if (std.ascii.eqlIgnoreCase(ext, ".json")) return "application/json; charset=utf-8";
+        if (std.ascii.eqlIgnoreCase(ext, ".svg")) return "image/svg+xml";
+        if (std.ascii.eqlIgnoreCase(ext, ".png")) return "image/png";
+        if (std.ascii.eqlIgnoreCase(ext, ".jpg") or std.ascii.eqlIgnoreCase(ext, ".jpeg")) return "image/jpeg";
+        if (std.ascii.eqlIgnoreCase(ext, ".gif")) return "image/gif";
+        if (std.ascii.eqlIgnoreCase(ext, ".webp")) return "image/webp";
+        if (std.ascii.eqlIgnoreCase(ext, ".ico")) return "image/x-icon";
+        if (std.ascii.eqlIgnoreCase(ext, ".wasm")) return "application/wasm";
+        if (std.ascii.eqlIgnoreCase(ext, ".txt")) return "text/plain; charset=utf-8";
+        return "application/octet-stream";
+    }
+
     fn serveStaticInto(self: *const Server, req_alloc: std.mem.Allocator, req_path: []const u8, head_only: bool, res: *Response) !void {
         const cfg = self.static_config.?;
-        const rel = std.mem.trimStart(u8, req_path, "/");
+        const decoded = percentDecodePath(req_alloc, req_path) catch {
+            _ = res.setStatus(.BadRequest);
+            try res.send("400 Bad Request");
+            return;
+        };
+        const rel = std.mem.trimStart(u8, decoded, "/");
         const target = if (rel.len == 0) cfg.index_file else rel;
 
-        // Reject path traversal, NUL bytes, backslashes, and absolute paths
+        // Reject path traversal, NUL bytes, backslashes, and absolute paths (after percent-decoding!)
         if (std.mem.indexOfScalar(u8, target, 0) != null or
             std.mem.indexOfScalar(u8, target, '\\') != null or
             std.mem.startsWith(u8, target, "/"))
@@ -972,20 +1143,86 @@ pub const Server = struct {
             }
         }
 
-        const full_path = try std.fs.path.join(req_alloc, &.{ cfg.root_path, target });
-        const io = std.Io.Threaded.global_single_threaded.io();
-        const data = std.Io.Dir.cwd().readFileAlloc(io, full_path, req_alloc, .limited(self.max_body_bytes)) catch {
+        // Thread-safe, TOCTOU-free static file open using `openat` + `O_NOFOLLOW`
+        // per path component relative to the opened root directory FD (no shared single-threaded Io).
+        const root_z = try allocZ(req_alloc, cfg.root_path);
+        var dir_fd = std.c.open(root_z.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true });
+        if (dir_fd < 0) {
             _ = res.setStatus(.NotFound);
             try res.send("404 Not Found");
             return;
+        }
+        defer _ = c_sock.close(dir_fd);
+
+        var file_fd: c_int = -1;
+        defer if (file_fd >= 0) {
+            _ = c_sock.close(file_fd);
         };
+
+        var comps: std.ArrayListUnmanaged([]const u8) = .empty;
+        var comp_it = std.mem.splitScalar(u8, target, '/');
+        while (comp_it.next()) |seg| {
+            if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
+            try comps.append(req_alloc, seg);
+        }
+        if (comps.items.len == 0) {
+            _ = res.setStatus(.NotFound);
+            try res.send("404 Not Found");
+            return;
+        }
+        for (comps.items, 0..) |seg, ci| {
+            const seg_z = try allocZ(req_alloc, seg);
+            const is_last = (ci + 1 == comps.items.len);
+            if (!is_last) {
+                const next_dir = std.c.openat(dir_fd, seg_z.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true });
+                if (next_dir < 0) {
+                    _ = res.setStatus(.NotFound);
+                    try res.send("404 Not Found");
+                    return;
+                }
+                _ = c_sock.close(dir_fd);
+                dir_fd = next_dir;
+            } else {
+                file_fd = std.c.openat(dir_fd, seg_z.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true });
+                if (file_fd < 0) {
+                    _ = res.setStatus(.NotFound);
+                    try res.send("404 Not Found");
+                    return;
+                }
+            }
+        }
+
+        var st: std.c.Stat = undefined;
+        if (std.c.fstat(file_fd, &st) != 0 or (st.mode & std.c.S.IFMT) != std.c.S.IFREG) {
+            _ = res.setStatus(.NotFound);
+            try res.send("404 Not Found");
+            return;
+        }
+        const file_size: usize = if (st.size < 0) 0 else @intCast(st.size);
+        if (file_size > self.max_body_bytes) {
+            _ = res.setStatus(.Forbidden);
+            try res.send("403 Forbidden");
+            return;
+        }
+        const data = try req_alloc.alloc(u8, file_size);
+        var read_off: usize = 0;
+        while (read_off < file_size) {
+            const n = c_sock.read(file_fd, data[read_off..].ptr, file_size - read_off);
+            if (n <= 0) break;
+            read_off += @intCast(n);
+        }
+        const final_data = data[0..read_off];
 
         if (cfg.cache_control) |cc| {
             _ = try res.setHeader("Cache-Control", cc);
         }
+        _ = try res.setHeader("Content-Type", guessStaticMimeType(target));
+        var cl_buf: [32]u8 = undefined;
+        const cl_str = std.fmt.bufPrint(&cl_buf, "{d}", .{final_data.len}) catch "0";
+        _ = try res.setHeader("Content-Length", cl_str);
         _ = res.setStatus(.OK);
         if (!head_only) {
-            try res.send(data);
+            try res.body.appendSlice(res.allocator, final_data);
         }
     }
 

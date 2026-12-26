@@ -16,9 +16,12 @@ pub const Request = struct {
 
     pub fn init(allocator: std.mem.Allocator, method: Method, uri: []const u8) !*Request {
         const req = try allocator.create(Request);
+        errdefer allocator.destroy(req);
+        const uri_copy = try allocator.dupe(u8, uri);
+        errdefer allocator.free(uri_copy);
         req.* = .{
             .method = method,
-            .uri = try allocator.dupe(u8, uri),
+            .uri = uri_copy,
             .version = .HTTP_1_1,
             .headers = Headers.init(allocator),
             .body = &.{},
@@ -26,6 +29,21 @@ pub const Request = struct {
             .query = std.StringHashMap([]const u8).init(allocator),
             .allocator = allocator,
         };
+        errdefer {
+            req.headers.deinit();
+            var param_it = req.params.iterator();
+            while (param_it.next()) |entry| {
+                allocator.free(entry.key_ptr.*);
+                allocator.free(entry.value_ptr.*);
+            }
+            req.params.deinit();
+            var query_it = req.query.iterator();
+            while (query_it.next()) |entry| {
+                allocator.free(entry.key_ptr.*);
+                allocator.free(entry.value_ptr.*);
+            }
+            req.query.deinit();
+        }
 
         // Parse query string from URI
         try req.parseQueryString();
@@ -59,12 +77,13 @@ pub const Request = struct {
         self.allocator.destroy(self);
     }
 
-    /// Set the request body
+    /// Set the request body (allocate before freeing old body to avoid UAF/double-free on OOM)
     pub fn setBody(self: *Request, body: []const u8) !void {
+        const new_body = if (body.len > 0) try self.allocator.dupe(u8, body) else &.{};
         if (self.body.len > 0) {
             self.allocator.free(self.body);
         }
-        self.body = try self.allocator.dupe(u8, body);
+        self.body = new_body;
     }
 
     /// Get the path without query string
@@ -136,6 +155,10 @@ pub const Request = struct {
                 const value = try percentDecode(self.allocator, pair[eq_idx + 1 ..]);
                 errdefer self.allocator.free(value);
 
+                if (self.query.fetchRemove(key)) |old| {
+                    self.allocator.free(old.key);
+                    self.allocator.free(old.value);
+                }
                 try self.query.put(key, value);
             }
         }

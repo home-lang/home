@@ -73,19 +73,71 @@ pub const loggerMiddleware: MiddlewareHandler = struct {
     }
 }.handle;
 
-/// Built-in middleware: Authentication check
+/// Token verification callback for `BearerAuth` / `authMiddleware`.
+pub const TokenVerifier = *const fn (token: []const u8) bool;
+
+var global_auth_verifier_lock: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+var global_auth_verifier: ?TokenVerifier = null;
+
+/// Configure a cryptographic token verifier for `authMiddleware`.
+pub fn setAuthVerifier(verifier: ?TokenVerifier) void {
+    while (global_auth_verifier_lock.swap(true, .acquire)) std.atomic.spinLoopHint();
+    defer global_auth_verifier_lock.store(false, .release);
+    global_auth_verifier = verifier;
+}
+
+/// Verifier-backed Bearer authentication middleware helper.
+pub const BearerAuth = struct {
+    verifier: TokenVerifier,
+
+    pub fn init(verifier: TokenVerifier) BearerAuth {
+        return .{ .verifier = verifier };
+    }
+
+    pub fn handle(self: *const BearerAuth, req: *Request, res: *Response) !bool {
+        if (extractBearerToken(req)) |token| {
+            if (self.verifier(token)) {
+                return true;
+            }
+        }
+        _ = res.setStatus(.Unauthorized);
+        _ = res.setHeader("WWW-Authenticate", "Bearer") catch {};
+        try res.send("Unauthorized");
+        return false;
+    }
+};
+
+fn extractBearerToken(req: *Request) ?[]const u8 {
+    const auth = req.header("Authorization") orelse return null;
+    const prefix = "Bearer ";
+    if (auth.len <= prefix.len) return null;
+    if (!std.ascii.eqlIgnoreCase(auth[0..prefix.len], prefix)) return null;
+    const token = std.mem.trim(u8, auth[prefix.len..], " \t");
+    if (token.len == 0) return null;
+    return token;
+}
+
+/// Built-in middleware: Authentication check.
+/// Fails closed (`401 Unauthorized`) unless a `TokenVerifier` is configured via
+/// `setAuthVerifier` AND the request supplies a verified `Bearer <token>`.
 pub const authMiddleware: MiddlewareHandler = struct {
     fn handle(req: *Request, res: *Response) !bool {
-        // Check for Authorization header
-        if (req.header("Authorization")) |_| {
-            // Token exists, proceed
-            return true;
-        } else {
-            // No token, return 401 and stop
-            _ = res.setStatus(.Unauthorized);
-            try res.send("Unauthorized");
-            return false; // Stop execution
+        while (global_auth_verifier_lock.swap(true, .acquire)) std.atomic.spinLoopHint();
+        const verifier = global_auth_verifier;
+        global_auth_verifier_lock.store(false, .release);
+
+        if (verifier) |verify_fn| {
+            if (extractBearerToken(req)) |token| {
+                if (verify_fn(token)) {
+                    return true;
+                }
+            }
         }
+
+        _ = res.setStatus(.Unauthorized);
+        _ = res.setHeader("WWW-Authenticate", "Bearer") catch {};
+        try res.send("Unauthorized");
+        return false; // Stop execution
     }
 }.handle;
 
@@ -111,6 +163,17 @@ pub const RateLimiter = struct {
     window_seconds: u32,
     /// Only trust X-Forwarded-For / X-Real-IP when explicitly behind a reverse proxy.
     trust_proxy: bool = false,
+    /// Per-instance rate limit state (optional — call `initWithAllocator` + `check` for isolated instances).
+    allocator: ?std.mem.Allocator = null,
+    instance_mutex: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    instance_counts: ?std.StringHashMap(InstanceBucket) = null,
+
+    pub const InstanceBucket = struct {
+        count: u32,
+        window_start: i64,
+    };
+
+    const max_tracked_clients: usize = 10_000;
 
     pub fn init(max_requests: u32, window_seconds: u32) RateLimiter {
         return .{
@@ -120,127 +183,180 @@ pub const RateLimiter = struct {
         };
     }
 
-    /// Create a middleware handler for this rate limiter
-    pub fn createMiddleware(self: RateLimiter) MiddlewareHandler {
-        const RateLimitState = struct {
-            var mutex: std.Thread.Mutex = .{};
-            var config: RateLimiter = undefined;
-            var request_counts: std.StringHashMap(RequestCount) = undefined;
-            var allocator: std.mem.Allocator = std.heap.smp_allocator;
-            var initialized: bool = false;
-            const max_tracked_clients: usize = 10_000;
+    pub fn initWithAllocator(allocator: std.mem.Allocator, max_requests: u32, window_seconds: u32) RateLimiter {
+        return .{
+            .max_requests = max_requests,
+            .window_seconds = window_seconds,
+            .trust_proxy = false,
+            .allocator = allocator,
+            .instance_counts = std.StringHashMap(InstanceBucket).init(allocator),
+        };
+    }
 
-            const RequestCount = struct {
-                count: u32,
-                window_start: i64,
-            };
-
-            fn init(cfg: RateLimiter, alloc: std.mem.Allocator) void {
-                mutex.lock();
-                defer mutex.unlock();
-                config = cfg;
-                if (!initialized) {
-                    allocator = alloc;
-                    request_counts = std.StringHashMap(RequestCount).init(alloc);
-                    initialized = true;
-                }
+    pub fn deinit(self: *RateLimiter) void {
+        if (self.instance_counts) |*counts| {
+            if (self.allocator) |alloc| {
+                var it = counts.keyIterator();
+                while (it.next()) |k| alloc.free(k.*);
             }
+            counts.deinit();
+            self.instance_counts = null;
+        }
+    }
 
-            fn evictExpiredLocked(now: i64) void {
+    /// Extract the rightmost untrusted hop from `X-Forwarded-For` (cannot be spoofed by client prefix).
+    fn extractClientKey(req: *Request, trust_proxy: bool) []const u8 {
+        if (!trust_proxy) return "direct";
+        if (req.header("X-Real-IP")) |ip| {
+            const trimmed = std.mem.trim(u8, ip, " \t");
+            if (trimmed.len > 0) return trimmed;
+        }
+        if (req.header("X-Forwarded-For")) |xff| {
+            if (std.mem.lastIndexOfScalar(u8, xff, ',')) |comma| {
+                const hop = std.mem.trim(u8, xff[comma + 1 ..], " \t");
+                if (hop.len > 0) return hop;
+            }
+            const trimmed = std.mem.trim(u8, xff, " \t");
+            if (trimmed.len > 0) return trimmed;
+        }
+        return "direct";
+    }
+
+    /// Check rate limit against this instance's isolated bucket map (fails closed when table is full).
+    pub fn check(self: *RateLimiter, req: *Request, res: *Response) !bool {
+        const alloc = self.allocator orelse std.heap.smp_allocator;
+        const raw_key = extractClientKey(req, self.trust_proxy);
+        var ts: std.c.timespec = undefined;
+        const current_time: i64 = if (std.c.clock_gettime(std.c.CLOCK.REALTIME, &ts) == 0) @intCast(ts.sec) else 0;
+
+        var remaining: u32 = 0;
+        var limited = false;
+        const limit = self.max_requests;
+        const retry_after = self.window_seconds;
+
+        while (self.instance_mutex.swap(true, .acquire)) std.atomic.spinLoopHint();
+        defer self.instance_mutex.store(false, .release);
+
+        if (self.instance_counts == null) {
+            self.allocator = alloc;
+            self.instance_counts = std.StringHashMap(InstanceBucket).init(alloc);
+        }
+        const counts = &self.instance_counts.?;
+
+        if (counts.getPtr(raw_key)) |entry| {
+            const window_elapsed = current_time - entry.window_start;
+            if (window_elapsed >= self.window_seconds) {
+                entry.count = 1;
+                entry.window_start = current_time;
+                remaining = if (limit > 1) limit - 1 else 0;
+            } else if (entry.count >= limit) {
+                limited = true;
+                remaining = 0;
+            } else {
+                entry.count += 1;
+                remaining = limit - entry.count;
+            }
+        } else {
+            if (counts.count() >= max_tracked_clients) {
                 var to_remove: std.ArrayList([]const u8) = .empty;
-                defer to_remove.deinit(allocator);
-                var it = request_counts.iterator();
+                defer to_remove.deinit(alloc);
+                var it = counts.iterator();
                 while (it.next()) |entry| {
-                    if (now - entry.value_ptr.window_start >= config.window_seconds) {
-                        to_remove.append(allocator, entry.key_ptr.*) catch break;
+                    if (current_time - entry.value_ptr.window_start >= self.window_seconds) {
+                        to_remove.append(alloc, entry.key_ptr.*) catch break;
                     }
                 }
                 for (to_remove.items) |k| {
-                    if (request_counts.fetchRemove(k)) |kv| {
-                        allocator.free(kv.key);
-                    }
+                    if (counts.fetchRemove(k)) |kv| alloc.free(kv.key);
                 }
+            }
+            // Fail closed if table is still at capacity instead of bypassing rate limiting.
+            if (counts.count() >= max_tracked_clients) {
+                limited = true;
+                remaining = 0;
+            } else {
+                const owned_key = try alloc.dupe(u8, raw_key);
+                errdefer alloc.free(owned_key);
+                try counts.put(owned_key, .{
+                    .count = 1,
+                    .window_start = current_time,
+                });
+                remaining = if (limit > 1) limit - 1 else 0;
+            }
+        }
+
+        var lim_buf: [24]u8 = undefined;
+        var rem_buf: [24]u8 = undefined;
+        const lim_str = std.fmt.bufPrint(&lim_buf, "{d}", .{limit}) catch "0";
+        const rem_str = std.fmt.bufPrint(&rem_buf, "{d}", .{remaining}) catch "0";
+
+        if (limited) {
+            var retry_buf: [24]u8 = undefined;
+            const retry_str = std.fmt.bufPrint(&retry_buf, "{d}", .{retry_after}) catch "60";
+            _ = res.setStatus(.TooManyRequests);
+            _ = try res.setHeader("Retry-After", retry_str);
+            _ = res.setHeader("X-RateLimit-Limit", lim_str) catch {};
+            _ = res.setHeader("X-RateLimit-Remaining", "0") catch {};
+            try res.send("Rate limit exceeded");
+            return false;
+        }
+
+        _ = res.setHeader("X-RateLimit-Limit", lim_str) catch {};
+        _ = res.setHeader("X-RateLimit-Remaining", rem_str) catch {};
+        return true;
+    }
+
+    /// Create a middleware handler for this rate limiter (isolated per distinct config key).
+    pub fn createMiddleware(self: RateLimiter) MiddlewareHandler {
+        const ConfigKey = struct { max_requests: u32, window_seconds: u32, trust_proxy: bool };
+        const RateLimitRegistry = struct {
+            var lock_flag: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+            var active_key: ConfigKey = .{ .max_requests = 100, .window_seconds = 60, .trust_proxy = false };
+            var instances: std.AutoHashMap(ConfigKey, *RateLimiter) = undefined;
+            var initialized: bool = false;
+
+            fn register(cfg: RateLimiter) void {
+                while (lock_flag.swap(true, .acquire)) std.atomic.spinLoopHint();
+                defer lock_flag.store(false, .release);
+                const key = ConfigKey{
+                    .max_requests = cfg.max_requests,
+                    .window_seconds = cfg.window_seconds,
+                    .trust_proxy = cfg.trust_proxy,
+                };
+                active_key = key;
+                if (!initialized) {
+                    instances = std.AutoHashMap(ConfigKey, *RateLimiter).init(std.heap.smp_allocator);
+                    initialized = true;
+                }
+                if (!instances.contains(key)) {
+                    const inst = std.heap.smp_allocator.create(RateLimiter) catch return;
+                    inst.* = RateLimiter.initWithAllocator(std.heap.smp_allocator, cfg.max_requests, cfg.window_seconds);
+                    inst.trust_proxy = cfg.trust_proxy;
+                    instances.put(key, inst) catch {
+                        inst.deinit();
+                        std.heap.smp_allocator.destroy(inst);
+                    };
+                }
+            }
+
+            fn getActive() ?*RateLimiter {
+                while (lock_flag.swap(true, .acquire)) std.atomic.spinLoopHint();
+                defer lock_flag.store(false, .release);
+                if (!initialized) return null;
+                return instances.get(active_key);
             }
         };
 
-        RateLimitState.init(self, std.heap.smp_allocator);
+        RateLimitRegistry.register(self);
 
         return struct {
             fn handle(req: *Request, res: *Response) !bool {
-                // Only trust forwarding headers if explicitly configured behind a proxy;
-                // otherwise bucket on a fixed direct key so callers cannot spoof arbitrary IPs.
-                const raw_key = if (RateLimitState.config.trust_proxy)
-                    (req.header("X-Real-IP") orelse req.header("X-Forwarded-For") orelse "direct")
-                else
-                    "direct";
-
-                const current_time = std.Io.Clock.real.now(std.Io.Threaded.global_single_threaded.io()).toSeconds();
-
-                var limit: u32 = 0;
-                var remaining: u32 = 0;
-                var limited = false;
-                var retry_after: u32 = 60;
-
-                {
-                    RateLimitState.mutex.lock();
-                    defer RateLimitState.mutex.unlock();
-
-                    limit = RateLimitState.config.max_requests;
-                    retry_after = RateLimitState.config.window_seconds;
-
-                    if (RateLimitState.request_counts.getPtr(raw_key)) |entry| {
-                        const window_elapsed = current_time - entry.window_start;
-
-                        if (window_elapsed >= RateLimitState.config.window_seconds) {
-                            entry.count = 1;
-                            entry.window_start = current_time;
-                            remaining = if (limit > 1) limit - 1 else 0;
-                        } else if (entry.count >= limit) {
-                            limited = true;
-                            remaining = 0;
-                        } else {
-                            entry.count += 1;
-                            remaining = limit - entry.count;
-                        }
-                    } else {
-                        if (RateLimitState.request_counts.count() >= RateLimitState.max_tracked_clients) {
-                            RateLimitState.evictExpiredLocked(current_time);
-                        }
-                        // Dupe key into allocator-owned memory so per-request arena resets never UAF.
-                        if (RateLimitState.request_counts.count() < RateLimitState.max_tracked_clients) {
-                            const owned_key = RateLimitState.allocator.dupe(u8, raw_key) catch null;
-                            if (owned_key) |k| {
-                                RateLimitState.request_counts.put(k, .{
-                                    .count = 1,
-                                    .window_start = current_time,
-                                }) catch {
-                                    RateLimitState.allocator.free(k);
-                                };
-                            }
-                        }
-                        remaining = if (limit > 1) limit - 1 else 0;
-                    }
-                }
-
-                var lim_buf: [24]u8 = undefined;
-                var rem_buf: [24]u8 = undefined;
-                const lim_str = std.fmt.bufPrint(&lim_buf, "{d}", .{limit}) catch "0";
-                const rem_str = std.fmt.bufPrint(&rem_buf, "{d}", .{remaining}) catch "0";
-
-                if (limited) {
-                    var retry_buf: [24]u8 = undefined;
-                    const retry_str = std.fmt.bufPrint(&retry_buf, "{d}", .{retry_after}) catch "60";
+                const limiter = RateLimitRegistry.getActive() orelse {
                     _ = res.setStatus(.TooManyRequests);
-                    _ = try res.setHeader("Retry-After", retry_str);
-                    _ = res.setHeader("X-RateLimit-Limit", lim_str) catch {};
-                    _ = res.setHeader("X-RateLimit-Remaining", "0") catch {};
                     try res.send("Rate limit exceeded");
                     return false;
-                }
-
-                _ = res.setHeader("X-RateLimit-Limit", lim_str) catch {};
-                _ = res.setHeader("X-RateLimit-Remaining", rem_str) catch {};
-                return true;
+                };
+                return limiter.check(req, res);
             }
         }.handle;
     }
