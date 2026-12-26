@@ -160,6 +160,7 @@ pub const Regex = struct {
         var vm = VM.init(self.allocator, &self.nfa, self.capture_count, self.flags);
 
         if (try vm.find(input)) |result| {
+            defer self.allocator.free(result.captures);
             var captures_list = std.ArrayList([]const u8).init(self.allocator);
             errdefer captures_list.deinit();
 
@@ -194,6 +195,7 @@ pub const Regex = struct {
             var vm = VM.init(self.allocator, &self.nfa, self.capture_count, self.flags);
 
             if (try vm.findAt(input, pos)) |result| {
+                defer self.allocator.free(result.captures);
                 var captures_list = std.ArrayList([]const u8).init(allocator);
                 errdefer captures_list.deinit();
 
@@ -814,13 +816,14 @@ const Parser = struct {
                 const escaped = try self.parseEscapeChar();
                 try chars.append(escaped);
             } else if (self.pos + 2 < self.pattern.len and self.pattern[self.pos + 1] == '-' and self.pattern[self.pos + 2] != ']') {
-                // Range
+                // Range (widen to u16 so `[\x00-\xff]` never overflows u8!)
                 const range_start = c;
                 self.pos += 2;
                 const range_end = self.pattern[self.pos];
-                var ch = range_start;
+                if (range_start > range_end) return error.InvalidPattern;
+                var ch: u16 = range_start;
                 while (ch <= range_end) : (ch += 1) {
-                    try chars.append(ch);
+                    try chars.append(@intCast(ch));
                 }
                 self.pos += 1;
             } else {
@@ -962,26 +965,34 @@ const Parser = struct {
         };
     }
 
+    const MAX_REPEAT_COUNT: usize = 1000;
+
     fn parseRepeat(self: *Parser, child: *ASTNode) !*ASTNode {
         self.pos += 1; // Skip '{'
 
         var min: usize = 0;
         var max: ?usize = null;
 
-        // Parse min
+        // Parse min with overflow & DoS cap
         while (self.pos < self.pattern.len and self.pattern[self.pos] >= '0' and self.pattern[self.pos] <= '9') {
-            min = min * 10 + (self.pattern[self.pos] - '0');
+            min = std.math.mul(usize, min, 10) catch return error.InvalidPattern;
+            min = std.math.add(usize, min, self.pattern[self.pos] - '0') catch return error.InvalidPattern;
+            if (min > MAX_REPEAT_COUNT) return error.InvalidPattern;
             self.pos += 1;
         }
 
         if (self.pos < self.pattern.len and self.pattern[self.pos] == ',') {
             self.pos += 1;
             if (self.pos < self.pattern.len and self.pattern[self.pos] >= '0' and self.pattern[self.pos] <= '9') {
-                max = 0;
+                var m: usize = 0;
                 while (self.pos < self.pattern.len and self.pattern[self.pos] >= '0' and self.pattern[self.pos] <= '9') {
-                    max = max.? * 10 + (self.pattern[self.pos] - '0');
+                    m = std.math.mul(usize, m, 10) catch return error.InvalidPattern;
+                    m = std.math.add(usize, m, self.pattern[self.pos] - '0') catch return error.InvalidPattern;
+                    if (m > MAX_REPEAT_COUNT) return error.InvalidPattern;
                     self.pos += 1;
                 }
+                if (m < min) return error.InvalidPattern;
+                max = m;
             }
             // else unbounded
         } else {
@@ -1054,6 +1065,11 @@ const NFA = struct {
 
     fn deinit(self: *NFA) void {
         for (self.states.items) |*state| {
+            for (state.transitions.items) |tr| {
+                if (tr.match == .char_class) {
+                    self.allocator.free(tr.match.char_class.chars);
+                }
+            }
             state.transitions.deinit();
         }
         self.states.deinit();
@@ -1123,8 +1139,11 @@ const Compiler = struct {
             .char_class => {
                 const start = try nfa.addState();
                 const end = try nfa.addState();
+                // Clone character-class slice onto NFA so `ast.deinit()` never leaves a UAF!
+                const owned_chars = try nfa.allocator.dupe(u8, node.chars);
+                errdefer nfa.allocator.free(owned_chars);
                 try nfa.addTransition(start, end, .{ .char_class = .{
-                    .chars = node.chars,
+                    .chars = owned_chars,
                     .negated = node.negated,
                 } });
                 return .{ .start = start, .end = end };
@@ -1182,9 +1201,8 @@ const Compiler = struct {
             },
             .repeat => {
                 // Build min required copies + optional copies
-                var current_start = try nfa.addState();
-                const initial_start = current_start;
-                var current_end = current_start;
+                const initial_start = try nfa.addState();
+                var current_end = initial_start;
 
                 // Required repetitions
                 for (0..node.min) |_| {

@@ -41,6 +41,7 @@ pub fn HashMap(comptime K: type, comptime V: type) type {
 
         /// Initialize with a specific capacity
         pub fn initWithCapacity(allocator: Allocator, capacity: usize) !Self {
+            if (capacity == 0) return Self.init(allocator);
             const actual_capacity = std.math.ceilPowerOfTwo(usize, capacity) catch return error.OutOfMemory;
             const entries = try allocator.alloc(Entry, actual_capacity);
 

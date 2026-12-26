@@ -17,7 +17,11 @@ pub fn PersistentVector(comptime T: type) type {
         shift: u6,
 
         const Node = struct {
-            children: [BRANCH_FACTOR]?*Node,
+            ref_count: usize = 1,
+            kind: union(enum) {
+                Internal: [BRANCH_FACTOR]?*Node,
+                Leaf: []T,
+            },
         };
 
         pub fn init(allocator: std.mem.Allocator) Self {
@@ -32,88 +36,110 @@ pub fn PersistentVector(comptime T: type) type {
 
         pub fn deinit(self: *Self) void {
             if (self.root) |root| {
-                self.freeNode(root, self.shift);
+                releaseNode(self.allocator, root);
             }
             if (self.tail.len > 0) {
                 self.allocator.free(self.tail);
             }
         }
 
-        fn freeNode(self: *Self, node: *Node, shift: u6) void {
-            if (shift > 0) {
-                for (node.children) |maybe_child| {
-                    if (maybe_child) |child| {
-                        self.freeNode(child, shift - SHIFT);
+        fn retainNode(node: ?*Node) ?*Node {
+            if (node) |n| n.ref_count += 1;
+            return node;
+        }
+
+        fn releaseNode(allocator: std.mem.Allocator, node: *Node) void {
+            std.debug.assert(node.ref_count > 0);
+            node.ref_count -= 1;
+            if (node.ref_count > 0) return;
+            switch (node.kind) {
+                .Internal => |children| {
+                    for (children) |maybe_child| {
+                        if (maybe_child) |child| releaseNode(allocator, child);
                     }
-                }
+                },
+                .Leaf => |vals| {
+                    allocator.free(vals);
+                },
             }
-            self.allocator.destroy(node);
+            allocator.destroy(node);
         }
 
         pub fn push(self: *Self, value: T) !Self {
             var new = Self{
                 .allocator = self.allocator,
-                .root = self.root,
-                .tail = undefined,
+                .root = null,
+                .tail = &[_]T{},
                 .len = self.len + 1,
                 .shift = self.shift,
             };
 
             if (self.tail.len < BRANCH_FACTOR) {
                 // Tail has room — copy the tail and append the new element,
-                // sharing the existing trie nodes with the original.
-                var new_tail = try self.allocator.alloc(T, self.tail.len + 1);
+                // sharing the existing trie nodes via reference counting.
+                const new_tail = try self.allocator.alloc(T, self.tail.len + 1);
                 @memcpy(new_tail[0..self.tail.len], self.tail);
                 new_tail[self.tail.len] = value;
                 new.tail = new_tail;
+                new.root = retainNode(self.root);
             } else {
-                // Tail is full — push the current tail into the trie as a new
-                // leaf node and start a fresh tail with just the new value.
+                // Tail is full — store its elements in a real Leaf node and push into trie.
+                const leaf_values = try self.allocator.dupe(T, self.tail);
+                errdefer self.allocator.free(leaf_values);
                 const leaf = try self.allocator.create(Node);
-                leaf.* = .{ .children = [_]?*Node{null} ** BRANCH_FACTOR };
+                errdefer self.allocator.destroy(leaf);
+                leaf.* = .{ .ref_count = 1, .kind = .{ .Leaf = leaf_values } };
 
-                new.root = try self.pushTail(self.shift, self.root, leaf);
+                const new_tail = try self.allocator.alloc(T, 1);
+                errdefer self.allocator.free(new_tail);
+                new_tail[0] = value;
 
-                // If the tree overflowed its current depth, add a new root level.
-                if (self.treeSize() > (@as(usize, 1) << @intCast(self.shift + SHIFT))) {
+                // Tree overflow check: when `(len >> SHIFT) > (1 << shift)`, add a root level.
+                const tail_idx = self.len - self.tail.len;
+                if ((tail_idx >> SHIFT) > (@as(usize, 1) << @intCast(self.shift))) {
                     const new_root = try self.allocator.create(Node);
-                    new_root.* = .{ .children = [_]?*Node{null} ** BRANCH_FACTOR };
-                    new_root.children[0] = new.root;
-                    new_root.children[1] = try self.newPath(self.shift, leaf);
+                    errdefer self.allocator.destroy(new_root);
+                    new_root.* = .{ .ref_count = 1, .kind = .{ .Internal = @splat(null) } };
+                    new_root.kind.Internal[0] = retainNode(self.root);
+                    new_root.kind.Internal[1] = try self.newPath(self.shift, leaf);
                     new.root = new_root;
                     new.shift = self.shift + SHIFT;
+                } else {
+                    new.root = try self.pushTail(self.shift, self.root, leaf, tail_idx);
                 }
 
-                var new_tail = try self.allocator.alloc(T, 1);
-                new_tail[0] = value;
                 new.tail = new_tail;
             }
 
             return new;
         }
 
-        fn treeSize(self: *Self) usize {
-            if (self.len <= BRANCH_FACTOR) return 0;
-            return self.len - self.tail.len;
-        }
-
-        fn pushTail(self: *Self, level: u6, parent: ?*Node, tail_node: *Node) !*Node {
+        fn pushTail(self: *Self, level: u6, parent: ?*Node, tail_node: *Node, tail_idx: usize) !*Node {
             const new_node = try self.allocator.create(Node);
-            // Destroy the newly-allocated node if the recursive pushTail
-            // below fails — otherwise it leaks.
             errdefer self.allocator.destroy(new_node);
+
             if (parent) |p| {
-                new_node.* = p.*;
+                new_node.* = .{ .ref_count = 1, .kind = .{ .Internal = p.kind.Internal } };
+                for (new_node.kind.Internal) |child| {
+                    _ = retainNode(child);
+                }
             } else {
-                new_node.* = .{ .children = [_]?*Node{null} ** BRANCH_FACTOR };
+                new_node.* = .{ .ref_count = 1, .kind = .{ .Internal = @splat(null) } };
             }
-            const subidx = ((self.len - 1) >> @intCast(level)) & (BRANCH_FACTOR - 1);
+            errdefer {
+                for (new_node.kind.Internal) |child| {
+                    if (child) |c| releaseNode(self.allocator, c);
+                }
+            }
+
+            const subidx = (tail_idx >> @intCast(level)) & (BRANCH_FACTOR - 1);
+            const old_child = new_node.kind.Internal[subidx];
             if (level == SHIFT) {
-                new_node.children[subidx] = tail_node;
+                new_node.kind.Internal[subidx] = tail_node;
             } else {
-                const child = new_node.children[subidx];
-                new_node.children[subidx] = try self.pushTail(level - SHIFT, child, tail_node);
+                new_node.kind.Internal[subidx] = try self.pushTail(level - SHIFT, old_child, tail_node, tail_idx);
             }
+            if (old_child) |oc| releaseNode(self.allocator, oc);
             return new_node;
         }
 
@@ -121,30 +147,33 @@ pub fn PersistentVector(comptime T: type) type {
             if (level == 0) return node;
             const new_node = try self.allocator.create(Node);
             errdefer self.allocator.destroy(new_node);
-            new_node.* = .{ .children = [_]?*Node{null} ** BRANCH_FACTOR };
-            new_node.children[0] = try self.newPath(level - SHIFT, node);
+            new_node.* = .{ .ref_count = 1, .kind = .{ .Internal = @splat(null) } };
+            new_node.kind.Internal[0] = try self.newPath(level - SHIFT, node);
             return new_node;
         }
 
-        pub fn get(self: *Self, index: usize) ?T {
+        pub fn get(self: *const Self, index: usize) ?T {
             if (index >= self.len) return null;
-            // If index is in the tail section, read directly.
             const tail_offset = self.len - self.tail.len;
             if (index >= tail_offset) {
                 return self.tail[index - tail_offset];
             }
-            // Traverse the trie from the root.
             var node = self.root orelse return null;
             var level = self.shift;
             while (level > 0) : (level -= SHIFT) {
                 const subidx = (index >> @intCast(level)) & (BRANCH_FACTOR - 1);
-                node = node.children[subidx] orelse return null;
+                node = switch (node.kind) {
+                    .Internal => |children| children[subidx] orelse return null,
+                    .Leaf => return null,
+                };
             }
-            // At the leaf level, the children array is re-purposed — not yet
-            // used for leaf values in this representation, so fall back to null.
-            // Full implementation would store T values in a separate leaf array.
-            _ = node;
-            return null;
+            return switch (node.kind) {
+                .Leaf => |vals| blk: {
+                    const leaf_idx = index & (BRANCH_FACTOR - 1);
+                    break :blk if (leaf_idx < vals.len) vals[leaf_idx] else null;
+                },
+                .Internal => null,
+            };
         }
     };
 }
@@ -230,7 +259,7 @@ pub fn SkipList(comptime K: type, comptime V: type) type {
             head.* = .{
                 .key = undefined,
                 .value = undefined,
-                .forward = [_]?*Node{null} ** MAX_LEVEL,
+                .forward = @splat(null),
             };
 
             return .{
@@ -253,7 +282,7 @@ pub fn SkipList(comptime K: type, comptime V: type) type {
         }
 
         pub fn insert(self: *Self, key: K, value: V) !void {
-            var update: [MAX_LEVEL]?*Node = [_]?*Node{null} ** MAX_LEVEL;
+            var update: [MAX_LEVEL]?*Node = @splat(null);
             var current = self.head;
 
             var i = self.level;
@@ -275,7 +304,7 @@ pub fn SkipList(comptime K: type, comptime V: type) type {
             new_node.* = .{
                 .key = key,
                 .value = value,
-                .forward = [_]?*Node{null} ** MAX_LEVEL,
+                .forward = @splat(null),
             };
 
             if (new_level > self.level) {
@@ -466,12 +495,15 @@ pub const Rope = struct {
     allocator: std.mem.Allocator,
     root: ?*Node,
 
-    const Node = union(enum) {
-        Leaf: []const u8,
-        Branch: struct {
-            left: *Node,
-            right: *Node,
-            weight: usize,
+    const Node = struct {
+        ref_count: usize = 1,
+        kind: union(enum) {
+            Leaf: []const u8,
+            Branch: struct {
+                left: *Node,
+                right: *Node,
+                weight: usize,
+            },
         },
     };
 
@@ -488,8 +520,16 @@ pub const Rope = struct {
         }
     }
 
+    fn retainNode(node: ?*Node) ?*Node {
+        if (node) |n| n.ref_count += 1;
+        return node;
+    }
+
     fn freeNode(self: *Self, node: *Node) void {
-        switch (node.*) {
+        std.debug.assert(node.ref_count > 0);
+        node.ref_count -= 1;
+        if (node.ref_count > 0) return;
+        switch (node.kind) {
             .Leaf => |data| self.allocator.free(data),
             .Branch => |branch| {
                 self.freeNode(branch.left);
@@ -505,7 +545,7 @@ pub const Rope = struct {
             const leaf_data = try allocator.dupe(u8, str);
             errdefer allocator.free(leaf_data);
             const node = try allocator.create(Node);
-            node.* = .{ .Leaf = leaf_data };
+            node.* = .{ .ref_count = 1, .kind = .{ .Leaf = leaf_data } };
             rope.root = node;
         }
         return rope;
@@ -516,7 +556,7 @@ pub const Rope = struct {
     }
 
     fn nodeLength(self: *Self, node: *Node) usize {
-        return switch (node.*) {
+        return switch (node.kind) {
             .Leaf => |data| data.len,
             .Branch => |branch| branch.weight + self.nodeLength(branch.right),
         };
@@ -526,11 +566,11 @@ pub const Rope = struct {
         var new_rope = Self.init(self.allocator);
 
         if (self.root == null) {
-            new_rope.root = other.root;
+            new_rope.root = retainNode(other.root);
             return new_rope;
         }
         if (other.root == null) {
-            new_rope.root = self.root;
+            new_rope.root = retainNode(self.root);
             return new_rope;
         }
 
@@ -547,39 +587,44 @@ pub const Rope = struct {
             const leaf_data = try buffer.toOwnedSlice();
             errdefer self.allocator.free(leaf_data);
             const leaf = try self.allocator.create(Node);
-            leaf.* = .{ .Leaf = leaf_data };
+            leaf.* = .{ .ref_count = 1, .kind = .{ .Leaf = leaf_data } };
             new_rope.root = leaf;
             return new_rope;
         }
 
         const branch_node = try self.allocator.create(Node);
         branch_node.* = .{
-            .Branch = .{
-                .left = self.root.?,
-                .right = other.root.?,
-                .weight = self_len,
+            .ref_count = 1,
+            .kind = .{
+                .Branch = .{
+                    .left = retainNode(self.root).?,
+                    .right = retainNode(other.root).?,
+                    .weight = self_len,
+                },
             },
         };
 
         new_rope.root = branch_node;
 
         // Rebalance if the tree is significantly unbalanced.
-        // A balanced rope of length N should have depth ~log2(N/SPLIT_LENGTH).
+        // Release `new_rope`'s reference (caller handles keep their own ref_counts!)
+        // and free `flat` once the balanced tree is constructed.
         const depth = new_rope.treeDepth(new_rope.root.?);
         const total_len = self_len + other_len;
         const max_depth: usize = if (total_len <= SPLIT_LENGTH) 1 else @as(usize, @intFromFloat(@log2(@as(f64, @floatFromInt(total_len / SPLIT_LENGTH + 1))))) + 3;
         if (depth > max_depth) {
             const flat = try new_rope.toString();
+            defer self.allocator.free(flat);
+            const balanced = try new_rope.buildBalanced(flat, 0, flat.len);
             new_rope.freeNode(new_rope.root.?);
-            new_rope.root = try new_rope.buildBalanced(flat, 0, flat.len);
+            new_rope.root = balanced;
         }
 
         return new_rope;
     }
 
     fn treeDepth(self: *Self, node: *Node) usize {
-        _ = self;
-        return switch (node.*) {
+        return switch (node.kind) {
             .Leaf => 0,
             .Branch => |b| 1 + @max(self.treeDepth(b.left), self.treeDepth(b.right)),
         };
@@ -592,7 +637,7 @@ pub const Rope = struct {
             const leaf_data = try self.allocator.dupe(u8, text[start..end]);
             errdefer self.allocator.free(leaf_data);
             const leaf = try self.allocator.create(Node);
-            leaf.* = .{ .Leaf = leaf_data };
+            leaf.* = .{ .ref_count = 1, .kind = .{ .Leaf = leaf_data } };
             return leaf;
         }
         const mid = start + len / 2;
@@ -604,10 +649,13 @@ pub const Rope = struct {
         errdefer self.freeNode(right);
         const branch = try self.allocator.create(Node);
         branch.* = .{
-            .Branch = .{
-                .left = left,
-                .right = right,
-                .weight = mid - start,
+            .ref_count = 1,
+            .kind = .{
+                .Branch = .{
+                    .left = left,
+                    .right = right,
+                    .weight = mid - start,
+                },
             },
         };
         return branch;
@@ -625,7 +673,7 @@ pub const Rope = struct {
     }
 
     fn appendToBuffer(self: *Self, node: *Node, buffer: *std.ArrayList(u8)) !void {
-        switch (node.*) {
+        switch (node.kind) {
             .Leaf => |data| try buffer.appendSlice(data),
             .Branch => |branch| {
                 try self.appendToBuffer(branch.left, buffer);

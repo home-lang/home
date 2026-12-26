@@ -31,7 +31,7 @@ pub fn BTreeMap(comptime K: type, comptime V: type) type {
                 return Node{
                     .keys = undefined,
                     .values = undefined,
-                    .children = [_]?*Node{null} ** (MAX_KEYS + 1),
+                    .children = @splat(null),
                     .num_keys = 0,
                     .is_leaf = is_leaf,
                 };
@@ -142,21 +142,33 @@ pub fn BTreeMap(comptime K: type, comptime V: type) type {
                 node.num_keys += 1;
                 self.len += 1;
             } else {
-                // Find child to insert into
-                while (i >= 0 and compareKeys(key, node.keys[@intCast(i)]) == .lt) : (i -= 1) {}
-                i += 1;
+                // Check if key already exists in this internal node before descending.
+                var k_idx: usize = 0;
+                while (k_idx < node.num_keys) : (k_idx += 1) {
+                    const ord = compareKeys(key, node.keys[k_idx]);
+                    if (ord == .eq) {
+                        node.values[k_idx] = value;
+                        return;
+                    }
+                    if (ord == .lt) break;
+                }
 
-                const child_idx: usize = @intCast(i);
+                var child_idx: usize = k_idx;
                 const child = node.children[child_idx].?;
 
                 if (child.isFull()) {
                     try self.splitChild(node, child_idx);
-                    if (compareKeys(key, node.keys[child_idx]) == .gt) {
-                        i += 1;
+                    const split_ord = compareKeys(key, node.keys[child_idx]);
+                    if (split_ord == .eq) {
+                        node.values[child_idx] = value;
+                        return;
+                    }
+                    if (split_ord == .gt) {
+                        child_idx += 1;
                     }
                 }
 
-                try self.insertNonFull(node.children[@intCast(i)].?, key, value);
+                try self.insertNonFull(node.children[child_idx].?, key, value);
             }
         }
 
@@ -563,24 +575,22 @@ pub fn BTreeMap(comptime K: type, comptime V: type) type {
                     .value = node.values[key_index],
                 };
 
-                // Advance to next position
-                // If this is not a leaf and we have a right child for this key,
-                // descend to the leftmost node in that subtree
-                if (!node.is_leaf) {
-                    if (node.children[key_index + 1]) |right_child| {
-                        self.pushLeft(right_child);
-                    }
-                }
-
-                // If there are more keys in this node, push it back onto the stack
+                // Push remaining keys of this node FIRST, then push its right child
+                // ON TOP so in-order traversal visits `children[key_index + 1]` BEFORE
+                // `keys[key_index + 1]`!
                 if (key_index + 1 < node.num_keys) {
                     self.stack.append(self.allocator, .{
                         .node = node,
                         .index = key_index + 1,
                     }) catch {
-                        // If append fails, mark as finished
                         self.finished = true;
                     };
+                }
+
+                if (!node.is_leaf) {
+                    if (node.children[key_index + 1]) |right_child| {
+                        self.pushLeft(right_child);
+                    }
                 }
 
                 return entry;
@@ -621,7 +631,7 @@ pub fn BTreeMap(comptime K: type, comptime V: type) type {
             const allocator = self.allocator;
             return Iterator{
                 .map = self,
-                .stack = .{},
+                .stack = .empty,
                 .allocator = allocator,
                 .started = false,
                 .finished = self.root == null,
