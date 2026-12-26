@@ -3677,13 +3677,48 @@ fn propagateValueRanges(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: 
                                 stats.vrp_simplified += 1;
                                 continue;
                             }
-                            rng = .{ .min = 0, .max = std.math.maxInt(i64) };
+                            if (ra.max <= 0 and ra.min > std.math.minInt(i64)) {
+                                // `Math.abs(nonpos_i64) === -x` (eliminates abs branch/cmov)!
+                                inst.op = .neg_i64;
+                                stats.vrp_simplified += 1;
+                            }
+                            if (ra.min > std.math.minInt(i64)) {
+                                const a_lo: i64 = if (ra.max <= 0) -ra.max else 0;
+                                const a_hi: i64 = @max(if (ra.min < 0) -ra.min else ra.min, if (ra.max < 0) -ra.max else ra.max);
+                                rng = .{ .min = a_lo, .max = a_hi, .non_zero = a_lo > 0 };
+                            } else {
+                                rng = .{ .min = 0, .max = std.math.maxInt(i64) };
+                            }
+                        }
+                    },
+                    .neg_i64 => {
+                        if (inst.a != ir.NONE_VAL and inst.a < n) {
+                            const ra = ranges[inst.a];
+                            if (ra.min > std.math.minInt(i64)) {
+                                rng = .{ .min = -ra.max, .max = -ra.min, .non_zero = ra.non_zero };
+                            }
                         }
                     },
                     .bit_and => {
                         if (inst.a != ir.NONE_VAL and inst.b != ir.NONE_VAL and inst.a < n and inst.b < n) {
                             const ra = ranges[inst.a];
                             const rb = ranges[inst.b];
+                            const rb_i = f.insts.items[inst.b];
+                            // Redundant low-bit mask elimination: `x & ((1<<k)-1) === x` when `0 <= x <= mask`!
+                            if (rb_i.op == .const_i64 and rb_i.imm_i64 >= 0 and
+                                (@as(u64, @intCast(rb_i.imm_i64)) == std.math.maxInt(u64) or ((@as(u64, @intCast(rb_i.imm_i64)) & (@as(u64, @intCast(rb_i.imm_i64)) + 1)) == 0)) and
+                                ra.min >= 0 and ra.max <= rb_i.imm_i64)
+                            {
+                                if (remap == null) {
+                                    const buf = try allocator.alloc(ir.ValueId, n);
+                                    @memset(buf, ir.NONE_VAL);
+                                    remap = buf;
+                                }
+                                remap.?[iid] = resolveRemap(remap.?, inst.a);
+                                inst.dead = true;
+                                stats.vrp_simplified += 1;
+                                continue;
+                            }
                             if (ra.min >= 0 and rb.min >= 0) {
                                 rng = .{ .min = 0, .max = @min(ra.max, rb.max) };
                             } else if (rb.min >= 0) {
@@ -3697,8 +3732,37 @@ fn propagateValueRanges(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: 
                         if (inst.b != ir.NONE_VAL and inst.b < n and f.insts.items[inst.b].op == .const_i64) {
                             const sh = f.insts.items[inst.b].imm_i64;
                             if (sh >= 1 and sh <= 63) {
-                                const umax: u64 = @as(u64, std.math.maxInt(u64)) >> @as(u6, @intCast(sh));
-                                rng = .{ .min = 0, .max = @intCast(umax) };
+                                const s6: u6 = @intCast(sh);
+                                if (inst.a != ir.NONE_VAL and inst.a < n and ranges[inst.a].min >= 0) {
+                                    rng = .{ .min = ranges[inst.a].min >> s6, .max = ranges[inst.a].max >> s6 };
+                                } else {
+                                    const umax: u64 = @as(u64, std.math.maxInt(u64)) >> s6;
+                                    rng = .{ .min = 0, .max = @intCast(umax) };
+                                }
+                            }
+                        }
+                    },
+                    .shr => {
+                        if (inst.a != ir.NONE_VAL and inst.b != ir.NONE_VAL and inst.a < n and inst.b < n and f.insts.items[inst.b].op == .const_i64) {
+                            const sh = f.insts.items[inst.b].imm_i64;
+                            if (sh >= 1 and sh <= 63) {
+                                const s6: u6 = @intCast(sh);
+                                rng = .{ .min = ranges[inst.a].min >> s6, .max = ranges[inst.a].max >> s6 };
+                            }
+                        }
+                    },
+                    .mul_i64 => {
+                        if (inst.a != ir.NONE_VAL and inst.b != ir.NONE_VAL and inst.a < n and inst.b < n) {
+                            const ra = ranges[inst.a];
+                            const rb = ranges[inst.b];
+                            const p1 = std.math.mul(i64, ra.min, rb.min) catch null;
+                            const p2 = std.math.mul(i64, ra.min, rb.max) catch null;
+                            const p3 = std.math.mul(i64, ra.max, rb.min) catch null;
+                            const p4 = std.math.mul(i64, ra.max, rb.max) catch null;
+                            if (p1 != null and p2 != null and p3 != null and p4 != null) {
+                                const lo = @min(@min(p1.?, p2.?), @min(p3.?, p4.?));
+                                const hi = @max(@max(p1.?, p2.?), @max(p3.?, p4.?));
+                                rng = .{ .min = lo, .max = hi, .non_zero = lo > 0 or hi < 0 };
                             }
                         }
                     },
@@ -3728,6 +3792,18 @@ fn propagateValueRanges(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: 
                         if (inst.ty == .i64_t and inst.a != ir.NONE_VAL and inst.b != ir.NONE_VAL and inst.a < n and inst.b < n) {
                             const ra = ranges[inst.a];
                             const rb = ranges[inst.b];
+                            if (ra.max <= rb.min or rb.max <= ra.min) {
+                                const keep = if (ra.max <= rb.min) inst.a else inst.b;
+                                if (remap == null) {
+                                    const buf = try allocator.alloc(ir.ValueId, n);
+                                    @memset(buf, ir.NONE_VAL);
+                                    remap = buf;
+                                }
+                                remap.?[iid] = resolveRemap(remap.?, keep);
+                                inst.dead = true;
+                                stats.vrp_simplified += 1;
+                                continue;
+                            }
                             rng = .{ .min = @min(ra.min, rb.min), .max = @min(ra.max, rb.max) };
                         }
                     },
@@ -3735,11 +3811,36 @@ fn propagateValueRanges(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: 
                         if (inst.ty == .i64_t and inst.a != ir.NONE_VAL and inst.b != ir.NONE_VAL and inst.a < n and inst.b < n) {
                             const ra = ranges[inst.a];
                             const rb = ranges[inst.b];
+                            if (ra.min >= rb.max or rb.min >= ra.max) {
+                                const keep = if (ra.min >= rb.max) inst.a else inst.b;
+                                if (remap == null) {
+                                    const buf = try allocator.alloc(ir.ValueId, n);
+                                    @memset(buf, ir.NONE_VAL);
+                                    remap = buf;
+                                }
+                                remap.?[iid] = resolveRemap(remap.?, keep);
+                                inst.dead = true;
+                                stats.vrp_simplified += 1;
+                                continue;
+                            }
                             rng = .{ .min = @max(ra.min, rb.min), .max = @max(ra.max, rb.max) };
                         }
                     },
                     .select => {
-                        if (inst.b != ir.NONE_VAL and inst.c != ir.NONE_VAL and inst.b < n and inst.c < n) {
+                        if (inst.a != ir.NONE_VAL and inst.b != ir.NONE_VAL and inst.c != ir.NONE_VAL and inst.a < n and inst.b < n and inst.c < n) {
+                            const rc = ranges[inst.a];
+                            if (rc.min > 0 or rc.max < 0 or (rc.min == 0 and rc.max == 0)) {
+                                const keep = if (rc.min == 0 and rc.max == 0) inst.c else inst.b;
+                                if (remap == null) {
+                                    const buf = try allocator.alloc(ir.ValueId, n);
+                                    @memset(buf, ir.NONE_VAL);
+                                    remap = buf;
+                                }
+                                remap.?[iid] = resolveRemap(remap.?, keep);
+                                inst.dead = true;
+                                stats.vrp_simplified += 1;
+                                continue;
+                            }
                             rng = IntRange.join(ranges[inst.b], ranges[inst.c]);
                         }
                     },
@@ -3766,15 +3867,42 @@ fn propagateValueRanges(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: 
                             const rb_i = f.insts.items[inst.b];
                             if (rb_i.op == .const_i64) {
                                 const k = rb_i.imm_i64;
-                                if (inst.op == .div_i64 and k == -1 and ra.min > std.math.minInt(i64)) {
+                                if (k > 0 and ra.min > -k and ra.max < k) {
+                                    // Proven `|a| < k`: `a / k === 0` and `a % k === a`!
+                                    if (inst.op == .div_i64) {
+                                        inst.op = .const_i64;
+                                        inst.ty = .i64_t;
+                                        inst.a = ir.NONE_VAL;
+                                        inst.b = ir.NONE_VAL;
+                                        inst.imm_i64 = 0;
+                                        rng = IntRange.exact(0);
+                                        stats.vrp_simplified += 1;
+                                    } else {
+                                        if (remap == null) {
+                                            const buf = try allocator.alloc(ir.ValueId, n);
+                                            @memset(buf, ir.NONE_VAL);
+                                            remap = buf;
+                                        }
+                                        remap.?[iid] = resolveRemap(remap.?, inst.a);
+                                        inst.dead = true;
+                                        stats.vrp_simplified += 1;
+                                        continue;
+                                    }
+                                } else if (inst.op == .div_i64 and k == -1 and ra.min > std.math.minInt(i64)) {
                                     // Safe `x / -1 -> -x` when `x != minInt(i64)`!
                                     inst.op = .neg_i64;
                                     inst.b = ir.NONE_VAL;
+                                    rng = .{ .min = -ra.max, .max = -ra.min };
                                     stats.vrp_simplified += 1;
                                 } else if (k > 1 and ((@as(u64, @intCast(k)) & (@as(u64, @intCast(k)) - 1)) == 0) and ra.min >= 0) {
                                     // Branch-refined or VRP-proven non-negative `x / 2^s -> x >>> s` and `x % 2^s -> x & (2^s - 1)`!
-                                    const new_imm: i64 = if (inst.op == .div_i64) @ctz(@as(u64, @intCast(k))) else k - 1;
+                                    const sh_k: u6 = @intCast(@ctz(@as(u64, @intCast(k))));
+                                    const new_imm: i64 = if (inst.op == .div_i64) sh_k else k - 1;
                                     const new_op: ir.Opcode = if (inst.op == .div_i64) .ushr else .bit_and;
+                                    rng = if (inst.op == .div_i64)
+                                        .{ .min = ra.min >> sh_k, .max = ra.max >> sh_k }
+                                    else
+                                        .{ .min = 0, .max = @min(ra.max, k - 1) };
                                     const new_c_id: ir.ValueId = @intCast(f.insts.items.len);
                                     try f.insts.append(f.allocator, .{ .id = new_c_id, .op = .const_i64, .ty = .i64_t, .imm_i64 = new_imm });
                                     const bb0 = &f.blocks.items[0].insts;
@@ -3784,6 +3912,14 @@ fn propagateValueRanges(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: 
                                     f.insts.items[iid].op = new_op;
                                     f.insts.items[iid].b = new_c_id;
                                     stats.vrp_simplified += 1;
+                                } else if (k > 0) {
+                                    if (inst.op == .div_i64) {
+                                        rng = .{ .min = @divTrunc(ra.min, k), .max = @divTrunc(ra.max, k) };
+                                    } else {
+                                        const lo = if (ra.min >= 0) @as(i64, 0) else @max(ra.min, -(k - 1));
+                                        const hi = if (ra.max <= 0) @as(i64, 0) else @min(ra.max, k - 1);
+                                        rng = .{ .min = lo, .max = hi };
+                                    }
                                 }
                             }
                         }
@@ -7596,4 +7732,59 @@ test "SSA optimizer folds bitwise absorption, Hacker's Delight sums, abs-square,
     try testing.expectEqual(@as(i64, 0), fn0.insts.items[io_e].imm_i64);
     try testing.expectEqual(ir.Opcode.const_i64, fn0.insts.items[sl_l].op);
     try testing.expectEqual(@as(i64, 0), fn0.insts.items[sl_l].imm_i64);
+}
+
+test "Dominator-tree VRP eliminates disjoint min/max, small-dividend div/mod, redundant bit_and masks, non-positive abs, and mod-range cmps" {
+    const testing = std.testing;
+    var f = try ir.FunctionIr.init(testing.allocator, "vrp_intervals", .i64_t);
+    defer f.deinit();
+    try f.param_types.append(testing.allocator, .i64_t);
+    const b0 = try f.addBlock();
+    const x = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 0 });
+
+    const k7 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 7 });
+    const k10 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 10 });
+    const kff = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0xFF });
+    const km1 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = -1 });
+    const k100 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 100 });
+
+    // `small = x & 7` in [0, 7]
+    const small = try f.emit(b0, .{ .id = 0, .op = .bit_and, .ty = .i64_t, .a = x, .b = k7 });
+    // 1. Disjoint `min(small, 100) -> small` & `max(small, -1) -> small`
+    const mn_disj = try f.emit(b0, .{ .id = 0, .op = .math_min, .ty = .i64_t, .a = small, .b = k100 });
+    const mx_disj = try f.emit(b0, .{ .id = 0, .op = .math_max, .ty = .i64_t, .a = small, .b = km1 });
+    // 2. Small-dividend `small / 10 -> 0` & `small % 10 -> small`
+    const div_z = try f.emit(b0, .{ .id = 0, .op = .div_i64, .ty = .i64_t, .a = small, .b = k10 });
+    const mod_id = try f.emit(b0, .{ .id = 0, .op = .mod_i64, .ty = .i64_t, .a = small, .b = k10 });
+    // 3. Redundant mask `((x % 10) + 10) & 0xFF`? Even simpler: `(small + 1) & 0xFF -> small + 1` (range [1, 8] <= 255)
+    const k1 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 1 });
+    const sp1 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = small, .b = k1 });
+    const red_mask = try f.emit(b0, .{ .id = 0, .op = .bit_and, .ty = .i64_t, .a = sp1, .b = kff });
+    // 4. Non-positive `abs(-small) -> neg(-small) -> small` (Wait: `abs(neg_small)` where `neg_small = -sp1` in [-8, -1] -> `neg_i64`)
+    const neg_s = try f.emit(b0, .{ .id = 0, .op = .sub_i64, .ty = .i64_t, .a = km1, .b = small }); // [-8, -1]
+    const abs_neg = try f.emit(b0, .{ .id = 0, .op = .math_abs, .ty = .i64_t, .a = neg_s }); // -> neg_i64(neg_s)!
+    // 5. Mod-range comparison: `(x % 10) < 10 -> true`!
+    const x_mod10 = try f.emit(b0, .{ .id = 0, .op = .mod_i64, .ty = .i64_t, .a = x, .b = k10 });
+    const cmp_lt10 = try f.emit(b0, .{ .id = 0, .op = .cmp_lt, .ty = .bool_t, .a = x_mod10, .b = k10 });
+
+    const s1 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = mn_disj, .b = mx_disj });
+    const s2 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s1, .b = div_z });
+    const s3 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s2, .b = mod_id });
+    const s4 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s3, .b = red_mask });
+    const s5 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s4, .b = abs_neg });
+    const tot = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s5, .b = cmp_lt10 });
+    _ = try f.emit(b0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = tot });
+
+    var stats = OptStats{};
+    try propagateValueRanges(testing.allocator, &f, &stats);
+    try ir.verifyFunction(&f);
+    try testing.expect(f.insts.items[mn_disj].dead);
+    try testing.expect(f.insts.items[mx_disj].dead);
+    try testing.expectEqual(ir.Opcode.const_i64, f.insts.items[div_z].op);
+    try testing.expectEqual(@as(i64, 0), f.insts.items[div_z].imm_i64);
+    try testing.expect(f.insts.items[mod_id].dead);
+    try testing.expect(f.insts.items[red_mask].dead);
+    try testing.expectEqual(ir.Opcode.neg_i64, f.insts.items[abs_neg].op);
+    try testing.expectEqual(ir.Opcode.const_bool, f.insts.items[cmp_lt10].op);
+    try testing.expectEqual(@as(i64, 1), f.insts.items[cmp_lt10].imm_i64);
 }
