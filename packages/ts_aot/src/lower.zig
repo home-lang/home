@@ -765,6 +765,7 @@ const FnBuilder = struct {
     ab_vals: std.AutoHashMap(ir.ValueId, void),
     dv_vals: std.AutoHashMap(ir.ValueId, void),
     buf_vals: std.AutoHashMap(ir.ValueId, void),
+    stat_vals: std.AutoHashMap(ir.ValueId, void),
     frozen_vals: std.AutoHashMap(ir.ValueId, void),
     sealed_vals: std.AutoHashMap(ir.ValueId, void),
     bigint_vals: std.AutoHashMap(ir.ValueId, void),
@@ -813,6 +814,7 @@ const FnBuilder = struct {
             .ab_vals = std.AutoHashMap(ir.ValueId, void).init(ctx.allocator),
             .dv_vals = std.AutoHashMap(ir.ValueId, void).init(ctx.allocator),
             .buf_vals = std.AutoHashMap(ir.ValueId, void).init(ctx.allocator),
+            .stat_vals = std.AutoHashMap(ir.ValueId, void).init(ctx.allocator),
             .frozen_vals = std.AutoHashMap(ir.ValueId, void).init(ctx.allocator),
             .sealed_vals = std.AutoHashMap(ir.ValueId, void).init(ctx.allocator),
             .bigint_vals = std.AutoHashMap(ir.ValueId, void).init(ctx.allocator),
@@ -844,6 +846,7 @@ const FnBuilder = struct {
         self.ab_vals.deinit();
         self.dv_vals.deinit();
         self.buf_vals.deinit();
+        self.stat_vals.deinit();
         self.frozen_vals.deinit();
         self.sealed_vals.deinit();
         self.bigint_vals.deinit();
@@ -1067,6 +1070,7 @@ const FnBuilder = struct {
             _ = self.local_fn_aliases.remove(vname);
             if (val_arr_ety) |ety| try self.array_elem_types.put(slot, ety);
             if (self.buf_vals.contains(val)) try self.buf_vals.put(slot, {});
+            if (self.stat_vals.contains(val)) try self.stat_vals.put(slot, {});
             if (self.bigint_vals.contains(val)) try self.bigint_vals.put(slot, {});
             if (self.entry_pair_val_types.get(val)) |pvty| try self.entry_pair_val_types.put(slot, pvty);
             if (self.pair_val_types.get(val)) |pvty| try self.pair_val_types.put(slot, pvty);
@@ -1153,6 +1157,7 @@ const FnBuilder = struct {
                 const val_is_ab = self.ab_vals.contains(val);
                 const val_is_dv = self.dv_vals.contains(val);
                 const val_is_buf = self.buf_vals.contains(val);
+                const val_is_stat = self.stat_vals.contains(val);
                 const val_is_bigint = self.bigint_vals.contains(val);
                 const val_entry_pvty = self.entry_pair_val_types.get(val);
                 const val_pair_vty = self.pair_val_types.get(val);
@@ -1190,6 +1195,7 @@ const FnBuilder = struct {
                     if (val_is_ab) try self.ab_vals.put(slot, {});
                     if (val_is_dv) try self.dv_vals.put(slot, {});
                     if (val_is_buf) try self.buf_vals.put(slot, {});
+                    if (val_is_stat) try self.stat_vals.put(slot, {});
                     if (val_is_bigint) try self.bigint_vals.put(slot, {});
                     if (val_entry_pvty) |pvty| try self.entry_pair_val_types.put(slot, pvty);
                     if (val_pair_vty) |pvty| try self.pair_val_types.put(slot, pvty);
@@ -2109,6 +2115,7 @@ const FnBuilder = struct {
                     if (self.ab_vals.contains(slot)) try self.ab_vals.put(ld, {});
                     if (self.dv_vals.contains(slot)) try self.dv_vals.put(ld, {});
                     if (self.buf_vals.contains(slot)) try self.buf_vals.put(ld, {});
+                    if (self.stat_vals.contains(slot)) try self.stat_vals.put(ld, {});
                     if (self.bigint_vals.contains(slot)) try self.bigint_vals.put(ld, {});
                     if (self.entry_pair_val_types.get(slot)) |pvty| try self.entry_pair_val_types.put(ld, pvty);
                     if (self.pair_val_types.get(slot)) |pvty| try self.pair_val_types.put(ld, pvty);
@@ -3724,6 +3731,18 @@ const FnBuilder = struct {
                         return self.f.emit(self.cur_block, .{ .id = 0, .op = .load_local, .ty = .nanbox_t, .a = res_slot });
                     }
                 }
+                // Native `fs.Stats` property getters (`.size`, `.mtimeMs`)
+                if (self.stat_vals.contains(obj)) {
+                    if (std.mem.eql(u8, fname, "size")) {
+                        const k0 = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+                        const sp = try self.f.emitCallArgs(&.{ obj, k0 });
+                        return self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .i64_t, .symbol = try self.f.internSymbol("__home_rt_fs_stat_i64"), .args_start = sp.start, .args_len = sp.len });
+                    }
+                    if (std.mem.eql(u8, fname, "mtimeMs")) {
+                        const sp = try self.f.emitCallArgs(&.{obj});
+                        return self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .f64_t, .symbol = try self.f.internSymbol("__home_rt_fs_stat_mtime_ms"), .args_start = sp.start, .args_len = sp.len });
+                    }
+                }
                 // Native `URL`, `URLSearchParams`, `ArrayBuffer`, and `DataView` property getters
                 if (self.url_vals.contains(obj)) {
                     if (std.mem.eql(u8, fname, "searchParams")) {
@@ -4570,6 +4589,17 @@ const FnBuilder = struct {
                                 const sp = try self.f.emitCallArgs(&.{ min_v, max_v });
                                 return self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .i64_t, .symbol = try self.f.internSymbol("__home_rt_crypto_random_int"), .args_start = sp.start, .args_len = sp.len });
                             }
+                            if (std.mem.eql(u8, mname, "randomBytes") and lowered_args.items.len >= 1) {
+                                var sz_v = lowered_args.items[0];
+                                if (self.f.insts.items[sz_v].ty == .f64_t) {
+                                    sz_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .f64_to_i64, .ty = .i64_t, .a = sz_v });
+                                }
+                                const sp = try self.f.emitCallArgs(&.{sz_v});
+                                const res = try self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .js_array_t, .symbol = try self.f.internSymbol("__home_rt_crypto_random_bytes"), .args_start = sp.start, .args_len = sp.len });
+                                try self.array_elem_types.put(res, .i64_t);
+                                try self.buf_vals.put(res, {});
+                                return res;
+                            }
                             if (std.mem.eql(u8, mname, "timingSafeEqual") and lowered_args.items.len >= 2) {
                                 const av = lowered_args.items[0];
                                 const bv = lowered_args.items[1];
@@ -4974,6 +5004,58 @@ const FnBuilder = struct {
                                 const sp = try self.f.emitCallArgs(&.{ lowered_args.items[0], lowered_args.items[1] });
                                 return self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .js_string_t, .symbol = try self.f.internSymbol("__home_rt_path_relative"), .args_start = sp.start, .args_len = sp.len });
                             }
+                            if (std.mem.eql(u8, mname, "parse") and lowered_args.items.len >= 1) {
+                                const sid: sema_mod.ShapeId = @intCast(self.sema.shapes.items.len + self.ctx.dyn_shapes.items.len + 1);
+                                var shape = sema_mod.InferredShape{
+                                    .id = sid,
+                                    .name = try std.fmt.allocPrint(self.allocator, "__path_parsed_{d}", .{sid}),
+                                    .module_id = self.mod.id,
+                                    .is_class = false,
+                                    .is_sealed = true,
+                                };
+                                errdefer shape.deinit(self.allocator);
+                                const part_names = [_][]const u8{ "root", "dir", "base", "ext", "name" };
+                                for (part_names, 0..) |pn, pi| {
+                                    try shape.fields.append(self.allocator, .{
+                                        .name = try self.allocator.dupe(u8, pn),
+                                        .kind = .js_string,
+                                        .slot_index = @intCast(pi),
+                                    });
+                                }
+                                try self.ctx.dyn_shapes.append(self.allocator, shape);
+                                const obj = try self.f.emit(self.cur_block, .{
+                                    .id = 0,
+                                    .op = .alloc_aot_obj,
+                                    .ty = .aot_obj_t,
+                                    .shape_id = sid,
+                                    .imm_i64 = 5,
+                                });
+                                try self.val_shapes.put(obj, sid);
+                                for (0..5) |pi| {
+                                    const kv = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = @intCast(pi) });
+                                    const sp = try self.f.emitCallArgs(&.{ lowered_args.items[0], kv });
+                                    const pv = try self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .js_string_t, .symbol = try self.f.internSymbol("__home_rt_path_parse_part"), .args_start = sp.start, .args_len = sp.len });
+                                    _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_field, .ty = .void_t, .a = obj, .b = pv, .shape_id = sid, .slot_index = @intCast(pi) });
+                                }
+                                return obj;
+                            }
+                            if (std.mem.eql(u8, mname, "format") and lowered_args.items.len >= 1) {
+                                const obj_v = lowered_args.items[0];
+                                const null_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+                                var parts = [5]ir.ValueId{ null_v, null_v, null_v, null_v, null_v };
+                                const fnames = [_][]const u8{ "dir", "root", "base", "name", "ext" };
+                                if (self.shapeOfValue(args_hir[0], obj_v)) |sid| {
+                                    if (self.ctx.getShape(sid)) |sh| {
+                                        for (fnames, 0..) |fnm, fi| {
+                                            if (sh.findFieldSlot(fnm)) |slot| {
+                                                parts[fi] = try self.f.emit(self.cur_block, .{ .id = 0, .op = .load_field, .ty = .js_string_t, .a = obj_v, .shape_id = sid, .slot_index = slot });
+                                            }
+                                        }
+                                    }
+                                }
+                                const sp = try self.f.emitCallArgs(&parts);
+                                return self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .js_string_t, .symbol = try self.f.internSymbol("__home_rt_path_format"), .args_start = sp.start, .args_len = sp.len });
+                            }
                         }
                         if (std.mem.eql(u8, oname, "os")) {
                             if (std.mem.eql(u8, mname, "platform")) {
@@ -5056,10 +5138,49 @@ const FnBuilder = struct {
                                 _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .void_t, .symbol = try self.f.internSymbol("__home_rt_fs_mkdir"), .args_start = sp.start, .args_len = sp.len });
                                 return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t });
                             }
-                            if ((std.mem.eql(u8, mname, "unlinkSync") or std.mem.eql(u8, mname, "rmSync")) and lowered_args.items.len >= 1) {
+                            if (std.mem.eql(u8, mname, "unlinkSync") and lowered_args.items.len >= 1) {
                                 const sp = try self.f.emitCallArgs(&.{lowered_args.items[0]});
                                 _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .void_t, .symbol = try self.f.internSymbol("__home_rt_fs_unlink"), .args_start = sp.start, .args_len = sp.len });
                                 return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t });
+                            }
+                            if (std.mem.eql(u8, mname, "rmSync") and lowered_args.items.len >= 1) {
+                                var rec = false;
+                                if (args_hir.len >= 2 and self.hir.kindOf(args_hir[1]) == .object_literal) {
+                                    const ol = hir_mod.objectLiteralOf(self.hir, args_hir[1]);
+                                    for (self.hir.childSlice(ol.props_start, ol.props_len)) |pid| {
+                                        if (self.hir.kindOf(pid) != .object_property) continue;
+                                        const op = hir_mod.objectPropertyOf(self.hir, pid);
+                                        if (identText(self.hir, self.sint, op.key)) |kn| {
+                                            if (std.mem.eql(u8, kn, "recursive") and self.hir.kindOf(op.value) == .literal_bool) {
+                                                if (hir_mod.literalBoolOf(self.hir, op.value)) rec = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                const sp = try self.f.emitCallArgs(&.{lowered_args.items[0]});
+                                const sym = if (rec) "__home_rt_fs_rm_recursive" else "__home_rt_fs_unlink";
+                                _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .void_t, .symbol = try self.f.internSymbol(sym), .args_start = sp.start, .args_len = sp.len });
+                                return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t });
+                            }
+                            if (std.mem.eql(u8, mname, "rmdirSync") and lowered_args.items.len >= 1) {
+                                const sp = try self.f.emitCallArgs(&.{lowered_args.items[0]});
+                                _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .void_t, .symbol = try self.f.internSymbol("__home_rt_fs_rmdir"), .args_start = sp.start, .args_len = sp.len });
+                                return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t });
+                            }
+                            if ((std.mem.eql(u8, mname, "statSync") or std.mem.eql(u8, mname, "lstatSync")) and lowered_args.items.len >= 1) {
+                                const ls_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = if (std.mem.eql(u8, mname, "lstatSync")) 1 else 0 });
+                                const sp = try self.f.emitCallArgs(&.{ lowered_args.items[0], ls_v });
+                                const res = try self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .raw_ptr_t, .symbol = try self.f.internSymbol("__home_rt_fs_stat_obj"), .args_start = sp.start, .args_len = sp.len });
+                                try self.stat_vals.put(res, {});
+                                return res;
+                            }
+                            if (std.mem.eql(u8, mname, "realpathSync") and lowered_args.items.len >= 1) {
+                                const sp = try self.f.emitCallArgs(&.{lowered_args.items[0]});
+                                return self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .js_string_t, .symbol = try self.f.internSymbol("__home_rt_fs_realpath"), .args_start = sp.start, .args_len = sp.len });
+                            }
+                            if (std.mem.eql(u8, mname, "mkdtempSync") and lowered_args.items.len >= 1) {
+                                const sp = try self.f.emitCallArgs(&.{lowered_args.items[0]});
+                                return self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .js_string_t, .symbol = try self.f.internSymbol("__home_rt_fs_mkdtemp"), .args_start = sp.start, .args_len = sp.len });
                             }
                             if (std.mem.eql(u8, mname, "renameSync") and lowered_args.items.len >= 2) {
                                 const sp = try self.f.emitCallArgs(&.{ lowered_args.items[0], lowered_args.items[1] });
@@ -5366,6 +5487,21 @@ const FnBuilder = struct {
                     // 3. Date, RegExp, Map/Set, Array, & String built-in methods
                     const recv = try self.lowerExpr(mp.object);
                     const recv_ty = self.f.insts.items[recv].ty;
+                    if (self.stat_vals.contains(recv)) {
+                        const stat_fk: ?i64 = if (std.mem.eql(u8, mname, "isFile"))
+                            1
+                        else if (std.mem.eql(u8, mname, "isDirectory"))
+                            2
+                        else if (std.mem.eql(u8, mname, "isSymbolicLink"))
+                            3
+                        else
+                            null;
+                        if (stat_fk) |fk| {
+                            const kv = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = fk });
+                            const sp = try self.f.emitCallArgs(&.{ recv, kv });
+                            return self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .bool_t, .symbol = try self.f.internSymbol("__home_rt_fs_stat_i64"), .args_start = sp.start, .args_len = sp.len });
+                        }
+                    }
                     if (self.url_vals.contains(recv)) {
                         if (std.mem.eql(u8, mname, "toString") or std.mem.eql(u8, mname, "toJSON")) {
                             const f10 = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 10 });
@@ -6239,6 +6375,31 @@ const FnBuilder = struct {
                             const fv = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = b64_flags });
                             const sp = try self.f.emitCallArgs(&.{ recv, fv });
                             return self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .js_string_t, .symbol = try self.f.internSymbol("__home_rt_u8_to_base64"), .args_start = sp.start, .args_len = sp.len });
+                        }
+                        if (std.mem.eql(u8, mname, "with") and lowered_args.items.len >= 2) {
+                            const ety = self.array_elem_types.get(recv) orelse .i64_t;
+                            var idx_v = lowered_args.items[0];
+                            if (self.f.insts.items[idx_v].ty == .f64_t) {
+                                idx_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .f64_to_i64, .ty = .i64_t, .a = idx_v });
+                            }
+                            var val_v = lowered_args.items[1];
+                            if (ety == .f64_t or self.f.insts.items[val_v].ty == .f64_t) {
+                                val_v = try self.toF64(val_v);
+                                const sp_cl = try self.f.emitCallArgs(&.{recv});
+                                const cloned = try self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .js_array_t, .symbol = try self.f.internSymbol("__home_rt_packed_arr_clone"), .args_start = sp_cl.start, .args_len = sp_cl.len });
+                                const len_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .array_len, .ty = .i64_t, .a = cloned });
+                                const z0 = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+                                const is_neg = try self.f.emit(self.cur_block, .{ .id = 0, .op = .cmp_lt, .ty = .bool_t, .a = idx_v, .b = z0 });
+                                const add_len = try self.f.emit(self.cur_block, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = len_v, .b = idx_v });
+                                const norm_idx = try self.f.emit(self.cur_block, .{ .id = 0, .op = .select, .ty = .i64_t, .a = is_neg, .b = add_len, .c = idx_v });
+                                _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .set_packed_elem, .ty = .void_t, .a = cloned, .b = norm_idx, .c = val_v });
+                                try self.array_elem_types.put(cloned, .f64_t);
+                                return cloned;
+                            }
+                            const sp = try self.f.emitCallArgs(&.{ recv, idx_v, val_v });
+                            const res = try self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .js_array_t, .symbol = try self.f.internSymbol("__home_rt_packed_arr_with"), .args_start = sp.start, .args_len = sp.len });
+                            try self.array_elem_types.put(res, ety);
+                            return res;
                         }
                         if (std.mem.eql(u8, mname, "toReversed")) {
                             const ety = self.array_elem_types.get(recv) orelse .i64_t;
