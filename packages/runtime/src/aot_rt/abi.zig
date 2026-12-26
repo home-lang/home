@@ -62,6 +62,7 @@ pub const AotRuntime = struct {
     microtask_head: usize = 0,
     draining_microtasks: bool = false,
     promises: std.ArrayListUnmanaged(*PromiseCell) = .empty,
+    promise_index: std.AutoHashMapUnmanaged(usize, *PromiseCell) = .empty,
     pc_table: []const PcLocation = &.{},
     /// Optional captured stdout buffer for deterministic in-process testing.
     test_stdout: ?*std.ArrayListUnmanaged(u8) = null,
@@ -103,6 +104,7 @@ pub const AotRuntime = struct {
             p.waiters.deinit(self.allocator);
             self.allocator.destroy(p);
         }
+        self.promise_index.deinit(self.allocator);
         self.promises.deinit(self.allocator);
         self.microtasks.deinit(self.allocator);
         self.heap.deinit();
@@ -301,19 +303,23 @@ pub export fn __home_rt_set_prop_ic(
 
 pub export fn __home_rt_alloc_array(rt: *AotRuntime, initial_cap: u32) callconv(.c) u64 {
     const cap = @max(initial_cap, 4);
-    const mem = rt.heap.allocRawUninit(@sizeOf(sm.ArrayCell)) catch return Value.undefinedVal().bits();
-    const arr: *sm.ArrayCell = @ptrCast(mem.ptr);
     const backing = rt.allocator.alloc(Value, cap) catch return Value.undefinedVal().bits();
-    rt.heap.trackAuxValues(backing) catch {
+    rt.heap.aux_value_allocs.ensureUnusedCapacity(rt.heap.allocator, 1) catch {
         rt.allocator.free(backing);
         return Value.undefinedVal().bits();
     };
+    const mem = rt.heap.allocRawUninit(@sizeOf(sm.ArrayCell)) catch {
+        rt.allocator.free(backing);
+        return Value.undefinedVal().bits();
+    };
+    const arr: *sm.ArrayCell = @ptrCast(mem.ptr);
     arr.* = .{
         .gc = nb.GcHeader.init(.array, @sizeOf(sm.ArrayCell), false),
         .len = 0,
         .cap = cap,
         .data = backing.ptr,
     };
+    rt.heap.aux_value_allocs.putAssumeCapacity(@intFromPtr(backing.ptr), backing.len);
     return Value.fromArrayPtr(arr).bits();
 }
 
@@ -504,14 +510,29 @@ pub export fn __home_rt_take_exception(rt: *AotRuntime) callconv(.c) u64 {
 pub export fn __home_rt_promise_new(rt: *AotRuntime) callconv(.c) ?*PromiseCell {
     const p = rt.allocator.create(PromiseCell) catch return null;
     p.* = .{};
-    rt.promises.append(rt.allocator, p) catch {};
+    rt.promises.append(rt.allocator, p) catch {
+        rt.allocator.destroy(p);
+        return null;
+    };
+    rt.promise_index.put(rt.allocator, @intFromPtr(p), p) catch {};
     return p;
 }
 
-pub export fn __home_rt_promise_resolve(rt: *AotRuntime, p: *PromiseCell, val_bits: u64) callconv(.c) void {
+pub export fn __home_rt_promise_new_simple() callconv(.c) ?*PromiseCell {
+    const mem = g_nursery.alloc(@sizeOf(PromiseCell)) orelse return null;
+    const p: *PromiseCell = @ptrCast(mem);
+    p.* = .{};
+    return p;
+}
+
+pub export fn __home_rt_promise_resolve(rt_opt: ?*AotRuntime, p: *PromiseCell, val_bits: u64) callconv(.c) void {
     if (p.state != .pending) return;
     p.state = .fulfilled;
     p.result_bits = val_bits;
+    const rt = rt_opt orelse {
+        p.waiters.clearRetainingCapacity();
+        return;
+    };
     for (p.waiters.items) |w| {
         rt.microtasks.append(rt.allocator, .{
             .resume_fn = w.resume_fn,
@@ -523,10 +544,14 @@ pub export fn __home_rt_promise_resolve(rt: *AotRuntime, p: *PromiseCell, val_bi
     p.waiters.clearRetainingCapacity();
 }
 
-pub export fn __home_rt_promise_reject(rt: *AotRuntime, p: *PromiseCell, err_bits: u64) callconv(.c) void {
+pub export fn __home_rt_promise_reject(rt_opt: ?*AotRuntime, p: *PromiseCell, err_bits: u64) callconv(.c) void {
     if (p.state != .pending) return;
     p.state = .rejected;
     p.result_bits = err_bits;
+    const rt = rt_opt orelse {
+        p.waiters.clearRetainingCapacity();
+        return;
+    };
     for (p.waiters.items) |w| {
         rt.microtasks.append(rt.allocator, .{
             .resume_fn = w.resume_fn,
@@ -539,11 +564,12 @@ pub export fn __home_rt_promise_reject(rt: *AotRuntime, p: *PromiseCell, err_bit
 }
 
 pub export fn __home_rt_await_attach(
-    rt: *AotRuntime,
+    rt_opt: ?*AotRuntime,
     p: *PromiseCell,
     resume_fn: *const fn (*AotRuntime, *anyopaque, u64, bool) callconv(.c) void,
     state_ptr: *anyopaque,
 ) callconv(.c) void {
+    const rt = rt_opt orelse return;
     if (p.state == .pending) {
         p.waiters.append(rt.allocator, .{ .resume_fn = resume_fn, .state_ptr = state_ptr }) catch {};
     } else {
@@ -557,32 +583,28 @@ pub export fn __home_rt_await_attach(
 }
 
 /// NaN-box-safe `await` attachment called by `coroutine_lower.zig` (Finding #90):
-/// if `awaited_bits` is a known `PromiseCell` tracked by `rt`, attach the continuation;
-/// otherwise (ECMAScript `Promise.resolve(x)` for non-promise scalars/strings/objects),
-/// immediately enqueue a microtask resuming with `awaited_bits`!
+/// O(1) lookup via `rt.promise_index` for tracked `PromiseCell`s; otherwise immediately
+/// enqueues a microtask resuming with `awaited_bits` (ECMAScript `Promise.resolve(x)`).
 pub export fn __home_rt_await_attach_val(
-    rt: *AotRuntime,
+    rt_opt: ?*AotRuntime,
     awaited_bits: u64,
     resume_fn: *const fn (*AotRuntime, *anyopaque, u64, bool) callconv(.c) void,
     state_ptr: *anyopaque,
 ) callconv(.c) void {
+    const rt = rt_opt orelse return;
     const v = Value.fromBits(awaited_bits);
     if (v.tag() == .object) {
         const addr: usize = @intCast(v.payload());
-        for (rt.promises.items) |p| {
-            if (@intFromPtr(p) == addr) {
-                __home_rt_await_attach(rt, p, resume_fn, state_ptr);
-                return;
-            }
+        if (rt.promise_index.get(addr)) |p| {
+            __home_rt_await_attach(rt, p, resume_fn, state_ptr);
+            return;
         }
     }
-    // Also support raw `*PromiseCell` pointers passed unboxed.
     if (v.tag() == null) {
-        for (rt.promises.items) |p| {
-            if (@intFromPtr(p) == awaited_bits) {
-                __home_rt_await_attach(rt, p, resume_fn, state_ptr);
-                return;
-            }
+        const addr: usize = @truncate(awaited_bits);
+        if (rt.promise_index.get(addr)) |p| {
+            __home_rt_await_attach(rt, p, resume_fn, state_ptr);
+            return;
         }
     }
     rt.microtasks.append(rt.allocator, .{
@@ -591,6 +613,117 @@ pub export fn __home_rt_await_attach_val(
         .value_bits = awaited_bits,
         .is_throw = false,
     }) catch {};
+}
+
+/// Resolve an `AotObjectHeader` pointer from either a raw pointer or a NaN-boxed `.object` value.
+fn resolveAotObjectPtr(obj_bits: u64) ?*AotObjectHeader {
+    if (obj_bits == 0) return null;
+    const v = Value.fromBits(obj_bits);
+    if (v.tag()) |t| {
+        if (t != .object) return null;
+        const addr: usize = @intCast(v.payload());
+        if (addr == 0) return null;
+        return @ptrFromInt(addr);
+    }
+    const addr: usize = @truncate(obj_bits);
+    if (addr < 4096) return null;
+    return @ptrFromInt(addr);
+}
+
+/// Standalone dynamic property read for `get_prop_ic` (handles both shaped and unshaped AOT objects).
+pub export fn __home_rt_get_prop_dyn(obj_bits: u64, key_ptr: [*]const u8, key_len: u64) callconv(.c) u64 {
+    const obj = resolveAotObjectPtr(obj_bits) orelse return Value.undefinedVal().bits();
+    const key = key_ptr[0..@intCast(key_len)];
+    if (@intFromPtr(obj.shape) != 0) {
+        return obj.getProperty(key).bits();
+    }
+    if (obj.overflow) |ov| {
+        if (ov.get(key)) |val| return val.bits();
+    }
+    return Value.undefinedVal().bits();
+}
+
+/// Standalone dynamic property write for `set_prop_ic` (handles both shaped and unshaped AOT objects).
+pub export fn __home_rt_set_prop_dyn(obj_bits: u64, key_ptr: [*]const u8, key_len: u64, val_bits: u64) callconv(.c) void {
+    const obj = resolveAotObjectPtr(obj_bits) orelse return;
+    if ((obj.flags & cs.ObjectFlags.frozen) != 0) return;
+    const key = key_ptr[0..@intCast(key_len)];
+    const val = Value.fromBits(val_bits);
+    if (@intFromPtr(obj.shape) != 0) {
+        _ = obj.setProperty(std.heap.c_allocator, key, val) catch false;
+        return;
+    }
+    if ((obj.flags & cs.ObjectFlags.sealed) != 0) {
+        if (obj.overflow) |ov| {
+            if (ov.get(key) != null) ov.put(key, val) catch {};
+        }
+        return;
+    }
+    if (obj.overflow == null) {
+        obj.overflow = cs.OverflowMap.create(std.heap.c_allocator) catch return;
+        obj.flags |= cs.ObjectFlags.has_overflow;
+    }
+    obj.overflow.?.put(key, val) catch {};
+}
+
+/// Standalone dynamic property delete for JS `delete obj.prop` (returns 1 on success, 0 if frozen/sealed).
+pub export fn __home_rt_delete_prop_dyn(obj_bits: u64, key_ptr: [*]const u8, key_len: u64) callconv(.c) i64 {
+    const obj = resolveAotObjectPtr(obj_bits) orelse return 1;
+    if ((obj.flags & (cs.ObjectFlags.frozen | cs.ObjectFlags.sealed)) != 0) return 0;
+    const key = key_ptr[0..@intCast(key_len)];
+    if (@intFromPtr(obj.shape) != 0) {
+        return if (obj.deleteProperty(std.heap.c_allocator, key) catch true) 1 else 0;
+    }
+    if (obj.overflow) |ov| {
+        _ = ov.deleteKey(key);
+    }
+    return 1;
+}
+
+/// Standalone dynamic `key in obj` check (returns 1 if present, else 0).
+pub export fn __home_rt_has_prop_dyn(obj_bits: u64, key_ptr: [*]const u8, key_len: u64) callconv(.c) i64 {
+    const obj = resolveAotObjectPtr(obj_bits) orelse return 0;
+    const key = key_ptr[0..@intCast(key_len)];
+    if (@intFromPtr(obj.shape) != 0) {
+        if (obj.shape.findField(key)) |f| {
+            if (obj.overflow) |ov| {
+                if (f.slot_index < 64 and (ov.deleted_inline_mask & (@as(u64, 1) << @intCast(f.slot_index))) != 0) {
+                    return if (ov.get(key) != null) 1 else 0;
+                }
+            }
+            return 1;
+        }
+    }
+    if (obj.overflow) |ov| {
+        if (ov.get(key) != null) return 1;
+    }
+    return 0;
+}
+
+/// Standalone dynamic property delete taking a `SimpleStr` key (for `delete obj.prop` / `delete obj[k]`).
+pub export fn __home_rt_delete_prop_str(obj_bits: u64, key_opt: ?*const SimpleStr) callconv(.c) i64 {
+    const key = (key_opt orelse return 1).slice();
+    return __home_rt_delete_prop_dyn(obj_bits, key.ptr, key.len);
+}
+
+/// Standalone dynamic `key in obj` check taking a `SimpleStr` key.
+pub export fn __home_rt_has_prop_str(obj_bits: u64, key_opt: ?*const SimpleStr) callconv(.c) i64 {
+    const key = (key_opt orelse return 0).slice();
+    return __home_rt_has_prop_dyn(obj_bits, key.ptr, key.len);
+}
+
+/// Exact ECMAScript nullish check (`val === null || val === undefined`) for NaN-boxed `Value` bits.
+pub export fn __home_rt_is_nullish_nanbox(val_bits: u64) callconv(.c) i64 {
+    const v = Value.fromBits(val_bits);
+    const t = v.tag() orelse return 0;
+    return if (t == .null or t == .undefined) 1 else 0;
+}
+
+/// Exact ECMAScript `val === undefined` check for NaN-boxed `Value` bits (used by destructuring defaults).
+pub export fn __home_rt_is_undef_nanbox(val_bits: u64) callconv(.c) i64 {
+    const v = Value.fromBits(val_bits);
+    const t = v.tag() orelse return 0;
+    return if (t == .undefined) 1 else 0;
 }
 
 pub export fn __home_rt_run_microtasks(rt: *AotRuntime) callconv(.c) void {
@@ -1089,16 +1222,66 @@ pub export fn __home_rt_str_eq(a: ?*const SimpleStr, b: ?*const SimpleStr) callc
     return if (std.mem.eql(u8, sa, sb)) 1 else 0;
 }
 
-/// Lexicographical UTF-8 comparison for AOT `SimpleStr` values (`<`, `<=`, `>`, `>=`, `localeCompare`).
+/// Decode the next UTF-16 code unit from a UTF-8 byte slice (supporting astral surrogate pairs).
+const Utf16Cursor = struct {
+    bytes: []const u8,
+    pos: usize = 0,
+    pending_low: u16 = 0,
+
+    fn next(self: *Utf16Cursor) ?u16 {
+        if (self.pending_low != 0) {
+            const lo = self.pending_low;
+            self.pending_low = 0;
+            return lo;
+        }
+        if (self.pos >= self.bytes.len) return null;
+        const b = self.bytes[self.pos];
+        if (b < 0x80) {
+            self.pos += 1;
+            return b;
+        }
+        const seq_len = std.unicode.utf8ByteSequenceLength(b) catch {
+            self.pos += 1;
+            return b;
+        };
+        if (self.pos + seq_len > self.bytes.len) {
+            self.pos += 1;
+            return b;
+        }
+        const cp = std.unicode.utf8Decode(self.bytes[self.pos .. self.pos + seq_len]) catch {
+            self.pos += 1;
+            return b;
+        };
+        self.pos += seq_len;
+        if (cp <= 0xFFFF) return @intCast(cp);
+        const adj = cp - 0x10000;
+        self.pending_low = @intCast(0xDC00 + (adj & 0x3FF));
+        return @intCast(0xD800 + (adj >> 10));
+    }
+};
+
+/// Lexicographical UTF-16 code-unit comparison matching ECMA-262 relational string operators (`<`, `<=`, `>`, `>=`).
 pub export fn __home_rt_str_cmp(a: ?*const SimpleStr, b: ?*const SimpleStr) callconv(.c) i64 {
     if (a == b) return 0;
     const sa = if (a) |p| p.slice() else "";
     const sb = if (b) |p| p.slice() else "";
-    return switch (std.mem.order(u8, sa, sb)) {
-        .lt => -1,
-        .eq => 0,
-        .gt => 1,
-    };
+    if (isAllAscii(sa) and isAllAscii(sb)) {
+        return switch (std.mem.order(u8, sa, sb)) {
+            .lt => -1,
+            .eq => 0,
+            .gt => 1,
+        };
+    }
+    var ca = Utf16Cursor{ .bytes = sa };
+    var cb = Utf16Cursor{ .bytes = sb };
+    while (true) {
+        const ua = ca.next();
+        const ub = cb.next();
+        if (ua == null and ub == null) return 0;
+        if (ua == null) return -1;
+        if (ub == null) return 1;
+        if (ua.? != ub.?) return if (ua.? < ub.?) -1 else 1;
+    }
 }
 
 pub export fn __home_rt_str_char_code_at(s: ?*const SimpleStr, idx: i64) callconv(.c) i64 {
@@ -1221,7 +1404,35 @@ pub export fn __home_rt_str_replace(
         if (replace_all == 0) {
             return __home_rt_str_concat_simple(to_opt, s_opt);
         }
-        return @constCast(s_opt.?);
+        // ECMA-262 String.prototype.replaceAll("", to): insert `to` before each code unit and at end.
+        var total_bytes: usize = to.len;
+        var scan_i: usize = 0;
+        while (scan_i < src.len) {
+            const seq_len = std.unicode.utf8ByteSequenceLength(src[scan_i]) catch 1;
+            const step = if (scan_i + seq_len <= src.len) seq_len else 1;
+            total_bytes = std.math.add(usize, total_bytes, step) catch return null;
+            total_bytes = std.math.add(usize, total_bytes, to.len) catch return null;
+            scan_i += step;
+        }
+        const alloc_sz = std.math.add(usize, @sizeOf(SimpleStr), total_bytes) catch return null;
+        const mem = g_nursery.allocUninit(alloc_sz) orelse return null;
+        const out: *SimpleStr = @ptrCast(mem);
+        const dst: [*]u8 = @as([*]u8, @ptrCast(mem)) + @sizeOf(SimpleStr);
+        var dst_off: usize = 0;
+        @memcpy(dst[dst_off .. dst_off + to.len], to);
+        dst_off += to.len;
+        scan_i = 0;
+        while (scan_i < src.len) {
+            const seq_len = std.unicode.utf8ByteSequenceLength(src[scan_i]) catch 1;
+            const step = if (scan_i + seq_len <= src.len) seq_len else 1;
+            @memcpy(dst[dst_off .. dst_off + step], src[scan_i .. scan_i + step]);
+            dst_off += step;
+            @memcpy(dst[dst_off .. dst_off + to.len], to);
+            dst_off += to.len;
+            scan_i += step;
+        }
+        out.* = .{ .ptr = dst, .len = dst_off };
+        return out;
     }
     if (replace_all == 0) {
         const pos = std.mem.indexOf(u8, src, from) orelse return @constCast(s_opt.?);
@@ -1270,9 +1481,13 @@ pub export fn __home_rt_str_split(s_opt: ?*const SimpleStr, sep_opt: ?*const Sim
     const sep = if (sep_opt) |sp| sp.slice() else "";
     const out = __home_rt_packed_arr_new(8) orelse return null;
     if (sep.len == 0) {
-        for (0..src.len) |i| {
-            const ch = __home_rt_str_from_lit(src.ptr + i, 1) orelse break;
+        var i: usize = 0;
+        while (i < src.len) {
+            const seq_len = std.unicode.utf8ByteSequenceLength(src[i]) catch 1;
+            const step = if (i + seq_len <= src.len) seq_len else 1;
+            const ch = __home_rt_str_from_lit(src.ptr + i, step) orelse break;
             _ = __home_rt_packed_arr_push(out, @intFromPtr(ch));
+            i += step;
         }
         return out;
     }
@@ -1295,22 +1510,46 @@ pub export fn __home_rt_str_pad(
 ) callconv(.c) ?*SimpleStr {
     const src = (s_opt orelse return __home_rt_str_from_lit("", 0)).slice();
     if (target_len_raw <= 0) return @constCast(s_opt.?);
-    const target_len: usize = @intCast(target_len_raw);
-    if (target_len <= src.len) return @constCast(s_opt.?);
+    const target_u16: usize = @intCast(target_len_raw);
+    const src_u16 = utf16CodeUnitLen(src);
+    if (target_u16 <= src_u16) return @constCast(s_opt.?);
     const pad = if (pad_opt) |p| p.slice() else " ";
-    if (pad.len == 0) return @constCast(s_opt.?);
-    const need = target_len - src.len;
-    const mem = g_nursery.allocUninit(@sizeOf(SimpleStr) + target_len) orelse return null;
+    const pad_u16 = utf16CodeUnitLen(pad);
+    if (pad_u16 == 0) return @constCast(s_opt.?);
+    const need_u16 = target_u16 - src_u16;
+    const full_reps = need_u16 / pad_u16;
+    const rem_u16 = need_u16 % pad_u16;
+    const rem_bytes = utf16IndexToByteOffset(pad, rem_u16);
+    const full_bytes = std.math.mul(usize, full_reps, pad.len) catch return null;
+    const pad_total_bytes = std.math.add(usize, full_bytes, rem_bytes) catch return null;
+    const total_bytes = std.math.add(usize, src.len, pad_total_bytes) catch return null;
+    const alloc_sz = std.math.add(usize, @sizeOf(SimpleStr), total_bytes) catch return null;
+    const mem = g_nursery.allocUninit(alloc_sz) orelse return null;
     const out: *SimpleStr = @ptrCast(mem);
     const dst: [*]u8 = @as([*]u8, @ptrCast(mem)) + @sizeOf(SimpleStr);
     if (is_start != 0) {
-        for (0..need) |i| dst[i] = pad[i % pad.len];
-        @memcpy(dst[need..target_len], src);
+        var off: usize = 0;
+        for (0..full_reps) |_| {
+            @memcpy(dst[off .. off + pad.len], pad);
+            off += pad.len;
+        }
+        if (rem_bytes > 0) {
+            @memcpy(dst[off .. off + rem_bytes], pad[0..rem_bytes]);
+            off += rem_bytes;
+        }
+        @memcpy(dst[off .. off + src.len], src);
     } else {
         @memcpy(dst[0..src.len], src);
-        for (0..need) |i| dst[src.len + i] = pad[i % pad.len];
+        var off: usize = src.len;
+        for (0..full_reps) |_| {
+            @memcpy(dst[off .. off + pad.len], pad);
+            off += pad.len;
+        }
+        if (rem_bytes > 0) {
+            @memcpy(dst[off .. off + rem_bytes], pad[0..rem_bytes]);
+        }
     }
-    out.* = .{ .ptr = dst, .len = target_len };
+    out.* = .{ .ptr = dst, .len = total_bytes };
     return out;
 }
 
@@ -2091,22 +2330,51 @@ pub export fn __home_rt_uri_decode(s_opt: ?*const SimpleStr, is_comp_i: i64) cal
 
 pub export fn __home_rt_b64_encode(s_opt: ?*const SimpleStr) callconv(.c) ?*SimpleStr {
     const s = if (s_opt) |p| p.slice() else return __home_rt_str_from_lit("", 0);
-    const out_len = ((s.len + 2) / 3) * 4;
+    // WHATWG btoa(): input must be a Latin-1 byte string (every code point <= U+00FF).
+    var latin1 = std.ArrayList(u8).empty;
+    defer latin1.deinit(std.heap.c_allocator);
+    if (isAllAscii(s)) {
+        latin1.appendSlice(std.heap.c_allocator, s) catch return null;
+    } else {
+        var idx: usize = 0;
+        while (idx < s.len) {
+            const seq_len = std.unicode.utf8ByteSequenceLength(s[idx]) catch {
+                __home_rt_throw_simple(Value.fromI64(1).bits());
+                return null;
+            };
+            if (idx + seq_len > s.len) {
+                __home_rt_throw_simple(Value.fromI64(1).bits());
+                return null;
+            }
+            const cp = std.unicode.utf8Decode(s[idx .. idx + seq_len]) catch {
+                __home_rt_throw_simple(Value.fromI64(1).bits());
+                return null;
+            };
+            if (cp > 0xFF) {
+                __home_rt_throw_simple(Value.fromI64(1).bits());
+                return null;
+            }
+            latin1.append(std.heap.c_allocator, @intCast(cp)) catch return null;
+            idx += seq_len;
+        }
+    }
+    const bytes = latin1.items;
+    const out_len = ((bytes.len + 2) / 3) * 4;
     const mem = g_nursery.allocUninit(@sizeOf(SimpleStr) + out_len) orelse return null;
     const out: *SimpleStr = @ptrCast(mem);
     const dst: [*]u8 = @as([*]u8, @ptrCast(mem)) + @sizeOf(SimpleStr);
     const tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     var i: usize = 0;
     var o: usize = 0;
-    while (i < s.len) : (i += 3) {
-        const b0: u32 = s[i];
-        const b1: u32 = if (i + 1 < s.len) s[i + 1] else 0;
-        const b2: u32 = if (i + 2 < s.len) s[i + 2] else 0;
+    while (i < bytes.len) : (i += 3) {
+        const b0: u32 = bytes[i];
+        const b1: u32 = if (i + 1 < bytes.len) bytes[i + 1] else 0;
+        const b2: u32 = if (i + 2 < bytes.len) bytes[i + 2] else 0;
         const triple = (b0 << 16) | (b1 << 8) | b2;
         dst[o] = tbl[(triple >> 18) & 0x3F];
         dst[o + 1] = tbl[(triple >> 12) & 0x3F];
-        dst[o + 2] = if (i + 1 < s.len) tbl[(triple >> 6) & 0x3F] else '=';
-        dst[o + 3] = if (i + 2 < s.len) tbl[triple & 0x3F] else '=';
+        dst[o + 2] = if (i + 1 < bytes.len) tbl[(triple >> 6) & 0x3F] else '=';
+        dst[o + 3] = if (i + 2 < bytes.len) tbl[triple & 0x3F] else '=';
         o += 4;
     }
     out.* = .{ .ptr = dst, .len = out_len };
@@ -2124,25 +2392,57 @@ fn b64Val(c: u8) ?u8 {
 
 pub export fn __home_rt_b64_decode(s_opt: ?*const SimpleStr) callconv(.c) ?*SimpleStr {
     const s = if (s_opt) |p| p.slice() else return __home_rt_str_from_lit("", 0);
-    const max_len = (s.len / 4) * 3 + 3;
-    const mem = g_nursery.allocUninit(@sizeOf(SimpleStr) + max_len) orelse return null;
-    const out: *SimpleStr = @ptrCast(mem);
-    const dst: [*]u8 = @as([*]u8, @ptrCast(mem)) + @sizeOf(SimpleStr);
+    // WHATWG forgiving-base64: strip ASCII whitespace, validate length % 4 != 1 and trailing `=` only.
+    var clean = std.ArrayList(u8).empty;
+    defer clean.deinit(std.heap.c_allocator);
+    for (s) |c| {
+        if (c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == '\x0C') continue;
+        clean.append(std.heap.c_allocator, c) catch return null;
+    }
+    var trimmed = clean.items;
+    if (trimmed.len % 4 == 0) {
+        if (trimmed.len >= 2 and trimmed[trimmed.len - 1] == '=' and trimmed[trimmed.len - 2] == '=') {
+            trimmed = trimmed[0 .. trimmed.len - 2];
+        } else if (trimmed.len >= 1 and trimmed[trimmed.len - 1] == '=') {
+            trimmed = trimmed[0 .. trimmed.len - 1];
+        }
+    }
+    if (trimmed.len % 4 == 1) {
+        __home_rt_throw_simple(Value.fromI64(1).bits());
+        return null;
+    }
+    var decoded_bytes = std.ArrayList(u8).empty;
+    defer decoded_bytes.deinit(std.heap.c_allocator);
     var acc: u32 = 0;
     var bits: u5 = 0;
-    var o: usize = 0;
-    for (s) |c| {
-        if (c == '=' or c == ' ' or c == '\t' or c == '\n' or c == '\r') continue;
-        const v = b64Val(c) orelse break;
+    for (trimmed) |c| {
+        const v = b64Val(c) orelse {
+            __home_rt_throw_simple(Value.fromI64(1).bits());
+            return null;
+        };
         acc = (acc << 6) | v;
         bits += 6;
         if (bits >= 8) {
             bits -= 8;
-            dst[o] = @intCast((acc >> bits) & 0xFF);
-            o += 1;
+            decoded_bytes.append(std.heap.c_allocator, @intCast((acc >> bits) & 0xFF)) catch return null;
         }
     }
-    out.* = .{ .ptr = dst, .len = o };
+    // Re-encode decoded Latin-1 bytes as UTF-8 so `SimpleStr` preserves code points 0x00..0xFF.
+    var utf8_out = std.ArrayList(u8).empty;
+    defer utf8_out.deinit(std.heap.c_allocator);
+    for (decoded_bytes.items) |b| {
+        if (b < 0x80) {
+            utf8_out.append(std.heap.c_allocator, b) catch return null;
+        } else {
+            utf8_out.append(std.heap.c_allocator, @intCast(0xC0 | (b >> 6))) catch return null;
+            utf8_out.append(std.heap.c_allocator, @intCast(0x80 | (b & 0x3F))) catch return null;
+        }
+    }
+    const mem = g_nursery.allocUninit(@sizeOf(SimpleStr) + utf8_out.items.len) orelse return null;
+    const out: *SimpleStr = @ptrCast(mem);
+    const dst: [*]u8 = @as([*]u8, @ptrCast(mem)) + @sizeOf(SimpleStr);
+    if (utf8_out.items.len > 0) @memcpy(dst[0..utf8_out.items.len], utf8_out.items);
+    out.* = .{ .ptr = dst, .len = utf8_out.items.len };
     return out;
 }
 

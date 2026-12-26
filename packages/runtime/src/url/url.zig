@@ -113,11 +113,8 @@ pub const URL = struct {
     }
 
     pub fn s3Path(this: *const URL) string {
-        // Remove the protocol if present; return host + pathname. The previous
-        // `href.len - (search.len + hash.len)` trim underflowed (usize) when the
-        // parsed search/hash lengths exceeded the protocol-stripped href,
-        // slicing out of bounds; upstream drops the trim entirely.
-        return if (this.protocol.len > 0 and this.href.len > this.protocol.len + 2) this.href[this.protocol.len + 2 ..] else this.href;
+        // Strip `s3://` (`protocol.len + 3`), returning `bucket/key`.
+        return if (this.protocol.len > 0 and this.href.len > this.protocol.len + 3) this.href[this.protocol.len + 3 ..] else this.href;
     }
 
     pub fn displayHost(this: *const URL) bun.fmt.HostFormatter {
@@ -196,8 +193,10 @@ pub const URL = struct {
 
         var buf_i: usize = 0;
         for (path_parts[0..path_end]) |part| {
-            bun.copy(u8, buf[buf_i..], part);
-            buf_i += part.len;
+            const copy_len = @min(part.len, buf.len - buf_i);
+            if (copy_len == 0) break;
+            bun.copy(u8, buf[buf_i .. buf_i + copy_len], part[0..copy_len]);
+            buf_i += copy_len;
         }
         return normalizeURLPath(buf[0..buf_i], out);
     }
@@ -252,15 +251,20 @@ pub const URL = struct {
 
                 if (!is_relative_path) {
 
-                    // if there's no protocol or @, it's ambiguous whether the colon is a port or a username.
+                    // Split userinfo on the last `@` before the authority terminator (`/`, `?`, `#`).
                     if (offset > 0) {
-                        // see https://github.com/oven-sh/bun/issues/1390
-                        const first_at = strings.indexOfChar(base[offset..], '@') orelse 0;
-                        const first_colon = strings.indexOfChar(base[offset..], ':') orelse 0;
-
-                        if (first_at > first_colon and first_at < (strings.indexOfChar(base[offset..], '/') orelse std.math.maxInt(u32))) {
-                            offset += url.parseUsername(base[offset..]) orelse 0;
-                            offset += url.parsePassword(base[offset..]) orelse 0;
+                        const rem = base[offset..];
+                        const auth_end = std.mem.indexOfAny(u8, rem, "/?#") orelse rem.len;
+                        if (std.mem.lastIndexOfScalar(u8, rem[0..auth_end], '@')) |at_pos| {
+                            const userinfo = rem[0..at_pos];
+                            if (std.mem.indexOfScalar(u8, userinfo, ':')) |colon_pos| {
+                                url.username = userinfo[0..colon_pos];
+                                url.password = userinfo[colon_pos + 1 ..];
+                            } else {
+                                url.username = userinfo;
+                                url.password = "";
+                            }
+                            offset += @intCast(at_pos + 1);
                         }
                     }
 
@@ -427,8 +431,8 @@ pub const URL = struct {
                 ipv6_i = if (ipv6_i == null and str[i] == ']') i else ipv6_i;
                 colon_i = if (ipv6_i != null and colon_i == null and str[i] == ':') i else colon_i;
                 switch (str[i]) {
-                    // alright, we found the slash or "?"
-                    '?', '/' => {
+                    // Stop authority/host at '/', '?', or '#' to prevent host/fragment confusion.
+                    '?', '/', '#' => {
                         break;
                     },
                     else => {},
@@ -457,8 +461,8 @@ pub const URL = struct {
                 colon_i = if (colon_i == null and str[i] == ':') i else colon_i;
 
                 switch (str[i]) {
-                    // alright, we found the slash or "?"
-                    '?', '/' => {
+                    // Stop authority/host at '/', '?', or '#' to prevent host/fragment confusion.
+                    '?', '/', '#' => {
                         break;
                     },
                     else => {},
@@ -571,14 +575,20 @@ pub const QueryStringMap = struct {
 
     pub fn getIndex(this: *const QueryStringMap, input: string) ?usize {
         const hash = bun.hash(input);
-        return std.mem.indexOfScalar(u64, this.list.items(.name_hash), hash);
+        const _slice = this.list.slice();
+        const hashes = _slice.items(.name_hash);
+        const names = _slice.items(.name);
+        var pos: usize = 0;
+        while (std.mem.indexOfScalarPos(u64, hashes, pos, hash)) |i| {
+            if (std.mem.eql(u8, this.str(names[i]), input)) return i;
+            pos = i + 1;
+        }
+        return null;
     }
 
     pub fn get(this: *const QueryStringMap, input: string) ?string {
-        const hash = bun.hash(input);
-        const _slice = this.list.slice();
-        const i = std.mem.indexOfScalar(u64, _slice.items(.name_hash), hash) orelse return null;
-        return this.str(_slice.items(.value)[i]);
+        const i = this.getIndex(input) orelse return null;
+        return this.str(this.list.items(.value)[i]);
     }
 
     pub fn has(this: *const QueryStringMap, input: string) bool {
@@ -588,7 +598,20 @@ pub const QueryStringMap = struct {
     pub fn getAll(this: *const QueryStringMap, input: string, target: []string) usize {
         const hash = bun.hash(input);
         const _slice = this.list.slice();
-        return @call(bun.callmod_inline, getAllWithHashFromOffset, .{ this, target, hash, 0, _slice });
+        const hashes = _slice.items(.name_hash);
+        const names = _slice.items(.name);
+        const values = _slice.items(.value);
+        var target_i: usize = 0;
+        var pos: usize = 0;
+        while (target_i < target.len) {
+            const i = std.mem.indexOfScalarPos(u64, hashes, pos, hash) orelse break;
+            if (std.mem.eql(u8, this.str(names[i]), input)) {
+                target[target_i] = this.str(values[i]);
+                target_i += 1;
+            }
+            pos = i + 1;
+        }
+        return target_i;
     }
 
     pub fn getAllWithHashFromOffset(this: *const QueryStringMap, target: []string, hash: u64, offset: usize, _slice: Param.List.Slice) usize {
@@ -884,12 +907,18 @@ pub const PercentEncoding = struct {
                     written += 1;
                     continue;
                 },
+                '+' => {
+                    try writer.writeByte(' ');
+                    i += 1;
+                    written += 1;
+                    continue;
+                },
                 else => {
                     const start = i;
                     i += 1;
 
                     // scan ahead assuming .writeAll is faster than .writeByte one at a time
-                    while (i < input.len and input[i] != '%') : (i += 1) {}
+                    while (i < input.len and input[i] != '%' and input[i] != '+') : (i += 1) {}
                     try writer.writeAll(input[start..i]);
                     written += @as(u32, @truncate(i - start));
                 },
@@ -1073,9 +1102,11 @@ pub const Scanner = struct {
                             };
                         }
                         value.length = @as(u32, @truncate(relative_i - offset));
-                        // If the name is empty and it's just a value, skip it.
-                        // This is kind of an opinion. But, it's hard to see where that might be intentional.
-                        if (name.length == 0) return null;
+                        // If the name is empty (`=foo&a=b`), skip this entry and keep scanning subsequent params.
+                        if (name.length == 0) {
+                            this.i += relative_i;
+                            continue :loop;
+                        }
                         return Result{ .name = name, .value = value, .name_needs_decoding = name_needs_decoding, .value_needs_decoding = value_needs_decoding };
                     },
                     '%', '+' => {

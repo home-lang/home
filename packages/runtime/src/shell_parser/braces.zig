@@ -1,10 +1,8 @@
 const log = bun.Output.scoped(.BRACES, .visible);
 
-/// Using u16 because anymore tokens than that results in an unreasonably high
-/// amount of brace expansion (like around 32k variants to expand)
-const ExpansionVariant = packed struct(u32) {
-    start: u16 = 0,
-    end: u16 = 0, // must be >= start
+const ExpansionVariant = packed struct(u64) {
+    start: u32 = 0,
+    end: u32 = 0, // must be >= start
 };
 
 const Token = union(enum) {
@@ -16,8 +14,8 @@ const Token = union(enum) {
     const Tag = @typeInfo(Token).@"union".tag_type.?;
 
     const ExpansionVariants = struct {
-        idx: u16 = 0,
-        end: u16 = 0,
+        idx: u32 = 0,
+        end: u32 = 0,
     };
 
     pub fn toText(self: *Token) SmolStr {
@@ -39,7 +37,7 @@ pub const AST = struct {
 
     const Group = struct {
         bubble_up: ?*Group = null,
-        bubble_up_next: ?u16 = null,
+        bubble_up_next: ?u32 = null,
         atoms: union(enum) { single: Atom, many: []Atom },
     };
 
@@ -72,14 +70,17 @@ pub fn expand(
     contains_nested: bool,
 ) ExpandError!void {
     try checkBraceGroupCount(tokens);
-    var out_key_counter: u16 = 1;
+    var out_key_counter: u32 = 1;
     if (!contains_nested) {
         var expansions_table = try buildExpansionTableAlloc(allocator, tokens);
+        defer expansions_table.deinit();
 
         return try expandFlat(tokens, expansions_table.items[0..], out, 0, &out_key_counter, 0, 0, tokens.len);
     }
 
-    var parser = Parser.init(tokens, allocator);
+    var ast_arena = std.heap.ArenaAllocator.init(allocator);
+    defer ast_arena.deinit();
+    var parser = Parser.init(tokens, ast_arena.allocator());
     var root_node = try parser.parse();
     try expandNested(&root_node, out, 0, &out_key_counter, 0);
 }
@@ -87,8 +88,8 @@ pub fn expand(
 fn expandNested(
     root: *AST.Group,
     out: []std.array_list.Managed(u8),
-    out_key: u16,
-    out_key_counter: *u16,
+    out_key: u32,
+    out_key_counter: *u32,
     start: u32,
 ) ExpandError!void {
     if (root.atoms == .single) {
@@ -134,7 +135,7 @@ fn expandNested(
     }
 
     for (root.atoms.many[start..], start..) |atom, i_| {
-        const i: u16 = @intCast(i_);
+        const i: u32 = @intCast(i_);
         switch (atom) {
             .text => |txt| {
                 try out[out_key].appendSlice(txt.slice());
@@ -170,9 +171,9 @@ fn expandFlat(
     tokens: []const Token,
     expansion_table: []const ExpansionVariant,
     out: []std.array_list.Managed(u8),
-    out_key: u16,
-    out_key_counter: *u16,
-    depth_: u8,
+    out_key: u32,
+    out_key_counter: *u32,
+    depth_: u32,
     start: usize,
     end: usize,
 ) !void {
@@ -440,19 +441,19 @@ fn buildExpansionTableAlloc(alloc: Allocator, tokens: []Token) !std.array_list.M
 
 fn buildExpansionTable(tokens: []Token, table: *std.array_list.Managed(ExpansionVariant)) !void {
     const BraceState = struct {
-        tok_idx: u16,
-        variants: u16,
-        prev_tok_end: u16,
+        tok_idx: u32,
+        variants: u32,
+        prev_tok_end: u32,
     };
     var brace_stack = bun.SmallList(BraceState, MAX_NESTED_BRACES){};
     defer brace_stack.deinit(bun.default_allocator);
 
-    var i: u16 = 0;
+    var i: u32 = 0;
     var prev_close = false;
     while (i < tokens.len) : (i += 1) {
         switch (tokens[i]) {
             .open => {
-                const table_idx: u16 = @intCast(table.items.len);
+                const table_idx: u32 = @intCast(table.items.len);
                 tokens[i].open.idx = table_idx;
                 brace_stack.append(bun.default_allocator, .{
                     .tok_idx = i,
@@ -607,28 +608,29 @@ pub fn NewLexer(comptime encoding: Encoding) type {
         fn flattenTokens(self: *@This()) Allocator.Error!void {
             if (self.tokens.items.len == 0) return;
             var brace_count: u32 = if (self.tokens.items[0] == .open) 1 else 0;
-            var i: u32 = 0;
-            var j: u32 = 1;
-            while (i < self.tokens.items.len and j < self.tokens.items.len) {
-                var itok = &self.tokens.items[i];
-                var jtok = &self.tokens.items[j];
-
-                if (itok.* == .text and jtok.* == .text) {
-                    try itok.text.appendSlice(self.alloc, jtok.toText().slice());
-                    _ = self.tokens.orderedRemove(j);
+            var write_idx: usize = 0;
+            var read_idx: usize = 1;
+            while (read_idx < self.tokens.items.len) : (read_idx += 1) {
+                const rtok = self.tokens.items[read_idx];
+                if (self.tokens.items[write_idx] == .text and rtok == .text) {
+                    var tmp = rtok;
+                    try self.tokens.items[write_idx].text.appendSlice(self.alloc, tmp.toText().slice());
                 } else {
-                    if (jtok.* == .close) {
-                        brace_count -= 1;
-                    } else if (jtok.* == .open) {
+                    if (rtok == .close) {
+                        if (brace_count > 0) brace_count -= 1;
+                    } else if (rtok == .open) {
                         brace_count += 1;
                         if (brace_count > 1) {
                             self.contains_nested = true;
                         }
                     }
-                    i += 1;
-                    j += 1;
+                    write_idx += 1;
+                    if (write_idx != read_idx) {
+                        self.tokens.items[write_idx] = rtok;
+                    }
                 }
             }
+            self.tokens.items.len = write_idx + 1;
         }
 
         fn rollbackBraces(self: *@This(), starting_idx: u32) void {
@@ -637,7 +639,7 @@ pub fn NewLexer(comptime encoding: Encoding) type {
                 assert(first.* == .open);
             }
 
-            var braces: u8 = 0;
+            var braces: u32 = 0;
 
             self.replaceTokenWithString(starting_idx);
             var i: u32 = starting_idx + 1;

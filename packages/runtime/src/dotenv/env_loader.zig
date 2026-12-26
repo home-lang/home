@@ -1046,6 +1046,18 @@ const Parser = struct {
                                             try this.value_buffer.append('\r');
                                             i += 2;
                                         },
+                                        't' => {
+                                            try this.value_buffer.append('\t');
+                                            i += 2;
+                                        },
+                                        '"' => {
+                                            try this.value_buffer.append('"');
+                                            i += 2;
+                                        },
+                                        '\\' => {
+                                            try this.value_buffer.append('\\');
+                                            i += 2;
+                                        },
                                         else => {
                                             try this.value_buffer.appendSlice(this.src[i..][0..2]);
                                             i += 2;
@@ -1077,15 +1089,24 @@ const Parser = struct {
         return null;
     }
 
-    fn parseValue(this: *Parser, comptime is_process: bool) OOM!string {
+    const ParsedValue = struct {
+        value: string,
+        should_expand: bool,
+    };
+
+    fn parseValue(this: *Parser, comptime is_process: bool) OOM!ParsedValue {
         const start = this.pos;
         this.skipWhitespaces();
         var end = this.pos;
-        if (end >= this.src.len) return this.src[this.src.len..];
+        if (end >= this.src.len) return .{ .value = this.src[this.src.len..], .should_expand = false };
         switch (this.src[end]) {
             inline '`', '"', '\'' => |quote| {
                 if (try this.parseQuoted(quote)) |value| {
-                    return if (comptime is_process) value else value[1 .. value.len - 1];
+                    return .{
+                        .value = if (comptime is_process) value else value[1 .. value.len - 1],
+                        // Single-quoted values in .env files are literal and must NOT expand `$VAR`.
+                        .should_expand = quote != '\'',
+                    };
                 }
             },
             else => {},
@@ -1098,7 +1119,7 @@ const Parser = struct {
             }
         }
         this.pos = end;
-        return strings.trim(this.src[start..end], whitespace_chars);
+        return .{ .value = strings.trim(this.src[start..end], whitespace_chars), .should_expand = true };
     }
 
     fn expandValue(this: *Parser, map: *Map, value: string) OOM!?string {
@@ -1168,15 +1189,19 @@ const Parser = struct {
         else
             std.DynamicBitSetUnmanaged{};
         defer replaced_inherited.deinit(allocator);
+        var expandable_indices = std.array_list.Managed(usize).init(allocator);
+        defer expandable_indices.deinit();
+        var single_quoted_indices = std.AutoHashMapUnmanaged(usize, void){};
+        defer single_quoted_indices.deinit(allocator);
         while (this.pos < this.src.len) {
             const key = this.parseKey(true) orelse {
                 this.skipLine();
                 continue;
             };
-            const value = try this.parseValue(is_process);
+            const parsed = try this.parseValue(is_process);
             // Allocate before replacing an entry, so allocation failure does
             // not leave a dangling value or an uninitialized new map slot.
-            const owned_value = try allocator.dupe(u8, value);
+            const owned_value = try allocator.dupe(u8, parsed.value);
             errdefer allocator.free(owned_value);
             const entry = try map.map.getOrPut(key);
             if (entry.found_existing) {
@@ -1200,11 +1225,26 @@ const Parser = struct {
                 .value = owned_value,
                 .conditional = false,
             };
+            if (comptime !is_process and expand) {
+                if (parsed.should_expand) {
+                    _ = single_quoted_indices.remove(entry.index);
+                    try expandable_indices.append(entry.index);
+                } else {
+                    try single_quoted_indices.put(allocator, entry.index, {});
+                }
+            }
         }
         if (comptime !is_process and expand) {
-            // Preserve insertion order: later expansions see the completed
-            // values of earlier entries, while inherited values stay literal.
-            for (map.map.values()[initial_count..]) |*entry| {
+            // Preserve parse order, expanding both new entries and overridden inherited entries
+            // while skipping single-quoted literal values.
+            var expanded_seen = std.AutoHashMapUnmanaged(usize, void){};
+            defer expanded_seen.deinit(allocator);
+            const vals = map.map.values();
+            for (expandable_indices.items) |idx| {
+                if (single_quoted_indices.contains(idx)) continue;
+                if (expanded_seen.contains(idx)) continue;
+                try expanded_seen.put(allocator, idx, {});
+                const entry = &vals[idx];
                 if (try this.expandValue(map, entry.value)) |value| {
                     const owned_value = try allocator.dupe(u8, value);
                     allocator.free(entry.value);

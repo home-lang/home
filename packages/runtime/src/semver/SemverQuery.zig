@@ -20,15 +20,13 @@ const Formatter = struct {
     buffer: []const u8,
     pub fn format(formatter: Formatter, writer: *std.Io.Writer) !void {
         const this = formatter.query;
-
-        if (this.next) |ptr| {
+        try writer.print("{f}", .{this.range.fmt(formatter.buffer)});
+        var cur = this.next;
+        while (cur) |ptr| : (cur = ptr.next) {
             if (ptr.range.hasLeft() or ptr.range.hasRight()) {
-                try writer.print("{f} && {f}", .{ this.range.fmt(formatter.buffer), ptr.range.fmt(formatter.buffer) });
-                return;
+                try writer.print(" && {f}", .{ptr.range.fmt(formatter.buffer)});
             }
         }
-
-        try writer.print("{f}", .{this.range.fmt(formatter.buffer)});
     }
 };
 
@@ -144,22 +142,12 @@ pub const Group = struct {
         pub fn format(formatter: @This(), writer: *std.Io.Writer) !void {
             const this = formatter.group;
 
-            if (this.tail == null and this.head.tail == null and !this.head.head.range.hasLeft()) {
+            if (this.tail == null and this.head.tail == null and !this.head.head.range.hasLeft() and !this.head.head.range.hasRight()) {
                 return;
             }
 
-            if (this.tail == null and this.head.tail == null) {
-                try writer.print("{f}", .{this.head.fmt(formatter.buf)});
-                return;
-            }
-
-            var list = &this.head;
-            while (list.next) |next| {
-                try writer.print("{f} && ", .{list.fmt(formatter.buf)});
-                list = next;
-            }
-
-            try writer.print("{f}", .{list.fmt(formatter.buf)});
+            // `List.Formatter` already traverses the OR chain (`||`) and each `Query` AND chain (`&&`).
+            try writer.print("{f}", .{this.head.fmt(formatter.buf)});
         }
     };
 
@@ -171,7 +159,7 @@ pub const Group = struct {
     }
 
     pub fn jsonStringify(this: *const Group, writer: anytype) !void {
-        const temp = try std.fmt.allocPrint(bun.default_allocator, "{f}", .{this.fmt()});
+        const temp = try std.fmt.allocPrint(bun.default_allocator, "{f}", .{this.fmt(this.input)});
         defer bun.default_allocator.free(temp);
         try std.json.encodeJsonString(temp, .{}, writer);
     }

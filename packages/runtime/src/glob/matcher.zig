@@ -216,10 +216,11 @@ inline fn globMatchImpl(state: *State, glob: []const u8, glob_start: u32, path: 
                         var first = true;
                         var is_match = false;
 
-                        // length of the unicode char in the path
-                        const len = bun.strings.wtf8ByteSequenceLength(path[state.path_index]);
+                        // length of the unicode char in the path (clamped to remaining bytes)
+                        const raw_len = bun.strings.wtf8ByteSequenceLength(path[state.path_index]);
+                        const len: u8 = @intCast(@min(@as(usize, raw_len), path.len - state.path_index));
                         // source unicode char to match against the target
-                        const c = bun.strings.decodeWTF8RuneT(path[state.path_index..].ptr[0..4], len, u32, 0xFFFD);
+                        const c = decodeWtf8Bounded(path, state.path_index, len);
 
                         while (state.glob_index < glob.len and (first or glob[state.glob_index] != ']')) {
                             // Get low ( ͡° ͜ʖ ͡°), and unescape it
@@ -452,6 +453,13 @@ inline fn unescape(c: *u8, glob: []const u8, glob_index: *u32) bool {
 ///
 /// `c` must point to a u32 initialized to `glob[glob_index]`
 /// `clen` must point to a u8 initialized to 1
+inline fn decodeWtf8Bounded(slice: []const u8, index: usize, len: u8) u32 {
+    var buf: [4]u8 = .{ 0, 0, 0, 0 };
+    const avail = @min(@as(usize, len), slice.len - index);
+    @memcpy(buf[0..avail], slice[index .. index + avail]);
+    return bun.strings.decodeWTF8RuneT(&buf, @intCast(avail), u32, 0xFFFD);
+}
+
 inline fn getUnicode(c: *u32, clen: *u8, glob: []const u8, glob_index: *u32) bool {
     bun.debugAssert(clen.* == 1);
     switch (c.*) {
@@ -471,22 +479,24 @@ inline fn getUnicode(c: *u32, clen: *u8, glob: []const u8, glob_index: *u32) boo
                 'r' => '\r',
                 't' => '\t',
                 else => |cc| brk: {
-                    const len = bun.strings.wtf8ByteSequenceLength(cc);
+                    const raw_len = bun.strings.wtf8ByteSequenceLength(cc);
+                    const len: u8 = @intCast(@min(@as(usize, raw_len), glob.len - glob_index.*));
                     clen.* = len;
                     if (len == 1) {
                         break :brk cc;
                     }
 
-                    break :brk bun.strings.decodeWTF8RuneT(glob[glob_index.*..].ptr[0..4], len, u32, 0xFFFD);
+                    break :brk decodeWtf8Bounded(glob, glob_index.*, len);
                 },
             };
         },
         // multi-byte sequences
         else => {
-            const len = bun.strings.wtf8ByteSequenceLength(@truncate(c.*));
+            const raw_len = bun.strings.wtf8ByteSequenceLength(@truncate(c.*));
+            const len: u8 = @intCast(@min(@as(usize, raw_len), glob.len - glob_index.*));
             clen.* = len;
 
-            c.* = bun.strings.decodeWTF8RuneT(glob[glob_index.*..].ptr[0..4], len, u32, 0xFFFD);
+            c.* = decodeWtf8Bounded(glob, glob_index.*, len);
         },
     }
 

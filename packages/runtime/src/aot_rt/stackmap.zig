@@ -304,8 +304,10 @@ pub const AotHeap = struct {
     pub fn allocString(self: *AotHeap, bytes: []const u8) !*StrCell {
         const copy = try self.allocator.dupe(u8, bytes);
         errdefer self.allocator.free(copy);
+        if (copy.len > 0) {
+            try self.aux_allocs.ensureUnusedCapacity(self.allocator, 1);
+        }
         const mem = try self.allocRawUninit(@sizeOf(StrCell));
-        try self.trackAuxBytes(copy);
         const cell: *StrCell = @ptrCast(mem.ptr);
         cell.* = .{
             .gc = GcHeader.init(.string, @sizeOf(StrCell), false),
@@ -313,6 +315,9 @@ pub const AotHeap = struct {
             .len = @intCast(copy.len),
             .hash = nb.fnv1a32(copy),
         };
+        if (copy.len > 0) {
+            self.aux_allocs.putAssumeCapacity(@intFromPtr(copy.ptr), copy.len);
+        }
         return cell;
     }
 
@@ -322,8 +327,10 @@ pub const AotHeap = struct {
         errdefer self.allocator.free(copy);
         @memcpy(copy[0..a.len], a);
         @memcpy(copy[a.len..total], b);
+        if (copy.len > 0) {
+            try self.aux_allocs.ensureUnusedCapacity(self.allocator, 1);
+        }
         const mem = try self.allocRawUninit(@sizeOf(StrCell));
-        try self.trackAuxBytes(copy);
         const cell: *StrCell = @ptrCast(mem.ptr);
         cell.* = .{
             .gc = GcHeader.init(.string, @sizeOf(StrCell), false),
@@ -331,6 +338,9 @@ pub const AotHeap = struct {
             .len = @intCast(copy.len),
             .hash = nb.fnv1a32(copy),
         };
+        if (copy.len > 0) {
+            self.aux_allocs.putAssumeCapacity(@intFromPtr(copy.ptr), copy.len);
+        }
         return cell;
     }
 
@@ -507,7 +517,11 @@ pub const AotHeap = struct {
         }
 
         const sz = std.mem.alignForward(usize, @max(hdr.sizeBytes(), 16), 8);
-        if (to_bump.* + sz > self.to_space.len) return;
+        if (to_bump.* + sz > self.to_space.len) {
+            // `to_space` is always allocated >= `from_space.len`, so overflowing it
+            // indicates heap corruption; never silently leave a dangling `from_space` pointer.
+            @panic("AotHeap GC invariant violated: to_space overflow during evacuation");
+        }
         const dst = self.to_space[to_bump.* .. to_bump.* + sz];
         const src: [*]const u8 = @ptrFromInt(addr);
         @memcpy(dst, src[0..sz]);

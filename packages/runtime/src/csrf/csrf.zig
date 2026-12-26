@@ -178,25 +178,40 @@ pub fn verify(options: VerifyOptions) bool {
         },
     };
 
-    // Minimum token length: 8 (timestamp) + 16 (nonce) + 8 (expires_in) + 32 (minimum HMAC-SHA256 size)
-    if (decoded.len < 64) {
+    // Minimum header size: 8 (timestamp) + 16 (nonce) + 8 (expires_in) = 32 bytes, plus digest.
+    if (decoded.len <= 32) {
         return false;
     }
-    // We successfully decoded the token but it could be a bad token
-    // base64 and hex can have ambiguity so we need to check for weird cases and reject them
-    // it could also be a handcrafted token that is invalid
 
-    // Extract timestamp (first 8 bytes)
+    // Extract the parts and authenticate the HMAC BEFORE inspecting timestamps
+    // so forged tokens cannot use expiration errors as a timing/validity oracle,
+    // and shorter digests (MD5/SHA-1/SHA-224) are validated against their true digest length.
+    const payload = decoded[0..32]; // timestamp + nonce + expires_in
+    const received_signature = decoded[32..];
+
+    var expected_signature: [boring.EVP_MAX_MD_SIZE]u8 = @splat(0);
+    const signature = signPayload(options.secret, payload, options.session_id, options.algorithm, &expected_signature) orelse
+        return false;
+
+    if (received_signature.len != signature.len) {
+        return false;
+    }
+
+    // Constant-time HMAC comparison via BoringSSL before parsing untrusted payload fields.
+    if (boring.CRYPTO_memcmp(
+        received_signature.ptr,
+        signature.ptr,
+        signature.len,
+    ) != 0) {
+        return false;
+    }
+
+    // Extract authenticated timestamp (first 8 bytes) and expires_in (bytes 24..32).
     const timestamp = std.mem.readInt(u64, decoded[0..8], .big);
-
-    // Check if token has expired
     const current_time = @as(u64, @bitCast(bun.milliTimestamp()));
-    // Extract expires_in (last 8 bytes)
     const expires_in = std.mem.readInt(u64, decoded[24..32], .big);
     {
-        // respect the token's expiration time
         if (expires_in > 0) {
-            // handle overflow for invalid expiry, which means bad token
             if (std.math.maxInt(u64) - timestamp < expires_in) {
                 return false;
             }
@@ -206,10 +221,8 @@ pub fn verify(options: VerifyOptions) bool {
         }
     }
     {
-        // repect options.max_age_ms
         const expiry = options.max_age_ms;
         if (expiry > 0) {
-            // handle overflow for invalid expiry, which means bad token
             if (std.math.maxInt(u64) - timestamp < expiry) {
                 return false;
             }
@@ -218,26 +231,7 @@ pub fn verify(options: VerifyOptions) bool {
             }
         }
     }
-    // Extract the parts
-    const payload = decoded[0..32]; // timestamp + nonce + expires_in
-    const received_signature = decoded[32..];
-
-    // Verify the signature
-    var expected_signature: [boring.EVP_MAX_MD_SIZE]u8 = @splat(0);
-    const signature = signPayload(options.secret, payload, options.session_id, options.algorithm, &expected_signature) orelse
-        return false;
-
-    // Compare signatures in constant time
-    if (received_signature.len != signature.len) {
-        return false;
-    }
-
-    // Use BoringSSL's constant-time comparison to prevent timing attacks
-    return boring.CRYPTO_memcmp(
-        received_signature.ptr,
-        signature.ptr,
-        signature.len,
-    ) == 0;
+    return true;
 }
 
 pub const csrf__generate = @import("../runtime/api/csrf_jsc.zig").csrf__generate;
