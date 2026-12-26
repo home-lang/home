@@ -5979,29 +5979,351 @@ pub export fn __home_rt_crypto_random_uuid() callconv(.c) ?*SimpleStr {
     return strCopyNursery(&uuid);
 }
 
-fn formatHexDigest(digest: [32]u8) ?*SimpleStr {
-    const hex = "0123456789abcdef";
-    var out: [64]u8 = undefined;
-    for (digest, 0..) |b, i| {
-        out[i * 2] = hex[b >> 4];
-        out[i * 2 + 1] = hex[b & 0x0F];
+fn formatDigestBytes(bytes: []const u8, enc: i64) ?*SimpleStr {
+    if (enc == 0) {
+        // lowercase hex
+        const hex = "0123456789abcdef";
+        const out_len = bytes.len * 2;
+        const mem = g_nursery.allocUninit(@sizeOf(SimpleStr) + out_len) orelse return null;
+        const out: *SimpleStr = @ptrCast(mem);
+        const dst: [*]u8 = @as([*]u8, @ptrCast(mem)) + @sizeOf(SimpleStr);
+        for (bytes, 0..) |b, i| {
+            dst[i * 2] = hex[b >> 4];
+            dst[i * 2 + 1] = hex[b & 0x0F];
+        }
+        out.* = .{ .ptr = dst, .len = out_len };
+        return out;
     }
-    return strCopyNursery(&out);
+    // enc == 1: standard base64 with `=`; enc == 2: base64url without `=`
+    const url_safe = (enc == 2);
+    const tbl = if (url_safe)
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    else
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const full_len = ((bytes.len + 2) / 3) * 4;
+    const pad_count: usize = switch (bytes.len % 3) {
+        1 => 2,
+        2 => 1,
+        else => 0,
+    };
+    const out_len = if (url_safe) full_len - pad_count else full_len;
+    const mem = g_nursery.allocUninit(@sizeOf(SimpleStr) + @max(out_len, 1)) orelse return null;
+    const out: *SimpleStr = @ptrCast(mem);
+    const dst: [*]u8 = @as([*]u8, @ptrCast(mem)) + @sizeOf(SimpleStr);
+    var i: usize = 0;
+    var o: usize = 0;
+    while (i < bytes.len) : (i += 3) {
+        const b0: u32 = bytes[i];
+        const b1: u32 = if (i + 1 < bytes.len) bytes[i + 1] else 0;
+        const b2: u32 = if (i + 2 < bytes.len) bytes[i + 2] else 0;
+        const triple = (b0 << 16) | (b1 << 8) | b2;
+        dst[o] = tbl[(triple >> 18) & 0x3F];
+        dst[o + 1] = tbl[(triple >> 12) & 0x3F];
+        o += 2;
+        if (i + 1 < bytes.len) {
+            dst[o] = tbl[(triple >> 6) & 0x3F];
+            o += 1;
+        } else if (!url_safe) {
+            dst[o] = '=';
+            o += 1;
+        }
+        if (i + 2 < bytes.len) {
+            dst[o] = tbl[triple & 0x3F];
+            o += 1;
+        } else if (!url_safe) {
+            dst[o] = '=';
+            o += 1;
+        }
+    }
+    out.* = .{ .ptr = dst, .len = out_len };
+    return out;
+}
+
+pub export fn __home_rt_crypto_hash_fmt(alg: i64, enc: i64, s_opt: ?*const SimpleStr) callconv(.c) ?*SimpleStr {
+    const data = if (s_opt) |s| s.slice() else "";
+    switch (alg) {
+        1 => {
+            var d: [64]u8 = undefined;
+            std.crypto.hash.sha2.Sha512.hash(data, &d, .{});
+            return formatDigestBytes(&d, enc);
+        },
+        2 => {
+            var d: [48]u8 = undefined;
+            std.crypto.hash.sha2.Sha384.hash(data, &d, .{});
+            return formatDigestBytes(&d, enc);
+        },
+        3 => {
+            var d: [20]u8 = undefined;
+            std.crypto.hash.Sha1.hash(data, &d, .{});
+            return formatDigestBytes(&d, enc);
+        },
+        4 => {
+            var d: [16]u8 = undefined;
+            std.crypto.hash.Md5.hash(data, &d, .{});
+            return formatDigestBytes(&d, enc);
+        },
+        else => {
+            var d: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(data, &d, .{});
+            return formatDigestBytes(&d, enc);
+        },
+    }
+}
+
+pub export fn __home_rt_crypto_hmac_fmt(alg: i64, enc: i64, key_opt: ?*const SimpleStr, msg_opt: ?*const SimpleStr) callconv(.c) ?*SimpleStr {
+    const key = if (key_opt) |k| k.slice() else "";
+    const msg = if (msg_opt) |m| m.slice() else "";
+    switch (alg) {
+        1 => {
+            var mac: [64]u8 = undefined;
+            std.crypto.auth.hmac.sha2.HmacSha512.create(&mac, msg, key);
+            return formatDigestBytes(&mac, enc);
+        },
+        2 => {
+            var mac: [48]u8 = undefined;
+            std.crypto.auth.hmac.sha2.HmacSha384.create(&mac, msg, key);
+            return formatDigestBytes(&mac, enc);
+        },
+        3 => {
+            var mac: [20]u8 = undefined;
+            std.crypto.auth.hmac.HmacSha1.create(&mac, msg, key);
+            return formatDigestBytes(&mac, enc);
+        },
+        4 => {
+            var mac: [16]u8 = undefined;
+            std.crypto.auth.hmac.HmacMd5.create(&mac, msg, key);
+            return formatDigestBytes(&mac, enc);
+        },
+        else => {
+            var mac: [32]u8 = undefined;
+            std.crypto.auth.hmac.sha2.HmacSha256.create(&mac, msg, key);
+            return formatDigestBytes(&mac, enc);
+        },
+    }
 }
 
 pub export fn __home_rt_crypto_sha256_hex(s_opt: ?*const SimpleStr) callconv(.c) ?*SimpleStr {
-    const data = if (s_opt) |s| s.slice() else "";
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(data, &digest, .{});
-    return formatHexDigest(digest);
+    return __home_rt_crypto_hash_fmt(0, 0, s_opt);
 }
 
 pub export fn __home_rt_crypto_hmac_sha256_hex(key_opt: ?*const SimpleStr, msg_opt: ?*const SimpleStr) callconv(.c) ?*SimpleStr {
-    const key = if (key_opt) |k| k.slice() else "";
-    const msg = if (msg_opt) |m| m.slice() else "";
-    var mac: [32]u8 = undefined;
-    std.crypto.auth.hmac.sha2.HmacSha256.create(&mac, msg, key);
-    return formatHexDigest(mac);
+    return __home_rt_crypto_hmac_fmt(0, 0, key_opt, msg_opt);
+}
+
+pub export fn __home_rt_crypto_random_int(min_v: i64, max_v: i64) callconv(.c) i64 {
+    if (max_v <= min_v) return min_v;
+    const range: u64 = @intCast(max_v - min_v);
+    if (range <= 1) return min_v;
+    const threshold: u64 = (@as(u64, 0) -% range) % range;
+    var buf: [8]u8 = undefined;
+    while (true) {
+        fillCsprngBytes(&buf);
+        const r = std.mem.readInt(u64, &buf, .little);
+        if (r >= threshold) return min_v + @as(i64, @intCast(r % range));
+    }
+}
+
+pub export fn __home_rt_crypto_timing_safe_equal_arr(a_opt: ?*const PackedArray, b_opt: ?*const PackedArray) callconv(.c) i64 {
+    const a = a_opt orelse return 0;
+    const b = b_opt orelse return 0;
+    if (a.len != b.len) return 0;
+    const n: usize = @intCast(a.len);
+    if (n == 0) return 1;
+    const da = a.data orelse return 0;
+    const db = b.data orelse return 0;
+    var diff: u64 = 0;
+    for (0..n) |i| {
+        const va: u64 = da[i] & 0xFF;
+        const vb: u64 = db[i] & 0xFF;
+        diff |= (va ^ vb);
+    }
+    // Constant-time zero check without branching on `diff`.
+    const is_nonzero: u64 = (diff | (0 -% diff)) >> 63;
+    return @intCast(1 - is_nonzero);
+}
+
+pub export fn __home_rt_crypto_timing_safe_equal_ab(a_opt: ?*const ByteBuf, b_opt: ?*const ByteBuf) callconv(.c) i64 {
+    const a = a_opt orelse return 0;
+    const b = b_opt orelse return 0;
+    if (a.len != b.len) return 0;
+    const n: usize = @intCast(a.len);
+    if (n == 0) return 1;
+    const da = a.data orelse return 0;
+    const db = b.data orelse return 0;
+    var diff: u8 = 0;
+    for (0..n) |i| diff |= (da[i] ^ db[i]);
+    return if (diff == 0) 1 else 0;
+}
+
+fn hexNibVal(c: u8) ?u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return null;
+}
+
+pub export fn __home_rt_u8_to_hex(arr_opt: ?*const PackedArray) callconv(.c) ?*SimpleStr {
+    const arr = arr_opt orelse return __home_rt_str_from_lit("", 0);
+    const n: usize = @intCast(arr.len);
+    if (n == 0) return __home_rt_str_from_lit("", 0);
+    const data = arr.data orelse return __home_rt_str_from_lit("", 0);
+    const hex = "0123456789abcdef";
+    const out_len = n * 2;
+    const mem = g_nursery.allocUninit(@sizeOf(SimpleStr) + out_len) orelse return null;
+    const out: *SimpleStr = @ptrCast(mem);
+    const dst: [*]u8 = @as([*]u8, @ptrCast(mem)) + @sizeOf(SimpleStr);
+    for (0..n) |i| {
+        const b: u8 = @truncate(data[i]);
+        dst[i * 2] = hex[b >> 4];
+        dst[i * 2 + 1] = hex[b & 0x0F];
+    }
+    out.* = .{ .ptr = dst, .len = out_len };
+    return out;
+}
+
+pub export fn __home_rt_u8_from_hex(s_opt: ?*const SimpleStr) callconv(.c) ?*PackedArray {
+    const s = if (s_opt) |p| p.slice() else "";
+    if ((s.len & 1) != 0) {
+        __home_rt_throw_simple(Value.fromI64(1).bits());
+        return __home_rt_packed_arr_new(0);
+    }
+    const n = s.len / 2;
+    const out = __home_rt_packed_arr_new(@intCast(@max(n, 1))) orelse return null;
+    for (0..n) |i| {
+        const hi = hexNibVal(s[i * 2]) orelse {
+            __home_rt_throw_simple(Value.fromI64(1).bits());
+            return __home_rt_packed_arr_new(0);
+        };
+        const lo = hexNibVal(s[i * 2 + 1]) orelse {
+            __home_rt_throw_simple(Value.fromI64(1).bits());
+            return __home_rt_packed_arr_new(0);
+        };
+        _ = __home_rt_packed_arr_push(out, (@as(u64, hi) << 4) | @as(u64, lo));
+    }
+    return out;
+}
+
+pub export fn __home_rt_u8_to_base64(arr_opt: ?*const PackedArray, url_safe_i: i64) callconv(.c) ?*SimpleStr {
+    const arr = arr_opt orelse return __home_rt_str_from_lit("", 0);
+    const n: usize = @intCast(arr.len);
+    if (n == 0) return __home_rt_str_from_lit("", 0);
+    const data = arr.data orelse return __home_rt_str_from_lit("", 0);
+    var stack_buf: [256]u8 = undefined;
+    var heap_buf: ?[]u8 = null;
+    defer if (heap_buf) |hb| std.heap.c_allocator.free(hb);
+    const bytes: []u8 = if (n <= stack_buf.len) stack_buf[0..n] else blk: {
+        const hb = std.heap.c_allocator.alloc(u8, n) catch return null;
+        heap_buf = hb;
+        break :blk hb;
+    };
+    for (0..n) |i| bytes[i] = @truncate(data[i]);
+    return formatDigestBytes(bytes, if (url_safe_i != 0) 2 else 1);
+}
+
+fn b64ValUrl(c: u8, url_safe: bool) ?u8 {
+    if (c >= 'A' and c <= 'Z') return c - 'A';
+    if (c >= 'a' and c <= 'z') return c - 'a' + 26;
+    if (c >= '0' and c <= '9') return c - '0' + 52;
+    if (url_safe) {
+        if (c == '-') return 62;
+        if (c == '_') return 63;
+    } else {
+        if (c == '+') return 62;
+        if (c == '/') return 63;
+    }
+    return null;
+}
+
+pub export fn __home_rt_u8_from_base64(s_opt: ?*const SimpleStr, url_safe_i: i64) callconv(.c) ?*PackedArray {
+    const s = if (s_opt) |p| p.slice() else "";
+    const url_safe = (url_safe_i != 0);
+    var clean = std.ArrayList(u8).empty;
+    defer clean.deinit(std.heap.c_allocator);
+    for (s) |c| {
+        if (c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == '\x0C') continue;
+        clean.append(std.heap.c_allocator, c) catch return null;
+    }
+    var trimmed = clean.items;
+    if (trimmed.len % 4 == 0) {
+        if (trimmed.len >= 2 and trimmed[trimmed.len - 1] == '=' and trimmed[trimmed.len - 2] == '=') {
+            trimmed = trimmed[0 .. trimmed.len - 2];
+        } else if (trimmed.len >= 1 and trimmed[trimmed.len - 1] == '=') {
+            trimmed = trimmed[0 .. trimmed.len - 1];
+        }
+    }
+    if (trimmed.len % 4 == 1) {
+        __home_rt_throw_simple(Value.fromI64(1).bits());
+        return __home_rt_packed_arr_new(0);
+    }
+    const est = (trimmed.len * 3) / 4;
+    const out = __home_rt_packed_arr_new(@intCast(@max(est, 1))) orelse return null;
+    var acc: u32 = 0;
+    var bits: u5 = 0;
+    for (trimmed) |c| {
+        const v = b64ValUrl(c, url_safe) orelse {
+            __home_rt_throw_simple(Value.fromI64(1).bits());
+            return __home_rt_packed_arr_new(0);
+        };
+        acc = (acc << 6) | v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            _ = __home_rt_packed_arr_push(out, @as(u64, @as(u8, @truncate(acc >> bits))));
+        }
+    }
+    return out;
+}
+
+fn isValidAbsoluteUrl(raw: []const u8) bool {
+    const s = std.mem.trim(u8, raw, " \t\n\r");
+    const colon = std.mem.indexOfScalar(u8, s, ':') orelse return false;
+    if (colon == 0) return false;
+    const c0 = s[0];
+    if (!((c0 >= 'a' and c0 <= 'z') or (c0 >= 'A' and c0 <= 'Z'))) return false;
+    for (s[1..colon]) |ch| {
+        const ok = (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or
+            (ch >= '0' and ch <= '9') or ch == '+' or ch == '-' or ch == '.';
+        if (!ok) return false;
+    }
+    var rest = s[colon + 1 ..];
+    if (std.mem.indexOfScalar(u8, rest, '#')) |hi| rest = rest[0..hi];
+    if (std.mem.indexOfScalar(u8, rest, '?')) |qi| rest = rest[0..qi];
+    if (std.mem.startsWith(u8, rest, "//")) {
+        rest = rest[2..];
+        const slash = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
+        var auth = rest[0..slash];
+        if (std.mem.indexOfScalar(u8, auth, '@')) |at| auth = auth[at + 1 ..];
+        if (auth.len == 0) {
+            // Special schemes (http/https/ws/wss/ftp) require a non-empty host.
+            const sch = s[0..colon];
+            if (std.ascii.eqlIgnoreCase(sch, "http") or std.ascii.eqlIgnoreCase(sch, "https") or
+                std.ascii.eqlIgnoreCase(sch, "ws") or std.ascii.eqlIgnoreCase(sch, "wss") or
+                std.ascii.eqlIgnoreCase(sch, "ftp"))
+            {
+                return false;
+            }
+        }
+        // Validate optional :port (unless IPv6 bracketed literal ends after ':').
+        const rb = std.mem.lastIndexOfScalar(u8, auth, ']');
+        if (std.mem.lastIndexOfScalar(u8, auth, ':')) |pcol| {
+            if (rb == null or pcol > rb.?) {
+                const port_s = auth[pcol + 1 ..];
+                if (port_s.len > 0) {
+                    const pnum = std.fmt.parseInt(u32, port_s, 10) catch return false;
+                    if (pnum > 65535) return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+pub export fn __home_rt_url_can_parse(href_opt: ?*const SimpleStr, base_opt: ?*const SimpleStr) callconv(.c) i64 {
+    const raw = (href_opt orelse return 0).slice();
+    if (isValidAbsoluteUrl(raw)) return 1;
+    const base_s = (base_opt orelse return 0).slice();
+    if (base_s.len == 0) return 0;
+    return if (isValidAbsoluteUrl(base_s)) 1 else 0;
 }
 
 // ---- 29 Feature-Gated Modular Builtin Shim Entrypoints (#109, `feature_mask.BUILTIN_SHIMS`) ----
@@ -6140,4 +6462,54 @@ test "Wave 12C runtime: ECMA toFixed/toExp/toPrec, UTF-16 strings, Error/PcLocat
     try testing.expectEqual(@as(i64, 0), __home_shim_sqlite_init(rt)); // trimmed in minimal mask!
     try testing.expectEqual(@as(u8, 1), __home_rt_has_exception(rt));
     _ = __home_rt_take_exception(rt);
+}
+
+test "AOT runtime multi-alg crypto hash/hmac, randomInt, timingSafeEqual, Uint8Array hex/base64, and URL.canParse" {
+    const testing = std.testing;
+    const msg = __home_rt_str_from_lit("hello", 5);
+    const key = __home_rt_str_from_lit("secret", 6);
+    // SHA-512, SHA-384, SHA-1, MD5, and SHA-256 base64 / base64url
+    try testing.expectEqualStrings(
+        "9b71d224bd62f3785d96d46ad3ea3d73319bfbc2890caadae2dff72519673ca72323c3d99ba5c11d7c7acc6e14b8c5da0c4663475c2e5c3adef46f73bcdec043",
+        __home_rt_crypto_hash_fmt(1, 0, msg).?.slice(),
+    );
+    try testing.expectEqualStrings(
+        "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d",
+        __home_rt_crypto_hash_fmt(3, 0, msg).?.slice(),
+    );
+    try testing.expectEqualStrings(
+        "5d41402abc4b2a76b9719d911017c592",
+        __home_rt_crypto_hash_fmt(4, 0, msg).?.slice(),
+    );
+    try testing.expectEqualStrings(
+        "LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=",
+        __home_rt_crypto_hash_fmt(0, 1, msg).?.slice(),
+    );
+    try testing.expectEqualStrings(
+        "LPJNul-wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ",
+        __home_rt_crypto_hash_fmt(0, 2, msg).?.slice(),
+    );
+    try testing.expectEqualStrings(
+        "88aab3ede8d3adf94d26ab90d3bafd4a2083070c3bcce9c014ee04a443847c0b",
+        __home_rt_crypto_hmac_fmt(0, 0, key, msg).?.slice(),
+    );
+    // randomInt bounds
+    for (0..32) |_| {
+        const rv = __home_rt_crypto_random_int(10, 20);
+        try testing.expect(rv >= 10 and rv < 20);
+    }
+    // Uint8Array fromHex / toHex / fromBase64 / toBase64 + timingSafeEqual
+    const u8_a = __home_rt_u8_from_hex(__home_rt_str_from_lit("486f6d65", 8)).?;
+    try testing.expectEqual(@as(u64, 4), u8_a.len);
+    try testing.expectEqualStrings("486f6d65", __home_rt_u8_to_hex(u8_a).?.slice());
+    try testing.expectEqualStrings("SG9tZQ==", __home_rt_u8_to_base64(u8_a, 0).?.slice());
+    const u8_b = __home_rt_u8_from_base64(__home_rt_str_from_lit("SG9tZQ==", 8), 0).?;
+    try testing.expectEqual(@as(i64, 1), __home_rt_crypto_timing_safe_equal_arr(u8_a, u8_b));
+    u8_b.data.?[0] ^= 1;
+    try testing.expectEqual(@as(i64, 0), __home_rt_crypto_timing_safe_equal_arr(u8_a, u8_b));
+    // URL.canParse
+    try testing.expectEqual(@as(i64, 1), __home_rt_url_can_parse(__home_rt_str_from_lit("https://example.com/a", 21), null));
+    try testing.expectEqual(@as(i64, 0), __home_rt_url_can_parse(__home_rt_str_from_lit("not-a-url", 9), null));
+    try testing.expectEqual(@as(i64, 1), __home_rt_url_can_parse(__home_rt_str_from_lit("/rel", 4), __home_rt_str_from_lit("https://example.com", 19)));
+    try testing.expectEqual(@as(i64, 0), __home_rt_url_can_parse(__home_rt_str_from_lit("https://example.com:99999", 25), null));
 }
