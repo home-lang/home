@@ -285,6 +285,12 @@ describe('Node.js compatibility wave 3', () => {
     expect(comp.length).toBe(33);
     expect(crypto.ECDH.convertKey(comp, 'prime256v1', undefined, undefined, 'uncompressed').equals(ecdhA.getPublicKey())).toBe(true);
 
+    expect(Array.isArray(crypto.getMacs())).toBe(true);
+    const cert = new crypto.Certificate();
+    expect(typeof cert.verifySpkac).toBe('function');
+    expect(typeof crypto.privateEncrypt).toBe('function');
+    expect(typeof crypto.publicDecrypt).toBe('function');
+
     expect(crypto.getFips()).toBe(0);
     expect(typeof crypto.secureHeapUsed().total).toBe('number');
   });

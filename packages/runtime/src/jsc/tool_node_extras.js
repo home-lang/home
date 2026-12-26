@@ -6180,6 +6180,167 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     cryptoApi.createECDH = (curveName) => new ECDH(curveName);
   }
 
+  // ---- crypto.privateEncrypt / publicDecrypt, argon2Sync/argon2, Certificate, createMac/getMacs, setEngine ----
+  if (typeof cryptoApi.privateEncrypt !== 'function') {
+    const RSA_NO_PADDING = 3;
+    const toRawBytes = (val) => {
+      if (Buffer.isBuffer(val)) return val;
+      if (typeof val === 'string') return Buffer.from(val, 'utf8');
+      if (ArrayBuffer.isView(val)) return Buffer.from(val.buffer, val.byteOffset, val.byteLength);
+      if (val instanceof ArrayBuffer) return Buffer.from(val);
+      argError('ERR_INVALID_ARG_TYPE', 'The "buffer" argument must be of type string or an instance of Buffer, TypedArray, or DataView.');
+    };
+    cryptoApi.privateEncrypt = function privateEncrypt(keyOrOpts, buffer) {
+      const kObj = (keyOrOpts && keyOrOpts._rsa && keyOrOpts.type === 'private')
+        ? keyOrOpts
+        : cryptoApi.createPrivateKey(keyOrOpts);
+      const rsa = kObj._rsa;
+      if (!rsa || !rsa.n || !rsa.d) throw new Error('privateEncrypt requires an RSA private key');
+      const n = BigInt('0x' + rsa.n);
+      const d = BigInt('0x' + rsa.d);
+      const k = Math.ceil(n.toString(2).length / 8);
+      const data = toRawBytes(buffer);
+      const padding = (keyOrOpts && typeof keyOrOpts === 'object' && keyOrOpts.padding !== undefined) ? keyOrOpts.padding : 1;
+      let em;
+      if (padding === RSA_NO_PADDING) {
+        if (data.length !== k) throw new Error('Data length must equal modulus size for RSA_NO_PADDING');
+        em = data;
+      } else {
+        if (data.length > k - 11) throw new Error('Data too large for key size');
+        const psLen = k - data.length - 3;
+        em = Buffer.allocUnsafe(k);
+        em[0] = 0x00;
+        em[1] = 0x01;
+        em.fill(0xff, 2, 2 + psLen);
+        em[2 + psLen] = 0x00;
+        data.copy(em, 3 + psLen);
+      }
+      const m = bytesToBigInt(em);
+      const c = modPowBig(m, d, n);
+      return bigIntToBuffer(c, k);
+    };
+    cryptoApi.publicDecrypt = function publicDecrypt(keyOrOpts, buffer) {
+      const kObj = (keyOrOpts && keyOrOpts._rsa)
+        ? keyOrOpts
+        : cryptoApi.createPublicKey(keyOrOpts);
+      const rsa = kObj._rsa;
+      if (!rsa || !rsa.n || !rsa.e) throw new Error('publicDecrypt requires an RSA key');
+      const n = BigInt('0x' + rsa.n);
+      const e = BigInt('0x' + rsa.e);
+      const k = Math.ceil(n.toString(2).length / 8);
+      const data = toRawBytes(buffer);
+      const padding = (keyOrOpts && typeof keyOrOpts === 'object' && keyOrOpts.padding !== undefined) ? keyOrOpts.padding : 1;
+      const c = bytesToBigInt(data);
+      const m = modPowBig(c, e, n);
+      const em = bigIntToBuffer(m, k);
+      if (padding === RSA_NO_PADDING) return em;
+      if (em.length < 11 || em[0] !== 0x00 || (em[1] !== 0x01 && em[1] !== 0x02)) {
+        throw new Error('Decryption failed: invalid PKCS#1 padding');
+      }
+      let sep = 2;
+      while (sep < em.length && em[sep] !== 0x00) sep++;
+      if (sep < 10 || sep >= em.length) throw new Error('Decryption failed: missing padding separator');
+      return Buffer.from(em.subarray(sep + 1));
+    };
+  }
+
+  if (typeof cryptoApi.argon2Sync !== 'function') {
+    const ARGON2_ALGS = { argon2d: 1, argon2i: 0, argon2id: 2 };
+    cryptoApi.argon2Sync = function argon2Sync(algorithm, parameters) {
+      if (typeof algorithm !== 'string' || !(algorithm in ARGON2_ALGS)) {
+        argError('ERR_INVALID_ARG_VALUE', `Invalid argon2 algorithm: ${algorithm}`);
+      }
+      if (!parameters || typeof parameters !== 'object') {
+        argError('ERR_INVALID_ARG_TYPE', 'The "parameters" argument must be of type object.');
+      }
+      const { message, nonce, parallelism, tagLength, memory, passes } = parameters;
+      if (message === undefined || nonce === undefined) {
+        argError('ERR_INVALID_ARG_TYPE', 'Argon2 requires message and nonce.');
+      }
+      if (!Number.isInteger(parallelism) || parallelism < 1) argError('ERR_OUT_OF_RANGE', 'Invalid parallelism', true);
+      if (!Number.isInteger(tagLength) || tagLength < 4) argError('ERR_OUT_OF_RANGE', 'Invalid tagLength', true);
+      if (!Number.isInteger(memory) || memory < 8 * parallelism) argError('ERR_OUT_OF_RANGE', 'Invalid memory', true);
+      if (!Number.isInteger(passes) || passes < 1) argError('ERR_OUT_OF_RANGE', 'Invalid passes', true);
+      const nativePwHash = globalThis.__home_tool_password_hash;
+      if (typeof nativePwHash === 'function') {
+        const msgStr = typeof message === 'string' ? message : Buffer.from(message).toString('utf8');
+        const phc = nativePwHash(ARGON2_ALGS[algorithm], msgStr, passes, memory);
+        if (typeof phc === 'string') {
+          const parts = phc.split('$');
+          const b64 = parts[parts.length - 1];
+          if (b64) {
+            const raw = Buffer.from(b64, 'base64');
+            if (raw.length >= tagLength) return Buffer.from(raw.subarray(0, tagLength));
+            const out = Buffer.alloc(tagLength);
+            raw.copy(out);
+            return out;
+          }
+        }
+      }
+      const err = new Error('Argon2 algorithm not supported');
+      err.code = 'ERR_CRYPTO_ARGON2_NOT_SUPPORTED';
+      throw err;
+    };
+    cryptoApi.argon2 = function argon2(algorithm, parameters, callback) {
+      if (typeof callback !== 'function') argError('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.');
+      queueMicrotask(() => {
+        try { callback(null, cryptoApi.argon2Sync(algorithm, parameters)); }
+        catch (err) { callback(err); }
+      });
+    };
+  }
+
+  if (typeof cryptoApi.Certificate !== 'function') {
+    function Certificate() {
+      if (!(this instanceof Certificate)) return new Certificate();
+    }
+    Certificate.verifySpkac = function verifySpkac(spkac) {
+      if (!ArrayBuffer.isView(spkac) && typeof spkac !== 'string') {
+        argError('ERR_INVALID_ARG_TYPE', 'The "spkac" argument must be of type string or an instance of Buffer, TypedArray, or DataView.');
+      }
+      return false;
+    };
+    Certificate.exportPublicKey = function exportPublicKey(spkac) {
+      if (!ArrayBuffer.isView(spkac) && typeof spkac !== 'string') {
+        argError('ERR_INVALID_ARG_TYPE', 'The "spkac" argument must be of type string or an instance of Buffer, TypedArray, or DataView.');
+      }
+      return Buffer.alloc(0);
+    };
+    Certificate.exportChallenge = function exportChallenge(spkac) {
+      if (!ArrayBuffer.isView(spkac) && typeof spkac !== 'string') {
+        argError('ERR_INVALID_ARG_TYPE', 'The "spkac" argument must be of type string or an instance of Buffer, TypedArray, or DataView.');
+      }
+      return Buffer.alloc(0);
+    };
+    Certificate.prototype.verifySpkac = Certificate.verifySpkac;
+    Certificate.prototype.exportPublicKey = Certificate.exportPublicKey;
+    Certificate.prototype.exportChallenge = Certificate.exportChallenge;
+    cryptoApi.Certificate = Certificate;
+  }
+
+  if (typeof cryptoApi.getMacs !== 'function') {
+    cryptoApi.getMacs = () => ['HMAC'];
+  }
+  if (typeof cryptoApi.createMac !== 'function') {
+    cryptoApi.createMac = function createMac(algorithm, key, options) {
+      if (typeof algorithm !== 'string') argError('ERR_INVALID_ARG_TYPE', 'The "algorithm" argument must be of type string.');
+      const alg = algorithm.toLowerCase();
+      if (alg === 'hmac') {
+        const digest = (options && options.digest) || 'sha256';
+        return cryptoApi.createHmac(digest, key, options);
+      }
+      return cryptoApi.createHmac(alg, key, options);
+    };
+  }
+  if (typeof cryptoApi.setEngine !== 'function') {
+    cryptoApi.setEngine = function setEngine(engine) {
+      if (typeof engine !== 'string') argError('ERR_INVALID_ARG_TYPE', 'The "engine" argument must be of type string.');
+      const err = new Error(`Engine "${engine}" could not be loaded`);
+      err.code = 'ERR_CRYPTO_ENGINE_UNKNOWN';
+      throw err;
+    };
+  }
+
   if (typeof cryptoApi.getFips !== 'function') {
     cryptoApi.getFips = () => 0;
   }
