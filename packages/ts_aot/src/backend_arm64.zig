@@ -807,7 +807,8 @@ pub const Arm64SsaBackend = struct {
                 // Check operands `inst.a` and `inst.b` for fusable same-block shift, mul, UBFIZ, or ROR!
                 // CRITICAL: an instruction can fuse AT MOST ONE operand (`fused_one`), except ROR which fuses both shifts of the same base!
                 var fused_one = false;
-                // 2a. Fuse 64-bit rotate-right `(x >>> k) | (x << (64 - k))` (or commuted) -> single-cycle `EXTR Xd, Xn, Xn, #k` (`ROR`)!
+                // 2a. Fuse 64-bit rotate-right `(x >>> k) | (x << (64 - k))` AND 2-register funnel shift `(a << (64 - k)) | (b >>> k)`
+                //     -> single-cycle `EXTR Xd, Xn, Xm, #k`!
                 if (inst.op == .bit_or and inst.a != ir.NONE_VAL and inst.a < n and inst.b != ir.NONE_VAL and inst.b < n and
                     inst.a != inst.b and use_count[inst.a] == 1 and use_count[inst.b] == 1 and
                     !crosses_block[inst.a] and !crosses_block[inst.b] and def_block[inst.a] == bid and def_block[inst.b] == bid)
@@ -815,7 +816,9 @@ pub const Arm64SsaBackend = struct {
                     const sa = f.insts.items[inst.a];
                     const sb = f.insts.items[inst.b];
                     const is_ror_pair = ((sa.op == .ushr and sb.op == .shl) or (sa.op == .shl and sb.op == .ushr)) and
-                        sa.a != ir.NONE_VAL and sa.a < n and sa.a == sb.a and
+                        sa.a != ir.NONE_VAL and sa.a < n and sb.a != ir.NONE_VAL and sb.a < n and
+                        !fused_shift[sa.a] and !fused_shift[sb.a] and !fused_ubfiz[sa.a] and !fused_ubfiz[sb.a] and
+                        !fused_ubfx[sa.a] and !fused_ubfx[sb.a] and !fused_sbfx[sa.a] and !fused_sbfx[sb.a] and
                         sa.b != ir.NONE_VAL and sb.b != ir.NONE_VAL and
                         f.insts.items[sa.b].op == .const_i64 and f.insts.items[sb.b].op == .const_i64;
                     if (is_ror_pair) {
@@ -844,6 +847,7 @@ pub const Arm64SsaBackend = struct {
                                 fused_ror[inst.b] = true;
                                 fused_one = true;
                                 if (def_pos[iid] > last_use_pos[sa.a]) last_use_pos[sa.a] = def_pos[iid];
+                                if (def_pos[iid] > last_use_pos[sb.a]) last_use_pos[sb.a] = def_pos[iid];
                             }
                         }
                     }
@@ -1020,10 +1024,15 @@ pub const Arm64SsaBackend = struct {
                             }
                         }
                         if (clean) {
-                            if ((cand.op == .shl or cand.op == .shr or cand.op == .ushr) and
+                            const is_pow2_mul = (cand.op == .mul_i64 and cand.a != ir.NONE_VAL and cand.a < n and
+                                !fused_ubfiz[cand.a] and !fused_ubfx[cand.a] and !fused_sbfx[cand.a] and
+                                cand.b != ir.NONE_VAL and f.insts.items[cand.b].op == .const_i64 and
+                                f.insts.items[cand.b].imm_i64 >= 2 and
+                                ((@as(u64, @intCast(f.insts.items[cand.b].imm_i64)) & (@as(u64, @intCast(f.insts.items[cand.b].imm_i64)) - 1)) == 0));
+                            if (is_pow2_mul or ((cand.op == .shl or cand.op == .shr or cand.op == .ushr) and
                                 cand.a != ir.NONE_VAL and cand.a < n and !fused_ubfiz[cand.a] and !fused_ubfx[cand.a] and !fused_sbfx[cand.a] and
                                 cand.b != ir.NONE_VAL and f.insts.items[cand.b].op == .const_i64 and
-                                f.insts.items[cand.b].imm_i64 >= 0 and f.insts.items[cand.b].imm_i64 <= 63)
+                                f.insts.items[cand.b].imm_i64 >= 0 and f.insts.items[cand.b].imm_i64 <= 63))
                             {
                                 const can_fuse_shift = switch (inst.op) {
                                     .add_i64, .bit_and, .bit_or, .bit_xor => true,
@@ -2521,15 +2530,17 @@ pub const Arm64SsaBackend = struct {
                 if (plan.locs[inst.id] == .none) return;
                 const dst = destReg(plan, inst.id, .x16);
 
-                // 0a. Fused 64-bit rotate-right `(x >>> k) | (x << (64 - k))` -> single-cycle `EXTR dst, rn, rn, #k` (`ROR`)!
+                // 0a. Fused 64-bit rotate-right `(x >>> k) | (x << (64 - k))` AND 2-register funnel shift `(a << (64 - k)) | (b >>> k)`
+                //     -> single-cycle `EXTR dst, rn, rm, #k`!
                 if (inst.op == .bit_or and inst.a != ir.NONE_VAL and inst.b != ir.NONE_VAL and plan.fused_ror[inst.a] and plan.fused_ror[inst.b]) {
                     const sa = f.insts.items[inst.a];
                     const sb = f.insts.items[inst.b];
                     const ushr_i = if (sa.op == .ushr) sa else sb;
+                    const shl_i = if (sa.op == .shl) sa else sb;
                     const k: u32 = @intCast(f.insts.items[ushr_i.b].imm_i64);
-                    const rn = try self.loadValToReg(plan, ushr_i.a, .x16);
-                    const r_enc: u32 = @intFromEnum(rn);
-                    try self.emitRaw32(0x93C00000 | (r_enc << 16) | (k << 10) | (r_enc << 5) | @as(u32, @intFromEnum(dst)));
+                    const rn = try self.loadValToReg(plan, shl_i.a, .x16);
+                    const rm = if (shl_i.a == ushr_i.a) rn else try self.loadValToReg(plan, ushr_i.a, .x17);
+                    try self.emitRaw32(0x93C00000 | (@as(u32, @intFromEnum(rm)) << 16) | (k << 10) | (@as(u32, @intFromEnum(rn)) << 5) | @as(u32, @intFromEnum(dst)));
                     try self.storeRegToVal(plan, inst.id, dst);
                     return;
                 }
@@ -2580,7 +2591,10 @@ pub const Arm64SsaBackend = struct {
                     const sh_id = if (b_is_shift) inst.b else inst.a;
                     const other_id = if (b_is_shift) inst.a else inst.b;
                     const sh_i = f.insts.items[sh_id];
-                    const k: u32 = @intCast(f.insts.items[sh_i.b].imm_i64);
+                    const k: u32 = if (sh_i.op == .mul_i64)
+                        @ctz(@as(u64, @intCast(f.insts.items[sh_i.b].imm_i64)))
+                    else
+                        @intCast(f.insts.items[sh_i.b].imm_i64);
                     // Bitfield extract `UBFX`: `(x >>> k) & ((1 << w) - 1)` or `(x >> k) & ((1 << w) - 1)` when `k + w <= 64`!
                     if (inst.op == .bit_and and (sh_i.op == .ushr or sh_i.op == .shr) and k >= 1 and k <= 63 and
                         plan.locs[other_id] == .inline_const)
@@ -2878,9 +2892,12 @@ pub const Arm64SsaBackend = struct {
                     // Single-instruction `NEG dst, rm, LSL/LSR/ASR #k` (`SUB dst, XZR, rm, sh #k`)!
                     const sh_i = f.insts.items[inst.a];
                     const rm = try self.loadValToReg(plan, sh_i.a, .x16);
-                    const k: u32 = @intCast(f.insts.items[sh_i.b].imm_i64);
+                    const k: u32 = if (sh_i.op == .mul_i64)
+                        @ctz(@as(u64, @intCast(f.insts.items[sh_i.b].imm_i64)))
+                    else
+                        @intCast(f.insts.items[sh_i.b].imm_i64);
                     const sh_bits: u32 = switch (sh_i.op) {
-                        .shl => 0b00,
+                        .shl, .mul_i64 => 0b00,
                         .ushr => 0b01,
                         .shr => 0b10,
                         else => 0b00,
@@ -2909,9 +2926,12 @@ pub const Arm64SsaBackend = struct {
                     // Single-instruction `MVN dst, rm, LSL/LSR/ASR #k` (`ORN dst, XZR, rm, sh #k`)!
                     const sh_i = f.insts.items[inst.a];
                     const rm = try self.loadValToReg(plan, sh_i.a, .x16);
-                    const k: u32 = @intCast(f.insts.items[sh_i.b].imm_i64);
+                    const k: u32 = if (sh_i.op == .mul_i64)
+                        @ctz(@as(u64, @intCast(f.insts.items[sh_i.b].imm_i64)))
+                    else
+                        @intCast(f.insts.items[sh_i.b].imm_i64);
                     const sh_bits: u32 = switch (sh_i.op) {
-                        .shl => 0b00,
+                        .shl, .mul_i64 => 0b00,
                         .ushr => 0b01,
                         .shr => 0b10,
                         else => 0b00,
@@ -3260,9 +3280,12 @@ pub const Arm64SsaBackend = struct {
                             // Single-instruction `CMP ra, rm, LSL/LSR/ASR #k` (`SUBS XZR, ra, rm, sh #k`)!
                             const sh_i = f.insts.items[inst.b];
                             const rm = try self.loadValToReg(plan, sh_i.a, .x17);
-                            const k: u32 = @intCast(f.insts.items[sh_i.b].imm_i64);
+                            const k: u32 = if (sh_i.op == .mul_i64)
+                                @ctz(@as(u64, @intCast(f.insts.items[sh_i.b].imm_i64)))
+                            else
+                                @intCast(f.insts.items[sh_i.b].imm_i64);
                             const sh_bits: u32 = switch (sh_i.op) {
-                                .shl => 0b00,
+                                .shl, .mul_i64 => 0b00,
                                 .ushr => 0b01,
                                 .shr => 0b10,
                                 else => 0b00,
@@ -5074,6 +5097,18 @@ test "Arm64SsaBackend executes fused SBFX/SXTW/SXTB, MVN-shifted, and CINC/CNEG/
         const km1 = try f.emit(bb0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = -1 });
         const max_ym1 = try f.emit(bb0, .{ .id = 0, .op = .math_max, .ty = .i64_t, .a = mul_m3, .b = km1 }); // -1
 
+        // 9. 1-cycle `ADD dst, x, y, LSL #3` (`x + y * 8` = 510 + 40 = 550) AND 2-reg `EXTR` (`(y << 60) | (x >>> 4)` = 0x500000000000001F, masked & 0xFF = 31)!
+        const k8 = try f.emit(bb0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 8 });
+        const y_mul8 = try f.emit(bb0, .{ .id = 0, .op = .mul_i64, .ty = .i64_t, .a = y, .b = k8 });
+        const add_m8 = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = x, .b = y_mul8 }); // 550
+        const k60 = try f.emit(bb0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 60 });
+        const y_shl60 = try f.emit(bb0, .{ .id = 0, .op = .shl, .ty = .i64_t, .a = y, .b = k60 });
+        const x_ushr4 = try f.emit(bb0, .{ .id = 0, .op = .ushr, .ty = .i64_t, .a = x, .b = k4 });
+        const extr_2r = try f.emit(bb0, .{ .id = 0, .op = .bit_or, .ty = .i64_t, .a = y_shl60, .b = x_ushr4 }); // EXTR x, y, x, #4
+        const extr_hi = try f.emit(bb0, .{ .id = 0, .op = .ushr, .ty = .i64_t, .a = extr_2r, .b = k60 }); // 5
+        const kff_m = try f.emit(bb0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0xFF });
+        const extr_lo = try f.emit(bb0, .{ .id = 0, .op = .bit_and, .ty = .i64_t, .a = extr_2r, .b = kff_m }); // 31
+
         const s1 = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = sxtb_v, .b = mvn_s });
         const s2 = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s1, .b = cinc_v });
         const s3 = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s2, .b = cneg_v });
@@ -5087,14 +5122,15 @@ test "Arm64SsaBackend executes fused SBFX/SXTW/SXTB, MVN-shifted, and CINC/CNEG/
         const s11 = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s10, .b = ubfx_v });
         const s12 = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s11, .b = max_y0 });
         const s13 = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s12, .b = min_y1 });
-        const tot = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s13, .b = max_ym1 });
+        const s14 = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s13, .b = max_ym1 });
+        const s15 = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s14, .b = add_m8 });
+        const s16 = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s15, .b = extr_hi });
+        const tot = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s16, .b = extr_lo });
         _ = try f.emit(bb0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = tot });
         try mod.functions.append(testing.allocator, f);
     }
 
-    // x = 0x1FE (510) -> sxtb(0xFE) = -2; ubfx(510, 4, 4) = 15
-    // y = 5 -> ~(5 << 2) = -21; cinc = 6; cneg = -5; cinv = ~5 = -6; csinc2 = 510; csneg2 = 5
-    // mul_m3 = -15; mul_m7 = -35; sel_adj = 11; sel_negp = 42; max_y0 = 5; min_y1 = 1; max_ym1 = -1 -> total = 510!
+    // Previous total = 510; + add_m8(550) + extr_hi(5) + extr_lo(31) = 1096!
     {
         var f = try ir.FunctionIr.init(testing.allocator, "main", .i64_t);
         const bb0 = try f.addBlock();
@@ -5102,7 +5138,7 @@ test "Arm64SsaBackend executes fused SBFX/SXTW/SXTB, MVN-shifted, and CINC/CNEG/
         const cy = try f.emit(bb0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 5 });
         const args = try f.emitCallArgs(&.{ cx, cy });
         const res = try f.emit(bb0, .{ .id = 0, .op = .call_static, .ty = .i64_t, .symbol = try f.internSymbol("signExtAndCondAlu"), .args_start = args.start, .args_len = args.len });
-        const exp = try f.emit(bb0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 510 });
+        const exp = try f.emit(bb0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 1096 });
         const diff = try f.emit(bb0, .{ .id = 0, .op = .sub_i64, .ty = .i64_t, .a = res, .b = exp });
         _ = try f.emit(bb0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = diff });
         try mod.functions.append(testing.allocator, f);

@@ -2474,11 +2474,11 @@ pub const X64SsaBackend = struct {
             },
             .math_min, .math_max => {
                 if (plan.locs[inst.id] == .none) return;
-                const ra = try self.loadValToReg(plan, inst.a, .rax);
-                if (ra != .rax) try self.asm_buf.movRegReg(.rax, ra);
-                const rb = try self.loadValToReg(plan, inst.b, .r10);
-                if (rb != .r10) try self.asm_buf.movRegReg(.r10, rb);
                 if (inst.ty == .f64_t) {
+                    const ra = try self.loadValToReg(plan, inst.a, .rax);
+                    if (ra != .rax) try self.asm_buf.movRegReg(.rax, ra);
+                    const rb = try self.loadValToReg(plan, inst.b, .r10);
+                    if (rb != .r10) try self.asm_buf.movRegReg(.r10, rb);
                     // ECMA-262 Math.min/max: propagate NaN from EITHER operand and preserve -0.0 vs +0.0!
                     //   ucomisd xmm0, xmm1
                     //   jp nan_case (+14)
@@ -2506,23 +2506,40 @@ pub const X64SsaBackend = struct {
                         0xF2, 0x0F, 0x58, 0xC1, // addsd xmm0, xmm1 (propagates NaN)
                         0x66, 0x48, 0x0F, 0x7E, 0xC0, // movq rax, xmm0
                     });
+                    try self.storeRegToVal(plan, inst.id, .rax);
                 } else {
-                    try self.asm_buf.cmpRegReg(.rax, .r10);
-                    // min: cmovg rax, r10 (49 0F 4F C2); max: cmovl rax, r10 (49 0F 4C C2)
-                    const opc: u8 = if (inst.op == .math_min) 0x4F else 0x4C;
-                    try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x49, 0x0F, opc, 0xC2 });
+                    // Direct `dst`-targeted integer `min`/`max`: `cmp work, rb; cmovg/cmovl work, rb` (zero forced rax/r10 moves!)
+                    const dst: x64.Register = if (plan.locs[inst.id] == .reg) plan.locs[inst.id].reg else .rax;
+                    const rb_loc = if (inst.b != ir.NONE_VAL and inst.b < plan.locs.len) plan.locs[inst.b] else ValLoc.none;
+                    const work: x64.Register = if (rb_loc == .reg and rb_loc.reg == dst) .rax else dst;
+                    const ra = try self.loadValToReg(plan, inst.a, work);
+                    if (ra != work) try self.asm_buf.movRegReg(work, ra);
+                    const rb = try self.loadValToReg(plan, inst.b, .r10);
+                    try self.asm_buf.cmpRegReg(work, rb);
+                    const opc: u8 = if (inst.op == .math_min) 0x4F else 0x4C; // cmovg / cmovl
+                    const rex: u8 = 0x48 | (if (work.needsRexPrefix()) @as(u8, 0x04) else 0) | (if (rb.needsRexPrefix()) @as(u8, 0x01) else 0);
+                    const modrm: u8 = 0xC0 | (@as(u8, work.encodeModRM()) << 3) | rb.encodeModRM();
+                    try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ rex, 0x0F, opc, modrm });
+                    try self.storeRegToVal(plan, inst.id, work);
                 }
-                try self.storeRegToVal(plan, inst.id, .rax);
             },
             .math_imul => {
                 if (plan.locs[inst.id] == .none) return;
-                const ra = try self.loadValToReg(plan, inst.a, .rax);
-                if (ra != .rax) try self.asm_buf.movRegReg(.rax, ra);
+                // Direct `dst`-targeted 32-bit wrapped multiply + sign-extend: `imul work32, rb32; movsxd work64, work32`!
+                const dst: x64.Register = if (plan.locs[inst.id] == .reg) plan.locs[inst.id].reg else .rax;
+                const rb_loc = if (inst.b != ir.NONE_VAL and inst.b < plan.locs.len) plan.locs[inst.b] else ValLoc.none;
+                const work: x64.Register = if (rb_loc == .reg and rb_loc.reg == dst) .rax else dst;
+                const ra = try self.loadValToReg(plan, inst.a, work);
+                if (ra != work) try self.asm_buf.movRegReg(work, ra);
                 const rb = try self.loadValToReg(plan, inst.b, .r10);
-                if (rb != .r10) try self.asm_buf.movRegReg(.r10, rb);
-                // imul eax, r10d (41 0F AF C2); movsxd rax, eax (48 63 C0)
-                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x41, 0x0F, 0xAF, 0xC2, 0x48, 0x63, 0xC0 });
-                try self.storeRegToVal(plan, inst.id, .rax);
+                const rex32: u8 = 0x40 | (if (work.needsRexPrefix()) @as(u8, 0x04) else 0) | (if (rb.needsRexPrefix()) @as(u8, 0x01) else 0);
+                const modrm32: u8 = 0xC0 | (@as(u8, work.encodeModRM()) << 3) | rb.encodeModRM();
+                if (rex32 != 0x40) try self.asm_buf.code.append(self.asm_buf.allocator, rex32);
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0xAF, modrm32 }); // imul work32, rb32
+                const rex_sx: u8 = 0x48 | (if (work.needsRexPrefix()) @as(u8, 0x05) else 0);
+                const modrm_sx: u8 = 0xC0 | (@as(u8, work.encodeModRM()) << 3) | work.encodeModRM();
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ rex_sx, 0x63, modrm_sx }); // movsxd work64, work32
+                try self.storeRegToVal(plan, inst.id, work);
             },
             .math_clz32 => {
                 if (plan.locs[inst.id] == .none) return;
