@@ -9585,6 +9585,7 @@ fn renderDeclarationOutput(
         .force_module_emit = force_module_emit,
         .is_js_source = is_js_source,
         .external_const_enums = external_const_enums,
+        .strict_null_checks = compilation.strict_null_checks,
     });
     defer emitter.deinit();
     emitter.setSource(compilation.source);
@@ -9988,6 +9989,7 @@ fn emitProgramOutputs(
                 .force_module_emit = dts_force_module,
                 .is_js_source = CheckerResolverAdapter.javaScriptPath(f.path),
                 .external_const_enums = ext_const_enums_ptr,
+                .strict_null_checks = c.strict_null_checks,
             });
             defer emitter.deinit();
             emitter.setSource(f.source);

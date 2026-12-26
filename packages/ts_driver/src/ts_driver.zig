@@ -280,6 +280,8 @@ pub const Compilation = struct {
     /// inference under noCheck. Bind-only, JS-only unchecked and early
     /// scanner-recovery results are not typed source owners.
     checked_types_ready: bool = false,
+    /// The mode the file was checked in; inferred declarations depend on it.
+    strict_null_checks: bool = true,
     /// Preparation owns all parser state needed by the later checker. The
     /// parser itself is gone before a prepared compilation is published.
     is_declaration_file: bool = false,
@@ -3219,6 +3221,7 @@ pub fn checkPreparedSource(c: *Compilation, options: CompileOptions) CompileErro
     }
     checker.strict_flags.resolve_json_module = tsconfig_mod.effectiveResolveJsonModule(jsonCompilerOptions(options, source));
     checker.setStrictFlags(effectiveStrictFlags(options));
+    c.strict_null_checks = checker.strict_flags.strict_null_checks;
     if (c.root != hir_mod.none_node_id) {
         checker.checkSourceFile(c.root) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,

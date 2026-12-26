@@ -45,6 +45,7 @@ pub const Options = struct {
     is_js_source: bool = false,
     max_inferred_type_serialization_len: usize = 1_000_000,
     external_const_enums: ?*const std.StringHashMapUnmanaged(js_emit.ConstEnumTable) = null,
+    strict_null_checks: bool = true,
 };
 
 pub const Diagnostic = struct {
@@ -746,7 +747,16 @@ pub const Emitter = struct {
             if (f.flags.is_private) {
                 try self.emitMappedModifierBefore(node, "private");
                 if (f.flags.is_static) try self.emitMappedModifierBefore(node, "static");
-                try self.emitPropertyKey(f.name, f.flags.is_computed_name);
+                if (f.flags.is_getter) try self.write("get ");
+                if (f.flags.is_setter) try self.write("set ");
+                if (f.flags.is_constructor) {
+                    try self.write("constructor");
+                } else {
+                    try self.emitPropertyKey(f.name, f.flags.is_computed_name);
+                    if (f.flags.is_optional) try self.write("?");
+                }
+                if (f.flags.is_constructor or f.flags.is_getter) try self.write("()");
+                if (f.flags.is_setter) try self.write("(value)");
                 try self.write(";");
                 try self.mapAt(self.hir.spanOf(node).end);
                 return;
@@ -788,7 +798,7 @@ pub const Emitter = struct {
         const params = hir_mod.fnParams(self.hir, node);
         for (params, 0..) |p, i| {
             if (i > 0) try self.write(", ");
-            try self.emitParameter(p);
+            try self.emitParameter(p, self.parameterForm(params[i..]));
         }
         try self.write(")");
         if (!f.flags.is_constructor and !f.flags.is_setter) {
@@ -1803,20 +1813,25 @@ pub const Emitter = struct {
             if (p.flags.is_computed_binding_key) continue;
             if (p.flags.is_rest) try self.write("...");
             if (p.name != hir_mod.none_node_id) try self.emitBindingName(p.name);
-            if ((p.flags.is_optional or p.default_value != hir_mod.none_node_id) and !p.flags.is_rest) try self.write("?");
+            const form = self.parameterForm(params[i..]);
+            if (form.is_optional) try self.write("?");
+            var type_start = self.out.items.len;
             if (p.type_annotation != hir_mod.none_node_id) {
                 try self.write(": ");
+                type_start = self.out.items.len;
                 try self.emitTypeNode(p.type_annotation);
             } else if (p.default_value != hir_mod.none_node_id and self.type_interner != null) {
                 const param_t = self.inferredParameterTypeId(p_node, p);
                 if (try self.renderInferredType(p_node, p.name, param_t, true, true, false)) |rendered| {
                     defer self.gpa.free(rendered);
                     try self.write(": ");
+                    type_start = self.out.items.len;
                     try self.write(rendered);
                 }
             } else if (self.type_interner != null and !self.options.is_js_source) {
                 try self.write(if (p.flags.is_rest) ": any[]" else ": any");
             }
+            if (form.adds_undefined and self.out.items.len > type_start + 2) try self.appendUndefined(&self.out, type_start);
         }
         try self.write(") => ");
         if (f.return_type != hir_mod.none_node_id) {
@@ -1880,7 +1895,74 @@ pub const Emitter = struct {
         return if (node_t != 0) node_t else name_t;
     }
 
-    fn emitParameter(self: *Emitter, node: NodeId) !void {
+    const ParameterForm = struct {
+        is_optional: bool,
+        /// The caller may pass `undefined`, but not leave the argument out.
+        adds_undefined: bool,
+    };
+
+    /// How the first of `params` is declared, given the ones after it. A
+    /// default value makes a parameter optional only when no required
+    /// parameter follows.
+    fn parameterForm(self: *const Emitter, params: []const NodeId) ParameterForm {
+        const p = hir_mod.parameterOf(self.hir, params[0]);
+        if (p.flags.is_rest) return .{ .is_optional = false, .adds_undefined = false };
+        const strict = self.options.strict_null_checks;
+        if (p.default_value == hir_mod.none_node_id) return .{
+            .is_optional = p.flags.is_optional,
+            // `constructor(private y?: T)` also assigns `undefined` to `y`.
+            .adds_undefined = strict and p.flags.is_optional and p.flags.is_parameter_property and p.type_annotation != hir_mod.none_node_id,
+        };
+        for (params[1..]) |node| {
+            const next = hir_mod.parameterOf(self.hir, node);
+            if (next.flags.is_computed_binding_key or next.flags.is_rest) continue;
+            if (!next.flags.is_optional and next.default_value == hir_mod.none_node_id) {
+                return .{ .is_optional = false, .adds_undefined = strict };
+            }
+        }
+        return .{ .is_optional = true, .adds_undefined = false };
+    }
+
+    /// Add `| undefined` to the type printed since `start`, unless it has it.
+    fn appendUndefined(self: *Emitter, buf: *std.ArrayListUnmanaged(u8), start: usize) error{OutOfMemory}!void {
+        var depth: usize = 0;
+        var word = start;
+        var quote: ?u8 = null;
+        var is_function = false;
+        var i = start;
+        while (i <= buf.items.len) : (i += 1) {
+            const c = if (i < buf.items.len) buf.items[i] else '|';
+            if (quote) |q| {
+                if (c == '\\') i += 1 else if (c == q) quote = null;
+                continue;
+            }
+            switch (c) {
+                '"', '\'', '`' => quote = c,
+                '(', '[', '{', '<' => depth += 1,
+                ')', ']', '}' => depth -|= 1,
+                '>' => if (i > start and buf.items[i - 1] == '=') {
+                    if (depth == 0) is_function = true;
+                } else {
+                    depth -|= 1;
+                },
+                '|' => if (depth == 0) {
+                    const part = std.mem.trim(u8, buf.items[word..i], " ");
+                    for ([_][]const u8{ "undefined", "any", "unknown" }) |covered| {
+                        if (!is_function and std.mem.eql(u8, part, covered)) return;
+                    }
+                    word = i + 1;
+                },
+                else => {},
+            }
+        }
+        if (is_function) {
+            try buf.insert(self.gpa, start, '(');
+            try buf.append(self.gpa, ')');
+        }
+        try buf.appendSlice(self.gpa, " | undefined");
+    }
+
+    fn emitParameter(self: *Emitter, node: NodeId, form: ParameterForm) !void {
         const p = hir_mod.parameterOf(self.hir, node);
         if (p.flags.is_computed_binding_key) return;
         const span = self.hir.spanOf(node);
@@ -1892,9 +1974,11 @@ pub const Emitter = struct {
         else
             null;
         const jsdoc_optional = if (jsdoc_param) |jp| jp.optional else false;
-        if ((p.flags.is_optional or jsdoc_optional or p.default_value != hir_mod.none_node_id) and !p.flags.is_rest) try self.write("?");
+        if (form.is_optional or (jsdoc_optional and !p.flags.is_rest)) try self.write("?");
+        var type_start = self.out.items.len;
         if (p.type_annotation != hir_mod.none_node_id) {
             try self.write(": ");
+            type_start = self.out.items.len;
             try self.emitTypeNode(p.type_annotation);
         } else if (jsdoc_param != null and jsdoc_param.?.type_text.len > 0) {
             try self.write(": ");
@@ -1904,11 +1988,13 @@ pub const Emitter = struct {
             if (try self.renderInferredType(node, p.name, param_t, true, true, false)) |rendered| {
                 defer self.gpa.free(rendered);
                 try self.write(": ");
+                type_start = self.out.items.len;
                 try self.write(rendered);
             }
         } else if (p.default_value == hir_mod.none_node_id and !self.options.is_js_source) {
             try self.write(if (p.flags.is_rest) ": any[]" else ": any");
         }
+        if (form.adds_undefined and self.out.items.len > type_start + 2) try self.appendUndefined(&self.out, type_start);
         try self.mapAt(span.end);
     }
 
@@ -2046,9 +2132,57 @@ pub const Emitter = struct {
         const kind = self.hir.kindOf(node);
         if (kind == .decorator) return true;
         if (self.options.strip_internal and self.isInternalDecl(node)) return true;
+        if (self.isPrivateName(node)) return true;
+        if (self.isFunctionNode(node)) return self.isCoveredByOverload(node);
         if (kind != .object_property) return false;
         const op = hir_mod.objectPropertyOf(self.hir, node);
         return op.is_computed and !self.isDeclarableKey(op.key);
+    }
+
+    /// Whether this class member is written `#name`.
+    fn isPrivateName(self: *const Emitter, member: NodeId) bool {
+        const key = switch (self.hir.kindOf(member)) {
+            .fn_decl, .fn_expr, .arrow_fn => blk: {
+                const f = hir_mod.fnDeclOf(self.hir, member);
+                break :blk if (f.flags.is_computed_name) return false else f.name;
+            },
+            .object_property => blk: {
+                const op = hir_mod.objectPropertyOf(self.hir, member);
+                break :blk if (op.is_computed) return false else op.key;
+            },
+            else => return false,
+        };
+        // A quoted "#name" is an ordinary property.
+        const written = if (key == hir_mod.none_node_id) return false else self.sourceSlice(self.hir.spanOf(key)) orelse return false;
+        return written.len > 0 and written[0] == '#';
+    }
+
+    /// Whether another member already stands for this method or constructor:
+    /// an implementation is hidden by its overloads, and a private one prints
+    /// without a signature, so only its first declaration counts.
+    fn isCoveredByOverload(self: *const Emitter, node: NodeId) bool {
+        const f = hir_mod.fnDeclOf(self.hir, node);
+        if (f.flags.is_getter or f.flags.is_setter or f.flags.is_computed_name) return false;
+        const class = self.hir.parentOf(node);
+        if (class == hir_mod.none_node_id) return false;
+        const kind = self.hir.kindOf(class);
+        if (kind != .class_decl and kind != .class_expr) return false;
+        if (f.body == hir_mod.none_node_id and !f.flags.is_private) return false;
+        for (hir_mod.classMembers(self.hir, class)) |member| {
+            if (member == node) return false;
+            if (!self.isFunctionNode(member)) continue;
+            const other = hir_mod.fnDeclOf(self.hir, member);
+            if (other.flags.is_getter or other.flags.is_setter or other.flags.is_computed_name) continue;
+            if (other.flags.is_static != f.flags.is_static or other.flags.is_constructor != f.flags.is_constructor) continue;
+            if (f.flags.is_constructor or self.sameKey(other.name, f.name)) return true;
+        }
+        return false;
+    }
+
+    fn sameKey(self: *const Emitter, a: NodeId, b: NodeId) bool {
+        if (a == hir_mod.none_node_id or b == hir_mod.none_node_id) return false;
+        if (self.hir.kindOf(a) != .identifier or self.hir.kindOf(b) != .identifier) return false;
+        return hir_mod.identifierOf(self.hir, a).name == hir_mod.identifierOf(self.hir, b).name;
     }
 
     fn emitClass(self: *Emitter, node: NodeId) !void {
@@ -2114,12 +2248,21 @@ pub const Emitter = struct {
             has_any_member = true;
             break;
         }
-        if (!has_any_member) {
+        const has_private_names = for (members) |m| {
+            if (self.isPrivateName(m)) break true;
+        } else false;
+        if (!has_any_member and !has_private_names) {
             try self.write("}");
             try self.mapAt(class_span.end);
             return;
         }
         self.depth += 1;
+        if (has_private_names) {
+            // One marker keeps the class nominal, whatever its `#names` are.
+            try self.write(self.options.newline);
+            try self.indent();
+            try self.write("#private;");
+        }
         // Emit constructor parameter properties first, matching tsc declaration order.
         for (members) |m| {
             if (self.options.strip_internal and self.isInternalDecl(m)) continue;
@@ -2130,6 +2273,7 @@ pub const Emitter = struct {
                     for (hir_mod.fnParams(self.hir, m)) |param_node| {
                         const p = hir_mod.parameterOf(self.hir, param_node);
                         if (!p.flags.is_parameter_property) continue;
+                        if (p.name == hir_mod.none_node_id or self.hir.kindOf(p.name) != .identifier) continue;
                         if (self.options.strip_internal and self.hasLeadingInternalCommentAt(self.hir.spanOf(param_node).start)) continue;
                         try self.write(self.options.newline);
                         try self.indent();
@@ -2140,8 +2284,8 @@ pub const Emitter = struct {
                         }
                         if (p.flags.is_readonly) try self.write("readonly ");
                         if (p.name != hir_mod.none_node_id) try self.emitIdentifier(p.name);
+                        if (p.flags.is_optional) try self.write("?");
                         if (!p.flags.is_private) {
-                            if (p.flags.is_optional) try self.write("?");
                             if (p.type_annotation != hir_mod.none_node_id) {
                                 try self.write(": ");
                                 try self.emitTypeNode(p.type_annotation);
@@ -2184,8 +2328,9 @@ pub const Emitter = struct {
                     if (op.is_abstract) try self.emitMappedModifierBefore(m, "abstract");
                     if (op.is_static) try self.emitMappedModifierBefore(m, "static");
                     if (op.is_readonly) try self.emitMappedModifierBefore(m, "readonly");
+                    if (op.is_accessor) try self.write("accessor ");
                     try self.emitPropertyKey(op.key, op.is_computed);
-                    if (op.is_optional and op.visibility != .private) try self.write("?");
+                    if (op.is_optional) try self.write("?");
                     if (op.visibility == .private) {
                         // TypeScript omits types and initializers for private fields in .d.ts.
                     } else if (op.is_method and self.isFunctionNode(op.value)) {
@@ -2316,7 +2461,7 @@ pub const Emitter = struct {
             try self.emitInterfaceMemberName(node, accessor.name_span);
             try self.mapAt(accessor.name_span.end);
             try self.write("(");
-            if (accessor.param != hir_mod.none_node_id) try self.emitParameter(accessor.param);
+            if (accessor.param != hir_mod.none_node_id) try self.emitParameter(accessor.param, self.parameterForm(&.{accessor.param}));
             try self.write(")");
             if (accessor.is_getter) {
                 try self.write(": ");
@@ -2386,9 +2531,10 @@ pub const Emitter = struct {
         const ft = hir_mod.fnTypeOf(self.hir, node);
         try self.emitTypeParameters(self.hir.childSlice(ft.type_params_start, ft.type_params_len));
         try self.write("(");
-        for (self.hir.childSlice(ft.params_start, ft.params_len), 0..) |p, i| {
+        const params = self.hir.childSlice(ft.params_start, ft.params_len);
+        for (params, 0..) |p, i| {
             if (i > 0) try self.write(", ");
-            try self.emitParameter(p);
+            try self.emitParameter(p, self.parameterForm(params[i..]));
         }
         try self.write("): ");
         if (ft.return_type != hir_mod.none_node_id) try self.emitTypeNode(ft.return_type) else try self.write("any");
@@ -3713,8 +3859,8 @@ pub const Emitter = struct {
                 var i: u32 = 0;
                 while (i < params_len) : (i += 1) {
                     if (i > 0) try self.write(", ");
-                    const p = self.hir.child_pool.items[params_start + i];
-                    try self.emitParameter(p);
+                    const params = self.hir.childSlice(params_start, params_len);
+                    try self.emitParameter(params[i], self.parameterForm(params[i..]));
                 }
                 try self.write(") => ");
                 if (ft.return_type != hir_mod.none_node_id) {
@@ -5138,6 +5284,66 @@ test "d.ts: a quoted accessor signature is read by its unquoted name" {
         \\}
         \\export declare const v: number;
         \\export declare const w: string;
+        \\
+    );
+}
+
+test "d.ts: classes keep accessors and hide private names and constructors" {
+    try expectInferred(
+        \\export class A {
+        \\    #p = 1;
+        \\    #q() { return this.#p; }
+        \\    accessor acc = 1;
+        \\    static accessor sacc: string = "";
+        \\    private accessor pacc = 1;
+        \\    private constructor(x: number) { this.#q(); }
+        \\    private get g() { return 1; }
+        \\    private set g(v) {}
+        \\    private o(): void;
+        \\    private o(x: number): void;
+        \\    private o(x?: number) {}
+        \\}
+        \\export class B { protected constructor(public x: number, private y?: string) {} }
+        \\export class C { constructor(x: number); constructor(x: string); constructor(x: any) {} }
+        \\
+    ,
+        \\export declare class A {
+        \\    #private;
+        \\    accessor acc: number;
+        \\    static accessor sacc: string;
+        \\    private accessor pacc;
+        \\    private constructor();
+        \\    private get g();
+        \\    private set g(value);
+        \\    private o;
+        \\}
+        \\export declare class B {
+        \\    x: number;
+        \\    private y?;
+        \\    protected constructor(x: number, y?: string | undefined);
+        \\}
+        \\export declare class C {
+        \\    constructor(x: number);
+        \\    constructor(x: string);
+        \\}
+        \\
+    );
+}
+
+test "d.ts: a default before a required parameter is not optional" {
+    try expectInferred(
+        \\export function d(a = 1, b: string, c = 2) {}
+        \\export function h(a: string | null = null, b: string) {}
+        \\export function g(a: string | undefined = "", b: string) {}
+        \\export function r(a = 1, ...b: string[]) {}
+        \\export const f = (a: () => void = () => {}, b: number) => b;
+        \\
+    ,
+        \\export declare function d(a: number | undefined, b: string, c?: number): void;
+        \\export declare function h(a: string | null | undefined, b: string): void;
+        \\export declare function g(a: string | undefined, b: string): void;
+        \\export declare function r(a?: number, ...b: string[]): void;
+        \\export declare const f: (a: (() => void) | undefined, b: number) => number;
         \\
     );
 }
