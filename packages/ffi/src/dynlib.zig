@@ -87,10 +87,10 @@ fn lookupPlatform(handle: DlHandle, symbol: []const u8) !*anyopaque {
 // Unix Implementation (dlopen/dlsym)
 // ============================================================================
 
-const RTLD_LAZY = 0x00001;
-const RTLD_NOW = 0x00002;
-const RTLD_GLOBAL = 0x00100;
-const RTLD_LOCAL = 0x00000;
+const RTLD_LAZY: c_int = 0x1;
+const RTLD_NOW: c_int = 0x2;
+const RTLD_LOCAL: c_int = if (builtin.os.tag.isDarwin()) 0x4 else 0x0;
+const RTLD_GLOBAL: c_int = if (builtin.os.tag.isDarwin()) 0x8 else 0x100;
 
 extern "c" fn dlopen(filename: [*:0]const u8, flags: c_int) ?*anyopaque;
 extern "c" fn dlsym(handle: *anyopaque, symbol: [*:0]const u8) ?*anyopaque;
@@ -141,9 +141,9 @@ fn lookupUnix(handle: DlHandle, symbol: []const u8) !*anyopaque {
 fn openWindows(path: []const u8) !DlHandle {
     const windows = std.os.windows;
 
-    // Convert to wide string
-    var path_w: [windows.PATH_MAX_WIDE]u16 = undefined;
-    const len = try std.unicode.utf8ToUtf16Le(&path_w, path);
+    // Convert to wide string (reserve +1 slot for NUL terminator)
+    var path_w: [windows.PATH_MAX_WIDE + 1]u16 = undefined;
+    const len = try std.unicode.utf8ToUtf16Le(path_w[0..windows.PATH_MAX_WIDE], path);
     path_w[len] = 0;
 
     const handle = windows.kernel32.LoadLibraryW(path_w[0..len :0]) orelse {
@@ -182,17 +182,34 @@ fn lookupWindows(handle: DlHandle, symbol: []const u8) !*anyopaque {
 // Convenience Functions
 // ============================================================================
 
-/// Load a function from a dynamic library
+/// Owns the dynamic library handle alongside the resolved symbol so the
+/// library remains mapped for the lifetime of the function pointer.
+pub fn LoadedFunction(comptime FnType: type) type {
+    return struct {
+        lib: DynLib,
+        func: FnType,
+
+        pub fn deinit(self: *@This()) void {
+            self.lib.close();
+        }
+    };
+}
+
+/// Load a function from a dynamic library while keeping the library mapped.
 pub fn loadFunction(
     allocator: Allocator,
     lib_path: []const u8,
     comptime FnType: type,
     symbol: []const u8,
-) !FnType {
+) !LoadedFunction(FnType) {
     var lib = try DynLib.open(allocator, lib_path);
-    defer lib.close();
+    errdefer lib.close();
 
-    return try lib.lookup(FnType, symbol);
+    const func = try lib.lookup(FnType, symbol);
+    return .{
+        .lib = lib,
+        .func = func,
+    };
 }
 
 /// Check if a library exists and can be opened

@@ -18,7 +18,7 @@ pub fn StructLayout(comptime T: type) type {
     return struct {
         pub const size = @sizeOf(T);
         pub const alignment = @alignOf(T);
-        pub const field_count = info.@"struct".fields.len;
+        pub const field_count = info.@"struct".field_names.len;
 
         /// Get offset of a field by name
         pub fn fieldOffset(comptime name: []const u8) usize {
@@ -27,9 +27,9 @@ pub fn StructLayout(comptime T: type) type {
 
         /// Get size of a field by name
         pub fn fieldSize(comptime name: []const u8) usize {
-            inline for (info.@"struct".fields) |field| {
-                if (std.mem.eql(u8, field.name, name)) {
-                    return @sizeOf(field.type);
+            inline for (info.@"struct".field_names, info.@"struct".field_types) |field_name, FieldType| {
+                if (std.mem.eql(u8, field_name, name)) {
+                    return @sizeOf(FieldType);
                 }
             }
             @compileError("Field not found: " ++ name);
@@ -37,27 +37,30 @@ pub fn StructLayout(comptime T: type) type {
 
         /// Get alignment of a field by name
         pub fn fieldAlignment(comptime name: []const u8) usize {
-            inline for (info.@"struct".fields) |field| {
-                if (std.mem.eql(u8, field.name, name)) {
-                    return @alignOf(field.type);
+            inline for (info.@"struct".field_names, info.@"struct".field_types) |field_name, FieldType| {
+                if (std.mem.eql(u8, field_name, name)) {
+                    return @alignOf(FieldType);
                 }
             }
             @compileError("Field not found: " ++ name);
         }
 
-        /// Calculate padding between fields
+        /// Calculate padding immediately before a field in actual memory layout
         pub fn paddingBefore(comptime name: []const u8) usize {
             const offset = fieldOffset(name);
-            var cumulative: usize = 0;
+            var prev_end: usize = 0;
 
-            inline for (info.@"struct".fields) |field| {
-                if (std.mem.eql(u8, field.name, name)) {
-                    break;
+            inline for (info.@"struct".field_names, info.@"struct".field_types) |field_name, FieldType| {
+                const f_off = @offsetOf(T, field_name);
+                if (f_off < offset) {
+                    const f_end = f_off + @sizeOf(FieldType);
+                    if (f_end > prev_end) {
+                        prev_end = f_end;
+                    }
                 }
-                cumulative += @sizeOf(field.type);
             }
 
-            return offset - cumulative;
+            return offset - prev_end;
         }
     };
 }
@@ -76,7 +79,7 @@ pub fn UnionLayout(comptime T: type) type {
     return struct {
         pub const size = @sizeOf(T);
         pub const alignment = @alignOf(T);
-        pub const field_count = info.@"union".fields.len;
+        pub const field_count = info.@"union".field_names.len;
     };
 }
 
@@ -198,9 +201,9 @@ pub fn ptrSub(ptr: anytype, offset: usize) @TypeOf(ptr) {
 
 /// Get distance between two pointers (in bytes)
 pub fn ptrDistance(ptr1: anytype, ptr2: @TypeOf(ptr1)) isize {
-    const bytes1: [*]u8 = @ptrCast(ptr1);
-    const bytes2: [*]u8 = @ptrCast(ptr2);
-    return @as(isize, @intCast(@intFromPtr(bytes2))) - @as(isize, @intCast(@intFromPtr(bytes1)));
+    const bytes1: [*]const u8 = @ptrCast(ptr1);
+    const bytes2: [*]const u8 = @ptrCast(ptr2);
+    return @bitCast(@intFromPtr(bytes2) -% @intFromPtr(bytes1));
 }
 
 // ============================================================================
@@ -213,8 +216,9 @@ pub fn reinterpret(comptime To: type, value: anytype) To {
     if (@sizeOf(From) != @sizeOf(To)) {
         @compileError("Types must have same size for reinterpretation");
     }
-    const bytes = std.mem.asBytes(&value);
-    return @as(*const To, @ptrCast(@alignCast(bytes))).*;
+    var result: To = undefined;
+    @memcpy(std.mem.asBytes(&result), std.mem.asBytes(&value));
+    return result;
 }
 
 // ============================================================================

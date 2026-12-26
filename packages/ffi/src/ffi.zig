@@ -36,7 +36,7 @@ pub const c_double = f64;
 pub const size_t = usize;
 pub const ssize_t = isize;
 pub const ptrdiff_t = isize;
-pub const wchar_t = u32;
+pub const wchar_t = if (@import("builtin").os.tag == .windows) u16 else u32;
 
 // ============================================================================
 // Calling Conventions
@@ -100,8 +100,9 @@ pub fn ExternFn(comptime return_type: type, comptime params: []const type) type 
 // ============================================================================
 
 pub const CString = struct {
-    /// Convert Home string to null-terminated C string
+    /// Convert Home string to null-terminated C string (rejecting interior NUL bytes to prevent silent truncation)
     pub fn fromHome(allocator: std.mem.Allocator, home_str: []const u8) ![:0]const u8 {
+        if (std.mem.indexOfScalar(u8, home_str, 0) != null) return error.InteriorNullByte;
         const c_str = try allocator.allocSentinel(u8, home_str.len, 0);
         @memcpy(c_str, home_str);
         return c_str;
@@ -224,6 +225,8 @@ pub const Convert = struct {
 // ============================================================================
 // Variadic Function Support
 // ============================================================================
+
+pub const NativeVaList = std.builtin.VaList;
 
 pub const VaList = extern struct {
     // Platform-specific va_list implementation
@@ -425,9 +428,17 @@ pub const CAllocator = struct {
         .remap = std.mem.Allocator.noRemap,
     };
 
-    fn alloc(_: *anyopaque, len: usize, _: std.mem.Alignment, _: usize) ?[*]u8 {
-        const ptr = CStdLib.malloc(len) orelse return null;
-        return @ptrCast(ptr);
+    fn alloc(_: *anyopaque, len: usize, alignment: std.mem.Alignment, _: usize) ?[*]u8 {
+        const align_bytes = @max(alignment.toByteUnits(), @alignOf(usize));
+        const overhead = std.math.add(usize, align_bytes, @sizeOf(usize)) catch return null;
+        const total = std.math.add(usize, len, overhead) catch return null;
+
+        const raw = CStdLib.malloc(total) orelse return null;
+        const raw_addr = @intFromPtr(raw);
+        const aligned_addr = std.mem.alignForward(usize, raw_addr + @sizeOf(usize), align_bytes);
+        const header_ptr: *usize = @ptrFromInt(aligned_addr - @sizeOf(usize));
+        header_ptr.* = raw_addr;
+        return @ptrFromInt(aligned_addr);
     }
 
     fn resize(_: *anyopaque, buf: []u8, _: std.mem.Alignment, new_len: usize, _: usize) bool {
@@ -440,7 +451,9 @@ pub const CAllocator = struct {
     }
 
     fn free(_: *anyopaque, buf: []u8, _: std.mem.Alignment, _: usize) void {
-        CStdLib.free(buf.ptr);
+        if (buf.len == 0) return;
+        const header_ptr: *const usize = @ptrFromInt(@intFromPtr(buf.ptr) - @sizeOf(usize));
+        CStdLib.free(@ptrFromInt(header_ptr.*));
     }
 };
 

@@ -9,32 +9,8 @@ const std = @import("std");
 
 /// Create a C-compatible function pointer type
 pub fn CFn(comptime ReturnType: type, comptime ParamTypes: []const type) type {
-    const params_tuple = makeTuple(ParamTypes);
-    const Params = @Type(.{ .@"struct" = .{
-        .layout = .auto,
-        .fields = params_tuple,
-        .decls = &.{},
-        .is_tuple = true,
-    } });
-
+    const Params = std.meta.Tuple(ParamTypes);
     return *const fn (Params) callconv(.c) ReturnType;
-}
-
-fn makeTuple(comptime types: []const type) []const std.builtin.Type.StructField {
-    comptime {
-        var fields: [types.len]std.builtin.Type.StructField = undefined;
-        for (types, 0..) |T, i| {
-            fields[i] = .{
-                .name = std.fmt.comptimePrint("{d}", .{i}),
-                .type = T,
-                .default_value = null,
-                .is_comptime = false,
-                .alignment = @alignOf(T),
-            };
-        }
-        const final = fields;
-        return &final;
-    }
 }
 
 // ============================================================================
@@ -115,13 +91,27 @@ pub const ForEachFn = *const fn (?*anyopaque, ?*anyopaque) callconv(.c) void;
 /// Thread-safe callback registry for managing C callbacks
 pub const CallbackRegistry = struct {
     const Entry = struct {
-        callback: *anyopaque,
+        callback: *const anyopaque,
         context: ?*anyopaque,
+    };
+
+    const SpinLock = struct {
+        locked: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+        fn lock(self: *SpinLock) void {
+            while (self.locked.swap(true, .acquire)) {
+                std.atomic.spinLoopHint();
+            }
+        }
+
+        fn unlock(self: *SpinLock) void {
+            self.locked.store(false, .release);
+        }
     };
 
     entries: std.AutoHashMap(usize, Entry),
     next_id: usize,
-    mutex: std.Thread.Mutex,
+    mutex: SpinLock,
     allocator: std.mem.Allocator,
 
     pub fn init(allocator: std.mem.Allocator) CallbackRegistry {
@@ -137,8 +127,13 @@ pub const CallbackRegistry = struct {
         self.entries.deinit();
     }
 
-    /// Register a callback and return its ID
+    /// Register a callback pointer and return its ID
     pub fn register(self: *CallbackRegistry, callback: anytype, context: ?*anyopaque) !usize {
+        comptime {
+            if (@typeInfo(@TypeOf(callback)) != .pointer) {
+                @compileError("CallbackRegistry.register requires a function or pointer value, not a stack value");
+            }
+        }
         self.mutex.lock();
         defer self.mutex.unlock();
 
@@ -146,7 +141,7 @@ pub const CallbackRegistry = struct {
         self.next_id += 1;
 
         try self.entries.put(id, .{
-            .callback = @as(*anyopaque, @ptrCast(@constCast(&callback))),
+            .callback = @as(*const anyopaque, @ptrCast(callback)),
             .context = context,
         });
 
@@ -163,6 +158,11 @@ pub const CallbackRegistry = struct {
 
     /// Get callback by ID
     pub fn get(self: *CallbackRegistry, id: usize, comptime T: type) ?T {
+        comptime {
+            if (@typeInfo(T) != .pointer) {
+                @compileError("CallbackRegistry.get requires a pointer type");
+            }
+        }
         self.mutex.lock();
         defer self.mutex.unlock();
 
@@ -253,9 +253,11 @@ test "CallbackRegistry" {
     var registry = CallbackRegistry.init(allocator);
     defer registry.deinit();
 
-    const TestFn = *const fn () callconv(.c) void;
+    const TestFn = *const fn (*i32) callconv(.c) void;
     const test_fn: TestFn = struct {
-        fn f() callconv(.c) void {}
+        fn f(x: *i32) callconv(.c) void {
+            x.* += 1;
+        }
     }.f;
 
     var ctx: i32 = 123;
@@ -265,6 +267,8 @@ test "CallbackRegistry" {
 
     const retrieved = registry.get(id, TestFn);
     try testing.expect(retrieved != null);
+    retrieved.?(&ctx);
+    try testing.expectEqual(@as(i32, 124), ctx);
 
     const ctx_ptr = registry.getContext(id);
     try testing.expect(ctx_ptr != null);
