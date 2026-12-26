@@ -1837,3 +1837,95 @@ test "AOT end-to-end compiles and runs multi-alg crypto/HMAC, randomInt, timingS
     ;
     try testing.expectEqualStrings(expected_stdout, aot_run.stdout);
 }
+
+test "AOT end-to-end compiles and runs Buffer, URL.parse, Map.getOrInsertComputed, Date.toUTCString, VRP intervals, and Granlund-Montgomery magic div/mod" {
+    const testing = std.testing;
+    if (builtin.cpu.arch != .aarch64 or builtin.os.tag != .macos) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    var threaded = Io.Threaded.init(alloc, .{ .environ = std.testing.environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    Io.Dir.cwd().access(io, "zig-out/lib/libhome-aot-rt.a", .{}) catch return error.SkipZigTest;
+
+    const dir = "/tmp/home_aot_buf_url_vrp_magicdiv_e2e";
+    {
+        const rm = std.process.run(alloc, io, .{ .argv = &.{ "rm", "-rf", dir } }) catch null;
+        if (rm) |r| {
+            alloc.free(r.stdout);
+            alloc.free(r.stderr);
+        }
+    }
+    defer {
+        const rm = std.process.run(alloc, io, .{ .argv = &.{ "rm", "-rf", dir } }) catch null;
+        if (rm) |r| {
+            alloc.free(r.stdout);
+            alloc.free(r.stderr);
+        }
+    }
+    try Io.Dir.cwd().createDirPath(io, dir);
+
+    const src =
+        \\function bufUrlUpsertVrpAndMagicDiv(x: number, y: number): string {
+        \\  const b1 = Buffer.from("Home€", "utf8");
+        \\  const b2 = Buffer.from("486f6d65", "hex");
+        \\  const b3 = Buffer.from("SG9tZQ==", "base64");
+        \\  const b4 = Buffer.alloc(4, 0x41);
+        \\  const bc = Buffer.concat([b2, b4]);
+        \\  const bufInfo = `${b1.length}:${Buffer.byteLength("Home€")}:${b1.toString("utf8")}:${b2.toString("hex")}:${b2.toString("base64")}:${b2.toString("base64url")}:${b3.toString()}:${bc.toString()}:${Buffer.isBuffer(b1) ? 1 : 0}:${Buffer.isBuffer([1, 2]) ? 1 : 0}`;
+        \\  const uOk = URL.parse("https://example.com:8443/api?x=1");
+        \\  const uBad = URL.parse("not-a-url");
+        \\  const urlInfo = `${uOk !== null ? uOk.host : "none"}:${uBad === null ? 1 : 0}`;
+        \\  const mp = new Map([["a", 10]]);
+        \\  let cbCalls = 0;
+        \\  const g1 = mp.getOrInsertComputed("a", (k: string) => { cbCalls = cbCalls + 1; return k.length * 100; });
+        \\  const g2 = mp.getOrInsertComputed("hello", (k: string) => { cbCalls = cbCalls + 1; return k.length * 100; });
+        \\  const mapInfo = `${g1}:${g2}:${cbCalls}:${mp.size}`;
+        \\  const utcStr = new Date(Date.UTC(2026, 5, 1, 8, 30, 5)).toUTCString();
+        \\  const sm = x & 7;
+        \\  const vrpV = Math.min(sm, 100) + Math.max(sm, -1) + (sm % 10) + ((sm + 1) & 0xFF) + Math.abs(-1 - sm) + ((x % 10) < 10 ? 1 : 0);
+        \\  const magicV = (x % 3) + (x % 7) + ((-x) % 7) + (x % 10) + ((x + y) % 100) + ((-100) % 7) + Math.trunc(x / 7) + Math.trunc((-x) / 7) + Math.trunc(x / 10);
+        \\  return [bufInfo, urlInfo, mapInfo, utcStr, `${vrpV}:${magicV}`].join("##");
+        \\}
+        \\console.log(bufUrlUpsertVrpAndMagicDiv(510, 17));
+    ;
+    const entry_path = dir ++ "/buf_url_vrp_magicdiv.ts";
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = entry_path, .data = src });
+
+    const mg = @import("module_graph.zig");
+    const sema_mod = @import("sema.zig");
+    const cp_mod = @import("const_pool.zig");
+    const lower_mod = @import("lower.zig");
+
+    var graph = try mg.ModuleGraph.loadFromEntry(alloc, io, entry_path);
+    defer graph.deinit();
+    var sema = try sema_mod.ProgramSema.analyze(alloc, &graph);
+    defer sema.deinit();
+    var pool = cp_mod.ConstPool.init(alloc);
+    defer pool.deinit();
+    var mod_ir = try lower_mod.LowerContext.lowerGraph(alloc, &graph, &sema, &pool);
+    defer mod_ir.deinit();
+    _ = try opt_mod.optimizeModule(alloc, &mod_ir, .O2);
+    try mod_ir.verify();
+
+    const opts = LinkOptions{
+        .cache_dir = dir ++ "/cache",
+        .runtime_archive = "zig-out/lib/libhome-aot-rt.a",
+    };
+    var cached = try emitCachedObject(alloc, io, &mod_ir, src, entry_path, opts);
+    defer cached.deinit(alloc);
+
+    const exe_out = dir ++ "/buf_url_vrp_magicdiv_bin";
+    try linkExecutable(alloc, io, &.{cached.obj_path}, exe_out, opts);
+
+    const aot_run = try std.process.run(alloc, io, .{ .argv = &.{exe_out} });
+    defer alloc.free(aot_run.stdout);
+    defer alloc.free(aot_run.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, aot_run.term);
+
+    const expected_stdout =
+        \\7:7:Home€:486f6d65:SG9tZQ==:SG9tZQ:Home:HomeAAAA:1:0##example.com:8443:1##10:500:1:2##Mon, 01 Jun 2026 08:30:05 GMT##33:76
+        \\
+    ;
+    try testing.expectEqualStrings(expected_stdout, aot_run.stdout);
+}

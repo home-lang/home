@@ -1188,3 +1188,44 @@ console.info("hex_url_upsert_opt", hexUrlUpsertAndOpt(0x1FE, 5, 4.0, "Home"));
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('home compile AOT matches Node.js on Buffer, URL.parse, Map.getOrInsertComputed, Date.toUTCString, VRP intervals, and magic div/mod', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'home-compile-buf-vrp-magic-'))
+  try {
+    const src = `function bufUrlUpsertVrpAndMagicDiv(x: number, y: number): string {
+  const b1 = Buffer.from("Home€", "utf8");
+  const b2 = Buffer.from("486f6d65", "hex");
+  const b3 = Buffer.from("SG9tZQ==", "base64");
+  const b4 = Buffer.alloc(4, 0x41);
+  const bc = Buffer.concat([b2, b4]);
+  const bufInfo = \`\${b1.length}:\${Buffer.byteLength("Home€")}:\${b1.toString("utf8")}:\${b2.toString("hex")}:\${b2.toString("base64")}:\${b2.toString("base64url")}:\${b3.toString()}:\${bc.toString()}:\${Buffer.isBuffer(b1) ? 1 : 0}:\${Buffer.isBuffer([1, 2]) ? 1 : 0}\`;
+  const uOk = URL.parse("https://example.com:8443/api?x=1");
+  const uBad = URL.parse("not-a-url");
+  const urlInfo = \`\${uOk !== null ? uOk.host : "none"}:\${uBad === null ? 1 : 0}\`;
+  const mp = new Map([["a", 10]]);
+  let cbCalls = 0;
+  const g1 = mp.getOrInsertComputed("a", (k: string) => { cbCalls = cbCalls + 1; return k.length * 100; });
+  const g2 = mp.getOrInsertComputed("hello", (k: string) => { cbCalls = cbCalls + 1; return k.length * 100; });
+  const mapInfo = \`\${g1}:\${g2}:\${cbCalls}:\${mp.size}\`;
+  const utcStr = new Date(Date.UTC(2026, 5, 1, 8, 30, 5)).toUTCString();
+  const sm = x & 7;
+  const vrpV = Math.min(sm, 100) + Math.max(sm, -1) + (sm % 10) + ((sm + 1) & 0xFF) + Math.abs(-1 - sm) + ((x % 10) < 10 ? 1 : 0);
+  const magicV = (x % 3) + (x % 7) + ((-x) % 7) + (x % 10) + ((x + y) % 100) + ((-100) % 7) + Math.trunc(x / 7) + Math.trunc((-x) / 7) + Math.trunc(x / 10);
+  return [bufInfo, urlInfo, mapInfo, utcStr, \`\${vrpV}:\${magicV}\`].join("##");
+}
+console.log("buf_url_vrp_magic", bufUrlUpsertVrpAndMagicDiv(510, 17));
+`
+    const tsFile = join(dir, 'buf_url_vrp_magic.ts')
+    const outBin = join(dir, 'buf_url_vrp_magic_aot')
+    writeFileSync(tsFile, src)
+
+    const nodeOut = runCmd(process.execPath, [tsFile], dir)
+    assert.equal(nodeOut.status, 0, nodeOut.stderr)
+
+    const { run } = compileAndRunAot(tsFile, outBin, ['--no-eval'])
+    assert.equal(run.stdout, nodeOut.stdout, 'AOT output must match Node.js byte-for-byte')
+  }
+  finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
