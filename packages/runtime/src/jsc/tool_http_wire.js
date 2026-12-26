@@ -34,9 +34,9 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
   const METHODS = [
     'ACL', 'BIND', 'CHECKOUT', 'CONNECT', 'COPY', 'DELETE', 'GET', 'HEAD',
     'LINK', 'LOCK', 'M-SEARCH', 'MERGE', 'MKACTIVITY', 'MKCALENDAR', 'MKCOL',
-    'MOVE', 'NOTIFY', 'OPTIONS', 'PATCH', 'POST', 'PRI', 'PROPFIND', 'PROPPATCH',
-    'PURGE', 'PUT', 'REBIND', 'REPORT', 'SEARCH', 'SOURCE', 'SUBSCRIBE', 'TRACE',
-    'UNBIND', 'UNLINK', 'UNLOCK', 'UNSUBSCRIBE',
+    'MOVE', 'NOTIFY', 'OPTIONS', 'PATCH', 'POST', 'PROPFIND', 'PROPPATCH',
+    'PURGE', 'PUT', 'QUERY', 'REBIND', 'REPORT', 'SEARCH', 'SOURCE',
+    'SUBSCRIBE', 'TRACE', 'UNBIND', 'UNLINK', 'UNLOCK', 'UNSUBSCRIBE',
   ];
 
   const FIRST_WINS_HEADERS = new Set([
@@ -145,10 +145,26 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     return false;
   }
 
-  function parseHeaderLines(lines, startIdx) {
+  function checkIsHttpToken(val) {
+    if (typeof val !== 'string' || !val.length) return false;
+    for (let i = 0; i < val.length; i++) {
+      const c = val.charCodeAt(i);
+      if (c >= 128 || !TOKEN_CHAR[c]) return false;
+    }
+    return true;
+  }
+
+  function checkInvalidHeaderChar(val) {
+    if (typeof val !== 'string') return false;
+    return hasInvalidHeaderChar(val);
+  }
+
+  function parseHeaderLines(lines, startIdx, maxHeadersCount) {
     const headers = {};
     const headersDistinct = Object.create(null);
     const rawHeaders = [];
+    const limit = (typeof maxHeadersCount === 'number' && maxHeadersCount > 0) ? maxHeadersCount : 0;
+    let count = 0;
     for (let i = startIdx || 0; i < lines.length; i++) {
       const line = lines[i];
       if (!line) continue;
@@ -159,6 +175,8 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (idx <= 0) return null;
       const name = line.slice(0, idx);
       if (hasWhitespace(name)) return null;
+      if (limit > 0 && count >= limit) continue;
+      count++;
       const value = line.slice(idx + 1).replace(/^[ \t]+|[ \t]+$/g, '');
       addParsedHeader(headers, headersDistinct, rawHeaders, name, value);
     }
@@ -208,6 +226,20 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     get connection() { return this.socket; }
     set connection(val) { this.socket = val; }
     get readable() { return !this.destroyed && !this.readableEnded; }
+
+    _addHeaderLine(field, value, dest) {
+      const lower = String(field).toLowerCase();
+      if (lower === 'set-cookie') {
+        if (Array.isArray(dest[lower])) dest[lower].push(value);
+        else dest[lower] = [value];
+      } else if (lower === 'cookie') {
+        dest[lower] = dest[lower] !== undefined ? `${dest[lower]}; ${value}` : value;
+      } else if (FIRST_WINS_HEADERS.has(lower)) {
+        if (dest[lower] === undefined) dest[lower] = value;
+      } else {
+        dest[lower] = dest[lower] !== undefined ? `${dest[lower]}, ${value}` : value;
+      }
+    }
 
     setEncoding(enc) {
       this._encoding = enc || 'utf8';
@@ -399,11 +431,123 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       this.writableFinished = false;
       this.finished = false;
       this.destroyed = false;
+      this.closed = false;
+      this.errored = null;
+      this.writableObjectMode = false;
+      this.outputData = [];
+      this.outputSize = 0;
       this._headerSentBytes = false;
     }
 
-    get writable() { return !this.destroyed && !this.writableEnded; }
+    get writable() { return !this.destroyed; }
     get writableCorked() { return this._corked; }
+    get writableHighWaterMark() {
+      return (this.socket && typeof this.socket.writableHighWaterMark === 'number') ? this.socket.writableHighWaterMark : 16384;
+    }
+    get writableLength() {
+      return this.outputSize + (this.socket && typeof this.socket.writableLength === 'number' ? this.socket.writableLength : 0);
+    }
+
+    assignSocket(socket) {
+      this.socket = socket;
+      this.connection = socket;
+      if (socket) socket._httpMessage = this;
+      if (this.outputData.length > 0 && socket && typeof socket.write === 'function') {
+        for (const item of this.outputData.splice(0)) {
+          this.outputSize = Math.max(0, this.outputSize - item.len);
+          socket.write(item.data, item.encoding, item.callback);
+        }
+      }
+    }
+
+    detachSocket(socket) {
+      if (socket && socket._httpMessage === this) socket._httpMessage = null;
+      if (this.socket === socket) {
+        this.socket = null;
+        this.connection = null;
+      }
+    }
+
+    write(chunk, encoding, cb) {
+      if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
+      if (this.destroyed) {
+        const err = makeErr('ERR_STREAM_DESTROYED', 'Cannot call write after a stream was destroyed');
+        if (typeof cb === 'function') queueMicrotask(() => cb(err));
+        return false;
+      }
+      if (!this.headersSent && typeof this._implicitHeader === 'function') {
+        this._implicitHeader();
+      }
+      const buf = toBuf(chunk, encoding);
+      if (this.socket && typeof this.socket.write === 'function') {
+        return this.socket.write(buf, cb);
+      }
+      this.outputData.push({ data: buf, encoding, callback: cb, len: buf.byteLength });
+      this.outputSize += buf.byteLength;
+      return this.outputSize < this.writableHighWaterMark;
+    }
+
+    end(chunk, encoding, cb) {
+      if (typeof chunk === 'function') { cb = chunk; chunk = undefined; encoding = undefined; }
+      else if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
+      if (this.writableEnded) {
+        if (chunk !== undefined && chunk !== null) {
+          const err = makeErr('ERR_STREAM_WRITE_AFTER_END', 'write after end');
+          if (typeof cb === 'function') queueMicrotask(() => cb(err));
+          queueMicrotask(() => this.emit('error', err));
+        } else if (typeof cb === 'function') {
+          const err = makeErr('ERR_STREAM_ALREADY_FINISHED', 'Cannot call end after a stream was finished');
+          queueMicrotask(() => cb(err));
+        }
+        return this;
+      }
+      if (!this.headersSent && typeof this._implicitHeader === 'function') {
+        this._implicitHeader();
+      }
+      if (typeof cb === 'function') this.once('finish', cb);
+      this.writableEnded = true;
+      if (chunk !== undefined && chunk !== null) {
+        const buf = toBuf(chunk, encoding);
+        if (this.socket && typeof this.socket.write === 'function') {
+          this.socket.write(buf);
+          this.socket.write(Buffer.alloc(0));
+        } else {
+          this.outputData.push({ data: buf, encoding, callback: null, len: buf.byteLength });
+          this.outputSize += buf.byteLength;
+        }
+      } else if (this.socket && typeof this.socket.write === 'function') {
+        this.socket.write(Buffer.alloc(0));
+      }
+      this.writableFinished = true;
+      this.finished = true;
+      queueMicrotask(() => {
+        this.emit('finish');
+        if (!this._closeEmitted) {
+          this._closeEmitted = true;
+          this.closed = true;
+          this.emit('close');
+        }
+      });
+      return this;
+    }
+
+    destroy(err) {
+      if (this.destroyed) return this;
+      this.destroyed = true;
+      if (err) this.errored = err;
+      if (this.socket && typeof this.socket.destroy === 'function' && !this.socket.destroyed) {
+        this.socket.destroy(err);
+      }
+      const sched = (globalThis.process && typeof globalThis.process.nextTick === 'function') ? globalThis.process.nextTick : queueMicrotask;
+      sched(() => {
+        if (!this._closeEmitted) {
+          this._closeEmitted = true;
+          this.closed = true;
+          this.emit('close');
+        }
+      });
+      return this;
+    }
 
     cork() {
       this._corked++;
@@ -454,7 +598,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
 
     getHeader(name) {
       if (typeof name !== 'string') {
-        throw makeErr('ERR_INVALID_ARG_TYPE', 'The "name" argument must be of type string.', TypeError);
+        throw makeErr('ERR_INVALID_ARG_TYPE', `The "name" argument must be of type string.${fmtHttpReceived(name)}`, TypeError);
       }
       const entry = this._headers.get(name.toLowerCase());
       return entry ? entry.value : undefined;
@@ -476,13 +620,16 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
 
     hasHeader(name) {
       if (typeof name !== 'string') {
-        throw makeErr('ERR_INVALID_ARG_TYPE', 'The "name" argument must be of type string.', TypeError);
+        throw makeErr('ERR_INVALID_ARG_TYPE', `The "name" argument must be of type string.${fmtHttpReceived(name)}`, TypeError);
       }
       return this._headers.has(name.toLowerCase());
     }
 
     removeHeader(name) {
       if (this.headersSent) throw makeErr('ERR_HTTP_HEADERS_SENT', 'Cannot remove headers after they are sent to the client');
+      if (typeof name !== 'string') {
+        throw makeErr('ERR_INVALID_ARG_TYPE', `The "name" argument must be of type string.${fmtHttpReceived(name)}`, TypeError);
+      }
       validateHeaderName(name);
       this._headers.delete(name.toLowerCase());
     }
@@ -544,7 +691,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (!hints || typeof hints !== 'object' || Array.isArray(hints)) {
         throw makeErr('ERR_INVALID_ARG_TYPE', `The "hints" argument must be of type object.${fmtHttpReceived(hints)}`, TypeError);
       }
-      let head = 'HTTP/1.1 103 Early Hints\r\n';
+      let lines = '';
       for (const [k, v] of Object.entries(hints)) {
         validateHeaderName(k);
         const arr = Array.isArray(v) ? v : [v];
@@ -555,10 +702,14 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           if (isLink && !/^<[^>]+>(?:\s*;\s*[^;=\s]+(?:=(?:"[^"]*"|[^;\s]+))?)+$/.test(s.trim())) {
             throw makeErr('ERR_INVALID_ARG_VALUE', `The property 'hints.link' is invalid. Received '${s}'`, TypeError);
           }
-          head += `${k}: ${s}\r\n`;
+          lines += `${k}: ${s}\r\n`;
         }
       }
-      head += '\r\n';
+      if (!lines) {
+        if (typeof cb === 'function') queueMicrotask(cb);
+        return;
+      }
+      const head = `HTTP/1.1 103 Early Hints\r\n${lines}\r\n`;
       if (this.socket && !this.socket.destroyed) {
         this.socket.write(head, cb);
       } else if (typeof cb === 'function') {
@@ -742,7 +893,13 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       }
       if (!this._headSentToSocket) this._sendHead(undefined);
       if (buf.byteLength === 0) {
-        if (typeof cb === 'function') queueMicrotask(() => cb(null));
+        if (typeof cb === 'function') {
+          if (this.socket && !this.socket.destroyed && typeof this.socket.write === 'function') {
+            this.socket.write(Buffer.alloc(0), cb);
+          } else {
+            queueMicrotask(() => cb(null));
+          }
+        }
         return true;
       }
       this._bytesWritten += buf.byteLength;
@@ -765,9 +922,13 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         throw makeErr('ERR_INVALID_ARG_TYPE', 'The "chunk" argument must be of type string or an instance of Buffer or Uint8Array.', TypeError);
       }
       if (this.writableEnded) {
-        if (typeof cb === 'function') {
-          if (this.writableFinished) queueMicrotask(cb);
-          else this.once('finish', cb);
+        if (chunk !== undefined && chunk !== null) {
+          const err = makeErr('ERR_STREAM_WRITE_AFTER_END', 'write after end');
+          if (typeof cb === 'function') queueMicrotask(() => cb(err));
+          queueMicrotask(() => this.emit('error', err));
+        } else if (typeof cb === 'function') {
+          const err = makeErr('ERR_STREAM_ALREADY_FINISHED', 'Cannot call end after a stream was finished');
+          queueMicrotask(() => cb(err));
         }
         return this;
       }
@@ -854,6 +1015,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         this.emit('finish');
         if (!this._closeEmitted) {
           this._closeEmitted = true;
+          this.closed = true;
           this.emit('close');
         }
       });
@@ -863,11 +1025,12 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     destroy(err) {
       if (this.destroyed) return this;
       this.destroyed = true;
-      if (err) queueMicrotask(() => this.emit('error', err));
+      if (err) this.errored = err;
       if (this.socket && !this.socket.destroyed) this.socket.destroy(err);
       queueMicrotask(() => {
         if (!this._closeEmitted) {
           this._closeEmitted = true;
+          this.closed = true;
           this.emit('close');
         }
       });
@@ -1002,7 +1165,8 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       } else if (options && typeof options === 'object') {
         opts = options;
       }
-      super(opts);
+      super(Object.assign({ noDelay: opts.noDelay !== undefined ? Boolean(opts.noDelay) : true }, opts));
+      this.noDelay = opts.noDelay !== undefined ? Boolean(opts.noDelay) : true;
       if (opts.captureRejections !== undefined) this._captureRejections = Boolean(opts.captureRejections);
       this.maxHeadersCount = null;
       this.maxHeaderSize = typeof opts.maxHeaderSize === 'number' ? opts.maxHeaderSize : 16384;
@@ -1219,7 +1383,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             }
           }
 
-          const parsed = parseHeaderLines(lines, 1);
+          const parsed = parseHeaderLines(lines, 1, this.maxHeadersCount === null ? 2000 : this.maxHeadersCount);
           if (!parsed) {
             handleClientError(makeErr('HPE_INVALID_HEADER_TOKEN', 'Parse Error: Invalid header'));
             return;
@@ -1338,6 +1502,9 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
               }
             } else if (expectHdr && this.listenerCount('checkExpectation') > 0) {
               this.emit('checkExpectation', req, res);
+            } else if (expectHdr) {
+              res.writeHead(417);
+              res.end();
             } else {
               this.emit('request', req, res);
             }
@@ -1757,10 +1924,12 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       } else {
         connOpts.host = this.host;
         connOpts.port = this._port;
+        connOpts.noDelay = opts.noDelay !== undefined ? Boolean(opts.noDelay) : true;
         if (opts.family !== undefined) connOpts.family = opts.family;
         if (opts.localAddress !== undefined) connOpts.localAddress = opts.localAddress;
         if (opts.localPort !== undefined) connOpts.localPort = opts.localPort;
       }
+      this.maxHeadersCount = null;
       this._connOpts = connOpts;
       this._agentKey = this._agent ? this._agent.getName(connOpts) : null;
       this._res = null;
@@ -2029,7 +2198,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             return;
           }
           const major = Number(m[1]), minor = Number(m[2]), statusCode = Number(m[3]), statusMessage = m[4] || '';
-          const parsed = parseHeaderLines(lines.slice(1));
+          const parsed = parseHeaderLines(lines.slice(1), 0, this.maxHeadersCount === null ? 2000 : this.maxHeadersCount);
           if (!parsed) {
             failParse(makeErr('HPE_INVALID_HEADER_TOKEN', 'Parse Error: Invalid header'), packetSnap, statusLine.length + 2, 'Invalid header');
             return;
@@ -2232,7 +2401,13 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (!this.headersSent) this._sendHead(undefined);
       const buf = toBuf(chunk, encoding);
       if (buf.byteLength === 0) {
-        if (typeof cb === 'function') queueMicrotask(() => cb(null));
+        if (typeof cb === 'function') {
+          if (this.socket && !this.socket.destroyed && typeof this.socket.write === 'function') {
+            this.socket.write(Buffer.alloc(0), cb);
+          } else {
+            queueMicrotask(() => cb(null));
+          }
+        }
         return true;
       }
       if (this.chunkedEncoding) {
@@ -2247,9 +2422,13 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (typeof chunk === 'function') { cb = chunk; chunk = undefined; encoding = undefined; }
       else if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
       if (this.writableEnded) {
-        if (typeof cb === 'function') {
-          if (this.writableFinished) queueMicrotask(cb);
-          else this.once('finish', cb);
+        if (chunk !== undefined && chunk !== null) {
+          const err = makeErr('ERR_STREAM_WRITE_AFTER_END', 'write after end');
+          if (typeof cb === 'function') queueMicrotask(() => cb(err));
+          queueMicrotask(() => this.emit('error', err));
+        } else if (typeof cb === 'function') {
+          const err = makeErr('ERR_STREAM_ALREADY_FINISHED', 'Cannot call end after a stream was finished');
+          queueMicrotask(() => cb(err));
         }
         return this;
       }
@@ -2355,7 +2534,13 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
   builtins.http = httpMod;
   builtins['node:http'] = httpMod;
   builtins._http_agent = builtins['node:_http_agent'] = { Agent, globalAgent };
-  builtins._http_common = builtins['node:_http_common'] = { methods: METHODS, CRLF: '\r\n', chunkExpression: /(?:^|\W)chunked(?:$|\W)/i };
+  builtins._http_common = builtins['node:_http_common'] = {
+    methods: METHODS,
+    CRLF: '\r\n',
+    chunkExpression: /(?:^|\W)chunked(?:$|\W)/i,
+    _checkIsHttpToken: checkIsHttpToken,
+    _checkInvalidHeaderChar: checkInvalidHeaderChar,
+  };
   builtins._http_client = builtins['node:_http_client'] = { ClientRequest };
   builtins._http_incoming = builtins['node:_http_incoming'] = { IncomingMessage };
   builtins._http_outgoing = builtins['node:_http_outgoing'] = { OutgoingMessage, validateHeaderName, validateHeaderValue };
