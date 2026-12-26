@@ -22,19 +22,22 @@ const MediaError = err.MediaError;
 pub fn detectFormat(data: []const u8) ContainerFormat {
     if (data.len < 4) return .unknown;
 
-    // MP4/MOV: Check for ftyp box
+    // ISO BMFF (ftyp box): check AVIF/HEIC before falling back to MP4/MOV
     if (data.len >= 12 and
         data[4] == 'f' and data[5] == 't' and data[6] == 'y' and data[7] == 'p')
     {
-        // Check brand
-        if (std.mem.eql(u8, data[8..12], "qt  ")) return .mov;
-        if (std.mem.eql(u8, data[8..12], "isom")) return .mp4;
-        if (std.mem.eql(u8, data[8..12], "mp41")) return .mp4;
-        if (std.mem.eql(u8, data[8..12], "mp42")) return .mp4;
-        if (std.mem.eql(u8, data[8..12], "M4V ")) return .mp4;
-        if (std.mem.eql(u8, data[8..12], "M4A ")) return .aac;
-        if (std.mem.eql(u8, data[8..12], "avc1")) return .mp4;
-        if (std.mem.eql(u8, data[8..12], "hevc")) return .mp4;
+        const brand = data[8..12];
+        if (std.mem.eql(u8, brand, "avif") or std.mem.eql(u8, brand, "avis")) return .avif;
+        if (std.mem.eql(u8, brand, "heic") or std.mem.eql(u8, brand, "heix") or
+            std.mem.eql(u8, brand, "mif1")) return .heic;
+        if (std.mem.eql(u8, brand, "qt  ")) return .mov;
+        if (std.mem.eql(u8, brand, "isom")) return .mp4;
+        if (std.mem.eql(u8, brand, "mp41")) return .mp4;
+        if (std.mem.eql(u8, brand, "mp42")) return .mp4;
+        if (std.mem.eql(u8, brand, "M4V ")) return .mp4;
+        if (std.mem.eql(u8, brand, "M4A ")) return .aac;
+        if (std.mem.eql(u8, brand, "avc1")) return .mp4;
+        if (std.mem.eql(u8, brand, "hevc")) return .mp4;
         return .mp4; // Default to MP4 for ftyp
     }
 
@@ -97,21 +100,21 @@ pub fn detectFormat(data: []const u8) ContainerFormat {
         return .ogg;
     }
 
-    // MP3: Frame sync or ID3
-    if ((data[0] == 0xFF and (data[1] & 0xE0) == 0xE0) or // Frame sync
+    // AAC ADTS: 12-bit syncword 0xFFF with layer == 0b00 (must precede MP3 11-bit sync check)
+    if (data[0] == 0xFF and (data[1] & 0xF6) == 0xF0) {
+        return .aac;
+    }
+
+    // MP3: Frame sync (layer != 0) or ID3 tag
+    if ((data[0] == 0xFF and (data[1] & 0xE0) == 0xE0 and (data[1] & 0x06) != 0) or
         (data[0] == 'I' and data[1] == 'D' and data[2] == '3'))
-    { // ID3
+    {
         return .mp3;
     }
 
     // FLAC: fLaC
     if (data[0] == 'f' and data[1] == 'L' and data[2] == 'a' and data[3] == 'C') {
         return .flac;
-    }
-
-    // AAC ADTS: Sync word 0xFFF
-    if ((data[0] == 0xFF and (data[1] & 0xF0) == 0xF0)) {
-        return .aac;
     }
 
     // MXF: MXF partition pack key
@@ -145,20 +148,6 @@ pub fn detectFormat(data: []const u8) ContainerFormat {
         data[8] == 'W' and data[9] == 'E' and data[10] == 'B' and data[11] == 'P')
     {
         return .webp;
-    }
-
-    // AVIF/HEIC: ftyp with specific brands
-    if (data.len >= 12 and
-        data[4] == 'f' and data[5] == 't' and data[6] == 'y' and data[7] == 'p')
-    {
-        if (std.mem.eql(u8, data[8..12], "avif") or std.mem.eql(u8, data[8..12], "avis")) {
-            return .avif;
-        }
-        if (std.mem.eql(u8, data[8..12], "heic") or std.mem.eql(u8, data[8..12], "heix") or
-            std.mem.eql(u8, data[8..12], "hevc") or std.mem.eql(u8, data[8..12], "mif1"))
-        {
-            return .heic;
-        }
     }
 
     return .unknown;

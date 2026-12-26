@@ -287,6 +287,7 @@ pub const Pipeline = struct {
     pub fn deinit(self: *Self) void {
         if (self.input_path) |p| self.allocator.free(p);
         if (self.output_path) |p| self.allocator.free(p);
+        if (self.input_info) |*info| info.deinit(self.allocator);
         self.video_filters.deinit(self.allocator);
         self.audio_filters.deinit(self.allocator);
 
@@ -304,16 +305,18 @@ pub const Pipeline = struct {
 
     /// Set input file path
     pub fn input(self: *Self, path: []const u8) !*Self {
+        const copy = try self.allocator.dupe(u8, path);
         if (self.input_path) |p| self.allocator.free(p);
-        self.input_path = try self.allocator.dupe(u8, path);
+        self.input_path = copy;
         self.state = .configured;
         return self;
     }
 
     /// Set output file path
     pub fn output(self: *Self, path: []const u8) !*Self {
+        const copy = try self.allocator.dupe(u8, path);
         if (self.output_path) |p| self.allocator.free(p);
-        self.output_path = try self.allocator.dupe(u8, path);
+        self.output_path = copy;
         return self;
     }
 
@@ -659,8 +662,15 @@ pub const Pipeline = struct {
 
     /// Set metadata key-value pair
     pub fn setMetadata(self: *Self, key: []const u8, value: []const u8) !*Self {
-        const key_copy = try self.allocator.dupe(u8, key);
         const value_copy = try self.allocator.dupe(u8, value);
+        errdefer self.allocator.free(value_copy);
+        if (self.metadata.getPtr(key)) |existing| {
+            self.allocator.free(existing.*);
+            existing.* = value_copy;
+            return self;
+        }
+        const key_copy = try self.allocator.dupe(u8, key);
+        errdefer self.allocator.free(key_copy);
         try self.metadata.put(key_copy, value_copy);
         return self;
     }

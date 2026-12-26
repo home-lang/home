@@ -132,18 +132,19 @@ pub const MatroskaReader = struct {
         if (self.title) |t| self.allocator.free(t);
     }
 
-    /// Read EBML variable-size integer
+    /// Read EBML variable-size integer (supports 1..8-byte VINTs without shift panic)
     fn readVint(self: *Self) ?u64 {
         if (self.pos >= self.data.len) return null;
 
         const first = self.data[self.pos];
         if (first == 0) return null;
 
-        // Count leading zeros to determine size
+        // Count leading zeros to determine size (1..8)
         const size: u8 = @intCast(@clz(first) + 1);
-        if (self.pos + size > self.data.len) return null;
+        if (size > self.data.len - self.pos) return null;
 
-        var value: u64 = first & ((@as(u8, 0xFF) >> @intCast(size)));
+        const first_mask: u8 = if (size >= 8) 0 else (@as(u8, 0xFF) >> @as(u3, @intCast(size)));
+        var value: u64 = first & first_mask;
         for (1..size) |i| {
             value = (value << 8) | self.data[self.pos + i];
         }
@@ -160,7 +161,7 @@ pub const MatroskaReader = struct {
         if (first == 0) return null;
 
         const size: u8 = @intCast(@clz(first) + 1);
-        if (size > 4 or self.pos + size > self.data.len) return null;
+        if (size > 4 or size > self.data.len - self.pos) return null;
 
         var value: u32 = first;
         for (1..size) |i| {
@@ -172,13 +173,14 @@ pub const MatroskaReader = struct {
     }
 
     fn skip(self: *Self, count: u64) bool {
-        if (self.pos + count > self.data.len) return false;
-        self.pos += @intCast(count);
+        const count_usize = std.math.cast(usize, count) orelse return false;
+        if (count_usize > self.data.len - self.pos) return false;
+        self.pos += count_usize;
         return true;
     }
 
     fn readU64(self: *Self, size: usize) ?u64 {
-        if (self.pos + size > self.data.len) return null;
+        if (size > 8 or size > self.data.len - self.pos) return null;
         var value: u64 = 0;
         for (0..size) |i| {
             value = (value << 8) | self.data[self.pos + i];
@@ -199,7 +201,7 @@ pub const MatroskaReader = struct {
     }
 
     fn readString(self: *Self, size: usize) ?[]const u8 {
-        if (self.pos + size > self.data.len) return null;
+        if (size > self.data.len - self.pos) return null;
         const result = self.data[self.pos..][0..size];
         self.pos += size;
         return result;
@@ -211,7 +213,9 @@ pub const MatroskaReader = struct {
         if (ebml_id != EBML_ID) return AudioError.InvalidFormat;
 
         const ebml_size = self.readVint() orelse return AudioError.TruncatedData;
-        const ebml_end = self.pos + @as(usize, @intCast(ebml_size));
+        const ebml_size_usize = std.math.cast(usize, ebml_size) orelse return AudioError.TruncatedData;
+        if (ebml_size_usize > self.data.len - self.pos) return AudioError.TruncatedData;
+        const ebml_end = self.pos + ebml_size_usize;
 
         // Check DocType
         while (self.pos < ebml_end) {
@@ -219,7 +223,9 @@ pub const MatroskaReader = struct {
             const size = self.readVint() orelse break;
 
             if (id == 0x4282) { // DocType
-                const doc_type = self.readString(@intCast(size)) orelse break;
+                const size_usize = std.math.cast(usize, size) orelse break;
+                if (size_usize > ebml_end - self.pos) break;
+                const doc_type = self.readString(size_usize) orelse break;
                 self.is_webm = std.mem.eql(u8, doc_type, "webm");
             } else {
                 if (!self.skip(size)) break;
@@ -240,9 +246,13 @@ pub const MatroskaReader = struct {
             const size = self.readVint() orelse break;
 
             if (id == INFO_ID) {
-                try self.parseInfo(@intCast(size));
+                const size_usize = std.math.cast(usize, size) orelse break;
+                if (size_usize > self.data.len - self.pos) break;
+                try self.parseInfo(size_usize);
             } else if (id == TRACKS_ID) {
-                try self.parseTracks(@intCast(size));
+                const size_usize = std.math.cast(usize, size) orelse break;
+                if (size_usize > self.data.len - self.pos) break;
+                try self.parseTracks(size_usize);
             } else if (id == CLUSTER_ID) {
                 self.cluster_offset = start_pos;
                 break; // Stop at first cluster

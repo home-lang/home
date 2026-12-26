@@ -37,23 +37,24 @@ pub const AudioCallback = *const fn (samples: []const f32, user_data: ?*anyopaqu
 /// Metadata callback
 pub const MetadataCallback = *const fn (metadata: *const StreamMetadata, user_data: ?*anyopaque) void;
 
-/// Ring buffer for streaming audio
+/// Lock-free SPSC ring buffer for streaming audio
 pub const RingBuffer = struct {
     buffer: []f32,
-    read_pos: usize,
-    write_pos: usize,
+    read_pos: std.atomic.Value(usize),
+    write_pos: std.atomic.Value(usize),
     capacity: usize,
 
     const Self = @This();
 
     pub fn init(allocator: Allocator, capacity: usize) !Self {
+        if (capacity < 2) return error.InvalidCapacity;
         const buffer = try allocator.alloc(f32, capacity);
         @memset(buffer, 0);
 
         return Self{
             .buffer = buffer,
-            .read_pos = 0,
-            .write_pos = 0,
+            .read_pos = std.atomic.Value(usize).init(0),
+            .write_pos = std.atomic.Value(usize).init(0),
             .capacity = capacity,
         };
     }
@@ -64,48 +65,57 @@ pub const RingBuffer = struct {
 
     pub fn write(self: *Self, data: []const f32) usize {
         var written: usize = 0;
+        var wp = self.write_pos.load(.monotonic);
+        const rp = self.read_pos.load(.acquire);
         for (data) |sample| {
-            const next_write = (self.write_pos + 1) % self.capacity;
-            if (next_write == self.read_pos) {
+            const next_write = (wp + 1) % self.capacity;
+            if (next_write == rp) {
                 // Buffer full
                 break;
             }
-            self.buffer[self.write_pos] = sample;
-            self.write_pos = next_write;
+            self.buffer[wp] = sample;
+            wp = next_write;
             written += 1;
         }
+        self.write_pos.store(wp, .release);
         return written;
     }
 
     pub fn read(self: *Self, data: []f32) usize {
         var read_count: usize = 0;
+        var rp = self.read_pos.load(.monotonic);
+        const wp = self.write_pos.load(.acquire);
         for (data) |*sample| {
-            if (self.read_pos == self.write_pos) {
+            if (rp == wp) {
                 // Buffer empty
                 break;
             }
-            sample.* = self.buffer[self.read_pos];
-            self.read_pos = (self.read_pos + 1) % self.capacity;
+            sample.* = self.buffer[rp];
+            rp = (rp + 1) % self.capacity;
             read_count += 1;
         }
+        self.read_pos.store(rp, .release);
         return read_count;
     }
 
     pub fn available(self: *Self) usize {
-        if (self.write_pos >= self.read_pos) {
-            return self.write_pos - self.read_pos;
+        const wp = self.write_pos.load(.acquire);
+        const rp = self.read_pos.load(.acquire);
+        if (wp >= rp) {
+            return wp - rp;
         } else {
-            return self.capacity - self.read_pos + self.write_pos;
+            return self.capacity - rp + wp;
         }
     }
 
     pub fn space(self: *Self) usize {
-        return self.capacity - self.available() - 1;
+        const avail = self.available();
+        return if (self.capacity > avail + 1) self.capacity - avail - 1 else 0;
     }
 
     pub fn clear(self: *Self) void {
-        self.read_pos = 0;
-        self.write_pos = 0;
+        self.read_pos.store(0, .release);
+        self.write_pos.store(0, .release);
     }
 };
 
@@ -114,8 +124,9 @@ pub const StreamingClient = struct {
     allocator: Allocator,
     url: []const u8,
 
-    // HTTP connection
+    // HTTP connection (owned Request stays alive until disconnect joins receive_thread)
     http_client: std.http.Client,
+    active_request: ?std.http.Client.Request = null,
     connection: ?std.http.Client.Connection = null,
 
     // Stream properties
@@ -203,9 +214,9 @@ pub const StreamingClient = struct {
         try headers.append("Icy-MetaData", "1");
         try headers.append("User-Agent", "HomeAudioLibrary/1.0");
 
-        // Make request
+        // Make request (owned on self.active_request so req.connection stays valid)
         var req = try self.http_client.open(.GET, uri, headers, .{});
-        defer req.deinit();
+        errdefer req.deinit();
 
         // Send request
         try req.send(.{});
@@ -218,13 +229,19 @@ pub const StreamingClient = struct {
             return error.HttpError;
         }
 
-        // Parse Icecast headers
+        // Parse Icecast headers (ignore icy-metaint == 0 to avoid infinite metadata loop)
+        self.icy_metaint = null;
+        self.next_metadata_at = 0;
         if (req.response.headers.getFirstValue("icy-metaint")) |metaint_str| {
-            self.icy_metaint = try std.fmt.parseInt(usize, metaint_str, 10);
-            self.next_metadata_at = self.icy_metaint.?;
+            const parsed = try std.fmt.parseInt(usize, metaint_str, 10);
+            if (parsed > 0) {
+                self.icy_metaint = parsed;
+                self.next_metadata_at = parsed;
+            }
         }
 
         if (req.response.headers.getFirstValue("content-type")) |ct| {
+            if (self.content_type) |old| self.allocator.free(old);
             self.content_type = try self.allocator.dupe(u8, ct);
         }
 
@@ -232,28 +249,36 @@ pub const StreamingClient = struct {
             self.bitrate = try std.fmt.parseInt(u32, br_str, 10);
         }
 
-        self.connection = req.connection;
+        self.active_request = req;
+        self.connection = self.active_request.?.connection;
         self.state = .connected;
 
         // Start receive thread
         self.should_stop.store(false, .seq_cst);
-        self.receive_thread = try std.Thread.spawn(.{}, receiveThreadFn, .{self});
+        self.receive_thread = std.Thread.spawn(.{}, receiveThreadFn, .{self}) catch |err| {
+            self.connection = null;
+            if (self.active_request) |*r| r.deinit();
+            self.active_request = null;
+            self.state = .error_state;
+            return err;
+        };
     }
 
     /// Disconnect from stream
     pub fn disconnect(self: *Self) void {
         if (self.state == .disconnected) return;
 
-        // Stop receive thread
+        // Stop receive thread before tearing down active_request/connection
         self.should_stop.store(true, .seq_cst);
         if (self.receive_thread) |thread| {
             thread.join();
             self.receive_thread = null;
         }
 
-        if (self.connection) |_| {
-            // Connection cleanup handled by http_client
-            self.connection = null;
+        self.connection = null;
+        if (self.active_request) |*req| {
+            req.deinit();
+            self.active_request = null;
         }
 
         self.ring_buffer.clear();
@@ -302,19 +327,21 @@ pub const StreamingClient = struct {
         var pos: usize = 0;
 
         while (pos < data.len) {
-            // Check for metadata
+            // Check for metadata (guard metaint > 0 against infinite loop)
             if (self.icy_metaint) |metaint| {
-                if (self.bytes_received >= self.next_metadata_at) {
+                if (metaint > 0 and self.bytes_received >= self.next_metadata_at) {
                     // Read metadata length (1 byte * 16)
                     if (pos >= data.len) break;
                     const meta_len = @as(usize, data[pos]) * 16;
                     pos += 1;
 
                     // Read metadata
-                    if (pos + meta_len <= data.len) {
+                    if (meta_len <= data.len - pos) {
                         const metadata_bytes = data[pos .. pos + meta_len];
                         try self.parseMetadata(metadata_bytes);
                         pos += meta_len;
+                    } else {
+                        pos = data.len;
                     }
 
                     self.next_metadata_at = self.bytes_received + metaint;

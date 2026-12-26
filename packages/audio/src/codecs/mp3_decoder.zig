@@ -121,7 +121,7 @@ const BitStream = struct {
             const bits_to_read: u8 = @min(bits_needed, bits_available);
 
             const shift_amount: u3 = @intCast(bits_available - bits_to_read);
-            const mask: u8 = (@as(u8, 1) << @as(u3, @intCast(bits_to_read))) - 1;
+            const mask: u8 = @intCast((@as(u16, 1) << @as(u4, @intCast(bits_to_read))) - 1);
             const bits: u8 = (self.data[self.byte_pos] >> shift_amount) & mask;
 
             result = (result << @as(u5, @intCast(bits_to_read))) | @as(u32, bits);

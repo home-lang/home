@@ -59,11 +59,15 @@ pub const Resampler = struct {
         channels: u8,
         quality: Quality,
     ) !Self {
+        if (source_rate == 0 or target_rate == 0 or channels == 0) {
+            return error.InvalidParameters;
+        }
         const taps = quality.getFilterTaps();
 
         // Allocate history buffer
         const history_size = @as(usize, taps) * channels;
         const history = try allocator.alloc(f32, history_size);
+        errdefer allocator.free(history);
         @memset(history, 0);
 
         // Pre-compute sinc table for high/best quality
@@ -129,17 +133,25 @@ pub const Resampler = struct {
 
     /// Calculate output sample count for given input
     pub fn getOutputSamples(self: *const Self, input_samples: u64) u64 {
+        if (self.source_rate == 0) return 0;
         return (input_samples * self.target_rate + self.source_rate - 1) / self.source_rate;
     }
 
     /// Resample audio data
     pub fn resample(self: *Self, input: []const f32, output: []f32) void {
-        const ratio = @as(f64, @floatFromInt(self.source_rate)) /
-            @as(f64, @floatFromInt(self.target_rate));
+        if (self.channels == 0 or self.source_rate == 0 or self.target_rate == 0) return;
 
         const channels = self.channels;
         const input_frames = input.len / channels;
         const output_frames = output.len / channels;
+        if (output_frames == 0) return;
+        if (input_frames == 0) {
+            @memset(output, 0);
+            return;
+        }
+
+        const ratio = @as(f64, @floatFromInt(self.source_rate)) /
+            @as(f64, @floatFromInt(self.target_rate));
 
         switch (self.quality) {
             .fast => self.resampleLinear(input, output, input_frames, output_frames, ratio),

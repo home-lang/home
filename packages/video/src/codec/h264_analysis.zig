@@ -130,31 +130,38 @@ pub const H264Analysis = struct {
         vui_parameters_present_flag: bool,
         vui: ?VuiParameters,
 
-        /// Get actual width in pixels
+        /// Get actual width in pixels (saturating/overflow-safe against malformed SPS crop values)
         pub fn getWidth(self: *const Sps) u32 {
-            const width = (self.pic_width_in_mbs_minus1 + 1) * 16;
+            const width_u64 = (@as(u64, self.pic_width_in_mbs_minus1) + 1) * 16;
+            const width = std.math.cast(u32, width_u64) orelse return 0;
             if (self.frame_cropping_flag) {
-                const crop_unit_x = if (self.chroma_format_idc == .monochrome) 1 else 2;
-                return width - (self.frame_crop_left_offset + self.frame_crop_right_offset) * crop_unit_x;
+                const crop_unit_x: u64 = if (self.chroma_format_idc == .monochrome) 1 else 2;
+                const crop_total = (@as(u64, self.frame_crop_left_offset) + @as(u64, self.frame_crop_right_offset)) * crop_unit_x;
+                if (crop_total >= width_u64) return 0;
+                return @intCast(width_u64 - crop_total);
             }
             return width;
         }
 
-        /// Get actual height in pixels
+        /// Get actual height in pixels (saturating/overflow-safe against malformed SPS crop values)
         pub fn getHeight(self: *const Sps) u32 {
-            const height_in_mbs = self.pic_height_in_map_units_minus1 + 1;
-            const height = height_in_mbs * 16 * (if (self.frame_mbs_only_flag) @as(u32, 1) else 2);
+            const height_in_mbs: u64 = @as(u64, self.pic_height_in_map_units_minus1) + 1;
+            const frame_mult: u64 = if (self.frame_mbs_only_flag) 1 else 2;
+            const height_u64 = height_in_mbs * 16 * frame_mult;
+            const height = std.math.cast(u32, height_u64) orelse return 0;
             if (self.frame_cropping_flag) {
-                const crop_unit_y = if (self.chroma_format_idc == .monochrome) 1 else 2;
-                const crop_unit_y_mult = if (self.frame_mbs_only_flag) @as(u32, 1) else 2;
-                return height - (self.frame_crop_top_offset + self.frame_crop_bottom_offset) * crop_unit_y * crop_unit_y_mult;
+                const crop_unit_y: u64 = if (self.chroma_format_idc == .monochrome) 1 else 2;
+                const crop_total = (@as(u64, self.frame_crop_top_offset) + @as(u64, self.frame_crop_bottom_offset)) * crop_unit_y * frame_mult;
+                if (crop_total >= height_u64) return 0;
+                return @intCast(height_u64 - crop_total);
             }
             return height;
         }
 
-        /// Get maximum frame number
+        /// Get maximum frame number (H.264 log2_max_frame_num_minus4 is 0..=12; clamp shift <= 31)
         pub fn getMaxFrameNum(self: *const Sps) u32 {
-            return @as(u32, 1) << @intCast(self.log2_max_frame_num_minus4 + 4);
+            const shift: u5 = @intCast(@min(self.log2_max_frame_num_minus4 +| 4, 31));
+            return @as(u32, 1) << shift;
         }
 
         /// Get aspect ratio
@@ -239,7 +246,7 @@ pub const H264Analysis = struct {
         /// Get frame rate
         pub fn getFrameRate(self: *const VuiParameters) f32 {
             if (self.num_units_in_tick == 0) return 0.0;
-            return @as(f32, @floatFromInt(self.time_scale)) / @as(f32, @floatFromInt(self.num_units_in_tick * 2));
+            return @as(f32, @floatFromInt(self.time_scale)) / (@as(f32, @floatFromInt(self.num_units_in_tick)) * 2.0);
         }
     };
 

@@ -95,12 +95,15 @@ pub const WavHeader = struct {
 
     /// Get duration in seconds
     pub fn getDuration(self: Self) f64 {
+        if (self.sample_rate == 0) return 0.0;
         if (self.num_samples) |samples| {
             return @as(f64, @floatFromInt(samples)) / @as(f64, @floatFromInt(self.sample_rate));
         }
         // Calculate from data size
-        const bytes_per_sample = self.bits_per_sample / 8;
-        const total_samples = self.data_size / (self.channels * bytes_per_sample);
+        const bytes_per_sample: u64 = self.bits_per_sample / 8;
+        const frame_bytes = @as(u64, self.channels) * bytes_per_sample;
+        if (frame_bytes == 0) return 0.0;
+        const total_samples = self.data_size / frame_bytes;
         return @as(f64, @floatFromInt(total_samples)) / @as(f64, @floatFromInt(self.sample_rate));
     }
 
@@ -158,10 +161,11 @@ pub const WavReader = struct {
             .data = data,
             .owned_data = null,
             .pos = 12,
-            .header = undefined,
+            .header = std.mem.zeroes(WavHeader),
             .samples_read = 0,
             .allocator = allocator,
         };
+        reader.header.num_samples = null;
 
         try reader.parseChunks();
         return reader;
@@ -200,7 +204,7 @@ pub const WavReader = struct {
         var found_fmt = false;
         var found_data = false;
 
-        while (self.pos + 8 <= self.data.len) {
+        while (self.data.len - self.pos >= 8) {
             const chunk_id = self.data[self.pos..][0..4];
             const chunk_size = std.mem.readInt(u32, self.data[self.pos + 4 ..][0..4], .little);
             self.pos += 8;
@@ -209,15 +213,15 @@ pub const WavReader = struct {
                 try self.parseFmtChunk(chunk_size);
                 found_fmt = true;
             } else if (std.mem.eql(u8, chunk_id, &DATA_CHUNK)) {
-                self.header.data_size = chunk_size;
+                self.header.data_size = @intCast(@min(@as(usize, chunk_size), self.data.len - self.pos));
                 self.header.data_offset = self.pos;
                 found_data = true;
                 break; // Data chunk is typically last
             } else {
-                // Skip unknown chunks
-                self.pos += chunk_size;
-                // Align to word boundary
-                if (chunk_size % 2 != 0) self.pos += 1;
+                // Skip unknown chunks safely without overflowing self.pos
+                const skip_len: usize = @as(usize, chunk_size) + (chunk_size % 2);
+                if (skip_len > self.data.len - self.pos) break;
+                self.pos += skip_len;
             }
         }
 
@@ -225,14 +229,15 @@ pub const WavReader = struct {
         if (!found_data) return AudioError.InvalidHeader;
 
         // Calculate number of samples
-        const bytes_per_sample = self.header.bits_per_sample / 8;
-        if (bytes_per_sample > 0 and self.header.channels > 0) {
-            self.header.num_samples = self.header.data_size / (self.header.channels * bytes_per_sample);
+        const bytes_per_sample: u64 = self.header.bits_per_sample / 8;
+        const frame_bytes = @as(u64, self.header.channels) * bytes_per_sample;
+        if (frame_bytes > 0) {
+            self.header.num_samples = self.header.data_size / frame_bytes;
         }
     }
 
     fn parseFmtChunk(self: *Self, size: u32) !void {
-        if (size < 16) return AudioError.InvalidHeader;
+        if (size < 16 or size > self.data.len - self.pos) return AudioError.TruncatedData;
 
         self.header.format_code = std.mem.readInt(u16, self.data[self.pos..][0..2], .little);
         self.header.channels = std.mem.readInt(u16, self.data[self.pos + 2 ..][0..2], .little);
@@ -241,8 +246,12 @@ pub const WavReader = struct {
         self.header.block_align = std.mem.readInt(u16, self.data[self.pos + 12 ..][0..2], .little);
         self.header.bits_per_sample = std.mem.readInt(u16, self.data[self.pos + 14 ..][0..2], .little);
 
-        self.pos += size;
-        if (size % 2 != 0) self.pos += 1;
+        if (self.header.channels == 0 or self.header.sample_rate == 0) {
+            return AudioError.InvalidHeader;
+        }
+
+        const advance: usize = @as(usize, size) + (size % 2);
+        self.pos += @min(advance, self.data.len - self.pos);
     }
 
     /// Read audio frames

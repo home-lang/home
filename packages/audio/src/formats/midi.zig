@@ -135,7 +135,8 @@ pub const TimeSignature = struct {
     thirty_seconds_per_quarter: u8,
 
     pub fn denominatorValue(self: TimeSignature) u32 {
-        return @as(u32, 1) << self.denominator;
+        if (self.denominator >= 32) return 0;
+        return @as(u32, 1) << @as(u5, @intCast(self.denominator));
     }
 };
 
@@ -235,6 +236,7 @@ pub const MidiReader = struct {
         if (chunk_size < 6) return error.InvalidFormat;
 
         const format_raw = self.readU16Be() orelse return error.TruncatedData;
+        if (format_raw > 2) return error.InvalidFormat;
         self.format = @enumFromInt(format_raw);
 
         self.num_tracks = self.readU16Be() orelse return error.TruncatedData;
@@ -246,9 +248,11 @@ pub const MidiReader = struct {
         }
         self.ticks_per_quarter = division;
 
-        // Skip any extra header bytes
+        // Skip any extra header bytes safely
         if (chunk_size > 6) {
-            self.pos += chunk_size - 6;
+            const extra: usize = chunk_size - 6;
+            if (extra > self.data.len - self.pos) return error.TruncatedData;
+            self.pos += extra;
         }
     }
 

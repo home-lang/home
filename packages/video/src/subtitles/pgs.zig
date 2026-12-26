@@ -129,7 +129,10 @@ pub const PgsParser = struct {
         // DTS (33 bits, extended to 64)
         header.dts = (@as(u64, data[6]) << 24) | (@as(u64, data[7]) << 16) | (@as(u64, data[8]) << 8) | data[9];
 
-        header.segment_type = @enumFromInt(data[10]);
+        header.segment_type = switch (data[10]) {
+            0x14, 0x15, 0x16, 0x17, 0x80, 0xFF => @enumFromInt(data[10]),
+            else => return error.InvalidSegmentType,
+        };
         header.segment_size = (@as(u16, data[11]) << 8) | data[12];
 
         return header;
@@ -194,12 +197,16 @@ pub const PgsParser = struct {
         var comp: Pgs.PresentationComposition = undefined;
 
         comp.composition_number = (@as(u16, data[0]) << 8) | data[1];
-        comp.composition_state = @enumFromInt(data[2]);
+        comp.composition_state = switch (data[2]) {
+            0x00, 0x40, 0x80, 0xC0 => @enumFromInt(data[2]),
+            else => return error.InvalidCompositionState,
+        };
         comp.palette_update_flag = (data[3] & 0x80) != 0;
         comp.palette_id = data[4];
 
         const object_count = data[5];
         var objects = try self.allocator.alloc(Pgs.CompositionObject, object_count);
+        errdefer self.allocator.free(objects);
 
         var offset: usize = 6;
         for (0..object_count) |i| {
@@ -237,6 +244,7 @@ pub const PgsParser = struct {
 
         const window_count = data[0];
         var windows = try self.allocator.alloc(Pgs.WindowDefinition, window_count);
+        errdefer self.allocator.free(windows);
 
         for (0..window_count) |i| {
             const offset = 1 + i * 9;

@@ -330,7 +330,7 @@ pub const RtmpConnection = struct {
                 const ts_delta = (@as(u32, ts_bytes[0]) << 16) |
                     (@as(u32, ts_bytes[1]) << 8) |
                     @as(u32, ts_bytes[2]);
-                header.timestamp += ts_delta;
+                header.timestamp +%= ts_delta;
                 offset += 3;
 
                 const len_bytes = data[offset .. offset + 3];
@@ -350,7 +350,7 @@ pub const RtmpConnection = struct {
                 const ts_delta = (@as(u32, ts_bytes[0]) << 16) |
                     (@as(u32, ts_bytes[1]) << 8) |
                     @as(u32, ts_bytes[2]);
-                header.timestamp += ts_delta;
+                header.timestamp +%= ts_delta;
                 offset += 3;
 
                 break :blk ts_delta == 0xFFFFFF;
@@ -365,11 +365,18 @@ pub const RtmpConnection = struct {
             offset += 4;
         }
 
+        // A non-continuation header starts a new message; reset any partial prior buffer
+        // so `header.message_length - stream.bytes_read` can never underflow.
+        if (basic_result.header.format != .type_3 or stream.bytes_read > header.message_length) {
+            stream.reset();
+        }
+
         stream.last_header = header;
 
         // Read chunk data
-        const chunk_size = @min(self.peer_chunk_size, header.message_length - stream.bytes_read);
-        if (offset + chunk_size > data.len) return null;
+        const remaining_msg = header.message_length - stream.bytes_read;
+        const chunk_size = @min(self.peer_chunk_size, remaining_msg);
+        if (chunk_size > data.len - offset) return null;
 
         try stream.buffer.appendSlice(data[offset .. offset + chunk_size]);
         stream.bytes_read += chunk_size;

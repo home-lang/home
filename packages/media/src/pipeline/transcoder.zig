@@ -127,8 +127,10 @@ pub const Transcoder = struct {
     }
 
     pub fn deinit(self: *Self) void {
-        _ = self;
-        // Clean up resources
+        if (self.input_info) |*info| {
+            info.deinit(self.allocator);
+            self.input_info = null;
+        }
     }
 
     /// Run the transcoding process
@@ -136,7 +138,11 @@ pub const Transcoder = struct {
         self.state = .initializing;
         self.stats.start_time_ns = std.time.nanoTimestamp();
 
-        // Probe input
+        // Free any prior MediaInfo before probing again
+        if (self.input_info) |*old_info| {
+            old_info.deinit(self.allocator);
+            self.input_info = null;
+        }
         self.input_info = try probe.probe(self.allocator, self.config.input_path);
 
         // Determine output format

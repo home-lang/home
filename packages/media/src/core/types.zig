@@ -486,6 +486,13 @@ pub const MediaInfo = struct {
     year: ?u32 = null,
     comment: ?[]const u8 = null,
 
+    pub fn deinit(self: *MediaInfo, allocator: std.mem.Allocator) void {
+        if (self.path) |p| {
+            allocator.free(p);
+            self.path = null;
+        }
+    }
+
     pub fn aspectRatio(self: *const MediaInfo) Rational {
         if (self.width == 0 or self.height == 0) return Rational.ZERO;
         return Rational.init(@intCast(self.width), @intCast(self.height)).reduce();

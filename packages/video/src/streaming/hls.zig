@@ -94,6 +94,24 @@ pub const EncryptionKey = struct {
         sample_aes_ctr,
     };
 
+    pub fn clone(self: *const EncryptionKey, allocator: std.mem.Allocator) !EncryptionKey {
+        const uri = if (self.uri) |u| try allocator.dupe(u8, u) else null;
+        errdefer if (uri) |u| allocator.free(u);
+        const iv = if (self.iv) |i| try allocator.dupe(u8, i) else null;
+        errdefer if (iv) |i| allocator.free(i);
+        const key_format = if (self.key_format) |k| try allocator.dupe(u8, k) else null;
+        errdefer if (key_format) |k| allocator.free(k);
+        const key_format_versions = if (self.key_format_versions) |k| try allocator.dupe(u8, k) else null;
+        return .{
+            .method = self.method,
+            .uri = uri,
+            .iv = iv,
+            .key_format = key_format,
+            .key_format_versions = key_format_versions,
+            .allocator = allocator,
+        };
+    }
+
     pub fn deinit(self: *EncryptionKey) void {
         if (self.uri) |u| self.allocator.free(u);
         if (self.iv) |i| self.allocator.free(i);
@@ -190,10 +208,12 @@ pub const Playlist = struct {
 
         var current_duration: f64 = 0;
         var current_title: ?[]const u8 = null;
+        errdefer if (current_title) |t| self.allocator.free(t);
         var sequence: u64 = self.media_sequence;
         var pending_discontinuity = false;
         var pending_byte_range: ?Segment.ByteRange = null;
         var pending_program_date_time: ?[]const u8 = null;
+        errdefer if (pending_program_date_time) |p| self.allocator.free(p);
 
         while (lines.next()) |line| {
             const trimmed = std.mem.trim(u8, line, " \t\r");
@@ -215,6 +235,8 @@ pub const Playlist = struct {
                 if (std.mem.indexOf(u8, info, ",")) |comma| {
                     current_duration = std.fmt.parseFloat(f64, info[0..comma]) catch 0;
                     if (comma + 1 < info.len) {
+                        if (current_title) |old| self.allocator.free(old);
+                        current_title = null;
                         current_title = try self.allocator.dupe(u8, info[comma + 1 ..]);
                     }
                 } else {
@@ -240,17 +262,24 @@ pub const Playlist = struct {
             } else if (std.mem.startsWith(u8, trimmed, "#EXT-X-BYTERANGE:")) {
                 pending_byte_range = parseByteRange(trimmed[17..]);
             } else if (std.mem.startsWith(u8, trimmed, "#EXT-X-PROGRAM-DATE-TIME:")) {
+                if (pending_program_date_time) |old| self.allocator.free(old);
+                pending_program_date_time = null;
                 pending_program_date_time = try self.allocator.dupe(u8, trimmed[25..]);
             } else if (trimmed[0] != '#') {
-                // Segment URI
+                // Deep-clone current_key per segment so Playlist.deinit never double-frees shared pointers
+                var seg_key: ?EncryptionKey = if (self.current_key) |*k| try k.clone(self.allocator) else null;
+                errdefer if (seg_key) |*k| k.deinit();
+                const seg_uri = try self.allocator.dupe(u8, trimmed);
+                errdefer self.allocator.free(seg_uri);
+
                 try self.segments.append(self.allocator, Segment{
-                    .uri = try self.allocator.dupe(u8, trimmed),
+                    .uri = seg_uri,
                     .duration = current_duration,
                     .title = current_title,
                     .sequence = sequence,
                     .discontinuity = pending_discontinuity,
                     .byte_range = pending_byte_range,
-                    .key = self.current_key,
+                    .key = seg_key,
                     .program_date_time = pending_program_date_time,
                     .allocator = self.allocator,
                 });
@@ -263,6 +292,8 @@ pub const Playlist = struct {
                 pending_program_date_time = null;
             }
         }
+        if (current_title) |t| self.allocator.free(t);
+        if (pending_program_date_time) |p| self.allocator.free(p);
     }
 
     fn parseVariant(self: *Self, attrs: []const u8, uri: []const u8) !void {
@@ -315,9 +346,9 @@ pub const Playlist = struct {
         var rendition = Rendition{
             .type_ = .audio,
             .uri = null,
-            .group_id = undefined,
+            .group_id = "",
             .language = null,
-            .name = undefined,
+            .name = "",
             .default = false,
             .autoselect = false,
             .forced = false,
@@ -327,6 +358,13 @@ pub const Playlist = struct {
 
         var has_group_id = false;
         var has_name = false;
+        errdefer {
+            if (rendition.uri) |u| self.allocator.free(u);
+            if (has_group_id) self.allocator.free(rendition.group_id);
+            if (rendition.language) |l| self.allocator.free(l);
+            if (has_name) self.allocator.free(rendition.name);
+            if (rendition.channels) |c| self.allocator.free(c);
+        }
 
         var attr_iter = AttributeIterator.init(attrs);
         while (attr_iter.next()) |attr| {
@@ -336,13 +374,21 @@ pub const Playlist = struct {
                 else if (std.mem.eql(u8, attr.value, "SUBTITLES")) rendition.type_ = .subtitles
                 else if (std.mem.eql(u8, attr.value, "CLOSED-CAPTIONS")) rendition.type_ = .closed_captions;
             } else if (std.mem.eql(u8, attr.key, "URI")) {
+                if (rendition.uri) |old| self.allocator.free(old);
+                rendition.uri = null;
                 rendition.uri = try self.allocator.dupe(u8, attr.value);
             } else if (std.mem.eql(u8, attr.key, "GROUP-ID")) {
+                if (has_group_id) self.allocator.free(rendition.group_id);
+                has_group_id = false;
                 rendition.group_id = try self.allocator.dupe(u8, attr.value);
                 has_group_id = true;
             } else if (std.mem.eql(u8, attr.key, "LANGUAGE")) {
+                if (rendition.language) |old| self.allocator.free(old);
+                rendition.language = null;
                 rendition.language = try self.allocator.dupe(u8, attr.value);
             } else if (std.mem.eql(u8, attr.key, "NAME")) {
+                if (has_name) self.allocator.free(rendition.name);
+                has_name = false;
                 rendition.name = try self.allocator.dupe(u8, attr.value);
                 has_name = true;
             } else if (std.mem.eql(u8, attr.key, "DEFAULT")) {
@@ -352,6 +398,8 @@ pub const Playlist = struct {
             } else if (std.mem.eql(u8, attr.key, "FORCED")) {
                 rendition.forced = std.mem.eql(u8, attr.value, "YES");
             } else if (std.mem.eql(u8, attr.key, "CHANNELS")) {
+                if (rendition.channels) |old| self.allocator.free(old);
+                rendition.channels = null;
                 rendition.channels = try self.allocator.dupe(u8, attr.value);
             }
         }
