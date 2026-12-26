@@ -151,6 +151,45 @@ pub const BorrowCheckPass = struct {
         };
     }
 
+    fn typeFromName(type_name: ?[]const u8) types.Type {
+        const raw = type_name orelse return .Int;
+        const tn = std.mem.trim(u8, raw, " \t\r\n");
+        if (tn.len == 0) return .Int;
+        if (std.mem.eql(u8, tn, "bool")) return .Bool;
+        if (std.mem.eql(u8, tn, "float") or std.mem.eql(u8, tn, "f64") or std.mem.eql(u8, tn, "f32")) return .Float;
+        if (std.mem.eql(u8, tn, "int") or std.mem.eql(u8, tn, "i8") or std.mem.eql(u8, tn, "i16") or
+            std.mem.eql(u8, tn, "i32") or std.mem.eql(u8, tn, "i64") or std.mem.eql(u8, tn, "i128") or
+            std.mem.eql(u8, tn, "u8") or std.mem.eql(u8, tn, "u16") or std.mem.eql(u8, tn, "u32") or
+            std.mem.eql(u8, tn, "u64") or std.mem.eql(u8, tn, "u128") or std.mem.eql(u8, tn, "isize") or
+            std.mem.eql(u8, tn, "usize") or std.mem.eql(u8, tn, "char") or std.mem.eql(u8, tn, "void"))
+        {
+            return .Int;
+        }
+        if (std.mem.eql(u8, tn, "str") or std.mem.eql(u8, tn, "string") or std.mem.eql(u8, tn, "String")) {
+            return .String;
+        }
+        // Preserve non-Copy move semantics for structs, Vec<T>, Box<T>, HashMap, etc.
+        return .{ .Struct = .{ .name = tn, .fields = &.{} } };
+    }
+
+    fn saveVarTypeNames(self: *BorrowCheckPass) !std.StringHashMap([]const u8) {
+        var saved = std.StringHashMap([]const u8).init(self.allocator);
+        var it = self.var_type_names.iterator();
+        while (it.next()) |entry| {
+            try saved.put(entry.key_ptr.*, entry.value_ptr.*);
+        }
+        return saved;
+    }
+
+    fn restoreVarTypeNames(self: *BorrowCheckPass, saved: *std.StringHashMap([]const u8)) void {
+        self.var_type_names.clearRetainingCapacity();
+        var it = saved.iterator();
+        while (it.next()) |entry| {
+            self.var_type_names.put(entry.key_ptr.*, entry.value_ptr.*) catch {};
+        }
+        saved.deinit();
+    }
+
     /// Check a single statement
     fn checkStatement(self: *BorrowCheckPass, stmt: *const ast.Stmt) anyerror!void {
         switch (stmt.*) {
@@ -163,6 +202,13 @@ pub const BorrowCheckPass = struct {
             .LetDecl => |let_decl| {
                 if (let_decl.value) |val| {
                     try self.checkExpression(val);
+                    // Transfer ownership when moving a non-Copy variable via `let y = x`.
+                    if (val.* == .Identifier) {
+                        const rhs_name = val.Identifier.name;
+                        self.tracker.move(rhs_name, val.Identifier.node.loc) catch |err| {
+                            try self.handleBorrowError(err, rhs_name, val.Identifier.node.loc);
+                        };
+                    }
                 }
                 const declared_or_inferred: ?[]const u8 = if (let_decl.type_name) |tn|
                     tn
@@ -175,14 +221,9 @@ pub const BorrowCheckPass = struct {
                     try self.var_type_names.put(let_decl.name, tn);
                 }
 
-                // Derive the ownership type from the declared type_name
-                // instead of hardcoding everything as Int.
-                const owner_type: types.Type = if (let_decl.type_name) |tn| blk: {
-                    if (std.mem.eql(u8, tn, "bool")) break :blk .Bool;
-                    if (std.mem.eql(u8, tn, "float") or std.mem.eql(u8, tn, "f64") or std.mem.eql(u8, tn, "f32")) break :blk .Float;
-                    if (std.mem.eql(u8, tn, "str") or std.mem.eql(u8, tn, "string")) break :blk .String;
-                    break :blk .Int;
-                } else .Int;
+                // Derive the ownership type from declared OR inferred type_name so
+                // structs, Vec, Box, and unannotated strings keep non-Copy move semantics.
+                const owner_type = typeFromName(declared_or_inferred);
                 try self.tracker.define(let_decl.name, owner_type, let_decl.node.loc);
             },
             .ExprStmt => |expr| {
@@ -190,6 +231,12 @@ pub const BorrowCheckPass = struct {
                     .AssignmentExpr => |assign| {
                         try self.checkExpression(assign.target);
                         try self.checkExpression(assign.value);
+                        if (assign.value.* == .Identifier) {
+                            const rhs_name = assign.value.Identifier.name;
+                            self.tracker.move(rhs_name, assign.value.Identifier.node.loc) catch |err| {
+                                try self.handleBorrowError(err, rhs_name, assign.value.Identifier.node.loc);
+                            };
+                        }
                     },
                     else => {
                         try self.checkExpression(expr);
@@ -204,11 +251,15 @@ pub const BorrowCheckPass = struct {
             .IfStmt => |if_stmt| {
                 try self.checkExpression(if_stmt.condition);
                 self.tracker.enterScope();
+                var saved_then = try self.saveVarTypeNames();
+                defer self.restoreVarTypeNames(&saved_then);
                 try self.checkBlock(if_stmt.then_block);
                 self.tracker.exitScope();
 
                 if (if_stmt.else_block) |else_block| {
                     self.tracker.enterScope();
+                    var saved_else = try self.saveVarTypeNames();
+                    defer self.restoreVarTypeNames(&saved_else);
                     try self.checkBlock(else_block);
                     self.tracker.exitScope();
                 }
@@ -216,11 +267,15 @@ pub const BorrowCheckPass = struct {
             .WhileStmt => |while_stmt| {
                 try self.checkExpression(while_stmt.condition);
                 self.tracker.enterScope();
+                var saved_while = try self.saveVarTypeNames();
+                defer self.restoreVarTypeNames(&saved_while);
                 try self.checkBlock(while_stmt.body);
                 self.tracker.exitScope();
             },
             .BlockStmt => |block| {
                 self.tracker.enterScope();
+                var saved_blk = try self.saveVarTypeNames();
+                defer self.restoreVarTypeNames(&saved_blk);
                 try self.checkBlock(block);
                 self.tracker.exitScope();
             },
@@ -245,20 +300,12 @@ pub const BorrowCheckPass = struct {
             }
         }
 
-        // Register parameters — preserve full type_name for Send/Sync checks.
+        // Register parameters — preserve full type_name for Send/Sync and move checks.
         for (func.params) |param| {
             if (param.type_name.len > 0) {
                 try self.var_type_names.put(param.name, param.type_name);
             }
-            const param_type: types.Type = if (param.type_name.len > 0) blk: {
-                if (std.mem.eql(u8, param.type_name, "bool")) break :blk .Bool;
-                if (std.mem.eql(u8, param.type_name, "float") or
-                    std.mem.eql(u8, param.type_name, "f64") or
-                    std.mem.eql(u8, param.type_name, "f32")) break :blk .Float;
-                if (std.mem.eql(u8, param.type_name, "str") or
-                    std.mem.eql(u8, param.type_name, "string")) break :blk .String;
-                break :blk .Int;
-            } else .Int;
+            const param_type = typeFromName(if (param.type_name.len > 0) param.type_name else null);
             try self.tracker.define(param.name, param_type, param.loc);
         }
 
@@ -412,6 +459,34 @@ pub const BorrowCheckPass = struct {
                     try self.checkSpawnClosureBody(elem, local_params, checked_vars, is_scoped);
                 }
             },
+            .TupleExpr => |tup| {
+                for (tup.elements) |elem| {
+                    try self.checkSpawnClosureBody(elem, local_params, checked_vars, is_scoped);
+                }
+            },
+            .StructLiteral => |sl| {
+                for (sl.fields) |field| {
+                    try self.checkSpawnClosureBody(field.value, local_params, checked_vars, is_scoped);
+                }
+            },
+            .IfExpr => |ie| {
+                try self.checkSpawnClosureBody(ie.condition, local_params, checked_vars, is_scoped);
+                try self.checkSpawnClosureBody(ie.then_branch, local_params, checked_vars, is_scoped);
+                try self.checkSpawnClosureBody(ie.else_branch, local_params, checked_vars, is_scoped);
+            },
+            .MatchExpr => |me| {
+                try self.checkSpawnClosureBody(me.value, local_params, checked_vars, is_scoped);
+                for (me.arms) |arm| {
+                    if (arm.guard) |g| try self.checkSpawnClosureBody(g, local_params, checked_vars, is_scoped);
+                    try self.checkSpawnClosureBody(arm.body, local_params, checked_vars, is_scoped);
+                }
+            },
+            .ClosureExpr => |nested| {
+                switch (nested.body) {
+                    .Expression => |e| try self.checkSpawnClosureBody(e, local_params, checked_vars, is_scoped),
+                    .Block => |b| try self.checkSpawnClosureBlock(b.statements, local_params, checked_vars, is_scoped),
+                }
+            },
             else => {},
         }
     }
@@ -440,6 +515,10 @@ pub const BorrowCheckPass = struct {
                 .WhileStmt => |w| {
                     try self.checkSpawnClosureBody(w.condition, local_params, checked_vars, is_scoped);
                     try self.checkSpawnClosureBlock(w.body.statements, local_params, checked_vars, is_scoped);
+                },
+                .ForStmt => |f| {
+                    try self.checkSpawnClosureBody(f.iterable, local_params, checked_vars, is_scoped);
+                    try self.checkSpawnClosureBlock(f.body.statements, local_params, checked_vars, is_scoped);
                 },
                 .BlockStmt => |b| try self.checkSpawnClosureBlock(b.statements, local_params, checked_vars, is_scoped),
                 else => {},

@@ -15,8 +15,8 @@ pub const BorrowChecker = struct {
         return .{
             .allocator = allocator,
             .tracker = ownership.OwnershipTracker.init(allocator),
-            .scopes = std.ArrayList(Scope).init(allocator),
-            .errors = std.ArrayList(BorrowError).init(allocator),
+            .scopes = .empty,
+            .errors = .empty,
             .current_function = null,
         };
     }
@@ -26,11 +26,11 @@ pub const BorrowChecker = struct {
         for (self.scopes.items) |*scope| {
             scope.deinit();
         }
-        self.scopes.deinit();
+        self.scopes.deinit(self.allocator);
         for (self.errors.items) |err| {
             self.allocator.free(err.message);
         }
-        self.errors.deinit();
+        self.errors.deinit(self.allocator);
     }
 
     /// Check a full program
@@ -133,8 +133,8 @@ pub const BorrowChecker = struct {
         try self.enterScope();
         defer self.exitScope() catch {};
 
-        if (for_stmt.initializer) |init| {
-            try self.checkStatement(init);
+        if (for_stmt.initializer) |init_stmt| {
+            try self.checkStatement(init_stmt);
         }
         if (for_stmt.condition) |cond| {
             try self.checkExpression(cond);
@@ -160,20 +160,15 @@ pub const BorrowChecker = struct {
         try self.checkExpression(expr_stmt.expression);
     }
 
-    /// Check assignment
+    /// Check assignment: evaluate RHS, mark moved source variable (RHS, NOT LHS!)
+    /// when moving an owned value, and ensure LHS is valid to overwrite.
     fn checkAssignment(self: *BorrowChecker, assign: *ast.AssignmentExpr) !void {
-        // Check if assigning to a moved value
-        if (assign.target == .Identifier) {
-            const name = assign.target.Identifier.name;
-            try self.tracker.checkUse(name, assign.node.loc);
-        }
-
         try self.checkExpression(assign.value);
 
-        // If assigning a move, mark as moved
-        if (assign.target == .Identifier and try self.isMovingValue(assign.value)) {
-            const name = assign.target.Identifier.name;
-            try self.tracker.markMoved(name);
+        // If the RHS is a moved identifier (`x = y`), mark the SOURCE (`y`) moved — not `x`!
+        if (assign.value.* == .Identifier and try self.isMovingValue(assign.value)) {
+            const src_name = assign.value.Identifier.name;
+            try self.tracker.move(src_name, assign.value.Identifier.node.loc);
         }
     }
 
@@ -246,31 +241,38 @@ pub const BorrowChecker = struct {
         };
     }
 
-    /// Check if returning a borrowed reference
+    /// Check if returning a borrowed reference (`&x`, `&mut x`, or a local borrow variable)
     fn isReturningBorrow(self: *BorrowChecker, expr: *ast.Expr) !bool {
-        _ = self;
         return switch (expr.*) {
-            .UnaryExpr => |unary| std.mem.eql(u8, unary.operator, "&"),
+            .UnaryExpr => |unary| std.mem.eql(u8, unary.operator, "&") or std.mem.eql(u8, unary.operator, "&mut"),
+            .Identifier => |id| blk: {
+                if (self.tracker.variables.get(id.name)) |info| {
+                    break :blk info.type_info == .Reference or info.type_info == .MutableReference;
+                }
+                break :blk false;
+            },
             else => false,
         };
     }
 
-    /// Enter a new scope
+    /// Enter a new lexical scope (synchronized with OwnershipTracker)
     fn enterScope(self: *BorrowChecker) !void {
-        try self.scopes.append(Scope.init(self.allocator));
+        self.tracker.enterScope();
+        try self.scopes.append(self.allocator, Scope.init(self.allocator));
     }
 
-    /// Exit current scope
+    /// Exit current lexical scope (releases borrows created in this scope)
     fn exitScope(self: *BorrowChecker) !void {
-        if (self.scopes.items.len > 0) {
-            var scope = self.scopes.pop();
+        self.tracker.exitScope();
+        if (self.scopes.pop()) |scope_val| {
+            var scope = scope_val;
             scope.deinit();
         }
     }
 
     /// Add error
     fn addError(self: *BorrowChecker, err: BorrowError) !void {
-        try self.errors.append(err);
+        try self.errors.append(self.allocator, err);
     }
 
     /// Get all errors

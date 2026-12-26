@@ -7,6 +7,9 @@ const types = @import("types");
 pub const MetadataSerializer = struct {
     allocator: std.mem.Allocator,
 
+    const MAX_STRING_LEN: u32 = 1024 * 1024;
+    const MAX_COLLECTION_COUNT: u32 = 65536;
+
     pub const Metadata = struct {
         version: u32 = 1,
         module_name: []const u8,
@@ -14,6 +17,40 @@ pub const MetadataSerializer = struct {
         imports: []ImportedSymbol,
         type_definitions: []TypeDefinition,
         function_signatures: []FunctionSignature,
+
+        pub fn deinit(self: *Metadata, allocator: std.mem.Allocator) void {
+            allocator.free(self.module_name);
+            for (self.exports) |exp| {
+                allocator.free(exp.name);
+                allocator.free(exp.type_info);
+            }
+            allocator.free(self.exports);
+            for (self.imports) |imp| {
+                allocator.free(imp.name);
+                allocator.free(imp.module);
+                if (imp.alias) |a| allocator.free(a);
+            }
+            allocator.free(self.imports);
+            for (self.type_definitions) |td| {
+                allocator.free(td.name);
+                for (td.fields) |f| {
+                    allocator.free(f.name);
+                    allocator.free(f.type_name);
+                }
+                allocator.free(td.fields);
+            }
+            allocator.free(self.type_definitions);
+            for (self.function_signatures) |fs| {
+                allocator.free(fs.name);
+                for (fs.params) |p| {
+                    allocator.free(p.name);
+                    allocator.free(p.type_name);
+                }
+                allocator.free(fs.params);
+                allocator.free(fs.return_type);
+            }
+            allocator.free(self.function_signatures);
+        }
 
         pub const ExportedSymbol = struct {
             name: []const u8,
@@ -123,33 +160,84 @@ pub const MetadataSerializer = struct {
 
         // Read module name
         const module_name = try self.readString(reader);
+        errdefer self.allocator.free(module_name);
 
-        // Read exports
+        // Read exports (bounded to prevent untrusted 4 GB OOM allocations)
         const export_count = try reader.readInt(u32, .little);
-        var exports = try self.allocator.alloc(Metadata.ExportedSymbol, export_count);
+        if (export_count > MAX_COLLECTION_COUNT) return error.InvalidMetadata;
+        const exports = try self.allocator.alloc(Metadata.ExportedSymbol, export_count);
+        var exports_init: usize = 0;
+        errdefer {
+            for (exports[0..exports_init]) |exp| {
+                self.allocator.free(exp.name);
+                self.allocator.free(exp.type_info);
+            }
+            self.allocator.free(exports);
+        }
         for (exports) |*export_sym| {
             export_sym.* = try self.readExportedSymbol(reader);
+            exports_init += 1;
         }
 
         // Read imports
         const import_count = try reader.readInt(u32, .little);
-        var imports = try self.allocator.alloc(Metadata.ImportedSymbol, import_count);
+        if (import_count > MAX_COLLECTION_COUNT) return error.InvalidMetadata;
+        const imports = try self.allocator.alloc(Metadata.ImportedSymbol, import_count);
+        var imports_init: usize = 0;
+        errdefer {
+            for (imports[0..imports_init]) |imp| {
+                self.allocator.free(imp.name);
+                self.allocator.free(imp.module);
+                if (imp.alias) |a| self.allocator.free(a);
+            }
+            self.allocator.free(imports);
+        }
         for (imports) |*import_sym| {
             import_sym.* = try self.readImportedSymbol(reader);
+            imports_init += 1;
         }
 
         // Read type definitions
         const type_def_count = try reader.readInt(u32, .little);
-        var type_definitions = try self.allocator.alloc(Metadata.TypeDefinition, type_def_count);
+        if (type_def_count > MAX_COLLECTION_COUNT) return error.InvalidMetadata;
+        const type_definitions = try self.allocator.alloc(Metadata.TypeDefinition, type_def_count);
+        var types_init: usize = 0;
+        errdefer {
+            for (type_definitions[0..types_init]) |td| {
+                self.allocator.free(td.name);
+                for (td.fields) |f| {
+                    self.allocator.free(f.name);
+                    self.allocator.free(f.type_name);
+                }
+                self.allocator.free(td.fields);
+            }
+            self.allocator.free(type_definitions);
+        }
         for (type_definitions) |*type_def| {
             type_def.* = try self.readTypeDefinition(reader);
+            types_init += 1;
         }
 
         // Read function signatures
         const func_sig_count = try reader.readInt(u32, .little);
-        var function_signatures = try self.allocator.alloc(Metadata.FunctionSignature, func_sig_count);
+        if (func_sig_count > MAX_COLLECTION_COUNT) return error.InvalidMetadata;
+        const function_signatures = try self.allocator.alloc(Metadata.FunctionSignature, func_sig_count);
+        var funcs_init: usize = 0;
+        errdefer {
+            for (function_signatures[0..funcs_init]) |fs| {
+                self.allocator.free(fs.name);
+                for (fs.params) |p| {
+                    self.allocator.free(p.name);
+                    self.allocator.free(p.type_name);
+                }
+                self.allocator.free(fs.params);
+                self.allocator.free(fs.return_type);
+            }
+            self.allocator.free(function_signatures);
+        }
         for (function_signatures) |*func_sig| {
             func_sig.* = try self.readFunctionSignature(reader);
+            funcs_init += 1;
         }
 
         return .{
@@ -194,8 +282,13 @@ pub const MetadataSerializer = struct {
                             });
                         }
                     } else {
-                        // Wildcard import - just record the module
-                        const name = if (import_decl.alias) |a| a else import_decl.path[import_decl.path.len - 1];
+                        // Wildcard import - guard against empty path before indexing
+                        const name = if (import_decl.alias) |a|
+                            a
+                        else if (import_decl.path.len > 0)
+                            import_decl.path[import_decl.path.len - 1]
+                        else
+                            "";
                         try imports.append(.{
                             .name = try self.allocator.dupe(u8, name),
                             .module = module_str,
@@ -315,15 +408,18 @@ pub const MetadataSerializer = struct {
 
     fn readString(self: *MetadataSerializer, reader: anytype) ![]const u8 {
         const len = try reader.readInt(u32, .little);
+        if (len > MAX_STRING_LEN) return error.InvalidMetadata;
         const str = try self.allocator.alloc(u8, len);
+        errdefer self.allocator.free(str);
         try reader.readNoEof(str);
         return str;
     }
 
     fn readExportedSymbol(self: *MetadataSerializer, reader: anytype) !Metadata.ExportedSymbol {
         const name = try self.readString(reader);
+        errdefer self.allocator.free(name);
         const kind_int = try reader.readInt(u8, .little);
-        const kind = @as(Metadata.ExportedSymbol.SymbolKind, @enumFromInt(kind_int));
+        const kind = std.meta.intToEnum(Metadata.ExportedSymbol.SymbolKind, kind_int) catch return error.InvalidMetadata;
         const type_info = try self.readString(reader);
 
         return .{
@@ -335,7 +431,9 @@ pub const MetadataSerializer = struct {
 
     fn readImportedSymbol(self: *MetadataSerializer, reader: anytype) !Metadata.ImportedSymbol {
         const name = try self.readString(reader);
+        errdefer self.allocator.free(name);
         const module = try self.readString(reader);
+        errdefer self.allocator.free(module);
         const has_alias = try reader.readInt(u8, .little);
         const alias = if (has_alias == 1) try self.readString(reader) else null;
 
@@ -348,16 +446,29 @@ pub const MetadataSerializer = struct {
 
     fn readTypeDefinition(self: *MetadataSerializer, reader: anytype) !Metadata.TypeDefinition {
         const name = try self.readString(reader);
+        errdefer self.allocator.free(name);
         const kind_int = try reader.readInt(u8, .little);
-        const kind = @as(Metadata.TypeDefinition.TypeKind, @enumFromInt(kind_int));
+        const kind = std.meta.intToEnum(Metadata.TypeDefinition.TypeKind, kind_int) catch return error.InvalidMetadata;
         const field_count = try reader.readInt(u32, .little);
+        if (field_count > MAX_COLLECTION_COUNT) return error.InvalidMetadata;
 
-        var fields = try self.allocator.alloc(Metadata.TypeDefinition.Field, field_count);
+        const fields = try self.allocator.alloc(Metadata.TypeDefinition.Field, field_count);
+        var fields_init: usize = 0;
+        errdefer {
+            for (fields[0..fields_init]) |f| {
+                self.allocator.free(f.name);
+                self.allocator.free(f.type_name);
+            }
+            self.allocator.free(fields);
+        }
         for (fields) |*field| {
             field.name = try self.readString(reader);
+            errdefer self.allocator.free(field.name);
             field.type_name = try self.readString(reader);
+            errdefer self.allocator.free(field.type_name);
             const offset_u64 = try reader.readInt(u64, .little);
             field.offset = std.math.cast(@TypeOf(field.offset), offset_u64) orelse return error.OffsetTooLarge;
+            fields_init += 1;
         }
 
         return .{
@@ -369,12 +480,24 @@ pub const MetadataSerializer = struct {
 
     fn readFunctionSignature(self: *MetadataSerializer, reader: anytype) !Metadata.FunctionSignature {
         const name = try self.readString(reader);
+        errdefer self.allocator.free(name);
         const param_count = try reader.readInt(u32, .little);
+        if (param_count > MAX_COLLECTION_COUNT) return error.InvalidMetadata;
 
-        var params = try self.allocator.alloc(Metadata.FunctionSignature.Param, param_count);
+        const params = try self.allocator.alloc(Metadata.FunctionSignature.Param, param_count);
+        var params_init: usize = 0;
+        errdefer {
+            for (params[0..params_init]) |p| {
+                self.allocator.free(p.name);
+                self.allocator.free(p.type_name);
+            }
+            self.allocator.free(params);
+        }
         for (params) |*param| {
             param.name = try self.readString(reader);
+            errdefer self.allocator.free(param.name);
             param.type_name = try self.readString(reader);
+            params_init += 1;
         }
 
         const return_type = try self.readString(reader);

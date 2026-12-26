@@ -68,33 +68,100 @@ pub const EscapeAnalyzer = struct {
                     try self.escape_info.put(param.name, .EscapesParameter);
                 }
 
-                // Analyze function body
+                // Pass 1: discover all local allocations across the entire function body
+                // (including inside branches and loops).
+                var local_allocs = std.ArrayList([]const u8).empty;
+                defer local_allocs.deinit(self.allocator);
+                for (func.body.statements) |*body_stmt| {
+                    try self.collectAllocationsInStmt(body_stmt, &local_allocs);
+                }
+
+                // Pass 2: analyze escapes across ALL statements in the function body
                 for (func.body.statements) |*body_stmt| {
                     try self.analyzeStmt(body_stmt);
                 }
+
+                // Pass 3: tally final escape statistics once per local allocation
+                for (local_allocs.items) |name| {
+                    if (self.escape_info.get(name) == .NoEscape) {
+                        self.stack_eligible += 1;
+                    } else {
+                        self.heap_required += 1;
+                    }
+                }
             },
             .LetDecl => |let_decl| {
-                // Check if this is an allocation
                 if (let_decl.initializer) |init_expr| {
-                    const is_alloc = self.isAllocation(init_expr);
-
-                    if (is_alloc) {
-                        // Start with NoEscape, will be updated if it escapes
-                        try self.escape_info.put(let_decl.name, .NoEscape);
-
-                        // Analyze how the variable is used
-                        try self.analyzeVariableUses(let_decl.name, stmt);
+                    if (self.isAllocation(init_expr)) {
+                        if (!self.escape_info.contains(let_decl.name)) {
+                            try self.escape_info.put(let_decl.name, .NoEscape);
+                        }
+                    } else {
+                        // Aliasing `let y = x` — if `y` later escapes or is unknown, conservatively mark `x` escaping.
+                        try self.analyzeExpr(init_expr);
+                        if (init_expr.* == .Identifier) {
+                            const src = init_expr.Identifier.name;
+                            if (self.escape_info.contains(src)) {
+                                try self.escape_info.put(src, .EscapesHeap);
+                                try self.escaping_vars.put(src, {});
+                            }
+                        }
                     }
                 }
             },
             .ReturnStmt => |ret_stmt| {
-                // Any variable returned escapes
                 if (ret_stmt.expression) |expr| {
                     try self.markEscapesInExpr(expr, .EscapesReturn);
                 }
             },
+            .IfStmt => |if_stmt| {
+                try self.analyzeExpr(if_stmt.condition);
+                for (if_stmt.then_block.statements) |*s| try self.analyzeStmt(s);
+                if (if_stmt.else_block) |eb| {
+                    for (eb.statements) |*s| try self.analyzeStmt(s);
+                }
+            },
+            .WhileStmt => |while_stmt| {
+                try self.analyzeExpr(while_stmt.condition);
+                for (while_stmt.body.statements) |*s| try self.analyzeStmt(s);
+            },
+            .ForStmt => |for_stmt| {
+                for (for_stmt.body.statements) |*s| try self.analyzeStmt(s);
+            },
+            .BlockStmt => |blk| {
+                for (blk.statements) |*s| try self.analyzeStmt(s);
+            },
             .ExprStmt => |expr| {
                 try self.analyzeExpr(expr);
+            },
+            else => {},
+        }
+    }
+
+    fn collectAllocationsInStmt(self: *EscapeAnalyzer, stmt: *ast.Stmt, out: *std.ArrayList([]const u8)) !void {
+        switch (stmt.*) {
+            .LetDecl => |let_decl| {
+                if (let_decl.initializer) |init_expr| {
+                    if (self.isAllocation(init_expr)) {
+                        try self.escape_info.put(let_decl.name, .NoEscape);
+                        try out.append(self.allocator, let_decl.name);
+                    }
+                }
+            },
+            .IfStmt => |if_stmt| {
+                for (if_stmt.then_block.statements) |*s| try self.collectAllocationsInStmt(s, out);
+                if (if_stmt.else_block) |eb| {
+                    for (eb.statements) |*s| try self.collectAllocationsInStmt(s, out);
+                }
+            },
+            .WhileStmt => |w| {
+                for (w.body.statements) |*s| try self.collectAllocationsInStmt(s, out);
+            },
+            .ForStmt => |f| {
+                for (f.body.statements) |*s| try self.collectAllocationsInStmt(s, out);
+            },
+            .BlockStmt => |b| {
+                for (b.statements) |*s| try self.collectAllocationsInStmt(s, out);
             },
             else => {},
         }
@@ -108,9 +175,27 @@ pub const EscapeAnalyzer = struct {
                     try self.markEscapesInExpr(arg, .EscapesParameter);
                 }
             },
+            .AssignmentExpr => |assign| {
+                // Storing into a field, array index, or outer variable causes RHS to escape.
+                try self.markEscapesInExpr(assign.value, .EscapesHeap);
+                try self.analyzeExpr(assign.target);
+            },
+            .StructLiteral => |sl| {
+                for (sl.fields) |f| try self.markEscapesInExpr(f.value, .EscapesHeap);
+            },
+            .ArrayLiteral => |arr| {
+                for (arr.elements) |el| try self.markEscapesInExpr(el, .EscapesHeap);
+            },
             .BinaryExpr => |bin| {
                 try self.analyzeExpr(bin.left);
                 try self.analyzeExpr(bin.right);
+            },
+            .UnaryExpr => |un| {
+                if (un.op == .AddressOf or un.op == .Borrow or un.op == .BorrowMut) {
+                    try self.markEscapesInExpr(un.operand, .EscapesHeap);
+                } else {
+                    try self.analyzeExpr(un.operand);
+                }
             },
             else => {},
         }
@@ -214,7 +299,6 @@ pub const EscapeAnalyzer = struct {
 
     /// Check whether an expression tree contains a reference to `var_name`.
     fn exprReferencesVar(self: *EscapeAnalyzer, expr: *ast.Expr, var_name: []const u8) bool {
-        _ = self;
         return switch (expr.*) {
             .Identifier => |id| std.mem.eql(u8, id.name, var_name),
             .BinaryExpr => |bin| self.exprReferencesVar(bin.left, var_name) or
@@ -310,16 +394,64 @@ pub const LifetimeAnalyzer = struct {
     fn analyzeStmt(self: *LifetimeAnalyzer, stmt: *ast.Stmt, index: usize, scope_depth: usize) !void {
         switch (stmt.*) {
             .LetDecl => |let_decl| {
+                if (let_decl.initializer) |init_expr| {
+                    self.recordExprUses(init_expr, index);
+                }
                 try self.lifetimes.put(let_decl.name, .{
                     .start = index,
-                    .end = index, // Will be updated
+                    .end = index,
                     .scope_depth = scope_depth,
                 });
+            },
+            .ExprStmt => |expr| self.recordExprUses(expr, index),
+            .ReturnStmt => |ret| {
+                if (ret.expression) |e| self.recordExprUses(e, index);
+            },
+            .IfStmt => |if_stmt| {
+                self.recordExprUses(if_stmt.condition, index);
+                for (if_stmt.then_block.statements, 0..) |*s, i| {
+                    try self.analyzeStmt(s, index + i + 1, scope_depth + 1);
+                }
+                if (if_stmt.else_block) |eb| {
+                    for (eb.statements, 0..) |*s, i| {
+                        try self.analyzeStmt(s, index + i + 1, scope_depth + 1);
+                    }
+                }
+            },
+            .WhileStmt => |w| {
+                self.recordExprUses(w.condition, index);
+                for (w.body.statements, 0..) |*s, i| {
+                    try self.analyzeStmt(s, index + i + 1, scope_depth + 1);
+                }
             },
             .FunctionDecl => |*func| {
                 for (func.body.statements, 0..) |*body_stmt, i| {
                     try self.analyzeStmt(body_stmt, i, scope_depth + 1);
                 }
+            },
+            else => {},
+        }
+    }
+
+    fn recordExprUses(self: *LifetimeAnalyzer, expr: *const ast.Expr, index: usize) void {
+        switch (expr.*) {
+            .Identifier => |id| {
+                if (self.lifetimes.getPtr(id.name)) |lt| {
+                    if (index > lt.end) lt.end = index;
+                }
+            },
+            .BinaryExpr => |bin| {
+                self.recordExprUses(bin.left, index);
+                self.recordExprUses(bin.right, index);
+            },
+            .UnaryExpr => |un| self.recordExprUses(un.operand, index),
+            .CallExpr => |call| {
+                self.recordExprUses(call.callee, index);
+                for (call.arguments) |arg| self.recordExprUses(arg, index);
+            },
+            .AssignmentExpr => |assign| {
+                self.recordExprUses(assign.target, index);
+                self.recordExprUses(assign.value, index);
             },
             else => {},
         }
@@ -340,8 +472,8 @@ pub const LifetimeAnalyzer = struct {
 /// Register allocation using graph coloring
 pub const RegisterAllocator = struct {
     allocator: std.mem.Allocator,
-    /// Interference graph
-    interference: std.AutoHashMap([]const u8, std.StringHashMap(void)),
+    /// Interference graph (content-hashed by variable name, never slice pointer identity)
+    interference: std.StringHashMap(std.StringHashMap(void)),
     /// Register assignment
     assignment: std.StringHashMap(usize),
     /// Number of available registers
@@ -350,7 +482,7 @@ pub const RegisterAllocator = struct {
     pub fn init(allocator: std.mem.Allocator, num_registers: usize) RegisterAllocator {
         return .{
             .allocator = allocator,
-            .interference = std.AutoHashMap([]const u8, std.StringHashMap(void)).init(allocator),
+            .interference = std.StringHashMap(std.StringHashMap(void)).init(allocator),
             .assignment = std.StringHashMap(usize).init(allocator),
             .num_registers = num_registers,
         };
