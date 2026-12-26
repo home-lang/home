@@ -37,21 +37,29 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               globalThis.process.emitWarning(`${delay} is not a number.\nTimeout duration was set to 1.`, 'TimeoutNaNWarning');
             }
           } else if (d < 0) {
-            globalThis.process.emitWarning(`${d} is a negative number.\nTimeout duration was set to 1.`, 'TimeoutNegativeWarning');
+            if (!globalThis.__home_warned_timeout_negative) {
+              globalThis.__home_warned_timeout_negative = true;
+              globalThis.process.emitWarning(`${d} is a negative number.\nTimeout duration was set to 1.`, 'TimeoutNegativeWarning');
+            }
           } else if (d > 2147483647) {
             globalThis.process.emitWarning(`${d} does not fit into a 32-bit signed integer.\nTimeout duration was set to 1.`, 'TimeoutOverflowWarning');
           }
         }
       }
       const effDelay = Number.isFinite(d) && d > 0 && d <= 2147483647 ? Math.trunc(d) : 1;
+      const wrappedFn = kind === 'interval'
+        ? (...cbArgs) => fn(...cbArgs)
+        : (...cbArgs) => { wrapper._destroyed = true; return fn(...cbArgs); };
       const createInner = () => (kind === 'interval'
-        ? origSetInterval(fn, effDelay, ...args)
+        ? origSetInterval(wrappedFn, effDelay, ...args)
         : kind === 'immediate'
-          ? origSetImmediate(fn, ...args)
-          : origSetTimeout(fn, Number.isFinite(d) && d >= 0 && d <= 2147483647 ? Math.trunc(d) : 1, ...args));
+          ? origSetImmediate(wrappedFn, ...args)
+          : origSetTimeout(wrappedFn, Number.isFinite(d) && d >= 0 && d <= 2147483647 ? Math.trunc(d) : 1, ...args));
       let inner = createInner();
       let refd = true;
+      const entry = { inner, kind };
       const wrapper = {
+        _destroyed: false,
         ref() {
           refd = true;
           if (inner && typeof inner.ref === 'function') inner.ref();
@@ -69,44 +77,58 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (kind === 'interval') origClearInterval(inner);
           else if (kind === 'immediate') origClearImmediate(inner);
           else origClearTimeout(inner);
+          wrapper._destroyed = false;
           inner = createInner();
+          entry.inner = inner;
           if (!refd && inner && typeof inner.unref === 'function') inner.unref();
-          handleMap.set(wrapper, inner);
+          handleMap.set(wrapper, entry);
           return wrapper;
         },
         [Symbol.toPrimitive]() {
           return typeof inner === 'number' ? inner : (inner && typeof inner[Symbol.toPrimitive] === 'function' ? Number(inner) : 0);
         },
         [Symbol.dispose]() {
+          wrapper._destroyed = true;
           if (kind === 'interval') origClearInterval(inner);
           else if (kind === 'immediate') origClearImmediate(inner);
           else origClearTimeout(inner);
         },
       };
-      handleMap.set(wrapper, inner);
+      handleMap.set(wrapper, entry);
       return wrapper;
+    }
+
+    function clearTimerAny(id, isImmediate) {
+      if (id === null || id === undefined) return;
+      if (typeof id === 'object' && handleMap.has(id)) {
+        const entry = handleMap.get(id);
+        id._destroyed = true;
+        if (entry.kind === 'immediate') return origClearImmediate(entry.inner);
+        if (entry.kind === 'interval') return origClearInterval(entry.inner);
+        return origClearTimeout(entry.inner);
+      }
+      if (isImmediate) return origClearImmediate(id);
+      origClearTimeout(id);
+      try { origClearInterval(id); } catch {}
     }
 
     globalThis.setTimeout = function setTimeout(fn, delay, ...args) {
       return wrapTimer('timeout', fn, delay, args);
     };
     globalThis.clearTimeout = function clearTimeout(id) {
-      const inner = id && typeof id === 'object' && handleMap.has(id) ? handleMap.get(id) : id;
-      return origClearTimeout(inner);
+      return clearTimerAny(id, false);
     };
     globalThis.setInterval = function setInterval(fn, delay, ...args) {
       return wrapTimer('interval', fn, delay, args);
     };
     globalThis.clearInterval = function clearInterval(id) {
-      const inner = id && typeof id === 'object' && handleMap.has(id) ? handleMap.get(id) : id;
-      return origClearInterval(inner);
+      return clearTimerAny(id, false);
     };
     globalThis.setImmediate = function setImmediate(fn, ...args) {
       return wrapTimer('immediate', fn, 0, args);
     };
     globalThis.clearImmediate = function clearImmediate(id) {
-      const inner = id && typeof id === 'object' && handleMap.has(id) ? handleMap.get(id) : id;
-      return origClearImmediate(inner);
+      return clearTimerAny(id, true);
     };
     if (builtins.timers) {
       builtins.timers.setTimeout = globalThis.setTimeout;
@@ -468,8 +490,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               buf += ch;
               i++;
             }
-            val = closed ? buf : text.slice(start - 1, i).trim();
-            while (i < len && text[i] !== '\n') i++;
+            if (closed) {
+              val = buf;
+              while (i < len && text[i] !== '\n') i++;
+            } else {
+              const endLine = nlIdx === -1 ? len : nlIdx;
+              let raw = text.slice(start - 1, endLine);
+              const hashIdx = raw.indexOf('#');
+              if (hashIdx !== -1) raw = raw.slice(0, hashIdx);
+              val = raw.trim();
+              i = endLine;
+            }
           } else {
             const endLine = nlIdx === -1 ? len : nlIdx;
             let raw = text.slice(i, endLine);
@@ -482,6 +513,25 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         return Object.assign({}, out);
       };
+    }
+
+    // Wrap util.inherits with Node.js exact ERR_INVALID_ARG_TYPE messages in compat mode
+    if (typeof util.inherits === 'function') {
+      const origInherits = util.inherits;
+      const fmtRecv = (v) => v === null ? 'null' : (v === undefined ? 'undefined' : (typeof v === 'function' ? `function ${v.name}` : (typeof v === 'object' ? `an instance of ${(v.constructor && v.constructor.name) || 'Object'}` : `type ${typeof v} (${String(v)})`)));
+      util.inherits = function inherits(ctor, superCtor) {
+        if (ctor === undefined || ctor === null) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "ctor" argument must be of type function. Received ${fmtRecv(ctor)}`, TypeError);
+        }
+        if (superCtor === undefined || superCtor === null) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "superCtor" argument must be of type function. Received ${fmtRecv(superCtor)}`, TypeError);
+        }
+        if (superCtor.prototype === undefined) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "superCtor.prototype" property must be of type object. Received ${fmtRecv(superCtor.prototype)}`, TypeError);
+        }
+        return origInherits.call(this, ctor, superCtor);
+      };
+      if (builtins['node:util'] && builtins['node:util'] !== util) builtins['node:util'].inherits = util.inherits;
     }
 
     const SYS_ERRS = new Map([
@@ -625,11 +675,22 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "chunk" argument must be of type string or an instance of Buffer, TypedArray, DataView, or ArrayBuffer.', TypeError);
     }
 
-    function applyMaxOutput(buf, opts) {
+    function applyMaxOutput(buf, opts, EngineCtor, inputLen) {
       if (opts && typeof opts.maxOutputLength === 'number' && buf.byteLength > opts.maxOutputLength) {
         throw nodeErr('ERR_BUFFER_TOO_LARGE', `Cannot create a Buffer larger than ${opts.maxOutputLength} bytes`, RangeError);
       }
-      return opts && opts.info ? { buffer: buf, engine: {} } : buf;
+      if (opts && opts.info) {
+        let engine;
+        if (typeof EngineCtor === 'function') {
+          try { engine = new EngineCtor(Object.assign({}, opts, { info: false })); } catch { engine = Object.create(EngineCtor.prototype); }
+          engine.bytesWritten = inputLen || 0;
+          engine.bytesRead = buf.byteLength;
+        } else {
+          engine = { bytesWritten: inputLen || 0, bytesRead: buf.byteLength };
+        }
+        return { buffer: buf, engine };
+      }
+      return buf;
     }
 
     function encodeDeflateRawStored(buf) {
@@ -707,28 +768,50 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return out;
     }
 
-    function wrapSync(origFn, storedFn) {
+    let Gzip, Gunzip, Deflate, Inflate, DeflateRaw, InflateRaw, Unzip, ZstdCompress, ZstdDecompress;
+
+    function wrapSync(origFn, storedFn, getEngineCtor) {
       return function(input, opts) {
         const o = validateZlibOpts(opts);
         const buf = toZlibInput(input);
         const res = (o.level === 0 && typeof storedFn === 'function') ? storedFn(buf) : origFn(buf);
-        return applyMaxOutput(res, o);
+        return applyMaxOutput(res, o, getEngineCtor ? getEngineCtor() : null, buf.byteLength);
       };
     }
 
-    zlib.gzipSync = wrapSync(origGzipSync, encodeGzipStored);
-    zlib.gunzipSync = wrapSync(origGunzipSync);
-    zlib.deflateSync = wrapSync(origDeflateSync, encodeZlibStored);
-    zlib.inflateSync = wrapSync(origInflateSync);
-    zlib.deflateRawSync = wrapSync(origDeflateRawSync, encodeDeflateRawStored);
-    zlib.inflateRawSync = wrapSync(origInflateRawSync);
+    zlib.gzipSync = wrapSync(origGzipSync, encodeGzipStored, () => Gzip);
+    zlib.gunzipSync = wrapSync(origGunzipSync, null, () => Gunzip);
+    zlib.deflateSync = wrapSync(origDeflateSync, encodeZlibStored, () => Deflate);
+    zlib.inflateSync = wrapSync(origInflateSync, null, () => Inflate);
+    zlib.deflateRawSync = wrapSync(origDeflateRawSync, encodeDeflateRawStored, () => DeflateRaw);
+    zlib.inflateRawSync = wrapSync(origInflateRawSync, null, () => InflateRaw);
     zlib.unzipSync = function unzipSync(input, opts) {
       const o = validateZlibOpts(opts);
       const buf = toZlibInput(input);
       const isGzip = buf.byteLength >= 2 && buf[0] === 0x1f && buf[1] === 0x8b;
       const res = isGzip ? origGunzipSync(buf) : origInflateSync(buf);
-      return applyMaxOutput(res, o);
+      return applyMaxOutput(res, o, Unzip, buf.byteLength);
     };
+    if (typeof zlib.zstdCompressSync === 'function') {
+      const origZstdC = zlib.zstdCompressSync;
+      zlib.zstdCompressSync = function zstdCompressSync(input, opts) {
+        const o = validateZlibOpts(opts);
+        const buf = toZlibInput(input);
+        const innerOpts = o && o.info ? Object.assign({}, o, { info: false }) : o;
+        const res = origZstdC(buf, innerOpts);
+        return applyMaxOutput(res, o, ZstdCompress, buf.byteLength);
+      };
+    }
+    if (typeof zlib.zstdDecompressSync === 'function') {
+      const origZstdD = zlib.zstdDecompressSync;
+      zlib.zstdDecompressSync = function zstdDecompressSync(input, opts) {
+        const o = validateZlibOpts(opts);
+        const buf = toZlibInput(input);
+        const innerOpts = o && o.info ? Object.assign({}, o, { info: false }) : o;
+        const res = origZstdD(buf, innerOpts);
+        return applyMaxOutput(res, o, ZstdDecompress, buf.byteLength);
+      };
+    }
 
     function wrapAsync(syncFn) {
       return function(input, optsOrCb, maybeCb) {
@@ -747,6 +830,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     zlib.deflateRaw = wrapAsync(zlib.deflateRawSync);
     zlib.inflateRaw = wrapAsync(zlib.inflateRawSync);
     zlib.unzip = wrapAsync(zlib.unzipSync);
+    if (typeof zlib.zstdCompressSync === 'function') zlib.zstdCompress = wrapAsync(zlib.zstdCompressSync);
+    if (typeof zlib.zstdDecompressSync === 'function') zlib.zstdDecompress = wrapAsync(zlib.zstdDecompressSync);
 
     function ZlibBase(syncFn, opts, isInflate) {
       if (!(this instanceof ZlibBase)) return new ZlibBase(syncFn, opts, isInflate);
@@ -822,15 +907,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return Ctor;
     }
 
-    const Gzip = makeZlibCtor('Gzip', zlib.gzipSync, false);
-    const Gunzip = makeZlibCtor('Gunzip', zlib.gunzipSync, true);
-    const Deflate = makeZlibCtor('Deflate', zlib.deflateSync, false);
-    const Inflate = makeZlibCtor('Inflate', zlib.inflateSync, true);
-    const DeflateRaw = makeZlibCtor('DeflateRaw', zlib.deflateRawSync, false);
-    const InflateRaw = makeZlibCtor('InflateRaw', zlib.inflateRawSync, true);
-    const Unzip = makeZlibCtor('Unzip', zlib.unzipSync, true);
-    const ZstdCompress = typeof zlib.zstdCompressSync === 'function' ? makeZlibCtor('ZstdCompress', zlib.zstdCompressSync, false) : null;
-    const ZstdDecompress = typeof zlib.zstdDecompressSync === 'function' ? makeZlibCtor('ZstdDecompress', zlib.zstdDecompressSync, true) : null;
+    Gzip = makeZlibCtor('Gzip', zlib.gzipSync, false);
+    Gunzip = makeZlibCtor('Gunzip', zlib.gunzipSync, true);
+    Deflate = makeZlibCtor('Deflate', zlib.deflateSync, false);
+    Inflate = makeZlibCtor('Inflate', zlib.inflateSync, true);
+    DeflateRaw = makeZlibCtor('DeflateRaw', zlib.deflateRawSync, false);
+    InflateRaw = makeZlibCtor('InflateRaw', zlib.inflateRawSync, true);
+    Unzip = makeZlibCtor('Unzip', zlib.unzipSync, true);
+    ZstdCompress = typeof zlib.zstdCompressSync === 'function' ? makeZlibCtor('ZstdCompress', zlib.zstdCompressSync, false) : null;
+    ZstdDecompress = typeof zlib.zstdDecompressSync === 'function' ? makeZlibCtor('ZstdDecompress', zlib.zstdDecompressSync, true) : null;
 
     zlib.ZlibBase = ZlibBase;
     zlib.Zlib = ZlibBase;
@@ -1392,6 +1477,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
         return true;
       }
+      if (expected instanceof ArrayBuffer) {
+        if (!(actual instanceof ArrayBuffer) || actual.byteLength !== expected.byteLength) return false;
+        const a = new Uint8Array(actual), b = new Uint8Array(expected);
+        for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+        return true;
+      }
+      if (typeof SharedArrayBuffer === 'function' && expected instanceof SharedArrayBuffer) {
+        if (!(actual instanceof SharedArrayBuffer) || actual.byteLength !== expected.byteLength) return false;
+        const a = new Uint8Array(actual), b = new Uint8Array(expected);
+        for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+        return true;
+      }
       if (seen.has(expected)) return true;
       seen.add(expected);
       if (expected instanceof Set) {
@@ -1556,38 +1653,118 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       return enc;
     };
+    const makeFsAbortError = (signal) => {
+      const err = new Error('The operation was aborted');
+      err.name = 'AbortError';
+      err.code = 'ABORT_ERR';
+      if (signal && signal.reason !== undefined) err.cause = signal.reason;
+      return err;
+    };
+    const validateAbortSignal = (opts) => {
+      if (!opts || typeof opts !== 'object' || opts.signal === undefined) return null;
+      const sig = opts.signal;
+      if (sig === null || typeof sig !== 'object' || typeof sig.aborted !== 'boolean' || typeof sig.addEventListener !== 'function') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.signal" property must be an instance of AbortSignal.', TypeError);
+      }
+      return sig;
+    };
+    const readAllFromFdSync = (fd) => {
+      if (typeof fs.readSync !== 'function') {
+        throw nodeErr('ERR_HOME_UNSUPPORTED', 'fs.readSync unavailable');
+      }
+      const chunks = [];
+      const bufSize = 8192;
+      while (true) {
+        const chunk = Buffer.allocUnsafe(bufSize);
+        const n = fs.readSync(fd, chunk, 0, bufSize, null);
+        if (!n || n <= 0) break;
+        chunks.push(n === bufSize ? chunk : chunk.subarray(0, n));
+      }
+      return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
+    };
+    const writeAllToFdSync = (fd, data) => {
+      if (typeof fs.writeSync !== 'function') {
+        throw nodeErr('ERR_HOME_UNSUPPORTED', 'fs.writeSync unavailable');
+      }
+      const buf = Buffer.isBuffer(data)
+        ? data
+        : (typeof data === 'string'
+          ? Buffer.from(data, 'utf8')
+          : (ArrayBuffer.isView(data) ? Buffer.from(data.buffer, data.byteOffset, data.byteLength) : Buffer.from(String(data), 'utf8')));
+      let offset = 0;
+      while (offset < buf.length) {
+        const written = fs.writeSync(fd, buf, offset, buf.length - offset, null);
+        if (!written || written <= 0) break;
+        offset += written;
+      }
+    };
+    const collectIterableWriteData = (data, enc) => {
+      if (data === null || data === undefined || typeof data === 'string' || ArrayBuffer.isView(data)) return data;
+      if (typeof data[Symbol.iterator] === 'function') {
+        const parts = [];
+        for (const chunk of data) {
+          if (typeof chunk === 'string') parts.push(Buffer.from(chunk, enc && enc !== 'buffer' ? enc : 'utf8'));
+          else if (Buffer.isBuffer(chunk)) parts.push(chunk);
+          else if (ArrayBuffer.isView(chunk)) parts.push(Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+          else throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "data" argument must be of type string or an instance of Buffer, TypedArray, or DataView.', TypeError);
+        }
+        return Buffer.concat(parts);
+      }
+      return data;
+    };
+    const collectAsyncIterableWriteData = async (data, enc) => {
+      if (data === null || data === undefined || typeof data === 'string' || ArrayBuffer.isView(data)) return data;
+      if (typeof data[Symbol.asyncIterator] === 'function') {
+        const parts = [];
+        for await (const chunk of data) {
+          if (typeof chunk === 'string') parts.push(Buffer.from(chunk, enc && enc !== 'buffer' ? enc : 'utf8'));
+          else if (Buffer.isBuffer(chunk)) parts.push(chunk);
+          else if (ArrayBuffer.isView(chunk)) parts.push(Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+          else throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "data" argument must be of type string or an instance of Buffer, TypedArray, or DataView.', TypeError);
+        }
+        return Buffer.concat(parts);
+      }
+      return collectIterableWriteData(data, enc);
+    };
     const extractReadEncoding = (opts) => {
       if (typeof opts === 'string') {
         const enc = validateEnc(opts);
-        return { enc, rest: isUtf8Enc(enc) ? opts : undefined };
+        return { enc, signal: null, flag: undefined, rest: isUtf8Enc(enc) ? opts : undefined };
       }
       if (opts && typeof opts === 'object') {
+        const signal = validateAbortSignal(opts);
         const enc = validateEnc(opts.encoding);
+        const flag = opts.flag !== undefined ? numericFlagToString(opts.flag) : undefined;
         const copy = Object.assign({}, opts);
         delete copy.flush;
         delete copy.signal;
+        if (flag !== undefined) copy.flag = flag;
         if (enc && !isUtf8Enc(enc)) delete copy.encoding;
-        return { enc, rest: copy };
+        return { enc, signal, flag, rest: copy };
       }
-      return { enc: null, rest: opts };
+      return { enc: null, signal: null, flag: undefined, rest: opts };
     };
     const cleanWriteArgs = (data, opts) => {
       let enc = null;
+      let signal = null;
       let cleaned = opts;
       if (typeof opts === 'string') {
         enc = validateEnc(opts);
         cleaned = isUtf8Enc(enc) ? opts : undefined;
       } else if (opts && typeof opts === 'object') {
+        signal = validateAbortSignal(opts);
         enc = validateEnc(opts.encoding);
         cleaned = Object.assign({}, opts);
         delete cleaned.flush;
         delete cleaned.signal;
+        if (cleaned.flag !== undefined) cleaned.flag = numericFlagToString(cleaned.flag);
         if (enc && !isUtf8Enc(enc)) delete cleaned.encoding;
       }
+      data = collectIterableWriteData(data, enc);
       if (typeof data === 'string' && enc && !isUtf8Enc(enc) && enc !== 'buffer') {
         data = Buffer.from(data, enc);
       }
-      return { data, opts: cleaned };
+      return { data, opts: cleaned, signal, enc };
     };
     const STAT_NANOS_SYM = Symbol.for('home.fs.statNanos');
     const toBigIntStats = (st) => {
@@ -1647,6 +1824,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         S_IRWXG: 0o070, S_IRGRP: 0o040, S_IWGRP: 0o020, S_IXGRP: 0o010,
         S_IRWXO: 0o007, S_IROTH: 0o004, S_IWOTH: 0o002, S_IXOTH: 0o001,
         COPYFILE_EXCL: 1, COPYFILE_FICLONE: 2, COPYFILE_FICLONE_FORCE: 4,
+        UV_FS_COPYFILE_EXCL: 1, UV_FS_COPYFILE_FICLONE: 2, UV_FS_COPYFILE_FICLONE_FORCE: 4,
       };
       for (const [k, v] of Object.entries(defaults)) {
         if (fs.constants[k] === undefined) {
@@ -1673,12 +1851,35 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return (flag & O_CREAT) ? 'w+' : 'r+';
     };
 
-    // Wrap readFileSync / readFile / promises.readFile for URL/Buffer path + all Buffer encodings
+    // Wrap readFileSync / readFile / promises.readFile for URL/Buffer/fd path, AbortSignal, flags, and all Buffer encodings
+    const formatReadResult = (raw, enc) => {
+      if (enc && enc !== 'buffer') {
+        if (typeof raw === 'string') return raw;
+        return Buffer.from(raw).toString(enc);
+      }
+      return Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+    };
+    const readWithCustomFlagSync = (pathStr, flag, enc) => {
+      const fd = fs.openSync(pathStr, flag);
+      try {
+        const raw = readAllFromFdSync(fd);
+        return formatReadResult(raw, enc);
+      } finally {
+        fs.closeSync(fd);
+      }
+    };
     if (typeof fs.readFileSync === 'function') {
       const origReadFileSync = fs.readFileSync;
       fs.readFileSync = preserveProps(function readFileSync(p, opts) {
-        const { enc, rest } = extractReadEncoding(opts);
-        const raw = origReadFileSync.call(this, toPath(p), rest);
+        const { enc, flag, rest } = extractReadEncoding(opts);
+        if (typeof p === 'number') {
+          return formatReadResult(readAllFromFdSync(p), enc);
+        }
+        const pathStr = toPath(p);
+        if (flag !== undefined && flag !== 'r') {
+          return readWithCustomFlagSync(pathStr, flag, enc);
+        }
+        const raw = origReadFileSync.call(this, pathStr, rest);
         if (enc && !isUtf8Enc(enc) && enc !== 'buffer') return Buffer.from(raw).toString(enc);
         return raw;
       }, origReadFileSync);
@@ -1688,8 +1889,30 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       fs.readFile = preserveProps(function readFile(p, opts, cb) {
         if (typeof opts === 'function') { cb = opts; opts = undefined; }
         if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "cb" argument must be of type function.', TypeError);
-        const { enc, rest } = extractReadEncoding(opts);
-        return origReadFile.call(this, toPath(p), rest, (err, data) => {
+        const { enc, signal, flag, rest } = extractReadEncoding(opts);
+        if (signal && signal.aborted) {
+          queueMicrotask(() => cb(makeFsAbortError(signal)));
+          return;
+        }
+        if (typeof p === 'number') {
+          queueMicrotask(() => {
+            if (signal && signal.aborted) return cb(makeFsAbortError(signal));
+            try { cb(null, formatReadResult(readAllFromFdSync(p), enc)); }
+            catch (err) { cb(err); }
+          });
+          return;
+        }
+        const pathStr = toPath(p);
+        if (flag !== undefined && flag !== 'r') {
+          queueMicrotask(() => {
+            if (signal && signal.aborted) return cb(makeFsAbortError(signal));
+            try { cb(null, readWithCustomFlagSync(pathStr, flag, enc)); }
+            catch (err) { cb(err); }
+          });
+          return;
+        }
+        return origReadFile.call(this, pathStr, rest, (err, data) => {
+          if (signal && signal.aborted) return cb(makeFsAbortError(signal));
           if (err) return cb(err);
           if (enc && !isUtf8Enc(enc) && enc !== 'buffer') return cb(null, Buffer.from(data).toString(enc));
           cb(null, data);
@@ -1699,19 +1922,35 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     if (fs.promises && typeof fs.promises.readFile === 'function') {
       const origPReadFile = fs.promises.readFile;
       fs.promises.readFile = async function readFile(p, opts) {
-        const { enc, rest } = extractReadEncoding(opts);
-        const data = await origPReadFile.call(this, toPath(p), rest);
+        const { enc, signal, flag, rest } = extractReadEncoding(opts);
+        if (signal && signal.aborted) throw makeFsAbortError(signal);
+        if (typeof p === 'number') {
+          return formatReadResult(readAllFromFdSync(p), enc);
+        }
+        if (p && typeof p === 'object' && typeof p.fd === 'number' && typeof p.readFile === 'function') {
+          return p.readFile(opts);
+        }
+        const pathStr = toPath(p);
+        if (flag !== undefined && flag !== 'r') {
+          return readWithCustomFlagSync(pathStr, flag, enc);
+        }
+        const data = await origPReadFile.call(this, pathStr, rest);
+        if (signal && signal.aborted) throw makeFsAbortError(signal);
         if (enc && !isUtf8Enc(enc) && enc !== 'buffer') return Buffer.from(data).toString(enc);
         return data;
       };
     }
 
-    // Wrap writeFileSync / writeFile / appendFileSync / appendFile / promises.*
+    // Wrap writeFileSync / writeFile / appendFileSync / appendFile / promises.* for URL/Buffer/fd, AbortSignal, iterables, and all encodings
     for (const name of ['writeFileSync', 'appendFileSync']) {
       if (typeof fs[name] === 'function') {
         const orig = fs[name];
         fs[name] = preserveProps(function(p, data, opts) {
           const w = cleanWriteArgs(data, opts);
+          if (typeof p === 'number') {
+            writeAllToFdSync(p, w.data);
+            return;
+          }
           return orig.call(this, toPath(p), w.data, w.opts);
         }, orig);
       }
@@ -1721,8 +1960,24 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const orig = fs[name];
         fs[name] = preserveProps(function(p, data, opts, cb) {
           if (typeof opts === 'function') { cb = opts; opts = undefined; }
+          if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "cb" argument must be of type function.', TypeError);
           const w = cleanWriteArgs(data, opts);
-          return orig.call(this, toPath(p), w.data, w.opts, cb);
+          if (w.signal && w.signal.aborted) {
+            queueMicrotask(() => cb(makeFsAbortError(w.signal)));
+            return;
+          }
+          if (typeof p === 'number') {
+            queueMicrotask(() => {
+              if (w.signal && w.signal.aborted) return cb(makeFsAbortError(w.signal));
+              try { writeAllToFdSync(p, w.data); cb(null); }
+              catch (err) { cb(err); }
+            });
+            return;
+          }
+          return orig.call(this, toPath(p), w.data, w.opts, (err) => {
+            if (w.signal && w.signal.aborted) return cb(makeFsAbortError(w.signal));
+            cb(err);
+          });
         }, orig);
       }
     }
@@ -1731,7 +1986,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof fs.promises[name] === 'function') {
           const orig = fs.promises[name];
           fs.promises[name] = async function(p, data, opts) {
-            const w = cleanWriteArgs(data, opts);
+            const signal = validateAbortSignal(opts);
+            if (signal && signal.aborted) throw makeFsAbortError(signal);
+            const enc = typeof opts === 'string' ? validateEnc(opts) : (opts && typeof opts === 'object' ? validateEnc(opts.encoding) : null);
+            const resolvedData = await collectAsyncIterableWriteData(data, enc);
+            if (signal && signal.aborted) throw makeFsAbortError(signal);
+            const w = cleanWriteArgs(resolvedData, opts);
+            if (typeof p === 'number') {
+              writeAllToFdSync(p, w.data);
+              return;
+            }
+            if (p && typeof p === 'object' && typeof p.fd === 'number' && typeof p.writeFile === 'function') {
+              return p.writeFile(w.data, w.opts);
+            }
             return orig.call(this, toPath(p), w.data, w.opts);
           };
         }
@@ -1951,8 +2218,144 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       };
     }
 
-    // Wrap remaining single-path and two-path fs methods (sync, callback, promises) for URL/Buffer paths
-    for (const name of ['existsSync', 'mkdirSync', 'rmSync', 'rmdirSync', 'unlinkSync', 'realpathSync', 'accessSync', 'readlinkSync', 'truncateSync', 'mkdtempSync', 'unlink', 'mkdir', 'rm', 'rmdir', 'realpath', 'access', 'chmod', 'readlink', 'truncate', 'mkdtemp']) {
+    // Wrap remaining single-path and two-path fs methods (sync, callback, promises) for URL/Buffer paths + encodings + copyFile flags
+    const encodePathResult = (res, opts) => {
+      const enc = typeof opts === 'string' ? validateEnc(opts) : (opts && typeof opts === 'object' ? validateEnc(opts.encoding) : null);
+      if (!enc || isUtf8Enc(enc)) return res;
+      const buf = Buffer.isBuffer(res) ? res : Buffer.from(String(res), 'utf8');
+      return enc === 'buffer' ? buf : buf.toString(enc);
+    };
+    const stripNonUtf8Opt = (opts) => {
+      if (typeof opts === 'string') {
+        const enc = validateEnc(opts);
+        return isUtf8Enc(enc) ? opts : 'utf8';
+      }
+      if (opts && typeof opts === 'object') {
+        const enc = validateEnc(opts.encoding);
+        if (enc && !isUtf8Enc(enc)) return Object.assign({}, opts, { encoding: 'utf8' });
+      }
+      return opts;
+    };
+    for (const name of ['realpathSync', 'mkdtempSync', 'readlinkSync']) {
+      if (typeof fs[name] === 'function') {
+        const orig = fs[name];
+        fs[name] = preserveProps(function(p, opts) {
+          const raw = orig.call(this, toPath(p), stripNonUtf8Opt(opts));
+          return encodePathResult(raw, opts);
+        }, orig);
+        if (name === 'realpathSync') {
+          fs.realpathSync.native = preserveProps(function realpathSyncNative(p, opts) {
+            const raw = (orig.native || orig).call(this, toPath(p), stripNonUtf8Opt(opts));
+            return encodePathResult(raw, opts);
+          }, orig.native || orig);
+        }
+      }
+    }
+    for (const name of ['realpath', 'mkdtemp', 'readlink']) {
+      if (typeof fs[name] === 'function') {
+        const orig = fs[name];
+        fs[name] = preserveProps(function(p, optsOrCb, maybeCb) {
+          const cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
+          const opts = typeof optsOrCb === 'function' ? undefined : optsOrCb;
+          if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+          const cleanOpts = stripNonUtf8Opt(opts);
+          const wrapCb = (err, res) => {
+            if (err) return cb(err);
+            try { cb(null, encodePathResult(res, opts)); } catch (e) { cb(e); }
+          };
+          return cleanOpts === undefined ? orig.call(this, toPath(p), wrapCb) : orig.call(this, toPath(p), cleanOpts, wrapCb);
+        }, orig);
+      }
+    }
+    if (fs.promises) {
+      for (const name of ['realpath', 'mkdtemp', 'readlink']) {
+        if (typeof fs.promises[name] === 'function') {
+          const orig = fs.promises[name];
+          fs.promises[name] = async function(p, opts) {
+            const raw = await orig.call(this, toPath(p), stripNonUtf8Opt(opts));
+            return encodePathResult(raw, opts);
+          };
+        }
+      }
+    }
+    const validateCopyMode = (src, dest, mode) => {
+      if (mode === undefined) return 0;
+      if (typeof mode !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "mode" argument must be of type number.', TypeError);
+      if (!Number.isInteger(mode) || mode < 0 || mode > 7) {
+        throw nodeErr('ERR_OUT_OF_RANGE', `The value of "mode" is out of range. It must be >= 0 && <= 7. Received ${mode}`, RangeError);
+      }
+      if (mode & 4) {
+        const err = new Error(`ENOTSUP: operation not supported on socket, copyfile '${src}' -> '${dest}'`);
+        err.code = 'ENOTSUP';
+        err.syscall = 'copyfile';
+        err.path = src;
+        err.dest = dest;
+        throw err;
+      }
+      return mode & 1; // COPYFILE_FICLONE (2) falls back to regular copy per Node.js spec
+    };
+    const validateCopyPaths = (src, dest) => {
+      const s = toPath(src);
+      const d = toPath(dest);
+      if (typeof s !== 'string') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "src" argument must be of type string or an instance of Buffer or URL.', TypeError);
+      if (typeof d !== 'string') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "dest" argument must be of type string or an instance of Buffer or URL.', TypeError);
+      return [s, d];
+    };
+    if (typeof fs.copyFileSync === 'function') {
+      const origCopySync = fs.copyFileSync;
+      fs.copyFileSync = preserveProps(function copyFileSync(src, dest, mode) {
+        const [s, d] = validateCopyPaths(src, dest);
+        const effMode = validateCopyMode(s, d, mode);
+        return origCopySync.call(this, s, d, effMode);
+      }, origCopySync);
+    }
+    if (typeof fs.copyFile === 'function') {
+      const origCopy = fs.copyFile;
+      fs.copyFile = preserveProps(function copyFile(src, dest, modeOrCb, maybeCb) {
+        const cb = typeof modeOrCb === 'function' ? modeOrCb : maybeCb;
+        const mode = typeof modeOrCb === 'function' ? undefined : modeOrCb;
+        if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+        const [s, d] = validateCopyPaths(src, dest);
+        let effMode;
+        try { effMode = validateCopyMode(s, d, mode); }
+        catch (err) {
+          if (err && err.code === 'ENOTSUP') { queueMicrotask(() => cb(err)); return; }
+          throw err;
+        }
+        return origCopy.call(this, s, d, effMode, cb);
+      }, origCopy);
+    }
+    if (fs.promises && typeof fs.promises.copyFile === 'function') {
+      const origPCopy = fs.promises.copyFile;
+      fs.promises.copyFile = async function copyFile(src, dest, mode) {
+        const [s, d] = validateCopyPaths(src, dest);
+        const effMode = validateCopyMode(s, d, mode);
+        return origPCopy.call(this, s, d, effMode);
+      };
+    }
+    if (typeof fs.mkdtempDisposableSync === 'function') {
+      const origMkdtempDisp = fs.mkdtempDisposableSync;
+      fs.mkdtempDisposableSync = preserveProps(function mkdtempDisposableSync(prefix, options) {
+        const dir = fs.mkdtempSync(prefix, options);
+        const pathApi = builtins.path;
+        const absDir = pathApi ? pathApi.resolve(Buffer.isBuffer(dir) ? dir.toString('utf8') : String(dir)) : String(dir);
+        let removed = false;
+        const remove = function remove() {
+          if (removed) return;
+          try {
+            fs.rmSync(absDir, { recursive: true, force: false });
+            removed = true;
+          } catch (err) {
+            if (err && err.code === 'ENOENT') { removed = true; return; }
+            throw err;
+          }
+        };
+        const disposable = { path: dir, remove };
+        if (typeof Symbol.dispose === 'symbol') disposable[Symbol.dispose] = remove;
+        return disposable;
+      }, origMkdtempDisp);
+    }
+    for (const name of ['existsSync', 'mkdirSync', 'rmSync', 'rmdirSync', 'unlinkSync', 'accessSync', 'truncateSync', 'unlink', 'mkdir', 'rm', 'rmdir', 'access', 'chmod', 'truncate']) {
       if (typeof fs[name] === 'function') {
         const orig = fs[name];
         fs[name] = preserveProps(function(p, ...rest) {
@@ -1960,7 +2363,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }, orig);
       }
     }
-    for (const name of ['copyFileSync', 'renameSync', 'symlinkSync', 'cpSync', 'copyFile', 'rename', 'symlink']) {
+    for (const name of ['renameSync', 'symlinkSync', 'cpSync', 'rename', 'symlink']) {
       if (typeof fs[name] === 'function') {
         const orig = fs[name];
         fs[name] = preserveProps(function(a, b, ...rest) {
@@ -1969,7 +2372,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
     }
     if (fs.promises) {
-      for (const name of ['mkdir', 'rm', 'rmdir', 'unlink', 'readdir', 'realpath', 'access', 'chmod', 'readlink', 'truncate', 'mkdtemp']) {
+      for (const name of ['mkdir', 'rm', 'rmdir', 'unlink', 'access', 'chmod', 'truncate']) {
         if (typeof fs.promises[name] === 'function') {
           const orig = fs.promises[name];
           fs.promises[name] = async function(p, ...rest) {
@@ -1977,7 +2380,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           };
         }
       }
-      for (const name of ['copyFile', 'rename', 'symlink', 'cp']) {
+      for (const name of ['rename', 'symlink', 'cp']) {
         if (typeof fs.promises[name] === 'function') {
           const orig = fs.promises[name];
           fs.promises[name] = async function(a, b, ...rest) {
@@ -5248,6 +5651,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this._sawReturnAt = 0;
         this._pendingBuf = '';
         this._questionCallback = null;
+        this._decoder = (builtins.string_decoder && typeof builtins.string_decoder.StringDecoder === 'function')
+          ? new builtins.string_decoder.StringDecoder('utf8')
+          : null;
+        this._iterQueue = null;
 
         if (opts.signal && typeof opts.signal === 'object') {
           const onAbort = () => this.close();
@@ -5257,11 +5664,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
         const onData = (chunk) => {
           if (this.closed) return;
-          const str = typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8');
+          const str = typeof chunk === 'string'
+            ? chunk
+            : (this._decoder ? this._decoder.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)) : Buffer.from(chunk).toString('utf8'));
           this._onString(str);
         };
         const onEnd = () => {
           if (this.closed) return;
+          if (this._decoder) {
+            const tail = this._decoder.end();
+            if (tail) this._onString(tail);
+          }
           if (this._pendingBuf.length > 0) {
             const line = this._pendingBuf;
             this._pendingBuf = '';
@@ -5272,14 +5685,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const onError = (err) => {
           this.emit('error', err);
         };
+        const onClose = () => {
+          if (!this.closed) this.close();
+        };
         this._onData = onData;
         this._onEnd = onEnd;
         this._onError = onError;
+        this._onClose = onClose;
 
         if (this.input && typeof this.input.on === 'function') {
           this.input.on('data', onData);
           this.input.on('end', onEnd);
           this.input.on('error', onError);
+          this.input.on('close', onClose);
           if (typeof this.input.resume === 'function') this.input.resume();
         }
       }
@@ -5364,8 +5782,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           else this.close();
           return;
         }
-        if (key && key.name === 'return') { this._onString('\n'); return; }
-        if (data !== null && data !== undefined) this._onString(String(data));
+        if (key && key.name === 'return') {
+          if (this.terminal && this.output && typeof this.output.write === 'function') this.output.write('\r\n');
+          this._onString('\n');
+          return;
+        }
+        if (data !== null && data !== undefined) {
+          const s = String(data);
+          if (this.terminal && this.output && typeof this.output.write === 'function') {
+            this.output.write(s.replace(/\r?\n/g, '\r\n'));
+          }
+          this._onString(s);
+        }
       }
       pause() {
         if (this.paused) return this;
@@ -5381,42 +5809,91 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this.emit('resume');
         return this;
       }
+      _setRawMode(mode) {
+        if (this.input && typeof this.input.setRawMode === 'function') {
+          return this.input.setRawMode(mode);
+        }
+      }
       close() {
         if (this.closed) return;
+        this.pause();
+        this._setRawMode(false);
         this.closed = true;
         if (this.input && typeof this.input.removeListener === 'function') {
           this.input.removeListener('data', this._onData);
           this.input.removeListener('end', this._onEnd);
           this.input.removeListener('error', this._onError);
+          this.input.removeListener('close', this._onClose);
         }
         this.emit('close');
       }
       [Symbol.dispose]() { this.close(); }
-      async *[Symbol.asyncIterator]() {
-        const lines = [];
-        let closed = this.closed;
-        let err = null;
-        let wake = null;
-        const notify = () => { if (wake) { const w = wake; wake = null; w(); } };
-        const onLine = (l) => { lines.push(l); notify(); };
-        const onClose = () => { closed = true; notify(); };
-        const onError = (e) => { err = e; closed = true; notify(); };
-        this.on('line', onLine);
-        this.once('close', onClose);
-        this.once('error', onError);
-        try {
-          while (true) {
-            while (lines.length > 0) yield lines.shift();
-            if (err) throw err;
-            if (closed) return;
-            await new Promise((r) => { wake = r; });
-          }
-        } finally {
-          this.removeListener('line', onLine);
-          this.removeListener('close', onClose);
-          this.removeListener('error', onError);
-          this.close();
+      [Symbol.asyncIterator]() {
+        const self = this;
+        if (!this._iterState) {
+          const state = {
+            lines: [],
+            closed: this.closed,
+            err: null,
+            waiters: [],
+            activeIters: 0,
+            onLine(l) {
+              if (state.waiters.length > 0) {
+                state.waiters.shift().resolve({ value: l, done: false });
+              } else {
+                state.lines.push(l);
+                self.pause();
+              }
+            },
+            onClose() {
+              state.closed = true;
+              while (state.waiters.length > 0) state.waiters.shift().resolve({ value: undefined, done: true });
+            },
+            onError(e) {
+              state.err = e;
+              state.closed = true;
+              if (state.waiters.length > 0) {
+                state.waiters.shift().reject(e);
+                while (state.waiters.length > 0) state.waiters.shift().resolve({ value: undefined, done: true });
+              }
+            },
+          };
+          this._iterState = state;
+          this.on('line', state.onLine);
+          this.once('close', state.onClose);
+          this.once('error', state.onError);
         }
+        const st = this._iterState;
+        st.activeIters++;
+        return {
+          next() {
+            if (st.lines.length > 0) {
+              const value = st.lines.shift();
+              if (st.lines.length === 0 && !st.closed) self.resume();
+              return Promise.resolve({ value, done: false });
+            }
+            if (st.err) {
+              const e = st.err;
+              st.err = null;
+              return Promise.reject(e);
+            }
+            if (st.closed) return Promise.resolve({ value: undefined, done: true });
+            self.resume();
+            return new Promise((resolve, reject) => st.waiters.push({ resolve, reject }));
+          },
+          return() {
+            st.activeIters--;
+            if (st.activeIters <= 0) {
+              self.removeListener('line', st.onLine);
+              self.removeListener('close', st.onClose);
+              self.removeListener('error', st.onError);
+              self._iterState = null;
+              self.close();
+            }
+            return Promise.resolve({ value: undefined, done: true });
+          },
+          [Symbol.asyncIterator]() { return this; },
+        };
       }
     }
 
@@ -6409,146 +6886,173 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
   if (builtins.console && builtins.util) {
     const utilMod = builtins.util;
-    class NodeConsole {
-      constructor(stdoutOrOpts, stderr, ignoreErrors = true) {
-        let stdout = stdoutOrOpts;
-        let groupIndentation = 2;
-        let inspectOptions = {};
-        if (stdoutOrOpts && typeof stdoutOrOpts === 'object' && 'stdout' in stdoutOrOpts && typeof stdoutOrOpts.write !== 'function') {
-          stdout = stdoutOrOpts.stdout;
-          stderr = stdoutOrOpts.stderr;
-          if (stdoutOrOpts.ignoreErrors !== undefined) ignoreErrors = Boolean(stdoutOrOpts.ignoreErrors);
-          if (stdoutOrOpts.groupIndentation !== undefined) {
-            if (typeof stdoutOrOpts.groupIndentation !== 'number') {
-              throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.groupIndentation" property must be of type number.', TypeError);
-            }
-            if (!Number.isInteger(stdoutOrOpts.groupIndentation) || stdoutOrOpts.groupIndentation < 0 || stdoutOrOpts.groupIndentation > 1000) {
-              throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "options.groupIndentation" is out of range.', RangeError);
-            }
-            groupIndentation = stdoutOrOpts.groupIndentation;
+    function NodeConsole(stdoutOrOpts, stderr, ignoreErrors = true) {
+      if (!(this instanceof NodeConsole)) {
+        return new NodeConsole(stdoutOrOpts, stderr, ignoreErrors);
+      }
+      let stdout = stdoutOrOpts;
+      let groupIndentation = 2;
+      let inspectOptions = {};
+      let colorMode = 'auto';
+      if (stdoutOrOpts && typeof stdoutOrOpts === 'object' && 'stdout' in stdoutOrOpts && typeof stdoutOrOpts.write !== 'function') {
+        stdout = stdoutOrOpts.stdout;
+        stderr = stdoutOrOpts.stderr;
+        if (stdoutOrOpts.ignoreErrors !== undefined) ignoreErrors = Boolean(stdoutOrOpts.ignoreErrors);
+        if (stdoutOrOpts.colorMode !== undefined) {
+          if (typeof stdoutOrOpts.colorMode !== 'boolean' && stdoutOrOpts.colorMode !== 'auto') {
+            throw nodeErr('ERR_INVALID_ARG_VALUE', `The property 'options.colorMode' is invalid. Received ${String(stdoutOrOpts.colorMode)}`, TypeError);
           }
-          if (stdoutOrOpts.inspectOptions && typeof stdoutOrOpts.inspectOptions === 'object') {
-            inspectOptions = stdoutOrOpts.inspectOptions;
+          colorMode = stdoutOrOpts.colorMode;
+        }
+        if (stdoutOrOpts.groupIndentation !== undefined) {
+          if (typeof stdoutOrOpts.groupIndentation !== 'number') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.groupIndentation" property must be of type number.', TypeError);
           }
-        }
-        if (!stdout || typeof stdout.write !== 'function') {
-          throw nodeErr('ERR_CONSOLE_WRITABLE_STREAM', 'Console expects a writable stream instance for stdout', TypeError);
-        }
-        if (stderr !== undefined && stderr !== null && typeof stderr.write !== 'function') {
-          throw nodeErr('ERR_CONSOLE_WRITABLE_STREAM', 'Console expects a writable stream instance for stderr', TypeError);
-        }
-        this._stdout = stdout;
-        this._stderr = stderr || stdout;
-        this._ignoreErrors = Boolean(ignoreErrors);
-        this._groupIndentation = groupIndentation;
-        this._groupIndent = '';
-        this._inspectOptions = inspectOptions;
-        this._times = new Map();
-        this._counts = new Map();
-        for (const fn of ['log', 'info', 'debug', 'warn', 'error', 'dir', 'dirxml', 'trace', 'assert', 'clear', 'count', 'countReset', 'group', 'groupCollapsed', 'groupEnd', 'time', 'timeEnd', 'timeLog', 'table']) {
-          this[fn] = this[fn].bind(this);
-        }
-      }
-      _write(stream, text) {
-        let out = text;
-        if (this._groupIndent.length > 0) {
-          out = this._groupIndent + out.replace(/\n/g, '\n' + this._groupIndent);
-        }
-        out += '\n';
-        if (this._ignoreErrors) {
-          if (stream && typeof stream.on === 'function') {
-            if (!this._swallowedStreams) this._swallowedStreams = new WeakSet();
-            if (!this._swallowedStreams.has(stream)) {
-              this._swallowedStreams.add(stream);
-              stream.on('error', () => {});
-            }
+          if (!Number.isInteger(stdoutOrOpts.groupIndentation) || stdoutOrOpts.groupIndentation < 0 || stdoutOrOpts.groupIndentation > 1000) {
+            throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "options.groupIndentation" is out of range.', RangeError);
           }
-          try { stream.write(out); } catch {}
-        } else {
-          stream.write(out);
+          groupIndentation = stdoutOrOpts.groupIndentation;
+        }
+        if (stdoutOrOpts.inspectOptions !== undefined) {
+          if (stdoutOrOpts.inspectOptions === null || typeof stdoutOrOpts.inspectOptions !== 'object') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.inspectOptions" property must be of type object.', TypeError);
+          }
+          inspectOptions = Object.assign({}, stdoutOrOpts.inspectOptions);
         }
       }
-      _format(...args) {
-        return typeof utilMod.formatWithOptions === 'function'
-          ? utilMod.formatWithOptions(this._inspectOptions, ...args)
-          : (typeof utilMod.format === 'function' ? utilMod.format(...args) : args.map(String).join(' '));
+      if (!stdout || typeof stdout.write !== 'function') {
+        throw nodeErr('ERR_CONSOLE_WRITABLE_STREAM', 'Console expects a writable stream instance for stdout', TypeError);
       }
-      log(...args) { this._write(this._stdout, this._format(...args)); }
-      info(...args) { this.log(...args); }
-      debug(...args) { this.log(...args); }
-      warn(...args) { this._write(this._stderr, this._format(...args)); }
-      error(...args) { this.warn(...args); }
-      dir(obj, opts) {
-        const str = typeof utilMod.inspect === 'function'
-          ? utilMod.inspect(obj, Object.assign({ customInspect: false }, this._inspectOptions, opts || {}))
-          : String(obj);
-        this._write(this._stdout, str);
+      if (stderr !== undefined && stderr !== null && typeof stderr.write !== 'function') {
+        throw nodeErr('ERR_CONSOLE_WRITABLE_STREAM', 'Console expects a writable stream instance for stderr', TypeError);
       }
-      dirxml(...args) { this.log(...args); }
-      trace(...args) {
-        const err = { name: 'Trace', message: this._format(...args) };
-        if (typeof Error.captureStackTrace === 'function') Error.captureStackTrace(err, this.trace);
-        this.error(err.stack || `Trace: ${err.message}`);
+      this._stdout = stdout;
+      this._stderr = stderr || stdout;
+      this._ignoreErrors = Boolean(ignoreErrors);
+      this._colorMode = colorMode;
+      this._groupIndentation = groupIndentation;
+      this._groupIndent = '';
+      this._inspectOptions = inspectOptions;
+      this._times = new Map();
+      this._counts = new Map();
+      for (const fn of ['log', 'info', 'debug', 'warn', 'error', 'dir', 'dirxml', 'trace', 'assert', 'clear', 'count', 'countReset', 'group', 'groupCollapsed', 'groupEnd', 'time', 'timeEnd', 'timeLog', 'table']) {
+        if (typeof this[fn] === 'function') this[fn] = this[fn].bind(this);
       }
-      assert(value, ...args) {
-        if (!value) {
-          const msg = args.length > 0 ? `Assertion failed: ${this._format(...args)}` : 'Assertion failed';
-          this.warn(msg);
-        }
-      }
-      clear() {
-        if (this._stdout && this._stdout.isTTY) {
-          try { this._stdout.write('\x1b[2J\x1b[0;0H'); } catch {}
-        }
-      }
-      count(label = 'default') {
-        const k = String(label);
-        const n = (this._counts.get(k) || 0) + 1;
-        this._counts.set(k, n);
-        this.log(`${k}: ${n}`);
-      }
-      countReset(label = 'default') {
-        const k = String(label);
-        if (!this._counts.has(k)) this.warn(`Count for '${k}' does not exist`);
-        else this._counts.delete(k);
-      }
-      group(...data) {
-        if (data.length > 0) this.log(...data);
-        this._groupIndent += ' '.repeat(this._groupIndentation);
-      }
-      groupCollapsed(...data) { this.group(...data); }
-      groupEnd() {
-        if (this._groupIndent.length >= this._groupIndentation) {
-          this._groupIndent = this._groupIndent.slice(0, this._groupIndent.length - this._groupIndentation);
-        } else {
-          this._groupIndent = '';
-        }
-      }
-      time(label = 'default') {
-        const k = String(label);
-        if (this._times.has(k)) { this.warn(`Timer '${k}' already exists`); return; }
-        this._times.set(k, typeof performance !== 'undefined' ? performance.now() : Date.now());
-      }
-      timeLog(label = 'default', ...data) {
-        const k = String(label);
-        if (!this._times.has(k)) { this.warn(`Timer '${k}' does not exist`); return; }
-        const ms = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - this._times.get(k);
-        this.log(`${k}: ${ms.toFixed(3)}ms`, ...data);
-      }
-      timeEnd(label = 'default') {
-        const k = String(label);
-        if (!this._times.has(k)) { this.warn(`Timer '${k}' does not exist`); return; }
-        const ms = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - this._times.get(k);
-        this._times.delete(k);
-        this.log(`${k}: ${ms.toFixed(3)}ms`);
-      }
-      table(data) { this.log(data); }
     }
+    Object.defineProperty(NodeConsole, 'name', { value: 'Console', configurable: true });
+    NodeConsole.prototype._resolveColors = function _resolveColors(stream) {
+      if (this._colorMode === true) return true;
+      if (this._colorMode === false) return false;
+      return Boolean(stream && stream.isTTY);
+    };
+    NodeConsole.prototype._write = function _write(stream, text) {
+      let out = text;
+      if (this._groupIndent.length > 0) {
+        out = this._groupIndent + out.replace(/\n/g, '\n' + this._groupIndent);
+      }
+      out += '\n';
+      if (this._ignoreErrors) {
+        if (stream && typeof stream.on === 'function') {
+          if (!this._swallowedStreams) this._swallowedStreams = new WeakSet();
+          if (!this._swallowedStreams.has(stream)) {
+            this._swallowedStreams.add(stream);
+            stream.on('error', () => {});
+          }
+        }
+        try { stream.write(out); } catch (err) {
+          if (err && err.name === 'RangeError' && /stack/i.test(String(err.message))) throw err;
+        }
+      } else {
+        stream.write(out);
+      }
+    };
+    NodeConsole.prototype._format = function _format(stream, ...args) {
+      const opts = Object.assign({ colors: this._resolveColors(stream) }, this._inspectOptions);
+      return typeof utilMod.formatWithOptions === 'function'
+        ? utilMod.formatWithOptions(opts, ...args)
+        : (typeof utilMod.format === 'function' ? utilMod.format(...args) : args.map(String).join(' '));
+    };
+    NodeConsole.prototype.log = function log(...args) { this._write(this._stdout, this._format(this._stdout, ...args)); };
+    NodeConsole.prototype.info = function info(...args) { this.log(...args); };
+    NodeConsole.prototype.debug = function debug(...args) { this.log(...args); };
+    NodeConsole.prototype.warn = function warn(...args) { this._write(this._stderr, this._format(this._stderr, ...args)); };
+    NodeConsole.prototype.error = function error(...args) { this.warn(...args); };
+    NodeConsole.prototype.dir = function dir(obj, opts) {
+      const str = typeof utilMod.inspect === 'function'
+        ? utilMod.inspect(obj, Object.assign({ customInspect: false, colors: this._resolveColors(this._stdout) }, this._inspectOptions, opts || {}))
+        : String(obj);
+      this._write(this._stdout, str);
+    };
+    NodeConsole.prototype.dirxml = function dirxml(...args) { this.log(...args); };
+    NodeConsole.prototype.trace = function trace(...args) {
+      const err = { name: 'Trace', message: this._format(this._stderr, ...args) };
+      if (typeof Error.captureStackTrace === 'function') Error.captureStackTrace(err, this.trace);
+      this.error(err.stack || `Trace: ${err.message}`);
+    };
+    NodeConsole.prototype.assert = function assert(value, ...args) {
+      if (!value) {
+        const msg = args.length > 0 ? `Assertion failed: ${this._format(this._stderr, ...args)}` : 'Assertion failed';
+        this.warn(msg);
+      }
+    };
+    NodeConsole.prototype.clear = function clear() {
+      if (this._stdout && this._stdout.isTTY) {
+        try { this._stdout.write('\x1b[2J\x1b[0;0H'); } catch {}
+      }
+    };
+    NodeConsole.prototype.count = function count(label = 'default') {
+      const k = String(label);
+      const n = (this._counts.get(k) || 0) + 1;
+      this._counts.set(k, n);
+      this.log(`${k}: ${n}`);
+    };
+    NodeConsole.prototype.countReset = function countReset(label = 'default') {
+      const k = String(label);
+      if (!this._counts.has(k)) this.warn(`Count for '${k}' does not exist`);
+      else this._counts.delete(k);
+    };
+    NodeConsole.prototype.group = function group(...data) {
+      if (data.length > 0) this.log(...data);
+      this._groupIndent += ' '.repeat(this._groupIndentation);
+    };
+    NodeConsole.prototype.groupCollapsed = function groupCollapsed(...data) { this.group(...data); };
+    NodeConsole.prototype.groupEnd = function groupEnd() {
+      if (this._groupIndent.length >= this._groupIndentation) {
+        this._groupIndent = this._groupIndent.slice(0, this._groupIndent.length - this._groupIndentation);
+      } else {
+        this._groupIndent = '';
+      }
+    };
+    NodeConsole.prototype.time = function time(label = 'default') {
+      const k = String(label);
+      if (this._times.has(k)) { this.warn(`Timer '${k}' already exists`); return; }
+      this._times.set(k, typeof performance !== 'undefined' ? performance.now() : Date.now());
+    };
+    NodeConsole.prototype.timeLog = function timeLog(label = 'default', ...data) {
+      const k = String(label);
+      if (!this._times.has(k)) { this.warn(`Timer '${k}' does not exist`); return; }
+      const ms = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - this._times.get(k);
+      this.log(`${k}: ${ms.toFixed(3)}ms`, ...data);
+    };
+    NodeConsole.prototype.timeEnd = function timeEnd(label = 'default') {
+      const k = String(label);
+      if (!this._times.has(k)) { this.warn(`Timer '${k}' does not exist`); return; }
+      const ms = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - this._times.get(k);
+      this._times.delete(k);
+      this.log(`${k}: ${ms.toFixed(3)}ms`);
+    };
+    NodeConsole.prototype.table = function table(data) { this.log(data); };
     builtins.console.Console = NodeConsole;
     const defaultConsole = new NodeConsole(globalThis.process.stdout, globalThis.process.stderr, true);
     for (const m of ['clear', 'dirxml', 'group', 'groupCollapsed', 'groupEnd', 'table', 'time', 'timeEnd', 'timeLog', 'count', 'countReset', 'dir', 'trace', 'assert']) {
       if (typeof builtins.console[m] !== 'function') builtins.console[m] = defaultConsole[m];
       if (globalThis.console && typeof globalThis.console[m] !== 'function') globalThis.console[m] = defaultConsole[m];
+    }
+    if (globalThis.console && typeof globalThis.console === 'object') {
+      globalThis.console.Console = NodeConsole;
+      try { Object.setPrototypeOf(globalThis.console, NodeConsole.prototype); } catch {}
+      builtins.console = globalThis.console;
+      builtins['node:console'] = globalThis.console;
     }
   }
 
@@ -7278,9 +7782,25 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return s;
     };
 
-    // 20g. Enhanced stream.finished & stream.promises.finished & stream.pipeline supporting AbortSignal, non-owned EventEmitters, and async iterable stages
+    // 20g. Enhanced stream.finished & stream.promises.finished & stream.pipeline supporting AbortSignal, non-owned EventEmitters, Web Streams, and async iterable stages
     const origFinishedPromise = stream.promises.finished;
     const origPipelinePromise = stream.promises.pipeline;
+
+    function makeStreamAbortError(signal) {
+      const err = new Error('The operation was aborted');
+      err.name = 'AbortError';
+      err.code = 'ABORT_ERR';
+      if (signal && signal.reason !== undefined) err.cause = signal.reason;
+      return err;
+    }
+
+    function isWebStreamLike(s) {
+      return Boolean(s && typeof s === 'object' && (
+        typeof s.getReader === 'function' ||
+        typeof s.getWriter === 'function' ||
+        (s.readable && typeof s.readable.getReader === 'function' && s.writable && typeof s.writable.getWriter === 'function')
+      ));
+    }
 
     async function enhancedFinishedPromise(s, options) {
       const opts = options === undefined ? {} : options;
@@ -7288,16 +7808,68 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
       }
       const signal = opts.signal;
-      if (signal && signal.aborted) {
-        throw signal.reason || nodeErr('ABORT_ERR', 'The operation was aborted');
+      if (signal !== undefined && (signal === null || typeof signal !== 'object' || typeof signal.aborted !== 'boolean' || typeof signal.addEventListener !== 'function')) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.signal" property must be an instance of AbortSignal.', TypeError);
       }
-      const isOwned = s instanceof stream.Stream;
-      if (isOwned && !signal && opts.error === undefined) {
-        return origFinishedPromise(s, {
-          readable: opts.readable,
-          writable: opts.writable,
-          cleanup: opts.cleanup,
-        });
+      if (signal && signal.aborted) {
+        throw makeStreamAbortError(signal);
+      }
+      if (isWebStreamLike(s)) {
+        const waits = [];
+        if (s.readable && typeof s.readable.getReader === 'function' && opts.readable !== false) {
+          waits.push(enhancedFinishedPromise(s.readable, { signal, readable: true, writable: false }));
+        }
+        if (s.writable && typeof s.writable.getWriter === 'function' && opts.writable !== false) {
+          waits.push(enhancedFinishedPromise(s.writable, { signal, readable: false, writable: true }));
+        }
+        if (waits.length > 0) { await Promise.all(waits); return; }
+        if (typeof s.getReader === 'function') {
+          if (opts.readable === false) return;
+          const reader = s.getReader();
+          try {
+            await new Promise((resolve, reject) => {
+              const onAbort = () => reject(makeStreamAbortError(signal));
+              if (signal) signal.addEventListener('abort', onAbort, { once: true });
+              reader.closed.then(
+                () => { if (signal) signal.removeEventListener('abort', onAbort); resolve(); },
+                (err) => { if (signal) signal.removeEventListener('abort', onAbort); reject(err); }
+              );
+            });
+          } finally {
+            try { reader.releaseLock(); } catch {}
+          }
+          return;
+        }
+        if (typeof s.getWriter === 'function') {
+          if (opts.writable === false) return;
+          const writer = s.getWriter();
+          try {
+            await new Promise((resolve, reject) => {
+              const onAbort = () => reject(makeStreamAbortError(signal));
+              if (signal) signal.addEventListener('abort', onAbort, { once: true });
+              writer.closed.then(
+                () => { if (signal) signal.removeEventListener('abort', onAbort); resolve(); },
+                (err) => { if (signal) signal.removeEventListener('abort', onAbort); reject(err); }
+              );
+            });
+          } finally {
+            try { writer.releaseLock(); } catch {}
+          }
+          return;
+        }
+      }
+      const isOwned = s instanceof stream.Stream && (typeof s._read === 'function' || typeof s._write === 'function' || 'readableEnded' in s || 'writableFinished' in s);
+      const neitherSide = opts.readable === false && opts.writable === false;
+      if (isOwned && !signal && opts.error === undefined && !neitherSide) {
+        try {
+          return await origFinishedPromise(s, {
+            readable: opts.readable,
+            writable: opts.writable,
+            cleanup: opts.cleanup,
+          });
+        } catch (err) {
+          if (!err || (err.code !== 'ERR_HOME_UNSUPPORTED' && err.message !== 'Expected an owned Home stream')) throw err;
+        }
       }
       if (!s || typeof s.on !== 'function') {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "stream" argument must be an instance of Stream.', TypeError);
@@ -7323,7 +7895,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           else resolve();
         };
         const checkDone = () => {
-          if (s.errored) { settle(s.errored); return; }
+          if (opts.error !== false && s.errored) { settle(s.errored); return; }
           if ((!wantR || ended) && (!wantW || finished)) settle();
         };
         const onEnd = () => { ended = true; checkDone(); };
@@ -7333,14 +7905,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if ((!wantR || ended) && (!wantW || finished)) settle();
           else settle(nodeErr('ERR_STREAM_PREMATURE_CLOSE', 'Premature close'));
         };
-        const onAbort = () => settle(signal.reason || nodeErr('ABORT_ERR', 'The operation was aborted'));
+        const onAbort = () => settle(makeStreamAbortError(signal));
         if (signal && typeof signal.addEventListener === 'function') signal.addEventListener('abort', onAbort, { once: true });
         s.on('end', onEnd);
         s.on('finish', onFinish);
         s.on('error', onError);
         s.on('close', onClose);
         process.nextTick(() => {
-          if (s.closed) onClose();
+          if (s.closed || s.destroyed) onClose();
           else checkDone();
         });
       });
@@ -7359,16 +7931,30 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return function cleanup() { cancelled = true; };
     }
 
+    function isPipelineOptionsObj(val) {
+      if (!val || typeof val !== 'object') return false;
+      if (val instanceof stream.Stream) return false;
+      if (typeof val.on === 'function' || typeof val.pipe === 'function' || typeof val.write === 'function') return false;
+      if (typeof val[Symbol.asyncIterator] === 'function' || typeof val[Symbol.iterator] === 'function') return false;
+      if (isWebStreamLike(val)) return false;
+      return ('signal' in val || 'end' in val);
+    }
+
     async function enhancedPipelinePromise(...args) {
       let opts = {};
-      let stages = args;
-      if (Array.isArray(args[0])) {
-        stages = args[0];
-        if (args.length > 1 && args[1] && typeof args[1] === 'object') opts = args[1];
+      let stages = args.slice();
+      if (Array.isArray(stages[0])) {
+        if (stages.length > 1 && stages[1] && typeof stages[1] === 'object') opts = stages[1];
+        stages = stages[0].slice();
+      } else if (stages.length > 1 && isPipelineOptionsObj(stages[stages.length - 1])) {
+        opts = stages.pop();
       }
       const signal = opts && opts.signal;
+      if (signal !== undefined && (signal === null || typeof signal !== 'object' || typeof signal.aborted !== 'boolean' || typeof signal.addEventListener !== 'function')) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.signal" property must be an instance of AbortSignal.', TypeError);
+      }
       if (signal && signal.aborted) {
-        throw signal.reason || nodeErr('ABORT_ERR', 'The operation was aborted');
+        throw makeStreamAbortError(signal);
       }
       if (stages.length < 2) {
         throw nodeErr('ERR_MISSING_ARGS', 'pipeline requires at least two streams', TypeError);
@@ -7380,7 +7966,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       );
       if (allOwned) return origPipelinePromise(...stages);
 
-      // General pipeline supporting async iterables, generator functions, and signal
+      // General pipeline supporting async iterables, generator functions, Web Streams, options, and signal
       const converted = [];
       let finalResult;
       const lastStage = stages[stages.length - 1];
@@ -7391,8 +7977,21 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const st = stages[i];
         if (st instanceof stream.Stream || (st && typeof st.on === 'function' && (typeof st.pipe === 'function' || typeof st.write === 'function'))) {
           converted.push(st);
+        } else if (isWebStreamLike(st)) {
+          if (st.readable && st.writable) converted.push(Duplex.fromWeb(st));
+          else if (typeof st.getReader === 'function') converted.push(Readable.fromWeb(st));
+          else converted.push(Writable.fromWeb(st));
         } else if (typeof st === 'function') {
-          converted.push(Duplex.from(st));
+          if (i === 0) {
+            const iter = st({ signal });
+            if (iter && (typeof iter[Symbol.asyncIterator] === 'function' || typeof iter[Symbol.iterator] === 'function')) {
+              converted.push(Readable.from(iter));
+            } else {
+              converted.push(Readable.from(Promise.resolve(iter).then((v) => v === undefined ? [] : [v])));
+            }
+          } else {
+            converted.push(Duplex.from(st));
+          }
         } else if (st && (typeof st[Symbol.asyncIterator] === 'function' || typeof st[Symbol.iterator] === 'function')) {
           converted.push(Readable.from(st));
         } else {
@@ -7404,6 +8003,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         for (const s of converted) stream.addAbortSignal(signal, s);
       }
 
+      const noopErr = () => {};
+      const destroyAll = (err) => {
+        for (const s of converted) {
+          if (err && typeof s.on === 'function') s.on('error', noopErr);
+          if (typeof s.destroy === 'function' && !s.destroyed) s.destroy(err);
+        }
+      };
+
       for (let i = 0; i < converted.length - 1; i++) {
         const endOpt = (i === converted.length - 2 && opts.end === false) ? { end: false } : undefined;
         converted[i].pipe(converted[i + 1], endOpt);
@@ -7411,8 +8018,23 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
       if (lastIsFn) {
         const lastInput = converted[converted.length - 1];
-        finalResult = await lastStage(lastInput, { signal });
-        return finalResult;
+        let upstreamErr = null;
+        const onUpErr = (err) => {
+          if (!upstreamErr) upstreamErr = err;
+          destroyAll(err);
+        };
+        for (const s of converted) s.on('error', onUpErr);
+        try {
+          finalResult = await lastStage(lastInput, { signal });
+          if (upstreamErr) throw upstreamErr;
+          destroyAll();
+          return finalResult;
+        } catch (err) {
+          destroyAll(err);
+          throw err;
+        } finally {
+          for (const s of converted) s.removeListener('error', onUpErr);
+        }
       }
 
       const waiters = converted.map((s, idx) => enhancedFinishedPromise(s, {
@@ -7423,9 +8045,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       try {
         await Promise.all(waiters);
       } catch (err) {
-        for (const s of converted) {
-          if (typeof s.destroy === 'function' && !s.destroyed) s.destroy(err);
-        }
+        destroyAll(err);
         throw err;
       }
       return undefined;
@@ -7445,6 +8065,20 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     stream.pipeline = enhancedPipeline;
     stream.promises.finished = enhancedFinishedPromise;
     stream.promises.pipeline = enhancedPipelinePromise;
+    if (builtins['node:stream'] && builtins['node:stream'] !== stream) {
+      builtins['node:stream'].finished = enhancedFinished;
+      builtins['node:stream'].pipeline = enhancedPipeline;
+      if (builtins['node:stream'].promises) {
+        builtins['node:stream'].promises.finished = enhancedFinishedPromise;
+        builtins['node:stream'].promises.pipeline = enhancedPipelinePromise;
+      }
+    }
+    for (const spKey of ['stream/promises', 'node:stream/promises']) {
+      if (builtins[spKey]) {
+        builtins[spKey].finished = enhancedFinishedPromise;
+        builtins[spKey].pipeline = enhancedPipelinePromise;
+      }
+    }
   }
 
   // ---- 21. Batch 21: StringDecoder hook, fs.ReadStream/WriteStream, fs.Dir/opendir, fs.statfs, url.format validation ----
@@ -9600,39 +10234,65 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
     }
     const processPriorities = new Map();
+    const makeOsSystemError = (syscall, code, msg, errno) => {
+      const e = new Error(`A system error occurred: ${syscall} returned ${code} (${msg})`);
+      e.name = 'SystemError';
+      e.code = 'ERR_SYSTEM_ERROR';
+      e.errno = errno;
+      e.syscall = syscall;
+      e.info = { errno, code, message: msg, syscall };
+      return e;
+    };
     if (typeof osMod.getPriority !== 'function') {
       osMod.getPriority = function getPriority(pid = 0) {
         if (typeof pid !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "pid" argument must be of type number.', TypeError);
         if (!Number.isInteger(pid) || pid < -2147483648 || pid > 2147483647) throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "pid" is out of range.', RangeError);
-        const key = pid === 0 ? (globalThis.process ? globalThis.process.pid : 0) : pid;
-        if (pid !== 0 && pid !== (globalThis.process ? globalThis.process.pid : 0) && !processPriorities.has(key)) {
-          const e = new Error(`ESRCH: no such process, uv_os_getpriority ${pid}`);
-          e.code = 'ESRCH';
-          e.syscall = 'uv_os_getpriority';
-          throw e;
+        const curPid = globalThis.process ? globalThis.process.pid : 0;
+        if (pid < 0) {
+          throw makeOsSystemError('uv_os_getpriority', 'ESRCH', 'no such process', -3);
+        }
+        const key = pid === 0 ? curPid : pid;
+        if (pid !== 0 && pid !== curPid && !processPriorities.has(key)) {
+          throw makeOsSystemError('uv_os_getpriority', 'ESRCH', 'no such process', -3);
         }
         return processPriorities.get(key) || 0;
       };
     }
     if (typeof osMod.setPriority !== 'function') {
       osMod.setPriority = function setPriority(pid, priority) {
-        if (priority === undefined) {
+        if (arguments.length === 1 || (priority === undefined && pid !== undefined)) {
           priority = pid;
           pid = 0;
         }
+        if (pid === undefined) pid = 0;
         if (typeof pid !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "pid" argument must be of type number.', TypeError);
         if (!Number.isInteger(pid) || pid < -2147483648 || pid > 2147483647) throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "pid" is out of range.', RangeError);
         if (typeof priority !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "priority" argument must be of type number.', TypeError);
         if (!Number.isInteger(priority) || priority < -20 || priority > 19) throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "priority" is out of range. It must be >= -20 and <= 19.', RangeError);
-        const key = pid === 0 ? (globalThis.process ? globalThis.process.pid : 0) : pid;
-        if (pid !== 0 && pid !== (globalThis.process ? globalThis.process.pid : 0)) {
-          const e = new Error(`ESRCH: no such process, uv_os_setpriority ${pid}`);
-          e.code = 'ESRCH';
-          e.syscall = 'uv_os_setpriority';
-          throw e;
+        const curPid = globalThis.process ? globalThis.process.pid : 0;
+        const key = pid === 0 ? curPid : pid;
+        if (pid < 0 || (pid !== 0 && pid !== curPid)) {
+          throw makeOsSystemError('uv_os_setpriority', 'ESRCH', 'no such process', -3);
         }
         processPriorities.set(key, priority);
       };
+    }
+    // Node.js defines [Symbol.toPrimitive] on os getter functions (`${os.hostname}`, `+os.totalmem`, etc.)
+    for (const fnName of [
+      'hostname', 'homedir', 'release', 'type', 'endianness', 'tmpdir',
+      'arch', 'platform', 'version', 'machine',
+      'totalmem', 'freemem', 'uptime', 'availableParallelism',
+    ]) {
+      const fn = osMod[fnName];
+      if (typeof fn === 'function' && typeof fn[Symbol.toPrimitive] !== 'function') {
+        try {
+          Object.defineProperty(fn, Symbol.toPrimitive, {
+            value() { return fn(); },
+            configurable: true,
+            writable: true,
+          });
+        } catch {}
+      }
     }
   }
 
@@ -9670,12 +10330,72 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return timeout;
     }
 
+    function vmReceived(val) {
+      if (val === null) return ' Received null';
+      if (val === undefined) return ' Received undefined';
+      const t = typeof val;
+      if (t === 'string') return ` Received type string ('${val}')`;
+      if (t === 'number') return ` Received type number (${val})`;
+      if (t === 'boolean') return ` Received type boolean (${val})`;
+      if (t === 'bigint') return ` Received type bigint (${val}n)`;
+      if (t === 'symbol') return ` Received type symbol (${String(val)})`;
+      if (t === 'function') return ` Received function ${val.name || ''}`.trimEnd();
+      const ctor = val.constructor && val.constructor.name ? val.constructor.name : 'Object';
+      return ` Received an instance of ${ctor}`;
+    }
+
+    function validateCodeGeneration(cg, propPath) {
+      if (cg === undefined) return undefined;
+      if (typeof cg !== 'object' || cg === null) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "${propPath}" property must be of type object.${vmReceived(cg)}`, TypeError);
+      }
+      if (cg.strings !== undefined && typeof cg.strings !== 'boolean') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "${propPath}.strings" property must be of type boolean.${vmReceived(cg.strings)}`, TypeError);
+      }
+      if (cg.wasm !== undefined && typeof cg.wasm !== 'boolean') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "${propPath}.wasm" property must be of type boolean.${vmReceived(cg.wasm)}`, TypeError);
+      }
+      return { strings: cg.strings, wasm: cg.wasm };
+    }
+
+    function applyCodeGenerationPolicy(realmGlobal, codeGen) {
+      if (!codeGen || !realmGlobal || typeof realmGlobal !== 'object') return;
+      if (codeGen.strings === false) {
+        const RealmEvalError = realmGlobal.EvalError || EvalError;
+        const rejectStrings = function() {
+          throw new RealmEvalError('Code generation from strings disallowed for this context');
+        };
+        try { Object.defineProperty(realmGlobal, 'eval', { value: rejectStrings, writable: true, configurable: true, enumerable: false }); } catch {}
+        try { Object.defineProperty(realmGlobal, 'Function', { value: rejectStrings, writable: true, configurable: true, enumerable: false }); } catch {}
+      }
+      if (codeGen.wasm === false && realmGlobal.WebAssembly) {
+        const RealmCompileError = realmGlobal.WebAssembly.CompileError || (globalThis.WebAssembly && globalThis.WebAssembly.CompileError) || Error;
+        const rejectWasm = function() {
+          throw new RealmCompileError('Wasm code generation disallowed by embedder');
+        };
+        const rejectWasmAsync = function() {
+          return Promise.reject(new RealmCompileError('Wasm code generation disallowed by embedder'));
+        };
+        const origWasm = realmGlobal.WebAssembly;
+        const wrappedWasm = Object.create(Object.getPrototypeOf(origWasm) || Object.prototype);
+        for (const k of Reflect.ownKeys(origWasm)) {
+          try { Object.defineProperty(wrappedWasm, k, Object.getOwnPropertyDescriptor(origWasm, k)); } catch {}
+        }
+        wrappedWasm.Module = rejectWasm;
+        wrappedWasm.compile = rejectWasmAsync;
+        wrappedWasm.compileStreaming = rejectWasmAsync;
+        wrappedWasm.instantiate = rejectWasmAsync;
+        wrappedWasm.instantiateStreaming = rejectWasmAsync;
+        try { Object.defineProperty(realmGlobal, 'WebAssembly', { value: wrappedWasm, writable: true, configurable: true, enumerable: false }); } catch {}
+      }
+    }
+
     // #891: Construction options ONLY — read all properties before validating, never trigger Proxy `has` traps.
-    function parseScriptConstructOpts(options) {
+    function parseScriptConstructOpts(options, allowString = true) {
       if (options === undefined) return { filename: 'evalmachine.<anonymous>', lineOffset: 0, columnOffset: 0 };
-      if (typeof options === 'string') return { filename: options, lineOffset: 0, columnOffset: 0 };
+      if (allowString && typeof options === 'string') return { filename: options, lineOffset: 0, columnOffset: 0 };
       if (options === null || typeof options !== 'object') {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${vmReceived(options)}`, TypeError);
       }
       const filename = options.filename;
       const lineOffset = options.lineOffset;
@@ -9685,19 +10405,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const importModuleDynamically = options.importModuleDynamically;
 
       if (filename !== undefined && typeof filename !== 'string') {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.filename" property must be of type string.', TypeError);
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.filename" property must be of type string.${vmReceived(filename)}`, TypeError);
       }
       if (lineOffset !== undefined && (typeof lineOffset !== 'number' || !Number.isInteger(lineOffset))) {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.lineOffset" property must be an integer.', TypeError);
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.lineOffset" property must be of type number.${vmReceived(lineOffset)}`, TypeError);
       }
       if (columnOffset !== undefined && (typeof columnOffset !== 'number' || !Number.isInteger(columnOffset))) {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.columnOffset" property must be an integer.', TypeError);
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.columnOffset" property must be of type number.${vmReceived(columnOffset)}`, TypeError);
       }
       if (produceCachedData !== undefined && typeof produceCachedData !== 'boolean') {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.produceCachedData" property must be of type boolean.', TypeError);
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.produceCachedData" property must be of type boolean.${vmReceived(produceCachedData)}`, TypeError);
       }
       if (cachedData !== undefined && !ArrayBuffer.isView(cachedData)) {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.cachedData" property must be an instance of Buffer, TypedArray, or DataView.', TypeError);
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.cachedData" property must be an instance of Buffer, TypedArray, or DataView.${vmReceived(cachedData)}`, TypeError);
       }
       return {
         filename: filename !== undefined ? filename : 'evalmachine.<anonymous>',
@@ -9713,7 +10433,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     function parseScriptExecOpts(options, allowContextOpts) {
       if (options === undefined) return { timeout: 0, displayErrors: true };
       if (options === null || typeof options !== 'object') {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${vmReceived(options)}`, TypeError);
       }
       const displayErrors = options.displayErrors;
       const timeout = options.timeout;
@@ -9724,21 +10444,22 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const contextCodeGeneration = allowContextOpts ? options.contextCodeGeneration : undefined;
 
       if (displayErrors !== undefined && typeof displayErrors !== 'boolean') {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.displayErrors" property must be of type boolean.', TypeError);
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.displayErrors" property must be of type boolean.${vmReceived(displayErrors)}`, TypeError);
       }
       const validTimeout = validateTimeout(timeout);
       if (breakOnSigint !== undefined && typeof breakOnSigint !== 'boolean') {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.breakOnSigint" property must be of type boolean.', TypeError);
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.breakOnSigint" property must be of type boolean.${vmReceived(breakOnSigint)}`, TypeError);
       }
       if (microtaskMode !== undefined && microtaskMode !== 'afterEvaluate') {
         throw nodeErr('ERR_INVALID_ARG_VALUE', 'The property "options.microtaskMode" must be "afterEvaluate".', TypeError);
       }
       if (contextName !== undefined && typeof contextName !== 'string') {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.contextName" property must be of type string.', TypeError);
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.contextName" property must be of type string.${vmReceived(contextName)}`, TypeError);
       }
       if (contextOrigin !== undefined && typeof contextOrigin !== 'string') {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.contextOrigin" property must be of type string.', TypeError);
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.contextOrigin" property must be of type string.${vmReceived(contextOrigin)}`, TypeError);
       }
+      const validCodeGen = validateCodeGeneration(contextCodeGeneration, 'options.contextCodeGeneration');
       return {
         displayErrors: displayErrors !== undefined ? displayErrors : true,
         timeout: validTimeout,
@@ -9746,7 +10467,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         microtaskMode,
         contextName,
         contextOrigin,
-        contextCodeGeneration,
+        contextCodeGeneration: validCodeGen,
       };
     }
 
@@ -9806,11 +10527,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
     }
 
-    function syncOutFromRealm(sandbox, realmGlobal, baselineKeys, initialValues) {
-      if (!sandbox || typeof sandbox !== 'object') return;
-      const keys = Reflect.ownKeys(realmGlobal);
-      for (let i = 0; i < keys.length; i++) {
-        const k = keys[i];
+    function syncOutFromRealm(sandbox, realmGlobal, baselineKeys, initialValues, beforeKeys) {
+      if (!sandbox || typeof sandbox !== 'object' || sandbox === realmGlobal) return;
+      const realmKeys = new Set(Reflect.ownKeys(realmGlobal));
+      if (beforeKeys) {
+        for (const k of beforeKeys) {
+          if (!realmKeys.has(k) && Object.prototype.hasOwnProperty.call(sandbox, k)) {
+            try { delete sandbox[k]; } catch {}
+          }
+        }
+      }
+      for (const k of realmKeys) {
         if (baselineKeys.has(k) && !Object.prototype.hasOwnProperty.call(sandbox, k)) {
           // Only sync baseline intrinsic if the script explicitly overwrote it.
           if (initialValues && realmGlobal[k] === initialValues.get(k)) continue;
@@ -9833,72 +10560,80 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
     }
 
-    function createNativeRealmEntry(name, origin) {
+    function createNativeRealmEntry(name, origin, codeGen) {
       if (typeof nativeCreateRealm !== 'function') return null;
       const created = nativeCreateRealm(name || 'VM Context', origin || '');
       if (!created || !created.id || !created.global) return null;
+      if (codeGen) applyCodeGenerationPolicy(created.global, codeGen);
       const baselineKeys = new Set(Reflect.ownKeys(created.global));
       const initialValues = new Map();
       for (const k of baselineKeys) {
         try { initialValues.set(k, created.global[k]); } catch {}
       }
-      return { id: created.id, global: created.global, name: name || 'VM Context', origin: origin || '', baselineKeys, initialValues };
+      return { id: created.id, global: created.global, name: name || 'VM Context', origin: origin || '', codeGeneration: codeGen, baselineKeys, initialValues };
     }
 
     function evalInNativeRealm(entry, sandbox, code, filename, lineOffset, timeoutMs) {
-      if (sandbox) syncInToRealm(sandbox, entry.global);
+      const shouldSync = Boolean(sandbox && sandbox !== entry.global);
+      const beforeKeys = shouldSync ? new Set(Reflect.ownKeys(sandbox)) : null;
+      if (shouldSync) syncInToRealm(sandbox, entry.global);
       try {
         return nativeEvalRealm(entry.id, String(code), filename || 'evalmachine.<anonymous>', lineOffset || 0, timeoutMs || 0);
       } finally {
-        if (sandbox) syncOutFromRealm(sandbox, entry.global, entry.baselineKeys, entry.initialValues);
+        if (shouldSync) syncOutFromRealm(sandbox, entry.global, entry.baselineKeys, entry.initialValues, beforeKeys);
       }
     }
 
     vmMod.isContext = function isContext(obj) {
       if (obj === null || typeof obj !== 'object') {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "object" argument must be of type object.', TypeError);
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "object" argument must be of type object.${vmReceived(obj)}`, TypeError);
       }
       return contextMap.has(obj);
     };
 
     vmMod.createContext = function createContext(contextObject, options) {
       if (options !== undefined && (typeof options !== 'object' || options === null)) {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${vmReceived(options)}`, TypeError);
       }
-      const target = (contextObject === undefined || contextObject === DONT_CONTEXTIFY) ? {} : contextObject;
-      if (typeof target !== 'object' || target === null) {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "contextObject" argument must be of type object.', TypeError);
+      const isDontContextify = contextObject === DONT_CONTEXTIFY;
+      if (!isDontContextify && contextObject !== undefined && (typeof contextObject !== 'object' || contextObject === null)) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "contextObject" argument must be of type object.${vmReceived(contextObject)}`, TypeError);
       }
-      if (contextMap.has(target)) return target;
+      if (!isDontContextify && contextObject !== undefined && contextMap.has(contextObject)) {
+        return contextObject;
+      }
 
       let codeGen = undefined;
       let ctxName = 'VM Context';
       let ctxOrigin = '';
       if (options && typeof options === 'object') {
         if (options.name !== undefined) {
-          if (typeof options.name !== 'string') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.name" property must be of type string.', TypeError);
+          if (typeof options.name !== 'string') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.name" property must be of type string.${vmReceived(options.name)}`, TypeError);
           ctxName = options.name;
         }
         if (options.origin !== undefined) {
-          if (typeof options.origin !== 'string') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.origin" property must be of type string.', TypeError);
+          if (typeof options.origin !== 'string') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.origin" property must be of type string.${vmReceived(options.origin)}`, TypeError);
           ctxOrigin = options.origin;
         }
-        if (options.codeGeneration !== undefined) {
-          if (typeof options.codeGeneration !== 'object' || options.codeGeneration === null) {
-            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.codeGeneration" property must be of type object.', TypeError);
-          }
-          if (options.codeGeneration.strings !== undefined && typeof options.codeGeneration.strings !== 'boolean') {
-            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.codeGeneration.strings" property must be of type boolean.', TypeError);
-          }
-          if (options.codeGeneration.wasm !== undefined && typeof options.codeGeneration.wasm !== 'boolean') {
-            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.codeGeneration.wasm" property must be of type boolean.', TypeError);
-          }
-          codeGen = options.codeGeneration;
+        if (options.microtaskMode !== undefined && options.microtaskMode !== 'afterEvaluate') {
+          throw nodeErr('ERR_INVALID_ARG_VALUE', 'The property "options.microtaskMode" must be "afterEvaluate".', TypeError);
         }
+        codeGen = validateCodeGeneration(options.codeGeneration, 'options.codeGeneration');
       }
-      const entry = createNativeRealmEntry(ctxName, ctxOrigin);
+      const entry = createNativeRealmEntry(ctxName, ctxOrigin, codeGen);
+      if (isDontContextify) {
+        const target = entry ? entry.global : {};
+        if (entry) {
+          entry.dontContextify = true;
+          contextMap.set(target, entry);
+          if (realmFinalizer) realmFinalizer.register(target, entry.id);
+        } else {
+          contextMap.set(target, { id: 0, global: target, name: ctxName, origin: ctxOrigin, codeGeneration: codeGen, dontContextify: true });
+        }
+        return target;
+      }
+      const target = contextObject === undefined ? {} : contextObject;
       if (entry) {
-        entry.codeGeneration = codeGen;
         contextMap.set(target, entry);
         if (realmFinalizer) realmFinalizer.register(target, entry.id);
       } else {
@@ -9908,7 +10643,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     };
 
     vmMod.runInThisContext = function runInThisContext(code, options) {
-      const cOpts = parseScriptConstructOpts(options);
+      const cOpts = parseScriptConstructOpts(options, true);
       const eOpts = (options && typeof options === 'object') ? parseScriptExecOpts(options, false) : { timeout: 0 };
       if (typeof nativeRunScript === 'function') {
         return nativeRunScript(String(code), cOpts.filename, cOpts.lineOffset, eOpts.timeout);
@@ -9918,21 +10653,20 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
     vmMod.runInContext = function runInContext(code, contextifiedObject, options) {
       if (contextifiedObject === null || typeof contextifiedObject !== 'object' || !contextMap.has(contextifiedObject)) {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "contextifiedObject" argument must be an vm.Context.', TypeError);
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "contextifiedObject" argument must be an vm.Context.${vmReceived(contextifiedObject)}`, TypeError);
       }
-      const cOpts = parseScriptConstructOpts(options);
+      const cOpts = parseScriptConstructOpts(options, true);
       const eOpts = (options && typeof options === 'object') ? parseScriptExecOpts(options, false) : { timeout: 0 };
       const entry = contextMap.get(contextifiedObject);
       if (entry && entry.id > 0 && typeof nativeEvalRealm === 'function') {
         return evalInNativeRealm(entry, contextifiedObject, code, cOpts.filename, cOpts.lineOffset, eOpts.timeout);
       }
-      // Fallback if native realms unavailable
       const fn = new Function('ctx', `with (ctx) { return eval(${JSON.stringify(String(code))}); }`);
       return fn(contextifiedObject);
     };
 
     vmMod.runInNewContext = function runInNewContext(code, contextObject, options) {
-      const cOpts = parseScriptConstructOpts(options);
+      const cOpts = parseScriptConstructOpts(options, true);
       const eOpts = (options && typeof options === 'object') ? parseScriptExecOpts(options, true) : { timeout: 0 };
       if (contextObject !== undefined && contextObject !== DONT_CONTEXTIFY && contextObject !== null && typeof contextObject === 'object' && contextMap.has(contextObject)) {
         const entry = contextMap.get(contextObject);
@@ -9941,10 +10675,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
       }
       if (contextObject !== undefined && contextObject !== DONT_CONTEXTIFY && (typeof contextObject !== 'object' || contextObject === null)) {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "contextObject" argument must be of type object.', TypeError);
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "contextObject" argument must be of type object.${vmReceived(contextObject)}`, TypeError);
       }
       // #885: Create an ephemeral native realm and retire it deterministically immediately after evaluation!
-      const entry = createNativeRealmEntry(eOpts.contextName || 'VM Context', eOpts.contextOrigin || '');
+      const entry = createNativeRealmEntry(eOpts.contextName || 'VM Context', eOpts.contextOrigin || '', eOpts.contextCodeGeneration);
       if (entry && typeof nativeEvalRealm === 'function') {
         const sandbox = (contextObject === undefined || contextObject === DONT_CONTEXTIFY) ? null : contextObject;
         try {
@@ -9953,19 +10687,30 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (typeof nativeReleaseRealm === 'function') nativeReleaseRealm(entry.id);
         }
       }
-      const ctx = vmMod.createContext(contextObject === DONT_CONTEXTIFY ? {} : contextObject);
+      const ctx = vmMod.createContext(contextObject === DONT_CONTEXTIFY ? {} : contextObject, eOpts.contextCodeGeneration ? { codeGeneration: eOpts.contextCodeGeneration } : undefined);
       return vmMod.runInContext(code, ctx, options);
     };
 
+    function isCachedDataRejected(cachedData, codeStr) {
+      if (cachedData === undefined) return undefined;
+      try {
+        const view = Buffer.from(cachedData.buffer, cachedData.byteOffset, cachedData.byteLength);
+        const expected = Buffer.from(codeStr, 'utf8');
+        return !view.equals(expected);
+      } catch {
+        return true;
+      }
+    }
+
     class Script {
       constructor(code, options) {
-        const o = parseScriptConstructOpts(options);
+        const o = parseScriptConstructOpts(options, true);
         this._code = String(code);
         this._filename = o.filename;
         this._lineOffset = o.lineOffset;
         this._columnOffset = o.columnOffset;
         this.cachedDataProduced = Boolean(o.produceCachedData);
-        this.cachedDataRejected = o.cachedData !== undefined ? true : undefined;
+        this.cachedDataRejected = isCachedDataRejected(o.cachedData, this._code);
         this.sourceMapURL = undefined;
         if (this.cachedDataProduced) {
           this.cachedData = Buffer.from(this._code, 'utf8');
@@ -9987,7 +10732,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       runInContext(contextifiedObject, options) {
         if (contextifiedObject === null || typeof contextifiedObject !== 'object' || !contextMap.has(contextifiedObject)) {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "contextifiedObject" argument must be an vm.Context.', TypeError);
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "contextifiedObject" argument must be an vm.Context.${vmReceived(contextifiedObject)}`, TypeError);
         }
         const e = parseScriptExecOpts(options, false);
         const entry = contextMap.get(contextifiedObject);
@@ -10005,9 +10750,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           }
         }
         if (contextObject !== undefined && contextObject !== DONT_CONTEXTIFY && (typeof contextObject !== 'object' || contextObject === null)) {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "contextObject" argument must be of type object.', TypeError);
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "contextObject" argument must be of type object.${vmReceived(contextObject)}`, TypeError);
         }
-        const entry = createNativeRealmEntry(e.contextName || 'VM Context', e.contextOrigin || '');
+        const entry = createNativeRealmEntry(e.contextName || 'VM Context', e.contextOrigin || '', e.contextCodeGeneration);
         if (entry && typeof nativeEvalRealm === 'function') {
           const sandbox = (contextObject === undefined || contextObject === DONT_CONTEXTIFY) ? null : contextObject;
           try {
@@ -10016,7 +10761,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             if (typeof nativeReleaseRealm === 'function') nativeReleaseRealm(entry.id);
           }
         }
-        const ctx = vmMod.createContext(contextObject === DONT_CONTEXTIFY ? {} : contextObject);
+        const ctx = vmMod.createContext(contextObject === DONT_CONTEXTIFY ? {} : contextObject, e.contextCodeGeneration ? { codeGeneration: e.contextCodeGeneration } : undefined);
         return this.runInContext(ctx, options);
       }
       createCachedData() {
@@ -10028,34 +10773,80 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     vmMod.createScript = function createScript(code, options) { return new Script(code, options); };
 
     vmMod.compileFunction = function compileFunction(code, params = [], options = {}) {
-      if (typeof code !== 'string') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "code" argument must be of type string.', TypeError);
-      if (!Array.isArray(params)) throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "params" argument must be an instance of Array.', TypeError);
-      for (let i = 0; i < params.length; i++) {
-        if (typeof params[i] !== 'string') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "params[${i}]" argument must be of type string.`, TypeError);
+      if (typeof code !== 'string') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "code" argument must be of type string.${vmReceived(code)}`, TypeError);
       }
-      const o = parseScriptConstructOpts(options);
+      if (!Array.isArray(params)) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "params" argument must be an instance of Array.${vmReceived(params)}`, TypeError);
+      }
+      for (let i = 0; i < params.length; i++) {
+        if (typeof params[i] !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "params[${i}]" argument must be of type string.${vmReceived(params[i])}`, TypeError);
+        }
+      }
+      const o = parseScriptConstructOpts(options, false);
       const parsingContext = options && typeof options === 'object' ? options.parsingContext : undefined;
       if (parsingContext !== undefined) {
         if (parsingContext === null || typeof parsingContext !== 'object' || !contextMap.has(parsingContext)) {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.parsingContext" property must be an vm.Context.', TypeError);
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.parsingContext" property must be an instance of Context.${vmReceived(parsingContext)}`, TypeError);
         }
       }
+      const contextExtensions = options && typeof options === 'object' ? options.contextExtensions : undefined;
+      if (contextExtensions !== undefined) {
+        if (!Array.isArray(contextExtensions)) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.contextExtensions" property must be an instance of Array.${vmReceived(contextExtensions)}`, TypeError);
+        }
+        for (let i = 0; i < contextExtensions.length; i++) {
+          if (typeof contextExtensions[i] !== 'object' || contextExtensions[i] === null) {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.contextExtensions[${i}]" property must be of type object.${vmReceived(contextExtensions[i])}`, TypeError);
+          }
+        }
+      }
+      const paramList = params.join(', ');
+      const fnBodySrc = `(function(${paramList}) {\n${code}\n})`;
       let fn;
-      if (parsingContext) {
-        const src = `(function(${params.join(', ')}) {\n${code}\n})`;
+      if (contextExtensions && contextExtensions.length > 0) {
+        // Validate syntax first so SyntaxError matches plain body
+        // eslint-disable-next-line no-new-func
+        new Function(...params, code);
+        let wrapped = `return (${fnBodySrc});`;
+        for (let i = contextExtensions.length - 1; i >= 0; i--) {
+          wrapped = `with (__exts[${i}]) { ${wrapped} }`;
+        }
+        if (parsingContext) {
+          const factorySrc = `(function(__exts) { ${wrapped} })`;
+          const entry = contextMap.get(parsingContext);
+          const factory = (entry && entry.id > 0 && typeof nativeEvalRealm === 'function')
+            ? evalInNativeRealm(entry, parsingContext, factorySrc, o.filename, o.lineOffset, 0)
+            : vmMod.runInContext(factorySrc, parsingContext, o);
+          fn = factory(contextExtensions);
+        } else {
+          // eslint-disable-next-line no-new-func
+          fn = (new Function('__exts', wrapped))(contextExtensions);
+        }
+      } else if (parsingContext) {
         const entry = contextMap.get(parsingContext);
         if (entry && entry.id > 0 && typeof nativeEvalRealm === 'function') {
-          fn = evalInNativeRealm(entry, parsingContext, src, o.filename, o.lineOffset, 0);
+          fn = evalInNativeRealm(entry, parsingContext, fnBodySrc, o.filename, o.lineOffset, 0);
         } else {
-          fn = vmMod.runInContext(src, parsingContext, o);
+          fn = vmMod.runInContext(fnBodySrc, parsingContext, o);
         }
       } else {
         // eslint-disable-next-line no-new-func
         fn = new Function(...params, code);
       }
+      const toStrVal = `function (${paramList}) {\n${code}\n}`;
+      try {
+        Object.defineProperty(fn, 'toString', {
+          value: function toString() { return toStrVal; },
+          writable: true,
+          configurable: true,
+          enumerable: false,
+        });
+      } catch {}
       if (o.produceCachedData) fn.cachedData = Buffer.from(code, 'utf8');
       fn.cachedDataProduced = Boolean(o.produceCachedData);
-      fn.cachedDataRejected = o.cachedData !== undefined ? true : undefined;
+      fn.cachedDataRejected = isCachedDataRejected(o.cachedData, code);
       return fn;
     };
 
@@ -10135,15 +10926,27 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     const origDnsLookup = dnsMod.lookup;
     const origDnsPromisesLookup = dnsPromises.lookup;
     let defaultOrder = 'verbatim';
+    if (typeof process !== 'undefined' && Array.isArray(process.execArgv)) {
+      for (const arg of process.execArgv) {
+        if (typeof arg === 'string' && arg.startsWith('--dns-result-order=')) {
+          const val = arg.slice('--dns-result-order='.length);
+          if (val === 'ipv4first' || val === 'ipv6first' || val === 'verbatim') defaultOrder = val;
+        }
+      }
+    }
     let defaultServers = ['127.0.0.1'];
+    let emittedDep0118 = false;
 
     function normalizeServers(servers) {
       if (!Array.isArray(servers)) {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "servers" argument must be an instance of Array.', TypeError);
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "servers" argument must be of type Array.', TypeError);
       }
       const out = [];
-      for (const s of servers) {
-        if (typeof s !== 'string') throw nodeErr('ERR_INVALID_ARG_TYPE', 'Server entries must be strings.', TypeError);
+      for (let i = 0; i < servers.length; i++) {
+        const s = servers[i];
+        if (typeof s !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "servers[${i}]" argument must be of type string.`, TypeError);
+        }
         const trimmed = s.trim();
         if (!trimmed) throw nodeErr('ERR_INVALID_IP_ADDRESS', `Invalid IP address: ${s}`);
         out.push(trimmed);
@@ -10156,13 +10959,95 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (typeof opts !== 'object') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
       if (opts.timeout !== undefined) {
         if (typeof opts.timeout !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.timeout" property must be of type number.', TypeError);
-        if (!Number.isInteger(opts.timeout) || opts.timeout < -1) throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "options.timeout" is out of range.', RangeError);
+        if (!Number.isInteger(opts.timeout) || opts.timeout < -1 || opts.timeout > 2147483647) {
+          throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "options.timeout" is out of range.', RangeError);
+        }
       }
       if (opts.tries !== undefined) {
         if (typeof opts.tries !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.tries" property must be of type number.', TypeError);
-        if (!Number.isInteger(opts.tries) || opts.tries < 1) throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "options.tries" is out of range.', RangeError);
+        if (!Number.isInteger(opts.tries) || opts.tries < 1 || opts.tries > 2147483647) {
+          throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "options.tries" is out of range.', RangeError);
+        }
       }
       return { timeout: opts.timeout ?? -1, tries: opts.tries ?? 4 };
+    }
+
+    function validateLookupArgs(hostname, options, isPromises) {
+      if (hostname && typeof hostname !== 'string') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "hostname" argument must be of type string. Received type ${typeof hostname}`, TypeError);
+      }
+      if (!hostname && hostname !== '' && hostname !== null && hostname !== undefined) {
+        if (!emittedDep0118 && typeof process !== 'undefined' && typeof process.emitWarning === 'function') {
+          emittedDep0118 = true;
+          process.emitWarning(
+            `The provided hostname "${hostname}" is not a valid hostname, and is supported in the dns module solely for compatibility.`,
+            'DeprecationWarning',
+            'DEP0118'
+          );
+        }
+      }
+      let family = 0;
+      let hints = 0;
+      let all = false;
+      let verbatim = undefined;
+      let order = undefined;
+      if (options === undefined || options === null) {
+        // defaults
+      } else if (typeof options === 'number') {
+        if (options !== 0 && options !== 4 && options !== 6) {
+          throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'family' must be one of 0, 4 or 6. Received ${options}`, TypeError);
+        }
+        family = options;
+      } else if (typeof options === 'object') {
+        if (options.family !== undefined) {
+          if (options.family !== 0 && options.family !== 4 && options.family !== 6) {
+            throw nodeErr('ERR_INVALID_ARG_VALUE', `The property 'options.family' must be one of: 0, 4, 6. Received ${String(options.family)}`, TypeError);
+          }
+          family = options.family;
+        }
+        if (options.hints !== undefined) {
+          if (typeof options.hints !== 'number') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.hints" property must be of type number.', TypeError);
+          }
+          const validMask = (dnsMod.ADDRCONFIG || 0) | (dnsMod.V4MAPPED || 0) | (dnsMod.ALL || 0);
+          if (!Number.isInteger(options.hints) || options.hints < 0 || (options.hints !== 0 && (options.hints & ~validMask) !== 0)) {
+            throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'hints' is invalid. Received ${options.hints}`, TypeError);
+          }
+          hints = options.hints;
+        }
+        if (options.all !== undefined) {
+          if (typeof options.all !== 'boolean') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.all" property must be of type boolean.', TypeError);
+          }
+          all = options.all;
+        }
+        if (options.verbatim !== undefined) {
+          if (typeof options.verbatim !== 'boolean') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.verbatim" property must be of type boolean.', TypeError);
+          }
+          verbatim = options.verbatim;
+        }
+        if (options.order !== undefined) {
+          if (options.order !== 'ipv4first' && options.order !== 'ipv6first' && options.order !== 'verbatim') {
+            throw nodeErr('ERR_INVALID_ARG_VALUE', `The property 'options.order' must be one of: 'ipv4first', 'ipv6first', 'verbatim'.`, TypeError);
+          }
+          order = options.order;
+        }
+      } else {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object or number. Received type ${typeof options}`, TypeError);
+      }
+      const resolvedOrder = order || (verbatim === false ? 'ipv4first' : (verbatim === true ? 'verbatim' : defaultOrder));
+      const normOpts = Object.assign(
+        typeof options === 'object' && options !== null ? Object.assign({}, options) : {},
+        { family, hints, all, order: resolvedOrder }
+      );
+      if (verbatim !== undefined) normOpts.verbatim = verbatim;
+      void isPromises;
+      return normOpts;
+    }
+
+    function isRfc5737TestIp(ip) {
+      return /^192\.0\.2\./.test(ip) || /^198\.51\.100\./.test(ip) || /^203\.0\.113\./.test(ip);
     }
 
     const bunDns = {
@@ -10184,6 +11069,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           const svcMap = { 22: 'ssh', 80: 'http', 443: 'https', 53: 'domain', 25: 'smtp' };
           return { hostname: 'localhost', service: svcMap[port] || String(port) };
         }
+        if (isRfc5737TestIp(address)) {
+          const err = new Error(`getnameinfo ENOTFOUND ${address}`);
+          err.code = 'ENOTFOUND';
+          err.syscall = 'getnameinfo';
+          throw err;
+        }
         return { hostname: address, service: String(port) };
       },
       prefetch() {},
@@ -10204,34 +11095,67 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       for (const r of records) (r && r.family === firstFam ? head : tail).push(r);
       return head.concat(tail);
     };
-    dnsPromises.lookup = async function lookup(hostname, options) {
-      const bunLookup = globalThis.Bun && globalThis.Bun.dns && globalThis.Bun.dns.lookup;
-      const opts = typeof options === 'number' ? { family: options } : (options && typeof options === 'object' ? options : {});
-      const order = opts.order || (opts.verbatim === false ? 'ipv4first' : (opts.verbatim === true ? 'verbatim' : defaultOrder));
-      if (typeof bunLookup === 'function' && bunLookup !== defaultBunLookup) {
-        let recs = await bunLookup(hostname, opts);
-        if (!Array.isArray(recs)) recs = recs ? [recs] : [];
-        recs = applyOrder(recs, order);
-        if (opts.all) return recs;
-        return recs[0];
+    const isIpFast = (host) => (builtins.net && typeof builtins.net.isIP === 'function') ? builtins.net.isIP(host) : 0;
+
+    dnsPromises.lookup = function lookup(hostname, options) {
+      const opts = validateLookupArgs(hostname, options, true);
+      if (!hostname) {
+        return Promise.resolve(opts.all ? [] : { address: null, family: opts.family === 6 ? 6 : 4 });
       }
-      const fwdOpts = Object.assign({}, opts, { order });
-      return origDnsPromisesLookup.call(this, hostname, fwdOpts);
+      const ipFam = isIpFast(hostname);
+      if (ipFam && (!opts.family || opts.family === ipFam)) {
+        const rec = { address: hostname, family: ipFam };
+        return Promise.resolve(opts.all ? [rec] : rec);
+      }
+      const bunLookup = globalThis.Bun && globalThis.Bun.dns && globalThis.Bun.dns.lookup;
+      if (typeof bunLookup === 'function' && bunLookup !== defaultBunLookup) {
+        const ret = bunLookup(hostname, opts);
+        return Promise.resolve(ret).then((recs) => {
+          if (!Array.isArray(recs)) recs = recs ? [recs] : [];
+          recs = applyOrder(recs, opts.order);
+          return opts.all ? recs : recs[0];
+        });
+      }
+      return origDnsPromisesLookup.call(this, hostname, opts);
     };
     dnsMod.lookup = function lookup(hostname, options, cb) {
-      if (typeof options === 'function') { cb = options; options = {}; }
+      if (typeof options === 'function') { cb = options; options = undefined; }
       if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+      const opts = validateLookupArgs(hostname, options, false);
+      if (!hostname) {
+        const emptyRes = opts.all ? [] : null;
+        const fam = opts.all ? undefined : (opts.family === 6 ? 6 : 4);
+        process.nextTick(() => cb(null, emptyRes, fam));
+        return;
+      }
+      const ipFam = isIpFast(hostname);
+      if (ipFam && (!opts.family || opts.family === ipFam)) {
+        process.nextTick(() => opts.all ? cb(null, [{ address: hostname, family: ipFam }]) : cb(null, hostname, ipFam));
+        return;
+      }
       const bunLookup = globalThis.Bun && globalThis.Bun.dns && globalThis.Bun.dns.lookup;
       if (typeof bunLookup === 'function' && bunLookup !== defaultBunLookup) {
-        const opts = typeof options === 'number' ? { family: options } : (options && typeof options === 'object' ? options : {});
-        dnsPromises.lookup(hostname, opts).then(
-          (res) => opts.all ? cb(null, res) : cb(null, res && res.address, res && res.family),
-          (err) => cb(err)
+        let ret;
+        try {
+          ret = bunLookup(hostname, opts);
+        } catch (err) {
+          process.nextTick(() => cb(err));
+          return;
+        }
+        Promise.resolve(ret).then(
+          (recs) => {
+            if (!Array.isArray(recs)) recs = recs ? [recs] : [];
+            recs = applyOrder(recs, opts.order);
+            if (opts.all) cb(null, recs);
+            else {
+              const first = recs[0];
+              cb(null, first && first.address, first && first.family);
+            }
+          },
+          (err) => process.nextTick(() => cb(err))
         );
         return;
       }
-      const opts = typeof options === 'number' ? { family: options } : (options && typeof options === 'object' ? Object.assign({}, options) : {});
-      if (opts.order === undefined && opts.verbatim === undefined) opts.order = defaultOrder;
       return origDnsLookup.call(this, hostname, opts, cb);
     };
 
@@ -10261,8 +11185,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'address' is invalid. Received '${address}'`, TypeError);
       }
       const p = validatePort(port);
-      dnsPromises.lookupService(address, p).then(
-        (res) => cb(null, res.hostname, res.service),
+      const target = (globalThis.Bun && globalThis.Bun.dns && typeof globalThis.Bun.dns.lookupService === 'function')
+        ? globalThis.Bun.dns.lookupService
+        : bunDns.lookupService;
+      const res = target(address, p);
+      Promise.resolve(res).then(
+        (val) => cb(null, val.hostname, val.service),
         (err) => cb(err)
       );
     };
@@ -10277,9 +11205,175 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     dnsPromises.setDefaultResultOrder = dnsMod.setDefaultResultOrder;
     dnsPromises.getDefaultResultOrder = dnsMod.getDefaultResultOrder;
     dnsMod.getServers = function getServers() { return defaultServers.slice(); };
-    dnsMod.setServers = function setServers(servers) { defaultServers = normalizeServers(servers); };
+    let defaultResolver = null;
+    let defaultPromResolver = null;
+    dnsMod.setServers = function setServers(servers) {
+      defaultServers = normalizeServers(servers);
+      if (defaultResolver) defaultResolver._servers = defaultServers.slice();
+      if (defaultPromResolver) defaultPromResolver._inner._servers = defaultServers.slice();
+    };
     dnsPromises.getServers = dnsMod.getServers;
     dnsPromises.setServers = dnsMod.setServers;
+
+    const DNS_QTYPES = {
+      A: 1, NS: 2, CNAME: 5, SOA: 6, PTR: 12, MX: 15, TXT: 16,
+      AAAA: 28, SRV: 33, NAPTR: 35, ANY: 255, CAA: 257,
+    };
+    let nextDnsTxId = 0x1234;
+    function encodeDnsQuery(hostname, rrtype) {
+      const id = (nextDnsTxId = (nextDnsTxId + 1) & 0xffff);
+      const labels = String(hostname).replace(/\.$/, '').split('.').filter(Boolean);
+      const parts = [Buffer.from([(id >> 8) & 0xff, id & 0xff, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])];
+      for (const lbl of labels) {
+        const b = Buffer.from(lbl, 'utf8');
+        parts.push(Buffer.from([b.length]), b);
+      }
+      const qtype = DNS_QTYPES[String(rrtype).toUpperCase()] || 1;
+      parts.push(Buffer.from([0x00, (qtype >> 8) & 0xff, qtype & 0xff, 0x00, 0x01]));
+      return { id, packet: Buffer.concat(parts) };
+    }
+    function formatIpv6Bytes(buf, off) {
+      const groups = [];
+      for (let i = 0; i < 8; i++) groups.push(buf.readUInt16BE(off + i * 2));
+      let bestStart = -1, bestLen = 0, curStart = -1, curLen = 0;
+      for (let i = 0; i < 8; i++) {
+        if (groups[i] === 0) {
+          if (curStart === -1) { curStart = i; curLen = 1; }
+          else curLen++;
+          if (curLen > bestLen) { bestStart = curStart; bestLen = curLen; }
+        } else { curStart = -1; curLen = 0; }
+      }
+      if (bestLen < 2) return groups.map((g) => g.toString(16)).join(':');
+      const left = groups.slice(0, bestStart).map((g) => g.toString(16)).join(':');
+      const right = groups.slice(bestStart + bestLen).map((g) => g.toString(16)).join(':');
+      return `${left}::${right}`;
+    }
+    function readDnsName(buf, offset, depth) {
+      if (depth > 32) return null;
+      const labels = [];
+      let off = offset;
+      let jumped = false;
+      let endOff = offset;
+      while (true) {
+        if (off >= buf.length) return null;
+        const len = buf[off];
+        if (len === 0) {
+          if (!jumped) endOff = off + 1;
+          break;
+        }
+        if ((len & 0xc0) === 0xc0) {
+          if (off + 1 >= buf.length) return null;
+          const ptr = ((len & 0x3f) << 8) | buf[off + 1];
+          if (!jumped) endOff = off + 2;
+          jumped = true;
+          off = ptr;
+          if (++depth > 32) return null;
+          continue;
+        }
+        if (off + 1 + len > buf.length) return null;
+        labels.push(buf.toString('utf8', off + 1, off + 1 + len));
+        off += 1 + len;
+        if (!jumped) endOff = off;
+      }
+      return { name: labels.join('.'), nextOffset: endOff };
+    }
+    function decodeDnsResponse(buf, expectedId, rrtype, includeTtl) {
+      if (!Buffer.isBuffer(buf)) buf = Buffer.from(buf);
+      if (buf.length < 12) return null;
+      if (buf.readUInt16BE(0) !== expectedId) return null;
+      const qdcount = buf.readUInt16BE(4);
+      const ancount = buf.readUInt16BE(6);
+      let off = 12;
+      for (let i = 0; i < qdcount; i++) {
+        const qn = readDnsName(buf, off, 0);
+        if (!qn || qn.nextOffset + 4 > buf.length) return { badResp: true };
+        off = qn.nextOffset + 4;
+      }
+      const upperRr = String(rrtype).toUpperCase();
+      const answers = [];
+      for (let i = 0; i < ancount; i++) {
+        if (off >= buf.length) return { badResp: true };
+        const rn = readDnsName(buf, off, 0);
+        if (!rn || rn.nextOffset + 10 > buf.length) return { badResp: true };
+        off = rn.nextOffset;
+        const type = buf.readUInt16BE(off);
+        const ttl = buf.readUInt32BE(off + 4);
+        const rdlen = buf.readUInt16BE(off + 8);
+        off += 10;
+        if (off + rdlen > buf.length) return { badResp: true };
+        const rdEnd = off + rdlen;
+        if (type === 1 && rdlen === 4) {
+          const address = `${buf[off]}.${buf[off + 1]}.${buf[off + 2]}.${buf[off + 3]}`;
+          if (upperRr === 'ANY') answers.push({ type: 'A', address, ttl });
+          else answers.push(includeTtl ? { address, ttl } : address);
+        } else if (type === 28 && rdlen === 16) {
+          const address = formatIpv6Bytes(buf, off);
+          if (upperRr === 'ANY') answers.push({ type: 'AAAA', address, ttl });
+          else answers.push(includeTtl ? { address, ttl } : address);
+        } else if (type === 2 || type === 5 || type === 12) {
+          const n = readDnsName(buf, off, 0);
+          if (!n) return { badResp: true };
+          const tName = type === 2 ? 'NS' : (type === 5 ? 'CNAME' : 'PTR');
+          answers.push(upperRr === 'ANY' ? { type: tName, value: n.name } : n.name);
+        } else if (type === 15 && rdlen >= 2) {
+          const priority = buf.readUInt16BE(off);
+          const ex = readDnsName(buf, off + 2, 0);
+          if (!ex) return { badResp: true };
+          answers.push(upperRr === 'ANY' ? { type: 'MX', priority, exchange: ex.name } : { priority, exchange: ex.name });
+        } else if (type === 16) {
+          const entries = [];
+          let p = off;
+          while (p < rdEnd) {
+            const slen = buf[p++];
+            if (p + slen > rdEnd) return { badResp: true };
+            entries.push(buf.toString('utf8', p, p + slen));
+            p += slen;
+          }
+          answers.push(upperRr === 'ANY' ? { type: 'TXT', entries } : entries);
+        } else if (type === 6) {
+          const ns = readDnsName(buf, off, 0);
+          if (!ns) return { badResp: true };
+          const hm = readDnsName(buf, ns.nextOffset, 0);
+          if (!hm || hm.nextOffset + 20 > rdEnd) return { badResp: true };
+          const p = hm.nextOffset;
+          const soa = {
+            nsname: ns.name,
+            hostmaster: hm.name,
+            serial: buf.readUInt32BE(p),
+            refresh: buf.readUInt32BE(p + 4),
+            retry: buf.readUInt32BE(p + 8),
+            expire: buf.readUInt32BE(p + 12),
+            minttl: buf.readUInt32BE(p + 16),
+          };
+          answers.push(upperRr === 'ANY' ? Object.assign({ type: 'SOA' }, soa) : soa);
+        } else if (type === 33 && rdlen >= 6) {
+          const priority = buf.readUInt16BE(off);
+          const weight = buf.readUInt16BE(off + 2);
+          const port = buf.readUInt16BE(off + 4);
+          const target = readDnsName(buf, off + 6, 0);
+          if (!target) return { badResp: true };
+          answers.push(upperRr === 'ANY' ? { type: 'SRV', priority, weight, port, name: target.name } : { priority, weight, port, name: target.name });
+        } else if (type === 257 && rdlen >= 2) {
+          const critical = buf[off];
+          const tagLen = buf[off + 1];
+          if (off + 2 + tagLen > rdEnd) return { badResp: true };
+          const tag = buf.toString('utf8', off + 2, off + 2 + tagLen);
+          const val = buf.toString('utf8', off + 2 + tagLen, rdEnd);
+          const rec = upperRr === 'ANY' ? { type: 'CAA', critical } : { critical };
+          rec[tag] = val;
+          answers.push(rec);
+        }
+        off = rdEnd;
+      }
+      if (upperRr === 'SOA') return { value: answers[0] };
+      return { value: answers };
+    }
+
+    function querySyscallName(rrtype) {
+      const s = String(rrtype || 'A');
+      if (s.toUpperCase() === 'A') return 'queryA';
+      return 'query' + s[0].toUpperCase() + s.slice(1).toLowerCase();
+    }
 
     class Resolver {
       constructor(options) {
@@ -10296,26 +11390,62 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         };
       }
       getServers() { const s = this._handle.getServers(); return Array.isArray(s) ? s : []; }
-      setServers(servers) { this._servers = normalizeServers(servers); }
-      setLocalAddress() {}
+      setServers(servers) {
+        if (this._pending.size > 0) {
+          throw nodeErr('ERR_DNS_SET_SERVERS_FAILED', 'c-ares failed to set servers: "There are pending queries"');
+        }
+        this._servers = normalizeServers(servers);
+      }
+      setLocalAddress(ipv4, ipv6) {
+        if (ipv4 === undefined && ipv6 === undefined) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "ipv4" argument must be of type string. Received undefined', TypeError);
+        }
+        if (ipv4 !== undefined && typeof ipv4 !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "ipv4" argument must be of type string.', TypeError);
+        }
+        if (ipv6 !== undefined && typeof ipv6 !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "ipv6" argument must be of type string.', TypeError);
+        }
+        const checkIp = (ip) => (builtins.net && typeof builtins.net.isIP === 'function') ? builtins.net.isIP(ip) : 0;
+        if (ipv6 === undefined) {
+          const fam = checkIp(ipv4);
+          if (fam !== 4 && fam !== 6) {
+            throw nodeErr('ERR_INVALID_IP_ADDRESS', `Invalid IP address: ${ipv4}`);
+          }
+          if (fam === 4) this._localIpv4 = ipv4;
+          else this._localIpv6 = ipv4;
+        } else {
+          if (ipv4 !== undefined && checkIp(ipv4) !== 4) {
+            throw nodeErr('ERR_INVALID_IP_ADDRESS', `Invalid IPv4 address: ${ipv4}`);
+          }
+          if (checkIp(ipv6) !== 6) {
+            throw nodeErr('ERR_INVALID_IP_ADDRESS', `Invalid IPv6 address: ${ipv6}`);
+          }
+          this._localIpv4 = ipv4;
+          this._localIpv6 = ipv6;
+        }
+      }
       cancel() {
         this._cancelled = true;
         for (const fn of Array.from(this._pending)) fn();
         this._pending.clear();
       }
-      _runQuery(hostname, rrtype, cb, syscallOverride) {
+      _runQuery(hostname, rrtype, cb, syscallOverride, includeTtl) {
         if (typeof hostname !== 'string') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "hostname" argument must be of type string.', TypeError);
         if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
-        const syscall = syscallOverride || `query${rrtype}`;
+        const syscall = syscallOverride || querySyscallName(rrtype);
         let done = false;
         let timer = null;
         let sock = null;
+        const cleanup = () => {
+          this._pending.delete(onCancel);
+          if (timer !== null) { clearTimeout(timer); timer = null; }
+          if (sock) { try { sock.close(); } catch {} sock = null; }
+        };
         const onCancel = () => {
           if (done) return;
           done = true;
-          this._pending.delete(onCancel);
-          if (timer !== null) clearTimeout(timer);
-          if (sock) { try { sock.close(); } catch {} sock = null; }
+          cleanup();
           const e = new Error(`${syscall} ECANCELLED ${hostname}`);
           e.code = 'ECANCELLED';
           e.syscall = syscall;
@@ -10331,15 +11461,29 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           const isV6 = host.includes(':');
           try {
             sock = builtins.dgram.createSocket(isV6 ? 'udp6' : 'udp4');
-            // Minimal valid DNS header (12 bytes) + 0-length question
-            const pkt = Buffer.from([0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01]);
-            sock.send(pkt, port, host, () => {});
-            const ms = this._timeout > 0 ? this._timeout : 5000;
+            const { id, packet } = encodeDnsQuery(hostname, rrtype);
+            sock.on('message', (msg) => {
+              if (done) return;
+              const decoded = decodeDnsResponse(msg, id, rrtype, includeTtl);
+              if (!decoded) return;
+              done = true;
+              cleanup();
+              if (decoded.badResp) {
+                const e = new Error(`${syscall} EBADRESP ${hostname}`);
+                e.code = 'EBADRESP';
+                e.syscall = syscall;
+                e.hostname = hostname;
+                cb(e);
+              } else {
+                cb(null, decoded.value);
+              }
+            });
+            sock.send(packet, port, host, () => {});
+            const ms = this._timeout >= 0 ? Math.max(this._timeout, 15) : 5000;
             timer = setTimeout(() => {
-              this._pending.delete(onCancel);
               if (done) return;
               done = true;
-              if (sock) { try { sock.close(); } catch {} sock = null; }
+              cleanup();
               const e = new Error(`${syscall} ETIMEOUT ${hostname}`);
               e.code = 'ETIMEOUT';
               e.syscall = syscall;
@@ -10368,18 +11512,28 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof rrtype === 'function') { cb = rrtype; rrtype = 'A'; }
         this._runQuery(hostname, rrtype || 'A', cb);
       }
-      resolve4(hostname, opts, cb) { if (typeof opts === 'function') cb = opts; this._runQuery(hostname, 'A', cb); }
-      resolve6(hostname, opts, cb) { if (typeof opts === 'function') cb = opts; this._runQuery(hostname, 'AAAA', cb); }
-      resolveAny(hostname, cb) { this._runQuery(hostname, 'ANY', cb); }
-      resolveCaa(hostname, cb) { this._runQuery(hostname, 'CAA', cb); }
-      resolveCname(hostname, cb) { this._runQuery(hostname, 'CNAME', cb); }
-      resolveMx(hostname, cb) { this._runQuery(hostname, 'MX', cb); }
-      resolveNaptr(hostname, cb) { this._runQuery(hostname, 'NAPTR', cb); }
-      resolveNs(hostname, cb) { this._runQuery(hostname, 'NS', cb); }
-      resolvePtr(hostname, cb) { this._runQuery(hostname, 'PTR', cb); }
-      resolveSoa(hostname, cb) { this._runQuery(hostname, 'SOA', cb); }
-      resolveSrv(hostname, cb) { this._runQuery(hostname, 'SRV', cb); }
-      resolveTxt(hostname, cb) { this._runQuery(hostname, 'TXT', cb); }
+      resolve4(hostname, opts, cb) {
+        let ttl = false;
+        if (typeof opts === 'function') cb = opts;
+        else if (opts && typeof opts === 'object') ttl = !!opts.ttl;
+        this._runQuery(hostname, 'A', cb, 'queryA', ttl);
+      }
+      resolve6(hostname, opts, cb) {
+        let ttl = false;
+        if (typeof opts === 'function') cb = opts;
+        else if (opts && typeof opts === 'object') ttl = !!opts.ttl;
+        this._runQuery(hostname, 'AAAA', cb, 'queryAaaa', ttl);
+      }
+      resolveAny(hostname, cb) { this._runQuery(hostname, 'ANY', cb, 'queryAny'); }
+      resolveCaa(hostname, cb) { this._runQuery(hostname, 'CAA', cb, 'queryCaa'); }
+      resolveCname(hostname, cb) { this._runQuery(hostname, 'CNAME', cb, 'queryCname'); }
+      resolveMx(hostname, cb) { this._runQuery(hostname, 'MX', cb, 'queryMx'); }
+      resolveNaptr(hostname, cb) { this._runQuery(hostname, 'NAPTR', cb, 'queryNaptr'); }
+      resolveNs(hostname, cb) { this._runQuery(hostname, 'NS', cb, 'queryNs'); }
+      resolvePtr(hostname, cb) { this._runQuery(hostname, 'PTR', cb, 'queryPtr'); }
+      resolveSoa(hostname, cb) { this._runQuery(hostname, 'SOA', cb, 'querySoa'); }
+      resolveSrv(hostname, cb) { this._runQuery(hostname, 'SRV', cb, 'querySrv'); }
+      resolveTxt(hostname, cb) { this._runQuery(hostname, 'TXT', cb, 'queryTxt'); }
       reverse(ip, cb) { this._runQuery(ip, 'PTR', cb, 'getHostByAddr'); }
     }
 
@@ -10392,6 +11546,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       setLocalAddress(v4, v6) { this._inner.setLocalAddress(v4, v6); }
       cancel() { this._inner.cancel(); }
       _prom(method, ...args) {
+        const hostname = args[0];
+        if (typeof hostname !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "hostname" argument must be of type string.', TypeError);
+        }
         return new Promise((resolve, reject) => {
           try {
             this._inner[method](...args, (err, res) => err ? reject(err) : resolve(res));
@@ -10418,11 +11576,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
     dnsMod.Resolver = Resolver;
     dnsPromises.Resolver = PromisesResolver;
-    const defaultResolver = new Resolver();
-    const defaultPromResolver = new PromisesResolver();
+    defaultResolver = new Resolver();
+    defaultPromResolver = new PromisesResolver();
     for (const m of ['resolve', 'resolve4', 'resolve6', 'resolveAny', 'resolveCaa', 'resolveCname', 'resolveMx', 'resolveNaptr', 'resolveNs', 'resolvePtr', 'resolveSoa', 'resolveSrv', 'resolveTxt', 'reverse']) {
-      if (typeof dnsMod[m] !== 'function') dnsMod[m] = defaultResolver[m].bind(defaultResolver);
-      if (typeof dnsPromises[m] !== 'function') dnsPromises[m] = defaultPromResolver[m].bind(defaultPromResolver);
+      dnsMod[m] = defaultResolver[m].bind(defaultResolver);
+      dnsPromises[m] = defaultPromResolver[m].bind(defaultPromResolver);
     }
     builtins['dns/promises'] = builtins['node:dns/promises'] = dnsPromises;
     void origDnsLookup;
@@ -15891,10 +17049,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
   }
 
-  // Expose node:tty ReadStream constructor for CLI prompt libraries (e.g. @stacksjs/clapp)
-  if (builtins.tty && typeof builtins.tty.ReadStream !== 'function' && builtins.stream) {
+  // Expose node:tty ReadStream and compat WriteStream (delegating cursor/clear methods live to builtins.readline)
+  if (builtins.tty && builtins.stream) {
     const BaseReadable = builtins.stream.Duplex || builtins.stream.Readable;
-    if (typeof BaseReadable === 'function') {
+    if (typeof builtins.tty.ReadStream !== 'function' && typeof BaseReadable === 'function') {
       class ReadStream extends BaseReadable {
         constructor(fd, options) {
           if (typeof fd !== 'number' || !Number.isInteger(fd) || fd < 0 || fd > 0x7fffffff) {
@@ -15919,6 +17077,60 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       builtins.tty.ReadStream = ReadStream;
       if (builtins['node:tty']) builtins['node:tty'].ReadStream = ReadStream;
+    }
+    const OrigWriteStream = builtins.tty.WriteStream;
+    const BaseWritable = builtins.stream.Writable;
+    if (typeof BaseWritable === 'function') {
+      class CompatWriteStream extends BaseWritable {
+        constructor(fd, options) {
+          if (typeof fd !== 'number' || !Number.isInteger(fd) || fd < 0 || fd > 0x7fffffff) {
+            const err = new RangeError('fd must be a positive integer');
+            err.code = 'ERR_INVALID_FD';
+            throw err;
+          }
+          if (typeof OrigWriteStream === 'function' && builtins.tty.isatty && builtins.tty.isatty(fd) && (options === undefined || options === null)) {
+            try {
+              const real = new OrigWriteStream(fd);
+              real.clearLine = CompatWriteStream.prototype.clearLine;
+              real.clearScreenDown = CompatWriteStream.prototype.clearScreenDown;
+              real.cursorTo = CompatWriteStream.prototype.cursorTo;
+              real.moveCursor = CompatWriteStream.prototype.moveCursor;
+              return real;
+            } catch {}
+          }
+          super(options && typeof options === 'object' ? options : undefined);
+          this.fd = fd;
+          this.isTTY = true;
+          this.columns = 80;
+          this.rows = 24;
+        }
+        _write(chunk, encoding, callback) {
+          if (typeof callback === 'function') callback();
+        }
+        getWindowSize() { return [this.columns, this.rows]; }
+        clearLine(direction, callback) {
+          return builtins.readline.clearLine(this, direction, callback);
+        }
+        clearScreenDown(callback) {
+          return builtins.readline.clearScreenDown(this, callback);
+        }
+        cursorTo(x, y, callback) {
+          return builtins.readline.cursorTo(this, x, y, callback);
+        }
+        moveCursor(dx, dy, callback) {
+          return builtins.readline.moveCursor(this, dx, dy, callback);
+        }
+      }
+      if (typeof OrigWriteStream === 'function') {
+        if (typeof OrigWriteStream.prototype.getColorDepth === 'function') {
+          CompatWriteStream.prototype.getColorDepth = OrigWriteStream.prototype.getColorDepth;
+        }
+        if (typeof OrigWriteStream.prototype.hasColors === 'function') {
+          CompatWriteStream.prototype.hasColors = OrigWriteStream.prototype.hasColors;
+        }
+      }
+      builtins.tty.WriteStream = CompatWriteStream;
+      if (builtins['node:tty']) builtins['node:tty'].WriteStream = CompatWriteStream;
     }
   }
 
@@ -16343,9 +17555,96 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
   }
 
-  if (builtins.domain && typeof builtins.domain.createDomain !== 'function' && typeof builtins.domain.create === 'function') {
-    builtins.domain.createDomain = builtins.domain.create;
-    if (builtins['node:domain']) builtins['node:domain'].createDomain = builtins.domain.create;
+  if (builtins.domain) {
+    const domainMod = builtins.domain;
+    const domainStack = [];
+    const syncActive = () => {
+      const top = domainStack.length > 0 ? domainStack[domainStack.length - 1] : null;
+      domainMod.active = top;
+      if (builtins['node:domain']) builtins['node:domain'].active = top;
+      if (typeof process !== 'undefined' && process) process.domain = top;
+    };
+    class CompatDomain extends EventEmitter {
+      constructor() {
+        super();
+        this.members = [];
+        this._disposed = false;
+      }
+      enter() {
+        if (this._disposed) return;
+        domainStack.push(this);
+        syncActive();
+      }
+      exit() {
+        const idx = domainStack.lastIndexOf(this);
+        if (idx !== -1) domainStack.length = idx;
+        syncActive();
+      }
+      add(emitter) {
+        if (!emitter || (typeof emitter !== 'object' && typeof emitter !== 'function')) return;
+        if (emitter.domain === this) return;
+        if (emitter.domain) emitter.domain.remove(emitter);
+        emitter.domain = this;
+        this.members.push(emitter);
+      }
+      remove(emitter) {
+        if (emitter && emitter.domain === this) emitter.domain = null;
+        const idx = this.members.indexOf(emitter);
+        if (idx !== -1) this.members.splice(idx, 1);
+      }
+      run(fn, ...args) {
+        this.enter();
+        try {
+          return fn.apply(this, args);
+        } catch (err) {
+          this.exit();
+          if (this.listenerCount('error') > 0) {
+            this.emit('error', err);
+          } else {
+            throw err;
+          }
+        } finally {
+          if (domainStack[domainStack.length - 1] === this) this.exit();
+        }
+      }
+      bind(cb) {
+        const self = this;
+        return function(...args) {
+          return self.run(cb, ...args);
+        };
+      }
+      intercept(cb) {
+        const self = this;
+        return function(err, ...args) {
+          if (err) {
+            if (self.listenerCount('error') > 0) { self.emit('error', err); return; }
+            throw err;
+          }
+          return self.run(cb, ...args);
+        };
+      }
+      dispose() {
+        if (this._disposed) return;
+        this._disposed = true;
+        this.emit('dispose');
+        for (const m of this.members.slice()) this.remove(m);
+        this.members.length = 0;
+        this.exit();
+      }
+    }
+    const createDomainFn = () => new CompatDomain();
+    domainMod.Domain = CompatDomain;
+    domainMod.create = createDomainFn;
+    domainMod.createDomain = createDomainFn;
+    domainMod._stack = domainStack;
+    domainMod.active = null;
+    if (builtins['node:domain']) {
+      builtins['node:domain'].Domain = CompatDomain;
+      builtins['node:domain'].create = createDomainFn;
+      builtins['node:domain'].createDomain = createDomainFn;
+      builtins['node:domain']._stack = domainStack;
+      builtins['node:domain'].active = null;
+    }
   }
 
   if (builtins.async_hooks && !builtins.async_hooks.asyncWrapProviders) {

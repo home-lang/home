@@ -18,6 +18,10 @@ pub const ElfWriter = struct {
     line_entries: []const dwarf.LineEntry = &.{},
     source_file: []const u8 = "main.home",
     comp_dir: []const u8 = ".",
+    /// Emit per-function `.text.<name>` sections in `ET_REL` objects so `--gc-sections`
+    /// can strip unused functions individually. Leave `false` when `__text` contains
+    /// cross-symbol PC-relative references without relocations.
+    split_function_sections: bool = false,
 
     pub const Arch = enum { x86_64, aarch64 };
 
@@ -34,6 +38,12 @@ pub const ElfWriter = struct {
     const SHF_WRITE: u64 = 1;
     const SHF_ALLOC: u64 = 2;
     const SHF_EXECINSTR: u64 = 4;
+
+    const PT_LOAD: u32 = 1;
+    const PT_GNU_STACK: u32 = 0x6474e551;
+    const PF_X: u32 = 1;
+    const PF_W: u32 = 2;
+    const PF_R: u32 = 4;
 
     pub fn init(allocator: std.mem.Allocator, code: []const u8, data: []const u8) ElfWriter {
         return .{
@@ -94,7 +104,11 @@ pub const ElfWriter = struct {
         defer symtab.deinit(self.allocator);
         try symtab.appendNTimes(self.allocator, 0, 24); // STN_UNDEF
 
+        var seen_syms = std.StringHashMap(void).init(self.allocator);
+        defer seen_syms.deinit();
         for (self.symbols) |sym| {
+            if (seen_syms.contains(sym.name)) continue;
+            try seen_syms.put(sym.name, {});
             const name_off: u32 = @intCast(strtab.items.len);
             try strtab.appendSlice(self.allocator, sym.name);
             try strtab.append(self.allocator, 0);
@@ -103,14 +117,16 @@ pub const ElfWriter = struct {
 
         const shstrtab = "\x00.text\x00.data\x00.debug_line\x00.debug_abbrev\x00.debug_info\x00.symtab\x00.strtab\x00.shstrtab\x00";
 
-        // Layout:
-        //   [0x0000] ELF64 header (64B) + 2 PT_LOAD phdrs (112B)
-        //   [0x1000] .text (code) + page padding + .data (matches NativeCodegen.patchStringFixups)
-        const data_file_off: u64 = page_size + std.mem.alignForward(u64, @max(self.code.len, 1), page_size);
-        const load_end: u64 = data_file_off + self.data.len;
-        const load_filesz: u64 = std.mem.alignForward(u64, load_end - page_size, page_size);
+        // W^X Layout:
+        //   [0x0000] ELF64 header (64B) + PT_LOAD(RO) + PT_LOAD(RX) + [PT_LOAD(RW)] + PT_GNU_STACK(RW)
+        //   [0x1000] .text (code, PF_R|PF_X)
+        //   [data_file_off] .data (writable data, PF_R|PF_W, page-aligned, matches NativeCodegen.patchStringFixups)
+        const text_filesz: u64 = std.mem.alignForward(u64, @max(self.code.len, 1), page_size);
+        const data_file_off: u64 = page_size + text_filesz;
+        const data_filesz: u64 = if (self.data.len > 0) std.mem.alignForward(u64, self.data.len, page_size) else 0;
+        const load_end_aligned: u64 = data_file_off + data_filesz;
 
-        const dbg_line_off: u64 = page_size + load_filesz;
+        const dbg_line_off: u64 = load_end_aligned;
         const dbg_abbrev_off: u64 = dbg_line_off + dwarf_secs.debug_line.len;
         const dbg_info_off: u64 = dbg_abbrev_off + dwarf_secs.debug_abbrev.len;
         const symtab_off: u64 = std.mem.alignForward(u64, dbg_info_off + dwarf_secs.debug_info.len, 8);
@@ -120,6 +136,10 @@ pub const ElfWriter = struct {
 
         const file = try Io.Dir.cwd().createFile(io_val, path, .{});
         defer file.close(io_val);
+
+        const has_data = self.data.len > 0;
+        const phnum: u16 = if (has_data) 4 else 3;
+        const hdr_bytes: u64 = 64 + @as(u64, phnum) * 56;
 
         // ELF64 header (e_type = ET_DYN for PIE)
         var ehdr: [64]u8 = @splat(0);
@@ -138,35 +158,60 @@ pub const ElfWriter = struct {
         std.mem.writeInt(u64, ehdr[40..48], shdr_off, .little); // e_shoff
         std.mem.writeInt(u16, ehdr[52..54], 64, .little); // e_ehsize
         std.mem.writeInt(u16, ehdr[54..56], 56, .little); // e_phentsize
-        std.mem.writeInt(u16, ehdr[56..58], 2, .little); // e_phnum
+        std.mem.writeInt(u16, ehdr[56..58], phnum, .little); // e_phnum
         std.mem.writeInt(u16, ehdr[58..60], 64, .little); // e_shentsize
         std.mem.writeInt(u16, ehdr[60..62], 9, .little); // e_shnum
         std.mem.writeInt(u16, ehdr[62..64], 8, .little); // e_shstrndx (.shstrtab)
         try file.writePositionalAll(io_val, &ehdr, 0);
 
         // Program header 0: PT_LOAD for ELF headers at vaddr 0x0 (RO)
+        var ph_pos: u64 = 64;
         var ph0: [56]u8 = @splat(0);
-        std.mem.writeInt(u32, ph0[0..4], 1, .little); // PT_LOAD
-        std.mem.writeInt(u32, ph0[4..8], 4, .little); // PF_R
+        std.mem.writeInt(u32, ph0[0..4], PT_LOAD, .little);
+        std.mem.writeInt(u32, ph0[4..8], PF_R, .little);
         std.mem.writeInt(u64, ph0[8..16], 0, .little); // p_offset
         std.mem.writeInt(u64, ph0[16..24], 0, .little); // p_vaddr
         std.mem.writeInt(u64, ph0[24..32], 0, .little); // p_paddr
-        std.mem.writeInt(u64, ph0[32..40], 176, .little); // p_filesz
-        std.mem.writeInt(u64, ph0[40..48], 176, .little); // p_memsz
+        std.mem.writeInt(u64, ph0[32..40], hdr_bytes, .little); // p_filesz
+        std.mem.writeInt(u64, ph0[40..48], hdr_bytes, .little); // p_memsz
         std.mem.writeInt(u64, ph0[48..56], page_size, .little);
-        try file.writePositionalAll(io_val, &ph0, 64);
+        try file.writePositionalAll(io_val, &ph0, ph_pos);
+        ph_pos += 56;
 
-        // Program header 1: PT_LOAD for code + data at vaddr 0x1000 (RWX)
+        // Program header 1: PT_LOAD for .text code at vaddr 0x1000 (RX only — W^X!)
         var ph1: [56]u8 = @splat(0);
-        std.mem.writeInt(u32, ph1[0..4], 1, .little); // PT_LOAD
-        std.mem.writeInt(u32, ph1[4..8], if (self.data.len > 0) 7 else 5, .little);
+        std.mem.writeInt(u32, ph1[0..4], PT_LOAD, .little);
+        std.mem.writeInt(u32, ph1[4..8], PF_R | PF_X, .little);
         std.mem.writeInt(u64, ph1[8..16], page_size, .little);
         std.mem.writeInt(u64, ph1[16..24], page_size, .little);
         std.mem.writeInt(u64, ph1[24..32], page_size, .little);
-        std.mem.writeInt(u64, ph1[32..40], load_filesz, .little);
-        std.mem.writeInt(u64, ph1[40..48], load_filesz, .little);
+        std.mem.writeInt(u64, ph1[32..40], text_filesz, .little);
+        std.mem.writeInt(u64, ph1[40..48], text_filesz, .little);
         std.mem.writeInt(u64, ph1[48..56], page_size, .little);
-        try file.writePositionalAll(io_val, &ph1, 120);
+        try file.writePositionalAll(io_val, &ph1, ph_pos);
+        ph_pos += 56;
+
+        // Program header 2 (optional): PT_LOAD for .data at data_file_off (RW only — W^X!)
+        if (has_data) {
+            var ph_data: [56]u8 = @splat(0);
+            std.mem.writeInt(u32, ph_data[0..4], PT_LOAD, .little);
+            std.mem.writeInt(u32, ph_data[4..8], PF_R | PF_W, .little);
+            std.mem.writeInt(u64, ph_data[8..16], data_file_off, .little);
+            std.mem.writeInt(u64, ph_data[16..24], data_file_off, .little);
+            std.mem.writeInt(u64, ph_data[24..32], data_file_off, .little);
+            std.mem.writeInt(u64, ph_data[32..40], data_filesz, .little);
+            std.mem.writeInt(u64, ph_data[40..48], data_filesz, .little);
+            std.mem.writeInt(u64, ph_data[48..56], page_size, .little);
+            try file.writePositionalAll(io_val, &ph_data, ph_pos);
+            ph_pos += 56;
+        }
+
+        // Final program header: PT_GNU_STACK (RW, non-executable stack!)
+        var ph_stack: [56]u8 = @splat(0);
+        std.mem.writeInt(u32, ph_stack[0..4], PT_GNU_STACK, .little);
+        std.mem.writeInt(u32, ph_stack[4..8], PF_R | PF_W, .little);
+        std.mem.writeInt(u64, ph_stack[48..56], 16, .little);
+        try file.writePositionalAll(io_val, &ph_stack, ph_pos);
 
         // Write .text, .data, DWARF, .symtab, .strtab, .shstrtab
         try file.writePositionalAll(io_val, self.code, page_size);
@@ -242,25 +287,38 @@ pub const ElfWriter = struct {
         defer symtab.deinit(self.allocator);
         try symtab.appendNTimes(self.allocator, 0, 24); // index 0 = STN_UNDEF
 
-        // Defined local/global function symbols in `.text` (section index 1).
+        // Deduplicate defined symbols and map them into `sym_indices` so relocations against
+        // already-defined symbols never emit conflicting `SHN_UNDEF` duplicate entries.
+        var sym_indices = std.StringHashMap(u32).init(self.allocator);
+        defer sym_indices.deinit();
+        var next_sym_idx: u32 = 1;
+
+        const use_split_text = self.split_function_sections and self.symbols.len > 1;
+        // Track unique defined symbols in order so split `.text.<fn>` sections map 1:1.
+        var unique_syms = std.ArrayList(dwarf.FuncSymbol).empty;
+        defer unique_syms.deinit(self.allocator);
+
         for (self.symbols) |sym| {
+            if (sym_indices.contains(sym.name)) continue;
+            const shndx: u16 = if (use_split_text) @intCast(10 + unique_syms.items.len) else 1;
+            const sym_val: u64 = if (use_split_text) 0 else sym.code_offset;
             const name_off: u32 = @intCast(strtab.items.len);
             try strtab.appendSlice(self.allocator, sym.name);
             try strtab.append(self.allocator, 0);
-            try appendElf64Sym(&symtab, self.allocator, name_off, (1 << 4) | 2, 1, sym.code_offset, sym.code_size);
+            try appendElf64Sym(&symtab, self.allocator, name_off, (1 << 4) | 2, shndx, sym_val, sym.code_size);
+            try sym_indices.put(sym.name, next_sym_idx);
+            try unique_syms.append(self.allocator, sym);
+            next_sym_idx += 1;
         }
 
         // Deduplicate external undefined symbols referenced by `relocs` (STB_GLOBAL, SHN_UNDEF=0).
-        var ext_sym_indices = std.StringHashMap(u32).init(self.allocator);
-        defer ext_sym_indices.deinit();
-        var next_sym_idx: u32 = @intCast(1 + self.symbols.len);
         for (relocs) |r| {
-            if (!ext_sym_indices.contains(r.symbol)) {
+            if (!sym_indices.contains(r.symbol)) {
                 const name_off: u32 = @intCast(strtab.items.len);
                 try strtab.appendSlice(self.allocator, r.symbol);
                 try strtab.append(self.allocator, 0);
                 try appendElf64Sym(&symtab, self.allocator, name_off, (1 << 4) | 0, 0, 0, 0);
-                try ext_sym_indices.put(r.symbol, next_sym_idx);
+                try sym_indices.put(r.symbol, next_sym_idx);
                 next_sym_idx += 1;
             }
         }
@@ -268,37 +326,161 @@ pub const ElfWriter = struct {
         // Build `.rela.text` entries (24 bytes each: r_offset: u64, r_info: u64, r_addend: i64).
         var rela_text = std.ArrayList(u8).empty;
         defer rela_text.deinit(self.allocator);
-        for (relocs) |r| {
-            const sym_idx = ext_sym_indices.get(r.symbol) orelse continue;
-            const r_info: u64 = (@as(u64, sym_idx) << 32) | @as(u64, r.r_type);
-            var entry: [24]u8 = undefined;
-            std.mem.writeInt(u64, entry[0..8], r.offset, .little);
-            std.mem.writeInt(u64, entry[8..16], r_info, .little);
-            std.mem.writeInt(i64, entry[16..24], r.addend, .little);
-            try rela_text.appendSlice(self.allocator, &entry);
+        if (!use_split_text) {
+            for (relocs) |r| {
+                const sym_idx = sym_indices.get(r.symbol) orelse continue;
+                const r_info: u64 = (@as(u64, sym_idx) << 32) | @as(u64, r.r_type);
+                var entry: [24]u8 = undefined;
+                std.mem.writeInt(u64, entry[0..8], r.offset, .little);
+                std.mem.writeInt(u64, entry[8..16], r_info, .little);
+                std.mem.writeInt(i64, entry[16..24], r.addend, .little);
+                try rela_text.appendSlice(self.allocator, &entry);
+            }
         }
 
-        const has_rela = rela_text.items.len > 0;
-        const shstrtab = if (has_rela)
-            "\x00.text\x00.data\x00.debug_line\x00.debug_abbrev\x00.debug_info\x00.symtab\x00.strtab\x00.shstrtab\x00.rela.text\x00"
-        else
-            "\x00.text\x00.data\x00.debug_line\x00.debug_abbrev\x00.debug_info\x00.symtab\x00.strtab\x00.shstrtab\x00";
+        // Dynamic `.shstrtab` including `.note.GNU-stack` (eliminates GNU ld executable-stack warning)
+        // and optional per-function `.text.<fn>` / `.rela.text.<fn>` sections.
+        var shstrtab = std.ArrayList(u8).empty;
+        defer shstrtab.deinit(self.allocator);
+        const addShName = struct {
+            fn f(buf: *std.ArrayList(u8), alloc: std.mem.Allocator, name: []const u8) !u32 {
+                const off: u32 = @intCast(buf.items.len);
+                try buf.appendSlice(alloc, name);
+                try buf.append(alloc, 0);
+                return off;
+            }
+        }.f;
+        try shstrtab.append(self.allocator, 0);
+        const sh_text = try addShName(&shstrtab, self.allocator, ".text");
+        const sh_data = try addShName(&shstrtab, self.allocator, ".data");
+        const sh_dbg_line = try addShName(&shstrtab, self.allocator, ".debug_line");
+        const sh_dbg_abbr = try addShName(&shstrtab, self.allocator, ".debug_abbrev");
+        const sh_dbg_info = try addShName(&shstrtab, self.allocator, ".debug_info");
+        const sh_symtab = try addShName(&shstrtab, self.allocator, ".symtab");
+        const sh_strtab = try addShName(&shstrtab, self.allocator, ".strtab");
+        const sh_shstrtab = try addShName(&shstrtab, self.allocator, ".shstrtab");
+        const sh_gnu_stack = try addShName(&shstrtab, self.allocator, ".note.GNU-stack");
+        const has_rela = !use_split_text and rela_text.items.len > 0;
+        const sh_rela_text: u32 = if (has_rela) try addShName(&shstrtab, self.allocator, ".rela.text") else 0;
+
+        // Per-function split sections when `use_split_text` is enabled.
+        const SplitSec = struct {
+            name_off: u32,
+            rela_name_off: u32,
+            code_off: usize,
+            code_size: usize,
+            file_off: u64,
+            rela_off: u64,
+            rela_bytes: std.ArrayList(u8),
+        };
+        var split_secs = std.ArrayList(SplitSec).empty;
+        defer {
+            for (split_secs.items) |*ss| ss.rela_bytes.deinit(self.allocator);
+            split_secs.deinit(self.allocator);
+        }
+        if (use_split_text) {
+            for (unique_syms.items) |sym| {
+                const sec_name = try std.fmt.allocPrint(self.allocator, ".text.{s}", .{sym.name});
+                defer self.allocator.free(sec_name);
+                const noff = try addShName(&shstrtab, self.allocator, sec_name);
+                var rbytes = std.ArrayList(u8).empty;
+                errdefer rbytes.deinit(self.allocator);
+                const fn_start: usize = @intCast(sym.code_offset);
+                const fn_end: usize = @min(self.code.len, fn_start + @as(usize, @intCast(sym.code_size)));
+                for (relocs) |r| {
+                    if (r.offset >= fn_start and r.offset < fn_end) {
+                        const sym_idx = sym_indices.get(r.symbol) orelse continue;
+                        const r_info: u64 = (@as(u64, sym_idx) << 32) | @as(u64, r.r_type);
+                        var entry: [24]u8 = undefined;
+                        std.mem.writeInt(u64, entry[0..8], r.offset - fn_start, .little);
+                        std.mem.writeInt(u64, entry[8..16], r_info, .little);
+                        std.mem.writeInt(i64, entry[16..24], r.addend, .little);
+                        try rbytes.appendSlice(self.allocator, &entry);
+                    }
+                }
+                const rnoff: u32 = if (rbytes.items.len > 0) blk: {
+                    const rname = try std.fmt.allocPrint(self.allocator, ".rela.text.{s}", .{sym.name});
+                    defer self.allocator.free(rname);
+                    break :blk try addShName(&shstrtab, self.allocator, rname);
+                } else 0;
+                try split_secs.append(self.allocator, .{
+                    .name_off = noff,
+                    .rela_name_off = rnoff,
+                    .code_off = fn_start,
+                    .code_size = fn_end - fn_start,
+                    .file_off = 0,
+                    .rela_off = 0,
+                    .rela_bytes = rbytes,
+                });
+            }
+        }
 
         const text_off: u64 = 64;
-        const data_off: u64 = std.mem.alignForward(u64, text_off + self.code.len, 8);
+        const base_text_len: u64 = if (use_split_text) 0 else self.code.len;
+        const data_off: u64 = std.mem.alignForward(u64, text_off + base_text_len, 8);
         const dbg_line_off: u64 = data_off + self.data.len;
         const dbg_abbrev_off: u64 = dbg_line_off + dwarf_secs.debug_line.len;
         const dbg_info_off: u64 = dbg_abbrev_off + dwarf_secs.debug_abbrev.len;
         const symtab_off: u64 = std.mem.alignForward(u64, dbg_info_off + dwarf_secs.debug_info.len, 8);
         const strtab_off: u64 = symtab_off + symtab.items.len;
         const shstrtab_off: u64 = strtab_off + strtab.items.len;
-        const rela_off: u64 = std.mem.alignForward(u64, shstrtab_off + shstrtab.len, 8);
-        const shdr_off: u64 = std.mem.alignForward(u64, rela_off + rela_text.items.len, 8);
+        var cursor: u64 = std.mem.alignForward(u64, shstrtab_off + shstrtab.items.len, 8);
+        const rela_off: u64 = cursor;
+        if (has_rela) cursor = std.mem.alignForward(u64, rela_off + rela_text.items.len, 8);
+
+        for (split_secs.items) |*ss| {
+            cursor = std.mem.alignForward(u64, cursor, 16);
+            ss.file_off = cursor;
+            cursor += ss.code_size;
+        }
+        for (split_secs.items) |*ss| {
+            if (ss.rela_bytes.items.len > 0) {
+                cursor = std.mem.alignForward(u64, cursor, 8);
+                ss.rela_off = cursor;
+                cursor += ss.rela_bytes.items.len;
+            }
+        }
+        const shdr_off: u64 = std.mem.alignForward(u64, cursor, 8);
+
+        // Assemble section headers list:
+        //   0: NULL
+        //   1: .text
+        //   2: .data
+        //   3..5: .debug_{line,abbrev,info}
+        //   6: .symtab
+        //   7: .strtab
+        //   8: .shstrtab
+        //   9: .note.GNU-stack (non-executable stack marker)
+        //   10+: optional .rela.text OR split .text.<fn> + .rela.text.<fn>
+        const SHT_RELA: u32 = 4;
+        var shdrs = std.ArrayList([64]u8).empty;
+        defer shdrs.deinit(self.allocator);
+        try shdrs.append(self.allocator, makeShdr(0, SHT_NULL, 0, 0, 0, 0, 0, 0, 0, 0));
+        try shdrs.append(self.allocator, makeShdr(sh_text, SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, 0, text_off, base_text_len, 0, 0, 16, 0));
+        try shdrs.append(self.allocator, makeShdr(sh_data, SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, 0, data_off, self.data.len, 0, 0, 8, 0));
+        try shdrs.append(self.allocator, makeShdr(sh_dbg_line, SHT_PROGBITS, 0, 0, dbg_line_off, dwarf_secs.debug_line.len, 0, 0, 1, 0));
+        try shdrs.append(self.allocator, makeShdr(sh_dbg_abbr, SHT_PROGBITS, 0, 0, dbg_abbrev_off, dwarf_secs.debug_abbrev.len, 0, 0, 1, 0));
+        try shdrs.append(self.allocator, makeShdr(sh_dbg_info, SHT_PROGBITS, 0, 0, dbg_info_off, dwarf_secs.debug_info.len, 0, 0, 1, 0));
+        try shdrs.append(self.allocator, makeShdr(sh_symtab, SHT_SYMTAB, 0, 0, symtab_off, symtab.items.len, 7, 1, 8, 24));
+        try shdrs.append(self.allocator, makeShdr(sh_strtab, SHT_STRTAB, 0, 0, strtab_off, strtab.items.len, 0, 0, 1, 0));
+        try shdrs.append(self.allocator, makeShdr(sh_shstrtab, SHT_STRTAB, 0, 0, shstrtab_off, shstrtab.items.len, 0, 0, 1, 0));
+        try shdrs.append(self.allocator, makeShdr(sh_gnu_stack, SHT_PROGBITS, 0, 0, shstrtab_off, 0, 0, 0, 1, 0));
+        if (has_rela) {
+            try shdrs.append(self.allocator, makeShdr(sh_rela_text, SHT_RELA, 0, 0, rela_off, rela_text.items.len, 6, 1, 8, 24));
+        }
+        for (split_secs.items) |ss| {
+            try shdrs.append(self.allocator, makeShdr(ss.name_off, SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, 0, ss.file_off, ss.code_size, 0, 0, 16, 0));
+        }
+        for (split_secs.items, 0..) |ss, si| {
+            if (ss.rela_bytes.items.len > 0) {
+                try shdrs.append(self.allocator, makeShdr(ss.rela_name_off, SHT_RELA, 0, 0, ss.rela_off, ss.rela_bytes.items.len, 6, @intCast(10 + si), 8, 24));
+            }
+        }
 
         const file = try Io.Dir.cwd().createFile(io_val, path, .{});
         defer file.close(io_val);
 
-        const shnum: u16 = if (has_rela) 10 else 9;
+        const shnum: u16 = @intCast(shdrs.items.len);
         var ehdr: [64]u8 = @splat(0);
         ehdr[0] = 0x7F;
         ehdr[1] = 'E';
@@ -317,31 +499,26 @@ pub const ElfWriter = struct {
         std.mem.writeInt(u16, ehdr[62..64], 8, .little);
         try file.writePositionalAll(io_val, &ehdr, 0);
 
-        try file.writePositionalAll(io_val, self.code, text_off);
+        if (!use_split_text and self.code.len > 0) try file.writePositionalAll(io_val, self.code, text_off);
         if (self.data.len > 0) try file.writePositionalAll(io_val, self.data, data_off);
         try file.writePositionalAll(io_val, dwarf_secs.debug_line, dbg_line_off);
         try file.writePositionalAll(io_val, dwarf_secs.debug_abbrev, dbg_abbrev_off);
         try file.writePositionalAll(io_val, dwarf_secs.debug_info, dbg_info_off);
         try file.writePositionalAll(io_val, symtab.items, symtab_off);
         try file.writePositionalAll(io_val, strtab.items, strtab_off);
-        try file.writePositionalAll(io_val, shstrtab, shstrtab_off);
+        try file.writePositionalAll(io_val, shstrtab.items, shstrtab_off);
         if (has_rela) try file.writePositionalAll(io_val, rela_text.items, rela_off);
+        for (split_secs.items) |ss| {
+            if (ss.code_size > 0) {
+                try file.writePositionalAll(io_val, self.code[ss.code_off .. ss.code_off + ss.code_size], ss.file_off);
+            }
+            if (ss.rela_bytes.items.len > 0) {
+                try file.writePositionalAll(io_val, ss.rela_bytes.items, ss.rela_off);
+            }
+        }
 
-        const SHT_RELA: u32 = 4;
-        const shdrs = [10][64]u8{
-            makeShdr(0, SHT_NULL, 0, 0, 0, 0, 0, 0, 0, 0),
-            makeShdr(1, SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, 0, text_off, self.code.len, 0, 0, 16, 0),
-            makeShdr(7, SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, 0, data_off, self.data.len, 0, 0, 8, 0),
-            makeShdr(13, SHT_PROGBITS, 0, 0, dbg_line_off, dwarf_secs.debug_line.len, 0, 0, 1, 0),
-            makeShdr(25, SHT_PROGBITS, 0, 0, dbg_abbrev_off, dwarf_secs.debug_abbrev.len, 0, 0, 1, 0),
-            makeShdr(39, SHT_PROGBITS, 0, 0, dbg_info_off, dwarf_secs.debug_info.len, 0, 0, 1, 0),
-            makeShdr(51, SHT_SYMTAB, 0, 0, symtab_off, symtab.items.len, 7, 1, 8, 24),
-            makeShdr(59, SHT_STRTAB, 0, 0, strtab_off, strtab.items.len, 0, 0, 1, 0),
-            makeShdr(67, SHT_STRTAB, 0, 0, shstrtab_off, shstrtab.len, 0, 0, 1, 0),
-            makeShdr(77, SHT_RELA, 0, 0, rela_off, rela_text.items.len, 6, 1, 8, 24),
-        };
         var pos = shdr_off;
-        for (shdrs[0..shnum]) |*sh| {
+        for (shdrs.items) |*sh| {
             try file.writePositionalAll(io_val, sh, pos);
             pos += 64;
         }
@@ -391,3 +568,60 @@ pub const ElfWriter = struct {
         return sh;
     }
 };
+
+test "ElfWriter Wave 12A: W^X PT_LOAD, non-exec PT_GNU_STACK, .note.GNU-stack, and split .text.<fn>" {
+    const testing = std.testing;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{ .environ = std.testing.environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const exe_path = "/tmp/home_test_elf_w12a_exe";
+    const obj_path = "/tmp/home_test_elf_w12a_obj.o";
+    defer Io.Dir.cwd().deleteFile(io, exe_path) catch {};
+    defer Io.Dir.cwd().deleteFile(io, obj_path) catch {};
+
+    const code = [_]u8{ 0xC3, 0x90, 0x90, 0x90, 0xC3, 0x90, 0x90, 0x90 };
+    const data = [_]u8{ 1, 2, 3, 4 };
+    const syms = [_]dwarf.FuncSymbol{
+        .{ .name = "main", .code_offset = 0, .code_size = 4, .decl_line = 1 },
+        .{ .name = "unused", .code_offset = 4, .code_size = 4, .decl_line = 2 },
+    };
+
+    // 1. Executable: W^X segments (no segment has PF_W | PF_X) + PT_GNU_STACK (RW only).
+    var exe_w = ElfWriter.init(testing.allocator, &code, &data);
+    exe_w.io = io;
+    exe_w.symbols = &syms;
+    try exe_w.write(exe_path);
+
+    const exe_bytes = try Io.Dir.cwd().readFileAlloc(io, exe_path, testing.allocator, std.Io.Limit.limited(256 * 1024));
+    defer testing.allocator.free(exe_bytes);
+    const phnum = std.mem.readInt(u16, exe_bytes[56..58], .little);
+    try testing.expectEqual(@as(u16, 4), phnum);
+    var saw_gnu_stack = false;
+    for (0..phnum) |pi| {
+        const off = 64 + pi * 56;
+        const p_type = std.mem.readInt(u32, exe_bytes[off..][0..4], .little);
+        const p_flags = std.mem.readInt(u32, exe_bytes[off + 4 ..][0..4], .little);
+        // Never allow simultaneous write + execute (W^X).
+        try testing.expect((p_flags & 3) != 3);
+        if (p_type == 0x6474e551) {
+            saw_gnu_stack = true;
+            try testing.expectEqual(@as(u32, 6), p_flags); // PF_R | PF_W
+        }
+    }
+    try testing.expect(saw_gnu_stack);
+
+    // 2. Relocatable object with `.note.GNU-stack` and split `.text.<fn>` sections.
+    var obj_w = ElfWriter.init(testing.allocator, &code, &.{});
+    obj_w.io = io;
+    obj_w.symbols = &syms;
+    obj_w.split_function_sections = true;
+    try obj_w.writeObjectWithRelocs(obj_path, &.{
+        .{ .offset = 0, .symbol = "ext_call", .r_type = 4, .addend = -4 },
+    });
+    const obj_bytes = try Io.Dir.cwd().readFileAlloc(io, obj_path, testing.allocator, std.Io.Limit.limited(256 * 1024));
+    defer testing.allocator.free(obj_bytes);
+    try testing.expect(std.mem.indexOf(u8, obj_bytes, ".note.GNU-stack") != null);
+    try testing.expect(std.mem.indexOf(u8, obj_bytes, ".text.main") != null);
+    try testing.expect(std.mem.indexOf(u8, obj_bytes, ".text.unused") != null);
+}

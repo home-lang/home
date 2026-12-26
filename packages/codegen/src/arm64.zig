@@ -60,44 +60,132 @@ pub const Assembler = struct {
         sp = 31,  // Stack pointer
     };
 
-    /// MOV (immediate) - Move immediate to register
-    /// mov xd, #imm
+    /// Encode a 64-bit value into ARM64's 13-bit logical bitmask immediate `(N << 12) | (immr << 6) | imms`,
+    /// or return `null` if `val` is not a valid rotated repeating contiguous bitmask.
+    pub fn encodeLogicalImm64(val: u64) ?u13 {
+        if (val == 0 or val == std.math.maxInt(u64)) return null;
+
+        // Find smallest repeating element width `size` in {2, 4, 8, 16, 32, 64}.
+        var size: u7 = 64;
+        while (size > 2) {
+            const half: u6 = @intCast(size / 2);
+            if (val != std.math.rotr(u64, val, half)) break;
+            size = @intCast(half);
+        }
+
+        const elem_mask: u64 = if (size == 64) std.math.maxInt(u64) else (@as(u64, 1) << @as(u6, @intCast(size))) - 1;
+        const elem: u64 = val & elem_mask;
+        const ones: u7 = @intCast(@popCount(elem));
+        if (ones == 0 or ones >= size) return null;
+
+        // Find the 0 -> 1 transition bit index `r` within `[0, size)`.
+        var r: u7 = 0;
+        var found = false;
+        var bit: u7 = 0;
+        while (bit < size) : (bit += 1) {
+            const prev: u7 = if (bit == 0) size - 1 else bit - 1;
+            const cur_one = ((elem >> @as(u6, @intCast(bit))) & 1) != 0;
+            const prev_one = ((elem >> @as(u6, @intCast(prev))) & 1) != 0;
+            if (cur_one and !prev_one) {
+                r = bit;
+                found = true;
+                break;
+            }
+        }
+        if (!found) return null;
+
+        // Rotate `elem` right by `r` within `size` bits and verify it is `(1 << ones) - 1`.
+        const norm: u64 = if (size == 64)
+            std.math.rotr(u64, elem, @as(u6, @intCast(r)))
+        else if (r == 0)
+            elem
+        else
+            ((elem >> @as(u6, @intCast(r))) | (elem << @as(u6, @intCast(size - r)))) & elem_mask;
+
+        const expected: u64 = (@as(u64, 1) << @as(u6, @intCast(ones))) - 1;
+        if (norm != expected) return null;
+
+        const n_bit: u13 = if (size == 64) 1 else 0;
+        const immr: u13 = @intCast((size - r) % size);
+        const size_prefix: u13 = if (size == 64) 0 else @intCast((~((@as(u32, size) * 2) - 1)) & 0x3F);
+        const imms: u13 = size_prefix | @as(u13, ones - 1);
+        return (n_bit << 12) | (immr << 6) | imms;
+    }
+
+    /// MOV (immediate) - Move immediate to register using minimal 1..4 instructions:
+    /// shifted `MOVZ`, shifted `MOVN`, 1-insn logical bitmask `ORR Xd, XZR, #imm`, or `MOVZ`/`MOVN` + `MOVK`.
     pub fn movRegImm64(self: *Assembler, dest: Register, imm: i64) !void {
         const imm_u64: u64 = @bitCast(imm);
-        const rd = @intFromEnum(dest);
+        const rd: u32 = @intFromEnum(dest);
 
-        // Negative immediates with high 1-bits: use MOVN (64-bit: 0x92800000) so
-        // values like -1..-65536 emit 1 instruction instead of 4 (MOVZ + 3x MOVK).
-        if (imm < 0) {
-            const inv = ~imm_u64;
-            if (inv <= 0xFFFF) {
-                const movn = 0x92800000 | (@as(u32, @intCast(inv)) << 5) | rd;
-                try self.emitU32(movn);
-                return;
-            }
-            // Emit MOVN for low chunk and MOVK only for chunks != 0xFFFF.
-            const movn = 0x92800000 | (@as(u32, @intCast(inv & 0xFFFF)) << 5) | rd;
-            try self.emitU32(movn);
-            const h1: u16 = @truncate(imm_u64 >> 16);
-            if (h1 != 0xFFFF) try self.emitU32(0xF2A00000 | (@as(u32, h1) << 5) | rd);
-            const h2: u16 = @truncate(imm_u64 >> 32);
-            if (h2 != 0xFFFF) try self.emitU32(0xF2C00000 | (@as(u32, h2) << 5) | rd);
-            const h3: u16 = @truncate(imm_u64 >> 48);
-            if (h3 != 0xFFFF) try self.emitU32(0xF2E00000 | (@as(u32, h3) << 5) | rd);
+        if (imm_u64 == 0) {
+            try self.emitU32(0xD2800000 | rd);
             return;
         }
 
-        // MOVZ - Move with zero (lower 16 bits)
-        const movz = 0xD2800000 | (@as(u32, @intCast(imm_u64 & 0xFFFF)) << 5) | rd;
-        try self.emitU32(movz);
+        const chunks = [4]u16{
+            @truncate(imm_u64),
+            @truncate(imm_u64 >> 16),
+            @truncate(imm_u64 >> 32),
+            @truncate(imm_u64 >> 48),
+        };
+        var nz_count: u8 = 0;
+        var nff_count: u8 = 0;
+        var first_nz: u2 = 0;
+        var first_nff: u2 = 0;
+        for (chunks, 0..) |c, i| {
+            if (c != 0) {
+                if (nz_count == 0) first_nz = @intCast(i);
+                nz_count += 1;
+            }
+            if (c != 0xFFFF) {
+                if (nff_count == 0) first_nff = @intCast(i);
+                nff_count += 1;
+            }
+        }
 
-        // MOVK only for non-zero 16-bit chunks
-        const h1: u16 = @truncate(imm_u64 >> 16);
-        if (h1 != 0) try self.emitU32(0xF2A00000 | (@as(u32, h1) << 5) | rd);
-        const h2: u16 = @truncate(imm_u64 >> 32);
-        if (h2 != 0) try self.emitU32(0xF2C00000 | (@as(u32, h2) << 5) | rd);
-        const h3: u16 = @truncate(imm_u64 >> 48);
-        if (h3 != 0) try self.emitU32(0xF2E00000 | (@as(u32, h3) << 5) | rd);
+        // 1-instruction shifted `MOVZ` (e.g. 65536, 0x8000_0000_0000_0000, etc.)
+        if (nz_count == 1) {
+            const hw: u32 = first_nz;
+            try self.emitU32(0xD2800000 | (hw << 21) | (@as(u32, chunks[first_nz]) << 5) | rd);
+            return;
+        }
+        // 1-instruction shifted `MOVN` (e.g. -1, ~0xFFFF_0000, etc.)
+        if (nff_count == 0) {
+            try self.emitU32(0x92800000 | rd); // movn xd, #0 -> -1
+            return;
+        }
+        if (nff_count == 1) {
+            const hw: u32 = first_nff;
+            const inv16: u16 = ~chunks[first_nff];
+            try self.emitU32(0x92800000 | (hw << 21) | (@as(u32, inv16) << 5) | rd);
+            return;
+        }
+        // 1-instruction bitmask immediate `ORR Xd, XZR, #imm` (NaN-box tags, contiguous/repeating masks!)
+        if (encodeLogicalImm64(imm_u64)) |imm13| {
+            try self.emitU32(0xB20003E0 | (@as(u32, imm13) << 10) | rd);
+            return;
+        }
+
+        // Pick shorter sequence between `MOVZ + MOVK*` and `MOVN + MOVK*`.
+        if (nff_count < nz_count) {
+            const hw0: u32 = first_nff;
+            const inv16: u16 = ~chunks[first_nff];
+            try self.emitU32(0x92800000 | (hw0 << 21) | (@as(u32, inv16) << 5) | rd);
+            for (chunks, 0..) |c, i| {
+                if (i == first_nff or c == 0xFFFF) continue;
+                const hw: u32 = @intCast(i);
+                try self.emitU32(0xF2800000 | (hw << 21) | (@as(u32, c) << 5) | rd);
+            }
+        } else {
+            const hw0: u32 = first_nz;
+            try self.emitU32(0xD2800000 | (hw0 << 21) | (@as(u32, chunks[first_nz]) << 5) | rd);
+            for (chunks, 0..) |c, i| {
+                if (i == first_nz or c == 0) continue;
+                const hw: u32 = @intCast(i);
+                try self.emitU32(0xF2800000 | (hw << 21) | (@as(u32, c) << 5) | rd);
+            }
+        }
     }
 
     /// MOV (register) - Move register to register
@@ -825,3 +913,81 @@ pub const Assembler = struct {
         return self.atomicFetchOp(.bit_or, old_dst, addr, arg, next_tmp, status, width, ordering);
     }
 };
+
+fn decodeLogicalImm64ForTest(imm13: u13) u64 {
+    const n: u32 = @as(u32, imm13 >> 12) & 1;
+    const immr: u6 = @truncate((imm13 >> 6) & 0x3F);
+    const imms: u6 = @truncate(imm13 & 0x3F);
+    const len: u32 = if (n == 1) 6 else blk: {
+        const inv_imms: u6 = ~imms;
+        var highest: u32 = 0;
+        for (0..6) |b| {
+            if (((inv_imms >> @as(u3, @intCast(b))) & 1) != 0) highest = @intCast(b);
+        }
+        break :blk highest;
+    };
+    const esize: u7 = @as(u7, 1) << @as(u3, @intCast(len));
+    const levels: u6 = @intCast(esize - 1);
+    const s: u7 = @as(u7, imms & levels);
+    const r: u7 = @as(u7, immr & levels);
+    const ones: u7 = s + 1;
+    const emask: u64 = if (esize == 64) std.math.maxInt(u64) else (@as(u64, 1) << @as(u6, @intCast(esize))) - 1;
+    const raw: u64 = (@as(u64, 1) << @as(u6, @intCast(ones))) - 1;
+    const rotated: u64 = if (esize == 64)
+        std.math.rotr(u64, raw, @as(u6, @intCast(r)))
+    else if (r == 0)
+        raw
+    else
+        ((raw >> @as(u6, @intCast(r))) | (raw << @as(u6, @intCast(esize - r)))) & emask;
+    var out: u64 = 0;
+    var shift: u7 = 0;
+    while (shift < 64) : (shift += esize) {
+        out |= rotated << @as(u6, @intCast(shift));
+    }
+    return out;
+}
+
+test "ARM64 encodeLogicalImm64 and 1-instruction movRegImm64 round-trip cleanly" {
+    const testing = std.testing;
+    const valid = [_]u64{
+        0x1,
+        0xFF,
+        0xFF00,
+        0x00FF_0000,
+        0x8000_0000_0000_0000,
+        0x7FF8_0000_0000_0000, // NaN-box quiet NaN prefix
+        0x7FFF_FFFF_FFFF_FFFF,
+        0xFFFF_FFFF_FFFF_FFF8, // -8 alignment mask
+        0x5555_5555_5555_5555,
+        0xAAAA_AAAA_AAAA_AAAA,
+        0x0F0F_0F0F_0F0F_0F0F,
+        0x0000_FFFF_0000_FFFF,
+        (@as(u64, 1) << 40),
+        ~(@as(u64, 1) << 12),
+    };
+    for (valid) |v| {
+        const enc = Assembler.encodeLogicalImm64(v) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(v, decodeLogicalImm64ForTest(enc));
+    }
+    // Non-encodable bitmasks must return null.
+    try testing.expectEqual(@as(?u13, null), Assembler.encodeLogicalImm64(0));
+    try testing.expectEqual(@as(?u13, null), Assembler.encodeLogicalImm64(std.math.maxInt(u64)));
+    try testing.expectEqual(@as(?u13, null), Assembler.encodeLogicalImm64(0x12345));
+
+    // Verify 1-instruction movRegImm64 for shifted MOVZ, shifted MOVN, and bitmask ORR!
+    for ([_]i64{
+        0,
+        65536, // MOVZ LSL #16
+        @bitCast(@as(u64, 0x8000_0000_0000_0000)), // MOVZ LSL #48
+        @bitCast(@as(u64, 0x7FF8_0000_0000_0000)), // MOVZ LSL #48
+        @bitCast(@as(u64, 0x5555_5555_5555_5555)), // ORR Xd, XZR, #imm
+        @bitCast(@as(u64, 0x00FF_FFFF_FFFF_FF00)), // ORR Xd, XZR, #imm
+        -1, // MOVN #0
+        -65537, // MOVN LSL #16
+    }) |imm| {
+        var a = Assembler.init(testing.allocator);
+        defer a.deinit();
+        try a.movRegImm64(.x0, imm);
+        try testing.expectEqual(@as(usize, 4), a.getCode().len);
+    }
+}

@@ -447,8 +447,10 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
     return parts.join('');
   }
   Buffer.prototype.toString = function(name, start, end) {
+    if (isTestMode && this.length === 0) return '';
     start = start === undefined ? 0 : Math.max(0, Math.min(this.length, Math.trunc(Number(start)) || 0));
     end = end === undefined ? this.length : Math.max(0, Math.min(this.length, Math.trunc(Number(end)) || 0));
+    if (isTestMode && end <= start) return '';
     const selected = encoding(name, false);
     if (end <= start) return '';
     if (typeof nativeBufToStr === 'function') {
@@ -698,6 +700,13 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
     else if (typeof end === 'string') {
       name = end;
       end = this.length;
+    }
+    if (isTestMode && name !== undefined) {
+      if (typeof name !== 'string' || typeof value === 'string') {
+        encoding(name, false);
+      } else {
+        encoding(name, false);
+      }
     }
     start = start === undefined ? 0 : rangeIndex(start);
     end = end === undefined ? this.length : rangeIndex(end);

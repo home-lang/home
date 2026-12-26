@@ -886,6 +886,16 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         }
       }
 
+      if (opts.signal !== undefined) {
+        if (opts.signal === null || typeof opts.signal !== 'object' || typeof opts.signal.aborted !== 'boolean' || typeof opts.signal.addEventListener !== 'function') {
+          throw makeNodeError('ERR_INVALID_ARG_TYPE', 'The "options.signal" property must be an instance of AbortSignal.', TypeError);
+        }
+        if (opts.signal.aborted) {
+          queueMicrotask(() => this.emit('close'));
+          return this;
+        }
+      }
+
       if (typeof cb === 'function') this.once('listening', cb);
       const backlog = typeof opts.backlog === 'number' ? opts.backlog : 511;
 
@@ -933,9 +943,10 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       });
 
       if (opts.signal && typeof opts.signal.addEventListener === 'function') {
-        const onAbort = () => this.close();
-        if (opts.signal.aborted) queueMicrotask(onAbort);
-        else opts.signal.addEventListener('abort', onAbort, { once: true });
+        const onAbort = () => { if (this.listening) this.close(); };
+        this._signal = opts.signal;
+        this._onSignalAbort = onAbort;
+        opts.signal.addEventListener('abort', onAbort, { once: true });
       }
 
       queueMicrotask(() => {
@@ -1016,12 +1027,22 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         try { builtins.fs.unlinkSync(this._ipcPath); } catch {}
         this._ipcPath = null;
       }
+      if (this._signal && this._onSignalAbort) {
+        this._signal.removeEventListener('abort', this._onSignalAbort);
+        this._signal = null;
+        this._onSignalAbort = null;
+      }
       if (this._connections.size === 0) {
         queueMicrotask(() => this.emit('close'));
       } else {
         this._closing = true;
       }
       return this;
+    }
+
+    [Symbol.asyncDispose]() {
+      if (!this.listening && !this._closing) return Promise.resolve();
+      return new Promise((resolve) => this.close(() => resolve()));
     }
 
     ref() {
@@ -1112,9 +1133,18 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         if (opts.recvBufferSize) native.setOpt(this._fd, 'recvBufSize', opts.recvBufferSize);
         if (opts.sendBufferSize) native.setOpt(this._fd, 'sendBufSize', opts.sendBufferSize);
       }
+      if (opts.signal !== undefined) {
+        if (opts.signal === null || typeof opts.signal !== 'object' || typeof opts.signal.aborted !== 'boolean' || typeof opts.signal.addEventListener !== 'function') {
+          throw makeNodeError('ERR_INVALID_ARG_TYPE', 'The "options.signal" property must be an instance of AbortSignal.', TypeError);
+        }
+      }
       if (typeof listener === 'function') this.on('message', listener);
-      if (opts.signal && typeof opts.signal.addEventListener === 'function') {
-        const onAbort = () => this.close();
+      if (opts.signal) {
+        const onAbort = () => {
+          if (!this._closed && this._fd >= 0) this.close();
+        };
+        this._signal = opts.signal;
+        this._onSignalAbort = onAbort;
         if (opts.signal.aborted) queueMicrotask(onAbort);
         else opts.signal.addEventListener('abort', onAbort, { once: true });
       }
@@ -1230,49 +1260,72 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       let buf;
       let off = 0;
       let len = 0;
-      let targetPort = 0;
-      let targetAddr = '';
+      let targetPort;
+      let targetAddr;
       let callback;
 
+      const checkConnectedArgs = () => {
+        if (this._connected && (targetPort !== undefined || targetAddr !== undefined)) {
+          throw makeNodeError('ERR_SOCKET_DGRAM_IS_CONNECTED', 'Already connected');
+        }
+      };
+
+      const toDgramBuf = (val) => {
+        if (typeof val === 'string' || ArrayBuffer.isView(val)) return toBytes(val);
+        const rec = val === undefined ? 'undefined' : (val === null ? 'null' : `type ${typeof val} (${String(val)})`);
+        throw makeNodeError('ERR_INVALID_ARG_TYPE', `The "buffer" argument must be of type string, Buffer, TypedArray, or DataView. Received ${rec}`, TypeError);
+      };
+
       if (Array.isArray(msg)) {
-        const parts = msg.map(m => toBytes(m));
+        const parts = msg.map(m => toDgramBuf(m));
         buf = Buffer.concat(parts);
         len = buf.byteLength;
-        // send(list, [port], [address], [cb])
         const rest = Array.prototype.slice.call(arguments, 1);
         if (rest.length > 0 && typeof rest[rest.length - 1] === 'function') callback = rest.pop();
-        if (rest.length >= 1 && rest[0] !== undefined) targetPort = validatePort(rest[0], 'port', false);
-        if (rest.length >= 2 && rest[1] !== undefined) targetAddr = String(rest[1]);
+        if (rest.length >= 1 && rest[0] !== undefined) targetPort = rest[0];
+        if (rest.length >= 2 && rest[1] !== undefined) targetAddr = rest[1];
+        checkConnectedArgs();
+        if (!this._connected) {
+          targetPort = targetPort !== undefined ? validatePort(targetPort, 'port', false) : 0;
+          targetAddr = targetAddr !== undefined ? String(targetAddr) : '';
+        }
       } else {
-        buf = toBytes(msg);
+        buf = toDgramBuf(msg);
         if (typeof offset === 'number' && typeof length === 'number') {
-          // Legacy 6-arg form: send(buf, offset, length, [port], [address], [cb])
-          off = offset;
-          len = length;
-          if (off < 0 || off > buf.byteLength) throw makeNodeError('ERR_OUT_OF_RANGE', 'Offset is out of range', RangeError);
-          if (len < 0 || off + len > buf.byteLength) throw makeNodeError('ERR_OUT_OF_RANGE', 'Length is out of range', RangeError);
           const rest = Array.prototype.slice.call(arguments, 3);
           if (rest.length > 0 && typeof rest[rest.length - 1] === 'function') callback = rest.pop();
-          if (rest.length >= 1 && rest[0] !== undefined) targetPort = validatePort(rest[0], 'port', false);
-          if (rest.length >= 2 && rest[1] !== undefined) targetAddr = String(rest[1]);
+          if (rest.length >= 1 && rest[0] !== undefined) targetPort = rest[0];
+          if (rest.length >= 2 && rest[1] !== undefined) targetAddr = rest[1];
+          checkConnectedArgs();
+          off = offset;
+          len = length;
+          if (off < 0 || off > buf.byteLength) throw makeNodeError('ERR_BUFFER_OUT_OF_BOUNDS', '"offset" is outside of buffer bounds', RangeError);
+          if (len < 0 || off + len > buf.byteLength) throw makeNodeError('ERR_BUFFER_OUT_OF_BOUNDS', '"length" is outside of buffer bounds', RangeError);
+          if (!this._connected) {
+            targetPort = targetPort !== undefined ? validatePort(targetPort, 'port', false) : 0;
+            targetAddr = targetAddr !== undefined ? String(targetAddr) : '';
+          }
         } else {
-          // Modern form: send(msg, [port], [address], [cb])
           off = 0;
           len = buf.byteLength;
           const rest = Array.prototype.slice.call(arguments, 1);
           if (rest.length > 0 && typeof rest[rest.length - 1] === 'function') callback = rest.pop();
-          if (rest.length >= 1 && rest[0] !== undefined) targetPort = validatePort(rest[0], 'port', false);
-          if (rest.length >= 2 && rest[1] !== undefined) targetAddr = String(rest[1]);
+          if (rest.length >= 1 && rest[0] !== undefined) targetPort = rest[0];
+          if (rest.length >= 2 && rest[1] !== undefined) targetAddr = rest[1];
+          checkConnectedArgs();
+          if (!this._connected) {
+            targetPort = targetPort !== undefined ? validatePort(targetPort, 'port', false) : 0;
+            targetAddr = targetAddr !== undefined ? String(targetAddr) : '';
+          }
         }
       }
 
-      if (this._connected) {
-        if (targetPort || targetAddr) {
-          throw makeNodeError('ERR_SOCKET_DGRAM_IS_CONNECTED', 'Already connected');
-        }
-      } else {
+      if (!this._connected) {
         if (!targetPort) throw makeNodeError('ERR_SOCKET_BAD_PORT', 'Port must be specified', RangeError);
         if (!targetAddr) targetAddr = this._family === 6 ? '::1' : '127.0.0.1';
+      } else {
+        targetPort = 0;
+        targetAddr = '';
       }
 
       if (!this._bound) {
@@ -1299,7 +1352,10 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
     }
 
     address() {
-      if (this._closed || this._fd < 0 || !this._bound) {
+      if (this._closed || this._fd < 0) {
+        throw makeNodeError('ERR_SOCKET_DGRAM_NOT_RUNNING', 'Not running');
+      }
+      if (!this._bound) {
         throw makeSysError('EBADF', 'getsockname');
       }
       return this._address;
@@ -1317,6 +1373,11 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         throw makeNodeError('ERR_SOCKET_DGRAM_NOT_RUNNING', 'Not running');
       }
       if (typeof cb === 'function') this.once('close', cb);
+      if (this._signal && this._onSignalAbort) {
+        this._signal.removeEventListener('abort', this._onSignalAbort);
+        this._signal = null;
+        this._onSignalAbort = null;
+      }
       this._closed = true;
       this._bound = false;
       this._connected = false;
@@ -1326,6 +1387,11 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       native.close(fd);
       queueMicrotask(() => this.emit('close'));
       return this;
+    }
+
+    [Symbol.asyncDispose]() {
+      if (this._closed || this._fd < 0) return Promise.resolve();
+      return new Promise((resolve) => this.close(resolve));
     }
 
     setBroadcast(flag) {

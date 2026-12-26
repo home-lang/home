@@ -34,12 +34,18 @@ pub const EmitResult = struct {
     pub fn deinit(self: *EmitResult, allocator: std.mem.Allocator) void {
         allocator.free(self.stackmaps);
     }
+
+    /// Encode recorded safepoint entries into the `.home_stackmaps` (`HOMESM01`) binary section format.
+    pub fn encodeStackMaps(self: *const EmitResult, allocator: std.mem.Allocator) ![]u8 {
+        return aot_rt.stackmap.StackMapTable.encode(allocator, self.stackmaps);
+    }
 };
 
 const PendingCall = struct {
     rel32_pos: usize,
     next_ip: usize,
     symbol: []u8,
+    is_tail: bool = false,
 };
 
 const PendingBranch = struct {
@@ -57,12 +63,17 @@ const PendingRipLea = struct {
 };
 
 const CALLEE_REGS = [_]x64.Register{ .rbx, .r12, .r13, .r14, .r15 };
-const SCRATCH_REGS = [_]x64.Register{.r11};
+const LEAF_GPR_REGS = [_]x64.Register{ .r8, .r9, .r11, .rsi, .rdi };
+const SCRATCH_REGS = [_]x64.Register{ .r11, .r8, .r9 };
+// Caller-saved XMM pool: SysV uses xmm4..xmm15 (12 regs); Win64 caps at xmm4..xmm5 (never clobbering xmm6..xmm15!).
+const XMM_POOL_SYSV = [_]u4{ 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+const XMM_POOL_WIN64 = [_]u4{ 4, 5 };
 
 const ValLoc = union(enum) {
     none,
     reg: x64.Register,
-    spill: i32, // negative rbp offset
+    xmm_reg: u4,
+    spill: i32, // negative rbp (or rsp in red-zone) offset
     inline_const: i64,
 };
 
@@ -73,10 +84,15 @@ const RegPlan = struct {
     fused_cmp: []bool,
     fused_shift: []bool,
     fused_tst: []bool,
+    fused_ror: []bool,
+    fused_sext: []bool,
+    tail_call: []bool,
+    tail_ret: []bool,
     use_count: []u32,
     used_callee_count: usize,
     has_calls: bool,
     has_stack_params: bool,
+    use_red_zone: bool,
     sub_rsp_bytes: u32,
     total_frame_bytes: u32,
     gc_reg_bitmap: u32,
@@ -89,6 +105,10 @@ const RegPlan = struct {
         allocator.free(self.fused_cmp);
         allocator.free(self.fused_shift);
         allocator.free(self.fused_tst);
+        allocator.free(self.fused_ror);
+        allocator.free(self.fused_sext);
+        allocator.free(self.tail_call);
+        allocator.free(self.tail_ret);
         allocator.free(self.use_count);
         allocator.free(self.stack_obj_offsets);
         allocator.free(self.emit_order);
@@ -105,6 +125,7 @@ pub const X64SsaBackend = struct {
     pending_calls: std.ArrayListUnmanaged(PendingCall) = .empty,
     pending_leas: std.ArrayListUnmanaged(PendingRipLea) = .empty,
     stackmaps: std.ArrayListUnmanaged(aot_rt.stackmap.StackMapEntry) = .empty,
+    active_plan: ?*const RegPlan = null,
 
     pub fn init(allocator: std.mem.Allocator, abi: X64Abi, format: X64ObjFormat) X64SsaBackend {
         return .{
@@ -362,6 +383,75 @@ pub const X64SsaBackend = struct {
         return v >= std.math.minInt(i32) and v <= std.math.maxInt(i32);
     }
 
+    fn buildColdAwareRpo(allocator: std.mem.Allocator, f: *const ir.FunctionIr) ![]ir.BlockId {
+        const nb = f.blocks.items.len;
+        if (nb == 0) return allocator.alloc(ir.BlockId, 0);
+        const state = try allocator.alloc(u8, nb);
+        defer allocator.free(state);
+        @memset(state, 0);
+
+        var postorder: std.ArrayListUnmanaged(ir.BlockId) = .empty;
+        defer postorder.deinit(allocator);
+        var stack: std.ArrayListUnmanaged(ir.BlockId) = .empty;
+        defer stack.deinit(allocator);
+
+        if (!f.blocks.items[0].is_dead) try stack.append(allocator, 0);
+        while (stack.items.len > 0) {
+            const bid = stack.items[stack.items.len - 1];
+            if (state[bid] == 2) {
+                _ = stack.pop();
+                continue;
+            }
+            if (state[bid] == 1) {
+                _ = stack.pop();
+                state[bid] = 2;
+                try postorder.append(allocator, bid);
+                continue;
+            }
+            state[bid] = 1;
+            var hot_succs: std.ArrayListUnmanaged(ir.BlockId) = .empty;
+            defer hot_succs.deinit(allocator);
+            var cold_succs: std.ArrayListUnmanaged(ir.BlockId) = .empty;
+            defer cold_succs.deinit(allocator);
+
+            const blk = &f.blocks.items[bid];
+            for (blk.insts.items) |iid| {
+                const ins = f.insts.items[iid];
+                if (ins.dead) continue;
+                if (ins.catch_block) |cb| {
+                    if (cb < nb and !f.blocks.items[cb].is_dead and state[cb] == 0) try cold_succs.append(allocator, cb);
+                }
+                if (ins.op == .br) {
+                    const tb = ins.target_block;
+                    if (tb < nb and !f.blocks.items[tb].is_dead and state[tb] == 0) {
+                        if (f.blocks.items[tb].is_cold) try cold_succs.append(allocator, tb) else try hot_succs.append(allocator, tb);
+                    }
+                } else if (ins.op == .br_if) {
+                    for ([_]ir.BlockId{ ins.else_block, ins.target_block }) |tb| {
+                        if (tb < nb and !f.blocks.items[tb].is_dead and state[tb] == 0) {
+                            if (f.blocks.items[tb].is_cold) try cold_succs.append(allocator, tb) else try hot_succs.append(allocator, tb);
+                        }
+                    }
+                }
+            }
+            for (hot_succs.items) |s| try stack.append(allocator, s);
+            for (cold_succs.items) |s| try stack.append(allocator, s);
+        }
+
+        var emit_order: std.ArrayListUnmanaged(ir.BlockId) = .empty;
+        errdefer emit_order.deinit(allocator);
+        try emit_order.ensureTotalCapacity(allocator, nb);
+        var ri = postorder.items.len;
+        while (ri > 0) {
+            ri -= 1;
+            try emit_order.append(allocator, postorder.items[ri]);
+        }
+        for (f.blocks.items) |blk| {
+            if (!blk.is_dead and state[blk.id] != 2) try emit_order.append(allocator, blk.id);
+        }
+        return emit_order.toOwnedSlice(allocator);
+    }
+
     fn buildRegPlan(self: *X64SsaBackend, f: *const ir.FunctionIr) !RegPlan {
         const n = f.insts.items.len;
         const locs = try self.allocator.alloc(ValLoc, n);
@@ -379,6 +469,22 @@ pub const X64SsaBackend = struct {
         const fused_tst = try self.allocator.alloc(bool, n);
         errdefer self.allocator.free(fused_tst);
         @memset(fused_tst, false);
+
+        const fused_ror = try self.allocator.alloc(bool, n);
+        errdefer self.allocator.free(fused_ror);
+        @memset(fused_ror, false);
+
+        const fused_sext = try self.allocator.alloc(bool, n);
+        errdefer self.allocator.free(fused_sext);
+        @memset(fused_sext, false);
+
+        const tail_call = try self.allocator.alloc(bool, n);
+        errdefer self.allocator.free(tail_call);
+        @memset(tail_call, false);
+
+        const tail_ret = try self.allocator.alloc(bool, n);
+        errdefer self.allocator.free(tail_ret);
+        @memset(tail_ret, false);
 
         const use_count = try self.allocator.alloc(u32, n);
         errdefer self.allocator.free(use_count);
@@ -400,14 +506,9 @@ pub const X64SsaBackend = struct {
         defer self.allocator.free(crosses_block);
         @memset(crosses_block, false);
 
-        var emit_order_list: std.ArrayListUnmanaged(ir.BlockId) = .empty;
-        errdefer emit_order_list.deinit(self.allocator);
-        for ([_]bool{ false, true }) |cold_pass| {
-            for (f.blocks.items) |blk| {
-                if (!blk.is_dead and blk.is_cold == cold_pass) try emit_order_list.append(self.allocator, blk.id);
-            }
-        }
-        const emit_order = try emit_order_list.toOwnedSlice(self.allocator);
+        // Cold-aware Reverse Post-Order (RPO): places cold blocks after hot blocks while
+        // strictly preserving SSA dominance order (`def_pos[v] < use_pos[v]`)!
+        const emit_order = try buildColdAwareRpo(self.allocator, f);
         errdefer self.allocator.free(emit_order);
 
         const stack_obj_offsets = try self.allocator.alloc(i32, n);
@@ -417,22 +518,55 @@ pub const X64SsaBackend = struct {
         var call_positions: std.ArrayListUnmanaged(u32) = .empty;
         defer call_positions.deinit(self.allocator);
         var has_calls = false;
+        var has_closure_env = false;
         var pos: u32 = 1;
+
+        // Detect eligible tail calls (`call_static` immediately followed by matching `ret`, no catch/stack args).
+        for (emit_order) |bid| {
+            const blk = &f.blocks.items[bid];
+            var prev_live: ?ir.ValueId = null;
+            for (blk.insts.items) |iid| {
+                const inst = f.insts.items[iid];
+                if (inst.dead) continue;
+                if (inst.op == .load_closure_env) has_closure_env = true;
+                if (inst.op == .ret and prev_live != null) {
+                    const cid = prev_live.?;
+                    const ci = f.insts.items[cid];
+                    if (ci.op == .call_static and ci.catch_block == null and ci.symbol != null and
+                        self.countOutgoingStackArgs(f, f.argSlice(ci)) == 0 and
+                        ((ci.ty != .void_t and inst.a == cid and ci.ty == f.return_type) or (ci.ty == .void_t and inst.a == ir.NONE_VAL and f.return_type == .void_t)))
+                    {
+                        tail_call[cid] = true;
+                        tail_ret[iid] = true;
+                    }
+                }
+                prev_live = iid;
+            }
+        }
+
+        const block_start_pos = try self.allocator.alloc(u32, f.blocks.items.len);
+        defer self.allocator.free(block_start_pos);
+        @memset(block_start_pos, 0);
+        const block_end_pos = try self.allocator.alloc(u32, f.blocks.items.len);
+        defer self.allocator.free(block_end_pos);
+        @memset(block_end_pos, 0);
 
         for (emit_order) |bid| {
             const blk = &f.blocks.items[bid];
+            block_start_pos[bid] = pos;
             for (blk.insts.items) |iid| {
                 const inst = f.insts.items[iid];
                 if (inst.dead) continue;
                 def_block[iid] = bid;
                 def_pos[iid] = pos;
                 last_use_pos[iid] = pos;
-                if (isInstCallLike(inst)) {
+                if (isInstCallLike(inst) and !tail_call[iid]) {
                     has_calls = true;
                     try call_positions.append(self.allocator, pos);
                 }
                 pos += 1;
             }
+            block_end_pos[bid] = pos;
         }
 
         pos = 1;
@@ -474,6 +608,75 @@ pub const X64SsaBackend = struct {
                         (cmp_i.b != ir.NONE_VAL and f.insts.items[cmp_i.b].ty == .f64_t);
                     if (isCmpOp(cmp_i.op) and !is_fp and use_count[cmp_id] == 1) {
                         fused_cmp[cmp_id] = true;
+                    }
+                }
+                // Fuse 64-bit rotate-right `(x >>> k) | (x << (64 - k))` -> single `ROR r64, imm8`!
+                if (inst.op == .bit_or and inst.a != ir.NONE_VAL and inst.a < n and inst.b != ir.NONE_VAL and inst.b < n and
+                    inst.a != inst.b and use_count[inst.a] == 1 and use_count[inst.b] == 1 and
+                    !crosses_block[inst.a] and !crosses_block[inst.b] and def_block[inst.a] == bid and def_block[inst.b] == bid)
+                {
+                    const sa = f.insts.items[inst.a];
+                    const sb = f.insts.items[inst.b];
+                    if (((sa.op == .ushr and sb.op == .shl) or (sa.op == .shl and sb.op == .ushr)) and
+                        sa.a != ir.NONE_VAL and sa.a < n and sa.a == sb.a and
+                        sa.b != ir.NONE_VAL and sb.b != ir.NONE_VAL and
+                        f.insts.items[sa.b].op == .const_i64 and f.insts.items[sb.b].op == .const_i64)
+                    {
+                        const ka = f.insts.items[sa.b].imm_i64;
+                        const kb = f.insts.items[sb.b].imm_i64;
+                        if (ka >= 1 and ka <= 63 and kb >= 1 and kb <= 63 and ka + kb == 64) {
+                            var clean_r = true;
+                            var seen: u8 = 0;
+                            var kr = bi;
+                            while (kr > 0) {
+                                kr -= 1;
+                                const mid = blk.insts.items[kr];
+                                if (mid == inst.a or mid == inst.b) {
+                                    seen += 1;
+                                    if (seen == 2) break;
+                                    continue;
+                                }
+                                const mi = f.insts.items[mid];
+                                if (!mi.dead and (mi.op == .store_local or mi.op == .call_static or mi.op == .call_rt or mi.op == .call_closure)) {
+                                    clean_r = false;
+                                    break;
+                                }
+                            }
+                            if (clean_r and seen == 2) {
+                                fused_ror[inst.a] = true;
+                                fused_ror[inst.b] = true;
+                                if (def_pos[iid] > last_use_pos[sa.a]) last_use_pos[sa.a] = def_pos[iid];
+                            }
+                        }
+                    }
+                }
+                // Fuse sign-extension `(x << 32|48|56) >> 32|48|56` -> single `MOVSXD`/`MOVSX`!
+                if (inst.op == .shr and inst.a != ir.NONE_VAL and inst.a < n and inst.b != ir.NONE_VAL and
+                    f.insts.items[inst.b].op == .const_i64 and use_count[inst.a] == 1 and
+                    !crosses_block[inst.a] and def_block[inst.a] == bid)
+                {
+                    const amt = f.insts.items[inst.b].imm_i64;
+                    const shl_i = f.insts.items[inst.a];
+                    if ((amt == 32 or amt == 48 or amt == 56) and shl_i.op == .shl and
+                        shl_i.a != ir.NONE_VAL and shl_i.a < n and shl_i.b != ir.NONE_VAL and
+                        f.insts.items[shl_i.b].op == .const_i64 and f.insts.items[shl_i.b].imm_i64 == amt)
+                    {
+                        var clean_sx = true;
+                        var ksx = bi;
+                        while (ksx > 0) {
+                            ksx -= 1;
+                            const mid = blk.insts.items[ksx];
+                            if (mid == inst.a) break;
+                            const mi = f.insts.items[mid];
+                            if (!mi.dead and (mi.op == .store_local or mi.op == .call_static or mi.op == .call_rt or mi.op == .call_closure)) {
+                                clean_sx = false;
+                                break;
+                            }
+                        }
+                        if (clean_sx) {
+                            fused_sext[inst.a] = true;
+                            if (def_pos[iid] > last_use_pos[shl_i.a]) last_use_pos[shl_i.a] = def_pos[iid];
+                        }
                     }
                 }
                 if (inst.op == .add_i64) {
@@ -545,93 +748,324 @@ pub const X64SsaBackend = struct {
             }
         }
 
+        // Extend each `alloc_local` slot's live range across coalesced `load_local`/`store_local` uses
+        // and fixed-point loop backedges before linear-scan allocation!
+        for (emit_order) |bid| {
+            for (f.blocks.items[bid].insts.items) |iid| {
+                const inst = f.insts.items[iid];
+                if (inst.dead) continue;
+                if (inst.op == .load_local and inst.a != ir.NONE_VAL and inst.a < n) {
+                    if (last_use_pos[iid] > last_use_pos[inst.a]) last_use_pos[inst.a] = last_use_pos[iid];
+                } else if (inst.op == .store_local and inst.a != ir.NONE_VAL and inst.a < n and inst.b != ir.NONE_VAL and inst.b < n) {
+                    if (last_use_pos[inst.b] > last_use_pos[inst.a]) last_use_pos[inst.a] = last_use_pos[inst.b];
+                }
+            }
+        }
+        const first_local_access = try self.allocator.alloc(u32, n);
+        defer self.allocator.free(first_local_access);
+        @memset(first_local_access, std.math.maxInt(u32));
+        for (emit_order) |bid| {
+            for (f.blocks.items[bid].insts.items) |iid| {
+                const ins = f.insts.items[iid];
+                if (ins.dead) continue;
+                if (ins.op == .alloc_local) {
+                    if (ins.imm_i64 != 1) first_local_access[iid] = def_pos[iid];
+                } else if ((ins.op == .store_local or ins.op == .load_local) and ins.a != ir.NONE_VAL and ins.a < n) {
+                    if (def_pos[iid] < first_local_access[ins.a]) first_local_access[ins.a] = def_pos[iid];
+                }
+            }
+        }
+        var ext_changed = true;
+        while (ext_changed) {
+            ext_changed = false;
+            for (emit_order) |bid| {
+                const blk = &f.blocks.items[bid];
+                for (blk.insts.items) |iid| {
+                    const inst = f.insts.items[iid];
+                    if (inst.dead) continue;
+                    var targets: [2]ir.BlockId = undefined;
+                    var tlen: usize = 0;
+                    if (inst.op == .br) {
+                        targets[0] = inst.target_block;
+                        tlen = 1;
+                    } else if (inst.op == .br_if) {
+                        targets[0] = inst.target_block;
+                        targets[1] = inst.else_block;
+                        tlen = 2;
+                    }
+                    for (targets[0..tlen]) |tgt| {
+                        if (tgt < block_start_pos.len and block_start_pos[tgt] > 0 and block_start_pos[tgt] <= def_pos[iid]) {
+                            const loop_start = block_start_pos[tgt];
+                            const loop_end = block_end_pos[bid];
+                            for (0..n) |vid| {
+                                if (def_pos[vid] > 0 and def_pos[vid] <= loop_start and last_use_pos[vid] >= loop_start) {
+                                    if (last_use_pos[vid] < loop_end) {
+                                        last_use_pos[vid] = loop_end;
+                                        ext_changed = true;
+                                    }
+                                    if (first_local_access[vid] < std.math.maxInt(u32) and first_local_access[vid] <= loop_end and first_local_access[vid] > loop_start) {
+                                        first_local_access[vid] = loop_start;
+                                        ext_changed = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Build safe leaf GPR pool (never colliding with incoming param ABI registers or closure env `r11`!).
+        var gpr_param_cnt: usize = 0;
+        var has_simd_sum = false;
+        for (f.param_types.items) |pt| {
+            if (self.abi == .win64 or pt != .f64_t) gpr_param_cnt += 1;
+        }
+        for (f.insts.items) |ins| {
+            if (!ins.dead and (ins.op == .packed_array_sum_i64 or ins.op == .packed_array_sum_f64)) has_simd_sum = true;
+        }
+        var leaf_pool_buf: [LEAF_GPR_REGS.len]x64.Register = undefined;
+        var leaf_pool_len: usize = 0;
+        if (!has_calls) {
+            if (!has_closure_env) {
+                leaf_pool_buf[leaf_pool_len] = .r11;
+                leaf_pool_len += 1;
+            }
+            if ((self.abi == .sysv and gpr_param_cnt <= 4) or (self.abi == .win64 and gpr_param_cnt <= 2)) {
+                leaf_pool_buf[leaf_pool_len] = .r8;
+                leaf_pool_len += 1;
+            }
+            if ((self.abi == .sysv and gpr_param_cnt <= 5) or (self.abi == .win64 and gpr_param_cnt <= 3)) {
+                leaf_pool_buf[leaf_pool_len] = .r9;
+                leaf_pool_len += 1;
+            }
+            if (self.abi == .sysv and gpr_param_cnt == 0) {
+                leaf_pool_buf[leaf_pool_len] = .rdi;
+                leaf_pool_len += 1;
+                leaf_pool_buf[leaf_pool_len] = .rsi;
+                leaf_pool_len += 1;
+            }
+        }
+        const leaf_pool = leaf_pool_buf[0..leaf_pool_len];
+
+        // Caller-saved XMM pool (skip xmm4/xmm5 if `packed_array_sum` uses 4-accumulator xmm0/1/4/5!).
+        const xmm_pool_all: []const u4 = if (self.abi == .sysv) &XMM_POOL_SYSV else &XMM_POOL_WIN64;
+        const xmm_pool: []const u4 = if (has_simd_sum)
+            (if (xmm_pool_all.len > 2) xmm_pool_all[2..] else &.{})
+        else
+            xmm_pool_all;
+
+        var leaf_gpr_free: [LEAF_GPR_REGS.len]u32 = @splat(0);
+        var callee_gpr_free: [CALLEE_REGS.len]u32 = @splat(0);
+        var xmm_free: [XMM_POOL_SYSV.len]u32 = @splat(0);
+        var next_leaf_gpr: usize = 0;
+        var next_leaf_xmm: usize = 0;
         var next_callee: usize = 0;
         var spill_count: u32 = 0;
 
-        // Priority 1: `alloc_local` mutable variables.
-        for (f.insts.items) |inst| {
-            if (inst.dead or inst.op != .alloc_local) continue;
-            if (next_callee < CALLEE_REGS.len) {
-                locs[inst.id] = .{ .reg = CALLEE_REGS[next_callee] };
-                next_callee += 1;
-            } else {
-                locs[inst.id] = .{ .spill = @intCast(spill_count) };
+        // Priority 1: `alloc_local` mutable variables with `lstart`-sorted linear-scan reuse!
+        var local_ids: std.ArrayListUnmanaged(ir.ValueId) = .empty;
+        defer local_ids.deinit(self.allocator);
+        for (emit_order) |bid| {
+            for (f.blocks.items[bid].insts.items) |iid| {
+                const inst = f.insts.items[iid];
+                if (!inst.dead and inst.op == .alloc_local) try local_ids.append(self.allocator, iid);
+            }
+        }
+        {
+            var si: usize = 1;
+            while (si < local_ids.items.len) : (si += 1) {
+                const key = local_ids.items[si];
+                const key_start = if (first_local_access[key] < std.math.maxInt(u32)) first_local_access[key] else def_pos[key];
+                var sj = si;
+                while (sj > 0) : (sj -= 1) {
+                    const prev = local_ids.items[sj - 1];
+                    const prev_start = if (first_local_access[prev] < std.math.maxInt(u32)) first_local_access[prev] else def_pos[prev];
+                    if (prev_start <= key_start) break;
+                    local_ids.items[sj] = prev;
+                }
+                local_ids.items[sj] = key;
+            }
+        }
+        for (local_ids.items) |iid| {
+            const inst = f.insts.items[iid];
+            const lstart = if (first_local_access[iid] < std.math.maxInt(u32)) first_local_access[iid] else def_pos[iid];
+            const lend = @max(lstart, last_use_pos[iid]);
+            var placed = false;
+            if (inst.ty == .f64_t and !has_calls) {
+                for (0..xmm_pool.len) |xi| {
+                    if (xmm_free[xi] < lstart) {
+                        locs[iid] = .{ .xmm_reg = xmm_pool[xi] };
+                        xmm_free[xi] = lend;
+                        if (xi + 1 > next_leaf_xmm) next_leaf_xmm = xi + 1;
+                        placed = true;
+                        break;
+                    }
+                }
+            }
+            if (!placed and inst.ty != .f64_t and !has_calls) {
+                for (0..leaf_pool.len) |li| {
+                    if (leaf_gpr_free[li] < lstart) {
+                        locs[iid] = .{ .reg = leaf_pool[li] };
+                        leaf_gpr_free[li] = lend;
+                        if (li + 1 > next_leaf_gpr) next_leaf_gpr = li + 1;
+                        placed = true;
+                        break;
+                    }
+                }
+            }
+            if (!placed) {
+                for (0..CALLEE_REGS.len) |ci| {
+                    if (callee_gpr_free[ci] < lstart) {
+                        locs[iid] = .{ .reg = CALLEE_REGS[ci] };
+                        callee_gpr_free[ci] = lend;
+                        if (ci + 1 > next_callee) next_callee = ci + 1;
+                        placed = true;
+                        break;
+                    }
+                }
+            }
+            if (!placed) {
+                locs[iid] = .{ .spill = @intCast(spill_count) };
                 spill_count += 1;
             }
         }
 
-        // Priority 2: `param` values.
+        // Priority 2: `param` values (leaf functions keep incoming `rdi`/`rsi` directly when possible!).
         for (f.insts.items) |inst| {
             if (inst.dead or inst.op != .param or use_count[inst.id] == 0) continue;
-            if (next_callee < CALLEE_REGS.len) {
-                locs[inst.id] = .{ .reg = CALLEE_REGS[next_callee] };
-                next_callee += 1;
-            } else {
+            const pstart = def_pos[inst.id];
+            const pend = @max(pstart, last_use_pos[inst.id]);
+            var placed = false;
+            if (inst.ty == .f64_t and !has_calls) {
+                for (0..xmm_pool.len) |xi| {
+                    if (xmm_free[xi] < pstart) {
+                        locs[inst.id] = .{ .xmm_reg = xmm_pool[xi] };
+                        xmm_free[xi] = pend;
+                        if (xi + 1 > next_leaf_xmm) next_leaf_xmm = xi + 1;
+                        placed = true;
+                        break;
+                    }
+                }
+            }
+            if (!placed and inst.ty != .f64_t and !has_calls) {
+                const pidx: usize = @intCast(inst.imm_i64);
+                const gpr_i = self.abiIndexForParam(f, pidx, false);
+                // Keep SysV params 0/1 in-place in `rdi`/`rsi` (zero prologue, zero moves!)
+                if (self.abi == .sysv and (gpr_i == 0 or gpr_i == 1)) {
+                    locs[inst.id] = .{ .reg = self.argReg(gpr_i) };
+                    placed = true;
+                } else {
+                    for (0..leaf_pool.len) |li| {
+                        if (leaf_gpr_free[li] < pstart) {
+                            locs[inst.id] = .{ .reg = leaf_pool[li] };
+                            leaf_gpr_free[li] = pend;
+                            if (li + 1 > next_leaf_gpr) next_leaf_gpr = li + 1;
+                            placed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!placed) {
+                for (0..CALLEE_REGS.len) |ci| {
+                    if (callee_gpr_free[ci] < pstart) {
+                        locs[inst.id] = .{ .reg = CALLEE_REGS[ci] };
+                        callee_gpr_free[ci] = pend;
+                        if (ci + 1 > next_callee) next_callee = ci + 1;
+                        placed = true;
+                        break;
+                    }
+                }
+            }
+            if (!placed) {
                 locs[inst.id] = .{ .spill = @intCast(spill_count) };
                 spill_count += 1;
             }
         }
 
-        // Coalesce `load_local` when slot lives in a callee-saved reg and isn't clobbered before last use.
+        // O(B) precomputed `next_store_after` for `load_local` & multi-use `store_local` coalescing (ported from ARM64!).
+        const next_store_after = try self.allocator.alloc(u32, n);
+        defer self.allocator.free(next_store_after);
+        @memset(next_store_after, std.math.maxInt(u32));
+        const slot_next_store = try self.allocator.alloc(u32, n);
+        defer self.allocator.free(slot_next_store);
+
         for (emit_order) |bid| {
             const blk = &f.blocks.items[bid];
+            @memset(slot_next_store, std.math.maxInt(u32));
+            var bi: usize = blk.insts.items.len;
+            while (bi > 0) {
+                bi -= 1;
+                const iid = blk.insts.items[bi];
+                const inst = f.insts.items[iid];
+                if (inst.dead) continue;
+                if (inst.op == .load_local and inst.a != ir.NONE_VAL and inst.a < n) {
+                    next_store_after[iid] = slot_next_store[inst.a];
+                } else if (inst.op == .store_local and inst.a != ir.NONE_VAL and inst.a < n) {
+                    next_store_after[iid] = slot_next_store[inst.a];
+                    slot_next_store[inst.a] = def_pos[iid];
+                }
+            }
             for (blk.insts.items) |iid| {
                 const inst = f.insts.items[iid];
                 if (inst.dead or inst.op != .load_local or crosses_block[iid]) continue;
                 const slot = inst.a;
-                if (slot == ir.NONE_VAL or slot >= n or locs[slot] != .reg) continue;
-                var clobbered = false;
-                for (blk.insts.items) |other_id| {
-                    const other = f.insts.items[other_id];
-                    if (other.dead) continue;
-                    if (other.op == .store_local and other.a == slot and
-                        def_pos[other_id] > def_pos[iid] and def_pos[other_id] <= last_use_pos[iid])
-                    {
-                        clobbered = true;
-                        break;
-                    }
+                if (slot == ir.NONE_VAL or slot >= n) continue;
+                const sloc = locs[slot];
+                if (sloc != .reg and sloc != .xmm_reg) continue;
+                if (next_store_after[iid] > last_use_pos[iid]) {
+                    locs[iid] = sloc;
                 }
-                if (!clobbered) locs[iid] = locs[slot];
             }
         }
 
-        // Priority 3: Adjacent single-use destination coalescing (`op + store_local`, `op + ret`).
+        // Priority 3: Adjacent destination coalescing (including multi-use `op + store_local` and `op + ret`!).
         for (emit_order) |bid| {
             const blk = &f.blocks.items[bid];
             var idx: usize = 0;
             while (idx < blk.insts.items.len) : (idx += 1) {
                 const iid = blk.insts.items[idx];
                 const inst = f.insts.items[iid];
-                if (inst.dead or inst.ty == .void_t or fused_cmp[iid] or fused_shift[iid] or fused_tst[iid]) continue;
-                if (locs[iid] != .none or use_count[iid] != 1 or crosses_block[iid]) continue;
+                if (inst.dead or inst.ty == .void_t or fused_cmp[iid] or fused_shift[iid] or fused_tst[iid] or fused_ror[iid] or fused_sext[iid]) continue;
+                if (locs[iid] != .none or crosses_block[iid]) continue;
 
                 var next_live: ?ir.ValueId = null;
                 var j = idx + 1;
                 while (j < blk.insts.items.len) : (j += 1) {
-                    const nid = blk.insts.items[j];
-                    if (!f.insts.items[nid].dead) {
-                        next_live = nid;
-                        break;
-                    }
+                    const cand_id = blk.insts.items[j];
+                    const cand = f.insts.items[cand_id];
+                    if (cand.dead or cand.op == .const_i64 or cand.op == .const_bool) continue;
+                    if (cand.op == .load_local and cand.a != ir.NONE_VAL and std.meta.eql(locs[cand_id], locs[cand.a])) continue;
+                    next_live = cand_id;
+                    break;
                 }
                 const nid = next_live orelse continue;
                 const next = f.insts.items[nid];
 
-                if (next.op == .store_local and next.b == iid and next.a != ir.NONE_VAL and next.a < n and locs[next.a] == .reg) {
-                    locs[iid] = locs[next.a];
-                } else if (next.op == .ret and next.a == iid) {
-                    locs[iid] = .{ .reg = .rax };
+                if (next.op == .store_local and next.b == iid and next.a != ir.NONE_VAL and next.a < n and
+                    (locs[next.a] == .reg or locs[next.a] == .xmm_reg))
+                {
+                    if ((inst.ty == .f64_t) == (locs[next.a] == .xmm_reg) or (inst.ty == .f64_t and locs[next.a] == .reg)) {
+                        if (next_store_after[nid] > last_use_pos[iid]) {
+                            locs[iid] = locs[next.a];
+                            continue;
+                        }
+                    }
+                }
+                if (use_count[iid] != 1) continue;
+                if (next.op == .ret and next.a == iid) {
+                    locs[iid] = if (inst.ty == .f64_t) .{ .xmm_reg = 0 } else .{ .reg = .rax };
                 }
             }
         }
 
-        // Priority 4: Remaining SSA values.
+        // Priority 4a: Persistent cross-block / cross-call SSA values (linear-scan reuse!).
         for (emit_order) |bid| {
             const blk = &f.blocks.items[bid];
-            var scratch_free_at: [SCRATCH_REGS.len]u32 = @splat(0);
             for (blk.insts.items) |iid| {
                 const inst = f.insts.items[iid];
-                if (inst.dead or inst.ty == .void_t or fused_cmp[iid] or fused_shift[iid] or fused_tst[iid]) continue;
+                if (inst.dead or inst.ty == .void_t or fused_cmp[iid] or fused_shift[iid] or fused_tst[iid] or fused_ror[iid] or fused_sext[iid]) continue;
                 if (locs[iid] != .none or use_count[iid] == 0) continue;
 
                 var crosses_call = false;
@@ -641,18 +1075,95 @@ pub const X64SsaBackend = struct {
                         break;
                     }
                 }
-                if (!crosses_block[iid] and !crosses_call) {
+                if (!crosses_block[iid] and !crosses_call) continue;
+
+                const vstart = def_pos[iid];
+                const vend = @max(vstart, last_use_pos[iid]);
+                var placed = false;
+                if (inst.ty == .f64_t and !has_calls) {
+                    for (0..xmm_pool.len) |xi| {
+                        if (xmm_free[xi] < vstart) {
+                            locs[iid] = .{ .xmm_reg = xmm_pool[xi] };
+                            xmm_free[xi] = vend;
+                            if (xi + 1 > next_leaf_xmm) next_leaf_xmm = xi + 1;
+                            placed = true;
+                            break;
+                        }
+                    }
+                }
+                if (!placed and inst.ty != .f64_t and !has_calls) {
+                    for (0..leaf_pool.len) |li| {
+                        if (leaf_gpr_free[li] < vstart) {
+                            locs[iid] = .{ .reg = leaf_pool[li] };
+                            leaf_gpr_free[li] = vend;
+                            if (li + 1 > next_leaf_gpr) next_leaf_gpr = li + 1;
+                            placed = true;
+                            break;
+                        }
+                    }
+                }
+                if (!placed) {
+                    for (0..CALLEE_REGS.len) |ci| {
+                        if (callee_gpr_free[ci] < vstart) {
+                            locs[iid] = .{ .reg = CALLEE_REGS[ci] };
+                            callee_gpr_free[ci] = vend;
+                            if (ci + 1 > next_callee) next_callee = ci + 1;
+                            placed = true;
+                            break;
+                        }
+                    }
+                }
+                if (!placed) {
+                    locs[iid] = .{ .spill = @intCast(spill_count) };
+                    spill_count += 1;
+                }
+            }
+        }
+
+        // Priority 4b: Intra-block non-call-crossing temps (XMM pool for f64, scratch GPR pool for int!).
+        const scratch_limit: usize = if (has_calls) 1 else leaf_pool.len;
+        for (emit_order) |bid| {
+            const blk = &f.blocks.items[bid];
+            var scratch_free_at: [LEAF_GPR_REGS.len]u32 = @splat(0);
+            var xmm_tmp_free: [XMM_POOL_SYSV.len]u32 = @splat(0);
+            for (blk.insts.items) |iid| {
+                const inst = f.insts.items[iid];
+                if (inst.dead or inst.ty == .void_t or fused_cmp[iid] or fused_shift[iid] or fused_tst[iid] or fused_ror[iid] or fused_sext[iid]) continue;
+                if (locs[iid] != .none or use_count[iid] == 0) continue;
+
+                if (inst.ty == .f64_t) {
                     var assigned = false;
-                    for (0..SCRATCH_REGS.len) |si| {
-                        if (scratch_free_at[si] <= def_pos[iid]) {
-                            locs[iid] = .{ .reg = SCRATCH_REGS[si] };
-                            scratch_free_at[si] = last_use_pos[iid];
+                    const start_xi = if (has_calls) 0 else next_leaf_xmm;
+                    for (start_xi..xmm_pool.len) |xi| {
+                        if (xmm_tmp_free[xi] <= def_pos[iid]) {
+                            locs[iid] = .{ .xmm_reg = xmm_pool[xi] };
+                            xmm_tmp_free[xi] = last_use_pos[iid];
                             assigned = true;
                             break;
                         }
                     }
                     if (assigned) continue;
+                } else {
+                    var assigned = false;
+                    if (has_calls) {
+                        if (!has_closure_env and scratch_free_at[0] <= def_pos[iid]) {
+                            locs[iid] = .{ .reg = .r11 };
+                            scratch_free_at[0] = last_use_pos[iid];
+                            assigned = true;
+                        }
+                    } else {
+                        for (next_leaf_gpr..scratch_limit) |si| {
+                            if (scratch_free_at[si] <= def_pos[iid]) {
+                                locs[iid] = .{ .reg = leaf_pool[si] };
+                                scratch_free_at[si] = last_use_pos[iid];
+                                assigned = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (assigned) continue;
                 }
+
                 if (next_callee < CALLEE_REGS.len) {
                     locs[iid] = .{ .reg = CALLEE_REGS[next_callee] };
                     next_callee += 1;
@@ -663,7 +1174,7 @@ pub const X64SsaBackend = struct {
             }
         }
 
-        // Convert spill slot indices into negative rbp offsets below saved callee-saved regs.
+        // Convert spill slot indices into negative rbp (or rsp in SysV red-zone!) offsets.
         var gc_reg_bitmap: u32 = 0;
         var gc_slot_bitmap: u64 = 0;
         for (f.insts.items) |inst| {
@@ -710,9 +1221,11 @@ pub const X64SsaBackend = struct {
         const outgoing_bytes: u32 = max_outgoing_stack_slots * 8;
         const callee_bytes: u32 = @intCast(next_callee * 8);
         const spill_bytes: u32 = spill_count * 8 + stack_obj_bytes;
-        const total_below_rbp: u32 = std.mem.alignForward(u32, callee_bytes + spill_bytes + shadow + outgoing_bytes, 16);
+        // SysV 128-byte Red-Zone leaf frame: zero `push rbp; sub rsp; ...; pop rbp` overhead!
+        const use_red_zone = (self.abi == .sysv and !has_calls and !has_stack_params and next_callee == 0 and spill_bytes > 0 and spill_bytes <= 128);
+        const total_below_rbp: u32 = if (use_red_zone) 0 else std.mem.alignForward(u32, callee_bytes + spill_bytes + shadow + outgoing_bytes, 16);
         const sub_rsp_bytes: u32 = if (total_below_rbp > callee_bytes) total_below_rbp - callee_bytes else 0;
-        const has_frame = has_calls or has_stack_params or next_callee > 0 or sub_rsp_bytes > 0;
+        const has_frame = !use_red_zone and (has_calls or has_stack_params or next_callee > 0 or sub_rsp_bytes > 0);
         const total_frame_bytes: u32 = if (has_frame) 8 + callee_bytes + sub_rsp_bytes else 0;
 
         return .{
@@ -720,10 +1233,15 @@ pub const X64SsaBackend = struct {
             .fused_cmp = fused_cmp,
             .fused_shift = fused_shift,
             .fused_tst = fused_tst,
+            .fused_ror = fused_ror,
+            .fused_sext = fused_sext,
+            .tail_call = tail_call,
+            .tail_ret = tail_ret,
             .use_count = use_count,
             .used_callee_count = next_callee,
             .has_calls = has_calls,
             .has_stack_params = has_stack_params,
+            .use_red_zone = use_red_zone,
             .sub_rsp_bytes = sub_rsp_bytes,
             .total_frame_bytes = total_frame_bytes,
             .gc_reg_bitmap = gc_reg_bitmap,
@@ -808,6 +1326,98 @@ pub const X64SsaBackend = struct {
         }
     }
 
+    fn spillBase(plan: *const RegPlan) x64.Register {
+        return if (plan.use_red_zone) .rsp else .rbp;
+    }
+
+    fn emitRexXmm(self: *X64SsaBackend, w: bool, reg_hi: bool, rm_hi: bool) !void {
+        const rex: u8 = 0x40 | (if (w) @as(u8, 0x08) else 0) | (if (reg_hi) @as(u8, 0x04) else 0) | (if (rm_hi) @as(u8, 0x01) else 0);
+        if (rex != 0x40) try self.asm_buf.code.append(self.asm_buf.allocator, rex);
+    }
+
+    fn emitMovapdXmmXmm(self: *X64SsaBackend, dst: u4, src: u4) !void {
+        if (dst == src) return;
+        try self.asm_buf.code.append(self.asm_buf.allocator, 0x66);
+        try self.emitRexXmm(false, dst >= 8, src >= 8);
+        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x28, 0xC0 | (@as(u8, @truncate(dst)) << 3) | @as(u8, @truncate(src)) });
+    }
+
+    fn emitXorpdXmm(self: *X64SsaBackend, dst: u4) !void {
+        try self.asm_buf.code.append(self.asm_buf.allocator, 0x66);
+        try self.emitRexXmm(false, dst >= 8, dst >= 8);
+        const r3: u8 = @truncate(dst);
+        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x57, 0xC0 | (r3 << 3) | r3 });
+    }
+
+    fn emitMovqGprToXmm(self: *X64SsaBackend, dst: u4, src: x64.Register) !void {
+        try self.asm_buf.code.append(self.asm_buf.allocator, 0x66);
+        try self.emitRexXmm(true, dst >= 8, src.needsRexPrefix());
+        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x6E, 0xC0 | (@as(u8, @truncate(dst)) << 3) | src.encodeModRM() });
+    }
+
+    fn emitMovqXmmToGpr(self: *X64SsaBackend, dst: x64.Register, src: u4) !void {
+        try self.asm_buf.code.append(self.asm_buf.allocator, 0x66);
+        try self.emitRexXmm(true, src >= 8, dst.needsRexPrefix());
+        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x7E, 0xC0 | (@as(u8, @truncate(src)) << 3) | dst.encodeModRM() });
+    }
+
+    fn emitSse2SdOp(self: *X64SsaBackend, opc: u8, dst: u4, src: u4) !void {
+        try self.asm_buf.code.append(self.asm_buf.allocator, 0xF2);
+        try self.emitRexXmm(false, dst >= 8, src >= 8);
+        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, opc, 0xC0 | (@as(u8, @truncate(dst)) << 3) | @as(u8, @truncate(src)) });
+    }
+
+    fn emitRoundsd(self: *X64SsaBackend, dst: u4, src: u4, mode: u8) !void {
+        try self.asm_buf.code.append(self.asm_buf.allocator, 0x66);
+        try self.emitRexXmm(false, dst >= 8, src >= 8);
+        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x3A, 0x0B, 0xC0 | (@as(u8, @truncate(dst)) << 3) | @as(u8, @truncate(src)), mode });
+    }
+
+    fn loadValToXmm(self: *X64SsaBackend, plan: *const RegPlan, id: ir.ValueId, tmp: u4) !u4 {
+        if (id == ir.NONE_VAL or id >= plan.locs.len) {
+            try self.emitXorpdXmm(tmp);
+            return tmp;
+        }
+        switch (plan.locs[id]) {
+            .xmm_reg => |x| return x,
+            .reg => |r| {
+                try self.emitMovqGprToXmm(tmp, r);
+                return tmp;
+            },
+            .spill => |off| {
+                try self.asm_buf.movRegMem(.rax, spillBase(plan), off);
+                try self.emitMovqGprToXmm(tmp, .rax);
+                return tmp;
+            },
+            .inline_const => |imm| {
+                if (imm == 0) {
+                    try self.emitXorpdXmm(tmp);
+                } else {
+                    try self.emitLoadImm64(.rax, imm, false);
+                    try self.emitMovqGprToXmm(tmp, .rax);
+                }
+                return tmp;
+            },
+            .none => {
+                try self.emitXorpdXmm(tmp);
+                return tmp;
+            },
+        }
+    }
+
+    fn storeXmmToVal(self: *X64SsaBackend, plan: *const RegPlan, id: ir.ValueId, src: u4) !void {
+        if (id == ir.NONE_VAL or id >= plan.locs.len) return;
+        switch (plan.locs[id]) {
+            .xmm_reg => |x| try self.emitMovapdXmmXmm(x, src),
+            .reg => |r| try self.emitMovqXmmToGpr(r, src),
+            .spill => |off| {
+                try self.emitMovqXmmToGpr(.rax, src);
+                try self.asm_buf.movMemReg(spillBase(plan), off, .rax);
+            },
+            .inline_const, .none => {},
+        }
+    }
+
     fn loadValToReg(self: *X64SsaBackend, plan: *const RegPlan, id: ir.ValueId, tmp: x64.Register) !x64.Register {
         if (id == ir.NONE_VAL or id >= plan.locs.len) {
             try self.asm_buf.xorReg32Reg32(tmp, tmp);
@@ -815,8 +1425,12 @@ pub const X64SsaBackend = struct {
         }
         switch (plan.locs[id]) {
             .reg => |r| return r,
+            .xmm_reg => |x| {
+                try self.emitMovqXmmToGpr(tmp, x);
+                return tmp;
+            },
             .spill => |off| {
-                try self.asm_buf.movRegMem(tmp, .rbp, off);
+                try self.asm_buf.movRegMem(tmp, spillBase(plan), off);
                 return tmp;
             },
             .inline_const => |imm| {
@@ -838,8 +1452,12 @@ pub const X64SsaBackend = struct {
         }
         switch (plan.locs[id]) {
             .reg => |r| return r,
+            .xmm_reg => |x| {
+                try self.emitMovqXmmToGpr(tmp, x);
+                return tmp;
+            },
             .spill => |off| {
-                try self.asm_buf.movRegMem(tmp, .rbp, off);
+                try self.asm_buf.movRegMem(tmp, spillBase(plan), off);
                 return tmp;
             },
             .inline_const => |imm| {
@@ -859,9 +1477,21 @@ pub const X64SsaBackend = struct {
             .reg => |r| {
                 if (r != src) try self.asm_buf.movRegReg(r, src);
             },
-            .spill => |off| try self.asm_buf.movMemReg(.rbp, off, src),
+            .xmm_reg => |x| try self.emitMovqGprToXmm(x, src),
+            .spill => |off| try self.asm_buf.movMemReg(spillBase(plan), off, src),
             .inline_const, .none => {},
         }
+    }
+
+    fn jccShortOpcode(cond: JmpCond) u8 {
+        return switch (cond) {
+            .eq => 0x74,
+            .ne => 0x75,
+            .lt => 0x7C,
+            .le => 0x7E,
+            .gt => 0x7F,
+            .ge => 0x7D,
+        };
     }
 
     fn emitJcc(self: *X64SsaBackend, cond: JmpCond) !usize {
@@ -878,24 +1508,29 @@ pub const X64SsaBackend = struct {
     }
 
     fn emitPrologue(self: *X64SsaBackend, plan: *const RegPlan) !void {
-        if (!plan.has_calls and !plan.has_stack_params and plan.used_callee_count == 0 and plan.sub_rsp_bytes == 0) return;
+        if (plan.use_red_zone or (!plan.has_calls and !plan.has_stack_params and plan.used_callee_count == 0 and plan.sub_rsp_bytes == 0)) return;
         try self.asm_buf.pushReg(.rbp);
         try self.asm_buf.movRegReg(.rbp, .rsp);
         for (0..plan.used_callee_count) |i| {
             try self.asm_buf.pushReg(CALLEE_REGS[i]);
         }
         if (plan.sub_rsp_bytes > 0) {
-            try self.asm_buf.subRegImm32(.rsp, @intCast(plan.sub_rsp_bytes));
+            if (plan.sub_rsp_bytes <= 127) {
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x48, 0x83, 0xEC, @intCast(plan.sub_rsp_bytes) });
+            } else {
+                try self.asm_buf.subRegImm32(.rsp, @intCast(plan.sub_rsp_bytes));
+            }
         }
     }
 
-    fn emitEpilogue(self: *X64SsaBackend, plan: *const RegPlan) !void {
-        if (!plan.has_calls and !plan.has_stack_params and plan.used_callee_count == 0 and plan.sub_rsp_bytes == 0) {
-            try self.asm_buf.ret();
-            return;
-        }
+    fn emitEpilogueNoRet(self: *X64SsaBackend, plan: *const RegPlan) !void {
+        if (plan.use_red_zone or (!plan.has_calls and !plan.has_stack_params and plan.used_callee_count == 0 and plan.sub_rsp_bytes == 0)) return;
         if (plan.sub_rsp_bytes > 0) {
-            try self.asm_buf.addRegImm32(.rsp, @intCast(plan.sub_rsp_bytes));
+            if (plan.sub_rsp_bytes <= 127) {
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x48, 0x83, 0xC4, @intCast(plan.sub_rsp_bytes) });
+            } else {
+                try self.asm_buf.addRegImm32(.rsp, @intCast(plan.sub_rsp_bytes));
+            }
         }
         var i: usize = plan.used_callee_count;
         while (i > 0) {
@@ -903,6 +1538,10 @@ pub const X64SsaBackend = struct {
             try self.asm_buf.popReg(CALLEE_REGS[i]);
         }
         try self.asm_buf.popReg(.rbp);
+    }
+
+    fn emitEpilogue(self: *X64SsaBackend, plan: *const RegPlan) !void {
+        try self.emitEpilogueNoRet(plan);
         try self.asm_buf.ret();
     }
 
@@ -915,8 +1554,31 @@ pub const X64SsaBackend = struct {
             .rel32_pos = rel_pos,
             .next_ip = next_ip,
             .symbol = try self.allocator.dupe(u8, sym),
+            .is_tail = false,
         });
+        // Record a precise `.home_stackmaps` safepoint at every static & allocating runtime call.
+        if (self.active_plan) |plan| {
+            try self.stackmaps.append(self.allocator, .{
+                .return_pc = @intCast(next_ip),
+                .frame_size = plan.total_frame_bytes,
+                .reg_bitmap = plan.gc_reg_bitmap,
+                .stack_slot_bitmap = plan.gc_slot_bitmap,
+            });
+        }
         return next_ip;
+    }
+
+    fn emitTailCallSymbol(self: *X64SsaBackend, sym: []const u8) !void {
+        try self.asm_buf.code.append(self.asm_buf.allocator, 0xE9); // jmp rel32
+        const rel_pos = self.asm_buf.code.items.len;
+        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0, 0, 0, 0 });
+        const next_ip = self.asm_buf.code.items.len;
+        try self.pending_calls.append(self.allocator, .{
+            .rel32_pos = rel_pos,
+            .next_ip = next_ip,
+            .symbol = try self.allocator.dupe(u8, sym),
+            .is_tail = true,
+        });
     }
 
     fn emitLeaRip(self: *X64SsaBackend, dst: x64.Register, pending: PendingRipLea) !void {
@@ -958,12 +1620,17 @@ pub const X64SsaBackend = struct {
 
         var plan = try self.buildRegPlan(f);
         defer plan.deinit(self.allocator);
+        self.active_plan = &plan;
+        defer self.active_plan = null;
 
         try self.emitPrologue(&plan);
 
         var block_offsets = try self.allocator.alloc(usize, f.blocks.items.len);
         defer self.allocator.free(block_offsets);
         @memset(block_offsets, 0);
+        var block_emitted = try self.allocator.alloc(bool, f.blocks.items.len);
+        defer self.allocator.free(block_emitted);
+        @memset(block_emitted, false);
 
         var branches: std.ArrayListUnmanaged(PendingBranch) = .empty;
         defer branches.deinit(self.allocator);
@@ -971,11 +1638,12 @@ pub const X64SsaBackend = struct {
         for (plan.emit_order, 0..) |bid, order_idx| {
             const blk = &f.blocks.items[bid];
             block_offsets[bid] = self.asm_buf.code.items.len;
+            block_emitted[bid] = true;
             const next_bid: ?ir.BlockId = if (order_idx + 1 < plan.emit_order.len) plan.emit_order[order_idx + 1] else null;
             for (blk.insts.items) |iid| {
                 const inst = f.insts.items[iid];
                 if (inst.dead) continue;
-                try self.emitInst(f, mod, &plan, inst, next_bid, &branches);
+                try self.emitInst(f, mod, &plan, inst, next_bid, block_offsets, block_emitted, &branches);
             }
         }
 
@@ -1020,9 +1688,8 @@ pub const X64SsaBackend = struct {
             if (f.insts.items[av].ty == .f64_t) {
                 const slot_fp = if (self.abi == .win64) ai else fp_idx;
                 if (slot_fp < max_fp) {
-                    const ar = try self.loadValToReg(plan, av, .rax);
-                    if (ar != .rax) try self.asm_buf.movRegReg(.rax, ar);
-                    try self.emitMovqXmmFromRax(@intCast(slot_fp));
+                    const xa = try self.loadValToXmm(plan, av, @intCast(slot_fp));
+                    try self.emitMovapdXmmXmm(@intCast(slot_fp), xa);
                     fp_idx += 1;
                 }
             } else {
@@ -1044,9 +1711,11 @@ pub const X64SsaBackend = struct {
         plan: *const RegPlan,
         inst: ir.Inst,
         next_bid: ?ir.BlockId,
+        block_offsets: []const usize,
+        block_emitted: []const bool,
         branches: *std.ArrayListUnmanaged(PendingBranch),
     ) !void {
-        if (plan.fused_shift[inst.id] or plan.fused_tst[inst.id]) return;
+        if (plan.fused_shift[inst.id] or plan.fused_tst[inst.id] or plan.fused_ror[inst.id] or plan.fused_sext[inst.id]) return;
         switch (inst.op) {
             .param => {
                 if (plan.locs[inst.id] == .none) return;
@@ -1056,8 +1725,7 @@ pub const X64SsaBackend = struct {
                 if (inst.ty == .f64_t) {
                     const fp_i = self.abiIndexForParam(f, pidx, true);
                     if (fp_i < max_fp) {
-                        try self.emitMovqRaxFromXmm(@intCast(fp_i));
-                        try self.storeRegToVal(plan, inst.id, .rax);
+                        try self.storeXmmToVal(plan, inst.id, @intCast(fp_i));
                     } else {
                         const off = self.stackParamOffsetFromRbp(f, pidx);
                         try self.asm_buf.movRegMem(.rax, .rbp, off);
@@ -1078,8 +1746,23 @@ pub const X64SsaBackend = struct {
             .const_i64, .const_bool => {}, // inlined at uses
             .const_f64 => {
                 if (plan.locs[inst.id] == .none) return;
+                const bits: u64 = @bitCast(inst.imm_f64);
+                if (plan.locs[inst.id] == .xmm_reg) {
+                    const dst_x = plan.locs[inst.id].xmm_reg;
+                    if (bits == 0) {
+                        try self.emitXorpdXmm(dst_x); // 4-byte `xorpd xmm, xmm`!
+                    } else {
+                        try self.asm_buf.movRegImm64(.rax, @bitCast(bits));
+                        try self.emitMovqGprToXmm(dst_x, .rax);
+                    }
+                    return;
+                }
                 const dst: x64.Register = if (plan.locs[inst.id] == .reg) plan.locs[inst.id].reg else .rax;
-                try self.asm_buf.movRegImm64(dst, @bitCast(inst.imm_f64));
+                if (bits == 0) {
+                    try self.asm_buf.xorReg32Reg32(dst, dst);
+                } else {
+                    try self.asm_buf.movRegImm64(dst, @bitCast(bits));
+                }
                 try self.storeRegToVal(plan, inst.id, dst);
             },
             .const_str => {
@@ -1110,19 +1793,31 @@ pub const X64SsaBackend = struct {
             },
             .alloc_local => {
                 if (inst.imm_i64 == 1) return; // skip redundant zero-init
+                if (plan.locs[inst.id] == .xmm_reg) {
+                    try self.emitXorpdXmm(plan.locs[inst.id].xmm_reg);
+                    return;
+                }
                 const dst: x64.Register = if (plan.locs[inst.id] == .reg) plan.locs[inst.id].reg else .rax;
-                try self.asm_buf.xorRegReg(dst, dst);
+                try self.asm_buf.xorReg32Reg32(dst, dst);
                 try self.storeRegToVal(plan, inst.id, dst);
             },
             .load_local => {
                 if (plan.locs[inst.id] == .none) return;
-                if (plan.locs[inst.id] == .reg and plan.locs[inst.a] == .reg and plan.locs[inst.id].reg == plan.locs[inst.a].reg) {
+                if (std.meta.eql(plan.locs[inst.id], plan.locs[inst.a])) return;
+                if (plan.locs[inst.id] == .xmm_reg or plan.locs[inst.a] == .xmm_reg) {
+                    const xa = try self.loadValToXmm(plan, inst.a, 0);
+                    try self.storeXmmToVal(plan, inst.id, xa);
                     return;
                 }
                 const src = try self.loadValToReg(plan, inst.a, .rax);
                 try self.storeRegToVal(plan, inst.id, src);
             },
             .store_local => {
+                if (plan.locs[inst.a] == .xmm_reg or (inst.b < plan.locs.len and plan.locs[inst.b] == .xmm_reg)) {
+                    const xb = try self.loadValToXmm(plan, inst.b, 0);
+                    try self.storeXmmToVal(plan, inst.a, xb);
+                    return;
+                }
                 if (plan.locs[inst.b] == .inline_const) {
                     const dst: x64.Register = if (plan.locs[inst.a] == .reg) plan.locs[inst.a].reg else .rax;
                     try self.emitLoadImm64(dst, plan.locs[inst.b].inline_const, false);
@@ -1135,6 +1830,40 @@ pub const X64SsaBackend = struct {
             .add_i64, .sub_i64, .mul_i64, .bit_and, .bit_or, .bit_xor, .shl, .shr => {
                 if (plan.locs[inst.id] == .none) return;
                 const dst: x64.Register = if (plan.locs[inst.id] == .reg) plan.locs[inst.id].reg else .rax;
+                // Fused 64-bit rotate-right `(x >>> k) | (x << (64 - k))` -> single `ROR r64, imm8`!
+                if (inst.op == .bit_or and inst.a != ir.NONE_VAL and inst.b != ir.NONE_VAL and plan.fused_ror[inst.a] and plan.fused_ror[inst.b]) {
+                    const sa = f.insts.items[inst.a];
+                    const sb = f.insts.items[inst.b];
+                    const ushr_i = if (sa.op == .ushr) sa else sb;
+                    const k: u8 = @intCast(f.insts.items[ushr_i.b].imm_i64);
+                    const rx = try self.loadValToReg(plan, ushr_i.a, dst);
+                    if (rx != dst) try self.asm_buf.movRegReg(dst, rx);
+                    const rex: u8 = if (dst.needsRexPrefix()) 0x49 else 0x48;
+                    if (k == 1) {
+                        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ rex, 0xD1, 0xC8 | dst.encodeModRM() });
+                    } else {
+                        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ rex, 0xC1, 0xC8 | dst.encodeModRM(), k });
+                    }
+                    try self.storeRegToVal(plan, inst.id, dst);
+                    return;
+                }
+                // Fused sign-extension `(x << 32|48|56) >> 32|48|56` -> single `MOVSXD`/`MOVSX`!
+                if (inst.op == .shr and inst.a != ir.NONE_VAL and plan.fused_sext[inst.a]) {
+                    const shl_i = f.insts.items[inst.a];
+                    const amt = f.insts.items[inst.b].imm_i64;
+                    const rx = try self.loadValToReg(plan, shl_i.a, .rax);
+                    const rex: u8 = 0x48 | (if (dst.needsRexPrefix()) @as(u8, 0x04) else 0) | (if (rx.needsRexPrefix()) @as(u8, 0x01) else 0);
+                    const modrm: u8 = 0xC0 | (@as(u8, dst.encodeModRM()) << 3) | rx.encodeModRM();
+                    if (amt == 32) {
+                        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ rex, 0x63, modrm }); // movsxd dst, rx32
+                    } else if (amt == 48) {
+                        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ rex, 0x0F, 0xBF, modrm }); // movsx dst, rx16
+                    } else {
+                        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ rex, 0x0F, 0xBE, modrm }); // movsx dst, rx8
+                    }
+                    try self.storeRegToVal(plan, inst.id, dst);
+                    return;
+                }
                 // Fused 3-operand scaled `LEA dst, [ra + rb*scale]` for `add_i64(a, shl(b, 1|2|3))`!
                 if (inst.op == .add_i64 and ((inst.b != ir.NONE_VAL and plan.fused_shift[inst.b]) or (inst.a != ir.NONE_VAL and plan.fused_shift[inst.a]))) {
                     const b_is_s = (inst.b != ir.NONE_VAL and plan.fused_shift[inst.b]);
@@ -1165,6 +1894,32 @@ pub const X64SsaBackend = struct {
                     }
                     if (inst.op == .sub_i64 and ra != work and imm > std.math.minInt(i32) and imm <= std.math.maxInt(i32)) {
                         try self.asm_buf.leaRegMem(work, ra, @intCast(-imm));
+                        try self.storeRegToVal(plan, inst.id, work);
+                        return;
+                    }
+                    if ((inst.op == .mul_i64 and imm == 2 or inst.op == .shl and imm == 1) and ra != work and ra != .rsp) {
+                        try self.asm_buf.leaRegMemSib(work, ra, ra, .one, 0);
+                        try self.storeRegToVal(plan, inst.id, work);
+                        return;
+                    }
+                    // Non-destructive zero-extension masks:
+                    //   `x & 0xFF` -> `movzbq work, ra8`, `x & 0xFFFF` -> `movzwq work, ra16`,
+                    //   `x & 0xFFFF_FFFF` -> 32-bit `mov work32, ra32` (implicit zero-extend to 64-bit!).
+                    if (inst.op == .bit_and and (imm == 0xFF or imm == 0xFFFF or imm == 0xFFFF_FFFF)) {
+                        if (imm == 0xFFFF_FFFF) {
+                            const rex: u8 = 0x40 | (if (ra.needsRexPrefix()) @as(u8, 0x04) else 0) | (if (work.needsRexPrefix()) @as(u8, 0x01) else 0);
+                            const modrm: u8 = 0xC0 | (@as(u8, ra.encodeModRM()) << 3) | work.encodeModRM();
+                            if (rex != 0x40) {
+                                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ rex, 0x89, modrm });
+                            } else {
+                                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x89, modrm });
+                            }
+                        } else {
+                            const rex: u8 = 0x48 | (if (work.needsRexPrefix()) @as(u8, 0x04) else 0) | (if (ra.needsRexPrefix()) @as(u8, 0x01) else 0);
+                            const modrm: u8 = 0xC0 | (@as(u8, work.encodeModRM()) << 3) | ra.encodeModRM();
+                            const op2: u8 = if (imm == 0xFF) 0xB6 else 0xB7;
+                            try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ rex, 0x0F, op2, modrm });
+                        }
                         try self.storeRegToVal(plan, inst.id, work);
                         return;
                     }
@@ -1297,7 +2052,7 @@ pub const X64SsaBackend = struct {
                 }
 
                 const rb = try self.loadValToReg(plan, inst.b, .r10);
-                if (plan.fused_shift[inst.id] or plan.fused_tst[inst.id]) return;
+                if (plan.fused_shift[inst.id] or plan.fused_tst[inst.id] or plan.fused_ror[inst.id] or plan.fused_sext[inst.id]) return;
         switch (inst.op) {
                     .add_i64 => try self.asm_buf.addRegReg(work, rb),
                     .sub_i64 => try self.asm_buf.subRegReg(work, rb),
@@ -1338,9 +2093,18 @@ pub const X64SsaBackend = struct {
                                     // sar rax, k (48 C1 F8 k)
                                     try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x48, 0xC1, 0xF8, k });
                                 } else {
-                                    // mod = ((x + bias) & (2^k - 1)) - bias
-                                    try self.asm_buf.movRegImm64(.r10, @bitCast(u - 1));
-                                    try self.asm_buf.andRegReg(.rax, .r10);
+                                    // mod = ((x + bias) & (2^k - 1)) - bias (compact imm8/imm32 AND!)
+                                    const mask_u: u64 = u - 1;
+                                    if (mask_u <= 127) {
+                                        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x48, 0x83, 0xE0, @intCast(mask_u) });
+                                    } else if (mask_u <= 0x7FFF_FFFF) {
+                                        var mb: [4]u8 = undefined;
+                                        std.mem.writeInt(i32, &mb, @intCast(mask_u), .little);
+                                        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x48, 0x25, mb[0], mb[1], mb[2], mb[3] });
+                                    } else {
+                                        try self.asm_buf.movRegImm64(.r10, @bitCast(mask_u));
+                                        try self.asm_buf.andRegReg(.rax, .r10);
+                                    }
                                     try self.asm_buf.subRegReg(.rax, .rdx);
                                 }
                                 try self.storeRegToVal(plan, inst.id, .rax);
@@ -1365,43 +2129,32 @@ pub const X64SsaBackend = struct {
             },
             .add_f64, .sub_f64, .mul_f64, .div_f64 => {
                 if (plan.locs[inst.id] == .none) return;
-                const ra = try self.loadValToReg(plan, inst.a, .rax);
-                if (ra != .rax) try self.asm_buf.movRegReg(.rax, ra);
-                const rb = try self.loadValToReg(plan, inst.b, .r10);
-                if (rb != .r10) try self.asm_buf.movRegReg(.r10, rb);
-                // movq xmm0, rax; movq xmm1, r10
-                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x66, 0x48, 0x0F, 0x6E, 0xC0, 0x66, 0x49, 0x0F, 0x6E, 0xCA });
-                if (plan.fused_shift[inst.id] or plan.fused_tst[inst.id]) return;
-        switch (inst.op) {
-                    .add_f64 => try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0xF2, 0x0F, 0x58, 0xC1 }),
-                    .sub_f64 => try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0xF2, 0x0F, 0x5C, 0xC1 }),
-                    .mul_f64 => try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0xF2, 0x0F, 0x59, 0xC1 }),
-                    .div_f64 => try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0xF2, 0x0F, 0x5E, 0xC1 }),
+                const opc: u8 = switch (inst.op) {
+                    .add_f64 => 0x58,
+                    .sub_f64 => 0x5C,
+                    .mul_f64 => 0x59,
+                    .div_f64 => 0x5E,
                     else => unreachable,
-                }
-                // movq rax, xmm0
-                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x66, 0x48, 0x0F, 0x7E, 0xC0 });
-                try self.storeRegToVal(plan, inst.id, .rax);
+                };
+                const dst_x: u4 = if (plan.locs[inst.id] == .xmm_reg) plan.locs[inst.id].xmm_reg else 0;
+                const xb = try self.loadValToXmm(plan, inst.b, 1);
+                const work_x: u4 = if (dst_x == xb) 0 else dst_x;
+                const xa = try self.loadValToXmm(plan, inst.a, work_x);
+                if (xa != work_x) try self.emitMovapdXmmXmm(work_x, xa);
+                try self.emitSse2SdOp(opc, work_x, xb);
+                try self.storeXmmToVal(plan, inst.id, work_x);
             },
             .mod_f64 => {
                 if (plan.locs[inst.id] == .none) return;
-                const ra = try self.loadValToReg(plan, inst.a, .rax);
-                if (ra != .rax) try self.asm_buf.movRegReg(.rax, ra);
-                const rb = try self.loadValToReg(plan, inst.b, .r10);
-                if (rb != .r10) try self.asm_buf.movRegReg(.r10, rb);
-                // movq xmm0, rax; movq xmm1, r10; movapd xmm2, xmm0; divsd xmm2, xmm1;
-                // roundsd xmm2, xmm2, 3 (trunc); mulsd xmm2, xmm1; subsd xmm0, xmm2; movq rax, xmm0
-                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{
-                    0x66, 0x48, 0x0F, 0x6E, 0xC0, // movq xmm0, rax
-                    0x66, 0x49, 0x0F, 0x6E, 0xCA, // movq xmm1, r10
-                    0x66, 0x0F, 0x28, 0xD0, // movapd xmm2, xmm0
-                    0xF2, 0x0F, 0x5E, 0xD1, // divsd xmm2, xmm1
-                    0x66, 0x0F, 0x3A, 0x0B, 0xD2, 0x03, // roundsd xmm2, xmm2, 3
-                    0xF2, 0x0F, 0x59, 0xD1, // mulsd xmm2, xmm1
-                    0xF2, 0x0F, 0x5C, 0xC2, // subsd xmm0, xmm2
-                    0x66, 0x48, 0x0F, 0x7E, 0xC0, // movq rax, xmm0
-                });
-                try self.storeRegToVal(plan, inst.id, .rax);
+                const xa = try self.loadValToXmm(plan, inst.a, 0);
+                if (xa != 0) try self.emitMovapdXmmXmm(0, xa);
+                const xb = try self.loadValToXmm(plan, inst.b, 1);
+                try self.emitMovapdXmmXmm(2, 0);
+                try self.emitSse2SdOp(0x5E, 2, xb); // divsd xmm2, xb
+                try self.emitRoundsd(2, 2, 3); // trunc
+                try self.emitSse2SdOp(0x59, 2, xb); // mulsd xmm2, xb
+                try self.emitSse2SdOp(0x5C, 0, 2); // subsd xmm0, xmm2
+                try self.storeXmmToVal(plan, inst.id, 0);
             },
             .neg_f64 => {
                 if (plan.locs[inst.id] == .none) return;
@@ -1415,16 +2168,22 @@ pub const X64SsaBackend = struct {
             .i64_to_f64 => {
                 if (plan.locs[inst.id] == .none) return;
                 const ra = try self.loadValToReg(plan, inst.a, .rax);
-                if (ra != .rax) try self.asm_buf.movRegReg(.rax, ra);
-                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0xF2, 0x48, 0x0F, 0x2A, 0xC0, 0x66, 0x48, 0x0F, 0x7E, 0xC0 });
-                try self.storeRegToVal(plan, inst.id, .rax);
+                const dst_x: u4 = if (plan.locs[inst.id] == .xmm_reg) plan.locs[inst.id].xmm_reg else 0;
+                // cvtsi2sd xmm(dst_x), ra: F2 REX.W 0F 2A /r
+                try self.asm_buf.code.append(self.asm_buf.allocator, 0xF2);
+                try self.emitRexXmm(true, dst_x >= 8, ra.needsRexPrefix());
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x2A, 0xC0 | (@as(u8, @truncate(dst_x)) << 3) | ra.encodeModRM() });
+                try self.storeXmmToVal(plan, inst.id, dst_x);
             },
             .f64_to_i64 => {
                 if (plan.locs[inst.id] == .none) return;
-                const ra = try self.loadValToReg(plan, inst.a, .rax);
-                if (ra != .rax) try self.asm_buf.movRegReg(.rax, ra);
-                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x66, 0x48, 0x0F, 0x6E, 0xC0, 0xF2, 0x48, 0x0F, 0x2C, 0xC0 });
-                try self.storeRegToVal(plan, inst.id, .rax);
+                const xa = try self.loadValToXmm(plan, inst.a, 0);
+                const dst: x64.Register = if (plan.locs[inst.id] == .reg) plan.locs[inst.id].reg else .rax;
+                // cvttsd2si dst, xmm(xa): F2 REX.W 0F 2C /r
+                try self.asm_buf.code.append(self.asm_buf.allocator, 0xF2);
+                try self.emitRexXmm(true, dst.needsRexPrefix(), xa >= 8);
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x2C, 0xC0 | (@as(u8, dst.encodeModRM()) << 3) | @as(u8, @truncate(xa)) });
+                try self.storeRegToVal(plan, inst.id, dst);
             },
             .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => {
                 const is_fp = (inst.a != ir.NONE_VAL and f.insts.items[inst.a].ty == .f64_t) or
@@ -1437,7 +2196,7 @@ pub const X64SsaBackend = struct {
                     // movq xmm0, rax; movq xmm1, r10
                     try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x66, 0x48, 0x0F, 0x6E, 0xC0, 0x66, 0x49, 0x0F, 0x6E, 0xCA });
                     try self.asm_buf.xorRegReg(.rax, .rax);
-                    if (plan.fused_shift[inst.id] or plan.fused_tst[inst.id]) return;
+                    if (plan.fused_shift[inst.id] or plan.fused_tst[inst.id] or plan.fused_ror[inst.id] or plan.fused_sext[inst.id]) return;
         switch (inst.op) {
                         .cmp_gt => {
                             // ucomisd xmm0, xmm1; seta al (CF=0 && ZF=0 -> false on NaN!)
@@ -1500,7 +2259,7 @@ pub const X64SsaBackend = struct {
                 }
                 if (plan.fused_cmp[inst.id] or plan.locs[inst.id] == .none) return;
                 try self.asm_buf.xorRegReg(.rax, .rax);
-                if (plan.fused_shift[inst.id] or plan.fused_tst[inst.id]) return;
+                if (plan.fused_shift[inst.id] or plan.fused_tst[inst.id] or plan.fused_ror[inst.id] or plan.fused_sext[inst.id]) return;
         switch (inst.op) {
                     .cmp_eq => try self.asm_buf.seteReg(.rax),
                     .cmp_ne => try self.asm_buf.setneReg(.rax),
@@ -1546,7 +2305,7 @@ pub const X64SsaBackend = struct {
             .alloc_stack_obj => {
                 if (plan.locs[inst.id] == .none) return;
                 const dst: x64.Register = if (plan.locs[inst.id] == .reg) plan.locs[inst.id].reg else .rax;
-                try self.asm_buf.leaRegMem(dst, .rbp, plan.stack_obj_offsets[inst.id]);
+                try self.asm_buf.leaRegMem(dst, spillBase(plan), plan.stack_obj_offsets[inst.id]);
                 try self.storeRegToVal(plan, inst.id, dst);
             },
             .alloc_aot_obj => {
@@ -1577,7 +2336,13 @@ pub const X64SsaBackend = struct {
                 const ra = try self.loadValToReg(plan, inst.a, dst);
                 if (ra != dst) try self.asm_buf.movRegReg(dst, ra);
                 if (plan.locs[inst.b] == .inline_const and plan.locs[inst.b].inline_const >= 0 and plan.locs[inst.b].inline_const <= 63) {
-                    try self.asm_buf.shrRegImm8(dst, @intCast(plan.locs[inst.b].inline_const));
+                    const amt = plan.locs[inst.b].inline_const;
+                    if (amt == 1) {
+                        const rex: u8 = if (dst.needsRexPrefix()) 0x49 else 0x48;
+                        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ rex, 0xD1, 0xE8 | dst.encodeModRM() });
+                    } else {
+                        try self.asm_buf.shrRegImm8(dst, @intCast(amt));
+                    }
                 } else {
                     const rb = try self.loadValToReg(plan, inst.b, .rcx);
                     if (rb != .rcx) try self.asm_buf.movRegReg(.rcx, rb);
@@ -1587,19 +2352,16 @@ pub const X64SsaBackend = struct {
             },
             .math_sqrt, .math_floor, .math_ceil, .math_trunc => {
                 if (plan.locs[inst.id] == .none) return;
-                const ra = try self.loadValToReg(plan, inst.a, .rax);
-                if (ra != .rax) try self.asm_buf.movRegReg(.rax, ra);
-                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x66, 0x48, 0x0F, 0x6E, 0xC0 }); // movq xmm0, rax
-                if (plan.fused_shift[inst.id] or plan.fused_tst[inst.id]) return;
-        switch (inst.op) {
-                    .math_sqrt => try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0xF2, 0x0F, 0x51, 0xC0 }),
-                    .math_floor => try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x66, 0x0F, 0x3A, 0x0B, 0xC0, 0x01 }),
-                    .math_ceil => try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x66, 0x0F, 0x3A, 0x0B, 0xC0, 0x02 }),
-                    .math_trunc => try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x66, 0x0F, 0x3A, 0x0B, 0xC0, 0x03 }),
+                const xa = try self.loadValToXmm(plan, inst.a, 0);
+                const dst_x: u4 = if (plan.locs[inst.id] == .xmm_reg) plan.locs[inst.id].xmm_reg else 0;
+                switch (inst.op) {
+                    .math_sqrt => try self.emitSse2SdOp(0x51, dst_x, xa),
+                    .math_floor => try self.emitRoundsd(dst_x, xa, 0x01),
+                    .math_ceil => try self.emitRoundsd(dst_x, xa, 0x02),
+                    .math_trunc => try self.emitRoundsd(dst_x, xa, 0x03),
                     else => unreachable,
                 }
-                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x66, 0x48, 0x0F, 0x7E, 0xC0 }); // movq rax, xmm0
-                try self.storeRegToVal(plan, inst.id, .rax);
+                try self.storeXmmToVal(plan, inst.id, dst_x);
             },
             .math_abs => {
                 if (plan.locs[inst.id] == .none) return;
@@ -1672,14 +2434,14 @@ pub const X64SsaBackend = struct {
                 if (plan.locs[inst.id] == .none) return;
                 const ra = try self.loadValToReg(plan, inst.a, .rax);
                 if (ra != .rax) try self.asm_buf.movRegReg(.rax, ra);
-                // test eax, eax; jz +8 (return 32); bsr eax, eax; xor eax, 31; jmp +5; mov eax, 32
+                // Branchless 4-instruction CLZ32:
+                //   mov r10d, 63; bsr eax, eax; cmovz eax, r10d; xor eax, 31
+                //   (if eax == 0 -> ZF=1 -> eax = 63; 63 ^ 31 = 32; else 31 - bsr(eax)!)
                 try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{
-                    0x85, 0xC0, // test eax, eax
-                    0x74, 0x08, // jz +8
+                    0x41, 0xBA, 0x3F, 0x00, 0x00, 0x00, // mov r10d, 63
                     0x0F, 0xBD, 0xC0, // bsr eax, eax
+                    0x41, 0x0F, 0x44, 0xC2, // cmovz eax, r10d
                     0x83, 0xF0, 0x1F, // xor eax, 31
-                    0xEB, 0x05, // jmp +5
-                    0xB8, 0x20, 0x00, 0x00, 0x00, // mov eax, 32
                 });
                 try self.storeRegToVal(plan, inst.id, .rax);
             },
@@ -1808,63 +2570,94 @@ pub const X64SsaBackend = struct {
                 const arr_r = try self.loadValToReg(plan, inst.a, .rax);
                 try self.asm_buf.movRegMem(.r10, arr_r, 0); // r10 = data
                 try self.asm_buf.movRegMem(.rcx, arr_r, 8); // rcx = len
-                // pxor xmm0, xmm0 (66 0F EF C0); pxor xmm1, xmm1 (66 0F EF C9)
-                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x66, 0x0F, 0xEF, 0xC0, 0x66, 0x0F, 0xEF, 0xC9 });
-                // 4-element (32-byte/iter) SSE2 SIMD loop: while rcx >= 4
-                const simd_head = self.asm_buf.code.items.len;
-                // cmp rcx, 4 (REX.W + 83 /7 04)
-                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x48, 0x83, 0xF9, 0x04 });
+                // 4-accumulator (8-element, 64-byte/iter) SSE2 SIMD reduction (`xmm0, xmm1, xmm4, xmm5`)!
+                // pxor xmm0, xmm0; pxor xmm1, xmm1; pxor xmm4, xmm4; pxor xmm5, xmm5
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{
+                    0x66, 0x0F, 0xEF, 0xC0,
+                    0x66, 0x0F, 0xEF, 0xC9,
+                    0x66, 0x0F, 0xEF, 0xE4,
+                    0x66, 0x0F, 0xEF, 0xED,
+                });
+                // Main 8-wide loop while rcx >= 8:
+                const simd8_head = self.asm_buf.code.items.len;
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x48, 0x83, 0xF9, 0x08 }); // cmp rcx, 8
+                const br_to_simd4 = try self.emitJcc(.lt);
+                const br_to_simd4_next = self.asm_buf.code.items.len;
+                // Load 4x128-bit vectors from [r10 + 0/16/32/48]
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{
+                    0xF3, 0x41, 0x0F, 0x6F, 0x12, // movdqu xmm2, [r10]
+                    0xF3, 0x41, 0x0F, 0x6F, 0x5A, 0x10, // movdqu xmm3, [r10+16]
+                });
+                if (is_fp) {
+                    try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x66, 0x0F, 0x58, 0xC2, 0x66, 0x0F, 0x58, 0xCB }); // addpd xmm0, xmm2; addpd xmm1, xmm3
+                } else {
+                    try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x66, 0x0F, 0xD4, 0xC2, 0x66, 0x0F, 0xD4, 0xCB }); // paddq xmm0, xmm2; paddq xmm1, xmm3
+                }
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{
+                    0xF3, 0x41, 0x0F, 0x6F, 0x52, 0x20, // movdqu xmm2, [r10+32]
+                    0xF3, 0x41, 0x0F, 0x6F, 0x5A, 0x30, // movdqu xmm3, [r10+48]
+                });
+                if (is_fp) {
+                    try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x66, 0x0F, 0x58, 0xE2, 0x66, 0x0F, 0x58, 0xEB }); // addpd xmm4, xmm2; addpd xmm5, xmm3
+                } else {
+                    try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x66, 0x0F, 0xD4, 0xE2, 0x66, 0x0F, 0xD4, 0xEB }); // paddq xmm4, xmm2; paddq xmm5, xmm3
+                }
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x49, 0x83, 0xC2, 0x40, 0x48, 0x83, 0xE9, 0x08 }); // add r10, 64; sub rcx, 8
+                const back8_d: i64 = @as(i64, @intCast(simd8_head)) - @as(i64, @intCast(self.asm_buf.code.items.len + 2));
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0xEB, @bitCast(@as(i8, @intCast(back8_d))) });
+
+                // Merge xmm4 -> xmm0, xmm5 -> xmm1, then 4-wide cleanup if rcx >= 4:
+                const simd4_pos = self.asm_buf.code.items.len;
+                std.mem.writeInt(i32, self.asm_buf.code.items[br_to_simd4..][0..4], @intCast(@as(i64, @intCast(simd4_pos)) - @as(i64, @intCast(br_to_simd4_next))), .little);
+                if (is_fp) {
+                    try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x66, 0x0F, 0x58, 0xC4, 0x66, 0x0F, 0x58, 0xCD });
+                } else {
+                    try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x66, 0x0F, 0xD4, 0xC4, 0x66, 0x0F, 0xD4, 0xCD });
+                }
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x48, 0x83, 0xF9, 0x04 }); // cmp rcx, 4
                 const br_to_reduce = try self.emitJcc(.lt);
                 const br_to_reduce_next = self.asm_buf.code.items.len;
-                // movdqu xmm2, [r10] (F3 41 0F 6F 12); movdqu xmm3, [r10+16] (F3 41 0F 6F 5A 10)
                 try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{
                     0xF3, 0x41, 0x0F, 0x6F, 0x12,
                     0xF3, 0x41, 0x0F, 0x6F, 0x5A, 0x10,
                 });
                 if (is_fp) {
-                    // addpd xmm0, xmm2; addpd xmm1, xmm3
                     try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x66, 0x0F, 0x58, 0xC2, 0x66, 0x0F, 0x58, 0xCB });
                 } else {
-                    // paddq xmm0, xmm2; paddq xmm1, xmm3
                     try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x66, 0x0F, 0xD4, 0xC2, 0x66, 0x0F, 0xD4, 0xCB });
                 }
-                try self.asm_buf.addRegImm32(.r10, 32);
-                try self.asm_buf.subRegImm32(.rcx, 4);
-                const back_pos = self.asm_buf.code.items.len;
-                try self.asm_buf.jmpRel32(@intCast(@as(i64, @intCast(simd_head)) - @as(i64, @intCast(back_pos + 5))));
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x49, 0x83, 0xC2, 0x20, 0x48, 0x83, 0xE9, 0x04 }); // add r10, 32; sub rcx, 4
 
                 // Horizontal reduce xmm0 + xmm1
                 const reduce_pos = self.asm_buf.code.items.len;
                 std.mem.writeInt(i32, self.asm_buf.code.items[br_to_reduce..][0..4], @intCast(@as(i64, @intCast(reduce_pos)) - @as(i64, @intCast(br_to_reduce_next))), .little);
                 if (is_fp) {
-                    // addpd xmm0, xmm1; movhlps xmm1, xmm0 (0F 12 C8); addsd xmm0, xmm1
                     try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x66, 0x0F, 0x58, 0xC1, 0x0F, 0x12, 0xC8, 0xF2, 0x0F, 0x58, 0xC1 });
                 } else {
-                    // paddq xmm0, xmm1; pshufd xmm1, xmm0, 0xEE (66 0F 70 C8 EE); paddq xmm0, xmm1; movq rax, xmm0
                     try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x66, 0x0F, 0xD4, 0xC1, 0x66, 0x0F, 0x70, 0xC8, 0xEE, 0x66, 0x0F, 0xD4, 0xC1, 0x66, 0x48, 0x0F, 0x7E, 0xC0 });
                 }
 
-                // Scalar tail while rcx > 0
+                // Scalar tail while rcx > 0 (compact `rel8` loop!)
                 const sc_head = self.asm_buf.code.items.len;
                 try self.asm_buf.testRegReg(.rcx, .rcx);
                 const br_done = try self.emitJcc(.eq);
                 const br_done_next = self.asm_buf.code.items.len;
                 if (is_fp) {
-                    // addsd xmm0, [r10] (F2 41 0F 58 02)
                     try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0xF2, 0x41, 0x0F, 0x58, 0x02 });
                 } else {
-                    // add rax, [r10] (49 03 02)
                     try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x49, 0x03, 0x02 });
                 }
-                try self.asm_buf.addRegImm32(.r10, 8);
-                try self.asm_buf.subRegImm32(.rcx, 1);
-                const sc_back = self.asm_buf.code.items.len;
-                try self.asm_buf.jmpRel32(@intCast(@as(i64, @intCast(sc_head)) - @as(i64, @intCast(sc_back + 5))));
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x49, 0x83, 0xC2, 0x08, 0x48, 0xFF, 0xC9 }); // add r10, 8; dec rcx
+                const sc_back_d: i64 = @as(i64, @intCast(sc_head)) - @as(i64, @intCast(self.asm_buf.code.items.len + 2));
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0xEB, @bitCast(@as(i8, @intCast(sc_back_d))) });
 
                 const done_pos = self.asm_buf.code.items.len;
                 std.mem.writeInt(i32, self.asm_buf.code.items[br_done..][0..4], @intCast(@as(i64, @intCast(done_pos)) - @as(i64, @intCast(br_done_next))), .little);
-                if (is_fp) try self.emitMovqRaxFromXmm(0);
-                try self.storeRegToVal(plan, inst.id, .rax);
+                if (is_fp) {
+                    try self.storeXmmToVal(plan, inst.id, 0);
+                } else {
+                    try self.storeRegToVal(plan, inst.id, .rax);
+                }
             },
             .str_concat => {
                 const aty = f.insts.items[inst.a].ty;
@@ -2083,20 +2876,34 @@ pub const X64SsaBackend = struct {
                 try self.storeRegToVal(plan, inst.id, .rax);
             },
             .packed_array_push => {
+                // Inline fast path when `len < cap` (zero C call overhead on 99.999% of pushes!)
                 const a0 = self.argReg(0);
                 const a1 = self.argReg(1);
-                const ra = try self.loadValToReg(plan, inst.a, a0);
+                const ra = try self.loadValToReg(plan, inst.a, .rax);
+                const rb = try self.loadValToReg(plan, inst.b, .rdx);
+                try self.asm_buf.movRegMem(.rcx, ra, 8); // rcx = len
+                try self.asm_buf.movRegMem(.r10, ra, 16); // r10 = cap
+                try self.asm_buf.cmpRegReg(.rcx, .r10);
+                // jae slow_path (0x73 rel8)
+                const br_slow = self.asm_buf.code.items.len;
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x73, 0x00 });
+                const fast_start = self.asm_buf.code.items.len;
+                try self.asm_buf.movRegMem(.r10, ra, 0); // r10 = data
+                if (rb != .rdx) try self.asm_buf.movRegReg(.rdx, rb);
+                // mov [r10 + rcx*8], rdx (49 89 14 CA)
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x49, 0x89, 0x14, 0xCA });
+                // inc rcx (48 FF C1)
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x48, 0xFF, 0xC1 });
+                try self.asm_buf.movMemReg(ra, 8, .rcx);
+                const br_done = self.asm_buf.code.items.len;
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0xEB, 0x00 });
+                const slow_pos = self.asm_buf.code.items.len;
+                self.asm_buf.code.items[br_slow + 1] = @intCast(slow_pos - fast_start);
                 if (ra != a0) try self.asm_buf.movRegReg(a0, ra);
-                const rb = try self.loadValToReg(plan, inst.b, a1);
                 if (rb != a1) try self.asm_buf.movRegReg(a1, rb);
-                try self.asm_buf.code.append(self.asm_buf.allocator, 0xE8);
-                const rel_pos = self.asm_buf.code.items.len;
-                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0, 0, 0, 0 });
-                try self.pending_calls.append(self.allocator, .{
-                    .rel32_pos = rel_pos,
-                    .next_ip = self.asm_buf.code.items.len,
-                    .symbol = try self.allocator.dupe(u8, "__home_rt_packed_arr_push"),
-                });
+                _ = try self.emitCallSymbol("__home_rt_packed_arr_push");
+                const done_pos = self.asm_buf.code.items.len;
+                self.asm_buf.code.items[br_done + 1] = @intCast(done_pos - (br_done + 2));
             },
             .get_packed_elem => {
                 if (plan.locs[inst.id] == .none) return;
@@ -2142,23 +2949,41 @@ pub const X64SsaBackend = struct {
                     try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x49, 0x89, 0x04, 0xCA });
                     return;
                 }
+                // Inline fast path when `idx < len` (zero C call overhead on in-bounds writes!)
+                const ra = try self.loadValToReg(plan, inst.a, .rdx);
+                const rb = try self.loadValToReg(plan, inst.b, .rcx);
+                if (rb != .rcx) try self.asm_buf.movRegReg(.rcx, rb);
+                const rc = try self.loadValToReg(plan, inst.c, .rax);
+                if (rc != .rax) try self.asm_buf.movRegReg(.rax, rc);
+                try self.asm_buf.movRegMem(.r10, ra, 8); // r10 = len
+                try self.asm_buf.cmpRegReg(.rcx, .r10);
+                const br_slow = self.asm_buf.code.items.len;
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x73, 0x00 }); // jae slow
+                const fast_start = self.asm_buf.code.items.len;
+                try self.asm_buf.movRegMem(.r10, ra, 0); // r10 = data
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x49, 0x89, 0x04, 0xCA }); // mov [r10 + rcx*8], rax
+                const br_done = self.asm_buf.code.items.len;
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0xEB, 0x00 }); // jmp done
+                const slow_pos = self.asm_buf.code.items.len;
+                self.asm_buf.code.items[br_slow + 1] = @intCast(slow_pos - fast_start);
                 const a0 = self.argReg(0);
                 const a1 = self.argReg(1);
                 const a2 = self.argReg(2);
-                const ra = try self.loadValToReg(plan, inst.a, a0);
-                if (ra != a0) try self.asm_buf.movRegReg(a0, ra);
-                const rb = try self.loadValToReg(plan, inst.b, a1);
-                if (rb != a1) try self.asm_buf.movRegReg(a1, rb);
-                const rc = try self.loadValToReg(plan, inst.c, a2);
-                if (rc != a2) try self.asm_buf.movRegReg(a2, rc);
-                try self.asm_buf.code.append(self.asm_buf.allocator, 0xE8);
-                const rel_pos = self.asm_buf.code.items.len;
-                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0, 0, 0, 0 });
-                try self.pending_calls.append(self.allocator, .{
-                    .rel32_pos = rel_pos,
-                    .next_ip = self.asm_buf.code.items.len,
-                    .symbol = try self.allocator.dupe(u8, "__home_rt_packed_arr_set"),
-                });
+                // Move (ra, rcx, rax) -> (a0, a1, a2) cleanly without clobbering (Win64 a0=rcx, a1=rdx, a2=r8; SysV a0=rdi, a1=rsi, a2=rdx).
+                if (self.abi == .win64) {
+                    if (ra != .r10) try self.asm_buf.movRegReg(.r10, ra);
+                    try self.asm_buf.movRegReg(.r8, .rax); // a2 = val
+                    try self.asm_buf.movRegReg(.rdx, .rcx); // a1 = idx
+                    try self.asm_buf.movRegReg(.rcx, .r10); // a0 = arr
+                } else {
+                    if (ra != .r10) try self.asm_buf.movRegReg(.r10, ra);
+                    try self.asm_buf.movRegReg(a2, .rax); // rdx = val
+                    try self.asm_buf.movRegReg(a1, .rcx); // rsi = idx
+                    try self.asm_buf.movRegReg(a0, .r10); // rdi = arr
+                }
+                _ = try self.emitCallSymbol("__home_rt_packed_arr_set");
+                const done_pos = self.asm_buf.code.items.len;
+                self.asm_buf.code.items[br_done + 1] = @intCast(done_pos - (br_done + 2));
             },
             .load_field => {
                 if (plan.locs[inst.id] == .none) return;
@@ -2200,16 +3025,19 @@ pub const X64SsaBackend = struct {
             .print_nl => _ = try self.emitCallSymbol("__home_rt_console_write_nl"),
             .call_static => {
                 try self.emitCallArgsX64(f, plan, f.argSlice(inst));
-                const next_ip = try self.emitCallSymbol(inst.symbol orelse "__home_rt_noop");
-                try self.stackmaps.append(self.allocator, .{
-                    .return_pc = @intCast(next_ip),
-                    .frame_size = plan.total_frame_bytes,
-                    .reg_bitmap = plan.gc_reg_bitmap,
-                    .stack_slot_bitmap = plan.gc_slot_bitmap,
-                });
+                // Tail-Call Optimization: tear down frame and `jmp rel32` directly (0 stack growth)!
+                if (plan.tail_call[inst.id]) {
+                    try self.emitEpilogueNoRet(plan);
+                    try self.emitTailCallSymbol(inst.symbol orelse "__home_rt_noop");
+                    return;
+                }
+                _ = try self.emitCallSymbol(inst.symbol orelse "__home_rt_noop");
                 if (inst.ty != .void_t) {
-                    if (inst.ty == .f64_t) try self.emitMovqRaxFromXmm(0);
-                    try self.storeRegToVal(plan, inst.id, .rax);
+                    if (inst.ty == .f64_t) {
+                        try self.storeXmmToVal(plan, inst.id, 0);
+                    } else {
+                        try self.storeRegToVal(plan, inst.id, .rax);
+                    }
                 }
                 if (inst.catch_block) |cb| {
                     _ = try self.emitCallSymbol("__home_rt_has_exc_simple");
@@ -2224,6 +3052,14 @@ pub const X64SsaBackend = struct {
             },
             .br => {
                 if (next_bid != null and next_bid.? == inst.target_block) return;
+                // Short 2-byte `EB cb` for backward jumps within `-128..127` bytes!
+                if (block_emitted[inst.target_block]) {
+                    const delta: i64 = @as(i64, @intCast(block_offsets[inst.target_block])) - @as(i64, @intCast(self.asm_buf.code.items.len + 2));
+                    if (delta >= -128 and delta <= 127) {
+                        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0xEB, @bitCast(@as(i8, @intCast(delta))) });
+                        return;
+                    }
+                }
                 const pos = self.asm_buf.code.items.len;
                 try self.asm_buf.jmpRel32(0);
                 try branches.append(self.allocator, .{
@@ -2241,13 +3077,28 @@ pub const X64SsaBackend = struct {
                     break :blk .ne;
                 };
                 if (next_bid != null and next_bid.? == inst.target_block) {
-                    const rel_pos = try self.emitJcc(invertCond(cond));
+                    const inv = invertCond(cond);
+                    if (block_emitted[inst.else_block]) {
+                        const delta: i64 = @as(i64, @intCast(block_offsets[inst.else_block])) - @as(i64, @intCast(self.asm_buf.code.items.len + 2));
+                        if (delta >= -128 and delta <= 127) {
+                            try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ jccShortOpcode(inv), @bitCast(@as(i8, @intCast(delta))) });
+                            return;
+                        }
+                    }
+                    const rel_pos = try self.emitJcc(inv);
                     try branches.append(self.allocator, .{
                         .rel32_pos = rel_pos,
                         .next_ip = self.asm_buf.code.items.len,
                         .target_bb = inst.else_block,
                     });
                 } else if (next_bid != null and next_bid.? == inst.else_block) {
+                    if (block_emitted[inst.target_block]) {
+                        const delta: i64 = @as(i64, @intCast(block_offsets[inst.target_block])) - @as(i64, @intCast(self.asm_buf.code.items.len + 2));
+                        if (delta >= -128 and delta <= 127) {
+                            try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ jccShortOpcode(cond), @bitCast(@as(i8, @intCast(delta))) });
+                            return;
+                        }
+                    }
                     const rel_pos = try self.emitJcc(cond);
                     try branches.append(self.allocator, .{
                         .rel32_pos = rel_pos,
@@ -2271,14 +3122,17 @@ pub const X64SsaBackend = struct {
                 }
             },
             .ret => {
+                if (plan.tail_ret[inst.id]) return;
                 if (inst.a != ir.NONE_VAL) {
-                    const ra = try self.loadValToReg(plan, inst.a, .rax);
-                    if (ra != .rax) try self.asm_buf.movRegReg(.rax, ra);
                     if (f.insts.items[inst.a].ty == .f64_t) {
-                        try self.emitMovqXmmFromRax(0);
+                        const xa = try self.loadValToXmm(plan, inst.a, 0);
+                        try self.emitMovapdXmmXmm(0, xa);
+                    } else {
+                        const ra = try self.loadValToReg(plan, inst.a, .rax);
+                        if (ra != .rax) try self.asm_buf.movRegReg(.rax, ra);
                     }
                 } else {
-                    try self.asm_buf.xorRegReg(.rax, .rax);
+                    try self.asm_buf.xorReg32Reg32(.rax, .rax);
                 }
                 try self.emitEpilogue(plan);
             },
@@ -2353,8 +3207,9 @@ test "X64SsaBackend lowers SSA IR to Linux ELF64, macOS Mach-O, and Win64 COFF o
         if (case.fmt == .elf) {
             const elf_bytes = try Io.Dir.cwd().readFileAlloc(io, case.path, testing.allocator, std.Io.Limit.limited(256 * 1024));
             defer testing.allocator.free(elf_bytes);
-            // ELF64 ET_REL with external calls MUST have 10 sections (including `.rela.text`) and undefined runtime symbols!
-            try testing.expectEqual(@as(u16, 10), std.mem.readInt(u16, elf_bytes[60..62], .little));
+            // ELF64 ET_REL with external calls MUST have 11 sections (including `.note.GNU-stack` and `.rela.text`) and undefined runtime symbols!
+            try testing.expectEqual(@as(u16, 11), std.mem.readInt(u16, elf_bytes[60..62], .little));
+            try testing.expect(std.mem.indexOf(u8, elf_bytes, ".note.GNU-stack") != null);
             try testing.expect(std.mem.indexOf(u8, elf_bytes, ".rela.text") != null);
             try testing.expect(std.mem.indexOf(u8, elf_bytes, "__home_rt_str_from_lit") != null);
         }
@@ -2485,4 +3340,119 @@ test "X64SsaBackend emits scaled LEA, INC/DEC, and fused TEST r64, imm32" {
     try testing.expect(std.mem.indexOfScalar(u8, code, 0x8D) != null);
     try testing.expect(std.mem.indexOfScalar(u8, code, 0xFF) != null);
     try testing.expect(std.mem.indexOfScalar(u8, code, 0xF7) != null);
+}
+
+test "X64SsaBackend Wave 11B: native XMM regalloc, leaf zero-prologue, TCO jmp, branchless CLZ32, and compact pow2 mod" {
+    const testing = std.testing;
+    var mod = ir.ModuleIr.init(testing.allocator);
+    defer mod.deinit();
+
+    // 1. Pure leaf f64 function: MUST allocate native XMM regs (`xmm4+`), emit `xorpd` for 0.0,
+    //    ZERO `push rbp` (0x55), and ZERO GPR<->XMM `movq` (`66 48 0F 6E`) bounces!
+    {
+        var f = try ir.FunctionIr.init(testing.allocator, "leafFpAdd", .f64_t);
+        try f.param_types.appendSlice(testing.allocator, &.{ .f64_t, .f64_t });
+        const b0 = try f.addBlock();
+        const a = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .f64_t, .imm_i64 = 0 });
+        const b = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .f64_t, .imm_i64 = 1 });
+        const z = try f.emit(b0, .{ .id = 0, .op = .const_f64, .ty = .f64_t, .imm_f64 = 0.0 });
+        const s1 = try f.emit(b0, .{ .id = 0, .op = .add_f64, .ty = .f64_t, .a = a, .b = b });
+        const s2 = try f.emit(b0, .{ .id = 0, .op = .add_f64, .ty = .f64_t, .a = s1, .b = z });
+        _ = try f.emit(b0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = s2 });
+        try mod.functions.append(testing.allocator, f);
+    }
+
+    // 2. Tail-call function: MUST emit `0xE9 jmp rel32` (not `0xE8 call rel32`) and ZERO `push rbp`!
+    {
+        var f = try ir.FunctionIr.init(testing.allocator, "tcoBounce", .i64_t);
+        try f.param_types.append(testing.allocator, .i64_t);
+        const b0 = try f.addBlock();
+        const x = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 0 });
+        const k1 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 1 });
+        const xp1 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = x, .b = k1 });
+        const args = try f.emitCallArgs(&.{xp1});
+        const r = try f.emit(b0, .{ .id = 0, .op = .call_static, .ty = .i64_t, .symbol = try f.internSymbol("extTarget"), .args_start = args.start, .args_len = args.len });
+        _ = try f.emit(b0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = r });
+        try mod.functions.append(testing.allocator, f);
+    }
+
+    // 3. Branchless CLZ32 (`bsr` + `cmovz`) + compact pow2 mod (`48 83 E0 07`)
+    {
+        var f = try ir.FunctionIr.init(testing.allocator, "clzAndMod8", .i64_t);
+        try f.param_types.append(testing.allocator, .i64_t);
+        const b0 = try f.addBlock();
+        const x = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 0 });
+        const c = try f.emit(b0, .{ .id = 0, .op = .math_clz32, .ty = .i64_t, .a = x });
+        const k8 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 8 });
+        const m = try f.emit(b0, .{ .id = 0, .op = .mod_i64, .ty = .i64_t, .a = x, .b = k8 });
+        const tot = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = c, .b = m });
+        _ = try f.emit(b0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = tot });
+        try mod.functions.append(testing.allocator, f);
+    }
+
+    try mod.verify();
+    var be = X64SsaBackend.init(testing.allocator, .sysv, .elf);
+    defer be.deinit();
+    for (mod.functions.items) |*func| try be.emitFunction(func, &mod);
+
+    const code = be.asm_buf.code.items;
+    const off0 = be.fn_offsets.get("leafFpAdd").?;
+    const off1 = be.fn_offsets.get("tcoBounce").?;
+    const off2 = be.fn_offsets.get("clzAndMod8").?;
+
+    const f0 = code[off0..off1];
+    try testing.expect(f0[0] != 0x55); // zero `push rbp` prologue!
+    try testing.expect(std.mem.indexOf(u8, f0, &.{ 0x66, 0x0F, 0x57 }) != null); // xorpd xmm, xmm for 0.0!
+    try testing.expect(std.mem.indexOf(u8, f0, &.{ 0x66, 0x48, 0x0F, 0x6E }) == null); // zero GPR<->XMM bounces!
+
+    const f1 = code[off1..off2];
+    try testing.expect(f1[0] != 0x55); // zero prologue on tail-call-only fn!
+    try testing.expect(std.mem.indexOfScalar(u8, f1, 0xE9) != null); // tail jmp rel32!
+    try testing.expect(std.mem.indexOfScalar(u8, f1, 0xE8) == null); // no call rel32!
+
+    const f2 = code[off2..];
+    try testing.expect(std.mem.indexOf(u8, f2, &.{ 0x41, 0x0F, 0x44, 0xC2 }) != null); // branchless cmovz eax, r10d!
+    try testing.expect(std.mem.indexOf(u8, f2, &.{ 0x48, 0x83, 0xE0, 0x07 }) != null); // compact 4B `and rax, 7`!
+}
+
+test "X64SsaBackend emits fused ROR, MOVSXD/MOVSX sign-extension, and 3-byte SHR-by-1" {
+    const testing = std.testing;
+    var mod = ir.ModuleIr.init(testing.allocator);
+    defer mod.deinit();
+
+    var f = try ir.FunctionIr.init(testing.allocator, "rorAndSext", .i64_t);
+    try f.param_types.appendSlice(testing.allocator, &.{ .i64_t, .i64_t });
+    const b0 = try f.addBlock();
+    const x = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 0 });
+    const y = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 1 });
+    const k8 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 8 });
+    const k56 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 56 });
+    const r_hi = try f.emit(b0, .{ .id = 0, .op = .ushr, .ty = .i64_t, .a = x, .b = k8 });
+    const r_lo = try f.emit(b0, .{ .id = 0, .op = .shl, .ty = .i64_t, .a = x, .b = k56 });
+    const ror_v = try f.emit(b0, .{ .id = 0, .op = .bit_or, .ty = .i64_t, .a = r_hi, .b = r_lo }); // ROR r64, 8!
+    const k32 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 32 });
+    const sh32 = try f.emit(b0, .{ .id = 0, .op = .shl, .ty = .i64_t, .a = y, .b = k32 });
+    const sx32 = try f.emit(b0, .{ .id = 0, .op = .shr, .ty = .i64_t, .a = sh32, .b = k32 }); // MOVSXD (0x63)!
+    const k1 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 1 });
+    const half = try f.emit(b0, .{ .id = 0, .op = .ushr, .ty = .i64_t, .a = sx32, .b = k1 }); // 3-byte SHR r64, 1 (0xD1)!
+    const kff = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0xFF });
+    const k32m = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0xFFFF_FFFF });
+    const zext8 = try f.emit(b0, .{ .id = 0, .op = .bit_and, .ty = .i64_t, .a = y, .b = kff }); // MOVZX r64, r8 (0x0F 0xB6)!
+    const zext32 = try f.emit(b0, .{ .id = 0, .op = .bit_and, .ty = .i64_t, .a = x, .b = k32m }); // 32-bit zero-extending MOV (0x89)!
+    const s1 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = ror_v, .b = half });
+    const s2 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s1, .b = zext8 });
+    const tot = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s2, .b = zext32 });
+    _ = try f.emit(b0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = tot });
+    try mod.functions.append(testing.allocator, f);
+    try mod.verify();
+
+    var be = X64SsaBackend.init(testing.allocator, .sysv, .elf);
+    defer be.deinit();
+    try be.emitFunction(&mod.functions.items[0], &mod);
+    const code = be.asm_buf.code.items;
+    try testing.expect(std.mem.indexOfScalar(u8, code, 0xC1) != null); // ror r64, 8
+    try testing.expect(std.mem.indexOfScalar(u8, code, 0x63) != null); // movsxd
+    try testing.expect(std.mem.indexOfScalar(u8, code, 0xD1) != null); // shr r64, 1
+    try testing.expect(std.mem.indexOf(u8, code, &.{ 0x0F, 0xB6 }) != null); // movzbq
+    try testing.expect(std.mem.indexOfScalar(u8, code, 0x89) != null); // movl zero-extend 32->64
 }

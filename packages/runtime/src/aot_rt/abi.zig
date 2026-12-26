@@ -304,7 +304,10 @@ pub export fn __home_rt_alloc_array(rt: *AotRuntime, initial_cap: u32) callconv(
     const mem = rt.heap.allocRawUninit(@sizeOf(sm.ArrayCell)) catch return Value.undefinedVal().bits();
     const arr: *sm.ArrayCell = @ptrCast(mem.ptr);
     const backing = rt.allocator.alloc(Value, cap) catch return Value.undefinedVal().bits();
-    rt.heap.aux_value_allocs.append(rt.allocator, backing) catch {};
+    rt.heap.trackAuxValues(backing) catch {
+        rt.allocator.free(backing);
+        return Value.undefinedVal().bits();
+    };
     arr.* = .{
         .gc = nb.GcHeader.init(.array, @sizeOf(sm.ArrayCell), false),
         .len = 0,
@@ -324,23 +327,9 @@ pub export fn __home_rt_array_push(rt: *AotRuntime, arr_bits: u64, val_bits: u64
         const new_buf = rt.allocator.alloc(Value, new_cap) catch return Value.fromI64(arr.len).bits();
         if (arr.data) |old| {
             @memcpy(new_buf[0..arr.len], old[0..arr.len]);
-            // Replace the old backing slice entry in aux_value_allocs and free it immediately
-            // so repeated array growth never leaks O(N) dead backing buffers.
-            var replaced = false;
-            for (rt.heap.aux_value_allocs.items) |*slot| {
-                if (slot.ptr == old) {
-                    rt.allocator.free(slot.*);
-                    slot.* = new_buf;
-                    replaced = true;
-                    break;
-                }
-            }
-            if (!replaced) {
-                rt.heap.aux_value_allocs.append(rt.allocator, new_buf) catch {};
-            }
-        } else {
-            rt.heap.aux_value_allocs.append(rt.allocator, new_buf) catch {};
         }
+        // O(1) swap & free of old backing slice via AutoHashMap index.
+        rt.heap.replaceAuxValues(arr.data, new_buf);
         arr.data = new_buf.ptr;
         arr.cap = new_cap;
     }
@@ -381,7 +370,10 @@ pub export fn __home_rt_alloc_closure(
     if (env_len > 0) {
         const env = rt.allocator.alloc(Value, env_len) catch return Value.undefinedVal().bits();
         @memset(env, Value.undefinedVal());
-        rt.heap.aux_value_allocs.append(rt.allocator, env) catch {};
+        rt.heap.trackAuxValues(env) catch {
+            rt.allocator.free(env);
+            return Value.undefinedVal().bits();
+        };
         env_ptr = env.ptr;
     }
     clo.* = .{
@@ -564,6 +556,43 @@ pub export fn __home_rt_await_attach(
     }
 }
 
+/// NaN-box-safe `await` attachment called by `coroutine_lower.zig` (Finding #90):
+/// if `awaited_bits` is a known `PromiseCell` tracked by `rt`, attach the continuation;
+/// otherwise (ECMAScript `Promise.resolve(x)` for non-promise scalars/strings/objects),
+/// immediately enqueue a microtask resuming with `awaited_bits`!
+pub export fn __home_rt_await_attach_val(
+    rt: *AotRuntime,
+    awaited_bits: u64,
+    resume_fn: *const fn (*AotRuntime, *anyopaque, u64, bool) callconv(.c) void,
+    state_ptr: *anyopaque,
+) callconv(.c) void {
+    const v = Value.fromBits(awaited_bits);
+    if (v.tag() == .object) {
+        const addr: usize = @intCast(v.payload());
+        for (rt.promises.items) |p| {
+            if (@intFromPtr(p) == addr) {
+                __home_rt_await_attach(rt, p, resume_fn, state_ptr);
+                return;
+            }
+        }
+    }
+    // Also support raw `*PromiseCell` pointers passed unboxed.
+    if (v.tag() == null) {
+        for (rt.promises.items) |p| {
+            if (@intFromPtr(p) == awaited_bits) {
+                __home_rt_await_attach(rt, p, resume_fn, state_ptr);
+                return;
+            }
+        }
+    }
+    rt.microtasks.append(rt.allocator, .{
+        .resume_fn = resume_fn,
+        .state_ptr = state_ptr,
+        .value_bits = awaited_bits,
+        .is_throw = false,
+    }) catch {};
+}
+
 pub export fn __home_rt_run_microtasks(rt: *AotRuntime) callconv(.c) void {
     if (rt.draining_microtasks) return;
     rt.draining_microtasks = true;
@@ -684,9 +713,40 @@ const BumpNursery = struct {
         @memset(p[0..aligned], 0);
         return p;
     }
+
+    fn allocatedBytes(self: *const BumpNursery) usize {
+        var total: usize = 0;
+        var cur = self.slabs;
+        while (cur) |s| : (cur = s.next) {
+            total += s.buf.len;
+        }
+        return total;
+    }
+
+    /// Reclaim all allocated nursery slabs back to the C allocator (for embedded/test/request scopes).
+    fn reset(self: *BumpNursery) void {
+        var cur = self.slabs;
+        while (cur) |s| {
+            const next = s.next;
+            std.heap.c_allocator.free(s.buf);
+            std.heap.c_allocator.destroy(s);
+            cur = next;
+        }
+        self.slabs = null;
+        self.cur = null;
+        self.end = 0;
+    }
 };
 
 threadlocal var g_nursery: BumpNursery = .{};
+
+pub export fn __home_rt_nursery_reset() callconv(.c) void {
+    g_nursery.reset();
+}
+
+pub export fn __home_rt_nursery_bytes() callconv(.c) u64 {
+    return @intCast(g_nursery.allocatedBytes());
+}
 threadlocal var g_simple_exc_active: bool = false;
 threadlocal var g_simple_exc_bits: u64 = Value.undefinedVal().bits();
 
@@ -2184,31 +2244,33 @@ pub export fn __home_rt_date_to_iso(ms: i64) callconv(.c) ?*SimpleStr {
     const min = (tod / 60_000) % 60;
     const sec = (tod / 1000) % 60;
     const rem_ms = tod % 1000;
-    var buf: [32]u8 = undefined;
+    const total_len: usize = if (cd.y >= 0 and cd.y <= 9999) 24 else 27;
+    const raw = g_nursery.allocUninit(total_len) orelse return null;
+    const buf: [*]u8 = @ptrCast(raw);
     var off: usize = 0;
     if (cd.y >= 0 and cd.y <= 9999) {
-        writeDecPad(buf[0..].ptr, @intCast(cd.y), 4);
+        writeDecPad(buf, @intCast(cd.y), 4);
         off = 4;
     } else {
         buf[0] = if (cd.y < 0) '-' else '+';
         const ay: u64 = @intCast(if (cd.y < 0) -cd.y else cd.y);
-        writeDecPad(buf[1..].ptr, ay, 6);
+        writeDecPad(buf + 1, ay, 6);
         off = 7;
     }
     buf[off] = '-';
-    writeDecPad(buf[off + 1 ..].ptr, @intCast(cd.m + 1), 2);
+    writeDecPad(buf + off + 1, @intCast(cd.m + 1), 2);
     buf[off + 3] = '-';
-    writeDecPad(buf[off + 4 ..].ptr, @intCast(cd.d), 2);
+    writeDecPad(buf + off + 4, @intCast(cd.d), 2);
     buf[off + 6] = 'T';
-    writeDecPad(buf[off + 7 ..].ptr, hr, 2);
+    writeDecPad(buf + off + 7, hr, 2);
     buf[off + 9] = ':';
-    writeDecPad(buf[off + 10 ..].ptr, min, 2);
+    writeDecPad(buf + off + 10, min, 2);
     buf[off + 12] = ':';
-    writeDecPad(buf[off + 13 ..].ptr, sec, 2);
+    writeDecPad(buf + off + 13, sec, 2);
     buf[off + 15] = '.';
-    writeDecPad(buf[off + 16 ..].ptr, rem_ms, 3);
+    writeDecPad(buf + off + 16, rem_ms, 3);
     buf[off + 19] = 'Z';
-    return __home_rt_str_from_lit(&buf, off + 20);
+    return __home_rt_str_from_lit(buf, total_len);
 }
 
 fn parseDecN(s: []const u8, pos: *usize, n: usize) ?i64 {
@@ -2274,6 +2336,698 @@ pub export fn __home_rt_date_parse(s_opt: ?*const SimpleStr) callconv(.c) i64 {
         }
     }
     return daysFromCivil(y, m - 1, d) * 86_400_000 + hr * 3_600_000 + min * 60_000 + sec * 1000 + ms - tz_off_ms;
+}
+
+/// Mutate a single UTC calendar field on an epoch-ms timestamp (returns updated epoch-ms):
+/// field_id: 0=year, 1=month(0..11), 2=date(1..31), 4=hours, 5=minutes, 6=seconds, 7=milliseconds.
+pub export fn __home_rt_date_set_utc_part(ms: i64, field_id: i64, val: i64) callconv(.c) i64 {
+    const days = @divFloor(ms, 86_400_000);
+    const tod = @mod(ms, 86_400_000);
+    const cd = civilFromDays(days);
+    var y = cd.y;
+    var m = cd.m;
+    var d = cd.d;
+    var hr = @divTrunc(tod, 3_600_000);
+    var min = @mod(@divTrunc(tod, 60_000), 60);
+    var sec = @mod(@divTrunc(tod, 1000), 60);
+    var rms = @mod(tod, 1000);
+    switch (field_id) {
+        0 => y = val,
+        1 => m = val,
+        2 => d = val,
+        4 => hr = val,
+        5 => min = val,
+        6 => sec = val,
+        7 => rms = val,
+        else => return ms,
+    }
+    return daysFromCivil(y, m, d) * 86_400_000 + hr * 3_600_000 + min * 60_000 + sec * 1000 + rms;
+}
+
+/// Native `TextEncoder.prototype.encode(str)` -> packed byte array (`Uint8Array` view).
+pub export fn __home_rt_utf8_encode(s_opt: ?*const SimpleStr) callconv(.c) ?*PackedArray {
+    const src = (s_opt orelse return __home_rt_packed_arr_new(0)).slice();
+    const out = __home_rt_packed_arr_new(@max(src.len, 4)) orelse return null;
+    for (src) |b| _ = __home_rt_packed_arr_push(out, b);
+    return out;
+}
+
+/// Native `TextDecoder.prototype.decode(bytes)` -> UTF-8 string.
+pub export fn __home_rt_utf8_decode(arr_opt: ?*const PackedArray) callconv(.c) ?*SimpleStr {
+    const arr = arr_opt orelse return __home_rt_str_from_lit("", 0);
+    const n: usize = @intCast(arr.len);
+    if (n == 0) return __home_rt_str_from_lit("", 0);
+    const data = arr.data orelse return __home_rt_str_from_lit("", 0);
+    const raw = g_nursery.allocUninit(n) orelse return null;
+    const dst: [*]u8 = @ptrCast(raw);
+    for (0..n) |i| dst[i] = @truncate(data[i]);
+    return __home_rt_str_from_lit(dst, n);
+}
+
+/// ES2025 `Math.f16round(x)` — IEEE-754 binary16 round-to-nearest-even.
+pub export fn __home_rt_math_f16round(x: f64) callconv(.c) f64 {
+    return @as(f64, @floatCast(@as(f16, @floatCast(x))));
+}
+
+/// ES2025 `RegExp.escape(str)` — escapes RegExp syntax characters, leading ASCII alphanumerics, and ASCII punctuators.
+pub export fn __home_rt_regex_escape(s_opt: ?*const SimpleStr) callconv(.c) ?*SimpleStr {
+    const src = (s_opt orelse return __home_rt_str_from_lit("", 0)).slice();
+    if (src.len == 0) return __home_rt_str_from_lit("", 0);
+    const max_len = src.len * 4;
+    const raw = g_nursery.allocUninit(max_len) orelse return null;
+    const dst: [*]u8 = @ptrCast(raw);
+    const hex = "0123456789abcdef";
+    var w: usize = 0;
+    for (src, 0..) |c, i| {
+        if (i == 0 and ((c >= '0' and c <= '9') or (c >= 'A' and c <= 'Z') or (c >= 'a' and c <= 'z'))) {
+            dst[w] = '\\';
+            dst[w + 1] = 'x';
+            dst[w + 2] = hex[c >> 4];
+            dst[w + 3] = hex[c & 0xF];
+            w += 4;
+            continue;
+        }
+        switch (c) {
+            '^', '$', '\\', '.', '*', '+', '?', '(', ')', '[', ']', '{', '}', '|', '/' => {
+                dst[w] = '\\';
+                dst[w + 1] = c;
+                w += 2;
+            },
+            '\t' => {
+                dst[w] = '\\';
+                dst[w + 1] = 't';
+                w += 2;
+            },
+            '\n' => {
+                dst[w] = '\\';
+                dst[w + 1] = 'n';
+                w += 2;
+            },
+            0x0B => {
+                dst[w] = '\\';
+                dst[w + 1] = 'v';
+                w += 2;
+            },
+            0x0C => {
+                dst[w] = '\\';
+                dst[w + 1] = 'f';
+                w += 2;
+            },
+            '\r' => {
+                dst[w] = '\\';
+                dst[w + 1] = 'r';
+                w += 2;
+            },
+            ' ', ',', '-', '=', '<', '>', '#', '&', '!', '%', ':', ';', '@', '~', '\'', '`', '"' => {
+                dst[w] = '\\';
+                dst[w + 1] = 'x';
+                dst[w + 2] = hex[c >> 4];
+                dst[w + 3] = hex[c & 0xF];
+                w += 4;
+            },
+            else => {
+                dst[w] = c;
+                w += 1;
+            },
+        }
+    }
+    return __home_rt_str_from_lit(dst, w);
+}
+
+/// ES2024 `String.prototype.isWellFormed()` — validates UTF-8 codepoint structure (no lone surrogates/malformed sequences).
+pub export fn __home_rt_str_is_well_formed(s_opt: ?*const SimpleStr) callconv(.c) i64 {
+    const src = (s_opt orelse return 1).slice();
+    return if (std.unicode.utf8ValidateSlice(src)) 1 else 0;
+}
+
+/// ES2024 `String.prototype.toWellFormed()` — replaces invalid UTF-8 sequences with U+FFFD.
+pub export fn __home_rt_str_to_well_formed(s_opt: ?*const SimpleStr) callconv(.c) ?*SimpleStr {
+    const s = s_opt orelse return __home_rt_str_from_lit("", 0);
+    const src = s.slice();
+    if (std.unicode.utf8ValidateSlice(src)) return @constCast(s);
+    const raw = g_nursery.allocUninit(src.len * 3) orelse return null;
+    const dst: [*]u8 = @ptrCast(raw);
+    var i: usize = 0;
+    var w: usize = 0;
+    while (i < src.len) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(src[i]) catch 0;
+        if (seq_len > 0 and i + seq_len <= src.len) {
+            if (std.unicode.utf8Decode(src[i .. i + seq_len])) |_| {
+                @memcpy(dst[w .. w + seq_len], src[i .. i + seq_len]);
+                w += seq_len;
+                i += seq_len;
+                continue;
+            } else |_| {}
+        }
+        dst[w] = 0xEF;
+        dst[w + 1] = 0xBF;
+        dst[w + 2] = 0xBD;
+        w += 3;
+        i += 1;
+    }
+    return __home_rt_str_from_lit(dst, w);
+}
+
+/// Spread helper for `String.fromCharCode(...arr)` (`is_cp == 0`) and `String.fromCodePoint(...arr)` (`is_cp != 0`).
+pub export fn __home_rt_str_from_char_codes_arr(arr_opt: ?*const PackedArray, is_cp: i64) callconv(.c) ?*SimpleStr {
+    const arr = arr_opt orelse return __home_rt_str_from_lit("", 0);
+    const n: usize = @intCast(arr.len);
+    if (n == 0) return __home_rt_str_from_lit("", 0);
+    const data = arr.data orelse return __home_rt_str_from_lit("", 0);
+    const raw = g_nursery.allocUninit(n * 4) orelse return null;
+    const dst: [*]u8 = @ptrCast(raw);
+    var w: usize = 0;
+    for (0..n) |i| {
+        const v: i64 = @bitCast(data[i]);
+        const cp_u: u21 = if (is_cp != 0)
+            (if (v >= 0 and v <= 0x10FFFF) @intCast(v) else 0xFFFD)
+        else
+            @intCast(@as(u16, @truncate(@as(u64, @bitCast(v)))));
+        var enc: [4]u8 = undefined;
+        const elen = std.unicode.utf8Encode(cp_u, &enc) catch 0;
+        if (elen > 0) {
+            @memcpy(dst[w .. w + elen], enc[0..elen]);
+            w += elen;
+        }
+    }
+    return __home_rt_str_from_lit(dst, w);
+}
+
+// ---------------------------------------------------------------------------
+// Native URLSearchParams, URL, and ArrayBuffer / DataView helpers
+// ---------------------------------------------------------------------------
+
+const UspEntry = struct {
+    k: *SimpleStr,
+    v: *SimpleStr,
+};
+
+pub const UrlSearchParams = extern struct {
+    entries: ?[*]UspEntry = null,
+    len: u64 = 0,
+    cap: u64 = 0,
+};
+
+fn uspDecode(src: []const u8) ?*SimpleStr {
+    if (src.len == 0) return __home_rt_str_from_lit("", 0);
+    const raw = g_nursery.allocUninit(src.len) orelse return null;
+    const dst: [*]u8 = @ptrCast(raw);
+    var i: usize = 0;
+    var w: usize = 0;
+    while (i < src.len) {
+        if (src[i] == '+') {
+            dst[w] = ' ';
+            w += 1;
+            i += 1;
+        } else if (src[i] == '%' and i + 2 < src.len) {
+            if (hexNib(src[i + 1])) |hi| {
+                if (hexNib(src[i + 2])) |lo| {
+                    dst[w] = (hi << 4) | lo;
+                    w += 1;
+                    i += 3;
+                    continue;
+                }
+            }
+            dst[w] = src[i];
+            w += 1;
+            i += 1;
+        } else {
+            dst[w] = src[i];
+            w += 1;
+            i += 1;
+        }
+    }
+    return __home_rt_str_from_lit(dst, w);
+}
+
+fn uspEncodeInto(dst: [*]u8, w: *usize, src: []const u8) void {
+    const hex = "0123456789ABCDEF";
+    for (src) |c| {
+        if (c == ' ') {
+            dst[w.*] = '+';
+            w.* += 1;
+        } else if ((c >= 'A' and c <= 'Z') or (c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or
+            c == '*' or c == '-' or c == '.' or c == '_')
+        {
+            dst[w.*] = c;
+            w.* += 1;
+        } else {
+            dst[w.*] = '%';
+            dst[w.* + 1] = hex[c >> 4];
+            dst[w.* + 2] = hex[c & 0xF];
+            w.* += 3;
+        }
+    }
+}
+
+fn uspEnsureCap(usp: *UrlSearchParams, need: usize) bool {
+    if (need <= usp.cap) return true;
+    const new_cap: usize = @max(need, @max(@as(usize, @intCast(usp.cap)) * 2, 8));
+    const mem = g_nursery.allocUninit(new_cap * @sizeOf(UspEntry)) orelse return false;
+    const new_entries: [*]UspEntry = @ptrCast(@alignCast(mem));
+    const old_n: usize = @intCast(usp.len);
+    if (usp.entries) |old| {
+        for (0..old_n) |i| new_entries[i] = old[i];
+    }
+    usp.entries = new_entries;
+    usp.cap = @intCast(new_cap);
+    return true;
+}
+
+pub export fn __home_rt_usp_new(init_opt: ?*const SimpleStr) callconv(.c) ?*UrlSearchParams {
+    const mem = g_nursery.alloc(@sizeOf(UrlSearchParams)) orelse return null;
+    const usp: *UrlSearchParams = @ptrCast(@alignCast(mem));
+    if (init_opt) |s_ptr| {
+        var src = s_ptr.slice();
+        if (src.len > 0 and src[0] == '?') src = src[1..];
+        var start: usize = 0;
+        while (start < src.len) {
+            var end = start;
+            while (end < src.len and src[end] != '&') : (end += 1) {}
+            const pair = src[start..end];
+            if (pair.len > 0) {
+                if (std.mem.indexOfScalar(u8, pair, '=')) |eq| {
+                    const ks = uspDecode(pair[0..eq]) orelse return usp;
+                    const vs = uspDecode(pair[eq + 1 ..]) orelse return usp;
+                    __home_rt_usp_append(usp, ks, vs);
+                } else {
+                    const ks = uspDecode(pair) orelse return usp;
+                    const vs = __home_rt_str_from_lit("", 0) orelse return usp;
+                    __home_rt_usp_append(usp, ks, vs);
+                }
+            }
+            start = if (end < src.len) end + 1 else src.len;
+        }
+    }
+    return usp;
+}
+
+pub export fn __home_rt_usp_append(usp_opt: ?*UrlSearchParams, k_opt: ?*const SimpleStr, v_opt: ?*const SimpleStr) callconv(.c) void {
+    const usp = usp_opt orelse return;
+    const ks: *SimpleStr = @constCast(k_opt orelse (__home_rt_str_from_lit("", 0) orelse return));
+    const vs: *SimpleStr = @constCast(v_opt orelse (__home_rt_str_from_lit("", 0) orelse return));
+    const n: usize = @intCast(usp.len);
+    if (!uspEnsureCap(usp, n + 1)) return;
+    usp.entries.?[n] = .{ .k = ks, .v = vs };
+    usp.len = @intCast(n + 1);
+}
+
+pub export fn __home_rt_usp_set(usp_opt: ?*UrlSearchParams, k_opt: ?*const SimpleStr, v_opt: ?*const SimpleStr) callconv(.c) void {
+    const usp = usp_opt orelse return;
+    const key = (k_opt orelse return).slice();
+    const vs: *SimpleStr = @constCast(v_opt orelse (__home_rt_str_from_lit("", 0) orelse return));
+    const n: usize = @intCast(usp.len);
+    const ents = usp.entries orelse {
+        __home_rt_usp_append(usp, k_opt, vs);
+        return;
+    };
+    var found = false;
+    var w: usize = 0;
+    for (0..n) |i| {
+        if (std.mem.eql(u8, ents[i].k.slice(), key)) {
+            if (!found) {
+                ents[w] = .{ .k = ents[i].k, .v = vs };
+                w += 1;
+                found = true;
+            }
+        } else {
+            ents[w] = ents[i];
+            w += 1;
+        }
+    }
+    usp.len = @intCast(w);
+    if (!found) __home_rt_usp_append(usp, k_opt, vs);
+}
+
+pub export fn __home_rt_usp_delete(usp_opt: ?*UrlSearchParams, k_opt: ?*const SimpleStr) callconv(.c) void {
+    const usp = usp_opt orelse return;
+    const key = (k_opt orelse return).slice();
+    const ents = usp.entries orelse return;
+    const n: usize = @intCast(usp.len);
+    var w: usize = 0;
+    for (0..n) |i| {
+        if (!std.mem.eql(u8, ents[i].k.slice(), key)) {
+            ents[w] = ents[i];
+            w += 1;
+        }
+    }
+    usp.len = @intCast(w);
+}
+
+pub export fn __home_rt_usp_has(usp_opt: ?*const UrlSearchParams, k_opt: ?*const SimpleStr) callconv(.c) i64 {
+    const usp = usp_opt orelse return 0;
+    const key = (k_opt orelse return 0).slice();
+    const ents = usp.entries orelse return 0;
+    const n: usize = @intCast(usp.len);
+    for (0..n) |i| {
+        if (std.mem.eql(u8, ents[i].k.slice(), key)) return 1;
+    }
+    return 0;
+}
+
+pub export fn __home_rt_usp_get(usp_opt: ?*const UrlSearchParams, k_opt: ?*const SimpleStr) callconv(.c) ?*SimpleStr {
+    const usp = usp_opt orelse return null;
+    const key = (k_opt orelse return null).slice();
+    const ents = usp.entries orelse return null;
+    const n: usize = @intCast(usp.len);
+    for (0..n) |i| {
+        if (std.mem.eql(u8, ents[i].k.slice(), key)) return ents[i].v;
+    }
+    return null;
+}
+
+pub export fn __home_rt_usp_get_all(usp_opt: ?*const UrlSearchParams, k_opt: ?*const SimpleStr) callconv(.c) ?*PackedArray {
+    const out = __home_rt_packed_arr_new(4) orelse return null;
+    const usp = usp_opt orelse return out;
+    const key = (k_opt orelse return out).slice();
+    const ents = usp.entries orelse return out;
+    const n: usize = @intCast(usp.len);
+    for (0..n) |i| {
+        if (std.mem.eql(u8, ents[i].k.slice(), key)) {
+            _ = __home_rt_packed_arr_push(out, @intFromPtr(ents[i].v));
+        }
+    }
+    return out;
+}
+
+pub export fn __home_rt_usp_size(usp_opt: ?*const UrlSearchParams) callconv(.c) i64 {
+    const usp = usp_opt orelse return 0;
+    return @intCast(usp.len);
+}
+
+pub export fn __home_rt_usp_sort(usp_opt: ?*UrlSearchParams) callconv(.c) void {
+    const usp = usp_opt orelse return;
+    const ents = usp.entries orelse return;
+    const n: usize = @intCast(usp.len);
+    var i: usize = 1;
+    while (i < n) : (i += 1) {
+        const cur = ents[i];
+        var j = i;
+        while (j > 0 and std.mem.order(u8, ents[j - 1].k.slice(), cur.k.slice()) == .gt) : (j -= 1) {
+            ents[j] = ents[j - 1];
+        }
+        ents[j] = cur;
+    }
+}
+
+pub export fn __home_rt_usp_to_string(usp_opt: ?*const UrlSearchParams) callconv(.c) ?*SimpleStr {
+    const usp = usp_opt orelse return __home_rt_str_from_lit("", 0);
+    const ents = usp.entries orelse return __home_rt_str_from_lit("", 0);
+    const n: usize = @intCast(usp.len);
+    if (n == 0) return __home_rt_str_from_lit("", 0);
+    var max_len: usize = n * 2;
+    for (0..n) |i| max_len += (ents[i].k.len + ents[i].v.len) * 3;
+    const raw = g_nursery.allocUninit(max_len) orelse return null;
+    const dst: [*]u8 = @ptrCast(raw);
+    var w: usize = 0;
+    for (0..n) |i| {
+        if (i > 0) {
+            dst[w] = '&';
+            w += 1;
+        }
+        uspEncodeInto(dst, &w, ents[i].k.slice());
+        dst[w] = '=';
+        w += 1;
+        uspEncodeInto(dst, &w, ents[i].v.slice());
+    }
+    return __home_rt_str_from_lit(dst, w);
+}
+
+pub const AotUrl = extern struct {
+    parts: [11]?*SimpleStr = @splat(null),
+};
+
+fn strCopyNursery(s: []const u8) ?*SimpleStr {
+    if (s.len == 0) return __home_rt_str_from_lit("", 0);
+    const raw = g_nursery.allocUninit(s.len) orelse return null;
+    const dst: [*]u8 = @ptrCast(raw);
+    @memcpy(dst[0..s.len], s);
+    return __home_rt_str_from_lit(dst, s.len);
+}
+
+fn defaultPortFor(proto: []const u8) []const u8 {
+    if (std.mem.eql(u8, proto, "http:") or std.mem.eql(u8, proto, "ws:")) return "80";
+    if (std.mem.eql(u8, proto, "https:") or std.mem.eql(u8, proto, "wss:")) return "443";
+    if (std.mem.eql(u8, proto, "ftp:")) return "21";
+    return "";
+}
+
+fn parseUrlAbsolute(input: []const u8) ?*AotUrl {
+    const mem = g_nursery.alloc(@sizeOf(AotUrl)) orelse return null;
+    const u: *AotUrl = @ptrCast(@alignCast(mem));
+    const colon = std.mem.indexOfScalar(u8, input, ':') orelse return null;
+    const proto_slice = input[0 .. colon + 1];
+    var rest = input[colon + 1 ..];
+    var user: []const u8 = "";
+    var pass: []const u8 = "";
+    var hostname: []const u8 = "";
+    var port: []const u8 = "";
+    var pathname: []const u8 = "/";
+    var search: []const u8 = "";
+    var hash: []const u8 = "";
+
+    if (std.mem.indexOfScalar(u8, rest, '#')) |hi| {
+        hash = rest[hi..];
+        rest = rest[0..hi];
+    }
+    if (std.mem.indexOfScalar(u8, rest, '?')) |qi| {
+        search = rest[qi..];
+        rest = rest[0..qi];
+    }
+    if (std.mem.startsWith(u8, rest, "//")) {
+        rest = rest[2..];
+        const slash = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
+        var auth = rest[0..slash];
+        pathname = if (slash < rest.len) rest[slash..] else "/";
+        if (std.mem.indexOfScalar(u8, auth, '@')) |at| {
+            const creds = auth[0..at];
+            auth = auth[at + 1 ..];
+            if (std.mem.indexOfScalar(u8, creds, ':')) |cp| {
+                user = creds[0..cp];
+                pass = creds[cp + 1 ..];
+            } else {
+                user = creds;
+            }
+        }
+        if (std.mem.lastIndexOfScalar(u8, auth, ':')) |pcol| {
+            hostname = auth[0..pcol];
+            port = auth[pcol + 1 ..];
+            if (std.mem.eql(u8, port, defaultPortFor(proto_slice))) port = "";
+        } else {
+            hostname = auth;
+        }
+    } else {
+        pathname = rest;
+    }
+
+    const host_len = hostname.len + (if (port.len > 0) 1 + port.len else 0);
+    const host_buf: [*]u8 = @ptrCast(g_nursery.allocUninit(@max(host_len, 1)) orelse return null);
+    @memcpy(host_buf[0..hostname.len], hostname);
+    if (port.len > 0) {
+        host_buf[hostname.len] = ':';
+        @memcpy(host_buf[hostname.len + 1 .. host_len], port);
+    }
+    const host_s = __home_rt_str_from_lit(host_buf, host_len);
+
+    const orig_len = proto_slice.len + 2 + host_len;
+    const orig_buf: [*]u8 = @ptrCast(g_nursery.allocUninit(@max(orig_len, 1)) orelse return null);
+    @memcpy(orig_buf[0..proto_slice.len], proto_slice);
+    orig_buf[proto_slice.len] = '/';
+    orig_buf[proto_slice.len + 1] = '/';
+    @memcpy(orig_buf[proto_slice.len + 2 .. orig_len], host_buf[0..host_len]);
+    const origin_s = __home_rt_str_from_lit(orig_buf, orig_len);
+
+    const creds_len = user.len + (if (pass.len > 0) 1 + pass.len else 0) + (if (user.len > 0 or pass.len > 0) @as(usize, 1) else 0);
+    const href_len = proto_slice.len + 2 + creds_len + host_len + pathname.len + search.len + hash.len;
+    const href_buf: [*]u8 = @ptrCast(g_nursery.allocUninit(@max(href_len, 1)) orelse return null);
+    var hw: usize = 0;
+    @memcpy(href_buf[hw .. hw + proto_slice.len], proto_slice);
+    hw += proto_slice.len;
+    href_buf[hw] = '/';
+    href_buf[hw + 1] = '/';
+    hw += 2;
+    if (user.len > 0 or pass.len > 0) {
+        @memcpy(href_buf[hw .. hw + user.len], user);
+        hw += user.len;
+        if (pass.len > 0) {
+            href_buf[hw] = ':';
+            hw += 1;
+            @memcpy(href_buf[hw .. hw + pass.len], pass);
+            hw += pass.len;
+        }
+        href_buf[hw] = '@';
+        hw += 1;
+    }
+    @memcpy(href_buf[hw .. hw + host_len], host_buf[0..host_len]);
+    hw += host_len;
+    @memcpy(href_buf[hw .. hw + pathname.len], pathname);
+    hw += pathname.len;
+    @memcpy(href_buf[hw .. hw + search.len], search);
+    hw += search.len;
+    @memcpy(href_buf[hw .. hw + hash.len], hash);
+    hw += hash.len;
+
+    u.parts[0] = strCopyNursery(proto_slice);
+    u.parts[1] = strCopyNursery(user);
+    u.parts[2] = strCopyNursery(pass);
+    u.parts[3] = strCopyNursery(hostname);
+    u.parts[4] = strCopyNursery(port);
+    u.parts[5] = host_s;
+    u.parts[6] = origin_s;
+    u.parts[7] = strCopyNursery(pathname);
+    u.parts[8] = strCopyNursery(search);
+    u.parts[9] = strCopyNursery(hash);
+    u.parts[10] = __home_rt_str_from_lit(href_buf, hw);
+    return u;
+}
+
+pub export fn __home_rt_url_parse(href_opt: ?*const SimpleStr, base_opt: ?*const SimpleStr) callconv(.c) ?*AotUrl {
+    const raw_in = (href_opt orelse return null).slice();
+    if (std.mem.indexOf(u8, raw_in, "://") != null) return parseUrlAbsolute(raw_in);
+    const base_s = (base_opt orelse return parseUrlAbsolute(raw_in)).slice();
+    const base_u = parseUrlAbsolute(base_s) orelse return null;
+    const proto = base_u.parts[0].?.slice();
+    const user = base_u.parts[1].?.slice();
+    const pass = base_u.parts[2].?.slice();
+    const host = base_u.parts[5].?.slice();
+    const bpath = base_u.parts[7].?.slice();
+
+    const dir_end: usize = if (raw_in.len > 0 and raw_in[0] == '/') 0 else blk: {
+        const ls = std.mem.lastIndexOfScalar(u8, bpath, '/') orelse 0;
+        break :blk ls + 1;
+    };
+    const creds_len = user.len + (if (pass.len > 0) 1 + pass.len else 0) + (if (user.len > 0 or pass.len > 0) @as(usize, 1) else 0);
+    const tot = proto.len + 2 + creds_len + host.len + dir_end + raw_in.len;
+    const buf: [*]u8 = @ptrCast(g_nursery.allocUninit(@max(tot, 1)) orelse return null);
+    var w: usize = 0;
+    @memcpy(buf[w .. w + proto.len], proto);
+    w += proto.len;
+    buf[w] = '/';
+    buf[w + 1] = '/';
+    w += 2;
+    if (user.len > 0 or pass.len > 0) {
+        @memcpy(buf[w .. w + user.len], user);
+        w += user.len;
+        if (pass.len > 0) {
+            buf[w] = ':';
+            w += 1;
+            @memcpy(buf[w .. w + pass.len], pass);
+            w += pass.len;
+        }
+        buf[w] = '@';
+        w += 1;
+    }
+    @memcpy(buf[w .. w + host.len], host);
+    w += host.len;
+    if (dir_end > 0) {
+        @memcpy(buf[w .. w + dir_end], bpath[0..dir_end]);
+        w += dir_end;
+    }
+    @memcpy(buf[w .. w + raw_in.len], raw_in);
+    w += raw_in.len;
+    return parseUrlAbsolute(buf[0..w]);
+}
+
+pub export fn __home_rt_url_part(url_opt: ?*const AotUrl, field_id: i64) callconv(.c) ?*SimpleStr {
+    const u = url_opt orelse return __home_rt_str_from_lit("", 0);
+    if (field_id < 0 or field_id >= 11) return __home_rt_str_from_lit("", 0);
+    return u.parts[@intCast(field_id)] orelse __home_rt_str_from_lit("", 0);
+}
+
+pub const ByteBuf = extern struct {
+    data: ?[*]u8 = null,
+    len: u64 = 0,
+};
+
+pub export fn __home_rt_ab_new(byte_len_raw: i64) callconv(.c) ?*ByteBuf {
+    const n: usize = if (byte_len_raw > 0) @intCast(byte_len_raw) else 0;
+    const mem = g_nursery.alloc(@sizeOf(ByteBuf)) orelse return null;
+    const ab: *ByteBuf = @ptrCast(@alignCast(mem));
+    if (n > 0) {
+        const raw = g_nursery.alloc(n) orelse return null;
+        ab.data = @ptrCast(raw);
+    }
+    ab.len = @intCast(n);
+    return ab;
+}
+
+pub export fn __home_rt_ab_byte_len(ab_opt: ?*const ByteBuf) callconv(.c) i64 {
+    const ab = ab_opt orelse return 0;
+    return @intCast(ab.len);
+}
+
+/// DataView integer reader: kind 0=i8, 1=u8, 2=i16, 3=u16, 4=i32, 5=u32.
+pub export fn __home_rt_ab_get_int(ab_opt: ?*const ByteBuf, off_raw: i64, kind: i64, le: i64) callconv(.c) i64 {
+    const ab = ab_opt orelse return 0;
+    const data = ab.data orelse return 0;
+    if (off_raw < 0) return 0;
+    const off: usize = @intCast(off_raw);
+    const n: usize = @intCast(ab.len);
+    const endian: std.builtin.Endian = if (le != 0) .little else .big;
+    return switch (kind) {
+        0 => if (off + 1 <= n) @as(i64, @as(i8, @bitCast(data[off]))) else 0,
+        1 => if (off + 1 <= n) @as(i64, data[off]) else 0,
+        2 => if (off + 2 <= n) @as(i64, std.mem.readInt(i16, data[off .. off + 2][0..2], endian)) else 0,
+        3 => if (off + 2 <= n) @as(i64, std.mem.readInt(u16, data[off .. off + 2][0..2], endian)) else 0,
+        4 => if (off + 4 <= n) @as(i64, std.mem.readInt(i32, data[off .. off + 4][0..4], endian)) else 0,
+        5 => if (off + 4 <= n) @as(i64, std.mem.readInt(u32, data[off .. off + 4][0..4], endian)) else 0,
+        else => 0,
+    };
+}
+
+/// DataView integer writer: kind 0=i8, 1=u8, 2=i16, 3=u16, 4=i32, 5=u32.
+pub export fn __home_rt_ab_set_int(ab_opt: ?*ByteBuf, off_raw: i64, kind: i64, val: i64, le: i64) callconv(.c) void {
+    const ab = ab_opt orelse return;
+    const data = ab.data orelse return;
+    if (off_raw < 0) return;
+    const off: usize = @intCast(off_raw);
+    const n: usize = @intCast(ab.len);
+    const endian: std.builtin.Endian = if (le != 0) .little else .big;
+    const uv: u64 = @bitCast(val);
+    switch (kind) {
+        0, 1 => if (off + 1 <= n) {
+            data[off] = @truncate(uv);
+        },
+        2, 3 => if (off + 2 <= n) std.mem.writeInt(u16, data[off .. off + 2][0..2], @truncate(uv), endian),
+        4, 5 => if (off + 4 <= n) std.mem.writeInt(u32, data[off .. off + 4][0..4], @truncate(uv), endian),
+        else => {},
+    }
+}
+
+/// DataView floating-point reader (`is_f64 == 0` -> Float32, `is_f64 != 0` -> Float64).
+pub export fn __home_rt_ab_get_float(ab_opt: ?*const ByteBuf, off_raw: i64, is_f64: i64, le: i64) callconv(.c) f64 {
+    const ab = ab_opt orelse return 0.0;
+    const data = ab.data orelse return 0.0;
+    if (off_raw < 0) return 0.0;
+    const off: usize = @intCast(off_raw);
+    const n: usize = @intCast(ab.len);
+    const endian: std.builtin.Endian = if (le != 0) .little else .big;
+    if (is_f64 != 0) {
+        if (off + 8 > n) return 0.0;
+        const bits = std.mem.readInt(u64, data[off .. off + 8][0..8], endian);
+        return @bitCast(bits);
+    }
+    if (off + 4 > n) return 0.0;
+    const bits32 = std.mem.readInt(u32, data[off .. off + 4][0..4], endian);
+    return @as(f64, @floatCast(@as(f32, @bitCast(bits32))));
+}
+
+/// DataView floating-point writer (`is_f64 == 0` -> Float32, `is_f64 != 0` -> Float64).
+pub export fn __home_rt_ab_set_float(ab_opt: ?*ByteBuf, off_raw: i64, is_f64: i64, val: f64, le: i64) callconv(.c) void {
+    const ab = ab_opt orelse return;
+    const data = ab.data orelse return;
+    if (off_raw < 0) return;
+    const off: usize = @intCast(off_raw);
+    const n: usize = @intCast(ab.len);
+    const endian: std.builtin.Endian = if (le != 0) .little else .big;
+    if (is_f64 != 0) {
+        if (off + 8 > n) return;
+        std.mem.writeInt(u64, data[off .. off + 8][0..8], @bitCast(val), endian);
+    } else {
+        if (off + 4 > n) return;
+        const f32v: f32 = @floatCast(val);
+        std.mem.writeInt(u32, data[off .. off + 4][0..4], @bitCast(f32v), endian);
+    }
 }
 
 pub export fn __home_rt_perf_now() callconv(.c) f64 {
@@ -4035,4 +4789,43 @@ test "Wave 8C runtime safety & spec regressions: ECMA float format, JSON surroga
     try testing.expectEqual(@as(i64, 59), __home_rt_date_part(d_ms, 5));
     try testing.expectEqual(@as(i64, 15), __home_rt_date_part(d_ms, 6));
     try testing.expectEqual(@as(i64, 250), __home_rt_date_part(d_ms, 7));
+    const d_upd = __home_rt_date_set_utc_part(d_ms, 0, 2030);
+    try testing.expectEqualStrings("2030-12-25T16:59:15.250Z", __home_rt_date_to_iso(d_upd).?.slice());
+
+    // 9. TextEncoder/TextDecoder UTF-8, Math.f16round, RegExp.escape, isWellFormed, and fromCharCode spread!
+    const enc_bytes = __home_rt_utf8_encode(__home_rt_str_from_lit("Hi!€", 6)).?;
+    try testing.expectEqual(@as(u64, 6), enc_bytes.len);
+    try testing.expectEqualStrings("Hi!€", __home_rt_utf8_decode(enc_bytes).?.slice());
+    try testing.expectEqual(@as(f64, 1.3369140625), __home_rt_math_f16round(1.337));
+    try testing.expectEqualStrings("\\x61\\.b\\+c\\?\\x20\\(1\\)", __home_rt_regex_escape(__home_rt_str_from_lit("a.b+c? (1)", 10)).?.slice());
+    try testing.expectEqual(@as(i64, 1), __home_rt_str_is_well_formed(__home_rt_str_from_lit("ok€", 5)));
+    const cc_arr = __home_rt_packed_arr_new(4).?;
+    _ = __home_rt_packed_arr_push(cc_arr, 72);
+    _ = __home_rt_packed_arr_push(cc_arr, 105);
+    _ = __home_rt_packed_arr_push(cc_arr, 33);
+    try testing.expectEqualStrings("Hi!", __home_rt_str_from_char_codes_arr(cc_arr, 0).?.slice());
+
+    // 10. URL, URLSearchParams, and ArrayBuffer/DataView!
+    const u_rel = __home_rt_url_parse(
+        __home_rt_str_from_lit("/api/v1?b=2&a=hello+world#sec", 29),
+        __home_rt_str_from_lit("https://user:pass@example.com:8443/old", 38),
+    ).?;
+    try testing.expectEqualStrings("https:", __home_rt_url_part(u_rel, 0).?.slice());
+    try testing.expectEqualStrings("example.com:8443", __home_rt_url_part(u_rel, 5).?.slice());
+    try testing.expectEqualStrings("/api/v1", __home_rt_url_part(u_rel, 7).?.slice());
+    try testing.expectEqualStrings("#sec", __home_rt_url_part(u_rel, 9).?.slice());
+
+    const usp = __home_rt_usp_new(__home_rt_str_from_lit("b=2&a=hello+world&a=3", 21)).?;
+    __home_rt_usp_set(usp, __home_rt_str_from_lit("b", 1), __home_rt_str_from_lit("99", 2));
+    __home_rt_usp_sort(usp);
+    try testing.expectEqual(@as(i64, 3), __home_rt_usp_size(usp));
+    try testing.expectEqualStrings("a=hello+world&a=3&b=99", __home_rt_usp_to_string(usp).?.slice());
+
+    const ab = __home_rt_ab_new(16).?;
+    __home_rt_ab_set_int(ab, 0, 2, -1234, 0);
+    __home_rt_ab_set_int(ab, 2, 3, 0xABCD, 1);
+    __home_rt_ab_set_float(ab, 8, 1, 3.141592653589793, 1);
+    try testing.expectEqual(@as(i64, -1234), __home_rt_ab_get_int(ab, 0, 2, 0));
+    try testing.expectEqual(@as(i64, 0xABCD), __home_rt_ab_get_int(ab, 2, 3, 1));
+    try testing.expectEqual(@as(f64, 3.141592653589793), __home_rt_ab_get_float(ab, 8, 1, 1));
 }

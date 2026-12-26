@@ -52,18 +52,25 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     const protoB = Object.getPrototypeOf(b);
     if (strictMode && protoA !== protoB) return false;
 
+    const tagA = Object.prototype.toString.call(a);
+    const tagB = Object.prototype.toString.call(b);
+    if (tagA !== tagB) return false;
+
     if (ArrayBuffer.isView(a) && ArrayBuffer.isView(b)) {
       if (a.byteLength !== b.byteLength) return false;
       if (strictMode && a.constructor !== b.constructor) return false;
+      if (!strictMode && (a instanceof Float32Array || a instanceof Float64Array)) {
+        if (a.length !== b.length) return false;
+        for (let i = 0; i < a.length; i++) {
+          if (a[i] !== b[i] && !(Number.isNaN(a[i]) && Number.isNaN(b[i]))) return false;
+        }
+        return true;
+      }
       const ua = new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
       const ub = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
       for (let i = 0; i < ua.length; i++) if (ua[i] !== ub[i]) return false;
       return true;
     }
-
-    const tagA = Object.prototype.toString.call(a);
-    const tagB = Object.prototype.toString.call(b);
-    if (tagA !== tagB) return false;
 
     if (a instanceof Date) {
       const ta = a.getTime(), tb = b.getTime();
@@ -76,7 +83,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       if (a instanceof Number) return strictMode ? Object.is(a.valueOf(), b.valueOf()) : a.valueOf() === b.valueOf();
       return a.valueOf() === b.valueOf();
     }
-    if (a instanceof ArrayBuffer && b instanceof ArrayBuffer) {
+    if ((a instanceof ArrayBuffer && b instanceof ArrayBuffer) ||
+        (typeof SharedArrayBuffer === 'function' && a instanceof SharedArrayBuffer && b instanceof SharedArrayBuffer)) {
       if (a.byteLength !== b.byteLength) return false;
       const ua = new Uint8Array(a), ub = new Uint8Array(b);
       for (let i = 0; i < ua.length; i++) if (ua[i] !== ub[i]) return false;
@@ -187,9 +195,17 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     function callbackified(...args) {
       const cb = args.pop();
       if (typeof cb !== 'function') argError('ERR_INVALID_ARG_TYPE', 'The last argument must be of type function.');
-      Promise.resolve().then(() => original.apply(this, args)).then(
-        val => queueMicrotask(() => cb.call(this, null, val)),
-        err => queueMicrotask(() => {
+      const next = (globalThis.process && typeof globalThis.process.nextTick === 'function') ? globalThis.process.nextTick : queueMicrotask;
+      let ret;
+      try {
+        ret = Reflect.apply(original, this, args);
+      } catch (syncErr) {
+        next(() => cb.call(this, syncErr));
+        return;
+      }
+      Promise.resolve(ret).then(
+        val => next(() => cb.call(this, null, val)),
+        err => next(() => {
           if (!err) {
             const wrapped = new Error('Promise was rejected with a falsy value');
             wrapped.code = 'ERR_FALSY_VALUE_REJECTION';
@@ -202,7 +218,16 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       );
     }
     Object.setPrototypeOf(callbackified, Object.getPrototypeOf(original));
-    Object.defineProperties(callbackified, Object.getOwnPropertyDescriptors(original));
+    const descs = Object.getOwnPropertyDescriptors(original);
+    if (descs.length && typeof descs.length.value === 'number') {
+      descs.length.value = descs.length.value + 1;
+    } else {
+      descs.length = { value: original.length + 1, writable: false, enumerable: false, configurable: true };
+    }
+    if (descs.name && typeof descs.name.value === 'string') {
+      descs.name.value = descs.name.value + 'Callbackified';
+    }
+    Object.defineProperties(callbackified, descs);
     return callbackified;
   }
 
@@ -289,11 +314,15 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   if (typeof globalThis.TextDecoder === 'function') utilApi.TextDecoder = globalThis.TextDecoder;
 
   // ---- Expanded node:assert & node:assert/strict ----
-  function failAssert(actual, expected, operator, message) {
+  function failAssert(actual, expected, operator, message, stackStartFn) {
     if (message instanceof Error) throw message;
     const msg = typeof message === 'string' ? message : `Assertion failed (${operator})`;
-    const err = new AssertionError({ actual, expected, operator, message: msg });
+    const Ctor = (assert && typeof assert.AssertionError === 'function') ? assert.AssertionError : AssertionError;
+    const err = new Ctor({ actual, expected, operator, message: msg, stackStartFn });
     if (typeof message !== 'string') err.generatedMessage = true;
+    if (stackStartFn && typeof Error.captureStackTrace === 'function') {
+      Error.captureStackTrace(err, stackStartFn);
+    }
     throw err;
   }
 
@@ -386,7 +415,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     validateErrorSpecArg(error);
     let caught = false, thrown;
     try { fn(); } catch (e) { caught = true; thrown = e; }
-    if (!caught) failAssert(undefined, error, 'throws', message || 'Missing expected exception');
+    if (!caught) failAssert(undefined, error, 'throws', message || 'Missing expected exception.', throws);
     if (error !== undefined && !matchesErrorSpec(thrown, error)) {
       if (message instanceof Error) throw message;
       failAssert(thrown, error, 'throws', message || `Thrown error did not match expected specification`);
@@ -419,7 +448,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       }
       await promise;
     } catch (e) { caught = true; thrown = e; }
-    if (!caught) failAssert(undefined, error, 'rejects', message || 'Missing expected rejection');
+    if (!caught) failAssert(undefined, error, 'rejects', message || 'Missing expected rejection.', rejects);
     if (error !== undefined && !matchesErrorSpec(thrown, error)) {
       if (message instanceof Error) throw message;
       failAssert(thrown, error, 'rejects', message || 'Rejected error did not match expected specification');
@@ -455,8 +484,17 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   };
   assert.ifError = function ifError(err) {
     if (err !== null && err !== undefined) {
-      if (err instanceof Error) throw err;
-      failAssert(err, null, 'ifError', `ifError got unwanted exception: ${String(err)}`);
+      let detail;
+      if (typeof err === 'object' && typeof err.message === 'string') {
+        if (err.message.length > 0) detail = err.message;
+        else if (err.constructor && err.constructor.name) detail = err.constructor.name;
+        else detail = '';
+      } else if (typeof utilApi.inspect === 'function') {
+        detail = utilApi.inspect(err);
+      } else {
+        detail = String(err);
+      }
+      failAssert(err, null, 'ifError', `ifError got unwanted exception: ${detail}`, ifError);
     }
   };
   assert.fail = function fail(actual, expected, message, operator) {
@@ -716,26 +754,122 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   };
 
   // ---- node:querystring ----
+  const qsNoEscape = new Int8Array(128);
+  for (let i = 0; i < 128; i++) {
+    // Unescaped in Node querystring.escape: A-Z a-z 0-9 - _ . ! ~ * ' ( )
+    if (
+      (i >= 0x30 && i <= 0x39) || (i >= 0x41 && i <= 0x5a) || (i >= 0x61 && i <= 0x7a) ||
+      i === 0x21 || i === 0x27 || i === 0x28 || i === 0x29 || i === 0x2a ||
+      i === 0x2d || i === 0x2e || i === 0x5f || i === 0x7e
+    ) qsNoEscape[i] = 1;
+  }
+  const qsHexTable = new Array(256);
+  for (let i = 0; i < 256; i++) qsHexTable[i] = '%' + (i < 16 ? '0' : '') + i.toString(16).toUpperCase();
+
   function qsEscape(str) {
-    return encodeURIComponent(String(str)).replace(/[!'()*]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+    if (typeof str !== 'string') {
+      if (typeof str === 'object') str = String(str);
+      else str = '' + str;
+    }
+    const len = str.length;
+    if (len === 0) return '';
+    let out = '';
+    let lastPos = 0;
+    for (let i = 0; i < len; i++) {
+      let c = str.charCodeAt(i);
+      if (c < 0x80) {
+        if (qsNoEscape[c] === 1) continue;
+        if (lastPos < i) out += str.slice(lastPos, i);
+        out += qsHexTable[c];
+        lastPos = i + 1;
+        continue;
+      }
+      if (lastPos < i) out += str.slice(lastPos, i);
+      if (c < 0x800) {
+        out += qsHexTable[0xc0 | (c >> 6)] + qsHexTable[0x80 | (c & 0x3f)];
+        lastPos = i + 1;
+        continue;
+      }
+      if (c < 0xd800 || c >= 0xe000) {
+        out += qsHexTable[0xe0 | (c >> 12)] + qsHexTable[0x80 | ((c >> 6) & 0x3f)] + qsHexTable[0x80 | (c & 0x3f)];
+        lastPos = i + 1;
+        continue;
+      }
+      if (c >= 0xdc00) {
+        const err = new URIError('URI malformed');
+        err.code = 'ERR_INVALID_URI';
+        throw err;
+      }
+      if (i + 1 >= len) {
+        const err = new URIError('URI malformed');
+        err.code = 'ERR_INVALID_URI';
+        throw err;
+      }
+      const c2 = str.charCodeAt(++i);
+      const cp = 0x10000 + (((c - 0xd800) << 10) + (c2 & 0x3ff));
+      out += qsHexTable[0xf0 | (cp >> 18)] +
+        qsHexTable[0x80 | ((cp >> 12) & 0x3f)] +
+        qsHexTable[0x80 | ((cp >> 6) & 0x3f)] +
+        qsHexTable[0x80 | (cp & 0x3f)];
+      lastPos = i + 1;
+    }
+    if (lastPos === 0) return str;
+    if (lastPos < len) return out + str.slice(lastPos);
+    return out;
   }
   function qsUnescape(str) {
-    const s = String(str).replace(/\+/g, ' ');
-    try { return decodeURIComponent(s); } catch { return s; }
+    const s = '' + str;
+    const plusFixed = s.indexOf('+') === -1 ? s : s.replace(/\+/g, ' ');
+    if (plusFixed.indexOf('%') === -1) return plusFixed;
+    try { return decodeURIComponent(plusFixed); } catch {}
+    // Fallback: preserve literal Unicode code units and decode valid %XX byte sequences
+    const hexVal = (c) => (c >= 48 && c <= 57 ? c - 48 : (c >= 65 && c <= 70 ? c - 55 : (c >= 97 && c <= 102 ? c - 87 : -1)));
+    let out = '';
+    const bytes = [];
+    const flushBytes = () => {
+      if (bytes.length > 0) {
+        out += Buffer.from(bytes).toString('utf8');
+        bytes.length = 0;
+      }
+    };
+    for (let i = 0; i < plusFixed.length; i++) {
+      const c = plusFixed.charCodeAt(i);
+      if (c === 37 && i + 2 < plusFixed.length) {
+        const hi = hexVal(plusFixed.charCodeAt(i + 1));
+        const lo = hexVal(plusFixed.charCodeAt(i + 2));
+        if (hi !== -1 && lo !== -1) {
+          bytes.push((hi << 4) | lo);
+          i += 2;
+          continue;
+        }
+      }
+      flushBytes();
+      out += plusFixed[i];
+    }
+    flushBytes();
+    return out;
   }
-  function qsParse(str, sep = '&', eq = '=', options = {}) {
+  function qsParse(str, sep, eq, options) {
     const obj = Object.create(null);
     if (typeof str !== 'string' || str.length === 0) return obj;
-    const maxKeys = typeof options.maxKeys === 'number' ? options.maxKeys : 1000;
-    const decode = typeof options.decodeURIComponent === 'function' ? options.decodeURIComponent : qsUnescape;
-    const parts = str.split(sep || '&');
-    const limit = maxKeys > 0 ? Math.min(parts.length, maxKeys) : parts.length;
-    for (let i = 0; i < limit; i++) {
+    const sepStr = (sep === undefined || sep === null || sep === '') ? '&' : String(sep);
+    const eqStr = (eq === undefined || eq === null || eq === '') ? '=' : String(eq);
+    let maxKeys = 1000;
+    if (options && typeof options.maxKeys === 'number') {
+      maxKeys = options.maxKeys;
+    }
+    const decode = (options && typeof options.decodeURIComponent === 'function') ? options.decodeURIComponent : qsUnescape;
+    const parts = str.split(sepStr);
+    const limit = (Number.isFinite(maxKeys) && maxKeys > 0) ? Math.min(parts.length, maxKeys) : parts.length;
+    let count = 0;
+    for (let i = 0; i < parts.length; i++) {
+      if (Number.isFinite(maxKeys) && maxKeys > 0 && count >= maxKeys) break;
       const part = parts[i];
       if (!part) continue;
-      const eqIdx = part.indexOf(eq || '=');
+      count++;
+      const eqIdx = part.indexOf(eqStr);
       const rawK = eqIdx >= 0 ? part.slice(0, eqIdx) : part;
-      const rawV = eqIdx >= 0 ? part.slice(eqIdx + (eq || '=').length) : '';
+      const rawV = eqIdx >= 0 ? part.slice(eqIdx + eqStr.length) : '';
       const k = decode(rawK);
       const v = decode(rawV);
       if (!(k in obj)) obj[k] = v;
@@ -744,24 +878,28 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     }
     return obj;
   }
-  function qsStringify(obj, sep = '&', eq = '=', options = {}) {
+  function qsStringifyPrimitive(v, encode) {
+    if (typeof v === 'string') return v.length ? encode(v) : '';
+    if (typeof v === 'number') return Number.isFinite(v) ? '' + v : '';
+    if (typeof v === 'bigint') return '' + v;
+    if (typeof v === 'boolean') return v ? 'true' : 'false';
+    return '';
+  }
+  function qsStringify(obj, sep, eq, options) {
     if (obj === null || typeof obj !== 'object') return '';
-    const encode = typeof options.encodeURIComponent === 'function' ? options.encodeURIComponent : qsEscape;
-    const s = sep === undefined || sep === null ? '&' : String(sep);
-    const e = eq === undefined || eq === null ? '=' : String(eq);
+    const encode = (options && typeof options.encodeURIComponent === 'function') ? options.encodeURIComponent : qsEscape;
+    const s = (sep === undefined || sep === null) ? '&' : String(sep);
+    const e = (eq === undefined || eq === null) ? '=' : String(eq);
     const pairs = [];
     for (const key of Object.keys(obj)) {
       const val = obj[key];
       const ks = encode(key) + e;
       if (Array.isArray(val)) {
         for (let i = 0; i < val.length; i++) {
-          const item = val[i];
-          const vs = (typeof item === 'string' || typeof item === 'boolean' || (typeof item === 'number' && Number.isFinite(item))) ? encode(String(item)) : '';
-          pairs.push(ks + vs);
+          pairs.push(ks + qsStringifyPrimitive(val[i], encode));
         }
       } else {
-        const vs = (typeof val === 'string' || typeof val === 'boolean' || (typeof val === 'number' && Number.isFinite(val))) ? encode(String(val)) : '';
-        pairs.push(ks + vs);
+        pairs.push(ks + qsStringifyPrimitive(val, encode));
       }
     }
     return pairs.join(s);
@@ -1114,9 +1252,54 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       href: parsed.href,
     };
   };
-  urlApi.format = function formatUrl(urlObj) {
+  function formatReceivedType(val) {
+    if (val === null) return ' Received null';
+    if (val === undefined) return ' Received undefined';
+    if (typeof val === 'function') return ` Received function ${val.name}`;
+    if (typeof val === 'object') {
+      return val.constructor && val.constructor.name ? ` Received an instance of ${val.constructor.name}` : ' Received [Object]';
+    }
+    if (typeof val === 'string') return ` Received type string ('${val.length > 28 ? val.slice(0, 25) + '...' : val}')`;
+    return ` Received type ${typeof val} (${String(val)})`;
+  }
+  urlApi.format = function formatUrl(urlObj, options) {
     if (typeof urlObj === 'string') return urlObj;
-    if (urlObj && typeof urlObj.href === 'string' && urlObj instanceof (urlApi.URL || globalThis.URL)) return urlObj.href;
+    if (urlObj === null || typeof urlObj !== 'object') {
+      argError('ERR_INVALID_ARG_TYPE', 'The "urlObject" argument must be one of type Object or string.' + formatReceivedType(urlObj));
+    }
+    const URLCtor = urlApi.URL || globalThis.URL;
+    if (URLCtor && urlObj instanceof URLCtor) {
+      if (options !== undefined && (options === null || typeof options !== 'object')) {
+        argError('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.' + formatReceivedType(options));
+      }
+      const opts = options || {};
+      const auth = opts.auth === undefined ? true : Boolean(opts.auth);
+      const fragment = opts.fragment === undefined ? true : Boolean(opts.fragment);
+      const search = opts.search === undefined ? true : Boolean(opts.search);
+      const unicode = Boolean(opts.unicode);
+      if (auth && fragment && search && !unicode) return urlObj.href;
+      let out = urlObj.protocol || '';
+      const hasAuthority = Boolean(urlObj.host || urlObj.hostname || urlObj.username || urlObj.password || urlObj.protocol === 'file:');
+      if (hasAuthority && urlObj.href && urlObj.href.startsWith(out + '//')) out += '//';
+      if (auth && (urlObj.username || urlObj.password)) {
+        out += urlObj.username || '';
+        if (urlObj.password) out += ':' + urlObj.password;
+        out += '@';
+      }
+      if (urlObj.hostname) {
+        const host = unicode && typeof urlApi.domainToUnicode === 'function'
+          ? urlApi.domainToUnicode(urlObj.hostname)
+          : urlObj.hostname;
+        out += host;
+        if (urlObj.port) out += ':' + urlObj.port;
+      } else if (urlObj.host) {
+        out += urlObj.host;
+      }
+      out += urlObj.pathname || '';
+      if (search && urlObj.search) out += urlObj.search;
+      if (fragment && urlObj.hash) out += urlObj.hash;
+      return out;
+    }
     const proto = urlObj.protocol ? (urlObj.protocol.endsWith(':') ? urlObj.protocol : urlObj.protocol + ':') : '';
     const slashes = urlObj.slashes || (proto && urlObj.host !== undefined && urlObj.host !== null) ? '//' : '';
     const auth = urlObj.auth ? urlObj.auth + '@' : '';
@@ -1426,23 +1609,33 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   if (typeof utilApi.stripVTControlCharacters !== 'function') {
     utilApi.stripVTControlCharacters = function stripVTControlCharacters(str) {
       if (typeof str !== 'string') argError('ERR_INVALID_ARG_TYPE', 'The "str" argument must be of type string');
-      return str.replace(/\x1B(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1B]*(?:\x07|\x1B\\)|[@-Z\\-_])/g, '');
+      return str.replace(/(?:\x1b\][\s\S]*?(?:\x07|\x1b\\|\x9c))|[\x1b\x9b][[\]()#;?]*(?:\d{1,4}(?:[;:]\d{0,4})*)?[\dA-PR-TZcf-nq-uy=><~]/g, '');
     };
   }
   if (typeof utilApi.styleText !== 'function') {
     const ANSI = {
-      reset: [0, 0], bold: [1, 22], dim: [2, 22], italic: [3, 23], underline: [4, 24], inverse: [7, 27], hidden: [8, 28], strikethrough: [9, 29],
-      black: [30, 39], red: [31, 39], green: [32, 39], yellow: [33, 39], blue: [34, 39], magenta: [35, 39], cyan: [36, 39], white: [37, 39], gray: [90, 39], grey: [90, 39],
+      reset: [0, 0], bold: [1, 22], dim: [2, 22], italic: [3, 23], underline: [4, 24], blink: [5, 25], inverse: [7, 27], hidden: [8, 28], strikethrough: [9, 29],
+      doubleunderline: [21, 24], framed: [51, 54], overlined: [53, 55],
+      black: [30, 39], red: [31, 39], green: [32, 39], yellow: [33, 39], blue: [34, 39], magenta: [35, 39], cyan: [36, 39], white: [37, 39],
+      gray: [90, 39], grey: [90, 39], blackBright: [90, 39],
       redBright: [91, 39], greenBright: [92, 39], yellowBright: [93, 39], blueBright: [94, 39], magentaBright: [95, 39], cyanBright: [96, 39], whiteBright: [97, 39],
       bgBlack: [40, 49], bgRed: [41, 49], bgGreen: [42, 49], bgYellow: [43, 49], bgBlue: [44, 49], bgMagenta: [45, 49], bgCyan: [46, 49], bgWhite: [47, 49],
+      bgGray: [100, 49], bgGrey: [100, 49], bgBlackBright: [100, 49],
+      bgRedBright: [101, 49], bgGreenBright: [102, 49], bgYellowBright: [103, 49], bgBlueBright: [104, 49], bgMagentaBright: [105, 49], bgCyanBright: [106, 49], bgWhiteBright: [107, 49],
     };
     utilApi.styleText = function styleText(fmt, text) {
-      if (typeof text !== 'string') argError('ERR_INVALID_ARG_TYPE', 'The "text" argument must be of type string');
+      if (typeof text !== 'string') argError('ERR_INVALID_ARG_TYPE', 'The "text" argument must be of type string.');
+      if (typeof fmt !== 'string' && !Array.isArray(fmt)) {
+        argError('ERR_INVALID_ARG_VALUE', 'The argument \'format\' is invalid.');
+      }
       const formats = Array.isArray(fmt) ? fmt : [fmt];
       let out = text;
-      for (const f of formats) {
+      for (let i = formats.length - 1; i >= 0; i--) {
+        const f = formats[i];
+        if (typeof f !== 'string' || !Object.prototype.hasOwnProperty.call(ANSI, f)) {
+          argError('ERR_INVALID_ARG_VALUE', 'The argument \'format\' is invalid.');
+        }
         const codes = ANSI[f];
-        if (!codes) argError('ERR_INVALID_ARG_VALUE', `Unknown format: ${f}`);
         out = `\x1b[${codes[0]}m${out}\x1b[${codes[1]}m`;
       }
       return out;
@@ -4454,16 +4647,16 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       if (basic < 0) basic = 0;
       for (let j = 0; j < basic; j++) {
         const cp = str.charCodeAt(j);
-        if (cp >= 0x80) throw new RangeError('Illegal input >= 0x80');
+        if (cp >= 0x80) throw new RangeError('Illegal input >= 0x80 (not a basic code point)');
         output.push(cp);
       }
       let n = INITIAL_N, i = 0, bias = INITIAL_BIAS;
       for (let idx = basic > 0 ? basic + 1 : 0; idx < str.length;) {
         const oldi = i;
         for (let w = 1, k = BASE; ; k += BASE) {
-          if (idx >= str.length) throw new RangeError('Invalid punycode input');
+          if (idx >= str.length) throw new RangeError('Invalid input');
           const digit = basicToDigit(str.charCodeAt(idx++));
-          if (digit >= BASE) throw new RangeError('Invalid punycode digit');
+          if (digit >= BASE) throw new RangeError('Invalid input');
           i += digit * w;
           const t = k <= bias ? TMIN : (k >= bias + TMAX ? TMAX : k - bias);
           if (digit < t) break;
@@ -4477,22 +4670,55 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       }
       return ucs2.encode(output);
     }
+    const regexSeparators = /[\x2E\u3002\uFF0E\uFF61]/g;
+    const regexNonASCII = /[^\0-\x7F]/;
+    function mapDomain(str, fn) {
+      const parts = str.split('@');
+      let result = '';
+      if (parts.length > 1) {
+        result = parts[0] + '@';
+        str = parts[1];
+      }
+      str = str.replace(regexSeparators, '\x2E');
+      const labels = str.split('.');
+      const encoded = labels.map(fn).join('.');
+      return result + encoded;
+    }
     const punycodeApi = {
       version: '2.3.1',
       ucs2,
       encode: pEncode,
       decode: pDecode,
       toASCII(domain) {
-        return String(domain).replace(/[^\x00-\x7f]+/g, () => '').length === String(domain).length
-          ? String(domain)
-          : String(domain).split(/[\.\u3002\uFF0E\uFF61]/).map(lbl => /[^\x00-\x7f]/.test(lbl) ? 'xn--' + pEncode(lbl.toLowerCase()) : lbl).join('.');
+        return mapDomain(String(domain), (lbl) => regexNonASCII.test(lbl) ? 'xn--' + pEncode(lbl) : lbl);
       },
       toUnicode(domain) {
-        return String(domain).split('.').map(lbl => lbl.toLowerCase().startsWith('xn--') ? pDecode(lbl.slice(4)) : lbl).join('.');
+        return mapDomain(String(domain), (lbl) => /^xn--/i.test(lbl) ? pDecode(lbl.slice(4).toLowerCase()) : lbl);
       },
     };
     builtins.punycode = punycodeApi;
     builtins['node:punycode'] = punycodeApi;
+    if (urlApi) {
+      if (typeof urlApi.domainToASCII !== 'function') {
+        urlApi.domainToASCII = function domainToASCII(domain) {
+          const s = String(domain);
+          if (!s) return '';
+          try {
+            return s.replace(regexSeparators, '.').split('.').map((lbl) => {
+              const lower = lbl.toLowerCase();
+              return regexNonASCII.test(lower) ? 'xn--' + pEncode(lower) : lower;
+            }).join('.');
+          } catch { return ''; }
+        };
+      }
+      if (typeof urlApi.domainToUnicode !== 'function') {
+        urlApi.domainToUnicode = function domainToUnicode(domain) {
+          const s = String(domain);
+          if (!s) return '';
+          try { return punycodeApi.toUnicode(s); } catch { return ''; }
+        };
+      }
+    }
   }
   if (globalThis.process && globalThis.process.config === undefined) {
     globalThis.process.config = {
