@@ -52,7 +52,8 @@ pub const MacAddress = struct {
     }
 
     pub fn isBroadcast(self: MacAddress) bool {
-        return Basics.mem.eql(u8, &self.bytes, &[_]u8{0xFF} ** 6);
+        const broadcast_bytes: [6]u8 = @splat(0xFF);
+        return Basics.mem.eql(u8, &self.bytes, &broadcast_bytes);
     }
 
     pub fn isMulticast(self: MacAddress) bool {
@@ -121,7 +122,7 @@ pub const PacketBuffer = struct {
     }
 
     pub fn put(self: *PacketBuffer, amount: usize) ![]u8 {
-        if (self.tail + amount > self.data.len) return error.NoSpace;
+        if (amount > self.data.len - self.tail) return error.NoSpace;
         const old_tail = self.tail;
         self.tail += amount;
         self.len += amount;
@@ -372,7 +373,7 @@ pub const PacketQueue = struct {
 
 const MAX_NET_DEVICES = 64;
 
-var net_devices: [MAX_NET_DEVICES]?*NetDevice = [_]?*NetDevice{null} ** MAX_NET_DEVICES;
+var net_devices: [MAX_NET_DEVICES]?*NetDevice = @splat(null);
 var device_count: atomic.AtomicUsize = atomic.AtomicUsize.init(0);
 var registry_lock = sync.Spinlock.init();
 
@@ -385,7 +386,7 @@ pub fn registerDevice(device: *NetDevice) !u32 {
         return error.TooManyDevices;
     }
 
-    for (net_devices, 0..) |*slot, i| {
+    for (&net_devices, 0..) |*slot, i| {
         if (slot.* == null) {
             slot.* = device;
             _ = device_count.fetchAdd(1, .Release);
@@ -409,6 +410,8 @@ pub fn unregisterDevice(device_id: u32) void {
 }
 
 pub fn getDevice(device_id: u32) ?*NetDevice {
+    registry_lock.acquire();
+    defer registry_lock.release();
     if (device_id >= MAX_NET_DEVICES) return null;
     return net_devices[device_id];
 }
@@ -427,7 +430,7 @@ test "MAC address" {
     try Basics.testing.expect(!mac.isBroadcast());
     try Basics.testing.expect(!mac.isMulticast());
 
-    const broadcast = MacAddress.init([_]u8{0xFF} ** 6);
+    const broadcast = MacAddress.init(@splat(0xFF));
     try Basics.testing.expect(broadcast.isBroadcast());
 }
 

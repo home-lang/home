@@ -30,14 +30,16 @@ pub const ArpResolver = struct {
         return resolver;
     }
 
+    pub const MAX_PENDING_PACKETS: usize = 1024;
+
     pub fn deinit(self: *ArpResolver) void {
         self.mutex.lock();
-        defer self.mutex.unlock();
-
         for (self.pending_packets.items) |pending| {
             self.allocator.free(pending.packet_data);
         }
         self.pending_packets.deinit();
+        // Unlock BEFORE destroying self to avoid deterministic UAF on unlock
+        self.mutex.unlock();
         self.allocator.destroy(self);
     }
 
@@ -57,47 +59,63 @@ pub const ArpResolver = struct {
         }
 
         // Cache miss - queue packet and send ARP request
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        {
+            self.mutex.lock();
+            defer self.mutex.unlock();
 
-        // Queue the packet
-        const queued_data = try self.allocator.dupe(u8, packet_data);
-        try self.pending_packets.append(.{
-            .target_ip = target_ip,
-            .packet_data = queued_data,
-            .timestamp = getMonotonicTimeMs(),
-            .retries = 0,
-            .callback = callback,
-        });
+            if (self.pending_packets.items.len >= MAX_PENDING_PACKETS) {
+                return error.ArpQueueFull;
+            }
 
-        // Send ARP request
+            // Queue the packet
+            const queued_data = try self.allocator.dupe(u8, packet_data);
+            errdefer self.allocator.free(queued_data);
+            try self.pending_packets.append(.{
+                .target_ip = target_ip,
+                .packet_data = queued_data,
+                .timestamp = getMonotonicTimeMs(),
+                .retries = 0,
+                .callback = callback,
+            });
+        }
+
+        // Send ARP request outside mutex
         try sendArpRequest(dev, target_ip, self.allocator);
     }
 
     /// Called when ARP reply is received
     pub fn onArpReply(self: *ArpResolver, ip: IPv4Address, mac: netdev.MacAddress) !void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        // Extract matching packets under mutex, then invoke callbacks AFTER unlock
+        // so re-entrant callbacks cannot deadlock on self.mutex.
+        var ready = std.ArrayList(PendingPacket).init(self.allocator);
+        defer ready.deinit();
 
-        // Find and send all packets waiting for this IP
-        var i: usize = 0;
-        while (i < self.pending_packets.items.len) {
-            const pending = self.pending_packets.items[i];
+        {
+            self.mutex.lock();
+            defer self.mutex.unlock();
 
-            if (pending.target_ip.equals(ip)) {
-                // Send the packet
-                pending.callback(mac, pending.packet_data) catch |err| {
-                    std.log.err("Error sending queued packet: {}", .{err});
-                };
-
-                // Free packet data
-                self.allocator.free(pending.packet_data);
-
-                // Remove from queue
-                _ = self.pending_packets.swapRemove(i);
-            } else {
-                i += 1;
+            var i: usize = 0;
+            while (i < self.pending_packets.items.len) {
+                const pending = self.pending_packets.items[i];
+                if (pending.target_ip.equals(ip)) {
+                    ready.append(pending) catch {
+                        // Drop on OOM rather than leaking
+                        self.allocator.free(pending.packet_data);
+                        _ = self.pending_packets.swapRemove(i);
+                        continue;
+                    };
+                    _ = self.pending_packets.swapRemove(i);
+                } else {
+                    i += 1;
+                }
             }
+        }
+
+        for (ready.items) |pending| {
+            defer self.allocator.free(pending.packet_data);
+            pending.callback(mac, pending.packet_data) catch |err| {
+                std.log.err("Error sending queued packet: {}", .{err});
+            };
         }
     }
 

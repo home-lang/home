@@ -35,7 +35,7 @@ pub const SockAddrIn = struct {
     family: AddressFamily = .Inet,
     port: u16,
     addr: protocols.IPv4Address,
-    _zero: [8]u8 = [_]u8{0} ** 8,
+    _zero: [8]u8 = @splat(0),
 
     pub fn init(addr: protocols.IPv4Address, port: u16) SockAddrIn {
         return .{
@@ -183,8 +183,8 @@ pub const Socket = struct {
             self.allocator.destroy(tcp);
         }
         if (self.udp_socket) |udp| {
-            _ = udp;
-            // UdpSocket cleanup
+            udp.deinit();
+            self.allocator.destroy(udp);
         }
     }
 };
@@ -194,42 +194,37 @@ pub const Socket = struct {
 // ============================================================================
 
 const MAX_SOCKETS = 1024;
-var socket_table: [MAX_SOCKETS]?*Socket = [_]?*Socket{null} ** MAX_SOCKETS;
+var socket_table: [MAX_SOCKETS]?*Socket = @splat(null);
 var next_fd: i32 = 3; // Start after stdin/stdout/stderr
 var socket_table_lock: sync.Mutex = sync.Mutex.init();
 
-fn allocateFd() !i32 {
+fn allocateAndRegisterSocket(sock: *Socket) !i32 {
     socket_table_lock.lock();
     defer socket_table_lock.unlock();
 
     for (&socket_table, 0..) |*slot, i| {
         if (slot.* == null) {
-            return @intCast(i + 3);
+            const fd: i32 = @intCast(i + 3);
+            sock.fd = fd;
+            slot.* = sock;
+            return fd;
         }
     }
     return error.TooManyOpenSockets;
 }
 
-fn registerSocket(sock: *Socket) void {
+fn takeSocket(fd: i32) ?*Socket {
     socket_table_lock.lock();
     defer socket_table_lock.unlock();
 
-    if (sock.fd < 3) return;
-    const idx = @as(usize, @intCast(sock.fd - 3));
-    if (idx < MAX_SOCKETS) {
-        socket_table[idx] = sock;
-    }
-}
-
-fn unregisterSocket(fd: i32) void {
-    socket_table_lock.lock();
-    defer socket_table_lock.unlock();
-
-    if (fd < 3) return;
+    if (fd < 3) return null;
     const idx = @as(usize, @intCast(fd - 3));
     if (idx < MAX_SOCKETS) {
+        const sock = socket_table[idx];
         socket_table[idx] = null;
+        return sock;
     }
+    return null;
 }
 
 fn getSocket(fd: i32) ?*Socket {
@@ -250,11 +245,10 @@ fn getSocket(fd: i32) ?*Socket {
 
 /// Create a new socket
 pub fn socket(allocator: Basics.Allocator, family: AddressFamily, socket_type: SocketType, protocol: Protocol) !i32 {
-    const fd = try allocateFd();
-
     const sock = try allocator.create(Socket);
     errdefer allocator.destroy(sock);
-    sock.* = Socket.init(allocator, family, socket_type, protocol, fd);
+    sock.* = Socket.init(allocator, family, socket_type, protocol, -1);
+    errdefer sock.deinit();
 
     // Create underlying protocol socket
     switch (socket_type) {
@@ -273,8 +267,8 @@ pub fn socket(allocator: Basics.Allocator, family: AddressFamily, socket_type: S
         },
     }
 
-    registerSocket(sock);
-    return fd;
+    // Atomically allocate FD and register in socket table (no TOCTOU race)
+    return try allocateAndRegisterSocket(sock);
 }
 
 /// Bind socket to an address
@@ -340,17 +334,18 @@ pub fn accept(allocator: Basics.Allocator, fd: i32) !struct { fd: i32, addr: Soc
     else
         try tcp.accept(allocator);
 
-    // Create new socket for accepted connection
-    const new_fd = try allocateFd();
+    // Create new socket for accepted connection atomically
     const new_sock = try allocator.create(Socket);
-    new_sock.* = Socket.init(allocator, sock.family, sock.socket_type, sock.protocol, new_fd);
+    errdefer allocator.destroy(new_sock);
+    new_sock.* = Socket.init(allocator, sock.family, sock.socket_type, sock.protocol, -1);
     new_sock.tcp_socket = new_tcp;
     new_sock.state = .Connected;
     new_sock.local_addr = sock.local_addr;
     new_sock.remote_addr = SockAddrIn.init(new_tcp.remote_ip, new_tcp.remote_port);
     new_sock.device = sock.device;
+    errdefer new_sock.deinit();
 
-    registerSocket(new_sock);
+    const new_fd = try allocateAndRegisterSocket(new_sock);
 
     return .{
         .fd = new_fd,
@@ -367,8 +362,10 @@ pub fn connect(fd: i32, addr: SockAddrIn) !void {
 
     if (sock.state != .Unbound and sock.state != .Bound) return error.InvalidArgument;
 
+    const prev_state = sock.state;
     sock.remote_addr = addr;
     sock.state = .Connecting;
+    errdefer sock.state = prev_state;
 
     switch (sock.socket_type) {
         .Stream => {
@@ -383,6 +380,9 @@ pub fn connect(fd: i32, addr: SockAddrIn) !void {
                 }
 
                 try tcp.connect(dev, addr.addr, addr.port, local_port);
+                if (tcp.state == .Established) {
+                    sock.state = .Connected;
+                }
             }
         },
         .Dgram => {
@@ -401,6 +401,14 @@ pub fn send(fd: i32, data: []const u8, flags: u32) !usize {
     sock.mutex.lock();
     defer sock.mutex.unlock();
 
+    // Promote .Connecting -> .Connected once TCP handshake completes
+    if (sock.state == .Connecting) {
+        if (sock.tcp_socket) |tcp| {
+            if (tcp.state == .Established) {
+                sock.state = .Connected;
+            }
+        }
+    }
     if (sock.state != .Connected) return error.NotConnected;
 
     switch (sock.socket_type) {
@@ -504,24 +512,24 @@ pub fn recvfrom(fd: i32, buffer: []u8, flags: u32) !struct { len: usize, addr: S
 
 /// Close a socket
 pub fn close(fd: i32) !void {
-    const sock = getSocket(fd) orelse return error.BadFileDescriptor;
+    // Atomically remove from global table first so no concurrent caller can acquire it
+    const sock = takeSocket(fd) orelse return error.BadFileDescriptor;
 
     sock.mutex.lock();
-    defer sock.mutex.unlock();
-
     // Close underlying protocol socket
     if (sock.tcp_socket) |tcp| {
         if (sock.device) |dev| {
             tcp.close(dev) catch {};
         }
     }
-
     sock.state = .Closed;
-    unregisterSocket(fd);
+    // Unlock BEFORE destroying sock (prevents deterministic UAF on mutex unlock)
+    sock.mutex.unlock();
 
     // Cleanup
+    const alloc = sock.allocator;
     sock.deinit();
-    sock.allocator.destroy(sock);
+    alloc.destroy(sock);
 }
 
 /// Shutdown socket (half-close)
@@ -626,6 +634,17 @@ pub fn poll(fds: []PollFd, timeout_ms: i32) !u32 {
                 ready_count += 1;
                 continue;
             };
+
+            sock.mutex.lock();
+            defer sock.mutex.unlock();
+
+            if (sock.state == .Connecting) {
+                if (sock.tcp_socket) |tcp| {
+                    if (tcp.state == .Established) {
+                        sock.state = .Connected;
+                    }
+                }
+            }
 
             // Check requested events
             if (pfd.events.in) {

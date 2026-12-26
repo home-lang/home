@@ -80,14 +80,15 @@ pub const ArpCacheEntry = struct {
         Stale,      // Entry timeout, needs refresh
     };
 
-    const TIMEOUT_MS: u64 = 300000; // 5 minutes
-    const STALE_MS: u64 = 60000;    // 1 minute before marking stale
+    // getMonotonicTime() returns nanoseconds; convert timeout thresholds to ns
+    const TIMEOUT_NS: u64 = 300_000 * 1_000_000; // 5 minutes
+    const STALE_NS: u64 = 60_000 * 1_000_000; // 1 minute before marking stale
     const MAX_RETRIES: u8 = 3;
 
     pub fn init(ip: IPv4Address) ArpCacheEntry {
         return .{
             .ip = ip,
-            .mac = netdev.MacAddress.init([_]u8{0} ** 6),
+            .mac = netdev.MacAddress.init(@splat(0)),
             .timestamp = getMonotonicTime(),
             .state = .Incomplete,
             .retries = 0,
@@ -96,12 +97,14 @@ pub const ArpCacheEntry = struct {
 
     pub fn isValid(self: *const ArpCacheEntry) bool {
         const now = getMonotonicTime();
-        return self.state == .Reachable and (now - self.timestamp) < TIMEOUT_MS;
+        if (now < self.timestamp) return self.state == .Reachable;
+        return self.state == .Reachable and (now - self.timestamp) < TIMEOUT_NS;
     }
 
     pub fn isStale(self: *const ArpCacheEntry) bool {
         const now = getMonotonicTime();
-        return (now - self.timestamp) > STALE_MS;
+        if (now < self.timestamp) return false;
+        return (now - self.timestamp) > STALE_NS;
     }
 
     pub fn needsRetry(self: *const ArpCacheEntry) bool {
@@ -121,6 +124,8 @@ pub const ArpCacheEntry = struct {
 };
 
 pub const ArpCache = struct {
+    pub const MAX_ENTRIES: usize = 1024;
+
     entries: Basics.HashMap(u32, ArpCacheEntry, Basics.hash_map.AutoContext(u32), 80),
     lock: sync.RwLock,
     allocator: Basics.Allocator,
@@ -153,7 +158,26 @@ pub const ArpCache = struct {
         return null;
     }
 
-    /// Add or update entry
+    fn evictOneLocked(self: *ArpCache) void {
+        var oldest_key: ?u32 = null;
+        var oldest_ts: u64 = Basics.math.maxInt(u64);
+        var it = self.entries.iterator();
+        while (it.next()) |entry| {
+            if (!entry.value_ptr.*.isValid()) {
+                _ = self.entries.remove(entry.key_ptr.*);
+                return;
+            }
+            if (entry.value_ptr.*.timestamp < oldest_ts) {
+                oldest_ts = entry.value_ptr.*.timestamp;
+                oldest_key = entry.key_ptr.*;
+            }
+        }
+        if (oldest_key) |k| {
+            _ = self.entries.remove(k);
+        }
+    }
+
+    /// Add or update entry (bounded to MAX_ENTRIES to prevent ARP flood OOM)
     pub fn update(self: *ArpCache, ip: IPv4Address, mac: netdev.MacAddress) !void {
         self.lock.acquireWrite();
         defer self.lock.releaseWrite();
@@ -162,9 +186,23 @@ pub const ArpCache = struct {
         if (self.entries.getPtr(key)) |entry| {
             entry.update(mac);
         } else {
+            if (self.entries.count() >= MAX_ENTRIES) {
+                self.evictOneLocked();
+            }
             var new_entry = ArpCacheEntry.init(ip);
             new_entry.update(mac);
             try self.entries.put(key, new_entry);
+        }
+    }
+
+    /// Update entry ONLY if already tracked (e.g. Incomplete request pending or existing entry)
+    pub fn updateIfTracked(self: *ArpCache, ip: IPv4Address, mac: netdev.MacAddress) void {
+        self.lock.acquireWrite();
+        defer self.lock.releaseWrite();
+
+        const key = ip.toU32();
+        if (self.entries.getPtr(key)) |entry| {
+            entry.update(mac);
         }
     }
 
@@ -179,6 +217,9 @@ pub const ArpCache = struct {
                 entry.retries += 1;
             }
         } else {
+            if (self.entries.count() >= MAX_ENTRIES) {
+                self.evictOneLocked();
+            }
             const entry = ArpCacheEntry.init(ip);
             try self.entries.put(key, entry);
         }
@@ -244,8 +285,8 @@ fn getMonotonicTime() u64 {
     var low: u32 = undefined;
     var high: u32 = undefined;
     asm volatile ("rdtsc"
-        : "={eax}" (low),
-          "={edx}" (high),
+        : [low] "={eax}" (low),
+          [high] "={edx}" (high),
     );
     // Convert to nanoseconds (assuming ~3GHz CPU for approximation)
     // In a real system, this would be calibrated against a known time source
@@ -283,7 +324,7 @@ pub const ArpHeader = extern struct {
             .opcode = @byteSwap(@intFromEnum(opcode)),
             .sender_mac = sender_mac.bytes,
             .sender_ip = sender_ip.bytes,
-            .target_mac = [_]u8{0} ** 6,
+            .target_mac = @splat(0),
             .target_ip = target_ip.bytes,
         };
     }
@@ -303,7 +344,7 @@ pub fn sendArpRequest(dev: *netdev.NetDevice, target_ip: IPv4Address, allocator:
     var buffer: [@sizeOf(ArpHeader)]u8 = undefined;
     @memcpy(&buffer, Basics.mem.asBytes(&arp));
 
-    const broadcast = netdev.MacAddress.init([_]u8{0xFF} ** 6);
+    const broadcast = netdev.MacAddress.init(@splat(0xFF));
     try sendEthernet(dev, broadcast, .ARP, &buffer);
 }
 
@@ -312,27 +353,38 @@ pub fn receiveARP(skb: *netdev.PacketBuffer) !void {
     if (arp_data.len < @sizeOf(ArpHeader)) return error.InvalidARP;
 
     const arp: *const ArpHeader = @ptrCast(@alignCast(arp_data.ptr));
+    // Validate Ethernet/IPv4 ARP header fields
+    if (@byteSwap(arp.hardware_type) != 1 or @byteSwap(arp.protocol_type) != 0x0800 or
+        arp.hardware_addr_len != 6 or arp.protocol_addr_len != 4)
+    {
+        return error.InvalidARP;
+    }
+
     const sender_ip = IPv4Address{ .bytes = arp.sender_ip };
     const sender_mac = netdev.MacAddress{ .bytes = arp.sender_mac };
+    const target_ip = IPv4Address{ .bytes = arp.target_ip };
+    const our_ip = getDeviceIP(skb.dev);
 
-    // Update ARP cache with sender info (for both request and reply)
     const cache = try getArpCache(skb.allocator);
-    try cache.update(sender_ip, sender_mac);
 
     if (arp.getOpcode() == .Request) {
-        const target_ip = IPv4Address{ .bytes = arp.target_ip };
-        const our_ip = getDeviceIP(skb.dev);
-
-        // Check if target_ip matches our IP
+        // Only learn sender from requests addressed to us (or refresh existing entries)
         if (target_ip.equals(our_ip)) {
+            try cache.update(sender_ip, sender_mac);
             // Send ARP reply
             const reply = ArpHeader.init(.Reply, skb.dev.mac_address, our_ip, sender_ip);
             var buffer: [@sizeOf(ArpHeader)]u8 = undefined;
             @memcpy(&buffer, Basics.mem.asBytes(&reply));
             try sendEthernet(skb.dev, sender_mac, .ARP, &buffer);
+        } else {
+            cache.updateIfTracked(sender_ip, sender_mac);
         }
     } else if (arp.getOpcode() == .Reply) {
-        // Cache already updated above
+        // Guard against blind unsolicited ARP cache poisoning: only accept replies
+        // addressed to us for IPs we actually requested or already track.
+        if (target_ip.equals(our_ip)) {
+            cache.updateIfTracked(sender_ip, sender_mac);
+        }
     }
 }
 
@@ -724,7 +776,7 @@ const ReassemblyEntry = struct {
             .dest_ip = dest,
             .id = id,
             .protocol = proto,
-            .fragments = [_]?FragmentData{null} ** 64,
+            .fragments = @splat(null),
             .total_len = 0,
             .received_len = 0,
             .last_fragment_received = false,
@@ -742,11 +794,25 @@ const ReassemblyEntry = struct {
         }
     }
 
-    /// Add a fragment to the reassembly buffer
+    /// Add a fragment to the reassembly buffer (RFC 791 bounds-checked against Teardrop overflow)
     pub fn addFragment(self: *ReassemblyEntry, offset: usize, data: []const u8, more_fragments: bool) !bool {
+        // RFC 791 max IPv4 payload length (checked without overflow)
+        if (data.len > 65535 or offset > 65535 - data.len) return error.InvalidFragment;
+        const end = offset + data.len;
+        if (self.last_fragment_received and end > self.total_len) return error.InvalidFragment;
+
         // Find slot for this fragment
         const slot_idx = offset / MAX_FRAGMENT_PAYLOAD;
         if (slot_idx >= 64) return error.TooManyFragments;
+
+        // If this is the final fragment, ensure no previously queued fragment extends past end
+        if (!more_fragments) {
+            for (self.fragments) |existing_opt| {
+                if (existing_opt) |f| {
+                    if (f.offset + f.data.len > end) return error.InvalidFragment;
+                }
+            }
+        }
 
         // Copy data
         const data_copy = try self.allocator.alloc(u8, data.len);
@@ -767,7 +833,7 @@ const ReassemblyEntry = struct {
 
         if (!more_fragments) {
             self.last_fragment_received = true;
-            self.total_len = offset + data.len;
+            self.total_len = end;
         }
 
         // Check if complete
@@ -782,18 +848,25 @@ const ReassemblyEntry = struct {
 
     /// Check if timed out
     pub fn isExpired(self: *const ReassemblyEntry) bool {
-        return (getMonotonicTime() - self.timestamp) > TIMEOUT_NS;
+        const now = getMonotonicTime();
+        if (now < self.timestamp) return false;
+        return (now - self.timestamp) > TIMEOUT_NS;
     }
 
-    /// Reassemble the complete packet
+    /// Reassemble the complete packet (zero-initialized & bounds-checked)
     pub fn reassemble(self: *ReassemblyEntry) ![]u8 {
         if (!self.isComplete()) return error.IncompletePacket;
 
         const result = try self.allocator.alloc(u8, self.total_len);
         errdefer self.allocator.free(result);
+        // Zero-initialize so any sparse/overlapping gap never leaks kernel heap bytes
+        @memset(result, 0);
 
         for (self.fragments) |frag| {
             if (frag) |f| {
+                if (f.offset > self.total_len or f.data.len > self.total_len - f.offset) {
+                    return error.InvalidFragment;
+                }
                 @memcpy(result[f.offset..][0..f.data.len], f.data);
             }
         }
@@ -802,7 +875,7 @@ const ReassemblyEntry = struct {
     }
 };
 
-var reassembly_buffer: [32]?ReassemblyEntry = [_]?ReassemblyEntry{null} ** 32;
+var reassembly_buffer: [32]?ReassemblyEntry = @splat(null);
 var reassembly_lock: sync.Mutex = sync.Mutex.init();
 
 /// Process incoming IP fragment
@@ -863,9 +936,11 @@ pub fn processIPFragment(
 
 pub fn sendIPv4(dev: *netdev.NetDevice, dest_ip: IPv4Address, protocol: IpProtocol, payload: []const u8) !void {
     const src_ip = getDeviceIP(dev);
+    if (dev.mtu <= @sizeOf(IPv4Header)) return error.InvalidMtu;
+    const max_unfragmented = @min(@as(usize, dev.mtu) - @sizeOf(IPv4Header), 1500);
 
     // Check if fragmentation is needed
-    if (payload.len > dev.mtu - @sizeOf(IPv4Header)) {
+    if (payload.len > max_unfragmented) {
         // Need to fragment
         var fragments = try fragmentIPv4(dev.allocator, src_ip, dest_ip, protocol, payload, dev.mtu);
         defer {
@@ -939,7 +1014,7 @@ fn resolveDestMac(dev: *netdev.NetDevice, dest_ip: IPv4Address) !netdev.MacAddre
 
     // Return broadcast for now (ARP reply will update cache)
     // In real implementation, queue packet and wait for ARP reply
-    return netdev.MacAddress.init([_]u8{0xFF} ** 6);
+    return netdev.MacAddress.init(@splat(0xFF));
 }
 
 fn getDeviceNetmask(dev: *netdev.NetDevice) IPv4Address {
@@ -971,6 +1046,15 @@ pub fn receiveIPv4(skb: *netdev.PacketBuffer) !void {
     if (ip_data.len < @sizeOf(IPv4Header)) return error.InvalidIPv4;
 
     const ip_header: *const IPv4Header = @ptrCast(@alignCast(ip_data.ptr));
+    const version = ip_header.version_ihl >> 4;
+    const ihl_bytes: usize = @as(usize, ip_header.version_ihl & 0x0F) * 4;
+    const total_len: usize = @byteSwap(ip_header.total_length);
+    if (version != 4 or ihl_bytes < @sizeOf(IPv4Header) or ihl_bytes > ip_data.len) {
+        return error.InvalidIPv4;
+    }
+    if (total_len < ihl_bytes or total_len > ip_data.len) {
+        return error.InvalidIPv4;
+    }
 
     switch (ip_header.getProtocol()) {
         .ICMP => try receiveICMP(skb),
@@ -1027,12 +1111,15 @@ pub fn sendPing(dev: *netdev.NetDevice, dest_ip: IPv4Address, identifier: u16, s
 }
 
 pub fn receiveICMP(skb: *netdev.PacketBuffer) !void {
-    // Get the IP header first (we need source IP for reply)
-    const full_data = skb.data[skb.head - @sizeOf(IPv4Header) ..];
-    const ip_header: *const IPv4Header = @ptrCast(@alignCast(full_data.ptr));
+    // Read IPv4 header from current head BEFORE pulling it (avoids 14 - 20 underflow)
+    const ip_data = skb.getData();
+    if (ip_data.len < @sizeOf(IPv4Header)) return error.InvalidIPv4;
+    const ip_header: *const IPv4Header = @ptrCast(@alignCast(ip_data.ptr));
+    const ihl_bytes: usize = @as(usize, ip_header.version_ihl & 0x0F) * 4;
+    if (ihl_bytes < @sizeOf(IPv4Header) or ihl_bytes > ip_data.len) return error.InvalidIPv4;
     const src_ip = IPv4Address{ .bytes = ip_header.src_ip };
 
-    _ = try skb.pull(@sizeOf(IPv4Header));
+    _ = try skb.pull(ihl_bytes);
 
     const icmp_data = skb.getData();
     if (icmp_data.len < @sizeOf(IcmpHeader)) return error.InvalidICMP;
@@ -1057,6 +1144,7 @@ pub fn receiveICMP(skb: *netdev.PacketBuffer) !void {
 
 /// Send ICMP echo reply
 fn sendEchoReply(dev: *netdev.NetDevice, dest_ip: IPv4Address, request: *const IcmpHeader, payload: []const u8) !void {
+    if (payload.len > 1472) return error.PacketTooLarge;
     var reply = IcmpHeader.init(.EchoReply, @byteSwap(request.identifier), @byteSwap(request.sequence));
 
     var buffer: [@sizeOf(IcmpHeader) + 1472]u8 = undefined;
@@ -1079,7 +1167,7 @@ const PingRequest = struct {
     reply_ip: IPv4Address,
 };
 
-var pending_pings: [64]?PingRequest = [_]?PingRequest{null} ** 64;
+var pending_pings: [64]?PingRequest = @splat(null);
 var ping_mutex: sync.Mutex = sync.Mutex.init();
 
 /// Notify waiting ping request of reply
@@ -1206,8 +1294,7 @@ pub const UdpHeader = extern struct {
         const header_bytes = Basics.mem.asBytes(self);
         var i: usize = 0;
         while (i + 1 < header_bytes.len) : (i += 2) {
-            if (i == 6) { // Skip checksum field
-                i += 2;
+            if (i == 6) { // Skip checksum field (2 bytes; loop step advances by 2)
                 continue;
             }
             const word = @as(u16, header_bytes[i]) << 8 | @as(u16, header_bytes[i + 1]);
@@ -1224,18 +1311,19 @@ pub const UdpHeader = extern struct {
             sum +%= @as(u16, payload[i]) << 8;
         }
 
-        // Fold and complement
+        // Fold and complement; store in network byte order (big-endian)
         while (sum >> 16 != 0) {
             sum = (sum & 0xFFFF) +% (sum >> 16);
         }
-        return @truncate(~sum);
+        const host_cksum: u16 = @truncate(~sum);
+        return @byteSwap(host_cksum);
     }
 
     /// Verify UDP checksum (checksum of 0 means no checksum for IPv4)
     pub fn verifyChecksum(self: *const UdpHeader, src_ip: IPv4Address, dest_ip: IPv4Address, payload: []const u8) bool {
         if (self.checksum == 0) return true; // No checksum
         const calculated = self.calculateChecksum(src_ip, dest_ip, payload);
-        return calculated == 0 or calculated == self.checksum;
+        return calculated == self.checksum;
     }
 
     /// Set checksum field
@@ -1280,9 +1368,29 @@ pub const UdpSocket = struct {
         try udp_sockets.?.append(self);
     }
 
+    pub fn deinit(self: *UdpSocket) void {
+        // Unregister from global UDP socket table before freeing
+        udp_mutex.lock();
+        if (udp_sockets) |*sockets| {
+            for (sockets.items, 0..) |s, idx| {
+                if (s == self) {
+                    _ = sockets.orderedRemove(idx);
+                    break;
+                }
+            }
+        }
+        udp_mutex.unlock();
+
+        self.mutex.lock();
+        for (self.receive_queue.items) |pkt| {
+            pkt.deinit();
+        }
+        self.receive_queue.deinit();
+        self.mutex.unlock();
+    }
+
     pub fn sendTo(self: *UdpSocket, dev: *netdev.NetDevice, dest_ip: IPv4Address, dest_port: u16, data: []const u8) !void {
-        _ = self;
-        try sendUDP(dev, dest_port, dest_port, dest_ip, data);
+        try sendUDP(dev, self.port, dest_port, dest_ip, data);
     }
 
     pub fn receive(self: *UdpSocket, buffer: []u8) !usize {
@@ -1316,7 +1424,9 @@ var udp_sockets: ?Basics.ArrayList(*UdpSocket) = null;
 var udp_mutex: sync.Mutex = sync.Mutex.init();
 
 pub fn sendUDP(dev: *netdev.NetDevice, src_port: u16, dest_port: u16, dest_ip: IPv4Address, payload: []const u8) !void {
+    if (payload.len > 1472) return error.PacketTooLarge;
     var udp_header = UdpHeader.init(src_port, dest_port, @intCast(payload.len));
+    udp_header.setChecksum(getDeviceIP(dev), dest_ip, payload);
 
     var buffer: [@sizeOf(UdpHeader) + 1472]u8 = undefined; // Max UDP payload
     @memcpy(buffer[0..@sizeOf(UdpHeader)], Basics.mem.asBytes(&udp_header));
@@ -1326,14 +1436,24 @@ pub fn sendUDP(dev: *netdev.NetDevice, src_port: u16, dest_port: u16, dest_ip: I
 }
 
 pub fn receiveUDP(skb: *netdev.PacketBuffer) !void {
-    _ = try skb.pull(@sizeOf(IPv4Header));
+    // Capture source IP and IHL BEFORE pulling IPv4 header (avoids heap underflow read)
+    const ip_data = skb.getData();
+    if (ip_data.len < @sizeOf(IPv4Header)) return error.InvalidIPv4;
+    const ip_header: *const IPv4Header = @ptrCast(@alignCast(ip_data.ptr));
+    const ihl_bytes: usize = @as(usize, ip_header.version_ihl & 0x0F) * 4;
+    if (ihl_bytes < @sizeOf(IPv4Header) or ihl_bytes > ip_data.len) return error.InvalidIPv4;
+    const src_ip = IPv4Address{ .bytes = ip_header.src_ip };
+
+    _ = try skb.pull(ihl_bytes);
 
     const udp_data = skb.getData();
     if (udp_data.len < @sizeOf(UdpHeader)) return error.InvalidUDP;
 
     const udp_header: *const UdpHeader = @ptrCast(@alignCast(udp_data.ptr));
+    const udp_total_len = udp_header.getLength();
+    if (udp_total_len < @sizeOf(UdpHeader)) return error.InvalidUDP;
     const payload_offset = @sizeOf(UdpHeader);
-    const payload_len = udp_header.getLength() - @sizeOf(UdpHeader);
+    const payload_len = udp_total_len - @sizeOf(UdpHeader);
 
     if (udp_data.len < payload_offset + payload_len) return error.TruncatedUDP;
 
@@ -1345,15 +1465,13 @@ pub fn receiveUDP(skb: *netdev.PacketBuffer) !void {
 
     if (udp_sockets) |sockets| {
         for (sockets.items) |sock| {
+            sock.mutex.lock();
+            defer sock.mutex.unlock();
             if (sock.bound and sock.port == dest_port) {
                 // Queue packet for socket
                 const payload_data = try sock.allocator.alloc(u8, payload_len);
+                errdefer sock.allocator.free(payload_data);
                 @memcpy(payload_data, udp_data[payload_offset..][0..payload_len]);
-
-                // Get source IP from IPv4 header (we need to go back)
-                const ip_start = skb.data.ptr - @sizeOf(IPv4Header);
-                const ip_header: *const IPv4Header = @ptrCast(@alignCast(ip_start));
-                const src_ip = IPv4Address{ .bytes = ip_header.src_ip };
 
                 const packet = UdpPacket{
                     .src_ip = src_ip,
@@ -1466,17 +1584,18 @@ pub const TcpHeader = extern struct {
             sum +%= @as(u16, payload[i]) << 8;
         }
 
-        // Fold and complement
+        // Fold and complement; return in network byte order (big-endian)
         while (sum >> 16 != 0) {
             sum = (sum & 0xFFFF) +% (sum >> 16);
         }
-        return @truncate(~sum);
+        const host_cksum: u16 = @truncate(~sum);
+        return @byteSwap(host_cksum);
     }
 
-    /// Verify TCP checksum
+    /// Verify TCP checksum (calculateChecksum skips the checksum field, so it must equal self.checksum)
     pub fn verifyChecksum(self: *const TcpHeader, src_ip: IPv4Address, dest_ip: IPv4Address, payload: []const u8) bool {
         const calculated = self.calculateChecksum(src_ip, dest_ip, payload);
-        return calculated == 0;
+        return calculated == self.checksum;
     }
 
     /// Set checksum field
@@ -1579,6 +1698,8 @@ pub const TcpSocket = struct {
     }
 
     pub fn deinit(self: *TcpSocket) void {
+        // Unregister from global TCP table before freeing so receiveTCP never hits a UAF
+        unregisterTcpSocket(self);
         self.send_buffer.deinit();
         self.recv_buffer.deinit();
         for (self.retransmit_queue.items) |*seg| {
@@ -1601,6 +1722,9 @@ pub const TcpSocket = struct {
         self.state = .SynSent;
         self.dev = dev;
 
+        // Register socket so incoming SYN-ACK can complete the handshake
+        try registerTcpSocket(self);
+
         // Send SYN
         var flags = TcpFlags{};
         flags.syn = true;
@@ -1608,7 +1732,7 @@ pub const TcpSocket = struct {
 
         // Queue for retransmission
         try self.queueRetransmit(&[_]u8{}, self.seq_num);
-        self.seq_num += 1; // SYN consumes a sequence number
+        self.seq_num +%= 1; // SYN consumes a sequence number (wrapping mod 2^32)
     }
 
     pub fn listen(self: *TcpSocket, port: u16, backlog_size: u16) !void {
@@ -1714,7 +1838,7 @@ pub const TcpSocket = struct {
 
         // Generate our sequence number and send SYN-ACK
         const our_seq = generateInitialSeqNum();
-        const their_ack = client_seq + 1;
+        const their_ack = client_seq +% 1;
 
         var flags = TcpFlags{};
         flags.syn = true;
@@ -1726,7 +1850,7 @@ pub const TcpSocket = struct {
         try self.pending_connections.append(.{
             .remote_ip = remote_ip,
             .remote_port = remote_port,
-            .seq_num = our_seq + 1, // Our seq after SYN-ACK
+            .seq_num = our_seq +% 1, // Our seq after SYN-ACK
             .ack_num = their_ack,
             .timestamp = getMonotonicTime(),
         });
@@ -1759,7 +1883,7 @@ pub const TcpSocket = struct {
             // Queue for retransmission
             try self.queueRetransmit(segment, self.seq_num);
 
-            self.seq_num += @intCast(segment_len);
+            self.seq_num +%= @intCast(segment_len);
             offset += segment_len;
         }
     }
@@ -1808,9 +1932,8 @@ pub const TcpSocket = struct {
             var i: usize = 0;
             while (i < self.retransmit_queue.items.len) {
                 const seg = &self.retransmit_queue.items[i];
-                if (seqLessThan(seg.seq_num + @as(u32, @intCast(seg.data.len)), ack_num) or
-                    seg.seq_num + @as(u32, @intCast(seg.data.len)) == ack_num)
-                {
+                const seg_end = seg.seq_num +% @as(u32, @intCast(seg.data.len));
+                if (seqLessThan(seg_end, ack_num) or seg_end == ack_num) {
                     // Segment fully acknowledged
                     seg.deinit();
                     _ = self.retransmit_queue.orderedRemove(i);
@@ -1915,7 +2038,7 @@ pub const TcpSocket = struct {
             flags.fin = true;
             flags.ack = true;
             try sendTCP(dev, self.local_port, self.remote_port, self.remote_ip, self.seq_num, self.ack_num, flags, &[_]u8{});
-            self.seq_num += 1;
+            self.seq_num +%= 1;
         } else if (self.state == .CloseWait) {
             self.state = .LastAck;
 
@@ -1923,16 +2046,24 @@ pub const TcpSocket = struct {
             flags.fin = true;
             flags.ack = true;
             try sendTCP(dev, self.local_port, self.remote_port, self.remote_ip, self.seq_num, self.ack_num, flags, &[_]u8{});
-            self.seq_num += 1;
+            self.seq_num +%= 1;
         } else {
             self.state = .Closed;
         }
     }
 };
 
-/// Generate initial sequence number (should be random in production)
+var isn_counter = @import("atomic.zig").AtomicU64.init(0x9E37_79B9_7F4A_7C15);
+
+/// Generate unpredictable RFC 6528-style initial sequence number via SplitMix64 mixing
 fn generateInitialSeqNum() u32 {
-    return @truncate(getMonotonicTime() & 0xFFFFFFFF);
+    const t = getMonotonicTime();
+    const c = isn_counter.fetchAdd(1, .Monotonic);
+    var z: u64 = t ^ (c *% 0x9E37_79B9_7F4A_7C15) ^ 0xBF58_476D_1CE4_E5B9;
+    z = (z ^ (z >> 30)) *% 0xBF58_476D_1CE4_E5B9;
+    z = (z ^ (z >> 27)) *% 0x94D0_49BB_1331_11EB;
+    z = z ^ (z >> 31);
+    return @truncate(z);
 }
 
 /// Sequence number comparison (handles wraparound)
@@ -1970,13 +2101,14 @@ var tcp_sockets: ?Basics.ArrayList(*TcpSocket) = null;
 var tcp_mutex: sync.Mutex = sync.Mutex.init();
 
 pub fn sendTCP(dev: *netdev.NetDevice, src_port: u16, dest_port: u16, dest_ip: IPv4Address, seq: u32, ack: u32, flags: TcpFlags, payload: []const u8) !void {
+    if (payload.len > 1460) return error.PacketTooLarge;
     var tcp_header = TcpHeader.init(src_port, dest_port, seq, ack, flags);
 
     var buffer: [@sizeOf(TcpHeader) + 1460]u8 = undefined; // Max TCP payload (MSS)
     @memcpy(buffer[0..@sizeOf(TcpHeader)], Basics.mem.asBytes(&tcp_header));
     @memcpy(buffer[@sizeOf(TcpHeader)..][0..payload.len], payload);
 
-    // Calculate TCP checksum (includes pseudo-header)
+    // Calculate TCP checksum (includes pseudo-header, stored in network byte order)
     const src_ip = getDeviceIP(dev);
     const checksum = calculateTcpChecksum(src_ip, dest_ip, &tcp_header, payload);
     const tcp_ptr: *TcpHeader = @ptrCast(@alignCast(&buffer));
@@ -1986,19 +2118,31 @@ pub fn sendTCP(dev: *netdev.NetDevice, src_port: u16, dest_port: u16, dest_ip: I
 }
 
 pub fn receiveTCP(skb: *netdev.PacketBuffer) !void {
-    _ = try skb.pull(@sizeOf(IPv4Header));
+    // Capture source IP and IHL BEFORE pulling IPv4 header
+    const ip_data = skb.getData();
+    if (ip_data.len < @sizeOf(IPv4Header)) return error.InvalidIPv4;
+    const ip_header: *const IPv4Header = @ptrCast(@alignCast(ip_data.ptr));
+    const ihl_bytes: usize = @as(usize, ip_header.version_ihl & 0x0F) * 4;
+    if (ihl_bytes < @sizeOf(IPv4Header) or ihl_bytes > ip_data.len) return error.InvalidIPv4;
+    const src_ip = IPv4Address{ .bytes = ip_header.src_ip };
+
+    _ = try skb.pull(ihl_bytes);
 
     const tcp_data = skb.getData();
     if (tcp_data.len < @sizeOf(TcpHeader)) return error.InvalidTCP;
 
     const tcp_header: *const TcpHeader = @ptrCast(@alignCast(tcp_data.ptr));
-    const header_len = tcp_header.getDataOffset() * 4;
+    const header_len: usize = @as(usize, tcp_header.getDataOffset()) * 4;
+    if (header_len < @sizeOf(TcpHeader) or header_len > tcp_data.len) return error.InvalidTCP;
     const payload_len = tcp_data.len - header_len;
 
+    const src_port = tcp_header.getSrcPort();
     const dest_port = tcp_header.getDestPort();
     const flags = tcp_header.getFlags();
+    const pkt_seq = tcp_header.getSeqNum();
+    const pkt_ack = tcp_header.getAckNum();
 
-    // Find matching socket
+    // Find matching socket (enforce 4-tuple & seq/ack validation to prevent blind hijacking)
     tcp_mutex.lock();
     defer tcp_mutex.unlock();
 
@@ -2007,52 +2151,56 @@ pub fn receiveTCP(skb: *netdev.PacketBuffer) !void {
             sock.mutex.lock();
             defer sock.mutex.unlock();
 
-            if (sock.local_port == dest_port) {
-                // State machine processing
-                switch (sock.state) {
-                    .Listen => {
-                        if (flags.syn) {
-                            // SYN received, send SYN-ACK
-                            sock.ack_num = tcp_header.getSeqNum() + 1;
-                            sock.state = .SynReceived;
-                        }
-                    },
-                    .SynSent => {
-                        if (flags.syn and flags.ack) {
-                            // SYN-ACK received, send ACK
-                            sock.ack_num = tcp_header.getSeqNum() + 1;
-                            sock.state = .Established;
-                        }
-                    },
-                    .Established => {
-                        if (flags.fin) {
-                            // FIN received
-                            sock.ack_num = tcp_header.getSeqNum() + 1;
-                            sock.state = .CloseWait;
-                        } else if (payload_len > 0) {
-                            // Data received
-                            try sock.recv_buffer.appendSlice(tcp_data[header_len..][0..payload_len]);
-                            sock.ack_num = tcp_header.getSeqNum() + @as(u32, @intCast(payload_len));
-                        }
-                    },
-                    .FinWait1 => {
-                        if (flags.fin and flags.ack) {
-                            sock.ack_num = tcp_header.getSeqNum() + 1;
-                            sock.state = .TimeWait;
-                        } else if (flags.ack) {
-                            sock.state = .FinWait2;
-                        }
-                    },
-                    .FinWait2 => {
-                        if (flags.fin) {
-                            sock.ack_num = tcp_header.getSeqNum() + 1;
-                            sock.state = .TimeWait;
-                        }
-                    },
-                    else => {},
-                }
-                break;
+            if (sock.local_port != dest_port) continue;
+            if (sock.state != .Listen and (!sock.remote_ip.equals(src_ip) or sock.remote_port != src_port)) {
+                continue;
             }
+
+            // State machine processing (all sequence arithmetic wraps mod 2^32)
+            switch (sock.state) {
+                .Listen => {
+                    if (flags.syn and !flags.ack) {
+                        sock.remote_ip = src_ip;
+                        sock.remote_port = src_port;
+                        sock.ack_num = pkt_seq +% 1;
+                        sock.state = .SynReceived;
+                    }
+                },
+                .SynSent => {
+                    if (flags.syn and flags.ack and pkt_ack == sock.seq_num) {
+                        sock.ack_num = pkt_seq +% 1;
+                        sock.state = .Established;
+                    }
+                },
+                .Established => {
+                    if (pkt_seq != sock.ack_num) break;
+                    if (flags.fin) {
+                        sock.ack_num = pkt_seq +% 1;
+                        sock.state = .CloseWait;
+                    } else if (payload_len > 0) {
+                        try sock.recv_buffer.appendSlice(tcp_data[header_len..][0..payload_len]);
+                        sock.ack_num = pkt_seq +% @as(u32, @intCast(payload_len));
+                    }
+                },
+                .FinWait1 => {
+                    if (pkt_seq != sock.ack_num) break;
+                    if (flags.fin and flags.ack and pkt_ack == sock.seq_num) {
+                        sock.ack_num = pkt_seq +% 1;
+                        sock.state = .TimeWait;
+                    } else if (flags.ack and pkt_ack == sock.seq_num) {
+                        sock.state = .FinWait2;
+                    }
+                },
+                .FinWait2 => {
+                    if (pkt_seq != sock.ack_num) break;
+                    if (flags.fin) {
+                        sock.ack_num = pkt_seq +% 1;
+                        sock.state = .TimeWait;
+                    }
+                },
+                else => {},
+            }
+            break;
         }
     }
 }
@@ -2066,14 +2214,13 @@ fn calculateTcpChecksum(src_ip: IPv4Address, dest_ip: IPv4Address, tcp_header: *
     sum += (@as(u32, dest_ip.bytes[0]) << 8) | dest_ip.bytes[1];
     sum += (@as(u32, dest_ip.bytes[2]) << 8) | dest_ip.bytes[3];
     sum += @intFromEnum(IpProtocol.TCP);
-    sum += @sizeOf(TcpHeader) + payload.len;
+    sum += @sizeOf(TcpHeader) + @as(u32, @intCast(payload.len));
 
-    // TCP header
+    // TCP header (loop step advances by 2; do NOT double-increment when skipping checksum at offset 16)
     const header_bytes = Basics.mem.asBytes(tcp_header);
     var i: usize = 0;
     while (i + 1 < header_bytes.len) : (i += 2) {
-        if (i == 16) { // Skip checksum field
-            i += 2;
+        if (i == 16) {
             continue;
         }
         const word = (@as(u16, header_bytes[i]) << 8) | header_bytes[i + 1];
@@ -2094,7 +2241,8 @@ fn calculateTcpChecksum(src_ip: IPv4Address, dest_ip: IPv4Address, tcp_header: *
         sum = (sum & 0xFFFF) + (sum >> 16);
     }
 
-    return @truncate(~sum);
+    const host_cksum: u16 = @truncate(~sum);
+    return @byteSwap(host_cksum);
 }
 
 // ============================================================================
@@ -2118,7 +2266,8 @@ fn calculateChecksum(data: []const u8) u16 {
         sum = (sum & 0xFFFF) + (sum >> 16);
     }
 
-    return @truncate(~sum);
+    const host_cksum: u16 = @truncate(~sum);
+    return @byteSwap(host_cksum);
 }
 
 // ============================================================================
