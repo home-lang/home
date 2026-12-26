@@ -3152,7 +3152,37 @@ pub const X64SsaBackend = struct {
             },
             .get_packed_elem => {
                 if (plan.locs[inst.id] == .none) return;
+                const dst: x64.Register = if (plan.locs[inst.id] == .reg) plan.locs[inst.id].reg else .rax;
                 const ra = try self.loadValToReg(plan, inst.a, .rax);
+                // Constant-index fast path (`0 <= idx <= 268435455`): immediate displacement `[r10 + idx*8]` + `cmp r10, imm32`!
+                if (inst.b != ir.NONE_VAL and plan.locs[inst.b] == .inline_const) {
+                    const idx_i = plan.locs[inst.b].inline_const;
+                    if (idx_i >= 0 and idx_i <= 268_435_455) {
+                        const byte_off: i32 = @intCast(idx_i * 8);
+                        if (inst.shape_id == 1) {
+                            try self.asm_buf.movRegMem(.r10, ra, 0); // r10 = data
+                            try self.asm_buf.movRegMem(dst, .r10, byte_off);
+                            try self.storeRegToVal(plan, inst.id, dst);
+                            return;
+                        }
+                        try self.asm_buf.movRegMem(.r10, ra, 8); // r10 = len
+                        try self.asm_buf.cmpRegImm(.r10, @intCast(idx_i));
+                        const br_oob = self.asm_buf.code.items.len;
+                        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x76, 0x00 }); // jbe oob (len <= idx)
+                        const body_start = self.asm_buf.code.items.len;
+                        try self.asm_buf.movRegMem(.r10, ra, 0); // r10 = data
+                        try self.asm_buf.movRegMem(dst, .r10, byte_off);
+                        const br_done = self.asm_buf.code.items.len;
+                        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0xEB, 0x00 }); // jmp short done
+                        const oob_pos = self.asm_buf.code.items.len;
+                        self.asm_buf.code.items[br_oob + 1] = @intCast(oob_pos - body_start);
+                        try self.asm_buf.xorRegReg(dst, dst);
+                        const done_pos = self.asm_buf.code.items.len;
+                        self.asm_buf.code.items[br_done + 1] = @intCast(done_pos - (br_done + 2));
+                        try self.storeRegToVal(plan, inst.id, dst);
+                        return;
+                    }
+                }
                 const rb = try self.loadValToReg(plan, inst.b, .rcx);
                 if (rb != .rcx) try self.asm_buf.movRegReg(.rcx, rb);
                 if (inst.shape_id == 1) {
@@ -3182,6 +3212,45 @@ pub const X64SsaBackend = struct {
                 try self.storeRegToVal(plan, inst.id, .rax);
             },
             .set_packed_elem => {
+                // Constant-index fast path (`0 <= idx <= 268435455`): immediate displacement `[r10 + idx*8]` + `cmp r10, imm32`!
+                if (inst.b != ir.NONE_VAL and plan.locs[inst.b] == .inline_const) {
+                    const idx_i = plan.locs[inst.b].inline_const;
+                    if (idx_i >= 0 and idx_i <= 268_435_455) {
+                        const byte_off: i32 = @intCast(idx_i * 8);
+                        if (inst.shape_id == 1) {
+                            const ra = try self.loadValToReg(plan, inst.a, .r10);
+                            try self.asm_buf.movRegMem(.r10, ra, 0); // r10 = data
+                            const rc = try self.loadValToReg(plan, inst.c, .rax);
+                            try self.asm_buf.movMemReg(.r10, byte_off, rc);
+                            return;
+                        }
+                        const ra = try self.loadValToReg(plan, inst.a, .rdx);
+                        const rc = try self.loadValToReg(plan, inst.c, .rax);
+                        try self.asm_buf.movRegMem(.r10, ra, 8); // r10 = len
+                        try self.asm_buf.cmpRegImm(.r10, @intCast(idx_i));
+                        const br_slow = self.asm_buf.code.items.len;
+                        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x76, 0x00 }); // jbe slow (len <= idx)
+                        const fast_start = self.asm_buf.code.items.len;
+                        try self.asm_buf.movRegMem(.r10, ra, 0); // r10 = data
+                        try self.asm_buf.movMemReg(.r10, byte_off, rc);
+                        const br_done = self.asm_buf.code.items.len;
+                        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0xEB, 0x00 }); // jmp done
+                        const slow_pos = self.asm_buf.code.items.len;
+                        self.asm_buf.code.items[br_slow + 1] = @intCast(slow_pos - fast_start);
+                        const a0 = self.argReg(0);
+                        const a1 = self.argReg(1);
+                        const a2 = self.argReg(2);
+                        if (ra != .r10) try self.asm_buf.movRegReg(.r10, ra);
+                        if (rc != .rax) try self.asm_buf.movRegReg(.rax, rc);
+                        try self.asm_buf.movRegReg(a2, .rax);
+                        try self.asm_buf.movRegImm64(a1, idx_i);
+                        try self.asm_buf.movRegReg(a0, .r10);
+                        _ = try self.emitCallSymbol("__home_rt_packed_arr_set");
+                        const done_pos = self.asm_buf.code.items.len;
+                        self.asm_buf.code.items[br_done + 1] = @intCast(done_pos - (br_done + 2));
+                        return;
+                    }
+                }
                 if (inst.shape_id == 1) {
                     // Counted-loop BCE (`0 <= rcx < arr.len` proven): 2-insn unchecked store, 0 branches, 0 calls!
                     const ra = try self.loadValToReg(plan, inst.a, .r10);
@@ -3834,4 +3903,35 @@ test "X64SsaBackend emits Granlund-Montgomery magic-multiplier IMUL instead of I
     try testing.expect(std.mem.indexOf(u8, code, &.{ 0x0F, 0xB6 }) != null); // movzx zero-extend!
     try testing.expect(std.mem.indexOf(u8, code, &.{ 0x49, 0xF7, 0xFA }) == null); // ZERO idivq %r10!
     try testing.expect(std.mem.indexOf(u8, code, &.{ 0x48, 0x99 }) == null); // ZERO cqo!
+}
+
+test "X64SsaBackend emits immediate-offset constant-index packed array load/store without rcx SIB" {
+    const testing = std.testing;
+    var mod = ir.ModuleIr.init(testing.allocator);
+    defer mod.deinit();
+
+    var f = try ir.FunctionIr.init(testing.allocator, "constIdxPacked", .i64_t);
+    try f.param_types.appendSlice(testing.allocator, &.{ .js_array_t, .i64_t });
+    const b0 = try f.addBlock();
+    const arr = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .js_array_t, .imm_i64 = 0 });
+    const val = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 1 });
+    const k0 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+    const k3 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 3 });
+    _ = try f.emit(b0, .{ .id = 0, .op = .set_packed_elem, .ty = .void_t, .a = arr, .b = k3, .c = val });
+    const e0 = try f.emit(b0, .{ .id = 0, .op = .get_packed_elem, .ty = .i64_t, .a = arr, .b = k0 });
+    const e3 = try f.emit(b0, .{ .id = 0, .op = .get_packed_elem, .ty = .i64_t, .a = arr, .b = k3, .shape_id = 1 });
+    const s = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = e0, .b = e3 });
+    _ = try f.emit(b0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = s });
+    try mod.functions.append(testing.allocator, f);
+    try mod.verify();
+
+    var be = X64SsaBackend.init(testing.allocator, .sysv, .elf);
+    defer be.deinit();
+    try be.emitFunction(&mod.functions.items[0], &mod);
+    const code = be.asm_buf.code.items;
+    // Zero `[r10 + rcx*8]` SIB loads/stores!
+    try testing.expect(std.mem.indexOf(u8, code, &.{ 0x49, 0x8B, 0x04, 0xCA }) == null);
+    try testing.expect(std.mem.indexOf(u8, code, &.{ 0x49, 0x89, 0x04, 0xCA }) == null);
+    // Uses `jbe` (`0x76`) for `len <= idx` bounds check!
+    try testing.expect(std.mem.indexOf(u8, code, &.{0x76}) != null);
 }

@@ -816,9 +816,9 @@ pub const Arm64SsaBackend = struct {
                             if (n <= 64 and (prev.op == .cmp_eq or prev.op == .cmp_ne) and prev.a < n and use_count[prev.a] == 1 and !crosses_block[prev.a] and def_block[prev.a] == bid) {
                                 const cand = f.insts.items[prev.a];
                                 if (cand.op == .bit_and and cand.a != ir.NONE_VAL and cand.a < n and !fused_shift[cand.a] and cand.b != ir.NONE_VAL and
-                                    f.insts.items[cand.b].op == .const_i64 and f.insts.items[cand.b].imm_i64 > 0)
+                                    f.insts.items[cand.b].op == .const_i64 and f.insts.items[cand.b].imm_i64 != 0)
                                 {
-                                    const mask_u: u64 = @intCast(f.insts.items[cand.b].imm_i64);
+                                    const mask_u: u64 = @bitCast(f.insts.items[cand.b].imm_i64);
                                     if ((mask_u & (mask_u - 1)) == 0) {
                                         var clean_tbz = true;
                                         var k = bi;
@@ -3691,6 +3691,45 @@ pub const Arm64SsaBackend = struct {
             .get_packed_elem => {
                 if (plan.locs[inst.id] == .none) return;
                 const ra = try self.loadValToReg(plan, inst.a, .x16);
+                // Constant-index fast path (`0 <= idx <= 4095`): immediate-offset `ldr` + `cmp len, #idx` (saves `mov ri, #idx` and an index register!).
+                if (inst.b != ir.NONE_VAL and plan.locs[inst.b] == .inline_const) {
+                    const idx_i = plan.locs[inst.b].inline_const;
+                    if (idx_i >= 0 and idx_i <= 4095) {
+                        const imm12: u32 = @intCast(idx_i);
+                        const byte_off: i32 = @intCast(idx_i * 8);
+                        if (inst.shape_id == 1) {
+                            try self.asm_buf.ldrRegMem(.x17, ra, 0);
+                            if (inst.ty == .f64_t) {
+                                const dst_d = destFpReg(plan, inst.id, FP_TMP_A);
+                                try self.emitRaw32(0xFD400000 | (imm12 << 10) | (@as(u32, @intFromEnum(arm64.Assembler.Register.x17)) << 5) | @as(u32, dst_d));
+                                try self.storeFpRegToVal(plan, inst.id, dst_d);
+                            } else {
+                                const dst = destReg(plan, inst.id, .x16);
+                                try self.asm_buf.ldrRegMem(dst, .x17, byte_off);
+                                try self.storeRegToVal(plan, inst.id, dst);
+                            }
+                            return;
+                        }
+                        try self.asm_buf.ldrRegMem(.x17, ra, 8);
+                        try self.asm_buf.cmpRegImm(.x17, @intCast(idx_i));
+                        try self.emitRaw32(0x54000089); // b.ls +4 (len <= idx -> oob zero)
+                        try self.asm_buf.ldrRegMem(.x17, ra, 0);
+                        if (inst.ty == .f64_t) {
+                            const dst_d = destFpReg(plan, inst.id, FP_TMP_A);
+                            try self.emitRaw32(0xFD400000 | (imm12 << 10) | (@as(u32, @intFromEnum(arm64.Assembler.Register.x17)) << 5) | @as(u32, dst_d));
+                            try self.emitRaw32(0x14000002); // b +2 (skip 1-insn oob `fmov dst_d, xzr`)
+                            try self.emitRaw32(0x9E6703E0 | @as(u32, dst_d)); // fmov dst_d, xzr
+                            try self.storeFpRegToVal(plan, inst.id, dst_d);
+                        } else {
+                            const dst = destReg(plan, inst.id, .x16);
+                            try self.asm_buf.ldrRegMem(dst, .x17, byte_off);
+                            try self.emitRaw32(0x14000002); // b +2 (skip 1 oob insn)
+                            try self.asm_buf.movRegImm64(dst, 0);
+                            try self.storeRegToVal(plan, inst.id, dst);
+                        }
+                        return;
+                    }
+                }
                 const ri = try self.loadValToReg(plan, inst.b, .x8);
                 if (inst.shape_id == 1) {
                     // Bounds-check eliminated by counted-loop BCE (`0 <= ri < arr.len` proven): 2 insns, 0 branches!
@@ -3709,11 +3748,11 @@ pub const Arm64SsaBackend = struct {
                 // Inline bounds-checked load (ZERO call overhead!):
                 //   ldr x17, [ra, #8]        ; len
                 //   cmp ri, x17
-                //   b.hs +3 (oob -> 0)
+                //   b.hs +4 (oob -> 0)
                 //   ldr x17, [ra, #0]        ; data ptr
                 //   ldr dst, [x17, ri, lsl #3]
                 //   b +2 (done)
-                // oob: mov dst, #0
+                // oob: mov dst, #0  (or `fmov dst_d, xzr`)
                 try self.asm_buf.ldrRegMem(.x17, ra, 8);
                 try self.asm_buf.cmpRegReg(ri, .x17);
                 try self.emitRaw32(0x54000082); // b.hs +4 instructions (+16 bytes -> oob zero)
@@ -3721,9 +3760,8 @@ pub const Arm64SsaBackend = struct {
                 if (inst.ty == .f64_t) {
                     const dst_d = destFpReg(plan, inst.id, FP_TMP_A);
                     try self.emitRaw32(0xFC607800 | (@as(u32, @intFromEnum(ri)) << 16) | (@as(u32, @intFromEnum(arm64.Assembler.Register.x17)) << 5) | @as(u32, dst_d));
-                    try self.emitRaw32(0x14000003); // b +3 (skip 2 oob insns)
-                    try self.asm_buf.movRegImm64(.x17, 0);
-                    try self.emitFmovGprToFp(dst_d, .x17);
+                    try self.emitRaw32(0x14000002); // b +2 (skip 1-insn oob `fmov dst_d, xzr`)
+                    try self.emitRaw32(0x9E6703E0 | @as(u32, dst_d)); // fmov dst_d, xzr
                     try self.storeFpRegToVal(plan, inst.id, dst_d);
                 } else {
                     const dst = destReg(plan, inst.id, .x16);
@@ -3734,6 +3772,39 @@ pub const Arm64SsaBackend = struct {
                 }
             },
             .set_packed_elem => {
+                // Constant-index fast path (`0 <= idx <= 4095`): immediate-offset `str` + `cmp len, #idx`!
+                if (inst.b != ir.NONE_VAL and plan.locs[inst.b] == .inline_const) {
+                    const idx_i = plan.locs[inst.b].inline_const;
+                    if (idx_i >= 0 and idx_i <= 4095) {
+                        const byte_off: i32 = @intCast(idx_i * 8);
+                        if (inst.shape_id == 1) {
+                            const ra = try self.loadValToReg(plan, inst.a, .x16);
+                            const rc = try self.loadValToReg(plan, inst.c, .x8);
+                            try self.asm_buf.ldrRegMem(.x17, ra, 0);
+                            try self.asm_buf.strRegMem(rc, .x17, byte_off);
+                            return;
+                        }
+                        const ra = try self.loadValToReg(plan, inst.a, .x0);
+                        const rc = try self.loadValToReg(plan, inst.c, .x2);
+                        try self.asm_buf.ldrRegMem(.x17, ra, 8); // len
+                        try self.asm_buf.cmpRegImm(.x17, @intCast(idx_i));
+                        const br_slow = self.asm_buf.getPosition();
+                        try self.asm_buf.bcond(.ls, 0);
+                        try self.asm_buf.ldrRegMem(.x8, ra, 0); // data
+                        try self.asm_buf.strRegMem(rc, .x8, byte_off);
+                        const br_done = self.asm_buf.getPosition();
+                        try self.asm_buf.b(0);
+                        const slow_pos = self.asm_buf.getPosition();
+                        try self.asm_buf.patchBcond(br_slow, .ls, slow_pos);
+                        try self.asm_buf.movRegReg(.x16, ra);
+                        if (rc != .x2) try self.asm_buf.movRegReg(.x2, rc);
+                        try self.asm_buf.movRegReg(.x0, .x16);
+                        try self.asm_buf.movRegImm64(.x1, idx_i);
+                        try self.emitCallSymbol("__home_rt_packed_arr_set");
+                        try self.asm_buf.patchB(br_done, self.asm_buf.getPosition());
+                        return;
+                    }
+                }
                 if (inst.shape_id == 1) {
                     // Bounds-check eliminated by counted-loop BCE (`0 <= rb < arr.len` proven): 2 insns, 0 branches, 0 calls!
                     // `x16`, `x17`, `x8` are scratch temps never assigned by regalloc, so `ldr x16, [ra, #0]` never clobbers `rb` or `rc`.
@@ -4182,7 +4253,7 @@ pub const Arm64SsaBackend = struct {
                     const nonzero_target = if (cmp_i.op == .cmp_eq) inst.else_block else inst.target_block;
                     if (plan.fused_tbz[cmp_i.a]) {
                         const and_i = f.insts.items[cmp_i.a];
-                        const bit_pos: u6 = @intCast(@ctz(@as(u64, @intCast(f.insts.items[and_i.b].imm_i64))));
+                        const bit_pos: u6 = @intCast(@ctz(@as(u64, @bitCast(f.insts.items[and_i.b].imm_i64))));
                         const ra = try self.loadValToReg(plan, and_i.a, .x16);
                         if (next_bid != null and next_bid.? == nonzero_target) {
                             const pos = self.asm_buf.getPosition();
@@ -5400,4 +5471,71 @@ test "Arm64SsaBackend executes fused SBFX/SXTW/SXTB, MVN-shifted, and CINC/CNEG/
     defer testing.allocator.free(run.stdout);
     defer testing.allocator.free(run.stderr);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, run.term);
+}
+
+test "Arm64SsaBackend emits bit-63 TBZ and immediate-offset constant-index packed array load/store" {
+    const testing = std.testing;
+    var mod = ir.ModuleIr.init(testing.allocator);
+    defer mod.deinit();
+
+    // Function 1: bit-63 mask branch `(x & minInt(i64)) == 0 ? 11 : 22` -> emits `TBZ/TBNZ #63`!
+    {
+        var f = try ir.FunctionIr.init(testing.allocator, "signMaskBit63", .i64_t);
+        try f.param_types.append(testing.allocator, .i64_t);
+        const b0 = try f.addBlock();
+        const bt = try f.addBlock();
+        const bf = try f.addBlock();
+        const x = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 0 });
+        const mask = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = std.math.minInt(i64) });
+        const z0 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+        const m = try f.emit(b0, .{ .id = 0, .op = .bit_and, .ty = .i64_t, .a = x, .b = mask });
+        const c = try f.emit(b0, .{ .id = 0, .op = .cmp_eq, .ty = .bool_t, .a = m, .b = z0 });
+        _ = try f.emit(b0, .{ .id = 0, .op = .br_if, .ty = .void_t, .a = c, .target_block = bt, .else_block = bf });
+        const c11 = try f.emit(bt, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 11 });
+        _ = try f.emit(bt, .{ .id = 0, .op = .ret, .ty = .void_t, .a = c11 });
+        const c22 = try f.emit(bf, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 22 });
+        _ = try f.emit(bf, .{ .id = 0, .op = .ret, .ty = .void_t, .a = c22 });
+        try mod.functions.append(testing.allocator, f);
+    }
+
+    // Function 2: constant-index packed array read/write (`arr[0]`, `arr[3]`)
+    {
+        var f = try ir.FunctionIr.init(testing.allocator, "constIdxPacked", .i64_t);
+        try f.param_types.appendSlice(testing.allocator, &.{ .js_array_t, .i64_t });
+        const b0 = try f.addBlock();
+        const arr = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .js_array_t, .imm_i64 = 0 });
+        const val = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 1 });
+        const k0 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+        const k3 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 3 });
+        _ = try f.emit(b0, .{ .id = 0, .op = .set_packed_elem, .ty = .void_t, .a = arr, .b = k3, .c = val });
+        const e0 = try f.emit(b0, .{ .id = 0, .op = .get_packed_elem, .ty = .i64_t, .a = arr, .b = k0 });
+        const e3 = try f.emit(b0, .{ .id = 0, .op = .get_packed_elem, .ty = .i64_t, .a = arr, .b = k3, .shape_id = 1 });
+        const s = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = e0, .b = e3 });
+        _ = try f.emit(b0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = s });
+        try mod.functions.append(testing.allocator, f);
+    }
+    try mod.verify();
+
+    var be = Arm64SsaBackend.init(testing.allocator, .macho);
+    defer be.deinit();
+    try be.emitFunction(&mod.functions.items[0], &mod);
+    // Verify TBZ/TBNZ bit-63 encoding (`(word & 0xFEF80000) == 0xB6F80000`).
+    var saw_tbz63 = false;
+    var i: usize = 0;
+    while (i + 4 <= be.asm_buf.code.items.len) : (i += 4) {
+        const w = std.mem.readInt(u32, be.asm_buf.code.items[i..][0..4], .little);
+        if ((w & 0xFEF80000) == 0xB6F80000) saw_tbz63 = true;
+    }
+    try testing.expect(saw_tbz63);
+
+    be.asm_buf.code.clearRetainingCapacity();
+    try be.emitFunction(&mod.functions.items[1], &mod);
+    // Verify immediate-offset `ldr xt, [x17, #24]` (`imm12 = 3`, `rn = 17` -> `(w & 0xFFFFFFE0) == 0xF9400E20`)!
+    var saw_imm_ldr3 = false;
+    i = 0;
+    while (i + 4 <= be.asm_buf.code.items.len) : (i += 4) {
+        const w = std.mem.readInt(u32, be.asm_buf.code.items[i..][0..4], .little);
+        if ((w & 0xFFFFFFE0) == 0xF9400E20) saw_imm_ldr3 = true;
+    }
+    try testing.expect(saw_imm_ldr3);
 }
