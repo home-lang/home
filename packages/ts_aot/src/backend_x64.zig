@@ -3170,8 +3170,9 @@ test "X64SsaBackend lowers SSA IR to Linux ELF64, macOS Mach-O, and Win64 COFF o
         if (case.fmt == .elf) {
             const elf_bytes = try Io.Dir.cwd().readFileAlloc(io, case.path, testing.allocator, std.Io.Limit.limited(256 * 1024));
             defer testing.allocator.free(elf_bytes);
-            // ELF64 ET_REL with external calls MUST have 10 sections (including `.rela.text`) and undefined runtime symbols!
-            try testing.expectEqual(@as(u16, 10), std.mem.readInt(u16, elf_bytes[60..62], .little));
+            // ELF64 ET_REL with external calls MUST have 11 sections (including `.note.GNU-stack` and `.rela.text`) and undefined runtime symbols!
+            try testing.expectEqual(@as(u16, 11), std.mem.readInt(u16, elf_bytes[60..62], .little));
+            try testing.expect(std.mem.indexOf(u8, elf_bytes, ".note.GNU-stack") != null);
             try testing.expect(std.mem.indexOf(u8, elf_bytes, ".rela.text") != null);
             try testing.expect(std.mem.indexOf(u8, elf_bytes, "__home_rt_str_from_lit") != null);
         }

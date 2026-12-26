@@ -23,6 +23,11 @@ pub const MachOWriter = struct {
     line_entries: []const dwarf.LineEntry = &.{},
     source_file: []const u8 = "main.home",
     comp_dir: []const u8 = ".",
+    /// Emit `MH_SUBSECTIONS_VIA_SYMBOLS` (`0x2000`) on `MH_OBJECT` files so Apple `ld64 -dead_strip`
+    /// can strip unused functions at symbol boundaries. Callers whose `__text` contains un-relocated
+    /// cross-symbol PC-relative references (e.g. a trailing PIC string pool) should leave this `false`
+    /// when emitting multiple symbols; single-symbol objects always enable it automatically.
+    subsections_via_symbols: bool = false,
 
     pub const Arch = enum { x86_64, aarch64 };
 
@@ -44,6 +49,7 @@ pub const MachOWriter = struct {
     const MH_NOUNDEFS: u32 = 1;
     const MH_DYLDLINK: u32 = 0x00000004;
     const MH_TWOLEVEL: u32 = 0x00000080;
+    const MH_SUBSECTIONS_VIA_SYMBOLS: u32 = 0x00002000;
     const MH_PIE: u32 = 0x00200000;
 
     const LC_SEGMENT_64: u32 = 0x19;
@@ -295,21 +301,8 @@ pub const MachOWriter = struct {
         );
         defer dwarf_secs.deinit(self.allocator);
 
-        // Deduplicate external symbol names referenced by `relocs`.
-        var ext_syms = std.ArrayList([]const u8).empty;
-        defer ext_syms.deinit(self.allocator);
-        for (relocs) |r| {
-            var found = false;
-            for (ext_syms.items) |existing| {
-                if (std.mem.eql(u8, existing, r.symbol)) {
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) try ext_syms.append(self.allocator, r.symbol);
-        }
-
-        // Build nlist_64 table: defined Home symbols first, then undefined external symbols.
+        // Build nlist_64 table: deduplicated defined symbols first, then undefined external symbols.
+        // Map normalized symbol names (with leading `_`) to their nlist index in O(1).
         var strtab = std.ArrayList(u8).empty;
         defer strtab.deinit(self.allocator);
         try strtab.append(self.allocator, 0);
@@ -317,10 +310,29 @@ pub const MachOWriter = struct {
         var symtab = std.ArrayList(u8).empty;
         defer symtab.deinit(self.allocator);
 
+        var sym_index = std.StringHashMap(u32).init(self.allocator);
+        defer sym_index.deinit();
+        var owned_sym_keys = std.ArrayList([]u8).empty;
+        defer {
+            for (owned_sym_keys.items) |k| self.allocator.free(k);
+            owned_sym_keys.deinit(self.allocator);
+        }
+
+        var defined_count: u32 = 0;
         for (self.symbols) |sym| {
+            const mangled = if (sym.name.len > 0 and sym.name[0] == '_')
+                try self.allocator.dupe(u8, sym.name)
+            else
+                try std.fmt.allocPrint(self.allocator, "_{s}", .{sym.name});
+            if (sym_index.contains(mangled)) {
+                self.allocator.free(mangled);
+                continue;
+            }
+            try owned_sym_keys.append(self.allocator, mangled);
+            try sym_index.put(mangled, defined_count);
+
             const strx: u32 = @intCast(strtab.items.len);
-            if (sym.name.len == 0 or sym.name[0] != '_') try strtab.append(self.allocator, '_');
-            try strtab.appendSlice(self.allocator, sym.name);
+            try strtab.appendSlice(self.allocator, mangled);
             try strtab.append(self.allocator, 0);
 
             var nl: [16]u8 = @splat(0);
@@ -329,12 +341,17 @@ pub const MachOWriter = struct {
             nl[5] = 1; // section 1 (__TEXT,__text)
             std.mem.writeInt(u64, nl[8..16], sym.code_offset, .little);
             try symtab.appendSlice(self.allocator, &nl);
+            defined_count += 1;
         }
 
-        const ext_base_idx: u32 = @intCast(self.symbols.len);
-        for (ext_syms.items) |sym| {
+        var ext_count: u32 = 0;
+        for (relocs) |r| {
+            if (sym_index.contains(r.symbol)) continue;
+            const idx = defined_count + ext_count;
+            try sym_index.put(r.symbol, idx);
+
             const strx: u32 = @intCast(strtab.items.len);
-            try strtab.appendSlice(self.allocator, sym);
+            try strtab.appendSlice(self.allocator, r.symbol);
             try strtab.append(self.allocator, 0);
 
             var nl: [16]u8 = @splat(0);
@@ -342,21 +359,16 @@ pub const MachOWriter = struct {
             nl[4] = 0x01; // N_UNDF | N_EXT
             nl[5] = 0; // NO_SECT
             try symtab.appendSlice(self.allocator, &nl);
+            ext_count += 1;
         }
         while (strtab.items.len % 8 != 0) try strtab.append(self.allocator, 0);
 
-        // Build 8-byte Mach-O relocation_info entries for `__text`.
+        // Build 8-byte Mach-O relocation_info entries for `__text` in O(1) per relocation.
         var reloc_bytes = std.ArrayList(u8).empty;
         defer reloc_bytes.deinit(self.allocator);
         const reloc_type: u32 = 2; // ARM64_RELOC_BRANCH26 (2) on arm64, X86_64_RELOC_BRANCH (2) on x86_64
         for (relocs) |r| {
-            var sym_idx: u32 = 0;
-            for (ext_syms.items, 0..) |es, ei| {
-                if (std.mem.eql(u8, es, r.symbol)) {
-                    sym_idx = ext_base_idx + @as(u32, @intCast(ei));
-                    break;
-                }
-            }
+            const sym_idx: u32 = sym_index.get(r.symbol) orelse 0;
             var re: [8]u8 = @splat(0);
             std.mem.writeInt(u32, re[0..4], r.code_offset, .little);
             // bitfields: r_symbolnum:24 | r_pcrel:1(bit24) | r_length:2(bits25..26 = 2 -> 4 bytes) | r_extern:1(bit27) | r_type:4(bits28..31)
@@ -396,7 +408,8 @@ pub const MachOWriter = struct {
         std.mem.writeInt(u32, hdr[12..16], MH_OBJECT, .little);
         std.mem.writeInt(u32, hdr[16..20], 3, .little); // SEGMENT_64 + BUILD_VERSION + SYMTAB
         std.mem.writeInt(u32, hdr[20..24], total_cmds_size, .little);
-        std.mem.writeInt(u32, hdr[24..28], 0, .little);
+        const obj_flags: u32 = if (self.subsections_via_symbols or defined_count <= 1) MH_SUBSECTIONS_VIA_SYMBOLS else 0;
+        std.mem.writeInt(u32, hdr[24..28], obj_flags, .little);
         try file.writeStreamingAll(io_val, &hdr);
 
         // 2. LC_SEGMENT_64 (unnamed segment covering __text + __DWARF)
@@ -444,7 +457,7 @@ pub const MachOWriter = struct {
         try file.writeStreamingAll(io_val, &bv);
 
         // 4. LC_SYMTAB
-        const total_syms: u32 = @intCast(self.symbols.len + ext_syms.items.len);
+        const total_syms: u32 = defined_count + ext_count;
         try self.writeSymtabCommand(io_val, file, symoff, total_syms, stroff, @intCast(strtab.items.len));
 
         // Write section payloads + relocations + symtab + strtab
@@ -686,3 +699,36 @@ pub const MachOWriter = struct {
         try file.writeStreamingAll(io_val, &cmd);
     }
 };
+
+test "MachOWriter Wave 12A: MH_SUBSECTIONS_VIA_SYMBOLS and deduplicated O(1) relocations" {
+    const testing = std.testing;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{ .environ = std.testing.environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const out_path = "/tmp/home_test_macho_w12a.o";
+    defer Io.Dir.cwd().deleteFile(io, out_path) catch {};
+
+    const code = [_]u8{ 0xC0, 0x03, 0x5F, 0xD6, 0xC0, 0x03, 0x5F, 0xD6 };
+    const syms = [_]dwarf.FuncSymbol{
+        .{ .name = "main", .code_offset = 0, .code_size = 4, .decl_line = 1 },
+        .{ .name = "main", .code_offset = 0, .code_size = 4, .decl_line = 1 }, // duplicate ignored
+        .{ .name = "helper", .code_offset = 4, .code_size = 4, .decl_line = 2 },
+    };
+    const relocs = [_]MachOWriter.ObjectReloc{
+        .{ .code_offset = 0, .symbol = "_ext_fn" },
+        .{ .code_offset = 4, .symbol = "_helper" }, // defined locally — no duplicate N_UNDF
+    };
+
+    var writer = MachOWriter.initArm64(testing.allocator, &code, &.{});
+    writer.io = io;
+    writer.symbols = &syms;
+    writer.subsections_via_symbols = true;
+    try writer.writeObject(out_path, &relocs);
+
+    const bytes = try Io.Dir.cwd().readFileAlloc(io, out_path, testing.allocator, std.Io.Limit.limited(64 * 1024));
+    defer testing.allocator.free(bytes);
+    try testing.expectEqual(@as(u32, 0xfeedfacf), std.mem.readInt(u32, bytes[0..4], .little));
+    const flags = std.mem.readInt(u32, bytes[24..28], .little);
+    try testing.expect((flags & 0x2000) != 0); // MH_SUBSECTIONS_VIA_SYMBOLS
+}

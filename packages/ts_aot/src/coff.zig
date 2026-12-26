@@ -22,6 +22,8 @@ pub const CoffReloc = struct {
 };
 
 /// Emit a valid COFF relocatable `.obj` containing `.text`, relocations, symbol table, and string table.
+/// Supports `IMAGE_SCN_LNK_NRELOC_OVFL` (`0x01000000`) when relocations exceed 65,534, 4-byte raw-data
+/// alignment, and O(1) hash-indexed symbol deduplication & relocation resolution.
 pub fn writeCoffObject(
     allocator: std.mem.Allocator,
     io: Io,
@@ -31,29 +33,45 @@ pub fn writeCoffObject(
     defined_syms: []const CoffSymbol,
     relocs: []const CoffReloc,
 ) !void {
-    // Collect unique external symbols referenced by relocations.
+    // O(1) symbol index map: defined symbols first, then unique undefined external symbols.
+    var sym_index = std.StringHashMap(u32).init(allocator);
+    defer sym_index.deinit();
+
+    var unique_def: std.ArrayListUnmanaged(CoffSymbol) = .empty;
+    defer unique_def.deinit(allocator);
+    for (defined_syms) |sym| {
+        if (sym_index.contains(sym.name)) continue;
+        try sym_index.put(sym.name, @intCast(unique_def.items.len));
+        try unique_def.append(allocator, sym);
+    }
+
     var ext_syms: std.ArrayListUnmanaged([]const u8) = .empty;
     defer ext_syms.deinit(allocator);
     for (relocs) |r| {
-        var found = false;
-        for (ext_syms.items) |es| {
-            if (std.mem.eql(u8, es, r.symbol_name)) {
-                found = true;
-                break;
-            }
-        }
-        if (!found) try ext_syms.append(allocator, r.symbol_name);
+        if (sym_index.contains(r.symbol_name)) continue;
+        try sym_index.put(r.symbol_name, @intCast(unique_def.items.len + ext_syms.items.len));
+        try ext_syms.append(allocator, r.symbol_name);
     }
 
-    const total_syms: u32 = @intCast(defined_syms.len + ext_syms.items.len);
+    const total_syms: u32 = @intCast(unique_def.items.len + ext_syms.items.len);
     const header_size: u32 = 20;
     const sec_hdr_size: u32 = 40;
     const raw_data_ptr: u32 = header_size + sec_hdr_size;
-    const reloc_ptr: u32 = if (relocs.len > 0) raw_data_ptr + @as(u32, @intCast(code.len)) else 0;
-    const symtab_ptr: u32 = raw_data_ptr + @as(u32, @intCast(code.len)) + @as(u32, @intCast(relocs.len * 10));
+    // Align `.text` raw data up to 4 bytes so PointerToRelocations / PointerToSymbolTable stay aligned.
+    const aligned_code_len: u32 = @intCast(std.mem.alignForward(usize, code.len, 4));
+    const pad_bytes: usize = aligned_code_len - code.len;
+
+    // Microsoft PE/COFF spec: when NumberOfRelocations >= 0xFFFF, set NumberOfRelocations = 0xFFFF,
+    // set IMAGE_SCN_LNK_NRELOC_OVFL (0x01000000), and prepend a 10-byte sentinel relocation whose
+    // VirtualAddress holds the actual relocation count including the sentinel (`relocs.len + 1`).
+    const reloc_ovfl = relocs.len >= 0xFFFF;
+    const emitted_reloc_entries: usize = if (reloc_ovfl) relocs.len + 1 else relocs.len;
+    const reloc_ptr: u32 = if (emitted_reloc_entries > 0) raw_data_ptr + aligned_code_len else 0;
+    const symtab_ptr: u32 = raw_data_ptr + aligned_code_len + @as(u32, @intCast(emitted_reloc_entries * 10));
 
     var out: std.ArrayListUnmanaged(u8) = .empty;
     defer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, symtab_ptr + total_syms * 18 + 64);
 
     // 1. COFF File Header (20 bytes)
     try appendU16(allocator, &out, @intFromEnum(machine));
@@ -68,27 +86,32 @@ pub fn writeCoffObject(
     try out.appendSlice(allocator, ".text\x00\x00\x00");
     try appendU32(allocator, &out, 0); // VirtualSize
     try appendU32(allocator, &out, 0); // VirtualAddress
-    try appendU32(allocator, &out, @intCast(code.len)); // SizeOfRawData
+    try appendU32(allocator, &out, aligned_code_len); // SizeOfRawData
     try appendU32(allocator, &out, raw_data_ptr);
     try appendU32(allocator, &out, reloc_ptr);
     try appendU32(allocator, &out, 0); // PointerToLinenumbers
-    try appendU16(allocator, &out, @intCast(relocs.len));
+    try appendU16(allocator, &out, if (reloc_ovfl) 0xFFFF else @intCast(relocs.len));
     try appendU16(allocator, &out, 0); // NumberOfLinenumbers
     // IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ | IMAGE_SCN_ALIGN_16BYTES
-    try appendU32(allocator, &out, 0x60500020);
+    const base_chars: u32 = 0x60500020;
+    const IMAGE_SCN_LNK_NRELOC_OVFL: u32 = 0x01000000;
+    try appendU32(allocator, &out, if (reloc_ovfl) (base_chars | IMAGE_SCN_LNK_NRELOC_OVFL) else base_chars);
 
-    // 3. Section Raw Data
+    // 3. Section Raw Data (+ padding to 4-byte boundary)
     try out.appendSlice(allocator, code);
+    if (pad_bytes > 0) {
+        const fill: u8 = if (machine == .amd64) 0x90 else 0x00;
+        try out.appendNTimes(allocator, fill, pad_bytes);
+    }
 
-    // 4. Relocations (10 bytes each)
+    // 4. Relocations (10 bytes each, with O(1) symbol index lookup)
+    if (reloc_ovfl) {
+        try appendU32(allocator, &out, @intCast(relocs.len + 1)); // Actual count incl. sentinel
+        try appendU32(allocator, &out, 0);
+        try appendU16(allocator, &out, 0);
+    }
     for (relocs) |r| {
-        var sym_idx: u32 = @intCast(defined_syms.len);
-        for (ext_syms.items, 0..) |es, ei| {
-            if (std.mem.eql(u8, es, r.symbol_name)) {
-                sym_idx = @intCast(defined_syms.len + ei);
-                break;
-            }
-        }
+        const sym_idx: u32 = sym_index.get(r.symbol_name) orelse @intCast(unique_def.items.len);
         try appendU32(allocator, &out, r.offset);
         try appendU32(allocator, &out, sym_idx);
         try appendU16(allocator, &out, r.reloc_type);
@@ -99,7 +122,7 @@ pub fn writeCoffObject(
     defer strtab.deinit(allocator);
     try appendU32(allocator, &strtab, 4); // Placeholder for total string table size
 
-    for (defined_syms) |sym| {
+    for (unique_def.items) |sym| {
         try appendCoffName(allocator, &out, &strtab, sym.name);
         try appendU32(allocator, &out, sym.offset);
         try appendU16(allocator, &out, 1); // Section 1 (.text)
@@ -206,4 +229,47 @@ test "COFF writer emits valid AMD64 and ARM64 relocatable .obj files and patches
     std.mem.writeInt(u16, fake_pe[0x58 + 68 ..][0..2], 3, .little); // CONSOLE
     try testing.expect(patchPeSubsystemGui(&fake_pe));
     try testing.expectEqual(@as(u16, 2), std.mem.readInt(u16, fake_pe[0x58 + 68 ..][0..2], .little)); // GUI
+}
+
+test "COFF Wave 12A: odd-length 4B alignment, symbol dedup, and IMAGE_SCN_LNK_NRELOC_OVFL (>65535 relocs)" {
+    const testing = std.testing;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{ .environ = std.testing.environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const obj_path = "/tmp/home_aot_test_w12a_ovfl.obj";
+    defer Io.Dir.cwd().deleteFile(io, obj_path) catch {};
+
+    // Odd 3-byte code should pad to 4 bytes, and 65540 relocs must emit IMAGE_SCN_LNK_NRELOC_OVFL.
+    const code = [_]u8{ 0x31, 0xC0, 0xC3 };
+    const n_relocs: usize = 65540;
+    const relocs = try testing.allocator.alloc(CoffReloc, n_relocs);
+    defer testing.allocator.free(relocs);
+    for (relocs, 0..) |*r, i| {
+        r.* = .{ .offset = @intCast(i), .symbol_name = "__home_rt_init", .reloc_type = 0x0004 };
+    }
+
+    try writeCoffObject(
+        testing.allocator,
+        io,
+        obj_path,
+        .amd64,
+        &code,
+        &.{ .{ .name = "main", .offset = 0 }, .{ .name = "main", .offset = 0 } },
+        relocs,
+    );
+
+    const bytes = try Io.Dir.cwd().readFileAlloc(io, obj_path, testing.allocator, std.Io.Limit.limited(2 * 1024 * 1024));
+    defer testing.allocator.free(bytes);
+    // SizeOfRawData at section header offset 20 + 16 = 36 must be aligned to 4.
+    try testing.expectEqual(@as(u32, 4), std.mem.readInt(u32, bytes[36..40], .little));
+    // NumberOfRelocations at 20 + 32 = 52 must be 0xFFFF.
+    try testing.expectEqual(@as(u16, 0xFFFF), std.mem.readInt(u16, bytes[52..54], .little));
+    // Characteristics at 20 + 36 = 56 must set IMAGE_SCN_LNK_NRELOC_OVFL (0x01000000).
+    const chars = std.mem.readInt(u32, bytes[56..60], .little);
+    try testing.expect((chars & 0x01000000) != 0);
+    // First relocation sentinel VirtualAddress at 60 + 4 = 64 must equal n_relocs + 1.
+    try testing.expectEqual(@as(u32, @intCast(n_relocs + 1)), std.mem.readInt(u32, bytes[64..68], .little));
+    // Deduplicated symbols: 1 defined (`main`) + 1 external (`__home_rt_init`) = 2 total.
+    try testing.expectEqual(@as(u32, 2), std.mem.readInt(u32, bytes[12..16], .little));
 }
