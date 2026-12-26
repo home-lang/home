@@ -11017,11 +11017,47 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       };
     }
 
+    if (typeof modMod.registerHooks !== 'function') {
+      const registeredHooks = [];
+      modMod.registerHooks = function registerHooks(hooks) {
+        if (!hooks || typeof hooks !== 'object') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "hooks" argument must be of type object.', TypeError);
+        }
+        if (hooks.resolve !== undefined && typeof hooks.resolve !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "hooks.resolve" property must be of type function.', TypeError);
+        }
+        if (hooks.load !== undefined && typeof hooks.load !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "hooks.load" property must be of type function.', TypeError);
+        }
+        const entry = { resolve: hooks.resolve || null, load: hooks.load || null, active: true };
+        registeredHooks.push(entry);
+        return {
+          deregister() {
+            if (!entry.active) return;
+            entry.active = false;
+            const idx = registeredHooks.indexOf(entry);
+            if (idx !== -1) registeredHooks.splice(idx, 1);
+          },
+        };
+      };
+      modMod._registeredHooks = registeredHooks;
+    }
+    if (typeof modMod.runMain !== 'function') {
+      modMod.runMain = function runMain(mainId) {
+        const target = mainId !== undefined ? String(mainId) : (globalThis.process && globalThis.process.argv && globalThis.process.argv[1]);
+        if (target && typeof modMod.createRequire === 'function') {
+          const req = modMod.createRequire(target);
+          return req(target);
+        }
+      };
+    }
+
     const syncModProps = [
       'builtinModules', 'isBuiltin', '_nodeModulePaths', '_initPaths', 'globalPaths',
       'constants', 'enableCompileCache', 'getCompileCacheDir', 'flushCompileCache',
       'syncBuiltinESMExports', 'findPackageJSON', 'SourceMap', 'findSourceMap',
       'getSourceMapsSupport', 'setSourceMapsSupport', 'stripTypeScriptTypes',
+      'registerHooks', 'runMain',
     ];
     if (modMod.Module) {
       for (const p of syncModProps) modMod.Module[p] = modMod[p];
@@ -15814,6 +15850,52 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
     builtins.repl.Recoverable = Recoverable;
     if (builtins['node:repl']) builtins['node:repl'].Recoverable = Recoverable;
+  }
+  if (builtins.repl && typeof builtins.repl.isValidSyntax !== 'function') {
+    builtins.repl.isValidSyntax = function isValidSyntax(code) {
+      if (typeof code !== 'string') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "code" argument must be of type string.', TypeError);
+      }
+      try {
+        // eslint-disable-next-line no-new-func
+        new Function(code);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    if (builtins['node:repl']) builtins['node:repl'].isValidSyntax = builtins.repl.isValidSyntax;
+  }
+
+  // console.profile / profileEnd / createTask parity
+  if (builtins.console) {
+    if (typeof builtins.console.profile !== 'function') builtins.console.profile = () => {};
+    if (typeof builtins.console.profileEnd !== 'function') builtins.console.profileEnd = () => {};
+    if (typeof builtins.console.createTask !== 'function') {
+      builtins.console.createTask = function createTask(name) {
+        if (typeof name !== 'string' || name.length === 0) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "name" argument must be of type non-empty string.', TypeError);
+        }
+        return {
+          run(fn) {
+            if (typeof fn !== 'function') {
+              throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "fn" argument must be of type function.', TypeError);
+            }
+            return fn();
+          },
+        };
+      };
+    }
+    if (typeof globalThis.console === 'object' && globalThis.console) {
+      if (typeof globalThis.console.profile !== 'function') globalThis.console.profile = builtins.console.profile;
+      if (typeof globalThis.console.profileEnd !== 'function') globalThis.console.profileEnd = builtins.console.profileEnd;
+      if (typeof globalThis.console.createTask !== 'function') globalThis.console.createTask = builtins.console.createTask;
+    }
+    if (builtins['node:console'] && builtins['node:console'] !== builtins.console) {
+      builtins['node:console'].profile = builtins.console.profile;
+      builtins['node:console'].profileEnd = builtins.console.profileEnd;
+      builtins['node:console'].createTask = builtins.console.createTask;
+    }
   }
 
   if (builtins.domain && typeof builtins.domain.createDomain !== 'function' && typeof builtins.domain.create === 'function') {

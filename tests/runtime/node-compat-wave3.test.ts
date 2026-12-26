@@ -435,6 +435,15 @@ describe('Node.js compatibility wave 3', () => {
     const rec = new repl.Recoverable(innerErr);
     expect(rec instanceof SyntaxError).toBe(true);
     expect(rec.err).toBe(innerErr);
+    expect(repl.isValidSyntax('1 + 2')).toBe(true);
+    expect(repl.isValidSyntax('const = ;')).toBe(false);
+
+    const hookHandle = moduleApi.registerHooks({ resolve: (s, ctx, next) => next(s, ctx) });
+    expect(typeof hookHandle.deregister).toBe('function');
+    hookHandle.deregister();
+
+    const task = (console as any).createTask('wave3-task');
+    expect(task.run(() => 99)).toBe(99);
 
     expect(typeof domain.createDomain).toBe('function');
     const dom = domain.createDomain();
