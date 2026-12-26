@@ -1,13 +1,16 @@
 import * as core from '@actions/core';
 import * as exec from '@actions/exec';
 import * as tc from '@actions/tool-cache';
+import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as https from 'https';
 import * as os from 'os';
+import * as path from 'path';
 
 const GITHUB_REPO = 'home-lang/home';
 const INSTALL_BASE = `https://github.com/${GITHUB_REPO}/releases/download`;
 const HTTP_TIMEOUT_MS = 30_000;
+const MAX_JSON_BYTES = 10 * 1024 * 1024;
 
 type Platform = 'darwin' | 'linux' | 'windows';
 type Arch = 'x64' | 'arm64';
@@ -22,8 +25,15 @@ async function run(): Promise<void> {
     let version = core.getInput('home-version') || 'latest';
     const versionFile = core.getInput('home-version-file');
 
-    if (versionFile && fs.existsSync(versionFile)) {
-      version = fs.readFileSync(versionFile, 'utf-8').trim();
+    if (versionFile) {
+      if (!fs.existsSync(versionFile)) {
+        throw new Error(`Specified home-version-file does not exist: ${versionFile}`);
+      }
+      const fileVersion = fs.readFileSync(versionFile, 'utf-8').trim();
+      if (!fileVersion) {
+        throw new Error(`Specified home-version-file is empty: ${versionFile}`);
+      }
+      version = fileVersion;
     }
 
     const enableCache = core.getInput('cache') === 'true';
@@ -33,11 +43,14 @@ async function run(): Promise<void> {
     let homePath: string | undefined;
 
     if (enableCache && version !== 'latest' && version !== 'canary') {
-      homePath = tc.find('home', version);
+      const normalized = version.replace(/^v/, '');
+      homePath = tc.find('home', normalized);
       if (homePath) {
-        core.info(`Found Home ${version} in cache`);
+        core.info(`Found Home ${normalized} in cache`);
         core.addPath(homePath);
         await verifyInstallation();
+        core.setOutput('home-version', normalized);
+        core.setOutput('home-path', homePath);
         return;
       }
     }
@@ -51,6 +64,8 @@ async function run(): Promise<void> {
         core.info(`Found Home ${actualVersion} in cache`);
         core.addPath(homePath);
         await verifyInstallation();
+        core.setOutput('home-version', actualVersion);
+        core.setOutput('home-path', homePath);
         return;
       }
     }
@@ -59,7 +74,9 @@ async function run(): Promise<void> {
     core.info(`Downloading Home from ${url}`);
 
     const downloadPath = await tc.downloadTool(url);
-    core.info('Extracting Home...');
+    const expectedSha = core.getInput('sha256').trim() || await fetchReleaseSha256(actualVersion, path.basename(url));
+    verifySha256(downloadPath, expectedSha);
+    core.info('SHA256 checksum verified. Extracting Home...');
 
     let extractedPath: string;
     if (url.endsWith('.tar.gz')) {
@@ -88,7 +105,7 @@ async function run(): Promise<void> {
 
 async function resolveVersion(version: string): Promise<string> {
   if (version !== 'latest' && version !== 'canary') {
-    return version;
+    return version.replace(/^v/, '');
   }
 
   const apiUrl = version === 'latest'
@@ -141,7 +158,15 @@ function fetchJson<T>(url: string): Promise<T | null> {
       }
 
       const chunks: Buffer[] = [];
-      res.on('data', (chunk: Buffer) => { chunks.push(chunk); });
+      let totalBytes = 0;
+      res.on('data', (chunk: Buffer) => {
+        totalBytes += chunk.length;
+        if (totalBytes > MAX_JSON_BYTES) {
+          req.destroy(new Error(`GitHub API response exceeded ${MAX_JSON_BYTES} bytes for ${url}`));
+          return;
+        }
+        chunks.push(chunk);
+      });
       res.on('end', () => {
         try {
           resolve(JSON.parse(Buffer.concat(chunks).toString('utf-8')) as T);
@@ -158,6 +183,50 @@ function fetchJson<T>(url: string): Promise<T | null> {
   });
 }
 
+async function fetchReleaseSha256(version: string, archiveName: string): Promise<string> {
+  const normalizedVersion = version.replace(/^v/, '');
+  const checksumUrls = [
+    `${INSTALL_BASE}/v${normalizedVersion}/${archiveName}.sha256`,
+    `${INSTALL_BASE}/v${normalizedVersion}/SHA256SUMS`,
+  ];
+
+  for (const checksumUrl of checksumUrls) {
+    try {
+      const checksumFile = await tc.downloadTool(checksumUrl);
+      const content = fs.readFileSync(checksumFile, 'utf-8');
+      for (const rawLine of content.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        const match = line.match(/^([0-9a-fA-F]{64})(?:\s+\*?(.+))?$/);
+        if (!match) continue;
+        const [, digest, filename] = match;
+        if (!filename || path.basename(filename.trim()) === archiveName) {
+          return digest.toLowerCase();
+        }
+      }
+    } catch {
+      // Try next checksum manifest location
+    }
+  }
+
+  throw new Error(
+    `Unable to locate SHA256 checksum for ${archiveName} (v${normalizedVersion}). Provide the sha256 input or publish SHA256SUMS with the release.`
+  );
+}
+
+export function verifySha256(filePath: string, expectedHex: string): void {
+  const normalized = expectedHex.trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(normalized)) {
+    throw new Error(`Invalid SHA256 checksum format: ${expectedHex}`);
+  }
+  const actual = crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+  const expectedBuf = Buffer.from(normalized, 'hex');
+  const actualBuf = Buffer.from(actual, 'hex');
+  if (!crypto.timingSafeEqual(expectedBuf, actualBuf)) {
+    throw new Error(`SHA256 mismatch for ${filePath}: expected ${normalized}, got ${actual}`);
+  }
+}
+
 export function getDownloadUrl(
   version: string,
   platform: Platform = getPlatform(),
@@ -165,6 +234,9 @@ export function getDownloadUrl(
 ): string {
   const ext = platform === 'windows' ? 'zip' : 'tar.gz';
   const normalizedVersion = version.replace(/^v/, '');
+  if (!/^[0-9A-Za-z._+-]+$/.test(normalizedVersion) || normalizedVersion.includes('..')) {
+    throw new Error(`Invalid Home version string: ${version}`);
+  }
   return `${INSTALL_BASE}/v${normalizedVersion}/home-${platform}-${arch}.${ext}`;
 }
 

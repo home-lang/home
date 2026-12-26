@@ -184,9 +184,17 @@ export function registerCodeLensProvider(context: vscode.ExtensionContext) {
     // Register code lens commands
     context.subscriptions.push(
         vscode.commands.registerCommand('home.runTest', async (filePath: string, testName: string) => {
-            const terminal = vscode.window.createTerminal('Home Test');
-            terminal.show();
-            terminal.sendText(`home test ${filePath} --test ${testName}`);
+            const config = vscode.workspace.getConfiguration('home');
+            const homePath = config.get<string>('path') || 'home';
+            const execution = new vscode.ProcessExecution(homePath, ['test', filePath, '--test', testName]);
+            const task = new vscode.Task(
+                { type: 'home', task: 'test' },
+                vscode.TaskScope.Workspace,
+                `Test: ${testName}`,
+                'Home',
+                execution
+            );
+            await vscode.tasks.executeTask(task);
         })
     );
 

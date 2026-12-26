@@ -36,21 +36,34 @@ pub const LSPServer = struct {
     pub fn run(self: *LSPServer) !void {
         self.running = true;
 
-        var reader = self.stdin.reader();
-        var writer = self.stdout.writer();
+        const reader = self.stdin.reader();
+        const writer = self.stdout.writer();
 
         while (self.running) {
             // Read LSP message (Content-Length header + JSON body)
-            const message = try self.readMessage(reader) orelse break;
+            const message = self.readMessage(reader) catch |err| {
+                if (err == error.EndOfStream) break;
+                const parse_err = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Malformed LSP frame\"}}";
+                self.sendMessage(writer, parse_err) catch {};
+                continue;
+            } orelse break;
             defer self.allocator.free(message);
 
-            // Parse JSON-RPC message
-            const request = try self.parseRequest(message);
+            // Parse JSON-RPC message without terminating the server on invalid payloads
+            const request = self.parseRequest(message) catch {
+                const req_err = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Invalid JSON-RPC request\"}}";
+                self.sendMessage(writer, req_err) catch {};
+                continue;
+            };
             defer self.allocator.free(request.method);
             defer if (request.params) |p| self.allocator.free(p);
 
             // Handle request and send response
-            const response = try self.handleRequest(request);
+            const response = self.handleRequest(request) catch {
+                const int_err = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"Internal LSP error\"}}";
+                self.sendMessage(writer, int_err) catch {};
+                continue;
+            };
             defer if (response) |r| self.allocator.free(r);
 
             if (response) |r| {
@@ -63,11 +76,15 @@ pub const LSPServer = struct {
     fn readMessage(self: *LSPServer, reader: anytype) !?[]const u8 {
         var content_length: usize = 0;
 
-        // Read headers
-        var header_buf: [1024]u8 = undefined;
+        // Read headers with generous line cap
+        var header_buf: [8192]u8 = undefined;
         while (true) {
             const line = reader.readUntilDelimiter(&header_buf, '\n') catch |err| {
                 if (err == error.EndOfStream) return null;
+                if (err == error.StreamTooLong) {
+                    // Drain remainder of overlong header line to stay framed
+                    reader.skipUntilDelimiterOrEof('\n') catch {};
+                }
                 return err;
             };
 
@@ -226,8 +243,6 @@ pub const LSPServer = struct {
     }
 
     fn handleCompletion(self: *LSPServer, request: LSPRequest) ![]const u8 {
-        _ = self;
-        _ = request;
         // Provide completion items
         return try std.fmt.allocPrint(
             self.allocator,
@@ -242,8 +257,6 @@ pub const LSPServer = struct {
     }
 
     fn handleHover(self: *LSPServer, request: LSPRequest) ![]const u8 {
-        _ = self;
-        _ = request;
         // Provide hover information
         return try std.fmt.allocPrint(
             self.allocator,
@@ -254,8 +267,6 @@ pub const LSPServer = struct {
     }
 
     fn handleDefinition(self: *LSPServer, request: LSPRequest) ![]const u8 {
-        _ = self;
-        _ = request;
         // Go to definition
         return try std.fmt.allocPrint(
             self.allocator,
@@ -266,8 +277,6 @@ pub const LSPServer = struct {
     }
 
     fn handleReferences(self: *LSPServer, request: LSPRequest) ![]const u8 {
-        _ = self;
-        _ = request;
         // Find references
         return try std.fmt.allocPrint(
             self.allocator,
@@ -278,8 +287,6 @@ pub const LSPServer = struct {
     }
 
     fn handleFormatting(self: *LSPServer, request: LSPRequest) ![]const u8 {
-        _ = self;
-        _ = request;
         // Format document
         return try std.fmt.allocPrint(
             self.allocator,
@@ -371,9 +378,9 @@ pub const Workspace = struct {
     }
 
     pub fn closeDocument(self: *Workspace, uri: []const u8) !void {
-        if (self.documents.get(uri)) |doc| {
-            doc.deinit();
-            _ = self.documents.remove(uri);
+        if (self.documents.fetchRemove(uri)) |kv| {
+            self.allocator.free(kv.key);
+            kv.value.deinit();
         }
     }
 
@@ -399,14 +406,23 @@ pub const Document = struct {
 
     pub fn init(allocator: std.mem.Allocator, uri: []const u8, text: []const u8) !*Document {
         const doc = try allocator.create(Document);
+        errdefer allocator.destroy(doc);
+
+        const uri_copy = try allocator.dupe(u8, uri);
+        errdefer allocator.free(uri_copy);
+
+        const text_copy = try allocator.dupe(u8, text);
+        errdefer allocator.free(text_copy);
+
         doc.* = .{
             .allocator = allocator,
-            .uri = try allocator.dupe(u8, uri),
-            .text = try allocator.dupe(u8, text),
+            .uri = uri_copy,
+            .text = text_copy,
             .version = 0,
             .ast_root = null,
             .diagnostics_list = std.ArrayList(diagnostics.Diagnostic).init(allocator),
         };
+        errdefer doc.diagnostics_list.deinit();
 
         // Parse document
         try doc.parse();
@@ -426,8 +442,9 @@ pub const Document = struct {
     }
 
     pub fn update(self: *Document, new_text: []const u8) !void {
+        const dup = try self.allocator.dupe(u8, new_text);
         self.allocator.free(self.text);
-        self.text = try self.allocator.dupe(u8, new_text);
+        self.text = dup;
         self.version += 1;
 
         // Reparse

@@ -118,12 +118,18 @@ pub const LanguageServer = struct {
     }
 
     pub fn deinit(self: *LanguageServer) void {
+        if (self.workspace_root) |root| {
+            self.allocator.free(root);
+        }
         var it = self.documents.iterator();
         while (it.next()) |entry| {
             self.allocator.free(entry.key_ptr.*);
             self.allocator.free(entry.value_ptr.text);
             if (entry.value_ptr.ast) |program| {
                 program.deinit();
+            }
+            for (entry.value_ptr.diagnostics.items) |diag| {
+                self.allocator.free(diag.message);
             }
             entry.value_ptr.diagnostics.deinit(self.allocator);
             entry.value_ptr.symbols.deinit(self.allocator);
@@ -133,14 +139,18 @@ pub const LanguageServer = struct {
 
     /// Initialize the language server
     pub fn initialize(self: *LanguageServer, root_uri: ?[]const u8) !void {
-        self.workspace_root = if (root_uri) |uri| try self.allocator.dupe(u8, uri) else null;
+        const new_root = if (root_uri) |uri| try self.allocator.dupe(u8, uri) else null;
+        if (self.workspace_root) |old| self.allocator.free(old);
+        self.workspace_root = new_root;
         self.is_running = true;
     }
 
     /// Handle document open notification
     pub fn didOpen(self: *LanguageServer, uri: []const u8, text: []const u8, version: i32) !void {
         const uri_copy = try self.allocator.dupe(u8, uri);
+        errdefer self.allocator.free(uri_copy);
         const text_copy = try self.allocator.dupe(u8, text);
+        errdefer self.allocator.free(text_copy);
 
         var doc = Document{
             .uri = uri_copy,
@@ -150,6 +160,12 @@ pub const LanguageServer = struct {
             .diagnostics = std.ArrayList(Diagnostic).empty,
             .symbols = std.ArrayList(Symbol).empty,
         };
+        errdefer {
+            if (doc.ast) |program| program.deinit();
+            for (doc.diagnostics.items) |diag| self.allocator.free(diag.message);
+            doc.diagnostics.deinit(self.allocator);
+            doc.symbols.deinit(self.allocator);
+        }
 
         // Parse the document
         try self.parseDocument(&doc);
@@ -160,15 +176,27 @@ pub const LanguageServer = struct {
         // Run diagnostics
         try self.runDiagnostics(&doc);
 
+        if (self.documents.fetchRemove(uri)) |prev| {
+            self.allocator.free(prev.key);
+            self.allocator.free(prev.value.text);
+            if (prev.value.ast) |program| program.deinit();
+            for (prev.value.diagnostics.items) |diag| self.allocator.free(diag.message);
+            var old_diags = prev.value.diagnostics;
+            old_diags.deinit(self.allocator);
+            var old_syms = prev.value.symbols;
+            old_syms.deinit(self.allocator);
+        }
+
         try self.documents.put(uri_copy, doc);
     }
 
     /// Handle document change notification
     pub fn didChange(self: *LanguageServer, uri: []const u8, text: []const u8, version: i32) !void {
         if (self.documents.getPtr(uri)) |doc| {
-            // Update document
+            // Allocate before freeing old text so OOM cannot cause UAF/double-free
+            const new_text = try self.allocator.dupe(u8, text);
             self.allocator.free(doc.text);
-            doc.text = try self.allocator.dupe(u8, text);
+            doc.text = new_text;
             doc.version = version;
 
             // Clear old AST
@@ -185,6 +213,9 @@ pub const LanguageServer = struct {
             try self.extractSymbols(doc);
 
             // Re-run diagnostics
+            for (doc.diagnostics.items) |diag| {
+                self.allocator.free(diag.message);
+            }
             doc.diagnostics.clearRetainingCapacity();
             try self.runDiagnostics(doc);
         }
@@ -198,8 +229,13 @@ pub const LanguageServer = struct {
             if (entry.value.ast) |program| {
                 program.deinit();
             }
-            entry.value.diagnostics.deinit(self.allocator);
-            entry.value.symbols.deinit(self.allocator);
+            for (entry.value.diagnostics.items) |diag| {
+                self.allocator.free(diag.message);
+            }
+            var diags = entry.value.diagnostics;
+            diags.deinit(self.allocator);
+            var syms = entry.value.symbols;
+            syms.deinit(self.allocator);
         }
     }
 
@@ -209,6 +245,7 @@ pub const LanguageServer = struct {
         defer lex.deinit();
 
         const tokens = try lex.tokenize();
+        defer self.allocator.free(tokens);
 
         var pars = parser.Parser.init(self.allocator, tokens);
         doc.ast = try pars.parse();
@@ -293,15 +330,17 @@ pub const LanguageServer = struct {
 
             _ = checker.check() catch {};
 
-            // Convert type errors to diagnostics
+            // Convert type errors to diagnostics (dupe messages so they outlive checker.deinit())
             for (checker.errors.items) |err| {
+                const msg_copy = try self.allocator.dupe(u8, err.message);
+                errdefer self.allocator.free(msg_copy);
                 try doc.diagnostics.append(self.allocator, .{
                     .range = Range{
                         .start = .{ .line = err.loc.line, .character = err.loc.column },
                         .end = .{ .line = err.loc.line, .character = err.loc.column },
                     },
                     .severity = .Error,
-                    .message = err.message,
+                    .message = msg_copy,
                     .source = "home-lsp",
                 });
             }
@@ -458,6 +497,7 @@ pub const LanguageServer = struct {
 
         // Find the identifier at the cursor position
         const identifier = try self.getIdentifierAtPosition(doc, position) orelse return null;
+        defer self.allocator.free(identifier);
 
         // Search for the definition in current document
         for (doc.symbols.items) |symbol| {
@@ -498,8 +538,10 @@ pub const LanguageServer = struct {
 
         // Find the identifier at the cursor position
         const identifier = try self.getIdentifierAtPosition(doc, position) orelse return &[_]Location{};
+        defer self.allocator.free(identifier);
 
         var locations = std.ArrayList(Location).init(self.allocator);
+        errdefer locations.deinit();
 
         // Search for references in the AST
         if (doc.ast) |program| {
@@ -513,7 +555,6 @@ pub const LanguageServer = struct {
 
     /// Find symbol at a specific position
     fn findSymbolAtPosition(self: *LanguageServer, doc: Document, position: Position) !?Symbol {
-        _ = self;
         for (doc.symbols.items) |symbol| {
             if (self.positionInRange(position, symbol.range)) {
                 return symbol;
@@ -778,9 +819,9 @@ pub const LanguageServer = struct {
                     try self.formatType(buf, typ);
                 }
 
-                if (let_decl.initializer) |init| {
+                if (let_decl.initializer) |init_expr| {
                     try buf.appendSlice(" = ");
-                    try self.formatExpr(buf, init);
+                    try self.formatExpr(buf, init_expr);
                 }
 
                 try buf.append(';');
@@ -805,7 +846,6 @@ pub const LanguageServer = struct {
 
     /// Format a type annotation
     fn formatType(self: *LanguageServer, buf: *std.ArrayList(u8), typ: types.Type) !void {
-        _ = self;
         switch (typ) {
             .I32 => try buf.appendSlice("i32"),
             .I64 => try buf.appendSlice("i64"),
@@ -872,6 +912,7 @@ pub const LanguageServer = struct {
 
         // Find the identifier at the cursor position
         const identifier = try self.getIdentifierAtPosition(doc, position) orelse return &[_]TextEdit{};
+        defer self.allocator.free(identifier);
 
         // Validate new name
         if (!self.isValidIdentifier(new_name)) {
@@ -880,6 +921,7 @@ pub const LanguageServer = struct {
 
         // Find all references to this identifier
         var locations = std.ArrayList(Location).init(self.allocator);
+        defer locations.deinit();
 
         if (doc.ast) |program| {
             for (program.statements) |stmt| {
@@ -889,12 +931,18 @@ pub const LanguageServer = struct {
 
         // Create text edits for each reference
         var edits = try self.allocator.alloc(TextEdit, locations.items.len);
+        var initialized: usize = 0;
+        errdefer {
+            for (edits[0..initialized]) |e| self.allocator.free(e.new_text);
+            self.allocator.free(edits);
+        }
 
         for (locations.items, 0..) |loc, i| {
             edits[i] = .{
                 .range = loc.range,
                 .new_text = try self.allocator.dupe(u8, new_name),
             };
+            initialized += 1;
         }
 
         return edits;
@@ -1077,8 +1125,8 @@ pub const LanguageServer = struct {
                 });
 
                 // Initializer expression
-                if (let_decl.initializer) |init| {
-                    try self.extractSemanticTokensFromExpr(tokens, init);
+                if (let_decl.initializer) |init_expr| {
+                    try self.extractSemanticTokensFromExpr(tokens, init_expr);
                 }
             },
             .ConstDecl => |const_decl| {

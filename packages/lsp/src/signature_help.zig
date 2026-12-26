@@ -197,20 +197,48 @@ pub const SignatureHelpProvider = struct {
 
         // Generate function documentation
         const func_doc = try self.generateFunctionDoc(func);
+        errdefer if (func_doc) |d| self.allocator.free(d);
+
+        const sig_label = try self.allocator.dupe(u8, label.items);
+        errdefer self.allocator.free(sig_label);
+
+        const sig_params = try parameters.toOwnedSlice();
+        errdefer {
+            for (sig_params) |p| {
+                self.allocator.free(p.label);
+                if (p.documentation) |d| self.allocator.free(d);
+            }
+            self.allocator.free(sig_params);
+        }
 
         const signature = FunctionSignature{
-            .label = try self.allocator.dupe(u8, label.items),
+            .label = sig_label,
             .documentation = func_doc,
-            .parameters = try parameters.toOwnedSlice(),
+            .parameters = sig_params,
         };
 
+        if (self.function_signatures.fetchRemove(name)) |prev| {
+            self.allocator.free(prev.key);
+            self.freeFunctionSignature(prev.value);
+        }
+
         const key = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(key);
         try self.function_signatures.put(key, signature);
+    }
+
+    fn freeFunctionSignature(self: *SignatureHelpProvider, sig: FunctionSignature) void {
+        self.allocator.free(sig.label);
+        if (sig.documentation) |doc| self.allocator.free(doc);
+        for (sig.parameters) |p| {
+            self.allocator.free(p.label);
+            if (p.documentation) |doc| self.allocator.free(doc);
+        }
+        self.allocator.free(sig.parameters);
     }
 
     /// Format a type for display
     fn formatType(self: *SignatureHelpProvider, writer: anytype, typ: *ast.TypeExpr) !void {
-        _ = self;
         switch (typ.*) {
             .Named => |named| try writer.writeAll(named.name),
             .Generic => |generic| {
@@ -390,7 +418,7 @@ pub const SignatureHelpProvider = struct {
 
     /// Find the function call in a line
     fn findCallInLine(self: *SignatureHelpProvider, line_text: []const u8, character: u32) !?CallContext {
-        if (character > line_text.len) return null;
+        if (line_text.len == 0 or character == 0 or character > line_text.len) return null;
 
         // Search backwards from cursor position to find the function name and opening paren
         var paren_depth: i32 = 0;
@@ -536,21 +564,45 @@ pub const SignatureHelpProvider = struct {
 
         for (builtins) |builtin| {
             const key = try self.allocator.dupe(u8, builtin.name);
+            errdefer self.allocator.free(key);
+
             const params = try self.allocator.alloc(ParameterInformation, builtin.params.len);
+            var initialized: usize = 0;
+            errdefer {
+                for (params[0..initialized]) |p| {
+                    self.allocator.free(p.label);
+                    if (p.documentation) |d| self.allocator.free(d);
+                }
+                self.allocator.free(params);
+            }
 
             for (builtin.params, 0..) |param, i| {
+                const plabel = try self.allocator.dupe(u8, param.label);
+                errdefer self.allocator.free(plabel);
+                const pdoc = if (param.documentation) |doc|
+                    try self.allocator.dupe(u8, doc)
+                else
+                    null;
                 params[i] = .{
-                    .label = try self.allocator.dupe(u8, param.label),
-                    .documentation = if (param.documentation) |doc|
-                        try self.allocator.dupe(u8, doc)
-                    else
-                        null,
+                    .label = plabel,
+                    .documentation = pdoc,
                 };
+                initialized += 1;
+            }
+
+            const sig_label = try self.allocator.dupe(u8, builtin.label);
+            errdefer self.allocator.free(sig_label);
+            const sig_doc = try self.allocator.dupe(u8, builtin.doc);
+            errdefer self.allocator.free(sig_doc);
+
+            if (self.function_signatures.fetchRemove(builtin.name)) |prev| {
+                self.allocator.free(prev.key);
+                self.freeFunctionSignature(prev.value);
             }
 
             try self.function_signatures.put(key, .{
-                .label = try self.allocator.dupe(u8, builtin.label),
-                .documentation = try self.allocator.dupe(u8, builtin.doc),
+                .label = sig_label,
+                .documentation = sig_doc,
                 .parameters = params,
             });
         }

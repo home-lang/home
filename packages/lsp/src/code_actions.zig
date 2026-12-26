@@ -22,6 +22,7 @@ pub const CodeActionProvider = struct {
             }
             if (self.command) |*cmd| {
                 allocator.free(cmd.title);
+                allocator.free(cmd.command);
                 for (cmd.arguments) |arg| {
                     allocator.free(arg);
                 }
@@ -108,6 +109,10 @@ pub const CodeActionProvider = struct {
         diagnostics: []const Diagnostic,
     ) ![]CodeAction {
         var actions = std.ArrayList(CodeAction).init(self.allocator);
+        errdefer {
+            for (actions.items) |*a| a.deinit(self.allocator);
+            actions.deinit();
+        }
 
         // Quick fixes for diagnostics
         for (diagnostics) |diagnostic| {
@@ -309,11 +314,16 @@ pub const CodeActionProvider = struct {
 
     fn createImportEdit(self: *CodeActionProvider, uri: []const u8, name: []const u8) !?WorkspaceEdit {
         var changes = std.StringHashMap([]TextEdit).init(self.allocator);
+        errdefer changes.deinit();
+
         const uri_key = try self.allocator.dupe(u8, uri);
+        errdefer self.allocator.free(uri_key);
 
         const import_text = try std.fmt.allocPrint(self.allocator, "use {s};\n", .{name});
+        errdefer self.allocator.free(import_text);
 
         var edits = try self.allocator.alloc(TextEdit, 1);
+        errdefer self.allocator.free(edits);
         edits[0] = .{
             .range = .{
                 .start = .{ .line = 0, .character = 0 },
@@ -478,7 +488,7 @@ pub const CodeActionProvider = struct {
         const uri_key = try self.allocator.dupe(u8, uri);
 
         // Placeholder edit
-        var edits = try self.allocator.alloc(TextEdit, 0);
+        const edits = try self.allocator.alloc(TextEdit, 0);
 
         try changes.put(uri_key, edits);
 
@@ -490,7 +500,7 @@ pub const CodeActionProvider = struct {
         const uri_key = try self.allocator.dupe(u8, uri);
 
         // Placeholder - would sort and group imports
-        var edits = try self.allocator.alloc(TextEdit, 0);
+        const edits = try self.allocator.alloc(TextEdit, 0);
 
         try changes.put(uri_key, edits);
 

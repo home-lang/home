@@ -25,7 +25,17 @@ pub const LanguageServer = struct {
                 program.deinit(allocator);
                 allocator.destroy(program);
             }
+            for (self.diagnostics.items) |diag| {
+                allocator.free(diag.message);
+            }
             self.diagnostics.deinit();
+        }
+
+        pub fn clearDiagnostics(self: *Document, allocator: std.mem.Allocator) void {
+            for (self.diagnostics.items) |diag| {
+                allocator.free(diag.message);
+            }
+            self.diagnostics.clearRetainingCapacity();
         }
     };
 
@@ -199,11 +209,22 @@ pub const LanguageServer = struct {
             .ast = null,
             .diagnostics = std.ArrayList(Diagnostic).init(self.allocator),
         };
-        errdefer doc.diagnostics.deinit();
+        errdefer {
+            if (doc.ast) |program| {
+                program.deinit(self.allocator);
+                self.allocator.destroy(program);
+            }
+            doc.clearDiagnostics(self.allocator);
+            doc.diagnostics.deinit();
+        }
 
         // Parse and analyze
         try self.analyzeDocument(&doc);
 
+        if (self.documents.fetchRemove(uri)) |prev| {
+            var old_doc = prev.value;
+            old_doc.deinit(self.allocator);
+        }
         try self.documents.put(uri_copy, doc);
     }
 
@@ -211,16 +232,20 @@ pub const LanguageServer = struct {
     pub fn didChangeTextDocument(self: *LanguageServer, uri: []const u8, text: []const u8, version: i32) !void {
         if (self.documents.getPtr(uri)) |doc| {
             const old_text = doc.text;
-            doc.text = try self.allocator.dupe(u8, text);
-            errdefer {
-                self.allocator.free(doc.text);
-                doc.text = old_text;
-            };
-            self.allocator.free(old_text);
+            const old_version = doc.version;
+            const new_text = try self.allocator.dupe(u8, text);
+            doc.text = new_text;
             doc.version = version;
-            doc.diagnostics.clearRetainingCapacity();
+            errdefer {
+                self.allocator.free(new_text);
+                doc.text = old_text;
+                doc.version = old_version;
+            }
 
+            doc.clearDiagnostics(self.allocator);
             try self.analyzeDocument(doc);
+            // Only free old_text once analyzeDocument has succeeded.
+            self.allocator.free(old_text);
         }
     }
 
@@ -247,7 +272,7 @@ pub const LanguageServer = struct {
 
         // Parse
         const tokens_slice = try tokens.toOwnedSlice();
-        errdefer self.allocator.free(tokens_slice);
+        defer self.allocator.free(tokens_slice);
 
         var parser = parser_mod.Parser.init(self.allocator, tokens_slice);
         defer parser.deinit();
@@ -268,6 +293,10 @@ pub const LanguageServer = struct {
             return;
         };
 
+        if (doc.ast) |old_program| {
+            old_program.deinit(self.allocator);
+            self.allocator.destroy(old_program);
+        }
         doc.ast = program;
 
         // Semantic analysis
@@ -472,7 +501,6 @@ pub const LanguageServer = struct {
         _ = position;
 
         const doc = self.documents.get(uri) orelse return &[_]CompletionItem{};
-        _ = doc;
 
         var items = std.ArrayList(CompletionItem).init(self.allocator);
         errdefer items.deinit();
@@ -623,25 +651,33 @@ pub const LanguageServer = struct {
             .Array => |array| blk: {
                 var buf = std.ArrayList(u8).init(self.allocator);
                 defer buf.deinit();
+                const elem = try self.formatTypeAnnotation(array.element_type);
+                defer self.allocator.free(elem);
                 try buf.append('[');
-                try buf.appendSlice(try self.formatTypeAnnotation(array.element_type));
+                try buf.appendSlice(elem);
                 try buf.append(']');
                 break :blk try buf.toOwnedSlice();
             },
             .Optional => |optional| blk: {
                 var buf = std.ArrayList(u8).init(self.allocator);
                 defer buf.deinit();
-                try buf.appendSlice(try self.formatTypeAnnotation(optional.inner));
+                const inner = try self.formatTypeAnnotation(optional.inner);
+                defer self.allocator.free(inner);
+                try buf.appendSlice(inner);
                 try buf.append('?');
                 break :blk try buf.toOwnedSlice();
             },
             .Result => |result| blk: {
                 var buf = std.ArrayList(u8).init(self.allocator);
                 defer buf.deinit();
+                const ok_str = try self.formatTypeAnnotation(result.ok_type);
+                defer self.allocator.free(ok_str);
+                const err_str = try self.formatTypeAnnotation(result.err_type);
+                defer self.allocator.free(err_str);
                 try buf.appendSlice("Result<");
-                try buf.appendSlice(try self.formatTypeAnnotation(result.ok_type));
+                try buf.appendSlice(ok_str);
                 try buf.appendSlice(", ");
-                try buf.appendSlice(try self.formatTypeAnnotation(result.err_type));
+                try buf.appendSlice(err_str);
                 try buf.append('>');
                 break :blk try buf.toOwnedSlice();
             },
@@ -651,12 +687,16 @@ pub const LanguageServer = struct {
                 try buf.appendSlice("fn(");
                 for (function.params, 0..) |param, i| {
                     if (i > 0) try buf.appendSlice(", ");
-                    try buf.appendSlice(try self.formatTypeAnnotation(param));
+                    const param_str = try self.formatTypeAnnotation(param);
+                    defer self.allocator.free(param_str);
+                    try buf.appendSlice(param_str);
                 }
                 try buf.append(')');
                 if (function.return_type) |ret| {
+                    const ret_str = try self.formatTypeAnnotation(ret);
+                    defer self.allocator.free(ret_str);
                     try buf.appendSlice(" -> ");
-                    try buf.appendSlice(try self.formatTypeAnnotation(ret));
+                    try buf.appendSlice(ret_str);
                 }
                 break :blk try buf.toOwnedSlice();
             },
@@ -977,6 +1017,7 @@ pub const LanguageServer = struct {
                         if (std.mem.eql(u8, func_decl.name, name)) {
                             // Format function signature with documentation
                             const signature = try self.formatFunctionSignature(func_decl);
+                            defer self.allocator.free(signature);
                             var buf = std.ArrayList(u8).init(self.allocator);
                             defer buf.deinit();
 
@@ -1000,8 +1041,10 @@ pub const LanguageServer = struct {
                                 try buf.appendSlice("  ");
                                 try buf.appendSlice(field.name);
                                 if (field.type_annotation) |type_ann| {
+                                    const formatted = try self.formatTypeAnnotation(type_ann);
+                                    defer self.allocator.free(formatted);
                                     try buf.appendSlice(": ");
-                                    try buf.appendSlice(try self.formatTypeAnnotation(type_ann));
+                                    try buf.appendSlice(formatted);
                                 }
                                 try buf.appendSlice(",\n");
                             }
@@ -1027,7 +1070,9 @@ pub const LanguageServer = struct {
                                     for (variant.fields, 0..) |field, i| {
                                         if (i > 0) try buf.appendSlice(", ");
                                         if (field.type_annotation) |type_ann| {
-                                            try buf.appendSlice(try self.formatTypeAnnotation(type_ann));
+                                            const formatted = try self.formatTypeAnnotation(type_ann);
+                                            defer self.allocator.free(formatted);
+                                            try buf.appendSlice(formatted);
                                         }
                                     }
                                     try buf.appendSlice(")");
@@ -1047,8 +1092,10 @@ pub const LanguageServer = struct {
                             try buf.appendSlice("```home\nconst ");
                             try buf.appendSlice(const_decl.name);
                             if (const_decl.type_annotation) |type_ann| {
+                                const formatted = try self.formatTypeAnnotation(type_ann);
+                                defer self.allocator.free(formatted);
                                 try buf.appendSlice(": ");
-                                try buf.appendSlice(try self.formatTypeAnnotation(type_ann));
+                                try buf.appendSlice(formatted);
                             }
                             try buf.appendSlice("\n```");
                             return try buf.toOwnedSlice();

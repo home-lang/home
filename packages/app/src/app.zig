@@ -179,21 +179,48 @@ pub const Headers = struct {
         self.entries.deinit(self.allocator);
     }
 
+    fn hasHeaderInjection(s: []const u8) bool {
+        for (s) |c| {
+            if (c == '\r' or c == '\n' or c == 0) return true;
+        }
+        return false;
+    }
+
     pub fn set(self: *Self, name: []const u8, value: []const u8) !void {
+        if (name.len == 0 or hasHeaderInjection(name) or hasHeaderInjection(value)) {
+            return error.InvalidHeader;
+        }
         const lower_name = try self.toLower(name);
         errdefer self.allocator.free(lower_name);
 
-        // Check if header exists
+        // Check if header exists — dupe new value BEFORE freeing old to avoid OOM UAF/double-free
         for (self.entries.items) |*entry| {
             if (std.mem.eql(u8, entry.name, lower_name)) {
+                const new_val = try self.allocator.dupe(u8, value);
                 self.allocator.free(lower_name);
                 self.allocator.free(entry.value);
-                entry.value = try self.allocator.dupe(u8, value);
+                entry.value = new_val;
                 return;
             }
         }
 
         const value_copy = try self.allocator.dupe(u8, value);
+        errdefer self.allocator.free(value_copy);
+        try self.entries.append(self.allocator, .{
+            .name = lower_name,
+            .value = value_copy,
+        });
+    }
+
+    /// Append a header without overwriting existing entries with the same name (e.g. Set-Cookie).
+    pub fn append(self: *Self, name: []const u8, value: []const u8) !void {
+        if (name.len == 0 or hasHeaderInjection(name) or hasHeaderInjection(value)) {
+            return error.InvalidHeader;
+        }
+        const lower_name = try self.toLower(name);
+        errdefer self.allocator.free(lower_name);
+        const value_copy = try self.allocator.dupe(u8, value);
+        errdefer self.allocator.free(value_copy);
         try self.entries.append(self.allocator, .{
             .name = lower_name,
             .value = value_copy,
@@ -298,7 +325,14 @@ pub const Request = struct {
     pub fn deinit(self: *Self) void {
         self.headers.deinit();
         self.params.deinit();
-        if (self._query_params) |*qp| qp.deinit();
+        if (self._query_params) |*qp| {
+            var it = qp.iterator();
+            while (it.next()) |entry| {
+                self.allocator.free(entry.key_ptr.*);
+                self.allocator.free(entry.value_ptr.*);
+            }
+            qp.deinit();
+        }
         if (self._cookies) |*c| c.deinit();
     }
 
@@ -345,7 +379,7 @@ pub const Request = struct {
     /// Check if request is AJAX
     pub fn isAjax(self: *const Self) bool {
         if (self.headers.get("x-requested-with")) |xrw| {
-            return std.mem.eql(u8, xrw, "xmlhttprequest");
+            return std.ascii.eqlIgnoreCase(xrw, "xmlhttprequest");
         }
         return false;
     }
@@ -366,45 +400,59 @@ pub const Request = struct {
             if (std.mem.indexOf(u8, pair, "=")) |eq_idx| {
                 const key = pair[0..eq_idx];
                 const value = pair[eq_idx + 1 ..];
-                // Replace '+' with ' ' (application/x-www-form-urlencoded).
-                const decoded_key = self.simpleUrlDecode(key) catch key;
-                const decoded_value = self.simpleUrlDecode(value) catch value;
-                result.put(decoded_key, decoded_value) catch continue;
+                const decoded_key = self.simpleUrlDecodeOwned(key) catch continue;
+                const decoded_value = self.simpleUrlDecodeOwned(value) catch {
+                    self.allocator.free(decoded_key);
+                    continue;
+                };
+                if (result.getPtr(decoded_key)) |existing_val| {
+                    self.allocator.free(decoded_key);
+                    self.allocator.free(existing_val.*);
+                    existing_val.* = decoded_value;
+                } else {
+                    result.put(decoded_key, decoded_value) catch {
+                        self.allocator.free(decoded_key);
+                        self.allocator.free(decoded_value);
+                        continue;
+                    };
+                }
             }
         }
 
         return result;
     }
 
-    /// Minimal percent-decode: handles %XX sequences and + → space.
-    fn simpleUrlDecode(self: *Self, input: []const u8) ![]const u8 {
-        // Quick check: skip allocation if nothing to decode.
-        if (std.mem.indexOfAny(u8, input, "%+") == null) return input;
-        var buf = std.ArrayList(u8).init(self.allocator);
+    /// Percent-decode (%XX and '+' -> space), always returning an allocator-owned slice.
+    fn simpleUrlDecodeOwned(self: *Self, input: []const u8) ![]u8 {
+        if (std.mem.indexOfAny(u8, input, "%+") == null) {
+            return self.allocator.dupe(u8, input);
+        }
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer buf.deinit(self.allocator);
         var i: usize = 0;
         while (i < input.len) {
             if (input[i] == '%' and i + 2 < input.len) {
                 const hi = std.fmt.charToDigit(input[i + 1], 16) catch {
-                    try buf.append(input[i]);
+                    try buf.append(self.allocator, input[i]);
                     i += 1;
                     continue;
                 };
                 const lo = std.fmt.charToDigit(input[i + 2], 16) catch {
-                    try buf.append(input[i]);
+                    try buf.append(self.allocator, input[i]);
                     i += 1;
                     continue;
                 };
-                try buf.append((hi << 4) | lo);
+                try buf.append(self.allocator, (hi << 4) | lo);
                 i += 3;
             } else if (input[i] == '+') {
-                try buf.append(' ');
+                try buf.append(self.allocator, ' ');
                 i += 1;
             } else {
-                try buf.append(input[i]);
+                try buf.append(self.allocator, input[i]);
                 i += 1;
             }
         }
-        return buf.toOwnedSlice();
+        return buf.toOwnedSlice(self.allocator);
     }
 
     fn parseCookies(self: *Self) ?std.StringHashMap([]const u8) {
@@ -514,8 +562,15 @@ pub const Response = struct {
         _ = try self.setHeader("Location", url);
     }
 
-    /// Set a cookie
+    /// Set a cookie (validates against CRLF/semicolon injection and preserves multiple Set-Cookie headers)
     pub fn setCookie(self: *Self, name: []const u8, value: []const u8, options: CookieOptions) !void {
+        for (name) |c| {
+            if (c == '\r' or c == '\n' or c == 0 or c == ';' or c == '=') return error.InvalidHeader;
+        }
+        for (value) |c| {
+            if (c == '\r' or c == '\n' or c == 0 or c == ';') return error.InvalidHeader;
+        }
+
         var cookie_parts: std.ArrayListUnmanaged(u8) = .empty;
         defer cookie_parts.deinit(self.allocator);
 
@@ -530,10 +585,12 @@ pub const Response = struct {
             try cookie_parts.appendSlice(self.allocator, part);
         }
         if (options.path) |p| {
+            if (Headers.hasHeaderInjection(p) or std.mem.indexOfScalar(u8, p, ';') != null) return error.InvalidHeader;
             try cookie_parts.appendSlice(self.allocator, "; Path=");
             try cookie_parts.appendSlice(self.allocator, p);
         }
         if (options.domain) |domain| {
+            if (Headers.hasHeaderInjection(domain) or std.mem.indexOfScalar(u8, domain, ';') != null) return error.InvalidHeader;
             try cookie_parts.appendSlice(self.allocator, "; Domain=");
             try cookie_parts.appendSlice(self.allocator, domain);
         }
@@ -544,11 +601,12 @@ pub const Response = struct {
             try cookie_parts.appendSlice(self.allocator, "; HttpOnly");
         }
         if (options.same_site) |same_site| {
+            if (Headers.hasHeaderInjection(same_site) or std.mem.indexOfScalar(u8, same_site, ';') != null) return error.InvalidHeader;
             try cookie_parts.appendSlice(self.allocator, "; SameSite=");
             try cookie_parts.appendSlice(self.allocator, same_site);
         }
 
-        _ = try self.setHeader("Set-Cookie", cookie_parts.items);
+        try self.headers.append("Set-Cookie", cookie_parts.items);
     }
 
     /// Build HTTP response bytes
@@ -604,6 +662,7 @@ pub const Context = struct {
     state: std.StringHashMap(*anyopaque),
     _next_index: usize,
     _middlewares: []const *const fn (*Context) anyerror!void,
+    _route_middlewares: []const *const fn (*Context) anyerror!void,
     _handler: ?*const fn (*Context) anyerror!void,
 
     const Self = @This();
@@ -622,6 +681,7 @@ pub const Context = struct {
             .state = std.StringHashMap(*anyopaque).init(allocator),
             ._next_index = 0,
             ._middlewares = &.{},
+            ._route_middlewares = &.{},
             ._handler = null,
         };
     }
@@ -630,10 +690,15 @@ pub const Context = struct {
         self.state.deinit();
     }
 
-    /// Call next middleware
+    /// Call next middleware (global middlewares first, then route/group middlewares, then handler)
     pub fn next(self: *Self) !void {
-        if (self._next_index < self._middlewares.len) {
-            const middleware = self._middlewares[self._next_index];
+        const idx = self._next_index;
+        if (idx < self._middlewares.len) {
+            const middleware = self._middlewares[idx];
+            self._next_index += 1;
+            try middleware(self);
+        } else if (idx - self._middlewares.len < self._route_middlewares.len) {
+            const middleware = self._route_middlewares[idx - self._middlewares.len];
             self._next_index += 1;
             try middleware(self);
         } else if (self._handler) |handler| {
@@ -751,6 +816,9 @@ pub const Router = struct {
         for (self.routes.items) |route| {
             self.allocator.free(route.pattern);
             self.allocator.free(route.segments);
+            if (route.middlewares.len > 0) {
+                self.allocator.free(route.middlewares);
+            }
         }
         self.routes.deinit(self.allocator);
         // Free all groups created by this router
@@ -769,16 +837,33 @@ pub const Router = struct {
 
     /// Register a route
     pub fn add(self: *Self, method: Method, pattern: []const u8, handler: HandlerFn) !void {
+        try self.addWithMiddlewares(method, pattern, handler, &.{});
+    }
+
+    /// Register a route with route-specific middlewares (copied into router-owned storage)
+    pub fn addWithMiddlewares(
+        self: *Self,
+        method: Method,
+        pattern: []const u8,
+        handler: HandlerFn,
+        middlewares: []const MiddlewareFn,
+    ) !void {
         const pattern_copy = try self.allocator.dupe(u8, pattern);
         errdefer self.allocator.free(pattern_copy);
         const segments = try self.compilePattern(pattern_copy);
+        errdefer self.allocator.free(segments);
+        const mw_copy: []const MiddlewareFn = if (middlewares.len > 0)
+            try self.allocator.dupe(MiddlewareFn, middlewares)
+        else
+            &.{};
+        errdefer if (mw_copy.len > 0) self.allocator.free(mw_copy);
 
         try self.routes.append(self.allocator, .{
             .method = method,
             .pattern = pattern_copy,
             .segments = segments,
             .handler = handler,
-            .middlewares = &.{},
+            .middlewares = mw_copy,
             .name = null,
         });
     }
@@ -940,7 +1025,7 @@ pub const RouteGroup = struct {
     pub fn add(self: *Self, method: Method, pattern: []const u8, handler: HandlerFn) !void {
         const full = try self.fullPath(pattern);
         defer self.allocator.free(full);
-        try self.router.add(method, full, handler);
+        try self.router.addWithMiddlewares(method, full, handler, self.middlewares.items);
     }
 
     pub fn get(self: *Self, pattern: []const u8, handler: HandlerFn) !void {
@@ -1343,16 +1428,14 @@ pub const Logger = struct {
 pub const ErrorHandler = struct {
     handlers: std.ArrayListUnmanaged(ErrorHandlerFn),
     allocator: std.mem.Allocator,
-    logger: *Logger,
 
     const ErrorHandlerFn = *const fn (anyerror, *Context) void;
     const Self = @This();
 
-    pub fn init(allocator: std.mem.Allocator, logger: *Logger) Self {
+    pub fn init(allocator: std.mem.Allocator) Self {
         return .{
             .handlers = .empty,
             .allocator = allocator,
-            .logger = logger,
         };
     }
 
@@ -1365,8 +1448,8 @@ pub const ErrorHandler = struct {
     }
 
     pub fn handle(self: *Self, err: anyerror, ctx: *Context) void {
-        // Log the error
-        self.logger.err("Request error: {s} - {s}", .{ ctx.request.path, @errorName(err) });
+        // Log the error via the live Application logger (avoids dangling stack pointer)
+        ctx.app.logger.err("Request error: {s} - {s}", .{ ctx.request.path, @errorName(err) });
 
         // Call custom handlers
         for (self.handlers.items) |handler| {
@@ -1440,23 +1523,23 @@ pub const Middleware = struct {
     }
 
     fn generateUuid(buf: *[36]u8) []const u8 {
-        const timestamp = std.time.nanoTimestamp();
-        const hash: u64 = @bitCast(timestamp);
+        var bytes: [16]u8 = undefined;
+        std.crypto.random.bytes(&bytes);
+        // Set RFC 4122 UUID version 4 and variant bits
+        bytes[6] = (bytes[6] & 0x0f) | 0x40;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
 
         const hex = "0123456789abcdef";
-        var i: usize = 0;
-        var h = hash;
-
-        while (i < 36) : (i += 1) {
-            if (i == 8 or i == 13 or i == 18 or i == 23) {
-                buf[i] = '-';
-            } else {
-                buf[i] = hex[@as(usize, @intCast(h & 0xf))];
-                h >>= 4;
-                if (h == 0) h = hash ^ @as(u64, i);
+        var out: usize = 0;
+        for (bytes, 0..) |b, idx| {
+            if (idx == 4 or idx == 6 or idx == 8 or idx == 10) {
+                buf[out] = '-';
+                out += 1;
             }
+            buf[out] = hex[b >> 4];
+            buf[out + 1] = hex[b & 0x0f];
+            out += 2;
         }
-
         return buf;
     }
 };
@@ -1523,21 +1606,75 @@ pub const Server = struct {
         const client = try posix.accept(listener, &client_addr, &addr_len, 0);
         defer posix.close(client);
 
+        // Enforce socket read/write timeouts to prevent Slowloris hangs
+        const timeout = posix.timeval{ .sec = 15, .usec = 0 };
+        posix.setsockopt(client, posix.SOL.SOCKET, posix.SO.RCVTIMEO, &std.mem.toBytes(timeout)) catch {};
+        posix.setsockopt(client, posix.SOL.SOCKET, posix.SO.SNDTIMEO, &std.mem.toBytes(timeout)) catch {};
+
         self.handleConnection(client) catch |e| {
             self.app.logger.err("Connection error: {s}", .{@errorName(e)});
         };
     }
 
     fn handleConnection(self: *Self, client: posix.socket_t) !void {
-        var buf: [8192]u8 = undefined;
-        const bytes_read = try posix.read(client, &buf);
+        const max_request_bytes: usize = 10 * 1024 * 1024;
+        const max_header_bytes: usize = 64 * 1024;
+        var req_buf: std.ArrayListUnmanaged(u8) = .empty;
+        defer req_buf.deinit(self.app.allocator);
 
-        if (bytes_read == 0) return;
+        var chunk: [8192]u8 = undefined;
+        var header_end: ?usize = null;
+        var expected_total: ?usize = null;
 
-        const request_data = buf[0..bytes_read];
+        // Loop reads until full headers + Content-Length body have arrived
+        while (true) {
+            const bytes_read = try posix.read(client, &chunk);
+            if (bytes_read == 0) break;
+            if (bytes_read > max_request_bytes - req_buf.items.len) {
+                return error.RequestTooLarge;
+            }
+            try req_buf.appendSlice(self.app.allocator, chunk[0..bytes_read]);
+
+            if (header_end == null) {
+                if (std.mem.indexOf(u8, req_buf.items, "\r\n\r\n")) |idx| {
+                    if (idx + 4 > max_header_bytes) return error.HeadersTooLarge;
+                    header_end = idx + 4;
+                    var content_len: usize = 0;
+                    var seen_content_length = false;
+                    var lines = std.mem.splitSequence(u8, req_buf.items[0..idx], "\r\n");
+                    _ = lines.next();
+                    while (lines.next()) |line| {
+                        if (std.mem.indexOfScalar(u8, line, ':')) |colon| {
+                            const hname = std.mem.trim(u8, line[0..colon], " \t");
+                            if (std.ascii.eqlIgnoreCase(hname, "transfer-encoding")) {
+                                return error.UnsupportedTransferEncoding;
+                            }
+                            if (std.ascii.eqlIgnoreCase(hname, "content-length")) {
+                                const hval = std.mem.trim(u8, line[colon + 1 ..], " \t");
+                                const parsed = std.fmt.parseInt(usize, hval, 10) catch return error.InvalidRequest;
+                                if (seen_content_length and parsed != content_len) {
+                                    return error.InvalidRequest;
+                                }
+                                seen_content_length = true;
+                                content_len = parsed;
+                            }
+                        }
+                    }
+                    if (content_len > max_request_bytes - header_end.?) return error.RequestTooLarge;
+                    expected_total = header_end.? + content_len;
+                } else if (req_buf.items.len > max_header_bytes) {
+                    return error.HeadersTooLarge;
+                }
+            }
+            if (expected_total) |total| {
+                if (req_buf.items.len >= total) break;
+            }
+        }
+
+        if (req_buf.items.len == 0) return;
 
         // Parse request
-        var request = try self.parseRequest(request_data);
+        var request = try self.parseRequest(req_buf.items);
         defer request.deinit();
 
         var response = Response.init(self.app.allocator);
@@ -1546,11 +1683,16 @@ pub const Server = struct {
         // Handle the request
         self.app.handleRequest(&request, &response);
 
-        // Send response
+        // Send full response looping over short writes
         const response_bytes = try response.build();
         defer self.app.allocator.free(response_bytes);
 
-        _ = try posix.write(client, response_bytes);
+        var written: usize = 0;
+        while (written < response_bytes.len) {
+            const n = try posix.write(client, response_bytes[written..]);
+            if (n == 0) return error.ConnectionClosed;
+            written += n;
+        }
     }
 
     fn parseRequest(self: *Self, data: []const u8) !Request {
@@ -1624,16 +1766,14 @@ pub const Application = struct {
 
     /// Create a new application instance
     pub fn init(allocator: std.mem.Allocator) Self {
-        var logger = Logger.init(allocator);
-
         return .{
             .allocator = allocator,
             .router = Router.init(allocator),
             .container = Container.init(allocator),
             .config = Config.init(allocator),
             .events = EventEmitter.init(allocator),
-            .logger = logger,
-            .error_handler = ErrorHandler.init(allocator, &logger),
+            .logger = Logger.init(allocator),
+            .error_handler = ErrorHandler.init(allocator),
             .providers = .empty,
             .booted = false,
             .name = "Home App",
@@ -1861,8 +2001,9 @@ pub const Application = struct {
                 request.params.put(entry.key_ptr.*, entry.value_ptr.*) catch {};
             }
 
-            // Set up middleware chain
+            // Set up middleware chain (global + route/group middlewares)
             ctx._middlewares = self.router.global_middlewares.items;
+            ctx._route_middlewares = m.route.middlewares;
             ctx._handler = m.route.handler;
 
             // Execute middleware chain

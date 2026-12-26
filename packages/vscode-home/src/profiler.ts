@@ -53,8 +53,8 @@ export class HomeProfiler {
             vscode.StatusBarAlignment.Right,
             100
         );
-        this._statusBarItem.text = "$(pulse) Home Profiler";
-        this._statusBarItem.command = 'ion.profiler.viewReport';
+        this._statusBarItem.text = '$(pulse) Home Profiler';
+        this._statusBarItem.command = 'home.profiler.viewReport';
     }
 
     public async start(program?: string): Promise<void> {
@@ -94,6 +94,12 @@ export class HomeProfiler {
 
             this._process.stderr?.on('data', (data) => {
                 this._outputChannel.appendLine(`[ERROR] ${data.toString()}`);
+            });
+
+            this._process.on('error', (err) => {
+                this._outputChannel.appendLine(`Profiler process error: ${err.message}`);
+                this.stop();
+                vscode.window.showErrorMessage(`Failed to run profiler: ${err.message}`);
             });
 
             this._process.on('exit', async (code) => {
@@ -198,7 +204,7 @@ export class HomeProfiler {
             'ionProfiler',
             'Home Profiler Report',
             vscode.ViewColumn.One,
-            { enableScripts: true }
+            { enableScripts: false }
         );
 
         panel.webview.html = this.getReportHtml(reportData);
@@ -246,14 +252,20 @@ export class HomeProfiler {
     }
 
     private getReportHtml(reportData: ProfileReport): string {
+        const safeNum = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
         const summary = reportData.summary;
-        const totalTime = summary.totalTime || 1; // avoid divide-by-zero in % column
+        const summaryTotalTime = safeNum(summary?.totalTime);
+        const totalTime = summaryTotalTime || 1; // avoid divide-by-zero in % column
+        const functionCount = Math.trunc(safeNum(summary?.functionCount));
+        const topFunctions = Array.isArray(summary?.topFunctions) ? summary.topFunctions : [];
+        const entries = Array.isArray(reportData.data) ? reportData.data.slice(0, 100) : [];
 
         return `
             <!DOCTYPE html>
             <html lang="en">
             <head>
                 <meta charset="UTF-8">
+                <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';">
                 <meta name="viewport" content="width=device-width, initial-scale=1.0">
                 <title>Home Profiler Report</title>
                 <style>
@@ -311,10 +323,10 @@ export class HomeProfiler {
                 <div class="summary">
                     <h2>Summary</h2>
                     <div class="summary-item">
-                        <span class="summary-label">Total Time:</span> ${summary.totalTime.toFixed(2)}ms
+                        <span class="summary-label">Total Time:</span> ${escapeHtml(summaryTotalTime.toFixed(2))}ms
                     </div>
                     <div class="summary-item">
-                        <span class="summary-label">Functions Profiled:</span> ${summary.functionCount}
+                        <span class="summary-label">Functions Profiled:</span> ${escapeHtml(functionCount)}
                     </div>
                 </div>
 
@@ -332,27 +344,40 @@ export class HomeProfiler {
                         </tr>
                     </thead>
                     <tbody>
-                        ${summary.topFunctions.map((fn) => `
+                        ${topFunctions.map((fn) => {
+                            const calls = Math.trunc(safeNum(fn.callCount));
+                            const fnTotal = safeNum(fn.totalTime);
+                            const fnAvg = safeNum(fn.avgTime);
+                            const fnMin = safeNum(fn.minTime);
+                            const fnMax = safeNum(fn.maxTime);
+                            const pct = (fnTotal / totalTime) * 100;
+                            return `
                             <tr>
                                 <td><code>${escapeHtml(fn.name)}</code></td>
-                                <td>${fn.callCount}</td>
-                                <td>${fn.totalTime.toFixed(2)}</td>
-                                <td>${fn.avgTime.toFixed(2)}</td>
-                                <td>${fn.minTime.toFixed(2)}</td>
-                                <td>${fn.maxTime.toFixed(2)}</td>
-                                <td>${((fn.totalTime / totalTime) * 100).toFixed(1)}%</td>
+                                <td>${escapeHtml(calls)}</td>
+                                <td>${escapeHtml(fnTotal.toFixed(2))}</td>
+                                <td>${escapeHtml(fnAvg.toFixed(2))}</td>
+                                <td>${escapeHtml(fnMin.toFixed(2))}</td>
+                                <td>${escapeHtml(fnMax.toFixed(2))}</td>
+                                <td>${escapeHtml(pct.toFixed(1))}%</td>
                             </tr>
-                        `).join('')}
+                        `;
+                        }).join('')}
                     </tbody>
                 </table>
 
                 <h2>Call Timeline</h2>
                 <div id="timeline">
-                    ${reportData.data.slice(0, 100).map((entry) => `
+                    ${entries.map((entry) => {
+                        const dur = typeof entry.duration === 'number' && Number.isFinite(entry.duration)
+                            ? `${entry.duration.toFixed(2)}ms`
+                            : 'N/A';
+                        return `
                         <div style="margin: 5px 0;">
-                            <code>${escapeHtml(entry.name)}</code> - ${entry.duration?.toFixed(2) ?? 'N/A'}ms
+                            <code>${escapeHtml(entry.name)}</code> - ${escapeHtml(dur)}
                         </div>
-                    `).join('')}
+                    `;
+                    }).join('')}
                 </div>
             </body>
             </html>
