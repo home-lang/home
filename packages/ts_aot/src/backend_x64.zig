@@ -1112,22 +1112,37 @@ pub const X64SsaBackend = struct {
 
                 if (ra != work) try self.asm_buf.movRegReg(work, ra);
 
-                // Immediate fast paths.
+                // Immediate fast paths (prefer compact 4-byte `imm8` & 3-byte `shift by 1` encodings!).
                 if (rb_loc == .inline_const) {
                     const imm = rb_loc.inline_const;
                     if (inst.op == .add_i64 and fitsI32(imm)) {
-                        try self.asm_buf.addRegImm32(work, @intCast(imm));
+                        if (imm >= -128 and imm <= 127) {
+                            const rex: u8 = if (work.needsRexPrefix()) 0x49 else 0x48;
+                            try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ rex, 0x83, 0xC0 | work.encodeModRM(), @bitCast(@as(i8, @intCast(imm))) });
+                        } else {
+                            try self.asm_buf.addRegImm32(work, @intCast(imm));
+                        }
                         try self.storeRegToVal(plan, inst.id, work);
                         return;
                     }
                     if (inst.op == .sub_i64 and fitsI32(imm)) {
-                        try self.asm_buf.subRegImm32(work, @intCast(imm));
+                        if (imm >= -128 and imm <= 127) {
+                            const rex: u8 = if (work.needsRexPrefix()) 0x49 else 0x48;
+                            try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ rex, 0x83, 0xE8 | work.encodeModRM(), @bitCast(@as(i8, @intCast(imm))) });
+                        } else {
+                            try self.asm_buf.subRegImm32(work, @intCast(imm));
+                        }
                         try self.storeRegToVal(plan, inst.id, work);
                         return;
                     }
                     if (inst.op == .mul_i64 and imm > 0 and ((@as(u64, @intCast(imm)) & (@as(u64, @intCast(imm)) - 1)) == 0)) {
                         const k: u8 = @intCast(@ctz(@as(u64, @intCast(imm))));
-                        if (k >= 1 and k <= 63) {
+                        if (k == 1) {
+                            const rex: u8 = if (work.needsRexPrefix()) 0x49 else 0x48;
+                            try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ rex, 0xD1, 0xE0 | work.encodeModRM() });
+                            try self.storeRegToVal(plan, inst.id, work);
+                            return;
+                        } else if (k >= 2 and k <= 63) {
                             try self.asm_buf.shlRegImm8(work, k);
                             try self.storeRegToVal(plan, inst.id, work);
                             return;
@@ -1152,19 +1167,33 @@ pub const X64SsaBackend = struct {
                         return;
                     }
                     if (inst.op == .bit_xor and fitsI32(imm)) {
-                        try self.asm_buf.xorRegImm32(work, @intCast(imm));
+                        if (imm >= -128 and imm <= 127) {
+                            const rex: u8 = if (work.needsRexPrefix()) 0x49 else 0x48;
+                            try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ rex, 0x83, 0xF0 | work.encodeModRM(), @bitCast(@as(i8, @intCast(imm))) });
+                        } else {
+                            try self.asm_buf.xorRegImm32(work, @intCast(imm));
+                        }
                         try self.storeRegToVal(plan, inst.id, work);
                         return;
                     }
                     if (inst.op == .shl and imm >= 0 and imm <= 63) {
-                        try self.asm_buf.shlRegImm8(work, @intCast(imm));
+                        if (imm == 1) {
+                            const rex: u8 = if (work.needsRexPrefix()) 0x49 else 0x48;
+                            try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ rex, 0xD1, 0xE0 | work.encodeModRM() });
+                        } else {
+                            try self.asm_buf.shlRegImm8(work, @intCast(imm));
+                        }
                         try self.storeRegToVal(plan, inst.id, work);
                         return;
                     }
                     if (inst.op == .shr and imm >= 0 and imm <= 63) {
-                        // sar r64, imm8: REX.W + C1 /7 ib
                         const rex: u8 = if (work.needsRexPrefix()) 0x49 else 0x48;
-                        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ rex, 0xC1, 0xF8 | work.encodeModRM(), @intCast(imm) });
+                        if (imm == 1) {
+                            try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ rex, 0xD1, 0xF8 | work.encodeModRM() });
+                        } else {
+                            // sar r64, imm8: REX.W + C1 /7 ib
+                            try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ rex, 0xC1, 0xF8 | work.encodeModRM(), @intCast(imm) });
+                        }
                         try self.storeRegToVal(plan, inst.id, work);
                         return;
                     }
@@ -1349,6 +1378,12 @@ pub const X64SsaBackend = struct {
                     const rex: u8 = if (ra.needsRexPrefix()) 0x49 else 0x48;
                     const imm8: u8 = @bitCast(@as(i8, @intCast(rb_loc.inline_const)));
                     try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ rex, 0x83, 0xF8 | ra.encodeModRM(), imm8 });
+                } else if (rb_loc == .inline_const and fitsI32(rb_loc.inline_const)) {
+                    // Direct 7-byte `cmp ra, imm32` (REX.W + 81 /7 id) instead of loading imm into r10 + cmp!
+                    const rex: u8 = if (ra.needsRexPrefix()) 0x49 else 0x48;
+                    var imm_bytes: [4]u8 = undefined;
+                    std.mem.writeInt(i32, &imm_bytes, @intCast(rb_loc.inline_const), .little);
+                    try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ rex, 0x81, 0xF8 | ra.encodeModRM(), imm_bytes[0], imm_bytes[1], imm_bytes[2], imm_bytes[3] });
                 } else {
                     const rb = try self.loadValToReg(plan, inst.b, .r10);
                     try self.asm_buf.cmpRegReg(ra, rb);
