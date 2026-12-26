@@ -2091,7 +2091,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (t === 'number' || t === 'boolean') return ` Received type ${t} (${val})`;
       if (t === 'bigint') return ` Received type bigint (${val}n)`;
       if (t === 'symbol') return ` Received type symbol (${String(val)})`;
-      if (t === 'function') return ` Received function ${val.name || ''}`.trimEnd();
+      if (t === 'function') return ` Received function ${val.name || ''}`;
       return ` Received an instance of ${(val.constructor && val.constructor.name) || 'Object'}`;
     };
     const toPath = (p, allowInvalid = false, argName = 'path') => {
@@ -12727,7 +12727,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (t === 'boolean') return ` Received type boolean (${val})`;
       if (t === 'bigint') return ` Received type bigint (${val}n)`;
       if (t === 'symbol') return ` Received type symbol (${String(val)})`;
-      if (t === 'function') return ` Received function ${val.name || ''}`.trimEnd();
+      if (t === 'function') return ` Received function ${val.name || ''}`;
       const ctor = val.constructor && val.constructor.name ? val.constructor.name : 'Object';
       return ` Received an instance of ${ctor}`;
     }
@@ -13244,17 +13244,27 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return fn;
     };
 
-    vmMod.measureMemory = async function measureMemory(options = {}) {
+    let measureMemoryWarned = false;
+    vmMod.measureMemory = function measureMemory(options = {}) {
       if (options !== undefined && (typeof options !== 'object' || options === null)) {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${vmReceived(options)}`, TypeError);
       }
       const mode = options && options.mode !== undefined ? options.mode : 'summary';
       const execution = options && options.execution !== undefined ? options.execution : 'default';
       if (mode !== 'summary' && mode !== 'detailed') {
-        throw nodeErr('ERR_INVALID_ARG_VALUE', 'The property "options.mode" must be "summary" or "detailed".', TypeError);
+        throw nodeErr('ERR_INVALID_ARG_VALUE', `The property "options.mode" must be "summary" or "detailed". Received ${String(mode)}`, TypeError);
       }
       if (execution !== 'default' && execution !== 'eager') {
-        throw nodeErr('ERR_INVALID_ARG_VALUE', 'The property "options.execution" must be "default" or "eager".', TypeError);
+        throw nodeErr('ERR_INVALID_ARG_VALUE', `The property "options.execution" must be "default" or "eager". Received ${String(execution)}`, TypeError);
+      }
+      if (!measureMemoryWarned) {
+        measureMemoryWarned = true;
+        if (typeof process !== 'undefined' && typeof process.emitWarning === 'function') {
+          process.emitWarning(
+            'vm.measureMemory is an experimental feature and might change at any time',
+            'ExperimentalWarning'
+          );
+        }
       }
       const stats = typeof nativeMeasureMemory === 'function'
         ? nativeMeasureMemory(execution === 'eager')
@@ -13293,8 +13303,856 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           jsMemoryRange: [0, externalBytes],
         };
       }
-      return result;
+      return Promise.resolve(result);
     };
+
+    // Experimental vm.Module, vm.SyntheticModule, vm.SourceTextModule
+    const vmModuleState = new WeakMap();
+    const vmCtxModCounter = new WeakMap();
+    let vmGlobalModCounter = 0;
+    const inspectCustomSym = Symbol.for('nodejs.util.inspect.custom');
+
+    function nextVmModuleIdentifier(ctx) {
+      if (ctx && typeof ctx === 'object') {
+        const n = vmCtxModCounter.get(ctx) || 0;
+        vmCtxModCounter.set(ctx, n + 1);
+        return `vm:module(${n})`;
+      }
+      return `vm:module(${vmGlobalModCounter++})`;
+    }
+
+    function requireVmModuleState(self, expectedKind) {
+      const st = (self && typeof self === 'object') ? vmModuleState.get(self) : null;
+      if (!st || (expectedKind && st.kind !== expectedKind)) {
+        const label = expectedKind || 'Module';
+        throw nodeErr('ERR_INVALID_THIS', `Value of "this" must be of type ${label}`, TypeError);
+      }
+      return st;
+    }
+
+    function validateVmEvalOptions(options) {
+      if (options === undefined) return { timeout: 0, breakOnSigint: false };
+      if (options === null || typeof options !== 'object') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${vmReceived(options)}`, TypeError);
+      }
+      const timeout = validateTimeout(options.timeout);
+      if (options.breakOnSigint !== undefined && typeof options.breakOnSigint !== 'boolean') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.breakOnSigint" property must be of type boolean.${vmReceived(options.breakOnSigint)}`, TypeError);
+      }
+      return { timeout, breakOnSigint: Boolean(options.breakOnSigint) };
+    }
+
+    function parseEsmSource(code) {
+      const imports = []; // { specifier, bindings: [{ imported, local, isNamespace }], attributes }
+      const exportNames = new Set();
+      const reExports = []; // { specifier, all, alias, names: [{ imported, exported }] }
+      const depList = [];
+      const depSeen = new Set();
+      const moduleRequests = [];
+      const addDep = (spec, attrs) => {
+        if (!depSeen.has(spec)) {
+          depSeen.add(spec);
+          depList.push(spec);
+        }
+        moduleRequests.push({ specifier: spec, attributes: Object.assign(Object.create(null), attrs || {}) });
+      };
+
+      const lines = [];
+      let transformed = String(code);
+      // Strip block comments for top-level await detection (lightweight)
+      // Transform static import statements
+      transformed = transformed.replace(
+        /(^|[;\n])[ \t]*import[ \t]+([\s\S]*?)[ \t]+from[ \t]+(['"])((?:\\.|(?!\3)[^\\\n])+)\3(?:[ \t]+(?:with|assert)[ \t]+(\{[^}]*\}))?[ \t]*;?/g,
+        (full, lead, clause, q, spec, attrRaw) => {
+          let attrs = {};
+          if (attrRaw) {
+            try { attrs = new Function(`return (${attrRaw});`)(); } catch {}
+          }
+          addDep(spec, attrs);
+          const bindings = [];
+          const trimmed = clause.trim();
+          const starMatch = /^\*\s+as\s+([A-Za-z_$][\w$]*)$/.exec(trimmed);
+          if (starMatch) {
+            bindings.push({ imported: '*', local: starMatch[1], isNamespace: true });
+          } else {
+            const braceIdx = trimmed.indexOf('{');
+            if (braceIdx === -1) {
+              if (/^[A-Za-z_$][\w$]*$/.test(trimmed)) {
+                bindings.push({ imported: 'default', local: trimmed, isNamespace: false });
+              }
+            } else {
+              const before = trimmed.slice(0, braceIdx).replace(/,\s*$/, '').trim();
+              if (before && /^[A-Za-z_$][\w$]*$/.test(before)) {
+                bindings.push({ imported: 'default', local: before, isNamespace: false });
+              }
+              const inside = trimmed.slice(braceIdx + 1, trimmed.lastIndexOf('}')).trim();
+              if (inside) {
+                for (const part of inside.split(',')) {
+                  const p = part.trim();
+                  if (!p) continue;
+                  const asM = /^([A-Za-z_$][\w$]*)\s+as\s+([A-Za-z_$][\w$]*)$/.exec(p);
+                  if (asM) bindings.push({ imported: asM[1], local: asM[2], isNamespace: false });
+                  else if (/^[A-Za-z_$][\w$]*$/.test(p)) bindings.push({ imported: p, local: p, isNamespace: false });
+                }
+              }
+            }
+          }
+          imports.push({ specifier: spec, bindings, attributes: attrs });
+          return `${lead}/* import ${spec} */`;
+        }
+      );
+
+      // Bare side-effect import: import 'foo';
+      transformed = transformed.replace(
+        /(^|[;\n])[ \t]*import[ \t]+(['"])((?:\\.|(?!\2)[^\\\n])+)\2(?:[ \t]+(?:with|assert)[ \t]+(\{[^}]*\}))?[ \t]*;?/g,
+        (full, lead, q, spec, attrRaw) => {
+          let attrs = {};
+          if (attrRaw) {
+            try { attrs = new Function(`return (${attrRaw});`)(); } catch {}
+          }
+          addDep(spec, attrs);
+          imports.push({ specifier: spec, bindings: [], attributes: attrs });
+          return `${lead}/* import ${spec} */`;
+        }
+      );
+
+      // Re-exports: export * [as ns] from 'foo';
+      transformed = transformed.replace(
+        /(^|[;\n])[ \t]*export[ \t]+\*(?:[ \t]+as[ \t]+([A-Za-z_$][\w$]*))?[ \t]+from[ \t]+(['"])((?:\\.|(?!\3)[^\\\n])+)\3[ \t]*;?/g,
+        (full, lead, alias, q, spec) => {
+          addDep(spec, {});
+          if (alias) exportNames.add(alias);
+          reExports.push({ specifier: spec, all: !alias, alias: alias || null, names: [] });
+          return `${lead}/* export * from ${spec} */`;
+        }
+      );
+
+      // Re-exports: export { a, b as c } from 'foo';
+      transformed = transformed.replace(
+        /(^|[;\n])[ \t]*export[ \t]*\{([^}]*)\}[ \t]+from[ \t]+(['"])((?:\\.|(?!\3)[^\\\n])+)\3[ \t]*;?/g,
+        (full, lead, inside, q, spec) => {
+          addDep(spec, {});
+          const names = [];
+          for (const part of inside.split(',')) {
+            const p = part.trim();
+            if (!p) continue;
+            const asM = /^([A-Za-z_$][\w$]*)\s+as\s+([A-Za-z_$][\w$]*)$/.exec(p);
+            if (asM) { names.push({ imported: asM[1], exported: asM[2] }); exportNames.add(asM[2]); }
+            else { names.push({ imported: p, exported: p }); exportNames.add(p); }
+          }
+          reExports.push({ specifier: spec, all: false, alias: null, names });
+          return `${lead}/* export {} from ${spec} */`;
+        }
+      );
+
+      // export default ...
+      transformed = transformed.replace(
+        /(^|[;\n])[ \t]*export[ \t]+default[ \t]+/g,
+        (full, lead) => {
+          exportNames.add('default');
+          return `${lead}__vmExports.default = `;
+        }
+      );
+
+      // export async function name / export function name / export class name
+      const hoistedLines = [];
+      transformed = transformed.replace(
+        /(^|[;\n])[ \t]*export[ \t]+(async[ \t]+function\*?|function\*?|class)[ \t]+([A-Za-z_$][\w$]*)/g,
+        (full, lead, kw, name) => {
+          exportNames.add(name);
+          if (kw.includes('function')) {
+            hoistedLines.push(`__vmExportGetters[${JSON.stringify(name)}] = () => ${name};`);
+          } else {
+            lines.push(`__vmExportGetters[${JSON.stringify(name)}] = () => ${name};`);
+          }
+          return `${lead}${kw} ${name}`;
+        }
+      );
+
+      // export const/let/var a = 1, b = 2 ...
+      transformed = transformed.replace(
+        /(^|[;\n])[ \t]*export[ \t]+(const|let|var)[ \t]+([^\n;]+)/g,
+        (full, lead, kw, rest) => {
+          // Extract top-level comma-separated binding names (depth 0)
+          let depth = 0;
+          let inStr = null;
+          let segStart = 0;
+          const parts = [];
+          for (let i = 0; i <= rest.length; i++) {
+            const ch = i < rest.length ? rest[i] : ',';
+            if (inStr) {
+              if (ch === '\\') { i++; continue; }
+              if (ch === inStr) inStr = null;
+              continue;
+            }
+            if (ch === '"' || ch === "'" || ch === '`') { inStr = ch; continue; }
+            if (ch === '(' || ch === '[' || ch === '{') { depth++; continue; }
+            if (ch === ')' || ch === ']' || ch === '}') { depth--; continue; }
+            if (ch === ',' && depth === 0) {
+              parts.push(rest.slice(segStart, i).trim());
+              segStart = i + 1;
+            }
+          }
+          const regCalls = [];
+          for (let i = 0; i < parts.length; i++) {
+            const m = /^([A-Za-z_$][\w$]*)/.exec(parts[i]);
+            if (m) {
+              exportNames.add(m[1]);
+              regCalls.push(`__vmExportGetters[${JSON.stringify(m[1])}] = () => ${m[1]};`);
+            }
+          }
+          return `${lead}${kw} ${rest}; ${regCalls.join(' ')}`;
+        }
+      );
+
+      // export { a, b as c };
+      transformed = transformed.replace(
+        /(^|[;\n])[ \t]*export[ \t]*\{([^}]*)\}[ \t]*;?/g,
+        (full, lead, inside) => {
+          const out = [];
+          for (const part of inside.split(',')) {
+            const p = part.trim();
+            if (!p) continue;
+            const asM = /^([A-Za-z_$][\w$]*)\s+as\s+([A-Za-z_$][\w$]*)$/.exec(p);
+            const loc = asM ? asM[1] : p;
+            const exp = asM ? asM[2] : p;
+            exportNames.add(exp);
+            out.push(`__vmExportGetters[${JSON.stringify(exp)}] = () => ${loc};`);
+          }
+          return `${lead}${out.join(' ')}`;
+        }
+      );
+
+      // import.meta -> __vmImportMeta
+      transformed = transformed.replace(/\bimport\.meta\b/g, '__vmImportMeta');
+      // dynamic import(...) -> __vmDynamicImport(...)
+      transformed = transformed.replace(/\bimport\s*\(/g, '__vmDynamicImport(');
+
+      // Detect top-level await by testing whether non-async Function parses it cleanly vs async Function
+      let hasTLA = false;
+      const bodyWithExports = `${hoistedLines.join('\n')}\n${transformed}\n${lines.join('\n')}`;
+      try {
+        // eslint-disable-next-line no-new-func
+        new Function('__vmImportMeta', '__vmDynamicImport', '__vmExports', '__vmExportGetters', bodyWithExports);
+      } catch (syncErr) {
+        if (syncErr instanceof SyntaxError && /\bawait\b/.test(transformed)) {
+          // Validate as async function
+          // eslint-disable-next-line no-new-func
+          new Function('__vmImportMeta', '__vmDynamicImport', '__vmExports', '__vmExportGetters', `return (async () => {\n${bodyWithExports}\n})();`);
+          hasTLA = true;
+        } else {
+          throw syncErr;
+        }
+      }
+
+      return {
+        imports,
+        reExports,
+        exportNames: Array.from(exportNames),
+        dependencySpecifiers: Object.freeze(depList),
+        moduleRequests: Object.freeze(moduleRequests),
+        hasTopLevelAwait: hasTLA,
+        transformedBody: bodyWithExports,
+      };
+    }
+
+    function buildModuleNamespace(state) {
+      if (state.namespaceObj) return state.namespaceObj;
+      const ns = Object.create(null);
+      Object.defineProperty(ns, Symbol.toStringTag, { value: 'Module', configurable: false, enumerable: false, writable: false });
+      const keys = Array.from(state.exports.keys()).sort();
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        Object.defineProperty(ns, k, {
+          enumerable: true,
+          configurable: false,
+          get() {
+            const entry = state.exports.get(k);
+            if (state.kind === 'SourceTextModule' && entry && entry.initialized === false) {
+              throw new ReferenceError(`Cannot access '${k}' before initialization`);
+            }
+            if (entry && typeof entry.get === 'function') return entry.get();
+            return entry ? entry.value : undefined;
+          },
+        });
+      }
+      state.namespaceObj = ns;
+      return ns;
+    }
+
+    class Module {
+      constructor() {
+        if (new.target === Module) {
+          throw new TypeError('Module is not a constructor');
+        }
+      }
+      get identifier() { return requireVmModuleState(this).identifier; }
+      get context() { return requireVmModuleState(this).context; }
+      get status() { return requireVmModuleState(this).status; }
+      get error() {
+        const st = requireVmModuleState(this);
+        if (st.status !== 'errored') {
+          throw nodeErr('ERR_VM_MODULE_STATUS', 'Module status must be errored');
+        }
+        return st.error;
+      }
+      get namespace() {
+        const st = requireVmModuleState(this);
+        if (st.status === 'unlinked' || st.status === 'linking') {
+          throw nodeErr('ERR_VM_MODULE_STATUS', 'Module status must not be unlinked or linking');
+        }
+        return buildModuleNamespace(st);
+      }
+      [inspectCustomSym](depth, options, inspectFn) {
+        const st = requireVmModuleState(this);
+        const ctorName = (this.constructor && this.constructor.name) || st.kind || 'Module';
+        if (typeof depth === 'number' && depth < 0) return `[${ctorName}]`;
+        const fmt = typeof inspectFn === 'function'
+          ? inspectFn
+          : (builtins.util && typeof builtins.util.inspect === 'function' ? builtins.util.inspect : (v) => String(v));
+        const nextOpts = Object.assign({}, options, { depth: typeof depth === 'number' ? depth - 1 : options && options.depth });
+        const ctxStr = fmt(st.context, nextOpts);
+        return `${ctorName} {\n  status: '${st.status}',\n  identifier: '${st.identifier}',\n  context: ${ctxStr}\n}`;
+      }
+      async link(linker) {
+        const st = requireVmModuleState(this);
+        if (typeof linker !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "linker" argument must be of type function.${vmReceived(linker)}`, TypeError);
+        }
+        if (st.kind === 'SyntheticModule') {
+          if (st.explicitlyLinked) {
+            throw nodeErr('ERR_VM_MODULE_ALREADY_LINKED', 'Module has already been linked');
+          }
+          st.explicitlyLinked = true;
+          st.status = 'linked';
+          return;
+        }
+        if (st.status === 'linked' || st.status === 'evaluated' || st.status === 'errored') {
+          throw nodeErr('ERR_VM_MODULE_ALREADY_LINKED', 'Module has already been linked');
+        }
+        if (st.status === 'linking') {
+          throw nodeErr('ERR_VM_MODULE_STATUS', 'Module is currently linking');
+        }
+        return this._linkInternal(linker, new Set());
+      }
+      evaluate(options) {
+        const st = (this && typeof this === 'object') ? vmModuleState.get(this) : null;
+        if (!st) {
+          return Promise.reject(nodeErr('ERR_INVALID_THIS', 'Value of "this" must be of type Module', TypeError));
+        }
+        let evalOpts;
+        try {
+          evalOpts = validateVmEvalOptions(options);
+        } catch (err) {
+          return Promise.reject(err);
+        }
+        if (st.kind === 'SyntheticModule') {
+          if (st.status === 'evaluating') {
+            return Promise.reject(nodeErr('ERR_VM_MODULE_STATUS', 'Module status must be one of linked, evaluated, or errored'));
+          }
+          if (st.status === 'evaluated') return Promise.resolve(undefined);
+          if (st.status === 'errored') return Promise.reject(st.error);
+          st.status = 'evaluating';
+          try {
+            st.evaluateCallback.call(this);
+            st.status = 'evaluated';
+            return Promise.resolve(undefined);
+          } catch (err) {
+            st.status = 'errored';
+            st.error = err;
+            return Promise.reject(err);
+          }
+        }
+        if (st.status !== 'linked' && st.status !== 'evaluated' && st.status !== 'errored') {
+          return Promise.reject(nodeErr('ERR_VM_MODULE_STATUS', 'Module status must be one of linked, evaluated, or errored'));
+        }
+        if (st.status === 'evaluated') return Promise.resolve(undefined);
+        if (st.status === 'errored') return Promise.reject(st.error);
+        return this._evaluateInternal(evalOpts, new Set());
+      }
+    }
+
+    class SyntheticModule extends Module {
+      constructor(exportNames, evaluateCallback, options = {}) {
+        super();
+        if (!Array.isArray(exportNames)) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "exportNames" argument must be an Array of unique strings.${vmReceived(exportNames)}`, TypeError);
+        }
+        const seen = new Set();
+        for (let i = 0; i < exportNames.length; i++) {
+          const name = exportNames[i];
+          if (typeof name !== 'string') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "exportNames" argument must be an Array of unique strings.${vmReceived(name)}`, TypeError);
+          }
+          if (seen.has(name)) {
+            throw nodeErr('ERR_INVALID_ARG_VALUE', `The property 'exportNames.${name}' is duplicated. Received '${name}'`, TypeError);
+          }
+          seen.add(name);
+        }
+        if (typeof evaluateCallback !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "evaluateCallback" argument must be of type function.${vmReceived(evaluateCallback)}`, TypeError);
+        }
+        if (options !== undefined && (typeof options !== 'object' || options === null)) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${vmReceived(options)}`, TypeError);
+        }
+        const opts = options || {};
+        if (opts.identifier !== undefined && typeof opts.identifier !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.identifier" property must be of type string.${vmReceived(opts.identifier)}`, TypeError);
+        }
+        let ctx = undefined;
+        if (opts.context !== undefined) {
+          if (opts.context === null || typeof opts.context !== 'object' || !contextMap.has(opts.context)) {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.context" property must be an instance of Context.${vmReceived(opts.context)}`, TypeError);
+          }
+          ctx = opts.context;
+        }
+        const exportsMap = new Map();
+        for (const name of exportNames) {
+          exportsMap.set(name, { value: undefined, get: null });
+        }
+        const st = {
+          kind: 'SyntheticModule',
+          identifier: opts.identifier !== undefined ? opts.identifier : nextVmModuleIdentifier(ctx),
+          context: ctx,
+          status: 'linked',
+          explicitlyLinked: false,
+          error: undefined,
+          exports: exportsMap,
+          namespaceObj: null,
+          evaluateCallback,
+          linkedDeps: new Map(),
+          hasTopLevelAwait: false,
+        };
+        vmModuleState.set(this, st);
+      }
+      setExport(name, value) {
+        const st = requireVmModuleState(this, 'SyntheticModule');
+        if (typeof name !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "name" argument must be of type string.${vmReceived(name)}`, TypeError);
+        }
+        if (!st.exports.has(name)) {
+          throw new ReferenceError(`Export '${name}' is not defined in module`);
+        }
+        st.exports.get(name).value = value;
+      }
+    }
+
+    class SourceTextModule extends Module {
+      constructor(code, options = {}) {
+        super();
+        if (typeof code !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "code" argument must be of type string.${vmReceived(code)}`, TypeError);
+        }
+        if (options !== undefined && (typeof options !== 'object' || options === null)) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${vmReceived(options)}`, TypeError);
+        }
+        const opts = options || {};
+        if (opts.identifier !== undefined && typeof opts.identifier !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.identifier" property must be of type string.${vmReceived(opts.identifier)}`, TypeError);
+        }
+        let ctx = undefined;
+        if (opts.context !== undefined) {
+          if (opts.context === null || typeof opts.context !== 'object' || !contextMap.has(opts.context)) {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.context" property must be an instance of Context.${vmReceived(opts.context)}`, TypeError);
+          }
+          ctx = opts.context;
+        }
+        if (opts.lineOffset !== undefined && (typeof opts.lineOffset !== 'number' || !Number.isInteger(opts.lineOffset))) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.lineOffset" property must be of type number.${vmReceived(opts.lineOffset)}`, TypeError);
+        }
+        if (opts.columnOffset !== undefined && (typeof opts.columnOffset !== 'number' || !Number.isInteger(opts.columnOffset))) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.columnOffset" property must be of type number.${vmReceived(opts.columnOffset)}`, TypeError);
+        }
+        if (opts.cachedData !== undefined && !ArrayBuffer.isView(opts.cachedData)) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.cachedData" property must be an instance of Buffer, TypedArray, or DataView.${vmReceived(opts.cachedData)}`, TypeError);
+        }
+        if (opts.initializeImportMeta !== undefined && typeof opts.initializeImportMeta !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.initializeImportMeta" property must be of type function.${vmReceived(opts.initializeImportMeta)}`, TypeError);
+        }
+        if (opts.importModuleDynamically !== undefined && opts.importModuleDynamically !== USE_MAIN_CONTEXT_DEFAULT_LOADER && typeof opts.importModuleDynamically !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.importModuleDynamically" property must be of type function.${vmReceived(opts.importModuleDynamically)}`, TypeError);
+        }
+        if (opts.cachedData !== undefined && isCachedDataRejected(opts.cachedData, code)) {
+          throw nodeErr('ERR_VM_MODULE_CACHED_DATA_REJECTED', 'The cached data was rejected');
+        }
+        const parsed = parseEsmSource(code);
+        const exportsMap = new Map();
+        for (const name of parsed.exportNames) {
+          exportsMap.set(name, { value: undefined, get: null, initialized: false });
+        }
+        const st = {
+          kind: 'SourceTextModule',
+          code,
+          identifier: opts.identifier !== undefined ? opts.identifier : nextVmModuleIdentifier(ctx),
+          context: ctx,
+          lineOffset: opts.lineOffset || 0,
+          columnOffset: opts.columnOffset || 0,
+          initializeImportMeta: opts.initializeImportMeta || null,
+          importModuleDynamically: opts.importModuleDynamically || null,
+          status: 'unlinked',
+          requestsLinked: false,
+          error: undefined,
+          parsed,
+          exports: exportsMap,
+          namespaceObj: null,
+          linkedDeps: new Map(),
+          evalPromise: null,
+          hasTopLevelAwait: parsed.hasTopLevelAwait,
+        };
+        vmModuleState.set(this, st);
+        this.cachedDataRejected = isCachedDataRejected(opts.cachedData, code);
+      }
+      get dependencySpecifiers() {
+        return requireVmModuleState(this, 'SourceTextModule').parsed.dependencySpecifiers;
+      }
+      get moduleRequests() {
+        return requireVmModuleState(this, 'SourceTextModule').parsed.moduleRequests;
+      }
+      hasTopLevelAwait() {
+        return requireVmModuleState(this, 'SourceTextModule').hasTopLevelAwait;
+      }
+      hasAsyncGraph() {
+        const st = requireVmModuleState(this, 'SourceTextModule');
+        if (st.status === 'unlinked' || st.status === 'linking') {
+          throw nodeErr('ERR_VM_MODULE_STATUS', 'Module status must not be unlinked or linking');
+        }
+        const visited = new Set();
+        const walk = (mod) => {
+          if (visited.has(mod)) return false;
+          visited.add(mod);
+          const mst = vmModuleState.get(mod);
+          if (!mst) return false;
+          if (mst.hasTopLevelAwait) return true;
+          for (const dep of mst.linkedDeps.values()) {
+            if (walk(dep)) return true;
+          }
+          return false;
+        };
+        return walk(this);
+      }
+      createCachedData() {
+        const st = requireVmModuleState(this, 'SourceTextModule');
+        if (st.status === 'evaluating' || st.status === 'evaluated' || st.status === 'errored') {
+          throw nodeErr('ERR_VM_MODULE_CANNOT_CREATE_CACHED_DATA', 'Cached data cannot be created for a module which has been evaluated');
+        }
+        return Buffer.from(st.code, 'utf8');
+      }
+      linkRequests(modules) {
+        const st = requireVmModuleState(this, 'SourceTextModule');
+        if (!Array.isArray(modules)) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "modules" argument must be an instance of Array.${vmReceived(modules)}`, TypeError);
+        }
+        if (st.status !== 'unlinked' && st.status !== 'linking') {
+          throw nodeErr('ERR_VM_MODULE_STATUS', 'Module must be unlinked');
+        }
+        if (modules.length !== st.parsed.moduleRequests.length) {
+          throw nodeErr('ERR_VM_MODULE_LINK_FAILURE', `Expected ${st.parsed.moduleRequests.length} modules, received ${modules.length}`);
+        }
+        for (let i = 0; i < modules.length; i++) {
+          const dep = modules[i];
+          const depSt = (dep && typeof dep === 'object') ? vmModuleState.get(dep) : null;
+          if (!depSt) {
+            throw nodeErr('ERR_VM_MODULE_NOT_MODULE', 'Provided module is not an instance of Module');
+          }
+          if (depSt.context !== st.context) {
+            throw nodeErr('ERR_VM_MODULE_DIFFERENT_CONTEXT', 'Linked modules must use the same context');
+          }
+          if (depSt.status === 'errored') {
+            const linkErr = nodeErr('ERR_VM_MODULE_LINK_FAILURE', `request for '${st.parsed.moduleRequests[i].specifier}' resolved to an errored module`);
+            linkErr.cause = depSt.error;
+            throw linkErr;
+          }
+          st.linkedDeps.set(st.parsed.moduleRequests[i].specifier, dep);
+        }
+        st.requestsLinked = true;
+      }
+      instantiate() {
+        requireVmModuleState(this, 'SourceTextModule');
+        const graph = new Set();
+        this._instantiateCollect(graph);
+        // Fixed-point propagate export * across circular re-export graphs
+        let changed = true;
+        while (changed) {
+          changed = false;
+          for (const mod of graph) {
+            const st = vmModuleState.get(mod);
+            if (!st || st.kind !== 'SourceTextModule') continue;
+            for (const rx of st.parsed.reExports) {
+              const dep = st.linkedDeps.get(rx.specifier);
+              const depSt = vmModuleState.get(dep);
+              if (!depSt) continue;
+              if (rx.all) {
+                for (const k of depSt.exports.keys()) {
+                  if (k !== 'default' && !st.exports.has(k)) {
+                    st.exports.set(k, { value: undefined, get: () => buildModuleNamespace(depSt)[k], initialized: true });
+                    changed = true;
+                  }
+                }
+              } else if (rx.alias) {
+                if (!st.exports.has(rx.alias) || st.exports.get(rx.alias).initialized === false) {
+                  st.exports.set(rx.alias, { value: undefined, get: () => buildModuleNamespace(depSt), initialized: true });
+                  changed = true;
+                }
+              } else {
+                for (const n of rx.names) {
+                  if (!depSt.exports.has(n.imported)) {
+                    throw new SyntaxError(`The requested module '${rx.specifier}' does not provide an export named '${n.imported}'`);
+                  }
+                  if (!st.exports.has(n.exported) || st.exports.get(n.exported).initialized === false) {
+                    st.exports.set(n.exported, { value: undefined, get: () => buildModuleNamespace(depSt)[n.imported], initialized: true });
+                    changed = true;
+                  }
+                }
+              }
+            }
+          }
+        }
+        for (const mod of graph) {
+          const st = vmModuleState.get(mod);
+          if (!st || st.kind !== 'SourceTextModule') continue;
+          for (const imp of st.parsed.imports) {
+            const dep = st.linkedDeps.get(imp.specifier);
+            const depSt = vmModuleState.get(dep);
+            if (!depSt) continue;
+            for (const b of imp.bindings) {
+              if (!b.isNamespace && !depSt.exports.has(b.imported)) {
+                throw new SyntaxError(`The requested module '${imp.specifier}' does not provide an export named '${b.imported}'`);
+              }
+            }
+          }
+          if (st.status === 'unlinked' || st.status === 'linking') st.status = 'linked';
+        }
+      }
+      _instantiateCollect(visited) {
+        const st = requireVmModuleState(this, 'SourceTextModule');
+        if (visited.has(this)) return;
+        if (st.status === 'unlinked' && !st.requestsLinked) {
+          throw nodeErr('ERR_VM_MODULE_LINK_FAILURE', 'Module requests have not been linked');
+        }
+        visited.add(this);
+        for (const dep of st.linkedDeps.values()) {
+          const depSt = vmModuleState.get(dep);
+          if (depSt && depSt.kind === 'SourceTextModule') {
+            if (depSt.status === 'unlinked' && !depSt.requestsLinked && depSt.parsed.moduleRequests.length === 0) {
+              depSt.requestsLinked = true;
+            }
+            dep._instantiateCollect(visited);
+          }
+        }
+      }
+      async _linkInternal(linker, activeSet) {
+        const st = requireVmModuleState(this, 'SourceTextModule');
+        if (st.status === 'linked' || st.status === 'evaluated') return;
+        if (activeSet.has(this)) return;
+        activeSet.add(this);
+        st.status = 'linking';
+        try {
+          if (st.parsed.moduleRequests.length === 0) {
+            await Promise.resolve();
+          } else {
+            const resolvedDeps = await Promise.all(
+              st.parsed.moduleRequests.map(async (req) => {
+                const spec = req.specifier;
+                const dep = await linker(spec, this, { attributes: req.attributes, assert: req.attributes });
+                const depSt = (dep && typeof dep === 'object') ? vmModuleState.get(dep) : null;
+                if (!depSt) {
+                  throw nodeErr('ERR_VM_MODULE_NOT_MODULE', 'Provided module is not an instance of Module');
+                }
+                if (depSt.context !== st.context) {
+                  throw nodeErr('ERR_VM_MODULE_DIFFERENT_CONTEXT', 'Linked modules must use the same context');
+                }
+                if (depSt.status === 'errored') {
+                  const linkErr = nodeErr('ERR_VM_MODULE_LINK_FAILURE', `request for '${spec}' resolved to an errored module`);
+                  linkErr.cause = depSt.error;
+                  throw linkErr;
+                }
+                st.linkedDeps.set(spec, dep);
+                return { dep, depSt };
+              })
+            );
+            await Promise.all(
+              resolvedDeps.map(async ({ dep, depSt }) => {
+                if (depSt.kind === 'SourceTextModule' && depSt.status === 'unlinked') {
+                  await dep._linkInternal(linker, activeSet);
+                }
+              })
+            );
+          }
+          st.requestsLinked = true;
+          this.instantiate();
+        } catch (err) {
+          st.status = 'errored';
+          st.error = err;
+          throw err;
+        }
+      }
+      _buildRunnerAndScopes(st, evalOpts) {
+        const importMeta = Object.create(null);
+        if (typeof st.initializeImportMeta === 'function') {
+          st.initializeImportMeta(importMeta, this);
+        }
+        const dynamicImport = async (specifier, importOpts) => {
+          if (typeof st.importModuleDynamically !== 'function') {
+            throw nodeErr('ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING', 'A dynamic import callback was not specified.');
+          }
+          const res = await st.importModuleDynamically(specifier, this, importOpts || {});
+          const resSt = (res && typeof res === 'object') ? vmModuleState.get(res) : null;
+          if (resSt) {
+            if (resSt.status === 'linked') await res.evaluate();
+            return res.namespace;
+          }
+          return res;
+        };
+        const importScope = Object.create(null);
+        let hasImports = false;
+        for (const imp of st.parsed.imports) {
+          const dep = st.linkedDeps.get(imp.specifier);
+          const depSt = vmModuleState.get(dep);
+          if (!depSt) continue;
+          const depNs = buildModuleNamespace(depSt);
+          for (const b of imp.bindings) {
+            hasImports = true;
+            if (b.isNamespace) {
+              Object.defineProperty(importScope, b.local, {
+                enumerable: true,
+                configurable: true,
+                get() { return depNs; },
+              });
+            } else {
+              const importedKey = b.imported;
+              Object.defineProperty(importScope, b.local, {
+                enumerable: true,
+                configurable: true,
+                get() { return depNs[importedKey]; },
+              });
+            }
+          }
+        }
+        const exportVals = new Proxy(Object.create(null), {
+          set(target, prop, value) {
+            target[prop] = value;
+            st.exports.set(prop, { value, get: null, initialized: true });
+            return true;
+          },
+        });
+        const exportGetters = new Proxy(Object.create(null), {
+          set(target, prop, fn) {
+            target[prop] = fn;
+            st.exports.set(prop, { value: undefined, get: fn, initialized: true });
+            return true;
+          },
+        });
+        const body = st.parsed.hasTopLevelAwait
+          ? `return (async () => {\n${st.parsed.transformedBody}\n})();`
+          : st.parsed.transformedBody;
+        const execSrc = hasImports
+          ? `(function(__vmImports, __vmImportMeta, __vmDynamicImport, __vmExports, __vmExportGetters) { with (__vmImports) { ${body} } })`
+          : `(function(__vmImports, __vmImportMeta, __vmDynamicImport, __vmExports, __vmExportGetters) { ${body} })`;
+
+        let runner;
+        if (st.context !== undefined) {
+          const ctxEntry = contextMap.get(st.context);
+          if (ctxEntry && ctxEntry.id > 0 && typeof nativeEvalRealm === 'function') {
+            runner = evalInNativeRealm(ctxEntry, st.context, execSrc, st.identifier, st.lineOffset, evalOpts.timeout);
+          } else {
+            runner = vmMod.runInContext(execSrc, st.context, { filename: st.identifier, timeout: evalOpts.timeout || undefined });
+          }
+        } else {
+          runner = evalOpts.timeout > 0
+            ? vmMod.runInThisContext(execSrc, { filename: st.identifier, timeout: evalOpts.timeout })
+            // eslint-disable-next-line no-new-func
+            : (new Function(`return ${execSrc};`))();
+        }
+        return { runner, importScope, importMeta, dynamicImport, exportVals, exportGetters };
+      }
+      _evaluateSyncInternal(evalOpts, evalSet) {
+        const st = requireVmModuleState(this, 'SourceTextModule');
+        if (st.status === 'evaluated') return;
+        if (st.status === 'errored') throw st.error;
+        if (evalSet.has(this)) return;
+        evalSet.add(this);
+        st.status = 'evaluating';
+        try {
+          for (const dep of st.linkedDeps.values()) {
+            const depSt = vmModuleState.get(dep);
+            if (!depSt) continue;
+            if (depSt.status === 'errored') throw depSt.error;
+            if (depSt.status === 'linked') {
+              if (depSt.kind === 'SourceTextModule') {
+                dep._evaluateSyncInternal(evalOpts, evalSet);
+              } else {
+                const subOpts = evalOpts.timeout > 0 ? { timeout: evalOpts.timeout, breakOnSigint: evalOpts.breakOnSigint } : undefined;
+                dep.evaluate(subOpts);
+                if (depSt.status === 'errored') throw depSt.error;
+              }
+            }
+          }
+          const { runner, importScope, importMeta, dynamicImport, exportVals, exportGetters } = this._buildRunnerAndScopes(st, evalOpts);
+          runner.call(undefined, importScope, importMeta, dynamicImport, exportVals, exportGetters);
+          st.status = 'evaluated';
+        } catch (err) {
+          st.status = 'errored';
+          st.error = err;
+          throw err;
+        }
+      }
+      _evaluateInternal(evalOpts, evalSet) {
+        const st = requireVmModuleState(this, 'SourceTextModule');
+        if (st.status === 'evaluated') return Promise.resolve(undefined);
+        if (st.status === 'errored') return Promise.reject(st.error);
+        if (st.status === 'evaluating' && st.evalPromise) return st.evalPromise;
+        if (evalSet.has(this)) return Promise.resolve(undefined);
+
+        if (!this.hasAsyncGraph()) {
+          try {
+            this._evaluateSyncInternal(evalOpts, evalSet);
+            const p = Promise.resolve(undefined);
+            st.evalPromise = p;
+            return p;
+          } catch (err) {
+            const p = Promise.reject(err);
+            st.evalPromise = p;
+            return p;
+          }
+        }
+
+        evalSet.add(this);
+        st.status = 'evaluating';
+        const subOpts = evalOpts.timeout > 0 ? { timeout: evalOpts.timeout, breakOnSigint: evalOpts.breakOnSigint } : undefined;
+
+        const run = async () => {
+          try {
+            for (const dep of st.linkedDeps.values()) {
+              const depSt = vmModuleState.get(dep);
+              if (depSt && (depSt.status === 'linked' || depSt.status === 'evaluating')) {
+                if (depSt.kind === 'SourceTextModule') {
+                  await dep._evaluateInternal(evalOpts, evalSet);
+                } else {
+                  await dep.evaluate(subOpts);
+                }
+              }
+            }
+            const { runner, importScope, importMeta, dynamicImport, exportVals, exportGetters } = this._buildRunnerAndScopes(st, evalOpts);
+            const execRet = runner.call(undefined, importScope, importMeta, dynamicImport, exportVals, exportGetters);
+            if (st.parsed.hasTopLevelAwait) {
+              await execRet;
+            }
+            st.status = 'evaluated';
+          } catch (err) {
+            st.status = 'errored';
+            st.error = err;
+            throw err;
+          }
+        };
+
+        st.evalPromise = run();
+        return st.evalPromise;
+      }
+    }
+
+    vmMod.Module = Module;
+    vmMod.SyntheticModule = SyntheticModule;
+    vmMod.SourceTextModule = SourceTextModule;
   }
 
   // 23e. node:dns Resolver, lookupService, defaultResultOrder, & Bun.dns
@@ -17482,7 +18340,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (t === 'number' || t === 'boolean') return ` Received type ${t} (${val})`;
       if (t === 'bigint') return ` Received type bigint (${val}n)`;
       if (t === 'symbol') return ` Received type symbol (${String(val)})`;
-      if (t === 'function') return ` Received function ${val.name || ''}`.trimEnd();
+      if (t === 'function') return ` Received function ${val.name || ''}`;
       const ctor = val.constructor && val.constructor.name ? val.constructor.name : 'Object';
       return ` Received an instance of ${ctor}`;
     }
