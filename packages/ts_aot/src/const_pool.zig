@@ -211,6 +211,7 @@ const RegexCompiler = struct {
                 if (self.pos < self.src.len and self.src[self.pos] == '?') self.pos += 1;
                 if (range.min > 64) return error.RegexQuantifierTooLarge;
                 if (range.max) |max_raw| {
+                    if (max_raw < range.min) return error.InvalidRegexQuantifier;
                     if (max_raw > 64) return error.RegexQuantifierTooLarge;
                 }
                 const min_c = range.min;
@@ -306,8 +307,21 @@ const RegexCompiler = struct {
             },
             '(' => {
                 self.pos += 1;
-                if (self.pos + 1 < self.src.len and self.src[self.pos] == '?' and self.src[self.pos + 1] == ':') {
-                    self.pos += 2;
+                if (self.pos < self.src.len and self.src[self.pos] == '?') {
+                    if (self.pos + 1 < self.src.len and self.src[self.pos + 1] == ':') {
+                        self.pos += 2;
+                    } else if (self.pos + 1 < self.src.len and self.src[self.pos + 1] == '<' and
+                        !(self.pos + 2 < self.src.len and (self.src[self.pos + 2] == '=' or self.src[self.pos + 2] == '!')))
+                    {
+                        // Named capture group `(?<name>...)`: skip `<name>` header and compile group body cleanly!
+                        self.pos += 2;
+                        while (self.pos < self.src.len and self.src[self.pos] != '>') : (self.pos += 1) {}
+                        if (self.pos >= self.src.len) return error.InvalidRegexGroup;
+                        self.pos += 1; // skip '>'
+                    } else {
+                        // Lookahead `(?=...)`/`(?!...)` or lookbehind `(?<=...)`/`(?<!...)`: fail closed instead of compiling as literals!
+                        return error.UnsupportedRegexFeature;
+                    }
                 }
                 try self.parseAlt();
                 if (self.pos < self.src.len and self.src[self.pos] == ')') self.pos += 1;
@@ -333,6 +347,34 @@ const RegexCompiler = struct {
                     'n' => try self.bc.appendSlice(self.allocator, &.{ RxOp.LIT, '\n' }),
                     'r' => try self.bc.appendSlice(self.allocator, &.{ RxOp.LIT, '\r' }),
                     't' => try self.bc.appendSlice(self.allocator, &.{ RxOp.LIT, '\t' }),
+                    'f' => try self.bc.appendSlice(self.allocator, &.{ RxOp.LIT, 0x0C }),
+                    'v' => try self.bc.appendSlice(self.allocator, &.{ RxOp.LIT, 0x0B }),
+                    '0' => try self.bc.appendSlice(self.allocator, &.{ RxOp.LIT, 0 }),
+                    '1'...'9' => return error.UnsupportedRegexFeature, // backreference cannot be compiled to Thompson NFA
+                    'x' => {
+                        if (self.pos + 2 <= self.src.len) {
+                            if (std.fmt.parseInt(u8, self.src[self.pos .. self.pos + 2], 16)) |byte_v| {
+                                self.pos += 2;
+                                try self.bc.appendSlice(self.allocator, &.{ RxOp.LIT, byte_v });
+                                return;
+                            } else |_| {}
+                        }
+                        try self.bc.appendSlice(self.allocator, &.{ RxOp.LIT, 'x' });
+                    },
+                    'u' => {
+                        if (self.pos + 4 <= self.src.len) {
+                            if (std.fmt.parseInt(u21, self.src[self.pos .. self.pos + 4], 16)) |cp| {
+                                self.pos += 4;
+                                var ubuf: [4]u8 = undefined;
+                                const ulen = std.unicode.utf8Encode(cp, &ubuf) catch 0;
+                                for (ubuf[0..ulen]) |ub| {
+                                    try self.bc.appendSlice(self.allocator, &.{ RxOp.LIT, ub });
+                                }
+                                return;
+                            } else |_| {}
+                        }
+                        try self.bc.appendSlice(self.allocator, &.{ RxOp.LIT, 'u' });
+                    },
                     else => try self.bc.appendSlice(self.allocator, &.{ RxOp.LIT, esc }),
                 }
             },
@@ -471,6 +513,7 @@ pub const ConstPool = struct {
         errdefer compiler.deinit();
         try compiler.parseAlt();
         try compiler.bc.append(self.allocator, RxOp.MATCH);
+        if (compiler.bc.items.len > 1024) return error.RegexTooLarge;
 
         // Determine top-level anchors & extract safe literal prefix (only when no top-level `|` alternation).
         var has_top_alt = false;

@@ -255,7 +255,7 @@ pub fn computeTrimPlan(
     eval_policy: EvalPolicy,
     keep_features: []const []const u8,
 ) TrimError!TrimPlan {
-    const eval_reachable = sema.uses_eval or sema.uses_new_function;
+    const eval_reachable = sema.uses_eval or sema.uses_new_function or graph.builtins_used.has(.eval_vm);
     if (eval_policy == .disabled and eval_reachable) {
         return error.EvalForbiddenByNoEval;
     }

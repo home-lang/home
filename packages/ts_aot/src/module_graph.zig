@@ -136,41 +136,48 @@ pub const ModuleGraph = struct {
         try self.modules.append(self.allocator, mod);
 
         // Scan imports/exports on the stored module so pointers stay stable after recursion.
-        var pending_specs: std.ArrayListUnmanaged([]u8) = .empty;
+        // Pair each pending specifier with its exact `mod.imports` index so dynamic `import(expr)` /
+        // `require(expr)` entries never shift indices out of sync!
+        const PendingSpec = struct { edge_idx: usize, spec: []u8 };
+        var pending_specs: std.ArrayListUnmanaged(PendingSpec) = .empty;
         defer {
-            for (pending_specs.items) |s| self.allocator.free(s);
+            for (pending_specs.items) |ps| self.allocator.free(ps.spec);
             pending_specs.deinit(self.allocator);
         }
         try self.scanModuleImportsAndExports(&self.modules.items[id], &pending_specs, true);
 
         const base_dir = std.fs.path.dirname(abs_or_rel_path) orelse ".";
-        for (pending_specs.items, 0..) |spec, edge_idx| {
-            if (self.builtins_used.enableForSpecifier(spec)) {
-                self.modules.items[id].imports.items[edge_idx].is_builtin = true;
+        for (pending_specs.items) |ps| {
+            if (self.builtins_used.enableForSpecifier(ps.spec)) {
+                self.modules.items[id].imports.items[ps.edge_idx].is_builtin = true;
                 continue;
             }
-            if (try resolveModulePath(self.allocator, io, base_dir, spec)) |target_path| {
+            if (try resolveModulePath(self.allocator, io, base_dir, ps.spec)) |target_path| {
                 defer self.allocator.free(target_path);
                 const child_id = try self.loadModuleRecursive(io, target_path, false);
-                self.modules.items[id].imports.items[edge_idx].target_module = child_id;
+                self.modules.items[id].imports.items[ps.edge_idx].target_module = child_id;
             }
         }
         return id;
     }
 
+    const PendingSpecEntry = struct { edge_idx: usize, spec: []u8 };
+
     fn scanModuleImportsAndExports(
         self: *ModuleGraph,
         mod: *LoadedModule,
-        pending_specs: ?*std.ArrayListUnmanaged([]u8),
+        pending_specs: anytype,
         collect_pending: bool,
     ) !void {
         if (mod.kind == .json) return;
 
         // Comment- & string-aware lexical scan for `import ... from "..."`, side-effect `import "..."`,
-        // `export ... from "..."`, `require("...")`, dynamic `import(...)`, and top-level `await`.
+        // `export ... from "..."`, `require("...")`, dynamic `import(...)`, and template `${require(...)}`.
         const src = mod.source;
         var i: usize = 0;
         var brace_depth: usize = 0;
+        var tmpl_brace_stack: [32]usize = @splat(0);
+        var tmpl_depth: usize = 0;
         while (i < src.len) {
             // Skip line comments `// ...`
             if (src[i] == '/' and i + 1 < src.len and src[i + 1] == '/') {
@@ -185,8 +192,8 @@ pub const ModuleGraph = struct {
                 i = @min(i + 2, src.len);
                 continue;
             }
-            // Skip string/template literals so `"from 'x'"` or `"require('fs')"` never trigger false edges
-            if (src[i] == '"' or src[i] == '\'' or src[i] == '`') {
+            // Skip single/double quoted string literals.
+            if (src[i] == '"' or src[i] == '\'') {
                 const quote = src[i];
                 i += 1;
                 while (i < src.len) : (i += 1) {
@@ -201,6 +208,30 @@ pub const ModuleGraph = struct {
                 }
                 continue;
             }
+            // Template literal handling: pause on `${` so `${require("node:fs")}` is scanned!
+            if (src[i] == '`') {
+                i += 1;
+                while (i < src.len) : (i += 1) {
+                    if (src[i] == '\\') {
+                        i += 1;
+                        continue;
+                    }
+                    if (src[i] == '$' and i + 1 < src.len and src[i + 1] == '{') {
+                        if (tmpl_depth < tmpl_brace_stack.len) {
+                            tmpl_brace_stack[tmpl_depth] = brace_depth;
+                            tmpl_depth += 1;
+                        }
+                        brace_depth += 1;
+                        i += 2;
+                        break;
+                    }
+                    if (src[i] == '`') {
+                        i += 1;
+                        break;
+                    }
+                }
+                continue;
+            }
             if (src[i] == '{') {
                 brace_depth += 1;
                 i += 1;
@@ -208,6 +239,31 @@ pub const ModuleGraph = struct {
             }
             if (src[i] == '}') {
                 if (brace_depth > 0) brace_depth -= 1;
+                if (tmpl_depth > 0 and brace_depth == tmpl_brace_stack[tmpl_depth - 1]) {
+                    // Resume scanning enclosing template literal after closing `}`!
+                    tmpl_depth -= 1;
+                    i += 1;
+                    while (i < src.len) : (i += 1) {
+                        if (src[i] == '\\') {
+                            i += 1;
+                            continue;
+                        }
+                        if (src[i] == '$' and i + 1 < src.len and src[i + 1] == '{') {
+                            if (tmpl_depth < tmpl_brace_stack.len) {
+                                tmpl_brace_stack[tmpl_depth] = brace_depth;
+                                tmpl_depth += 1;
+                            }
+                            brace_depth += 1;
+                            i += 2;
+                            break;
+                        }
+                        if (src[i] == '`') {
+                            i += 1;
+                            break;
+                        }
+                    }
+                    continue;
+                }
                 i += 1;
                 continue;
             }
@@ -215,12 +271,22 @@ pub const ModuleGraph = struct {
             if (matchKeywordAt(src, i, "import")) {
                 var j = i + 6;
                 while (j < src.len and (src[j] == ' ' or src[j] == '\t' or src[j] == '\n' or src[j] == '\r')) : (j += 1) {}
-                // Skip TypeScript `import type ... from "..."` so type-only imports never pull runtime modules!
+                // Skip single-line AND multiline TypeScript `import type { ... } from "..."`!
                 if (matchKeywordAt(src, j, "type")) {
                     var k = j + 4;
-                    while (k < src.len and (src[k] == ' ' or src[k] == '\t')) : (k += 1) {}
+                    while (k < src.len and (src[k] == ' ' or src[k] == '\t' or src[k] == '\n' or src[k] == '\r')) : (k += 1) {}
                     if (k < src.len and (src[k] == '{' or src[k] == '*' or isIdentChar(src[k]))) {
-                        while (i < src.len and src[i] != '\n' and src[i] != ';') : (i += 1) {}
+                        // Advance past the entire import statement up to `;` or the closing string literal of `from "..."`.
+                        var scan = k;
+                        while (scan < src.len and src[scan] != ';') : (scan += 1) {
+                            if (src[scan] == '"' or src[scan] == '\'') {
+                                if (readQuoted(src, scan)) |q| {
+                                    scan = q.end + 1;
+                                    break;
+                                }
+                            }
+                        }
+                        i = scan;
                         continue;
                     }
                 }
@@ -256,9 +322,18 @@ pub const ModuleGraph = struct {
                 while (j < src.len and (src[j] == ' ' or src[j] == '\t')) : (j += 1) {}
                 if (matchKeywordAt(src, j, "type")) {
                     var k = j + 4;
-                    while (k < src.len and (src[k] == ' ' or src[k] == '\t')) : (k += 1) {}
+                    while (k < src.len and (src[k] == ' ' or src[k] == '\t' or src[k] == '\n' or src[k] == '\r')) : (k += 1) {}
                     if (k < src.len and (src[k] == '{' or src[k] == '*')) {
-                        while (i < src.len and src[i] != '\n' and src[i] != ';') : (i += 1) {}
+                        var scan = k;
+                        while (scan < src.len and src[scan] != ';') : (scan += 1) {
+                            if (src[scan] == '"' or src[scan] == '\'') {
+                                if (readQuoted(src, scan)) |q| {
+                                    scan = q.end + 1;
+                                    break;
+                                }
+                            }
+                        }
+                        i = scan;
                         continue;
                     }
                 }
@@ -314,11 +389,49 @@ pub const ModuleGraph = struct {
             }
         }
 
-        // Record exports from HIR top-level statements.
+        // Record ALL exports from HIR top-level statements: declarations, `export default`,
+        // `export { a, b as c }`, `export { a } from "./m"`, and `export * [as ns] from "./m"`!
         if (mod.root != hir_mod.none_node_id and mod.hir.kindOf(mod.root) == .block_stmt) {
             for (hir_mod.blockStmts(&mod.hir, mod.root)) |stmt| {
                 if (mod.hir.kindOf(stmt) == .export_decl) {
                     const ep = hir_mod.exportOf(&mod.hir, stmt);
+                    if (ep.is_type_only) continue;
+                    if (ep.is_default) {
+                        try mod.exports.append(self.allocator, .{
+                            .name = try self.allocator.dupe(u8, "default"),
+                            .node_id = if (ep.decl != hir_mod.none_node_id) ep.decl else stmt,
+                            .is_live_mutable = false,
+                            .is_reachable = mod.is_entry,
+                        });
+                    }
+                    if (ep.is_namespace) {
+                        const ns_name = if (ep.namespace_alias != 0)
+                            mod.sint.get(ep.namespace_alias)
+                        else
+                            "*";
+                        try mod.exports.append(self.allocator, .{
+                            .name = try self.allocator.dupe(u8, ns_name),
+                            .node_id = stmt,
+                            .is_live_mutable = false,
+                            .is_reachable = mod.is_entry,
+                        });
+                    }
+                    if (ep.named_len > 0) {
+                        for (mod.hir.childSlice(ep.named_start, ep.named_len)) |spec_node| {
+                            if (mod.hir.kindOf(spec_node) != .import_specifier) continue;
+                            const sp = hir_mod.importSpecifierOf(&mod.hir, spec_node);
+                            if (sp.is_type_only) continue;
+                            const exported_name = mod.sint.get(if (sp.local != 0) sp.local else sp.imported);
+                            if (exported_name.len > 0) {
+                                try mod.exports.append(self.allocator, .{
+                                    .name = try self.allocator.dupe(u8, exported_name),
+                                    .node_id = spec_node,
+                                    .is_live_mutable = false,
+                                    .is_reachable = mod.is_entry,
+                                });
+                            }
+                        }
+                    }
                     const inner = ep.decl;
                     if (inner == hir_mod.none_node_id) continue;
                     const kind = mod.hir.kindOf(inner);
@@ -358,18 +471,22 @@ pub const ModuleGraph = struct {
         mod: *LoadedModule,
         spec: []const u8,
         is_dynamic: bool,
-        pending_specs: ?*std.ArrayListUnmanaged([]u8),
+        pending_specs: anytype,
         collect_pending: bool,
     ) !void {
         const is_builtin = self.builtins_used.enableForSpecifier(spec);
+        const edge_idx = mod.imports.items.len;
         try mod.imports.append(self.allocator, .{
             .specifier = try self.allocator.dupe(u8, spec),
             .is_builtin = is_builtin,
             .is_dynamic = is_dynamic,
         });
         if (collect_pending) {
-            if (pending_specs) |ps| {
-                try ps.append(self.allocator, try self.allocator.dupe(u8, spec));
+            if (@TypeOf(pending_specs) != @TypeOf(null)) {
+                try pending_specs.append(self.allocator, .{
+                    .edge_idx = edge_idx,
+                    .spec = try self.allocator.dupe(u8, spec),
+                });
             }
         }
     }
@@ -672,8 +789,9 @@ fn resolveModulePath(allocator: std.mem.Allocator, io: Io, base_dir: []const u8,
 
     const base = try std.fs.path.resolve(allocator, &.{ base_dir, spec });
     defer allocator.free(base);
-    if (Io.Dir.cwd().access(io, base, .{})) |_| {
-        return try allocator.dupe(u8, base);
+    // Verify `base` is an actual file (not a directory!) so `import "./utils"` resolves `./utils/index.ts` instead of failing with `IsDir`!
+    if (Io.Dir.cwd().statFile(io, base, .{})) |st| {
+        if (st.kind == .file) return try allocator.dupe(u8, base);
     } else |_| {}
 
     // TypeScript NodeNext `.js` -> `.ts`/`.tsx`/`.mts` and `.mjs` -> `.mts` remapping!

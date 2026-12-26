@@ -246,8 +246,25 @@ pub const ProgramSema = struct {
                     } else if (mod.hir.kindOf(member) == .fn_decl or mod.hir.kindOf(member) == .fn_expr) {
                         const fp = hir_mod.fnDeclOf(&mod.hir, member);
                         if (fp.flags.is_constructor or (fp.name != hir_mod.none_node_id and mod.hir.kindOf(fp.name) == .identifier and std.mem.eql(u8, mod.sint.get(hir_mod.identifierOf(&mod.hir, fp.name).name), "constructor"))) {
-                            // Infer JS class fields initialized in `constructor` via `this.prop = ...`!
-                            try self.inferConstructorThisFields(&mod.hir, &mod.sint, fp.body, &shape);
+                            // Map constructor parameter names to their declared FieldKind so `this.x = param`
+                            // uses exact types when annotated and stays GC-traced `.nanbox` when untyped!
+                            var param_kinds = std.StringHashMap(FieldKind).init(self.allocator);
+                            defer param_kinds.deinit();
+                            for (hir_mod.fnParams(&mod.hir, member)) |pnode| {
+                                if (mod.hir.kindOf(pnode) != .parameter) continue;
+                                const pp = hir_mod.parameterOf(&mod.hir, pnode);
+                                if (pp.name != hir_mod.none_node_id and mod.hir.kindOf(pp.name) == .identifier) {
+                                    const pname = mod.sint.get(hir_mod.identifierOf(&mod.hir, pp.name).name);
+                                    const pkind = if (pp.type_annotation != hir_mod.none_node_id)
+                                        inferFieldKindFromHir(&mod.hir, &mod.sint, pp.type_annotation)
+                                    else if (pp.default_value != hir_mod.none_node_id)
+                                        inferFieldKindFromHir(&mod.hir, &mod.sint, pp.default_value)
+                                    else
+                                        .nanbox;
+                                    try param_kinds.put(pname, pkind);
+                                }
+                            }
+                            try self.inferConstructorThisFields(&mod.hir, &mod.sint, fp.body, &shape, &param_kinds);
                         }
                         if (fp.name != hir_mod.none_node_id and mod.hir.kindOf(fp.name) == .identifier) {
                             const mname = mod.sint.get(hir_mod.identifierOf(&mod.hir, fp.name).name);
@@ -255,9 +272,13 @@ pub const ProgramSema = struct {
                         }
                     }
                 }
-                const key = try self.allocator.dupe(u8, cname);
-                errdefer self.allocator.free(key);
-                try self.class_to_shape.put(key, sid);
+                // Avoid leaking old key when two modules define classes with the same name;
+                // preserve first-seen bare lookup while also tracking module-scoped shapes in `self.shapes`.
+                const gop = try self.class_to_shape.getOrPut(cname);
+                if (!gop.found_existing) {
+                    gop.key_ptr.* = try self.allocator.dupe(u8, cname);
+                }
+                gop.value_ptr.* = sid;
                 try self.shapes.append(self.allocator, shape);
             }
         }
@@ -269,16 +290,17 @@ pub const ProgramSema = struct {
         sint: *const StringInterner,
         node: NodeId,
         shape: *InferredShape,
+        param_kinds: *const std.StringHashMap(FieldKind),
     ) !void {
         if (node == hir_mod.none_node_id) return;
         switch (hir.kindOf(node)) {
             .block_stmt => {
-                for (hir_mod.blockStmts(hir, node)) |s| try self.inferConstructorThisFields(hir, sint, s, shape);
+                for (hir_mod.blockStmts(hir, node)) |s| try self.inferConstructorThisFields(hir, sint, s, shape, param_kinds);
             },
             .if_stmt => {
                 const ip = hir_mod.ifOf(hir, node);
-                try self.inferConstructorThisFields(hir, sint, ip.then_branch, shape);
-                try self.inferConstructorThisFields(hir, sint, ip.else_branch, shape);
+                try self.inferConstructorThisFields(hir, sint, ip.then_branch, shape, param_kinds);
+                try self.inferConstructorThisFields(hir, sint, ip.else_branch, shape, param_kinds);
             },
             .assignment => {
                 const ap = hir_mod.assignmentOf(hir, node);
@@ -286,16 +308,26 @@ pub const ProgramSema = struct {
                     const mp = hir_mod.memberOf(hir, ap.target);
                     if (mp.object != hir_mod.none_node_id and hir.kindOf(mp.object) == .this_expr) {
                         const fname = sint.get(mp.name);
-                        const fkind = inferFieldKindFromHir(hir, sint, ap.value);
+                        var fkind = inferFieldKindFromHir(hir, sint, ap.value);
+                        if (fkind == .nanbox and ap.value != hir_mod.none_node_id and hir.kindOf(ap.value) == .identifier) {
+                            const vname = sint.get(hir_mod.identifierOf(hir, ap.value).name);
+                            if (param_kinds.get(vname)) |pk| fkind = pk;
+                        }
                         if (shape.findFieldSlot(fname)) |slot| {
-                            // Widen existing i64 field to f64 if assigned a float!
-                            if (slot < shape.fields.items.len and shape.fields.items[slot].kind == .i64_val and fkind == .f64_val) {
-                                shape.fields.items[slot].kind = .f64_val;
+                            // Widen existing i64 field to f64 if assigned a float, or to nanbox if mixed!
+                            if (slot < shape.fields.items.len) {
+                                if (shape.fields.items[slot].kind == .i64_val and fkind == .f64_val) {
+                                    shape.fields.items[slot].kind = .f64_val;
+                                } else if (shape.fields.items[slot].kind != fkind and fkind == .nanbox) {
+                                    shape.fields.items[slot].kind = .nanbox;
+                                }
                             }
                         } else {
+                            // Keep unknown/untyped constructor param fields as GC-traced `.nanbox`
+                            // (never misclassify heap strings/objects/arrays as unboxed `.i64_val`!).
                             try shape.fields.append(self.allocator, .{
                                 .name = try self.allocator.dupe(u8, fname),
-                                .kind = if (fkind == .nanbox) .i64_val else fkind,
+                                .kind = fkind,
                                 .slot_index = @intCast(shape.fields.items.len),
                             });
                         }
@@ -526,7 +558,28 @@ pub const ProgramSema = struct {
                     try self.analyzeNode(mod, ex, fn_name, loop_depth);
                 }
             },
-            .member_access => try self.analyzeNode(mod, hir_mod.memberOf(hir, id).object, fn_name, loop_depth),
+            .member_access => {
+                const mp = hir_mod.memberOf(hir, id);
+                // Detect indirect `globalThis.eval` / `window.eval` / `self.eval`!
+                if (std.mem.eql(u8, sint.get(mp.name), "eval") and mp.object != hir_mod.none_node_id and hir.kindOf(mp.object) == .identifier) {
+                    const oname = sint.get(hir_mod.identifierOf(hir, mp.object).name);
+                    if (std.mem.eql(u8, oname, "globalThis") or std.mem.eql(u8, oname, "window") or std.mem.eql(u8, oname, "self") or std.mem.eql(u8, oname, "global")) {
+                        if (!self.uses_eval) {
+                            self.uses_eval = true;
+                            try self.recordDeopt(.eval_retains_vm, mod.path, fn_name, loop_depth, 220, "indirect `eval` reference disables parser/VM stripping (~2.4 MB binary + extra runtime RAM)", "Remove indirect `eval` to unlock zero-VM AOT");
+                        }
+                    }
+                }
+                try self.analyzeNode(mod, mp.object, fn_name, loop_depth);
+            },
+            .identifier => {
+                // Detect indirect `(0, eval)(...)` or `const e = eval;` references!
+                const iname = sint.get(hir_mod.identifierOf(hir, id).name);
+                if (std.mem.eql(u8, iname, "eval") and !self.uses_eval) {
+                    self.uses_eval = true;
+                    try self.recordDeopt(.eval_retains_vm, mod.path, fn_name, loop_depth, 220, "indirect `eval` reference disables parser/VM stripping (~2.4 MB binary + extra runtime RAM)", "Remove indirect `eval` to unlock zero-VM AOT");
+                }
+            },
             .element_access => {
                 const ep = hir_mod.elementOf(hir, id);
                 try self.analyzeNode(mod, ep.object, fn_name, loop_depth);
