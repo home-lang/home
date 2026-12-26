@@ -16,6 +16,7 @@ pub const Avro = struct {
         OutOfMemory,
         InvalidUnion,
         InvalidEnum,
+        MaxDepthExceeded,
         WriteFailed,
     };
 
@@ -316,13 +317,49 @@ pub const AvroDecoder = struct {
         _ = self;
     }
 
+    pub const max_decode_depth: usize = 64;
+    pub const max_collection_items: usize = 1_000_000;
+
+    fn freeValue(allocator: std.mem.Allocator, value: Avro.Value) void {
+        switch (value) {
+            .bytes => |b| allocator.free(b),
+            .string => |s| allocator.free(s),
+            .fixed => |f| allocator.free(f),
+            .record => |fields| {
+                for (fields) |f| freeValue(allocator, f.value);
+                allocator.free(fields);
+            },
+            .array => |items| {
+                for (items) |item| freeValue(allocator, item);
+                allocator.free(items);
+            },
+            .map => |entries| {
+                for (entries) |e| {
+                    allocator.free(e.key);
+                    freeValue(allocator, e.value);
+                }
+                allocator.free(entries);
+            },
+            .@"union" => |u| {
+                freeValue(allocator, u.value.*);
+                allocator.destroy(u.value);
+            },
+            else => {},
+        }
+    }
+
     pub fn decode(self: *AvroDecoder, schema: Avro.Schema, data: []const u8) Avro.Error!Avro.Value {
         self.input = data;
         self.pos = 0;
-        return try self.decodeValue(schema);
+        return try self.decodeValueDepth(schema, 0);
     }
 
     fn decodeValue(self: *AvroDecoder, schema: Avro.Schema) Avro.Error!Avro.Value {
+        return self.decodeValueDepth(schema, 0);
+    }
+
+    fn decodeValueDepth(self: *AvroDecoder, schema: Avro.Schema, depth: usize) Avro.Error!Avro.Value {
+        if (depth >= max_decode_depth) return Avro.Error.MaxDepthExceeded;
         switch (schema) {
             .null_type => return Avro.Value{ .null_type = {} },
             .boolean => return Avro.Value{ .boolean = try self.decodeBoolean() },
@@ -332,11 +369,11 @@ pub const AvroDecoder = struct {
             .double => return Avro.Value{ .double = try self.decodeDouble() },
             .bytes => return Avro.Value{ .bytes = try self.decodeBytes() },
             .string => return Avro.Value{ .string = try self.decodeString() },
-            .record => |s| return Avro.Value{ .record = try self.decodeRecord(s) },
+            .record => |s| return Avro.Value{ .record = try self.decodeRecord(s, depth + 1) },
             .@"enum" => return Avro.Value{ .@"enum" = try self.decodeEnum() },
-            .array => |s| return Avro.Value{ .array = try self.decodeArray(s.*) },
-            .map => |s| return Avro.Value{ .map = try self.decodeMap(s.*) },
-            .@"union" => |s| return try self.decodeUnion(s),
+            .array => |s| return Avro.Value{ .array = try self.decodeArray(s.*, depth + 1) },
+            .map => |s| return Avro.Value{ .map = try self.decodeMap(s.*, depth + 1) },
+            .@"union" => |s| return try self.decodeUnion(s, depth + 1),
             .fixed => |s| return Avro.Value{ .fixed = try self.decodeFixed(s) },
         }
     }
@@ -359,7 +396,7 @@ pub const AvroDecoder = struct {
     }
 
     fn decodeFloat(self: *AvroDecoder) Avro.Error!f32 {
-        if (self.pos + 4 > self.input.len) return Avro.Error.UnexpectedEndOfInput;
+        if (self.input.len - self.pos < 4) return Avro.Error.UnexpectedEndOfInput;
         const bytes = self.input[self.pos..][0..4];
         self.pos += 4;
         // Avro uses little-endian for floats.
@@ -369,7 +406,7 @@ pub const AvroDecoder = struct {
     }
 
     fn decodeDouble(self: *AvroDecoder) Avro.Error!f64 {
-        if (self.pos + 8 > self.input.len) return Avro.Error.UnexpectedEndOfInput;
+        if (self.input.len - self.pos < 8) return Avro.Error.UnexpectedEndOfInput;
         const bytes = self.input[self.pos..][0..8];
         self.pos += 8;
         // Avro uses little-endian for doubles.
@@ -379,8 +416,10 @@ pub const AvroDecoder = struct {
     }
 
     fn decodeBytes(self: *AvroDecoder) Avro.Error![]const u8 {
-        const length: usize = @intCast(try self.decodeLong());
-        if (self.pos + length > self.input.len) return Avro.Error.UnexpectedEndOfInput;
+        const raw_len = try self.decodeLong();
+        if (raw_len < 0) return Avro.Error.InvalidType;
+        const length = std.math.cast(usize, raw_len) orelse return Avro.Error.UnexpectedEndOfInput;
+        if (length > self.input.len - self.pos) return Avro.Error.UnexpectedEndOfInput;
         const bytes = try self.allocator.dupe(u8, self.input[self.pos..][0..length]);
         self.pos += length;
         return bytes;
@@ -390,15 +429,21 @@ pub const AvroDecoder = struct {
         return try self.decodeBytes();
     }
 
-    fn decodeRecord(self: *AvroDecoder, schema: Avro.RecordSchema) Avro.Error![]const Avro.Value.Field {
+    fn decodeRecord(self: *AvroDecoder, schema: Avro.RecordSchema, depth: usize) Avro.Error![]const Avro.Value.Field {
         var fields = try self.allocator.alloc(Avro.Value.Field, schema.fields.len);
+        var initialized: usize = 0;
+        errdefer {
+            for (fields[0..initialized]) |f| freeValue(self.allocator, f.value);
+            self.allocator.free(fields);
+        }
 
         for (schema.fields, 0..) |schema_field, i| {
-            const value = try self.decodeValue(schema_field.type);
+            const value = try self.decodeValueDepth(schema_field.type, depth);
             fields[i] = Avro.Value.Field{
                 .name = schema_field.name,
                 .value = value,
             };
+            initialized += 1;
         }
 
         return fields;
@@ -410,9 +455,12 @@ pub const AvroDecoder = struct {
         return @intCast(index);
     }
 
-    fn decodeArray(self: *AvroDecoder, item_schema: Avro.Schema) Avro.Error![]const Avro.Value {
+    fn decodeArray(self: *AvroDecoder, item_schema: Avro.Schema, depth: usize) Avro.Error![]const Avro.Value {
         var items: std.ArrayList(Avro.Value) = .empty;
-        errdefer items.deinit(self.allocator);
+        errdefer {
+            for (items.items) |item| freeValue(self.allocator, item);
+            items.deinit(self.allocator);
+        }
 
         while (true) {
             const block_count = try self.decodeLong();
@@ -424,9 +472,16 @@ pub const AvroDecoder = struct {
                 return Avro.Error.InvalidType;
             }
 
-            const count: usize = @intCast(block_count);
+            const count = std.math.cast(usize, block_count) orelse return Avro.Error.UnexpectedEndOfInput;
+            if (item_schema != .null_type and count > self.input.len - self.pos) {
+                return Avro.Error.UnexpectedEndOfInput;
+            }
+            if (count > max_collection_items or items.items.len > max_collection_items - count) {
+                return Avro.Error.IntegerOverflow;
+            }
             for (0..count) |_| {
-                const item = try self.decodeValue(item_schema);
+                const item = try self.decodeValueDepth(item_schema, depth);
+                errdefer freeValue(self.allocator, item);
                 try items.append(self.allocator, item);
             }
         }
@@ -434,9 +489,15 @@ pub const AvroDecoder = struct {
         return try items.toOwnedSlice(self.allocator);
     }
 
-    fn decodeMap(self: *AvroDecoder, value_schema: Avro.Schema) Avro.Error![]const Avro.Value.MapEntry {
+    fn decodeMap(self: *AvroDecoder, value_schema: Avro.Schema, depth: usize) Avro.Error![]const Avro.Value.MapEntry {
         var entries: std.ArrayList(Avro.Value.MapEntry) = .empty;
-        errdefer entries.deinit(self.allocator);
+        errdefer {
+            for (entries.items) |e| {
+                self.allocator.free(e.key);
+                freeValue(self.allocator, e.value);
+            }
+            entries.deinit(self.allocator);
+        }
 
         while (true) {
             const block_count = try self.decodeLong();
@@ -448,10 +509,17 @@ pub const AvroDecoder = struct {
                 return Avro.Error.InvalidType;
             }
 
-            const count: usize = @intCast(block_count);
+            const count = std.math.cast(usize, block_count) orelse return Avro.Error.UnexpectedEndOfInput;
+            // Every map entry has at least a 1-byte string length varint for its key.
+            if (count > self.input.len - self.pos) return Avro.Error.UnexpectedEndOfInput;
+            if (count > max_collection_items or entries.items.len > max_collection_items - count) {
+                return Avro.Error.IntegerOverflow;
+            }
             for (0..count) |_| {
                 const key = try self.decodeString();
-                const value = try self.decodeValue(value_schema);
+                errdefer self.allocator.free(key);
+                const value = try self.decodeValueDepth(value_schema, depth);
+                errdefer freeValue(self.allocator, value);
                 try entries.append(self.allocator, Avro.Value.MapEntry{
                     .key = key,
                     .value = value,
@@ -462,21 +530,22 @@ pub const AvroDecoder = struct {
         return try entries.toOwnedSlice(self.allocator);
     }
 
-    fn decodeUnion(self: *AvroDecoder, schemas: []const Avro.Schema) Avro.Error!Avro.Value {
+    fn decodeUnion(self: *AvroDecoder, schemas: []const Avro.Schema, depth: usize) Avro.Error!Avro.Value {
         const index_long = try self.decodeLong();
         if (index_long < 0) return Avro.Error.InvalidUnion;
-
-        const index: u32 = @intCast(index_long);
-        if (index >= schemas.len) return Avro.Error.InvalidUnion;
+        const index_usize = std.math.cast(usize, index_long) orelse return Avro.Error.InvalidUnion;
+        if (index_usize >= schemas.len) return Avro.Error.InvalidUnion;
+        const index = std.math.cast(u32, index_usize) orelse return Avro.Error.InvalidUnion;
 
         const value = try self.allocator.create(Avro.Value);
-        value.* = try self.decodeValue(schemas[index]);
+        errdefer self.allocator.destroy(value);
+        value.* = try self.decodeValueDepth(schemas[index_usize], depth);
 
         return Avro.Value{ .@"union" = .{ .index = index, .value = value } };
     }
 
     fn decodeFixed(self: *AvroDecoder, schema: Avro.FixedSchema) Avro.Error![]const u8 {
-        if (self.pos + schema.size > self.input.len) return Avro.Error.UnexpectedEndOfInput;
+        if (schema.size > self.input.len - self.pos) return Avro.Error.UnexpectedEndOfInput;
         const bytes = try self.allocator.dupe(u8, self.input[self.pos..][0..schema.size]);
         self.pos += schema.size;
         return bytes;

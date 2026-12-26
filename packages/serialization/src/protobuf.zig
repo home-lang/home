@@ -233,8 +233,10 @@ pub const Protobuf = struct {
             .fixed32 => .{ .fixed32 = try reader.takeInt(u32, .little) },
             .fixed64 => .{ .fixed64 = try reader.takeInt(u64, .little) },
             .length_delimited => blk: {
-                const len = try self.decodeVarint(reader);
-                const data = try self.allocator.alloc(u8, @intCast(len));
+                const raw_len = try self.decodeVarint(reader);
+                const len = std.math.cast(usize, raw_len) orelse return error.EndOfStream;
+                if (len > reader.end - reader.seek) return error.EndOfStream;
+                const data = try self.allocator.alloc(u8, len);
                 errdefer self.allocator.free(data);
                 try reader.readSliceAll(data);
                 break :blk .{ .length_delimited = data };
@@ -349,7 +351,7 @@ pub const CodeGen = struct {
         // Generate encode method
         try writer.writeAll("    pub fn encode(self: *const @This(), pb: *Protobuf) ![]u8 {\n");
         try writer.writeAll("        var msg = Protobuf.Message.init(pb.allocator);\n");
-        try writer.writeAll("        errdefer msg.deinit(pb.allocator);\n\n");
+        try writer.writeAll("        defer msg.deinit(pb.allocator);\n\n");
 
         for (msg_def.fields) |field| {
             try self.generateEncodeField(writer, field);
@@ -358,10 +360,42 @@ pub const CodeGen = struct {
         try writer.writeAll("\n        return pb.serialize(msg);\n");
         try writer.writeAll("    }\n\n");
 
-        // Generate decode method
+        // Generate deinit method for owned string/bytes fields
+        try writer.writeAll("    pub fn deinit(self: *const @This(), allocator: std.mem.Allocator) void {\n");
+        var has_owned_fields = false;
+        for (msg_def.fields) |field| {
+            if (!field.repeated and (field.field_type == .string or field.field_type == .bytes)) {
+                has_owned_fields = true;
+                if (field.optional) {
+                    try writer.print("        if (self.{s}) |v| allocator.free(v);\n", .{field.name});
+                } else {
+                    try writer.print("        allocator.free(self.{s});\n", .{field.name});
+                }
+            }
+        }
+        if (!has_owned_fields) {
+            try writer.writeAll("        _ = self;\n        _ = allocator;\n");
+        }
+        try writer.writeAll("    }\n\n");
+
+        // Generate decode method (duping string/bytes fields so they outlive msg)
         try writer.writeAll("    pub fn decode(data: []const u8, pb: *Protobuf) !@This() {\n");
         try writer.writeAll("        var msg = try pb.deserialize(data);\n");
         try writer.writeAll("        defer msg.deinit(pb.allocator);\n\n");
+
+        for (msg_def.fields) |field| {
+            if (!field.repeated and (field.field_type == .string or field.field_type == .bytes)) {
+                if (field.optional) {
+                    try writer.print("        const owned_{s} = if (msg.getBytes({d})) |b| try pb.allocator.dupe(u8, b) else null;\n", .{ field.name, field.number });
+                    try writer.print("        errdefer if (owned_{s}) |v| pb.allocator.free(v);\n", .{field.name});
+                } else {
+                    const fallback = if (field.field_type == .string) "\"\"" else "&.{}";
+                    try writer.print("        const owned_{s} = try pb.allocator.dupe(u8, msg.getBytes({d}) orelse {s});\n", .{ field.name, field.number, fallback });
+                    try writer.print("        errdefer pb.allocator.free(owned_{s});\n", .{field.name});
+                }
+            }
+        }
+
         try writer.writeAll("        return .{\n");
 
         for (msg_def.fields) |field| {
@@ -430,6 +464,11 @@ pub const CodeGen = struct {
 
     fn generateDecodeField(self: *CodeGen, writer: anytype, field: FieldDef) !void {
         _ = self;
+
+        if (!field.repeated and (field.field_type == .string or field.field_type == .bytes)) {
+            try writer.print("            .{s} = owned_{s},\n", .{ field.name, field.name });
+            return;
+        }
 
         const getter = switch (field.field_type) {
             .string, .bytes => "getBytes",

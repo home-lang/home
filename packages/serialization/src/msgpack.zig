@@ -15,6 +15,7 @@ pub const MessagePack = struct {
         EndOfStream,
         InvalidMapKey,
         InvalidMessagePackFormat,
+        MaxDepthExceeded,
         OutOfMemory,
         ReadFailed,
         WriteFailed,
@@ -113,10 +114,12 @@ pub const MessagePack = struct {
         return try buffer.toOwnedSlice();
     }
 
+    pub const max_decode_depth: usize = 64;
+
     /// Deserialize MessagePack data
     pub fn deserialize(self: *MessagePack, data: []const u8) Error!Value {
         var reader: std.Io.Reader = .fixed(data);
-        return try self.decodeValue(&reader);
+        return try self.decodeValueDepth(&reader, 0);
     }
 
     fn encodeValue(self: *MessagePack, writer: anytype, value: Value) Error!void {
@@ -294,6 +297,11 @@ pub const MessagePack = struct {
     }
 
     fn decodeValue(self: *MessagePack, reader: anytype) Error!Value {
+        return self.decodeValueDepth(reader, 0);
+    }
+
+    fn decodeValueDepth(self: *MessagePack, reader: anytype, depth: usize) Error!Value {
+        if (depth >= max_decode_depth) return error.MaxDepthExceeded;
         const marker = try reader.takeByte();
 
         // Positive fixint
@@ -309,13 +317,13 @@ pub const MessagePack = struct {
         // Fixmap
         if (marker >= FIXMAP_PREFIX and marker <= FIXMAP_PREFIX + 15) {
             const len = marker & 0x0f;
-            return try self.decodeMap(reader, len);
+            return try self.decodeMap(reader, len, depth + 1);
         }
 
         // Fixarray
         if (marker >= FIXARRAY_PREFIX and marker <= FIXARRAY_PREFIX + 15) {
             const len = marker & 0x0f;
-            return try self.decodeArray(reader, len);
+            return try self.decodeArray(reader, len, depth + 1);
         }
 
         // Fixstr
@@ -356,11 +364,11 @@ pub const MessagePack = struct {
             BIN16 => try self.decodeBinary(reader, try reader.takeInt(u16, .big)),
             BIN32 => try self.decodeBinary(reader, try reader.takeInt(u32, .big)),
 
-            ARRAY16 => try self.decodeArray(reader, try reader.takeInt(u16, .big)),
-            ARRAY32 => try self.decodeArray(reader, try reader.takeInt(u32, .big)),
+            ARRAY16 => try self.decodeArray(reader, try reader.takeInt(u16, .big), depth + 1),
+            ARRAY32 => try self.decodeArray(reader, try reader.takeInt(u32, .big), depth + 1),
 
-            MAP16 => try self.decodeMap(reader, try reader.takeInt(u16, .big)),
-            MAP32 => try self.decodeMap(reader, try reader.takeInt(u32, .big)),
+            MAP16 => try self.decodeMap(reader, try reader.takeInt(u16, .big), depth + 1),
+            MAP32 => try self.decodeMap(reader, try reader.takeInt(u32, .big), depth + 1),
 
             FIXEXT1 => try self.decodeExtension(reader, 1),
             FIXEXT2 => try self.decodeExtension(reader, 2),
@@ -377,6 +385,7 @@ pub const MessagePack = struct {
 
     fn decodeString(self: *MessagePack, reader: anytype, len: anytype) !Value {
         const length: usize = @intCast(len);
+        if (length > reader.end - reader.seek) return error.EndOfStream;
         const data = try self.allocator.alloc(u8, length);
         errdefer self.allocator.free(data);
 
@@ -387,6 +396,7 @@ pub const MessagePack = struct {
 
     fn decodeBinary(self: *MessagePack, reader: anytype, len: anytype) !Value {
         const length: usize = @intCast(len);
+        if (length > reader.end - reader.seek) return error.EndOfStream;
         const data = try self.allocator.alloc(u8, length);
         errdefer self.allocator.free(data);
 
@@ -395,8 +405,10 @@ pub const MessagePack = struct {
         return Value{ .binary = data };
     }
 
-    fn decodeArray(self: *MessagePack, reader: anytype, len: anytype) !Value {
+    fn decodeArray(self: *MessagePack, reader: anytype, len: anytype, depth: usize) !Value {
         const length: usize = @intCast(len);
+        // Every MessagePack element requires at least 1 byte on the wire.
+        if (length > reader.end - reader.seek) return error.EndOfStream;
         const array = try self.allocator.alloc(Value, length);
         var initialized: usize = 0;
         errdefer {
@@ -405,15 +417,17 @@ pub const MessagePack = struct {
         }
 
         for (0..length) |i| {
-            array[i] = try self.decodeValue(reader);
+            array[i] = try self.decodeValueDepth(reader, depth);
             initialized += 1;
         }
 
         return Value{ .array = array };
     }
 
-    fn decodeMap(self: *MessagePack, reader: anytype, len: anytype) !Value {
+    fn decodeMap(self: *MessagePack, reader: anytype, len: anytype, depth: usize) !Value {
         const length: usize = @intCast(len);
+        // Every map entry requires at least 2 bytes (1 for key, 1 for value).
+        if (length > (reader.end - reader.seek) / 2) return error.EndOfStream;
         var map = std.StringHashMap(Value).init(self.allocator);
         errdefer {
             var it = map.iterator();
@@ -425,7 +439,7 @@ pub const MessagePack = struct {
         }
 
         for (0..length) |_| {
-            var key_value = try self.decodeValue(reader);
+            var key_value = try self.decodeValueDepth(reader, depth);
             const key = switch (key_value) {
                 .string => |s| s,
                 else => {
@@ -435,7 +449,7 @@ pub const MessagePack = struct {
             };
             errdefer self.allocator.free(key);
 
-            var value = try self.decodeValue(reader);
+            var value = try self.decodeValueDepth(reader, depth);
             errdefer value.deinit(self.allocator);
             const entry = try map.getOrPut(key);
             if (entry.found_existing) {
@@ -453,6 +467,7 @@ pub const MessagePack = struct {
     fn decodeExtension(self: *MessagePack, reader: anytype, len: anytype) !Value {
         const ext_type: i8 = @bitCast(try reader.takeByte());
         const length: usize = @intCast(len);
+        if (length > reader.end - reader.seek) return error.EndOfStream;
 
         const data = try self.allocator.alloc(u8, length);
         errdefer self.allocator.free(data);

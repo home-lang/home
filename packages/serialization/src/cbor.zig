@@ -15,6 +15,7 @@ pub const CBOR = struct {
         IntegerOverflow,
         InvalidIndefiniteLength,
         InvalidNegativeValue,
+        MaxDepthExceeded,
         OutOfMemory,
         WriteFailed,
     };
@@ -241,13 +242,45 @@ pub const CBORDecoder = struct {
         _ = self;
     }
 
+    pub const max_decode_depth: usize = 64;
+
+    fn freeValue(allocator: std.mem.Allocator, value: CBOR.Value) void {
+        switch (value) {
+            .bytes => |b| allocator.free(b),
+            .text => |t| allocator.free(t),
+            .array => |arr| {
+                for (arr) |item| freeValue(allocator, item);
+                allocator.free(arr);
+            },
+            .map => |entries| {
+                for (entries) |entry| {
+                    freeValue(allocator, entry.key);
+                    freeValue(allocator, entry.value);
+                }
+                allocator.free(entries);
+            },
+            .tag => |t| {
+                freeValue(allocator, t.value.*);
+                allocator.destroy(t.value);
+            },
+            else => {},
+        }
+    }
+
     pub fn decode(self: *CBORDecoder, data: []const u8) CBOR.Error!CBOR.Value {
         self.input = data;
         self.pos = 0;
-        return try self.decodeValue();
+        return try self.decodeValueDepth(0);
     }
 
     fn decodeValue(self: *CBORDecoder) CBOR.Error!CBOR.Value {
+        return self.decodeValueDepth(0);
+    }
+
+    fn decodeValueDepth(self: *CBORDecoder, depth: usize) CBOR.Error!CBOR.Value {
+        if (depth >= max_decode_depth) {
+            return CBOR.Error.MaxDepthExceeded;
+        }
         if (self.pos >= self.input.len) {
             return CBOR.Error.UnexpectedEndOfInput;
         }
@@ -267,12 +300,16 @@ pub const CBORDecoder = struct {
             },
             .negative_integer => {
                 const value = try self.decodeLength(additional_info);
+                if (value > std.math.maxInt(i64)) {
+                    return CBOR.Error.IntegerOverflow;
+                }
                 const signed: i64 = @intCast(-1 - @as(i128, value));
                 return CBOR.Value{ .negative = signed };
             },
             .byte_string => {
-                const length = try self.decodeLength(additional_info);
-                if (self.pos + length > self.input.len) {
+                const raw_len = try self.decodeLength(additional_info);
+                const length = std.math.cast(usize, raw_len) orelse return CBOR.Error.UnexpectedEndOfInput;
+                if (length > self.input.len - self.pos) {
                     return CBOR.Error.UnexpectedEndOfInput;
                 }
                 const bytes = try self.allocator.dupe(u8, self.input[self.pos..][0..length]);
@@ -280,8 +317,9 @@ pub const CBORDecoder = struct {
                 return CBOR.Value{ .bytes = bytes };
             },
             .text_string => {
-                const length = try self.decodeLength(additional_info);
-                if (self.pos + length > self.input.len) {
+                const raw_len = try self.decodeLength(additional_info);
+                const length = std.math.cast(usize, raw_len) orelse return CBOR.Error.UnexpectedEndOfInput;
+                if (length > self.input.len - self.pos) {
                     return CBOR.Error.UnexpectedEndOfInput;
                 }
                 const text = try self.allocator.dupe(u8, self.input[self.pos..][0..length]);
@@ -289,27 +327,52 @@ pub const CBORDecoder = struct {
                 return CBOR.Value{ .text = text };
             },
             .array => {
-                const length = try self.decodeLength(additional_info);
+                const raw_len = try self.decodeLength(additional_info);
+                const length = std.math.cast(usize, raw_len) orelse return CBOR.Error.UnexpectedEndOfInput;
+                if (length > self.input.len - self.pos) {
+                    return CBOR.Error.UnexpectedEndOfInput;
+                }
                 var array = try self.allocator.alloc(CBOR.Value, length);
+                var initialized: usize = 0;
+                errdefer {
+                    for (array[0..initialized]) |item| freeValue(self.allocator, item);
+                    self.allocator.free(array);
+                }
                 for (0..length) |i| {
-                    array[i] = try self.decodeValue();
+                    array[i] = try self.decodeValueDepth(depth + 1);
+                    initialized += 1;
                 }
                 return CBOR.Value{ .array = array };
             },
             .map => {
-                const length = try self.decodeLength(additional_info);
+                const raw_len = try self.decodeLength(additional_info);
+                const length = std.math.cast(usize, raw_len) orelse return CBOR.Error.UnexpectedEndOfInput;
+                if (length > (self.input.len - self.pos) / 2) {
+                    return CBOR.Error.UnexpectedEndOfInput;
+                }
                 var map = try self.allocator.alloc(CBOR.MapEntry, length);
+                var initialized: usize = 0;
+                errdefer {
+                    for (map[0..initialized]) |entry| {
+                        freeValue(self.allocator, entry.key);
+                        freeValue(self.allocator, entry.value);
+                    }
+                    self.allocator.free(map);
+                }
                 for (0..length) |i| {
-                    const key = try self.decodeValue();
-                    const value = try self.decodeValue();
+                    const key = try self.decodeValueDepth(depth + 1);
+                    errdefer freeValue(self.allocator, key);
+                    const value = try self.decodeValueDepth(depth + 1);
                     map[i] = CBOR.MapEntry{ .key = key, .value = value };
+                    initialized += 1;
                 }
                 return CBOR.Value{ .map = map };
             },
             .tag => {
                 const tag = try self.decodeLength(additional_info);
                 const value = try self.allocator.create(CBOR.Value);
-                value.* = try self.decodeValue();
+                errdefer self.allocator.destroy(value);
+                value.* = try self.decodeValueDepth(depth + 1);
                 return CBOR.Value{ .tag = .{ .tag = tag, .value = value } };
             },
             .simple_or_float => {
@@ -322,18 +385,18 @@ pub const CBORDecoder = struct {
         if (additional_info < 24) {
             return additional_info;
         } else if (additional_info == 24) {
-            if (self.pos >= self.input.len) return CBOR.Error.UnexpectedEndOfInput;
+            if (self.input.len - self.pos < 1) return CBOR.Error.UnexpectedEndOfInput;
             const value = self.input[self.pos];
             self.pos += 1;
             return value;
         } else if (additional_info == 25) {
-            if (self.pos + 2 > self.input.len) return CBOR.Error.UnexpectedEndOfInput;
+            if (self.input.len - self.pos < 2) return CBOR.Error.UnexpectedEndOfInput;
             const value = (@as(u64, self.input[self.pos]) << 8) |
                 @as(u64, self.input[self.pos + 1]);
             self.pos += 2;
             return value;
         } else if (additional_info == 26) {
-            if (self.pos + 4 > self.input.len) return CBOR.Error.UnexpectedEndOfInput;
+            if (self.input.len - self.pos < 4) return CBOR.Error.UnexpectedEndOfInput;
             const value = (@as(u64, self.input[self.pos]) << 24) |
                 (@as(u64, self.input[self.pos + 1]) << 16) |
                 (@as(u64, self.input[self.pos + 2]) << 8) |
@@ -341,7 +404,7 @@ pub const CBORDecoder = struct {
             self.pos += 4;
             return value;
         } else if (additional_info == 27) {
-            if (self.pos + 8 > self.input.len) return CBOR.Error.UnexpectedEndOfInput;
+            if (self.input.len - self.pos < 8) return CBOR.Error.UnexpectedEndOfInput;
             const value = (@as(u64, self.input[self.pos]) << 56) |
                 (@as(u64, self.input[self.pos + 1]) << 48) |
                 (@as(u64, self.input[self.pos + 2]) << 40) |

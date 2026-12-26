@@ -304,27 +304,28 @@ pub const CapnProto = struct {
     /// Serialize a message to bytes
     pub fn serialize(self: *CapnProto, message: *Message) ![]u8 {
         if (message.segments.len == 0) return Error.InvalidSegment;
-        // Calculate total size
-        var total_size: usize = 8; // Header (segment count + padding)
-        for (message.segments) |_| {
-            total_size += 4; // Segment size (in words)
-        }
-        // Align header to 8 bytes
-        total_size = std.mem.alignForward(usize, total_size, 8);
+        const segment_count_u32 = std.math.cast(u32, message.segments.len - 1) orelse return Error.InvalidSegment;
 
-        // Add segment data
+        // Calculate header size (8 bytes base + 4 bytes per segment, 8-byte aligned)
+        const table_bytes = std.math.mul(usize, message.segments.len, 4) catch return Error.InvalidSegment;
+        const raw_header = std.math.add(usize, 8, table_bytes) catch return Error.InvalidSegment;
+        const header_size = std.mem.alignForward(usize, raw_header, 8);
+
+        var total_size: usize = header_size;
         for (message.segments) |segment| {
-            total_size += segment.len;
+            if (segment.len % 8 != 0) return Error.InvalidSegment;
+            _ = std.math.cast(u32, segment.len / 8) orelse return Error.InvalidSegment;
+            total_size = std.math.add(usize, total_size, segment.len) catch return Error.InvalidSegment;
         }
 
-        // Allocate output buffer
+        // Allocate output buffer and zero header padding to avoid heap disclosure
         var output = try self.allocator.alloc(u8, total_size);
+        @memset(output[0..header_size], 0);
         var pos: usize = 0;
 
         // Write segment count - 1
-        const segment_count: u32 = @intCast(message.segments.len - 1);
-        std.mem.writeInt(u32, output[pos..][0..4], segment_count, .little);
-        pos += 8; // Skip padding
+        std.mem.writeInt(u32, output[pos..][0..4], segment_count_u32, .little);
+        pos += 8; // Zero-initialized padding at [4..8]
 
         // Write segment sizes (in words)
         for (message.segments) |segment| {
@@ -333,8 +334,8 @@ pub const CapnProto = struct {
             pos += 4;
         }
 
-        // Align to 8 bytes
-        pos = std.mem.alignForward(usize, pos, 8);
+        // Align to 8 bytes (any trailing 4-byte padding is already zeroed)
+        pos = header_size;
 
         // Write segment data
         for (message.segments) |segment| {
@@ -350,32 +351,37 @@ pub const CapnProto = struct {
         if (data.len < 8) return Error.UnexpectedEndOfInput;
 
         var message = Message.init(self.allocator);
+        errdefer message.deinit();
         var pos: usize = 0;
 
-        // Read segment count
+        // Read segment count without u32 overflow
         const segment_count_minus_one = std.mem.readInt(u32, data[pos..][0..4], .little);
-        const segment_count = segment_count_minus_one + 1;
+        const segment_count: usize = @as(usize, segment_count_minus_one) + 1;
         pos += 8; // Skip padding
 
-        // Read segment sizes
+        // Validate segment table fits in remaining input BEFORE allocating
+        const max_segments_in_input = (data.len - pos) / 4;
+        if (segment_count > max_segments_in_input) return Error.UnexpectedEndOfInput;
+
         const segment_sizes = try self.allocator.alloc(usize, segment_count);
         defer self.allocator.free(segment_sizes);
 
         for (segment_sizes) |*size| {
-            if (pos + 4 > data.len) return Error.UnexpectedEndOfInput;
             const size_words = std.mem.readInt(u32, data[pos..][0..4], .little);
-            size.* = @as(usize, size_words) * 8;
+            size.* = std.math.mul(usize, @as(usize, size_words), 8) catch return Error.UnexpectedEndOfInput;
             pos += 4;
         }
 
         // Align to 8 bytes
         pos = std.mem.alignForward(usize, pos, 8);
+        if (pos > data.len) return Error.UnexpectedEndOfInput;
 
-        // Read segment data
+        // Read segment data with checked bounds before every allocation
         for (segment_sizes) |size| {
-            if (pos + size > data.len) return Error.UnexpectedEndOfInput;
+            if (size > data.len - pos) return Error.UnexpectedEndOfInput;
 
             const segment = try self.allocator.alloc(u8, size);
+            errdefer self.allocator.free(segment);
             @memcpy(segment, data[pos..][0..size]);
 
             // Add to message
