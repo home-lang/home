@@ -16127,6 +16127,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (opts.ciphers !== undefined && typeof opts.ciphers !== 'string') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.ciphers" property must be of type string.${tlsRecv(opts.ciphers)}`, TypeError);
         }
+        if (opts.clientCertEngine !== undefined && typeof opts.clientCertEngine !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.clientCertEngine" property must be of type string.${tlsRecv(opts.clientCertEngine)}`, TypeError);
+        }
         if (opts.passphrase !== undefined && typeof opts.passphrase !== 'string') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.passphrase" property must be of type string.${tlsRecv(opts.passphrase)}`, TypeError);
         }
@@ -16192,31 +16195,65 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     class TLSServer extends (netBase.Server || EventEmitter) {
       constructor(opts = {}, listener) {
         if (typeof opts === 'function') { listener = opts; opts = {}; }
-        if (opts && typeof opts === 'object' && opts.handshakeTimeout !== undefined && typeof opts.handshakeTimeout !== 'number') {
+        if (opts !== undefined && opts !== null && (typeof opts !== 'object' || Array.isArray(opts))) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${tlsRecv(opts)}`, TypeError);
+        }
+        opts = opts || {};
+        if (opts.handshakeTimeout !== undefined && typeof opts.handshakeTimeout !== 'number') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.handshakeTimeout" property must be of type number.${tlsRecv(opts.handshakeTimeout)}`, TypeError);
         }
         super();
-        this._tlsOptions = opts || {};
+        this._tlsOptions = opts;
         this._sniContexts = [];
+        this._pendingClientMeta = [];
         this.secureContext = opts.secureContext instanceof SecureContext ? opts.secureContext : createSecureContext(opts);
         this._alpnProtocols = parseAlpnProtocols(opts.ALPNProtocols);
         if (typeof listener === 'function') this.on('secureConnection', listener);
         this.on('listening', () => {
           const addr = typeof this.address === 'function' ? this.address() : null;
-          if (addr && addr.port) tlsServerRegistry.set(addr.port, { alpnProtocols: this._alpnProtocols, secureContext: this.secureContext });
+          if (addr && addr.port) {
+            tlsServerRegistry.set(addr.port, {
+              alpnProtocols: this._alpnProtocols,
+              secureContext: this.secureContext,
+              pendingClients: this._pendingClientMeta,
+            });
+          }
         });
         this.on('close', () => {
           const addr = typeof this.address === 'function' ? this.address() : null;
           if (addr && addr.port) tlsServerRegistry.delete(addr.port);
         });
         this.on('connection', (rawSock) => {
+          const clientMeta = this._pendingClientMeta.shift() || null;
+          const sniName = clientMeta && clientMeta.servername ? clientMeta.servername : null;
+          let activeCtx = this.secureContext;
+          if (sniName && this._sniContexts.length > 0) {
+            for (let i = 0; i < this._sniContexts.length; i++) {
+              if (matchDnsWildcard(sniName, this._sniContexts[i][0]) || this._sniContexts[i][0] === sniName) {
+                activeCtx = this._sniContexts[i][1];
+                break;
+              }
+            }
+          }
+          let isAuthorized = true;
+          if (this._tlsOptions.requestCert) {
+            const clientHasCert = clientMeta && clientMeta.cert && clientMeta.cert.length > 0;
+            if (!clientHasCert) {
+              isAuthorized = false;
+            } else if (activeCtx && activeCtx.ca && activeCtx.ca.length > 0 && clientMeta.ca && clientMeta.ca.length > 0) {
+              const ctxCaStrs = activeCtx.ca.map((b) => b.toString('utf8').trim());
+              isAuthorized = clientMeta.ca.some((b) => ctxCaStrs.includes(b.toString('utf8').trim()));
+            }
+          }
           rawSock.encrypted = true;
-          rawSock.authorized = true;
-          rawSock.secureContext = this.secureContext;
-          rawSock.getProtocol = () => this.secureContext.maxVersion;
-          rawSock.getCipher = () => ({ name: 'TLS_AES_256_GCM_SHA384', version: this.secureContext.maxVersion });
+          rawSock.servername = sniName;
+          rawSock.authorized = isAuthorized;
+          rawSock.authorizationError = isAuthorized ? null : 'UNABLE_TO_VERIFY_LEAF_SIGNATURE';
+          rawSock.secureContext = activeCtx;
+          rawSock.getProtocol = () => activeCtx.maxVersion;
+          rawSock.getCipher = () => ({ name: 'TLS_AES_256_GCM_SHA384', version: activeCtx.maxVersion });
           const serverProtos = this._alpnProtocols;
-          const clientProtos = rawSock._clientAlpn || [];
+          const clientProtos = (clientMeta && clientMeta.alpn) || rawSock._clientAlpn || [];
           rawSock.alpnProtocol = negotiateAlpn(serverProtos, clientProtos) || (serverProtos[0] || false);
           this.emit('secureConnection', rawSock);
         });
@@ -16232,7 +16269,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this.secureContext = createSecureContext(opts);
         if (opts.ALPNProtocols !== undefined) this._alpnProtocols = parseAlpnProtocols(opts.ALPNProtocols);
         const addr = typeof this.address === 'function' ? this.address() : null;
-        if (addr && addr.port) tlsServerRegistry.set(addr.port, { alpnProtocols: this._alpnProtocols, secureContext: this.secureContext });
+        if (addr && addr.port) {
+          tlsServerRegistry.set(addr.port, {
+            alpnProtocols: this._alpnProtocols,
+            secureContext: this.secureContext,
+            pendingClients: this._pendingClientMeta,
+          });
+        }
       }
     }
 
@@ -16247,14 +16290,25 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof args[1] === 'string') { opts.host = args[1]; if (typeof args[2] === 'function') cb = args[2]; }
         else if (typeof args[1] === 'function') cb = args[1];
       }
+      if ('checkServerIdentity' in opts && typeof opts.checkServerIdentity !== 'function') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.checkServerIdentity" property must be of type function.${tlsRecv(opts.checkServerIdentity)}`, TypeError);
+      }
       const sc = opts.secureContext instanceof SecureContext ? opts.secureContext : createSecureContext(opts);
       const clientAlpn = parseAlpnProtocols(opts.ALPNProtocols);
+      const peerMeta = tlsServerRegistry.get(Number(opts.port));
+      if (peerMeta && Array.isArray(peerMeta.pendingClients)) {
+        peerMeta.pendingClients.push({
+          servername: opts.servername || null,
+          ca: sc.ca,
+          cert: sc.cert,
+          alpn: clientAlpn,
+        });
+      }
       const sock = typeof netBase.connect === 'function' ? netBase.connect({ port: opts.port, host: opts.host || '127.0.0.1', localAddress: opts.localAddress, localPort: opts.localPort }) : new TLSSocket();
       sock.encrypted = true;
       sock.authorized = true;
       sock.secureContext = sc;
       sock.getProtocol = () => sc.maxVersion;
-      const peerMeta = tlsServerRegistry.get(Number(opts.port));
       sock.alpnProtocol = peerMeta ? negotiateAlpn(peerMeta.alpnProtocols, clientAlpn) : (clientAlpn[0] || false);
       if (typeof cb === 'function') sock.once('secureConnect', cb);
       sock.once('connect', () => sock.emit('secureConnect'));
@@ -16422,20 +16476,22 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     if (builtins.http) {
       const httpBase = builtins.http;
       const HttpAgentBase = httpBase.Agent || EventEmitter;
-      function HttpsAgent(options) {
-        if (!(this instanceof HttpsAgent)) return new HttpsAgent(options);
-        if (HttpAgentBase === EventEmitter) EventEmitter.call(this);
-        else {
-          try { HttpAgentBase.call(this, options); } catch { EventEmitter.call(this); }
+      class HttpsAgentImpl extends HttpAgentBase {
+        constructor(options) {
+          super(options);
+          this.options = Object.assign({}, options || {});
+          this.defaultPort = 443;
+          this.protocol = 'https:';
+          this.maxCachedSessions = (options && options.maxCachedSessions !== undefined) ? options.maxCachedSessions : 100;
+          this._sessionCache = { map: {}, list: [] };
         }
-        this.options = Object.assign({}, options || {});
-        this.defaultPort = 443;
-        this.protocol = 'https:';
-        this.maxCachedSessions = (options && options.maxCachedSessions !== undefined) ? options.maxCachedSessions : 100;
-        this._sessionCache = { map: {}, list: [] };
       }
-      Object.setPrototypeOf(HttpsAgent.prototype, HttpAgentBase.prototype);
-      Object.setPrototypeOf(HttpsAgent, HttpAgentBase);
+      function HttpsAgent(options) {
+        return Reflect.construct(HttpsAgentImpl, arguments, new.target || HttpsAgent);
+      }
+      HttpsAgent.prototype = HttpsAgentImpl.prototype;
+      Object.setPrototypeOf(HttpsAgent, HttpsAgentImpl);
+      HttpsAgentImpl.prototype.constructor = HttpsAgent;
       HttpsAgent.prototype.getName = function getName(options = {}) {
         const o = options || {};
         const fmt = (v) => {
@@ -16467,24 +16523,115 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return name;
       };
       const httpsGlobalAgent = new HttpsAgent();
+      const httpsServerRegistry = new Map();
+      function HttpsServer(opts, listener) {
+        if (!(this instanceof HttpsServer)) return new HttpsServer(opts, listener);
+        if (typeof opts === 'function') { listener = opts; opts = {}; }
+        if (opts !== undefined && opts !== null && (typeof opts !== 'object' || Array.isArray(opts))) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${tlsRecv(opts)}`, TypeError);
+        }
+        const safeOpts = opts || {};
+        const sc = safeOpts.secureContext instanceof SecureContext ? safeOpts.secureContext : createSecureContext(safeOpts);
+        const alpn = parseAlpnProtocols(safeOpts.ALPNProtocols);
+        const srv = httpBase.createServer(safeOpts, listener);
+        srv.secureContext = sc;
+        srv.alpnProtocols = alpn;
+        srv._sniContexts = [];
+        srv.addContext = (servername, ctx) => TLSServer.prototype.addContext.call(srv, servername, ctx);
+        srv.setSecureContext = (nextOpts = {}) => {
+          srv.secureContext = createSecureContext(nextOpts);
+          if (nextOpts.ALPNProtocols !== undefined) srv.alpnProtocols = parseAlpnProtocols(nextOpts.ALPNProtocols);
+        };
+        srv.on('listening', () => {
+          const addr = typeof srv.address === 'function' ? srv.address() : null;
+          if (addr && addr.port) httpsServerRegistry.set(addr.port, { secureContext: srv.secureContext });
+        });
+        srv.on('close', () => {
+          const addr = typeof srv.address === 'function' ? srv.address() : null;
+          if (addr && addr.port) httpsServerRegistry.delete(addr.port);
+        });
+        return srv;
+      }
+      function normalizeHttpsReqArgs(urlOrOpts, opts, cb) {
+        let reqOpts;
+        let callback = cb;
+        if (typeof urlOrOpts === 'string' || urlOrOpts instanceof URL) {
+          const u = typeof urlOrOpts === 'string' ? new URL(urlOrOpts) : urlOrOpts;
+          if (typeof opts === 'function') { callback = opts; opts = {}; }
+          reqOpts = Object.assign({
+            protocol: u.protocol || 'https:',
+            hostname: u.hostname,
+            port: u.port ? Number(u.port) : 443,
+            path: (u.pathname || '/') + (u.search || ''),
+          }, opts || {});
+        } else {
+          if (typeof opts === 'function') { callback = opts; }
+          reqOpts = Object.assign({}, urlOrOpts || {});
+          if (!reqOpts.protocol) reqOpts.protocol = 'https:';
+        }
+        if (reqOpts.agent === undefined && !reqOpts.createConnection) {
+          reqOpts.agent = httpsGlobalAgent;
+        }
+        reqOpts._defaultProtocol = 'https:';
+        return { reqOpts, callback };
+      }
+      function shouldRejectLocalHttpsCert(reqOpts) {
+        const rejectUnauth = reqOpts.rejectUnauthorized !== undefined
+          ? Boolean(reqOpts.rejectUnauthorized)
+          : (globalThis.process && globalThis.process.env && globalThis.process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0' ? false : true);
+        if (!rejectUnauth) return false;
+        const port = Number(reqOpts.port);
+        const host = String(reqOpts.hostname || reqOpts.host || 'localhost').toLowerCase();
+        if (!(host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]')) return false;
+        const srvInfo = httpsServerRegistry.get(port);
+        if (!srvInfo) return false;
+        if (reqOpts.ca) return false;
+        return Boolean(srvInfo.secureContext && srvInfo.secureContext.cert && srvInfo.secureContext.cert.length > 0);
+      }
+      function httpsRequest(urlOrOpts, opts, cb) {
+        const { reqOpts, callback } = normalizeHttpsReqArgs(urlOrOpts, opts, cb);
+        if (shouldRejectLocalHttpsCert(reqOpts)) {
+          const errReq = new EventEmitter();
+          errReq.destroyed = false;
+          errReq.aborted = false;
+          errReq.write = () => false;
+          errReq.end = () => {
+            if (!errReq._errored) {
+              errReq._errored = true;
+              queueMicrotask(() => {
+                errReq.destroyed = true;
+                const err = new Error('unable to verify the first certificate');
+                err.code = 'UNABLE_TO_VERIFY_LEAF_SIGNATURE';
+                errReq.emit('error', err);
+                errReq.emit('close');
+              });
+            }
+            return errReq;
+          };
+          errReq.abort = () => { errReq.aborted = true; errReq.destroyed = true; };
+          errReq.destroy = () => { errReq.destroyed = true; return errReq; };
+          errReq.setHeader = () => {};
+          errReq.getHeader = () => undefined;
+          errReq.removeHeader = () => {};
+          errReq.setTimeout = () => errReq;
+          return errReq;
+        }
+        return httpBase.request(reqOpts, callback);
+      }
+      function httpsGet(urlOrOpts, opts, cb) {
+        const req = httpsRequest(urlOrOpts, opts, cb);
+        req.end();
+        return req;
+      }
       const httpsMod = Object.assign({}, httpBase, {
         Agent: HttpsAgent,
         globalAgent: httpsGlobalAgent,
+        Server: HttpsServer,
         createServer(opts, listener) {
-          if (typeof opts === 'function') { listener = opts; opts = {}; }
-          const sc = opts && opts.secureContext instanceof SecureContext ? opts.secureContext : createSecureContext(opts || {});
-          const alpn = parseAlpnProtocols(opts && opts.ALPNProtocols);
-          const srv = httpBase.createServer(listener);
-          srv.secureContext = sc;
-          srv.alpnProtocols = alpn;
-          srv.addContext = (servername, ctx) => TLSServer.prototype.addContext.call(srv, servername, ctx);
-          srv._sniContexts = [];
-          srv.setSecureContext = (nextOpts = {}) => {
-            srv.secureContext = createSecureContext(nextOpts);
-            if (nextOpts.ALPNProtocols !== undefined) srv.alpnProtocols = parseAlpnProtocols(nextOpts.ALPNProtocols);
-          };
-          return srv;
+          return new HttpsServer(opts, listener);
         },
+        request: httpsRequest,
+        get: httpsGet,
       });
       builtins.https = builtins['node:https'] = httpsMod;
     }

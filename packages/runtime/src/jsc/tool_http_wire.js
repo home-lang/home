@@ -1536,9 +1536,10 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         e.code = 'ERR_UNESCAPED_CHARACTERS';
         throw e;
       }
-      this.protocol = opts.protocol || 'http:';
-      if (this.protocol !== 'http:' && !opts.createConnection && !(opts.agent && opts.agent.protocol === this.protocol)) {
-        const e = new TypeError(`Protocol "${this.protocol}" not supported. Expected "http:"`);
+      const expectedProtocol = opts._defaultProtocol || (opts.agent && opts.agent.protocol) || 'http:';
+      this.protocol = opts.protocol || expectedProtocol;
+      if (this.protocol !== expectedProtocol && !opts.createConnection) {
+        const e = new TypeError(`Protocol "${this.protocol}" not supported. Expected "${expectedProtocol}"`);
         e.code = 'ERR_INVALID_PROTOCOL';
         throw e;
       }
@@ -1620,7 +1621,9 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           }
         }
       }
-      const shouldSetHost = this._setDefaultHeaders ? (opts.setHost !== false) : (opts.setHost === true);
+      const shouldSetHost = this._setDefaultHeaders
+        ? (opts.setHost === undefined ? true : Boolean(opts.setHost))
+        : Boolean(opts.setHost);
       if (!headersIsArray && shouldSetHost && !this.hasHeader('host')) {
         const hdrHost = bareHost.includes(':') ? `[${bareHost}]` : bareHost;
         const hostHeader = (this._port && this._port !== 80 && this._port !== 443) ? `${hdrHost}:${this._port}` : hdrHost;
