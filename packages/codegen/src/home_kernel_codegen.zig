@@ -2270,14 +2270,24 @@ pub const HomeKernelCodegen = struct {
                 if (self.fn_return_types.get(callee)) |rt| {
                     if (self.isStorageType(rt) and self.declared_fns.contains(callee)) {
                         try self.emit().push(.acc); // destination
-                        // The hidden pointer takes %rdi, so the declared
-                        // arguments start one register later.
                         // Argument 0 is the hidden destination pointer, so
                         // the visible arguments start at register 1.
                         try self.checkArity(callee, callee, call.args.len);
-                        try self.emitCallArguments(callee, call.args, 1);
-                        try self.emit().pop(.mem_dst);
-                        try self.emit().call(try self.functionSymbol(callee));
+                        const overflow = try self.emitCallArguments(callee, call.args, 1);
+                        if (overflow == 0) {
+                            try self.emit().pop(.mem_dst);
+                            try self.emit().call(try self.functionSymbol(callee));
+                        } else {
+                            // `overflow` stack arguments sit above the pushed `sret` destination pointer.
+                            const sret_sp_off = overflow * 8;
+                            if (self.arch == .aarch64) {
+                                try self.print("    ldr x0, [sp, #{d}]\n", .{sret_sp_off});
+                            } else {
+                                try self.print("    movq {d}(%rsp), %rdi\n", .{sret_sp_off});
+                            }
+                            try self.emit().call(try self.functionSymbol(callee));
+                            try self.emit().addStack(@intCast((overflow + 1) * 8));
+                        }
                         return;
                     }
                 }
@@ -3794,17 +3804,13 @@ pub const HomeKernelCodegen = struct {
 
     /// Evaluate a call's arguments into the ABI registers, supplying the
     /// default values of any trailing parameters the call left out.
-    ///
-    /// Arguments are pushed in reverse and popped in order, so the omitted
-    /// defaults — which come last in declaration order — are pushed first.
-    /// `first_reg` is 1 for a call that returns storage, where register 0 is
-    /// the hidden destination pointer.
+    /// Returns the number of overflow words left on the stack for the caller to clean up after `call`.
     fn emitCallArguments(
         self: *HomeKernelCodegen,
         arity_key: []const u8,
-        args: []const *ast.Expr,
+        args: []const *const ast.Expr,
         first_reg: usize,
-    ) !void {
+    ) !usize {
         const defaults = self.omittedDefaults(arity_key, args.len);
         const params = self.fn_params.get(arity_key);
         var words: usize = 0;
@@ -3824,10 +3830,13 @@ pub const HomeKernelCodegen = struct {
             words += try self.pushArgument(args[i], declaredParamType(params, i));
         }
 
+        var popped: usize = 0;
         for (0..words) |reg_idx| {
             const areg = self.emit().argReg(reg_idx + first_reg) orelse break;
             try self.emit().popNamed(areg);
+            popped += 1;
         }
+        return words - popped;
     }
 
     /// The default-value expressions a call omitted, in declaration order.
@@ -4268,7 +4277,7 @@ pub const HomeKernelCodegen = struct {
                 self.locals.clearRetainingCapacity();
                 self.local_types.clearRetainingCapacity();
                 self.stack_offset = 0;
-                self.current_fn = func.name;
+                self.current_fn = sym;
                 const was_top = self.at_top_level;
                 self.at_top_level = false;
                 defer self.at_top_level = was_top;
@@ -4343,7 +4352,7 @@ pub const HomeKernelCodegen = struct {
                 // Returns used to inline a full epilogue each, and a function
                 // ending in `return` then got a second one appended.
                 if (!noreturn_fn) {
-                    try self.print(".L_epilogue_{s}:\n", .{func.name});
+                    try self.print(".L_epilogue_{s}:\n", .{sym});
                     try self.emit().epilogue();
                     try self.emit().ret();
                 }
@@ -4838,12 +4847,13 @@ pub const HomeKernelCodegen = struct {
                             else
                                 func_name;
                             try self.checkArity(arity_key, qualified_callee, call.args.len);
-                            try self.emitCallArguments(arity_key, call.args, 0);
+                            const overflow = try self.emitCallArguments(arity_key, call.args, 0);
                             if (isBootEntryPoint(func_name)) {
                                 try self.emit().call(func_name);
                             } else {
                                 try self.emit().call(try std.fmt.allocPrint(self.import_arena.allocator(), "{s}__{s}", .{ mod_id, func_name }));
                             }
+                            if (overflow > 0) try self.emit().addStack(@intCast(overflow * 8));
                         } else if (self.symbol_table.lookupMemberSymbol(module_name, func_name)) |symbol| {
                             // A Zig module reached through FFI.
                             try self.generateFFICall(symbol, call.args);
@@ -4878,13 +4888,9 @@ pub const HomeKernelCodegen = struct {
 
                         // To handle multiple arguments correctly, we need to save previous args
                         // Strategy: evaluate in reverse order and push to stack, then pop into registers
+                        var overflow: usize = 0;
                         if (call.args.len > 0) {
-                            // Evaluate arguments in reverse and push, then pop
-                            // into the ABI registers in order. A slice
-                            // argument contributes two words, pointer then
-                            // length, matching how the callee spills them.
-                            // Omitted defaults are supplied here too.
-                            try self.emitCallArguments(func_name, call.args, 0);
+                            overflow = try self.emitCallArguments(func_name, call.args, 0);
                         }
 
                         // A name declared in this file resolves to this
@@ -4915,6 +4921,7 @@ pub const HomeKernelCodegen = struct {
                         } else {
                             try self.emit().call(func_name);
                         }
+                        if (overflow > 0) try self.emit().addStack(@intCast(overflow * 8));
                     }
                 }
             },
@@ -4967,10 +4974,44 @@ pub const HomeKernelCodegen = struct {
                     else => false,
                 };
                 switch (binary.op) {
-                    .Add, .CheckedAdd => try self.emit().binOp(.add),
-                    .Sub, .CheckedSub => try self.emit().binOp(.sub),
-                    .Mul, .CheckedMul => try self.emit().binOp(.mul),
-                    .Div, .IntDiv, .CheckedDiv => try self.emit().binOp(if (unsigned) .udiv else .div),
+                    .Add => try self.emit().binOp(.add),
+                    .Sub => try self.emit().binOp(.sub),
+                    .Mul => try self.emit().binOp(.mul),
+                    .CheckedAdd, .CheckedSub, .CheckedMul => {
+                        const ok_lbl = self.freshLabel();
+                        if (self.arch == .aarch64) {
+                            switch (binary.op) {
+                                .CheckedAdd => try self.writeAll("    adds x0, x0, x1\n"),
+                                .CheckedSub => try self.writeAll("    subs x0, x0, x1\n"),
+                                .CheckedMul => {
+                                    try self.writeAll("    smulh x2, x0, x1\n    mul x0, x0, x1\n    cmp x2, x0, asr #63\n");
+                                    try self.print("    b.eq .L_chk_ok_{d}\n    brk #0\n.L_chk_ok_{d}:\n", .{ ok_lbl, ok_lbl });
+                                },
+                                else => unreachable,
+                            }
+                            if (binary.op != .CheckedMul) {
+                                try self.print("    b.vc .L_chk_ok_{d}\n    brk #0\n.L_chk_ok_{d}:\n", .{ ok_lbl, ok_lbl });
+                            }
+                        } else {
+                            switch (binary.op) {
+                                .CheckedAdd => try self.writeAll("    addq %rcx, %rax\n"),
+                                .CheckedSub => try self.writeAll("    subq %rcx, %rax\n"),
+                                .CheckedMul => try self.writeAll("    imulq %rcx, %rax\n"),
+                                else => unreachable,
+                            }
+                            try self.print("    jno .L_chk_ok_{d}\n    ud2\n.L_chk_ok_{d}:\n", .{ ok_lbl, ok_lbl });
+                        }
+                    },
+                    .CheckedDiv => {
+                        const ok_lbl = self.freshLabel();
+                        if (self.arch == .aarch64) {
+                            try self.print("    cbnz x1, .L_chk_div_{d}\n    brk #0\n.L_chk_div_{d}:\n", .{ ok_lbl, ok_lbl });
+                        } else {
+                            try self.print("    testq %rcx, %rcx\n    jnz .L_chk_div_{d}\n    ud2\n.L_chk_div_{d}:\n", .{ ok_lbl, ok_lbl });
+                        }
+                        try self.emit().binOp(if (unsigned) .udiv else .div);
+                    },
+                    .Div, .IntDiv => try self.emit().binOp(if (unsigned) .udiv else .div),
                     .Mod => try self.emit().binOp(if (unsigned) .urem else .rem),
                     .BitAnd => try self.emit().binOp(.bit_and),
                     .BitOr => try self.emit().binOp(.bit_or),
@@ -5646,35 +5687,17 @@ pub const HomeKernelCodegen = struct {
         }
         try ffi_name.appendSlice(self.allocator, symbol.name);
 
-        // Evaluate arguments according to System V AMD64 ABI
-        // First 6 integer args: rdi, rsi, rdx, rcx, r8, r9
-
-        // Save previous register values if needed
-        for (args, 0..) |arg, i| {
-            if (self.emit().argReg(i)) |areg| {
-                // Evaluate argument (result in %rax)
-                try self.generateExpr(arg);
-
-                // Move to appropriate argument register
-                if (i == 0) {
-                    try self.emit().movToNamed(areg, .acc);
-                } else {
-                    try self.emit().movToNamed(areg, .acc);
-                }
-            } else {
-                // Push additional arguments onto stack
-                try self.generateExpr(arg);
-                try self.emit().push(.acc);
-            }
-        }
+        // Evaluate arguments in reverse onto stack then pop into ABI registers so
+        // nested calls cannot clobber earlier argument registers and overflow args
+        // arrive in standard right-to-left stack order.
+        const overflow = try self.emitCallArguments(symbol.name, args, 0);
 
         // Call the external Zig function
         try self.emit().call(ffi_name.items);
 
-        // Clean up stack if we pushed extra arguments
-        if (args.len > self.arch.argRegCount()) {
-            const stack_bytes = (args.len - self.arch.argRegCount()) * 8;
-            try self.emit().addStack(@intCast(stack_bytes));
+        // Clean up stack if overflow arguments were pushed
+        if (overflow > 0) {
+            try self.emit().addStack(@intCast(overflow * 8));
         }
     }
 };

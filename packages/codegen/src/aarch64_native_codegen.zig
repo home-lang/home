@@ -57,6 +57,7 @@ pub const CodegenError = error{
     InvalidCallTarget,
     FrameTooLarge,
     InvalidOffset,
+    BranchOutOfRange,
     FileSystemAccessDenied,
     ModuleNotFound,
     ModuleParseFailed,
@@ -719,13 +720,25 @@ pub const Aarch64NativeCodegen = struct {
                 try writer.writeObject(path, self.object_relocs.items);
             },
             .linux => {
+                var elf_relocs = std.ArrayList(elf.ElfWriter.ElfReloc).empty;
+                defer elf_relocs.deinit(self.allocator);
+                for (self.object_relocs.items) |r| {
+                    // Strip leading macOS Mach-O `_` prefix for Linux ELF symbols.
+                    const sym_name = if (r.symbol.len > 1 and r.symbol[0] == '_') r.symbol[1..] else r.symbol;
+                    try elf_relocs.append(self.allocator, .{
+                        .offset = r.code_offset,
+                        .symbol = sym_name,
+                        .r_type = 283, // R_AARCH64_CALL26
+                        .addend = 0,
+                    });
+                }
                 var writer = elf.ElfWriter.initArm64(self.allocator, code, data);
                 writer.io = self.io;
                 writer.symbols = self.func_symbols.items;
                 writer.line_entries = self.line_entries.items;
                 writer.source_file = src_name;
                 writer.comp_dir = comp_dir;
-                try writer.writeObject(path);
+                try writer.writeObjectWithRelocs(path, elf_relocs.items);
             },
         }
     }
@@ -1116,8 +1129,9 @@ pub const Aarch64NativeCodegen = struct {
         try self.planFunctionRegs(func);
 
         // Pre-pass: total slot count = parameter slots + reachable `let` slots
+        // (including 2-slot payload-enum call results and nested MatchExpr bindings)
         // minus scalars promoted to callee-saved registers.
-        const let_slot_count: u32 = countSlotsInBlock(func.body, &self.struct_layouts, &self.enum_layouts);
+        const let_slot_count: u32 = countSlotsInBlock(func.body, &self.struct_layouts, &self.enum_layouts, &self.fn_decls);
         const total_slots: u32 = total_param_slots + let_slot_count;
         const promoted: u32 = self.saved_callee_count;
         const stack_slots: u32 = if (total_slots > promoted) total_slots - promoted else 0;
@@ -1267,6 +1281,7 @@ pub const Aarch64NativeCodegen = struct {
                             const rt = fdecl.return_type.?;
                             const edecl = self.enum_layouts.get(rt).?;
                             const slot = self.next_slot;
+                            if (slot + 16 > self.frame_size) return error.FrameTooLarge;
                             self.next_slot += 16;
                             try self.locals.put(decl.name, slot);
                             try self.local_enum_types.put(decl.name, edecl.name);
@@ -1295,6 +1310,7 @@ pub const Aarch64NativeCodegen = struct {
         try self.generateExpr(decl.value.?);
 
         const slot = self.next_slot;
+        if (slot + 8 > self.frame_size) return error.FrameTooLarge;
         self.next_slot += 8;
         try self.locals.put(decl.name, slot);
 
@@ -1423,11 +1439,20 @@ pub const Aarch64NativeCodegen = struct {
             else => null,
         } else null;
         if (self.hasUnfreedHeapLocals(0, returned_ident)) {
-            try self.assembler.pushReg(.x0);
-            self.stack_delta += 16;
-            try self.emitDropHeapLocals(0, returned_ident);
-            try self.assembler.popReg(.x0);
-            self.stack_delta -= 16;
+            if (returns_enum) {
+                // Preserve both x0 (enum tag) and x1 (enum payload) across heap drops!
+                try self.assembler.stpPreIndex(.x0, .x1, .sp, -16);
+                self.stack_delta += 16;
+                try self.emitDropHeapLocals(0, returned_ident);
+                try self.assembler.ldpPostIndex(.x0, .x1, .sp, 16);
+                self.stack_delta -= 16;
+            } else {
+                try self.assembler.pushReg(.x0);
+                self.stack_delta += 16;
+                try self.emitDropHeapLocals(0, returned_ident);
+                try self.assembler.popReg(.x0);
+                self.stack_delta -= 16;
+            }
         }
 
         const is_main = if (self.current_function_name) |name|
@@ -1868,21 +1893,25 @@ pub const Aarch64NativeCodegen = struct {
         const base = self.locals.get(ident) orelse return error.UndefinedIdentifier;
         const arr_len = self.local_array_lens.get(ident) orelse return error.NotAnArrayLocal;
 
-        // Constant-index fast path: direct [sp, #(base + idx*8 + delta)] in 1 instruction.
+        // Constant-index fast path with compile-time bounds check.
         if (idx.index.* == .IntegerLiteral) {
             const iv = idx.index.IntegerLiteral.value;
-            if (iv >= 0 and iv < arr_len) {
-                const off: u32 = base + @as(u32, @intCast(iv)) * 8 + self.stack_delta;
-                try self.assembler.ldrRegMem(.x0, .sp, @intCast(off));
+            if (iv < 0 or iv >= arr_len) {
+                try self.assembler.movRegImm64(.x0, 1);
+                try self.emitOsExit();
                 return;
             }
+            const off: u32 = base + @as(u32, @intCast(iv)) * 8 + self.stack_delta;
+            try self.assembler.ldrRegMem(.x0, .sp, @intCast(off));
+            return;
         }
 
-        // Evaluate the index → x0, then bias by (base + delta) / 8 so that
-        // `[sp, x0, LSL #3]` lands on the right element.
+        // Evaluate the index → x0, bounds-check `0 <= idx < arr_len` (unsigned `< arr_len`),
+        // then bias by (base + delta) / 8 so `[sp, x0, LSL #3]` lands on the right element.
         const bias: u32 = (base + self.stack_delta) / 8;
         if (idx.index.* == .Identifier) {
             if (self.lookupLocalReg(idx.index.Identifier.name)) |ireg| {
+                try self.emitArrayBoundsCheck(ireg, arr_len);
                 if (bias == 0) {
                     try self.assembler.ldrRegRegLsl3(.x0, .sp, ireg);
                 } else {
@@ -1893,8 +1922,24 @@ pub const Aarch64NativeCodegen = struct {
             }
         }
         try self.generateExpr(idx.index);
+        try self.emitArrayBoundsCheck(.x0, arr_len);
         if (bias != 0) try self.assembler.addRegImm(.x0, .x0, @intCast(bias));
         try self.assembler.ldrRegRegLsl3(.x0, .sp, .x0);
+    }
+
+    fn emitArrayBoundsCheck(self: *Aarch64NativeCodegen, idx_reg: arm64.Assembler.Register, arr_len: u32) CodegenError!void {
+        if (arr_len <= 4095) {
+            try self.assembler.cmpRegImm(idx_reg, @intCast(arr_len));
+        } else {
+            try self.assembler.movRegImm64(.x15, @intCast(arr_len));
+            try self.assembler.cmpRegReg(idx_reg, .x15);
+        }
+        const b_ok = self.assembler.getPosition();
+        try self.assembler.bcond(.lo, 0);
+        try self.assembler.movRegImm64(.x0, 1);
+        try self.emitOsExit();
+        const ok_pos = self.assembler.getPosition();
+        try self.assembler.patchBcond(b_ok, .lo, ok_pos);
     }
 
     fn generateMemberRead(self: *Aarch64NativeCodegen, member: *ast.MemberExpr) CodegenError!void {
@@ -2203,26 +2248,30 @@ pub const Aarch64NativeCodegen = struct {
                 const base = self.locals.get(ident) orelse return error.UndefinedIdentifier;
                 const arr_len = self.local_array_lens.get(ident) orelse return error.NotAnArrayLocal;
 
-                // Constant-index fast path: direct store, zero spill.
+                // Constant-index fast path with compile-time bounds check.
                 if (idx.index.* == .IntegerLiteral) {
                     const iv = idx.index.IntegerLiteral.value;
-                    if (iv >= 0 and iv < arr_len) {
-                        const off: u32 = base + @as(u32, @intCast(iv)) * 8 + self.stack_delta;
-                        try self.assembler.strRegMem(.x0, .sp, @intCast(off));
+                    if (iv < 0 or iv >= arr_len) {
+                        try self.assembler.movRegImm64(.x0, 1);
+                        try self.emitOsExit();
                         return;
                     }
+                    const off: u32 = base + @as(u32, @intCast(iv)) * 8 + self.stack_delta;
+                    try self.assembler.strRegMem(.x0, .sp, @intCast(off));
+                    return;
                 }
 
-                // Leaf-index fast path: load index into x1, zero stack spill!
+                // Leaf-index fast path: load index into x1, bounds-check, zero stack spill!
                 if (isLeafExpr(idx.index)) {
                     const bias: u32 = (base + self.stack_delta) / 8;
                     try self.loadLeafIntoReg(idx.index, .x1);
+                    try self.emitArrayBoundsCheck(.x1, arr_len);
                     if (bias != 0) try self.assembler.addRegImm(.x1, .x1, @intCast(bias));
                     try self.assembler.strRegRegLsl3(.x0, .sp, .x1);
                     return;
                 }
 
-                // General fallback: spill value, evaluate index, restore value, store.
+                // General fallback: spill value, evaluate index, restore value, bounds-check, store.
                 try self.assembler.pushReg(.x0);
                 self.stack_delta += 16;
 
@@ -2231,6 +2280,7 @@ pub const Aarch64NativeCodegen = struct {
                 try self.assembler.popReg(.x1);
                 self.stack_delta -= 16;
                 // Now x0 = i, x1 = value, delta back to its outer level.
+                try self.emitArrayBoundsCheck(.x0, arr_len);
 
                 const bias: u32 = (base + self.stack_delta) / 8;
                 if (bias != 0) try self.assembler.addRegImm(.x0, .x0, @intCast(bias));
@@ -2632,7 +2682,7 @@ pub const Aarch64NativeCodegen = struct {
             thunk.code_offset = self.assembler.getPosition();
             // Frame: 32 bytes (x29, x30 at [sp,#0..#15], callee-saved x19 at [sp,#16]).
             try self.assembler.stpPreIndex(.x29, .x30, .sp, -32);
-            try self.assembler.movRegReg(.x29, .sp);
+            try self.assembler.addRegImm(.x29, .sp, 0);
             try self.assembler.strRegMem(.x19, .sp, 16);
             try self.assembler.movRegReg(.x19, .x0); // x19 = pkt
 
@@ -2699,6 +2749,11 @@ pub const Aarch64NativeCodegen = struct {
             try self.assembler.movRegImm64(.x1, 1);
             try self.assembler.movRegImm64(.x2, 0);
             try self.emitTcpSysCallOrLib("__ext__socket", 198);
+            // Sign-extend 32-bit C `int` return value via shift-left 32 + cmp < 0 so `socket() < 0` returns -1 without close().
+            try self.assembler.lslRegImm(.x10, .x0, 32);
+            try self.assembler.cmpRegImm(.x10, 0);
+            const socket_fail = self.assembler.getPosition();
+            try self.assembler.bcond(.lt, 0);
             // Save port -> x9, save fd -> [sp+24]
             try self.assembler.ldrRegMem(.x9, .sp, 24);
             try self.assembler.strRegMem(.x0, .sp, 24);
@@ -2727,20 +2782,22 @@ pub const Aarch64NativeCodegen = struct {
             try self.assembler.movRegImm64(.x4, 4);
             try self.emitTcpSysCallOrLib("__ext__setsockopt", 208);
 
-            // bind(fd, &sockaddr_in, 16)
+            // bind(fd, &sockaddr_in, 16) — test low 32-bit C `int` return value.
             try self.assembler.ldrRegMem(.x0, .sp, 24);
             try self.assembler.addRegImm(.x1, .sp, 0);
             try self.assembler.movRegImm64(.x2, 16);
             try self.emitTcpSysCallOrLib("__ext__bind", 200);
-            try self.assembler.cmpRegImm(.x0, 0);
+            try self.assembler.lslRegImm(.x10, .x0, 32);
+            try self.assembler.cmpRegImm(.x10, 0);
             const bind_fail = self.assembler.getPosition();
             try self.assembler.bcond(.ne, 0);
 
-            // listen(fd, 128)
+            // listen(fd, 128) — test low 32-bit C `int` return value.
             try self.assembler.ldrRegMem(.x0, .sp, 24);
             try self.assembler.movRegImm64(.x1, 128);
             try self.emitTcpSysCallOrLib("__ext__listen", 201);
-            try self.assembler.cmpRegImm(.x0, 0);
+            try self.assembler.lslRegImm(.x10, .x0, 32);
+            try self.assembler.cmpRegImm(.x10, 0);
             const listen_fail = self.assembler.getPosition();
             try self.assembler.bcond(.ne, 0);
 
@@ -2749,12 +2806,14 @@ pub const Aarch64NativeCodegen = struct {
             const done_br = self.assembler.getPosition();
             try self.assembler.b(0);
 
-            // Failure: close(fd) and return -1
+            // Failure after socket(): close(fd) and return -1
             const fail_pos = self.assembler.getPosition();
             try self.assembler.patchBcond(bind_fail, .ne, fail_pos);
             try self.assembler.patchBcond(listen_fail, .ne, fail_pos);
             try self.assembler.ldrRegMem(.x0, .sp, 24);
             try self.emitTcpSysCallOrLib("__ext__close", 57);
+            const fail_ret_pos = self.assembler.getPosition();
+            try self.assembler.patchBcond(socket_fail, .lt, fail_ret_pos);
             try self.assembler.movRegImm64(.x0, -1);
 
             const end_pos = self.assembler.getPosition();
@@ -3031,18 +3090,43 @@ fn countSlotsInBlock(
     block: *const ast.BlockStmt,
     struct_layouts: *std.StringHashMap(*const ast.StructDecl),
     enum_layouts: *std.StringHashMap(*const ast.EnumDecl),
+    fn_decls: *std.StringHashMap(*const ast.FnDecl),
 ) u32 {
     var count: u32 = 0;
     for (block.statements) |stmt| {
-        count += countSlotsInStmt(stmt, struct_layouts, enum_layouts);
+        count += countSlotsInStmt(stmt, struct_layouts, enum_layouts, fn_decls);
     }
     return count;
+}
+
+fn countSlotsInExpr(expr: *const ast.Expr) u32 {
+    return switch (expr.*) {
+        .MatchExpr => |m| blk: {
+            var c: u32 = countSlotsInExpr(m.value);
+            for (m.arms) |arm| {
+                c += armBindingSlotCount(arm.pattern);
+                c += countSlotsInExpr(arm.body);
+            }
+            break :blk c;
+        },
+        .BinaryExpr => |b| countSlotsInExpr(b.left) + countSlotsInExpr(b.right),
+        .UnaryExpr => |u| countSlotsInExpr(u.operand),
+        .CallExpr => |call| blk: {
+            var c = countSlotsInExpr(call.callee);
+            for (call.args) |a| c += countSlotsInExpr(a);
+            break :blk c;
+        },
+        .IfExpr => |ie| countSlotsInExpr(ie.condition) + countSlotsInExpr(ie.then_branch) +
+            countSlotsInExpr(ie.else_branch),
+        else => 0,
+    };
 }
 
 fn countSlotsInStmt(
     stmt: ast.Stmt,
     struct_layouts: *std.StringHashMap(*const ast.StructDecl),
     enum_layouts: *std.StringHashMap(*const ast.EnumDecl),
+    fn_decls: *std.StringHashMap(*const ast.FnDecl),
 ) u32 {
     return switch (stmt) {
         .LetDecl => |decl| blk: {
@@ -3056,41 +3140,39 @@ fn countSlotsInStmt(
                 }
             }
             if (decl.value) |v| {
-                // Struct-typed initializer? If we know the struct, claim
-                // one slot per field; otherwise fall back to one slot.
+                const nested_match_slots = countSlotsInExpr(v);
                 if (v.* == .StructLiteral) {
                     if (struct_layouts.get(v.StructLiteral.type_name)) |sdecl| {
-                        break :blk @intCast(sdecl.fields.len);
+                        break :blk @as(u32, @intCast(sdecl.fields.len)) + nested_match_slots;
                     }
                 }
-                // Array literal? Claim one slot per element.
                 if (v.* == .ArrayLiteral) {
-                    break :blk @intCast(v.ArrayLiteral.elements.len);
+                    break :blk @as(u32, @intCast(v.ArrayLiteral.elements.len)) + nested_match_slots;
                 }
-                // Enum construction (`E.V` / `E.V(arg)`)? Slot count
-                // depends on whether any variant carries a payload.
                 if (matchEnumConstruction(v, enum_layouts)) |edecl| {
-                    break :blk enumSlotCount(edecl);
+                    break :blk enumSlotCount(edecl) + nested_match_slots;
                 }
-                // Match-RHS let: 1 slot for the let's own value, plus
-                // one slot per arm with a single-Identifier binding
-                // pattern (`Some(x) => ...`).
-                if (v.* == .MatchExpr) {
-                    var c: u32 = 1;
-                    for (v.MatchExpr.arms) |arm| {
-                        c += armBindingSlotCount(arm.pattern);
+                if (v.* == .CallExpr and v.CallExpr.callee.* == .Identifier) {
+                    if (fn_decls.get(v.CallExpr.callee.Identifier.name)) |fdecl| {
+                        if (fdecl.return_type) |rt| {
+                            if (enum_layouts.get(rt)) |edecl| {
+                                if (enumSlotCount(edecl) > 1) break :blk 2 + nested_match_slots;
+                            }
+                        }
                     }
-                    break :blk c;
                 }
+                break :blk 1 + nested_match_slots;
             }
             break :blk 1;
         },
         .IfStmt => |if_stmt| blk: {
-            var c = countSlotsInBlock(if_stmt.then_block, struct_layouts, enum_layouts);
-            if (if_stmt.else_block) |eb| c += countSlotsInBlock(eb, struct_layouts, enum_layouts);
+            var c = countSlotsInExpr(if_stmt.condition) + countSlotsInBlock(if_stmt.then_block, struct_layouts, enum_layouts, fn_decls);
+            if (if_stmt.else_block) |eb| c += countSlotsInBlock(eb, struct_layouts, enum_layouts, fn_decls);
             break :blk c;
         },
-        .WhileStmt => |while_stmt| countSlotsInBlock(while_stmt.body, struct_layouts, enum_layouts),
+        .WhileStmt => |while_stmt| countSlotsInExpr(while_stmt.condition) + countSlotsInBlock(while_stmt.body, struct_layouts, enum_layouts, fn_decls),
+        .ReturnStmt => |ret| if (ret.value) |v| countSlotsInExpr(v) else 0,
+        .ExprStmt => |e| countSlotsInExpr(e),
         else => 0,
     };
 }
