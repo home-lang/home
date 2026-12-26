@@ -185,7 +185,70 @@ pub const FunctionInliner = struct {
         return net_benefit >= self.heuristics.min_inline_benefit;
     }
 
-    /// Inline a function call at a specific call site
+    fn maxRegisterInFunc(func: *const IR.Function) ?u8 {
+        var max_reg: ?u8 = null;
+        const note = struct {
+            fn f(m: *?u8, v: IR.Value) void {
+                if (v == .register) {
+                    m.* = if (m.*) |cur| @max(cur, v.register) else v.register;
+                }
+            }
+        }.f;
+        for (func.blocks.items) |*blk| {
+            for (blk.instructions.items) |inst| {
+                switch (inst) {
+                    .add, .sub, .mul, .div, .and_, .or_, .xor, .shl, .shr, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => |op| {
+                        note(&max_reg, op.dest);
+                        note(&max_reg, op.lhs);
+                        note(&max_reg, op.rhs);
+                    },
+                    .vec_add, .vec_mul => |op| {
+                        note(&max_reg, op.dest);
+                        note(&max_reg, op.lhs);
+                        note(&max_reg, op.rhs);
+                    },
+                    .load => |op| {
+                        note(&max_reg, op.dest);
+                        note(&max_reg, op.addr);
+                    },
+                    .vec_load => |op| {
+                        note(&max_reg, op.dest);
+                        note(&max_reg, op.addr);
+                    },
+                    .store => |op| {
+                        note(&max_reg, op.addr);
+                        note(&max_reg, op.value);
+                    },
+                    .vec_store => |op| {
+                        note(&max_reg, op.addr);
+                        note(&max_reg, op.value);
+                    },
+                    .move => |op| {
+                        note(&max_reg, op.dest);
+                        note(&max_reg, op.src);
+                    },
+                    .branch => |op| note(&max_reg, op.condition),
+                    .ret => |op| if (op.value) |v| note(&max_reg, v),
+                    .call => |op| {
+                        if (op.dest) |d| note(&max_reg, d);
+                        for (op.args) |a| note(&max_reg, a);
+                    },
+                    .jump, .nop => {},
+                }
+            }
+        }
+        return max_reg;
+    }
+
+    fn remapValue(v: IR.Value, reg_offset: u8) IR.Value {
+        return switch (v) {
+            .register => |r| .{ .register = r + reg_offset },
+            else => v,
+        };
+    }
+
+    /// Inline a function call at a specific call site, remapping callee vregs & block IDs
+    /// and rewriting callee `.ret` instructions into moves + jumps to a continuation block.
     pub fn inlineCall(
         self: *FunctionInliner,
         caller: *IR.Function,
@@ -194,41 +257,148 @@ pub const FunctionInliner = struct {
         call_inst_idx: usize,
     ) !bool {
         if (call_block_idx >= caller.blocks.items.len) return false;
+        if (callee.blocks.items.len == 0) return false;
 
-        var call_block = &caller.blocks.items[call_block_idx];
-        if (call_inst_idx >= call_block.instructions.items.len) return false;
-
-        const call_inst = call_block.instructions.items[call_inst_idx];
+        const call_inst = caller.blocks.items[call_block_idx].instructions.items[call_inst_idx];
         if (call_inst != .call) return false;
 
-        // Remove the call instruction
-        _ = call_block.instructions.orderedRemove(call_inst_idx);
+        // Compute non-overlapping register offset for callee virtual registers.
+        const caller_max: usize = if (maxRegisterInFunc(caller)) |m| @as(usize, m) + 1 else 0;
+        const callee_max: usize = if (maxRegisterInFunc(callee)) |m| @as(usize, m) else 0;
+        if (caller_max + callee_max > 255) return false;
+        const reg_offset: u8 = @intCast(caller_max);
 
-        // Insert callee's instructions at call site. Track a moving
-        // insertion index so the instructions land in their original
-        // order — otherwise inserting at a fixed index reverses them.
-        var insert_at = call_inst_idx;
-        for (callee.blocks.items) |*callee_block| {
-            for (callee_block.instructions.items) |inst| {
-                // Clone instruction and adjust register numbers to avoid conflicts
-                const cloned_inst = try self.cloneInstruction(inst, caller);
+        // Single-block callee without internal jumps can be spliced directly in place.
+        if (callee.blocks.items.len == 1) {
+            const cb = &callee.blocks.items[0];
+            for (cb.instructions.items, 0..) |inst, idx| {
+                if (inst == .jump or inst == .branch) return false;
+                if (inst == .ret and idx + 1 != cb.instructions.items.len) return false;
+            }
+
+            var call_block = &caller.blocks.items[call_block_idx];
+            _ = call_block.instructions.orderedRemove(call_inst_idx);
+
+            var insert_at = call_inst_idx;
+            // Bind call arguments into callee parameter registers `0..args.len` remapped by `reg_offset`.
+            for (call_inst.call.args, 0..) |arg, arg_i| {
+                if (caller_max + arg_i > 255) return false;
+                try call_block.instructions.insert(self.allocator, insert_at, .{ .move = .{
+                    .dest = .{ .register = reg_offset + @as(u8, @intCast(arg_i)) },
+                    .src = arg,
+                } });
+                insert_at += 1;
+            }
+
+            for (cb.instructions.items) |inst| {
+                if (inst == .ret) {
+                    if (call_inst.call.dest) |dest| {
+                        if (inst.ret.value) |rv| {
+                            try call_block.instructions.insert(self.allocator, insert_at, .{ .move = .{
+                                .dest = dest,
+                                .src = remapValue(rv, reg_offset),
+                            } });
+                            insert_at += 1;
+                        }
+                    }
+                    continue;
+                }
+                const cloned_inst = try self.cloneInstruction(inst, reg_offset, 0);
                 try call_block.instructions.insert(self.allocator, insert_at, cloned_inst);
                 insert_at += 1;
             }
+            return true;
         }
 
+        // Multi-block callee: split `call_block` at `call_inst_idx` into a continuation block,
+        // append remapped callee blocks, and rewrite every callee `.ret` into move + jump to continuation.
+        const callee_base_block = caller.blocks.items.len;
+        const cont_block_id = callee_base_block + callee.blocks.items.len;
+
+        var cont_block = IR.BasicBlock.init(self.allocator, cont_block_id);
+        errdefer cont_block.deinit(self.allocator);
+        {
+            var call_block = &caller.blocks.items[call_block_idx];
+            const tail = call_block.instructions.items[call_inst_idx + 1 ..];
+            try cont_block.instructions.appendSlice(self.allocator, tail);
+            for (call_block.successors.items) |succ| {
+                try cont_block.successors.append(self.allocator, succ);
+            }
+            call_block.instructions.items.len = call_inst_idx;
+            call_block.successors.clearRetainingCapacity();
+            try call_block.successors.append(self.allocator, callee_base_block);
+
+            for (call_inst.call.args, 0..) |arg, arg_i| {
+                if (caller_max + arg_i > 255) return false;
+                try call_block.instructions.append(self.allocator, .{ .move = .{
+                    .dest = .{ .register = reg_offset + @as(u8, @intCast(arg_i)) },
+                    .src = arg,
+                } });
+            }
+            try call_block.instructions.append(self.allocator, .{ .jump = .{ .target = callee_base_block } });
+        }
+
+        for (callee.blocks.items, 0..) |*cb, bi| {
+            var new_blk = IR.BasicBlock.init(self.allocator, callee_base_block + bi);
+            errdefer new_blk.deinit(self.allocator);
+            for (cb.instructions.items) |inst| {
+                if (inst == .ret) {
+                    if (call_inst.call.dest) |dest| {
+                        if (inst.ret.value) |rv| {
+                            try new_blk.instructions.append(self.allocator, .{ .move = .{
+                                .dest = dest,
+                                .src = remapValue(rv, reg_offset),
+                            } });
+                        }
+                    }
+                    try new_blk.instructions.append(self.allocator, .{ .jump = .{ .target = cont_block_id } });
+                    try new_blk.successors.append(self.allocator, cont_block_id);
+                } else {
+                    const cloned_inst = try self.cloneInstruction(inst, reg_offset, callee_base_block);
+                    try new_blk.instructions.append(self.allocator, cloned_inst);
+                }
+            }
+            for (cb.successors.items) |succ| {
+                try new_blk.successors.append(self.allocator, callee_base_block + succ);
+            }
+            try caller.blocks.append(self.allocator, new_blk);
+        }
+
+        try caller.blocks.append(self.allocator, cont_block);
         return true;
     }
 
-    fn cloneInstruction(self: *FunctionInliner, inst: IR.Instruction, caller: *IR.Function) !IR.Instruction {
+    fn cloneInstruction(self: *FunctionInliner, inst: IR.Instruction, reg_offset: u8, block_offset: usize) !IR.Instruction {
         _ = self;
-        _ = caller;
-
-        // Simple clone - in a real implementation, we'd need to:
-        // 1. Rename registers to avoid conflicts
-        // 2. Adjust phi nodes
-        // 3. Handle return values
-        return inst;
+        return switch (inst) {
+            .add => |op| .{ .add = .{ .dest = remapValue(op.dest, reg_offset), .lhs = remapValue(op.lhs, reg_offset), .rhs = remapValue(op.rhs, reg_offset), .is_unsigned = op.is_unsigned } },
+            .sub => |op| .{ .sub = .{ .dest = remapValue(op.dest, reg_offset), .lhs = remapValue(op.lhs, reg_offset), .rhs = remapValue(op.rhs, reg_offset), .is_unsigned = op.is_unsigned } },
+            .mul => |op| .{ .mul = .{ .dest = remapValue(op.dest, reg_offset), .lhs = remapValue(op.lhs, reg_offset), .rhs = remapValue(op.rhs, reg_offset), .is_unsigned = op.is_unsigned } },
+            .div => |op| .{ .div = .{ .dest = remapValue(op.dest, reg_offset), .lhs = remapValue(op.lhs, reg_offset), .rhs = remapValue(op.rhs, reg_offset), .is_unsigned = op.is_unsigned } },
+            .and_ => |op| .{ .and_ = .{ .dest = remapValue(op.dest, reg_offset), .lhs = remapValue(op.lhs, reg_offset), .rhs = remapValue(op.rhs, reg_offset), .is_unsigned = op.is_unsigned } },
+            .or_ => |op| .{ .or_ = .{ .dest = remapValue(op.dest, reg_offset), .lhs = remapValue(op.lhs, reg_offset), .rhs = remapValue(op.rhs, reg_offset), .is_unsigned = op.is_unsigned } },
+            .xor => |op| .{ .xor = .{ .dest = remapValue(op.dest, reg_offset), .lhs = remapValue(op.lhs, reg_offset), .rhs = remapValue(op.rhs, reg_offset), .is_unsigned = op.is_unsigned } },
+            .shl => |op| .{ .shl = .{ .dest = remapValue(op.dest, reg_offset), .lhs = remapValue(op.lhs, reg_offset), .rhs = remapValue(op.rhs, reg_offset), .is_unsigned = op.is_unsigned } },
+            .shr => |op| .{ .shr = .{ .dest = remapValue(op.dest, reg_offset), .lhs = remapValue(op.lhs, reg_offset), .rhs = remapValue(op.rhs, reg_offset), .is_unsigned = op.is_unsigned } },
+            .cmp_eq => |op| .{ .cmp_eq = .{ .dest = remapValue(op.dest, reg_offset), .lhs = remapValue(op.lhs, reg_offset), .rhs = remapValue(op.rhs, reg_offset), .is_unsigned = op.is_unsigned } },
+            .cmp_ne => |op| .{ .cmp_ne = .{ .dest = remapValue(op.dest, reg_offset), .lhs = remapValue(op.lhs, reg_offset), .rhs = remapValue(op.rhs, reg_offset), .is_unsigned = op.is_unsigned } },
+            .cmp_lt => |op| .{ .cmp_lt = .{ .dest = remapValue(op.dest, reg_offset), .lhs = remapValue(op.lhs, reg_offset), .rhs = remapValue(op.rhs, reg_offset), .is_unsigned = op.is_unsigned } },
+            .cmp_le => |op| .{ .cmp_le = .{ .dest = remapValue(op.dest, reg_offset), .lhs = remapValue(op.lhs, reg_offset), .rhs = remapValue(op.rhs, reg_offset), .is_unsigned = op.is_unsigned } },
+            .cmp_gt => |op| .{ .cmp_gt = .{ .dest = remapValue(op.dest, reg_offset), .lhs = remapValue(op.lhs, reg_offset), .rhs = remapValue(op.rhs, reg_offset), .is_unsigned = op.is_unsigned } },
+            .cmp_ge => |op| .{ .cmp_ge = .{ .dest = remapValue(op.dest, reg_offset), .lhs = remapValue(op.lhs, reg_offset), .rhs = remapValue(op.rhs, reg_offset), .is_unsigned = op.is_unsigned } },
+            .load => |op| .{ .load = .{ .dest = remapValue(op.dest, reg_offset), .addr = remapValue(op.addr, reg_offset), .offset = op.offset } },
+            .store => |op| .{ .store = .{ .addr = remapValue(op.addr, reg_offset), .offset = op.offset, .value = remapValue(op.value, reg_offset) } },
+            .move => |op| .{ .move = .{ .dest = remapValue(op.dest, reg_offset), .src = remapValue(op.src, reg_offset) } },
+            .vec_add => |op| .{ .vec_add = .{ .dest = remapValue(op.dest, reg_offset), .lhs = remapValue(op.lhs, reg_offset), .rhs = remapValue(op.rhs, reg_offset), .width = op.width } },
+            .vec_mul => |op| .{ .vec_mul = .{ .dest = remapValue(op.dest, reg_offset), .lhs = remapValue(op.lhs, reg_offset), .rhs = remapValue(op.rhs, reg_offset), .width = op.width } },
+            .vec_load => |op| .{ .vec_load = .{ .dest = remapValue(op.dest, reg_offset), .addr = remapValue(op.addr, reg_offset), .width = op.width } },
+            .vec_store => |op| .{ .vec_store = .{ .addr = remapValue(op.addr, reg_offset), .value = remapValue(op.value, reg_offset), .width = op.width } },
+            .jump => |op| .{ .jump = .{ .target = op.target + block_offset } },
+            .branch => |op| .{ .branch = .{ .condition = remapValue(op.condition, reg_offset), .true_target = op.true_target + block_offset, .false_target = op.false_target + block_offset } },
+            .call => |op| .{ .call = .{ .func = op.func, .args = op.args, .dest = if (op.dest) |d| remapValue(d, reg_offset) else null } },
+            .ret => |op| .{ .ret = .{ .value = if (op.value) |v| remapValue(v, reg_offset) else null } },
+            .nop => .nop,
+        };
     }
 
     /// Perform inlining optimization on entire function using a callee lookup table.
@@ -241,14 +411,15 @@ pub const FunctionInliner = struct {
         const table = callees orelse return false;
         var changed = false;
 
-        for (func.blocks.items, 0..) |*block, block_idx| {
+        var block_idx: usize = 0;
+        while (block_idx < func.blocks.items.len) : (block_idx += 1) {
             var inst_idx: usize = 0;
-            while (inst_idx < block.instructions.items.len) {
-                const inst = block.instructions.items[inst_idx];
+            while (inst_idx < func.blocks.items[block_idx].instructions.items.len) {
+                const inst = func.blocks.items[block_idx].instructions.items[inst_idx];
                 if (inst == .call) {
                     const call_depth = self.inline_depth.get(block_idx) orelse 0;
-                    if (table.get(inst.call.func_name)) |callee| {
-                        if (callee != func and self.shouldInline(callee, block, call_depth)) {
+                    if (table.get(inst.call.func)) |callee| {
+                        if (callee != func and self.shouldInline(callee, &func.blocks.items[block_idx], call_depth)) {
                             if (try self.inlineCall(func, callee, block_idx, inst_idx)) {
                                 try self.inline_depth.put(block_idx, call_depth + 1);
                                 changed = true;

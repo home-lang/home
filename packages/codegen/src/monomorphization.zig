@@ -17,6 +17,8 @@ pub const Monomorphization = struct {
     /// recursive walker to detect cycles like `Foo<Bar<Foo<…>>>`. If we see
     /// the same name twice on the stack, we bail with `RecursiveMonomorphization`.
     in_progress: std.StringHashMap(void),
+    /// Explicitly registered trait implementations keyed by `"<type>:<trait>"`.
+    trait_impls: std.StringHashMap(void),
     /// Maximum monomorphization depth (recursive instantiation guard).
     /// Set generously — legitimate generic recursion is rare beyond a handful
     /// of levels but pathological types can blow up exponentially.
@@ -63,6 +65,7 @@ pub const Monomorphization = struct {
             .instantiations = std.ArrayList(MonomorphizedItem).init(allocator),
             .generated_names = std.StringHashMap(void).init(allocator),
             .in_progress = std.StringHashMap(void).init(allocator),
+            .trait_impls = std.StringHashMap(void).init(allocator),
         };
     }
 
@@ -82,8 +85,27 @@ pub const Monomorphization = struct {
         }
         self.instantiations.deinit();
 
+        var gen_it = self.generated_names.keyIterator();
+        while (gen_it.next()) |k| self.allocator.free(k.*);
         self.generated_names.deinit();
+
+        var prog_it = self.in_progress.keyIterator();
+        while (prog_it.next()) |k| self.allocator.free(k.*);
         self.in_progress.deinit();
+
+        var impl_it = self.trait_impls.keyIterator();
+        while (impl_it.next()) |k| self.allocator.free(k.*);
+        self.trait_impls.deinit();
+    }
+
+    /// Register that concrete `type_name` implements `trait_name`.
+    pub fn registerTraitImpl(self: *Monomorphization, type_name: []const u8, trait_name: []const u8) !void {
+        const key = try std.fmt.allocPrint(self.allocator, "{s}:{s}", .{ type_name, trait_name });
+        errdefer self.allocator.free(key);
+        if (self.trait_impls.fetchRemove(key)) |old| {
+            self.allocator.free(old.key);
+        }
+        try self.trait_impls.put(key, {});
     }
 
     /// Register a generic function for monomorphization
@@ -153,6 +175,8 @@ pub const Monomorphization = struct {
 
         // Generate monomorphized name
         const mono_name = try self.generateMonomorphizedName(generic_name, type_args);
+        var mono_name_owned = true;
+        defer if (mono_name_owned) self.allocator.free(mono_name);
 
         // Check if already generated. Cache hit short-circuits before we touch
         // the cycle / depth tracking, because a finished instantiation cannot
@@ -178,15 +202,20 @@ pub const Monomorphization = struct {
             return Error.RecursiveMonomorphization;
         }
 
-        try self.in_progress.put(try self.allocator.dupe(u8, mono_name), {});
+        const in_progress_key = try self.allocator.dupe(u8, mono_name);
+        errdefer self.allocator.free(in_progress_key);
+        try self.in_progress.put(in_progress_key, {});
         self.current_depth += 1;
         defer {
-            _ = self.in_progress.remove(mono_name);
+            if (self.in_progress.fetchRemove(mono_name)) |removed| {
+                self.allocator.free(removed.key);
+            }
             self.current_depth -= 1;
         }
 
         // Generate the monomorphized function
         var code = std.ArrayList(u8).init(self.allocator);
+        errdefer code.deinit();
         const writer = code.writer();
 
         try writer.print("// Monomorphized: {s}<", .{generic_name});
@@ -205,6 +234,7 @@ pub const Monomorphization = struct {
             try writer.print("{s}: ", .{param.name});
 
             const param_type = try self.substituteType(param.type_name, func.generic_params, type_args);
+            defer self.allocator.free(param_type);
             try writer.print("{s}", .{param_type});
         }
 
@@ -212,6 +242,7 @@ pub const Monomorphization = struct {
 
         // Return type with substituted types
         const return_type = try self.substituteType(func.return_type, func.generic_params, type_args);
+        defer self.allocator.free(return_type);
         try writer.print("{s}", .{return_type});
 
         try writer.writeAll(" {\n");
@@ -222,16 +253,32 @@ pub const Monomorphization = struct {
         try writer.writeAll("}\n\n");
 
         const generated_code = try code.toOwnedSlice();
+        errdefer self.allocator.free(generated_code);
 
         // Store the monomorphized function
-        try self.generated_names.put(try self.allocator.dupe(u8, mono_name), {});
+        if (!self.generated_names.contains(mono_name)) {
+            const gen_key = try self.allocator.dupe(u8, mono_name);
+            errdefer self.allocator.free(gen_key);
+            try self.generated_names.put(gen_key, {});
+        }
+        const orig_copy = try self.allocator.dupe(u8, generic_name);
+        errdefer self.allocator.free(orig_copy);
+        const type_args_copy = try self.copyTypeArgs(type_args);
+        errdefer {
+            for (type_args_copy) |a| self.allocator.free(a);
+            self.allocator.free(type_args_copy);
+        }
+        const code_copy = try self.allocator.dupe(u8, generated_code);
+        errdefer self.allocator.free(code_copy);
+
         try self.instantiations.append(.{
             .kind = .Function,
-            .original_name = try self.allocator.dupe(u8, generic_name),
+            .original_name = orig_copy,
             .monomorphized_name = mono_name,
-            .type_args = try self.copyTypeArgs(type_args),
-            .code = try self.allocator.dupe(u8, generated_code),
+            .type_args = type_args_copy,
+            .code = code_copy,
         });
+        mono_name_owned = false;
 
         return generated_code;
     }
@@ -251,8 +298,23 @@ pub const Monomorphization = struct {
             return Error.InvalidGeneric;
         }
 
+        // Validate trait bounds on each type parameter.
+        for (struct_decl.generic_params, type_args) |param, arg_type_name| {
+            for (param.bounds) |bound| {
+                if (!self.typeSatisfiesBound(arg_type_name, bound)) {
+                    std.log.info(
+                        "error: type `{s}` does not satisfy bound `{s}` on generic parameter `{s}` of `{s}`\n",
+                        .{ arg_type_name, bound, param.name, generic_name },
+                    );
+                    return Error.InvalidGeneric;
+                }
+            }
+        }
+
         // Generate monomorphized name
         const mono_name = try self.generateMonomorphizedName(generic_name, type_args);
+        var mono_name_owned = true;
+        defer if (mono_name_owned) self.allocator.free(mono_name);
 
         // Check if already generated
         if (self.generated_names.contains(mono_name)) {
@@ -263,8 +325,28 @@ pub const Monomorphization = struct {
             }
         }
 
+        // Cycle detection and recursion depth guard.
+        if (self.in_progress.contains(mono_name)) {
+            return Error.RecursiveMonomorphization;
+        }
+        if (self.current_depth >= self.max_depth) {
+            return Error.RecursiveMonomorphization;
+        }
+
+        const in_progress_key = try self.allocator.dupe(u8, mono_name);
+        errdefer self.allocator.free(in_progress_key);
+        try self.in_progress.put(in_progress_key, {});
+        self.current_depth += 1;
+        defer {
+            if (self.in_progress.fetchRemove(mono_name)) |removed| {
+                self.allocator.free(removed.key);
+            }
+            self.current_depth -= 1;
+        }
+
         // Generate the monomorphized struct
         var code = std.ArrayList(u8).init(self.allocator);
+        errdefer code.deinit();
         const writer = code.writer();
 
         try writer.print("// Monomorphized: {s}<", .{generic_name});
@@ -282,6 +364,7 @@ pub const Monomorphization = struct {
             try writer.print("    {s}: ", .{field.name});
 
             const field_type = try self.substituteType(field.type_name, struct_decl.generic_params, type_args);
+            defer self.allocator.free(field_type);
             try writer.print("{s},", .{field_type});
         }
 
@@ -297,16 +380,32 @@ pub const Monomorphization = struct {
         try writer.writeAll("};\n\n");
 
         const generated_code = try code.toOwnedSlice();
+        errdefer self.allocator.free(generated_code);
 
         // Store the monomorphized struct
-        try self.generated_names.put(try self.allocator.dupe(u8, mono_name), {});
+        if (!self.generated_names.contains(mono_name)) {
+            const gen_key = try self.allocator.dupe(u8, mono_name);
+            errdefer self.allocator.free(gen_key);
+            try self.generated_names.put(gen_key, {});
+        }
+        const orig_copy = try self.allocator.dupe(u8, generic_name);
+        errdefer self.allocator.free(orig_copy);
+        const type_args_copy = try self.copyTypeArgs(type_args);
+        errdefer {
+            for (type_args_copy) |a| self.allocator.free(a);
+            self.allocator.free(type_args_copy);
+        }
+        const code_copy = try self.allocator.dupe(u8, generated_code);
+        errdefer self.allocator.free(code_copy);
+
         try self.instantiations.append(.{
             .kind = .Struct,
-            .original_name = try self.allocator.dupe(u8, generic_name),
+            .original_name = orig_copy,
             .monomorphized_name = mono_name,
-            .type_args = try self.copyTypeArgs(type_args),
-            .code = try self.allocator.dupe(u8, generated_code),
+            .type_args = type_args_copy,
+            .code = code_copy,
         });
+        mono_name_owned = false;
 
         return generated_code;
     }
@@ -352,7 +451,17 @@ pub const Monomorphization = struct {
     /// Returning `true` means "satisfied"; `false` means we're sure the
     /// bound is violated.
     fn typeSatisfiesBound(self: *Monomorphization, type_name: []const u8, bound_trait: []const u8) bool {
-        _ = self;
+        // Check explicitly registered trait implementations first.
+        var key_buf: [256]u8 = undefined;
+        if (std.fmt.bufPrint(&key_buf, "{s}:{s}", .{ type_name, bound_trait })) |key| {
+            if (self.trait_impls.contains(key)) return true;
+        } else |_| {
+            if (std.fmt.allocPrint(self.allocator, "{s}:{s}", .{ type_name, bound_trait })) |key| {
+                defer self.allocator.free(key);
+                if (self.trait_impls.contains(key)) return true;
+            } else |_| {}
+        }
+
         // Built-in bounds table. Each entry lists the bounds the primitive
         // type implements. Extend this as the stdlib grows.
         const Entry = struct {
@@ -408,20 +517,37 @@ pub const Monomorphization = struct {
             }
         }
 
-        // Handle generic types like Vec<T>, Option<T>
+        // Handle generic types like Vec<T>, Option<T>, Map<String, Pair<T, U>>
         if (std.mem.indexOf(u8, type_name, "<")) |start| {
             const base = type_name[0..start];
             const args_start = start + 1;
             const args_end = std.mem.lastIndexOf(u8, type_name, ">") orelse type_name.len;
             const args_str = type_name[args_start..args_end];
 
-            // Parse and substitute type arguments
+            // Parse and substitute top-level comma-separated type arguments,
+            // respecting nested `<...>` angle brackets.
             var substituted_args = std.ArrayList(u8).init(self.allocator);
             defer substituted_args.deinit();
 
-            var iter = std.mem.splitScalar(u8, args_str, ',');
+            var arg_start: usize = 0;
+            var angle_depth: usize = 0;
             var first = true;
-            while (iter.next()) |arg| {
+            var idx: usize = 0;
+            while (idx <= args_str.len) : (idx += 1) {
+                const at_end = idx == args_str.len;
+                if (!at_end) {
+                    const ch = args_str[idx];
+                    if (ch == '<') {
+                        angle_depth += 1;
+                        continue;
+                    } else if (ch == '>') {
+                        angle_depth -|= 1;
+                        continue;
+                    } else if (ch != ',' or angle_depth != 0) {
+                        continue;
+                    }
+                }
+                const arg = args_str[arg_start..idx];
                 const trimmed_arg = std.mem.trim(u8, arg, " ");
                 if (!first) try substituted_args.appendSlice(", ");
                 first = false;
@@ -429,6 +555,7 @@ pub const Monomorphization = struct {
                 const subst = try self.substituteType(trimmed_arg, generic_params, type_args);
                 defer self.allocator.free(subst);
                 try substituted_args.appendSlice(subst);
+                arg_start = idx + 1;
             }
 
             return try std.fmt.allocPrint(
@@ -487,8 +614,14 @@ pub const Monomorphization = struct {
     /// Copy type arguments array
     fn copyTypeArgs(self: *Monomorphization, type_args: []const []const u8) ![]const []const u8 {
         const copied = try self.allocator.alloc([]const u8, type_args.len);
+        var initialized: usize = 0;
+        errdefer {
+            for (copied[0..initialized]) |arg| self.allocator.free(arg);
+            self.allocator.free(copied);
+        }
         for (type_args, 0..) |arg, i| {
             copied[i] = try self.allocator.dupe(u8, arg);
+            initialized = i + 1;
         }
         return copied;
     }
@@ -745,7 +878,13 @@ pub const MonomorphizationCache = struct {
 
     pub fn put(self: *MonomorphizationCache, key: []const u8, value: []const u8) !void {
         const key_copy = try self.allocator.dupe(u8, key);
+        errdefer self.allocator.free(key_copy);
         const value_copy = try self.allocator.dupe(u8, value);
+        errdefer self.allocator.free(value_copy);
+        if (self.cache.fetchRemove(key)) |old| {
+            self.allocator.free(old.key);
+            self.allocator.free(old.value);
+        }
         try self.cache.put(key_copy, value_copy);
     }
 };

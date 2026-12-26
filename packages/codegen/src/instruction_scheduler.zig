@@ -100,7 +100,28 @@ pub const InstructionScheduler = struct {
         };
     }
 
-    /// Build dependency graph for a basic block
+    fn isTerminator(inst: IR.Instruction) bool {
+        return switch (inst) {
+            .jump, .branch, .ret => true,
+            else => false,
+        };
+    }
+
+    fn isMemoryWriteOrCall(inst: IR.Instruction) bool {
+        return switch (inst) {
+            .store, .vec_store, .call => true,
+            else => false,
+        };
+    }
+
+    fn isMemoryRead(inst: IR.Instruction) bool {
+        return switch (inst) {
+            .load, .vec_load => true,
+            else => false,
+        };
+    }
+
+    /// Build dependency graph for a basic block (register RAW/WAR/WAW + memory/call/control barriers)
     pub fn buildDependencies(
         self: *InstructionScheduler,
         block: *const IR.BasicBlock,
@@ -115,6 +136,11 @@ pub const InstructionScheduler = struct {
         // Track last reader of each register
         var last_reader = std.AutoHashMap(u8, usize).init(self.allocator);
         defer last_reader.deinit();
+
+        // Track memory / call / control barriers
+        var last_mem_barrier: ?usize = null;
+        var mem_reads_since_barrier = std.ArrayList(usize).empty;
+        defer mem_reads_since_barrier.deinit(self.allocator);
 
         for (block.instructions.items, 0..) |inst, idx| {
             // Extract uses and defs from instruction
@@ -139,12 +165,14 @@ pub const InstructionScheduler = struct {
             // Anti dependencies (WAR): current instruction writes a register read by earlier instruction
             for (defs.items) |def_reg| {
                 if (last_reader.get(def_reg)) |reader_idx| {
-                    try deps.append(self.allocator, .{
-                        .producer = reader_idx,
-                        .consumer = idx,
-                        .kind = .anti,
-                        .latency = 0,
-                    });
+                    if (reader_idx != idx) {
+                        try deps.append(self.allocator, .{
+                            .producer = reader_idx,
+                            .consumer = idx,
+                            .kind = .anti,
+                            .latency = 0,
+                        });
+                    }
                 }
             }
 
@@ -157,6 +185,42 @@ pub const InstructionScheduler = struct {
                         .kind = .output,
                         .latency = 0,
                     });
+                }
+            }
+
+            // Memory & call serialization barriers
+            if (isMemoryWriteOrCall(inst)) {
+                if (last_mem_barrier) |prev| {
+                    try deps.append(self.allocator, .{ .producer = prev, .consumer = idx, .kind = .output, .latency = 1 });
+                }
+                for (mem_reads_since_barrier.items) |r_idx| {
+                    try deps.append(self.allocator, .{ .producer = r_idx, .consumer = idx, .kind = .anti, .latency = 0 });
+                }
+                mem_reads_since_barrier.clearRetainingCapacity();
+                last_mem_barrier = idx;
+                // Calls may observe/clobber any prior instruction; serialize with preceding instructions.
+                if (inst == .call and idx > 0) {
+                    var p: usize = 0;
+                    while (p < idx) : (p += 1) {
+                        try deps.append(self.allocator, .{ .producer = p, .consumer = idx, .kind = .flow, .latency = 0 });
+                    }
+                }
+            } else if (isMemoryRead(inst)) {
+                if (last_mem_barrier) |prev| {
+                    try deps.append(self.allocator, .{ .producer = prev, .consumer = idx, .kind = .flow, .latency = 1 });
+                }
+                try mem_reads_since_barrier.append(self.allocator, idx);
+            } else if (last_mem_barrier) |prev| {
+                if (block.instructions.items[prev] == .call) {
+                    try deps.append(self.allocator, .{ .producer = prev, .consumer = idx, .kind = .flow, .latency = 0 });
+                }
+            }
+
+            // Control-flow terminators MUST stay after all preceding instructions in the block.
+            if (isTerminator(inst)) {
+                var p: usize = 0;
+                while (p < idx) : (p += 1) {
+                    try deps.append(self.allocator, .{ .producer = p, .consumer = idx, .kind = .flow, .latency = 0 });
                 }
             }
 
@@ -184,7 +248,14 @@ pub const InstructionScheduler = struct {
             .load => |op| {
                 if (op.addr == .register) try uses.append(self.allocator, op.addr.register);
             },
+            .vec_load => |op| {
+                if (op.addr == .register) try uses.append(self.allocator, op.addr.register);
+            },
             .store => |op| {
+                if (op.addr == .register) try uses.append(self.allocator, op.addr.register);
+                if (op.value == .register) try uses.append(self.allocator, op.value.register);
+            },
+            .vec_store => |op| {
                 if (op.addr == .register) try uses.append(self.allocator, op.addr.register);
                 if (op.value == .register) try uses.append(self.allocator, op.value.register);
             },
@@ -198,6 +269,19 @@ pub const InstructionScheduler = struct {
             .vec_add, .vec_mul => |op| {
                 if (op.lhs == .register) try uses.append(self.allocator, op.lhs.register);
                 if (op.rhs == .register) try uses.append(self.allocator, op.rhs.register);
+            },
+            .branch => |op| {
+                if (op.condition == .register) try uses.append(self.allocator, op.condition.register);
+            },
+            .call => |op| {
+                for (op.args) |arg| {
+                    if (arg == .register) try uses.append(self.allocator, arg.register);
+                }
+            },
+            .ret => |op| {
+                if (op.value) |v| {
+                    if (v == .register) try uses.append(self.allocator, v.register);
+                }
             },
             else => {},
         }
@@ -228,55 +312,60 @@ pub const InstructionScheduler = struct {
             .vec_load => |op| {
                 if (op.dest == .register) try defs.append(self.allocator, op.dest.register);
             },
+            .call => |op| {
+                if (op.dest) |d| {
+                    if (d == .register) try defs.append(self.allocator, d.register);
+                }
+            },
             else => {},
         }
 
         return defs;
     }
 
-    /// Schedule instructions using list scheduling algorithm
+    /// Schedule instructions using topological list scheduling (returns true iff order changed)
     pub fn schedule(
         self: *InstructionScheduler,
         block: *IR.BasicBlock,
-    ) !void {
-        if (block.instructions.items.len <= 1) return;
+    ) !bool {
+        const n = block.instructions.items.len;
+        if (n <= 1) return false;
 
         // Build dependency graph
         var deps = try self.buildDependencies(block);
         defer deps.deinit(self.allocator);
 
-        // Calculate ready time for each instruction
-        var ready_time = try self.allocator.alloc(u32, block.instructions.items.len);
+        // Compute in-degrees and earliest ready times
+        var in_degree = try self.allocator.alloc(usize, n);
+        defer self.allocator.free(in_degree);
+        @memset(in_degree, 0);
+
+        var ready_time = try self.allocator.alloc(u32, n);
         defer self.allocator.free(ready_time);
         @memset(ready_time, 0);
 
         for (deps.items) |dep| {
-            const producer_ready = ready_time[dep.producer];
-            const consumer_min_ready = producer_ready + dep.latency;
-            if (consumer_min_ready > ready_time[dep.consumer]) {
-                ready_time[dep.consumer] = consumer_min_ready;
-            }
+            in_degree[dep.consumer] += 1;
         }
 
-        // Create schedule order based on ready times
+        // Topological list scheduling: only instructions with `in_degree == 0` are eligible,
+        // preventing WAR/WAW/control-flow inversions even when edge latency is 0.
         var schedule_order = std.ArrayList(usize).empty;
         defer schedule_order.deinit(self.allocator);
 
-        var scheduled = try self.allocator.alloc(bool, block.instructions.items.len);
+        var scheduled = try self.allocator.alloc(bool, n);
         defer self.allocator.free(scheduled);
         @memset(scheduled, false);
 
         var current_time: u32 = 0;
-        while (schedule_order.items.len < block.instructions.items.len) {
-            // Find ready instructions at current time
+        while (schedule_order.items.len < n) {
             var best_inst: ?usize = null;
             var best_priority: i32 = -1;
 
-            for (0..block.instructions.items.len) |i| {
-                if (scheduled[i]) continue;
+            for (0..n) |i| {
+                if (scheduled[i] or in_degree[i] != 0) continue;
                 if (ready_time[i] > current_time) continue;
 
-                // Priority: prefer critical path instructions
                 const priority = @as(i32, @intCast(ready_time[i]));
                 if (priority > best_priority) {
                     best_priority = priority;
@@ -287,13 +376,32 @@ pub const InstructionScheduler = struct {
             if (best_inst) |inst_idx| {
                 try schedule_order.append(self.allocator, inst_idx);
                 scheduled[inst_idx] = true;
+                for (deps.items) |dep| {
+                    if (dep.producer == inst_idx) {
+                        in_degree[dep.consumer] -= 1;
+                        const min_ready = current_time + dep.latency;
+                        if (min_ready > ready_time[dep.consumer]) {
+                            ready_time[dep.consumer] = min_ready;
+                        }
+                    }
+                }
             } else {
                 current_time += 1;
             }
         }
 
+        var changed = false;
+        for (schedule_order.items, 0..) |idx, pos| {
+            if (idx != pos) {
+                changed = true;
+                break;
+            }
+        }
+        if (!changed) return false;
+
         // Reorder instructions according to schedule
         var new_instructions = std.ArrayList(IR.Instruction).empty;
+        errdefer new_instructions.deinit(self.allocator);
 
         for (schedule_order.items) |idx| {
             try new_instructions.append(self.allocator, block.instructions.items[idx]);
@@ -302,19 +410,17 @@ pub const InstructionScheduler = struct {
         // Replace old instruction list
         block.instructions.deinit(self.allocator);
         block.instructions = new_instructions;
+        return true;
     }
 
     /// Optimize an entire function
     pub fn optimize(self: *InstructionScheduler, func: *IR.Function) !bool {
         var changed = false;
-
         for (func.blocks.items) |*block| {
-            if (block.instructions.items.len > 1) {
-                try self.schedule(block);
+            if (try self.schedule(block)) {
                 changed = true;
             }
         }
-
         return changed;
     }
 };
@@ -388,7 +494,7 @@ test "instruction scheduling" {
     } });
 
     var scheduler = InstructionScheduler.init(testing.allocator, .x64);
-    try scheduler.schedule(&block);
+    _ = try scheduler.schedule(&block);
 
     // Verify scheduling completed without errors
     try testing.expect(block.instructions.items.len == 2);

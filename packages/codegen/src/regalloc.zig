@@ -54,9 +54,15 @@ pub const InterferenceGraph = struct {
 
     pub fn init(allocator: std.mem.Allocator, num_registers: usize) !InterferenceGraph {
         const edges = try allocator.alloc([]bool, num_registers);
+        var initialized: usize = 0;
+        errdefer {
+            for (edges[0..initialized]) |row| allocator.free(row);
+            allocator.free(edges);
+        }
         for (edges) |*row| {
             row.* = try allocator.alloc(bool, num_registers);
             @memset(row.*, false);
+            initialized += 1;
         }
 
         return .{
@@ -111,7 +117,7 @@ pub const GraphColoringAllocator = struct {
     pub fn init(allocator: std.mem.Allocator, arch: Architecture) GraphColoringAllocator {
         const num_regs: u8 = switch (arch) {
             .x64 => 14, // Reserve rsp and rbp
-            .arm64 => 29, // Reserve sp and x30 (link register)
+            .arm64 => 27, // Reserve sp, x30 (LR), x29 (FP), and x18 (platform register)
             .riscv64 => 30, // Reserve x0 (zero) and sp
         };
 
@@ -122,12 +128,77 @@ pub const GraphColoringAllocator = struct {
         };
     }
 
-    /// Analyze live ranges for all virtual registers in a function
+    const RegSet = std.StaticBitSet(256);
+
+    fn blockUseDef(block: *const IR.BasicBlock, use_set: *RegSet, def_set: *RegSet) void {
+        const noteUse = struct {
+            fn f(u: *RegSet, d: *const RegSet, v: IR.Value) void {
+                if (v == .register and !d.isSet(v.register)) u.set(v.register);
+            }
+        }.f;
+        const noteDef = struct {
+            fn f(d: *RegSet, v: IR.Value) void {
+                if (v == .register) d.set(v.register);
+            }
+        }.f;
+        for (block.instructions.items) |inst| {
+            switch (inst) {
+                .add, .sub, .mul, .div, .and_, .or_, .xor, .shl, .shr, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => |op| {
+                    noteUse(use_set, def_set, op.lhs);
+                    noteUse(use_set, def_set, op.rhs);
+                    noteDef(def_set, op.dest);
+                },
+                .vec_add, .vec_mul => |op| {
+                    noteUse(use_set, def_set, op.lhs);
+                    noteUse(use_set, def_set, op.rhs);
+                    noteDef(def_set, op.dest);
+                },
+                .load => |op| {
+                    noteUse(use_set, def_set, op.addr);
+                    noteDef(def_set, op.dest);
+                },
+                .vec_load => |op| {
+                    noteUse(use_set, def_set, op.addr);
+                    noteDef(def_set, op.dest);
+                },
+                .store => |op| {
+                    noteUse(use_set, def_set, op.addr);
+                    noteUse(use_set, def_set, op.value);
+                },
+                .vec_store => |op| {
+                    noteUse(use_set, def_set, op.addr);
+                    noteUse(use_set, def_set, op.value);
+                },
+                .move => |op| {
+                    noteUse(use_set, def_set, op.src);
+                    noteDef(def_set, op.dest);
+                },
+                .call => |op| {
+                    for (op.args) |a| noteUse(use_set, def_set, a);
+                    if (op.dest) |d| noteDef(def_set, d);
+                },
+                .branch => |op| noteUse(use_set, def_set, op.condition),
+                .ret => |op| if (op.value) |v| noteUse(use_set, def_set, v),
+                .jump, .nop => {},
+            }
+        }
+    }
+
+    /// Analyze live ranges for all virtual registers in a function using iterative CFG
+    /// liveness dataflow so loop back-edges extend live ranges accurately.
     pub fn analyzeLiveRanges(self: *GraphColoringAllocator, func: *const IR.Function) !std.AutoHashMap(u8, LiveRange) {
         var live_ranges = std.AutoHashMap(u8, LiveRange).init(self.allocator);
+        errdefer live_ranges.deinit();
+
+        const num_blocks = func.blocks.items.len;
+        const block_starts = try self.allocator.alloc(usize, num_blocks);
+        defer self.allocator.free(block_starts);
+        const block_ends = try self.allocator.alloc(usize, num_blocks);
+        defer self.allocator.free(block_ends);
 
         var position: usize = 0;
-        for (func.blocks.items) |*block| {
+        for (func.blocks.items, 0..) |*block, bi| {
+            block_starts[bi] = position + 1;
             for (block.instructions.items) |inst| {
                 position += 1;
 
@@ -177,6 +248,65 @@ pub const GraphColoringAllocator = struct {
                         if (op.value) |v| try self.updateLiveRange(&live_ranges, v, position);
                     },
                     else => {},
+                }
+            }
+            block_ends[bi] = if (position >= block_starts[bi]) position else block_starts[bi];
+        }
+
+        if (num_blocks > 0) {
+            const use_sets = try self.allocator.alloc(RegSet, num_blocks);
+            defer self.allocator.free(use_sets);
+            const def_sets = try self.allocator.alloc(RegSet, num_blocks);
+            defer self.allocator.free(def_sets);
+            const live_in = try self.allocator.alloc(RegSet, num_blocks);
+            defer self.allocator.free(live_in);
+            const live_out = try self.allocator.alloc(RegSet, num_blocks);
+            defer self.allocator.free(live_out);
+
+            for (func.blocks.items, 0..) |*blk, bi| {
+                use_sets[bi] = RegSet.empty;
+                def_sets[bi] = RegSet.empty;
+                live_in[bi] = RegSet.empty;
+                live_out[bi] = RegSet.empty;
+                blockUseDef(blk, &use_sets[bi], &def_sets[bi]);
+            }
+
+            var changed = true;
+            while (changed) {
+                changed = false;
+                var bi = num_blocks;
+                while (bi > 0) {
+                    bi -= 1;
+                    var new_out = RegSet.empty;
+                    for (func.blocks.items[bi].successors.items) |succ| {
+                        if (succ < num_blocks) {
+                            new_out.setUnion(live_in[succ]);
+                        }
+                    }
+                    // new_in = use[b] U (new_out \ def[b])
+                    var new_in = new_out;
+                    new_in.setIntersection(def_sets[bi].complement());
+                    new_in.setUnion(use_sets[bi]);
+
+                    if (!new_out.eql(live_out[bi]) or !new_in.eql(live_in[bi])) {
+                        live_out[bi] = new_out;
+                        live_in[bi] = new_in;
+                        changed = true;
+                    }
+                }
+            }
+
+            // Extend live ranges across every block where a register is live-in or live-out
+            // (ensuring values live across loop back-edges interfere with loop body defs).
+            for (0..num_blocks) |bi| {
+                if (func.blocks.items[bi].instructions.items.len == 0) continue;
+                var live_any = live_in[bi];
+                live_any.setUnion(live_out[bi]);
+                var it = live_any.iterator(.{});
+                while (it.next()) |reg_usize| {
+                    const r: u8 = @intCast(reg_usize);
+                    try self.updateLiveRange(&live_ranges, .{ .register = r }, block_starts[bi]);
+                    try self.updateLiveRange(&live_ranges, .{ .register = r }, block_ends[bi]);
                 }
             }
         }

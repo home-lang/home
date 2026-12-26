@@ -159,7 +159,15 @@ pub const LoopUnroller = struct {
         return null;
     }
 
-    /// Unroll a loop by the given factor
+    fn isTerminator(inst: IR.Instruction) bool {
+        return switch (inst) {
+            .jump, .branch, .ret => true,
+            else => false,
+        };
+    }
+
+    /// Unroll a single-block loop by the given factor, keeping the loop-closing
+    /// terminator once at the end instead of duplicating branches inside the body.
     pub fn unrollLoop(
         self: *LoopUnroller,
         func: *IR.Function,
@@ -168,30 +176,40 @@ pub const LoopUnroller = struct {
     ) !void {
         if (factor <= 1) return;
 
-        // Find the loop body block
-        if (loop.blocks.items.len == 0) return;
+        // Only unroll simple single-block loops safely.
+        if (loop.blocks.items.len != 1) return;
 
         const body_block_idx = loop.blocks.items[0];
         if (body_block_idx >= func.blocks.items.len) return;
 
         var body_block = &func.blocks.items[body_block_idx];
+        if (body_block.instructions.items.len == 0) return;
 
-        // Save original instructions
+        // Separate optional trailing terminator and reject internal terminators.
+        var body_end = body_block.instructions.items.len;
+        var terminator: ?IR.Instruction = null;
+        if (isTerminator(body_block.instructions.items[body_end - 1])) {
+            terminator = body_block.instructions.items[body_end - 1];
+            body_end -= 1;
+        }
+        for (body_block.instructions.items[0..body_end]) |inst| {
+            if (isTerminator(inst)) return;
+        }
+        if (body_end == 0) return;
+
+        // Save non-terminator body instructions
         var original_insts = std.ArrayList(IR.Instruction).empty;
         defer original_insts.deinit(self.allocator);
+        try original_insts.appendSlice(self.allocator, body_block.instructions.items[0..body_end]);
 
-        for (body_block.instructions.items) |inst| {
-            try original_insts.append(self.allocator, inst);
-        }
-
-        // Clear and rebuild with unrolled copies
+        // Clear and rebuild with unrolled body copies followed by the single terminator
         body_block.instructions.clearRetainingCapacity();
 
-        // Replicate the loop body (factor - 1) more times
         for (0..factor) |_| {
-            for (original_insts.items) |inst| {
-                try body_block.instructions.append(self.allocator, inst);
-            }
+            try body_block.instructions.appendSlice(self.allocator, original_insts.items);
+        }
+        if (terminator) |term| {
+            try body_block.instructions.append(self.allocator, term);
         }
     }
 
@@ -225,6 +243,22 @@ pub const LoopInvariantCodeMotion = struct {
         return .{ .allocator = allocator };
     }
 
+    fn isSafeToSpeculativelyHoist(inst: IR.Instruction) bool {
+        // Never hoist trapping ops (`.div`, `.load`, `.vec_load`), side effects (`.store`, `.call`),
+        // or control-flow terminators out of a potentially 0-trip loop.
+        return switch (inst) {
+            .add, .sub, .mul, .and_, .or_, .xor, .shl, .shr, .move, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge, .vec_add, .vec_mul => true,
+            else => false,
+        };
+    }
+
+    fn isTerminator(inst: IR.Instruction) bool {
+        return switch (inst) {
+            .jump, .branch, .ret => true,
+            else => false,
+        };
+    }
+
     /// Move loop-invariant code out of loops
     pub fn optimize(self: *LoopInvariantCodeMotion, func: *IR.Function) !bool {
         var changed = false;
@@ -237,13 +271,16 @@ pub const LoopInvariantCodeMotion = struct {
 
         // For each loop, find invariant instructions
         for (analysis.loops.items) |*loop| {
-            // Find loop header preheader (block before loop)
+            // Find loop header preheader (must be a single-successor block flowing into loop.header)
             if (loop.header == 0) continue;
 
             const preheader_idx = loop.header - 1;
             if (preheader_idx >= func.blocks.items.len) continue;
 
             var preheader = &func.blocks.items[preheader_idx];
+            if (preheader.successors.items.len != 1 or preheader.successors.items[0] != loop.header) {
+                continue;
+            }
 
             // Check each block in the loop
             for (loop.blocks.items) |block_idx| {
@@ -255,9 +292,14 @@ pub const LoopInvariantCodeMotion = struct {
                 while (i < block.instructions.items.len) {
                     const inst = block.instructions.items[i];
 
-                    if (analysis.isLoopInvariant(inst, loop)) {
-                        // Move to preheader
-                        try preheader.instructions.append(self.allocator, inst);
+                    if (isSafeToSpeculativelyHoist(inst) and analysis.isLoopInvariant(inst, loop)) {
+                        // Insert BEFORE any trailing terminator in the preheader!
+                        const insert_pos = if (preheader.instructions.items.len > 0 and
+                            isTerminator(preheader.instructions.items[preheader.instructions.items.len - 1]))
+                            preheader.instructions.items.len - 1
+                        else
+                            preheader.instructions.items.len;
+                        try preheader.instructions.insert(self.allocator, insert_pos, inst);
                         _ = block.instructions.orderedRemove(i);
                         changed = true;
                     } else {

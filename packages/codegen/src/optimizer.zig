@@ -22,6 +22,7 @@ pub const IR = struct {
 
         pub fn hash(self: Value) u64 {
             var hasher = std.hash.Wyhash.init(0);
+            std.hash.autoHash(&hasher, @intFromEnum(self));
             switch (self) {
                 .constant => |c| std.hash.autoHash(&hasher, c),
                 .register => |r| std.hash.autoHash(&hasher, r),
@@ -236,10 +237,9 @@ pub fn deadCodeElimination(func: *IR.Function) !bool {
             var remove = false;
 
             switch (inst) {
-                .add, .sub, .mul, .div, .and_, .or_, .xor, .shl, .shr => |op| {
-                    if (!used.contains(op.dest)) remove = true;
-                },
-                .load => |op| {
+                // Preserve trapping `.div`, `.load`, and `.vec_load` even when their
+                // destination register is unused.
+                .add, .sub, .mul, .and_, .or_, .xor, .shl, .shr => |op| {
                     if (!used.contains(op.dest)) remove = true;
                 },
                 .move => |op| {
@@ -249,9 +249,6 @@ pub fn deadCodeElimination(func: *IR.Function) !bool {
                     if (!used.contains(op.dest)) remove = true;
                 },
                 .vec_add, .vec_mul => |op| {
-                    if (!used.contains(op.dest)) remove = true;
-                },
-                .vec_load => |op| {
                     if (!used.contains(op.dest)) remove = true;
                 },
                 else => {},
@@ -320,13 +317,36 @@ pub fn constantFolding(func: *IR.Function) !bool {
     return changed;
 }
 
-/// Common Subexpression Elimination
+fn instDest(inst: IR.Instruction) ?IR.Value {
+    return switch (inst) {
+        .add, .sub, .mul, .div, .and_, .or_, .xor, .shl, .shr => |op| op.dest,
+        .load => |op| op.dest,
+        .move => |op| op.dest,
+        .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => |op| op.dest,
+        .vec_add, .vec_mul => |op| op.dest,
+        .vec_load => |op| op.dest,
+        .call => |op| op.dest,
+        else => null,
+    };
+}
+
+/// Common Subexpression Elimination (structural keys + kill invalidation on register writes)
 pub fn commonSubexpressionElimination(func: *IR.Function) !bool {
     var changed = false;
 
-    // Map of expression hashes to their computed register/value
-    var expressions = std.AutoHashMap(u64, u8).init(func.allocator);
-    defer expressions.deinit();
+    const ExprKey = struct {
+        tag: std.meta.Tag(IR.Instruction),
+        lhs: IR.Value,
+        rhs: IR.Value,
+        is_unsigned: bool,
+    };
+    const ExprEntry = struct {
+        key: ExprKey,
+        dest_reg: u8,
+    };
+
+    var expressions = std.ArrayList(ExprEntry).empty;
+    defer expressions.deinit(func.allocator);
 
     for (func.blocks.items) |*block| {
         expressions.clearRetainingCapacity();
@@ -334,28 +354,66 @@ pub fn commonSubexpressionElimination(func: *IR.Function) !bool {
         for (block.instructions.items) |*inst| {
             switch (inst.*) {
                 .add, .sub, .mul, .div => |op| {
-                    // Only optimize if destination is a register
-                    if (op.dest != .register) continue;
+                    const key = ExprKey{
+                        .tag = std.meta.activeTag(inst.*),
+                        .lhs = op.lhs,
+                        .rhs = op.rhs,
+                        .is_unsigned = op.is_unsigned,
+                    };
+                    var matched_reg: ?u8 = null;
+                    if (op.dest == .register) {
+                        for (expressions.items) |e| {
+                            if (e.key.tag == key.tag and e.key.is_unsigned == key.is_unsigned and
+                                e.key.lhs.eql(key.lhs) and e.key.rhs.eql(key.rhs))
+                            {
+                                matched_reg = e.dest_reg;
+                                break;
+                            }
+                        }
+                    }
 
-                    // Create a hash of the operation
-                    var hasher = std.hash.Wyhash.init(0);
-                    std.hash.autoHash(&hasher, @intFromEnum(inst.*));
-                    std.hash.autoHash(&hasher, op.lhs.hash());
-                    std.hash.autoHash(&hasher, op.rhs.hash());
-                    const hash = hasher.final();
+                    // Invalidate any cached expressions whose dest/lhs/rhs is overwritten by op.dest.
+                    var k: usize = 0;
+                    while (k < expressions.items.len) {
+                        const e = expressions.items[k];
+                        const killed = (op.dest == .register and e.dest_reg == op.dest.register) or
+                            e.key.lhs.eql(op.dest) or e.key.rhs.eql(op.dest);
+                        if (killed) {
+                            _ = expressions.swapRemove(k);
+                        } else {
+                            k += 1;
+                        }
+                    }
 
-                    if (expressions.get(hash)) |prev_reg| {
-                        // Replace with move from previous result
+                    if (matched_reg) |prev_reg| {
                         inst.* = .{ .move = .{
                             .dest = op.dest,
                             .src = .{ .register = prev_reg },
                         } };
                         changed = true;
-                    } else {
-                        try expressions.put(hash, op.dest.register);
+                    } else if (op.dest == .register and !op.lhs.eql(op.dest) and !op.rhs.eql(op.dest)) {
+                        try expressions.append(func.allocator, .{ .key = key, .dest_reg = op.dest.register });
                     }
                 },
-                else => {},
+                .call => {
+                    // A call may clobber caller-saved state / globals; conservatively clear.
+                    expressions.clearRetainingCapacity();
+                },
+                else => {
+                    if (instDest(inst.*)) |dest| {
+                        var k: usize = 0;
+                        while (k < expressions.items.len) {
+                            const e = expressions.items[k];
+                            const killed = (dest == .register and e.dest_reg == dest.register) or
+                                e.key.lhs.eql(dest) or e.key.rhs.eql(dest);
+                            if (killed) {
+                                _ = expressions.swapRemove(k);
+                            } else {
+                                k += 1;
+                            }
+                        }
+                    }
+                },
             }
         }
     }
@@ -363,48 +421,129 @@ pub fn commonSubexpressionElimination(func: *IR.Function) !bool {
     return changed;
 }
 
-/// Copy Propagation
+/// Copy Propagation (with kill invalidation on every register overwrite or call)
 pub fn copyPropagation(func: *IR.Function) !bool {
     var changed = false;
 
-    const ValueContext = struct {
-        pub fn hash(self: @This(), v: IR.Value) u64 {
-            _ = self;
-            return v.hash();
-        }
-        pub fn eql(self: @This(), a: IR.Value, b: IR.Value) bool {
-            _ = self;
-            return a.eql(b);
-        }
+    const CopyEntry = struct {
+        dest: IR.Value,
+        src: IR.Value,
     };
+    var copies = std.ArrayList(CopyEntry).empty;
+    defer copies.deinit(func.allocator);
 
-    // Map of destinations to their source values
-    var copies = std.HashMap(IR.Value, IR.Value, ValueContext, std.hash_map.default_max_load_percentage).init(func.allocator);
-    defer copies.deinit();
+    const lookupCopy = struct {
+        fn get(list: []const CopyEntry, val: IR.Value) ?IR.Value {
+            for (list) |e| {
+                if (e.dest.eql(val)) return e.src;
+            }
+            return null;
+        }
+    }.get;
+
+    const killValue = struct {
+        fn kill(list: *std.ArrayList(CopyEntry), target: IR.Value) void {
+            var k: usize = 0;
+            while (k < list.items.len) {
+                if (list.items[k].dest.eql(target) or list.items[k].src.eql(target)) {
+                    _ = list.swapRemove(k);
+                } else {
+                    k += 1;
+                }
+            }
+        }
+    }.kill;
 
     for (func.blocks.items) |*block| {
         copies.clearRetainingCapacity();
 
         for (block.instructions.items) |*inst| {
-            // First, propagate known copies into this instruction
+            // Propagate known copies into operands FIRST, then invalidate killed definitions.
             switch (inst.*) {
-                .add => |*op| {
-                    if (copies.get(op.lhs)) |src| {
+                .add, .sub, .mul, .div, .and_, .or_, .xor, .shl, .shr, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => |*op| {
+                    if (lookupCopy(copies.items, op.lhs)) |src| {
                         op.lhs = src;
                         changed = true;
                     }
-                    if (copies.get(op.rhs)) |src| {
+                    if (lookupCopy(copies.items, op.rhs)) |src| {
                         op.rhs = src;
                         changed = true;
                     }
+                    killValue(&copies, op.dest);
                 },
-                .move => |op| {
-                    if (copies.get(op.src)) |src| {
-                        inst.* = .{ .move = .{ .dest = op.dest, .src = src } };
+                .vec_add, .vec_mul => |*op| {
+                    if (lookupCopy(copies.items, op.lhs)) |src| {
+                        op.lhs = src;
                         changed = true;
                     }
-                    // Record this copy
-                    try copies.put(op.dest, op.src);
+                    if (lookupCopy(copies.items, op.rhs)) |src| {
+                        op.rhs = src;
+                        changed = true;
+                    }
+                    killValue(&copies, op.dest);
+                },
+                .load => |*op| {
+                    if (lookupCopy(copies.items, op.addr)) |src| {
+                        op.addr = src;
+                        changed = true;
+                    }
+                    killValue(&copies, op.dest);
+                },
+                .vec_load => |*op| {
+                    if (lookupCopy(copies.items, op.addr)) |src| {
+                        op.addr = src;
+                        changed = true;
+                    }
+                    killValue(&copies, op.dest);
+                },
+                .store => |*op| {
+                    if (lookupCopy(copies.items, op.addr)) |src| {
+                        op.addr = src;
+                        changed = true;
+                    }
+                    if (lookupCopy(copies.items, op.value)) |src| {
+                        op.value = src;
+                        changed = true;
+                    }
+                },
+                .vec_store => |*op| {
+                    if (lookupCopy(copies.items, op.addr)) |src| {
+                        op.addr = src;
+                        changed = true;
+                    }
+                    if (lookupCopy(copies.items, op.value)) |src| {
+                        op.value = src;
+                        changed = true;
+                    }
+                },
+                .branch => |*op| {
+                    if (lookupCopy(copies.items, op.condition)) |src| {
+                        op.condition = src;
+                        changed = true;
+                    }
+                },
+                .ret => |*op| {
+                    if (op.value) |v| {
+                        if (lookupCopy(copies.items, v)) |src| {
+                            op.value = src;
+                            changed = true;
+                        }
+                    }
+                },
+                .move => |op| {
+                    const effective_src = lookupCopy(copies.items, op.src) orelse op.src;
+                    if (!effective_src.eql(op.src)) {
+                        inst.* = .{ .move = .{ .dest = op.dest, .src = effective_src } };
+                        changed = true;
+                    }
+                    killValue(&copies, op.dest);
+                    if (!op.dest.eql(effective_src)) {
+                        try copies.append(func.allocator, .{ .dest = op.dest, .src = effective_src });
+                    }
+                },
+                .call => {
+                    // Calls may clobber registers/memory; clear copy map conservatively.
+                    copies.clearRetainingCapacity();
                 },
                 else => {},
             }

@@ -164,7 +164,39 @@ pub const Vectorizer = struct {
         return null;
     }
 
-    /// Vectorize a sequence of scalar operations
+    fn instUsesValue(inst: IR.Instruction, val: IR.Value) bool {
+        return switch (inst) {
+            .add, .sub, .mul, .div, .and_, .or_, .xor, .shl, .shr, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => |op| op.lhs.eql(val) or op.rhs.eql(val),
+            .vec_add, .vec_mul => |op| op.lhs.eql(val) or op.rhs.eql(val),
+            .load => |op| op.addr.eql(val),
+            .vec_load => |op| op.addr.eql(val),
+            .store => |op| op.addr.eql(val) or op.value.eql(val),
+            .vec_store => |op| op.addr.eql(val) or op.value.eql(val),
+            .move => |op| op.src.eql(val),
+            .branch => |op| op.condition.eql(val),
+            .ret => |op| if (op.value) |v| v.eql(val) else false,
+            .call => |op| blk: {
+                for (op.args) |a| if (a.eql(val)) break :blk true;
+                break :blk false;
+            },
+            .jump, .nop => false,
+        };
+    }
+
+    fn instDefinesValue(inst: IR.Instruction, val: IR.Value) bool {
+        return switch (inst) {
+            .add, .sub, .mul, .div, .and_, .or_, .xor, .shl, .shr, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => |op| op.dest.eql(val),
+            .vec_add, .vec_mul => |op| op.dest.eql(val),
+            .load => |op| op.dest.eql(val),
+            .vec_load => |op| op.dest.eql(val),
+            .move => |op| op.dest.eql(val),
+            .call => |op| if (op.dest) |d| d.eql(val) else false,
+            else => false,
+        };
+    }
+
+    /// Vectorize a sequence of scalar operations only when memory offsets are zero
+    /// and no intra-window RAW/WAR/WAW dependence exists.
     pub fn vectorizeInstructions(
         _: *Vectorizer,
         block: *IR.BasicBlock,
@@ -172,7 +204,30 @@ pub const Vectorizer = struct {
         count: usize,
         width: SIMDWidth,
     ) !bool {
-        if (start_idx + count > block.instructions.items.len) return false;
+        if (count == 0 or start_idx + count > block.instructions.items.len) return false;
+
+        // Validate zero memory offsets and no intra-window dependencies before transforming.
+        const window = block.instructions.items[start_idx .. start_idx + count];
+        for (window, 0..) |inst, wi| {
+            switch (inst) {
+                .load => |op| if (op.offset != 0) return false,
+                .store => |op| if (op.offset != 0) return false,
+                .add, .mul => {},
+                else => return false,
+            }
+            const dest_opt: ?IR.Value = switch (inst) {
+                .add => |op| op.dest,
+                .mul => |op| op.dest,
+                .load => |op| op.dest,
+                .store => null,
+                else => null,
+            };
+            if (dest_opt) |d| {
+                for (window[wi + 1 ..]) |later| {
+                    if (instUsesValue(later, d) or instDefinesValue(later, d)) return false;
+                }
+            }
+        }
 
         const vec_width = width.getWidth();
         var changed = false;
@@ -225,13 +280,6 @@ pub const Vectorizer = struct {
 
         var changed = false;
 
-        // Look for patterns like:
-        // r0 = load [addr]
-        // r1 = load [addr + 4]
-        // r2 = load [addr + 8]
-        // r3 = load [addr + 12]
-        // Can be vectorized to a single vector load
-
         var consecutive_loads = std.ArrayList(usize).empty;
         defer consecutive_loads.deinit(self.allocator);
 
@@ -240,50 +288,67 @@ pub const Vectorizer = struct {
             if (block.instructions.items[i] == .load) {
                 try consecutive_loads.append(self.allocator, i);
 
-                // Only coalesce 4 consecutive loads into 1 vector load when destinations
-                // are distinct, addresses don't depend on earlier destinations in the pack,
-                // and constant addresses are strictly contiguous (stride 4 or 8 bytes).
+                // Only coalesce 4 consecutive loads into 1 vector load when:
+                // 1) first_load.offset == 0 (IR vec_load has no displacement field),
+                // 2) destinations are distinct & addresses don't depend on earlier destinations,
+                // 3) addresses are strictly contiguous (stride 4 or 8 bytes), and
+                // 4) folded scalar load destinations (lanes 1..3) have no live scalar uses afterwards.
                 if (consecutive_loads.items.len == 4) {
                     const base_idx = consecutive_loads.items[0];
-                    var can_vectorize = true;
+                    const first_load = block.instructions.items[base_idx].load;
+                    var can_vectorize = first_load.offset == 0;
                     var stride: ?i64 = null;
-                    for (0..4) |k| {
-                        const lk = block.instructions.items[base_idx + k].load;
-                        if (k > 0) {
-                            const prev = block.instructions.items[base_idx + k - 1].load;
-                            if (!lk.addr.eql(prev.addr)) {
-                                can_vectorize = false;
-                                break;
-                            }
-                            const diff = lk.offset - prev.offset;
-                            if (diff != 4 and diff != 8) {
-                                can_vectorize = false;
-                                break;
-                            }
-                            if (stride) |st| {
-                                if (st != diff) {
+                    if (can_vectorize) {
+                        for (0..4) |k| {
+                            const lk = block.instructions.items[base_idx + k].load;
+                            if (k > 0) {
+                                const prev = block.instructions.items[base_idx + k - 1].load;
+                                if (!lk.addr.eql(prev.addr)) {
                                     can_vectorize = false;
                                     break;
                                 }
-                            } else stride = diff;
-                        }
-                        for (0..k) |j| {
-                            const lj = block.instructions.items[base_idx + j].load;
-                            if (lj.dest.eql(lk.dest) or lj.dest.eql(lk.addr)) {
-                                can_vectorize = false;
-                                break;
+                                const diff = lk.offset - prev.offset;
+                                if (diff != 4 and diff != 8) {
+                                    can_vectorize = false;
+                                    break;
+                                }
+                                if (stride) |st| {
+                                    if (st != diff) {
+                                        can_vectorize = false;
+                                        break;
+                                    }
+                                } else stride = diff;
                             }
+                            for (0..k) |j| {
+                                const lj = block.instructions.items[base_idx + j].load;
+                                if (lj.dest.eql(lk.dest) or lj.dest.eql(lk.addr)) {
+                                    can_vectorize = false;
+                                    break;
+                                }
+                            }
+                            if (!can_vectorize) break;
                         }
-                        if (!can_vectorize) break;
+                    }
+                    // Verify lanes 1..3 are not read as scalar registers by subsequent instructions.
+                    if (can_vectorize) {
+                        for (1..4) |lane| {
+                            const lane_dest = block.instructions.items[base_idx + lane].load.dest;
+                            for (block.instructions.items[base_idx + 4 ..]) |after_inst| {
+                                if (instUsesValue(after_inst, lane_dest)) {
+                                    can_vectorize = false;
+                                    break;
+                                }
+                                if (instDefinesValue(after_inst, lane_dest)) break;
+                            }
+                            if (!can_vectorize) break;
+                        }
                     }
                     if (can_vectorize) {
-                        const first_load = block.instructions.items[base_idx].load;
                         block.instructions.items[base_idx] = .{ .vec_load = .{
                             .dest = first_load.dest,
                             .addr = first_load.addr,
                             .width = 4,
                         } };
-                        // Remove the 3 folded scalar loads instead of replacing all 4 with 4 vector loads!
                         _ = block.instructions.orderedRemove(base_idx + 3);
                         _ = block.instructions.orderedRemove(base_idx + 2);
                         _ = block.instructions.orderedRemove(base_idx + 1);
@@ -372,10 +437,10 @@ test "instruction vectorization" {
     var block = IR.BasicBlock.init(testing.allocator, 0);
     defer block.deinit(testing.allocator);
 
-    // Create scalar add instructions
-    for (0..4) |_| {
+    // Create 4 independent scalar add instructions (distinct destinations, no RAW/WAW hazard)
+    for (0..4) |k| {
         try block.instructions.append(testing.allocator, .{ .add = .{
-            .dest = .{ .register = 0 },
+            .dest = .{ .register = @intCast(k + 3) },
             .lhs = .{ .register = 1 },
             .rhs = .{ .register = 2 },
         } });
@@ -388,6 +453,18 @@ test "instruction vectorization" {
 
     // First instruction should now be vec_add
     try testing.expect(block.instructions.items[0] == .vec_add);
+
+    // WAW hazard (same dest across window) must not be vectorized
+    var hazard_block = IR.BasicBlock.init(testing.allocator, 1);
+    defer hazard_block.deinit(testing.allocator);
+    for (0..4) |_| {
+        try hazard_block.instructions.append(testing.allocator, .{ .add = .{
+            .dest = .{ .register = 0 },
+            .lhs = .{ .register = 1 },
+            .rhs = .{ .register = 2 },
+        } });
+    }
+    try testing.expect(!try vectorizer.vectorizeInstructions(&hazard_block, 0, 4, .x256));
 }
 
 test "SLP vectorization" {
