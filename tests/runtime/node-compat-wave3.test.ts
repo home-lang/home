@@ -393,6 +393,12 @@ describe('Node.js compatibility wave 3', () => {
     expect(Array.isArray(process.getActiveResourcesInfo())).toBe(true);
     expect(typeof process.debugPort).toBe('number');
     expect(process.allowedNodeEnvironmentFlags instanceof Set).toBe(true);
+    if (process.platform !== 'win32') {
+      expect(typeof (process as any).setuid).toBe('function');
+      expect(typeof (process as any).setgid).toBe('function');
+      expect(typeof (process as any).setgroups).toBe('function');
+      expect(typeof (process as any).initgroups).toBe('function');
+    }
     process.setSourceMapsEnabled(true);
     expect(process.sourceMapsEnabled).toBe(true);
     process.setSourceMapsEnabled(false);

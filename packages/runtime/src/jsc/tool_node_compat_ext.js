@@ -16620,5 +16620,87 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
   }
 
+  // inspector Network / NetworkResources / DOMStorage (Node 22+/24+)
+  if (builtins.inspector) {
+    const insp = builtins.inspector;
+    if (!insp.Network) {
+      insp.Network = {
+        requestWillBeSent() {},
+        responseReceived() {},
+        loadingFinished() {},
+        loadingFailed() {},
+        dataSent() {},
+        dataReceived() {},
+        webSocketCreated() {},
+        webSocketClosed() {},
+        webSocketHandshakeResponseReceived() {},
+      };
+    }
+    if (!insp.NetworkResources) {
+      insp.NetworkResources = { put() {} };
+    }
+    if (!insp.DOMStorage) {
+      insp.DOMStorage = {
+        domStorageItemAdded() {},
+        domStorageItemRemoved() {},
+        domStorageItemUpdated() {},
+        domStorageItemsCleared() {},
+        registerStorage() {},
+      };
+    }
+    for (const alias of ['node:inspector', 'inspector/promises', 'node:inspector/promises']) {
+      if (builtins[alias] && builtins[alias] !== insp) {
+        builtins[alias].Network = insp.Network;
+        builtins[alias].NetworkResources = insp.NetworkResources;
+        builtins[alias].DOMStorage = insp.DOMStorage;
+      }
+    }
+  }
+
+  // process POSIX identity setters (setuid, setgid, seteuid, setegid, setgroups, initgroups)
+  if (typeof globalThis.process === 'object' && globalThis.process && globalThis.process.platform !== 'win32') {
+    const proc = globalThis.process;
+    const validatePosixId = (id, name) => {
+      if (typeof id !== 'number' && typeof id !== 'string') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "${name}" argument must be of type number or string.`, TypeError);
+      }
+      if (typeof id === 'number' && (!Number.isInteger(id) || id < 0 || id > 0xffffffff)) {
+        throw nodeErr('ERR_OUT_OF_RANGE', `The value of "${name}" is out of range.`, RangeError);
+      }
+    };
+    const makeIdSetter = (getterName, argName) => function(id) {
+      validatePosixId(id, argName);
+      const cur = typeof proc[getterName] === 'function' ? proc[getterName]() : undefined;
+      if (typeof id === 'number' && cur !== undefined && id === cur) return;
+      const err = new Error(`EPERM: operation not permitted, ${argName}`);
+      err.code = 'EPERM';
+      throw err;
+    };
+    if (typeof proc.setuid !== 'function') proc.setuid = makeIdSetter('getuid', 'id');
+    if (typeof proc.setgid !== 'function') proc.setgid = makeIdSetter('getgid', 'id');
+    if (typeof proc.seteuid !== 'function') proc.seteuid = makeIdSetter('geteuid', 'id');
+    if (typeof proc.setegid !== 'function') proc.setegid = makeIdSetter('getegid', 'id');
+    if (typeof proc.setgroups !== 'function') {
+      proc.setgroups = function setgroups(groups) {
+        if (!Array.isArray(groups)) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "groups" argument must be an instance of Array.', TypeError);
+        }
+        for (let i = 0; i < groups.length; i++) validatePosixId(groups[i], `groups[${i}]`);
+        const err = new Error('EPERM: operation not permitted, setgroups');
+        err.code = 'EPERM';
+        throw err;
+      };
+    }
+    if (typeof proc.initgroups !== 'function') {
+      proc.initgroups = function initgroups(user, extraGroup) {
+        validatePosixId(user, 'user');
+        validatePosixId(extraGroup, 'extraGroup');
+        const err = new Error('EPERM: operation not permitted, initgroups');
+        err.code = 'EPERM';
+        throw err;
+      };
+    }
+  }
+
   // Done.
 };
