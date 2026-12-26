@@ -5805,83 +5805,92 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       try { return JSON.parse(JSON.stringify(value)); } catch { return value; }
     }
 
-    class WorkerMessagePort extends EventEmitterCls {
-      constructor(onSend) {
-        super();
-        this._peer = null;
-        this._onSend = typeof onSend === 'function' ? onSend : null;
-        this._queue = [];
-        this._closed = false;
-        this._started = false;
-        this._refd = true;
-        this.onmessage = null;
-        this.onmessageerror = null;
+    const kInternalPort = Symbol('kInternalPort');
+    function WorkerMessagePort(token, onSend) {
+      if (!new.target || token !== kInternalPort) {
+        const err = new TypeError('Illegal constructor');
+        err.code = 'ERR_CONSTRUCT_CALL_INVALID';
+        throw err;
       }
-      postMessage(value, _transferList) {
-        if (this._closed) return;
-        const cloned = cloneMessage(value);
-        if (this._onSend) {
-          this._onSend(cloned);
-          return;
-        }
-        if (!this._peer || this._peer._closed) return;
-        const peer = this._peer;
-        peer._queue.push(cloned);
-        if (peer._started || peer.listenerCount('message') > 0 || typeof peer.onmessage === 'function') {
-          queueMicrotask(() => peer._drain());
-        }
+      EventEmitterCls.call(this);
+      this._peer = null;
+      this._onSend = typeof onSend === 'function' ? onSend : null;
+      this._queue = [];
+      this._closed = false;
+      this._started = false;
+      this._refd = true;
+      this.onmessage = null;
+      this.onmessageerror = null;
+    }
+    Object.setPrototypeOf(WorkerMessagePort.prototype, EventEmitterCls.prototype);
+    Object.setPrototypeOf(WorkerMessagePort, EventEmitterCls);
+    WorkerMessagePort.prototype.postMessage = function postMessage(value, _transferList) {
+      if (this._closed) return;
+      const cloned = cloneMessage(value);
+      if (this._onSend) {
+        this._onSend(cloned);
+        return;
       }
-      _enqueue(value) {
-        if (this._closed) return;
-        this._queue.push(value);
-        if (this._started || this.listenerCount('message') > 0 || typeof this.onmessage === 'function') {
-          queueMicrotask(() => this._drain());
-        }
+      if (!this._peer || this._peer._closed) return;
+      const peer = this._peer;
+      peer._queue.push(cloned);
+      if (peer._started || peer.listenerCount('message') > 0 || typeof peer.onmessage === 'function') {
+        queueMicrotask(() => peer._drain());
       }
-      _drain() {
-        if (this._closed) return;
-        while (this._queue.length > 0 && (this._started || this.listenerCount('message') > 0 || typeof this.onmessage === 'function')) {
-          const msg = this._queue.shift();
-          if (typeof this.onmessage === 'function') this.onmessage({ data: msg });
-          this.emit('message', msg);
-        }
-      }
-      start() {
-        this._started = true;
+    };
+    WorkerMessagePort.prototype._enqueue = function _enqueue(value) {
+      if (this._closed) return;
+      this._queue.push(value);
+      if (this._started || this.listenerCount('message') > 0 || typeof this.onmessage === 'function') {
         queueMicrotask(() => this._drain());
       }
-      close() {
-        if (this._closed) return;
-        this._closed = true;
-        queueMicrotask(() => this.emit('close'));
+    };
+    WorkerMessagePort.prototype._drain = function _drain() {
+      if (this._closed) return;
+      while (this._queue.length > 0 && (this._started || this.listenerCount('message') > 0 || typeof this.onmessage === 'function')) {
+        const msg = this._queue.shift();
+        if (typeof this.onmessage === 'function') this.onmessage({ data: msg });
+        this.emit('message', msg);
       }
-      ref() { this._refd = true; return this; }
-      unref() { this._refd = false; return this; }
-      on(ev, fn) {
-        super.on(ev, fn);
-        if (ev === 'message') { this._started = true; queueMicrotask(() => this._drain()); }
-        return this;
-      }
-      once(ev, fn) {
-        super.once(ev, fn);
-        if (ev === 'message') { this._started = true; queueMicrotask(() => this._drain()); }
-        return this;
-      }
-      addListener(ev, fn) { return this.on(ev, fn); }
-    }
+    };
+    WorkerMessagePort.prototype.start = function start() {
+      this._started = true;
+      queueMicrotask(() => this._drain());
+    };
+    WorkerMessagePort.prototype.close = function close() {
+      if (this._closed) return;
+      this._closed = true;
+      queueMicrotask(() => this.emit('close'));
+    };
+    WorkerMessagePort.prototype.ref = function ref() { this._refd = true; return this; };
+    WorkerMessagePort.prototype.unref = function unref() { this._refd = false; return this; };
+    WorkerMessagePort.prototype.on = function on(ev, fn) {
+      EventEmitterCls.prototype.on.call(this, ev, fn);
+      if (ev === 'message') { this._started = true; queueMicrotask(() => this._drain()); }
+      return this;
+    };
+    WorkerMessagePort.prototype.once = function once(ev, fn) {
+      EventEmitterCls.prototype.once.call(this, ev, fn);
+      if (ev === 'message') { this._started = true; queueMicrotask(() => this._drain()); }
+      return this;
+    };
+    WorkerMessagePort.prototype.addListener = function addListener(ev, fn) { return this.on(ev, fn); };
 
-    class WorkerMessageChannel {
-      constructor() {
-        this.port1 = new WorkerMessagePort();
-        this.port2 = new WorkerMessagePort();
-        this.port1._peer = this.port2;
-        this.port2._peer = this.port1;
+    function WorkerMessageChannel() {
+      if (!new.target) {
+        const err = new TypeError("Class constructor MessageChannel cannot be invoked without 'new'");
+        err.code = 'ERR_CONSTRUCT_CALL_REQUIRED';
+        throw err;
       }
+      this.port1 = new WorkerMessagePort(kInternalPort);
+      this.port2 = new WorkerMessagePort(kInternalPort);
+      this.port1._peer = this.port2;
+      this.port2._peer = this.port1;
     }
 
     function receiveMessageOnPort(port) {
-      if (!port || typeof port !== 'object') {
-        const err = new TypeError('The "port" argument must be an instance of MessagePort.');
+      if (!(port instanceof WorkerMessagePort) && !(typeof globalThis.MessagePort === 'function' && port instanceof globalThis.MessagePort)) {
+        const err = new TypeError('The "port" argument must be a MessagePort instance');
         err.code = 'ERR_INVALID_ARG_TYPE';
         throw err;
       }
@@ -6015,7 +6024,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     }
     let parentPort = null;
     if (isSubWorker) {
-      parentPort = new WorkerMessagePort((msg) => {
+      parentPort = new WorkerMessagePort(kInternalPort, (msg) => {
         if (globalThis.process && globalThis.process.stdout) {
           globalThis.process.stdout.write(`\n${IPC_PREFIX}${JSON.stringify(msg)}\n`);
         }

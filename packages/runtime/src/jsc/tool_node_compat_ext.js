@@ -10326,6 +10326,107 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return origCpuUsage(prevValue);
       };
     }
+
+    // Strict process.exitCode validation (test-process-exit-code-validation.js)
+    {
+      const fmtExitRecv = (val) => {
+        if (val === null) return ' Received null';
+        if (val === undefined) return ' Received undefined';
+        if (typeof val === 'string') return ` Received type string ('${val}')`;
+        if (typeof val === 'boolean' || typeof val === 'bigint') return ` Received type ${typeof val} (${typeof val === 'bigint' ? `${val}n` : String(val)})`;
+        if (typeof val === 'symbol') return ` Received type symbol (${String(val)})`;
+        if (typeof val === 'number') return ` Received ${val}`;
+        if (Array.isArray(val)) return ' Received an instance of Array';
+        return ` Received an instance of ${(val && val.constructor && val.constructor.name) || 'Object'}`;
+      };
+      const exitDesc = Object.getOwnPropertyDescriptor(proc, 'exitCode');
+      if (!exitDesc || exitDesc.configurable !== false) {
+        let curExitCode = exitDesc && typeof exitDesc.get === 'function' ? exitDesc.get.call(proc) : proc.exitCode;
+        const origExitSet = exitDesc && typeof exitDesc.set === 'function' ? exitDesc.set : null;
+        try {
+          Object.defineProperty(proc, 'exitCode', {
+            configurable: true,
+            enumerable: true,
+            get() { return origExitSet && exitDesc.get ? exitDesc.get.call(proc) : curExitCode; },
+            set(code) {
+              if (code === undefined || code === null) {
+                curExitCode = undefined;
+                if (origExitSet) origExitSet.call(proc, undefined);
+                return;
+              }
+              if (typeof code === 'number') {
+                if (!Number.isInteger(code)) {
+                  throw nodeErr('ERR_OUT_OF_RANGE', `The value of "code" is out of range. It must be an integer.${fmtExitRecv(code)}`, RangeError);
+                }
+                curExitCode = code;
+                if (origExitSet) origExitSet.call(proc, code);
+                return;
+              }
+              if (typeof code === 'string') {
+                if (!/^[+-]?\d+$/.test(code)) {
+                  throw nodeErr('ERR_INVALID_ARG_TYPE', `The "code" argument must be of type number.${fmtExitRecv(code)}`, TypeError);
+                }
+                const n = Number(code);
+                if (!Number.isInteger(n)) {
+                  throw nodeErr('ERR_OUT_OF_RANGE', `The value of "code" is out of range. It must be an integer. Received ${code}`, RangeError);
+                }
+                curExitCode = n;
+                if (origExitSet) origExitSet.call(proc, n);
+                return;
+              }
+              throw nodeErr('ERR_INVALID_ARG_TYPE', `The "code" argument must be of type number.${fmtExitRecv(code)}`, TypeError);
+            },
+          });
+        } catch {}
+      }
+    }
+
+    // Strict process.emitWarning validation & async 'warning' emission (test-process-emitwarning.js)
+    {
+      const origEmitWarning = typeof proc.emitWarning === 'function' ? proc.emitWarning.bind(proc) : null;
+      proc.emitWarning = function emitWarning(warning, type, code, ctor) {
+        let detail;
+        if (type !== null && typeof type === 'object' && !Array.isArray(type)) {
+          ctor = type.ctor;
+          code = type.code;
+          if (typeof type.detail === 'string') detail = type.detail;
+          type = type.type || 'Warning';
+        } else if (typeof type === 'function') {
+          ctor = type;
+          code = undefined;
+          type = 'Warning';
+        }
+        if (typeof type !== 'undefined' && typeof type !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "type" argument must be of type string.', TypeError);
+        }
+        if (typeof code === 'function') {
+          ctor = code;
+          code = undefined;
+        } else if (typeof code !== 'undefined' && typeof code !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "code" argument must be of type string.', TypeError);
+        }
+        if (typeof warning === 'string') {
+          const w = new Error(warning);
+          w.name = String(type || 'Warning');
+          if (code !== undefined) w.code = code;
+          if (detail !== undefined) w.detail = detail;
+          if (typeof Error.captureStackTrace === 'function') {
+            Error.captureStackTrace(w, ctor || emitWarning);
+          }
+          warning = w;
+        } else if (!(warning instanceof Error)) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "warning" argument must be of type string or an instance of Error.', TypeError);
+        }
+        if (typeof proc.emit === 'function') {
+          proc.nextTick(() => {
+            const handled = proc.emit('warning', warning);
+            if (!handled && !proc.noProcessWarnings && origEmitWarning && (!Array.isArray(proc.execArgv) || !proc.execArgv.includes('--no-warnings'))) {
+              // Suppress stderr when noProcessWarnings or --no-warnings is set
+            }
+          });
+        }
+      };
+    }
     try {
       const cfg = Object.freeze({
         target_defaults: Object.freeze({ default_configuration: 'Release' }),
@@ -12181,12 +12282,61 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       };
       modMod._initPaths();
     }
+    if (typeof modMod._stat !== 'function') {
+      modMod._stat = function _stat(filename) {
+        if (typeof filename !== 'string' || filename.length === 0) return -2;
+        try {
+          const st = builtins.fs && typeof builtins.fs.statSync === 'function' ? builtins.fs.statSync(filename) : null;
+          if (!st) return -2;
+          return st.isDirectory() ? 1 : 0;
+        } catch (err) {
+          return (err && typeof err.errno === 'number' && err.errno < 0) ? err.errno : -2;
+        }
+      };
+    }
+    if (!Array.isArray(modMod.wrapper)) {
+      modMod.wrapper = ['(function (exports, require, module, __filename, __dirname) { ', '\n});'];
+    }
+    if (typeof modMod.wrap !== 'function') {
+      modMod.wrap = function wrap(script) {
+        return modMod.wrapper[0] + script + modMod.wrapper[1];
+      };
+    }
+    if (typeof modMod.createRequire === 'function') {
+      const origCreateRequire = modMod.createRequire.bind(modMod);
+      modMod.createRequire = function createRequire(filename) {
+        const isFileUrlObj = filename instanceof URL;
+        if (isFileUrlObj) {
+          if (filename.protocol !== 'file:') {
+            throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'filename' must be a file URL object, file URL string, or absolute path string. Received ${filename.href}`, TypeError);
+          }
+          return origCreateRequire(filename);
+        }
+        if (typeof filename === 'string') {
+          if (filename.startsWith('file:')) {
+            return origCreateRequire(filename);
+          }
+          const pathApi = builtins.path;
+          const isAbs = pathApi && typeof pathApi.isAbsolute === 'function' ? pathApi.isAbsolute(filename) : filename.startsWith('/');
+          if (!isAbs) {
+            throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'filename' must be a file URL object, file URL string, or absolute path string. Received '${filename}'`, TypeError);
+          }
+          return origCreateRequire(filename);
+        }
+        const shown = (filename && typeof filename === 'object') ? '{}' : String(filename);
+        throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'filename' must be a file URL object, file URL string, or absolute path string. Received ${shown}`, TypeError);
+      };
+    }
     if (modMod.Module) {
       modMod.Module.builtinModules = modMod.builtinModules;
       modMod.Module.isBuiltin = modMod.isBuiltin;
       modMod.Module._nodeModulePaths = modMod._nodeModulePaths;
       modMod.Module._initPaths = modMod._initPaths;
       modMod.Module.globalPaths = modMod.globalPaths;
+      modMod.Module._stat = modMod._stat;
+      modMod.Module.wrapper = modMod.wrapper;
+      modMod.Module.wrap = modMod.wrap;
+      if (typeof modMod.createRequire === 'function') modMod.Module.createRequire = modMod.createRequire;
     }
 
     // Node 22+ module.constants.compileCacheStatus, compileCache, findPackageJSON, SourceMap, syncBuiltinESMExports, stripTypeScriptTypes
