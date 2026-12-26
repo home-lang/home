@@ -3,9 +3,13 @@ import * as assertMod from 'node:assert';
 import * as asyncHooks from 'node:async_hooks';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import * as bufferMod from 'node:buffer';
+import * as childProcess from 'node:child_process';
+import * as cluster from 'node:cluster';
 import * as constants from 'node:constants';
 import * as crypto from 'node:crypto';
 import * as dc from 'node:diagnostics_channel';
+import * as dgram from 'node:dgram';
+import * as dns from 'node:dns';
 import * as domain from 'node:domain';
 import * as events from 'node:events';
 import * as fs from 'node:fs';
@@ -16,15 +20,20 @@ import * as net from 'node:net';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import * as perfHooks from 'node:perf_hooks';
+import * as punycode from 'node:punycode';
 import * as qs from 'node:querystring';
+import * as readline from 'node:readline';
 import * as repl from 'node:repl';
 import * as sqlite from 'node:sqlite';
+import * as stream from 'node:stream';
 import * as testReporters from 'node:test/reporters';
 import * as timers from 'node:timers';
 import * as tls from 'node:tls';
+import * as tty from 'node:tty';
 import * as url from 'node:url';
 import * as util from 'node:util';
 import * as v8 from 'node:v8';
+import * as vm from 'node:vm';
 import * as wasiMod from 'node:wasi';
 import * as workerThreads from 'node:worker_threads';
 import * as zlib from 'node:zlib';
@@ -686,5 +695,130 @@ describe('Node.js compatibility wave 3', () => {
     expect(sites[0].functionName).toContain('helperFrame');
     expect(typeof sites[0].lineNumber).toBe('number');
     expect(typeof sites[0].columnNumber).toBe('number');
+  });
+
+  test('Waves F1-F8: Buffer fill order, querystring escape, punycode, url.format, util, assert, os, async_hooks', () => {
+    // Buffer.fill validates encoding before range
+    expect(() => Buffer.alloc(0).fill('a', 0, 0, 'invalid-enc' as any)).toThrow();
+    expect(Buffer.alloc(0).toString('invalid-enc' as any)).toBe('');
+
+    // querystring escape preserves !'()* and throws ERR_INVALID_URI on lone surrogate
+    expect(qs.escape("!'()*")).toBe("!'()*");
+    expect(() => qs.escape('\uD800')).toThrow();
+
+    // punycode & url.domainToASCII/Unicode & url.format
+    expect(punycode.toASCII('user@münchen.de')).toBe('user@xn--mnchen-3ya.de');
+    expect(url.domainToASCII('español.com')).toBe('xn--espaol-zwa.com');
+    expect(url.domainToUnicode('xn--espaol-zwa.com')).toBe('español.com');
+    const u = new URL('https://user:pass@example.com/p?a=1#frag');
+    expect(url.format(u, { auth: false, fragment: false, search: false })).toBe('https://example.com/p');
+
+    // util.styleText, util.callbackify, util.parseEnv, stripVTControlCharacters
+    expect(util.styleText(['red', 'bold'], 'hi')).toBe('\x1b[31m\x1b[1mhi\x1b[22m\x1b[39m');
+    expect(util.stripVTControlCharacters('\x1b[31mhello\x1b[0m')).toBe('hello');
+    expect(util.parseEnv('A="unclosed\nB=2')).toEqual({ A: '"unclosed', B: '2' });
+
+    // assert.ifError wrapping & deepEqual TypedArray tags
+    expect(() => assertMod.deepEqual(new Int16Array([-256]), new Uint16Array([0xff00]))).toThrow();
+    expect(() => assertMod.ifError(new Error('boom'))).toThrow(/ifError got unwanted exception/);
+
+    // os Symbol.toPrimitive & getPriority SystemError
+    expect(typeof (os.hostname as any)[Symbol.toPrimitive]).toBe('function');
+    expect(() => os.getPriority(-1)).toThrow();
+
+    // async_hooks validation
+    expect(() => new asyncHooks.AsyncResource('')).toThrow();
+    expect(() => asyncHooks.createHook({ init: null as any })).toThrow();
+  });
+
+  test('Waves F9-F17: dns, vm, tty, domain, child_process, cluster, process, module, worker_threads, dgram', async () => {
+    // node:dns validation & Resolver
+    expect(() => dns.setServers(null as any)).toThrow(/must be of type Array/);
+    expect(() => dns.setServers([null as any])).toThrow(/servers\[0\]/);
+    expect(() => dns.promises.resolveNs([] as any)).toThrow();
+    const res = new dns.Resolver();
+    res.setLocalAddress('127.0.0.1');
+    res.setLocalAddress('127.0.0.1', '::1');
+    expect(() => res.setLocalAddress()).toThrow();
+    expect(() => new dns.Resolver({ timeout: 2 ** 31 })).toThrow();
+
+    // node:vm DONT_CONTEXTIFY, codeGeneration, compileFunction
+    const vanilla = vm.createContext(vm.constants.DONT_CONTEXTIFY);
+    expect(vm.isContext(vanilla)).toBe(true);
+    expect(vm.runInContext('globalThis', vanilla)).toBe(vanilla);
+    const noStr = vm.createContext({}, { codeGeneration: { strings: false } });
+    expect(() => vm.runInContext('eval("1")', noStr)).toThrow();
+    expect(vm.compileFunction('return a;', [], { contextExtensions: [{ a: 7 }] })()).toBe(7);
+
+    // node:domain nested stack
+    let innerHit = false;
+    let outerHit = false;
+    const outer = domain.createDomain();
+    outer.on('error', () => { outerHit = true; });
+    outer.run(() => {
+      const inner = domain.createDomain();
+      inner.on('error', () => { innerHit = true; throw new Error('outer-err'); });
+      inner.run(() => { throw new Error('inner-err'); });
+    });
+    expect(innerHit).toBe(true);
+    expect(outerHit).toBe(true);
+    expect(domain.active).toBe(null);
+
+    // node:tty & readline._setRawMode order
+    const fakeIn = new stream.PassThrough();
+    const ws = new tty.WriteStream(1);
+    const rl = readline.createInterface({ input: fakeIn, output: ws });
+    let pausedFirst = false;
+    let didPause = false;
+    const origPause = rl.pause.bind(rl);
+    (rl as any).pause = () => { didPause = true; return origPause(); };
+    (rl as any)._setRawMode = (mode: boolean) => { pausedFirst = didPause && mode === false; };
+    rl.close();
+    expect(pausedFirst).toBe(true);
+
+    // node:child_process validation & NUL byte rejection
+    const child = new childProcess.ChildProcess();
+    expect(() => (child as any).spawn(null)).toThrow();
+    expect(() => childProcess.exec('echo A\0B')).toThrow();
+    expect(() => childProcess.spawn('A\0B')).toThrow();
+    expect(() => childProcess.fork('A\0B')).toThrow();
+
+    // node:cluster async disconnect with no workers
+    let disc = false;
+    await new Promise<void>((resolve) => {
+      cluster.disconnect(() => { disc = true; resolve(); });
+      expect(disc).toBe(false);
+    });
+    expect(disc).toBe(true);
+
+    // node:module _stat & createRequire validation
+    expect((moduleApi as any)._stat(os.tmpdir())).toBe(1);
+    expect((moduleApi as any)._stat('/definitely-missing-file-987654')).toBeLessThan(0);
+    expect(() => moduleApi.createRequire('../')).toThrow();
+    expect(() => moduleApi.createRequire({} as any)).toThrow();
+
+    // node:worker_threads constructors & receiveMessageOnPort
+    const { MessageChannel, MessagePort, receiveMessageOnPort } = workerThreads;
+    expect(() => (MessagePort as any)()).toThrow();
+    expect(() => new (MessagePort as any)()).toThrow();
+    expect(() => (MessageChannel as any)()).toThrow();
+    const mc = new MessageChannel();
+    mc.port1.postMessage({ ok: true });
+    expect(receiveMessageOnPort(mc.port2)).toEqual({ message: { ok: true } });
+    expect(() => receiveMessageOnPort({} as any)).toThrow();
+
+    // node:dgram closed socket address() & AbortSignal
+    const ac = new AbortController();
+    ac.abort();
+    const sock = dgram.createSocket({ type: 'udp4', signal: ac.signal });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(() => sock.address()).toThrow();
+
+    // node:events listenerCount on EventTarget
+    const et = new EventTarget();
+    const fn = () => {};
+    et.addEventListener('ping', fn);
+    expect(events.EventEmitter.listenerCount(et as any, 'ping')).toBe(1);
+    et.removeEventListener('ping', fn);
   });
 });
