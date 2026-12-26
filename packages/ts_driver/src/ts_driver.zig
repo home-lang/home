@@ -2446,21 +2446,54 @@ pub fn emitWithCache(
     config_blob: []const u8,
     options: CompileOptions,
 ) !EmitResult {
-    // Fold per-file CompileOptions into the cache key so `.mts`/`.cts`/`.tsx`,
-    // `module_kind`, `es_target`, and JSX mode never collide on identical source bytes.
-    const ext = if (options.importer_path) |p| std.fs.path.extension(p) else "";
+    // Fold all emit- and check-affecting CompileOptions into the cache key with length framing
+    // so differing targets, JSX factories, decorators, strictness, or emit flags never collide.
+    const ext = if (options.importer_path.len > 0) std.fs.path.extension(options.importer_path) else "";
+    const optBool = struct {
+        fn enc(v: ?bool) u8 {
+            return if (v) |b| (if (b) '1' else '0') else '_';
+        }
+    }.enc;
     const effective_config = try std.fmt.allocPrint(
         gpa,
-        "{s}\x00tsx={d};decl={d};esm={d};mod={s};tgt={s};jsx={s};ext={s}",
+        "{d}:{s}\x00tsx={d};decl={d};esm={d};mod={s};tgt={s};jsx={s};jsxf={d}:{s};jsxff={d}:{s};jsxis={d}:{s};ext={d}:{s};udcf={d};edec={d};edmeta={d};imph={d};noeh={d};rmc={d};astr={d};vms={c};str={c};nchk={d};esmi={d};dli={d};rrie={d};pdi={d};fme={d};iso={c};ajs={d};cjs={d};ocdec={c};ocmeta={c}",
         .{
+            config_blob.len,
             config_blob,
             @intFromBool(options.is_tsx),
             @intFromBool(options.is_declaration_file),
             @intFromBool(options.package_type_module),
             @tagName(options.emit.module_kind),
             @tagName(options.emit.es_target),
-            @tagName(options.emit.jsx_mode),
+            @tagName(options.emit.jsx_runtime),
+            options.emit.jsx_factory.len,
+            options.emit.jsx_factory,
+            options.emit.jsx_fragment_factory.len,
+            options.emit.jsx_fragment_factory,
+            options.emit.jsx_import_source.len,
+            options.emit.jsx_import_source,
+            ext.len,
             ext,
+            @intFromBool(options.emit.use_define_for_class_fields),
+            @intFromBool(options.emit.experimental_decorators),
+            @intFromBool(options.emit.emit_decorator_metadata),
+            @intFromBool(options.emit.import_helpers),
+            @intFromBool(options.emit.no_emit_helpers),
+            @intFromBool(options.emit.remove_comments),
+            @intFromBool(options.always_strict),
+            optBool(options.verbatim_module_syntax),
+            optBool(options.strict),
+            @intFromBool(options.no_check),
+            @intFromBool(options.emit.es_module_interop),
+            @intFromBool(options.emit.downlevel_iteration),
+            @intFromBool(options.emit.rewrite_relative_import_extensions),
+            @intFromBool(options.emit.preserve_dynamic_import),
+            @intFromBool(options.emit.force_module_emit),
+            optBool(options.isolated_modules),
+            @intFromBool(options.allow_js),
+            @intFromBool(options.check_js),
+            optBool(options.experimental_decorators),
+            optBool(options.emit_decorator_metadata),
         },
     );
     defer gpa.free(effective_config);

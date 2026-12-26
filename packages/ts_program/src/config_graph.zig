@@ -41,6 +41,8 @@ pub const Context = struct {
     stack: std.ArrayListUnmanaged([]const u8) = .empty,
     parse_diagnostics: std.ArrayListUnmanaged(tsconfig.ValidationDiagnostic) = .empty,
 
+    const MAX_EXTENDS_DEPTH: usize = 64;
+
     const InternalResolution = struct {
         resolution: Resolution,
         explicit_base_url: bool = false,
@@ -52,14 +54,31 @@ pub const Context = struct {
 
     fn resolveFileInternal(self: *Context, requested_path: []const u8) !InternalResolution {
         const config_path = try canonicalPath(self.arena, requested_path);
+        const real_path = blk: {
+            const rp = self.fs.realpath(self.arena, config_path) catch break :blk config_path;
+            break :blk canonicalPath(self.arena, rp) catch config_path;
+        };
         const case_sensitive = self.fs.use_case_sensitive_file_names;
+        if (self.stack.items.len >= MAX_EXTENDS_DEPTH) {
+            const chain = try formatCycleChain(self.arena, self.stack.items, real_path);
+            try self.parse_diagnostics.append(self.arena, .{
+                .code = 18000,
+                .message = try std.fmt.allocPrint(self.arena, "Circularity detected while resolving configuration: {s}", .{chain}),
+            });
+            return .{
+                .resolution = .{
+                    .config_path = config_path,
+                    .failure = .{ .kind = .circular, .path = chain },
+                },
+            };
+        }
         for (self.stack.items) |ancestor| {
             const same_path = if (case_sensitive)
-                std.mem.eql(u8, ancestor, config_path)
+                std.mem.eql(u8, ancestor, real_path) or std.mem.eql(u8, ancestor, config_path)
             else
-                std.ascii.eqlIgnoreCase(ancestor, config_path);
+                std.ascii.eqlIgnoreCase(ancestor, real_path) or std.ascii.eqlIgnoreCase(ancestor, config_path);
             if (same_path) {
-                const chain = try formatCycleChain(self.arena, self.stack.items, config_path);
+                const chain = try formatCycleChain(self.arena, self.stack.items, real_path);
                 try self.parse_diagnostics.append(self.arena, .{
                     .code = 18000,
                     .message = try std.fmt.allocPrint(self.arena, "Circularity detected while resolving configuration: {s}", .{chain}),
@@ -125,7 +144,7 @@ pub const Context = struct {
             own.paths_base_path = try self.arena.dupe(u8, dirname(config_path));
         }
 
-        try self.stack.append(self.gpa, config_path);
+        try self.stack.append(self.gpa, real_path);
         defer _ = self.stack.pop();
 
         var inherited: ?tsconfig.TsConfig = null;

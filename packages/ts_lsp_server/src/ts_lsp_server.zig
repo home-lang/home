@@ -381,31 +381,60 @@ pub const SUPPORTED_METHODS = &[_][]const u8{
     "typeHierarchy/subtypes",
 };
 
+pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_HEADER_BYTES: usize = 16 * 1024;
+
+pub const ParseFrameResult = union(enum) {
+    incomplete,
+    invalid,
+    frame: struct { body: []const u8, consumed: usize },
+};
+
 /// Parse the LSP framing protocol (Content-Length header followed
-/// by `\r\n\r\n` and a JSON body). Returns the body slice from
-/// `buffer` along with the total bytes consumed (header + body).
-/// Returns null when `buffer` doesn't yet contain a complete frame.
-pub fn parseFrame(buffer: []const u8) ?struct { body: []const u8, consumed: usize } {
+/// by `\r\n\r\n` and a JSON body), distinguishing incomplete frames
+/// from malformed or oversized headers (> 64 MiB).
+pub fn parseFrameStatus(buffer: []const u8) ParseFrameResult {
     const header_end_marker = "\r\n\r\n";
-    const header_end = std.mem.indexOf(u8, buffer, header_end_marker) orelse return null;
+    const header_end = std.mem.indexOf(u8, buffer, header_end_marker) orelse {
+        return if (buffer.len > MAX_HEADER_BYTES) .invalid else .incomplete;
+    };
+    if (header_end > MAX_HEADER_BYTES) return .invalid;
     const header = buffer[0..header_end];
     var content_length: ?usize = null;
     var lines = std.mem.splitSequence(u8, header, "\r\n");
     while (lines.next()) |line| {
         if (std.ascii.startsWithIgnoreCase(line, "Content-Length:")) {
             const cl_str = std.mem.trim(u8, line["Content-Length:".len..], " \t");
-            content_length = std.fmt.parseInt(usize, cl_str, 10) catch return null;
+            content_length = std.fmt.parseInt(usize, cl_str, 10) catch return .invalid;
             break;
         }
     }
-    const cl = content_length orelse return null;
+    const cl = content_length orelse return .invalid;
+    if (cl > MAX_FRAME_BYTES) return .invalid;
     const body_start = header_end + header_end_marker.len;
-    const frame_end = std.math.add(usize, body_start, cl) catch return null;
-    if (buffer.len < frame_end) return null;
-    return .{
+    const frame_end = std.math.add(usize, body_start, cl) catch return .invalid;
+    if (buffer.len < frame_end) return .incomplete;
+    return .{ .frame = .{
         .body = buffer[body_start..frame_end],
         .consumed = frame_end,
+    } };
+}
+
+/// Parse the LSP framing protocol (Content-Length header followed
+/// by `\r\n\r\n` and a JSON body). Returns the body slice from
+/// `buffer` along with the total bytes consumed (header + body).
+/// Returns null when `buffer` doesn't yet contain a complete valid frame.
+pub fn parseFrame(buffer: []const u8) ?struct { body: []const u8, consumed: usize } {
+    return switch (parseFrameStatus(buffer)) {
+        .frame => |f| .{ .body = f.body, .consumed = f.consumed },
+        .incomplete, .invalid => null,
     };
+}
+
+fn clampI64ToU32(v: i64) u32 {
+    if (v <= 0) return 0;
+    if (v >= std.math.maxInt(u32)) return std.math.maxInt(u32);
+    return @intCast(v);
 }
 
 /// Encode a JSON-RPC response as an LSP frame (header + body) into
@@ -616,11 +645,18 @@ fn hexDigitValue(c: u8) ?u8 {
     };
 }
 
-/// Convert a `file://` URI into a decoded filesystem path. Percent-decodes
-/// `%XX` escapes (such as `%20` for spaces or `%23` for `#`) and normalizes
-/// Windows drive URIs (`file:///C:/foo` -> `C:/foo`). Caller owns the result.
+/// Convert a `file://` URI into a decoded filesystem path. First unescapes
+/// JSON string escapes (if present), then percent-decodes `%XX` escapes
+/// (such as `%20` for spaces or `%23` for `#`) and normalizes Windows drive
+/// URIs (`file:///C:/foo` -> `C:/foo`). Caller owns the result.
 pub fn uriToPathAlloc(gpa: std.mem.Allocator, uri: []const u8) ![]u8 {
+    var decoded_json: ?[]u8 = null;
+    defer if (decoded_json) |dj| gpa.free(dj);
     var raw = uri;
+    if (std.mem.indexOfScalar(u8, uri, '\\') != null) {
+        decoded_json = try decodeJsonString(gpa, uri);
+        raw = decoded_json.?;
+    }
     if (std.mem.startsWith(u8, raw, "file://localhost/")) {
         raw = raw["file://localhost".len..];
     } else if (std.mem.startsWith(u8, raw, "file://")) {
@@ -944,7 +980,9 @@ pub fn handleDidChange(
     const diags = try service.diagnosticsStructured(gpa, path);
     defer ts_lsp.freeLspDiagnostics(gpa, diags);
 
-    return encodePublishDiagnosticsStructured(gpa, uri, diags);
+    const decoded_uri = try decodeJsonString(gpa, uri);
+    defer gpa.free(decoded_uri);
+    return encodePublishDiagnosticsStructured(gpa, decoded_uri, diags);
 }
 
 /// Handle a `textDocument/didOpen` notification: parse `uri` + `text`
@@ -966,7 +1004,8 @@ pub fn handleDidOpen(
     const path = try uriToPathAlloc(gpa, uri);
     defer gpa.free(path);
 
-    if (service.program.lookupPath(path) != null) {
+    const already_tracked = service.program.lookupPath(path) != null;
+    if (already_tracked) {
         _ = try service.program.updateSource(path, source);
     } else {
         _ = try service.program.add(path, source);
@@ -974,24 +1013,48 @@ pub fn handleDidOpen(
     // Pull the document's imports in from disk, as `home tsc` does, so
     // cross-file names resolve instead of reporting missing modules.
     // Best-effort: an unresolvable import just leaves the graph partial.
-    _ = service.program.loadImportClosure(service.compile_options) catch 0;
-    try service.program.compileAll(service.compile_options);
+    const newly_loaded = service.program.loadImportClosure(service.compile_options) catch 0;
+    if (already_tracked and newly_loaded == 0) {
+        _ = try service.program.recompileChanged(&.{path}, service.compile_options);
+    } else {
+        try service.program.compileAll(service.compile_options);
+    }
 }
 
 /// Handle a `textDocument/didClose` notification: parse `uri` from
-/// `params_json` and acknowledge. Today this is a no-op — the file
-/// stays tracked in the program graph so subsequent requests still
-/// resolve. A future enhancement would unload the file (drop its
-/// compilation, remove from `Program.by_path`).
+/// `params_json` and revert any unsaved in-memory buffer edits back to
+/// the on-disk file contents so closed documents do not leak stale
+/// diagnostics into open tabs.
 pub fn handleDidClose(
     service: *ts_lsp.Service,
     gpa: std.mem.Allocator,
     params_json: []const u8,
 ) !void {
-    _ = service;
     const uri = findJsonStringField(params_json, "uri") orelse return error.MissingUri;
     const path = try uriToPathAlloc(gpa, uri);
-    gpa.free(path);
+    defer gpa.free(path);
+    service.clearDiagnosticHash(path);
+    if (service.program.lookupPath(path) == null) return;
+    // Reload on-disk contents if the file exists so unsaved editor changes do not linger;
+    // otherwise evict virtual/non-disk documents so closing transient tabs does not leak memory.
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const disk_source = if (std.fs.path.isAbsolute(path))
+        std.Io.Dir.openFileAbsolute(io, path, .{}) catch null
+    else
+        std.Io.Dir.cwd().openFile(io, path, .{}) catch null;
+    if (disk_source) |f| {
+        defer f.close(io);
+        var buf: [4096]u8 = undefined;
+        var reader = f.reader(io, &buf);
+        if (reader.interface.allocRemaining(gpa, std.Io.Limit.limited(16 * 1024 * 1024))) |content| {
+            defer gpa.free(content);
+            if (try service.program.updateSource(path, content) != null) {
+                _ = try service.program.recompileChanged(&.{path}, service.compile_options);
+            }
+        } else |_| {}
+    } else {
+        _ = service.program.removeSource(path) catch null;
+    }
 }
 
 /// Handle a `textDocument/willSave` notification: parse `uri` (required)
@@ -1031,12 +1094,14 @@ pub fn handleDidSave(
     if (findJsonStringField(params_json, "text")) |text_raw| {
         const source = try decodeJsonString(gpa, text_raw);
         defer gpa.free(source);
-        if (service.program.lookupPath(path) != null) {
+        const existed = service.program.lookupPath(path) != null;
+        if (existed) {
             _ = try service.program.updateSource(path, source);
+            _ = try service.program.recompileChanged(&.{path}, service.compile_options);
         } else {
             _ = try service.program.add(path, source);
+            try service.program.compileAll(service.compile_options);
         }
-        try service.program.compileAll(service.compile_options);
     }
 }
 
@@ -1118,8 +1183,8 @@ pub fn handleHover(
         return encodeResponse(gpa, request_id, "null");
     };
     const f = service.program.fileById(file_id);
-    const line_u: u32 = if (line < 0) 0 else @intCast(line);
-    const char_u: u32 = if (character < 0) 0 else @intCast(character);
+    const line_u: u32 = clampI64ToU32(line);
+    const char_u: u32 = clampI64ToU32(character);
     const byte_pos = lineColToByte(f.source, line_u, char_u);
 
     if (service.hover(path, byte_pos)) |hover| {
@@ -1193,8 +1258,8 @@ pub fn handleDefinition(
         return encodeResponse(gpa, request_id, "null");
     };
     const f = service.program.fileById(file_id);
-    const line_u: u32 = if (line < 0) 0 else @intCast(line);
-    const char_u: u32 = if (character < 0) 0 else @intCast(character);
+    const line_u: u32 = clampI64ToU32(line);
+    const char_u: u32 = clampI64ToU32(character);
     const byte_pos = lineColToByte(f.source, line_u, char_u);
 
     if (service.gotoDefinition(path, byte_pos)) |def| {
@@ -1247,8 +1312,8 @@ pub fn handleTypeDefinition(
         return encodeResponse(gpa, request_id, "null");
     };
     const f = service.program.fileById(file_id);
-    const line_u: u32 = if (line < 0) 0 else @intCast(line);
-    const char_u: u32 = if (character < 0) 0 else @intCast(character);
+    const line_u: u32 = clampI64ToU32(line);
+    const char_u: u32 = clampI64ToU32(character);
     const byte_pos = lineColToByte(f.source, line_u, char_u);
 
     if (service.typeDefinition(path, byte_pos)) |def| {
@@ -1339,8 +1404,8 @@ pub fn handleCallHierarchyPrepare(
         return encodeResponse(gpa, request_id, "null");
     };
     const f = service.program.fileById(file_id);
-    const line_u: u32 = if (line < 0) 0 else @intCast(line);
-    const char_u: u32 = if (character < 0) 0 else @intCast(character);
+    const line_u: u32 = clampI64ToU32(line);
+    const char_u: u32 = clampI64ToU32(character);
     const byte_pos = lineColToByte(f.source, line_u, char_u);
 
     const item = service.callHierarchyPrepare(path, byte_pos) orelse {
@@ -1374,8 +1439,8 @@ pub fn handleCallHierarchyIncomingCalls(
         return encodeResponse(gpa, request_id, "[]");
     };
     const f = service.program.fileById(file_id);
-    const line_u: u32 = if (line < 0) 0 else @intCast(line);
-    const char_u: u32 = if (character < 0) 0 else @intCast(character);
+    const line_u: u32 = clampI64ToU32(line);
+    const char_u: u32 = clampI64ToU32(character);
     const byte_pos = lineColToByte(f.source, line_u, char_u);
 
     const items = try service.callHierarchyIncoming(gpa, path, byte_pos);
@@ -1405,8 +1470,8 @@ pub fn handleCallHierarchyOutgoingCalls(
         return encodeResponse(gpa, request_id, "[]");
     };
     const f = service.program.fileById(file_id);
-    const line_u: u32 = if (line < 0) 0 else @intCast(line);
-    const char_u: u32 = if (character < 0) 0 else @intCast(character);
+    const line_u: u32 = clampI64ToU32(line);
+    const char_u: u32 = clampI64ToU32(character);
     const byte_pos = lineColToByte(f.source, line_u, char_u);
 
     const items = try service.callHierarchyOutgoing(gpa, path, byte_pos);
@@ -1467,8 +1532,8 @@ fn parseTypeHierarchyItemFromParams(
     const line = findJsonIntField(params_json, "line") orelse return null;
     const character = findJsonIntField(params_json, "character") orelse return null;
     const path = try uriToPathAlloc(gpa, uri);
-    const line_u: u32 = if (line < 0) 0 else @intCast(line);
-    const char_u: u32 = if (character < 0) 0 else @intCast(character);
+    const line_u: u32 = clampI64ToU32(line);
+    const char_u: u32 = clampI64ToU32(character);
     return .{
         .name = name,
         .kind = .class,
@@ -1502,8 +1567,8 @@ pub fn handlePrepareTypeHierarchy(
         return encodeResponse(gpa, request_id, "null");
     };
     const f = service.program.fileById(file_id);
-    const line_u: u32 = if (line < 0) 0 else @intCast(line);
-    const char_u: u32 = if (character < 0) 0 else @intCast(character);
+    const line_u: u32 = clampI64ToU32(line);
+    const char_u: u32 = clampI64ToU32(character);
     const byte_pos = lineColToByte(f.source, line_u, char_u);
 
     const item = service.prepareTypeHierarchy(path, byte_pos) orelse {
@@ -1577,8 +1642,8 @@ pub fn handleReferences(
         return encodeResponse(gpa, request_id, "[]");
     };
     const f = service.program.fileById(file_id);
-    const line_u: u32 = if (line < 0) 0 else @intCast(line);
-    const char_u: u32 = if (character < 0) 0 else @intCast(character);
+    const line_u: u32 = clampI64ToU32(line);
+    const char_u: u32 = clampI64ToU32(character);
     const byte_pos = lineColToByte(f.source, line_u, char_u);
 
     const refs = try service.findReferences(gpa, path, byte_pos);
@@ -1611,8 +1676,8 @@ pub fn handleImplementation(
         return encodeResponse(gpa, request_id, "[]");
     };
     const f = service.program.fileById(file_id);
-    const line_u: u32 = if (line < 0) 0 else @intCast(line);
-    const char_u: u32 = if (character < 0) 0 else @intCast(character);
+    const line_u: u32 = clampI64ToU32(line);
+    const char_u: u32 = clampI64ToU32(character);
     const byte_pos = lineColToByte(f.source, line_u, char_u);
 
     const defs = try service.implementation(gpa, path, byte_pos);
@@ -1705,8 +1770,8 @@ pub fn handleCompletion(
         return encodeResponse(gpa, request_id, "{\"isIncomplete\":false,\"items\":[]}");
     };
     const f = service.program.fileById(file_id);
-    const line_u: u32 = if (line < 0) 0 else @intCast(line);
-    const char_u: u32 = if (character < 0) 0 else @intCast(character);
+    const line_u: u32 = clampI64ToU32(line);
+    const char_u: u32 = clampI64ToU32(character);
     const byte_pos = lineColToByte(f.source, line_u, char_u);
 
     const items = try service.completions(gpa, path, byte_pos);
@@ -1766,8 +1831,8 @@ pub fn handleSignatureHelp(
         return encodeResponse(gpa, request_id, "null");
     };
     const f = service.program.fileById(file_id);
-    const line_u: u32 = if (line < 0) 0 else @intCast(line);
-    const char_u: u32 = if (character < 0) 0 else @intCast(character);
+    const line_u: u32 = clampI64ToU32(line);
+    const char_u: u32 = clampI64ToU32(character);
     const byte_pos = lineColToByte(f.source, line_u, char_u);
 
     const maybe_sig = service.signatureHelp(gpa, path, byte_pos) catch null;
@@ -1929,8 +1994,8 @@ pub fn handleRename(
         return encodeResponse(gpa, request_id, "null");
     };
     const f = service.program.fileById(file_id);
-    const line_u: u32 = if (line < 0) 0 else @intCast(line);
-    const char_u: u32 = if (character < 0) 0 else @intCast(character);
+    const line_u: u32 = clampI64ToU32(line);
+    const char_u: u32 = clampI64ToU32(character);
     const byte_pos = lineColToByte(f.source, line_u, char_u);
 
     const edits = try service.rename(gpa, path, byte_pos, new_name);
@@ -1993,8 +2058,8 @@ pub fn handlePrepareRename(
         return encodeResponse(gpa, request_id, "null");
     };
     const f = service.program.fileById(file_id);
-    const line_u: u32 = if (line < 0) 0 else @intCast(line);
-    const char_u: u32 = if (character < 0) 0 else @intCast(character);
+    const line_u: u32 = clampI64ToU32(line);
+    const char_u: u32 = clampI64ToU32(character);
     const byte_pos = lineColToByte(f.source, line_u, char_u);
 
     const result = switch (try service.prepareRenameInfo(gpa, path, byte_pos)) {
@@ -2460,13 +2525,17 @@ pub fn handleSemanticTokensDelta(
     defer buf.deinit(gpa);
     try buf.appendSlice(gpa, "{\"resultId\":\"");
     try writeJsonStringContents(&buf, gpa, delta.result_id);
-    try buf.appendSlice(gpa, "\",\"data\":[");
-    for (delta.data, 0..) |v, i| {
-        if (i > 0) try buf.append(gpa, ',');
-        var nbuf: [16]u8 = undefined;
-        try buf.appendSlice(gpa, try std.fmt.bufPrint(&nbuf, "{d}", .{v}));
+    if (delta.unchanged) {
+        try buf.appendSlice(gpa, "\",\"edits\":[]}");
+    } else {
+        try buf.appendSlice(gpa, "\",\"data\":[");
+        for (delta.data, 0..) |v, i| {
+            if (i > 0) try buf.append(gpa, ',');
+            var nbuf: [16]u8 = undefined;
+            try buf.appendSlice(gpa, try std.fmt.bufPrint(&nbuf, "{d}", .{v}));
+        }
+        try buf.appendSlice(gpa, "]}");
     }
-    try buf.appendSlice(gpa, "]}");
     return encodeResponse(gpa, request_id, buf.items);
 }
 
@@ -2633,8 +2702,8 @@ pub fn handleSelectionRange(
 
         const line = findJsonIntField(obj_slice, "line") orelse 0;
         const character = findJsonIntField(obj_slice, "character") orelse 0;
-        const line_u: u32 = if (line < 0) 0 else @intCast(line);
-        const char_u: u32 = if (character < 0) 0 else @intCast(character);
+        const line_u: u32 = clampI64ToU32(line);
+        const char_u: u32 = clampI64ToU32(character);
         const byte_pos = lineColToByte(source, line_u, char_u);
 
         if (emitted > 0) try buf.append(gpa, ',');
@@ -2700,8 +2769,8 @@ pub fn handleLinkedEditingRange(
         return encodeResponse(gpa, request_id, "null");
     };
     const f = service.program.fileById(file_id);
-    const line_u: u32 = if (line < 0) 0 else @intCast(line);
-    const char_u: u32 = if (character < 0) 0 else @intCast(character);
+    const line_u: u32 = clampI64ToU32(line);
+    const char_u: u32 = clampI64ToU32(character);
     const byte_pos = lineColToByte(f.source, line_u, char_u);
 
     const result = try service.linkedEditingRanges(gpa, path, byte_pos);
@@ -2752,8 +2821,8 @@ pub fn handleMoniker(
         return encodeResponse(gpa, request_id, "[]");
     };
     const f = service.program.fileById(file_id);
-    const line_u: u32 = if (line < 0) 0 else @intCast(line);
-    const char_u: u32 = if (character < 0) 0 else @intCast(character);
+    const line_u: u32 = clampI64ToU32(line);
+    const char_u: u32 = clampI64ToU32(character);
     const byte_pos = lineColToByte(f.source, line_u, char_u);
 
     const monikers = try service.moniker(gpa, path, byte_pos);
@@ -2830,21 +2899,20 @@ pub fn handleInlineValue(
         if (findJsonRawField(ctx_raw, "stoppedLocation")) |sl_raw| {
             const sl_r = parseJsonRange(sl_raw, 0);
             ctx_stop = .{
-                .start_line = @as(u32, @intCast(@max(sl_r.start_line, 0))) + 1,
-                .start_col = @as(u32, @intCast(@max(sl_r.start_char, 0))) + 1,
-                .end_line = @as(u32, @intCast(@max(sl_r.end_line, 0))) + 1,
-                .end_col = @as(u32, @intCast(@max(sl_r.end_char, 0))) + 1,
+                .start_line = clampI64ToU32(sl_r.start_line) +| 1,
+                .start_col = clampI64ToU32(sl_r.start_char) +| 1,
+                .end_line = clampI64ToU32(sl_r.end_line) +| 1,
+                .end_col = clampI64ToU32(sl_r.end_char) +| 1,
             };
         }
     }
 
     // LSP wire form is 0-based; ts_lsp.Range is 1-based.
-    const u32_max: u32 = std.math.maxInt(u32);
     const range_in: ts_lsp.Range = .{
-        .start_line = @as(u32, @intCast(@max(start_line, 0))) + 1,
-        .start_col = @as(u32, @intCast(@max(start_char, 0))) + 1,
-        .end_line = if (end_line >= u32_max) u32_max else @as(u32, @intCast(@max(end_line, 0))) + 1,
-        .end_col = if (end_char >= u32_max) u32_max else @as(u32, @intCast(@max(end_char, 0))) + 1,
+        .start_line = clampI64ToU32(start_line) +| 1,
+        .start_col = clampI64ToU32(start_char) +| 1,
+        .end_line = clampI64ToU32(end_line) +| 1,
+        .end_col = clampI64ToU32(end_char) +| 1,
     };
 
     const values = try service.inlineValues(gpa, path, range_in, .{
@@ -2913,8 +2981,8 @@ pub fn handleInlineCompletion(
     var byte_pos: u32 = 0;
     if (service.program.lookupPath(path)) |file_id| {
         const f = service.program.fileById(file_id);
-        const line_u: u32 = if (line < 0) 0 else @intCast(line);
-        const char_u: u32 = if (character < 0) 0 else @intCast(character);
+        const line_u: u32 = clampI64ToU32(line);
+        const char_u: u32 = clampI64ToU32(character);
         byte_pos = lineColToByte(f.source, line_u, char_u);
     }
 
@@ -3539,8 +3607,8 @@ pub fn handleDocumentHighlight(
         return encodeResponse(gpa, request_id, "[]");
     };
     const f = service.program.fileById(file_id);
-    const line_u: u32 = if (line < 0) 0 else @intCast(line);
-    const char_u: u32 = if (character < 0) 0 else @intCast(character);
+    const line_u: u32 = clampI64ToU32(line);
+    const char_u: u32 = clampI64ToU32(character);
     const byte_pos = lineColToByte(f.source, line_u, char_u);
 
     const hls = try service.documentHighlights(gpa, path, byte_pos);
@@ -3754,7 +3822,7 @@ pub fn handleOnTypeFormatting(
     // LSP spec (`tabSize: 4`, `insertSpaces: true`).
     var opts: ts_lsp.FormattingOptions = .{};
     if (findJsonIntField(params_json, "tabSize")) |ts| {
-        if (ts > 0) opts.tab_size = @intCast(ts);
+        if (ts > 0) opts.tab_size = clampI64ToU32(ts);
     }
     // `insertSpaces` is a bool — find it positionally; if absent leave default.
     if (std.mem.indexOf(u8, params_json, "\"insertSpaces\":false") != null) {
@@ -3765,8 +3833,8 @@ pub fn handleOnTypeFormatting(
         return encodeResponse(gpa, request_id, "[]");
     };
     const f = service.program.fileById(file_id);
-    const line_u: u32 = if (line < 0) 0 else @intCast(line);
-    const char_u: u32 = if (character < 0) 0 else @intCast(character);
+    const line_u: u32 = clampI64ToU32(line);
+    const char_u: u32 = clampI64ToU32(character);
     const byte_pos = lineColToByte(f.source, line_u, char_u);
 
     const edits = try service.onTypeFormatting(gpa, path, byte_pos, ch, opts);
@@ -4069,7 +4137,22 @@ pub fn encodePublishDiagnosticsStructured(
         try writeJsonStringContents(&buf, gpa, d.source);
         try buf.appendSlice(gpa, "\",\"message\":\"");
         try writeJsonStringContents(&buf, gpa, d.message);
-        try buf.appendSlice(gpa, "\"}");
+        try buf.append(gpa, '"');
+        if (d.related.len > 0) {
+            try buf.appendSlice(gpa, ",\"relatedInformation\":[");
+            for (d.related, 0..) |rel, ri| {
+                if (ri != 0) try buf.append(gpa, ',');
+                try buf.appendSlice(gpa, "{\"location\":{\"uri\":\"");
+                try writeFileUri(&buf, gpa, rel.range.file);
+                try buf.appendSlice(gpa, "\",\"range\":");
+                try writeRange(&buf, gpa, rel.range);
+                try buf.appendSlice(gpa, "},\"message\":\"");
+                try writeJsonStringContents(&buf, gpa, rel.message);
+                try buf.appendSlice(gpa, "\"}");
+            }
+            try buf.append(gpa, ']');
+        }
+        try buf.append(gpa, '}');
     }
     try buf.appendSlice(gpa, "]}}");
     return buf.toOwnedSlice(gpa);
@@ -4142,7 +4225,22 @@ pub fn handleDiagnostic(
         try writeJsonStringContents(&buf, gpa, d.source);
         try buf.appendSlice(gpa, "\",\"message\":\"");
         try writeJsonStringContents(&buf, gpa, d.message);
-        try buf.appendSlice(gpa, "\"}");
+        try buf.append(gpa, '"');
+        if (d.related.len > 0) {
+            try buf.appendSlice(gpa, ",\"relatedInformation\":[");
+            for (d.related, 0..) |rel, ri| {
+                if (ri != 0) try buf.append(gpa, ',');
+                try buf.appendSlice(gpa, "{\"location\":{\"uri\":\"");
+                try writeFileUri(&buf, gpa, rel.range.file);
+                try buf.appendSlice(gpa, "\",\"range\":");
+                try writeRange(&buf, gpa, rel.range);
+                try buf.appendSlice(gpa, "},\"message\":\"");
+                try writeJsonStringContents(&buf, gpa, rel.message);
+                try buf.appendSlice(gpa, "\"}");
+            }
+            try buf.append(gpa, ']');
+        }
+        try buf.append(gpa, '}');
     }
     try buf.appendSlice(gpa, "]}");
     return encodeResponse(gpa, request_id, buf.items);
@@ -4420,7 +4518,9 @@ pub fn dispatchRequest(
             defer gpa.free(path);
             const diags = try service.diagnosticsStructured(gpa, path);
             defer ts_lsp.freeLspDiagnostics(gpa, diags);
-            return encodePublishDiagnosticsStructured(gpa, uri, diags);
+            const decoded_uri = try decodeJsonString(gpa, uri);
+            defer gpa.free(decoded_uri);
+            return encodePublishDiagnosticsStructured(gpa, decoded_uri, diags);
         },
         .text_document_did_close => {
             try handleDidClose(service, gpa, params);

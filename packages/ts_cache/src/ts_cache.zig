@@ -63,8 +63,11 @@ pub const Cache = struct {
     gpa: std.mem.Allocator,
     /// Optional disk-backing path. `null` for the in-memory mode.
     root_path: ?[]const u8,
-    /// In-memory entries. Keyed by hex-encoded SHA-256.
-    mem: std.StringHashMapUnmanaged(StoredEntry),
+    /// In-memory entries keyed directly by 32-byte SHA-256 digest (zero heap
+    /// allocation for hex encoding on lookup/contains). Bounded to prevent
+    /// unbounded RAM growth in long-lived LSP/watch sessions.
+    mem: std.AutoHashMapUnmanaged(Key, StoredEntry),
+    max_mem_entries: u32 = 2048,
 
     const StoredEntry = struct {
         js: []u8,
@@ -90,7 +93,6 @@ pub const Cache = struct {
     pub fn deinit(self: *Cache) void {
         var it = self.mem.iterator();
         while (it.next()) |entry| {
-            self.gpa.free(entry.key_ptr.*);
             self.gpa.free(entry.value_ptr.*.js);
         }
         self.mem.deinit(self.gpa);
@@ -119,10 +121,9 @@ pub const Cache = struct {
         return out;
     }
 
-    /// Hex-encode a Key into a freshly-allocated 64-byte slice.
-    /// Caller frees with `gpa.free`.
-    fn keyToHex(gpa: std.mem.Allocator, k: Key) ![]u8 {
-        var hex = try gpa.alloc(u8, k.len * 2);
+    /// Stack-allocated hex-encoding of a 32-byte Key (zero heap allocation).
+    fn keyToHexBuf(k: Key) [64]u8 {
+        var hex: [64]u8 = undefined;
         const charset = "0123456789abcdef";
         for (k, 0..) |b, i| {
             hex[i * 2] = charset[b >> 4];
@@ -131,14 +132,30 @@ pub const Cache = struct {
         return hex;
     }
 
+    /// Heap-allocated lowercase hex encoding of a 32-byte Key.
+    pub fn keyToHex(gpa: std.mem.Allocator, k: Key) ![]u8 {
+        const buf = keyToHexBuf(k);
+        return gpa.dupe(u8, &buf);
+    }
+
+    fn evictIfFull(self: *Cache) void {
+        if (self.mem.count() < self.max_mem_entries) return;
+        // Evict one entry when at capacity so in-memory cache remains bounded.
+        var it = self.mem.iterator();
+        if (it.next()) |first| {
+            const evict_key = first.key_ptr.*;
+            const evict_js = first.value_ptr.*.js;
+            _ = self.mem.remove(evict_key);
+            self.gpa.free(evict_js);
+        }
+    }
+
     /// Look up an entry. Returns null if absent. Caller owns the
     /// returned `CachedResult.js` bytes (a fresh dupe). On disk-
     /// backed caches, a memory miss falls through to a disk read
     /// and re-populates the in-memory layer.
     pub fn get(self: *Cache, key: Key) CacheError!?CachedResult {
-        const hex = try keyToHex(self.gpa, key);
-        defer self.gpa.free(hex);
-        if (self.mem.get(hex)) |entry| {
+        if (self.mem.get(key)) |entry| {
             const js_dupe = self.gpa.dupe(u8, entry.js) catch return error.OutOfMemory;
             return .{
                 .js = js_dupe,
@@ -148,15 +165,15 @@ pub const Cache = struct {
         }
         // Memory miss — try disk if we have a backing root.
         if (self.root_path == null) return null;
-        const loaded = try self.loadFromDisk(hex);
+        const hex_buf = keyToHexBuf(key);
+        const loaded = try self.loadFromDisk(&hex_buf);
         if (loaded) |entry| {
             errdefer self.gpa.free(entry.js);
             // Promote into memory so the next lookup is O(1).
-            const hex_owned = self.gpa.dupe(u8, hex) catch return error.OutOfMemory;
-            errdefer self.gpa.free(hex_owned);
+            self.evictIfFull();
             const js_for_mem = self.gpa.dupe(u8, entry.js) catch return error.OutOfMemory;
             errdefer self.gpa.free(js_for_mem);
-            self.mem.put(self.gpa, hex_owned, .{
+            self.mem.put(self.gpa, key, .{
                 .js = js_for_mem,
                 .diagnostic_count = entry.diagnostic_count,
                 .has_errors = entry.has_errors,
@@ -175,20 +192,13 @@ pub const Cache = struct {
     /// Disk-backed caches also write through to
     /// `<root>/<2hex>/<remaining>.cache`.
     pub fn put(self: *Cache, key: Key, value: CachedResult) CacheError!void {
-        const hex = try keyToHex(self.gpa, key);
-        errdefer self.gpa.free(hex);
         const js_dupe = try self.gpa.dupe(u8, value.js);
         errdefer self.gpa.free(js_dupe);
 
-        // getOrPut may grow the table, so do it before retiring an old
-        // value. An allocation failure leaves both the old entry and its
-        // owned key untouched.
-        const slot = try self.mem.getOrPut(self.gpa, hex);
+        if (!self.mem.contains(key)) self.evictIfFull();
+        const slot = try self.mem.getOrPut(self.gpa, key);
         if (slot.found_existing) {
-            self.gpa.free(hex);
             self.gpa.free(slot.value_ptr.*.js);
-        } else {
-            slot.key_ptr.* = hex;
         }
         slot.value_ptr.* = .{
             .js = js_dupe,
@@ -196,10 +206,8 @@ pub const Cache = struct {
             .has_errors = value.has_errors,
         };
         if (self.root_path != null) {
-            // Best-effort write-through. Disk failure does not
-            // poison the in-memory state; subsequent gets will
-            // still hit the cache for this process lifetime.
-            self.writeToDisk(slot.key_ptr.*, value) catch {};
+            const hex_buf = keyToHexBuf(key);
+            self.writeToDisk(&hex_buf, value) catch {};
         }
     }
 
@@ -207,11 +215,10 @@ pub const Cache = struct {
     /// `get` because it skips the value-dupe. Checks the in-memory
     /// layer plus disk.
     pub fn contains(self: *const Cache, gpa: std.mem.Allocator, key: Key) bool {
-        const hex = keyToHex(gpa, key) catch return false;
-        defer gpa.free(hex);
-        if (self.mem.contains(hex)) return true;
+        if (self.mem.contains(key)) return true;
         if (self.root_path) |root| {
-            const path = entryPath(gpa, root, hex) catch return false;
+            const hex_buf = keyToHexBuf(key);
+            const path = entryPath(gpa, root, &hex_buf) catch return false;
             defer gpa.free(path);
             return fileExists(gpa, path);
         }
@@ -240,6 +247,8 @@ pub const Cache = struct {
 
         const path = try entryPath(self.gpa, root, hex);
         defer self.gpa.free(path);
+
+        if (value.js.len > std.math.maxInt(u32)) return error.DiskWriteFailed;
 
         // Header: magic + diagnostic_count + has_errors + js_len.
         var header: [4 + 4 + 1 + 4]u8 = undefined;
@@ -289,7 +298,6 @@ pub const Cache = struct {
     pub fn clear(self: *Cache) void {
         var it = self.mem.iterator();
         while (it.next()) |entry| {
-            self.gpa.free(entry.key_ptr.*);
             self.gpa.free(entry.value_ptr.*.js);
         }
         self.mem.clearRetainingCapacity();
@@ -303,11 +311,6 @@ pub const Cache = struct {
 // =============================================================================
 // File-system I/O helpers
 // =============================================================================
-//
-// Zig 0.16-dev moved the FS surface to `std.Io.Dir`, which threads
-// an `Io` instance through every call. We construct a `Threaded`
-// `Io` per operation — short-lived, scoped — so the cache's API
-// stays plain `std.mem.Allocator` for callers.
 
 const FileError = error{
     OutOfMemory,
@@ -316,10 +319,8 @@ const FileError = error{
     IoFailure,
 };
 
-fn ensureDir(gpa: std.mem.Allocator, path: []const u8) FileError!void {
-    var threaded = std.Io.Threaded.init(gpa, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
+fn ensureDir(_: std.mem.Allocator, path: []const u8) FileError!void {
+    const io = std.Io.Threaded.global_single_threaded.io();
     const cwd = std.Io.Dir.cwd();
     cwd.createDirPath(io, path) catch return error.IoFailure;
 }
@@ -327,15 +328,18 @@ fn ensureDir(gpa: std.mem.Allocator, path: []const u8) FileError!void {
 var tmp_write_counter: std.atomic.Value(u64) = .{ .raw = 0 };
 
 fn writeFileBytes(gpa: std.mem.Allocator, path: []const u8, bytes: []const u8) FileError!void {
-    var threaded = std.Io.Threaded.init(gpa, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
+    const io = std.Io.Threaded.global_single_threaded.io();
     const cwd = std.Io.Dir.cwd();
 
     // Write to a sibling temporary file and atomically rename into place so
     // concurrent builds never observe a truncated or partially-written cache entry.
     const seq = tmp_write_counter.fetchAdd(1, .monotonic);
-    const tmp_path = std.fmt.allocPrint(gpa, "{s}.tmp.{d}", .{ path, seq }) catch return error.OutOfMemory;
+    const pid_tag: u64 = if (@import("builtin").os.tag != .windows)
+        @intCast(@as(i64, std.c.getpid()))
+    else
+        0;
+    const rand_tag: u64 = @truncate(@as(u96, @bitCast(std.Io.Timestamp.now(io, .real).nanoseconds)));
+    const tmp_path = std.fmt.allocPrint(gpa, "{s}.tmp.{x}.{x}.{x}", .{ path, pid_tag, seq, rand_tag }) catch return error.OutOfMemory;
     defer gpa.free(tmp_path);
 
     {
@@ -360,10 +364,10 @@ fn writeFileBytes(gpa: std.mem.Allocator, path: []const u8, bytes: []const u8) F
     };
 }
 
+const MAX_CACHE_ENTRY_BYTES: u64 = 128 * 1024 * 1024;
+
 fn readFileBytes(gpa: std.mem.Allocator, path: []const u8) FileError![]u8 {
-    var threaded = std.Io.Threaded.init(gpa, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
+    const io = std.Io.Threaded.global_single_threaded.io();
     const cwd = std.Io.Dir.cwd();
     var file = cwd.openFile(io, path, .{}) catch |err| switch (err) {
         error.FileNotFound => return error.FileNotFound,
@@ -372,6 +376,7 @@ fn readFileBytes(gpa: std.mem.Allocator, path: []const u8) FileError![]u8 {
     };
     defer file.close(io);
     const stat = file.stat(io) catch return error.IoFailure;
+    if (stat.size > MAX_CACHE_ENTRY_BYTES) return error.IoFailure;
     const size: usize = @intCast(stat.size);
     const buf = gpa.alloc(u8, size) catch return error.OutOfMemory;
     errdefer gpa.free(buf);
@@ -381,22 +386,19 @@ fn readFileBytes(gpa: std.mem.Allocator, path: []const u8) FileError![]u8 {
         if (n == 0) break;
         read_total += n;
     }
+    if (read_total != size) return error.IoFailure;
     return buf;
 }
 
-fn fileExists(gpa: std.mem.Allocator, path: []const u8) bool {
-    var threaded = std.Io.Threaded.init(gpa, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
+fn fileExists(_: std.mem.Allocator, path: []const u8) bool {
+    const io = std.Io.Threaded.global_single_threaded.io();
     const cwd = std.Io.Dir.cwd();
     cwd.access(io, path, .{}) catch return false;
     return true;
 }
 
-fn deleteTree(gpa: std.mem.Allocator, path: []const u8) void {
-    var threaded = std.Io.Threaded.init(gpa, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
+fn deleteTree(_: std.mem.Allocator, path: []const u8) void {
+    const io = std.Io.Threaded.global_single_threaded.io();
     const cwd = std.Io.Dir.cwd();
     cwd.deleteTree(io, path) catch {};
 }

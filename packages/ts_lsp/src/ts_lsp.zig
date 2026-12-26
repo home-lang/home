@@ -322,11 +322,13 @@ pub const SemanticToken = struct {
 /// snapshot tracking lands, `data` will become a list of edits keyed
 /// off the caller's `previous_result_id`.
 pub const SemanticTokensDelta = struct {
-    /// Fresh result id for this snapshot. Owned by the caller.
+    /// Content-addressed result id for this snapshot. Owned by the caller.
     result_id: []const u8,
-    /// Full token list, encoded the same way as `semanticTokensWire`.
+    /// Full token list, encoded the same way as `semanticTokensWire` (empty when `unchanged`).
     /// Owned by the caller.
     data: []u32,
+    /// True when `previousResultId` matched the current token hash (emit `edits: []`).
+    unchanged: bool = false,
 };
 
 /// Process-wide monotonic counter for fresh `SemanticTokensDelta`
@@ -441,15 +443,26 @@ pub const LspDiagnostic = struct {
     /// Diagnostic source identifier (LSP `Diagnostic.source`).
     /// Borrowed; defaults to the static `"ts"` literal.
     source: []const u8 = "ts",
+    /// Optional related diagnostic locations (LSP `Diagnostic.relatedInformation`).
+    /// Owned by the diagnostic — `freeLspDiagnostics` frees each message and slice.
+    related: []const RelatedLocation = &.{},
 
     pub const Severity = enum { err, warning, info, hint };
     pub const CodePrefix = enum { TS, HM };
+    pub const RelatedLocation = struct {
+        range: Span,
+        message: []const u8,
+    };
 };
 
 /// Free a `[]LspDiagnostic` produced by `Service.diagnosticsStructured`.
-/// Releases the per-diagnostic `message` allocations and the slice.
+/// Releases the per-diagnostic `message` and `related` allocations and the slice.
 pub fn freeLspDiagnostics(gpa: std.mem.Allocator, diags: []LspDiagnostic) void {
-    for (diags) |d| gpa.free(d.message);
+    for (diags) |d| {
+        gpa.free(d.message);
+        for (d.related) |r| gpa.free(r.message);
+        if (d.related.len > 0) gpa.free(d.related);
+    }
     gpa.free(diags);
 }
 
@@ -700,7 +713,16 @@ pub const Service = struct {
     /// Release Service-owned scratch state. The underlying `program`
     /// is owned by the caller and is NOT freed here.
     pub fn deinit(self: *Service) void {
+        var it = self.last_diagnostic_hash.keyIterator();
+        while (it.next()) |k| self.gpa.free(k.*);
         self.last_diagnostic_hash.deinit(self.gpa);
+    }
+
+    /// Evict cached diagnostic hash for a removed/closed file path.
+    pub fn clearDiagnosticHash(self: *Service, file_path: []const u8) void {
+        if (self.last_diagnostic_hash.fetchRemove(file_path)) |removed| {
+            self.gpa.free(removed.key);
+        }
     }
 
     /// `textDocument/publishDiagnostics` deduplication helper.
@@ -726,23 +748,19 @@ pub const Service = struct {
 
         const hash = hashLspDiagnostics(diags);
 
-        // Reuse the program's owned path slice as the hash map key so
-        // we don't need a parallel allocation/free path.
-        const stable_key = blk: {
-            if (self.program.lookupPath(file_path)) |id| {
-                break :blk self.program.fileById(id).path;
-            }
-            break :blk file_path;
-        };
-
-        if (self.last_diagnostic_hash.get(stable_key)) |prev| {
+        if (self.last_diagnostic_hash.get(file_path)) |prev| {
             if (prev == hash) {
                 // No change — caller skips the publish.
                 freeLspDiagnostics(gpa, diags);
                 return null;
             }
         }
-        try self.last_diagnostic_hash.put(self.gpa, stable_key, hash);
+        const gop = try self.last_diagnostic_hash.getOrPut(self.gpa, file_path);
+        if (!gop.found_existing) {
+            errdefer _ = self.last_diagnostic_hash.remove(file_path);
+            gop.key_ptr.* = try self.gpa.dupe(u8, file_path);
+        }
+        gop.value_ptr.* = hash;
         return diags;
     }
 
@@ -2460,18 +2478,42 @@ pub const Service = struct {
             });
         }
         if (implement_interface_groups.items.len >= 2 or implement_all_count >= 2) {
-            var all_text: std.ArrayListUnmanaged(u8) = .empty;
-            errdefer all_text.deinit(gpa);
+            // Emit one TextEdit per distinct class `insert_byte` so multi-class files insert
+            // each class's missing interface stubs inside that class rather than pasting all into class 0.
+            var unique_offsets: std.ArrayListUnmanaged(usize) = .empty;
+            defer unique_offsets.deinit(gpa);
             for (implement_interface_groups.items) |group| {
-                for (group.stub_texts) |stub| try all_text.appendSlice(gpa, stub);
+                var seen = false;
+                for (unique_offsets.items) |off| {
+                    if (off == group.insert_byte) {
+                        seen = true;
+                        break;
+                    }
+                }
+                if (!seen) try unique_offsets.append(gpa, group.insert_byte);
             }
-            const new_text = try all_text.toOwnedSlice(gpa);
-            defer gpa.free(new_text);
+
             const title = try gpa.dupe(u8, "Implement all unimplemented interfaces");
             errdefer gpa.free(title);
-            const insert_byte = implement_interface_groups.items[0].insert_byte;
-            var edits = try gpa.alloc(TextEdit, 1);
-            edits[0] = try textEditForByteRange(gpa, f.path, f.source, insert_byte, insert_byte, new_text);
+            const edits = try gpa.alloc(TextEdit, unique_offsets.items.len);
+            var initialized_edits: usize = 0;
+            errdefer {
+                for (edits[0..initialized_edits]) |ed| {
+                    gpa.free(ed.file);
+                    gpa.free(ed.new_text);
+                }
+                gpa.free(edits);
+            }
+            for (unique_offsets.items, 0..) |off, oi| {
+                var class_text: std.ArrayListUnmanaged(u8) = .empty;
+                defer class_text.deinit(gpa);
+                for (implement_interface_groups.items) |group| {
+                    if (group.insert_byte != off) continue;
+                    for (group.stub_texts) |stub| try class_text.appendSlice(gpa, stub);
+                }
+                edits[oi] = try textEditForByteRange(gpa, f.path, f.source, off, off, class_text.items);
+                initialized_edits = oi + 1;
+            }
             try actions.append(gpa, .{
                 .title = title,
                 .kind = .fix_all,
@@ -4058,19 +4100,22 @@ pub const Service = struct {
         file_path: []const u8,
         previous_result_id: []const u8,
     ) !SemanticTokensDelta {
-        _ = previous_result_id;
         const data = try self.semanticTokensWire(gpa, file_path);
         errdefer gpa.free(data);
-        // Fresh, monotonic id from a process-wide atomic counter.
-        // Combined with the data length so the id also reflects the
-        // payload shape (cheap collision avoidance for tooling).
-        const seq = result_id_counter.fetchAdd(1, .monotonic);
+        // Content-addressed result id so unchanged token streams match
+        // `previousResultId` deterministically and can return empty edits.
+        const hash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(data));
         const result_id = try std.fmt.allocPrint(
             gpa,
             "v0-{x}-{x}",
-            .{ seq, data.len },
+            .{ hash, data.len },
         );
-        return .{ .result_id = result_id, .data = data };
+        errdefer gpa.free(result_id);
+        if (previous_result_id.len > 0 and std.mem.eql(u8, previous_result_id, result_id)) {
+            gpa.free(data);
+            return .{ .result_id = result_id, .data = try gpa.alloc(u32, 0), .unchanged = true };
+        }
+        return .{ .result_id = result_id, .data = data, .unchanged = false };
     }
 
     /// Apply an editor `textDocument/didChange` to `file_path`:
@@ -4917,6 +4962,38 @@ pub const Service = struct {
                 .TS => .TS,
                 .HM => .HM,
             };
+            var related_slice: []const LspDiagnostic.RelatedLocation = &.{};
+            if (d.related.len > 0) {
+                var rel_list: std.ArrayListUnmanaged(LspDiagnostic.RelatedLocation) = .empty;
+                errdefer {
+                    for (rel_list.items) |r| gpa.free(r.message);
+                    rel_list.deinit(gpa);
+                }
+                for (d.related) |rel| {
+                    const rel_source = if (rel.file) |rf|
+                        (if (self.program.lookupPath(rf)) |rfid| self.program.fileById(rfid).source else f.source)
+                    else
+                        f.source;
+                    const rel_file = rel.file orelse f.path;
+                    const r_start = ts_diagnostics.positionToLineCol(rel_source, rel.pos);
+                    const r_end_byte: u32 = if (rel.span_len > 0)
+                        @min(@as(u32, @intCast(rel_source.len)), rel.pos +| rel.span_len)
+                    else
+                        diagnosticEndByte(rel_source, rel.pos);
+                    const r_end = ts_diagnostics.positionToLineCol(rel_source, r_end_byte);
+                    try rel_list.append(gpa, .{
+                        .range = .{
+                            .file = rel_file,
+                            .start_line = r_start.line,
+                            .start_col = r_start.col,
+                            .end_line = r_end.line,
+                            .end_col = r_end.col,
+                        },
+                        .message = try gpa.dupe(u8, rel.message),
+                    });
+                }
+                related_slice = try rel_list.toOwnedSlice(gpa);
+            }
             try out.append(gpa, .{
                 .range = .{
                     .file = f.path,
@@ -4933,6 +5010,7 @@ pub const Service = struct {
                     .TS => "ts",
                     .HM => "home",
                 },
+                .related = related_slice,
             });
         }
         return out.toOwnedSlice(gpa);
@@ -7766,7 +7844,7 @@ fn renderTypeInto(
         try buf.appendSlice(gpa, "undefined");
         return;
     }
-    if (flags.is_literal) {
+    if (flags.is_literal and !flags.is_union and !flags.is_intersection) {
         const lit = ti.literalOf(id);
         switch (lit) {
             .string_lit => |sid| {
@@ -7776,8 +7854,9 @@ fn renderTypeInto(
             },
             .number_lit => |bits| {
                 const v: f64 = @bitCast(bits);
-                var nbuf: [32]u8 = undefined;
-                try buf.appendSlice(gpa, try std.fmt.bufPrint(&nbuf, "{d}", .{v}));
+                const formatted = try std.fmt.allocPrint(gpa, "{d}", .{v});
+                defer gpa.free(formatted);
+                try buf.appendSlice(gpa, formatted);
             },
             .boolean_lit => |b| try buf.appendSlice(gpa, if (b) "true" else "false"),
             .symbol_lit => try buf.appendSlice(gpa, "unique symbol"),

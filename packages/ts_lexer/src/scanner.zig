@@ -439,12 +439,13 @@ pub const Scanner = struct {
                 },
                 '/' => {
                     if (self.peekCharAt(1) == '/') {
-                        // Line comment: consume to newline with SIMD scan.
+                        // Line comment: consume to ASCII or Unicode line terminator (LF, CR, U+2028, U+2029).
                         self.pos += 2;
-                        if (std.mem.indexOfAnyPos(u8, self.source, self.pos, "\n\r")) |nl| {
-                            self.pos = @intCast(nl);
-                        } else {
-                            self.pos = @intCast(self.source.len);
+                        while (!self.isAtEnd()) {
+                            const ch = self.source[self.pos];
+                            if (ch == '\n' or ch == '\r') break;
+                            if (ch >= 0x80 and self.unicodeLineTerminatorLengthAt(self.pos) != 0) break;
+                            self.pos += 1;
                         }
                     } else if (self.peekCharAt(1) == '*') {
                         // Block comment.
@@ -462,10 +463,10 @@ pub const Scanner = struct {
                                 self.line_start = self.pos + 1;
                                 self.saw_newline = true;
                             } else if (ch == '\r') {
+                                if (self.peekCharAt(1) == '\n') self.pos += 1;
                                 self.line += 1;
                                 self.line_start = self.pos + 1;
                                 self.saw_newline = true;
-                                if (self.peekCharAt(1) == '\n') self.pos += 1;
                             } else if (ch >= 0x80) {
                                 const ul = self.unicodeLineTerminatorLengthAt(self.pos);
                                 if (ul != 0) {
@@ -579,6 +580,17 @@ pub const Scanner = struct {
 
     fn isDecodedIdentStart(cp: u32) bool {
         if (cp <= 0x7f) return isIdentStart(@intCast(cp));
+        // Reject common non-identifier Unicode ranges (Latin-1 punctuation/symbols like §©±×÷,
+        // General Punctuation, Currency, Arrows, Math Operators, Misc Symbols, Dingbats, Emojis).
+        if (cp <= 0x00BF) return cp == 0x00AA or cp == 0x00B5 or cp == 0x00BA;
+        if (cp == 0x00D7 or cp == 0x00F7) return false;
+        if (cp >= 0x2000 and cp <= 0x206F) return false; // General Punctuation
+        if (cp >= 0x20A0 and cp <= 0x20CF) return false; // Currency Symbols
+        if (cp >= 0x2190 and cp <= 0x2BFF) return false; // Arrows, Math, Box Drawing, Misc Symbols
+        if (cp >= 0x3000 and cp <= 0x3004) return false; // CJK whitespace/punctuation
+        if (cp >= 0xFE00 and cp <= 0xFEFF) return false; // Variation selectors, BOM
+        if (cp >= 0xFF01 and cp <= 0xFF0F) return false; // Fullwidth ASCII punctuation
+        if (cp >= 0x1F000 and cp <= 0x1FFFF) return false; // Emoji & Pictographs
         return true;
     }
 
@@ -781,14 +793,15 @@ pub const Scanner = struct {
         if (slice[start] != '\\' or slice[start + 1] != 'u') return null;
         if (slice[start + 2] == '{') {
             var value: u32 = 0;
-            var i = start + 3;
+            const digits_start = start + 3;
+            var i = digits_start;
             if (i >= slice.len) return null;
             while (i < slice.len and slice[i] != '}') : (i += 1) {
                 if (!isHexDigit(slice[i])) return null;
                 value = value * 16 + hexValue(slice[i]);
                 if (value > 0x10FFFF) return null;
             }
-            if (i >= slice.len or slice[i] != '}') return null;
+            if (i == digits_start or i >= slice.len or slice[i] != '}') return null;
             return .{ .cp = value, .next = i + 1 };
         }
         if (start + 6 > slice.len) return null;
@@ -1495,7 +1508,12 @@ pub const Scanner = struct {
                     if (self.match('=')) return self.tok(start, .question_question_equal, flags, line);
                     return self.tok(start, .question_question, flags, line);
                 }
-                if (self.match('.')) return self.tok(start, .question_dot, flags, line);
+                // Per ECMA-262 §12.7: `?.` is NOT optional chaining when immediately followed
+                // by a decimal digit (`cond?.5:1` parses as `cond ? .5 : 1`).
+                if (self.peekChar() == '.' and !isDecimalDigit(self.peekCharAt(1))) {
+                    self.pos += 1;
+                    return self.tok(start, .question_dot, flags, line);
+                }
                 return self.tok(start, .question, flags, line);
             },
             '.' => {
@@ -1585,19 +1603,26 @@ pub const Scanner = struct {
                 // into a bogus regex_literal and cascade into spurious
                 // TS2657 "one parent element" wraps, cf.
                 // `tsxAttributeResolution1`, `tsxFragmentErrors`).
+                const can_start_regex = (slashStartsRegex(self.last_significant_kind) and !(self.last_significant_kind == .bang and self.last_bang_is_postfix)) or
+                    (self.last_significant_kind == .close_paren and self.last_close_paren_was_control);
                 if (self.jsx_context) {
                     if (self.last_significant_kind == .less_than) {
                         return self.tok(start, .slash, flags, line);
                     }
-                    var p = self.pos;
-                    while (p < self.source.len and
-                        (self.source[p] == ' ' or self.source[p] == '\t')) p += 1;
-                    if (p < self.source.len and self.source[p] == '>') {
-                        return self.tok(start, .slash, flags, line);
+                    // Only short-circuit `/>` as JSX self-closing when NOT in an unambiguous
+                    // expression/regex-expecting position (e.g. `s.replace(/>/g, "&gt;")`).
+                    // After `}` (JSX attribute expression `<Comp x={0} />`), identifier, or string,
+                    // `/>` closes the JSX tag.
+                    const jsx_tag_slash_allowed = !can_start_regex or self.last_significant_kind == .close_brace;
+                    if (jsx_tag_slash_allowed) {
+                        var p = self.pos;
+                        while (p < self.source.len and
+                            (self.source[p] == ' ' or self.source[p] == '\t')) p += 1;
+                        if (p < self.source.len and self.source[p] == '>') {
+                            return self.tok(start, .slash, flags, line);
+                        }
                     }
                 }
-                const can_start_regex = (slashStartsRegex(self.last_significant_kind) and !(self.last_significant_kind == .bang and self.last_bang_is_postfix)) or
-                    (self.last_significant_kind == .close_paren and self.last_close_paren_was_control);
                 if (can_start_regex) {
                     if (self.scanRegexLiteral(gpa, start, line, flags)) |tok_| return tok_;
                     // Fall through to division if the body looks
@@ -1828,78 +1853,99 @@ pub const Scanner = struct {
     fn scanRegexLiteral(self: *Scanner, gpa: std.mem.Allocator, start: u32, line: u32, flags: TokenFlags) ?Token {
         const body_start = self.pos;
         const saved_diag_len = self.diagnostics.items.len;
-        var p: u32 = body_start;
-        var in_escape = false;
-        var in_class = false;
         const end_total: u32 = @intCast(self.source.len);
-        while (p < end_total) : (p += 1) {
-            const ch = self.source[p];
-            if (ch == '\n' or ch == '\r' or (ch >= 0x80 and self.unicodeLineTerminatorLengthAt(p) != 0)) {
-                // Unterminated regex within a single line — back off
-                // and roll back any speculative diagnostics before falling back to division.
-                self.pos = body_start;
-                self.diagnostics.items.len = saved_diag_len;
-                return null;
-            }
-            if (in_escape) {
-                in_escape = false;
-                continue;
-            }
-            if (ch == '\\') {
-                in_escape = true;
-                continue;
-            }
-            if (ch == '[') {
-                in_class = true;
-                continue;
-            }
-            if (ch == ']' and in_class) {
-                in_class = false;
-                continue;
-            }
-            if (ch == '/' and !in_class) {
-                // Found the closer — consume it and any trailing flags.
-                const body_end = p;
-                p += 1;
-                const flags_start = p;
-                var unicode_mode = false;
-                while (p < end_total) : (p += 1) {
-                    const f = self.source[p];
-                    const is_flag = (f >= 'a' and f <= 'z') or
-                        (f >= 'A' and f <= 'Z') or
-                        (f >= '0' and f <= '9') or
-                        f == '_' or
-                        f == '$';
-                    if (!is_flag) break;
-                    if (f == 'u' or f == 'v') unicode_mode = true;
+
+        // Try standard ES regex scanning first; if a nested `[` appears inside `[...]`
+        // and the resulting regex carries the ES2024 `/v` (`unicodeSets`) flag, retry
+        // with nested character-class depth tracking so `/[[a-z]--[b]]/v` scans cleanly.
+        var nested_pass: usize = 0;
+        while (nested_pass < 2) : (nested_pass += 1) {
+            const allow_nested_class = (nested_pass == 1);
+            var p: u32 = body_start;
+            var in_escape = false;
+            var class_depth: u32 = 0;
+            var saw_nested_open_bracket = false;
+            var found_closer = false;
+
+            while (p < end_total) : (p += 1) {
+                const ch = self.source[p];
+                if (ch == '\n' or ch == '\r' or (ch >= 0x80 and self.unicodeLineTerminatorLengthAt(p) != 0)) {
+                    break;
                 }
-                _ = flags_start;
-                // Only validate `\u` / `\x` escapes in Unicode-aware regexes (`/u` or `/v`);
-                // in non-unicode Annex B regexes, `\u`/`\x` with non-hex chars are valid identity escapes.
-                if (unicode_mode) {
-                    var q = body_start;
-                    while (q < body_end) : (q += 1) {
-                        if (self.source[q] == '\\' and q + 1 < body_end) {
-                            const next_ch = self.source[q + 1];
-                            if (next_ch == 'u' or next_ch == 'x') {
-                                const next_q = self.scanEscapeSequence(gpa, q, line, true);
-                                q = if (next_q > 0) next_q - 1 else q;
-                            } else {
-                                q += 1;
+                if (in_escape) {
+                    in_escape = false;
+                    continue;
+                }
+                if (ch == '\\') {
+                    in_escape = true;
+                    continue;
+                }
+                if (ch == '[') {
+                    if (class_depth > 0) {
+                        saw_nested_open_bracket = true;
+                        if (allow_nested_class) class_depth += 1;
+                    } else {
+                        class_depth = 1;
+                    }
+                    continue;
+                }
+                if (ch == ']' and class_depth > 0) {
+                    class_depth -= 1;
+                    continue;
+                }
+                if (ch == '/' and class_depth == 0) {
+                    found_closer = true;
+                    const body_end = p;
+                    p += 1;
+                    var unicode_mode = false;
+                    var has_v_flag = false;
+                    while (p < end_total) : (p += 1) {
+                        const f = self.source[p];
+                        const is_flag = (f >= 'a' and f <= 'z') or
+                            (f >= 'A' and f <= 'Z') or
+                            (f >= '0' and f <= '9') or
+                            f == '_' or
+                            f == '$';
+                        if (!is_flag) break;
+                        if (f == 'u' or f == 'v') unicode_mode = true;
+                        if (f == 'v') has_v_flag = true;
+                    }
+                    // If pass 0 encountered a nested `[` inside `[...]` and the literal has
+                    // `/v` (or if pass 1 matched without `/v`), switch to/reject pass 1.
+                    if (!allow_nested_class and saw_nested_open_bracket and has_v_flag) {
+                        break;
+                    }
+                    if (allow_nested_class and !has_v_flag) {
+                        self.pos = body_start;
+                        self.diagnostics.items.len = saved_diag_len;
+                        return null;
+                    }
+                    if (unicode_mode) {
+                        var q = body_start;
+                        while (q < body_end) : (q += 1) {
+                            if (self.source[q] == '\\' and q + 1 < body_end) {
+                                const next_ch = self.source[q + 1];
+                                if (next_ch == 'u' or next_ch == 'x') {
+                                    const next_q = self.scanEscapeSequence(gpa, q, line, true);
+                                    q = if (next_q > 0) next_q - 1 else q;
+                                } else {
+                                    q += 1;
+                                }
                             }
                         }
                     }
+                    self.pos = p;
+                    return .{
+                        .span = .{ .start = start, .end = p },
+                        .kind = .regex_literal,
+                        .flags = flags,
+                        .line = line,
+                    };
                 }
-                self.pos = p;
-                return .{
-                    .span = .{ .start = start, .end = p },
-                    .kind = .regex_literal,
-                    .flags = flags,
-                    .line = line,
-                };
             }
+            if (!allow_nested_class and !saw_nested_open_bracket and !found_closer) break;
         }
-        // EOF before closer — fall back to division and roll back diagnostics.
+        // EOF / newline before closer — fall back to division and roll back diagnostics.
         self.pos = body_start;
         self.diagnostics.items.len = saved_diag_len;
         return null;

@@ -79,8 +79,8 @@ pub const Lib = enum {
             .{ .name = "scripthost", .lib = .scripthost },
         };
         for (table) |m| {
-            if (std.mem.eql(u8, name, m.name)) return m.lib;
-            if (std.mem.eql(u8, name, m.lib.fileName())) return m.lib;
+            if (std.ascii.eqlIgnoreCase(name, m.name)) return m.lib;
+            if (std.ascii.eqlIgnoreCase(name, m.lib.fileName())) return m.lib;
         }
         return null;
     }
@@ -111,7 +111,7 @@ pub fn builtinLibSource(lib: Lib) []const u8 {
             \\
         ,
         .es2015 =>
-            \\interface PromiseLike<T> { value: T; }
+            \\interface PromiseLike<T> { then: (onfulfilled?: (value: T) => unknown, onrejected?: (reason: unknown) => unknown) => PromiseLike<unknown>; }
             \\declare const Symbol: symbol;
             \\
         ,
@@ -219,10 +219,22 @@ fn writeHirTypeAsTs(
     interner: *const string_interner.Interner,
     node: NodeId,
 ) anyerror!void {
-    if (node == hir_mod.none_node_id) {
+    return writeHirTypeAsTsDepth(gpa, out, hir, interner, node, 0);
+}
+
+fn writeHirTypeAsTsDepth(
+    gpa: std.mem.Allocator,
+    out: *std.ArrayListUnmanaged(u8),
+    hir: *const Hir,
+    interner: *const string_interner.Interner,
+    node: NodeId,
+    depth: u32,
+) anyerror!void {
+    if (node == hir_mod.none_node_id or depth >= 64) {
         try out.appendSlice(gpa, "unknown");
         return;
     }
+    const next_d = depth + 1;
     switch (hir.kindOf(node)) {
         .type_ref => {
             const r = hir_mod.typeRefOf(hir, node);
@@ -239,7 +251,7 @@ fn writeHirTypeAsTs(
                 try out.append(gpa, '<');
                 for (args, 0..) |a, i| {
                     if (i > 0) try out.appendSlice(gpa, ", ");
-                    try writeHirTypeAsTs(gpa, out, hir, interner, a);
+                    try writeHirTypeAsTsDepth(gpa, out, hir, interner, a, next_d);
                 }
                 try out.append(gpa, '>');
             }
@@ -248,14 +260,14 @@ fn writeHirTypeAsTs(
             const members = hir_mod.unionTypeMembers(hir, node);
             for (members, 0..) |m, i| {
                 if (i > 0) try out.appendSlice(gpa, " | ");
-                try writeHirTypeAsTs(gpa, out, hir, interner, m);
+                try writeHirTypeAsTsDepth(gpa, out, hir, interner, m, next_d);
             }
         },
         .intersection_type => {
             const members = hir_mod.intersectionTypeMembers(hir, node);
             for (members, 0..) |m, i| {
                 if (i > 0) try out.appendSlice(gpa, " & ");
-                try writeHirTypeAsTs(gpa, out, hir, interner, m);
+                try writeHirTypeAsTsDepth(gpa, out, hir, interner, m, next_d);
             }
         },
         .array_type => {
@@ -263,7 +275,7 @@ fn writeHirTypeAsTs(
             const elem_kind = hir.kindOf(a.element);
             const needs_paren = elem_kind == .union_type or elem_kind == .intersection_type or elem_kind == .fn_type;
             if (needs_paren) try out.append(gpa, '(');
-            try writeHirTypeAsTs(gpa, out, hir, interner, a.element);
+            try writeHirTypeAsTsDepth(gpa, out, hir, interner, a.element, next_d);
             if (needs_paren) try out.append(gpa, ')');
             try out.appendSlice(gpa, "[]");
         },
@@ -272,7 +284,7 @@ fn writeHirTypeAsTs(
             try out.append(gpa, '[');
             for (elems, 0..) |e, i| {
                 if (i > 0) try out.appendSlice(gpa, ", ");
-                try writeHirTypeAsTs(gpa, out, hir, interner, e);
+                try writeHirTypeAsTsDepth(gpa, out, hir, interner, e, next_d);
             }
             try out.append(gpa, ']');
         },
@@ -290,14 +302,14 @@ fn writeHirTypeAsTs(
                     try out.appendSlice(gpa, ": ");
                 }
                 if (pp.type_annotation != hir_mod.none_node_id) {
-                    try writeHirTypeAsTs(gpa, out, hir, interner, pp.type_annotation);
+                    try writeHirTypeAsTsDepth(gpa, out, hir, interner, pp.type_annotation, next_d);
                 } else {
                     try out.appendSlice(gpa, "unknown");
                 }
             }
             try out.appendSlice(gpa, ") => ");
             if (ft.return_type != hir_mod.none_node_id) {
-                try writeHirTypeAsTs(gpa, out, hir, interner, ft.return_type);
+                try writeHirTypeAsTsDepth(gpa, out, hir, interner, ft.return_type, next_d);
             } else {
                 try out.appendSlice(gpa, "void");
             }
@@ -316,7 +328,7 @@ fn writeHirTypeAsTs(
                     if (im.is_optional) try out.append(gpa, '?');
                     try out.appendSlice(gpa, ": ");
                     if (im.type_node != hir_mod.none_node_id) {
-                        try writeHirTypeAsTs(gpa, out, hir, interner, im.type_node);
+                        try writeHirTypeAsTsDepth(gpa, out, hir, interner, im.type_node, next_d);
                     } else {
                         try out.appendSlice(gpa, "unknown");
                     }
@@ -345,9 +357,10 @@ fn writeHirTypeAsTs(
                     try out.append(gpa, '"');
                 },
                 .literal_number => {
-                    var nbuf: [32]u8 = undefined;
                     const v = hir_mod.literalNumberOf(hir, lt.literal);
-                    try out.appendSlice(gpa, try std.fmt.bufPrint(&nbuf, "{d}", .{v}));
+                    const formatted = try std.fmt.allocPrint(gpa, "{d}", .{v});
+                    defer gpa.free(formatted);
+                    try out.appendSlice(gpa, formatted);
                 },
                 .literal_bool => {
                     const v = hir_mod.literalBoolOf(hir, lt.literal);
@@ -358,36 +371,36 @@ fn writeHirTypeAsTs(
         },
         .readonly_type => {
             try out.appendSlice(gpa, "readonly ");
-            try writeHirTypeAsTs(gpa, out, hir, interner, hir_mod.readonlyTypeOf(hir, node).operand);
+            try writeHirTypeAsTsDepth(gpa, out, hir, interner, hir_mod.readonlyTypeOf(hir, node).operand, next_d);
         },
         .keyof_type => {
             try out.appendSlice(gpa, "keyof ");
-            try writeHirTypeAsTs(gpa, out, hir, interner, hir_mod.keyofTypeOf(hir, node).operand);
+            try writeHirTypeAsTsDepth(gpa, out, hir, interner, hir_mod.keyofTypeOf(hir, node).operand, next_d);
         },
         .optional_type => {
-            try writeHirTypeAsTs(gpa, out, hir, interner, hir_mod.optionalTypeOf(hir, node).operand);
+            try writeHirTypeAsTsDepth(gpa, out, hir, interner, hir_mod.optionalTypeOf(hir, node).operand, next_d);
             try out.append(gpa, '?');
         },
         .rest_type => {
             try out.appendSlice(gpa, "...");
-            try writeHirTypeAsTs(gpa, out, hir, interner, hir_mod.restTypeOf(hir, node).operand);
+            try writeHirTypeAsTsDepth(gpa, out, hir, interner, hir_mod.restTypeOf(hir, node).operand, next_d);
         },
         .indexed_access_type => {
             const ia = hir_mod.indexedAccessTypeOf(hir, node);
-            try writeHirTypeAsTs(gpa, out, hir, interner, ia.object);
+            try writeHirTypeAsTsDepth(gpa, out, hir, interner, ia.object, next_d);
             try out.append(gpa, '[');
-            try writeHirTypeAsTs(gpa, out, hir, interner, ia.index);
+            try writeHirTypeAsTsDepth(gpa, out, hir, interner, ia.index, next_d);
             try out.append(gpa, ']');
         },
         .conditional_type => {
             const ct = hir_mod.conditionalTypeOf(hir, node);
-            try writeHirTypeAsTs(gpa, out, hir, interner, ct.check);
+            try writeHirTypeAsTsDepth(gpa, out, hir, interner, ct.check, next_d);
             try out.appendSlice(gpa, " extends ");
-            try writeHirTypeAsTs(gpa, out, hir, interner, ct.extends);
+            try writeHirTypeAsTsDepth(gpa, out, hir, interner, ct.extends, next_d);
             try out.appendSlice(gpa, " ? ");
-            try writeHirTypeAsTs(gpa, out, hir, interner, ct.true_branch);
+            try writeHirTypeAsTsDepth(gpa, out, hir, interner, ct.true_branch, next_d);
             try out.appendSlice(gpa, " : ");
-            try writeHirTypeAsTs(gpa, out, hir, interner, ct.false_branch);
+            try writeHirTypeAsTsDepth(gpa, out, hir, interner, ct.false_branch, next_d);
         },
         else => try out.appendSlice(gpa, "unknown"),
     }
@@ -407,7 +420,12 @@ fn collectDecl(
         .export_decl => {
             const ex = hir_mod.exportOf(hir, node);
             if (ex.decl != hir_mod.none_node_id) {
+                const before_len = exports.items.len;
                 try collectDecl(arena_alloc, gpa, hir, interner, exports, ex.decl, true, is_declaration_file);
+                if (ex.is_default and exports.items.len > before_len) {
+                    // `export default function foo()` exports as `"default"` in ESM.
+                    exports.items[before_len].name = try arena_alloc.dupe(u8, "default");
+                }
             } else if (ex.is_default) {
                 try exports.append(arena_alloc, .{
                     .name = try arena_alloc.dupe(u8, "default"),
@@ -426,7 +444,9 @@ fn collectDecl(
                 for (hir_mod.exportNamed(hir, node)) |spec| {
                     if (hir.kindOf(spec) != .import_specifier) continue;
                     const sp = hir_mod.importSpecifierOf(hir, spec);
-                    const exported_name = interner.get(sp.local);
+                    // For `export { local as exported }`, `sp.imported` carries the exported alias when set.
+                    const alias_name = interner.get(sp.imported);
+                    const exported_name = if (alias_name.len > 0) alias_name else interner.get(sp.local);
                     if (exported_name.len == 0) continue;
                     try exports.append(arena_alloc, .{
                         .name = try arena_alloc.dupe(u8, exported_name),
@@ -439,9 +459,21 @@ fn collectDecl(
         .namespace_decl => {
             if (!is_exported and !is_declaration_file) return;
             const ns = hir_mod.namespaceOf(hir, node);
+            const ns_name = if (ns.name != hir_mod.none_node_id and hir.kindOf(ns.name) == .identifier)
+                interner.get(hir_mod.identifierOf(hir, ns.name).name)
+            else
+                "";
             const members = hir.child_pool.items[ns.body_start .. ns.body_start + ns.body_len];
             for (members) |member| {
-                try collectDecl(arena_alloc, gpa, hir, interner, exports, member, true, is_declaration_file);
+                const before_len = exports.items.len;
+                // Only explicitly exported members (or ambient members in `.d.ts`) are visible
+                // outside the namespace; keep unexported internals private and qualify exported names.
+                try collectDecl(arena_alloc, gpa, hir, interner, exports, member, false, is_declaration_file);
+                if (ns_name.len > 0) {
+                    for (exports.items[before_len..]) |*ex| {
+                        ex.name = try std.fmt.allocPrint(arena_alloc, "{s}.{s}", .{ ns_name, ex.name });
+                    }
+                }
             }
         },
         .fn_decl => {

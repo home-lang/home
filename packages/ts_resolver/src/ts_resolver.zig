@@ -381,8 +381,11 @@ pub const Resolver = struct {
     /// Directory snapshots for extensionless relative imports. A single
     /// listing preserves the configured candidate order while avoiding one
     /// failing open per extension for every sibling import in a large graph.
-    relative_file_directories: std.StringHashMapUnmanaged(void) = .empty,
-    relative_files: std.StringHashMapUnmanaged(void) = .empty,
+    /// Keyed with `FileNameContext` so non-ASCII Unicode paths case-fold cleanly.
+    relative_file_directories: std.HashMapUnmanaged([]const u8, void, FileNameContext, 80) = .empty,
+    relative_files: std.HashMapUnmanaged([]const u8, void, FileNameContext, 80) = .empty,
+    /// Arena-backed parsed `package.json` cache (null = missing or invalid JSON).
+    package_json_cache: std.StringHashMapUnmanaged(?std.json.ObjectMap) = .empty,
     package_type_module_by_directory: std.StringHashMapUnmanaged(bool) = .empty,
     /// Per-file existence memo used by traced candidate probes. This
     /// mirrors tsc's lower-level lookup cache so repeated candidates can
@@ -451,6 +454,7 @@ pub const Resolver = struct {
         self.usage_modes.deinit(self.gpa);
         self.watch_failed_lookup_paths.deinit(self.gpa);
         self.package_type_module_by_directory.deinit(self.gpa);
+        self.package_json_cache.deinit(self.gpa);
         self.relative_files.deinit(self.gpa);
         self.relative_file_directories.deinit(self.gpa);
         self.file_exists_cache.deinit(self.gpa);
@@ -469,12 +473,14 @@ pub const Resolver = struct {
         self.watch_failed_lookup_paths.deinit(self.gpa);
         self.watch_failed_lookup_paths = .empty;
         self.package_type_module_by_directory.deinit(self.gpa);
+        self.package_json_cache.deinit(self.gpa);
         self.relative_files.deinit(self.gpa);
         self.relative_file_directories.deinit(self.gpa);
         self.file_exists_cache.deinit(self.gpa);
         self.directory_exists_cache.deinit(self.gpa);
         self.cache.deinit(self.gpa);
         self.package_type_module_by_directory = .empty;
+        self.package_json_cache = .empty;
         self.relative_files = .empty;
         self.relative_file_directories = .empty;
         self.file_exists_cache = .empty;
@@ -485,6 +491,20 @@ pub const Resolver = struct {
         self.watch_resolution_importer = null;
         self.arena.deinit();
         self.arena = std.heap.ArenaAllocator.init(self.gpa);
+    }
+
+    fn loadPackageJson(self: *Resolver, pkg_path: []const u8) ?std.json.ObjectMap {
+        if (self.package_json_cache.get(pkg_path)) |cached| return cached;
+        const parsed_obj: ?std.json.ObjectMap = blk: {
+            const bytes = self.fs.readFile(self.ar(), pkg_path) catch break :blk null;
+            const parsed = std.json.parseFromSliceLeaky(std.json.Value, self.ar(), bytes, .{}) catch break :blk null;
+            if (parsed != .object) break :blk null;
+            break :blk parsed.object;
+        };
+        if (self.ar().dupe(u8, pkg_path)) |key| {
+            self.package_json_cache.put(self.gpa, key, parsed_obj) catch {};
+        } else |_| {}
+        return parsed_obj;
     }
 
     /// The returned paths borrow the resolver arena and remain valid only
@@ -560,12 +580,8 @@ pub const Resolver = struct {
         const is_type_module = blk: {
             const scope = self.getPackageScope(containing_file) catch break :blk false;
             const package = scope orelse break :blk false;
-            const bytes = self.fs.readFile(self.gpa, package.pkg_json) catch break :blk false;
-            defer self.gpa.free(bytes);
-            var parsed = std.json.parseFromSlice(std.json.Value, self.gpa, bytes, .{}) catch break :blk false;
-            defer parsed.deinit();
-            if (parsed.value != .object) break :blk false;
-            const type_value = parsed.value.object.get("type") orelse break :blk false;
+            const obj = self.loadPackageJson(package.pkg_json) orelse break :blk false;
+            const type_value = obj.get("type") orelse break :blk false;
             break :blk type_value == .string and std.mem.eql(u8, type_value.string, "module");
         };
         if (self.trace == null) {
@@ -961,12 +977,8 @@ pub const Resolver = struct {
 
     fn typePackageHasNullTypings(self: *Resolver, package_json: []const u8) bool {
         if (!self.fs.fileExists(package_json)) return false;
-        const bytes = self.fs.readFile(self.gpa, package_json) catch return false;
-        defer self.gpa.free(bytes);
-        var parsed = std.json.parseFromSlice(std.json.Value, self.gpa, bytes, .{}) catch return false;
-        defer parsed.deinit();
-        if (parsed.value != .object) return false;
-        const typings = parsed.value.object.get("typings") orelse return false;
+        const obj = self.loadPackageJson(package_json) orelse return false;
+        const typings = obj.get("typings") orelse return false;
         return typings == .null;
     }
 
@@ -1327,12 +1339,7 @@ pub const Resolver = struct {
         containing_file: []const u8,
     ) ResolveError!?Resolution {
         const scope = (try self.getPackageScope(containing_file)) orelse return null;
-        const bytes = self.fs.readFile(self.gpa, scope.pkg_json) catch return null;
-        defer self.gpa.free(bytes);
-        var parsed = std.json.parseFromSlice(std.json.Value, self.gpa, bytes, .{}) catch return null;
-        defer parsed.deinit();
-        if (parsed.value != .object) return null;
-        const obj = parsed.value.object;
+        const obj = self.loadPackageJson(scope.pkg_json) orelse return null;
         // Self-name only applies to packages that publish `exports`;
         // without it there is no self-name channel (matches the
         // `!scope.contents.packageJsonContent.exports` guard upstream).
@@ -1380,12 +1387,7 @@ pub const Resolver = struct {
             self.traceMsg(6270, "Directory '{s}' has no containing package.json scope. Imports will not resolve.", .{directory_path});
             return null;
         };
-        const bytes = self.fs.readFile(self.gpa, scope.pkg_json) catch return null;
-        defer self.gpa.free(bytes);
-        var parsed = std.json.parseFromSlice(std.json.Value, self.gpa, bytes, .{}) catch return null;
-        defer parsed.deinit();
-        if (parsed.value != .object) return null;
-        const obj = parsed.value.object;
+        const obj = self.loadPackageJson(scope.pkg_json) orelse return null;
         const imports_v = obj.get("imports") orelse {
             self.traceMsg(6273, "package.json scope '{s}' has no imports defined.", .{scope.dir});
             return null;
@@ -1405,6 +1407,7 @@ pub const Resolver = struct {
                         !std.mem.startsWith(u8, m.target, "../") and
                         !isAbsolute(m.target))
                     {
+                        if (std.mem.indexOfScalar(u8, m.target, '\\') != null) return null;
                         if (try self.tryNodeModules(m.target, containing_file)) |r| {
                             var out = r;
                             out.package_json_map = true;
@@ -1413,7 +1416,9 @@ pub const Resolver = struct {
                         }
                         return null;
                     }
+                    if (!isValidPackageSubpathTarget(m.target)) return null;
                     const joined = try self.joinPath(scope.dir, m.target);
+                    if (!isContainedInPackageDir(scope.dir, joined, self.config.use_case_sensitive_file_names)) return null;
                     if (try self.tryFileWithExtensions(joined)) |r| {
                         return .{
                             .path = r.path,
@@ -1604,53 +1609,35 @@ pub const Resolver = struct {
         return exists;
     }
 
+    fn fileNameContext(self: *const Resolver) FileNameContext {
+        return .{ .case_sensitive = self.config.use_case_sensitive_file_names };
+    }
+
     fn primeRelativeFileDirectory(self: *Resolver, base: []const u8) void {
         const directory = dirname(base);
+        const ctx = self.fileNameContext();
         // Fast-path check without allocating in the arena on cache hits.
-        if (self.config.use_case_sensitive_file_names) {
-            if (self.relative_file_directories.contains(directory)) return;
-        } else {
-            var lower_buf: [4096]u8 = undefined;
-            if (directory.len <= lower_buf.len) {
-                for (directory, 0..) |ch, idx| lower_buf[idx] = std.ascii.toLower(ch);
-                if (self.relative_file_directories.contains(lower_buf[0..directory.len])) return;
-            }
-        }
+        if (self.relative_file_directories.containsContext(directory, ctx)) return;
         const entries = self.fs.readDir(self.gpa, directory) catch return;
         defer FileSystem.freeDirEntries(self.gpa, entries);
 
-        const dir_key = self.relativeLookupKey(directory) catch return;
-        if (self.relative_file_directories.contains(dir_key)) return;
+        const dir_key = self.ar().dupe(u8, directory) catch return;
+        if (self.relative_file_directories.containsContext(dir_key, ctx)) return;
 
         // Populate all files BEFORE marking `dir_key` primed so OOM midway
         // cannot poison `relative_file_directories` with a partial directory listing.
         for (entries) |entry| {
             if (entry.is_dir) continue;
             const path = self.joinPath(directory, entry.name) catch return;
-            const file_key = self.relativeLookupKey(path) catch return;
-            self.relative_files.put(self.gpa, file_key, {}) catch return;
+            self.relative_files.putContext(self.gpa, path, {}, ctx) catch return;
         }
-        self.relative_file_directories.put(self.gpa, dir_key, {}) catch return;
-    }
-
-    fn relativeLookupKey(self: *Resolver, path: []const u8) error{OutOfMemory}![]const u8 {
-        if (self.config.use_case_sensitive_file_names) return self.ar().dupe(u8, path);
-        const lowered = try self.ar().alloc(u8, path.len);
-        for (path, 0..) |ch, idx| lowered[idx] = std.ascii.toLower(ch);
-        return lowered;
+        self.relative_file_directories.putContext(self.gpa, dir_key, {}, ctx) catch return;
     }
 
     fn relativeDirectoryFileExists(self: *const Resolver, path: []const u8) ?bool {
-        if (self.config.use_case_sensitive_file_names) {
-            if (!self.relative_file_directories.contains(dirname(path))) return null;
-            return self.relative_files.contains(path);
-        }
-        var lower_buf: [4096]u8 = undefined;
-        if (path.len > lower_buf.len) return null;
-        for (path, 0..) |ch, idx| lower_buf[idx] = std.ascii.toLower(ch);
-        const lower_path = lower_buf[0..path.len];
-        if (!self.relative_file_directories.contains(dirname(lower_path))) return null;
-        return self.relative_files.contains(lower_path);
+        const ctx = self.fileNameContext();
+        if (!self.relative_file_directories.containsContext(dirname(path), ctx)) return null;
+        return self.relative_files.containsContext(path, ctx);
     }
 
     fn traceFileExists(self: *Resolver, path: []const u8, exists: bool) void {
@@ -1907,17 +1894,7 @@ pub const Resolver = struct {
     }
 
     fn resolvePackageMain(self: *Resolver, dir: []const u8, pkg_path: []const u8) ResolveError!?Resolution {
-        const bytes = self.fs.readFile(self.gpa, pkg_path) catch return null;
-        defer self.gpa.free(bytes);
-        // Lightweight JSON probing — we only care about a few string
-        // fields. Use the standard library's JSON parser on the raw
-        // bytes; tsconfig's full `Value`-based parser is heavier than
-        // we need here.
-        var parsed = std.json.parseFromSlice(std.json.Value, self.gpa, bytes, .{}) catch return null;
-        defer parsed.deinit();
-        const root = parsed.value;
-        if (root != .object) return null;
-        const obj = root.object;
+        const obj = self.loadPackageJson(pkg_path) orelse return null;
 
         // Look at `types`/`typings` first when prioritizing TS files.
         // For each candidate field, probe both as a file (with extension
@@ -2006,12 +1983,7 @@ pub const Resolver = struct {
         resolved_path: []const u8,
         trace_peers: bool,
     ) ResolveError!?[]const u8 {
-        const bytes = self.fs.readFile(self.gpa, pkg_json) catch return null;
-        defer self.gpa.free(bytes);
-        var parsed = std.json.parseFromSlice(std.json.Value, self.gpa, bytes, .{}) catch return null;
-        defer parsed.deinit();
-        if (parsed.value != .object) return null;
-        const obj = parsed.value.object;
+        const obj = self.loadPackageJson(pkg_json) orelse return null;
         const name_v = obj.get("name") orelse return null;
         const version_v = obj.get("version") orelse return null;
         if (name_v != .string or version_v != .string) return null;
@@ -2091,12 +2063,8 @@ pub const Resolver = struct {
     }
 
     fn packageJsonVersion(self: *Resolver, pkg_json: []const u8) ResolveError!?[]const u8 {
-        const bytes = self.fs.readFile(self.gpa, pkg_json) catch return null;
-        defer self.gpa.free(bytes);
-        var parsed = std.json.parseFromSlice(std.json.Value, self.gpa, bytes, .{}) catch return null;
-        defer parsed.deinit();
-        if (parsed.value != .object) return null;
-        const v = parsed.value.object.get("version") orelse return "";
+        const obj = self.loadPackageJson(pkg_json) orelse return null;
+        const v = obj.get("version") orelse return "";
         if (v != .string) return "";
         return self.ar().dupe(u8, v.string) catch error.OutOfMemory;
     }
@@ -2396,23 +2364,25 @@ pub const Resolver = struct {
                 const root_pkg_json = try self.joinPath(pkg_root, "package.json");
                 const has_root_pkg_json = self.fs.fileExists(root_pkg_json);
                 if (split.subpath.len > 0) {
-                    // Subpath import: try a nested package.json in the
-                    // subpath directory first (e.g. @restart/hooks/useMergedRefs
-                    // has its own package.json with a relative `types` field
-                    // pointing back into the parent's `esm/` dir). This
-                    // matches `nestedPackageJsonRedirect.ts` in upstream:
-                    // a per-subpath `package.json` *can* redirect (unlike
-                    // the parent `main`-pointed dir which is non-recursive).
-                    const sub_dir = try self.joinPath(pkg_root, split.subpath);
-                    if (self.fs.directoryExists(sub_dir)) {
-                        const sub_pkg_json = try self.joinPath(sub_dir, "package.json");
-                        if (self.fs.fileExists(sub_pkg_json)) {
-                            if (try self.resolvePackageMain(sub_dir, sub_pkg_json)) |r| {
-                                return .{ .path = r.path, .source = .node_modules, .is_declaration = r.is_declaration };
+                    // Per Node/TS package encapsulation, if the root package.json
+                    // defines `exports` (and exports resolution is enabled), root
+                    // `exports` takes precedence over any nested subpath package.json.
+                    const root_has_exports = has_root_pkg_json and self.exportsResolutionEnabled() and
+                        if (self.loadPackageJson(root_pkg_json)) |root_obj| root_obj.get("exports") != null else false;
+                    if (!root_has_exports) {
+                        // Subpath import without root `exports`: try a nested package.json
+                        // in the subpath directory first (matches `nestedPackageJsonRedirect.ts`).
+                        const sub_dir = try self.joinPath(pkg_root, split.subpath);
+                        if (self.fs.directoryExists(sub_dir)) {
+                            const sub_pkg_json = try self.joinPath(sub_dir, "package.json");
+                            if (self.fs.fileExists(sub_pkg_json)) {
+                                if (try self.resolvePackageMain(sub_dir, sub_pkg_json)) |r| {
+                                    return .{ .path = r.path, .source = .node_modules, .is_declaration = r.is_declaration };
+                                }
                             }
                         }
                     }
-                    // Then consult the package root's package.json for
+                    // Consult the package root's package.json for
                     // `exports`/`typesVersions` rewrites of the subpath.
                     if (has_root_pkg_json) {
                         const sub_outcome = try self.resolvePackageSubpath(pkg_root, root_pkg_json, split.subpath);
@@ -2720,12 +2690,7 @@ pub const Resolver = struct {
         pkg_json: []const u8,
         subpath: []const u8,
     ) ResolveError!SubpathOutcome {
-        const bytes = self.fs.readFile(self.gpa, pkg_json) catch return .none;
-        defer self.gpa.free(bytes);
-        var parsed = std.json.parseFromSlice(std.json.Value, self.gpa, bytes, .{}) catch return .none;
-        defer parsed.deinit();
-        if (parsed.value != .object) return .none;
-        const obj = parsed.value.object;
+        const obj = self.loadPackageJson(pkg_json) orelse return .none;
 
         // 1) `exports` field (subpath or root). Only honored for
         //    strategies that recognize the field — `node10` and
@@ -2743,7 +2708,9 @@ pub const Resolver = struct {
                     switch (target) {
                         .matched_null => return .blocked, // hard rejection
                         .matched => |m| {
+                            if (!isValidPackageSubpathTarget(m.target)) return .blocked;
                             const joined = try self.joinPath(pkg_dir, m.target);
+                            if (!isContainedInPackageDir(pkg_dir, joined, self.config.use_case_sensitive_file_names)) return .blocked;
                             // TS2209 — under `outDir`/`declarationDir`, tsc
                             // tries to map the exports target back to its
                             // source input *before* loading it directly, but
@@ -3004,7 +2971,14 @@ pub const Resolver = struct {
                         // Replace ALL `*` occurrences in the target per Node.js / TS
                         // subpath pattern spec (e.g. `./*/index-*.d.ts`).
                         if (std.mem.indexOfScalar(u8, m.target, '*') != null) {
+                            // Reject wildcard substitutions attempting path traversal or `node_modules` escape.
+                            if (!isSafeSubpathSubstitution(best_substitution)) return .invalid_target;
                             const expanded = try std.mem.replaceOwned(u8, self.ar(), m.target, "*", best_substitution);
+                            if (std.mem.startsWith(u8, expanded, "./") or std.mem.startsWith(u8, expanded, "../") or isAbsolute(expanded)) {
+                                if (!isValidPackageSubpathTarget(expanded)) return .invalid_target;
+                            } else if (std.mem.eql(u8, kind, "exports")) {
+                                return .invalid_target;
+                            }
                             self.traceMsg(6404, "Using '{s}' subpath '{s}' with target '{s}'.", .{ kind, key, expanded });
                             return .{ .matched = .{ .target = expanded, .is_pattern = true } };
                         }
@@ -3085,29 +3059,50 @@ pub const Resolver = struct {
         defer self.traceMsg(6416, "Exiting conditional exports.", .{});
         var saw_invalid_target = false;
 
-        // TypeScript type resolution tries `"types"` first (while `exportsHasActiveNullCondition`
-        // tracks whether an active runtime condition is `null`), then evaluates all remaining
-        // conditions—including `"default"`—strictly in JSON key declaration order.
-        if (obj.get("types")) |v| {
-            self.traceMsg(6403, "Matched '{s}' condition '{s}'.", .{ kind, "types" });
-            if (try self.resolveConditional(v, kind, scope_dir, specifier)) |inner| {
-                switch (inner) {
-                    .matched => {
-                        self.traceMsg(6414, "Resolved under condition '{s}'.", .{"types"});
-                        return inner;
-                    },
-                    .matched_null => return inner,
-                    .invalid_target => saw_invalid_target = true,
-                    .not_matched => {},
+        // TypeScript type resolution tries `"types"` first (while
+        // `exportsHasActiveNullCondition` tracks whether an active runtime
+        // condition is `null`), UNLESS an active condition declared earlier in
+        // JSON key order is a nested conditional object that itself exposes a
+        // `"types"` branch (e.g. dual ESM/CJS packages with a trailing fallback
+        // `"types"` key). Remaining conditions—including `"default"`—are
+        // evaluated strictly in JSON key declaration order.
+        const defer_top_level_types = blk: {
+            if (obj.get("types") == null) break :blk false;
+            var pre_it = obj.iterator();
+            while (pre_it.next()) |pre| {
+                const k = pre.key_ptr.*;
+                if (std.mem.eql(u8, k, "types")) break :blk false;
+                if (std.mem.eql(u8, k, "default") or !self.hasCondition(k)) continue;
+                if (pre.value_ptr.* == .object and pre.value_ptr.object.get("types") != null) {
+                    break :blk true;
                 }
             }
-            self.traceMsg(6415, "Failed to resolve under condition '{s}'.", .{"types"});
+            break :blk false;
+        };
+
+        if (!defer_top_level_types) {
+            if (obj.get("types")) |v| {
+                self.traceMsg(6403, "Matched '{s}' condition '{s}'.", .{ kind, "types" });
+                if (try self.resolveConditional(v, kind, scope_dir, specifier)) |inner| {
+                    switch (inner) {
+                        .matched => {
+                            self.traceMsg(6414, "Resolved under condition '{s}'.", .{"types"});
+                            return inner;
+                        },
+                        .matched_null => return inner,
+                        .invalid_target => saw_invalid_target = true,
+                        .not_matched => {},
+                    }
+                }
+                self.traceMsg(6415, "Failed to resolve under condition '{s}'.", .{"types"});
+            }
         }
+
         var cond_it = obj.iterator();
         while (cond_it.next()) |entry| {
             const cond = entry.key_ptr.*;
-            if (std.mem.eql(u8, cond, "types")) continue;
-            const is_active = std.mem.eql(u8, cond, "default") or self.hasCondition(cond);
+            if (!defer_top_level_types and std.mem.eql(u8, cond, "types")) continue;
+            const is_active = std.mem.eql(u8, cond, "types") or std.mem.eql(u8, cond, "default") or self.hasCondition(cond);
             if (!is_active) {
                 self.traceMsg(6405, "Saw non-matching condition '{s}'.", .{cond});
                 continue;
@@ -3346,53 +3341,130 @@ fn packageJsonFieldIsFalsy(value: std.json.Value) bool {
     };
 }
 
+fn isValidPackageSubpathTarget(target: []const u8) bool {
+    if (!std.mem.startsWith(u8, target, "./")) return false;
+    if (std.mem.indexOfScalar(u8, target, '\\') != null) return false;
+    var segs = std.mem.splitScalar(u8, target[2..], '/');
+    while (segs.next()) |seg| {
+        if (std.mem.eql(u8, seg, "..") or std.mem.eql(u8, seg, ".")) return false;
+        if (std.ascii.eqlIgnoreCase(seg, "node_modules")) return false;
+    }
+    return true;
+}
+
+fn isSafeSubpathSubstitution(sub: []const u8) bool {
+    if (std.mem.indexOfScalar(u8, sub, '\\') != null) return false;
+    var segs = std.mem.splitScalar(u8, sub, '/');
+    while (segs.next()) |seg| {
+        if (std.mem.eql(u8, seg, "..") or std.mem.eql(u8, seg, ".")) return false;
+        if (std.ascii.eqlIgnoreCase(seg, "node_modules")) return false;
+    }
+    return true;
+}
+
+fn isContainedInPackageDir(pkg_dir: []const u8, joined: []const u8, case_sensitive: bool) bool {
+    const base = std.mem.trimEnd(u8, pkg_dir, "/");
+    if (base.len == 0) return true;
+    if (joined.len < base.len) return false;
+    const prefix_matches = if (case_sensitive)
+        std.mem.eql(u8, joined[0..base.len], base)
+    else
+        std.ascii.eqlIgnoreCase(joined[0..base.len], base);
+    if (!prefix_matches) return false;
+    return joined.len == base.len or joined[base.len] == '/';
+}
+
 const TypesVersionRangeMatch = enum { invalid, no_match, match };
 
 fn typesVersionRangeMatches(range: []const u8) TypesVersionRangeMatch {
     const trimmed = std.mem.trim(u8, range, " \t\r\n");
     if (trimmed.len == 0) return .invalid;
-    if (std.mem.eql(u8, trimmed, "*") or std.mem.eql(u8, trimmed, "x") or std.mem.eql(u8, trimmed, "X")) return .match;
 
-    var i: usize = 0;
+    // Support `||`-separated OR comparator sets, each containing one or more
+    // whitespace-separated AND comparators (e.g. `>=3.1 <4.0 || >=5.0`).
+    var any_matched = false;
+    var or_iter = std.mem.splitSequence(u8, trimmed, "||");
+    while (or_iter.next()) |raw_branch| {
+        const branch = std.mem.trim(u8, raw_branch, " \t\r\n");
+        if (branch.len == 0) return .invalid;
+        var branch_matched = true;
+        var i: usize = 0;
+        var count: usize = 0;
+        while (i < branch.len) {
+            while (i < branch.len and (branch[i] == ' ' or branch[i] == '\t')) i += 1;
+            if (i >= branch.len) break;
+            count += 1;
+            const res = parseAndEvalComparator(branch, &i);
+            switch (res) {
+                .invalid => return .invalid,
+                .no_match => branch_matched = false,
+                .match => {},
+            }
+        }
+        if (count == 0) return .invalid;
+        if (branch_matched) any_matched = true;
+    }
+    return if (any_matched) .match else .no_match;
+}
+
+fn parseAndEvalComparator(s: []const u8, i: *usize) TypesVersionRangeMatch {
+    if (i.* >= s.len) return .invalid;
+    if (s[i.*] == '*' or s[i.*] == 'x' or s[i.*] == 'X') {
+        if (i.* + 1 == s.len or s[i.* + 1] == ' ' or s[i.* + 1] == '\t') {
+            i.* += 1;
+            return .match;
+        }
+    }
+
     var op: enum { exact, gt, gte, lt, lte, caret, tilde } = .exact;
-    if (std.mem.startsWith(u8, trimmed, ">=")) {
+    if (std.mem.startsWith(u8, s[i.*..], ">=")) {
         op = .gte;
-        i = 2;
-    } else if (std.mem.startsWith(u8, trimmed, "<=")) {
+        i.* += 2;
+    } else if (std.mem.startsWith(u8, s[i.*..], "<=")) {
         op = .lte;
-        i = 2;
-    } else if (trimmed[0] == '>') {
+        i.* += 2;
+    } else if (s[i.*] == '>') {
         op = .gt;
-        i = 1;
-    } else if (trimmed[0] == '<') {
+        i.* += 1;
+    } else if (s[i.*] == '<') {
         op = .lt;
-        i = 1;
-    } else if (trimmed[0] == '^') {
+        i.* += 1;
+    } else if (s[i.*] == '^') {
         op = .caret;
-        i = 1;
-    } else if (trimmed[0] == '~') {
+        i.* += 1;
+    } else if (s[i.*] == '~') {
         op = .tilde;
-        i = 1;
+        i.* += 1;
+    } else if (s[i.*] == '=') {
+        op = .exact;
+        i.* += 1;
     }
-    while (i < trimmed.len and trimmed[i] == ' ') i += 1;
-    const major = parseUnsignedPrefix(trimmed, &i) orelse return .invalid;
+    while (i.* < s.len and s[i.*] == ' ') i.* += 1;
+    const major = parseUnsignedPrefix(s, i) orelse return .invalid;
     var minor: u32 = 0;
-    if (i < trimmed.len and trimmed[i] == '.') {
-        i += 1;
-        minor = parseUnsignedPrefix(trimmed, &i) orelse return .invalid;
+    if (i.* < s.len and s[i.*] == '.') {
+        i.* += 1;
+        minor = parseUnsignedPrefix(s, i) orelse return .invalid;
     }
-    if (i < trimmed.len and trimmed[i] == '.') {
-        i += 1;
-        _ = parseUnsignedPrefix(trimmed, &i) orelse return .invalid;
+    if (i.* < s.len and s[i.*] == '.') {
+        i.* += 1;
+        _ = parseUnsignedPrefix(s, i) orelse return .invalid;
     }
-    if (i < trimmed.len) {
-        const c = trimmed[i];
-        if (c != '-' and c != '+' and c != ' ' and c != '\t') return .invalid;
+    // Consume optional prerelease/build suffix (`-rc.1`, `+meta`) up to whitespace.
+    if (i.* < s.len) {
+        const c = s[i.*];
+        if (c == '-' or c == '+') {
+            while (i.* < s.len and s[i.*] != ' ' and s[i.*] != '\t') i.* += 1;
+        } else if (c != ' ' and c != '\t') {
+            return .invalid;
+        }
     }
 
     const cmp = compareMajorMinor(7, 0, major, minor);
     return switch (op) {
-        .exact, .caret, .tilde => if (cmp == 0) .match else .no_match,
+        .exact => if (cmp == 0) .match else .no_match,
+        .caret => if (major == 7) (if (cmp >= 0) .match else .no_match) else .no_match,
+        .tilde => if (major == 7 and minor == 0) .match else .no_match,
         .gt => if (cmp > 0) .match else .no_match,
         .gte => if (cmp >= 0) .match else .no_match,
         .lt => if (cmp < 0) .match else .no_match,

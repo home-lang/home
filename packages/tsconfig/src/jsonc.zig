@@ -140,8 +140,11 @@ pub const ParseError = error{
     InvalidNumber,
     InvalidEscape,
     DuplicateKey,
+    MaxDepthExceeded,
     OutOfMemory,
 };
+
+const MAX_NESTING_DEPTH: u32 = 128;
 
 pub const Diagnostic = struct {
     pos: u32,
@@ -156,6 +159,7 @@ const Parser = struct {
     pos: u32,
     line: u32,
     line_start: u32,
+    depth: u32 = 0,
     unterminated_block_comment: bool = false,
     recover_incomplete_objects: bool = false,
     diags: *std.ArrayListUnmanaged(Diagnostic),
@@ -228,7 +232,9 @@ const Parser = struct {
                             _ = self.advance();
                         }
                         if (!terminated) {
+                            while (self.pos < self.source.len) _ = self.advance();
                             self.unterminated_block_comment = true;
+                            self.report("unterminated block comment");
                             return;
                         }
                     } else return;
@@ -239,6 +245,13 @@ const Parser = struct {
     }
 
     fn parseValue(self: *Parser) ParseError!Value {
+        if (self.depth >= MAX_NESTING_DEPTH) {
+            self.report("maximum JSON nesting depth exceeded");
+            return error.MaxDepthExceeded;
+        }
+        self.depth += 1;
+        defer self.depth -= 1;
+
         self.skipWhitespace();
         if (self.pos >= self.source.len) {
             self.report("unexpected EOF");
@@ -342,6 +355,9 @@ const Parser = struct {
         errdefer key_locations.deinit(self.arena);
         var value_locations: std.ArrayListUnmanaged(SourceLocation) = .empty;
         errdefer value_locations.deinit(self.arena);
+        // Hash index switched on for large objects to avoid O(N^2) duplicate-key scans.
+        var key_index: std.StringHashMapUnmanaged(usize) = .empty;
+        defer key_index.deinit(self.gpa_for_diags);
 
         while (true) {
             self.skipWhitespace();
@@ -363,14 +379,24 @@ const Parser = struct {
             // Duplicate-key check: strict JSON rejects with DuplicateKey, while
             // tsconfig recovery mode uses last-writer-wins (matching tsc).
             var dup_idx: ?usize = null;
-            for (keys.items, 0..) |existing, idx| {
-                if (std.mem.eql(u8, existing, key)) {
+            if (key_index.count() > 0) {
+                if (key_index.get(key)) |idx| {
                     if (!self.recover_incomplete_objects) {
                         self.report("duplicate object key");
                         return error.DuplicateKey;
                     }
                     dup_idx = idx;
-                    break;
+                }
+            } else {
+                for (keys.items, 0..) |existing, idx| {
+                    if (std.mem.eql(u8, existing, key)) {
+                        if (!self.recover_incomplete_objects) {
+                            self.report("duplicate object key");
+                            return error.DuplicateKey;
+                        }
+                        dup_idx = idx;
+                        break;
+                    }
                 }
             }
 
@@ -403,10 +429,19 @@ const Parser = struct {
                 key_locations.items[idx] = key_location;
                 value_locations.items[idx] = value_location;
             } else {
+                const new_idx = keys.items.len;
                 try keys.append(self.arena, key);
                 try values.append(self.arena, v);
                 try key_locations.append(self.arena, key_location);
                 try value_locations.append(self.arena, value_location);
+                if (key_index.count() > 0) {
+                    try key_index.put(self.gpa_for_diags, key, new_idx);
+                } else if (keys.items.len == 16) {
+                    try key_index.ensureTotalCapacity(self.gpa_for_diags, 32);
+                    for (keys.items, 0..) |k, idx| {
+                        try key_index.put(self.gpa_for_diags, k, idx);
+                    }
+                }
             }
 
             self.skipWhitespace();
@@ -699,12 +734,16 @@ fn parseWithRecovery(gpa: std.mem.Allocator, arena: std.mem.Allocator, source: [
     };
 
     p.skipWhitespace();
+    if (p.unterminated_block_comment) {
+        p.report("Unterminated block comment.");
+        return error.UnexpectedEof;
+    }
     // TypeScript's JSON source parser represents an empty, whitespace-only,
     // or comment-only config as an empty object with no parse diagnostics.
     // `tsconfig.json` project discovery relies on that distinction: the file
     // exists and contributes default include/exclude semantics even though it
     // has no JSON expression.
-    if (p.pos == source.len and !p.unterminated_block_comment) {
+    if (p.pos == source.len) {
         return .{
             .value = .{ .object = .{
                 .keys = &.{},

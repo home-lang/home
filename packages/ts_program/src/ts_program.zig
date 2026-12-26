@@ -763,6 +763,11 @@ pub const File = struct {
     /// Set only when an absent FileId was restored in the current revision.
     /// The incremental checker uses this for program-scope invalidation.
     restored_in_revision: bool = false,
+    /// Sticky latch set by `updateSource` before invalidating the previous
+    /// compilation/source if the prior revision contributed global or ambient
+    /// declarations (so removing a `declare global`/`declare module` still
+    /// triggers a full program recheck).
+    affected_program_scope: bool = false,
     /// Monotonic identity of this file's invalidated compilation. Watch
     /// metadata dependencies from an unchanged revision remain valid when
     /// another source is incrementally recompiled.
@@ -1416,6 +1421,11 @@ pub const Program = struct {
         errdefer if (new_key) |key| self.gpa.free(key);
         if (canonical_was_missing) try self.sources.ensureUnusedCapacityContext(self.gpa, 1, self.file_name_context);
 
+        // Latch program-scope impact BEFORE invalidating the previous compilation
+        // and overwriting `canonical.source`, so removing a `declare global` or
+        // `declare module` block still forces a full program recheck.
+        const prev_affected_scope = canonical.is_declaration or isJsLikePath(canonical.path) or fileMayAffectProgramScope(canonical);
+
         // Everything after preallocation succeeds is allocation-free. Keep
         // the old map entry, source slices, compilations, owners, imports, and
         // marker snapshots intact if allocation fails.
@@ -1429,6 +1439,7 @@ pub const Program = struct {
         }
         canonical.present = true;
         canonical.restored_in_revision = canonical.restored_in_revision or was_missing or canonical_was_missing;
+        canonical.affected_program_scope = canonical.affected_program_scope or prev_affected_scope;
         canonical.source = new_dupe;
         canonical.source_markers = null;
         for (self.files.items) |file| {
@@ -5869,19 +5880,115 @@ pub const Program = struct {
             const s1 = self.files.items[pending[1]].source.len;
             if (@min(s0, s1) < 16 * 1024) worker_count = 1;
         }
+
+        // Synchronize any caller-supplied `external_resolver` across worker threads
+        // because underlying `ts_resolver.Resolver` instances mutate arenas & caches
+        // without internal locking.
+        const ExtRes = @TypeOf(options.external_resolver.?);
+        const LockedResolver = struct {
+            inner: ExtRes,
+            mutex: OwnerMutex = .{},
+
+            fn resolve(ptr: *anyopaque, specifier: []const u8, containing_file: []const u8) ?ExtRes.Resolution {
+                const self_r: *@This() = @ptrCast(@alignCast(ptr));
+                self_r.mutex.lock();
+                defer self_r.mutex.unlock();
+                return self_r.inner.resolve(specifier, containing_file);
+            }
+            fn moduleExport(ptr: *anyopaque, specifier: []const u8, containing_file: []const u8, name: []const u8) ?ExtRes.ModuleExport {
+                const self_r: *@This() = @ptrCast(@alignCast(ptr));
+                self_r.mutex.lock();
+                defer self_r.mutex.unlock();
+                return self_r.inner.moduleExport(specifier, containing_file, name);
+            }
+            fn moduleExportForPath(ptr: *anyopaque, path: []const u8, name: []const u8) ?ExtRes.ModuleExport {
+                const self_r: *@This() = @ptrCast(@alignCast(ptr));
+                self_r.mutex.lock();
+                defer self_r.mutex.unlock();
+                const f = self_r.inner.vtable.moduleExportForPath orelse return null;
+                return f(self_r.inner.ptr, path, name);
+            }
+            fn moduleExportNamesForPath(ptr: *anyopaque, path: []const u8) ?[]const []const u8 {
+                const self_r: *@This() = @ptrCast(@alignCast(ptr));
+                self_r.mutex.lock();
+                defer self_r.mutex.unlock();
+                const f = self_r.inner.vtable.moduleExportNamesForPath orelse return null;
+                return f(self_r.inner.ptr, path);
+            }
+            fn moduleExportWithMode(ptr: *anyopaque, specifier: []const u8, containing_file: []const u8, name: []const u8, mode: []const u8) ?ExtRes.ModuleExport {
+                const self_r: *@This() = @ptrCast(@alignCast(ptr));
+                self_r.mutex.lock();
+                defer self_r.mutex.unlock();
+                return self_r.inner.moduleExportWithMode(specifier, containing_file, name, mode);
+            }
+            fn moduleExportNames(ptr: *anyopaque, specifier: []const u8, containing_file: []const u8) ?[]const []const u8 {
+                const self_r: *@This() = @ptrCast(@alignCast(ptr));
+                self_r.mutex.lock();
+                defer self_r.mutex.unlock();
+                return self_r.inner.moduleExportNames(specifier, containing_file);
+            }
+            fn sameModuleExport(ptr: *anyopaque, l: []const u8, r: []const u8, containing_file: []const u8, name: []const u8) ?bool {
+                const self_r: *@This() = @ptrCast(@alignCast(ptr));
+                self_r.mutex.lock();
+                defer self_r.mutex.unlock();
+                const f = self_r.inner.vtable.sameModuleExport orelse return null;
+                return f(self_r.inner.ptr, l, r, containing_file, name);
+            }
+            fn inferredExportUnsafeReference(ptr: *anyopaque, specifier: []const u8, containing_file: []const u8, exported_name: []const u8) ?ExtRes.InferredExportUnsafeReference {
+                const self_r: *@This() = @ptrCast(@alignCast(ptr));
+                self_r.mutex.lock();
+                defer self_r.mutex.unlock();
+                return self_r.inner.inferredExportUnsafeReference(specifier, containing_file, exported_name);
+            }
+            fn commonJsExportPrivateName(ptr: *anyopaque, specifier: []const u8, containing_file: []const u8) ?ExtRes.CommonJsExportPrivateName {
+                const self_r: *@This() = @ptrCast(@alignCast(ptr));
+                self_r.mutex.lock();
+                defer self_r.mutex.unlock();
+                return self_r.inner.commonJsExportPrivateName(specifier, containing_file);
+            }
+            fn ambiguousProjectRoot(ptr: *anyopaque) ?ExtRes.AmbiguousProjectRoot {
+                const self_r: *@This() = @ptrCast(@alignCast(ptr));
+                self_r.mutex.lock();
+                defer self_r.mutex.unlock();
+                const f = self_r.inner.vtable.ambiguousProjectRoot orelse return null;
+                return f(self_r.inner.ptr);
+            }
+        };
+
+        var locked_res: LockedResolver = undefined;
+        var locked_vtable: ExtRes.VTable = undefined;
+        var effective_options = options;
+        if (worker_count > 1) {
+            if (options.external_resolver) |er| {
+                locked_res = .{ .inner = er };
+                locked_vtable = .{
+                    .resolve = LockedResolver.resolve,
+                    .moduleExport = if (er.vtable.moduleExport != null) LockedResolver.moduleExport else null,
+                    .moduleExportForPath = if (er.vtable.moduleExportForPath != null) LockedResolver.moduleExportForPath else null,
+                    .moduleExportNamesForPath = if (er.vtable.moduleExportNamesForPath != null) LockedResolver.moduleExportNamesForPath else null,
+                    .moduleExportWithMode = if (er.vtable.moduleExportWithMode != null) LockedResolver.moduleExportWithMode else null,
+                    .moduleExportNames = if (er.vtable.moduleExportNames != null) LockedResolver.moduleExportNames else null,
+                    .sameModuleExport = if (er.vtable.sameModuleExport != null) LockedResolver.sameModuleExport else null,
+                    .inferredExportUnsafeReference = if (er.vtable.inferredExportUnsafeReference != null) LockedResolver.inferredExportUnsafeReference else null,
+                    .commonJsExportPrivateName = if (er.vtable.commonJsExportPrivateName != null) LockedResolver.commonJsExportPrivateName else null,
+                    .ambiguousProjectRoot = if (er.vtable.ambiguousProjectRoot != null) LockedResolver.ambiguousProjectRoot else null,
+                };
+                effective_options.external_resolver = .{ .ptr = &locked_res, .vtable = &locked_vtable };
+            }
+        }
         if (worker_count <= 1) {
-            Worker.run(self, options, pending, globals, &cursor, &failures);
+            Worker.run(self, effective_options, pending, globals, &cursor, &failures);
         } else {
             const helper_count = worker_count - 1;
             var threads = self.gpa.alloc(std.Thread, helper_count) catch return error.OutOfMemory;
             defer self.gpa.free(threads);
             var spawned: usize = 0;
             for (threads) |*t| {
-                t.* = std.Thread.spawn(.{ .stack_size = 32 * 1024 * 1024 }, Worker.run, .{ self, options, pending, globals, &cursor, &failures }) catch break;
+                t.* = std.Thread.spawn(.{ .stack_size = 32 * 1024 * 1024 }, Worker.run, .{ self, effective_options, pending, globals, &cursor, &failures }) catch break;
                 spawned += 1;
             }
             // Put the calling thread to work alongside helpers instead of idling in join().
-            Worker.run(self, options, pending, globals, &cursor, &failures);
+            Worker.run(self, effective_options, pending, globals, &cursor, &failures);
             for (threads[0..spawned]) |t| t.join();
         }
 
@@ -7918,13 +8025,12 @@ pub const Program = struct {
         // Check BEFORE invalidating compilations whether any edited/affected file
         // contributes global or ambient declarations (e.g. editing an existing
         // `globals.d.ts`, script, or `declare global`/`declare module` file).
+        // Inspect parsed HIR top-level declarations when available so comments or
+        // string literals mentioning `"declare"`/`"namespace"` do not trigger full recompiles.
         var edited_may_affect_program_scope = false;
         for (self.files.items) |file| {
             if (!file.present or file.redirect_target != null or !affected[file.id]) continue;
-            if (file.is_declaration or isJsLikePath(file.path) or
-                (file.compilation != null and !boundSourceIsExternalModule(file.compilation.?)) or
-                file.sourceContains("declare") or file.sourceContains("namespace"))
-            {
+            if (file.affected_program_scope or file.is_declaration or isJsLikePath(file.path) or fileMayAffectProgramScope(file)) {
                 edited_may_affect_program_scope = true;
                 break;
             }
@@ -7967,7 +8073,10 @@ pub const Program = struct {
             for (self.files.items) |file| {
                 if (file.present and file.redirect_target == null) count += 1;
             }
-            for (self.files.items) |file| file.restored_in_revision = false;
+            for (self.files.items) |file| {
+                file.restored_in_revision = false;
+                file.affected_program_scope = false;
+            }
             return count;
         }
         if (self.files.items.len > first_new_id) {
@@ -7991,8 +8100,35 @@ pub const Program = struct {
             self.invalidateRevisionFiles(new_affected);
         }
         try self.compileAll(options);
-        for (self.files.items) |file| file.restored_in_revision = false;
+        for (self.files.items) |file| {
+            file.restored_in_revision = false;
+            file.affected_program_scope = false;
+        }
         return count;
+    }
+
+    fn fileMayAffectProgramScope(file: *const File) bool {
+        if (file.affected_program_scope) return true;
+        const compilation = file.compilation orelse {
+            return file.sourceContains("declare") or file.sourceContains("namespace");
+        };
+        if (!boundSourceIsExternalModule(compilation)) return true;
+        const h = &compilation.hir;
+        const root = compilation.root;
+        if (root == hir_mod_ns.none_node_id or root >= h.nodeCount()) return false;
+        const root_kind = h.kindOf(root);
+        if (root_kind != .source_file and root_kind != .block_stmt) return false;
+        for (hir_mod_ns.blockStmts(h, root)) |stmt_id| {
+            switch (h.kindOf(stmt_id)) {
+                .namespace_decl, .module_decl => return true,
+                .export_decl => {
+                    const ep = hir_mod_ns.exportOf(h, stmt_id);
+                    if (ep.is_namespace) return true;
+                },
+                else => {},
+            }
+        }
+        return false;
     }
 
     fn newFileMayAffectProgramScope(file: *const File) bool {
