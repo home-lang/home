@@ -18602,6 +18602,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this.localSettings = Object.assign(getDefaultSettings(), opts.settings || {});
         this.remoteSettings = getDefaultSettings();
         this.localWindowSize = this.localSettings.initialWindowSize;
+        this._effectiveLocalWindowSize = this.localSettings.initialWindowSize;
         this.remoteWindowSize = this.remoteSettings.initialWindowSize;
         this._streams = new Map();
         this._nextStreamId = type === HTTP2_CONSTANTS.NGHTTP2_SESSION_CLIENT ? 1 : 2;
@@ -18769,6 +18770,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             const stream = this._streams.get(streamId);
             if (stream) {
               stream._firstHeaderTime = globalThis.performance ? globalThis.performance.now() : 0;
+              const stCode = Number(headers[':status']);
+              if (stCode >= 100 && stCode < 200) {
+                if (stCode === 100) stream.emit('continue');
+                stream.emit('headers', headers, flags);
+                return;
+              }
               publishH2Dc('http2.client.stream.finish', { stream, headers, flags });
               stream.emit(stream._isPush ? 'push' : 'response', headers, flags);
               if (endStream) {
@@ -18825,6 +18832,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           this.emit('goaway', errorCode, lastStreamId, opaqueData);
           return;
         }
+        if (type === 0x0a) {
+          if (payload.length >= 2) {
+            const originLen = payload.readUInt16BE(0);
+            const origin = payload.subarray(2, 2 + originLen).toString('ascii');
+            const alt = payload.subarray(2 + originLen).toString('ascii');
+            this.emit('altsvc', alt, origin, streamId);
+          }
+          return;
+        }
       }
       request(headers = {}, opts = {}) {
         if (opts !== undefined && opts !== null && typeof opts !== 'object') {
@@ -18868,6 +18884,21 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const inputHeaders = normalizeH2InputHeaders(headers);
         const mergedRaw = Object.assign(defaults, inputHeaders);
         const validated = validateH2Headers(mergedRaw, false);
+        const rawPath = validated[':path'];
+        if (typeof rawPath === 'string' && /[\x00-\x20\x7f]/.test(rawPath)) {
+          const id = this._nextStreamId;
+          this._nextStreamId += 2;
+          const badStream = new ClientHttp2Stream(this, id);
+          badStream.rstCode = HTTP2_CONSTANTS.NGHTTP2_PROTOCOL_ERROR;
+          badStream.closed = true;
+          badStream.destroyed = true;
+          const err = nodeErr('ERR_HTTP2_STREAM_ERROR', 'Stream closed with error code NGHTTP2_PROTOCOL_ERROR');
+          queueMicrotask(() => {
+            badStream.emit('error', err);
+            badStream.emit('close');
+          });
+          return badStream;
+        }
         const id = this._nextStreamId;
         this._nextStreamId += 2;
         const stream = new ClientHttp2Stream(this, id);
@@ -18900,7 +18931,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       get state() {
         return {
-          effectiveLocalWindowSize: this.localWindowSize,
+          effectiveLocalWindowSize: this._effectiveLocalWindowSize,
           effectiveRecvDataLength: 0,
           nextStreamID: this._nextStreamId,
           localWindowSize: this.localWindowSize,
@@ -18929,9 +18960,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (!Number.isInteger(windowSize) || windowSize < 0 || windowSize > 0x7fffffff) {
           throw nodeErr('ERR_OUT_OF_RANGE', `The value of "windowSize" is out of range. It must be >= 0 && <= 2147483647. Received ${windowSize}`, RangeError);
         }
+        this._effectiveLocalWindowSize = windowSize;
         const delta = windowSize - this.localWindowSize;
-        this.localWindowSize = windowSize;
-        if (delta > 0) this._sendWindowUpdate(0, delta);
+        if (delta > 0) {
+          this.localWindowSize = windowSize;
+          this._sendWindowUpdate(0, delta);
+        }
       }
       setTimeout(msecs, cb) {
         if (typeof cb === 'function') this.once('timeout', cb);
@@ -18944,7 +18978,50 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       altsvc(alt, originOrStream) {
         if (this.destroyed || this.closed) throw nodeErr('ERR_HTTP2_INVALID_SESSION', 'The session has been destroyed');
-        void alt; void originOrStream;
+        if (typeof alt !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "alt" argument must be of type string.${h2FmtReceived(alt)}`, TypeError);
+        }
+        for (let i = 0; i < alt.length; i++) {
+          const c = alt.charCodeAt(i);
+          if (c < 0x20 || c > 0x7e) {
+            throw nodeErr('ERR_INVALID_CHAR', 'Invalid character in alt', TypeError);
+          }
+        }
+        const altBuf = Buffer.from(alt, 'ascii');
+        if (typeof originOrStream === 'number') {
+          if (!Number.isInteger(originOrStream) || originOrStream <= 0 || originOrStream >= 4294967296) {
+            throw nodeErr('ERR_OUT_OF_RANGE', `The value of "originOrStream" is out of range. It must be > 0 && < 4294967296. Received ${originOrStream}`, RangeError);
+          }
+          if (!this._streams.has(originOrStream)) return;
+          if (altBuf.length > 16382) {
+            throw nodeErr('ERR_HTTP2_ALTSVC_LENGTH', 'HTTP/2 ALTSVC frames are limited to 16382 bytes', TypeError);
+          }
+          const payload = Buffer.alloc(2 + altBuf.length);
+          payload.writeUInt16BE(0, 0);
+          altBuf.copy(payload, 2);
+          this._sendFrame(0x0a, 0, originOrStream, payload);
+          return;
+        }
+        let originStr = '';
+        if (typeof originOrStream === 'string') {
+          try { originStr = new URL(originOrStream).origin; } catch { originStr = ''; }
+        } else if (originOrStream && typeof originOrStream === 'object' && typeof originOrStream.origin === 'string') {
+          originStr = originOrStream.origin;
+        } else {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "originOrStream" argument must be of type number, string, or URL.${h2FmtReceived(originOrStream)}`, TypeError);
+        }
+        if (!originStr || originStr === 'null') {
+          throw nodeErr('ERR_HTTP2_ALTSVC_INVALID_ORIGIN', 'HTTP/2 ALTSVC frames require a valid origin', TypeError);
+        }
+        const originBuf = Buffer.from(originStr, 'ascii');
+        if (originBuf.length + altBuf.length > 16382) {
+          throw nodeErr('ERR_HTTP2_ALTSVC_LENGTH', 'HTTP/2 ALTSVC frames are limited to 16382 bytes', TypeError);
+        }
+        const payload = Buffer.alloc(2 + originBuf.length + altBuf.length);
+        payload.writeUInt16BE(originBuf.length, 0);
+        originBuf.copy(payload, 2);
+        altBuf.copy(payload, 2 + originBuf.length);
+        this._sendFrame(0x0a, 0, 0, payload);
       }
       origin(...origins) {
         if (this.destroyed || this.closed) throw nodeErr('ERR_HTTP2_INVALID_SESSION', 'The session has been destroyed');
@@ -18953,6 +19030,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       settings(newSettings = {}, cb) {
         if (this.destroyed || this.closed) throw nodeErr('ERR_HTTP2_INVALID_SESSION', 'The session has been destroyed');
         if (typeof newSettings === 'function') { cb = newSettings; newSettings = {}; }
+        if (cb !== undefined && typeof cb !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "callback" argument must be of type function.${h2FmtReceived(cb)}`, TypeError);
+        }
         const packed = getPackedSettings(newSettings || {});
         Object.assign(this.localSettings, newSettings || {});
         this._sendFrame(FRAME_SETTINGS, 0, 0, packed);
@@ -18998,16 +19078,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this.closed = true;
         if (this._timeoutTimer) { clearTimeout(this._timeoutTimer); this._timeoutTimer = null; }
         activeH2Sessions.delete(this);
-        for (const s of this._streams.values()) {
-          const wasOpen = !s.closed && !s.destroyed;
+        const pendingStreams = Array.from(this._streams.values());
+        this._streams.clear();
+        for (const s of pendingStreams) {
+          s._wasOpenAtSessionClose = !s.closed && !s.destroyed;
           s.closed = true;
           s.destroyed = true;
-          if (this.type === HTTP2_CONSTANTS.NGHTTP2_SESSION_CLIENT && wasOpen && s.listenerCount('error') > 0) {
-            s.emit('error', nodeErr('ERR_HTTP2_STREAM_CANCEL', 'The pending stream has been canceled'));
-          }
-          s.emit('close');
         }
-        this._streams.clear();
         recordH2PerfEntry('Http2Session', this._startTime, {
           type: this.type === HTTP2_CONSTANTS.NGHTTP2_SESSION_CLIENT ? 'client' : 'server',
           bytesRead: this._bytesRead,
@@ -19015,7 +19092,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           framesReceived: this._framesReceived,
           framesSent: this._framesSent,
         });
-        queueMicrotask(() => this.emit('close'));
+        queueMicrotask(() => {
+          this.emit('close');
+          for (const s of pendingStreams) {
+            if (this.type === HTTP2_CONSTANTS.NGHTTP2_SESSION_CLIENT && s._wasOpenAtSessionClose && s.listenerCount('error') > 0) {
+              s.emit('error', nodeErr('ERR_HTTP2_STREAM_CANCEL', 'The pending stream has been canceled'));
+            }
+            s.emit('close');
+          }
+        });
       }
       ref() { if (this.socket && typeof this.socket.ref === 'function') this.socket.ref(); }
       unref() { if (this.socket && typeof this.socket.unref === 'function') this.socket.unref(); }
@@ -19023,7 +19108,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
     class Http2Server extends (netMod ? netMod.Server : EventEmitter) {
       constructor(opts = {}, onRequest, isSecure = false) {
-        super();
+        super(opts);
         this._h2Opts = opts || {};
         this._isSecure = isSecure;
         this._allowHTTP1 = Boolean(opts.allowHTTP1);
@@ -19041,10 +19126,28 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             session.once('close', () => this._sessions.delete(session));
             session.on('stream', (stream, headers, flags) => {
               this.emit('stream', stream, headers, flags);
-              if (this.listenerCount('request') > 0) {
+              const hasCompatListeners = this.listenerCount('request') > 0 || this.listenerCount('checkContinue') > 0 || this.listenerCount('checkExpectation') > 0;
+              if (hasCompatListeners) {
                 const req = new Http2ServerRequest(stream, headers);
                 const res = new Http2ServerResponse(stream);
-                this.emit('request', req, res);
+                const expectHdr = headers && headers.expect !== undefined ? String(headers.expect) : undefined;
+                if (expectHdr !== undefined) {
+                  if (expectHdr.toLowerCase() === '100-continue') {
+                    if (this.listenerCount('checkContinue') > 0) {
+                      this.emit('checkContinue', req, res);
+                    } else {
+                      res.writeContinue();
+                      if (this.listenerCount('request') > 0) this.emit('request', req, res);
+                    }
+                  } else if (this.listenerCount('checkExpectation') > 0) {
+                    this.emit('checkExpectation', req, res);
+                  } else {
+                    res.statusCode = 417;
+                    res.end();
+                  }
+                } else if (this.listenerCount('request') > 0) {
+                  this.emit('request', req, res);
+                }
               }
             });
             this.emit('session', session);
@@ -19109,6 +19212,29 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       close(cb) {
         return super.close(cb);
       }
+      [Symbol.for('nodejs.rejection')](err, event, ...args) {
+        if (event === 'stream' && args[0]) {
+          const stream = args[0];
+          if (!stream.headersSent && !stream.closed && !stream.destroyed) {
+            stream.respond({ ':status': 500 });
+            stream.end();
+          } else {
+            stream.destroy(err);
+          }
+          return;
+        }
+        if (event === 'request' && args[1]) {
+          const res = args[1];
+          if (!res.headersSent && !res.writableEnded) {
+            res.statusCode = 500;
+            res.end();
+          } else if (res.stream) {
+            res.stream.destroy(err);
+          }
+          return;
+        }
+        this.emit('error', err);
+      }
     }
 
     function connectHttp2(authority, opts = {}, listener) {
@@ -19124,6 +19250,27 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (typeof listener === 'function') session.once('connect', listener);
       return session;
     }
+    connectHttp2[Symbol.for('nodejs.util.promisify.custom')] = function connectHttp2Promisified(authority, opts) {
+      return new Promise((resolve, reject) => {
+        let session;
+        try {
+          session = connectHttp2(authority, opts);
+        } catch (err) {
+          reject(err);
+          return;
+        }
+        const onConnect = () => {
+          session.removeListener('error', onError);
+          resolve(session);
+        };
+        const onError = (err) => {
+          session.removeListener('connect', onConnect);
+          reject(err);
+        };
+        session.once('connect', onConnect);
+        session.once('error', onError);
+      });
+    };
 
     class Http2ServerRequest extends EventEmitter {
       constructor(stream, headers) {
@@ -19240,6 +19387,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       hasHeader(name) { return Object.prototype.hasOwnProperty.call(this._headers, String(name).toLowerCase()); }
       removeHeader(name) { delete this._headers[String(name).toLowerCase()]; }
       flushHeaders() { this._ensureHeaders(false); }
+      writeContinue(cb) {
+        if (!this.headersSent) {
+          this.stream.additionalHeaders({ ':status': 100 });
+        }
+        if (typeof cb === 'function') queueMicrotask(cb);
+      }
       addTrailers(headers) {
         if (headers && typeof headers === 'object') {
           this._trailers = Object.assign(this._trailers || {}, headers);
