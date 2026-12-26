@@ -152,11 +152,14 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     for (let i = startIdx || 0; i < lines.length; i++) {
       const line = lines[i];
       if (!line) continue;
+      if (line.indexOf('\r') !== -1 || line.indexOf('\n') !== -1) {
+        return { error: makeErr('HPE_LF_EXPECTED', 'Parse Error: Expected LF after CR') };
+      }
       const idx = line.indexOf(':');
       if (idx <= 0) return null;
       const name = line.slice(0, idx);
       if (hasWhitespace(name)) return null;
-      const value = line.slice(idx + 1).trim();
+      const value = line.slice(idx + 1).replace(/^[ \t]+|[ \t]+$/g, '');
       addParsedHeader(headers, headersDistinct, rawHeaders, name, value);
     }
     return { headers, headersDistinct, rawHeaders };
@@ -901,11 +904,24 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         while (chunkState !== 'done') {
           if (chunkState === 'size') {
             const idx = chunkBuf.indexOf('\r\n');
-            if (idx === -1) break;
-            const line = chunkBuf.subarray(0, idx).toString('ascii').split(';')[0].trim();
+            if (idx === -1) {
+              if (chunkBuf.indexOf(0x0a) !== -1) {
+                return { error: makeErr('HPE_LF_EXPECTED', 'Parse Error: Invalid character in chunk size') };
+              }
+              break;
+            }
+            const rawLine = chunkBuf.subarray(0, idx).toString('latin1');
+            if (rawLine.indexOf('\r') !== -1 || rawLine.indexOf('\n') !== -1) {
+              return { error: makeErr('HPE_LF_EXPECTED', 'Parse Error: Invalid character in chunk size') };
+            }
+            const semi = rawLine.indexOf(';');
+            const hexPart = (semi === -1 ? rawLine : rawLine.slice(0, semi)).trim();
             chunkBuf = chunkBuf.subarray(idx + 2);
-            const n = parseInt(line, 16);
-            if (Number.isNaN(n) || n < 0) return { error: makeErr('HPE_INVALID_CHUNK_SIZE', 'Parse Error: Invalid chunk size') };
+            if (!/^[0-9a-fA-F]+$/.test(hexPart)) {
+              return { error: makeErr('HPE_INVALID_CHUNK_SIZE', 'Parse Error: Invalid chunk size') };
+            }
+            const n = parseInt(hexPart, 16);
+            if (!Number.isSafeInteger(n) || n < 0) return { error: makeErr('HPE_INVALID_CHUNK_SIZE', 'Parse Error: Invalid chunk size') };
             chunkSize = n;
             chunkState = n === 0 ? 'trailers' : 'data';
           } else if (chunkState === 'data') {
@@ -915,6 +931,9 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             chunkState = 'crlf';
           } else if (chunkState === 'crlf') {
             if (chunkBuf.byteLength < 2) break;
+            if (chunkBuf[0] !== 0x0d || chunkBuf[1] !== 0x0a) {
+              return { error: makeErr('HPE_INVALID_CHUNK_SIZE', 'Parse Error: Expected CRLF after chunk data') };
+            }
             chunkBuf = chunkBuf.subarray(2);
             chunkState = 'size';
           } else if (chunkState === 'trailers') {
@@ -966,6 +985,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       super(opts);
       if (opts.captureRejections !== undefined) this._captureRejections = Boolean(opts.captureRejections);
       this.maxHeadersCount = null;
+      this.maxHeaderSize = typeof opts.maxHeaderSize === 'number' ? opts.maxHeaderSize : 16384;
       this.timeout = 0;
       this.keepAliveTimeout = 5000;
       this.headersTimeout = 60000;
@@ -1075,7 +1095,12 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         if (this.listenerCount('clientError') > 0) {
           this.emit('clientError', err, socket);
         } else if (!socket.destroyed) {
-          socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+          if (err && err.code === 'HPE_HEADER_OVERFLOW') {
+            socket.end('HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n');
+            if (socket.listenerCount('error') > 0) socket.emit('error', err);
+          } else {
+            socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+          }
         }
       };
 
@@ -1099,12 +1124,22 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
 
           if (responsePending) break;
           const headEnd = rawBuf.indexOf(CRLF2_BUF);
+          const headerLen = headEnd === -1 ? rawBuf.byteLength : headEnd;
+          if (headerLen > this.maxHeaderSize) {
+            rawBuf = EMPTY_BUF;
+            handleClientError(makeErr('HPE_HEADER_OVERFLOW', 'Parse Error: Header overflow'));
+            return;
+          }
           if (headEnd === -1) break;
 
           const headText = rawBuf.subarray(0, headEnd).toString('latin1');
           rawBuf = headEnd + 4 >= rawBuf.byteLength ? EMPTY_BUF : rawBuf.subarray(headEnd + 4);
           const lines = headText.split('\r\n');
           const reqLine = lines[0];
+          if (reqLine.indexOf('\r') !== -1 || reqLine.indexOf('\n') !== -1) {
+            handleClientError(makeErr('HPE_LF_EXPECTED', 'Parse Error: Expected LF after CR'));
+            return;
+          }
           const parts = reqLine.split(' ');
           if (parts.length !== 3 || !parts[2].startsWith('HTTP/')) {
             handleClientError(makeErr('HPE_INVALID_METHOD', 'Parse Error: Invalid HTTP request line'));
@@ -1131,6 +1166,18 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           const parsed = parseHeaderLines(lines, 1);
           if (!parsed) {
             handleClientError(makeErr('HPE_INVALID_HEADER_TOKEN', 'Parse Error: Invalid header'));
+            return;
+          }
+          if (parsed.error) {
+            handleClientError(parsed.error);
+            return;
+          }
+          if (parsed.headersDistinct['content-length'] && parsed.headersDistinct['content-length'].length > 1) {
+            handleClientError(makeErr('HPE_UNEXPECTED_CONTENT_LENGTH', 'Parse Error: Unexpected Content-Length'));
+            return;
+          }
+          if (parsed.headers['transfer-encoding'] !== undefined && parsed.headers['content-length'] !== undefined) {
+            handleClientError(makeErr('HPE_INVALID_TRANSFER_ENCODING', 'Parse Error: Invalid Transfer-Encoding'));
             return;
           }
 
@@ -1784,8 +1831,16 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             this.destroy(makeErr('HPE_INVALID_HEADER_TOKEN', 'Parse Error: Invalid header'));
             return;
           }
+          if (parsed.error) {
+            this.destroy(parsed.error);
+            return;
+          }
           if (parsed.headersDistinct['content-length'] && parsed.headersDistinct['content-length'].length > 1) {
             this.destroy(makeErr('HPE_UNEXPECTED_CONTENT_LENGTH', 'Parse Error: Unexpected Content-Length'));
+            return;
+          }
+          if (parsed.headers['transfer-encoding'] !== undefined && parsed.headers['content-length'] !== undefined) {
+            this.destroy(makeErr('HPE_INVALID_TRANSFER_ENCODING', 'Parse Error: Invalid Transfer-Encoding'));
             return;
           }
 
