@@ -693,6 +693,15 @@ pub const Resolver = struct {
     }
 
     fn activeConditionsForResolution(self: *Resolver, containing_file: []const u8) ?[]const []const u8 {
+        if (self.config.strategy == .node16 or self.config.strategy == .nodenext) {
+            if (std.mem.endsWith(u8, containing_file, ".cts") or
+                std.mem.endsWith(u8, containing_file, ".cjs"))
+                return &require_type_reference_conditions;
+            if (std.mem.endsWith(u8, containing_file, ".mts") or
+                std.mem.endsWith(u8, containing_file, ".mjs"))
+                return &import_type_reference_conditions;
+            return null;
+        }
         if (self.config.strategy != .bundler) return null;
         if (std.mem.endsWith(u8, containing_file, ".cts") or
             std.mem.endsWith(u8, containing_file, ".cjs"))
@@ -1298,6 +1307,20 @@ pub const Resolver = struct {
                     return null; // hard rejection
                 },
                 .matched => |m| {
+                    // Bare package target in `#imports` (e.g. `"#dep": "lodash-es"`):
+                    // resolve via node_modules from `containing_file` instead of joining onto `scope.dir`.
+                    if (!std.mem.startsWith(u8, m.target, "./") and
+                        !std.mem.startsWith(u8, m.target, "../") and
+                        !isAbsolute(m.target))
+                    {
+                        if (try self.tryNodeModules(m.target, containing_file)) |r| {
+                            var out = r;
+                            out.package_json_map = true;
+                            out.package_imports_pattern = m.is_pattern;
+                            return out;
+                        }
+                        return null;
+                    }
                     const joined = try self.joinPath(scope.dir, m.target);
                     if (try self.tryFileWithExtensions(joined)) |r| {
                         return .{
@@ -1491,18 +1514,31 @@ pub const Resolver = struct {
 
     fn primeRelativeFileDirectory(self: *Resolver, base: []const u8) void {
         const directory = dirname(base);
-        const dir_key = self.relativeLookupKey(directory) catch return;
-        if (self.relative_file_directories.contains(dir_key)) return;
+        // Fast-path check without allocating in the arena on cache hits.
+        if (self.config.use_case_sensitive_file_names) {
+            if (self.relative_file_directories.contains(directory)) return;
+        } else {
+            var lower_buf: [4096]u8 = undefined;
+            if (directory.len <= lower_buf.len) {
+                for (directory, 0..) |ch, idx| lower_buf[idx] = std.ascii.toLower(ch);
+                if (self.relative_file_directories.contains(lower_buf[0..directory.len])) return;
+            }
+        }
         const entries = self.fs.readDir(self.gpa, directory) catch return;
         defer FileSystem.freeDirEntries(self.gpa, entries);
 
-        self.relative_file_directories.put(self.gpa, dir_key, {}) catch return;
+        const dir_key = self.relativeLookupKey(directory) catch return;
+        if (self.relative_file_directories.contains(dir_key)) return;
+
+        // Populate all files BEFORE marking `dir_key` primed so OOM midway
+        // cannot poison `relative_file_directories` with a partial directory listing.
         for (entries) |entry| {
             if (entry.is_dir) continue;
-            const path = self.joinPath(directory, entry.name) catch continue;
-            const file_key = self.relativeLookupKey(path) catch continue;
+            const path = self.joinPath(directory, entry.name) catch return;
+            const file_key = self.relativeLookupKey(path) catch return;
             self.relative_files.put(self.gpa, file_key, {}) catch return;
         }
+        self.relative_file_directories.put(self.gpa, dir_key, {}) catch return;
     }
 
     fn relativeLookupKey(self: *Resolver, path: []const u8) error{OutOfMemory}![]const u8 {
@@ -1999,39 +2035,85 @@ pub const Resolver = struct {
         if (self.trace != null and paths.len > 0) {
             self.traceMsg(6091, "'paths' option is specified, looking for a pattern to match module name '{s}'.", .{specifier});
         }
+        // Per TypeScript's `matchPatternOrExact`: exact match wins first,
+        // otherwise the wildcard pattern with the longest prefix wins.
+        var best_entry: ?Config.PathEntry = null;
+        var best_substitution: []const u8 = "";
+        var best_is_exact = false;
+        var best_prefix_len: usize = 0;
+
         for (paths) |entry| {
-            if (matchPattern(entry.pattern, specifier)) |substitution| {
-                self.traceMsg(6092, "Module name '{s}', matched pattern '{s}'.", .{ specifier, entry.pattern });
-                for (entry.targets) |target| {
-                    const expanded = try expandTarget(self.ar(), target, substitution);
-                    const root = if (base_url.len != 0)
-                        base_url
-                    else if (paths_base_path.len != 0)
-                        paths_base_path
-                    else if (config_file_path.len != 0)
-                        (std.fs.path.dirname(config_file_path) orelse "")
-                    else
-                        "";
-                    const full = if (root.len == 0 or isAbsolute(expanded))
-                        expanded
-                    else
-                        try self.joinPath(root, expanded);
-                    self.traceMsg(6093, "Trying substitution '{s}', candidate module location: '{s}'.", .{ target, expanded });
-                    if (try self.tryFileWithExtensions(full)) |r| {
-                        return .{
-                            .path = r.path,
-                            .source = .paths_mapping,
-                            .is_declaration = r.is_declaration,
-                        };
-                    }
-                    if (try self.tryDirectoryIndex(full)) |r| {
-                        return .{
-                            .path = r.path,
-                            .source = .paths_mapping,
-                            .is_declaration = r.is_declaration,
-                        };
+            if (std.mem.indexOfScalar(u8, entry.pattern, '*')) |star_pos| {
+                if (best_is_exact) continue;
+                if (matchPattern(entry.pattern, specifier)) |substitution| {
+                    if (best_entry == null or star_pos > best_prefix_len) {
+                        best_entry = entry;
+                        best_substitution = substitution;
+                        best_prefix_len = star_pos;
                     }
                 }
+            } else if (std.mem.eql(u8, entry.pattern, specifier)) {
+                best_entry = entry;
+                best_substitution = "";
+                best_is_exact = true;
+                break;
+            }
+        }
+
+        if (best_entry) |entry| {
+            self.traceMsg(6092, "Module name '{s}', matched pattern '{s}'.", .{ specifier, entry.pattern });
+            const root = if (base_url.len != 0)
+                base_url
+            else if (paths_base_path.len != 0)
+                paths_base_path
+            else if (config_file_path.len != 0)
+                (std.fs.path.dirname(config_file_path) orelse "")
+            else
+                "";
+            for (entry.targets) |target| {
+                const expanded = try expandTarget(self.ar(), target, best_substitution);
+                const full = if (root.len == 0 or isAbsolute(expanded))
+                    expanded
+                else
+                    try self.joinPath(root, expanded);
+                self.traceMsg(6093, "Trying substitution '{s}', candidate module location: '{s}'.", .{ target, expanded });
+                if (try self.tryFileWithExtensions(full)) |r| {
+                    return .{
+                        .path = r.path,
+                        .source = .paths_mapping,
+                        .is_declaration = r.is_declaration,
+                    };
+                }
+                if (try self.tryDirectoryIndex(full)) |r| {
+                    return .{
+                        .path = r.path,
+                        .source = .paths_mapping,
+                        .is_declaration = r.is_declaration,
+                    };
+                }
+            }
+        }
+
+        // Fall back to `baseUrl` resolution when `paths` is empty or unmatched
+        // (and specifier isn't relative/absolute/`#` private import).
+        if (base_url.len != 0 and specifier.len > 0 and specifier[0] != '#') {
+            const full = if (isAbsolute(specifier))
+                specifier
+            else
+                try self.joinPath(base_url, specifier);
+            if (try self.tryFileWithExtensions(full)) |r| {
+                return .{
+                    .path = r.path,
+                    .source = .paths_mapping,
+                    .is_declaration = r.is_declaration,
+                };
+            }
+            if (try self.tryDirectoryIndex(full)) |r| {
+                return .{
+                    .path = r.path,
+                    .source = .paths_mapping,
+                    .is_declaration = r.is_declaration,
+                };
             }
         }
         return null;
@@ -2761,8 +2843,10 @@ pub const Resolver = struct {
                 }
                 return null;
             }
-            // Pattern match (e.g. `./*`, `./foo/*`, or `./*.ts`).
+            // Pattern match (e.g. `./*`, `./foo/*`, or `./*.ts`) using Node/TS
+            // PATTERN_KEY_COMPARE: longer prefix wins, then longer full pattern (suffix) wins.
             var best_prefix_len: usize = 0;
+            var best_pat_len: usize = 0;
             var best_entry: ?std.json.Value = null;
             var best_substitution: []const u8 = "";
             var it = obj.iterator();
@@ -2770,9 +2854,12 @@ pub const Resolver = struct {
                 const pat = e.key_ptr.*;
                 const star_at = std.mem.indexOfScalar(u8, pat, '*') orelse continue;
                 const substitution = matchPattern(pat, key) orelse continue;
-                const prefix = pat[0..star_at];
-                if (prefix.len < best_prefix_len) continue;
-                best_prefix_len = prefix.len;
+                if (best_entry != null) {
+                    if (star_at < best_prefix_len) continue;
+                    if (star_at == best_prefix_len and pat.len <= best_pat_len) continue;
+                }
+                best_prefix_len = star_at;
+                best_pat_len = pat.len;
                 best_entry = e.value_ptr.*;
                 best_substitution = substitution;
             }
@@ -2782,14 +2869,10 @@ pub const Resolver = struct {
                     .matched_null => return c,
                     .invalid_target => return c,
                     .matched => |m| {
-                        // Replace the first `*` in the target with the
-                        // captured substitution. tsc's
-                        // `getPatternFromSpec` only allows one wildcard
-                        // per side and substitutes positionally — e.g.
-                        // `./types/*.d.ts` with capture `"sub"` becomes
-                        // `./types/sub.d.ts`.
-                        if (std.mem.indexOfScalar(u8, m.target, '*')) |star_at| {
-                            const expanded = try std.fmt.allocPrint(self.ar(), "{s}{s}{s}", .{ m.target[0..star_at], best_substitution, m.target[star_at + 1 ..] });
+                        // Replace ALL `*` occurrences in the target per Node.js / TS
+                        // subpath pattern spec (e.g. `./*/index-*.d.ts`).
+                        if (std.mem.indexOfScalar(u8, m.target, '*') != null) {
+                            const expanded = try std.mem.replaceOwned(u8, self.ar(), m.target, "*", best_substitution);
                             self.traceMsg(6404, "Using '{s}' subpath '{s}' with target '{s}'.", .{ kind, key, expanded });
                             return .{ .matched = .{ .target = expanded, .is_pattern = true } };
                         }
@@ -2833,15 +2916,30 @@ pub const Resolver = struct {
                 return .invalid_target;
             }
             var saw_invalid_target = false;
+            var first_matched: ?ExportsLookup = null;
             for (node.array.items) |item| {
                 if (try self.resolveConditional(item, kind, scope_dir, specifier)) |inner| {
                     switch (inner) {
                         .not_matched => {},
                         .invalid_target => saw_invalid_target = true,
-                        else => return inner,
+                        .matched_null => return inner,
+                        .matched => |m| {
+                            // Backtrack across fallback array entries when a relative
+                            // target does not exist on disk (e.g. `["./missing.js", "./ok.js"]`).
+                            if (scope_dir.len > 0 and std.mem.startsWith(u8, m.target, "./") and std.mem.indexOfScalar(u8, m.target, '*') == null) {
+                                const cand = try self.joinPath(scope_dir, m.target);
+                                if (try self.tryFileWithExtensions(cand) != null or try self.tryLoadInputFileForPath(cand) != null) {
+                                    return inner;
+                                }
+                                if (first_matched == null) first_matched = inner;
+                            } else {
+                                return inner;
+                            }
+                        },
                     }
                 }
             }
+            if (first_matched) |m| return m;
             if (saw_invalid_target) return .invalid_target;
             self.traceInvalidPackageJsonTarget(scope_dir, specifier);
             return .invalid_target;
@@ -2855,22 +2953,9 @@ pub const Resolver = struct {
         defer self.traceMsg(6416, "Exiting conditional exports.", .{});
         var saw_invalid_target = false;
 
-        var nonmatch_it = obj.iterator();
-        while (nonmatch_it.next()) |entry| {
-            const condition = entry.key_ptr.*;
-            if (std.mem.eql(u8, condition, "types") or
-                std.mem.eql(u8, condition, "default") or
-                self.hasCondition(condition))
-            {
-                continue;
-            }
-            self.traceMsg(6405, "Saw non-matching condition '{s}'.", .{condition});
-        }
-
-        // tsc's condition order for type resolution:
-        //   `types` (always first), user conditions (via `self.config.conditions`),
-        //   then `default` last.
-        // Try `types` explicitly first.
+        // TypeScript type resolution tries `"types"` first (while `exportsHasActiveNullCondition`
+        // tracks whether an active runtime condition is `null`), then evaluates all remaining
+        // conditions—including `"default"`—strictly in JSON key declaration order.
         if (obj.get("types")) |v| {
             self.traceMsg(6403, "Matched '{s}' condition '{s}'.", .{ kind, "types" });
             if (try self.resolveConditional(v, kind, scope_dir, specifier)) |inner| {
@@ -2889,8 +2974,12 @@ pub const Resolver = struct {
         var cond_it = obj.iterator();
         while (cond_it.next()) |entry| {
             const cond = entry.key_ptr.*;
-            if (std.mem.eql(u8, cond, "types") or std.mem.eql(u8, cond, "default")) continue;
-            if (!self.hasCondition(cond)) continue;
+            if (std.mem.eql(u8, cond, "types")) continue;
+            const is_active = std.mem.eql(u8, cond, "default") or self.hasCondition(cond);
+            if (!is_active) {
+                self.traceMsg(6405, "Saw non-matching condition '{s}'.", .{cond});
+                continue;
+            }
             const v = entry.value_ptr.*;
             self.traceMsg(6403, "Matched '{s}' condition '{s}'.", .{ kind, cond });
             if (try self.resolveConditional(v, kind, scope_dir, specifier)) |inner| {
@@ -2905,21 +2994,6 @@ pub const Resolver = struct {
                 }
             }
             self.traceMsg(6415, "Failed to resolve under condition '{s}'.", .{cond});
-        }
-        if (obj.get("default")) |v| {
-            self.traceMsg(6403, "Matched '{s}' condition '{s}'.", .{ kind, "default" });
-            if (try self.resolveConditional(v, kind, scope_dir, specifier)) |inner| {
-                switch (inner) {
-                    .matched => {
-                        self.traceMsg(6414, "Resolved under condition '{s}'.", .{"default"});
-                        return inner;
-                    },
-                    .matched_null => return inner,
-                    .invalid_target => saw_invalid_target = true,
-                    .not_matched => {},
-                }
-            }
-            self.traceMsg(6415, "Failed to resolve under condition '{s}'.", .{"default"});
         }
         if (saw_invalid_target) return .invalid_target;
         return .not_matched;

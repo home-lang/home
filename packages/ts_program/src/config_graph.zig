@@ -52,8 +52,13 @@ pub const Context = struct {
 
     fn resolveFileInternal(self: *Context, requested_path: []const u8) !InternalResolution {
         const config_path = try canonicalPath(self.arena, requested_path);
+        const case_sensitive = self.fs.use_case_sensitive_file_names;
         for (self.stack.items) |ancestor| {
-            if (std.ascii.eqlIgnoreCase(ancestor, config_path)) {
+            const same_path = if (case_sensitive)
+                std.mem.eql(u8, ancestor, config_path)
+            else
+                std.ascii.eqlIgnoreCase(ancestor, config_path);
+            if (same_path) {
                 const chain = try formatCycleChain(self.arena, self.stack.items, config_path);
                 try self.parse_diagnostics.append(self.arena, .{
                     .code = 18000,
@@ -218,6 +223,11 @@ pub const Context = struct {
             return try self.firstConfigCandidate(base);
         }
 
+        // Prefer package.json `"tsconfig"` / direct config fallback before generic
+        // module resolution so `"main": "index.js"` doesn't shadow `"tsconfig"`.
+        if (try self.resolvePackageConfigFallback(containing_config, specifier)) |pkg_cfg| {
+            return pkg_cfg;
+        }
         const package_resolution = self.package_resolver.resolve(specifier, containing_config) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.NotFound, error.Ambiguous, error.InvalidSpecifier => null,
@@ -225,7 +235,7 @@ pub const Context = struct {
         if (package_resolution) |resolved| {
             return try canonicalPath(self.arena, resolved.path);
         }
-        return self.resolvePackageConfigFallback(containing_config, specifier);
+        return null;
     }
 
     fn resolvePackageConfigFallback(
@@ -464,7 +474,8 @@ fn resolveFromConfig(
     config_path: []const u8,
     value: []const u8,
 ) ![]const u8 {
-    if (std.fs.path.isAbsolutePosix(value)) return value;
+    // Keep `${configDir}` unexpanded until root config finishes merging.
+    if (tsconfig.startsWithConfigDir(value) or std.fs.path.isAbsolutePosix(value)) return value;
     return std.fs.path.resolvePosix(arena, &.{ dirname(config_path), value });
 }
 

@@ -180,6 +180,9 @@ const Parser = struct {
         if (c == '\n') {
             self.line += 1;
             self.line_start = self.pos;
+        } else if (c == '\r' and (self.pos >= self.source.len or self.source[self.pos] != '\n')) {
+            self.line += 1;
+            self.line_start = self.pos;
         }
         return c;
     }
@@ -209,9 +212,9 @@ const Parser = struct {
                 ' ', '\t', '\r', '\n' => _ = self.advance(),
                 '/' => {
                     if (self.peekAt(1) == '/') {
-                        // Line comment.
+                        // Line comment (stops at LF or CR).
                         self.pos += 2;
-                        while (self.pos < self.source.len and self.source[self.pos] != '\n') self.pos += 1;
+                        while (self.pos < self.source.len and self.source[self.pos] != '\n' and self.source[self.pos] != '\r') self.pos += 1;
                     } else if (self.peekAt(1) == '*') {
                         // Block comment.
                         self.pos += 2;
@@ -246,17 +249,22 @@ const Parser = struct {
             '{' => try self.parseObject(),
             '[' => try self.parseArray(),
             '"' => Value{ .string = try self.parseString() },
-            't' => if (self.startsWith("true")) try self.parseBool() else Value{ .invalid = self.parseInvalidValue() },
-            'f' => if (self.startsWith("false")) try self.parseBool() else Value{ .invalid = self.parseInvalidValue() },
-            'n' => if (self.startsWith("null")) try self.parseNull() else Value{ .invalid = self.parseInvalidValue() },
+            't' => if (self.startsWithKeyword("true")) try self.parseBool() else Value{ .invalid = self.parseInvalidValue() },
+            'f' => if (self.startsWithKeyword("false")) try self.parseBool() else Value{ .invalid = self.parseInvalidValue() },
+            'n' => if (self.startsWithKeyword("null")) try self.parseNull() else Value{ .invalid = self.parseInvalidValue() },
             '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9' => Value{ .number = try self.parseNumber() },
             else => Value{ .invalid = self.parseInvalidValue() },
         };
     }
 
-    fn startsWith(self: *const Parser, text: []const u8) bool {
-        return self.pos + text.len <= self.source.len and
-            std.mem.eql(u8, self.source[self.pos .. self.pos + text.len], text);
+    fn startsWithKeyword(self: *const Parser, text: []const u8) bool {
+        if (self.pos + text.len > self.source.len) return false;
+        if (!std.mem.eql(u8, self.source[self.pos .. self.pos + text.len], text)) return false;
+        if (self.pos + text.len < self.source.len) {
+            const next_ch = self.source[self.pos + text.len];
+            if (std.ascii.isAlphanumeric(next_ch) or next_ch == '_' or next_ch == '$') return false;
+        }
+        return true;
     }
 
     fn parseInvalidValue(self: *Parser) Value.Invalid {
@@ -352,12 +360,17 @@ const Parser = struct {
 
             const key_location = self.currentLocation();
             const key = try self.parseString();
-            // Duplicate-key check (last-writer-wins is also acceptable;
-            // we error to match strict JSON).
-            for (keys.items) |existing| {
+            // Duplicate-key check: strict JSON rejects with DuplicateKey, while
+            // tsconfig recovery mode uses last-writer-wins (matching tsc).
+            var dup_idx: ?usize = null;
+            for (keys.items, 0..) |existing, idx| {
                 if (std.mem.eql(u8, existing, key)) {
-                    self.report("duplicate object key");
-                    return error.DuplicateKey;
+                    if (!self.recover_incomplete_objects) {
+                        self.report("duplicate object key");
+                        return error.DuplicateKey;
+                    }
+                    dup_idx = idx;
+                    break;
                 }
             }
 
@@ -385,10 +398,16 @@ const Parser = struct {
                 self.line_start = end_line_start;
                 break :blk .{ .invalid = .{ .pos = end, .line = self.line, .column = end - self.line_start } };
             } else try self.parseValue();
-            try keys.append(self.arena, key);
-            try values.append(self.arena, v);
-            try key_locations.append(self.arena, key_location);
-            try value_locations.append(self.arena, value_location);
+            if (dup_idx) |idx| {
+                values.items[idx] = v;
+                key_locations.items[idx] = key_location;
+                value_locations.items[idx] = value_location;
+            } else {
+                try keys.append(self.arena, key);
+                try values.append(self.arena, v);
+                try key_locations.append(self.arena, key_location);
+                try value_locations.append(self.arena, value_location);
+            }
 
             self.skipWhitespace();
             if (self.peek() == ',') {
@@ -499,6 +518,10 @@ const Parser = struct {
             }
             if (c == '\\') {
                 has_escape = true;
+                if (self.pos + 1 >= self.source.len) {
+                    self.report("unterminated string at EOF");
+                    return error.UnterminatedString;
+                }
                 self.pos += 2;
                 continue;
             }

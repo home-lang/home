@@ -6240,9 +6240,14 @@ fn expandConfigDirSlice(
 /// Expand TypeScript 5.5+ `${configDir}` template variables against the
 /// extending root config's absolute directory (`config_dir`).
 pub fn expandConfigDir(arena: std.mem.Allocator, cfg: *TsConfig, config_dir: []const u8) !void {
-    inline for (.{ "out_dir", "declaration_dir", "root_dir", "ts_buildinfo_file" }) |field_name| {
+    inline for (.{ "out_dir", "out_file", "declaration_dir", "root_dir", "ts_buildinfo_file" }) |field_name| {
         if (@field(cfg.compiler_options, field_name)) |value| {
             @field(cfg.compiler_options, field_name) = try expandConfigDirRelative(arena, value);
+        }
+    }
+    if (cfg.compiler_options.base_url) |base_url| {
+        if (startsWithConfigDir(base_url)) {
+            cfg.compiler_options.base_url = try expandConfigDirAbsolute(arena, base_url, config_dir);
         }
     }
     if (cfg.compiler_options.root_dirs) |dirs| {
