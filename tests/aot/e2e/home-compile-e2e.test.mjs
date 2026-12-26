@@ -1229,3 +1229,44 @@ console.log("buf_url_vrp_magic", bufUrlUpsertVrpAndMagicDiv(510, 17));
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('home compile AOT matches Node.js on Buffer binary read/write/compare, Object.isFrozen/isSealed, mod/neg-mul opts, and shifted-mul/neg-div codegen', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'home-compile-buf-rw-mod-mul-'))
+  try {
+    const src = `function bufFreezeModAndMul(x: number, y: number, fa: number, fb: number): string {
+  const bw = Buffer.alloc(10, 0);
+  const w1 = bw.writeUInt8(200, 0);
+  const w2 = bw.writeInt8(-42, 1);
+  const w3 = bw.writeUInt16BE(0x1234, 2);
+  const w4 = bw.writeInt16LE(-1234, 4);
+  const w5 = bw.writeUInt32BE(0x11223344, 6);
+  const bRead = \`\${w1}:\${w2}:\${w3}:\${w4}:\${w5}|\${bw.readUInt8(0)}:\${bw.readInt8(1)}:\${bw.readUInt16BE(2)}:\${bw.readInt16LE(4)}:\${bw.readUInt32BE(6)}\`;
+  const ba = Buffer.from("abc");
+  const bb = Buffer.from("abd");
+  const bc = Buffer.from("abc");
+  const bCmp = \`\${Buffer.compare(ba, bb)}:\${ba.compare(bc)}:\${ba.equals(bc) ? 1 : 0}:\${ba.equals(bb) ? 1 : 0}\`;
+  const o1 = Object.freeze({ k: 1 });
+  const o2 = Object.seal({ k: 2 });
+  const o3 = { k: 3 };
+  const fz = \`\${Object.isFrozen(o1) ? 1 : 0}:\${Object.isSealed(o1) ? 1 : 0}:\${Object.isExtensible(o1) ? 1 : 0}:\${Object.isFrozen(o2) ? 1 : 0}:\${Object.isSealed(o2) ? 1 : 0}:\${Object.isExtensible(o3) ? 1 : 0}:\${Object.isFrozen(42) ? 1 : 0}\`;
+  const modOpt = (x % -7) + ((x % 100) % 10) + ((x * 12) % 4) + (-(y * 7)) + ((x + 10) - (x + 3));
+  const mulDiv = (y * 10) + (y * 14) + (y * 24) + Math.trunc(x / -7) + Math.trunc(x / -4);
+  const fMinCse = Math.min(fa, fb) + Math.min(fb, fa);
+  return [bRead, bCmp, fz, \`\${modOpt}:\${mulDiv}:\${fMinCse}\`].join("##");
+}
+console.log("buf_rw_mod_mul", bufFreezeModAndMul(510, 5, 3.5, 1.25));
+`
+    const tsFile = join(dir, 'buf_rw_mod_mul.ts')
+    const outBin = join(dir, 'buf_rw_mod_mul_aot')
+    writeFileSync(tsFile, src)
+
+    const nodeOut = runCmd(process.execPath, [tsFile], dir)
+    assert.equal(nodeOut.status, 0, nodeOut.stderr)
+
+    const { run } = compileAndRunAot(tsFile, outBin, ['--no-eval'])
+    assert.equal(run.stdout, nodeOut.stdout, 'AOT output must match Node.js byte-for-byte')
+  }
+  finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

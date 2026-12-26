@@ -1929,3 +1929,104 @@ test "AOT end-to-end compiles and runs Buffer, URL.parse, Map.getOrInsertCompute
     ;
     try testing.expectEqualStrings(expected_stdout, aot_run.stdout);
 }
+
+test "AOT end-to-end compiles and runs path.*, Buffer binary read/write/compare, Object.isFrozen/isSealed, mod/neg-mul opts, and shifted-mul/neg-div codegen" {
+    const testing = std.testing;
+    if (builtin.cpu.arch != .aarch64 or builtin.os.tag != .macos) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    var threaded = Io.Threaded.init(alloc, .{ .environ = std.testing.environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    Io.Dir.cwd().access(io, "zig-out/lib/libhome-aot-rt.a", .{}) catch return error.SkipZigTest;
+
+    const dir = "/tmp/home_aot_path_buf_rw_mod_mul_e2e";
+    {
+        const rm = std.process.run(alloc, io, .{ .argv = &.{ "rm", "-rf", dir } }) catch null;
+        if (rm) |r| {
+            alloc.free(r.stdout);
+            alloc.free(r.stderr);
+        }
+    }
+    defer {
+        const rm = std.process.run(alloc, io, .{ .argv = &.{ "rm", "-rf", dir } }) catch null;
+        if (rm) |r| {
+            alloc.free(r.stdout);
+            alloc.free(r.stderr);
+        }
+    }
+    try Io.Dir.cwd().createDirPath(io, dir);
+
+    const src =
+        \\function pathBufFreezeModAndMul(x: number, y: number, fa: number, fb: number): string {
+        \\  const pInfo = [
+        \\    path.join("/a", "b", "../c", "file.ts"),
+        \\    path.normalize("//a//b/../c/./d/"),
+        \\    path.basename("/a/b/file.ts", ".ts"),
+        \\    path.dirname("/a/b/c.ts"),
+        \\    path.extname("index.coffee.md"),
+        \\    path.extname(".hidden"),
+        \\    `${path.isAbsolute("/x") ? 1 : 0}:${path.isAbsolute("rel") ? 1 : 0}:${path.sep}:${path.delimiter}`,
+        \\  ].join("|");
+        \\  const bw = Buffer.alloc(10, 0);
+        \\  const w1 = bw.writeUInt8(200, 0);
+        \\  const w2 = bw.writeInt8(-42, 1);
+        \\  const w3 = bw.writeUInt16BE(0x1234, 2);
+        \\  const w4 = bw.writeInt16LE(-1234, 4);
+        \\  const w5 = bw.writeUInt32BE(0x11223344, 6);
+        \\  const bRead = `${w1}:${w2}:${w3}:${w4}:${w5}|${bw.readUInt8(0)}:${bw.readInt8(1)}:${bw.readUInt16BE(2)}:${bw.readInt16LE(4)}:${bw.readUInt32BE(6)}`;
+        \\  const ba = Buffer.from("abc");
+        \\  const bb = Buffer.from("abd");
+        \\  const bc = Buffer.from("abc");
+        \\  const bCmp = `${Buffer.compare(ba, bb)}:${ba.compare(bc)}:${ba.equals(bc) ? 1 : 0}:${ba.equals(bb) ? 1 : 0}`;
+        \\  const o1 = Object.freeze({ k: 1 });
+        \\  const o2 = Object.seal({ k: 2 });
+        \\  const o3 = { k: 3 };
+        \\  const fz = `${Object.isFrozen(o1) ? 1 : 0}:${Object.isSealed(o1) ? 1 : 0}:${Object.isExtensible(o1) ? 1 : 0}:${Object.isFrozen(o2) ? 1 : 0}:${Object.isSealed(o2) ? 1 : 0}:${Object.isExtensible(o3) ? 1 : 0}:${Object.isFrozen(42) ? 1 : 0}`;
+        \\  const modOpt = (x % -7) + ((x % 100) % 10) + ((x * 12) % 4) + (-(y * 7)) + ((x + 10) - (x + 3));
+        \\  const mulDiv = (y * 10) + (y * 14) + (y * 24) + Math.trunc(x / -7) + Math.trunc(x / -4);
+        \\  const fMinCse = Math.min(fa, fb) + Math.min(fb, fa);
+        \\  return [pInfo, bRead, bCmp, fz, `${modOpt}:${mulDiv}:${fMinCse}`].join("##");
+        \\}
+        \\console.log(pathBufFreezeModAndMul(510, 5, 3.5, 1.25));
+    ;
+    const entry_path = dir ++ "/path_buf_rw_mod_mul.ts";
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = entry_path, .data = src });
+
+    const mg = @import("module_graph.zig");
+    const sema_mod = @import("sema.zig");
+    const cp_mod = @import("const_pool.zig");
+    const lower_mod = @import("lower.zig");
+
+    var graph = try mg.ModuleGraph.loadFromEntry(alloc, io, entry_path);
+    defer graph.deinit();
+    var sema = try sema_mod.ProgramSema.analyze(alloc, &graph);
+    defer sema.deinit();
+    var pool = cp_mod.ConstPool.init(alloc);
+    defer pool.deinit();
+    var mod_ir = try lower_mod.LowerContext.lowerGraph(alloc, &graph, &sema, &pool);
+    defer mod_ir.deinit();
+    _ = try opt_mod.optimizeModule(alloc, &mod_ir, .O2);
+    try mod_ir.verify();
+
+    const opts = LinkOptions{
+        .cache_dir = dir ++ "/cache",
+        .runtime_archive = "zig-out/lib/libhome-aot-rt.a",
+    };
+    var cached = try emitCachedObject(alloc, io, &mod_ir, src, entry_path, opts);
+    defer cached.deinit(alloc);
+
+    const exe_out = dir ++ "/path_buf_rw_mod_mul_bin";
+    try linkExecutable(alloc, io, &.{cached.obj_path}, exe_out, opts);
+
+    const aot_run = try std.process.run(alloc, io, .{ .argv = &.{exe_out} });
+    defer alloc.free(aot_run.stdout);
+    defer alloc.free(aot_run.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, aot_run.term);
+
+    const expected_stdout =
+        \\/a/c/file.ts|/a/c/d/|file|/a/b|.md||1:0:/::##1:2:4:6:10|200:-42:4660:-1234:287454020##-1:0:1:0##1:1:0:0:1:1:1##-22:41:2.5
+        \\
+    ;
+    try testing.expectEqualStrings(expected_stdout, aot_run.stdout);
+}
