@@ -1201,7 +1201,8 @@ pub const Emitter = struct {
         strip_undefined: bool,
         readonly_tuple: bool,
     ) TypeRenderErr!void {
-        if (rec_depth > 8) {
+        // `stack` stops cycles; these stop a type that keeps growing.
+        if (rec_depth > 32 or (rec_depth > 8 and buf.items.len > 64 * 1024)) {
             try buf.appendSlice(self.gpa, "any");
             return;
         }
@@ -6064,6 +6065,33 @@ test "d.ts: a quoted accessor signature is read by its unquoted name" {
         \\}
         \\export declare const v: number;
         \\export declare const w: string;
+        \\
+    );
+}
+
+test "d.ts: deeply nested types print in full" {
+    try expectInferred(
+        \\export const a = { b: { c: { d: { e: { f: { g: { h: { i: { j: 1 } } } } } } } } };
+    ,
+        \\export declare const a: {
+        \\    b: {
+        \\        c: {
+        \\            d: {
+        \\                e: {
+        \\                    f: {
+        \\                        g: {
+        \\                            h: {
+        \\                                i: {
+        \\                                    j: number;
+        \\                                };
+        \\                            };
+        \\                        };
+        \\                    };
+        \\                };
+        \\            };
+        \\        };
+        \\    };
+        \\};
         \\
     );
 }
