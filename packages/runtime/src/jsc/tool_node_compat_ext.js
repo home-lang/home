@@ -15680,6 +15680,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     const FRAME_PRIORITY = 0x2;
     const FRAME_RST_STREAM = 0x3;
     const FRAME_SETTINGS = 0x4;
+    const FRAME_PUSH_PROMISE = 0x5;
     const FRAME_PING = 0x6;
     const FRAME_GOAWAY = 0x7;
     const FRAME_WINDOW_UPDATE = 0x8;
@@ -15709,35 +15710,77 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       NGHTTP2_ENHANCE_YOUR_CALM: 0xb,
       NGHTTP2_INADEQUATE_SECURITY: 0xc,
       NGHTTP2_HTTP_1_1_REQUIRED: 0xd,
+      NGHTTP2_DEFAULT_WEIGHT: 16,
       NGHTTP2_SETTINGS_HEADER_TABLE_SIZE: 1,
       NGHTTP2_SETTINGS_ENABLE_PUSH: 2,
       NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS: 3,
       NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE: 4,
       NGHTTP2_SETTINGS_MAX_FRAME_SIZE: 5,
       NGHTTP2_SETTINGS_MAX_HEADER_LIST_SIZE: 6,
+      NGHTTP2_SETTINGS_ENABLE_CONNECT_PROTOCOL: 8,
       DEFAULT_SETTINGS_HEADER_TABLE_SIZE: 4096,
       DEFAULT_SETTINGS_ENABLE_PUSH: 1,
       DEFAULT_SETTINGS_INITIAL_WINDOW_SIZE: 65535,
       DEFAULT_SETTINGS_MAX_FRAME_SIZE: 16384,
       DEFAULT_SETTINGS_MAX_CONCURRENT_STREAMS: 4294967295,
       DEFAULT_SETTINGS_MAX_HEADER_LIST_SIZE: 65535,
+      DEFAULT_SETTINGS_ENABLE_CONNECT_PROTOCOL: 0,
+      PADDING_STRATEGY_NONE: 0,
+      PADDING_STRATEGY_ALIGNED: 1,
+      PADDING_STRATEGY_MAX: 2,
+      PADDING_STRATEGY_CALLBACK: 1,
       HTTP2_HEADER_STATUS: ':status',
       HTTP2_HEADER_METHOD: ':method',
       HTTP2_HEADER_AUTHORITY: ':authority',
       HTTP2_HEADER_SCHEME: ':scheme',
       HTTP2_HEADER_PATH: ':path',
-      HTTP2_HEADER_CONTENT_TYPE: 'content-type',
+      HTTP2_HEADER_PROTOCOL: ':protocol',
+      HTTP2_HEADER_ACCEPT: 'accept',
+      HTTP2_HEADER_ACCEPT_CHARSET: 'accept-charset',
+      HTTP2_HEADER_ACCEPT_ENCODING: 'accept-encoding',
+      HTTP2_HEADER_ACCEPT_LANGUAGE: 'accept-language',
+      HTTP2_HEADER_AUTHORIZATION: 'authorization',
+      HTTP2_HEADER_CACHE_CONTROL: 'cache-control',
+      HTTP2_HEADER_CONTENT_DISPOSITION: 'content-disposition',
+      HTTP2_HEADER_CONTENT_ENCODING: 'content-encoding',
       HTTP2_HEADER_CONTENT_LENGTH: 'content-length',
+      HTTP2_HEADER_CONTENT_TYPE: 'content-type',
+      HTTP2_HEADER_COOKIE: 'cookie',
+      HTTP2_HEADER_DATE: 'date',
+      HTTP2_HEADER_ETAG: 'etag',
+      HTTP2_HEADER_HOST: 'host',
+      HTTP2_HEADER_LOCATION: 'location',
+      HTTP2_HEADER_ORIGIN: 'origin',
+      HTTP2_HEADER_REFERER: 'referer',
+      HTTP2_HEADER_SERVER: 'server',
+      HTTP2_HEADER_SET_COOKIE: 'set-cookie',
+      HTTP2_HEADER_TE: 'te',
+      HTTP2_HEADER_USER_AGENT: 'user-agent',
+      HTTP2_METHOD_CONNECT: 'CONNECT',
+      HTTP2_METHOD_DELETE: 'DELETE',
       HTTP2_METHOD_GET: 'GET',
+      HTTP2_METHOD_HEAD: 'HEAD',
+      HTTP2_METHOD_OPTIONS: 'OPTIONS',
+      HTTP2_METHOD_PATCH: 'PATCH',
       HTTP2_METHOD_POST: 'POST',
       HTTP2_METHOD_PUT: 'PUT',
-      HTTP2_METHOD_DELETE: 'DELETE',
-      HTTP2_METHOD_HEAD: 'HEAD',
+      HTTP_STATUS_CONTINUE: 100,
       HTTP_STATUS_OK: 200,
+      HTTP_STATUS_CREATED: 201,
+      HTTP_STATUS_ACCEPTED: 202,
       HTTP_STATUS_NO_CONTENT: 204,
+      HTTP_STATUS_PARTIAL_CONTENT: 206,
+      HTTP_STATUS_MOVED_PERMANENTLY: 301,
+      HTTP_STATUS_FOUND: 302,
+      HTTP_STATUS_NOT_MODIFIED: 304,
       HTTP_STATUS_BAD_REQUEST: 400,
+      HTTP_STATUS_UNAUTHORIZED: 401,
+      HTTP_STATUS_FORBIDDEN: 403,
       HTTP_STATUS_NOT_FOUND: 404,
+      HTTP_STATUS_METHOD_NOT_ALLOWED: 405,
       HTTP_STATUS_INTERNAL_SERVER_ERROR: 500,
+      HTTP_STATUS_BAD_GATEWAY: 502,
+      HTTP_STATUS_SERVICE_UNAVAILABLE: 503,
     });
 
     const sensitiveHeaders = Symbol('nodejs.http2.sensitiveHeaders');
@@ -15821,16 +15864,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           continue;
         }
         sawRegular = true;
-        if (key !== key.toLowerCase() || !HEADER_NAME_RE.test(key)) {
-          throw nodeErr('ERR_INVALID_HTTP_TOKEN', `Header name must be a valid lowercase HTTP/2 token: "${key}"`, TypeError);
+        const lowerKey = key.toLowerCase();
+        if (!HEADER_NAME_RE.test(lowerKey)) {
+          throw nodeErr('ERR_INVALID_HTTP_TOKEN', `Header name must be a valid HTTP/2 token: "${key}"`, TypeError);
         }
-        if (FORBIDDEN_H2_HEADERS.has(key)) {
-          throw nodeErr('ERR_HTTP2_INVALID_CONNECTION_HEADERS', `HTTP/1 Connection specific headers are forbidden: "${key}"`);
+        if (FORBIDDEN_H2_HEADERS.has(lowerKey)) {
+          throw nodeErr('ERR_HTTP2_INVALID_CONNECTION_HEADERS', `HTTP/1 Connection specific headers are forbidden: "${lowerKey}"`);
         }
-        if (key === 'te' && String(val).toLowerCase() !== 'trailers') {
+        if (lowerKey === 'te' && String(val).toLowerCase() !== 'trailers') {
           throw nodeErr('ERR_HTTP2_INVALID_CONNECTION_HEADERS', 'Only "trailers" is allowed for the "te" header in HTTP/2');
         }
-        normalized[key] = Array.isArray(val) ? val.map(String) : String(val);
+        normalized[lowerKey] = Array.isArray(val) ? val.map(String) : String(val);
       }
       return normalized;
     }
@@ -15890,6 +15934,91 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this._bytesWritten = 0;
       }
       setEncoding(enc) { this._encoding = enc; return this; }
+      get writableEnded() { return Boolean(this._endRequested); }
+      get readableEnded() { return Boolean(this._remoteEnded); }
+      get pending() { return this.id === undefined; }
+      get pushAllowed() { return Boolean(this.session && this.session.remoteSettings && this.session.remoteSettings.enablePush); }
+      resume() { return this; }
+      pause() { return this; }
+      pipe(dest, opts) {
+        const endOnFinish = !opts || opts.end !== false;
+        this.on('data', (c) => { if (typeof dest.write === 'function') dest.write(c); });
+        if (endOnFinish) this.once('end', () => { if (typeof dest.end === 'function') dest.end(); });
+        return dest;
+      }
+      setTimeout(msecs, cb) {
+        if (typeof cb === 'function') this.once('timeout', cb);
+        if (this._timeoutTimer) { clearTimeout(this._timeoutTimer); this._timeoutTimer = null; }
+        if (msecs > 0 && Number.isFinite(msecs)) {
+          this._timeoutTimer = setTimeout(() => { if (!this.closed && !this.destroyed) this.emit('timeout'); }, msecs);
+          if (this._timeoutTimer && typeof this._timeoutTimer.unref === 'function') this._timeoutTimer.unref();
+        }
+        return this;
+      }
+      priority(opts = {}) {
+        if (opts && typeof opts === 'object') {
+          if (opts.weight !== undefined && typeof opts.weight !== 'number') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.weight" property must be of type number.', TypeError);
+          }
+          if (opts.parent !== undefined && typeof opts.parent !== 'number') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.parent" property must be of type number.', TypeError);
+          }
+          if (opts.exclusive !== undefined && typeof opts.exclusive !== 'boolean') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.exclusive" property must be of type boolean.', TypeError);
+          }
+        }
+        const buf = Buffer.alloc(5);
+        buf.writeUInt32BE(((opts && opts.exclusive ? 0x80000000 : 0) | ((opts && opts.parent ? opts.parent : 0) & 0x7fffffff)) >>> 0, 0);
+        buf[4] = Math.max(0, Math.min(255, ((opts && opts.weight !== undefined ? opts.weight : 16) - 1) | 0));
+        this.session._sendFrame(FRAME_PRIORITY, 0, this.id, buf);
+      }
+      additionalHeaders(headers = {}) {
+        if (this.closed || this.destroyed) throw nodeErr('ERR_HTTP2_INVALID_STREAM', 'The stream has been destroyed');
+        const validated = validateH2Headers(headers, true);
+        this.session._sendFrame(FRAME_HEADERS, FLAG_END_HEADERS, this.id, encodeHeaderBlock(validated));
+      }
+      sendTrailers(headers = {}) {
+        if (this.closed || this.destroyed) throw nodeErr('ERR_HTTP2_INVALID_STREAM', 'The stream has been destroyed');
+        const validated = validateH2Headers(headers, true);
+        this.session._sendFrame(FRAME_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, this.id, encodeHeaderBlock(validated));
+        this._endRequested = true;
+        this._sentEndData = true;
+        this._maybeClose();
+      }
+      pushStream(headers = {}, opts, cb) {
+        if (typeof opts === 'function') { cb = opts; opts = {}; }
+        if (typeof cb !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+        }
+        if (this.closed || this.destroyed || !this.session || this.session.destroyed || this.session.closed) {
+          const err = nodeErr('ERR_HTTP2_INVALID_STREAM', 'The stream has been destroyed');
+          queueMicrotask(() => cb(err));
+          return;
+        }
+        const reqHdrs = this._requestHeaders || {};
+        const merged = Object.assign(
+          {
+            ':method': 'GET',
+            ':scheme': reqHdrs[':scheme'] || 'http',
+            ':authority': reqHdrs[':authority'] || reqHdrs.host || 'localhost',
+            ':path': '/',
+          },
+          headers
+        );
+        const validated = validateH2Headers(merged, false);
+        const pushId = this.session._nextStreamId;
+        this.session._nextStreamId += 2;
+        const pushStream = new Http2Stream(this.session, pushId);
+        pushStream._isPush = true;
+        pushStream._remoteEnded = true;
+        this.session._streams.set(pushId, pushStream);
+        const hdrBlock = encodeHeaderBlock(validated);
+        const payload = Buffer.alloc(4 + hdrBlock.length);
+        payload.writeUInt32BE(pushId & 0x7fffffff, 0);
+        hdrBlock.copy(payload, 4);
+        this.session._sendFrame(FRAME_PUSH_PROMISE, FLAG_END_HEADERS, this.id, payload);
+        queueMicrotask(() => cb(null, pushStream, validated));
+      }
       get state() {
         return {
           localWindowSize: this.localWindowSize,
@@ -16190,6 +16319,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           const endStream = Boolean(flags & FLAG_END_STREAM);
           if (this.type === HTTP2_CONSTANTS.NGHTTP2_SESSION_SERVER) {
             const stream = new Http2Stream(this, streamId);
+            stream._requestHeaders = headers;
             stream._firstHeaderTime = globalThis.performance ? globalThis.performance.now() : 0;
             this._streams.set(streamId, stream);
             this.emit('stream', stream, headers, flags);
@@ -16201,7 +16331,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             const stream = this._streams.get(streamId);
             if (stream) {
               stream._firstHeaderTime = globalThis.performance ? globalThis.performance.now() : 0;
-              stream.emit('response', headers, flags);
+              stream.emit(stream._isPush ? 'push' : 'response', headers, flags);
               if (endStream) {
                 stream._remoteEnded = true;
                 stream.emit('end');
@@ -16209,6 +16339,22 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               }
             }
           }
+          return;
+        }
+        if (type === FRAME_PUSH_PROMISE) {
+          if (payload.length < 4) { this.goaway(HTTP2_CONSTANTS.NGHTTP2_FRAME_SIZE_ERROR); return; }
+          const promisedId = payload.readUInt32BE(0) & 0x7fffffff;
+          let promisedHeaders;
+          try { promisedHeaders = decodeHeaderBlock(payload.subarray(4)); } catch {
+            this.goaway(HTTP2_CONSTANTS.NGHTTP2_COMPRESSION_ERROR);
+            return;
+          }
+          const pushStream = new Http2Stream(this, promisedId);
+          pushStream._isPush = true;
+          pushStream._endRequested = true;
+          pushStream._sentEndData = true;
+          this._streams.set(promisedId, pushStream);
+          this.emit('stream', pushStream, promisedHeaders, flags);
           return;
         }
         if (type === FRAME_DATA) {
@@ -16236,14 +16382,49 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
       }
       request(headers = {}, opts = {}) {
-        if (this.destroyed || this.closed) throw nodeErr('ERR_HTTP2_INVALID_SESSION', 'The session has been destroyed');
-        const merged = Object.assign({ ':method': 'GET', ':path': '/' }, headers);
+        if (opts !== undefined && opts !== null && typeof opts !== 'object') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+        }
+        const o = opts || {};
+        if (o.endStream !== undefined && typeof o.endStream !== 'boolean') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.endStream" property must be of type boolean.', TypeError);
+        }
+        if (o.parent !== undefined && typeof o.parent !== 'number') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.parent" property must be of type number.', TypeError);
+        }
+        if (o.exclusive !== undefined && typeof o.exclusive !== 'boolean') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.exclusive" property must be of type boolean.', TypeError);
+        }
+        if (o.silent !== undefined && typeof o.silent !== 'boolean') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.silent" property must be of type boolean.', TypeError);
+        }
+        if (o.weight !== undefined && typeof o.weight !== 'number') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.weight" property must be of type number.', TypeError);
+        }
+        if (o.waitForTrailers !== undefined && typeof o.waitForTrailers !== 'boolean') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.waitForTrailers" property must be of type boolean.', TypeError);
+        }
+        if (this.destroyed || this.closed) {
+          const deadStream = new Http2Stream(this, undefined);
+          deadStream.closed = true;
+          deadStream.destroyed = true;
+          const err = nodeErr('ERR_HTTP2_INVALID_SESSION', 'The session has been destroyed');
+          queueMicrotask(() => {
+            if (deadStream.listenerCount('error') > 0) deadStream.emit('error', err);
+            deadStream.emit('close');
+          });
+          return deadStream;
+        }
+        const defaults = { ':method': 'GET', ':path': '/' };
+        if (this._scheme) defaults[':scheme'] = this._scheme;
+        if (this._authority) defaults[':authority'] = this._authority;
+        const merged = Object.assign(defaults, headers);
         const validated = validateH2Headers(merged, false);
         const id = this._nextStreamId;
         this._nextStreamId += 2;
         const stream = new Http2Stream(this, id);
         this._streams.set(id, stream);
-        const endStream = opts.endStream !== undefined ? Boolean(opts.endStream) : (validated[':method'] === 'GET' || validated[':method'] === 'HEAD');
+        const endStream = o.endStream !== undefined ? Boolean(o.endStream) : (validated[':method'] === 'GET' || validated[':method'] === 'HEAD');
         const flags = FLAG_END_HEADERS | (endStream ? FLAG_END_STREAM : 0);
         this._sendFrame(FRAME_HEADERS, flags, id, encodeHeaderBlock(validated));
         if (endStream) {
@@ -16252,13 +16433,60 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         return stream;
       }
+      setNextStreamID(id = 1) {
+        if (this.destroyed || this.closed) throw nodeErr('ERR_HTTP2_INVALID_SESSION', 'The session has been destroyed');
+        if (typeof id !== 'number') {
+          const recv = id === null ? ' Received null' : id === undefined ? ' Received undefined'
+            : typeof id === 'string' ? ` Received type string ('${id}')`
+            : typeof id === 'boolean' ? ` Received type boolean (${id})`
+            : typeof id === 'symbol' ? ` Received type symbol (${String(id)})`
+            : typeof id === 'function' ? ` Received function ${id.name || ''}`.trimEnd()
+            : ` Received an instance of ${(id.constructor && id.constructor.name) || 'Object'}`;
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "id" argument must be of type number.${recv}`, TypeError);
+        }
+        if (!Number.isInteger(id) || id <= 0 || id > 0xffffffff) {
+          throw nodeErr('ERR_OUT_OF_RANGE', `The value of "id" is out of range. It must be > 0 and <= 4294967295. Received ${id}`, RangeError);
+        }
+        this._nextStreamId = id;
+      }
+      setLocalWindowSize(windowSize) {
+        if (this.destroyed || this.closed) throw nodeErr('ERR_HTTP2_INVALID_SESSION', 'The session has been destroyed');
+        if (typeof windowSize !== 'number') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "windowSize" argument must be of type number.', TypeError);
+        }
+        if (!Number.isInteger(windowSize) || windowSize < 0 || windowSize > 0x7fffffff) {
+          throw nodeErr('ERR_OUT_OF_RANGE', `The value of "windowSize" is out of range. Received ${windowSize}`, RangeError);
+        }
+        const delta = windowSize - this.localWindowSize;
+        this.localWindowSize = windowSize;
+        if (delta > 0) this._sendWindowUpdate(0, delta);
+      }
+      setTimeout(msecs, cb) {
+        if (typeof cb === 'function') this.once('timeout', cb);
+        if (this._timeoutTimer) { clearTimeout(this._timeoutTimer); this._timeoutTimer = null; }
+        if (msecs > 0 && Number.isFinite(msecs)) {
+          this._timeoutTimer = setTimeout(() => { if (!this.closed && !this.destroyed) this.emit('timeout'); }, msecs);
+          if (this._timeoutTimer && typeof this._timeoutTimer.unref === 'function') this._timeoutTimer.unref();
+        }
+        return this;
+      }
+      altsvc(alt, originOrStream) {
+        if (this.destroyed || this.closed) throw nodeErr('ERR_HTTP2_INVALID_SESSION', 'The session has been destroyed');
+        void alt; void originOrStream;
+      }
+      origin(...origins) {
+        if (this.destroyed || this.closed) throw nodeErr('ERR_HTTP2_INVALID_SESSION', 'The session has been destroyed');
+        void origins;
+      }
       settings(newSettings = {}, cb) {
+        if (this.destroyed || this.closed) throw nodeErr('ERR_HTTP2_INVALID_SESSION', 'The session has been destroyed');
         if (typeof newSettings === 'function') { cb = newSettings; newSettings = {}; }
         Object.assign(this.localSettings, newSettings);
         this._sendFrame(FRAME_SETTINGS, 0, 0, getPackedSettings(newSettings));
         if (typeof cb === 'function') this.once('localSettings', () => cb(null, this.localSettings, 0));
       }
       ping(payload, cb) {
+        if (this.destroyed || this.closed) throw nodeErr('ERR_HTTP2_INVALID_SESSION', 'The session has been destroyed');
         if (typeof payload === 'function') { cb = payload; payload = Buffer.alloc(8); }
         const p = Buffer.isBuffer(payload) ? payload : Buffer.from(payload || Buffer.alloc(8));
         if (p.length !== 8) throw nodeErr('ERR_HTTP2_PING_LENGTH', 'HTTP2 ping payload must be 8 bytes', RangeError);
@@ -16268,6 +16496,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return true;
       }
       goaway(code = 0, lastStreamId = 0, opaqueData) {
+        if (this.destroyed || this.closed) throw nodeErr('ERR_HTTP2_INVALID_SESSION', 'The session has been destroyed');
         const extra = opaqueData ? (Buffer.isBuffer(opaqueData) ? opaqueData : Buffer.from(opaqueData)) : Buffer.alloc(0);
         const buf = Buffer.alloc(8 + extra.length);
         buf.writeUInt32BE(lastStreamId & 0x7fffffff, 0);
@@ -16278,8 +16507,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       close(cb) {
         if (typeof cb === 'function') this.once('close', cb);
         if (this.closed) return;
-        this.closed = true;
         this.goaway(HTTP2_CONSTANTS.NGHTTP2_NO_ERROR);
+        this.closed = true;
         if (this.socket && !this.socket.destroyed) this.socket.end();
         this._finalizeSession();
       }
@@ -16294,10 +16523,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (this.destroyed) return;
         this.destroyed = true;
         this.closed = true;
+        if (this._timeoutTimer) { clearTimeout(this._timeoutTimer); this._timeoutTimer = null; }
         activeH2Sessions.delete(this);
         for (const s of this._streams.values()) {
+          const wasOpen = !s.closed && !s.destroyed;
           s.closed = true;
           s.destroyed = true;
+          if (wasOpen && s.listenerCount('error') > 0) {
+            s.emit('error', nodeErr('ERR_HTTP2_STREAM_CANCEL', 'The pending stream has been canceled'));
+          }
           s.emit('close');
         }
         this._streams.clear();
@@ -16413,6 +16647,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const sock = netMod.connect({ port, host, localAddress: opts.localAddress, localPort: opts.localPort });
       sock.alpnProtocol = u.protocol === 'https:' ? 'h2' : 'h2c';
       const session = new Http2Session(HTTP2_CONSTANTS.NGHTTP2_SESSION_CLIENT, sock, opts);
+      session._scheme = (u.protocol || 'http:').replace(/:$/, '');
+      session._authority = u.host || `${host}:${port}`;
       if (typeof listener === 'function') session.once('connect', listener);
       return session;
     }
