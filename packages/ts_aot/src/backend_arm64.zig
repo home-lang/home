@@ -2848,8 +2848,14 @@ pub const Arm64SsaBackend = struct {
             },
             .typeof_val => {
                 if (plan.locs[inst.id] == .none) return;
-                try self.asm_buf.movRegImm64(.x0, inst.imm_i64);
-                try self.emitCallSymbol("__home_rt_typeof_simple");
+                if (inst.imm_i64 == 0 and inst.a != ir.NONE_VAL) {
+                    const ra = try self.loadValToReg(plan, inst.a, .x0);
+                    if (ra != .x0) try self.asm_buf.movRegReg(.x0, ra);
+                    try self.emitCallSymbol("__home_rt_typeof_nanbox");
+                } else {
+                    try self.asm_buf.movRegImm64(.x0, inst.imm_i64);
+                    try self.emitCallSymbol("__home_rt_typeof_simple");
+                }
                 try self.storeRegToVal(plan, inst.id, .x0);
             },
             .alloc_closure => {

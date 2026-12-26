@@ -712,51 +712,44 @@ pub export fn __home_rt_console_write_val(val_bits: u64) callconv(.c) void {
     }
     switch (v.tag() orelse .undefined) {
         .undefined => {
-            const s = "undefined";
-            _ = std.c.write(1, s.ptr, s.len);
+            writeAllFd(1, "undefined");
             return;
         },
         .null => {
-            const s = "null";
-            _ = std.c.write(1, s.ptr, s.len);
+            writeAllFd(1, "null");
             return;
         },
         .boolean => {
-            const s = if (v.asBool()) "true" else "false";
-            _ = std.c.write(1, s.ptr, s.len);
+            writeAllFd(1, if (v.asBool()) "true" else "false");
             return;
         },
         .closure => {
-            const s = "[Function]";
-            _ = std.c.write(1, s.ptr, s.len);
+            writeAllFd(1, "[Function]");
             return;
         },
         .string => {
             const sc = v.asPtr(StrCell);
-            if (sc.len > 0) _ = std.c.write(1, sc.ptr, sc.len);
+            if (sc.len > 0) writeAllFd(1, sc.ptr[0..sc.len]);
             return;
         },
         else => {},
     }
     const txt = formatValueAlloc(std.heap.c_allocator, v) catch return;
     defer std.heap.c_allocator.free(txt);
-    if (txt.len > 0) _ = std.c.write(1, txt.ptr, txt.len);
+    if (txt.len > 0) writeAllFd(1, txt);
 }
 
 pub export fn __home_rt_console_write_space() callconv(.c) void {
-    const sp = " ";
-    _ = std.c.write(1, sp.ptr, 1);
+    writeAllFd(1, " ");
 }
 
 pub export fn __home_rt_console_write_nl() callconv(.c) void {
-    const nl = "\n";
-    _ = std.c.write(1, nl.ptr, 1);
+    writeAllFd(1, "\n");
 }
 
 pub export fn __home_rt_console_log_str(s: ?*const SimpleStr) callconv(.c) void {
     const str = s orelse {
-        const u = "undefined\n";
-        _ = std.c.write(1, u.ptr, u.len);
+        writeAllFd(1, "undefined\n");
         return;
     };
     const bytes = str.slice();
@@ -765,12 +758,67 @@ pub export fn __home_rt_console_log_str(s: ?*const SimpleStr) callconv(.c) void 
         var stack_buf: [4096]u8 = undefined;
         @memcpy(stack_buf[0..bytes.len], bytes);
         stack_buf[bytes.len] = '\n';
-        _ = std.c.write(1, &stack_buf, bytes.len + 1);
+        writeAllFd(1, stack_buf[0 .. bytes.len + 1]);
         return;
     }
-    _ = std.c.write(1, bytes.ptr, bytes.len);
-    const nl = "\n";
-    _ = std.c.write(1, nl.ptr, 1);
+    writeAllFd(1, bytes);
+    writeAllFd(1, "\n");
+}
+
+/// Format and print a packed array (`elem_kind`: 0=i64, 1=f64, 2=js_string, 3=bool) matching Node.js `[ 1, 2, 3 ]`.
+pub export fn __home_rt_console_print_packed_arr(arr_opt: ?*const PackedArray, elem_kind: i64, with_nl: i64) callconv(.c) void {
+    const arr = arr_opt orelse {
+        writeAllFd(1, if (with_nl != 0) "undefined\n" else "undefined");
+        return;
+    };
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(std.heap.c_allocator);
+    if (arr.len == 0 or arr.data == null) {
+        out.appendSlice(std.heap.c_allocator, "[]") catch return;
+    } else {
+        const data = arr.data.?;
+        out.appendSlice(std.heap.c_allocator, "[ ") catch return;
+        const limit: usize = @min(@as(usize, @intCast(arr.len)), 100);
+        var i: usize = 0;
+        while (i < limit) : (i += 1) {
+            if (i > 0) out.appendSlice(std.heap.c_allocator, ", ") catch return;
+            const raw = data[i];
+            switch (elem_kind) {
+                1 => {
+                    var fbuf: [64]u8 = undefined;
+                    const s = formatF64Into(&fbuf, @bitCast(raw), false) orelse "0";
+                    out.appendSlice(std.heap.c_allocator, s) catch return;
+                },
+                2 => {
+                    if (raw == 0) {
+                        out.appendSlice(std.heap.c_allocator, "undefined") catch return;
+                    } else {
+                        const sp: *const SimpleStr = @ptrFromInt(@as(usize, @intCast(raw)));
+                        out.append(std.heap.c_allocator, '\'') catch return;
+                        out.appendSlice(std.heap.c_allocator, sp.slice()) catch return;
+                        out.append(std.heap.c_allocator, '\'') catch return;
+                    }
+                },
+                3 => {
+                    out.appendSlice(std.heap.c_allocator, if (raw != 0) "true" else "false") catch return;
+                },
+                else => {
+                    var ibuf: [32]u8 = undefined;
+                    const iv: i64 = @bitCast(raw);
+                    const s = std.fmt.bufPrint(&ibuf, "{d}", .{iv}) catch "0";
+                    out.appendSlice(std.heap.c_allocator, s) catch return;
+                },
+            }
+        }
+        if (arr.len > limit) {
+            var mbuf: [48]u8 = undefined;
+            const more = std.fmt.bufPrint(&mbuf, ", ... {d} more items", .{arr.len - limit}) catch "";
+            out.appendSlice(std.heap.c_allocator, more) catch return;
+        }
+        out.appendSlice(std.heap.c_allocator, " ]") catch return;
+    }
+    if (with_nl != 0) out.append(std.heap.c_allocator, '\n') catch return;
+    writeAllFd(1, out.items);
 }
 
 pub export fn __home_rt_console_log_val(val_bits: u64) callconv(.c) void {
@@ -1219,6 +1267,29 @@ pub export fn __home_rt_typeof_simple(kind: u64) callconv(.c) *const SimpleStr {
         5 => &TYPEOF_FUNCTION,
         else => &TYPEOF_UNDEFINED,
     };
+}
+
+/// Exact ECMA-262 runtime `typeof` on a NaN-boxed value.
+pub export fn __home_rt_typeof_nanbox(val_bits: u64) callconv(.c) *const SimpleStr {
+    const v = Value.fromBits(val_bits);
+    if (v.isNumber()) return &TYPEOF_NUMBER;
+    return switch (v.tag() orelse .undefined) {
+        .undefined => &TYPEOF_UNDEFINED,
+        .null, .object, .array => &TYPEOF_OBJECT,
+        .boolean => &TYPEOF_BOOLEAN,
+        .string => &TYPEOF_STRING,
+        .closure => &TYPEOF_FUNCTION,
+    };
+}
+
+/// Exact ECMA-262 runtime `ToBoolean` on a NaN-boxed value (returns 0 or 1).
+pub export fn __home_rt_truthy_nanbox(val_bits: u64) callconv(.c) i64 {
+    return if (Value.fromBits(val_bits).toBoolean()) 1 else 0;
+}
+
+/// Exact ECMA-262 abstract equality `==` on two NaN-boxed values (returns 0 or 1).
+pub export fn __home_rt_loose_eq_nanbox(a_bits: u64, b_bits: u64) callconv(.c) i64 {
+    return if (Value.looseEquals(Value.fromBits(a_bits), Value.fromBits(b_bits))) 1 else 0;
 }
 
 /// Unboxed packed 64-bit array (`i64` / `f64`) runtime helpers.

@@ -1847,8 +1847,15 @@ pub const X64SsaBackend = struct {
             },
             .typeof_val => {
                 if (plan.locs[inst.id] == .none) return;
-                try self.asm_buf.movRegImm64(self.argReg(0), inst.imm_i64);
-                _ = try self.emitCallSymbol("__home_rt_typeof_simple");
+                if (inst.imm_i64 == 0 and inst.a != ir.NONE_VAL) {
+                    const a0 = self.argReg(0);
+                    const ra = try self.loadValToReg(plan, inst.a, a0);
+                    if (ra != a0) try self.asm_buf.movRegReg(a0, ra);
+                    _ = try self.emitCallSymbol("__home_rt_typeof_nanbox");
+                } else {
+                    try self.asm_buf.movRegImm64(self.argReg(0), inst.imm_i64);
+                    _ = try self.emitCallSymbol("__home_rt_typeof_simple");
+                }
                 try self.storeRegToVal(plan, inst.id, .rax);
             },
             .alloc_closure => {
