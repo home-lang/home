@@ -216,10 +216,10 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   }
 
   function callbackify(original) {
-    if (typeof original !== 'function') argError('ERR_INVALID_ARG_TYPE', 'The "original" argument must be of type function.');
+    if (typeof original !== 'function') argError('ERR_INVALID_ARG_TYPE', `The "original" argument must be of type function. Received ${formatInvalidTypeVal(original)}`);
     function callbackified(...args) {
       const cb = args.pop();
-      if (typeof cb !== 'function') argError('ERR_INVALID_ARG_TYPE', 'The last argument must be of type function.');
+      if (typeof cb !== 'function') argError('ERR_INVALID_ARG_TYPE', `The last argument must be of type function. Received ${formatInvalidTypeVal(cb)}`);
       const next = (globalThis.process && typeof globalThis.process.nextTick === 'function') ? globalThis.process.nextTick : queueMicrotask;
       let ret;
       try {
@@ -265,6 +265,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   function formatInvalidTypeVal(val) {
     if (val === null) return 'null';
     if (val === undefined) return 'undefined';
+    if (typeof val === 'string') return `type string ('${val}')`;
     if (typeof val === 'function') return `function ${val.name}`;
     if (typeof val === 'object') return `an instance of ${(val.constructor && val.constructor.name) || 'Object'}`;
     return `type ${typeof val} (${String(val)})`;
@@ -493,24 +494,43 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       throw e;
     }
   };
+  function isThenableObj(v) {
+    return v !== null && typeof v === 'object' && typeof v.then === 'function' && typeof v.catch === 'function';
+  }
   assert.rejects = async function rejects(asyncFn, error, message) {
     if (typeof error === 'string') { message = error; error = undefined; }
     validateErrorSpecArg(error);
-    if (typeof asyncFn !== 'function' && (asyncFn === null || (typeof asyncFn !== 'object' && typeof asyncFn !== 'function') || typeof asyncFn.then !== 'function')) {
-      argError('ERR_INVALID_ARG_TYPE', 'The "asyncFn" argument must be of type function or an instance of Promise.');
+    if (typeof asyncFn !== 'function' && !isThenableObj(asyncFn)) {
+      argError('ERR_INVALID_ARG_TYPE', `The "asyncFn" argument must be of type function or an instance of Promise. Received ${formatInvalidTypeVal(asyncFn)}`);
     }
     let caught = false, thrown;
     try {
       const promise = typeof asyncFn === 'function' ? asyncFn() : asyncFn;
-      if (promise === null || (typeof promise !== 'object' && typeof promise !== 'function') || typeof promise.then !== 'function') {
+      if (!isThenableObj(promise)) {
         argError('ERR_INVALID_RETURN_VALUE', 'Expected instance of Promise to be returned from the "asyncFn" function.');
       }
       await promise;
     } catch (e) { caught = true; thrown = e; }
-    if (!caught) failAssert(undefined, error, 'rejects', message || 'Missing expected rejection.', rejects);
-    if (error !== undefined && !matchesErrorSpec(thrown, error)) {
-      if (message instanceof Error) throw message;
-      failAssert(thrown, error, 'rejects', message || 'Rejected error did not match expected specification');
+    if (!caught) {
+      const nameTag = (typeof error === 'function' && error.name) ? ` (${error.name})` : '';
+      failAssert(undefined, error, 'rejects', message || `Missing expected rejection${nameTag}.`, rejects);
+    }
+    if (error !== undefined) {
+      if (typeof error === 'function' && !(error.prototype !== undefined && thrown instanceof error) && error !== Error && !Error.isPrototypeOf(error)) {
+        const res = error(thrown);
+        if (res !== true) {
+          if (message instanceof Error) throw message;
+          const fnName = error.name ? `"${error.name}" ` : '';
+          const inspected = typeof utilApi.inspect === 'function' ? utilApi.inspect(res) : String(res);
+          const caughtStr = thrown && typeof thrown === 'object' ? `${thrown.name || 'Error'}: ${thrown.message || ''}` : String(thrown);
+          failAssert(thrown, error, 'rejects', message || `The ${fnName}validation function is expected to return "true". Received ${inspected}\n\nCaught error:\n\n${caughtStr}`, rejects);
+        }
+        return;
+      }
+      if (!matchesErrorSpec(thrown, error)) {
+        if (message instanceof Error) throw message;
+        failAssert(thrown, error, 'rejects', message || 'Rejected error did not match expected specification', rejects);
+      }
     }
   };
   assert.doesNotReject = async function doesNotReject(asyncFn, error, message) {
@@ -518,15 +538,18 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     if (error !== undefined && !(error instanceof RegExp) && typeof error !== 'function') {
       argError('ERR_INVALID_ARG_TYPE', 'The "error" argument must be of type function or an instance of RegExp.');
     }
-    if (typeof asyncFn !== 'function' && (asyncFn === null || (typeof asyncFn !== 'object' && typeof asyncFn !== 'function') || typeof asyncFn.then !== 'function')) {
-      argError('ERR_INVALID_ARG_TYPE', 'The "asyncFn" argument must be of type function or an instance of Promise.');
+    if (typeof asyncFn !== 'function' && !isThenableObj(asyncFn)) {
+      argError('ERR_INVALID_ARG_TYPE', `The "asyncFn" argument must be of type function or an instance of Promise. Received ${formatInvalidTypeVal(asyncFn)}`);
     }
     try {
       const promise = typeof asyncFn === 'function' ? asyncFn() : asyncFn;
+      if (!isThenableObj(promise)) {
+        argError('ERR_INVALID_RETURN_VALUE', 'Expected instance of Promise to be returned from the "asyncFn" function.');
+      }
       await promise;
     } catch (e) {
       if (error === undefined || matchesErrorSpec(e, error)) {
-        failAssert(e, undefined, 'doesNotReject', message || `Got unwanted rejection: ${e && e.message ? e.message : String(e)}`);
+        failAssert(e, undefined, 'doesNotReject', message || `Got unwanted rejection: ${e && e.message ? e.message : String(e)}`, doesNotReject);
       }
       throw e;
     }

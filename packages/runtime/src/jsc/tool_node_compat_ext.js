@@ -71,8 +71,22 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const effDelay = Number.isFinite(d) && d > 0 && d <= 2147483647 ? Math.trunc(d) : 1;
       const numericId = kind === 'immediate' ? 0 : nextTimerNumericId++;
       const wrappedFn = kind === 'interval'
-        ? (...cbArgs) => fn.apply(wrapper, cbArgs)
+        ? (...cbArgs) => {
+            if (wrapper._destroyed || wrapper._idleTimeout === -1 || wrapper._onTimeout === null) {
+              wrapper.close();
+              return;
+            }
+            const res = fn.apply(wrapper, cbArgs);
+            if (wrapper._destroyed || wrapper._idleTimeout === -1 || wrapper._onTimeout === null) {
+              wrapper.close();
+            }
+            return res;
+          }
         : (...cbArgs) => {
+            if (wrapper._destroyed || wrapper._idleTimeout === -1 || wrapper._onTimeout === null) {
+              wrapper.close();
+              return;
+            }
             wrapper._destroyed = true;
             if (numericId) idToWrapper.delete(numericId);
             return fn.apply(wrapper, cbArgs);
@@ -87,6 +101,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const entry = { inner, kind, numericId };
       const wrapper = {
         _destroyed: false,
+        _idleTimeout: kind === 'immediate' ? -1 : effDelay,
+        _onTimeout: fn,
+        close() {
+          wrapper._destroyed = true;
+          wrapper._idleTimeout = -1;
+          if (numericId) idToWrapper.delete(numericId);
+          if (kind === 'interval') origClearInterval(inner);
+          else if (kind === 'immediate') origClearImmediate(inner);
+          else origClearTimeout(inner);
+          return wrapper;
+        },
         ref() {
           refd = true;
           if (inner && typeof inner.ref === 'function') inner.ref();
@@ -576,7 +601,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof content !== 'string') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "content" argument must be of type string.', TypeError);
         }
-        const out = Object.create(null);
+        const out = {};
         const text = content.replace(/\r\n?/g, '\n');
         let i = 0;
         const len = text.length;
