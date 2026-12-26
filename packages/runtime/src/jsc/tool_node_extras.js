@@ -1381,8 +1381,66 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   builtins['node:console'] = globalThis.console;
 
   // ---- node:url legacy helpers ----
+  let emittedDep0170 = false;
+  const BAD_IDNA_CHARS_RE = /[#%/:?@[\\\]^|]/;
   urlApi.parse = function parseUrl(urlStr, parseQueryString = false) {
-    if (typeof urlStr !== 'string') argError('ERR_INVALID_ARG_TYPE', 'url must be a string');
+    if (typeof urlStr !== 'string') {
+      argError('ERR_INVALID_ARG_TYPE', 'The "url" argument must be of type string.' + formatReceivedType(urlStr));
+    }
+    // Check scheme://authority edge cases before WHATWG URL parsing
+    const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//.exec(urlStr);
+    if (schemeMatch) {
+      const rest = urlStr.slice(schemeMatch[0].length);
+      const authEnd = rest.search(/[/?#]/);
+      const authority = authEnd === -1 ? rest : rest.slice(0, authEnd);
+      const atIdx = authority.lastIndexOf('@');
+      const authPart = atIdx !== -1 ? authority.slice(0, atIdx) : null;
+      const hostPort = atIdx !== -1 ? authority.slice(atIdx + 1) : authority;
+      if (authPart !== null && authPart.includes('%')) {
+        // Throws native URIError (without Node .code) on malformed percent-encoding
+        decodeURIComponent(authPart);
+      }
+      if (hostPort.startsWith('[')) {
+        const closeBracket = hostPort.indexOf(']');
+        const v6 = closeBracket === -1 ? hostPort.slice(1) : hostPort.slice(1, closeBracket);
+        if (closeBracket === -1 || v6.includes('\0') || /[^0-9a-fA-F:.]/.test(v6)) {
+          const e = new TypeError(`Invalid URL`);
+          e.code = 'ERR_INVALID_URL';
+          e.input = urlStr;
+          throw e;
+        }
+      } else {
+        const colonIdx = hostPort.indexOf(':');
+        const hostOnly = colonIdx === -1 ? hostPort : hostPort.slice(0, colonIdx);
+        const portPart = colonIdx === -1 ? '' : hostPort.slice(colonIdx + 1);
+        if (hostOnly) {
+          for (let i = 0; i < hostOnly.length; i++) {
+            const cc = hostOnly.charCodeAt(i);
+            if (cc >= 0x80) {
+              const cp = hostOnly.codePointAt(i);
+              const ch = String.fromCodePoint(cp);
+              if (cp === 0x00ad || BAD_IDNA_CHARS_RE.test(ch.normalize('NFKD'))) {
+                const e = new TypeError('Invalid URL');
+                e.code = 'ERR_INVALID_URL';
+                e.input = urlStr;
+                throw e;
+              }
+              if (cp > 0xffff) i++;
+            }
+          }
+        }
+        if (colonIdx !== -1 && portPart.length > 0 && !/^\d+$/.test(portPart)) {
+          if (!emittedDep0170 && globalThis.process && typeof globalThis.process.emitWarning === 'function') {
+            emittedDep0170 = true;
+            globalThis.process.emitWarning(
+              `The URL ${urlStr} is invalid. Future versions of Node.js will throw an error.`,
+              'DeprecationWarning',
+              'DEP0170'
+            );
+          }
+        }
+      }
+    }
     const URLCtor = urlApi.URL || globalThis.URL;
     let parsed;
     try {
@@ -4911,6 +4969,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     if (urlApi) {
       if (typeof urlApi.domainToASCII !== 'function') {
         urlApi.domainToASCII = function domainToASCII(domain) {
+          if (arguments.length < 1) {
+            argError('ERR_MISSING_ARGS', 'The "domain" argument must be specified');
+          }
           const s = String(domain);
           if (!s) return '';
           try {
@@ -4923,6 +4984,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       }
       if (typeof urlApi.domainToUnicode !== 'function') {
         urlApi.domainToUnicode = function domainToUnicode(domain) {
+          if (arguments.length < 1) {
+            argError('ERR_MISSING_ARGS', 'The "domain" argument must be specified');
+          }
           const s = String(domain);
           if (!s) return '';
           try { return punycodeApi.toUnicode(s); } catch { return ''; }

@@ -6500,9 +6500,27 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         objectURLStore.delete(String(url));
       };
     }
+    const origCanParse = typeof globalThis.URL.canParse === 'function' ? globalThis.URL.canParse.bind(globalThis.URL) : null;
+    globalThis.URL.canParse = function canParse(input, base) {
+      if (arguments.length < 1) {
+        throw nodeErr('ERR_MISSING_ARGS', 'The "url" argument must be specified', TypeError);
+      }
+      if (origCanParse) {
+        return arguments.length >= 2 ? origCanParse(input, base) : origCanParse(input);
+      }
+      try {
+        // eslint-disable-next-line no-new
+        if (base !== undefined) new globalThis.URL(input, base);
+        else new globalThis.URL(input);
+        return true;
+      } catch {
+        return false;
+      }
+    };
     if (builtins.url && builtins.url.URL) {
       builtins.url.URL.createObjectURL = globalThis.URL.createObjectURL;
       builtins.url.URL.revokeObjectURL = globalThis.URL.revokeObjectURL;
+      builtins.url.URL.canParse = globalThis.URL.canParse;
     }
     if (builtins.buffer && typeof builtins.buffer.resolveObjectURL !== 'function') {
       builtins.buffer.resolveObjectURL = function resolveObjectURL(id) {
@@ -6510,6 +6528,52 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return objectURLStore.get(id);
       };
     }
+  }
+
+  // WHATWG TextDecoder Node.js error codes (ERR_ENCODING_NOT_SUPPORTED, ERR_ENCODING_INVALID_ENCODED_DATA, ERR_INVALID_ARG_TYPE)
+  if (typeof globalThis.TextDecoder === 'function') {
+    const OrigTextDecoder = globalThis.TextDecoder;
+    const NON_WHATWG_WS_OR_NUL_RE = /[\u0000\u000b\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]/;
+    class CompatTextDecoder extends OrigTextDecoder {
+      constructor(label = 'utf-8', options) {
+        if (options !== undefined && options !== null && typeof options !== 'object') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+        }
+        const rawLabel = label === undefined ? 'utf-8' : String(label);
+        if (NON_WHATWG_WS_OR_NUL_RE.test(rawLabel)) {
+          throw nodeErr('ERR_ENCODING_NOT_SUPPORTED', `The "${rawLabel}" encoding is not supported`, RangeError);
+        }
+        const trimmedLabel = rawLabel.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, '');
+        try {
+          super(trimmedLabel, options === null ? undefined : options);
+        } catch (err) {
+          if (err && typeof err === 'object' && !err.code) err.code = 'ERR_ENCODING_NOT_SUPPORTED';
+          throw err;
+        }
+      }
+      decode(input, options) {
+        if (input !== undefined) {
+          const isValidBuf = ArrayBuffer.isView(input)
+            || input instanceof ArrayBuffer
+            || (typeof SharedArrayBuffer === 'function' && input instanceof SharedArrayBuffer);
+          if (!isValidBuf) {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "input" argument must be an instance of ArrayBuffer or ArrayBufferView.', TypeError);
+          }
+        }
+        if (options !== undefined && options !== null && typeof options !== 'object') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+        }
+        try {
+          return super.decode(input, options === null ? undefined : options);
+        } catch (err) {
+          if (err && typeof err === 'object' && !err.code) err.code = 'ERR_ENCODING_INVALID_ENCODED_DATA';
+          throw err;
+        }
+      }
+    }
+    globalThis.TextDecoder = CompatTextDecoder;
+    if (builtins.util) builtins.util.TextDecoder = CompatTextDecoder;
+    if (builtins['node:util']) builtins['node:util'].TextDecoder = CompatTextDecoder;
   }
 
   // Web Platform Globals (ErrorEvent, CloseEvent, CustomEvent, ProgressEvent, Performance*, Math.sumPrecise, global EventTarget)
