@@ -2034,3 +2034,113 @@ test "AOT end-to-end compiles and runs path.*, Buffer binary read/write/compare,
     ;
     try testing.expectEqualStrings(expected_stdout, aot_run.stdout);
 }
+
+test "AOT native binary matches Node.js on fs sync I/O, os.*, path.resolve/relative, Buffer float/BigInt64, cmp-combining, and const-index array codegen" {
+    const testing = std.testing;
+    if (builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+
+    const alloc = testing.allocator;
+    const io = testing.io;
+    const dir = "/tmp/home_aot_fs_os_buf64_cmp_test";
+    if (Io.Dir.cwd().openDir(io, dir, .{})) |d| {
+        var mut_d = d;
+        mut_d.close(io);
+        Io.Dir.cwd().deleteTree(io, dir) catch {};
+    } else |_| {}
+    defer Io.Dir.cwd().deleteTree(io, dir) catch {};
+    try Io.Dir.cwd().createDirPath(io, dir);
+
+    const src =
+        \\import fs from "node:fs";
+        \\import os from "node:os";
+        \\import path from "node:path";
+        \\function fsOsBufCmpAndArr(a: number, b: number, fa: number): string {
+        \\  const base = "/tmp/home_aot_fs_os_buf64_cmp_test/fsroot";
+        \\  const sub = path.join(base, "sub");
+        \\  fs.mkdirSync(sub, { recursive: true });
+        \\  const f1 = path.join(sub, "a.txt");
+        \\  const f2 = path.join(sub, "b.txt");
+        \\  const f3 = path.join(sub, "c.txt");
+        \\  const fb = path.join(sub, "raw.bin");
+        \\  fs.writeFileSync(f1, "hello");
+        \\  fs.appendFileSync(f1, " world");
+        \\  const ex1 = fs.existsSync(f1) ? 1 : 0;
+        \\  const s1 = fs.readFileSync(f1, "utf8");
+        \\  const s2 = fs.readFileSync(f1, { encoding: "utf8" });
+        \\  fs.copyFileSync(f1, f2);
+        \\  fs.renameSync(f2, f3);
+        \\  const s3 = fs.readFileSync(f3, "utf8");
+        \\  fs.writeFileSync(fb, Buffer.from("Home"));
+        \\  const rb = fs.readFileSync(fb);
+        \\  const binInfo = `${Buffer.isBuffer(rb) ? 1 : 0}:${rb.length}:${rb.toString("utf8")}`;
+        \\  const entries = fs.readdirSync(sub);
+        \\  entries.sort();
+        \\  const listStr = entries.join(",");
+        \\  fs.unlinkSync(f1);
+        \\  fs.unlinkSync(f3);
+        \\  fs.unlinkSync(fb);
+        \\  const exAfter = fs.existsSync(f1) ? 1 : 0;
+        \\  const osInfo = `${os.platform().length > 0 ? 1 : 0}:${os.arch().length > 0 ? 1 : 0}:${os.EOL.length}:${os.availableParallelism() >= 1 ? 1 : 0}:${os.homedir().length > 0 ? 1 : 0}:${os.tmpdir().length > 0 ? 1 : 0}:${os.hostname().length > 0 ? 1 : 0}`;
+        \\  const pInfo = `${path.resolve("/a/b", "c", "../d")}|${path.resolve("/a/b", "/x/y")}|${path.relative("/data/orandea/test/aaa", "/data/orandea/impl/bbb")}|${path.relative("/a/b", "/a/b")}|${path.relative("/a/b", "/a/b/c/d")}`;
+        \\  let buf = Buffer.alloc(40, 0);
+        \\  const o1 = buf.writeFloatBE(1.5, 0);
+        \\  const o2 = buf.writeFloatLE(-2.25, 4);
+        \\  const o3 = buf.writeDoubleBE(3.5, 8);
+        \\  const o4 = buf.writeDoubleLE(-12.75, 16);
+        \\  const o5 = buf.writeBigInt64BE(-1234567890123n, 24);
+        \\  const o6 = buf.writeBigInt64LE(9876543210987n, 32);
+        \\  const bi1 = buf.readBigInt64BE(24);
+        \\  const bi2 = buf.readBigInt64LE(32);
+        \\  const bufInfo = `${o1}:${o2}:${o3}:${o4}:${o5}:${o6}|${buf.readFloatBE(0)}:${buf.readFloatLE(4)}:${buf.readDoubleBE(8)}:${buf.readDoubleLE(16)}|${typeof bi1}:${String(bi1)}:${String(bi2)}`;
+        \\  const cmpOpt = ((a < b || a === b) ? 1 : 0) + ((a <= b && a >= b) ? 2 : 0) + ((a < 10 && a < 20) ? 4 : 0) + ((a === 5 && a === 6) ? 8 : 0) + (((a | 4) === 0) ? 16 : 0) + (((a & 7) !== 8) ? 32 : 0) + (((a + b) === a) ? 64 : 0) + (((a ^ b) === a) ? 128 : 0);
+        \\  const rndOpt = (a > 0 ? Math.floor(fa) : Math.ceil(fa)) + (b === 0 ? Math.trunc(fa) : Math.fround(fa));
+        \\  const iarr = [10, 20, 30, 40];
+        \\  iarr[2] = 99;
+        \\  const farr = [1.5, 2.5, 3.5];
+        \\  const arrInfo = `${iarr[0]}:${iarr[2]}:${iarr[3]}:${farr[0] + farr[2]}`;
+        \\  return [`${ex1}:${s1}:${s2}:${s3}:${binInfo}:${listStr}:${exAfter}`, osInfo, pInfo, bufInfo, `${cmpOpt}:${rndOpt}:${arrInfo}`].join("##");
+        \\}
+        \\console.log(fsOsBufCmpAndArr(5, 5, 3.75));
+        \\console.log(fsOsBufCmpAndArr(7, 0, -2.25));
+    ;
+    const entry_path = dir ++ "/fs_os_buf64_cmp.ts";
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = entry_path, .data = src });
+
+    const mg = @import("module_graph.zig");
+    const sema_mod = @import("sema.zig");
+    const cp_mod = @import("const_pool.zig");
+    const lower_mod = @import("lower.zig");
+
+    var graph = try mg.ModuleGraph.loadFromEntry(alloc, io, entry_path);
+    defer graph.deinit();
+    var sema = try sema_mod.ProgramSema.analyze(alloc, &graph);
+    defer sema.deinit();
+    var pool = cp_mod.ConstPool.init(alloc);
+    defer pool.deinit();
+    var mod_ir = try lower_mod.LowerContext.lowerGraph(alloc, &graph, &sema, &pool);
+    defer mod_ir.deinit();
+    _ = try opt_mod.optimizeModule(alloc, &mod_ir, .O2);
+    try mod_ir.verify();
+
+    const opts = LinkOptions{
+        .cache_dir = dir ++ "/cache",
+        .runtime_archive = "zig-out/lib/libhome-aot-rt.a",
+    };
+    var cached = try emitCachedObject(alloc, io, &mod_ir, src, entry_path, opts);
+    defer cached.deinit(alloc);
+
+    const exe_out = dir ++ "/fs_os_buf64_cmp_bin";
+    try linkExecutable(alloc, io, &.{cached.obj_path}, exe_out, opts);
+
+    const aot_run = try std.process.run(alloc, io, .{ .argv = &.{exe_out} });
+    defer alloc.free(aot_run.stdout);
+    defer alloc.free(aot_run.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, aot_run.term);
+
+    const expected_stdout =
+        \\1:hello world:hello world:hello world:1:4:Home:a.txt,c.txt,raw.bin:0##1:1:1:1:1:1:1##/a/b/d|/x/y|../../impl/bbb||c/d##4:8:16:24:32:40|1.5:-2.25:3.5:-12.75|bigint:-1234567890123:9876543210987##39:6.75:10:99:40:5
+        \\1:hello world:hello world:hello world:1:4:Home:a.txt,c.txt,raw.bin:0##1:1:1:1:1:1:1##/a/b/d|/x/y|../../impl/bbb||c/d##4:8:16:24:32:40|1.5:-2.25:3.5:-12.75|bigint:-1234567890123:9876543210987##228:-5:10:99:40:5
+        \\
+    ;
+    try testing.expectEqualStrings(expected_stdout, aot_run.stdout);
+}

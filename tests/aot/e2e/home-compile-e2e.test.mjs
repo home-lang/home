@@ -1270,3 +1270,74 @@ console.log("buf_rw_mod_mul", bufFreezeModAndMul(510, 5, 3.5, 1.25));
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('home compile AOT matches Node.js on fs sync I/O, os.*, path.resolve/relative, Buffer float/BigInt64, cmp-combining, and const-index array codegen', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'home-compile-fs-os-buf64-'))
+  try {
+    const src = `import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+function fsOsBufCmpAndArr(a: number, b: number, fa: number): string {
+  const base = ${JSON.stringify(join(dir, 'fsroot'))};
+  const sub = path.join(base, "sub");
+  fs.mkdirSync(sub, { recursive: true });
+  const f1 = path.join(sub, "a.txt");
+  const f2 = path.join(sub, "b.txt");
+  const f3 = path.join(sub, "c.txt");
+  const fb = path.join(sub, "raw.bin");
+  fs.writeFileSync(f1, "hello");
+  fs.appendFileSync(f1, " world");
+  const ex1 = fs.existsSync(f1) ? 1 : 0;
+  const s1 = fs.readFileSync(f1, "utf8");
+  const s2 = fs.readFileSync(f1, { encoding: "utf8" });
+  fs.copyFileSync(f1, f2);
+  fs.renameSync(f2, f3);
+  const s3 = fs.readFileSync(f3, "utf8");
+  fs.writeFileSync(fb, Buffer.from("Home"));
+  const rb = fs.readFileSync(fb);
+  const binInfo = \`\${Buffer.isBuffer(rb) ? 1 : 0}:\${rb.length}:\${rb.toString("utf8")}\`;
+  const entries = fs.readdirSync(sub);
+  entries.sort();
+  const listStr = entries.join(",");
+  fs.unlinkSync(f1);
+  fs.unlinkSync(f3);
+  fs.unlinkSync(fb);
+  const exAfter = fs.existsSync(f1) ? 1 : 0;
+  const osInfo = \`\${os.platform().length > 0 ? 1 : 0}:\${os.arch().length > 0 ? 1 : 0}:\${os.EOL.length}:\${os.availableParallelism() >= 1 ? 1 : 0}:\${os.homedir().length > 0 ? 1 : 0}:\${os.tmpdir().length > 0 ? 1 : 0}:\${os.hostname().length > 0 ? 1 : 0}\`;
+  const pInfo = \`\${path.resolve("/a/b", "c", "../d")}|\${path.resolve("/a/b", "/x/y")}|\${path.relative("/data/orandea/test/aaa", "/data/orandea/impl/bbb")}|\${path.relative("/a/b", "/a/b")}|\${path.relative("/a/b", "/a/b/c/d")}\`;
+  let buf = Buffer.alloc(40, 0);
+  const o1 = buf.writeFloatBE(1.5, 0);
+  const o2 = buf.writeFloatLE(-2.25, 4);
+  const o3 = buf.writeDoubleBE(3.5, 8);
+  const o4 = buf.writeDoubleLE(-12.75, 16);
+  const o5 = buf.writeBigInt64BE(-1234567890123n, 24);
+  const o6 = buf.writeBigInt64LE(9876543210987n, 32);
+  const bi1 = buf.readBigInt64BE(24);
+  const bi2 = buf.readBigInt64LE(32);
+  const bufInfo = \`\${o1}:\${o2}:\${o3}:\${o4}:\${o5}:\${o6}|\${buf.readFloatBE(0)}:\${buf.readFloatLE(4)}:\${buf.readDoubleBE(8)}:\${buf.readDoubleLE(16)}|\${typeof bi1}:\${String(bi1)}:\${String(bi2)}\`;
+  const cmpOpt = ((a < b || a === b) ? 1 : 0) + ((a <= b && a >= b) ? 2 : 0) + ((a < 10 && a < 20) ? 4 : 0) + ((a === 5 && a === 6) ? 8 : 0) + (((a | 4) === 0) ? 16 : 0) + (((a & 7) !== 8) ? 32 : 0) + (((a + b) === a) ? 64 : 0) + (((a ^ b) === a) ? 128 : 0);
+  const rndOpt = (a > 0 ? Math.floor(fa) : Math.ceil(fa)) + (b === 0 ? Math.trunc(fa) : Math.fround(fa));
+  const iarr = [10, 20, 30, 40];
+  iarr[2] = 99;
+  const farr = [1.5, 2.5, 3.5];
+  const arrInfo = \`\${iarr[0]}:\${iarr[2]}:\${iarr[3]}:\${farr[0] + farr[2]}\`;
+  return [\`\${ex1}:\${s1}:\${s2}:\${s3}:\${binInfo}:\${listStr}:\${exAfter}\`, osInfo, pInfo, bufInfo, \`\${cmpOpt}:\${rndOpt}:\${arrInfo}\`].join("##");
+}
+console.log(fsOsBufCmpAndArr(5, 5, 3.75));
+console.log(fsOsBufCmpAndArr(7, 0, -2.25));
+`
+    const tsFile = join(dir, 'fs_os_buf64_cmp.ts')
+    const outBin = join(dir, 'fs_os_buf64_cmp_aot')
+    writeFileSync(tsFile, src)
+
+    const nodeOut = runCmd(process.execPath, [tsFile], dir)
+    assert.equal(nodeOut.status, 0, nodeOut.stderr)
+
+    const { run } = compileAndRunAot(tsFile, outBin, ['--no-eval'])
+    assert.equal(run.stdout, nodeOut.stdout, 'AOT output must match Node.js byte-for-byte')
+  }
+  finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
