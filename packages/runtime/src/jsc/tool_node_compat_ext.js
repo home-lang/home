@@ -1030,19 +1030,69 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return chunks.length > 0 ? Buffer.concat(chunks) : Buffer.alloc(0);
     }
 
+    const ZSTD_CONSTANTS = {
+      ZSTD_e_continue: 0, ZSTD_e_flush: 1, ZSTD_e_end: 2,
+      ZSTD_c_compressionLevel: 100, ZSTD_c_windowLog: 101, ZSTD_c_hashLog: 102,
+      ZSTD_c_chainLog: 103, ZSTD_c_searchLog: 104, ZSTD_c_minMatch: 105,
+      ZSTD_c_targetLength: 106, ZSTD_c_strategy: 107,
+      ZSTD_c_enableLongDistanceMatching: 160, ZSTD_c_ldmHashLog: 161,
+      ZSTD_c_ldmMinMatch: 162, ZSTD_c_ldmBucketSizeLog: 163, ZSTD_c_ldmHashRateLog: 164,
+      ZSTD_c_contentSizeFlag: 200, ZSTD_c_checksumFlag: 201, ZSTD_c_dictIDFlag: 202,
+      ZSTD_c_nbWorkers: 400, ZSTD_c_jobSize: 401, ZSTD_c_overlapLog: 402,
+      ZSTD_d_windowLogMax: 100,
+    };
+    const VALID_ZSTD_C_PARAMS = new Set([100, 101, 102, 103, 104, 105, 106, 107, 160, 161, 162, 163, 164, 200, 201, 202, 400, 401, 402]);
+    const VALID_ZSTD_D_PARAMS = new Set([100]);
+    function validateZstdOpts(opts, isDecompress) {
+      const o = validateZlibOpts(opts, undefined, true);
+      if (o.pledgedSrcSize !== undefined) {
+        if (typeof o.pledgedSrcSize !== 'number') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.pledgedSrcSize" property must be of type number. Received ${fmtZlibReceived(o.pledgedSrcSize)}`, TypeError);
+        }
+        if (!Number.isInteger(o.pledgedSrcSize) || o.pledgedSrcSize < 0) {
+          throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.pledgedSrcSize" is out of range. Received ${o.pledgedSrcSize}`, RangeError);
+        }
+      }
+      if (o.params !== undefined) {
+        if (o.params === null || typeof o.params !== 'object') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.params" property must be of type object.', TypeError);
+        }
+        const validSet = isDecompress ? VALID_ZSTD_D_PARAMS : VALID_ZSTD_C_PARAMS;
+        for (const k of Object.keys(o.params)) {
+          const numKey = Number(k);
+          if (!Number.isInteger(numKey) || !validSet.has(numKey)) {
+            throw nodeErr('ERR_ZSTD_INVALID_PARAM', `${k} is not a valid zstd parameter`, RangeError);
+          }
+        }
+      }
+      return o;
+    }
+
     if (typeof zlib.zstdCompressSync === 'function') {
       const origZstdC = zlib.zstdCompressSync;
       zlib.zstdCompressSync = function zstdCompressSync(input, opts) {
-        const o = validateZlibOpts(opts);
+        const o = validateZstdOpts(opts, false);
         const buf = toZlibInput(input);
+        if (o.pledgedSrcSize !== undefined && buf.byteLength !== o.pledgedSrcSize) {
+          const err = new Error('Src size is incorrect');
+          err.code = 'ZSTD_error_srcSize_wrong';
+          err.errno = -72;
+          throw err;
+        }
         const innerOpts = o && o.info ? Object.assign({}, o, { info: false }) : o;
         const res = origZstdC(buf, innerOpts);
         return applyMaxOutput(res, o, ZstdCompress, buf.byteLength);
       };
     } else {
       zlib.zstdCompressSync = function zstdCompressSync(input, opts) {
-        const o = validateZlibOpts(opts);
+        const o = validateZstdOpts(opts, false);
         const buf = toZlibInput(input);
+        if (o.pledgedSrcSize !== undefined && buf.byteLength !== o.pledgedSrcSize) {
+          const err = new Error('Src size is incorrect');
+          err.code = 'ZSTD_error_srcSize_wrong';
+          err.errno = -72;
+          throw err;
+        }
         const res = encodeZstdRawFrame(buf);
         return applyMaxOutput(res, o, ZstdCompress, buf.byteLength);
       };
@@ -1050,7 +1100,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     if (typeof zlib.zstdDecompressSync === 'function') {
       const origZstdD = zlib.zstdDecompressSync;
       zlib.zstdDecompressSync = function zstdDecompressSync(input, opts) {
-        const o = validateZlibOpts(opts);
+        const o = validateZstdOpts(opts, true);
         const buf = toZlibInput(input);
         const innerOpts = o && o.info ? Object.assign({}, o, { info: false }) : o;
         const res = origZstdD(buf, innerOpts);
@@ -1058,7 +1108,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       };
     } else {
       zlib.zstdDecompressSync = function zstdDecompressSync(input, opts) {
-        const o = validateZlibOpts(opts);
+        const o = validateZstdOpts(opts, true);
         const buf = toZlibInput(input);
         const res = decodeZstdRawFrame(buf);
         return applyMaxOutput(res, o, ZstdDecompress, buf.byteLength);
@@ -1210,6 +1260,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       this._zlibChunks = [];
       this._zlibHeaderChecked = false;
     };
+    ZlibBase.prototype._processChunk = function _processChunk(chunk, _flushFlag) {
+      const b = toZlibInput(chunk);
+      this.bytesWritten += b.byteLength;
+      const out = this._zlibSyncFn(b, Object.assign({}, this._zlibOpts, { info: false }));
+      this.bytesRead = out.byteLength;
+      return out;
+    };
     ZlibBase.prototype.close = function close(cb) {
       this.destroy();
       if (typeof cb === 'function') queueMicrotask(() => cb());
@@ -1233,8 +1290,26 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     DeflateRaw = makeZlibCtor('DeflateRaw', zlib.deflateRawSync, 'deflate');
     InflateRaw = makeZlibCtor('InflateRaw', zlib.inflateRawSync, 'deflate');
     Unzip = makeZlibCtor('Unzip', zlib.unzipSync, 'inflate');
-    ZstdCompress = typeof zlib.zstdCompressSync === 'function' ? makeZlibCtor('ZstdCompress', zlib.zstdCompressSync, 'deflate') : null;
-    ZstdDecompress = typeof zlib.zstdDecompressSync === 'function' ? makeZlibCtor('ZstdDecompress', zlib.zstdDecompressSync, 'inflate') : null;
+    ZstdCompress = typeof zlib.zstdCompressSync === 'function' ? makeZlibCtor('ZstdCompress', zlib.zstdCompressSync, 'zstd-c') : null;
+    ZstdDecompress = typeof zlib.zstdDecompressSync === 'function' ? makeZlibCtor('ZstdDecompress', zlib.zstdDecompressSync, 'zstd-d') : null;
+    if (ZstdCompress) {
+      const OrigZstdC = ZstdCompress;
+      ZstdCompress = function ZstdCompress(o) {
+        validateZstdOpts(o, false);
+        return new OrigZstdC(o);
+      };
+      ZstdCompress.prototype = OrigZstdC.prototype;
+      Object.setPrototypeOf(ZstdCompress, OrigZstdC);
+    }
+    if (ZstdDecompress) {
+      const OrigZstdD = ZstdDecompress;
+      ZstdDecompress = function ZstdDecompress(o) {
+        validateZstdOpts(o, true);
+        return new OrigZstdD(o);
+      };
+      ZstdDecompress.prototype = OrigZstdD.prototype;
+      Object.setPrototypeOf(ZstdDecompress, OrigZstdD);
+    }
 
     zlib.ZlibBase = ZlibBase;
     zlib.Zlib = ZlibBase;
@@ -1260,9 +1335,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       zlib.ZstdDecompress = ZstdDecompress;
       zlib.createZstdDecompress = (o) => new ZstdDecompress(o);
     }
-    if (zlib.constants && zlib.constants.Z_MAX_CHUNK === undefined) {
+    if (zlib.constants) {
       try {
-        zlib.constants = Object.assign({}, zlib.constants, { Z_MAX_CHUNK: Infinity });
+        zlib.constants = Object.assign({}, ZSTD_CONSTANTS, zlib.constants, { Z_MAX_CHUNK: Infinity });
       } catch {}
     }
     if (ZstdCompress) {
