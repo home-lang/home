@@ -1301,4 +1301,75 @@ describe('Node.js compatibility wave 3', () => {
     expect(() => util.callbackify('not-a-fn' as any)).toThrow(/Received type string \('not-a-fn'\)/);
     await expect(assertMod.rejects({ then: (r: any) => r() } as any, {})).rejects.toMatchObject({ code: 'ERR_INVALID_ARG_TYPE' });
   });
+
+  test('Waves F78-F83: https/tls sessions & X509, dns lookup/reverse, vm Module/SourceTextModule/SyntheticModule, cluster setupPrimary', async () => {
+    const https = require('node:https');
+    const tls = require('node:tls');
+    const http = require('node:http');
+    const dns = require('node:dns');
+    const vm = require('node:vm');
+    const cluster = require('node:cluster');
+
+    // Wave F78: setImmediate works, IncomingMessage readableLength/HWM, https.Agent session cache & boolean key/cert
+    const immRan = await new Promise<boolean>((resolve) => {
+      setImmediate(() => resolve(true));
+    });
+    expect(immRan).toBe(true);
+    const im = new http.IncomingMessage(null as any);
+    expect(im.readableLength).toBe(0);
+    expect(im.readableHighWaterMark).toBeGreaterThan(0);
+    const hAgent = new https.Agent({ maxCachedSessions: 1 });
+    hAgent._cacheSession('k1', Buffer.from('s1'));
+    expect(hAgent._getSession('k1').toString()).toBe('s1');
+    hAgent._cacheSession('k2', Buffer.from('s2'));
+    expect(hAgent._getSession('k1')).toBeNull();
+    expect(hAgent._getSession('k2').toString()).toBe('s2');
+    expect(() => https.createServer({ key: false, cert: false })).not.toThrow();
+    expect(() => https.createServer({ key: true as any, cert: false })).toThrow(/ERR_INVALID_ARG_TYPE/);
+
+    // Waves F79-F80: tls.Server without new, SecureContext null/secureProtocol/keyEngine, checkServerIdentity, TLSSocket methods
+    const tlsSrv = tls.Server({ key: false, cert: false });
+    expect(tlsSrv.getTicketKeys().length).toBe(48);
+    expect(() => tls.createSecureContext({ ciphers: null, passphrase: null, sessionTimeout: null })).not.toThrow();
+    expect(() => tls.createSecureContext({ secureProtocol: 'SSLv2_method' })).toThrow(/SSLv2 methods disabled/);
+    expect(() => tls.createSecureContext({ secureProtocol: 'SSLv3_method' })).toThrow(/SSLv3 methods disabled/);
+    expect(() => tls.createSecureContext({ secureProtocol: 'blargh' })).toThrow(/Unknown method: blargh/);
+    expect(() => tls.createSecureContext({ privateKeyEngine: 0 as any })).toThrow(/Received type number \(0\)/);
+    expect(tls.checkServerIdentity('xn--bcher-kva.example.com', { subject: { CN: '*.example.com' } })).toBeUndefined();
+    const uriOnlyErr = tls.checkServerIdentity('a.example.com', { subject: {}, subjectaltname: 'URI:http://a.example.com/' });
+    expect(uriOnlyErr.reason).toBe('Cert does not contain a DNS name');
+    const sc = tls.createSecureContext();
+    expect(typeof sc.context.addCACert).toBe('function');
+    const srvSock = new tls.TLSSocket(null, { isServer: true });
+    expect(() => srvSock.setServername('localhost')).toThrow(/ERR_TLS_SNI_FROM_SERVER/);
+    expect(() => srvSock.exportKeyingMaterial(16, 'label')).toThrow(/ERR_TLS_INVALID_STATE/);
+
+    // Wave F81: dns.lookup validates hostname before callback
+    expect(() => dns.lookup(1 as any, {})).toThrow(/The "hostname" argument must be of type string/);
+
+    // Wave F82: vm.measureMemory sync validation, Module/SyntheticModule/SourceTextModule
+    expect(() => vm.measureMemory(null as any)).toThrow(/ERR_INVALID_ARG_TYPE/);
+    expect(() => vm.measureMemory({ mode: 'bad' as any })).toThrow(/ERR_INVALID_ARG_VALUE/);
+    expect(() => new vm.Module()).toThrow(/Module is not a constructor/);
+    const synth = new vm.SyntheticModule(['x'], () => {
+      synth.setExport('x', 10);
+    });
+    const stMod = new vm.SourceTextModule('import { x } from "s"; export const getX = () => x;');
+    expect(stMod.hasTopLevelAwait()).toBe(false);
+    stMod.linkRequests([synth]);
+    stMod.instantiate();
+    expect(stMod.hasAsyncGraph()).toBe(false);
+    await stMod.evaluate();
+    expect(stMod.namespace.getX()).toBe(10);
+    synth.setExport('x', 42);
+    expect(stMod.namespace.getX()).toBe(42);
+    expect(() => stMod.createCachedData()).toThrow(/ERR_VM_MODULE_CANNOT_CREATE_CACHED_DATA/);
+
+    // Wave F83: cluster.setupPrimary cumulative settings & disconnect with 0 workers
+    const origArgs = ['--a'];
+    cluster.setupPrimary({ args: origArgs });
+    origArgs.push('--mutated');
+    expect(cluster.settings.args).toEqual(['--a']);
+    await new Promise<void>((resolve) => cluster.disconnect(() => resolve()));
+  });
 });
