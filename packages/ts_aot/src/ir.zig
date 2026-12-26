@@ -302,6 +302,7 @@ pub const FunctionIr = struct {
     insts: std.ArrayListUnmanaged(Inst) = .empty,
     call_args: std.ArrayListUnmanaged(ValueId) = .empty,
     owned_symbols: std.ArrayListUnmanaged([]u8) = .empty,
+    symbol_index: std.StringHashMapUnmanaged([]const u8) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, name: []const u8, ret_ty: ValType) !FunctionIr {
         return .{
@@ -318,6 +319,7 @@ pub const FunctionIr = struct {
         self.blocks.deinit(self.allocator);
         self.insts.deinit(self.allocator);
         self.call_args.deinit(self.allocator);
+        self.symbol_index.deinit(self.allocator);
         for (self.owned_symbols.items) |s| self.allocator.free(s);
         self.owned_symbols.deinit(self.allocator);
     }
@@ -329,8 +331,11 @@ pub const FunctionIr = struct {
     }
 
     pub fn internSymbol(self: *FunctionIr, sym: []const u8) ![]const u8 {
+        if (self.symbol_index.get(sym)) |existing| return existing;
         const dup = try self.allocator.dupe(u8, sym);
+        errdefer self.allocator.free(dup);
         try self.owned_symbols.append(self.allocator, dup);
+        try self.symbol_index.put(self.allocator, dup, dup);
         return dup;
     }
 
@@ -353,6 +358,88 @@ pub const FunctionIr = struct {
         return self.call_args.items[inst.args_start .. inst.args_start + inst.args_len];
     }
 
+    /// Compact dead instruction tombstones, dead block lists, and dead call-arg spans in O(I).
+    /// Returns the number of dead instruction slots reclaimed.
+    pub fn compactDeadInsts(self: *FunctionIr, allocator: std.mem.Allocator) !usize {
+        const n = self.insts.items.len;
+        if (n == 0) return 0;
+
+        // Mark instructions that belong to at least one live block and are not dead.
+        const keep = try allocator.alloc(bool, n);
+        defer allocator.free(keep);
+        @memset(keep, false);
+
+        var live_count: usize = 0;
+        for (self.blocks.items) |blk| {
+            if (blk.is_dead) continue;
+            for (blk.insts.items) |iid| {
+                if (iid < n and !self.insts.items[iid].dead and !keep[iid]) {
+                    keep[iid] = true;
+                    live_count += 1;
+                }
+            }
+        }
+        if (live_count == n) return 0;
+
+        const id_map = try allocator.alloc(ValueId, n);
+        defer allocator.free(id_map);
+        @memset(id_map, NONE_VAL);
+
+        var new_insts: std.ArrayListUnmanaged(Inst) = .empty;
+        errdefer new_insts.deinit(self.allocator);
+        try new_insts.ensureTotalCapacity(self.allocator, live_count);
+
+        for (self.insts.items, 0..) |inst, old_idx| {
+            if (!keep[old_idx]) continue;
+            const new_id: ValueId = @intCast(new_insts.items.len);
+            id_map[old_idx] = new_id;
+            var copy = inst;
+            copy.id = new_id;
+            new_insts.appendAssumeCapacity(copy);
+        }
+
+        // Rebuild compacted call_args and remap all operands.
+        var new_call_args: std.ArrayListUnmanaged(ValueId) = .empty;
+        errdefer new_call_args.deinit(self.allocator);
+
+        for (new_insts.items) |*inst| {
+            if (inst.a != NONE_VAL) inst.a = id_map[inst.a];
+            if (inst.b != NONE_VAL) inst.b = id_map[inst.b];
+            if (inst.c != NONE_VAL) inst.c = id_map[inst.c];
+            if (inst.args_len > 0) {
+                const old_args = self.call_args.items[inst.args_start .. inst.args_start + inst.args_len];
+                const new_start: u32 = @intCast(new_call_args.items.len);
+                try new_call_args.ensureUnusedCapacity(self.allocator, old_args.len);
+                for (old_args) |oa| {
+                    new_call_args.appendAssumeCapacity(if (oa != NONE_VAL and oa < n) id_map[oa] else oa);
+                }
+                inst.args_start = new_start;
+            }
+        }
+
+        // Rewrite block instruction lists in-place.
+        for (self.blocks.items) |*blk| {
+            if (blk.is_dead) {
+                blk.insts.clearRetainingCapacity();
+                continue;
+            }
+            var w: usize = 0;
+            for (blk.insts.items) |old_iid| {
+                if (old_iid < n and id_map[old_iid] != NONE_VAL) {
+                    blk.insts.items[w] = id_map[old_iid];
+                    w += 1;
+                }
+            }
+            blk.insts.items.len = w;
+        }
+
+        self.insts.deinit(self.allocator);
+        self.insts = new_insts;
+        self.call_args.deinit(self.allocator);
+        self.call_args = new_call_args;
+        return n - live_count;
+    }
+
     /// Pretty-print SSA IR (`--dump-ir`) for debugging and snapshot testing.
     pub fn dump(self: *const FunctionIr, allocator: std.mem.Allocator) ![]u8 {
         var out: std.ArrayListUnmanaged(u8) = .empty;
@@ -369,9 +456,11 @@ pub const FunctionIr = struct {
         try out.appendSlice(allocator, ret_hdr);
 
         for (self.blocks.items) |blk| {
-            const b_hdr = try std.fmt.allocPrint(allocator, "  bb{d}{s}:\n", .{
+            if (blk.is_dead) continue;
+            const b_hdr = try std.fmt.allocPrint(allocator, "  bb{d}{s}{s}:\n", .{
                 blk.id,
                 if (blk.is_cold) " [cold]" else "",
+                if (blk.is_catch_pad) " [catch]" else "",
             });
             defer allocator.free(b_hdr);
             try out.appendSlice(allocator, b_hdr);
@@ -395,10 +484,21 @@ pub const FunctionIr = struct {
                     defer allocator.free(sb);
                     try out.appendSlice(allocator, sb);
                 }
-                if (inst.op == .const_i64) {
+                if (inst.c != NONE_VAL) {
+                    const sc = try std.fmt.allocPrint(allocator, ", %{d}", .{inst.c});
+                    defer allocator.free(sc);
+                    try out.appendSlice(allocator, sc);
+                }
+                if (inst.op == .const_i64 or inst.op == .param) {
                     const si = try std.fmt.allocPrint(allocator, " {d}", .{inst.imm_i64});
                     defer allocator.free(si);
                     try out.appendSlice(allocator, si);
+                } else if (inst.op == .const_bool) {
+                    try out.appendSlice(allocator, if (inst.imm_i64 != 0) " true" else " false");
+                } else if (inst.op == .const_str) {
+                    const ss = try std.fmt.allocPrint(allocator, " str#{d}", .{inst.imm_i64});
+                    defer allocator.free(ss);
+                    try out.appendSlice(allocator, ss);
                 } else if (inst.op == .const_f64) {
                     const sf = try std.fmt.allocPrint(allocator, " {d}", .{inst.imm_f64});
                     defer allocator.free(sf);
@@ -416,6 +516,32 @@ pub const FunctionIr = struct {
                     defer allocator.free(ss);
                     try out.appendSlice(allocator, ss);
                 }
+                if (inst.args_len > 0) {
+                    try out.append(allocator, '(');
+                    for (self.argSlice(inst), 0..) |av, ai| {
+                        if (ai > 0) try out.appendSlice(allocator, ", ");
+                        const sa = try std.fmt.allocPrint(allocator, "%{d}", .{av});
+                        defer allocator.free(sa);
+                        try out.appendSlice(allocator, sa);
+                    }
+                    try out.append(allocator, ')');
+                }
+                if (inst.op == .load_field or inst.op == .store_field) {
+                    const sf = try std.fmt.allocPrint(allocator, " [slot={d}]", .{inst.slot_index});
+                    defer allocator.free(sf);
+                    try out.appendSlice(allocator, sf);
+                } else if (inst.op == .shape_guard or inst.op == .alloc_aot_obj or inst.op == .alloc_stack_obj) {
+                    const sh = try std.fmt.allocPrint(allocator, " [shape={d}]", .{inst.shape_id});
+                    defer allocator.free(sh);
+                    try out.appendSlice(allocator, sh);
+                } else if ((inst.op == .get_packed_elem or inst.op == .set_packed_elem) and inst.shape_id == 1) {
+                    try out.appendSlice(allocator, " [unchecked]");
+                }
+                if (inst.catch_block) |cb| {
+                    const sc = try std.fmt.allocPrint(allocator, " unwind bb{d}", .{cb});
+                    defer allocator.free(sc);
+                    try out.appendSlice(allocator, sc);
+                }
                 try out.append(allocator, '\n');
             }
         }
@@ -427,6 +553,7 @@ pub const FunctionIr = struct {
 pub const VerifyError = error{
     EmptyFunction,
     MissingTerminator,
+    MidBlockTerminator,
     InvalidOperand,
     InvalidBlockTarget,
     TypeMismatch,
@@ -441,21 +568,43 @@ pub fn verifyFunction(f: *const FunctionIr) VerifyError!void {
     for (f.blocks.items) |blk| {
         if (blk.is_dead) continue;
         var saw_term = false;
-        for (blk.insts.items) |iid| {
+        for (blk.insts.items, 0..) |iid, pos| {
             if (iid >= n_insts) return error.InvalidOperand;
             const inst = f.insts.items[iid];
             if (inst.dead) continue;
+            if (saw_term) return error.MidBlockTerminator;
             if (inst.a != NONE_VAL and (inst.a >= n_insts or f.insts.items[inst.a].dead)) return error.InvalidOperand;
             if (inst.b != NONE_VAL and (inst.b >= n_insts or f.insts.items[inst.b].dead)) return error.InvalidOperand;
             if (inst.c != NONE_VAL and (inst.c >= n_insts or f.insts.items[inst.c].dead)) return error.InvalidOperand;
+            // Self-referential operand is never legal in SSA.
+            if (inst.a == iid or inst.b == iid or inst.c == iid) return error.InvalidOperand;
+            // Intra-block def-before-use check: an operand defined later in the same block violates dominance.
+            if (inst.a != NONE_VAL or inst.b != NONE_VAL or inst.c != NONE_VAL) {
+                for (blk.insts.items[pos + 1 ..]) |later_id| {
+                    if (later_id < n_insts and !f.insts.items[later_id].dead) {
+                        if (later_id == inst.a or later_id == inst.b or later_id == inst.c) {
+                            return error.InvalidOperand;
+                        }
+                    }
+                }
+            }
             if (inst.op == .select and (inst.a == NONE_VAL or inst.b == NONE_VAL or inst.c == NONE_VAL)) {
                 return error.InvalidOperand;
             }
+            if (inst.op == .br_if and inst.a == NONE_VAL) {
+                return error.InvalidOperand;
+            }
+            if ((inst.op == .load_local or inst.op == .store_local) and
+                (inst.a == NONE_VAL or f.insts.items[inst.a].op != .alloc_local))
+            {
+                return error.InvalidOperand;
+            }
+            if (inst.op == .const_str and inst.imm_i64 < 0) return error.InvalidOperand;
             if (inst.args_len > 0) {
                 const args_end = @as(usize, inst.args_start) + @as(usize, inst.args_len);
                 if (args_end > f.call_args.items.len) return error.InvalidOperand;
                 for (f.call_args.items[inst.args_start..args_end]) |av| {
-                    if (av >= n_insts or f.insts.items[av].dead) return error.InvalidOperand;
+                    if (av >= n_insts or f.insts.items[av].dead or av == iid) return error.InvalidOperand;
                 }
             }
 
@@ -468,9 +617,10 @@ pub fn verifyFunction(f: *const FunctionIr) VerifyError!void {
             if (inst.catch_block) |cb| {
                 if (cb >= n_blocks or f.blocks.items[cb].is_dead) return error.InvalidBlockTarget;
             }
-            if (inst.op == .add_f64 or inst.op == .sub_f64 or inst.op == .mul_f64 or inst.op == .div_f64 or inst.op == .mod_f64) {
+            if (inst.op == .add_f64 or inst.op == .sub_f64 or inst.op == .mul_f64 or inst.op == .div_f64 or inst.op == .mod_f64 or inst.op == .const_f64) {
                 if (inst.ty != .f64_t) return error.TypeMismatch;
             }
+            if (inst.op == .const_bool and inst.ty != .bool_t) return error.TypeMismatch;
             if (inst.op.isTerminator()) saw_term = true;
         }
         if (!saw_term) return error.MissingTerminator;
@@ -507,6 +657,67 @@ pub const ModuleIr = struct {
         return id;
     }
 
+    /// Garbage-collect unreferenced entries in `strings` after constant folding / dead function
+    /// stripping and remap all live `.const_str` instructions to the compacted indices.
+    pub fn gcUnusedStrings(self: *ModuleIr, allocator: std.mem.Allocator) !usize {
+        const n_str = self.strings.items.len;
+        if (n_str == 0) return 0;
+
+        const used = try allocator.alloc(bool, n_str);
+        defer allocator.free(used);
+        @memset(used, false);
+
+        for (self.functions.items) |*f| {
+            for (f.blocks.items) |blk| {
+                if (blk.is_dead) continue;
+                for (blk.insts.items) |iid| {
+                    const inst = f.insts.items[iid];
+                    if (!inst.dead and inst.op == .const_str and inst.imm_i64 >= 0 and @as(usize, @intCast(inst.imm_i64)) < n_str) {
+                        used[@intCast(inst.imm_i64)] = true;
+                    }
+                }
+            }
+        }
+
+        var used_count: usize = 0;
+        for (used) |u| {
+            if (u) used_count += 1;
+        }
+        if (used_count == n_str) return 0;
+
+        const remap = try allocator.alloc(u32, n_str);
+        defer allocator.free(remap);
+        @memset(remap, 0);
+
+        self.string_index.clearRetainingCapacity();
+        var write_idx: usize = 0;
+        for (self.strings.items, 0..) |s, old_idx| {
+            if (used[old_idx]) {
+                const new_id: u32 = @intCast(write_idx);
+                remap[old_idx] = new_id;
+                self.strings.items[write_idx] = s;
+                try self.string_index.put(self.allocator, s, new_id);
+                write_idx += 1;
+            } else {
+                self.allocator.free(s);
+            }
+        }
+        self.strings.items.len = write_idx;
+
+        for (self.functions.items) |*f| {
+            for (f.blocks.items) |blk| {
+                if (blk.is_dead) continue;
+                for (blk.insts.items) |iid| {
+                    const inst = &f.insts.items[iid];
+                    if (!inst.dead and inst.op == .const_str and inst.imm_i64 >= 0 and @as(usize, @intCast(inst.imm_i64)) < n_str) {
+                        inst.imm_i64 = remap[@intCast(inst.imm_i64)];
+                    }
+                }
+            }
+        }
+        return n_str - write_idx;
+    }
+
     pub fn verify(self: *const ModuleIr) VerifyError!void {
         for (self.functions.items) |*f| try verifyFunction(f);
     }
@@ -536,4 +747,41 @@ test "SSA AOT IR constructs, verifies, catches invalid IR fail-closed, and dumps
     const b0 = try bad.addBlock();
     _ = try bad.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 1 });
     try testing.expectError(error.MissingTerminator, verifyFunction(&bad));
+
+    // Mid-block terminator MUST fail closed!
+    var mid = try FunctionIr.init(testing.allocator, "mid", .i64_t);
+    defer mid.deinit();
+    const m0 = try mid.addBlock();
+    const mc = try mid.emit(m0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 1 });
+    _ = try mid.emit(m0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = mc });
+    _ = try mid.emit(m0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 2 });
+    try testing.expectError(error.MidBlockTerminator, verifyFunction(&mid));
+
+    // Symbol deduplication, dead-inst compaction & unused string GC!
+    var mod = ModuleIr.init(testing.allocator);
+    defer mod.deinit();
+    const s_dead = try mod.addString("unused_dead_string");
+    const s_live = try mod.addString("kept_live_string");
+    _ = s_dead;
+    var cf = try FunctionIr.init(testing.allocator, "compact_demo", .js_string_t);
+    const sym1 = try cf.internSymbol("helper");
+    const sym2 = try cf.internSymbol("helper");
+    try testing.expectEqual(sym1.ptr, sym2.ptr);
+    const cb0 = try cf.addBlock();
+    const dead_c = try cf.emit(cb0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 999 });
+    cf.insts.items[dead_c].dead = true;
+    const live_s = try cf.emit(cb0, .{ .id = 0, .op = .const_str, .ty = .js_string_t, .imm_i64 = s_live });
+    _ = try cf.emit(cb0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = live_s });
+    const compacted = try cf.compactDeadInsts(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), compacted);
+    try testing.expectEqual(@as(usize, 2), cf.insts.items.len);
+    try verifyFunction(&cf);
+    try mod.functions.append(testing.allocator, cf);
+
+    const gc_freed = try mod.gcUnusedStrings(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), gc_freed);
+    try testing.expectEqual(@as(usize, 1), mod.strings.items.len);
+    try testing.expectEqualStrings("kept_live_string", mod.strings.items[0]);
+    try testing.expectEqual(@as(i64, 0), mod.functions.items[0].insts.items[0].imm_i64);
+    try mod.verify();
 }

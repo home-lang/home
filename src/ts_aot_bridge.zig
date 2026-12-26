@@ -158,19 +158,6 @@ fn compileImpl(io: Io, args: *const AotCompileArgs) !void {
         std.process.exit(1);
     };
 
-    if (args.explain != 0) {
-        const rep = if (args.explain == 2)
-            try ts_aot.explain.formatJsonReport(c_alloc, &sema_res, trim_plan)
-        else
-            try ts_aot.explain.formatTextReport(c_alloc, &sema_res, trim_plan);
-        defer c_alloc.free(rep);
-        std.debug.print("{s}", .{rep});
-    } else if (args.trim_report != 0) {
-        const rep = try trim_plan.formatReport(c_alloc);
-        defer c_alloc.free(rep);
-        std.debug.print("{s}", .{rep});
-    }
-
     var pool = ts_aot.const_pool.ConstPool.init(c_alloc);
     defer pool.deinit();
     var mod_ir = try ts_aot.lower.LowerContext.lowerGraph(c_alloc, &graph, &sema_res, &pool);
@@ -184,7 +171,20 @@ fn compileImpl(io: Io, args: *const AotCompileArgs) !void {
         4 => .Os,
         else => .Oz,
     };
-    _ = try ts_aot.opt.optimizeModule(c_alloc, &mod_ir, ir_opt_level);
+    const opt_stats = try ts_aot.opt.optimizeModule(c_alloc, &mod_ir, ir_opt_level);
+
+    if (args.explain != 0) {
+        const rep = if (args.explain == 2)
+            try ts_aot.explain.formatJsonReportWithStats(c_alloc, &sema_res, trim_plan, opt_stats)
+        else
+            try ts_aot.explain.formatTextReportWithStats(c_alloc, &sema_res, trim_plan, opt_stats);
+        defer c_alloc.free(rep);
+        std.debug.print("{s}", .{rep});
+    } else if (args.trim_report != 0) {
+        const rep = try trim_plan.formatReport(c_alloc);
+        defer c_alloc.free(rep);
+        std.debug.print("{s}", .{rep});
+    }
 
     if (args.dump_ir != 0) {
         for (mod_ir.functions.items) |*f| {
