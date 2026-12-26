@@ -62,12 +62,25 @@ pub const Workspace = struct {
         }
     }
 
-    /// Discover packages matching a glob pattern
+    fn isSafeWorkspaceSubpath(subpath: []const u8) bool {
+        if (subpath.len == 0) return false;
+        if (subpath[0] == '/' or subpath[0] == '\\') return false;
+        if (std.mem.indexOfAny(u8, subpath, "\\:\x00") != null) return false;
+        var it = std.mem.splitScalar(u8, subpath, '/');
+        while (it.next()) |seg| {
+            if (std.mem.eql(u8, seg, "..")) return false;
+        }
+        return true;
+    }
+
+    /// Discover packages matching a glob pattern (strictly confined inside self.root_dir)
     fn discoverPattern(self: *Self, pattern: []const u8, discovered: *std.ArrayList(WorkspacePackage)) !void {
+        if (!isSafeWorkspaceSubpath(pattern)) return error.InvalidWorkspacePattern;
         // Parse pattern: "packages/*" -> dir="packages", glob="*"
         const sep_idx = std.mem.lastIndexOf(u8, pattern, "/") orelse return;
         const dir = pattern[0..sep_idx];
         const glob = pattern[sep_idx + 1 ..];
+        if (!isSafeWorkspaceSubpath(dir)) return error.InvalidWorkspacePattern;
 
         // Open directory
         const dir_path = try std.fs.path.join(self.allocator, &[_][]const u8{ self.root_dir, dir });

@@ -1,24 +1,23 @@
+import crypto from 'crypto';
 import { Router, Request, Response } from 'express';
 import multer from 'multer';
-import tar from 'tar';
 import fs from 'fs/promises';
 import path from 'path';
-import semver from 'semver';
 import { mongoDb, logger } from '../server';
-import { authMiddleware } from '../middleware/auth';
+import { AuthRequest, authMiddleware } from '../middleware/auth';
 import { validatePackage } from '../validators/package';
 
 export const packageRouter = Router();
 
-// Configure multer for package uploads
+// Configure multer with server-generated random filenames (never trust file.originalname)
 const storage = multer.diskStorage({
     destination: async (req, file, cb) => {
         const uploadDir = path.join(process.cwd(), 'uploads');
         await fs.mkdir(uploadDir, { recursive: true });
         cb(null, uploadDir);
     },
-    filename: (req, file, cb) => {
-        cb(null, `${Date.now()}-${file.originalname}`);
+    filename: (_req, _file, cb) => {
+        cb(null, `${Date.now()}-${crypto.randomUUID()}.tgz`);
     }
 });
 
@@ -39,8 +38,10 @@ const upload = multer({
 // GET /api/packages - List all packages
 packageRouter.get('/', async (req: Request, res: Response) => {
     try {
-        const page = parseInt(req.query.page as string) || 1;
-        const limit = parseInt(req.query.limit as string) || 20;
+        const rawPage = Number.parseInt(String(req.query.page ?? ''), 10);
+        const rawLimit = Number.parseInt(String(req.query.limit ?? ''), 10);
+        const page = Number.isFinite(rawPage) && rawPage >= 1 ? Math.min(rawPage, 10000) : 1;
+        const limit = Number.isFinite(rawLimit) && rawLimit >= 1 ? Math.min(rawLimit, 100) : 20;
         const skip = (page - 1) * limit;
 
         const packages = await mongoDb
@@ -140,12 +141,28 @@ packageRouter.post(
                 });
             }
 
+            const authUser = (req as AuthRequest).user?.username;
+            if (!authUser) {
+                await fs.unlink(req.file.path);
+                return res.status(401).json({ error: 'Authentication required' });
+            }
+
             // Check if package exists
             const existingPkg = await mongoDb.collection('packages').findOne({
                 name: metadata.name
             });
 
             if (existingPkg) {
+                // Enforce package ownership before allowing new version publishes
+                const isOwner = existingPkg.publishedBy === authUser ||
+                    (Array.isArray(existingPkg.maintainers) && existingPkg.maintainers.includes(authUser));
+                if (!isOwner) {
+                    await fs.unlink(req.file.path);
+                    return res.status(403).json({
+                        error: 'Forbidden: you do not own this package'
+                    });
+                }
+
                 // Check if version already exists
                 const versionExists = existingPkg.versions.some(
                     (v: any) => v.version === metadata.version
@@ -200,7 +217,7 @@ packageRouter.post(
                     downloadCount: 0,
                     createdAt: new Date(),
                     updatedAt: new Date(),
-                    publishedBy: (req as any).user?.username || 'unknown'
+                    publishedBy: authUser
                 });
             }
 
@@ -237,10 +254,24 @@ packageRouter.delete(
         try {
             const { name, version } = req.params;
 
+            const authUser = (req as AuthRequest).user?.username;
+            if (!authUser) {
+                return res.status(401).json({ error: 'Authentication required' });
+            }
+
             const pkg = await mongoDb.collection('packages').findOne({ name });
 
             if (!pkg) {
                 return res.status(404).json({ error: 'Package not found' });
+            }
+
+            // Enforce package ownership before allowing unpublish
+            const isOwner = pkg.publishedBy === authUser ||
+                (Array.isArray(pkg.maintainers) && pkg.maintainers.includes(authUser));
+            if (!isOwner) {
+                return res.status(403).json({
+                    error: 'Forbidden: you do not own this package'
+                });
             }
 
             // Remove version

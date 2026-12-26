@@ -167,24 +167,70 @@ pub const RegistryClient = struct {
         self.auth_token = try self.allocator.dupe(u8, token);
     }
 
+    fn percentEncode(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
+        var out = std.ArrayList(u8).init(allocator);
+        errdefer out.deinit();
+        const hex = "0123456789ABCDEF";
+        for (input) |ch| {
+            if (std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_' or ch == '.' or ch == '~') {
+                try out.append(ch);
+            } else {
+                try out.append('%');
+                try out.append(hex[ch >> 4]);
+                try out.append(hex[ch & 0x0f]);
+            }
+        }
+        return out.toOwnedSlice();
+    }
+
+    fn freeHeaders(allocator: std.mem.Allocator, headers: *std.ArrayList(http.Header)) void {
+        for (headers.items) |h| {
+            allocator.free(h.name);
+            allocator.free(h.value);
+        }
+        headers.deinit();
+    }
+
+    fn jsonRequiredString(obj: std.json.ObjectMap, key: []const u8) ![]const u8 {
+        const val = obj.get(key) orelse return error.InvalidRegistryResponse;
+        if (val != .string) return error.InvalidRegistryResponse;
+        return val.string;
+    }
+
+    fn jsonOptionalString(obj: std.json.ObjectMap, key: []const u8) !?[]const u8 {
+        const val = obj.get(key) orelse return null;
+        if (val == .null) return null;
+        if (val != .string) return error.InvalidRegistryResponse;
+        return val.string;
+    }
+
+    fn jsonRequiredU64(obj: std.json.ObjectMap, key: []const u8) !u64 {
+        const val = obj.get(key) orelse return error.InvalidRegistryResponse;
+        if (val != .integer or val.integer < 0) return error.InvalidRegistryResponse;
+        return @intCast(val.integer);
+    }
+
     /// Get package metadata
     pub fn getPackageMetadata(self: *RegistryClient, package_name: []const u8) !PackageMetadata {
-        // Check cache first
+        // Check cache first — return an owned deep copy so caller deinit() never frees cache memory
         if (self.cache.get(package_name)) |cached| {
-            return cached;
+            return try self.clonePackageMetadata(cached);
         }
+
+        const encoded_name = try percentEncode(self.allocator, package_name);
+        defer self.allocator.free(encoded_name);
 
         // Construct URL: https://registry/v1/packages/{name}
         const url = try std.fmt.allocPrint(
             self.allocator,
             "{s}/{s}/packages/{s}",
-            .{ self.registry_url, API_VERSION, package_name },
+            .{ self.registry_url, API_VERSION, encoded_name },
         );
         defer self.allocator.free(url);
 
         // Make HTTP request
         var headers = std.ArrayList(http.Header).init(self.allocator);
-        defer headers.deinit();
+        defer freeHeaders(self.allocator, &headers);
 
         try headers.append(.{
             .name = try self.allocator.dupe(u8, "Accept"),
@@ -192,12 +238,9 @@ pub const RegistryClient = struct {
         });
 
         if (self.auth_token) |token| {
-            const auth_header = try std.fmt.allocPrint(self.allocator, "Bearer {s}", .{token});
-            defer self.allocator.free(auth_header);
-
             try headers.append(.{
                 .name = try self.allocator.dupe(u8, "Authorization"),
-                .value = try self.allocator.dupe(u8, auth_header),
+                .value = try std.fmt.allocPrint(self.allocator, "Bearer {s}", .{token}),
             });
         }
 
@@ -219,43 +262,146 @@ pub const RegistryClient = struct {
         defer parsed.deinit();
 
         const metadata = try self.parsePackageMetadata(parsed.value);
+        errdefer metadata.deinit(self.allocator);
 
-        // Cache the result (TTL: 5 minutes)
-        try self.cache.put(package_name, metadata, 300);
+        // Store an independent deep copy in the cache (TTL: 5 minutes) so cache and caller own separate memory
+        const cached_copy = try self.clonePackageMetadata(metadata);
+        errdefer cached_copy.deinit(self.allocator);
+        try self.cache.put(package_name, cached_copy, 300);
 
         return metadata;
     }
 
-    /// Parse package metadata from JSON
+    fn clonePackageMetadata(self: *RegistryClient, src: PackageMetadata) !PackageMetadata {
+        const name = try self.allocator.dupe(u8, src.name);
+        errdefer self.allocator.free(name);
+        const description = if (src.description) |d| try self.allocator.dupe(u8, d) else null;
+        errdefer if (description) |d| self.allocator.free(d);
+        const latest_version = try self.allocator.dupe(u8, src.latest_version);
+        errdefer self.allocator.free(latest_version);
+        const repository = if (src.repository) |r| try self.allocator.dupe(u8, r) else null;
+        errdefer if (repository) |r| self.allocator.free(r);
+        const homepage = if (src.homepage) |h| try self.allocator.dupe(u8, h) else null;
+        errdefer if (homepage) |h| self.allocator.free(h);
+        const license = if (src.license) |l| try self.allocator.dupe(u8, l) else null;
+        errdefer if (license) |l| self.allocator.free(l);
+
+        var versions = try self.allocator.alloc(VersionInfo, src.versions.len);
+        var v_built: usize = 0;
+        errdefer {
+            for (versions[0..v_built]) |v| v.deinit(self.allocator);
+            self.allocator.free(versions);
+        }
+        for (src.versions, 0..) |v, idx| {
+            const ver_str = try self.allocator.dupe(u8, v.version);
+            errdefer self.allocator.free(ver_str);
+            const pub_at = try self.allocator.dupe(u8, v.published_at);
+            errdefer self.allocator.free(pub_at);
+            const cksum = try self.allocator.dupe(u8, v.checksum);
+            errdefer self.allocator.free(cksum);
+            const dl_url = try self.allocator.dupe(u8, v.download_url);
+            errdefer self.allocator.free(dl_url);
+
+            var deps = try self.allocator.alloc(Dependency, v.dependencies.len);
+            var d_built: usize = 0;
+            errdefer {
+                for (deps[0..d_built]) |dep| {
+                    self.allocator.free(dep.name);
+                    self.allocator.free(dep.version_constraint);
+                }
+                self.allocator.free(deps);
+            }
+            for (v.dependencies, 0..) |dep, d_idx| {
+                const dn = try self.allocator.dupe(u8, dep.name);
+                errdefer self.allocator.free(dn);
+                const dv = try self.allocator.dupe(u8, dep.version_constraint);
+                deps[d_idx] = .{ .name = dn, .version_constraint = dv };
+                d_built += 1;
+            }
+            versions[idx] = .{
+                .version = ver_str,
+                .published_at = pub_at,
+                .dependencies = deps,
+                .checksum = cksum,
+                .download_url = dl_url,
+            };
+            v_built += 1;
+        }
+
+        var keywords = try self.allocator.alloc([]const u8, src.keywords.len);
+        var k_built: usize = 0;
+        errdefer {
+            for (keywords[0..k_built]) |k| self.allocator.free(k);
+            self.allocator.free(keywords);
+        }
+        for (src.keywords, 0..) |k, idx| {
+            keywords[idx] = try self.allocator.dupe(u8, k);
+            k_built += 1;
+        }
+
+        return PackageMetadata{
+            .name = name,
+            .description = description,
+            .versions = versions,
+            .latest_version = latest_version,
+            .repository = repository,
+            .homepage = homepage,
+            .license = license,
+            .keywords = keywords,
+        };
+    }
+
+    fn sameOrigin(url_a: []const u8, url_b: []const u8) bool {
+        const uri_a = std.Uri.parse(url_a) catch return false;
+        const uri_b = std.Uri.parse(url_b) catch return false;
+        if (!std.ascii.eqlIgnoreCase(uri_a.scheme, uri_b.scheme)) return false;
+        const host_a = uri_a.host orelse return false;
+        const host_b = uri_b.host orelse return false;
+        if (!std.ascii.eqlIgnoreCase(host_a.percent_encoded, host_b.percent_encoded)) return false;
+        const default_port_a: u16 = if (std.ascii.eqlIgnoreCase(uri_a.scheme, "https")) 443 else 80;
+        const default_port_b: u16 = if (std.ascii.eqlIgnoreCase(uri_b.scheme, "https")) 443 else 80;
+        return (uri_a.port orelse default_port_a) == (uri_b.port orelse default_port_b);
+    }
+
+    /// Parse package metadata from JSON (validated against malformed remote responses)
     fn parsePackageMetadata(self: *RegistryClient, json: std.json.Value) !PackageMetadata {
+        if (json != .object) return error.InvalidRegistryResponse;
         const obj = json.object;
 
-        const name = try self.allocator.dupe(u8, obj.get("name").?.string);
-        const description = if (obj.get("description")) |desc|
-            try self.allocator.dupe(u8, desc.string)
+        const name = try self.allocator.dupe(u8, try jsonRequiredString(obj, "name"));
+        errdefer self.allocator.free(name);
+        const description = if (try jsonOptionalString(obj, "description")) |desc|
+            try self.allocator.dupe(u8, desc)
         else
             null;
+        errdefer if (description) |d| self.allocator.free(d);
 
-        const latest_version = try self.allocator.dupe(u8, obj.get("latest_version").?.string);
+        const latest_version = try self.allocator.dupe(u8, try jsonRequiredString(obj, "latest_version"));
+        errdefer self.allocator.free(latest_version);
 
-        const repository = if (obj.get("repository")) |repo|
-            try self.allocator.dupe(u8, repo.string)
+        const repository = if (try jsonOptionalString(obj, "repository")) |repo|
+            try self.allocator.dupe(u8, repo)
         else
             null;
+        errdefer if (repository) |r| self.allocator.free(r);
 
-        const homepage = if (obj.get("homepage")) |home|
-            try self.allocator.dupe(u8, home.string)
+        const homepage = if (try jsonOptionalString(obj, "homepage")) |home|
+            try self.allocator.dupe(u8, home)
         else
             null;
+        errdefer if (homepage) |h| self.allocator.free(h);
 
-        const license = if (obj.get("license")) |lic|
-            try self.allocator.dupe(u8, lic.string)
+        const license = if (try jsonOptionalString(obj, "license")) |lic|
+            try self.allocator.dupe(u8, lic)
         else
             null;
+        errdefer if (license) |l| self.allocator.free(l);
 
         // Parse versions
         var versions = std.ArrayList(VersionInfo).init(self.allocator);
+        errdefer versions.deinit();
         if (obj.get("versions")) |versions_arr| {
+            if (versions_arr != .array) return error.InvalidRegistryResponse;
             for (versions_arr.array.items) |version_obj| {
                 try versions.append(try self.parseVersionInfo(version_obj));
             }
@@ -263,8 +409,14 @@ pub const RegistryClient = struct {
 
         // Parse keywords
         var keywords = std.ArrayList([]const u8).init(self.allocator);
+        errdefer {
+            for (keywords.items) |k| self.allocator.free(k);
+            keywords.deinit();
+        }
         if (obj.get("keywords")) |keywords_arr| {
+            if (keywords_arr != .array) return error.InvalidRegistryResponse;
             for (keywords_arr.array.items) |kw| {
+                if (kw != .string) return error.InvalidRegistryResponse;
                 try keywords.append(try self.allocator.dupe(u8, kw.string));
             }
         }
@@ -283,18 +435,26 @@ pub const RegistryClient = struct {
 
     /// Parse version info from JSON
     fn parseVersionInfo(self: *RegistryClient, json: std.json.Value) !VersionInfo {
+        if (json != .object) return error.InvalidRegistryResponse;
         const obj = json.object;
 
-        const version = try self.allocator.dupe(u8, obj.get("version").?.string);
-        const published_at = try self.allocator.dupe(u8, obj.get("published_at").?.string);
-        const checksum = try self.allocator.dupe(u8, obj.get("checksum").?.string);
-        const download_url = try self.allocator.dupe(u8, obj.get("download_url").?.string);
+        const version = try self.allocator.dupe(u8, try jsonRequiredString(obj, "version"));
+        errdefer self.allocator.free(version);
+        const published_at = try self.allocator.dupe(u8, try jsonRequiredString(obj, "published_at"));
+        errdefer self.allocator.free(published_at);
+        const checksum = try self.allocator.dupe(u8, try jsonRequiredString(obj, "checksum"));
+        errdefer self.allocator.free(checksum);
+        const download_url = try self.allocator.dupe(u8, try jsonRequiredString(obj, "download_url"));
+        errdefer self.allocator.free(download_url);
 
         // Parse dependencies
         var dependencies = std.ArrayList(Dependency).init(self.allocator);
+        errdefer dependencies.deinit();
         if (obj.get("dependencies")) |deps_obj| {
+            if (deps_obj != .object) return error.InvalidRegistryResponse;
             var it = deps_obj.object.iterator();
             while (it.next()) |entry| {
+                if (entry.value_ptr.* != .string) return error.InvalidRegistryResponse;
                 try dependencies.append(.{
                     .name = try self.allocator.dupe(u8, entry.key_ptr.*),
                     .version_constraint = try self.allocator.dupe(u8, entry.value_ptr.string),
@@ -322,38 +482,61 @@ pub const RegistryClient = struct {
         const metadata = try self.getPackageMetadata(package_name);
         defer metadata.deinit(self.allocator);
 
-        // Find the version
+        // Find the version and its expected checksum
         var download_url: ?[]const u8 = null;
+        var expected_checksum: ?[]const u8 = null;
         for (metadata.versions) |ver| {
             if (std.mem.eql(u8, ver.version, version)) {
                 download_url = ver.download_url;
+                expected_checksum = ver.checksum;
                 break;
             }
         }
 
-        if (download_url == null) {
-            return error.VersionNotFound;
+        const url = download_url orelse return error.VersionNotFound;
+        if (!std.mem.startsWith(u8, url, "https://")) {
+            return error.InsecureDownloadUrl;
         }
 
-        // Download the tarball
+        // Download the tarball — only attach Bearer auth token to same-origin registry URLs
         var headers = std.ArrayList(http.Header).init(self.allocator);
-        defer headers.deinit();
+        defer freeHeaders(self.allocator, &headers);
 
         if (self.auth_token) |token| {
-            const auth_header = try std.fmt.allocPrint(self.allocator, "Bearer {s}", .{token});
-            defer self.allocator.free(auth_header);
-
-            try headers.append(.{
-                .name = try self.allocator.dupe(u8, "Authorization"),
-                .value = try self.allocator.dupe(u8, auth_header),
-            });
+            if (sameOrigin(url, self.registry_url)) {
+                const name_copy = try self.allocator.dupe(u8, "Authorization");
+                errdefer self.allocator.free(name_copy);
+                const val_copy = try std.fmt.allocPrint(self.allocator, "Bearer {s}", .{token});
+                errdefer self.allocator.free(val_copy);
+                try headers.append(.{
+                    .name = name_copy,
+                    .value = val_copy,
+                });
+            }
         }
 
-        const response = try self.client.get(download_url.?, headers.items);
+        const response = try self.client.get(url, headers.items);
         defer response.deinit();
 
         if (response.status != .Ok) {
             return error.DownloadFailed;
+        }
+
+        // Verify SHA-256 checksum BEFORE persisting downloaded package bytes
+        if (expected_checksum) |cksum| {
+            const hex = if (std.mem.startsWith(u8, cksum, "sha256:"))
+                cksum["sha256:".len..]
+            else if (std.mem.startsWith(u8, cksum, "sha256-"))
+                cksum["sha256-".len..]
+            else
+                cksum;
+            if (hex.len != 64) return error.InvalidChecksum;
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(response.body, &digest, .{});
+            const actual_hex = std.fmt.bytesToHex(digest, .lower);
+            if (!std.ascii.eqlIgnoreCase(&actual_hex, hex)) {
+                return error.ChecksumMismatch;
+            }
         }
 
         // Write to file
@@ -367,17 +550,20 @@ pub const RegistryClient = struct {
 
     /// Search for packages
     pub fn searchPackages(self: *RegistryClient, query: []const u8, limit: u32) !SearchResult {
+        const encoded_query = try percentEncode(self.allocator, query);
+        defer self.allocator.free(encoded_query);
+
         // Construct search URL
         const url = try std.fmt.allocPrint(
             self.allocator,
             "{s}/{s}/search?q={s}&limit={d}",
-            .{ self.registry_url, API_VERSION, query, limit },
+            .{ self.registry_url, API_VERSION, encoded_query, limit },
         );
         defer self.allocator.free(url);
 
         // Make HTTP request
         var headers = std.ArrayList(http.Header).init(self.allocator);
-        defer headers.deinit();
+        defer freeHeaders(self.allocator, &headers);
 
         try headers.append(.{
             .name = try self.allocator.dupe(u8, "Accept"),
@@ -405,21 +591,25 @@ pub const RegistryClient = struct {
 
     /// Parse search results from JSON
     fn parseSearchResults(self: *RegistryClient, json: std.json.Value) !SearchResult {
-        const results_arr = json.object.get("results").?.array;
+        if (json != .object) return error.InvalidRegistryResponse;
+        const results_val = json.object.get("results") orelse return error.InvalidRegistryResponse;
+        if (results_val != .array) return error.InvalidRegistryResponse;
 
         var packages = std.ArrayList(PackageSearchHit).init(self.allocator);
+        errdefer packages.deinit();
 
-        for (results_arr.items) |result_obj| {
+        for (results_val.array.items) |result_obj| {
+            if (result_obj != .object) return error.InvalidRegistryResponse;
             const obj = result_obj.object;
 
             try packages.append(.{
-                .name = try self.allocator.dupe(u8, obj.get("name").?.string),
-                .description = if (obj.get("description")) |desc|
-                    try self.allocator.dupe(u8, desc.string)
+                .name = try self.allocator.dupe(u8, try jsonRequiredString(obj, "name")),
+                .description = if (try jsonOptionalString(obj, "description")) |desc|
+                    try self.allocator.dupe(u8, desc)
                 else
                     null,
-                .version = try self.allocator.dupe(u8, obj.get("version").?.string),
-                .downloads = @intCast(obj.get("downloads").?.integer),
+                .version = try self.allocator.dupe(u8, try jsonRequiredString(obj, "version")),
+                .downloads = try jsonRequiredU64(obj, "downloads"),
             });
         }
 
@@ -468,28 +658,34 @@ pub const RegistryClient = struct {
         );
         defer self.allocator.free(metadata_json);
 
-        try body.appendSlice(try std.fmt.allocPrint(
+        const part1 = try std.fmt.allocPrint(
             self.allocator,
             "--{s}\r\nContent-Disposition: form-data; name=\"metadata\"\r\n\r\n{s}\r\n",
             .{ boundary, metadata_json },
-        ));
+        );
+        defer self.allocator.free(part1);
+        try body.appendSlice(part1);
 
         // Add tarball
-        try body.appendSlice(try std.fmt.allocPrint(
+        const part2 = try std.fmt.allocPrint(
             self.allocator,
             "--{s}\r\nContent-Disposition: form-data; name=\"tarball\"; filename=\"package.tar.gz\"\r\nContent-Type: application/gzip\r\n\r\n",
             .{boundary},
-        ));
+        );
+        defer self.allocator.free(part2);
+        try body.appendSlice(part2);
         try body.appendSlice(tarball);
-        try body.appendSlice(try std.fmt.allocPrint(
+        const part3 = try std.fmt.allocPrint(
             self.allocator,
             "\r\n--{s}--\r\n",
             .{boundary},
-        ));
+        );
+        defer self.allocator.free(part3);
+        try body.appendSlice(part3);
 
         // Prepare headers
         var headers = std.ArrayList(http.Header).init(self.allocator);
-        defer headers.deinit();
+        defer freeHeaders(self.allocator, &headers);
 
         try headers.append(.{
             .name = try self.allocator.dupe(u8, "Authorization"),
@@ -516,15 +712,18 @@ pub const RegistryClient = struct {
 
     /// Get download statistics for a package
     pub fn getPackageStats(self: *RegistryClient, package_name: []const u8) !PackageStats {
+        const encoded_name = try percentEncode(self.allocator, package_name);
+        defer self.allocator.free(encoded_name);
+
         const url = try std.fmt.allocPrint(
             self.allocator,
             "{s}/{s}/packages/{s}/stats",
-            .{ self.registry_url, API_VERSION, package_name },
+            .{ self.registry_url, API_VERSION, encoded_name },
         );
         defer self.allocator.free(url);
 
         var headers = std.ArrayList(http.Header).init(self.allocator);
-        defer headers.deinit();
+        defer freeHeaders(self.allocator, &headers);
 
         try headers.append(.{
             .name = try self.allocator.dupe(u8, "Accept"),
@@ -546,12 +745,13 @@ pub const RegistryClient = struct {
         );
         defer parsed.deinit();
 
+        if (parsed.value != .object) return error.InvalidRegistryResponse;
         const obj = parsed.value.object;
 
         return PackageStats{
-            .total_downloads = @intCast(obj.get("total_downloads").?.integer),
-            .weekly_downloads = @intCast(obj.get("weekly_downloads").?.integer),
-            .dependents_count = @intCast(obj.get("dependents_count").?.integer),
+            .total_downloads = try jsonRequiredU64(obj, "total_downloads"),
+            .weekly_downloads = try jsonRequiredU64(obj, "weekly_downloads"),
+            .dependents_count = try jsonRequiredU64(obj, "dependents_count"),
         };
     }
 

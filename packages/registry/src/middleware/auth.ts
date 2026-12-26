@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { NextFunction, Request, Response } from 'express';
 import jwt, { JwtPayload } from 'jsonwebtoken';
 import { logger } from '../server';
@@ -6,7 +7,18 @@ if (process.env.NODE_ENV === 'production' && !process.env.JWT_SECRET) {
     throw new Error('JWT_SECRET must be set in production');
 }
 
-export const JWT_SECRET = process.env.JWT_SECRET || 'your-secret-key';
+// Never fall back to a hardcoded guessable secret; use a cryptographic per-process secret in dev/test
+export const JWT_SECRET = (() => {
+    if (process.env.JWT_SECRET && process.env.JWT_SECRET.length >= 32) {
+        return process.env.JWT_SECRET;
+    }
+    if (process.env.JWT_SECRET) {
+        logger.warn('JWT_SECRET is shorter than 32 characters; rotate to a stronger secret');
+        return process.env.JWT_SECRET;
+    }
+    logger.warn('JWT_SECRET is unset; generating an ephemeral random secret for this process');
+    return crypto.randomBytes(32).toString('hex');
+})();
 
 export interface HomeJwtPayload extends JwtPayload {
     userId: string;
@@ -45,7 +57,7 @@ export function authMiddleware(
         const token = authHeader.substring(7);
 
         try {
-            const decoded = jwt.verify(token, JWT_SECRET);
+            const decoded = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] });
             if (!isHomeJwtPayload(decoded)) {
                 res.status(401).json({ error: 'Invalid token payload' });
                 return;

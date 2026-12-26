@@ -10,17 +10,24 @@ export const userRouter = Router();
 // POST /api/users/register - Register a new user
 userRouter.post('/register', async (req: Request, res: Response) => {
     try {
-        const { username, email, password } = req.body;
+        const { username, email, password } = req.body ?? {};
 
-        if (!username || !email || !password) {
+        if (
+            typeof username !== 'string' ||
+            typeof email !== 'string' ||
+            typeof password !== 'string' ||
+            !username.trim() ||
+            !email.trim() ||
+            !password
+        ) {
             return res.status(400).json({
-                error: 'Username, email, and password are required'
+                error: 'Username, email, and password must be non-empty strings'
             });
         }
 
-        // Check if user already exists
+        // Check if user already exists (explicit string primitives prevent NoSQL operator injection)
         const existingUser = await mongoDb.collection('users').findOne({
-            $or: [{ email }, { username }]
+            $or: [{ email: String(email) }, { username: String(username) }]
         });
 
         if (existingUser) {
@@ -56,16 +63,16 @@ userRouter.post('/register', async (req: Request, res: Response) => {
 // POST /api/users/login - Login
 userRouter.post('/login', async (req: Request, res: Response) => {
     try {
-        const { email, password } = req.body;
+        const { email, password } = req.body ?? {};
 
-        if (!email || !password) {
+        if (typeof email !== 'string' || typeof password !== 'string' || !email.trim() || !password) {
             return res.status(400).json({
-                error: 'Email and password are required'
+                error: 'Email and password must be non-empty strings'
             });
         }
 
-        // Find user
-        const user = await mongoDb.collection('users').findOne({ email });
+        // Find user (explicit string primitive prevents MongoDB {$ne: null} operator injection)
+        const user = await mongoDb.collection('users').findOne({ email: String(email) });
 
         if (!user) {
             return res.status(401).json({ error: 'Invalid credentials' });
@@ -78,11 +85,11 @@ userRouter.post('/login', async (req: Request, res: Response) => {
             return res.status(401).json({ error: 'Invalid credentials' });
         }
 
-        // Generate token
+        // Generate token with pinned HS256 algorithm
         const token = jwt.sign(
             { userId: user._id, username: user.username },
             JWT_SECRET,
-            { expiresIn: '7d' }
+            { expiresIn: '7d', algorithm: 'HS256' }
         );
 
         logger.info('User logged in', { username: user.username });

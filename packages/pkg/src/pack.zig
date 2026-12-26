@@ -496,11 +496,13 @@ pub const Packer = struct {
             switch (value) {
                 .array => |array| for (array.items) |item| {
                     const name = item.asString() orelse return self.fail("expected `{s}` to be a boolean or an array of strings", .{field});
+                    if (!isSafePackageName(name)) return self.fail("unsafe bundled dependency name: \"{s}\"", .{name});
                     try self.bundled_deps.append(self.arena, .{ .name = name });
                 },
                 .bool => |all| if (all) {
                     const dependencies = (root.get("dependencies") orelse return).asObject() orelse return;
                     for (dependencies.properties.items) |dependency| {
+                        if (!isSafePackageName(dependency.key)) return self.fail("unsafe bundled dependency name: \"{s}\"", .{dependency.key});
                         try self.bundled_deps.append(self.arena, .{ .name = dependency.key });
                     }
                 },
@@ -514,9 +516,15 @@ pub const Packer = struct {
         var bins: std.ArrayListUnmanaged(Bin) = .empty;
         if (root.get("bin")) |bin| {
             switch (bin) {
-                .string => |path| try bins.append(self.arena, .{ .path = try normalizePath(self.arena, path), .type = .file }),
+                .string => |raw_path| {
+                    const path = try normalizePath(self.arena, raw_path);
+                    if (!isSafeRelativePackagePath(path)) return self.fail("unsafe `bin` path outside package root: \"{s}\"", .{raw_path});
+                    try bins.append(self.arena, .{ .path = path, .type = .file });
+                },
                 .object => |object| for (object.properties.items) |property| {
-                    const path = try normalizePath(self.arena, property.value.asString() orelse continue);
+                    const raw_path = property.value.asString() orelse continue;
+                    const path = try normalizePath(self.arena, raw_path);
+                    if (!isSafeRelativePackagePath(path)) return self.fail("unsafe `bin` path outside package root: \"{s}\"", .{raw_path});
                     // Several commands may share one file.
                     for (bins.items) |existing| {
                         if (std.mem.eql(u8, existing.path, path)) break;
@@ -525,8 +533,9 @@ pub const Packer = struct {
                 else => {},
             }
         } else if (root.get("directories")) |directories| {
-            if (directories.getString("bin")) |path| {
-                const normalized = std.mem.trimEnd(u8, try normalizePath(self.arena, path), "/");
+            if (directories.getString("bin")) |raw_path| {
+                const normalized = std.mem.trimEnd(u8, try normalizePath(self.arena, raw_path), "/");
+                if (!isSafeRelativePackagePath(normalized)) return self.fail("unsafe `directories.bin` path outside package root: \"{s}\"", .{raw_path});
                 try bins.append(self.arena, .{ .path = normalized, .type = .dir });
             }
         }
@@ -995,15 +1004,48 @@ fn normalizePath(arena: Allocator, path: []const u8) Allocator.Error![]const u8 
     });
 }
 
+/// Ensures a normalized path stays strictly inside the package root.
+fn isSafeRelativePackagePath(path: []const u8) bool {
+    if (path.len == 0) return false;
+    if (path[0] == '/' or path[0] == '\\') return false;
+    if (std.mem.indexOfAny(u8, path, "\\:\x00") != null) return false;
+    var components = std.mem.splitScalar(u8, path, '/');
+    while (components.next()) |component| {
+        if (std.mem.eql(u8, component, "..")) return false;
+    }
+    return true;
+}
+
+/// Validates a package/bundled dependency name (`pkg` or `@scope/pkg`) with no traversal.
+fn isSafePackageName(name: []const u8) bool {
+    if (name.len == 0 or name[0] == '/' or name[0] == '\\') return false;
+    if (std.mem.indexOfAny(u8, name, "\\:\x00") != null) return false;
+    var slash_count: usize = 0;
+    var components = std.mem.splitScalar(u8, name, '/');
+    while (components.next()) |component| {
+        if (component.len == 0 or std.mem.eql(u8, component, ".") or std.mem.eql(u8, component, "..")) {
+            return false;
+        }
+        slash_count += 1;
+    }
+    if (name[0] == '@') return slash_count == 2;
+    return slash_count == 1;
+}
+
 /// The tarball is named after `name` and `version`, so neither may steer it
-/// outside the destination directory.
+/// outside the destination directory (rejects leading `/`, `..`, `\`, `:`, NUL, and multi-slash).
 fn isSafeFilenamePart(value: []const u8) bool {
-    if (value.len == 0) return false;
+    if (value.len == 0 or value[0] == '/' or value[0] == '\\') return false;
+    if (std.mem.indexOfAny(u8, value, "\\:\x00") != null) return false;
+    var slash_count: usize = 0;
     var components = std.mem.splitScalar(u8, value, '/');
     while (components.next()) |component| {
-        if (std.mem.eql(u8, component, ".") or std.mem.eql(u8, component, "..")) return false;
+        if (component.len == 0 or std.mem.eql(u8, component, ".") or std.mem.eql(u8, component, "..")) return false;
+        slash_count += 1;
     }
-    return std.mem.indexOfAny(u8, value, "\\:\x00") == null;
+    // Only scoped package names (`@scope/pkg`) may contain a single `/`
+    if (slash_count > 1 and (value[0] != '@' or slash_count != 2)) return false;
+    return true;
 }
 
 fn tarballFilename(arena: Allocator, name: []const u8, version: []const u8) Allocator.Error![]const u8 {
