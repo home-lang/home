@@ -1897,6 +1897,32 @@ pub const X64SsaBackend = struct {
                         try self.storeRegToVal(plan, inst.id, work);
                         return;
                     }
+                    if ((inst.op == .mul_i64 and imm == 2 or inst.op == .shl and imm == 1) and ra != work and ra != .rsp) {
+                        try self.asm_buf.leaRegMemSib(work, ra, ra, .one, 0);
+                        try self.storeRegToVal(plan, inst.id, work);
+                        return;
+                    }
+                    // Non-destructive zero-extension masks:
+                    //   `x & 0xFF` -> `movzbq work, ra8`, `x & 0xFFFF` -> `movzwq work, ra16`,
+                    //   `x & 0xFFFF_FFFF` -> 32-bit `mov work32, ra32` (implicit zero-extend to 64-bit!).
+                    if (inst.op == .bit_and and (imm == 0xFF or imm == 0xFFFF or imm == 0xFFFF_FFFF)) {
+                        if (imm == 0xFFFF_FFFF) {
+                            const rex: u8 = 0x40 | (if (ra.needsRexPrefix()) @as(u8, 0x04) else 0) | (if (work.needsRexPrefix()) @as(u8, 0x01) else 0);
+                            const modrm: u8 = 0xC0 | (@as(u8, ra.encodeModRM()) << 3) | work.encodeModRM();
+                            if (rex != 0x40) {
+                                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ rex, 0x89, modrm });
+                            } else {
+                                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x89, modrm });
+                            }
+                        } else {
+                            const rex: u8 = 0x48 | (if (work.needsRexPrefix()) @as(u8, 0x04) else 0) | (if (ra.needsRexPrefix()) @as(u8, 0x01) else 0);
+                            const modrm: u8 = 0xC0 | (@as(u8, work.encodeModRM()) << 3) | ra.encodeModRM();
+                            const op2: u8 = if (imm == 0xFF) 0xB6 else 0xB7;
+                            try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ rex, 0x0F, op2, modrm });
+                        }
+                        try self.storeRegToVal(plan, inst.id, work);
+                        return;
+                    }
                     if (inst.op == .mul_i64 and ra != .rsp and (imm == 3 or imm == 5 or imm == 9)) {
                         const scale: x64.Assembler.SibScale = if (imm == 3) .two else if (imm == 5) .four else .eight;
                         try self.asm_buf.leaRegMemSib(work, ra, ra, scale, 0);
@@ -3409,7 +3435,13 @@ test "X64SsaBackend emits fused ROR, MOVSXD/MOVSX sign-extension, and 3-byte SHR
     const sx32 = try f.emit(b0, .{ .id = 0, .op = .shr, .ty = .i64_t, .a = sh32, .b = k32 }); // MOVSXD (0x63)!
     const k1 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 1 });
     const half = try f.emit(b0, .{ .id = 0, .op = .ushr, .ty = .i64_t, .a = sx32, .b = k1 }); // 3-byte SHR r64, 1 (0xD1)!
-    const tot = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = ror_v, .b = half });
+    const kff = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0xFF });
+    const k32m = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0xFFFF_FFFF });
+    const zext8 = try f.emit(b0, .{ .id = 0, .op = .bit_and, .ty = .i64_t, .a = y, .b = kff }); // MOVZX r64, r8 (0x0F 0xB6)!
+    const zext32 = try f.emit(b0, .{ .id = 0, .op = .bit_and, .ty = .i64_t, .a = x, .b = k32m }); // 32-bit zero-extending MOV (0x89)!
+    const s1 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = ror_v, .b = half });
+    const s2 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s1, .b = zext8 });
+    const tot = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s2, .b = zext32 });
     _ = try f.emit(b0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = tot });
     try mod.functions.append(testing.allocator, f);
     try mod.verify();
@@ -3421,4 +3453,6 @@ test "X64SsaBackend emits fused ROR, MOVSXD/MOVSX sign-extension, and 3-byte SHR
     try testing.expect(std.mem.indexOfScalar(u8, code, 0xC1) != null); // ror r64, 8
     try testing.expect(std.mem.indexOfScalar(u8, code, 0x63) != null); // movsxd
     try testing.expect(std.mem.indexOfScalar(u8, code, 0xD1) != null); // shr r64, 1
+    try testing.expect(std.mem.indexOf(u8, code, &.{ 0x0F, 0xB6 }) != null); // movzbq
+    try testing.expect(std.mem.indexOfScalar(u8, code, 0x89) != null); // movl zero-extend 32->64
 }
