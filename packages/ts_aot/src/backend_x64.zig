@@ -1997,6 +1997,26 @@ pub const X64SsaBackend = struct {
                         try self.storeRegToVal(plan, inst.id, work);
                         return;
                     }
+                    // 2-instruction `LEA + SHL` for `(3|5|9) * 2^b` (`6, 10, 12, 18, 20, 24, 36, 40, 48, 72, ...`, 2 cycles vs 3-cycle `imul`!)
+                    if (inst.op == .mul_i64 and ra != .rsp and imm >= 6) {
+                        const u_m: u64 = @intCast(imm);
+                        const tz_m: u6 = @intCast(@ctz(u_m));
+                        if (tz_m >= 1) {
+                            const odd_m = u_m >> tz_m;
+                            if (odd_m == 3 or odd_m == 5 or odd_m == 9) {
+                                const scale: x64.Assembler.SibScale = if (odd_m == 3) .two else if (odd_m == 5) .four else .eight;
+                                try self.asm_buf.leaRegMemSib(work, ra, ra, scale, 0);
+                                if (tz_m == 1) {
+                                    const rex_s: u8 = if (work.needsRexPrefix()) 0x49 else 0x48;
+                                    try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ rex_s, 0xD1, 0xE0 | work.encodeModRM() });
+                                } else {
+                                    try self.asm_buf.shlRegImm8(work, tz_m);
+                                }
+                                try self.storeRegToVal(plan, inst.id, work);
+                                return;
+                            }
+                        }
+                    }
                     // Non-destructive 3-operand `IMUL r64, r64, imm8/imm32` (saves `mov work, ra` AND uses 4-byte imm8 form!).
                     if (inst.op == .mul_i64 and fitsI32(imm) and !(imm > 0 and ((@as(u64, @intCast(imm)) & (@as(u64, @intCast(imm)) - 1)) == 0))) {
                         const rex: u8 = 0x48 | (if (work.needsRexPrefix()) @as(u8, 0x04) else 0) | (if (ra.needsRexPrefix()) @as(u8, 0x01) else 0);
@@ -2144,12 +2164,14 @@ pub const X64SsaBackend = struct {
                 if (plan.locs[inst.id] == .none) return;
                 const ra = try self.loadValToReg(plan, inst.a, .rax);
                 if (ra != .rax) try self.asm_buf.movRegReg(.rax, ra);
-                // Signed power-of-2 div/mod strength reduction (4 single-cycle ALU insns vs ~40-cycle `idiv`!):
+                // Signed power-of-2 & Granlund-Montgomery magic-multiplier div/mod for ALL `|imm| >= 2` (zero `#DE` branches, zero `idiv`!)
                 const rb_loc = if (inst.b != ir.NONE_VAL and inst.b < plan.locs.len) plan.locs[inst.b] else ValLoc.none;
                 if (rb_loc == .inline_const) {
                     const imm = rb_loc.inline_const;
-                    if (imm >= 2) {
-                        const u: u64 = @intCast(imm);
+                    if (imm != std.math.minInt(i64) and (imm >= 2 or imm <= -2)) {
+                        const neg_div = (imm < 0 and inst.op == .div_i64);
+                        const pos_d: i64 = if (imm < 0) -imm else imm;
+                        const u: u64 = @intCast(pos_d);
                         if ((u & (u - 1)) == 0) {
                             const k: u6 = @intCast(@ctz(u));
                             if (k >= 1 and k <= 62) {
@@ -2160,6 +2182,7 @@ pub const X64SsaBackend = struct {
                                 if (inst.op == .div_i64) {
                                     // sar rax, k (48 C1 F8 k)
                                     try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x48, 0xC1, 0xF8, k });
+                                    if (neg_div) try self.asm_buf.negReg(.rax);
                                 } else {
                                     // mod = ((x + bias) & (2^k - 1)) - bias (compact imm8/imm32 AND!)
                                     const mask_u: u64 = u - 1;
@@ -2178,9 +2201,9 @@ pub const X64SsaBackend = struct {
                                 try self.storeRegToVal(plan, inst.id, .rax);
                                 return;
                             }
-                        } else if (imm >= 3) {
+                        } else if (pos_d >= 3) {
                             // Granlund-Montgomery magic-multiplier signed 64-bit div/mod (~4-5 cycles, zero `#DE` branches, zero `idiv`!)
-                            const magic = computeSignedDivMagic64(imm);
+                            const magic = computeSignedDivMagic64(pos_d);
                             if (magic.multiplier < 0 or inst.op == .mod_i64) {
                                 try self.asm_buf.movRegReg(.rcx, .rax); // preserve dividend `x`
                             }
@@ -2200,20 +2223,22 @@ pub const X64SsaBackend = struct {
                             try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x48, 0xC1, 0xE8, 0x3F }); // shr rax, 63
                             try self.asm_buf.addRegReg(.rax, .rdx);
                             if (inst.op == .mod_i64) {
-                                if (imm >= -128 and imm <= 127) {
+                                if (pos_d >= -128 and pos_d <= 127) {
                                     // imul r10, rax, imm8 (4C 6B D0 imm8)
-                                    try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x4C, 0x6B, 0xD0, @bitCast(@as(i8, @intCast(imm))) });
-                                } else if (fitsI32(imm)) {
+                                    try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x4C, 0x6B, 0xD0, @bitCast(@as(i8, @intCast(pos_d))) });
+                                } else if (fitsI32(pos_d)) {
                                     var ib: [4]u8 = undefined;
-                                    std.mem.writeInt(i32, &ib, @intCast(imm), .little);
+                                    std.mem.writeInt(i32, &ib, @intCast(pos_d), .little);
                                     // imul r10, rax, imm32 (4C 69 D0 imm32)
                                     try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x4C, 0x69, 0xD0, ib[0], ib[1], ib[2], ib[3] });
                                 } else {
-                                    try self.asm_buf.movRegImm64(.r10, imm);
+                                    try self.asm_buf.movRegImm64(.r10, pos_d);
                                     try self.asm_buf.imulRegReg(.r10, .rax);
                                 }
                                 try self.asm_buf.subRegReg(.rcx, .r10);
                                 try self.asm_buf.movRegReg(.rax, .rcx);
+                            } else if (neg_div) {
+                                try self.asm_buf.negReg(.rax);
                             }
                             try self.storeRegToVal(plan, inst.id, .rax);
                             return;
@@ -2413,17 +2438,26 @@ pub const X64SsaBackend = struct {
                     }
                 }
                 if (plan.fused_cmp[inst.id] or plan.locs[inst.id] == .none) return;
-                try self.asm_buf.xorRegReg(.rax, .rax);
-                switch (inst.op) {
-                    .cmp_eq => try self.asm_buf.seteReg(.rax),
-                    .cmp_ne => try self.asm_buf.setneReg(.rax),
-                    .cmp_lt => try self.asm_buf.setlReg(.rax),
-                    .cmp_le => try self.asm_buf.setleReg(.rax),
-                    .cmp_gt => try self.asm_buf.setgReg(.rax),
-                    .cmp_ge => try self.asm_buf.setgeReg(.rax),
+                // Direct-`dst` `setCC dst8; movzx dst32, dst8` — preserves EFLAGS from `cmp`/`test` (never clobbers with `xor`!)
+                const dst: x64.Register = if (plan.locs[inst.id] == .reg) plan.locs[inst.id].reg else .rax;
+                const setcc_op: u8 = switch (inst.op) {
+                    .cmp_eq => 0x94,
+                    .cmp_ne => 0x95,
+                    .cmp_lt => 0x9C,
+                    .cmp_le => 0x9E,
+                    .cmp_gt => 0x9F,
+                    .cmp_ge => 0x9D,
                     else => unreachable,
+                };
+                if (dst.needsRexPrefix() or dst.encodeModRM() >= 4) {
+                    try self.asm_buf.code.append(self.asm_buf.allocator, if (dst.needsRexPrefix()) 0x41 else 0x40);
                 }
-                try self.storeRegToVal(plan, inst.id, .rax);
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, setcc_op, 0xC0 | dst.encodeModRM() });
+                if (dst.needsRexPrefix() or dst.encodeModRM() >= 4) {
+                    try self.asm_buf.code.append(self.asm_buf.allocator, if (dst.needsRexPrefix()) 0x45 else 0x40);
+                }
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0xB6, 0xC0 | (@as(u8, dst.encodeModRM()) << 3) | dst.encodeModRM() });
+                try self.storeRegToVal(plan, inst.id, dst);
             },
             .select => {
                 if (plan.locs[inst.id] == .none) return;
@@ -3777,8 +3811,15 @@ test "X64SsaBackend emits Granlund-Montgomery magic-multiplier IMUL instead of I
     const d3 = try f.emit(b0, .{ .id = 0, .op = .div_i64, .ty = .i64_t, .a = x, .b = k3 });
     const m7 = try f.emit(b0, .{ .id = 0, .op = .mod_i64, .ty = .i64_t, .a = x, .b = k7 });
     const d10 = try f.emit(b0, .{ .id = 0, .op = .div_i64, .ty = .i64_t, .a = x, .b = k10 });
+    const km7 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = -7 });
+    const dm7 = try f.emit(b0, .{ .id = 0, .op = .div_i64, .ty = .i64_t, .a = x, .b = km7 });
+    const mul10 = try f.emit(b0, .{ .id = 0, .op = .mul_i64, .ty = .i64_t, .a = x, .b = k10 }); // LEA + SHL!
+    const lt10 = try f.emit(b0, .{ .id = 0, .op = .cmp_lt, .ty = .bool_t, .a = x, .b = k10 }); // unfused direct-dst setl + movzx!
     const s1 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = d3, .b = m7 });
-    const tot = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s1, .b = d10 });
+    const s2 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s1, .b = d10 });
+    const s3 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s2, .b = dm7 });
+    const s4 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s3, .b = mul10 });
+    const tot = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s4, .b = lt10 });
     _ = try f.emit(b0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = tot });
     try mod.functions.append(testing.allocator, f);
     try mod.verify();
@@ -3789,6 +3830,8 @@ test "X64SsaBackend emits Granlund-Montgomery magic-multiplier IMUL instead of I
     const code = be.asm_buf.code.items;
     try testing.expect(std.mem.indexOf(u8, code, &.{ 0x49, 0xF7, 0xEA }) != null); // imulq %r10!
     try testing.expect(std.mem.indexOf(u8, code, &.{ 0x48, 0xC1, 0xE8, 0x3F }) != null); // shrq $63, %rax!
+    try testing.expect(std.mem.indexOf(u8, code, &.{ 0x0F, 0x9C }) != null); // unfused direct-dst setl!
+    try testing.expect(std.mem.indexOf(u8, code, &.{ 0x0F, 0xB6 }) != null); // movzx zero-extend!
     try testing.expect(std.mem.indexOf(u8, code, &.{ 0x49, 0xF7, 0xFA }) == null); // ZERO idivq %r10!
     try testing.expect(std.mem.indexOf(u8, code, &.{ 0x48, 0x99 }) == null); // ZERO cqo!
 }

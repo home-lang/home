@@ -2826,9 +2826,11 @@ pub const Arm64SsaBackend = struct {
                         try self.storeRegToVal(plan, inst.id, dst);
                         return;
                     }
-                    // Signed power-of-2 `div_i64` & `mod_i64` strength reduction (2-4 single-cycle insns vs 10-14 cycle SDIV)!
-                    if ((inst.op == .div_i64 or inst.op == .mod_i64) and imm >= 2) {
-                        const u: u64 = @intCast(imm);
+                    // Signed power-of-2 & Granlund-Montgomery magic-multiplier `div_i64` / `mod_i64` (for ALL `|imm| >= 2`!)
+                    if ((inst.op == .div_i64 or inst.op == .mod_i64) and imm != std.math.minInt(i64) and (imm >= 2 or imm <= -2)) {
+                        const neg_div = (imm < 0 and inst.op == .div_i64);
+                        const pos_d: i64 = if (imm < 0) -imm else imm;
+                        const u: u64 = @intCast(pos_d);
                         if ((u & (u - 1)) == 0) {
                             const k: u6 = @intCast(@ctz(u));
                             if (k >= 1 and k <= 62) {
@@ -2845,6 +2847,7 @@ pub const Arm64SsaBackend = struct {
                                 }
                                 if (inst.op == .div_i64) {
                                     try self.asm_buf.asrRegImm(dst, .x17, k);
+                                    if (neg_div) try self.emitRaw32(0xCB0003E0 | (@as(u32, @intFromEnum(dst)) << 16) | @as(u32, @intFromEnum(dst)));
                                 } else {
                                     try self.asm_buf.asrRegImm(.x17, .x17, k);
                                     // sub dst, ra, x17, lsl #k
@@ -2853,9 +2856,9 @@ pub const Arm64SsaBackend = struct {
                                 try self.storeRegToVal(plan, inst.id, dst);
                                 return;
                             }
-                        } else if (imm >= 3) {
+                        } else if (pos_d >= 3) {
                             // Granlund-Montgomery magic-multiplier signed 64-bit div/mod (`SMULH`, 4-5 cycles vs 12-15 cycle `SDIV`!)
-                            const magic = computeSignedDivMagic64(imm);
+                            const magic = computeSignedDivMagic64(pos_d);
                             const ra = try self.loadValToReg(plan, inst.a, .x16);
                             const ra_enc: u32 = @intFromEnum(ra);
                             try self.asm_buf.movRegImm64(.x17, magic.multiplier);
@@ -2870,10 +2873,11 @@ pub const Arm64SsaBackend = struct {
                             if (inst.op == .div_i64) {
                                 // add dst, x17, x17, lsr #63
                                 try self.emitRaw32(0x8B400000 | (@as(u32, 17) << 16) | (63 << 10) | (@as(u32, 17) << 5) | @as(u32, @intFromEnum(dst)));
+                                if (neg_div) try self.emitRaw32(0xCB0003E0 | (@as(u32, @intFromEnum(dst)) << 16) | @as(u32, @intFromEnum(dst)));
                             } else {
-                                // add x17, x17, x17, lsr #63; mov x8, #d; msub dst, x17, x8, ra
+                                // add x17, x17, x17, lsr #63; mov x8, #pos_d; msub dst, x17, x8, ra
                                 try self.emitRaw32(0x8B400000 | (@as(u32, 17) << 16) | (63 << 10) | (@as(u32, 17) << 5) | 17);
-                                try self.asm_buf.movRegImm64(.x8, imm);
+                                try self.asm_buf.movRegImm64(.x8, pos_d);
                                 try self.emitRaw32(0x9B008000 | (@as(u32, 8) << 16) | (ra_enc << 10) | (@as(u32, 17) << 5) | @as(u32, @intFromEnum(dst)));
                             }
                             try self.storeRegToVal(plan, inst.id, dst);
@@ -2941,6 +2945,32 @@ pub const Arm64SsaBackend = struct {
                             try self.asm_buf.subRegReg(dst, .x17, ra);
                             try self.storeRegToVal(plan, inst.id, dst);
                             return;
+                        }
+                        // Shifted Fermat/Mersenne multiplies `(2^a ± 1) * 2^b` (`6, 10, 12, 14, 18, 20, 24, 28, 30, 36, 40, 60, ...`):
+                        // 2 single-cycle ALU instructions instead of `MOVZ + MUL`!
+                        const tz: u6 = @intCast(@ctz(u));
+                        if (tz >= 1) {
+                            const odd = u >> tz;
+                            if (odd >= 3 and ((odd - 1) & (odd - 2)) == 0) {
+                                const a_sh: u32 = @ctz(odd - 1);
+                                const ra = try self.loadValToReg(plan, inst.a, .x16);
+                                const ra_enc: u32 = @intFromEnum(ra);
+                                // add x17, ra, ra, lsl #a; lsl dst, x17, #b
+                                try self.emitRaw32(0x8B000000 | (ra_enc << 16) | (a_sh << 10) | (ra_enc << 5) | 17);
+                                try self.asm_buf.lslRegImm(dst, .x17, tz);
+                                try self.storeRegToVal(plan, inst.id, dst);
+                                return;
+                            }
+                            if (odd >= 7 and odd < std.math.maxInt(u64) and ((odd + 1) & odd) == 0) {
+                                const a_sh: u32 = @ctz(odd + 1);
+                                const ra = try self.loadValToReg(plan, inst.a, .x16);
+                                const ra_enc: u32 = @intFromEnum(ra);
+                                // sub x17, ra, ra, lsl #a; neg dst, x17, lsl #b (`sub dst, xzr, x17, lsl #b`)
+                                try self.emitRaw32(0xCB000000 | (ra_enc << 16) | (a_sh << 10) | (ra_enc << 5) | 17);
+                                try self.emitRaw32(0xCB0003E0 | (@as(u32, 17) << 16) | (@as(u32, tz) << 10) | @as(u32, @intFromEnum(dst)));
+                                try self.storeRegToVal(plan, inst.id, dst);
+                                return;
+                            }
                         }
                     } else if (inst.op == .mul_i64 and imm < -1) {
                         // `x * (-2^s)` -> 1-instruction `NEG dst, ra, LSL #s` (`SUB dst, XZR, ra, LSL #s`)!
@@ -5289,6 +5319,15 @@ test "Arm64SsaBackend executes fused SBFX/SXTW/SXTB, MVN-shifted, and CINC/CNEG/
         const nm_7 = try f.emit(bb0, .{ .id = 0, .op = .mod_i64, .ty = .i64_t, .a = nx_d, .b = k7_d }); // -6
         const d_10 = try f.emit(bb0, .{ .id = 0, .op = .div_i64, .ty = .i64_t, .a = x, .b = k10_d }); // 51
 
+        // 12. Shifted Fermat/Mersenne 2-cycle mul (`y * 10 = 50`, `y * 14 = 70`) + negative-divisor div (`x / -7 = -72`, `x / -4 = -127`)!
+        const k14_m = try f.emit(bb0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 14 });
+        const km7_d = try f.emit(bb0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = -7 });
+        const km4_d = try f.emit(bb0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = -4 });
+        const mul_10 = try f.emit(bb0, .{ .id = 0, .op = .mul_i64, .ty = .i64_t, .a = y, .b = k10_d }); // 50
+        const mul_14 = try f.emit(bb0, .{ .id = 0, .op = .mul_i64, .ty = .i64_t, .a = y, .b = k14_m }); // 70
+        const div_m7 = try f.emit(bb0, .{ .id = 0, .op = .div_i64, .ty = .i64_t, .a = x, .b = km7_d }); // -72
+        const div_m4 = try f.emit(bb0, .{ .id = 0, .op = .div_i64, .ty = .i64_t, .a = x, .b = km4_d }); // -127
+
         const s1 = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = sxtb_v, .b = mvn_s });
         const s2 = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s1, .b = cinc_v });
         const s3 = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s2, .b = cneg_v });
@@ -5314,12 +5353,16 @@ test "Arm64SsaBackend executes fused SBFX/SXTW/SXTB, MVN-shifted, and CINC/CNEG/
         const s23 = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s22, .b = m_7 });
         const s24 = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s23, .b = nd_7 });
         const s25 = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s24, .b = nm_7 });
-        const tot = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s25, .b = d_10 });
+        const s26 = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s25, .b = d_10 });
+        const s27 = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s26, .b = mul_10 });
+        const s28 = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s27, .b = mul_14 });
+        const s29 = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s28, .b = div_m7 });
+        const tot = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s29, .b = div_m4 });
         _ = try f.emit(bb0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = tot });
         try mod.functions.append(testing.allocator, f);
     }
 
-    // Previous total = 1567; + 170 + 6 - 72 - 6 + 51 = 1716!
+    // Previous total = 1716; + 50 + 70 - 72 - 127 = 1637!
     {
         var f = try ir.FunctionIr.init(testing.allocator, "main", .i64_t);
         const bb0 = try f.addBlock();
@@ -5327,7 +5370,7 @@ test "Arm64SsaBackend executes fused SBFX/SXTW/SXTB, MVN-shifted, and CINC/CNEG/
         const cy = try f.emit(bb0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 5 });
         const args = try f.emitCallArgs(&.{ cx, cy });
         const res = try f.emit(bb0, .{ .id = 0, .op = .call_static, .ty = .i64_t, .symbol = try f.internSymbol("signExtAndCondAlu"), .args_start = args.start, .args_len = args.len });
-        const exp = try f.emit(bb0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 1716 });
+        const exp = try f.emit(bb0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 1637 });
         const diff = try f.emit(bb0, .{ .id = 0, .op = .sub_i64, .ty = .i64_t, .a = res, .b = exp });
         _ = try f.emit(bb0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = diff });
         try mod.functions.append(testing.allocator, f);
