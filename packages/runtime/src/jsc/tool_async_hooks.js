@@ -43,8 +43,8 @@ globalThis.__home_tool_async_hooks_factory = function(getContext, swapContext) {
     for (const key of ['init', 'before', 'after', 'destroy', 'promiseResolve']) {
       if (callbacks[key] !== undefined) {
         if (typeof callbacks[key] !== 'function') {
-          const err = new TypeError(`The "callbacks.${key}" property must be of type function.`);
-          err.code = 'ERR_INVALID_ARG_TYPE';
+          const err = new TypeError(`hook.${key} must be a function`);
+          err.code = 'ERR_ASYNC_CALLBACK';
           throw err;
         }
         hookCallbacks[key] = callbacks[key];
@@ -206,9 +206,14 @@ globalThis.__home_tool_async_hooks_factory = function(getContext, swapContext) {
 
   class AsyncResource {
     constructor(type, triggerAsyncIdOrOptions) {
-      if (typeof type !== 'string' || type.length === 0) {
-        const err = new TypeError('The "type" argument must be of type non-empty string.');
+      if (typeof type !== 'string') {
+        const err = new TypeError('The "type" argument must be of type string.');
         err.code = 'ERR_INVALID_ARG_TYPE';
+        throw err;
+      }
+      if (type.length === 0) {
+        const err = new TypeError('AsyncResource type cannot be empty');
+        err.code = 'ERR_ASYNC_TYPE';
         throw err;
       }
       let triggerId = executionAsyncId();

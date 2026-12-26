@@ -9854,39 +9854,65 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
     }
     const processPriorities = new Map();
+    const makeOsSystemError = (syscall, code, msg, errno) => {
+      const e = new Error(`A system error occurred: ${syscall} returned ${code} (${msg})`);
+      e.name = 'SystemError';
+      e.code = 'ERR_SYSTEM_ERROR';
+      e.errno = errno;
+      e.syscall = syscall;
+      e.info = { errno, code, message: msg, syscall };
+      return e;
+    };
     if (typeof osMod.getPriority !== 'function') {
       osMod.getPriority = function getPriority(pid = 0) {
         if (typeof pid !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "pid" argument must be of type number.', TypeError);
         if (!Number.isInteger(pid) || pid < -2147483648 || pid > 2147483647) throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "pid" is out of range.', RangeError);
-        const key = pid === 0 ? (globalThis.process ? globalThis.process.pid : 0) : pid;
-        if (pid !== 0 && pid !== (globalThis.process ? globalThis.process.pid : 0) && !processPriorities.has(key)) {
-          const e = new Error(`ESRCH: no such process, uv_os_getpriority ${pid}`);
-          e.code = 'ESRCH';
-          e.syscall = 'uv_os_getpriority';
-          throw e;
+        const curPid = globalThis.process ? globalThis.process.pid : 0;
+        if (pid < 0) {
+          throw makeOsSystemError('uv_os_getpriority', 'ESRCH', 'no such process', -3);
+        }
+        const key = pid === 0 ? curPid : pid;
+        if (pid !== 0 && pid !== curPid && !processPriorities.has(key)) {
+          throw makeOsSystemError('uv_os_getpriority', 'ESRCH', 'no such process', -3);
         }
         return processPriorities.get(key) || 0;
       };
     }
     if (typeof osMod.setPriority !== 'function') {
       osMod.setPriority = function setPriority(pid, priority) {
-        if (priority === undefined) {
+        if (arguments.length === 1 || (priority === undefined && pid !== undefined)) {
           priority = pid;
           pid = 0;
         }
+        if (pid === undefined) pid = 0;
         if (typeof pid !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "pid" argument must be of type number.', TypeError);
         if (!Number.isInteger(pid) || pid < -2147483648 || pid > 2147483647) throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "pid" is out of range.', RangeError);
         if (typeof priority !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "priority" argument must be of type number.', TypeError);
         if (!Number.isInteger(priority) || priority < -20 || priority > 19) throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "priority" is out of range. It must be >= -20 and <= 19.', RangeError);
-        const key = pid === 0 ? (globalThis.process ? globalThis.process.pid : 0) : pid;
-        if (pid !== 0 && pid !== (globalThis.process ? globalThis.process.pid : 0)) {
-          const e = new Error(`ESRCH: no such process, uv_os_setpriority ${pid}`);
-          e.code = 'ESRCH';
-          e.syscall = 'uv_os_setpriority';
-          throw e;
+        const curPid = globalThis.process ? globalThis.process.pid : 0;
+        const key = pid === 0 ? curPid : pid;
+        if (pid < 0 || (pid !== 0 && pid !== curPid)) {
+          throw makeOsSystemError('uv_os_setpriority', 'ESRCH', 'no such process', -3);
         }
         processPriorities.set(key, priority);
       };
+    }
+    // Node.js defines [Symbol.toPrimitive] on os getter functions (`${os.hostname}`, `+os.totalmem`, etc.)
+    for (const fnName of [
+      'hostname', 'homedir', 'release', 'type', 'endianness', 'tmpdir',
+      'arch', 'platform', 'version', 'machine',
+      'totalmem', 'freemem', 'uptime', 'availableParallelism',
+    ]) {
+      const fn = osMod[fnName];
+      if (typeof fn === 'function' && typeof fn[Symbol.toPrimitive] !== 'function') {
+        try {
+          Object.defineProperty(fn, Symbol.toPrimitive, {
+            value() { return fn(); },
+            configurable: true,
+            writable: true,
+          });
+        } catch {}
+      }
     }
   }
 
