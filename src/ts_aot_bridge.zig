@@ -98,6 +98,33 @@ export fn home_ts_aot_compile(
     return 0;
 }
 
+/// Resolve `libhome-aot-rt.a` relative to the running executable first (`<exe_dir>/../lib/`,
+/// `<exe_dir>/`), falling back to CWD `zig-out/lib/libhome-aot-rt.a`. Caller owns returned slice.
+fn resolveRuntimeArchive(allocator: std.mem.Allocator, io: Io) ?[]u8 {
+    if (std.process.executableDirPathAlloc(io, allocator)) |exe_dir| {
+        defer allocator.free(exe_dir);
+        const rel_candidates = [_][]const u8{
+            "../lib/libhome-aot-rt.a",
+            "libhome-aot-rt.a",
+            "../zig-out/lib/libhome-aot-rt.a",
+        };
+        for (rel_candidates) |rel| {
+            if (std.fs.path.resolve(allocator, &.{ exe_dir, rel })) |cand| {
+                if (Io.Dir.accessAbsolute(io, cand, .{})) |_| {
+                    return cand;
+                } else |_| {
+                    allocator.free(cand);
+                }
+            } else |_| {}
+        }
+    } else |_| {}
+
+    if (Io.Dir.cwd().access(io, "zig-out/lib/libhome-aot-rt.a", .{})) |_| {
+        return allocator.dupe(u8, "zig-out/lib/libhome-aot-rt.a") catch null;
+    } else |_| {}
+    return null;
+}
+
 fn compileImpl(io: Io, args: *const AotCompileArgs) !void {
     const entrypoint = args.entrypoint_ptr[0..args.entrypoint_len];
     const output_path: ?[]const u8 = if (args.output_ptr) |p| p[0..args.output_len] else null;
@@ -106,20 +133,26 @@ fn compileImpl(io: Io, args: *const AotCompileArgs) !void {
     if (args.pure_native != 0) {
         const src = Io.Dir.cwd().readFileAlloc(io, entrypoint, c_alloc, std.Io.Limit.limited(16 * 1024 * 1024)) catch |err| {
             std.debug.print("error: failed to read '{s}': {}\n", .{ entrypoint, err });
-            std.process.exit(1);
+            return err;
         };
         defer c_alloc.free(src);
         const out_path = output_path orelse "a.out";
         const target = if (target_str) |t|
             codegen_mod.NativeTarget.parse(t) orelse {
                 std.debug.print("error: --pure-native does not yet support target '{s}'\n", .{t});
-                std.process.exit(1);
+                return error.UnsupportedTarget;
             }
         else
             codegen_mod.NativeTarget.host();
+        if (args.explain != 0) {
+            if (ts_aot.explainModule(c_alloc, src, entrypoint)) |rep| {
+                defer c_alloc.free(rep);
+                std.debug.print("{s}", .{rep});
+            } else |_| {}
+        }
         ts_aot.compileTypeScriptToExecutable(c_alloc, io, src, entrypoint, out_path, target) catch |err| {
             std.debug.print("error: pure-native AOT compilation failed: {s}\n", .{@errorName(err)});
-            std.process.exit(1);
+            return err;
         };
         std.debug.print("Compiled (pure-native AOT): {s} -> {s}\n", .{ entrypoint, out_path });
         return;
@@ -127,7 +160,7 @@ fn compileImpl(io: Io, args: *const AotCompileArgs) !void {
 
     var graph = ts_aot.module_graph.ModuleGraph.loadFromEntry(c_alloc, io, entrypoint) catch |err| {
         std.debug.print("error: failed to load module graph for '{s}': {s}\n", .{ entrypoint, @errorName(err) });
-        std.process.exit(1);
+        return err;
     };
     defer graph.deinit();
 
@@ -155,7 +188,7 @@ fn compileImpl(io: Io, args: *const AotCompileArgs) !void {
         } else {
             std.debug.print("error: --trim analysis failed: {s}\n", .{@errorName(err)});
         }
-        std.process.exit(1);
+        return err;
     };
 
     var pool = ts_aot.const_pool.ConstPool.init(c_alloc);
@@ -199,17 +232,25 @@ fn compileImpl(io: Io, args: *const AotCompileArgs) !void {
         ts_aot.linker_driver.TargetTriple.parse(t) orelse ts_aot.linker_driver.TargetTriple.host()
     else
         ts_aot.linker_driver.TargetTriple.host();
-    const rt_lib: ?[]const u8 = if (Io.Dir.cwd().access(io, "zig-out/lib/libhome-aot-rt.a", .{})) |_|
-        "zig-out/lib/libhome-aot-rt.a"
-    else |_|
-        null;
+    const rt_lib_owned = resolveRuntimeArchive(c_alloc, io);
+    defer if (rt_lib_owned) |p| c_alloc.free(p);
+
+    // Include trim, eval, keep, and LTO flags in cache salt so toggling build flags never serves stale `.o` files.
+    var cache_salt_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer cache_salt_buf.deinit(c_alloc);
+    try cache_salt_buf.writer(c_alloc).print("t={d};e={d};l={d};k=", .{ args.trim, args.eval_mode, args.lto });
+    for (keep_buf[0..keep_n]) |k| {
+        try cache_salt_buf.appendSlice(c_alloc, k);
+        try cache_salt_buf.append(c_alloc, ',');
+    }
 
     const link_opts = ts_aot.linker_driver.LinkOptions{
         .target = link_target,
         .opt_level = ir_opt_level,
-        .runtime_archive = rt_lib,
-        .gc_sections = args.lto != 0,
+        .runtime_archive = rt_lib_owned,
+        .gc_sections = true,
         .windows_gui = args.windows_gui != 0,
+        .cache_salt = cache_salt_buf.items,
     };
 
     var macos_bin_owned: ?[]u8 = null;
