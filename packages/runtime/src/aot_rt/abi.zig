@@ -6425,6 +6425,201 @@ pub export fn __home_rt_buf_concat(list_opt: ?*const PackedArray) callconv(.c) ?
     return out;
 }
 
+pub export fn __home_rt_buf_compare(a_opt: ?*const PackedArray, b_opt: ?*const PackedArray) callconv(.c) i64 {
+    const a_len: usize = if (a_opt) |a| @intCast(a.len) else 0;
+    const b_len: usize = if (b_opt) |b| @intCast(b.len) else 0;
+    const min_n = @min(a_len, b_len);
+    if (min_n > 0) {
+        const da = a_opt.?.data orelse return 0;
+        const db = b_opt.?.data orelse return 0;
+        for (0..min_n) |i| {
+            const ba: u8 = @truncate(da[i]);
+            const bb: u8 = @truncate(db[i]);
+            if (ba < bb) return -1;
+            if (ba > bb) return 1;
+        }
+    }
+    if (a_len < b_len) return -1;
+    if (a_len > b_len) return 1;
+    return 0;
+}
+
+pub export fn __home_rt_buf_read_int(buf_opt: ?*const PackedArray, off_raw: i64, kind: i64) callconv(.c) i64 {
+    const buf = buf_opt orelse return 0;
+    if (off_raw < 0) return 0;
+    const off: usize = @intCast(off_raw);
+    const n: usize = @intCast(buf.len);
+    const width: usize = switch (kind) {
+        0, 1 => 1,
+        2, 3, 4, 5 => 2,
+        else => 4,
+    };
+    if (off + width > n) return 0;
+    const d = buf.data orelse return 0;
+    const b0: u32 = @as(u8, @truncate(d[off]));
+    if (width == 1) {
+        return if (kind == 1) @as(i8, @bitCast(@as(u8, @truncate(b0)))) else @as(i64, b0);
+    }
+    const b1: u32 = @as(u8, @truncate(d[off + 1]));
+    if (width == 2) {
+        const is_le = (kind == 3 or kind == 5);
+        const u16v: u16 = @truncate(if (is_le) (b0 | (b1 << 8)) else ((b0 << 8) | b1));
+        return if (kind == 4 or kind == 5) @as(i16, @bitCast(u16v)) else @as(i64, u16v);
+    }
+    const b2: u32 = @as(u8, @truncate(d[off + 2]));
+    const b3: u32 = @as(u8, @truncate(d[off + 3]));
+    const is_le = (kind == 7 or kind == 9);
+    const u32v: u32 = if (is_le)
+        (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+    else
+        ((b0 << 24) | (b1 << 16) | (b2 << 8) | b3);
+    return if (kind == 8 or kind == 9) @as(i32, @bitCast(u32v)) else @as(i64, u32v);
+}
+
+pub export fn __home_rt_buf_write_int(buf_opt: ?*PackedArray, val: i64, off_raw: i64, kind: i64) callconv(.c) i64 {
+    const buf = buf_opt orelse return off_raw;
+    if (off_raw < 0) return off_raw;
+    const off: usize = @intCast(off_raw);
+    const n: usize = @intCast(buf.len);
+    const width: usize = switch (kind) {
+        0 => 1,
+        1, 2 => 2,
+        else => 4,
+    };
+    if (off + width > n) return off_raw;
+    const d = buf.data orelse return off_raw;
+    const u: u64 = @bitCast(val);
+    switch (kind) {
+        0 => d[off] = u & 0xFF,
+        1 => { // 16BE
+            d[off] = (u >> 8) & 0xFF;
+            d[off + 1] = u & 0xFF;
+        },
+        2 => { // 16LE
+            d[off] = u & 0xFF;
+            d[off + 1] = (u >> 8) & 0xFF;
+        },
+        3 => { // 32BE
+            d[off] = (u >> 24) & 0xFF;
+            d[off + 1] = (u >> 16) & 0xFF;
+            d[off + 2] = (u >> 8) & 0xFF;
+            d[off + 3] = u & 0xFF;
+        },
+        else => { // 32LE
+            d[off] = u & 0xFF;
+            d[off + 1] = (u >> 8) & 0xFF;
+            d[off + 2] = (u >> 16) & 0xFF;
+            d[off + 3] = (u >> 24) & 0xFF;
+        },
+    }
+    return off_raw + @as(i64, @intCast(width));
+}
+
+fn normalizePosixSlice(raw: []const u8) ?*SimpleStr {
+    if (raw.len == 0) return strCopyNursery(".");
+    const is_abs = (raw[0] == '/');
+    const trailing_slash = (raw[raw.len - 1] == '/');
+    var segs = std.ArrayList([]const u8).empty;
+    defer segs.deinit(std.heap.c_allocator);
+    var it = std.mem.splitScalar(u8, raw, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
+        if (std.mem.eql(u8, seg, "..")) {
+            if (segs.items.len > 0 and !std.mem.eql(u8, segs.items[segs.items.len - 1], "..")) {
+                _ = segs.pop();
+            } else if (!is_abs) {
+                segs.append(std.heap.c_allocator, "..") catch return null;
+            }
+        } else {
+            segs.append(std.heap.c_allocator, seg) catch return null;
+        }
+    }
+    if (segs.items.len == 0) {
+        return strCopyNursery(if (is_abs) "/" else if (trailing_slash) "./" else ".");
+    }
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(std.heap.c_allocator);
+    if (is_abs) out.append(std.heap.c_allocator, '/') catch return null;
+    for (segs.items, 0..) |sg, si| {
+        if (si > 0) out.append(std.heap.c_allocator, '/') catch return null;
+        out.appendSlice(std.heap.c_allocator, sg) catch return null;
+    }
+    if (trailing_slash) out.append(std.heap.c_allocator, '/') catch return null;
+    return strCopyNursery(out.items);
+}
+
+pub export fn __home_rt_path_normalize(p_opt: ?*const SimpleStr) callconv(.c) ?*SimpleStr {
+    const raw = if (p_opt) |p| p.slice() else "";
+    return normalizePosixSlice(raw);
+}
+
+pub export fn __home_rt_path_join(arr_opt: ?*const PackedArray) callconv(.c) ?*SimpleStr {
+    const arr = arr_opt orelse return strCopyNursery(".");
+    const n: usize = @intCast(arr.len);
+    const items = arr.data orelse return strCopyNursery(".");
+    var joined = std.ArrayList(u8).empty;
+    defer joined.deinit(std.heap.c_allocator);
+    for (0..n) |i| {
+        const pu = items[i];
+        if (pu == 0) continue;
+        const s: *const SimpleStr = @ptrFromInt(pu);
+        const sl = s.slice();
+        if (sl.len == 0) continue;
+        if (joined.items.len > 0) joined.append(std.heap.c_allocator, '/') catch return null;
+        joined.appendSlice(std.heap.c_allocator, sl) catch return null;
+    }
+    return normalizePosixSlice(joined.items);
+}
+
+pub export fn __home_rt_path_basename(p_opt: ?*const SimpleStr, ext_opt: ?*const SimpleStr) callconv(.c) ?*SimpleStr {
+    const raw = if (p_opt) |p| p.slice() else "";
+    var end = raw.len;
+    while (end > 0 and raw[end - 1] == '/') end -= 1;
+    if (end == 0) return __home_rt_str_from_lit("", 0);
+    var start = end;
+    while (start > 0 and raw[start - 1] != '/') start -= 1;
+    var base = raw[start..end];
+    if (ext_opt) |ex| {
+        const es = ex.slice();
+        if (es.len > 0 and es.len <= base.len and std.mem.endsWith(u8, base, es)) {
+            base = base[0 .. base.len - es.len];
+        }
+    }
+    return strCopyNursery(base);
+}
+
+pub export fn __home_rt_path_dirname(p_opt: ?*const SimpleStr) callconv(.c) ?*SimpleStr {
+    const raw = if (p_opt) |p| p.slice() else "";
+    if (raw.len == 0) return strCopyNursery(".");
+    var end = raw.len;
+    while (end > 1 and raw[end - 1] == '/') end -= 1;
+    const is_abs = (raw[0] == '/');
+    var i = end;
+    while (i > 0 and raw[i - 1] != '/') i -= 1;
+    if (i == 0) return strCopyNursery(".");
+    while (i > 1 and raw[i - 1] == '/') i -= 1;
+    if (i == 1 and is_abs) return strCopyNursery("/");
+    return strCopyNursery(raw[0..i]);
+}
+
+pub export fn __home_rt_path_extname(p_opt: ?*const SimpleStr) callconv(.c) ?*SimpleStr {
+    const raw = if (p_opt) |p| p.slice() else "";
+    var end = raw.len;
+    while (end > 0 and raw[end - 1] == '/') end -= 1;
+    if (end == 0) return __home_rt_str_from_lit("", 0);
+    var start = end;
+    while (start > 0 and raw[start - 1] != '/') start -= 1;
+    const base = raw[start..end];
+    const dot = std.mem.lastIndexOfScalar(u8, base, '.') orelse return __home_rt_str_from_lit("", 0);
+    if (dot == 0) return __home_rt_str_from_lit("", 0);
+    return strCopyNursery(base[dot..]);
+}
+
+pub export fn __home_rt_path_is_absolute(p_opt: ?*const SimpleStr) callconv(.c) i64 {
+    const raw = if (p_opt) |p| p.slice() else "";
+    return if (raw.len > 0 and raw[0] == '/') 1 else 0;
+}
+
 // ---- 29 Feature-Gated Modular Builtin Shim Entrypoints (#109, `feature_mask.BUILTIN_SHIMS`) ----
 
 fn shimGate(rt: ?*AotRuntime, feat: fm.Feature) i64 {
@@ -6622,4 +6817,19 @@ test "AOT runtime multi-alg crypto hash/hmac, randomInt, timingSafeEqual, Uint8A
     _ = __home_rt_packed_arr_push(b_list, @intFromPtr(b_fill));
     const b_cat = __home_rt_buf_concat(b_list).?;
     try testing.expectEqualStrings("HomeAAAA", __home_rt_utf8_decode(b_cat).?.slice());
+    // Buffer compare & binary read/write + POSIX path helpers
+    try testing.expectEqual(@as(i64, 0), __home_rt_buf_compare(u8_a, u8_a));
+    try testing.expectEqual(@as(i64, -1), __home_rt_buf_compare(u8_a, b_cat));
+    const rw = __home_rt_buf_alloc(8, 0).?;
+    try testing.expectEqual(@as(i64, 2), __home_rt_buf_write_int(rw, 0x1234, 0, 1)); // u16BE
+    try testing.expectEqual(@as(i64, 6), __home_rt_buf_write_int(rw, -50000, 2, 4)); // i32LE
+    try testing.expectEqual(@as(i64, 0x1234), __home_rt_buf_read_int(rw, 0, 2)); // u16BE
+    try testing.expectEqual(@as(i64, -50000), __home_rt_buf_read_int(rw, 2, 9)); // i32LE
+    try testing.expectEqualStrings("/a/c/d", __home_rt_path_normalize(__home_rt_str_from_lit("/a/b/../c/./d", 13)).?.slice());
+    try testing.expectEqualStrings("file", __home_rt_path_basename(__home_rt_str_from_lit("/a/b/file.ts", 12), __home_rt_str_from_lit(".ts", 3)).?.slice());
+    try testing.expectEqualStrings("/a/b", __home_rt_path_dirname(__home_rt_str_from_lit("/a/b/c.ts", 9)).?.slice());
+    try testing.expectEqualStrings(".md", __home_rt_path_extname(__home_rt_str_from_lit("index.coffee.md", 15)).?.slice());
+    try testing.expectEqualStrings("", __home_rt_path_extname(__home_rt_str_from_lit(".index", 6)).?.slice());
+    try testing.expectEqual(@as(i64, 1), __home_rt_path_is_absolute(__home_rt_str_from_lit("/usr/bin", 8)));
+    try testing.expectEqual(@as(i64, 0), __home_rt_path_is_absolute(__home_rt_str_from_lit("rel/path", 8)));
 }
