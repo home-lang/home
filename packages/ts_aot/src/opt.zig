@@ -109,12 +109,11 @@ fn optimizeFunctionRound(allocator: std.mem.Allocator, f: *ir.FunctionIr, level:
     try foldAndSimplify(allocator, f, stats);
     try simplifyCfg(allocator, f, stats);
     if (level == .O2 or level == .O3 or level == .Os or level == .Oz) {
-        try eliminateRedundantShapeGuards(f, stats);
+        try eliminateCommonSubexprsAndGuards(allocator, f, stats);
         try promoteNonEscapingObjectsAndSroa(allocator, f, stats);
-        try eliminateCommonSubexprs(allocator, f, stats);
         try hoistLoopInvariants(allocator, f, stats);
         try vectorizeArraySumLoops(allocator, f, stats);
-        eliminateLoopBoundsChecks(f, stats);
+        try eliminateLoopBoundsChecks(allocator, f, stats);
     }
     try deadCodeElimination(allocator, f, stats);
     markColdBlocks(f);
@@ -2042,7 +2041,299 @@ fn promoteNonEscapingObjectsAndSroa(allocator: std.mem.Allocator, f: *ir.Functio
 }
 
 // ============================================================================
-// Pass 7: Intra-Block Common Subexpression Elimination (CSE / GVN)
+// CFG Dominator Tree & Natural Loop Infrastructure
+// ============================================================================
+
+const UNREACHABLE_BLK: u32 = std.math.maxInt(u32);
+
+const DomTree = struct {
+    nb: usize,
+    rpo: []ir.BlockId,
+    rpo_num: []u32,
+    preds: []std.ArrayListUnmanaged(ir.BlockId),
+    idom: []ir.BlockId,
+    children: []std.ArrayListUnmanaged(ir.BlockId),
+
+    fn build(allocator: std.mem.Allocator, f: *const ir.FunctionIr) !DomTree {
+        const nb = f.blocks.items.len;
+        const rpo_num = try allocator.alloc(u32, nb);
+        errdefer allocator.free(rpo_num);
+        @memset(rpo_num, UNREACHABLE_BLK);
+
+        const preds = try allocator.alloc(std.ArrayListUnmanaged(ir.BlockId), nb);
+        errdefer allocator.free(preds);
+        for (preds) |*p| p.* = .empty;
+        errdefer for (preds) |*p| p.deinit(allocator);
+
+        const idom = try allocator.alloc(ir.BlockId, nb);
+        errdefer allocator.free(idom);
+        @memset(idom, UNREACHABLE_BLK);
+
+        const children = try allocator.alloc(std.ArrayListUnmanaged(ir.BlockId), nb);
+        errdefer allocator.free(children);
+        for (children) |*c| c.* = .empty;
+        errdefer for (children) |*c| c.deinit(allocator);
+
+        if (nb == 0 or f.blocks.items[0].is_dead) {
+            return .{
+                .nb = nb,
+                .rpo = try allocator.alloc(ir.BlockId, 0),
+                .rpo_num = rpo_num,
+                .preds = preds,
+                .idom = idom,
+                .children = children,
+            };
+        }
+
+        // Collect successors helper via iterative DFS for post-order (safe for deep CFGs).
+        const visited = try allocator.alloc(bool, nb);
+        defer allocator.free(visited);
+        @memset(visited, false);
+
+        const Frame = struct { bid: ir.BlockId, step: u8 };
+        var stack: std.ArrayListUnmanaged(Frame) = .empty;
+        defer stack.deinit(allocator);
+        var postorder: std.ArrayListUnmanaged(ir.BlockId) = .empty;
+        defer postorder.deinit(allocator);
+
+        visited[0] = true;
+        try stack.append(allocator, .{ .bid = 0, .step = 0 });
+
+        while (stack.items.len > 0) {
+            const top = &stack.items[stack.items.len - 1];
+            const bid = top.bid;
+            if (top.step == 0) {
+                top.step = 1;
+                const blk = &f.blocks.items[bid];
+                for (blk.insts.items) |iid| {
+                    const ins = f.insts.items[iid];
+                    if (ins.dead) continue;
+                    if (ins.op == .br) {
+                        const tgt = ins.target_block;
+                        if (tgt < nb and !f.blocks.items[tgt].is_dead) {
+                            try appendUniquePred(allocator, &preds[tgt], bid);
+                            if (!visited[tgt]) {
+                                visited[tgt] = true;
+                                try stack.append(allocator, .{ .bid = tgt, .step = 0 });
+                            }
+                        }
+                    } else if (ins.op == .br_if) {
+                        const targets = [_]ir.BlockId{ ins.else_block, ins.target_block };
+                        for (targets) |tgt| {
+                            if (tgt < nb and !f.blocks.items[tgt].is_dead) {
+                                try appendUniquePred(allocator, &preds[tgt], bid);
+                                if (!visited[tgt]) {
+                                    visited[tgt] = true;
+                                    try stack.append(allocator, .{ .bid = tgt, .step = 0 });
+                                }
+                            }
+                        }
+                    }
+                    if (ins.catch_block) |cb| {
+                        if (cb < nb and !f.blocks.items[cb].is_dead) {
+                            try appendUniquePred(allocator, &preds[cb], bid);
+                            if (!visited[cb]) {
+                                visited[cb] = true;
+                                try stack.append(allocator, .{ .bid = cb, .step = 0 });
+                            }
+                        }
+                    }
+                }
+            } else {
+                _ = stack.pop();
+                try postorder.append(allocator, bid);
+            }
+        }
+
+        const rpo = try allocator.alloc(ir.BlockId, postorder.items.len);
+        errdefer allocator.free(rpo);
+        for (postorder.items, 0..) |bid, pi| {
+            const ri = postorder.items.len - 1 - pi;
+            rpo[ri] = bid;
+            rpo_num[bid] = @intCast(ri);
+        }
+
+        // Cooper-Harvey-Kennedy iterative dominator algorithm.
+        idom[0] = 0;
+        var changed = true;
+        while (changed) {
+            changed = false;
+            for (rpo) |b| {
+                if (b == 0) continue;
+                var new_idom: ir.BlockId = UNREACHABLE_BLK;
+                for (preds[b].items) |p| {
+                    if (idom[p] == UNREACHABLE_BLK) continue;
+                    if (new_idom == UNREACHABLE_BLK) {
+                        new_idom = p;
+                    } else {
+                        new_idom = intersectDom(idom, rpo_num, p, new_idom);
+                    }
+                }
+                if (new_idom != UNREACHABLE_BLK and idom[b] != new_idom) {
+                    idom[b] = new_idom;
+                    changed = true;
+                }
+            }
+        }
+
+        for (rpo) |b| {
+            if (b != 0 and idom[b] != UNREACHABLE_BLK) {
+                try children[idom[b]].append(allocator, b);
+            }
+        }
+
+        return .{
+            .nb = nb,
+            .rpo = rpo,
+            .rpo_num = rpo_num,
+            .preds = preds,
+            .idom = idom,
+            .children = children,
+        };
+    }
+
+    fn deinit(self: *DomTree, allocator: std.mem.Allocator) void {
+        allocator.free(self.rpo);
+        allocator.free(self.rpo_num);
+        for (self.preds) |*p| p.deinit(allocator);
+        allocator.free(self.preds);
+        allocator.free(self.idom);
+        for (self.children) |*c| c.deinit(allocator);
+        allocator.free(self.children);
+    }
+
+    fn dominates(self: *const DomTree, a: ir.BlockId, b: ir.BlockId) bool {
+        if (a >= self.nb or b >= self.nb) return false;
+        if (self.idom[a] == UNREACHABLE_BLK or self.idom[b] == UNREACHABLE_BLK) return false;
+        var cur = b;
+        var steps: usize = 0;
+        while (cur != a and cur != 0 and steps <= self.nb) : (steps += 1) {
+            const p = self.idom[cur];
+            if (p == UNREACHABLE_BLK or p == cur) break;
+            cur = p;
+        }
+        return cur == a;
+    }
+
+    fn appendUniquePred(allocator: std.mem.Allocator, list: *std.ArrayListUnmanaged(ir.BlockId), pred: ir.BlockId) !void {
+        for (list.items) |existing| {
+            if (existing == pred) return;
+        }
+        try list.append(allocator, pred);
+    }
+
+    fn intersectDom(idom: []const ir.BlockId, rpo_num: []const u32, b1_in: ir.BlockId, b2_in: ir.BlockId) ir.BlockId {
+        var f1 = b1_in;
+        var f2 = b2_in;
+        var guard: usize = 0;
+        while (f1 != f2 and guard <= idom.len * 2) : (guard += 1) {
+            while (rpo_num[f1] > rpo_num[f2] and f1 != 0) f1 = idom[f1];
+            while (rpo_num[f2] > rpo_num[f1] and f2 != 0) f2 = idom[f2];
+        }
+        return f1;
+    }
+};
+
+const NaturalLoop = struct {
+    header: ir.BlockId,
+    blocks: std.ArrayListUnmanaged(ir.BlockId) = .empty,
+    latches: std.ArrayListUnmanaged(ir.BlockId) = .empty,
+    in_loop: []bool,
+
+    fn deinit(self: *NaturalLoop, allocator: std.mem.Allocator) void {
+        self.blocks.deinit(allocator);
+        self.latches.deinit(allocator);
+        allocator.free(self.in_loop);
+    }
+};
+
+fn findNaturalLoops(allocator: std.mem.Allocator, f: *const ir.FunctionIr, dom: *const DomTree) !std.ArrayListUnmanaged(NaturalLoop) {
+    var loops: std.ArrayListUnmanaged(NaturalLoop) = .empty;
+    errdefer {
+        for (loops.items) |*l| l.deinit(allocator);
+        loops.deinit(allocator);
+    }
+    const nb = dom.nb;
+    if (nb == 0) return loops;
+
+    var header_to_idx = std.AutoHashMap(ir.BlockId, usize).init(allocator);
+    defer header_to_idx.deinit();
+
+    var work: std.ArrayListUnmanaged(ir.BlockId) = .empty;
+    defer work.deinit(allocator);
+
+    for (dom.rpo) |u| {
+        const blk = &f.blocks.items[u];
+        for (blk.insts.items) |iid| {
+            const ins = f.insts.items[iid];
+            if (ins.dead) continue;
+            var targets_buf: [2]ir.BlockId = undefined;
+            var targets_len: usize = 0;
+            if (ins.op == .br) {
+                targets_buf[0] = ins.target_block;
+                targets_len = 1;
+            } else if (ins.op == .br_if) {
+                targets_buf[0] = ins.target_block;
+                targets_buf[1] = ins.else_block;
+                targets_len = if (ins.target_block == ins.else_block) 1 else 2;
+            }
+            for (targets_buf[0..targets_len]) |h| {
+                if (h < nb and dom.dominates(h, u)) {
+                    const loop_idx = if (header_to_idx.get(h)) |existing| existing else blk_new: {
+                        const mask = try allocator.alloc(bool, nb);
+                        @memset(mask, false);
+                        mask[h] = true;
+                        var nl = NaturalLoop{ .header = h, .in_loop = mask };
+                        try nl.blocks.append(allocator, h);
+                        const idx = loops.items.len;
+                        try loops.append(allocator, nl);
+                        try header_to_idx.put(h, idx);
+                        break :blk_new idx;
+                    };
+                    const nl = &loops.items[loop_idx];
+                    // Record unique latch `u`.
+                    var has_latch = false;
+                    for (nl.latches.items) |l| {
+                        if (l == u) {
+                            has_latch = true;
+                            break;
+                        }
+                    }
+                    if (!has_latch) try nl.latches.append(allocator, u);
+
+                    // Reverse BFS from `u` stopping at `h`.
+                    if (!nl.in_loop[u]) {
+                        nl.in_loop[u] = true;
+                        try nl.blocks.append(allocator, u);
+                        work.clearRetainingCapacity();
+                        try work.append(allocator, u);
+                        while (work.pop()) |cur| {
+                            for (dom.preds[cur].items) |p| {
+                                if (p < nb and !nl.in_loop[p]) {
+                                    nl.in_loop[p] = true;
+                                    try nl.blocks.append(allocator, p);
+                                    try work.append(allocator, p);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Order each loop's blocks by RPO so definitions appear before uses during LICM/BCE.
+    for (loops.items) |*nl| {
+        nl.blocks.clearRetainingCapacity();
+        for (dom.rpo) |b| {
+            if (nl.in_loop[b]) try nl.blocks.append(allocator, b);
+        }
+    }
+    return loops;
+}
+
+// ============================================================================
+// Pass 7: Dominator-Tree GVN, Cross-Block Shape Guard / Field / Array CSE & Forwarding
 // ============================================================================
 
 fn isCsePure(op: ir.Opcode) bool {
@@ -2064,9 +2355,14 @@ fn isCsePure(op: ir.Opcode) bool {
     };
 }
 
-fn eliminateCommonSubexprs(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptStats) !void {
+fn eliminateCommonSubexprsAndGuards(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptStats) !void {
     const n = f.insts.items.len;
-    if (n == 0) return;
+    if (n == 0 or f.blocks.items.len == 0) return;
+
+    var dom = try DomTree.build(allocator, f);
+    defer dom.deinit(allocator);
+    if (dom.rpo.len == 0) return;
+
     const ExprKey = struct {
         op: ir.Opcode,
         ty: ir.ValType,
@@ -2074,131 +2370,312 @@ fn eliminateCommonSubexprs(allocator: std.mem.Allocator, f: *ir.FunctionIr, stat
         b: ir.ValueId,
         c: ir.ValueId,
     };
-    var seen = std.AutoHashMap(ExprKey, ir.ValueId).init(allocator);
-    defer seen.deinit();
+    const GuardKey = struct { obj: ir.ValueId, shape_id: u32 };
+    const FieldKey = struct { obj: ir.ValueId, slot: u16, ty: ir.ValType };
+    const ElemKey = struct { arr: ir.ValueId, idx: ir.ValueId, ty: ir.ValType };
+
+    const FieldVal = struct { val: ir.ValueId, from_store: bool };
+    const MemState = struct {
+        array_lens: std.AutoHashMapUnmanaged(ir.ValueId, ir.ValueId) = .empty,
+        fields: std.AutoHashMapUnmanaged(FieldKey, FieldVal) = .empty,
+        elems: std.AutoHashMapUnmanaged(ElemKey, FieldVal) = .empty,
+        guards: std.AutoHashMapUnmanaged(GuardKey, void) = .empty,
+
+        fn clone(self: *const @This(), alloc: std.mem.Allocator) !@This() {
+            return .{
+                .array_lens = try self.array_lens.clone(alloc),
+                .fields = try self.fields.clone(alloc),
+                .elems = try self.elems.clone(alloc),
+                .guards = try self.guards.clone(alloc),
+            };
+        }
+
+        fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
+            self.array_lens.deinit(alloc);
+            self.fields.deinit(alloc);
+            self.elems.deinit(alloc);
+            self.guards.deinit(alloc);
+        }
+
+        fn clearMem(self: *@This()) void {
+            self.array_lens.clearRetainingCapacity();
+            self.fields.clearRetainingCapacity();
+            self.elems.clearRetainingCapacity();
+        }
+    };
+
+    var expr_map = std.AutoHashMap(ExprKey, ir.ValueId).init(allocator);
+    defer expr_map.deinit();
+    var expr_undo: std.ArrayListUnmanaged(ExprKey) = .empty;
+    defer expr_undo.deinit(allocator);
+
     var remap: ?[]ir.ValueId = null;
     defer if (remap) |r| allocator.free(r);
-    var to_remove: std.ArrayListUnmanaged(ExprKey) = .empty;
-    defer to_remove.deinit(allocator);
 
-    for (f.blocks.items) |blk| {
-        if (blk.is_dead) continue;
-        seen.clearRetainingCapacity();
-        var has_array_len = false;
-        for (blk.insts.items) |iid| {
-            const inst = &f.insts.items[iid];
-            if (inst.dead) continue;
-            // Resolve any earlier remapped operands before keying or mutating.
-            if (remap) |r| {
-                if (inst.a != ir.NONE_VAL) inst.a = resolveRemap(r, inst.a);
-                if (inst.b != ir.NONE_VAL) inst.b = resolveRemap(r, inst.b);
-                if (inst.c != ir.NONE_VAL) inst.c = resolveRemap(r, inst.c);
+    var field_rm_buf: std.ArrayListUnmanaged(FieldKey) = .empty;
+    defer field_rm_buf.deinit(allocator);
+
+    const DfsFrame = struct {
+        bid: ir.BlockId,
+        expr_mark: usize,
+        child_idx: usize,
+        mem: MemState,
+    };
+    var stack: std.ArrayListUnmanaged(DfsFrame) = .empty;
+    defer {
+        for (stack.items) |*fr| fr.mem.deinit(allocator);
+        stack.deinit(allocator);
+    }
+
+    try stack.append(allocator, .{ .bid = 0, .expr_mark = 0, .child_idx = 0, .mem = .{} });
+
+    while (stack.items.len > 0) {
+        const frame_idx = stack.items.len - 1;
+        if (stack.items[frame_idx].child_idx == 0) {
+            // Preorder visit of `bid`.
+            const bid = stack.items[frame_idx].bid;
+            const mem = &stack.items[frame_idx].mem;
+            const blk = &f.blocks.items[bid];
+
+            // Memory maps (`array_len`, `load_field`, `get_packed_elem`) may only be inherited
+            // from `idom[bid]` when `bid` has a single CFG predecessor (no side-effecting merge!).
+            // Dominator-scoped `shape_guard`s remain valid across merge points because a shape_guard
+            // in a dominator proves the object's shape on all paths (unless mutated by set_prop_ic/call).
+            if (bid != 0 and dom.preds[bid].items.len != 1) {
+                mem.clearMem();
+                mem.guards.clearRetainingCapacity();
             }
-            // Invalidate `array_len` CSE entries when an array may be resized/mutated.
-            if (inst.op == .packed_array_push or inst.op == .packed_array_pop or inst.op == .array_push or
-                inst.op == .set_packed_elem or inst.op == .set_elem or
-                inst.op == .call_static or inst.op == .call_closure or inst.op == .call_rt)
-            {
-                if (has_array_len) {
-                    to_remove.clearRetainingCapacity();
-                    var it = seen.iterator();
-                    while (it.next()) |e| {
-                        if (e.key_ptr.op == .array_len) try to_remove.append(allocator, e.key_ptr.*);
+
+            for (blk.insts.items) |iid| {
+                const inst = &f.insts.items[iid];
+                if (inst.dead) continue;
+                if (remap) |r| {
+                    if (inst.a != ir.NONE_VAL) inst.a = resolveRemap(r, inst.a);
+                    if (inst.b != ir.NONE_VAL) inst.b = resolveRemap(r, inst.b);
+                    if (inst.c != ir.NONE_VAL) inst.c = resolveRemap(r, inst.c);
+                }
+
+                switch (inst.op) {
+                    .shape_guard => {
+                        const gk = GuardKey{ .obj = inst.a, .shape_id = inst.shape_id };
+                        if (mem.guards.contains(gk)) {
+                            inst.dead = true;
+                            stats.guards_eliminated += 1;
+                        } else {
+                            try mem.guards.put(allocator, gk, {});
+                        }
+                        continue;
+                    },
+                    .store_field => {
+                        // Invalidate all cached loads for this slot (alias-safe), then forward this exact (obj, slot)!
+                        field_rm_buf.clearRetainingCapacity();
+                        var it = mem.fields.iterator();
+                        while (it.next()) |e| {
+                            if (e.key_ptr.slot == inst.slot_index) try field_rm_buf.append(allocator, e.key_ptr.*);
+                        }
+                        for (field_rm_buf.items) |rk| _ = mem.fields.remove(rk);
+                        if (inst.a != ir.NONE_VAL and inst.b != ir.NONE_VAL) {
+                            const val_ty = f.insts.items[inst.b].ty;
+                            try mem.fields.put(allocator, .{ .obj = inst.a, .slot = inst.slot_index, .ty = val_ty }, .{ .val = inst.b, .from_store = true });
+                        }
+                        continue;
+                    },
+                    .load_field => {
+                        if (inst.a != ir.NONE_VAL) {
+                            const fk = FieldKey{ .obj = inst.a, .slot = inst.slot_index, .ty = inst.ty };
+                            if (mem.fields.get(fk)) |existing| {
+                                if (remap == null) {
+                                    const buf = try allocator.alloc(ir.ValueId, n);
+                                    @memset(buf, ir.NONE_VAL);
+                                    remap = buf;
+                                }
+                                remap.?[iid] = resolveRemap(remap.?, existing.val);
+                                inst.dead = true;
+                                if (existing.from_store) {
+                                    stats.loads_forwarded += 1;
+                                } else {
+                                    stats.cse_eliminated += 1;
+                                }
+                            } else {
+                                try mem.fields.put(allocator, fk, .{ .val = iid, .from_store = false });
+                            }
+                        }
+                        continue;
+                    },
+                    .set_packed_elem => {
+                        // Invalidate array lengths and all cached element reads (aliasing safety), then forward (arr, idx)!
+                        mem.array_lens.clearRetainingCapacity();
+                        mem.elems.clearRetainingCapacity();
+                        if (inst.a != ir.NONE_VAL and inst.b != ir.NONE_VAL and inst.c != ir.NONE_VAL) {
+                            const val_ty = f.insts.items[inst.c].ty;
+                            try mem.elems.put(allocator, .{ .arr = inst.a, .idx = inst.b, .ty = val_ty }, .{ .val = inst.c, .from_store = true });
+                        }
+                        continue;
+                    },
+                    .get_packed_elem => {
+                        if (inst.a != ir.NONE_VAL and inst.b != ir.NONE_VAL) {
+                            const ek = ElemKey{ .arr = inst.a, .idx = inst.b, .ty = inst.ty };
+                            if (mem.elems.get(ek)) |existing| {
+                                if (remap == null) {
+                                    const buf = try allocator.alloc(ir.ValueId, n);
+                                    @memset(buf, ir.NONE_VAL);
+                                    remap = buf;
+                                }
+                                remap.?[iid] = resolveRemap(remap.?, existing.val);
+                                inst.dead = true;
+                                if (existing.from_store) {
+                                    stats.loads_forwarded += 1;
+                                } else {
+                                    stats.cse_eliminated += 1;
+                                }
+                            } else {
+                                try mem.elems.put(allocator, ek, .{ .val = iid, .from_store = false });
+                            }
+                        }
+                        continue;
+                    },
+                    .array_len => {
+                        if (inst.a != ir.NONE_VAL) {
+                            if (mem.array_lens.get(inst.a)) |existing| {
+                                if (remap == null) {
+                                    const buf = try allocator.alloc(ir.ValueId, n);
+                                    @memset(buf, ir.NONE_VAL);
+                                    remap = buf;
+                                }
+                                remap.?[iid] = resolveRemap(remap.?, existing);
+                                inst.dead = true;
+                                stats.cse_eliminated += 1;
+                            } else {
+                                try mem.array_lens.put(allocator, inst.a, iid);
+                            }
+                        }
+                        continue;
+                    },
+                    .packed_array_push, .packed_array_pop, .array_push, .set_elem, .packed_array_fill, .packed_array_reverse => {
+                        mem.array_lens.clearRetainingCapacity();
+                        mem.elems.clearRetainingCapacity();
+                        continue;
+                    },
+                    .set_prop_ic, .get_prop_ic, .call_static, .call_closure, .call_rt, .coro_suspend => {
+                        mem.clearMem();
+                        mem.guards.clearRetainingCapacity();
+                        continue;
+                    },
+                    else => {},
+                }
+
+                if (!isCsePure(inst.op) and inst.op != .str_len) continue;
+                var op_norm = inst.op;
+                var a = inst.a;
+                var b = inst.b;
+                // Commutative & swapped-comparison canonicalization (`a > b` == `b < a`, `a >= b` == `b <= a`).
+                const is_comm = (op_norm == .add_i64 or op_norm == .mul_i64 or op_norm == .bit_and or op_norm == .bit_or or
+                    op_norm == .bit_xor or op_norm == .add_f64 or op_norm == .mul_f64 or op_norm == .math_imul or
+                    op_norm == .cmp_eq or op_norm == .cmp_ne or
+                    ((op_norm == .math_min or op_norm == .math_max) and inst.ty != .f64_t));
+                if (is_comm and a > b) {
+                    const tmp = a;
+                    a = b;
+                    b = tmp;
+                } else if (op_norm == .cmp_gt) {
+                    op_norm = .cmp_lt;
+                    const tmp = a;
+                    a = b;
+                    b = tmp;
+                } else if (op_norm == .cmp_ge) {
+                    op_norm = .cmp_le;
+                    const tmp = a;
+                    a = b;
+                    b = tmp;
+                }
+                const key = ExprKey{ .op = op_norm, .ty = inst.ty, .a = a, .b = b, .c = inst.c };
+                if (expr_map.get(key)) |existing| {
+                    if (remap == null) {
+                        const buf = try allocator.alloc(ir.ValueId, n);
+                        @memset(buf, ir.NONE_VAL);
+                        remap = buf;
                     }
-                    for (to_remove.items) |rk| _ = seen.remove(rk);
-                    has_array_len = false;
+                    remap.?[iid] = resolveRemap(remap.?, existing);
+                    inst.dead = true;
+                    stats.cse_eliminated += 1;
+                } else {
+                    try expr_map.put(key, iid);
+                    try expr_undo.append(allocator, key);
                 }
-                continue;
-            }
-            if (!isCsePure(inst.op) and inst.op != .array_len and inst.op != .str_len) continue;
-            var a = inst.a;
-            var b = inst.b;
-            // Commutative normalization (never commute f64 math_min/math_max: IEEE-754/x64 order matters for -0.0/NaN).
-            const is_comm = (inst.op == .add_i64 or inst.op == .mul_i64 or inst.op == .bit_and or inst.op == .bit_or or
-                inst.op == .bit_xor or inst.op == .add_f64 or inst.op == .mul_f64 or inst.op == .math_imul or
-                inst.op == .cmp_eq or inst.op == .cmp_ne or
-                ((inst.op == .math_min or inst.op == .math_max) and inst.ty != .f64_t));
-            if (is_comm and a > b) {
-                const tmp = a;
-                a = b;
-                b = tmp;
-            }
-            const key = ExprKey{ .op = inst.op, .ty = inst.ty, .a = a, .b = b, .c = inst.c };
-            if (seen.get(key)) |existing| {
-                if (remap == null) {
-                    const buf = try allocator.alloc(ir.ValueId, n);
-                    @memset(buf, ir.NONE_VAL);
-                    remap = buf;
-                }
-                remap.?[iid] = existing;
-                inst.dead = true;
-                stats.cse_eliminated += 1;
-            } else {
-                try seen.put(key, iid);
-                if (inst.op == .array_len) has_array_len = true;
             }
         }
+
+        const bid = stack.items[frame_idx].bid;
+        const cidx = stack.items[frame_idx].child_idx;
+        if (cidx < dom.children[bid].items.len) {
+            const child = dom.children[bid].items[cidx];
+            stack.items[frame_idx].child_idx += 1;
+            const child_mem = try stack.items[frame_idx].mem.clone(allocator);
+            try stack.append(allocator, .{
+                .bid = child,
+                .expr_mark = expr_undo.items.len,
+                .child_idx = 0,
+                .mem = child_mem,
+            });
+        } else {
+            var popped = stack.pop().?;
+            while (expr_undo.items.len > popped.expr_mark) {
+                const k = expr_undo.pop().?;
+                _ = expr_map.remove(k);
+            }
+            popped.mem.deinit(allocator);
+        }
     }
+
     if (remap) |r| applyValueRemap(f, r);
 }
 
 // ============================================================================
-// Pass 8: Loop-Invariant Code Motion (LICM)
+// Pass 8: Multi-Block Natural Loop Invariant Code Motion (LICM)
 // ============================================================================
 
 fn hoistLoopInvariants(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptStats) !void {
-    const nb = f.blocks.items.len;
-    if (nb < 2) return;
+    if (f.blocks.items.len < 2) return;
 
-    // Identify single-block self-loops (`body` -> `body` via `br_if`) or 2-block loops (`header` <-> `body`)
-    // that have a single outside entry predecessor (`preheader`).
+    var dom = try DomTree.build(allocator, f);
+    defer dom.deinit(allocator);
+    var loops = try findNaturalLoops(allocator, f, &dom);
+    defer {
+        for (loops.items) |*l| l.deinit(allocator);
+        loops.deinit(allocator);
+    }
+    if (loops.items.len == 0) return;
+
     const n_insts = f.insts.items.len;
     const def_block = try allocator.alloc(ir.BlockId, n_insts);
     defer allocator.free(def_block);
     @memset(def_block, 0);
     for (f.blocks.items) |blk| {
         if (blk.is_dead) continue;
-        for (blk.insts.items) |iid| def_block[iid] = blk.id;
+        for (blk.insts.items) |iid| {
+            if (iid < n_insts) def_block[iid] = blk.id;
+        }
     }
 
-    const orig_nb = f.blocks.items.len;
-    var body_bid_usize: usize = 0;
-    while (body_bid_usize < orig_nb) : (body_bid_usize += 1) {
-        if (f.blocks.items[body_bid_usize].is_dead or f.blocks.items[body_bid_usize].insts.items.len < 2) continue;
-        const body_bid: ir.BlockId = @intCast(body_bid_usize);
+    const stored_in_loop = try allocator.alloc(bool, n_insts);
+    defer allocator.free(stored_in_loop);
 
-        // Find self-loop back-edge (`br_if` back to `body_bid`)!
-        var is_self_loop = false;
-        for (f.blocks.items[body_bid_usize].insts.items) |iid| {
-            const ins = f.insts.items[iid];
-            if (!ins.dead and ins.op == .br_if and (ins.target_block == body_bid or ins.else_block == body_bid)) {
-                is_self_loop = true;
-                break;
-            }
-        }
-        if (!is_self_loop) continue;
+    for (loops.items) |*nl| {
+        const header = nl.header;
 
-        // Find unique external predecessor `preheader` that unconditionally/conditionally enters `body_bid`.
+        // Find unique external predecessor `pre_bid` entering `header`.
         var preheader_opt: ?ir.BlockId = null;
         var ext_preds: usize = 0;
-        for (f.blocks.items) |other| {
-            if (other.is_dead or other.id == body_bid) continue;
-            for (other.insts.items) |iid| {
-                const ins = f.insts.items[iid];
-                if (ins.dead) continue;
-                if ((ins.op == .br and ins.target_block == body_bid) or
-                    (ins.op == .br_if and (ins.target_block == body_bid or ins.else_block == body_bid)))
-                {
-                    ext_preds += 1;
-                    preheader_opt = other.id;
-                }
+        for (dom.preds[header].items) |p| {
+            if (!nl.in_loop[p]) {
+                ext_preds += 1;
+                preheader_opt = p;
             }
         }
         if (ext_preds != 1) continue;
         const pre_bid = preheader_opt.?;
 
-        // Check whether preheader unconditionally enters `body_bid` or uses `br_if` (in which case
-        // hoisting memory/faulting ops requires splitting the taken edge into a dedicated preheader!).
+        // Check whether preheader unconditionally enters `header` or uses `br_if` (splittable edge!).
         var pre_uncond = false;
         var pre_term_id: ?ir.InstId = null;
         var pi_rev = f.blocks.items[pre_bid].insts.items.len;
@@ -2208,91 +2685,107 @@ fn hoistLoopInvariants(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *
             const ti = f.insts.items[ti_id];
             if (ti.dead) continue;
             pre_term_id = ti_id;
-            if (ti.op == .br and ti.target_block == body_bid) pre_uncond = true;
+            if (ti.op == .br and ti.target_block == header) pre_uncond = true;
             break;
         }
         const can_split_edge = !pre_uncond and pre_term_id != null and f.insts.items[pre_term_id.?].op == .br_if and
             f.insts.items[pre_term_id.?].target_block != f.insts.items[pre_term_id.?].else_block;
 
-        // Check if body mutates arrays, fields, local slots, or performs calls.
+        // Scan ALL blocks in the natural loop for side effects and mutated local slots.
         var has_array_mut = false;
         var has_field_stores = false;
-        const stored_in_body = try allocator.alloc(bool, n_insts);
-        defer allocator.free(stored_in_body);
-        @memset(stored_in_body, false);
-        for (f.blocks.items[body_bid_usize].insts.items) |iid| {
-            const ins = f.insts.items[iid];
-            if (ins.dead) continue;
-            if (ins.op == .store_local and ins.a != ir.NONE_VAL and ins.a < n_insts) {
-                stored_in_body[ins.a] = true;
-            } else if (ins.op == .call_static or ins.op == .call_closure or ins.op == .call_rt) {
-                has_array_mut = true;
-                has_field_stores = true;
-            } else if (ins.op == .array_push or ins.op == .packed_array_push or ins.op == .packed_array_pop or
-                ins.op == .set_packed_elem or ins.op == .set_elem)
-            {
-                has_array_mut = true;
-            } else if (ins.op == .store_field or ins.op == .set_prop_ic) {
-                has_field_stores = true;
+        @memset(stored_in_loop, false);
+        for (nl.blocks.items) |bid| {
+            for (f.blocks.items[bid].insts.items) |iid| {
+                const ins = f.insts.items[iid];
+                if (ins.dead) continue;
+                if (ins.op == .store_local and ins.a != ir.NONE_VAL and ins.a < n_insts) {
+                    stored_in_loop[ins.a] = true;
+                } else if (ins.op == .call_static or ins.op == .call_closure or ins.op == .call_rt or ins.op == .coro_suspend) {
+                    has_array_mut = true;
+                    has_field_stores = true;
+                } else if (ins.op == .array_push or ins.op == .packed_array_push or ins.op == .packed_array_pop or
+                    ins.op == .set_packed_elem or ins.op == .set_elem)
+                {
+                    has_array_mut = true;
+                } else if (ins.op == .store_field or ins.op == .set_prop_ic) {
+                    has_field_stores = true;
+                }
             }
         }
 
-        // Hoist pure non-trapping instructions + invariant `load_local` + `str_len`/`array_len`/`load_field`
-        // (splitting `br_if` preheader edge when needed so 0-trip loops NEVER speculatively fault!).
+        // Hoist loop-invariant instructions in RPO order across all loop blocks.
         var hoisted: std.ArrayListUnmanaged(ir.InstId) = .empty;
         defer hoisted.deinit(allocator);
-        var kept: std.ArrayListUnmanaged(ir.InstId) = .empty;
-        errdefer kept.deinit(f.allocator);
         var needs_exec_guard = false;
 
-        for (f.blocks.items[body_bid_usize].insts.items) |iid| {
-            const ins = f.insts.items[iid];
-            const is_inv_local = (ins.op == .load_local and ins.a != ir.NONE_VAL and ins.a < n_insts and
-                def_block[ins.a] != body_bid and !stored_in_body[ins.a]);
-            const is_safe_div = (ins.op == .div_i64 or ins.op == .mod_i64) and
-                ins.b != ir.NONE_VAL and f.insts.items[ins.b].op == .const_i64 and
-                f.insts.items[ins.b].imm_i64 != 0 and f.insts.items[ins.b].imm_i64 != -1;
-            const is_non_trapping_pure = isCsePure(ins.op) and !ins.op.mayTrap() and ins.op != .f64_to_i64;
-            const is_mem_hoistable = (pre_uncond or can_split_edge) and
-                (ins.op == .str_len or (!has_array_mut and ins.op == .array_len) or (!has_field_stores and ins.op == .load_field));
-            const can_hoist = !ins.dead and (is_non_trapping_pure or is_safe_div or ins.op == .const_f64 or is_inv_local or is_mem_hoistable);
-            if (can_hoist) {
-                const a_ok = (ins.a == ir.NONE_VAL or def_block[ins.a] != body_bid);
-                const b_ok = (ins.b == ir.NONE_VAL or def_block[ins.b] != body_bid);
-                const c_ok = (ins.c == ir.NONE_VAL or def_block[ins.c] != body_bid);
-                if (a_ok and b_ok and c_ok) {
-                    if (is_mem_hoistable and !pre_uncond) needs_exec_guard = true;
-                    try hoisted.append(allocator, iid);
-                    def_block[iid] = pre_bid;
-                    stats.licm_hoisted += 1;
+        for (nl.blocks.items) |bid| {
+            // Instructions in `header` are guaranteed to execute on every entered loop iteration;
+            // instructions in conditional inner blocks only hoist if purely non-trapping & non-memory.
+            const always_executes = (bid == header);
+
+            var kept: std.ArrayListUnmanaged(ir.InstId) = .empty;
+            errdefer kept.deinit(f.allocator);
+            var blk_hoisted = false;
+
+            for (f.blocks.items[bid].insts.items) |iid| {
+                if (iid >= n_insts) {
+                    try kept.append(f.allocator, iid);
                     continue;
                 }
+                const ins = f.insts.items[iid];
+                const is_inv_local = (ins.op == .load_local and ins.a != ir.NONE_VAL and ins.a < n_insts and
+                    def_block[ins.a] < nl.in_loop.len and !nl.in_loop[def_block[ins.a]] and
+                    !stored_in_loop[ins.a] and dom.dominates(def_block[ins.a], pre_bid));
+                const is_safe_div = (ins.op == .div_i64 or ins.op == .mod_i64) and
+                    ins.b != ir.NONE_VAL and f.insts.items[ins.b].op == .const_i64 and
+                    f.insts.items[ins.b].imm_i64 != 0 and f.insts.items[ins.b].imm_i64 != -1;
+                const is_non_trapping_pure = isCsePure(ins.op) and !ins.op.mayTrap() and ins.op != .f64_to_i64;
+                const is_mem_hoistable = always_executes and (pre_uncond or can_split_edge) and
+                    (ins.op == .str_len or (!has_array_mut and ins.op == .array_len) or (!has_field_stores and ins.op == .load_field));
+                const can_hoist = !ins.dead and (is_non_trapping_pure or is_safe_div or ins.op == .const_f64 or is_inv_local or is_mem_hoistable);
+                if (can_hoist) {
+                    const a_ok = (ins.a == ir.NONE_VAL or (ins.a < n_insts and (def_block[ins.a] >= nl.in_loop.len or !nl.in_loop[def_block[ins.a]]) and dom.dominates(def_block[ins.a], pre_bid)));
+                    const b_ok = (ins.b == ir.NONE_VAL or (ins.b < n_insts and (def_block[ins.b] >= nl.in_loop.len or !nl.in_loop[def_block[ins.b]]) and dom.dominates(def_block[ins.b], pre_bid)));
+                    const c_ok = (ins.c == ir.NONE_VAL or (ins.c < n_insts and (def_block[ins.c] >= nl.in_loop.len or !nl.in_loop[def_block[ins.c]]) and dom.dominates(def_block[ins.c], pre_bid)));
+                    if (a_ok and b_ok and c_ok) {
+                        if (is_mem_hoistable and !pre_uncond) needs_exec_guard = true;
+                        try hoisted.append(allocator, iid);
+                        def_block[iid] = pre_bid;
+                        blk_hoisted = true;
+                        stats.licm_hoisted += 1;
+                        continue;
+                    }
+                }
+                try kept.append(f.allocator, iid);
             }
-            try kept.append(f.allocator, iid);
+
+            if (blk_hoisted) {
+                f.blocks.items[bid].insts.deinit(f.allocator);
+                f.blocks.items[bid].insts = kept;
+            } else {
+                kept.deinit(f.allocator);
+            }
         }
 
         if (hoisted.items.len > 0) {
-            f.blocks.items[body_bid_usize].insts.deinit(f.allocator);
-            f.blocks.items[body_bid_usize].insts = kept;
-
             if (needs_exec_guard) {
-                // Split `pre_bid -> body_bid` into `pre_bid -> split_pre -> body_bid` so hoisted
+                // Split `pre_bid -> header` into `pre_bid -> split_pre -> header` so hoisted
                 // memory loads execute ONLY when the loop executes at least once (0-trip sound!).
                 const split_pre = try f.addBlock();
                 const term = &f.insts.items[pre_term_id.?];
-                if (term.target_block == body_bid) {
+                if (term.target_block == header) {
                     term.target_block = split_pre;
-                } else if (term.else_block == body_bid) {
+                } else if (term.else_block == header) {
                     term.else_block = split_pre;
                 }
                 for (hoisted.items) |hiid| {
                     def_block[hiid] = split_pre;
                 }
                 try f.blocks.items[split_pre].insts.appendSlice(f.allocator, hoisted.items);
-                _ = try f.emit(split_pre, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = body_bid });
+                _ = try f.emit(split_pre, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = header });
             } else {
                 const pre_blk = &f.blocks.items[pre_bid];
-                // Insert hoisted instructions just before preheader's terminator.
                 var insert_at = pre_blk.insts.items.len;
                 while (insert_at > 0) {
                     const prev = f.insts.items[pre_blk.insts.items[insert_at - 1]];
@@ -2302,7 +2795,6 @@ fn hoistLoopInvariants(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *
                         break;
                     }
                 }
-                // Also keep fused `cmp` right before `br_if` in preheader!
                 if (insert_at > 0) {
                     const maybe_cmp = f.insts.items[pre_blk.insts.items[insert_at - 1]];
                     if (!maybe_cmp.dead and switch (maybe_cmp.op) {
@@ -2314,8 +2806,6 @@ fn hoistLoopInvariants(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *
                 }
                 try pre_blk.insts.insertSlice(f.allocator, insert_at, hoisted.items);
             }
-        } else {
-            kept.deinit(f.allocator);
         }
     }
 }
@@ -2480,201 +2970,388 @@ fn vectorizeArraySumLoops(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats
 }
 
 // ============================================================================
-// Pass 8c: Counted-Loop Bounds Check Elimination (BCE)
+// Pass 8c: Multi-Block Counted-Loop Bounds Check Elimination (BCE)
 // ============================================================================
 
-/// Proves `0 <= i < arr.length` for counted self-loops (`for (let i = 0; i < arr.length; i++)`)
-/// that do not resize `arr`, marking matching `get_packed_elem` and `set_packed_elem` with
-/// `shape_id = 1` (`bounds_proved`) so backends emit 2-instruction unchecked memory ops!
-fn eliminateLoopBoundsChecks(f: *ir.FunctionIr, stats: *OptStats) void {
+const BoundArrays = struct {
+    arrs: [2]ir.ValueId = .{ ir.NONE_VAL, ir.NONE_VAL },
+    count: usize = 0,
+    /// `0 <= idx < arr.length - margin` (so `idx + off` is safe for `0 <= off <= margin`).
+    margin: i64 = 0,
+
+    fn matches(self: BoundArrays, arr: ir.ValueId) bool {
+        for (self.arrs[0..self.count]) |a| {
+            if (a == arr) return true;
+        }
+        return false;
+    }
+};
+
+fn extractUpperBoundArrays(f: *const ir.FunctionIr, bound_val: ir.ValueId, is_le: bool) BoundArrays {
+    var out = BoundArrays{};
+    if (bound_val == ir.NONE_VAL or bound_val >= f.insts.items.len) return out;
+    const bv = f.insts.items[bound_val];
+    if (bv.dead) return out;
+
+    if (bv.op == .array_len and bv.a != ir.NONE_VAL and !is_le) {
+        out.arrs[0] = bv.a;
+        out.count = 1;
+        out.margin = 0;
+        return out;
+    }
+    // `arr.length - k` (`sub_i64(array_len(arr), const k)` or `add_i64(array_len(arr), const -k)`)
+    if ((bv.op == .sub_i64 or bv.op == .add_i64) and bv.a != ir.NONE_VAL and bv.b != ir.NONE_VAL) {
+        const la = f.insts.items[bv.a];
+        const lb = f.insts.items[bv.b];
+        if (la.op == .array_len and la.a != ir.NONE_VAL and lb.op == .const_i64) {
+            const k: i64 = if (bv.op == .sub_i64) lb.imm_i64 else -%lb.imm_i64;
+            const eff_margin: i64 = if (is_le) k - 1 else k;
+            if (eff_margin >= 0 and k >= 0) {
+                out.arrs[0] = la.a;
+                out.count = 1;
+                out.margin = eff_margin;
+                return out;
+            }
+        }
+    }
+    // `Math.min(a.length, b.length)` -> proves BOTH arrays!
+    if (bv.op == .math_min and !is_le and bv.a != ir.NONE_VAL and bv.b != ir.NONE_VAL) {
+        const la = f.insts.items[bv.a];
+        const lb = f.insts.items[bv.b];
+        if (la.op == .array_len and la.a != ir.NONE_VAL and lb.op == .array_len and lb.a != ir.NONE_VAL) {
+            out.arrs[0] = la.a;
+            out.arrs[1] = lb.a;
+            out.count = 2;
+            out.margin = 0;
+            return out;
+        }
+    }
+    return out;
+}
+
+/// Proves `0 <= i + off < arr.length` across single-block AND multi-block natural loops:
+/// - Ascending `i < arr.length`, `i < arr.length - k`, `i <= arr.length - k`, strided `i += step`
+/// - Multi-array `i < Math.min(a.length, b.length)`
+/// - Descending `for (let i = arr.length - k; i >= 0; i -= step)`
+/// Marks proven `get_packed_elem`/`set_packed_elem` with `shape_id = 1` (`bounds_proved`).
+fn eliminateLoopBoundsChecks(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptStats) !void {
     if (f.blocks.items.len < 2) return;
 
-    for (f.blocks.items, 0..) |body_blk, bid_u| {
-        if (body_blk.is_dead or body_blk.insts.items.len < 3) continue;
-        const body_bid: ir.BlockId = @intCast(bid_u);
+    var dom = try DomTree.build(allocator, f);
+    defer dom.deinit(allocator);
+    var loops = try findNaturalLoops(allocator, f, &dom);
+    defer {
+        for (loops.items) |*l| l.deinit(allocator);
+        loops.deinit(allocator);
+    }
 
-        // Locate last live instruction (must be self-loop `br_if(cmp_lt(next_i, len_v), body_bid, exit)`).
-        var last_live: ?ir.InstId = null;
-        var scan = body_blk.insts.items.len;
-        while (scan > 0) {
-            scan -= 1;
-            if (!f.insts.items[body_blk.insts.items[scan]].dead) {
-                last_live = body_blk.insts.items[scan];
-                break;
-            }
-        }
-        const br_id = last_live orelse continue;
-        const br_i = f.insts.items[br_id];
-        if (br_i.op != .br_if or br_i.target_block != body_bid or br_i.else_block == body_bid) continue;
-        if (br_i.a == ir.NONE_VAL) continue;
-        const cmp_i = f.insts.items[br_i.a];
-        if (cmp_i.op != .cmp_lt or cmp_i.a == ir.NONE_VAL or cmp_i.b == ir.NONE_VAL) continue;
-        const len_i = f.insts.items[cmp_i.b];
-        if (len_i.op != .array_len or len_i.a == ir.NONE_VAL) continue;
-        const arr_val = len_i.a;
+    for (loops.items) |*nl| {
+        if (nl.latches.items.len != 1) continue;
+        const header = nl.header;
+        const latch = nl.latches.items[0];
 
-        // `cmp_i.a` must be `add_i64(load_local(idx_slot), const_i64(1))`.
-        const inc_i = f.insts.items[cmp_i.a];
-        if (inc_i.op != .add_i64 or inc_i.a == ir.NONE_VAL or inc_i.b == ir.NONE_VAL) continue;
-        const step_i = f.insts.items[inc_i.b];
-        if (step_i.op != .const_i64 or step_i.imm_i64 != 1) continue;
-        const inc_ld = f.insts.items[inc_i.a];
-        if (inc_ld.op != .load_local or inc_ld.a == ir.NONE_VAL) continue;
-        const idx_slot = inc_ld.a;
-
-        // Verify body has no array-resizing ops or calls and stores `idx_slot` ONLY once (with `cmp_i.a`).
-        var idx_stores: u32 = 0;
-        var idx_store_pos: usize = 0;
-        var safe_body = true;
-        for (body_blk.insts.items, 0..) |iid, bi| {
-            const ins = f.insts.items[iid];
-            if (ins.dead) continue;
-            switch (ins.op) {
-                .packed_array_push, .packed_array_pop, .array_push, .call_static, .call_closure, .call_rt => {
-                    safe_body = false;
-                    break;
-                },
-                .store_local => {
-                    if (ins.a == idx_slot) {
-                        idx_stores += 1;
-                        idx_store_pos = bi;
-                        if (ins.b != cmp_i.a) {
-                            safe_body = false;
-                            break;
-                        }
-                    }
-                },
-                else => {},
-            }
-        }
-        if (!safe_body or idx_stores != 1) continue;
-
-        // Verify unique external preheader initializes `idx_slot` to non-negative constant AND guards entry with `< len_v`!
+        // Find unique external predecessor `pre_bid` of `header`.
         var pre_opt: ?ir.BlockId = null;
         var ext_preds: usize = 0;
-        for (f.blocks.items) |other| {
-            if (other.is_dead or other.id == body_bid) continue;
-            for (other.insts.items) |iid| {
-                const ins = f.insts.items[iid];
-                if (ins.dead) continue;
-                if ((ins.op == .br and ins.target_block == body_bid) or
-                    (ins.op == .br_if and (ins.target_block == body_bid or ins.else_block == body_bid)))
-                {
-                    ext_preds += 1;
-                    pre_opt = other.id;
-                }
+        for (dom.preds[header].items) |p| {
+            if (!nl.in_loop[p]) {
+                ext_preds += 1;
+                pre_opt = p;
             }
         }
         if (ext_preds != 1) continue;
+
+        // Inspect latch terminator (bottom-tested loop) OR header terminator (header-tested loop).
+        const getLastLive = struct {
+            fn find(func: *const ir.FunctionIr, bid: ir.BlockId) ?ir.InstId {
+                const b = &func.blocks.items[bid];
+                var s = b.insts.items.len;
+                while (s > 0) {
+                    s -= 1;
+                    if (!func.insts.items[b.insts.items[s]].dead) return b.insts.items[s];
+                }
+                return null;
+            }
+        }.find;
+
+        const latch_term_id = getLastLive(f, latch) orelse continue;
+        const latch_term = f.insts.items[latch_term_id];
+        const header_term_id = getLastLive(f, header) orelse continue;
+        const header_term = f.insts.items[header_term_id];
+
+        var is_bottom_tested = false;
+        var cmp_id: ir.ValueId = ir.NONE_VAL;
+        var cmp_inverted = false;
+
+        if (latch_term.op == .br_if and latch_term.a != ir.NONE_VAL and
+            ((latch_term.target_block == header and !nl.in_loop[latch_term.else_block]) or
+                (latch_term.else_block == header and !nl.in_loop[latch_term.target_block])))
+        {
+            is_bottom_tested = true;
+            cmp_id = latch_term.a;
+            cmp_inverted = (latch_term.else_block == header);
+        } else if (header != latch and header_term.op == .br_if and header_term.a != ir.NONE_VAL and
+            ((nl.in_loop[header_term.target_block] and !nl.in_loop[header_term.else_block]) or
+                (nl.in_loop[header_term.else_block] and !nl.in_loop[header_term.target_block])))
+        {
+            is_bottom_tested = false;
+            cmp_id = header_term.a;
+            cmp_inverted = nl.in_loop[header_term.else_block];
+        } else {
+            continue;
+        }
+
+        const raw_cmp = f.insts.items[cmp_id];
+        if (raw_cmp.a == ir.NONE_VAL or raw_cmp.b == ir.NONE_VAL) continue;
+        const eff_cmp_op = (if (cmp_inverted) invertCmpOpcode(raw_cmp.op) else raw_cmp.op) orelse continue;
+
+        // Normalize comparison so induction variable expression is on LHS (`cmp_lhs`).
+        var cmp_op = eff_cmp_op;
+        var cmp_lhs = raw_cmp.a;
+        var cmp_rhs = raw_cmp.b;
+
+        var ascending = false;
+        var descending = false;
+        var bounds = BoundArrays{};
+
+        if (cmp_op == .cmp_lt or cmp_op == .cmp_le) {
+            bounds = extractUpperBoundArrays(f, cmp_rhs, cmp_op == .cmp_le);
+            if (bounds.count > 0) ascending = true;
+        } else if (cmp_op == .cmp_gt or cmp_op == .cmp_ge) {
+            // Check canonicalized `bound > idx` / `bound >= idx` first.
+            const swapped_bounds = extractUpperBoundArrays(f, cmp_lhs, cmp_op == .cmp_ge);
+            if (swapped_bounds.count > 0) {
+                bounds = swapped_bounds;
+                const tmp = cmp_lhs;
+                cmp_lhs = cmp_rhs;
+                cmp_rhs = tmp;
+                cmp_op = if (cmp_op == .cmp_gt) .cmp_lt else .cmp_le;
+                ascending = true;
+            } else {
+                // Descending loop: `i >= 0` or `i > -1`!
+                const rhs_i = f.insts.items[cmp_rhs];
+                if (rhs_i.op == .const_i64 and ((cmp_op == .cmp_ge and rhs_i.imm_i64 == 0) or (cmp_op == .cmp_gt and rhs_i.imm_i64 == -1))) {
+                    descending = true;
+                }
+            }
+        }
+        if (!ascending and !descending) continue;
+
+        // Identify induction variable slot & step expression.
+        var idx_slot: ir.ValueId = ir.NONE_VAL;
+        var step_val_id: ir.ValueId = ir.NONE_VAL;
+
+        if (is_bottom_tested) {
+            const step_i = f.insts.items[cmp_lhs];
+            if (step_i.a == ir.NONE_VAL or step_i.b == ir.NONE_VAL) continue;
+            const rhs_k = f.insts.items[step_i.b];
+            if (rhs_k.op != .const_i64) continue;
+            const ld_i = f.insts.items[step_i.a];
+            if (ld_i.op != .load_local or ld_i.a == ir.NONE_VAL) continue;
+
+            if (ascending) {
+                if (step_i.op != .add_i64 or rhs_k.imm_i64 < 1 or rhs_k.imm_i64 > 1024) continue;
+            } else {
+                const is_dec = (step_i.op == .sub_i64 and rhs_k.imm_i64 >= 1 and rhs_k.imm_i64 <= 1024) or
+                    (step_i.op == .add_i64 and rhs_k.imm_i64 <= -1 and rhs_k.imm_i64 >= -1024);
+                if (!is_dec) continue;
+            }
+            idx_slot = ld_i.a;
+            step_val_id = cmp_lhs;
+        } else {
+            // Header-tested: `cmp_lhs` is directly `load_local(idx_slot)`.
+            const ld_i = f.insts.items[cmp_lhs];
+            if (ld_i.op != .load_local or ld_i.a == ir.NONE_VAL) continue;
+            idx_slot = ld_i.a;
+        }
+
+        // Verify entire loop body has no array-resizing ops or calls, and `idx_slot` is stored ONLY ONCE!
+        var idx_stores: u32 = 0;
+        var idx_store_bid: ir.BlockId = 0;
+        var idx_store_pos: usize = 0;
+        var safe_body = true;
+
+        for (nl.blocks.items) |bid| {
+            for (f.blocks.items[bid].insts.items, 0..) |iid, bi| {
+                const ins = f.insts.items[iid];
+                if (ins.dead) continue;
+                switch (ins.op) {
+                    .packed_array_push, .packed_array_pop, .array_push, .call_static, .call_closure, .call_rt, .coro_suspend => {
+                        safe_body = false;
+                        break;
+                    },
+                    .store_local => {
+                        if (ins.a == idx_slot) {
+                            idx_stores += 1;
+                            idx_store_bid = bid;
+                            idx_store_pos = bi;
+                            if (is_bottom_tested) {
+                                if (ins.b != step_val_id) {
+                                    safe_body = false;
+                                    break;
+                                }
+                            } else {
+                                // Header-tested: verify stored value is `add_i64(load(idx), +step)` or `sub_i64(load(idx), +step)`.
+                                if (ins.b == ir.NONE_VAL) {
+                                    safe_body = false;
+                                    break;
+                                }
+                                const st_v = f.insts.items[ins.b];
+                                if (st_v.a == ir.NONE_VAL or st_v.b == ir.NONE_VAL) {
+                                    safe_body = false;
+                                    break;
+                                }
+                                const sk = f.insts.items[st_v.b];
+                                const sld = f.insts.items[st_v.a];
+                                if (sld.op != .load_local or sld.a != idx_slot or sk.op != .const_i64) {
+                                    safe_body = false;
+                                    break;
+                                }
+                                if (ascending) {
+                                    if (st_v.op != .add_i64 or sk.imm_i64 < 1 or sk.imm_i64 > 1024) {
+                                        safe_body = false;
+                                        break;
+                                    }
+                                } else {
+                                    const is_dec = (st_v.op == .sub_i64 and sk.imm_i64 >= 1 and sk.imm_i64 <= 1024) or
+                                        (st_v.op == .add_i64 and sk.imm_i64 <= -1 and sk.imm_i64 >= -1024);
+                                    if (!is_dec) {
+                                        safe_body = false;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    else => {},
+                }
+            }
+            if (!safe_body) break;
+        }
+        if (!safe_body or idx_stores != 1) continue;
+
         // Walk through a single-pred unconditional LICM split preheader if present!
         var guard_bid = pre_opt.?;
-        var guard_target: ir.BlockId = body_bid;
+        var guard_target: ir.BlockId = header;
         {
             const pblk = &f.blocks.items[guard_bid];
-            var ends_uncond_to_body = false;
+            var ends_uncond_to_hdr = false;
             var writes_idx_in_pre = false;
             for (pblk.insts.items) |iid| {
                 const ins = f.insts.items[iid];
                 if (ins.dead) continue;
                 if (ins.op == .store_local and ins.a == idx_slot) writes_idx_in_pre = true;
-                if (ins.op == .br and ins.target_block == body_bid) ends_uncond_to_body = true;
+                if (ins.op == .br and ins.target_block == header) ends_uncond_to_hdr = true;
             }
-            if (ends_uncond_to_body and !writes_idx_in_pre) {
-                var up_opt: ?ir.BlockId = null;
-                var up_preds: usize = 0;
-                for (f.blocks.items) |other| {
-                    if (other.is_dead or other.id == guard_bid) continue;
-                    for (other.insts.items) |iid| {
-                        const ins = f.insts.items[iid];
-                        if (ins.dead) continue;
-                        if ((ins.op == .br and ins.target_block == guard_bid) or
-                            (ins.op == .br_if and (ins.target_block == guard_bid or ins.else_block == guard_bid)))
+            if (ends_uncond_to_hdr and !writes_idx_in_pre and dom.preds[guard_bid].items.len == 1) {
+                guard_target = guard_bid;
+                guard_bid = dom.preds[guard_bid].items[0];
+            }
+        }
+
+        const pre_blk = &f.blocks.items[guard_bid];
+        if (ascending) {
+            var init_nonneg = false;
+            var init_val_id: ir.ValueId = ir.NONE_VAL;
+            var init_const: i64 = 0;
+            var entry_guarded = !is_bottom_tested; // header-tested loops check `< bound` before entering body!
+
+            for (pre_blk.insts.items) |iid| {
+                const ins = f.insts.items[iid];
+                if (ins.dead) continue;
+                if (ins.op == .store_local and ins.a == idx_slot and ins.b != ir.NONE_VAL) {
+                    const v = f.insts.items[ins.b];
+                    if (v.op == .const_i64 and v.imm_i64 >= 0) {
+                        init_nonneg = true;
+                        init_val_id = ins.b;
+                        init_const = v.imm_i64;
+                    } else {
+                        init_nonneg = false;
+                    }
+                } else if (is_bottom_tested and ins.op == .br_if and ins.target_block == guard_target and ins.a != ir.NONE_VAL) {
+                    const gcmp = f.insts.items[ins.a];
+                    if (gcmp.a != ir.NONE_VAL and gcmp.b != ir.NONE_VAL) {
+                        const ga = f.insts.items[gcmp.a];
+                        const gb = f.insts.items[gcmp.b];
+                        const a_is_init = (gcmp.a == init_val_id) or
+                            (ga.op == .load_local and ga.a == idx_slot) or
+                            (init_nonneg and ga.op == .const_i64 and ga.imm_i64 == init_const);
+                        const b_is_init = (gcmp.b == init_val_id) or
+                            (gb.op == .load_local and gb.a == idx_slot) or
+                            (init_nonneg and gb.op == .const_i64 and gb.imm_i64 == init_const);
+                        const b_matches = (gcmp.b == cmp_rhs) or
+                            (bounds.count == 1 and bounds.margin == 0 and gb.op == .array_len and gb.a == bounds.arrs[0]);
+                        const a_matches = (gcmp.a == cmp_rhs) or
+                            (bounds.count == 1 and bounds.margin == 0 and ga.op == .array_len and ga.a == bounds.arrs[0]);
+                        if (((gcmp.op == .cmp_lt or (cmp_op == .cmp_le and gcmp.op == .cmp_le)) and a_is_init and b_matches) or
+                            ((gcmp.op == .cmp_gt or (cmp_op == .cmp_le and gcmp.op == .cmp_ge)) and a_matches and b_is_init) or
+                            (gcmp.op == .cmp_ne and init_nonneg and init_const == 0 and bounds.margin == 0 and ((a_matches and b_is_init) or (b_matches and a_is_init))))
                         {
-                            up_preds += 1;
-                            up_opt = other.id;
+                            entry_guarded = true;
                         }
                     }
                 }
-                if (up_preds == 1) {
-                    guard_target = guard_bid;
-                    guard_bid = up_opt.?;
-                }
             }
-        }
-        const pre_blk = &f.blocks.items[guard_bid];
-        var init_nonneg = false;
-        var init_val_id: ir.ValueId = ir.NONE_VAL;
-        var init_const: i64 = 0;
-        var entry_guarded = false;
-        for (pre_blk.insts.items) |iid| {
-            const ins = f.insts.items[iid];
-            if (ins.dead) continue;
-            if (ins.op == .store_local and ins.a == idx_slot and ins.b != ir.NONE_VAL) {
-                const v = f.insts.items[ins.b];
-                if (v.op == .const_i64 and v.imm_i64 >= 0) {
-                    init_nonneg = true;
-                    init_val_id = ins.b;
-                    init_const = v.imm_i64;
-                } else {
-                    init_nonneg = false;
-                }
-            } else if (ins.op == .br_if and ins.target_block == guard_target and ins.a != ir.NONE_VAL) {
-                const gcmp = f.insts.items[ins.a];
-                if (gcmp.a != ir.NONE_VAL and gcmp.b != ir.NONE_VAL) {
-                    const ga = f.insts.items[gcmp.a];
-                    const gb = f.insts.items[gcmp.b];
-                    const a_is_init = (gcmp.a == init_val_id) or
-                        (ga.op == .load_local and ga.a == idx_slot) or
-                        (init_nonneg and ga.op == .const_i64 and ga.imm_i64 == init_const);
-                    const b_is_init = (gcmp.b == init_val_id) or
-                        (gb.op == .load_local and gb.a == idx_slot) or
-                        (init_nonneg and gb.op == .const_i64 and gb.imm_i64 == init_const);
-                    const a_is_len = (ga.op == .array_len and ga.a == arr_val);
-                    const b_is_len = (gb.op == .array_len and gb.a == arr_val);
-                    // Matches both `i < arr.length` and canonicalized `arr.length > i` (or `arr.length != 0` when `i == 0`).
-                    if ((gcmp.op == .cmp_lt and a_is_init and b_is_len) or
-                        (gcmp.op == .cmp_gt and a_is_len and b_is_init) or
-                        (gcmp.op == .cmp_ne and init_nonneg and init_const == 0 and ((a_is_len and b_is_init) or (b_is_len and a_is_init))))
-                    {
-                        entry_guarded = true;
+            if (!init_nonneg or !entry_guarded) continue;
+        } else {
+            // Descending: preheader must initialize `idx_slot` to `arr.length - k` (`k >= 1`)
+            // and (if bottom-tested) guard entry with `init >= 0` / `init > -1`!
+            var init_val_id: ir.ValueId = ir.NONE_VAL;
+            var entry_guarded = !is_bottom_tested;
+            for (pre_blk.insts.items) |iid| {
+                const ins = f.insts.items[iid];
+                if (ins.dead) continue;
+                if (ins.op == .store_local and ins.a == idx_slot and ins.b != ir.NONE_VAL) {
+                    const init_bounds = extractUpperBoundArrays(f, ins.b, true); // `arr.length - k` with k >= 1
+                    if (init_bounds.count > 0) {
+                        bounds = init_bounds;
+                        init_val_id = ins.b;
+                    } else {
+                        bounds = .{};
+                    }
+                } else if (is_bottom_tested and ins.op == .br_if and ins.target_block == guard_target and ins.a != ir.NONE_VAL and init_val_id != ir.NONE_VAL) {
+                    const gcmp = f.insts.items[ins.a];
+                    if (gcmp.a != ir.NONE_VAL and gcmp.b != ir.NONE_VAL) {
+                        const ga = f.insts.items[gcmp.a];
+                        const gb = f.insts.items[gcmp.b];
+                        const a_is_init = (gcmp.a == init_val_id) or (ga.op == .load_local and ga.a == idx_slot);
+                        if (a_is_init and gb.op == .const_i64 and ((gcmp.op == .cmp_ge and gb.imm_i64 == 0) or (gcmp.op == .cmp_gt and gb.imm_i64 == -1))) {
+                            entry_guarded = true;
+                        }
                     }
                 }
             }
+            if (bounds.count == 0 or !entry_guarded) continue;
         }
-        if (!init_nonneg or !entry_guarded) continue;
 
-        // Mark all `get_packed_elem` / `set_packed_elem` on `arr_val` using pre-increment `load_local(idx_slot)`!
-        for (body_blk.insts.items, 0..) |iid, bi| {
-            if (bi >= idx_store_pos) break;
-            const ins = &f.insts.items[iid];
-            if (ins.dead or ins.shape_id == 1) continue;
-            if ((ins.op == .get_packed_elem or ins.op == .set_packed_elem) and ins.a == arr_val and ins.b != ir.NONE_VAL) {
-                const idx_v = f.insts.items[ins.b];
-                if (idx_v.op == .load_local and idx_v.a == idx_slot) {
-                    ins.shape_id = 1; // bounds_proved: 0 <= idx < arr.length!
-                    stats.bounds_checks_eliminated += 1;
-                }
-            }
-        }
-    }
-}
-
-// ============================================================================
-// Pass 9: Redundant `shape_guard` Elimination
-// ============================================================================
-
-fn eliminateRedundantShapeGuards(f: *ir.FunctionIr, stats: *OptStats) !void {
-    for (f.blocks.items) |blk| {
-        if (blk.is_dead) continue;
-        for (blk.insts.items, 0..) |iid, idx| {
-            const inst = &f.insts.items[iid];
-            if (inst.dead or inst.op != .shape_guard) continue;
-            for (blk.insts.items[0..idx]) |prev_id| {
-                const prev = f.insts.items[prev_id];
-                if (!prev.dead and prev.op == .shape_guard and prev.a == inst.a and prev.shape_id == inst.shape_id) {
-                    inst.dead = true;
-                    stats.guards_eliminated += 1;
-                    break;
+        // Mark all proven `get_packed_elem` / `set_packed_elem` across all loop blocks executed before `idx_store`!
+        for (nl.blocks.items) |bid| {
+            // Skip blocks strictly dominated by `idx_store_bid` (post-increment); also skip header itself
+            // for header-tested loops (only blocks inside the loop body after the header guard are checked).
+            if (!is_bottom_tested and bid == header) continue;
+            if (bid != idx_store_bid and dom.dominates(idx_store_bid, bid)) continue;
+            const limit_pos = if (bid == idx_store_bid) idx_store_pos else f.blocks.items[bid].insts.items.len;
+            for (f.blocks.items[bid].insts.items[0..limit_pos]) |iid| {
+                const ins = &f.insts.items[iid];
+                if (ins.dead or ins.shape_id == 1) continue;
+                if ((ins.op == .get_packed_elem or ins.op == .set_packed_elem) and bounds.matches(ins.a) and ins.b != ir.NONE_VAL) {
+                    const idx_v = f.insts.items[ins.b];
+                    var proved = false;
+                    if (idx_v.op == .load_local and idx_v.a == idx_slot) {
+                        proved = true;
+                    } else if (idx_v.op == .add_i64 and idx_v.a != ir.NONE_VAL and idx_v.b != ir.NONE_VAL) {
+                        const base = f.insts.items[idx_v.a];
+                        const off = f.insts.items[idx_v.b];
+                        if (base.op == .load_local and base.a == idx_slot and off.op == .const_i64 and
+                            off.imm_i64 >= 0 and off.imm_i64 <= bounds.margin)
+                        {
+                            proved = true;
+                        }
+                    }
+                    if (proved) {
+                        ins.shape_id = 1; // bounds_proved: 0 <= idx < arr.length!
+                        stats.bounds_checks_eliminated += 1;
+                    }
                 }
             }
         }
@@ -3901,4 +4578,157 @@ test "SSA optimizer reduces non-negative div/mod pow2 to shift/mask and folds di
     try testing.expectEqual(ir.Opcode.const_bool, f.insts.items[ge0].op);
     try testing.expectEqual(@as(i64, 1), f.insts.items[ge0].imm_i64);
     try testing.expectEqual(fx, f.insts.items[abs_neg].a);
+}
+
+test "SSA optimizer dominator-tree GVN, field/elem CSE & forwarding, multi-block LICM, and wider BCE" {
+    const testing = std.testing;
+
+    // 1. Dominator-tree GVN + shape_guard + get_packed_elem CSE (`arr[i] * arr[i] + arr[i]` -> 1 load!) + store_field forwarding
+    {
+        var f = try ir.FunctionIr.init(testing.allocator, "gvn_cse_fwd", .i64_t);
+        defer f.deinit();
+        try f.param_types.appendSlice(testing.allocator, &.{ .js_array_t, .aot_obj_t, .i64_t, .bool_t });
+        const b0 = try f.addBlock();
+        const b_then = try f.addBlock();
+        const b_else = try f.addBlock();
+
+        const arr = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .js_array_t, .imm_i64 = 0 });
+        const obj = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .aot_obj_t, .imm_i64 = 1 });
+        const idx = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 2 });
+        const cond = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .bool_t, .imm_i64 = 3 });
+        _ = try f.emit(b0, .{ .id = 0, .op = .shape_guard, .ty = .void_t, .a = obj, .shape_id = 7 });
+        _ = try f.emit(b0, .{ .id = 0, .op = .store_field, .ty = .void_t, .a = obj, .b = idx, .slot_index = 2 });
+        const e1 = try f.emit(b0, .{ .id = 0, .op = .get_packed_elem, .ty = .i64_t, .a = arr, .b = idx });
+        const e2 = try f.emit(b0, .{ .id = 0, .op = .get_packed_elem, .ty = .i64_t, .a = arr, .b = idx });
+        const e3 = try f.emit(b0, .{ .id = 0, .op = .get_packed_elem, .ty = .i64_t, .a = arr, .b = idx });
+        const prod = try f.emit(b0, .{ .id = 0, .op = .mul_i64, .ty = .i64_t, .a = e1, .b = e2 });
+        const sum0 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = prod, .b = e3 });
+        _ = try f.emit(b0, .{ .id = 0, .op = .br_if, .ty = .void_t, .a = cond, .target_block = b_then, .else_block = b_else });
+
+        // Dominated child `b_then`: redundant shape_guard, redundant load_field (forwarded from store_field!), redundant mul_i64!
+        const dup_guard = try f.emit(b_then, .{ .id = 0, .op = .shape_guard, .ty = .void_t, .a = obj, .shape_id = 7 });
+        const fwd_fld = try f.emit(b_then, .{ .id = 0, .op = .load_field, .ty = .i64_t, .a = obj, .slot_index = 2 });
+        const dup_prod = try f.emit(b_then, .{ .id = 0, .op = .mul_i64, .ty = .i64_t, .a = e1, .b = e1 });
+        const t_res = try f.emit(b_then, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = fwd_fld, .b = dup_prod });
+        _ = try f.emit(b_then, .{ .id = 0, .op = .ret, .ty = .void_t, .a = t_res });
+
+        _ = try f.emit(b_else, .{ .id = 0, .op = .ret, .ty = .void_t, .a = sum0 });
+
+        var stats = OptStats{};
+        try optimizeFunction(testing.allocator, &f, .O2, &stats);
+        try ir.verifyFunction(&f);
+        try testing.expect(f.insts.items[e2].dead);
+        try testing.expect(f.insts.items[e3].dead);
+        try testing.expect(f.insts.items[dup_guard].dead);
+        try testing.expect(f.insts.items[fwd_fld].dead);
+        try testing.expect(f.insts.items[dup_prod].dead);
+        try testing.expect(stats.cse_eliminated >= 3);
+        try testing.expectEqual(@as(usize, 1), stats.loads_forwarded);
+        try testing.expectEqual(@as(usize, 1), stats.guards_eliminated);
+    }
+
+    // 2. Multi-block natural loop LICM + BCE (`i < arr.length - 1` proving BOTH `arr[i]` and `arr[i + 1]` inside `if/else`!)
+    {
+        var f = try ir.FunctionIr.init(testing.allocator, "multiblock_licm_bce", .i64_t);
+        defer f.deinit();
+        try f.param_types.appendSlice(testing.allocator, &.{ .js_array_t, .i64_t });
+        const pre = try f.addBlock();
+        const hdr = try f.addBlock();
+        const then_b = try f.addBlock();
+        const latch = try f.addBlock();
+        const exit = try f.addBlock();
+
+        const arr = try f.emit(pre, .{ .id = 0, .op = .param, .ty = .js_array_t, .imm_i64 = 0 });
+        const factor = try f.emit(pre, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 1 });
+        const i_slot = try f.emit(pre, .{ .id = 0, .op = .alloc_local, .ty = .i64_t });
+        const acc_slot = try f.emit(pre, .{ .id = 0, .op = .alloc_local, .ty = .i64_t });
+        const k0 = try f.emit(pre, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+        const k1 = try f.emit(pre, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 1 });
+        const k7 = try f.emit(pre, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 7 });
+        _ = try f.emit(pre, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = i_slot, .b = k0 });
+        _ = try f.emit(pre, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = acc_slot, .b = k0 });
+        const len0 = try f.emit(pre, .{ .id = 0, .op = .array_len, .ty = .i64_t, .a = arr });
+        const limit = try f.emit(pre, .{ .id = 0, .op = .sub_i64, .ty = .i64_t, .a = len0, .b = k1 });
+        const g0 = try f.emit(pre, .{ .id = 0, .op = .cmp_lt, .ty = .bool_t, .a = k0, .b = limit });
+        _ = try f.emit(pre, .{ .id = 0, .op = .br_if, .ty = .void_t, .a = g0, .target_block = hdr, .else_block = exit });
+
+        // hdr: inv = factor * 7 (loop-invariant!), v0 = arr[i], if (v0 > 0) goto then_b else latch
+        const inv = try f.emit(hdr, .{ .id = 0, .op = .mul_i64, .ty = .i64_t, .a = factor, .b = k7 });
+        const ic0 = try f.emit(hdr, .{ .id = 0, .op = .load_local, .ty = .i64_t, .a = i_slot });
+        const elem0 = try f.emit(hdr, .{ .id = 0, .op = .get_packed_elem, .ty = .i64_t, .a = arr, .b = ic0 });
+        const pos_c = try f.emit(hdr, .{ .id = 0, .op = .cmp_gt, .ty = .bool_t, .a = elem0, .b = k0 });
+        _ = try f.emit(hdr, .{ .id = 0, .op = .br_if, .ty = .void_t, .a = pos_c, .target_block = then_b, .else_block = latch });
+
+        // then_b: elem1 = arr[i + 1]; acc += elem0 + elem1 + inv; br latch
+        const ic1 = try f.emit(then_b, .{ .id = 0, .op = .load_local, .ty = .i64_t, .a = i_slot });
+        const ip1 = try f.emit(then_b, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = ic1, .b = k1 });
+        const elem1 = try f.emit(then_b, .{ .id = 0, .op = .get_packed_elem, .ty = .i64_t, .a = arr, .b = ip1 });
+        const a_cur = try f.emit(then_b, .{ .id = 0, .op = .load_local, .ty = .i64_t, .a = acc_slot });
+        const s1 = try f.emit(then_b, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = elem0, .b = elem1 });
+        const s2 = try f.emit(then_b, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s1, .b = inv });
+        const a_nxt = try f.emit(then_b, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = a_cur, .b = s2 });
+        _ = try f.emit(then_b, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = acc_slot, .b = a_nxt });
+        _ = try f.emit(then_b, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = latch });
+
+        // latch: i = i + 1; if (i < limit) goto hdr else exit
+        const ic2 = try f.emit(latch, .{ .id = 0, .op = .load_local, .ty = .i64_t, .a = i_slot });
+        const i_nxt = try f.emit(latch, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = ic2, .b = k1 });
+        _ = try f.emit(latch, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = i_slot, .b = i_nxt });
+        const lcmp = try f.emit(latch, .{ .id = 0, .op = .cmp_lt, .ty = .bool_t, .a = i_nxt, .b = limit });
+        _ = try f.emit(latch, .{ .id = 0, .op = .br_if, .ty = .void_t, .a = lcmp, .target_block = hdr, .else_block = exit });
+
+        const out_a = try f.emit(exit, .{ .id = 0, .op = .load_local, .ty = .i64_t, .a = acc_slot });
+        _ = try f.emit(exit, .{ .id = 0, .op = .ret, .ty = .void_t, .a = out_a });
+
+        var stats = OptStats{};
+        try optimizeFunction(testing.allocator, &f, .O2, &stats);
+        try ir.verifyFunction(&f);
+        // LICM must hoist `inv = factor * 7` out of the multi-block loop!
+        try testing.expect(stats.licm_hoisted >= 1);
+        // BCE must prove BOTH `arr[i]` AND `arr[i + 1]` in the multi-block loop!
+        try testing.expectEqual(@as(usize, 2), stats.bounds_checks_eliminated);
+        try testing.expectEqual(@as(u32, 1), f.insts.items[elem0].shape_id);
+        try testing.expectEqual(@as(u32, 1), f.insts.items[elem1].shape_id);
+    }
+
+    // 3. Descending loop BCE (`for (let i = arr.length - 1; i >= 0; i--)`)
+    {
+        var f = try ir.FunctionIr.init(testing.allocator, "desc_bce", .i64_t);
+        defer f.deinit();
+        try f.param_types.append(testing.allocator, .js_array_t);
+        const pre = try f.addBlock();
+        const body = try f.addBlock();
+        const exit = try f.addBlock();
+
+        const arr = try f.emit(pre, .{ .id = 0, .op = .param, .ty = .js_array_t, .imm_i64 = 0 });
+        const i_slot = try f.emit(pre, .{ .id = 0, .op = .alloc_local, .ty = .i64_t });
+        const sum_slot = try f.emit(pre, .{ .id = 0, .op = .alloc_local, .ty = .i64_t });
+        const k0 = try f.emit(pre, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+        const k1 = try f.emit(pre, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 1 });
+        const len0 = try f.emit(pre, .{ .id = 0, .op = .array_len, .ty = .i64_t, .a = arr });
+        const init_i = try f.emit(pre, .{ .id = 0, .op = .sub_i64, .ty = .i64_t, .a = len0, .b = k1 });
+        _ = try f.emit(pre, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = i_slot, .b = init_i });
+        _ = try f.emit(pre, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = sum_slot, .b = k0 });
+        const g0 = try f.emit(pre, .{ .id = 0, .op = .cmp_ge, .ty = .bool_t, .a = init_i, .b = k0 });
+        _ = try f.emit(pre, .{ .id = 0, .op = .br_if, .ty = .void_t, .a = g0, .target_block = body, .else_block = exit });
+
+        const ic = try f.emit(body, .{ .id = 0, .op = .load_local, .ty = .i64_t, .a = i_slot });
+        const elem = try f.emit(body, .{ .id = 0, .op = .get_packed_elem, .ty = .i64_t, .a = arr, .b = ic });
+        const sc = try f.emit(body, .{ .id = 0, .op = .load_local, .ty = .i64_t, .a = sum_slot });
+        const sn = try f.emit(body, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = sc, .b = elem });
+        _ = try f.emit(body, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = sum_slot, .b = sn });
+        const i_dec = try f.emit(body, .{ .id = 0, .op = .sub_i64, .ty = .i64_t, .a = ic, .b = k1 });
+        _ = try f.emit(body, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = i_slot, .b = i_dec });
+        const lcmp = try f.emit(body, .{ .id = 0, .op = .cmp_ge, .ty = .bool_t, .a = i_dec, .b = k0 });
+        _ = try f.emit(body, .{ .id = 0, .op = .br_if, .ty = .void_t, .a = lcmp, .target_block = body, .else_block = exit });
+
+        const ret_s = try f.emit(exit, .{ .id = 0, .op = .load_local, .ty = .i64_t, .a = sum_slot });
+        _ = try f.emit(exit, .{ .id = 0, .op = .ret, .ty = .void_t, .a = ret_s });
+
+        var stats = OptStats{};
+        try optimizeFunction(testing.allocator, &f, .O2, &stats);
+        try ir.verifyFunction(&f);
+        try testing.expectEqual(@as(usize, 1), stats.bounds_checks_eliminated);
+        try testing.expectEqual(@as(u32, 1), f.insts.items[elem].shape_id);
+    }
 }
