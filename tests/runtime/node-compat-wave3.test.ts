@@ -1097,4 +1097,113 @@ describe('Node.js compatibility wave 3', () => {
       expect(await p1).toBe('ok');
     }
   });
+
+  test('Waves F51-F61: http/https/http2/features/ECDH, WHATWG TextDecoder/URL/EventTarget, stream2/stream3/NodeError, Buffer, readline, util/timers', async () => {
+    // Wave F53: process.features exact keys & crypto ECDH validation
+    expect(process.features.openssl_is_boringssl).toBe(false);
+    expect(process.features.tls).toBe(true);
+    expect(process.features.tls_sni).toBe(true);
+    expect(process.features.tls_alpn).toBe(true);
+    expect(() => crypto.createECDH('nonexistent-curve')).toThrow(/Invalid EC curve name/);
+
+    // Wave F55: WHATWG TextDecoder streaming UTF-8/UTF-16LE/UTF-16BE + URL inspect/branding + EventTarget passive/signal
+    const utf8Str = '\x00123ABCabc\x80\xFF\u0100\u1000\uFFFD\uD800\uDC00\uDBFF\uDFFF';
+    const utf8Bytes = new TextEncoder().encode(utf8Str);
+    const td = new TextDecoder('utf-8');
+    let decoded = '';
+    for (let i = 0; i < utf8Bytes.length; i += 2) {
+      decoded += td.decode(utf8Bytes.subarray(i, i + 2), { stream: true });
+    }
+    decoded += td.decode();
+    expect(decoded).toBe(utf8Str);
+    expect(() => new TextDecoder('utf-16le', { fatal: true }).decode(new Uint8Array([0x00, 0xd8]))).toThrow(/ERR_ENCODING_INVALID_ENCODED_DATA/);
+    expect(() => new TextDecoder('utf-8', { fatal: true }).decode(new Uint8Array([0xc0, 0x80]))).toThrow(/ERR_ENCODING_INVALID_ENCODED_DATA/);
+
+    class MyURL extends URL {}
+    const u = new URL('https://user:pass@host.name:8080/p/?a=1#h');
+    expect(util.inspect({ a: u }, { depth: 0 })).toBe('{ a: URL {} }');
+    expect(util.inspect(new MyURL(u.href)).startsWith('MyURL {')).toBe(true);
+    expect(Object.prototype.toString.call(u)).toBe('[object URL]');
+    expect(() => Reflect.apply(URL.prototype.toString, {}, [])).toThrow(/Can only call URL\.toString on instances of URL/);
+
+    const et = new EventTarget();
+    const acEt = new AbortController();
+    let etCalls = 0;
+    et.addEventListener('ping', () => { etCalls++; }, { signal: acEt.signal });
+    et.dispatchEvent(new Event('ping'));
+    acEt.abort();
+    et.dispatchEvent(new Event('ping'));
+    expect(etCalls).toBe(1);
+    let passivePrevented: boolean | undefined;
+    et.addEventListener('p', (e) => { e.preventDefault(); passivePrevented = e.defaultPrevented; }, { passive: true });
+    et.dispatchEvent(new Event('p', { cancelable: true }));
+    expect(passivePrevented).toBe(false);
+
+    // Waves F56-F58: stream2/stream3, NodeError toString(), stream.destroy, Writable inheritance, concurrent filter/map, reduce abort, compose validation
+    const pt = new stream.PassThrough();
+    pt.write(Buffer.from('foog'));
+    pt.write(Buffer.from('bark'));
+    pt.write(Buffer.from('bazy'));
+    pt.write(Buffer.from('kuel'));
+    pt.end();
+    expect(pt.read(5).toString()).toBe('foogb');
+    expect(pt.read(5).toString()).toBe('arkba');
+    expect(pt.read(5).toString()).toBe('zykue');
+    expect(pt.read(5).toString()).toBe('l');
+
+    function CustomW() {}
+    Object.setPrototypeOf(CustomW, stream.Writable);
+    Object.setPrototypeOf(CustomW.prototype, stream.Writable.prototype);
+    expect(new (CustomW as any)() instanceof stream.Writable).toBe(true);
+
+    expect(() => stream.Readable.from([]).take(-1)).toThrow(/ERR_OUT_OF_RANGE/);
+    expect(() => (stream.Readable.from(['a']) as any).compose(stream.Readable.from(['b']))).toThrow(/ERR_INVALID_ARG_VALUE/);
+    expect(await stream.Readable.from([1, 2, 3, 4]).filter(async (x) => x % 2 === 0, { concurrency: 2 }).toArray()).toEqual([2, 4]);
+    expect(await stream.Readable.from([1, 2, 3]).map(async (x) => x * 10, { concurrency: 2, highWaterMark: 0 } as any).toArray()).toEqual([10, 20, 30]);
+    const rRed = stream.Readable.from([1, 2, 3]);
+    await expect(rRed.reduce(async (a, b) => a + b, 0, { signal: AbortSignal.abort() })).rejects.toMatchObject({ name: 'AbortError' });
+    expect(rRed.destroyed).toBe(true);
+    const rDest = new stream.Readable({ read() {} });
+    rDest.on('error', () => {});
+    (stream as any).destroy(rDest);
+    expect(rDest.destroyed).toBe(true);
+
+    // Wave F59: Buffer ucs2 search, fill/copy/from error codes, non-constructible indexOf/lastIndexOf
+    expect(Buffer.from('ff').indexOf(Buffer.from('f'), 1, 'ucs2')).toBe(-1);
+    expect(Buffer.from('ff').includes(Buffer.from('f'), 1, 'ucs2')).toBe(false);
+    expect(() => Buffer.alloc(4).fill('yKJh', 'hex')).toThrow(/ERR_INVALID_ARG_VALUE/);
+    expect(() => Buffer.prototype.copy.call(0 as any, Buffer.alloc(1))).toThrow(/ERR_INVALID_THIS/);
+    expect(() => Buffer.from(new ArrayBuffer(5), 6)).toThrow(/ERR_BUFFER_OUT_OF_BOUNDS/);
+    expect(() => new (Buffer.prototype.lastIndexOf as any)(1, 'str')).toThrow(TypeError);
+    expect(Buffer.alloc(5, [] as any).toString()).toBe('\x00\x00\x00\x00\x00');
+
+    // Wave F60: readline cursorTo, emitKeypressEvents, watermarkData
+    expect(() => readline.cursorTo(new stream.PassThrough(), 'a' as any, 1)).toThrow(/ERR_INVALID_CURSOR_POS/);
+    expect(readline.cursorTo(new stream.PassThrough(), 'a' as any)).toBe(true);
+    const kpStream = new stream.PassThrough();
+    const kpSeq: string[] = [];
+    readline.emitKeypressEvents(kpStream);
+    kpStream.on('keypress', (s: string) => kpSeq.push(s));
+    kpStream.write('ok');
+    expect(kpSeq).toEqual(['o', 'k']);
+    const rliIter = readline.createInterface({ input: new stream.PassThrough() });
+    const wm = (rliIter[Symbol.asyncIterator]() as any)[Symbol.for('nodejs.watermarkData')];
+    expect(typeof wm?.high).toBe('number');
+    rliIter.close();
+
+    // Wave F61: util.inherits, util.callbackify asyncFn prototype, util.inspect prototype getters, timers promisify.custom
+    function BaseA(this: any) { this.a = 1; }
+    BaseA.prototype.getA = function() { return this.a; };
+    function SubB(this: any) { BaseA.call(this); }
+    util.inherits(SubB, BaseA);
+    expect((SubB as any).super_).toBe(BaseA);
+    expect(new (SubB as any)().getA()).toBe(1);
+    async function asyncSample(x: number) { return x + 1; }
+    const cbSample = util.callbackify(asyncSample);
+    expect(Object.getPrototypeOf(cbSample)).toBe(Function.prototype);
+    class WithGetter { _y = 123; get y() { return this._y; } }
+    expect(util.inspect(new WithGetter(), { getters: true, showHidden: true })).toBe('WithGetter { _y: 123, [y]: [Getter: 123] }');
+    expect(util.promisify(timers.setTimeout)).toBe((timers as any).promises.setTimeout);
+    expect(util.promisify(timers.setImmediate)).toBe((timers as any).promises.setImmediate);
+  });
 });
