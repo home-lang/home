@@ -37,21 +37,29 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               globalThis.process.emitWarning(`${delay} is not a number.\nTimeout duration was set to 1.`, 'TimeoutNaNWarning');
             }
           } else if (d < 0) {
-            globalThis.process.emitWarning(`${d} is a negative number.\nTimeout duration was set to 1.`, 'TimeoutNegativeWarning');
+            if (!globalThis.__home_warned_timeout_negative) {
+              globalThis.__home_warned_timeout_negative = true;
+              globalThis.process.emitWarning(`${d} is a negative number.\nTimeout duration was set to 1.`, 'TimeoutNegativeWarning');
+            }
           } else if (d > 2147483647) {
             globalThis.process.emitWarning(`${d} does not fit into a 32-bit signed integer.\nTimeout duration was set to 1.`, 'TimeoutOverflowWarning');
           }
         }
       }
       const effDelay = Number.isFinite(d) && d > 0 && d <= 2147483647 ? Math.trunc(d) : 1;
+      const wrappedFn = kind === 'interval'
+        ? (...cbArgs) => fn(...cbArgs)
+        : (...cbArgs) => { wrapper._destroyed = true; return fn(...cbArgs); };
       const createInner = () => (kind === 'interval'
-        ? origSetInterval(fn, effDelay, ...args)
+        ? origSetInterval(wrappedFn, effDelay, ...args)
         : kind === 'immediate'
-          ? origSetImmediate(fn, ...args)
-          : origSetTimeout(fn, Number.isFinite(d) && d >= 0 && d <= 2147483647 ? Math.trunc(d) : 1, ...args));
+          ? origSetImmediate(wrappedFn, ...args)
+          : origSetTimeout(wrappedFn, Number.isFinite(d) && d >= 0 && d <= 2147483647 ? Math.trunc(d) : 1, ...args));
       let inner = createInner();
       let refd = true;
+      const entry = { inner, kind };
       const wrapper = {
+        _destroyed: false,
         ref() {
           refd = true;
           if (inner && typeof inner.ref === 'function') inner.ref();
@@ -69,44 +77,58 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (kind === 'interval') origClearInterval(inner);
           else if (kind === 'immediate') origClearImmediate(inner);
           else origClearTimeout(inner);
+          wrapper._destroyed = false;
           inner = createInner();
+          entry.inner = inner;
           if (!refd && inner && typeof inner.unref === 'function') inner.unref();
-          handleMap.set(wrapper, inner);
+          handleMap.set(wrapper, entry);
           return wrapper;
         },
         [Symbol.toPrimitive]() {
           return typeof inner === 'number' ? inner : (inner && typeof inner[Symbol.toPrimitive] === 'function' ? Number(inner) : 0);
         },
         [Symbol.dispose]() {
+          wrapper._destroyed = true;
           if (kind === 'interval') origClearInterval(inner);
           else if (kind === 'immediate') origClearImmediate(inner);
           else origClearTimeout(inner);
         },
       };
-      handleMap.set(wrapper, inner);
+      handleMap.set(wrapper, entry);
       return wrapper;
+    }
+
+    function clearTimerAny(id, isImmediate) {
+      if (id === null || id === undefined) return;
+      if (typeof id === 'object' && handleMap.has(id)) {
+        const entry = handleMap.get(id);
+        id._destroyed = true;
+        if (entry.kind === 'immediate') return origClearImmediate(entry.inner);
+        if (entry.kind === 'interval') return origClearInterval(entry.inner);
+        return origClearTimeout(entry.inner);
+      }
+      if (isImmediate) return origClearImmediate(id);
+      origClearTimeout(id);
+      try { origClearInterval(id); } catch {}
     }
 
     globalThis.setTimeout = function setTimeout(fn, delay, ...args) {
       return wrapTimer('timeout', fn, delay, args);
     };
     globalThis.clearTimeout = function clearTimeout(id) {
-      const inner = id && typeof id === 'object' && handleMap.has(id) ? handleMap.get(id) : id;
-      return origClearTimeout(inner);
+      return clearTimerAny(id, false);
     };
     globalThis.setInterval = function setInterval(fn, delay, ...args) {
       return wrapTimer('interval', fn, delay, args);
     };
     globalThis.clearInterval = function clearInterval(id) {
-      const inner = id && typeof id === 'object' && handleMap.has(id) ? handleMap.get(id) : id;
-      return origClearInterval(inner);
+      return clearTimerAny(id, false);
     };
     globalThis.setImmediate = function setImmediate(fn, ...args) {
       return wrapTimer('immediate', fn, 0, args);
     };
     globalThis.clearImmediate = function clearImmediate(id) {
-      const inner = id && typeof id === 'object' && handleMap.has(id) ? handleMap.get(id) : id;
-      return origClearImmediate(inner);
+      return clearTimerAny(id, true);
     };
     if (builtins.timers) {
       builtins.timers.setTimeout = globalThis.setTimeout;
@@ -6755,146 +6777,173 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
   if (builtins.console && builtins.util) {
     const utilMod = builtins.util;
-    class NodeConsole {
-      constructor(stdoutOrOpts, stderr, ignoreErrors = true) {
-        let stdout = stdoutOrOpts;
-        let groupIndentation = 2;
-        let inspectOptions = {};
-        if (stdoutOrOpts && typeof stdoutOrOpts === 'object' && 'stdout' in stdoutOrOpts && typeof stdoutOrOpts.write !== 'function') {
-          stdout = stdoutOrOpts.stdout;
-          stderr = stdoutOrOpts.stderr;
-          if (stdoutOrOpts.ignoreErrors !== undefined) ignoreErrors = Boolean(stdoutOrOpts.ignoreErrors);
-          if (stdoutOrOpts.groupIndentation !== undefined) {
-            if (typeof stdoutOrOpts.groupIndentation !== 'number') {
-              throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.groupIndentation" property must be of type number.', TypeError);
-            }
-            if (!Number.isInteger(stdoutOrOpts.groupIndentation) || stdoutOrOpts.groupIndentation < 0 || stdoutOrOpts.groupIndentation > 1000) {
-              throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "options.groupIndentation" is out of range.', RangeError);
-            }
-            groupIndentation = stdoutOrOpts.groupIndentation;
+    function NodeConsole(stdoutOrOpts, stderr, ignoreErrors = true) {
+      if (!(this instanceof NodeConsole)) {
+        return new NodeConsole(stdoutOrOpts, stderr, ignoreErrors);
+      }
+      let stdout = stdoutOrOpts;
+      let groupIndentation = 2;
+      let inspectOptions = {};
+      let colorMode = 'auto';
+      if (stdoutOrOpts && typeof stdoutOrOpts === 'object' && 'stdout' in stdoutOrOpts && typeof stdoutOrOpts.write !== 'function') {
+        stdout = stdoutOrOpts.stdout;
+        stderr = stdoutOrOpts.stderr;
+        if (stdoutOrOpts.ignoreErrors !== undefined) ignoreErrors = Boolean(stdoutOrOpts.ignoreErrors);
+        if (stdoutOrOpts.colorMode !== undefined) {
+          if (typeof stdoutOrOpts.colorMode !== 'boolean' && stdoutOrOpts.colorMode !== 'auto') {
+            throw nodeErr('ERR_INVALID_ARG_VALUE', `The property 'options.colorMode' is invalid. Received ${String(stdoutOrOpts.colorMode)}`, TypeError);
           }
-          if (stdoutOrOpts.inspectOptions && typeof stdoutOrOpts.inspectOptions === 'object') {
-            inspectOptions = stdoutOrOpts.inspectOptions;
+          colorMode = stdoutOrOpts.colorMode;
+        }
+        if (stdoutOrOpts.groupIndentation !== undefined) {
+          if (typeof stdoutOrOpts.groupIndentation !== 'number') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.groupIndentation" property must be of type number.', TypeError);
           }
-        }
-        if (!stdout || typeof stdout.write !== 'function') {
-          throw nodeErr('ERR_CONSOLE_WRITABLE_STREAM', 'Console expects a writable stream instance for stdout', TypeError);
-        }
-        if (stderr !== undefined && stderr !== null && typeof stderr.write !== 'function') {
-          throw nodeErr('ERR_CONSOLE_WRITABLE_STREAM', 'Console expects a writable stream instance for stderr', TypeError);
-        }
-        this._stdout = stdout;
-        this._stderr = stderr || stdout;
-        this._ignoreErrors = Boolean(ignoreErrors);
-        this._groupIndentation = groupIndentation;
-        this._groupIndent = '';
-        this._inspectOptions = inspectOptions;
-        this._times = new Map();
-        this._counts = new Map();
-        for (const fn of ['log', 'info', 'debug', 'warn', 'error', 'dir', 'dirxml', 'trace', 'assert', 'clear', 'count', 'countReset', 'group', 'groupCollapsed', 'groupEnd', 'time', 'timeEnd', 'timeLog', 'table']) {
-          this[fn] = this[fn].bind(this);
-        }
-      }
-      _write(stream, text) {
-        let out = text;
-        if (this._groupIndent.length > 0) {
-          out = this._groupIndent + out.replace(/\n/g, '\n' + this._groupIndent);
-        }
-        out += '\n';
-        if (this._ignoreErrors) {
-          if (stream && typeof stream.on === 'function') {
-            if (!this._swallowedStreams) this._swallowedStreams = new WeakSet();
-            if (!this._swallowedStreams.has(stream)) {
-              this._swallowedStreams.add(stream);
-              stream.on('error', () => {});
-            }
+          if (!Number.isInteger(stdoutOrOpts.groupIndentation) || stdoutOrOpts.groupIndentation < 0 || stdoutOrOpts.groupIndentation > 1000) {
+            throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "options.groupIndentation" is out of range.', RangeError);
           }
-          try { stream.write(out); } catch {}
-        } else {
-          stream.write(out);
+          groupIndentation = stdoutOrOpts.groupIndentation;
+        }
+        if (stdoutOrOpts.inspectOptions !== undefined) {
+          if (stdoutOrOpts.inspectOptions === null || typeof stdoutOrOpts.inspectOptions !== 'object') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.inspectOptions" property must be of type object.', TypeError);
+          }
+          inspectOptions = Object.assign({}, stdoutOrOpts.inspectOptions);
         }
       }
-      _format(...args) {
-        return typeof utilMod.formatWithOptions === 'function'
-          ? utilMod.formatWithOptions(this._inspectOptions, ...args)
-          : (typeof utilMod.format === 'function' ? utilMod.format(...args) : args.map(String).join(' '));
+      if (!stdout || typeof stdout.write !== 'function') {
+        throw nodeErr('ERR_CONSOLE_WRITABLE_STREAM', 'Console expects a writable stream instance for stdout', TypeError);
       }
-      log(...args) { this._write(this._stdout, this._format(...args)); }
-      info(...args) { this.log(...args); }
-      debug(...args) { this.log(...args); }
-      warn(...args) { this._write(this._stderr, this._format(...args)); }
-      error(...args) { this.warn(...args); }
-      dir(obj, opts) {
-        const str = typeof utilMod.inspect === 'function'
-          ? utilMod.inspect(obj, Object.assign({ customInspect: false }, this._inspectOptions, opts || {}))
-          : String(obj);
-        this._write(this._stdout, str);
+      if (stderr !== undefined && stderr !== null && typeof stderr.write !== 'function') {
+        throw nodeErr('ERR_CONSOLE_WRITABLE_STREAM', 'Console expects a writable stream instance for stderr', TypeError);
       }
-      dirxml(...args) { this.log(...args); }
-      trace(...args) {
-        const err = { name: 'Trace', message: this._format(...args) };
-        if (typeof Error.captureStackTrace === 'function') Error.captureStackTrace(err, this.trace);
-        this.error(err.stack || `Trace: ${err.message}`);
+      this._stdout = stdout;
+      this._stderr = stderr || stdout;
+      this._ignoreErrors = Boolean(ignoreErrors);
+      this._colorMode = colorMode;
+      this._groupIndentation = groupIndentation;
+      this._groupIndent = '';
+      this._inspectOptions = inspectOptions;
+      this._times = new Map();
+      this._counts = new Map();
+      for (const fn of ['log', 'info', 'debug', 'warn', 'error', 'dir', 'dirxml', 'trace', 'assert', 'clear', 'count', 'countReset', 'group', 'groupCollapsed', 'groupEnd', 'time', 'timeEnd', 'timeLog', 'table']) {
+        if (typeof this[fn] === 'function') this[fn] = this[fn].bind(this);
       }
-      assert(value, ...args) {
-        if (!value) {
-          const msg = args.length > 0 ? `Assertion failed: ${this._format(...args)}` : 'Assertion failed';
-          this.warn(msg);
-        }
-      }
-      clear() {
-        if (this._stdout && this._stdout.isTTY) {
-          try { this._stdout.write('\x1b[2J\x1b[0;0H'); } catch {}
-        }
-      }
-      count(label = 'default') {
-        const k = String(label);
-        const n = (this._counts.get(k) || 0) + 1;
-        this._counts.set(k, n);
-        this.log(`${k}: ${n}`);
-      }
-      countReset(label = 'default') {
-        const k = String(label);
-        if (!this._counts.has(k)) this.warn(`Count for '${k}' does not exist`);
-        else this._counts.delete(k);
-      }
-      group(...data) {
-        if (data.length > 0) this.log(...data);
-        this._groupIndent += ' '.repeat(this._groupIndentation);
-      }
-      groupCollapsed(...data) { this.group(...data); }
-      groupEnd() {
-        if (this._groupIndent.length >= this._groupIndentation) {
-          this._groupIndent = this._groupIndent.slice(0, this._groupIndent.length - this._groupIndentation);
-        } else {
-          this._groupIndent = '';
-        }
-      }
-      time(label = 'default') {
-        const k = String(label);
-        if (this._times.has(k)) { this.warn(`Timer '${k}' already exists`); return; }
-        this._times.set(k, typeof performance !== 'undefined' ? performance.now() : Date.now());
-      }
-      timeLog(label = 'default', ...data) {
-        const k = String(label);
-        if (!this._times.has(k)) { this.warn(`Timer '${k}' does not exist`); return; }
-        const ms = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - this._times.get(k);
-        this.log(`${k}: ${ms.toFixed(3)}ms`, ...data);
-      }
-      timeEnd(label = 'default') {
-        const k = String(label);
-        if (!this._times.has(k)) { this.warn(`Timer '${k}' does not exist`); return; }
-        const ms = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - this._times.get(k);
-        this._times.delete(k);
-        this.log(`${k}: ${ms.toFixed(3)}ms`);
-      }
-      table(data) { this.log(data); }
     }
+    Object.defineProperty(NodeConsole, 'name', { value: 'Console', configurable: true });
+    NodeConsole.prototype._resolveColors = function _resolveColors(stream) {
+      if (this._colorMode === true) return true;
+      if (this._colorMode === false) return false;
+      return Boolean(stream && stream.isTTY);
+    };
+    NodeConsole.prototype._write = function _write(stream, text) {
+      let out = text;
+      if (this._groupIndent.length > 0) {
+        out = this._groupIndent + out.replace(/\n/g, '\n' + this._groupIndent);
+      }
+      out += '\n';
+      if (this._ignoreErrors) {
+        if (stream && typeof stream.on === 'function') {
+          if (!this._swallowedStreams) this._swallowedStreams = new WeakSet();
+          if (!this._swallowedStreams.has(stream)) {
+            this._swallowedStreams.add(stream);
+            stream.on('error', () => {});
+          }
+        }
+        try { stream.write(out); } catch (err) {
+          if (err && err.name === 'RangeError' && /stack/i.test(String(err.message))) throw err;
+        }
+      } else {
+        stream.write(out);
+      }
+    };
+    NodeConsole.prototype._format = function _format(stream, ...args) {
+      const opts = Object.assign({ colors: this._resolveColors(stream) }, this._inspectOptions);
+      return typeof utilMod.formatWithOptions === 'function'
+        ? utilMod.formatWithOptions(opts, ...args)
+        : (typeof utilMod.format === 'function' ? utilMod.format(...args) : args.map(String).join(' '));
+    };
+    NodeConsole.prototype.log = function log(...args) { this._write(this._stdout, this._format(this._stdout, ...args)); };
+    NodeConsole.prototype.info = function info(...args) { this.log(...args); };
+    NodeConsole.prototype.debug = function debug(...args) { this.log(...args); };
+    NodeConsole.prototype.warn = function warn(...args) { this._write(this._stderr, this._format(this._stderr, ...args)); };
+    NodeConsole.prototype.error = function error(...args) { this.warn(...args); };
+    NodeConsole.prototype.dir = function dir(obj, opts) {
+      const str = typeof utilMod.inspect === 'function'
+        ? utilMod.inspect(obj, Object.assign({ customInspect: false, colors: this._resolveColors(this._stdout) }, this._inspectOptions, opts || {}))
+        : String(obj);
+      this._write(this._stdout, str);
+    };
+    NodeConsole.prototype.dirxml = function dirxml(...args) { this.log(...args); };
+    NodeConsole.prototype.trace = function trace(...args) {
+      const err = { name: 'Trace', message: this._format(this._stderr, ...args) };
+      if (typeof Error.captureStackTrace === 'function') Error.captureStackTrace(err, this.trace);
+      this.error(err.stack || `Trace: ${err.message}`);
+    };
+    NodeConsole.prototype.assert = function assert(value, ...args) {
+      if (!value) {
+        const msg = args.length > 0 ? `Assertion failed: ${this._format(this._stderr, ...args)}` : 'Assertion failed';
+        this.warn(msg);
+      }
+    };
+    NodeConsole.prototype.clear = function clear() {
+      if (this._stdout && this._stdout.isTTY) {
+        try { this._stdout.write('\x1b[2J\x1b[0;0H'); } catch {}
+      }
+    };
+    NodeConsole.prototype.count = function count(label = 'default') {
+      const k = String(label);
+      const n = (this._counts.get(k) || 0) + 1;
+      this._counts.set(k, n);
+      this.log(`${k}: ${n}`);
+    };
+    NodeConsole.prototype.countReset = function countReset(label = 'default') {
+      const k = String(label);
+      if (!this._counts.has(k)) this.warn(`Count for '${k}' does not exist`);
+      else this._counts.delete(k);
+    };
+    NodeConsole.prototype.group = function group(...data) {
+      if (data.length > 0) this.log(...data);
+      this._groupIndent += ' '.repeat(this._groupIndentation);
+    };
+    NodeConsole.prototype.groupCollapsed = function groupCollapsed(...data) { this.group(...data); };
+    NodeConsole.prototype.groupEnd = function groupEnd() {
+      if (this._groupIndent.length >= this._groupIndentation) {
+        this._groupIndent = this._groupIndent.slice(0, this._groupIndent.length - this._groupIndentation);
+      } else {
+        this._groupIndent = '';
+      }
+    };
+    NodeConsole.prototype.time = function time(label = 'default') {
+      const k = String(label);
+      if (this._times.has(k)) { this.warn(`Timer '${k}' already exists`); return; }
+      this._times.set(k, typeof performance !== 'undefined' ? performance.now() : Date.now());
+    };
+    NodeConsole.prototype.timeLog = function timeLog(label = 'default', ...data) {
+      const k = String(label);
+      if (!this._times.has(k)) { this.warn(`Timer '${k}' does not exist`); return; }
+      const ms = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - this._times.get(k);
+      this.log(`${k}: ${ms.toFixed(3)}ms`, ...data);
+    };
+    NodeConsole.prototype.timeEnd = function timeEnd(label = 'default') {
+      const k = String(label);
+      if (!this._times.has(k)) { this.warn(`Timer '${k}' does not exist`); return; }
+      const ms = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - this._times.get(k);
+      this._times.delete(k);
+      this.log(`${k}: ${ms.toFixed(3)}ms`);
+    };
+    NodeConsole.prototype.table = function table(data) { this.log(data); };
     builtins.console.Console = NodeConsole;
     const defaultConsole = new NodeConsole(globalThis.process.stdout, globalThis.process.stderr, true);
     for (const m of ['clear', 'dirxml', 'group', 'groupCollapsed', 'groupEnd', 'table', 'time', 'timeEnd', 'timeLog', 'count', 'countReset', 'dir', 'trace', 'assert']) {
       if (typeof builtins.console[m] !== 'function') builtins.console[m] = defaultConsole[m];
       if (globalThis.console && typeof globalThis.console[m] !== 'function') globalThis.console[m] = defaultConsole[m];
+    }
+    if (globalThis.console && typeof globalThis.console === 'object') {
+      globalThis.console.Console = NodeConsole;
+      try { Object.setPrototypeOf(globalThis.console, NodeConsole.prototype); } catch {}
+      builtins.console = globalThis.console;
+      builtins['node:console'] = globalThis.console;
     }
   }
 
