@@ -60,11 +60,11 @@ pub const PluralRules = struct {
             return if (count == 0 or count == 1) .one else .other;
         }
 
-        // Russian, Polish (complex rules)
+        // Russian, Polish (complex rules) — use @abs(count) so minInt(i64) never overflows
         if (std.mem.eql(u8, language, "ru") or std.mem.eql(u8, language, "pl")) {
-            const abs_count = if (count < 0) -count else count;
-            const mod10 = @mod(abs_count, 10);
-            const mod100 = @mod(abs_count, 100);
+            const abs_count: u64 = @abs(count);
+            const mod10 = abs_count % 10;
+            const mod100 = abs_count % 100;
 
             if (mod10 == 1 and mod100 != 11) return .one;
             if (mod10 >= 2 and mod10 <= 4 and (mod100 < 12 or mod100 > 14)) return .few;
@@ -76,7 +76,7 @@ pub const PluralRules = struct {
             if (count == 0) return .zero;
             if (count == 1) return .one;
             if (count == 2) return .two;
-            const mod100 = @mod(count, 100);
+            const mod100 = @abs(count) % 100;
             if (mod100 >= 3 and mod100 <= 10) return .few;
             if (mod100 >= 11 and mod100 <= 99) return .many;
             return .other;
@@ -155,7 +155,12 @@ pub const Catalog = struct {
     }
 
     pub fn add(self: *Self, key: []const u8, message: Message) !void {
+        if (self.messages.getPtr(key)) |existing| {
+            existing.* = message;
+            return;
+        }
         const owned_key = try self.allocator.dupe(u8, key);
+        errdefer self.allocator.free(owned_key);
         try self.messages.put(owned_key, message);
     }
 
@@ -218,12 +223,22 @@ pub const Translator = struct {
         self.fallback_locale = Locale.parse(locale);
     }
 
-    /// Add a catalog for a locale
+    /// Add a catalog for a locale (replaces and frees any existing catalog for that locale)
     pub fn addCatalog(self: *Self, locale_str: []const u8) !*Catalog {
         const catalog = try self.allocator.create(Catalog);
+        errdefer self.allocator.destroy(catalog);
         catalog.* = Catalog.init(self.allocator, Locale.parse(locale_str));
+        errdefer catalog.deinit();
+
+        if (self.catalogs.getPtr(locale_str)) |existing| {
+            existing.*.deinit();
+            self.allocator.destroy(existing.*);
+            existing.* = catalog;
+            return catalog;
+        }
 
         const key = try self.allocator.dupe(u8, locale_str);
+        errdefer self.allocator.free(key);
         try self.catalogs.put(key, catalog);
 
         return catalog;

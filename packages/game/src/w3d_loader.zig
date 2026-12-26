@@ -116,24 +116,21 @@ pub const W3DModel = struct {
 
 pub const W3DLoader = struct {
     allocator: std.mem.Allocator,
-    models: std.ArrayList(W3DModel),
+    models: std.ArrayList(*W3DModel),
     model_paths: std.ArrayList([]const u8),
 
     pub fn init(allocator: std.mem.Allocator) W3DLoader {
-        var loader = W3DLoader{
+        return W3DLoader{
             .allocator = allocator,
             .models = .empty,
             .model_paths = .empty,
         };
-        // Pre-allocate space to prevent reallocation invalidating pointers
-        loader.models.ensureTotalCapacity(allocator, 32) catch {};
-        loader.model_paths.ensureTotalCapacity(allocator, 32) catch {};
-        return loader;
     }
 
     pub fn deinit(self: *W3DLoader) void {
-        for (self.models.items) |*model| {
+        for (self.models.items) |model| {
             model.deinit();
+            self.allocator.destroy(model);
         }
         self.models.deinit(self.allocator);
         for (self.model_paths.items) |path| {
@@ -146,7 +143,7 @@ pub const W3DLoader = struct {
         // Check if already loaded
         for (self.model_paths.items, 0..) |path, i| {
             if (std.mem.eql(u8, path, file_path)) {
-                return &self.models.items[i];
+                return self.models.items[i];
             }
         }
 
@@ -176,22 +173,31 @@ pub const W3DLoader = struct {
         }
 
         std.debug.print(" parsing...", .{});
-        // Parse
-        var model = try self.parseW3D(data);
-        model.loaded = true;
+        // Heap-allocate model so growing `self.models` never invalidates returned pointers
+        const model_ptr = try self.allocator.create(W3DModel);
+        errdefer self.allocator.destroy(model_ptr);
+        model_ptr.* = try self.parseW3D(data);
+        errdefer model_ptr.deinit();
+        model_ptr.loaded = true;
         std.debug.print(" done\n", .{});
 
         // Store
-        try self.models.append(self.allocator, model);
         const path_copy = try self.allocator.dupe(u8, file_path);
+        errdefer self.allocator.free(path_copy);
+        try self.models.append(self.allocator, model_ptr);
+        errdefer _ = self.models.pop();
         try self.model_paths.append(self.allocator, path_copy);
 
-        return &self.models.items[self.models.items.len - 1];
+        return model_ptr;
     }
 
     fn parseW3D(self: *W3DLoader, data: []const u8) !W3DModel {
         var model = W3DModel.init(self.allocator);
         var meshes: std.ArrayList(W3DMesh) = .empty;
+        errdefer {
+            for (meshes.items) |*m| m.deinit();
+            meshes.deinit(self.allocator);
+        }
 
         // Recursively parse all chunks looking for mesh data
         try self.parseChunks(data, &meshes, 0);
@@ -260,7 +266,9 @@ pub const W3DLoader = struct {
         };
 
         var vertices: std.ArrayList(W3DVertex) = .empty;
+        errdefer vertices.deinit(self.allocator);
         var triangles: std.ArrayList(W3DTriangle) = .empty;
+        errdefer triangles.deinit(self.allocator);
 
         var pos: usize = 0;
         var vertex_count: u32 = 0;
@@ -346,6 +354,7 @@ pub const W3DLoader = struct {
                     var i: usize = 0;
                     var offset = pos;
                     while (i < count) : (i += 1) {
+                        if (offset + 32 > data.len) break;
                         const tri = W3DTriangle{
                             .indices = .{
                                 std.mem.readInt(u32, data[offset..][0..4], .little),
@@ -367,6 +376,7 @@ pub const W3DLoader = struct {
                     var i: usize = 0;
                     var offset = pos;
                     while (i < count and i < vertices.items.len) : (i += 1) {
+                        if (offset + 8 > data.len) break;
                         vertices.items[i].texcoord = .{
                             .u = @bitCast(std.mem.readInt(u32, data[offset..][0..4], .little)),
                             .v = @bitCast(std.mem.readInt(u32, data[offset + 4 ..][0..4], .little)),
@@ -384,12 +394,15 @@ pub const W3DLoader = struct {
             pos = chunk_end;
         }
 
-        mesh.vertices = try vertices.toOwnedSlice(self.allocator);
-        mesh.triangles = try triangles.toOwnedSlice(self.allocator);
-
-        if (mesh.vertices.len == 0) {
+        if (vertices.items.len == 0) {
+            vertices.deinit(self.allocator);
+            triangles.deinit(self.allocator);
             return null;
         }
+
+        mesh.vertices = try vertices.toOwnedSlice(self.allocator);
+        errdefer self.allocator.free(mesh.vertices);
+        mesh.triangles = try triangles.toOwnedSlice(self.allocator);
 
         return mesh;
     }

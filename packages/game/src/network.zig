@@ -92,15 +92,23 @@ pub const NetworkMessage = struct {
             return error.InvalidMessage;
         }
 
-        const header: *const MessageHeader = @ptrCast(@alignCast(data[0..@sizeOf(MessageHeader)]));
-        const payload_end = @sizeOf(MessageHeader) + header.payload_size;
-
-        if (data.len < payload_end) {
+        // Validate packed enum discriminant BEFORE copying into MessageHeader to avoid UB.
+        if (data[0] > @intFromEnum(MessageType.custom)) {
             return error.InvalidMessage;
         }
 
+        // Copy into aligned local struct to avoid unaligned pointer cast UB.
+        var header: MessageHeader = undefined;
+        @memcpy(std.mem.asBytes(&header), data[0..@sizeOf(MessageHeader)]);
+
+        const remaining = data.len - @sizeOf(MessageHeader);
+        if (header.payload_size > remaining) {
+            return error.InvalidMessage;
+        }
+        const payload_end = @sizeOf(MessageHeader) + header.payload_size;
+
         return NetworkMessage{
-            .header = header.*,
+            .header = header,
             .payload = data[@sizeOf(MessageHeader)..payload_end],
         };
     }

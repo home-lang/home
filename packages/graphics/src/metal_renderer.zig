@@ -202,29 +202,74 @@ pub const Camera = struct {
     }
 
     pub fn getViewMatrix(self: Camera) [16]f32 {
-        // Simplified view matrix calculation
-        var result = [_]f32{1.0} ** 16;
+        // Right-handed lookAt view matrix (identity fallback for degenerate eye == target)
+        var result: [16]f32 = @splat(0.0);
+        result[0] = 1.0;
+        result[5] = 1.0;
+        result[10] = 1.0;
+        result[15] = 1.0;
 
-        const dx = self.target[0] - self.position[0];
-        const dy = self.target[1] - self.position[1];
-        const dz = self.target[2] - self.position[2];
-        const len = @sqrt(dx * dx + dy * dy + dz * dz);
+        const fx = self.target[0] - self.position[0];
+        const fy = self.target[1] - self.position[1];
+        const fz = self.target[2] - self.position[2];
+        const f_len = @sqrt(fx * fx + fy * fy + fz * fz);
+        if (f_len <= 1e-6) return result;
 
-        if (len > 0.0) {
-            const invLen = 1.0 / len;
-            result[2] = dx * invLen;
-            result[6] = dy * invLen;
-            result[10] = dz * invLen;
-        }
+        const f = [3]f32{ fx / f_len, fy / f_len, fz / f_len };
+
+        // s = normalize(cross(f, up))
+        const sx = f[1] * self.up[2] - f[2] * self.up[1];
+        const sy = f[2] * self.up[0] - f[0] * self.up[2];
+        const sz = f[0] * self.up[1] - f[1] * self.up[0];
+        const s_len = @sqrt(sx * sx + sy * sy + sz * sz);
+        if (s_len <= 1e-6) return result;
+
+        const s = [3]f32{ sx / s_len, sy / s_len, sz / s_len };
+        // u = cross(s, f)
+        const u = [3]f32{
+            s[1] * f[2] - s[2] * f[1],
+            s[2] * f[0] - s[0] * f[2],
+            s[0] * f[1] - s[1] * f[0],
+        };
+
+        result[0] = s[0];
+        result[1] = u[0];
+        result[2] = -f[0];
+        result[3] = 0.0;
+
+        result[4] = s[1];
+        result[5] = u[1];
+        result[6] = -f[1];
+        result[7] = 0.0;
+
+        result[8] = s[2];
+        result[9] = u[2];
+        result[10] = -f[2];
+        result[11] = 0.0;
+
+        result[12] = -(s[0] * self.position[0] + s[1] * self.position[1] + s[2] * self.position[2]);
+        result[13] = -(u[0] * self.position[0] + u[1] * self.position[1] + u[2] * self.position[2]);
+        result[14] = f[0] * self.position[0] + f[1] * self.position[1] + f[2] * self.position[2];
+        result[15] = 1.0;
 
         return result;
     }
 
     pub fn getProjectionMatrix(self: Camera) [16]f32 {
-        var result = [_]f32{0.0} ** 16;
+        var result: [16]f32 = @splat(0.0);
+
+        if (self.aspect_ratio <= 0.0 or self.fov <= 0.0 or self.fov >= 180.0 or self.near == self.far) {
+            result[0] = 1.0;
+            result[5] = 1.0;
+            result[10] = 1.0;
+            result[15] = 1.0;
+            return result;
+        }
 
         const fov_rad = self.fov * std.math.pi / 180.0;
-        const f = 1.0 / @tan(fov_rad / 2.0);
+        const tan_half = @tan(fov_rad / 2.0);
+        if (tan_half == 0.0) return result;
+        const f = 1.0 / tan_half;
 
         result[0] = f / self.aspect_ratio;
         result[5] = f;

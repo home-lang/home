@@ -88,18 +88,19 @@ pub const FixedStepClock = struct {
         const clamped_rate = @max(tick_rate, 1);
         return .{
             .tick_rate = clamped_rate,
-            .tick_ns = @divFloor(1_000_000_000, clamped_rate),
+            .tick_ns = @max(@divFloor(1_000_000_000, clamped_rate), 1),
         };
     }
 
     pub fn addElapsed(self: *FixedStepClock, elapsed_ns: u64) u32 {
+        if (self.tick_ns == 0) return 0;
         self.accumulator_ns +|= elapsed_ns;
 
         var steps: u32 = 0;
         while (self.accumulator_ns >= self.tick_ns) {
             self.accumulator_ns -= self.tick_ns;
             self.tick += 1;
-            steps += 1;
+            steps +|= 1;
         }
         return steps;
     }
@@ -132,7 +133,7 @@ pub const HexPoint = struct {
     }
 
     pub fn neighbor(self: HexPoint, direction: u3) HexPoint {
-        return self.add(directions[direction]);
+        return self.add(directions[direction % directions.len]);
     }
 
     pub fn distance(self: HexPoint, other: HexPoint) u32 {

@@ -57,6 +57,7 @@ pub fn EventEmitter(comptime Events: type) type {
         pub fn deinit(self: *Self) void {
             var it = self.listeners.iterator();
             while (it.next()) |entry| {
+                self.allocator.free(entry.key_ptr.*);
                 entry.value_ptr.deinit(self.allocator);
             }
             self.listeners.deinit();
@@ -95,10 +96,14 @@ pub fn EventEmitter(comptime Events: type) type {
             self.mutex.lock();
             defer self.mutex.unlock();
 
-            const result = try self.listeners.getOrPut(event);
-            if (!result.found_existing) {
-                result.value_ptr.* = .empty;
-            }
+            const list = if (self.listeners.getPtr(event)) |existing|
+                existing
+            else blk: {
+                const owned_key = try self.allocator.dupe(u8, event);
+                errdefer self.allocator.free(owned_key);
+                try self.listeners.put(owned_key, .empty);
+                break :blk self.listeners.getPtr(owned_key).?;
+            };
 
             const listener = AnyListener{
                 .id = self.next_listener_id,
@@ -109,14 +114,14 @@ pub fn EventEmitter(comptime Events: type) type {
             self.next_listener_id += 1;
 
             // Insert sorted by priority (high to low)
-            var insert_idx: usize = result.value_ptr.items.len;
-            for (result.value_ptr.items, 0..) |existing, i| {
+            var insert_idx: usize = list.items.len;
+            for (list.items, 0..) |existing, i| {
                 if (@intFromEnum(priority) > @intFromEnum(existing.priority)) {
                     insert_idx = i;
                     break;
                 }
             }
-            try result.value_ptr.insert(self.allocator, insert_idx, listener);
+            try list.insert(self.allocator, insert_idx, listener);
         }
 
         /// Remove an event handler
@@ -265,6 +270,7 @@ pub const SimpleEmitter = struct {
     pub fn deinit(self: *Self) void {
         var it = self.handlers.iterator();
         while (it.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
             entry.value_ptr.deinit(self.allocator);
         }
         self.handlers.deinit();
@@ -272,16 +278,20 @@ pub const SimpleEmitter = struct {
         self.mutex.deinit();
     }
 
-    /// Register a handler for an event
+    /// Register a handler for an event (owns a copy of the event name)
     pub fn on(self: *Self, event: []const u8, handler: SimpleHandler) !void {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        const result = try self.handlers.getOrPut(event);
-        if (!result.found_existing) {
-            result.value_ptr.* = .empty;
-        }
-        try result.value_ptr.append(self.allocator, handler);
+        const list = if (self.handlers.getPtr(event)) |existing|
+            existing
+        else blk: {
+            const owned_key = try self.allocator.dupe(u8, event);
+            errdefer self.allocator.free(owned_key);
+            try self.handlers.put(owned_key, .empty);
+            break :blk self.handlers.getPtr(owned_key).?;
+        };
+        try list.append(self.allocator, handler);
     }
 
     /// Register a wildcard handler

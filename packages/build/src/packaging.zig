@@ -225,20 +225,61 @@ pub const PackageBuilder = struct {
         });
     }
 
-    fn buildTarball(self: *PackageBuilder, io: std.Io, output_path: []const u8) !void {
-        // Create temporary directory for staging
+    fn validatePackageIdent(value: []const u8) !void {
+        if (value.len == 0) return error.InvalidPackageMetadata;
+        for (value) |c| {
+            const ok = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or
+                (c >= '0' and c <= '9') or c == '-' or c == '_' or c == '.' or c == '+';
+            if (!ok) return error.InvalidPackageMetadata;
+        }
+        if (std.mem.eql(u8, value, ".") or std.mem.eql(u8, value, "..") or std.mem.indexOf(u8, value, "..") != null) {
+            return error.InvalidPackageMetadata;
+        }
+    }
+
+    fn validateSingleLineField(value: []const u8) !void {
+        for (value) |c| {
+            if (c == '\n' or c == '\r' or c == 0 or c == '%') return error.InvalidPackageMetadata;
+        }
+    }
+
+    fn validateRelativeDest(dest: []const u8) !void {
+        if (dest.len == 0 or dest[0] == '/' or dest[0] == '\\') return error.InvalidDestinationPath;
+        for (dest) |c| {
+            if (c == 0 or c == '\n' or c == '\r' or c == '\\' or c == '%') return error.InvalidDestinationPath;
+        }
+        var it = std.mem.splitScalar(u8, dest, '/');
+        while (it.next()) |seg| {
+            if (std.mem.eql(u8, seg, "..")) return error.InvalidDestinationPath;
+        }
+    }
+
+    fn createUniqueStagingDir(self: *PackageBuilder, io: std.Io, prefix: []const u8) ![]u8 {
+        try validatePackageIdent(self.metadata.name);
+        var rand_bytes: [8]u8 = undefined;
+        std.Io.random(io, &rand_bytes);
+        const rand_val = std.mem.readInt(u64, &rand_bytes, .little);
         const temp_dir = try std.fmt.allocPrint(
             self.allocator,
-            "/tmp/home-pkg-{s}-{d}",
-            .{ self.metadata.name, nowSeconds(io) },
+            "/tmp/{s}-{s}-{d}-{x:0>16}",
+            .{ prefix, self.metadata.name, nowSeconds(io), rand_val },
         );
-        defer self.allocator.free(temp_dir);
+        errdefer self.allocator.free(temp_dir);
+        // Atomic createDir fails with PathAlreadyExists if an attacker pre-created a symlink
+        try std.Io.Dir.cwd().createDir(io, temp_dir, .default_dir);
+        return temp_dir;
+    }
 
-        try std.Io.Dir.cwd().createDirPath(io, temp_dir);
-        defer std.Io.Dir.cwd().deleteTree(io, temp_dir) catch {};
+    fn buildTarball(self: *PackageBuilder, io: std.Io, output_path: []const u8) !void {
+        const temp_dir = try self.createUniqueStagingDir(io, "home-pkg");
+        defer {
+            std.Io.Dir.cwd().deleteTree(io, temp_dir) catch {};
+            self.allocator.free(temp_dir);
+        }
 
-        // Copy files to staging directory
+        // Copy files to staging directory (validating destination against path traversal)
         for (self.files.items) |file| {
+            try validateRelativeDest(file.destination);
             const dest_path = try std.fs.path.join(self.allocator, &.{ temp_dir, file.destination });
             defer self.allocator.free(dest_path);
 
@@ -269,19 +310,25 @@ pub const PackageBuilder = struct {
     }
 
     fn buildZip(self: *PackageBuilder, io: std.Io, output_path: []const u8) !void {
-        // Similar to tarball but uses zip
-        const temp_dir = try std.fmt.allocPrint(
-            self.allocator,
-            "/tmp/home-pkg-{s}-{d}",
-            .{ self.metadata.name, nowSeconds(io) },
-        );
-        defer self.allocator.free(temp_dir);
+        const temp_dir = try self.createUniqueStagingDir(io, "home-pkg");
+        defer {
+            std.Io.Dir.cwd().deleteTree(io, temp_dir) catch {};
+            self.allocator.free(temp_dir);
+        }
 
-        try std.Io.Dir.cwd().createDirPath(io, temp_dir);
-        defer std.Io.Dir.cwd().deleteTree(io, temp_dir) catch {};
+        // Resolve relative output_path against caller CWD before running `zip` with cwd = temp_dir
+        const abs_output = if (std.fs.path.isAbsolute(output_path))
+            try self.allocator.dupe(u8, output_path)
+        else blk: {
+            const cwd_path = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", self.allocator);
+            defer self.allocator.free(cwd_path);
+            break :blk try std.fs.path.join(self.allocator, &.{ cwd_path, output_path });
+        };
+        defer self.allocator.free(abs_output);
 
         // Copy files
         for (self.files.items) |file| {
+            try validateRelativeDest(file.destination);
             const dest_path = try std.fs.path.join(self.allocator, &.{ temp_dir, file.destination });
             defer self.allocator.free(dest_path);
 
@@ -291,11 +338,11 @@ pub const PackageBuilder = struct {
             try copyCwdFile(io, file.source, dest_path);
         }
 
-        // Create zip using zip command
+        // Create zip using resolved absolute output path
         const result = try self.runTool(io, &.{
             "zip",
             "-r",
-            output_path,
+            abs_output,
             ".",
         }, temp_dir);
         defer self.allocator.free(result.stdout);
@@ -307,16 +354,17 @@ pub const PackageBuilder = struct {
     }
 
     fn buildDeb(self: *PackageBuilder, io: std.Io, output_path: []const u8) !void {
-        // Create Debian package structure
-        const temp_dir = try std.fmt.allocPrint(
-            self.allocator,
-            "/tmp/home-deb-{s}-{d}",
-            .{ self.metadata.name, nowSeconds(io) },
-        );
-        defer self.allocator.free(temp_dir);
+        try validatePackageIdent(self.metadata.name);
+        try validatePackageIdent(self.metadata.version);
+        try validateSingleLineField(self.metadata.author);
+        try validateSingleLineField(self.metadata.description);
 
-        try std.Io.Dir.cwd().createDirPath(io, temp_dir);
-        defer std.Io.Dir.cwd().deleteTree(io, temp_dir) catch {};
+        // Create Debian package structure
+        const temp_dir = try self.createUniqueStagingDir(io, "home-deb");
+        defer {
+            std.Io.Dir.cwd().deleteTree(io, temp_dir) catch {};
+            self.allocator.free(temp_dir);
+        }
 
         // Create DEBIAN directory
         const debian_dir = try std.fs.path.join(self.allocator, &.{ temp_dir, "DEBIAN" });
@@ -358,6 +406,7 @@ pub const PackageBuilder = struct {
 
         // Copy files to package structure
         for (self.files.items) |file| {
+            try validateRelativeDest(file.destination);
             const dest_path = if (std.mem.startsWith(u8, file.destination, "bin/"))
                 try std.fs.path.join(self.allocator, &.{ temp_dir, "usr", "local", file.destination })
             else
@@ -390,16 +439,18 @@ pub const PackageBuilder = struct {
     }
 
     fn buildRpm(self: *PackageBuilder, io: std.Io, output_path: []const u8) !void {
-        // Create RPM spec file and build
-        const temp_dir = try std.fmt.allocPrint(
-            self.allocator,
-            "/tmp/home-rpm-{s}-{d}",
-            .{ self.metadata.name, nowSeconds(io) },
-        );
-        defer self.allocator.free(temp_dir);
+        // Validate metadata before embedding into RPM spec (blocks shell/macro injection)
+        try validatePackageIdent(self.metadata.name);
+        try validatePackageIdent(self.metadata.version);
+        try validateSingleLineField(self.metadata.description);
+        try validateSingleLineField(self.metadata.license);
 
-        try std.Io.Dir.cwd().createDirPath(io, temp_dir);
-        defer std.Io.Dir.cwd().deleteTree(io, temp_dir) catch {};
+        // Create RPM spec file and build
+        const temp_dir = try self.createUniqueStagingDir(io, "home-rpm");
+        defer {
+            std.Io.Dir.cwd().deleteTree(io, temp_dir) catch {};
+            self.allocator.free(temp_dir);
+        }
 
         // Create rpmbuild directory structure
         const dirs = [_][]const u8{ "BUILD", "RPMS", "SOURCES", "SPECS", "SRPMS", "BUILDROOT" };
@@ -420,11 +471,12 @@ pub const PackageBuilder = struct {
             else => "noarch",
         };
 
-        // Build file list for spec
+        // Build file list for spec (validating every destination path)
         var file_list: std.Io.Writer.Allocating = .init(self.allocator);
         defer file_list.deinit();
         const file_list_writer = &file_list.writer;
         for (self.files.items) |file| {
+            try validateRelativeDest(file.destination);
             if (std.mem.startsWith(u8, file.destination, "bin/")) {
                 try file_list_writer.print("/usr/local/{s}\n", .{file.destination});
             } else {
@@ -445,8 +497,8 @@ pub const PackageBuilder = struct {
             \\{s}
             \\
             \\%install
-            \\mkdir -p %{{buildroot}}/usr/local/bin
-            \\mkdir -p %{{buildroot}}/usr/share/{s}
+            \\mkdir -p '%{{buildroot}}/usr/local/bin'
+            \\mkdir -p '%{{buildroot}}/usr/share/{s}'
             \\
             \\%files
             \\{s}

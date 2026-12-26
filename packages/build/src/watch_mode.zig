@@ -23,6 +23,11 @@ pub const FileWatcher = struct {
     }
 
     pub fn deinit(self: *FileWatcher) void {
+        var iter = self.watched_files.iterator();
+        while (iter.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
+            self.allocator.free(entry.value_ptr.path);
+        }
         self.watched_files.deinit();
     }
 
@@ -30,6 +35,12 @@ pub const FileWatcher = struct {
     pub fn watch(self: *FileWatcher, path: []const u8) !void {
         const io = std.Io.Threaded.global_single_threaded.io();
         const stat = try std.Io.Dir.cwd().statFile(io, path, .{});
+
+        if (self.watched_files.getPtr(path)) |existing| {
+            existing.last_modified = stat.mtime.nanoseconds;
+            existing.size = stat.size;
+            return;
+        }
 
         const key_copy = try self.allocator.dupe(u8, path);
         errdefer self.allocator.free(key_copy);
@@ -74,6 +85,12 @@ pub const FileWatcher = struct {
     /// Check all watched files for changes
     fn checkForChanges(self: *FileWatcher) !void {
         const io = std.Io.Threaded.global_single_threaded.io();
+        var to_remove: std.ArrayList([]u8) = .empty;
+        defer {
+            for (to_remove.items) |p| self.allocator.free(p);
+            to_remove.deinit(self.allocator);
+        }
+
         var iter = self.watched_files.iterator();
         while (iter.next()) |entry| {
             const file_info = entry.value_ptr;
@@ -81,7 +98,9 @@ pub const FileWatcher = struct {
             const stat = std.Io.Dir.cwd().statFile(io, file_info.path, .{}) catch |err| {
                 if (err == error.FileNotFound) {
                     std.debug.print("⚠️  File deleted: {s}\n", .{file_info.path});
-                    self.unwatch(file_info.path);
+                    if (self.allocator.dupe(u8, file_info.path)) |p| {
+                        to_remove.append(self.allocator, p) catch self.allocator.free(p);
+                    } else |_| {}
                 }
                 continue;
             };
@@ -98,6 +117,11 @@ pub const FileWatcher = struct {
                     std.debug.print("❌ Rebuild failed: {}\n\n", .{err});
                 };
             }
+        }
+
+        // Unwatch deleted files AFTER iteration completes so map iterator is never invalidated
+        for (to_remove.items) |p| {
+            self.unwatch(p);
         }
     }
 };

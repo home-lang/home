@@ -57,7 +57,9 @@ pub fn ComponentStorage(comptime T: type) type {
 
             const index = self.data.items.len;
             try self.data.append(self.allocator, component);
+            errdefer _ = self.data.pop();
             try self.sparse.put(entity_id, index);
+            errdefer _ = self.sparse.remove(entity_id);
             try self.entities.append(self.allocator, entity_id);
         }
 
@@ -233,7 +235,11 @@ pub fn World(comptime component_types: anytype) type {
         }
 
         pub fn destroyEntity(self: *Self, entity: Entity) !void {
-            // Remove all components
+            // Validate handle generation BEFORE removing components so a stale handle
+            // cannot strip components off a live recycled entity sharing the same ID.
+            if (!self.entities.isAlive(entity)) {
+                return error.EntityNotAlive;
+            }
             inline for (std.meta.fields(StorageStruct())) |field| {
                 @field(self.storages, field.name).remove(entity.id) catch {};
             }

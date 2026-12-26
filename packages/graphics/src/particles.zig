@@ -184,12 +184,25 @@ pub const ParticleEmitter = struct {
             }
         }
 
-        // Emit new particles
-        self.emission_accumulator += delta_time * self.config.emission_rate;
+        // Emit new particles (bounded and guarded against f32 precision stall at >= 2^24)
+        if (!std.math.isFinite(delta_time) or delta_time <= 0.0 or !std.math.isFinite(self.config.emission_rate) or self.config.emission_rate <= 0.0) {
+            return;
+        }
 
-        while (self.emission_accumulator >= 1.0) {
-            self.emitParticle();
-            self.emission_accumulator -= 1.0;
+        self.emission_accumulator += delta_time * self.config.emission_rate;
+        if (!std.math.isFinite(self.emission_accumulator)) {
+            self.emission_accumulator = 0.0;
+            return;
+        }
+
+        if (self.emission_accumulator >= 1.0) {
+            const whole = @floor(self.emission_accumulator);
+            const max_emit: f32 = @floatFromInt(self.particles.len);
+            const emit_count: usize = @intFromFloat(@min(whole, max_emit));
+            self.emission_accumulator -= whole;
+            for (0..emit_count) |_| {
+                self.emitParticle();
+            }
         }
     }
 
