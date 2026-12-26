@@ -62,6 +62,43 @@ const PendingRipLea = struct {
     symbol: []u8 = &.{},
 };
 
+const SignedDivMagic = struct {
+    multiplier: i64,
+    shift: u6,
+};
+
+fn computeSignedDivMagic64(d: i64) SignedDivMagic {
+    const ad: u64 = @intCast(d);
+    const two63: u64 = @as(u64, 1) << 63;
+    const anc: u64 = two63 - 1 - (two63 % ad);
+    var p: u32 = 63;
+    var q1: u64 = two63 / anc;
+    var r1: u64 = two63 - q1 * anc;
+    var q2: u64 = two63 / ad;
+    var r2: u64 = two63 - q2 * ad;
+    while (true) {
+        p += 1;
+        q1 <<= 1;
+        r1 <<= 1;
+        if (r1 >= anc) {
+            q1 += 1;
+            r1 -= anc;
+        }
+        q2 <<= 1;
+        r2 <<= 1;
+        if (r2 >= ad) {
+            q2 += 1;
+            r2 -= ad;
+        }
+        const delta = ad - r2;
+        if (!(q1 < delta or (q1 == delta and r1 == 0))) break;
+    }
+    return .{
+        .multiplier = @bitCast(q2 + 1),
+        .shift = @intCast(p - 64),
+    };
+}
+
 const CALLEE_REGS = [_]x64.Register{ .rbx, .r12, .r13, .r14, .r15 };
 const LEAF_GPR_REGS = [_]x64.Register{ .r8, .r9, .r11, .rsi, .rdi };
 const SCRATCH_REGS = [_]x64.Register{ .r11, .r8, .r9 };
@@ -2141,6 +2178,45 @@ pub const X64SsaBackend = struct {
                                 try self.storeRegToVal(plan, inst.id, .rax);
                                 return;
                             }
+                        } else if (imm >= 3) {
+                            // Granlund-Montgomery magic-multiplier signed 64-bit div/mod (~4-5 cycles, zero `#DE` branches, zero `idiv`!)
+                            const magic = computeSignedDivMagic64(imm);
+                            if (magic.multiplier < 0 or inst.op == .mod_i64) {
+                                try self.asm_buf.movRegReg(.rcx, .rax); // preserve dividend `x`
+                            }
+                            try self.asm_buf.movRegImm64(.r10, magic.multiplier);
+                            // 1-operand signed 128-bit multiply `imul r10` (`rdx:rax = rax * r10`)
+                            try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x49, 0xF7, 0xEA });
+                            if (magic.multiplier < 0) {
+                                try self.asm_buf.addRegReg(.rdx, .rcx);
+                            }
+                            if (magic.shift == 1) {
+                                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x48, 0xD1, 0xFA }); // sar rdx, 1
+                            } else if (magic.shift > 1) {
+                                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x48, 0xC1, 0xFA, magic.shift }); // sar rdx, shift
+                            }
+                            // q = rdx + (rdx >>> 63)
+                            try self.asm_buf.movRegReg(.rax, .rdx);
+                            try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x48, 0xC1, 0xE8, 0x3F }); // shr rax, 63
+                            try self.asm_buf.addRegReg(.rax, .rdx);
+                            if (inst.op == .mod_i64) {
+                                if (imm >= -128 and imm <= 127) {
+                                    // imul r10, rax, imm8 (4C 6B D0 imm8)
+                                    try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x4C, 0x6B, 0xD0, @bitCast(@as(i8, @intCast(imm))) });
+                                } else if (fitsI32(imm)) {
+                                    var ib: [4]u8 = undefined;
+                                    std.mem.writeInt(i32, &ib, @intCast(imm), .little);
+                                    // imul r10, rax, imm32 (4C 69 D0 imm32)
+                                    try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x4C, 0x69, 0xD0, ib[0], ib[1], ib[2], ib[3] });
+                                } else {
+                                    try self.asm_buf.movRegImm64(.r10, imm);
+                                    try self.asm_buf.imulRegReg(.r10, .rax);
+                                }
+                                try self.asm_buf.subRegReg(.rcx, .r10);
+                                try self.asm_buf.movRegReg(.rax, .rcx);
+                            }
+                            try self.storeRegToVal(plan, inst.id, .rax);
+                            return;
                         }
                     }
                 }
@@ -3684,4 +3760,35 @@ test "X64SsaBackend emits zero-GPR-bounce pure-XMM neg_f64, math_abs, math_min/m
     try testing.expect(std.mem.indexOf(u8, code, &.{ 0x66, 0x0F, 0x73, 0xF1, 0x3F }) != null); // psllq xmm1, 63 (neg_f64)
     try testing.expect(std.mem.indexOf(u8, code, &.{ 0x66, 0x0F, 0x73, 0xD1, 0x01 }) != null); // psrlq xmm1, 1 (abs_f64)
     try testing.expect(std.mem.indexOf(u8, code, &.{ 0x66, 0x0F, 0x2E }) != null); // pure-XMM ucomisd!
+}
+
+test "X64SsaBackend emits Granlund-Montgomery magic-multiplier IMUL instead of IDIV for constant div/mod" {
+    const testing = std.testing;
+    var mod = ir.ModuleIr.init(testing.allocator);
+    defer mod.deinit();
+
+    var f = try ir.FunctionIr.init(testing.allocator, "magicDivMod", .i64_t);
+    try f.param_types.append(testing.allocator, .i64_t);
+    const b0 = try f.addBlock();
+    const x = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 0 });
+    const k3 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 3 });
+    const k7 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 7 });
+    const k10 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 10 });
+    const d3 = try f.emit(b0, .{ .id = 0, .op = .div_i64, .ty = .i64_t, .a = x, .b = k3 });
+    const m7 = try f.emit(b0, .{ .id = 0, .op = .mod_i64, .ty = .i64_t, .a = x, .b = k7 });
+    const d10 = try f.emit(b0, .{ .id = 0, .op = .div_i64, .ty = .i64_t, .a = x, .b = k10 });
+    const s1 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = d3, .b = m7 });
+    const tot = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s1, .b = d10 });
+    _ = try f.emit(b0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = tot });
+    try mod.functions.append(testing.allocator, f);
+    try mod.verify();
+
+    var be = X64SsaBackend.init(testing.allocator, .sysv, .elf);
+    defer be.deinit();
+    try be.emitFunction(&mod.functions.items[0], &mod);
+    const code = be.asm_buf.code.items;
+    try testing.expect(std.mem.indexOf(u8, code, &.{ 0x49, 0xF7, 0xEA }) != null); // imulq %r10!
+    try testing.expect(std.mem.indexOf(u8, code, &.{ 0x48, 0xC1, 0xE8, 0x3F }) != null); // shrq $63, %rax!
+    try testing.expect(std.mem.indexOf(u8, code, &.{ 0x49, 0xF7, 0xFA }) == null); // ZERO idivq %r10!
+    try testing.expect(std.mem.indexOf(u8, code, &.{ 0x48, 0x99 }) == null); // ZERO cqo!
 }

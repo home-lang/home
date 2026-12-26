@@ -63,6 +63,45 @@ const PendingBranch = struct {
     bit_pos: u6 = 0,
 };
 
+const SignedDivMagic = struct {
+    multiplier: i64,
+    shift: u6,
+};
+
+/// Granlund-Montgomery / Hacker's Delight Ch. 10 64-bit signed division magic constants
+/// for any positive non-power-of-two divisor `d >= 3`.
+fn computeSignedDivMagic64(d: i64) SignedDivMagic {
+    const ad: u64 = @intCast(d);
+    const two63: u64 = @as(u64, 1) << 63;
+    const anc: u64 = two63 - 1 - (two63 % ad);
+    var p: u32 = 63;
+    var q1: u64 = two63 / anc;
+    var r1: u64 = two63 - q1 * anc;
+    var q2: u64 = two63 / ad;
+    var r2: u64 = two63 - q2 * ad;
+    while (true) {
+        p += 1;
+        q1 <<= 1;
+        r1 <<= 1;
+        if (r1 >= anc) {
+            q1 += 1;
+            r1 -= anc;
+        }
+        q2 <<= 1;
+        r2 <<= 1;
+        if (r2 >= ad) {
+            q2 += 1;
+            r2 -= ad;
+        }
+        const delta = ad - r2;
+        if (!(q1 < delta or (q1 == delta and r1 == 0))) break;
+    }
+    return .{
+        .multiplier = @bitCast(q2 + 1),
+        .shift = @intCast(p - 64),
+    };
+}
+
 pub const Arm64SsaBackend = struct {
     allocator: std.mem.Allocator,
     format: ObjFormat,
@@ -2814,6 +2853,31 @@ pub const Arm64SsaBackend = struct {
                                 try self.storeRegToVal(plan, inst.id, dst);
                                 return;
                             }
+                        } else if (imm >= 3) {
+                            // Granlund-Montgomery magic-multiplier signed 64-bit div/mod (`SMULH`, 4-5 cycles vs 12-15 cycle `SDIV`!)
+                            const magic = computeSignedDivMagic64(imm);
+                            const ra = try self.loadValToReg(plan, inst.a, .x16);
+                            const ra_enc: u32 = @intFromEnum(ra);
+                            try self.asm_buf.movRegImm64(.x17, magic.multiplier);
+                            // smulh x17, ra, x17
+                            try self.emitRaw32(0x9B407C00 | (@as(u32, 17) << 16) | (ra_enc << 5) | 17);
+                            if (magic.multiplier < 0) {
+                                try self.asm_buf.addRegReg(.x17, .x17, ra);
+                            }
+                            if (magic.shift > 0) {
+                                try self.asm_buf.asrRegImm(.x17, .x17, magic.shift);
+                            }
+                            if (inst.op == .div_i64) {
+                                // add dst, x17, x17, lsr #63
+                                try self.emitRaw32(0x8B400000 | (@as(u32, 17) << 16) | (63 << 10) | (@as(u32, 17) << 5) | @as(u32, @intFromEnum(dst)));
+                            } else {
+                                // add x17, x17, x17, lsr #63; mov x8, #d; msub dst, x17, x8, ra
+                                try self.emitRaw32(0x8B400000 | (@as(u32, 17) << 16) | (63 << 10) | (@as(u32, 17) << 5) | 17);
+                                try self.asm_buf.movRegImm64(.x8, imm);
+                                try self.emitRaw32(0x9B008000 | (@as(u32, 8) << 16) | (ra_enc << 10) | (@as(u32, 17) << 5) | @as(u32, @intFromEnum(dst)));
+                            }
+                            try self.storeRegToVal(plan, inst.id, dst);
+                            return;
                         }
                     }
                     if (inst.op == .shl and imm >= 0 and imm <= 63) {
@@ -5213,6 +5277,18 @@ test "Arm64SsaBackend executes fused SBFX/SXTW/SXTB, MVN-shifted, and CINC/CNEG/
         const cmn_sh = try f.emit(bb0, .{ .id = 0, .op = .cmp_eq, .ty = .bool_t, .a = x, .b = neg_y_sh4 }); // 0
         const imul_p2 = try f.emit(bb0, .{ .id = 0, .op = .math_imul, .ty = .i64_t, .a = y, .b = k8 }); // 40
 
+        // 11. Granlund-Montgomery magic-multiplier signed div/mod (`SMULH`):
+        //     510 / 3 = 170, 510 % 7 = 6 (M < 0!), (-510) / 7 = -72, (-510) % 7 = -6, 510 / 10 = 51!
+        const k3_d = try f.emit(bb0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 3 });
+        const k7_d = try f.emit(bb0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 7 });
+        const k10_d = try f.emit(bb0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 10 });
+        const d_3 = try f.emit(bb0, .{ .id = 0, .op = .div_i64, .ty = .i64_t, .a = x, .b = k3_d }); // 170
+        const m_7 = try f.emit(bb0, .{ .id = 0, .op = .mod_i64, .ty = .i64_t, .a = x, .b = k7_d }); // 6
+        const nx_d = try f.emit(bb0, .{ .id = 0, .op = .neg_i64, .ty = .i64_t, .a = x }); // -510
+        const nd_7 = try f.emit(bb0, .{ .id = 0, .op = .div_i64, .ty = .i64_t, .a = nx_d, .b = k7_d }); // -72
+        const nm_7 = try f.emit(bb0, .{ .id = 0, .op = .mod_i64, .ty = .i64_t, .a = nx_d, .b = k7_d }); // -6
+        const d_10 = try f.emit(bb0, .{ .id = 0, .op = .div_i64, .ty = .i64_t, .a = x, .b = k10_d }); // 51
+
         const s1 = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = sxtb_v, .b = mvn_s });
         const s2 = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s1, .b = cinc_v });
         const s3 = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s2, .b = cneg_v });
@@ -5233,12 +5309,17 @@ test "Arm64SsaBackend executes fused SBFX/SXTW/SXTB, MVN-shifted, and CINC/CNEG/
         const s18 = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s17, .b = bic_sh });
         const s19 = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s18, .b = tst_sh });
         const s20 = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s19, .b = cmn_sh });
-        const tot = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s20, .b = imul_p2 });
+        const s21 = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s20, .b = imul_p2 });
+        const s22 = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s21, .b = d_3 });
+        const s23 = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s22, .b = m_7 });
+        const s24 = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s23, .b = nd_7 });
+        const s25 = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s24, .b = nm_7 });
+        const tot = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s25, .b = d_10 });
         _ = try f.emit(bb0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = tot });
         try mod.functions.append(testing.allocator, f);
     }
 
-    // Previous total = 1096; + bic_sh(430) + tst_sh(1) + cmn_sh(0) + imul_p2(40) = 1567!
+    // Previous total = 1567; + 170 + 6 - 72 - 6 + 51 = 1716!
     {
         var f = try ir.FunctionIr.init(testing.allocator, "main", .i64_t);
         const bb0 = try f.addBlock();
@@ -5246,7 +5327,7 @@ test "Arm64SsaBackend executes fused SBFX/SXTW/SXTB, MVN-shifted, and CINC/CNEG/
         const cy = try f.emit(bb0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 5 });
         const args = try f.emitCallArgs(&.{ cx, cy });
         const res = try f.emit(bb0, .{ .id = 0, .op = .call_static, .ty = .i64_t, .symbol = try f.internSymbol("signExtAndCondAlu"), .args_start = args.start, .args_len = args.len });
-        const exp = try f.emit(bb0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 1567 });
+        const exp = try f.emit(bb0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 1716 });
         const diff = try f.emit(bb0, .{ .id = 0, .op = .sub_i64, .ty = .i64_t, .a = res, .b = exp });
         _ = try f.emit(bb0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = diff });
         try mod.functions.append(testing.allocator, f);
