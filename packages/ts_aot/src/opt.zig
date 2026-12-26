@@ -1990,8 +1990,9 @@ fn foldAndSimplify(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptS
             }
         }
         // Hacker's Delight exact 64-bit arithmetic-bitwise identities:
-        //   `(a | b) + (a & b) -> a + b`, `(a ^ b) + (a & b) -> a | b`, `(a | b) - (a & b) -> a ^ b`!
-        if (inst.op == .add_i64 or inst.op == .sub_i64) {
+        //   `(a | b) + (a & b) -> a + b`, `(a ^ b) + (a & b) -> a | b`, `(a | b) - (a & b) -> a ^ b`,
+        //   `(a & b) ^ (a | b) -> a ^ b`!
+        if (inst.op == .add_i64 or inst.op == .sub_i64 or inst.op == .bit_xor) {
             const pair_match = (lhs.a != ir.NONE_VAL and lhs.b != ir.NONE_VAL and rhs.a != ir.NONE_VAL and rhs.b != ir.NONE_VAL) and
                 ((lhs.a == rhs.a and lhs.b == rhs.b) or (lhs.a == rhs.b and lhs.b == rhs.a));
             if (pair_match) {
@@ -2015,6 +2016,85 @@ fn foldAndSimplify(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptS
                     stats.algebraic_simplified += 1;
                     continue;
                 }
+                if (inst.op == .bit_xor and ((lhs.op == .bit_and and rhs.op == .bit_or) or (lhs.op == .bit_or and rhs.op == .bit_and))) {
+                    inst.a = lhs.a;
+                    inst.b = lhs.b;
+                    stats.algebraic_simplified += 1;
+                    continue;
+                }
+            }
+        }
+        // Distributive bitwise constant combining (3 ops -> 1 op):
+        //   `(x & c1) | (x & c2) -> x & (c1 | c2)`
+        //   `(x | c1) & (x | c2) -> x | (c1 & c2)`
+        //   `(x & c1) ^ (x & c2) -> x & (c1 ^ c2)`
+        if ((inst.op == .bit_or or inst.op == .bit_and or inst.op == .bit_xor) and f.blocks.items.len > 0 and
+            lhs.a != ir.NONE_VAL and lhs.b != ir.NONE_VAL and rhs.a != ir.NONE_VAL and rhs.b != ir.NONE_VAL and
+            lhs.a == rhs.a and f.insts.items[lhs.b].op == .const_i64 and f.insts.items[rhs.b].op == .const_i64)
+        {
+            const inner_op: ?ir.Opcode = if (lhs.op == .bit_and and rhs.op == .bit_and and (inst.op == .bit_or or inst.op == .bit_xor))
+                .bit_and
+            else if (lhs.op == .bit_or and rhs.op == .bit_or and inst.op == .bit_and)
+                .bit_or
+            else
+                null;
+            if (inner_op) |iop| {
+                const c1 = f.insts.items[lhs.b].imm_i64;
+                const c2 = f.insts.items[rhs.b].imm_i64;
+                const combined: i64 = switch (inst.op) {
+                    .bit_or => c1 | c2,
+                    .bit_and => c1 & c2,
+                    .bit_xor => c1 ^ c2,
+                    else => unreachable,
+                };
+                const base_x = lhs.a;
+                const new_c_id: ir.ValueId = @intCast(f.insts.items.len);
+                try f.insts.append(f.allocator, .{ .id = new_c_id, .op = .const_i64, .ty = .i64_t, .imm_i64 = combined });
+                const bb0 = &f.blocks.items[0].insts;
+                var insert_at: usize = 0;
+                while (insert_at < bb0.items.len and f.insts.items[bb0.items[insert_at]].op == .param) : (insert_at += 1) {}
+                try bb0.insert(f.allocator, insert_at, new_c_id);
+                f.insts.items[idx].op = iop;
+                f.insts.items[idx].a = base_x;
+                f.insts.items[idx].b = new_c_id;
+                stats.algebraic_simplified += 1;
+                continue;
+            }
+        }
+        // Distributive linear multiply combining in Z/2^64Z (3 ops -> 1 op):
+        //   `(x * c1) + (x * c2) -> x * (c1 + c2)`, `(x * c1) - (x * c2) -> x * (c1 - c2)`,
+        //   `(x * c1) + x -> x * (c1 + 1)`, `x + (x * c1) -> x * (c1 + 1)`, `(x * c1) - x -> x * (c1 - 1)`!
+        if ((inst.op == .add_i64 or inst.op == .sub_i64) and f.blocks.items.len > 0) {
+            var base_x_opt: ?ir.ValueId = null;
+            var comb_c: i64 = 0;
+            if (lhs.op == .mul_i64 and rhs.op == .mul_i64 and
+                lhs.a != ir.NONE_VAL and lhs.b != ir.NONE_VAL and rhs.a != ir.NONE_VAL and rhs.b != ir.NONE_VAL and
+                lhs.a == rhs.a and f.insts.items[lhs.b].op == .const_i64 and f.insts.items[rhs.b].op == .const_i64)
+            {
+                base_x_opt = lhs.a;
+                const c1 = f.insts.items[lhs.b].imm_i64;
+                const c2 = f.insts.items[rhs.b].imm_i64;
+                comb_c = if (inst.op == .add_i64) c1 +% c2 else c1 -% c2;
+            } else if (lhs.op == .mul_i64 and lhs.a == inst.b and lhs.b != ir.NONE_VAL and f.insts.items[lhs.b].op == .const_i64) {
+                base_x_opt = lhs.a;
+                const c1 = f.insts.items[lhs.b].imm_i64;
+                comb_c = if (inst.op == .add_i64) c1 +% 1 else c1 -% 1;
+            } else if (inst.op == .add_i64 and rhs.op == .mul_i64 and rhs.a == inst.a and rhs.b != ir.NONE_VAL and f.insts.items[rhs.b].op == .const_i64) {
+                base_x_opt = rhs.a;
+                comb_c = f.insts.items[rhs.b].imm_i64 +% 1;
+            }
+            if (base_x_opt) |base_x| {
+                const new_c_id: ir.ValueId = @intCast(f.insts.items.len);
+                try f.insts.append(f.allocator, .{ .id = new_c_id, .op = .const_i64, .ty = .i64_t, .imm_i64 = comb_c });
+                const bb0 = &f.blocks.items[0].insts;
+                var insert_at: usize = 0;
+                while (insert_at < bb0.items.len and f.insts.items[bb0.items[insert_at]].op == .param) : (insert_at += 1) {}
+                try bb0.insert(f.allocator, insert_at, new_c_id);
+                f.insts.items[idx].op = .mul_i64;
+                f.insts.items[idx].a = base_x;
+                f.insts.items[idx].b = new_c_id;
+                stats.algebraic_simplified += 1;
+                continue;
             }
         }
         // Square of `Math.abs`: `abs(x) * abs(x) -> x * x` (exact for both 64-bit i64 and IEEE-754 f64!).
@@ -4410,6 +4490,7 @@ fn propagateValueRanges(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: 
                     },
                     .array_len, .str_len => rng = .{ .min = 0, .max = std.math.maxInt(i32) },
                     .math_clz32 => rng = .{ .min = 0, .max = 32 },
+                    .str_index_of => rng = .{ .min = -1, .max = std.math.maxInt(i64) },
                     .math_abs => {
                         if (inst.ty == .i64_t and inst.a != ir.NONE_VAL and inst.a < n) {
                             const ra = ranges[inst.a];
@@ -6895,6 +6976,56 @@ fn foldConstStrings(allocator: std.mem.Allocator, mod: *ir.ModuleIr, stats: *Opt
                             stats.algebraic_simplified += 1;
                             continue;
                         }
+                        if (la.op == .str_repeat and la.a == inst.b and la.b != ir.NONE_VAL and
+                            f.insts.items[la.b].op == .const_i64 and f.insts.items[la.b].imm_i64 >= 1)
+                        {
+                            // For `k >= 1`: `s.repeat(k).endsWith(s) === true`, `s.repeat(k).indexOf(s) === 0`!
+                            if (inst.op == .str_ends_with) {
+                                inst.op = .const_bool;
+                                inst.ty = .bool_t;
+                                inst.a = ir.NONE_VAL;
+                                inst.b = ir.NONE_VAL;
+                                inst.imm_i64 = 1;
+                                stats.algebraic_simplified += 1;
+                                continue;
+                            } else if (inst.op == .str_index_of) {
+                                inst.op = .const_i64;
+                                inst.ty = .i64_t;
+                                inst.a = ir.NONE_VAL;
+                                inst.b = ir.NONE_VAL;
+                                inst.imm_i64 = 0;
+                                stats.algebraic_simplified += 1;
+                                continue;
+                            }
+                        }
+                        if (inst.op == .str_eq) {
+                            // `(x + y) === x` -> `y.length === 0`, `(x + y) === y` -> `x.length === 0` (both orders)!
+                            const rem_s: ?ir.ValueId = if (la.op == .str_concat and la.a == inst.b and la.b != ir.NONE_VAL and f.insts.items[la.b].ty == .js_string_t)
+                                la.b
+                            else if (la.op == .str_concat and la.b == inst.b and la.a != ir.NONE_VAL and f.insts.items[la.a].ty == .js_string_t)
+                                la.a
+                            else if (lb.op == .str_concat and lb.a == inst.a and lb.b != ir.NONE_VAL and f.insts.items[lb.b].ty == .js_string_t)
+                                lb.b
+                            else if (lb.op == .str_concat and lb.b == inst.a and lb.a != ir.NONE_VAL and f.insts.items[lb.a].ty == .js_string_t)
+                                lb.a
+                            else
+                                null;
+                            if (rem_s) |rs| {
+                                const len_id: ir.ValueId = @intCast(f.insts.items.len);
+                                try f.insts.append(f.allocator, .{ .id = len_id, .op = .str_len, .ty = .i64_t, .a = rs });
+                                const z_id: ir.ValueId = @intCast(f.insts.items.len);
+                                try f.insts.append(f.allocator, .{ .id = z_id, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+                                try f.blocks.items[bid_u].insts.insert(f.allocator, pos, len_id);
+                                try f.blocks.items[bid_u].insts.insert(f.allocator, pos + 1, z_id);
+                                pos += 2;
+                                f.insts.items[iid].op = .cmp_eq;
+                                f.insts.items[iid].ty = .bool_t;
+                                f.insts.items[iid].a = len_id;
+                                f.insts.items[iid].b = z_id;
+                                stats.algebraic_simplified += 1;
+                                continue;
+                            }
+                        }
                         if (lb.op == .const_str and lb.imm_i64 >= 0 and @as(usize, @intCast(lb.imm_i64)) < mod.strings.items.len and
                             mod.strings.items[@intCast(lb.imm_i64)].len == 0 and (inst.op == .str_ends_with or inst.op == .str_index_of))
                         {
@@ -9067,4 +9198,81 @@ test "SSA optimizer cancels odd-mul eq, flips double-neg/not sub, collapses min/
     try testing.expect(saw_min_a50);
     try testing.expect(saw_len_mul3);
     try testing.expect(saw_const_50);
+}
+
+test "SSA optimizer folds (a&b)^(a|b), distributive bit/mul combines, indexOf VRP, and concat-eq/repeat string ops" {
+    const testing = std.testing;
+    var mod = ir.ModuleIr.init(testing.allocator);
+    defer mod.deinit();
+
+    var f = try ir.FunctionIr.init(testing.allocator, "distBitMulStr", .i64_t);
+    try f.param_types.appendSlice(testing.allocator, &.{ .i64_t, .i64_t, .js_string_t, .js_string_t });
+    const b0 = try f.addBlock();
+    const a = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 0 });
+    const b = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 1 });
+    const sa = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .js_string_t, .imm_i64 = 2 });
+    const sb = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .js_string_t, .imm_i64 = 3 });
+
+    const k3 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 3 });
+    const k5 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 5 });
+    const k12 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 12 });
+    const km1 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = -1 });
+
+    // 1. (a & b) ^ (a | b) -> a ^ b
+    const aandb = try f.emit(b0, .{ .id = 0, .op = .bit_and, .ty = .i64_t, .a = a, .b = b });
+    const aorb = try f.emit(b0, .{ .id = 0, .op = .bit_or, .ty = .i64_t, .a = a, .b = b });
+    const xor_ab = try f.emit(b0, .{ .id = 0, .op = .bit_xor, .ty = .i64_t, .a = aandb, .b = aorb });
+
+    // 2. (a & 3) | (a & 12) -> a & 15; (b * 3) + (b * 5) -> b * 8 -> b << 3; (a * 5) + a -> a * 6
+    const a3 = try f.emit(b0, .{ .id = 0, .op = .bit_and, .ty = .i64_t, .a = a, .b = k3 });
+    const a12 = try f.emit(b0, .{ .id = 0, .op = .bit_and, .ty = .i64_t, .a = a, .b = k12 });
+    const dist_and = try f.emit(b0, .{ .id = 0, .op = .bit_or, .ty = .i64_t, .a = a3, .b = a12 });
+    const b3 = try f.emit(b0, .{ .id = 0, .op = .mul_i64, .ty = .i64_t, .a = b, .b = k3 });
+    const b5 = try f.emit(b0, .{ .id = 0, .op = .mul_i64, .ty = .i64_t, .a = b, .b = k5 });
+    const dist_mul = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = b3, .b = b5 });
+    const a5 = try f.emit(b0, .{ .id = 0, .op = .mul_i64, .ty = .i64_t, .a = a, .b = k5 });
+    const mul_plus_x = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = a5, .b = a });
+
+    // 3. VRP: sa.indexOf(sb) >= -1 -> true; string: (sa + sb) === sa -> sb.length === 0; sa.repeat(3).endsWith(sa) -> true
+    const idx = try f.emit(b0, .{ .id = 0, .op = .str_index_of, .ty = .i64_t, .a = sa, .b = sb });
+    const idx_ge = try f.emit(b0, .{ .id = 0, .op = .cmp_ge, .ty = .bool_t, .a = idx, .b = km1 });
+    const cat = try f.emit(b0, .{ .id = 0, .op = .str_concat, .ty = .js_string_t, .a = sa, .b = sb });
+    const cat_eq = try f.emit(b0, .{ .id = 0, .op = .str_eq, .ty = .bool_t, .a = cat, .b = sa });
+    const rep3 = try f.emit(b0, .{ .id = 0, .op = .str_repeat, .ty = .js_string_t, .a = sa, .b = k3 });
+    const rep_ew = try f.emit(b0, .{ .id = 0, .op = .str_ends_with, .ty = .bool_t, .a = rep3, .b = sa });
+
+    const s1 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = xor_ab, .b = dist_and });
+    const s2 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s1, .b = dist_mul });
+    const s3 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s2, .b = mul_plus_x });
+    const s4 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s3, .b = idx_ge });
+    const s5 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s4, .b = cat_eq });
+    const tot = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s5, .b = rep_ew });
+    _ = try f.emit(b0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = tot });
+    try mod.functions.append(testing.allocator, f);
+
+    _ = try optimizeModule(testing.allocator, &mod, .O2);
+    try mod.verify();
+    const fn0 = &mod.functions.items[0];
+    var saw_xor_ab = false;
+    var saw_and_15 = false;
+    var saw_mul_6 = false;
+    var saw_len_sb_eq0 = false;
+    for (fn0.insts.items) |inst| {
+        if (inst.dead) continue;
+        try testing.expect(inst.op != .bit_or);
+        try testing.expect(inst.op != .str_index_of);
+        try testing.expect(inst.op != .str_concat);
+        try testing.expect(inst.op != .str_eq);
+        try testing.expect(inst.op != .str_repeat);
+        try testing.expect(inst.op != .str_ends_with);
+        if (inst.op == .bit_xor and inst.a == a and inst.b == b) saw_xor_ab = true;
+        if (inst.op == .bit_and and inst.a == a and fn0.insts.items[inst.b].op == .const_i64 and fn0.insts.items[inst.b].imm_i64 == 15) saw_and_15 = true;
+        if (inst.op == .mul_i64 and inst.a == a and fn0.insts.items[inst.b].op == .const_i64 and fn0.insts.items[inst.b].imm_i64 == 6) saw_mul_6 = true;
+        if (inst.op == .cmp_eq and fn0.insts.items[inst.a].op == .str_len and fn0.insts.items[inst.a].a == sb and
+            fn0.insts.items[inst.b].op == .const_i64 and fn0.insts.items[inst.b].imm_i64 == 0) saw_len_sb_eq0 = true;
+    }
+    try testing.expect(saw_xor_ab);
+    try testing.expect(saw_and_15);
+    try testing.expect(saw_mul_6);
+    try testing.expect(saw_len_sb_eq0);
 }
