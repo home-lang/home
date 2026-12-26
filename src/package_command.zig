@@ -95,10 +95,72 @@ pub const PackageConfig = struct {
     };
 
     pub fn deinit(self: *PackageConfig, allocator: std.mem.Allocator) void {
+        for (self.files.items) |f| {
+            allocator.free(f.source);
+            allocator.free(f.destination);
+        }
+        for (self.dependencies.items) |d| {
+            allocator.free(d);
+        }
         self.files.deinit(allocator);
         self.dependencies.deinit(allocator);
     }
 };
+
+/// Validate package name / version against path traversal, shell metacharacters, and XML injection.
+fn validateSafeIdentifier(val: []const u8) !void {
+    if (val.len == 0) return error.InvalidPackageIdentifier;
+    if (std.mem.eql(u8, val, ".") or std.mem.eql(u8, val, "..") or std.mem.indexOf(u8, val, "..") != null) {
+        return error.InvalidPackageIdentifier;
+    }
+    for (val) |c| {
+        const ok = std.ascii.isAlphanumeric(c) or c == '.' or c == '_' or c == '-' or c == '+';
+        if (!ok) return error.InvalidPackageIdentifier;
+    }
+}
+
+/// Validate a staging destination relative path against path traversal.
+fn validateSafeRelativePath(path: []const u8) !void {
+    if (path.len == 0 or path[0] == '/') return error.InvalidDestinationPath;
+    if (std.mem.indexOfScalar(u8, path, 0) != null or std.mem.indexOfScalar(u8, path, '\\') != null) {
+        return error.InvalidDestinationPath;
+    }
+    var it = std.mem.splitScalar(u8, path, '/');
+    while (it.next()) |seg| {
+        if (std.mem.eql(u8, seg, "..")) return error.InvalidDestinationPath;
+    }
+}
+
+/// Escape XML special characters for Info.plist values.
+fn xmlEscapeAlloc(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    for (input) |c| {
+        switch (c) {
+            '&' => try out.appendSlice(allocator, "&amp;"),
+            '<' => try out.appendSlice(allocator, "&lt;"),
+            '>' => try out.appendSlice(allocator, "&gt;"),
+            '"' => try out.appendSlice(allocator, "&quot;"),
+            '\'' => try out.appendSlice(allocator, "&apos;"),
+            else => try out.append(allocator, c),
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn termFailed(term: std.process.Child.Term) bool {
+    return switch (term) {
+        .exited => |code| code != 0,
+        else => true,
+    };
+}
+
+fn stripQuotes(s: []const u8) []const u8 {
+    if (s.len >= 2 and ((s[0] == '"' and s[s.len - 1] == '"') or (s[0] == '\'' and s[s.len - 1] == '\''))) {
+        return s[1 .. s.len - 1];
+    }
+    return s;
+}
 
 /// Parse a simple TOML-like config file
 fn parseConfig(allocator: std.mem.Allocator, content: []const u8) !PackageConfig {
@@ -133,13 +195,8 @@ fn parseConfig(allocator: std.mem.Allocator, content: []const u8) !PackageConfig
 
         // Parse key-value pairs
         if (std.mem.indexOfScalar(u8, trimmed, '=')) |eq_pos| {
-            const key = std.mem.trim(u8, trimmed[0..eq_pos], " \t");
-            var value = std.mem.trim(u8, trimmed[eq_pos + 1 ..], " \t");
-
-            // Remove quotes
-            if (value.len >= 2 and value[0] == '"' and value[value.len - 1] == '"') {
-                value = value[1 .. value.len - 1];
-            }
+            const key = stripQuotes(std.mem.trim(u8, trimmed[0..eq_pos], " \t"));
+            const value = stripQuotes(std.mem.trim(u8, trimmed[eq_pos + 1 ..], " \t"));
 
             if (in_package_section) {
                 if (std.mem.eql(u8, key, "name")) {
@@ -175,11 +232,15 @@ fn parseConfig(allocator: std.mem.Allocator, content: []const u8) !PackageConfig
 
 /// Build a tarball package
 fn buildTarball(allocator: std.mem.Allocator, config: *const PackageConfig, output_dir: []const u8, io: Io) ![]const u8 {
+    try validateSafeIdentifier(config.name);
+    try validateSafeIdentifier(config.version);
+
     const cwd = Io.Dir.cwd();
     const pkg_name = try std.fmt.allocPrint(allocator, "{s}-{s}", .{ config.name, config.version });
     defer allocator.free(pkg_name);
 
     const output_path = try std.fmt.allocPrint(allocator, "{s}/{s}.tar.gz", .{ output_dir, pkg_name });
+    errdefer allocator.free(output_path);
 
     // Create staging directory
     const staging_dir = try std.fmt.allocPrint(allocator, "{s}/.staging-{s}", .{ output_dir, pkg_name });
@@ -188,6 +249,7 @@ fn buildTarball(allocator: std.mem.Allocator, config: *const PackageConfig, outp
     cwd.createDir(io, staging_dir, .default_dir) catch |err| {
         if (err != error.PathAlreadyExists) return err;
     };
+    defer cwd.deleteTree(io, staging_dir) catch {};
 
     // Create package subdirectory
     const pkg_subdir = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ staging_dir, pkg_name });
@@ -205,6 +267,7 @@ fn buildTarball(allocator: std.mem.Allocator, config: *const PackageConfig, outp
     }
 
     for (config.files.items) |file| {
+        try validateSafeRelativePath(file.destination);
         const dest = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ pkg_subdir, file.destination });
         defer allocator.free(dest);
         cwd.copyFile(file.source, cwd, dest, io, .{}) catch |err| {
@@ -222,24 +285,29 @@ fn buildTarball(allocator: std.mem.Allocator, config: *const PackageConfig, outp
     defer allocator.free(tar_result.stdout);
     defer allocator.free(tar_result.stderr);
 
-    if (tar_result.term.exited != 0) {
+    if (termFailed(tar_result.term)) {
         std.debug.print("{s}Error:{s} tar failed: {s}\n", .{ Color.Red.code(), Color.Reset.code(), tar_result.stderr });
         return error.TarFailed;
     }
-
-    // Clean up staging
-    cwd.deleteTree(io, staging_dir) catch {};
 
     return output_path;
 }
 
 /// Build a zip package
 fn buildZip(allocator: std.mem.Allocator, config: *const PackageConfig, output_dir: []const u8, io: Io) ![]const u8 {
+    try validateSafeIdentifier(config.name);
+    try validateSafeIdentifier(config.version);
+
     const cwd = Io.Dir.cwd();
     const pkg_name = try std.fmt.allocPrint(allocator, "{s}-{s}", .{ config.name, config.version });
     defer allocator.free(pkg_name);
 
     const output_path = try std.fmt.allocPrint(allocator, "{s}/{s}.zip", .{ output_dir, pkg_name });
+    errdefer allocator.free(output_path);
+
+    // Relative target from staging_dir (`output_dir/.staging-<pkg>`) back into `output_dir`
+    const zip_rel_output = try std.fmt.allocPrint(allocator, "../{s}.zip", .{pkg_name});
+    defer allocator.free(zip_rel_output);
 
     // Create staging directory
     const staging_dir = try std.fmt.allocPrint(allocator, "{s}/.staging-{s}", .{ output_dir, pkg_name });
@@ -248,6 +316,7 @@ fn buildZip(allocator: std.mem.Allocator, config: *const PackageConfig, output_d
     cwd.createDir(io, staging_dir, .default_dir) catch |err| {
         if (err != error.PathAlreadyExists) return err;
     };
+    defer cwd.deleteTree(io, staging_dir) catch {};
 
     // Copy files to staging
     if (config.binary) |binary| {
@@ -257,6 +326,7 @@ fn buildZip(allocator: std.mem.Allocator, config: *const PackageConfig, output_d
     }
 
     for (config.files.items) |file| {
+        try validateSafeRelativePath(file.destination);
         const dest = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ staging_dir, file.destination });
         defer allocator.free(dest);
         cwd.copyFile(file.source, cwd, dest, io, .{}) catch |err| {
@@ -264,34 +334,35 @@ fn buildZip(allocator: std.mem.Allocator, config: *const PackageConfig, output_d
         };
     }
 
-    // Create zip using system zip
+    // Create zip using system zip (write to ../<pkg_name>.zip outside staging_dir!)
     const zip_result = try std.process.run(allocator, io, .{
         .argv = &[_][]const u8{
-            "zip", "-r", output_path, ".",
+            "zip", "-r", zip_rel_output, ".",
         },
         .cwd = .{ .path = staging_dir },
     });
     defer allocator.free(zip_result.stdout);
     defer allocator.free(zip_result.stderr);
 
-    if (zip_result.term.exited != 0) {
+    if (termFailed(zip_result.term)) {
         std.debug.print("{s}Error:{s} zip failed: {s}\n", .{ Color.Red.code(), Color.Reset.code(), zip_result.stderr });
         return error.ZipFailed;
     }
-
-    // Clean up staging
-    cwd.deleteTree(io, staging_dir) catch {};
 
     return output_path;
 }
 
 /// Build a Debian package
 fn buildDeb(allocator: std.mem.Allocator, config: *const PackageConfig, output_dir: []const u8, io: Io) ![]const u8 {
+    try validateSafeIdentifier(config.name);
+    try validateSafeIdentifier(config.version);
+
     const cwd = Io.Dir.cwd();
     const pkg_name = try std.fmt.allocPrint(allocator, "{s}_{s}_amd64", .{ config.name, config.version });
     defer allocator.free(pkg_name);
 
     const output_path = try std.fmt.allocPrint(allocator, "{s}/{s}.deb", .{ output_dir, pkg_name });
+    errdefer allocator.free(output_path);
 
     // Create package directory structure
     const pkg_dir = try std.fmt.allocPrint(allocator, "{s}/.deb-{s}", .{ output_dir, config.name });
@@ -326,6 +397,12 @@ fn buildDeb(allocator: std.mem.Allocator, config: *const PackageConfig, output_d
     }
     defer if (deps_str.len > 0) allocator.free(deps_str);
 
+    const depends_line: ?[]u8 = if (deps_str.len > 0)
+        try std.fmt.allocPrint(allocator, "Depends: {s}\n", .{deps_str})
+    else
+        null;
+    defer if (depends_line) |dl| allocator.free(dl);
+
     const control_content = try std.fmt.allocPrint(allocator,
         \\Package: {s}
         \\Version: {s}
@@ -340,7 +417,7 @@ fn buildDeb(allocator: std.mem.Allocator, config: *const PackageConfig, output_d
         config.version,
         config.author,
         config.description,
-        if (deps_str.len > 0) try std.fmt.allocPrint(allocator, "Depends: {s}\n", .{deps_str}) else "",
+        depends_line orelse "",
     });
     defer allocator.free(control_content);
 
@@ -368,10 +445,11 @@ fn buildDeb(allocator: std.mem.Allocator, config: *const PackageConfig, output_d
     defer allocator.free(dpkg_result.stdout);
     defer allocator.free(dpkg_result.stderr);
 
-    if (dpkg_result.term.exited != 0) {
+    if (termFailed(dpkg_result.term)) {
         std.debug.print("{s}Warning:{s} dpkg-deb not available, falling back to tarball\n", .{ Color.Yellow.code(), Color.Reset.code() });
         // Clean up and fall back
         cwd.deleteTree(io, pkg_dir) catch {};
+        allocator.free(output_path);
         return buildTarball(allocator, config, output_dir, io);
     }
 
@@ -383,8 +461,12 @@ fn buildDeb(allocator: std.mem.Allocator, config: *const PackageConfig, output_d
 
 /// Build a macOS DMG
 fn buildDmg(allocator: std.mem.Allocator, config: *const PackageConfig, output_dir: []const u8, io: Io) ![]const u8 {
+    try validateSafeIdentifier(config.name);
+    try validateSafeIdentifier(config.version);
+
     const cwd = Io.Dir.cwd();
     const output_path = try std.fmt.allocPrint(allocator, "{s}/{s}-{s}.dmg", .{ output_dir, config.name, config.version });
+    errdefer allocator.free(output_path);
 
     // Create staging directory
     const staging_dir = try std.fmt.allocPrint(allocator, "{s}/.dmg-{s}", .{ output_dir, config.name });
@@ -436,6 +518,13 @@ fn buildDmg(allocator: std.mem.Allocator, config: *const PackageConfig, output_d
     });
     defer allocator.free(bundle_id);
 
+    const escaped_name = try xmlEscapeAlloc(allocator, config.name);
+    defer allocator.free(escaped_name);
+    const escaped_bundle_id = try xmlEscapeAlloc(allocator, bundle_id);
+    defer allocator.free(escaped_bundle_id);
+    const escaped_version = try xmlEscapeAlloc(allocator, config.version);
+    defer allocator.free(escaped_version);
+
     const plist_content = try std.fmt.allocPrint(allocator,
         \\<?xml version="1.0" encoding="UTF-8"?>
         \\<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -459,7 +548,7 @@ fn buildDmg(allocator: std.mem.Allocator, config: *const PackageConfig, output_d
         \\    <true/>
         \\</dict>
         \\</plist>
-    , .{ config.name, bundle_id, config.name, config.version, config.version });
+    , .{ escaped_name, escaped_bundle_id, escaped_name, escaped_version, escaped_version });
     defer allocator.free(plist_content);
 
     const plist_file = try cwd.createFile(io, plist_path, .{});
@@ -494,9 +583,10 @@ fn buildDmg(allocator: std.mem.Allocator, config: *const PackageConfig, output_d
     defer allocator.free(hdiutil_result.stdout);
     defer allocator.free(hdiutil_result.stderr);
 
-    if (hdiutil_result.term.exited != 0) {
+    if (termFailed(hdiutil_result.term)) {
         std.debug.print("{s}Warning:{s} hdiutil failed, falling back to tarball\n", .{ Color.Yellow.code(), Color.Reset.code() });
         cwd.deleteTree(io, staging_dir) catch {};
+        allocator.free(output_path);
         return buildTarball(allocator, config, output_dir, io);
     }
 
@@ -508,8 +598,12 @@ fn buildDmg(allocator: std.mem.Allocator, config: *const PackageConfig, output_d
 
 /// Build an AppImage
 fn buildAppImage(allocator: std.mem.Allocator, config: *const PackageConfig, output_dir: []const u8, io: Io) ![]const u8 {
+    try validateSafeIdentifier(config.name);
+    try validateSafeIdentifier(config.version);
+
     const cwd = Io.Dir.cwd();
     const output_path = try std.fmt.allocPrint(allocator, "{s}/{s}-{s}.AppImage", .{ output_dir, config.name, config.version });
+    errdefer allocator.free(output_path);
 
     // Create AppDir structure
     const app_dir = try std.fmt.allocPrint(allocator, "{s}/.AppDir-{s}", .{ output_dir, config.name });
@@ -591,9 +685,10 @@ fn buildAppImage(allocator: std.mem.Allocator, config: *const PackageConfig, out
     defer allocator.free(appimage_result.stdout);
     defer allocator.free(appimage_result.stderr);
 
-    if (appimage_result.term.exited != 0) {
+    if (termFailed(appimage_result.term)) {
         std.debug.print("{s}Warning:{s} appimagetool failed, falling back to tarball\n", .{ Color.Yellow.code(), Color.Reset.code() });
         cwd.deleteTree(io, app_dir) catch {};
+        allocator.free(output_path);
         return buildTarball(allocator, config, output_dir, io);
     }
 
@@ -710,6 +805,9 @@ pub fn packageCommand(allocator: std.mem.Allocator, args: []const [:0]const u8, 
             version_override = args[i];
         } else if (std.mem.eql(u8, arg, "--all")) {
             build_all = true;
+        } else {
+            std.debug.print("{s}Error:{s} Unknown or incomplete option '{s}'\n", .{ Color.Red.code(), Color.Reset.code(), arg });
+            return error.UnknownOption;
         }
     }
 

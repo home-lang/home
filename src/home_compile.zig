@@ -94,6 +94,9 @@ fn compileFile(allocator: std.mem.Allocator, args: []const []const u8, io: Io) !
             asm_mode = true;
         } else if (std.mem.eql(u8, arg, "--verbose")) {
             verbose = true;
+        } else {
+            std.debug.print("Error: Unknown option '{s}'\n", .{arg});
+            std.process.exit(1);
         }
     }
 
@@ -129,8 +132,17 @@ fn compileFile(allocator: std.mem.Allocator, args: []const []const u8, io: Io) !
     // Parse
     if (verbose) std.debug.print("Parsing...\n", .{});
     var parser = try Parser.init(allocator, tokens.items);
+    defer parser.deinit();
     parser.source_text = source;
     const program = try parser.parse();
+    defer program.deinit(allocator);
+
+    if (parser.errors.items.len > 0) {
+        for (parser.errors.items) |parse_err| {
+            std.debug.print("Parse error at {d}:{d}: {s}\n", .{ parse_err.loc.line, parse_err.loc.column, parse_err.message });
+        }
+        return error.ParseFailed;
+    }
 
     if (verbose) std.debug.print("Statements: {d}\n", .{program.statements.len});
 
@@ -155,6 +167,7 @@ fn compileFile(allocator: std.mem.Allocator, args: []const []const u8, io: Io) !
         std.debug.print("Use --kernel flag\n", .{});
         std.process.exit(1);
     }
+    defer allocator.free(output_code);
 
     if (verbose) {
         std.debug.print("Generated {d} bytes of assembly\n", .{output_code.len});
@@ -180,6 +193,7 @@ fn compileFile(allocator: std.mem.Allocator, args: []const []const u8, io: Io) !
             .sub_path = asm_temp,
             .data = output_code,
         });
+        defer cwd.deleteFile(io, asm_temp) catch {};
 
         if (verbose) {
             std.debug.print("Assembling {s}...\n", .{asm_temp});
@@ -198,13 +212,14 @@ fn compileFile(allocator: std.mem.Allocator, args: []const []const u8, io: Io) !
         defer allocator.free(result.stdout);
         defer allocator.free(result.stderr);
 
-        if (result.term.exited != 0) {
+        const failed = switch (result.term) {
+            .exited => |code| code != 0,
+            else => true,
+        };
+        if (failed) {
             std.debug.print("Assembler failed:\n{s}\n", .{result.stderr});
             std.process.exit(1);
         }
-
-        // Clean up temp file
-        try cwd.deleteFile(io, asm_temp);
 
         if (verbose) {
             std.debug.print("Wrote object file to: {s}\n", .{output_path.?});

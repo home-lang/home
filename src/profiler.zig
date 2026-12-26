@@ -48,8 +48,8 @@ pub const AllocationProfiler = struct {
     }
 
     pub fn trackFree(self: *AllocationProfiler, size: usize) void {
-        self.total_freed += size;
-        self.current_memory -= size;
+        self.total_freed +|= size;
+        self.current_memory -|= size;
     }
 
     pub fn report(self: *const AllocationProfiler) void {
@@ -89,12 +89,13 @@ pub const AllocationProfiler = struct {
 
         // Convert to array
         var hotspots: std.ArrayList(Hotspot) = .empty;
+        errdefer hotspots.deinit(allocator);
         var it = size_map.iterator();
         while (it.next()) |entry| {
             try hotspots.append(allocator, .{
                 .size = entry.key_ptr.*,
                 .count = entry.value_ptr.*,
-                .total_bytes = entry.key_ptr.* * entry.value_ptr.*,
+                .total_bytes = entry.key_ptr.* *| entry.value_ptr.*,
             });
         }
 

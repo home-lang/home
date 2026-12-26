@@ -434,9 +434,19 @@ fn parseImpl(args: []const [:0]const u8, default_compile_aot: bool) ParseResult 
     var emit_axioms = false;
     var axioms_path: ?[]const u8 = null;
 
+    var positional_only = false;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
+        if (!positional_only and std.mem.eql(u8, arg, "--")) {
+            positional_only = true;
+            continue;
+        }
+        if (positional_only) {
+            if (entrypoint != null) return .{ .err = .{ .kind = .duplicate_entrypoint, .argument = arg } };
+            entrypoint = arg;
+            continue;
+        }
         if (std.mem.eql(u8, arg, "--kernel")) {
             kernel_mode = true;
         } else if (std.mem.eql(u8, arg, "--compile")) {
@@ -622,6 +632,7 @@ fn parseImpl(args: []const [:0]const u8, default_compile_aot: bool) ParseResult 
     if (bytecode and !compile) return .{ .err = .{ .kind = .bytecode_requires_compile, .argument = "--bytecode" } };
     if (trim_explicit and !compile) return .{ .err = .{ .kind = .trim_requires_compile, .argument = "--trim" } };
     if (aot_explicit and no_aot) return .{ .err = .{ .kind = .aot_conflicts_with_no_aot, .argument = "--no-aot" } };
+    if (pure_native and no_aot) return .{ .err = .{ .kind = .aot_conflicts_with_no_aot, .argument = "--no-aot" } };
     if (pure_native and eval_explicit and eval_mode == .allow) {
         return .{ .err = .{ .kind = .pure_native_conflicts_with_eval, .argument = "--eval=allow" } };
     }
