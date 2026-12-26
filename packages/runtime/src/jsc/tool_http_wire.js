@@ -115,18 +115,19 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     }
   }
 
-  function addParsedHeader(headers, headersDistinct, rawHeaders, name, value) {
+  function addParsedHeader(headers, headersDistinct, rawHeaders, name, value, joinDuplicateHeaders) {
     rawHeaders.push(name, value);
     const lower = name.toLowerCase();
     if (!headersDistinct[lower]) headersDistinct[lower] = [];
     headersDistinct[lower].push(value);
+    const hasOwn = Object.prototype.hasOwnProperty.call(headers, lower);
     if (lower === 'set-cookie') {
-      if (Array.isArray(headers[lower])) headers[lower].push(value);
+      if (hasOwn && Array.isArray(headers[lower])) headers[lower].push(value);
       else headers[lower] = [value];
     } else if (lower === 'cookie') {
-      headers[lower] = headers[lower] !== undefined ? `${headers[lower]}; ${value}` : value;
-    } else if (headers[lower] !== undefined) {
-      if (!FIRST_WINS_HEADERS.has(lower)) {
+      headers[lower] = hasOwn ? `${headers[lower]}; ${value}` : value;
+    } else if (hasOwn) {
+      if (joinDuplicateHeaders || !FIRST_WINS_HEADERS.has(lower)) {
         headers[lower] = `${headers[lower]}, ${value}`;
       }
     } else {
@@ -159,7 +160,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     return hasInvalidHeaderChar(val);
   }
 
-  function parseHeaderLines(lines, startIdx, maxHeadersCount) {
+  function parseHeaderLines(lines, startIdx, maxHeadersCount, joinDuplicateHeaders) {
     const headers = {};
     const headersDistinct = Object.create(null);
     const rawHeaders = [];
@@ -178,7 +179,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (limit > 0 && count >= limit) continue;
       count++;
       const value = line.slice(idx + 1).replace(/^[ \t]+|[ \t]+$/g, '');
-      addParsedHeader(headers, headersDistinct, rawHeaders, name, value);
+      addParsedHeader(headers, headersDistinct, rawHeaders, name, value, joinDuplicateHeaders);
     }
     return { headers, headersDistinct, rawHeaders };
   }
@@ -221,6 +222,23 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       this._flowing = false;
       this._ended = false;
       this._pipes = [];
+      this._signalController = null;
+    }
+
+    get signal() {
+      if (!this._signalController && typeof globalThis.AbortController === 'function') {
+        this._signalController = new globalThis.AbortController();
+        if (this.aborted || (this.destroyed && !this.complete)) {
+          this._signalController.abort();
+        }
+      }
+      return this._signalController ? this._signalController.signal : undefined;
+    }
+
+    _abortSignal() {
+      if (this._signalController && !this._signalController.signal.aborted) {
+        this._signalController.abort();
+      }
     }
 
     get connection() { return this.socket; }
@@ -311,6 +329,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       }
       if (!this._closeEmitted) {
         this._closeEmitted = true;
+        this.destroyed = true;
         this.emit('close');
       }
     }
@@ -385,6 +404,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (this.destroyed) return this;
       this.destroyed = true;
       if (!this.complete) this.aborted = true;
+      this._abortSignal();
       if (err) queueMicrotask(() => this.emit('error', err));
       if (this.socket && !this.socket.destroyed && !this.complete) this.socket.destroy();
       queueMicrotask(() => {
@@ -420,6 +440,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       this.socket = null;
       this.connection = null;
       this._headers = new Map(); // lower -> { name, value }
+      this._removedHeaders = new Set();
       this._trailers = [];
       this.headersSent = false;
       this._headSentToSocket = false;
@@ -564,6 +585,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       validateHeaderName(name);
       validateHeaderValue(name, value);
       const lower = name.toLowerCase();
+      this._removedHeaders.delete(lower);
       this._headers.set(lower, { name, value: Array.isArray(value) ? value.map(String) : String(value) });
       return this;
     }
@@ -631,7 +653,9 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         throw makeErr('ERR_INVALID_ARG_TYPE', `The "name" argument must be of type string.${fmtHttpReceived(name)}`, TypeError);
       }
       validateHeaderName(name);
-      this._headers.delete(name.toLowerCase());
+      const lower = name.toLowerCase();
+      this._headers.delete(lower);
+      this._removedHeaders.add(lower);
     }
 
     addTrailers(headers) {
@@ -684,6 +708,58 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     writeProcessing() {
       if (this.socket && !this.socket.destroyed) {
         this.socket.write('HTTP/1.1 102 Processing\r\n\r\n');
+      }
+    }
+
+    writeInformation(statusCode, headers, cb) {
+      if (typeof headers === 'function') { cb = headers; headers = undefined; }
+      if (typeof statusCode !== 'number') {
+        throw makeErr('ERR_INVALID_ARG_TYPE', `The "statusCode" argument must be of type number.${fmtHttpReceived(statusCode)}`, TypeError);
+      }
+      if (!Number.isInteger(statusCode) || statusCode < 100 || statusCode >= 200) {
+        throw makeErr('ERR_OUT_OF_RANGE', `The value of "statusCode" is out of range. It must be >= 100 and <= 199. Received ${statusCode}`, RangeError);
+      }
+      if (statusCode === 101) {
+        throw makeErr('ERR_HTTP_INVALID_STATUS_CODE', 'Invalid status code: 101', RangeError);
+      }
+      if (this.headersSent) {
+        throw makeErr('ERR_HTTP_HEADERS_SENT', 'Cannot write headers after they are sent to the client');
+      }
+      const msg = STATUS_CODES[statusCode] || 'unknown';
+      let head = `HTTP/1.1 ${statusCode} ${msg}\r\n`;
+      if (headers !== undefined && headers !== null) {
+        if (Array.isArray(headers)) {
+          if (headers.length > 0 && Array.isArray(headers[0])) {
+            for (const pair of headers) {
+              validateHeaderName(pair[0]);
+              validateHeaderValue(pair[0], pair[1]);
+              head += `${pair[0]}: ${String(pair[1])}\r\n`;
+            }
+          } else {
+            for (let i = 0; i + 1 < headers.length; i += 2) {
+              validateHeaderName(headers[i]);
+              validateHeaderValue(headers[i], headers[i + 1]);
+              head += `${headers[i]}: ${String(headers[i + 1])}\r\n`;
+            }
+          }
+        } else if (typeof headers === 'object') {
+          for (const [k, v] of Object.entries(headers)) {
+            validateHeaderName(k);
+            const arr = Array.isArray(v) ? v : [v];
+            for (const item of arr) {
+              validateHeaderValue(k, item);
+              head += `${k}: ${String(item)}\r\n`;
+            }
+          }
+        } else {
+          throw makeErr('ERR_INVALID_ARG_TYPE', `The "headers" argument must be of type object.${fmtHttpReceived(headers)}`, TypeError);
+        }
+      }
+      head += '\r\n';
+      if (this.socket && !this.socket.destroyed) {
+        this.socket.write(head, cb);
+      } else if (typeof cb === 'function') {
+        queueMicrotask(cb);
       }
     }
 
@@ -795,30 +871,32 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       }
       this._headSentToSocket = true;
       this.headersSent = true;
-      if (this.sendDate && !this.hasHeader('date')) {
+      if (this.sendDate && !this.hasHeader('date') && !this._removedHeaders.has('date')) {
         this._headers.set('date', { name: 'Date', value: getHttpDateHeader() });
       }
       const connHeader = this.getHeader('connection');
       if (connHeader !== undefined) {
         this.shouldKeepAlive = String(connHeader).toLowerCase() !== 'close';
-      } else {
+      } else if (!this._removedHeaders.has('connection')) {
         this._headers.set('connection', { name: 'Connection', value: this.shouldKeepAlive ? 'keep-alive' : 'close' });
       }
       const hasBody = this._hasBody();
       const teReq = this.req && this.req.headers ? this.req.headers.te : '';
       const clientAcceptsChunked = Boolean(teReq && String(teReq).toLowerCase().includes('chunked'));
       if (hasBody && !this.hasHeader('content-length') && !this.hasHeader('transfer-encoding')) {
-        if (typeof knownLength === 'number' && !this._explicitWriteHead) {
+        if (typeof knownLength === 'number' && !this._explicitWriteHead && !this._removedHeaders.has('content-length')) {
           this._headers.set('content-length', { name: 'Content-Length', value: String(knownLength) });
           this.chunkedEncoding = false;
-        } else if (this._httpVersionMinor >= 1 || clientAcceptsChunked) {
+        } else if ((this._httpVersionMinor >= 1 || clientAcceptsChunked) && !this._removedHeaders.has('transfer-encoding')) {
           this._headers.set('transfer-encoding', { name: 'Transfer-Encoding', value: 'chunked' });
           this.chunkedEncoding = true;
         } else {
-          // HTTP/1.0 without Content-Length or TE: chunked must close on EOF.
+          // No Content-Length and no Transfer-Encoding: must close on EOF.
           this.chunkedEncoding = false;
           this.shouldKeepAlive = false;
-          this._headers.set('connection', { name: 'Connection', value: 'close' });
+          if (!this._removedHeaders.has('connection')) {
+            this._headers.set('connection', { name: 'Connection', value: 'close' });
+          }
         }
       } else if (hasBody && this.hasHeader('transfer-encoding') && String(this.getHeader('transfer-encoding')).toLowerCase().includes('chunked')) {
         this.chunkedEncoding = true;
@@ -1175,6 +1253,8 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       this.headersTimeout = 60000;
       this.requestTimeout = 300000;
       this.maxRequestsPerSocket = 0;
+      this.requireHostHeader = opts.requireHostHeader !== false;
+      this.joinDuplicateHeaders = Boolean(opts.joinDuplicateHeaders);
       this[kConnectionsCheckingInterval] = { _destroyed: false };
       this.on('listening', () => {
         if (this[kConnectionsCheckingInterval]) this[kConnectionsCheckingInterval]._destroyed = true;
@@ -1261,11 +1341,17 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         if (activeDecoder) activeDecoder.eof();
         if (activeReq && activeRes && !activeRes.writableFinished && !activeReq.aborted) {
           activeReq.aborted = true;
+          activeReq._abortSignal();
           activeReq.emit('aborted');
           if (activeReq.listenerCount('error') > 0) {
             activeReq.emit('error', makeErr('ECONNRESET', 'aborted'));
           }
-          activeReq.emit('close');
+          if (!activeReq._closeEmitted) {
+            activeReq._closeEmitted = true;
+            activeReq.emit('close');
+          }
+        } else if (activeReq && !activeReq._closeEmitted) {
+          activeReq._abortSignal();
         }
         activeReq = null;
         activeRes = null;
@@ -1383,13 +1469,17 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             }
           }
 
-          const parsed = parseHeaderLines(lines, 1, this.maxHeadersCount === null ? 2000 : this.maxHeadersCount);
+          const parsed = parseHeaderLines(lines, 1, this.maxHeadersCount === null ? 2000 : this.maxHeadersCount, this.joinDuplicateHeaders);
           if (!parsed) {
             handleClientError(makeErr('HPE_INVALID_HEADER_TOKEN', 'Parse Error: Invalid header'));
             return;
           }
           if (parsed.error) {
             handleClientError(parsed.error);
+            return;
+          }
+          if (this.requireHostHeader && major === 1 && minor >= 1 && parsed.headers.host === undefined) {
+            socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
             return;
           }
           if (parsed.headersDistinct['content-length'] && parsed.headersDistinct['content-length'].length > 1) {
@@ -1822,6 +1912,8 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         }
       }
       this._agent = (opts.agent === false || (opts.createConnection && opts.agent === undefined)) ? null : (opts.agent || httpMod.globalAgent);
+      this.agent = this._agent;
+      this.joinDuplicateHeaders = Boolean(opts.joinDuplicateHeaders);
       this._createConnection = opts.createConnection || (this._agent ? this._agent.createConnection.bind(this._agent) : net.createConnection);
       const defaultPort = opts.defaultPort || (this._agent && this._agent.defaultPort) || (this.protocol === 'https:' ? 443 : 80);
       this._defaultPort = defaultPort;
@@ -2198,7 +2290,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             return;
           }
           const major = Number(m[1]), minor = Number(m[2]), statusCode = Number(m[3]), statusMessage = m[4] || '';
-          const parsed = parseHeaderLines(lines.slice(1), 0, this.maxHeadersCount === null ? 2000 : this.maxHeadersCount);
+          const parsed = parseHeaderLines(lines.slice(1), 0, this.maxHeadersCount === null ? 2000 : this.maxHeadersCount, this.joinDuplicateHeaders);
           if (!parsed) {
             failParse(makeErr('HPE_INVALID_HEADER_TOKEN', 'Parse Error: Invalid header'), packetSnap, statusLine.length + 2, 'Invalid header');
             return;
@@ -2225,6 +2317,11 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           if (statusCode === 101 && this.listenerCount('upgrade') > 0) {
             this._responseEmitted = true;
             detached = true;
+            if (this._sockOnData) { sock.removeListener('data', this._sockOnData); this._sockOnData = null; }
+            if (this._sockOnEnd) { sock.removeListener('end', this._sockOnEnd); this._sockOnEnd = null; }
+            if (this._sockOnErr) { sock.removeListener('error', this._sockOnErr); this._sockOnErr = null; }
+            if (this._sockOnClose) { sock.removeListener('close', this._sockOnClose); this._sockOnClose = null; }
+            if (this._agent && this._agentKey) this._agent.removeSocket(sock, this._connOpts);
             const res = new IncomingMessage(sock);
             res.httpVersionMajor = major; res.httpVersionMinor = minor; res.httpVersion = `${major}.${minor}`;
             res.statusCode = statusCode; res.statusMessage = statusMessage;
@@ -2232,8 +2329,8 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             res.upgrade = true;
             const head = rawBuf;
             rawBuf = Buffer.alloc(0);
-            sock.removeListener('data', onData);
             this.emit('upgrade', res, sock, head);
+            queueMicrotask(() => this._emitCloseOnce());
             return;
           }
           if (statusCode > 100 && statusCode < 200) {
@@ -2263,6 +2360,8 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           }
 
           this._responseEmitted = true;
+          const resConn = String(parsed.headers.connection || '').toLowerCase();
+          this.shouldKeepAlive = (major === 1 && minor >= 1) ? resConn !== 'close' : resConn === 'keep-alive';
           const res = new IncomingMessage(sock);
           this._res = res;
           res.httpVersionMajor = major;
@@ -2477,6 +2576,10 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     destroy(err) {
       if (this.destroyed) return this;
       this.destroyed = true;
+      if (this._res && !this._res.destroyed) {
+        this._res._abortSignal();
+        this._res.destroy();
+      }
       const emitErr = err || (this.socket && !this._responseEmitted && !this.aborted ? makeErr('ECONNRESET', 'socket hang up') : null);
       if (this.socket) {
         if (this._sockOnClose) { this.socket.removeListener('close', this._sockOnClose); this._sockOnClose = null; }
@@ -2512,6 +2615,8 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     return req;
   }
 
+  const parsersPool = { max: 1000 };
+
   const httpMod = {
     METHODS,
     STATUS_CODES,
@@ -2526,7 +2631,15 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     request,
     get,
     maxHeaderSize: 16384,
-    setMaxIdleHTTPParsers() {},
+    setMaxIdleHTTPParsers(max) {
+      if (typeof max !== 'number') {
+        throw makeErr('ERR_INVALID_ARG_TYPE', `The "max" argument must be of type number.${fmtHttpReceived(max)}`, TypeError);
+      }
+      if (!Number.isInteger(max) || max < 1) {
+        throw makeErr('ERR_OUT_OF_RANGE', `The value of "max" is out of range. It must be an integer >= 1. Received ${max}`, RangeError);
+      }
+      parsersPool.max = max;
+    },
     validateHeaderName,
     validateHeaderValue,
   };
@@ -2538,6 +2651,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     methods: METHODS,
     CRLF: '\r\n',
     chunkExpression: /(?:^|\W)chunked(?:$|\W)/i,
+    parsers: parsersPool,
     _checkIsHttpToken: checkIsHttpToken,
     _checkInvalidHeaderChar: checkInvalidHeaderChar,
   };
