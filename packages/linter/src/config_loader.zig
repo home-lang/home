@@ -54,6 +54,7 @@ pub const LinterConfigLoader = struct {
         };
 
         var config = LinterConfig.init(self.allocator);
+        errdefer config.deinit();
 
         // Parse linter settings
         if (BaseConfigLoader.getJsonField(linter_obj, "max_line_length")) |val| {

@@ -114,7 +114,6 @@ pub const MarkdownGenerator = struct {
         items: []const DocItem,
         kind: DocItem.ItemKind,
     ) !void {
-        _ = self;
 
         var has_items = false;
         for (items) |item| {
@@ -130,7 +129,9 @@ pub const MarkdownGenerator = struct {
 
         for (items) |item| {
             if (item.kind == kind) {
-                try writer.print("### [{s}]({s}.md)\n\n", .{ item.name, item.name });
+                const safe_name = try sanitizeFilename(self.allocator, item.name);
+                defer self.allocator.free(safe_name);
+                try writer.print("### [{s}]({s}.md)\n\n", .{ item.name, safe_name });
                 try writer.print("{s}\n\n", .{item.description});
 
                 if (item.signature) |sig| {
@@ -142,8 +143,25 @@ pub const MarkdownGenerator = struct {
         }
     }
 
+    fn sanitizeFilename(allocator: std.mem.Allocator, name: []const u8) ![]u8 {
+        var buf = std.ArrayList(u8).init(allocator);
+        errdefer buf.deinit();
+        for (name) |c| {
+            if (std.ascii.isAlphanumeric(c) or c == '_' or c == '-') {
+                try buf.append(c);
+            } else {
+                try buf.append('_');
+            }
+        }
+        if (buf.items.len == 0) try buf.appendSlice("item");
+        return buf.toOwnedSlice();
+    }
+
     fn generateItemPage(self: *MarkdownGenerator, item: DocItem) !void {
-        const filename = try std.fmt.allocPrint(self.allocator, "{s}.md", .{item.name});
+        const safe_name = try sanitizeFilename(self.allocator, item.name);
+        defer self.allocator.free(safe_name);
+
+        const filename = try std.fmt.allocPrint(self.allocator, "{s}.md", .{safe_name});
         defer self.allocator.free(filename);
 
         const path = try std.fs.path.join(self.allocator, &.{ self.output_dir, filename });

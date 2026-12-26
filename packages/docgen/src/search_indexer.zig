@@ -120,6 +120,9 @@ pub const SearchIndexer = struct {
         const lowercase_content = try self.allocator.alloc(u8, content.items.len);
         _ = std.ascii.lowerString(lowercase_content, content.items);
 
+        const safe_url = try sanitizeDocUrl(self.allocator, item.name);
+        errdefer self.allocator.free(safe_url);
+
         return Document{
             .id = id,
             .name = try self.allocator.dupe(u8, item.name),
@@ -127,9 +130,24 @@ pub const SearchIndexer = struct {
             .description = try self.allocator.dupe(u8, item.description),
             .tags = try tags_list.toOwnedSlice(),
             .signature = if (item.signature) |sig| try self.allocator.dupe(u8, sig) else null,
-            .url = try std.fmt.allocPrint(self.allocator, "{s}.html", .{item.name}),
+            .url = safe_url,
             .search_content = lowercase_content,
         };
+    }
+
+    fn sanitizeDocUrl(allocator: std.mem.Allocator, name: []const u8) ![]u8 {
+        var buf = std.ArrayList(u8).init(allocator);
+        errdefer buf.deinit();
+        for (name) |c| {
+            if (std.ascii.isAlphanumeric(c) or c == '_' or c == '-') {
+                try buf.append(c);
+            } else {
+                try buf.append('_');
+            }
+        }
+        if (buf.items.len == 0) try buf.appendSlice("item");
+        try buf.appendSlice(".html");
+        return buf.toOwnedSlice();
     }
 
     fn indexDocument(self: *SearchIndexer, doc: Document) !void {
@@ -320,8 +338,6 @@ pub const SearchIndexer = struct {
     }
 
     fn editDistance(self: *SearchIndexer, a: []const u8, b: []const u8) !usize {
-        _ = self;
-
         if (a.len == 0) return b.len;
         if (b.len == 0) return a.len;
 
@@ -404,15 +420,19 @@ pub const SearchIndexer = struct {
 
             try writer.writeAll("{");
             try writer.print("\"id\":{d},", .{doc.id});
-            try writer.print("\"name\":\"{s}\",", .{self.escapeJSON(doc.name)});
-            try writer.print("\"kind\":\"{s}\",", .{doc.kind});
-            try writer.print("\"description\":\"{s}\",", .{self.escapeJSON(doc.description)});
-            try writer.print("\"url\":\"{s}\",", .{doc.url});
+            try writer.writeAll("\"name\":");
+            try writeJsonString(writer, doc.name);
+            try writer.writeAll(",\"kind\":");
+            try writeJsonString(writer, doc.kind);
+            try writer.writeAll(",\"description\":");
+            try writeJsonString(writer, doc.description);
+            try writer.writeAll(",\"url\":");
+            try writeJsonString(writer, doc.url);
 
-            try writer.writeAll("\"tags\":[");
+            try writer.writeAll(",\"tags\":[");
             for (doc.tags, 0..) |tag, j| {
                 if (j > 0) try writer.writeAll(",");
-                try writer.print("\"{s}\"", .{tag});
+                try writeJsonString(writer, tag);
             }
             try writer.writeAll("]");
 
@@ -424,10 +444,27 @@ pub const SearchIndexer = struct {
         return buffer.toOwnedSlice();
     }
 
-    fn escapeJSON(self: *SearchIndexer, str: []const u8) []const u8 {
-        _ = self;
-        // Simplified: in production would handle all JSON special chars
-        return str;
+    fn writeJsonString(writer: anytype, str: []const u8) !void {
+        try writer.writeByte('"');
+        for (str) |c| {
+            switch (c) {
+                '"' => try writer.writeAll("\\\""),
+                '\\' => try writer.writeAll("\\\\"),
+                '\n' => try writer.writeAll("\\n"),
+                '\r' => try writer.writeAll("\\r"),
+                '\t' => try writer.writeAll("\\t"),
+                0x08 => try writer.writeAll("\\b"),
+                0x0c => try writer.writeAll("\\f"),
+                else => {
+                    if (c < 0x20) {
+                        try writer.print("\\u{x:0>4}", .{c});
+                    } else {
+                        try writer.writeByte(c);
+                    }
+                },
+            }
+        }
+        try writer.writeByte('"');
     }
 };
 
@@ -552,7 +589,8 @@ pub const SearchUIGenerator = struct {
             \\    card.className = 'search-result';
             \\    card.dataset.score = String(score);
             \\    const link = document.createElement('a');
-            \\    link.href = doc.url;
+            \\    const safeUrl = (typeof doc.url === 'string' && /^[A-Za-z0-9_.-]+\.html$/.test(doc.url) && !doc.url.includes('..')) ? doc.url : '#';
+            \\    link.href = safeUrl;
             \\    const nameEl = document.createElement('strong');
             \\    nameEl.textContent = doc.name;
             \\    const kindEl = document.createElement('span');

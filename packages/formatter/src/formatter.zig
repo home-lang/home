@@ -72,7 +72,9 @@ pub const Formatter = struct {
         }
     }
 
-    fn formatStatement(self: *Formatter, stmt: ast.Stmt) std.mem.Allocator.Error!void {
+    pub const FormatError = std.mem.Allocator.Error || error{UnsupportedSyntax};
+
+    fn formatStatement(self: *Formatter, stmt: ast.Stmt) FormatError!void {
         switch (stmt) {
             .LetDecl => |decl| try self.formatLetDecl(decl),
             .FnDecl => |fn_decl| try self.formatFnDecl(fn_decl),
@@ -126,7 +128,420 @@ pub const Formatter = struct {
                 try self.output.appendSlice(self.allocator, "continue");
                 try self.writeSemicolonIfEnabled();
             },
-            else => {},
+            .TypeAliasDecl => |ta| {
+                try self.writeIndent();
+                if (ta.is_public) try self.output.appendSlice(self.allocator, "pub ");
+                try self.output.appendSlice(self.allocator, "type ");
+                try self.output.appendSlice(self.allocator, ta.name);
+                try self.output.appendSlice(self.allocator, " = ");
+                try self.output.appendSlice(self.allocator, ta.target_type);
+                try self.writeSemicolonIfEnabled();
+            },
+            .UnionDecl => |u| {
+                try self.writeIndent();
+                if (u.is_public) try self.output.appendSlice(self.allocator, "pub ");
+                try self.output.appendSlice(self.allocator, "union ");
+                try self.output.appendSlice(self.allocator, u.name);
+                try self.writeOpenBrace();
+                self.indent_level += 1;
+                for (u.variants, 0..) |v, i| {
+                    try self.writeIndent();
+                    try self.output.appendSlice(self.allocator, v.name);
+                    if (v.type_name) |tn| {
+                        try self.output.appendSlice(self.allocator, ": ");
+                        try self.output.appendSlice(self.allocator, tn);
+                    }
+                    if (i + 1 < u.variants.len or self.opts.trailing_comma) {
+                        try self.output.append(self.allocator, ',');
+                    }
+                    try self.output.append(self.allocator, '\n');
+                }
+                self.indent_level -= 1;
+                try self.writeIndent();
+                try self.output.append(self.allocator, '}');
+            },
+            .TraitDecl => |tr| try self.formatTraitDecl(tr),
+            .ImplDecl => |im| try self.formatImplDecl(im),
+            .ExtendDecl => |ex| try self.formatExtendDecl(ex),
+            .AssertStmt => |as| {
+                try self.writeIndent();
+                try self.output.appendSlice(self.allocator, "assert(");
+                try self.formatExpression(as.condition);
+                if (as.message) |m| {
+                    try self.output.appendSlice(self.allocator, ", ");
+                    try self.formatExpression(m);
+                }
+                try self.output.append(self.allocator, ')');
+                try self.writeSemicolonIfEnabled();
+            },
+            .IfLetStmt => |il| {
+                try self.writeIndent();
+                try self.output.appendSlice(self.allocator, "if let ");
+                try self.output.appendSlice(self.allocator, il.pattern);
+                if (il.binding) |b| {
+                    try self.output.append(self.allocator, '(');
+                    try self.output.appendSlice(self.allocator, b);
+                    try self.output.append(self.allocator, ')');
+                }
+                try self.output.appendSlice(self.allocator, " = ");
+                try self.formatExpression(il.value);
+                try self.writeOpenBrace();
+                self.indent_level += 1;
+                for (il.then_block.statements) |s| {
+                    try self.formatStatement(s);
+                    try self.output.append(self.allocator, '\n');
+                }
+                self.indent_level -= 1;
+                try self.writeIndent();
+                try self.output.append(self.allocator, '}');
+                if (il.else_block) |eb| {
+                    try self.output.appendSlice(self.allocator, " else");
+                    try self.writeOpenBrace();
+                    self.indent_level += 1;
+                    for (eb.statements) |s| {
+                        try self.formatStatement(s);
+                        try self.output.append(self.allocator, '\n');
+                    }
+                    self.indent_level -= 1;
+                    try self.writeIndent();
+                    try self.output.append(self.allocator, '}');
+                }
+            },
+            .DoWhileStmt => |dw| {
+                try self.writeIndent();
+                try self.output.appendSlice(self.allocator, "do");
+                try self.writeOpenBrace();
+                self.indent_level += 1;
+                for (dw.body.statements) |s| {
+                    try self.formatStatement(s);
+                    try self.output.append(self.allocator, '\n');
+                }
+                self.indent_level -= 1;
+                try self.writeIndent();
+                try self.output.appendSlice(self.allocator, "} while ");
+                try self.formatExpression(dw.condition);
+                try self.writeSemicolonIfEnabled();
+            },
+            .SwitchStmt => |sw| {
+                try self.writeIndent();
+                try self.output.appendSlice(self.allocator, "switch ");
+                try self.formatExpression(sw.value);
+                try self.writeOpenBrace();
+                self.indent_level += 1;
+                for (sw.cases) |cc| {
+                    try self.writeIndent();
+                    if (cc.is_default) {
+                        try self.output.appendSlice(self.allocator, "default:\n");
+                    } else {
+                        try self.output.appendSlice(self.allocator, "case ");
+                        for (cc.patterns, 0..) |p, pi| {
+                            if (pi > 0) try self.output.appendSlice(self.allocator, ", ");
+                            try self.formatExpression(p);
+                        }
+                        try self.output.appendSlice(self.allocator, ":\n");
+                    }
+                    self.indent_level += 1;
+                    for (cc.body) |s| {
+                        try self.formatStatement(s);
+                        try self.output.append(self.allocator, '\n');
+                    }
+                    self.indent_level -= 1;
+                }
+                self.indent_level -= 1;
+                try self.writeIndent();
+                try self.output.append(self.allocator, '}');
+            },
+            .MatchStmt => |ms| {
+                try self.writeIndent();
+                try self.output.appendSlice(self.allocator, "match ");
+                try self.formatExpression(ms.value);
+                try self.writeOpenBrace();
+                self.indent_level += 1;
+                for (ms.arms) |arm| {
+                    try self.writeIndent();
+                    try self.formatPattern(arm.pattern);
+                    if (arm.guard) |g| {
+                        try self.output.appendSlice(self.allocator, " if ");
+                        try self.formatExpression(g);
+                    }
+                    try self.output.appendSlice(self.allocator, " => ");
+                    try self.formatExpression(arm.body);
+                    try self.output.appendSlice(self.allocator, ",\n");
+                }
+                self.indent_level -= 1;
+                try self.writeIndent();
+                try self.output.append(self.allocator, '}');
+            },
+            .TryStmt => |ts| {
+                try self.writeIndent();
+                try self.output.appendSlice(self.allocator, "try");
+                try self.writeOpenBrace();
+                self.indent_level += 1;
+                for (ts.try_block.statements) |s| {
+                    try self.formatStatement(s);
+                    try self.output.append(self.allocator, '\n');
+                }
+                self.indent_level -= 1;
+                try self.writeIndent();
+                try self.output.append(self.allocator, '}');
+                for (ts.catch_clauses) |cc| {
+                    try self.output.appendSlice(self.allocator, " catch");
+                    if (cc.error_name) |en| {
+                        try self.output.append(self.allocator, ' ');
+                        try self.output.appendSlice(self.allocator, en);
+                    }
+                    try self.writeOpenBrace();
+                    self.indent_level += 1;
+                    for (cc.body.statements) |s| {
+                        try self.formatStatement(s);
+                        try self.output.append(self.allocator, '\n');
+                    }
+                    self.indent_level -= 1;
+                    try self.writeIndent();
+                    try self.output.append(self.allocator, '}');
+                }
+                if (ts.finally_block) |fb| {
+                    try self.output.appendSlice(self.allocator, " finally");
+                    try self.writeOpenBrace();
+                    self.indent_level += 1;
+                    for (fb.statements) |s| {
+                        try self.formatStatement(s);
+                        try self.output.append(self.allocator, '\n');
+                    }
+                    self.indent_level -= 1;
+                    try self.writeIndent();
+                    try self.output.append(self.allocator, '}');
+                }
+            },
+            .TupleDestructureDecl => |td| {
+                try self.writeIndent();
+                try self.output.appendSlice(self.allocator, "let ");
+                if (td.is_mutable) try self.output.appendSlice(self.allocator, "mut ");
+                try self.output.append(self.allocator, '(');
+                for (td.names, 0..) |nm, i| {
+                    if (i > 0) try self.output.appendSlice(self.allocator, ", ");
+                    try self.output.appendSlice(self.allocator, nm);
+                }
+                try self.output.appendSlice(self.allocator, ") = ");
+                try self.formatExpression(td.value);
+                try self.writeSemicolonIfEnabled();
+            },
+            .ItTestDecl => |it_decl| {
+                try self.writeIndent();
+                try self.output.appendSlice(self.allocator, "it(");
+                try self.writeStringLiteral(it_decl.description);
+                try self.output.append(self.allocator, ')');
+                try self.writeOpenBrace();
+                self.indent_level += 1;
+                for (it_decl.body.statements) |s| {
+                    try self.formatStatement(s);
+                    try self.output.append(self.allocator, '\n');
+                }
+                self.indent_level -= 1;
+                try self.writeIndent();
+                try self.output.append(self.allocator, '}');
+            },
+            .CaseClause, .MatchArm, .CatchClause, .ConstDecl, .Program,
+            .IntegerLiteral, .FloatLiteral, .StringLiteral, .CharLiteral,
+            .InterpolatedString, .BooleanLiteral, .NullLiteral, .ArrayLiteral,
+            .ArrayRepeat, .MapLiteral, .Identifier, .BinaryExpr, .UnaryExpr,
+            .AssignmentExpr, .CallExpr, .StaticCallExpr, .TryExpr, .TypeCastExpr,
+            .IndexExpr, .MemberExpr, .RangeExpr, .SliceExpr, .TernaryExpr,
+            .PipeExpr, .SpreadExpr, .NullCoalesceExpr, .SafeNavExpr, .ElvisExpr,
+            .SafeIndexExpr, .IfExpr, .IsExpr, .ReturnExpr, .MatchExpr, .TupleExpr,
+            .GenericTypeExpr, .AwaitExpr, .SpawnExpr, .ComptimeExpr, .ReflectExpr,
+            .MacroExpr, .InlineAsm, .ClosureExpr, .BlockExpr, .StructLiteral,
+            .TupleStructLiteral, .AnonymousStruct, .ArrayComprehension,
+            .DictComprehension, .SetComprehension, .NestedComprehension,
+            .GeneratorExpr, .SplatExpr, .ArrayDestructuring, .ObjectDestructuring,
+            .DispatchCall => return error.UnsupportedSyntax,
+        }
+    }
+
+    fn formatTypeExpr(self: *Formatter, te: *const ast.TypeExpr) !void {
+        switch (te.*) {
+            .Named => |n| try self.output.appendSlice(self.allocator, n),
+            .Generic => |g| {
+                try self.output.appendSlice(self.allocator, g.base);
+                try self.output.append(self.allocator, '<');
+                for (g.args, 0..) |arg, i| {
+                    if (i > 0) try self.output.appendSlice(self.allocator, ", ");
+                    try self.formatTypeExpr(arg);
+                }
+                try self.output.append(self.allocator, '>');
+            },
+            .Reference => |r| {
+                try self.output.append(self.allocator, '&');
+                if (r.is_mut) try self.output.appendSlice(self.allocator, "mut ");
+                try self.formatTypeExpr(r.inner);
+            },
+            .Array => |a| {
+                try self.output.append(self.allocator, '[');
+                try self.formatTypeExpr(a.element);
+                try self.output.append(self.allocator, ']');
+            },
+            .Tuple => |elems| {
+                try self.output.append(self.allocator, '(');
+                for (elems, 0..) |e, i| {
+                    if (i > 0) try self.output.appendSlice(self.allocator, ", ");
+                    try self.formatTypeExpr(e);
+                }
+                try self.output.append(self.allocator, ')');
+            },
+            .Function => |f| {
+                try self.output.appendSlice(self.allocator, "fn(");
+                for (f.params, 0..) |p, i| {
+                    if (i > 0) try self.output.appendSlice(self.allocator, ", ");
+                    try self.formatTypeExpr(p);
+                }
+                try self.output.appendSlice(self.allocator, ") -> ");
+                try self.formatTypeExpr(f.return_type);
+            },
+            .Optional => |inner| {
+                try self.output.append(self.allocator, '?');
+                try self.formatTypeExpr(inner);
+            },
+            .SelfType => try self.output.appendSlice(self.allocator, "Self"),
+            .AssociatedType => |at| {
+                try self.formatTypeExpr(at.base);
+                try self.output.appendSlice(self.allocator, "::");
+                try self.output.appendSlice(self.allocator, at.name);
+            },
+        }
+    }
+
+    fn formatGenericParams(self: *Formatter, params: []const ast.GenericParam) !void {
+        if (params.len == 0) return;
+        try self.output.append(self.allocator, '<');
+        for (params, 0..) |gp, i| {
+            if (i > 0) try self.output.appendSlice(self.allocator, ", ");
+            try self.output.appendSlice(self.allocator, gp.name);
+            if (gp.bounds.len > 0) {
+                try self.output.appendSlice(self.allocator, ": ");
+                for (gp.bounds, 0..) |b, bi| {
+                    if (bi > 0) try self.output.appendSlice(self.allocator, " + ");
+                    try self.output.appendSlice(self.allocator, b);
+                }
+            }
+        }
+        try self.output.append(self.allocator, '>');
+    }
+
+    fn formatTraitDecl(self: *Formatter, tr: *const ast.TraitDecl) !void {
+        try self.writeIndent();
+        if (tr.is_public) try self.output.appendSlice(self.allocator, "pub ");
+        try self.output.appendSlice(self.allocator, "trait ");
+        try self.output.appendSlice(self.allocator, tr.name);
+        try self.formatGenericParams(tr.generic_params);
+        if (tr.super_traits.len > 0) {
+            try self.output.appendSlice(self.allocator, ": ");
+            for (tr.super_traits, 0..) |st, i| {
+                if (i > 0) try self.output.appendSlice(self.allocator, " + ");
+                try self.output.appendSlice(self.allocator, st);
+            }
+        }
+        try self.writeOpenBrace();
+        self.indent_level += 1;
+        for (tr.associated_types) |at| {
+            try self.writeIndent();
+            try self.output.appendSlice(self.allocator, "type ");
+            try self.output.appendSlice(self.allocator, at.name);
+            try self.output.append(self.allocator, '\n');
+        }
+        for (tr.methods) |m| {
+            try self.writeIndent();
+            if (m.is_async) try self.output.appendSlice(self.allocator, "async ");
+            try self.output.appendSlice(self.allocator, "fn ");
+            try self.output.appendSlice(self.allocator, m.name);
+            try self.output.append(self.allocator, '(');
+            for (m.params, 0..) |p, pi| {
+                if (pi > 0) try self.output.appendSlice(self.allocator, ", ");
+                if (p.is_mut) try self.output.appendSlice(self.allocator, "mut ");
+                try self.output.appendSlice(self.allocator, p.name);
+                if (!p.is_self) {
+                    try self.output.appendSlice(self.allocator, ": ");
+                    try self.formatTypeExpr(p.type_expr);
+                }
+            }
+            try self.output.append(self.allocator, ')');
+            if (m.return_type) |rt| {
+                try self.output.appendSlice(self.allocator, " -> ");
+                try self.formatTypeExpr(rt);
+            }
+            if (m.default_body) |body| {
+                try self.writeOpenBrace();
+                self.indent_level += 1;
+                for (body.statements) |s| {
+                    try self.formatStatement(s);
+                    try self.output.append(self.allocator, '\n');
+                }
+                self.indent_level -= 1;
+                try self.writeIndent();
+                try self.output.append(self.allocator, '}');
+            }
+            try self.output.append(self.allocator, '\n');
+        }
+        self.indent_level -= 1;
+        try self.writeIndent();
+        try self.output.append(self.allocator, '}');
+    }
+
+    fn formatImplDecl(self: *Formatter, im: *const ast.ImplDecl) !void {
+        try self.writeIndent();
+        try self.output.appendSlice(self.allocator, "impl");
+        try self.formatGenericParams(im.generic_params);
+        try self.output.append(self.allocator, ' ');
+        if (im.trait_name) |tn| {
+            try self.output.appendSlice(self.allocator, tn);
+            try self.output.appendSlice(self.allocator, " for ");
+        }
+        try self.formatTypeExpr(im.for_type);
+        try self.writeOpenBrace();
+        self.indent_level += 1;
+        for (im.methods) |method| {
+            try self.formatFnDecl(method);
+            try self.output.append(self.allocator, '\n');
+        }
+        self.indent_level -= 1;
+        try self.writeIndent();
+        try self.output.append(self.allocator, '}');
+    }
+
+    fn formatExtendDecl(self: *Formatter, ex: *const ast.ExtendDecl) !void {
+        try self.writeIndent();
+        try self.output.appendSlice(self.allocator, "extend ");
+        try self.formatTypeExpr(ex.target_type);
+        try self.writeOpenBrace();
+        self.indent_level += 1;
+        for (ex.methods) |method| {
+            try self.formatFnDecl(method);
+            try self.output.append(self.allocator, '\n');
+        }
+        self.indent_level -= 1;
+        try self.writeIndent();
+        try self.output.append(self.allocator, '}');
+    }
+
+    fn formatPattern(self: *Formatter, pat: *const ast.Pattern) !void {
+        switch (pat.*) {
+            .Wildcard => try self.output.append(self.allocator, '_'),
+            .Identifier => |id| try self.output.appendSlice(self.allocator, id.name),
+            .IntLiteral => |v| {
+                const s = try std.fmt.allocPrint(self.allocator, "{d}", .{v});
+                defer self.allocator.free(s);
+                try self.output.appendSlice(self.allocator, s);
+            },
+            .BoolLiteral => |b| try self.output.appendSlice(self.allocator, if (b) "true" else "false"),
+            .StringLiteral => |s| try self.writeStringLiteral(s),
+            .EnumVariant => |ev| {
+                try self.output.appendSlice(self.allocator, ev.variant_name);
+                if (ev.payload) |pl| {
+                    try self.output.append(self.allocator, '(');
+                    try self.formatPattern(pl);
+                    try self.output.append(self.allocator, ')');
+                }
+            },
+            else => try self.output.append(self.allocator, '_'),
         }
     }
 
@@ -166,9 +581,23 @@ pub const Formatter = struct {
         for (decl.variants, 0..) |variant, i| {
             try self.writeIndent();
             try self.output.appendSlice(self.allocator, variant.name);
+            if (variant.data_type) |dt| {
+                try self.output.append(self.allocator, '(');
+                try self.output.appendSlice(self.allocator, dt);
+                try self.output.append(self.allocator, ')');
+            }
+            if (variant.value) |val| {
+                const vs = try std.fmt.allocPrint(self.allocator, " = {d}", .{val});
+                defer self.allocator.free(vs);
+                try self.output.appendSlice(self.allocator, vs);
+            }
             if (i + 1 < decl.variants.len or self.opts.trailing_comma) {
                 try self.output.append(self.allocator, ',');
             }
+            try self.output.append(self.allocator, '\n');
+        }
+        for (decl.methods) |method| {
+            try self.formatFnDecl(method);
             try self.output.append(self.allocator, '\n');
         }
         self.indent_level -= 1;
@@ -223,12 +652,14 @@ pub const Formatter = struct {
     fn formatFnDecl(self: *Formatter, fn_decl: *const ast.FnDecl) !void {
         try self.writeIndent();
         if (fn_decl.is_public) try self.output.appendSlice(self.allocator, "pub ");
+        if (fn_decl.is_extern) try self.output.appendSlice(self.allocator, "extern ");
         if (fn_decl.is_exported) try self.output.appendSlice(self.allocator, "export ");
         if (fn_decl.is_inline) try self.output.appendSlice(self.allocator, "inline ");
         if (fn_decl.is_unsafe) try self.output.appendSlice(self.allocator, "unsafe ");
         if (fn_decl.is_async) try self.output.appendSlice(self.allocator, "async ");
         try self.output.appendSlice(self.allocator, "fn ");
         try self.output.appendSlice(self.allocator, fn_decl.name);
+        try self.formatGenericParams(fn_decl.type_params);
         try self.output.append(self.allocator, '(');
 
         for (fn_decl.params, 0..) |param, i| {
@@ -245,6 +676,34 @@ pub const Formatter = struct {
         if (fn_decl.return_type) |ret_type| {
             try self.output.appendSlice(self.allocator, ": ");
             try self.output.appendSlice(self.allocator, ret_type);
+        }
+
+        for (fn_decl.requires_clauses) |req| {
+            try self.output.appendSlice(self.allocator, " requires ");
+            try self.formatExpression(req.condition);
+        }
+        for (fn_decl.ensures_clauses) |ens| {
+            try self.output.appendSlice(self.allocator, " ensures ");
+            try self.formatExpression(ens.condition);
+        }
+        if (fn_decl.where_clauses.len > 0) {
+            try self.output.appendSlice(self.allocator, " where ");
+            for (fn_decl.where_clauses, 0..) |wc, wi| {
+                if (wi > 0) try self.output.appendSlice(self.allocator, ", ");
+                try self.output.appendSlice(self.allocator, wc.type_param);
+                if (wc.trait_bounds.len > 0) {
+                    try self.output.appendSlice(self.allocator, ": ");
+                    for (wc.trait_bounds, 0..) |b, bi| {
+                        if (bi > 0) try self.output.appendSlice(self.allocator, " + ");
+                        try self.output.appendSlice(self.allocator, b);
+                    }
+                }
+            }
+        }
+
+        if (fn_decl.is_forward_decl) {
+            try self.writeSemicolonIfEnabled();
+            return;
         }
 
         try self.writeOpenBrace();
@@ -358,7 +817,13 @@ pub const Formatter = struct {
             },
             .UnaryExpr => |unary| {
                 try self.formatUnaryOp(unary.op);
+                const needs_parens = switch (unary.operand.*) {
+                    .BinaryExpr, .TernaryExpr, .AssignmentExpr, .NullCoalesceExpr, .ElvisExpr, .PipeExpr, .IsExpr => true,
+                    else => false,
+                };
+                if (needs_parens) try self.output.append(self.allocator, '(');
                 try self.formatExpression(unary.operand);
+                if (needs_parens) try self.output.append(self.allocator, ')');
             },
             .CallExpr => |call| {
                 try self.formatExpression(call.callee);
@@ -409,7 +874,256 @@ pub const Formatter = struct {
                 try self.output.appendSlice(self.allocator, " = ");
                 try self.formatExpression(assign.value);
             },
-            else => {},
+            .CharLiteral => |ch| {
+                try self.output.append(self.allocator, '\'');
+                for (ch.value) |c| {
+                    switch (c) {
+                        '\'' => try self.output.appendSlice(self.allocator, "\\'"),
+                        '\\' => try self.output.appendSlice(self.allocator, "\\\\"),
+                        '\n' => try self.output.appendSlice(self.allocator, "\\n"),
+                        '\r' => try self.output.appendSlice(self.allocator, "\\r"),
+                        '\t' => try self.output.appendSlice(self.allocator, "\\t"),
+                        0 => try self.output.appendSlice(self.allocator, "\\0"),
+                        else => try self.output.append(self.allocator, c),
+                    }
+                }
+                try self.output.append(self.allocator, '\'');
+            },
+            .InterpolatedString => |istr| {
+                const quote: u8 = switch (self.opts.quote_style) {
+                    .single => '\'',
+                    .double => '"',
+                };
+                try self.output.append(self.allocator, quote);
+                for (istr.parts, 0..) |part, idx| {
+                    for (part) |c| {
+                        switch (c) {
+                            '"' => if (quote == '"') try self.output.appendSlice(self.allocator, "\\\"") else try self.output.append(self.allocator, c),
+                            '\'' => if (quote == '\'') try self.output.appendSlice(self.allocator, "\\'") else try self.output.append(self.allocator, c),
+                            '\\' => try self.output.appendSlice(self.allocator, "\\\\"),
+                            '\n' => try self.output.appendSlice(self.allocator, "\\n"),
+                            '\r' => try self.output.appendSlice(self.allocator, "\\r"),
+                            '\t' => try self.output.appendSlice(self.allocator, "\\t"),
+                            else => try self.output.append(self.allocator, c),
+                        }
+                    }
+                    if (idx < istr.expressions.len) {
+                        try self.output.appendSlice(self.allocator, "${");
+                        try self.formatExpression(&istr.expressions[idx]);
+                        try self.output.append(self.allocator, '}');
+                    }
+                }
+                try self.output.append(self.allocator, quote);
+            },
+            .StructLiteral => |sl| {
+                try self.output.appendSlice(self.allocator, sl.type_name);
+                try self.output.appendSlice(self.allocator, " { ");
+                for (sl.fields, 0..) |f, i| {
+                    if (i > 0) try self.output.appendSlice(self.allocator, ", ");
+                    try self.output.appendSlice(self.allocator, f.name);
+                    if (!f.is_shorthand) {
+                        try self.output.appendSlice(self.allocator, ": ");
+                        try self.formatExpression(f.value);
+                    }
+                }
+                try self.output.appendSlice(self.allocator, " }");
+            },
+            .IfExpr => |ie| {
+                try self.output.appendSlice(self.allocator, "if ");
+                try self.formatExpression(ie.condition);
+                try self.output.appendSlice(self.allocator, " { ");
+                try self.formatExpression(ie.then_branch);
+                try self.output.appendSlice(self.allocator, " } else { ");
+                try self.formatExpression(ie.else_branch);
+                try self.output.appendSlice(self.allocator, " }");
+            },
+            .ClosureExpr => |cl| {
+                if (cl.is_async) try self.output.appendSlice(self.allocator, "async ");
+                if (cl.is_move) try self.output.appendSlice(self.allocator, "move ");
+                try self.output.append(self.allocator, '|');
+                for (cl.params, 0..) |p, i| {
+                    if (i > 0) try self.output.appendSlice(self.allocator, ", ");
+                    if (p.is_mut) try self.output.appendSlice(self.allocator, "mut ");
+                    try self.output.appendSlice(self.allocator, p.name);
+                    if (p.type_annotation) |ta| {
+                        try self.output.appendSlice(self.allocator, ": ");
+                        try self.formatTypeExpr(ta);
+                    }
+                }
+                try self.output.appendSlice(self.allocator, "| ");
+                switch (cl.body) {
+                    .Expression => |e| try self.formatExpression(e),
+                    .Block => |b| try self.formatBlockStmt(b),
+                }
+            },
+            .RangeExpr => |re| {
+                try self.formatExpression(re.start);
+                try self.output.appendSlice(self.allocator, if (re.inclusive) "..=" else "..");
+                try self.formatExpression(re.end);
+            },
+            .SliceExpr => |se| {
+                try self.formatExpression(se.array);
+                try self.output.append(self.allocator, '[');
+                if (se.start) |st| try self.formatExpression(st);
+                try self.output.appendSlice(self.allocator, if (se.inclusive) "..=" else "..");
+                if (se.end) |en| try self.formatExpression(en);
+                try self.output.append(self.allocator, ']');
+            },
+            .TupleExpr => |te| {
+                try self.output.append(self.allocator, '(');
+                for (te.elements, 0..) |e, i| {
+                    if (i > 0) try self.output.appendSlice(self.allocator, ", ");
+                    try self.formatExpression(e);
+                }
+                try self.output.append(self.allocator, ')');
+            },
+            .TypeCastExpr => |tc| {
+                try self.formatExpression(tc.value);
+                try self.output.appendSlice(self.allocator, " as ");
+                try self.output.appendSlice(self.allocator, tc.target_type);
+            },
+            .ComptimeExpr => |ce| {
+                try self.output.appendSlice(self.allocator, "comptime ");
+                try self.formatExpression(ce.expression);
+            },
+            .AwaitExpr => |ae| {
+                try self.output.appendSlice(self.allocator, "await ");
+                try self.formatExpression(ae.expression);
+            },
+            .SpawnExpr => |se| {
+                try self.output.appendSlice(self.allocator, "spawn ");
+                try self.formatExpression(se.expression);
+            },
+            .NullCoalesceExpr => |nc| {
+                try self.formatExpression(nc.left);
+                try self.output.appendSlice(self.allocator, " ?? ");
+                try self.formatExpression(nc.right);
+            },
+            .SafeNavExpr => |sn| {
+                try self.formatExpression(sn.object);
+                try self.output.appendSlice(self.allocator, "?.");
+                try self.output.appendSlice(self.allocator, sn.member);
+            },
+            .ElvisExpr => |ev| {
+                try self.formatExpression(ev.left);
+                try self.output.appendSlice(self.allocator, " ?: ");
+                try self.formatExpression(ev.right);
+            },
+            .SafeIndexExpr => |si| {
+                try self.formatExpression(si.object);
+                try self.output.appendSlice(self.allocator, "?[");
+                try self.formatExpression(si.index);
+                try self.output.append(self.allocator, ']');
+            },
+            .PipeExpr => |pe| {
+                try self.formatExpression(pe.left);
+                try self.output.appendSlice(self.allocator, " |> ");
+                try self.formatExpression(pe.right);
+            },
+            .SpreadExpr => |sp| {
+                try self.output.appendSlice(self.allocator, "...");
+                try self.formatExpression(sp.operand);
+            },
+            .IsExpr => |is_e| {
+                try self.formatExpression(is_e.value);
+                try self.output.appendSlice(self.allocator, if (is_e.negated) " is not " else " is ");
+                try self.output.appendSlice(self.allocator, is_e.type_name);
+            },
+            .ReturnExpr => |re| {
+                try self.output.appendSlice(self.allocator, "return");
+                if (re.value) |v| {
+                    try self.output.append(self.allocator, ' ');
+                    try self.formatExpression(v);
+                }
+            },
+            .StaticCallExpr => |sc| {
+                try self.output.appendSlice(self.allocator, sc.type_name);
+                try self.output.appendSlice(self.allocator, "::");
+                try self.output.appendSlice(self.allocator, sc.method_name);
+                try self.output.append(self.allocator, '(');
+                for (sc.args, 0..) |a, i| {
+                    if (i > 0) try self.output.appendSlice(self.allocator, ", ");
+                    try self.formatExpression(a);
+                }
+                try self.output.append(self.allocator, ')');
+            },
+            .BlockExpr => |be| {
+                if (be.is_unsafe) try self.output.appendSlice(self.allocator, "unsafe ");
+                try self.output.appendSlice(self.allocator, "{\n");
+                self.indent_level += 1;
+                for (be.statements) |s| {
+                    try self.formatStatement(s);
+                    try self.output.append(self.allocator, '\n');
+                }
+                self.indent_level -= 1;
+                try self.writeIndent();
+                try self.output.append(self.allocator, '}');
+            },
+            .InlineAsm => |ia| {
+                try self.output.appendSlice(self.allocator, "asm(");
+                try self.writeStringLiteral(ia.instruction);
+                try self.output.append(self.allocator, ')');
+            },
+            .ArrayRepeat => |ar| {
+                try self.output.append(self.allocator, '[');
+                try self.formatExpression(ar.value);
+                try self.output.appendSlice(self.allocator, "; ");
+                if (ar.count_expr) |ce| {
+                    try self.formatExpression(ce);
+                } else {
+                    try self.output.appendSlice(self.allocator, ar.count);
+                }
+                try self.output.append(self.allocator, ']');
+            },
+            .MapLiteral => |ml| {
+                try self.output.appendSlice(self.allocator, "{ ");
+                for (ml.entries, 0..) |entry, i| {
+                    if (i > 0) try self.output.appendSlice(self.allocator, ", ");
+                    try self.formatExpression(entry.key);
+                    try self.output.appendSlice(self.allocator, ": ");
+                    try self.formatExpression(entry.value);
+                }
+                try self.output.appendSlice(self.allocator, " }");
+            },
+            .MatchExpr => |me| {
+                try self.output.appendSlice(self.allocator, "match ");
+                try self.formatExpression(me.value);
+                try self.writeOpenBrace();
+                self.indent_level += 1;
+                for (me.arms) |arm| {
+                    try self.writeIndent();
+                    try self.formatPattern(arm.pattern);
+                    if (arm.guard) |g| {
+                        try self.output.appendSlice(self.allocator, " if ");
+                        try self.formatExpression(g);
+                    }
+                    try self.output.appendSlice(self.allocator, " => ");
+                    try self.formatExpression(arm.body);
+                    try self.output.appendSlice(self.allocator, ",\n");
+                }
+                self.indent_level -= 1;
+                try self.writeIndent();
+                try self.output.append(self.allocator, '}');
+            },
+            .GenericTypeExpr => |gt| {
+                try self.output.appendSlice(self.allocator, gt.base_type);
+                try self.output.append(self.allocator, '<');
+                for (gt.type_args, 0..) |ta, i| {
+                    if (i > 0) try self.output.appendSlice(self.allocator, ", ");
+                    try self.output.appendSlice(self.allocator, ta);
+                }
+                try self.output.append(self.allocator, '>');
+            },
+            .MacroExpr => |mc| {
+                try self.output.appendSlice(self.allocator, mc.name);
+                try self.output.appendSlice(self.allocator, "!(");
+                for (mc.args, 0..) |a, i| {
+                    if (i > 0) try self.output.appendSlice(self.allocator, ", ");
+                    try self.formatExpression(a);
+                }
+                try self.output.append(self.allocator, ')');
+            },
+            else => return error.UnsupportedSyntax,
         }
     }
 

@@ -221,6 +221,35 @@ pub const DocGenerator = struct {
         }
     }
 
+    fn writeHtmlEscaped(writer: anytype, text: []const u8) !void {
+        for (text) |c| {
+            switch (c) {
+                '&' => try writer.writeAll("&amp;"),
+                '<' => try writer.writeAll("&lt;"),
+                '>' => try writer.writeAll("&gt;"),
+                '"' => try writer.writeAll("&quot;"),
+                '\'' => try writer.writeAll("&#39;"),
+                else => try writer.writeByte(c),
+            }
+        }
+    }
+
+    fn sanitizeDocFilename(allocator: std.mem.Allocator, name: []const u8) ![]u8 {
+        var buf = std.ArrayList(u8).init(allocator);
+        errdefer buf.deinit();
+        for (name) |c| {
+            if (std.ascii.isAlphanumeric(c) or c == '_' or c == '-') {
+                try buf.append(c);
+            } else {
+                try buf.append('_');
+            }
+        }
+        if (buf.items.len == 0) {
+            try buf.appendSlice("item");
+        }
+        return buf.toOwnedSlice();
+    }
+
     /// Generate index HTML
     fn generateIndexHTML(self: *DocGenerator) !void {
         const index_path = try std.fs.path.join(self.allocator, &[_][]const u8{ self.output_dir, "index.html" });
@@ -254,18 +283,25 @@ pub const DocGenerator = struct {
         try writer.writeAll("  <h2>Functions</h2>\n");
         for (self.docs.items) |doc| {
             if (doc.kind == .Function) {
-                try writer.print("  <div class='item'>\n", .{});
-                try writer.print("    <h3><a href='{s}.html'>{s}</a>", .{ doc.name, doc.name });
+                const safe_name = try sanitizeDocFilename(self.allocator, doc.name);
+                defer self.allocator.free(safe_name);
+                try writer.writeAll("  <div class='item'>\n    <h3><a href='");
+                try writer.writeAll(safe_name);
+                try writer.writeAll(".html'>");
+                try writeHtmlEscaped(writer, doc.name);
+                try writer.writeAll("</a>");
                 if (!doc.is_public) {
                     try writer.writeAll(" <span style='color: #6b7280; font-size: 0.9em;'>(private)</span>");
                 }
-                try writer.writeAll("</h3>\n");
-                try writer.print("    <div class='signature'>{s}</div>\n", .{doc.signature});
+                try writer.writeAll("</h3>\n    <div class='signature'>");
+                try writeHtmlEscaped(writer, doc.signature);
+                try writer.writeAll("</div>\n");
                 if (doc.description.len > 0) {
                     // Show first line of description
                     var first_line_end = std.mem.indexOfScalar(u8, doc.description, '\n') orelse doc.description.len;
                     if (first_line_end > 100) first_line_end = 100;
-                    try writer.print("    <p>{s}", .{doc.description[0..first_line_end]});
+                    try writer.writeAll("    <p>");
+                    try writeHtmlEscaped(writer, doc.description[0..first_line_end]);
                     if (first_line_end < doc.description.len) {
                         try writer.writeAll("...");
                     }
@@ -290,18 +326,25 @@ pub const DocGenerator = struct {
         try writer.writeAll("  <h2>Structs</h2>\n");
         for (self.docs.items) |doc| {
             if (doc.kind == .Struct) {
-                try writer.print("  <div class='item'>\n", .{});
-                try writer.print("    <h3><a href='{s}.html'>{s}</a>", .{ doc.name, doc.name });
+                const safe_name = try sanitizeDocFilename(self.allocator, doc.name);
+                defer self.allocator.free(safe_name);
+                try writer.writeAll("  <div class='item'>\n    <h3><a href='");
+                try writer.writeAll(safe_name);
+                try writer.writeAll(".html'>");
+                try writeHtmlEscaped(writer, doc.name);
+                try writer.writeAll("</a>");
                 if (!doc.is_public) {
                     try writer.writeAll(" <span style='color: #6b7280; font-size: 0.9em;'>(private)</span>");
                 }
-                try writer.writeAll("</h3>\n");
-                try writer.print("    <div class='signature'>{s}</div>\n", .{doc.signature});
+                try writer.writeAll("</h3>\n    <div class='signature'>");
+                try writeHtmlEscaped(writer, doc.signature);
+                try writer.writeAll("</div>\n");
                 if (doc.description.len > 0) {
                     // Show first line of description
                     var first_line_end = std.mem.indexOfScalar(u8, doc.description, '\n') orelse doc.description.len;
                     if (first_line_end > 100) first_line_end = 100;
-                    try writer.print("    <p>{s}", .{doc.description[0..first_line_end]});
+                    try writer.writeAll("    <p>");
+                    try writeHtmlEscaped(writer, doc.description[0..first_line_end]);
                     if (first_line_end < doc.description.len) {
                         try writer.writeAll("...");
                     }
@@ -322,65 +365,65 @@ pub const DocGenerator = struct {
 
     /// Generate documentation HTML for a single item
     fn generateDocHTML(self: *DocGenerator, doc: DocItem) !void {
-        // Create filename from item name (sanitized)
-        var filename = std.ArrayList(u8).init(self.allocator);
-        defer filename.deinit();
+        // Sanitize filename to prevent path traversal outside output_dir
+        const safe_name = try sanitizeDocFilename(self.allocator, doc.name);
+        defer self.allocator.free(safe_name);
 
-        try filename.appendSlice(doc.name);
-        try filename.appendSlice(".html");
+        const filename = try std.fmt.allocPrint(self.allocator, "{s}.html", .{safe_name});
+        defer self.allocator.free(filename);
 
-        // Create full path
-        var path_buf = std.ArrayList(u8).init(self.allocator);
-        defer path_buf.deinit();
-
-        try path_buf.appendSlice(self.output_dir);
-        try path_buf.append('/');
-        try path_buf.appendSlice(filename.items);
+        const full_path = try std.fs.path.join(self.allocator, &.{ self.output_dir, filename });
+        defer self.allocator.free(full_path);
 
         // Create and write HTML file
-        const file = try std.fs.cwd().createFile(path_buf.items, .{});
+        const file = try std.fs.cwd().createFile(full_path, .{});
         defer file.close();
 
         const writer = file.writer();
 
-        // Write HTML header
-        try writer.print(
+        // Write HTML header with escaped title, heading, and signature
+        try writer.writeAll(
             \\<!DOCTYPE html>
             \\<html>
             \\<head>
             \\  <meta charset="UTF-8">
-            \\  <title>{s} - Home Documentation</title>
+            \\  <title>
+        );
+        try writeHtmlEscaped(writer, doc.name);
+        try writer.writeAll(
+            \\ - Home Documentation</title>
             \\  <style>
-            \\    body {{ font-family: system-ui, -apple-system, sans-serif; max-width: 900px; margin: 0 auto; padding: 20px; background: #fafafa; }}
-            \\    .header {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 30px; }}
-            \\    .back-link {{ color: #7c3aed; text-decoration: none; }}
-            \\    .back-link:hover {{ text-decoration: underline; }}
-            \\    h1 {{ color: #1f2937; margin: 0; }}
-            \\    .visibility {{ color: #6b7280; font-size: 0.9em; font-weight: normal; }}
-            \\    .signature {{ background: #f3f4f6; padding: 15px; border-radius: 8px; font-family: 'Monaco', 'Courier New', monospace; border: 1px solid #e5e7eb; overflow-x: auto; }}
-            \\    .description {{ margin: 20px 0; line-height: 1.6; color: #374151; }}
-            \\    .section {{ margin: 30px 0; }}
-            \\    .section h3 {{ color: #4b5563; border-bottom: 2px solid #e5e7eb; padding-bottom: 8px; }}
-            \\    .params {{ margin-top: 20px; }}
-            \\    .param {{ margin: 15px 0; padding: 12px; background: white; border-radius: 6px; border-left: 3px solid #7c3aed; }}
-            \\    .param-name {{ font-weight: 600; color: #7c3aed; }}
-            \\    .param-type {{ color: #059669; font-family: monospace; }}
-            \\    .badges {{ margin: 15px 0; }}
-            \\    .badge {{ display: inline-block; padding: 4px 12px; border-radius: 12px; font-size: 0.85em; margin-right: 8px; }}
-            \\    .badge-generic {{ background: #d1fae5; color: #065f46; }}
-            \\    .badge-async {{ background: #fef3c7; color: #92400e; }}
-            \\    .badge-public {{ background: #dbeafe; color: #1e40af; }}
-            \\    .badge-private {{ background: #e5e7eb; color: #374151; }}
+            \\    body { font-family: system-ui, -apple-system, sans-serif; max-width: 900px; margin: 0 auto; padding: 20px; background: #fafafa; }
+            \\    .header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 30px; }
+            \\    .back-link { color: #7c3aed; text-decoration: none; }
+            \\    .back-link:hover { text-decoration: underline; }
+            \\    h1 { color: #1f2937; margin: 0; }
+            \\    .visibility { color: #6b7280; font-size: 0.9em; font-weight: normal; }
+            \\    .signature { background: #f3f4f6; padding: 15px; border-radius: 8px; font-family: 'Monaco', 'Courier New', monospace; border: 1px solid #e5e7eb; overflow-x: auto; }
+            \\    .description { margin: 20px 0; line-height: 1.6; color: #374151; }
+            \\    .section { margin: 30px 0; }
+            \\    .section h3 { color: #4b5563; border-bottom: 2px solid #e5e7eb; padding-bottom: 8px; }
+            \\    .params { margin-top: 20px; }
+            \\    .param { margin: 15px 0; padding: 12px; background: white; border-radius: 6px; border-left: 3px solid #7c3aed; }
+            \\    .param-name { font-weight: 600; color: #7c3aed; }
+            \\    .param-type { color: #059669; font-family: monospace; }
+            \\    .badges { margin: 15px 0; }
+            \\    .badge { display: inline-block; padding: 4px 12px; border-radius: 12px; font-size: 0.85em; margin-right: 8px; }
+            \\    .badge-generic { background: #d1fae5; color: #065f46; }
+            \\    .badge-async { background: #fef3c7; color: #92400e; }
+            \\    .badge-public { background: #dbeafe; color: #1e40af; }
+            \\    .badge-private { background: #e5e7eb; color: #374151; }
             \\  </style>
             \\</head>
             \\<body>
             \\  <div class="header">
-            \\    <h1>{s} <span class="visibility">({s})</span></h1>
-            \\    <a href="index.html" class="back-link">← Back to Index</a>
-            \\  </div>
-            \\  <div class="signature"><code>{s}</code></div>
-            \\
-        , .{ doc.name, if (doc.is_public) "public" else "private", doc.signature });
+            \\    <h1>
+        );
+        try writeHtmlEscaped(writer, doc.name);
+        try writer.print(" <span class=\"visibility\">({s})</span></h1>\n", .{if (doc.is_public) "public" else "private"});
+        try writer.writeAll("    <a href=\"index.html\" class=\"back-link\">← Back to Index</a>\n  </div>\n  <div class=\"signature\"><code>");
+        try writeHtmlEscaped(writer, doc.signature);
+        try writer.writeAll("</code></div>\n");
 
         // Write badges
         if (doc.generics.len > 0 or doc.is_async or doc.is_public) {
@@ -401,7 +444,9 @@ pub const DocGenerator = struct {
 
         // Write description
         if (doc.description.len > 0) {
-            try writer.print("  <div class=\"description\">{s}</div>\n", .{doc.description});
+            try writer.writeAll("  <div class=\"description\">");
+            try writeHtmlEscaped(writer, doc.description);
+            try writer.writeAll("</div>\n");
         }
 
         // Write parameters
@@ -410,10 +455,14 @@ pub const DocGenerator = struct {
             try writer.writeAll("    <h3>Parameters</h3>\n");
             try writer.writeAll("    <div class=\"params\">\n");
             for (doc.params) |param| {
-                try writer.writeAll("      <div class=\"param\">\n");
-                try writer.print("        <span class=\"param-name\">{s}</span>: <span class=\"param-type\">{s}</span>", .{ param.name, param.type_name });
+                try writer.writeAll("      <div class=\"param\">\n        <span class=\"param-name\">");
+                try writeHtmlEscaped(writer, param.name);
+                try writer.writeAll("</span>: <span class=\"param-type\">");
+                try writeHtmlEscaped(writer, param.type_name);
+                try writer.writeAll("</span>");
                 if (param.description.len > 0) {
-                    try writer.print("<br>{s}", .{param.description});
+                    try writer.writeAll("<br>");
+                    try writeHtmlEscaped(writer, param.description);
                 }
                 try writer.writeAll("\n      </div>\n");
             }
@@ -424,9 +473,9 @@ pub const DocGenerator = struct {
         // Write return type
         if (doc.return_type) |ret_type| {
             try writer.writeAll("  <div class=\"section\">\n");
-            try writer.writeAll("    <h3>Returns</h3>\n");
-            try writer.print("    <div class=\"param-type\">{s}</div>\n", .{ret_type});
-            try writer.writeAll("  </div>\n");
+            try writer.writeAll("    <h3>Returns</h3>\n    <div class=\"param-type\">");
+            try writeHtmlEscaped(writer, ret_type);
+            try writer.writeAll("</div>\n  </div>\n");
         }
 
         // Write footer

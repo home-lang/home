@@ -86,6 +86,7 @@ pub const DocParser = struct {
                 self.allocator.free(entry.value_ptr.*);
             }
             doc.tags.deinit();
+            self.allocator.free(doc.location.file);
         }
         self.docs.deinit();
     }
@@ -99,9 +100,9 @@ pub const DocParser = struct {
 
     fn parseStatement(self: *DocParser, stmt: *ast.Stmt, file: []const u8) !void {
         switch (stmt.*) {
-            .FunctionDecl => |*func| {
+            .FnDecl => |func| {
                 if (func.doc_comment) |doc_comment| {
-                    const doc_item = try self.parseDocComment(
+                    var doc_item = try self.parseDocComment(
                         doc_comment,
                         .function,
                         func.name,
@@ -111,12 +112,13 @@ pub const DocParser = struct {
 
                     // Add signature
                     var sig_buffer = std.ArrayList(u8).init(self.allocator);
+                    errdefer sig_buffer.deinit();
                     const writer = sig_buffer.writer();
 
                     try writer.print("fn {s}(", .{func.name});
                     for (func.params, 0..) |param, i| {
                         if (i > 0) try writer.writeAll(", ");
-                        try writer.print("{s}: {s}", .{ param.name, param.type_annotation });
+                        try writer.print("{s}: {s}", .{ param.name, param.type_name });
                     }
                     try writer.writeByte(')');
 
@@ -129,7 +131,7 @@ pub const DocParser = struct {
                     try self.docs.append(doc_item);
                 }
             },
-            .StructDecl => |*struct_decl| {
+            .StructDecl => |struct_decl| {
                 if (struct_decl.doc_comment) |doc_comment| {
                     const doc_item = try self.parseDocComment(
                         doc_comment,
@@ -141,7 +143,7 @@ pub const DocParser = struct {
                     try self.docs.append(doc_item);
                 }
             },
-            .EnumDecl => |*enum_decl| {
+            .EnumDecl => |enum_decl| {
                 if (enum_decl.doc_comment) |doc_comment| {
                     const doc_item = try self.parseDocComment(
                         doc_comment,
@@ -166,18 +168,43 @@ pub const DocParser = struct {
         line: usize,
     ) !DocItem {
         var description = std.ArrayList(u8).init(self.allocator);
+        errdefer description.deinit();
         var params = std.ArrayList(DocItem.ParamDoc).init(self.allocator);
+        errdefer {
+            for (params.items) |*p| {
+                self.allocator.free(p.name);
+                if (p.type_name) |t| self.allocator.free(t);
+                self.allocator.free(p.description);
+            }
+            params.deinit();
+        }
         var examples = std.ArrayList(DocItem.Example).init(self.allocator);
+        errdefer {
+            for (examples.items) |*e| {
+                if (e.description) |d| self.allocator.free(d);
+                self.allocator.free(e.code);
+            }
+            examples.deinit();
+        }
         var tags = std.StringHashMap([]const u8).init(self.allocator);
+        errdefer {
+            var it = tags.iterator();
+            while (it.next()) |entry| {
+                self.allocator.free(entry.key_ptr.*);
+                self.allocator.free(entry.value_ptr.*);
+            }
+            tags.deinit();
+        }
         var returns: ?[]const u8 = null;
+        errdefer if (returns) |r| self.allocator.free(r);
 
         var lines = std.mem.splitScalar(u8, comment, '\n');
         var in_example = false;
         var example_buffer = std.ArrayList(u8).init(self.allocator);
         defer example_buffer.deinit();
 
-        while (lines.next()) |line| {
-            const trimmed = std.mem.trim(u8, line, " \t\r///");
+        while (lines.next()) |comment_line| {
+            const trimmed = std.mem.trim(u8, comment_line, " \t\r///");
 
             if (trimmed.len == 0) continue;
 
@@ -186,7 +213,9 @@ pub const DocParser = struct {
                 const param = try self.parseParamTag(trimmed);
                 try params.append(param);
             } else if (std.mem.startsWith(u8, trimmed, "@return")) {
-                returns = try self.allocator.dupe(u8, std.mem.trim(u8, trimmed[7..], " "));
+                const new_ret = try self.allocator.dupe(u8, std.mem.trim(u8, trimmed[7..], " "));
+                if (returns) |old| self.allocator.free(old);
+                returns = new_ret;
             } else if (std.mem.startsWith(u8, trimmed, "@example")) {
                 in_example = true;
                 example_buffer.clearRetainingCapacity();
@@ -197,10 +226,16 @@ pub const DocParser = struct {
                 const space_idx = std.mem.indexOf(u8, trimmed, " ") orelse continue;
                 const tag_name = trimmed[1..space_idx];
                 const tag_value = std.mem.trim(u8, trimmed[space_idx + 1 ..], " ");
-                try tags.put(
-                    try self.allocator.dupe(u8, tag_name),
-                    try self.allocator.dupe(u8, tag_value),
-                );
+                const val_copy = try self.allocator.dupe(u8, tag_value);
+                errdefer self.allocator.free(val_copy);
+                if (tags.getPtr(tag_name)) |existing_val| {
+                    self.allocator.free(existing_val.*);
+                    existing_val.* = val_copy;
+                } else {
+                    const key_copy = try self.allocator.dupe(u8, tag_name);
+                    errdefer self.allocator.free(key_copy);
+                    try tags.put(key_copy, val_copy);
+                }
             } else if (in_example) {
                 if (std.mem.startsWith(u8, trimmed, "@")) {
                     // End of example
@@ -309,7 +344,8 @@ pub const DocParser = struct {
 pub const ModuleDoc = struct {
     allocator: std.mem.Allocator,
     name: []const u8,
-    description: []const u8,
+    description: ?[]const u8,
+    owns_name: bool,
     items: std.ArrayList(DocParser.DocItem),
     submodules: std.ArrayList(*ModuleDoc),
 
@@ -317,15 +353,16 @@ pub const ModuleDoc = struct {
         return .{
             .allocator = allocator,
             .name = name,
-            .description = "",
+            .description = null,
+            .owns_name = false,
             .items = std.ArrayList(DocParser.DocItem).init(allocator),
             .submodules = std.ArrayList(*ModuleDoc).init(allocator),
         };
     }
 
     pub fn deinit(self: *ModuleDoc) void {
-        self.allocator.free(self.name);
-        self.allocator.free(self.description);
+        if (self.owns_name) self.allocator.free(self.name);
+        if (self.description) |desc| self.allocator.free(desc);
         self.items.deinit();
         for (self.submodules.items) |submod| {
             submod.deinit();

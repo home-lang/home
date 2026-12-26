@@ -44,9 +44,12 @@ pub const ThreadPool = struct {
             mutex.lock();
             defer mutex.unlock();
 
-            // .monotonic because the store we care about (the one that stores 1 to
+            // .monotonic because the store we care about (the one that stores 2 to
             // indicate the thread pool is initialized) is guarded by the mutex.
-            if (ref_count.load(.monotonic) != 0) return &thread_pool;
+            if (ref_count.load(.monotonic) != 0) {
+                _ = ref_count.fetchAdd(1, .monotonic);
+                return &thread_pool;
+            }
             thread_pool = .init(.{
                 .max_threads = @max(@min(bun.getThreadCount(), 4), 2),
                 // Use a much smaller stack size for the IO thread pool
@@ -81,6 +84,7 @@ pub const ThreadPool = struct {
             if (ref_count.load(.monotonic) != 0) return false;
             thread_pool.deinit();
             thread_pool = undefined;
+            return true;
         }
     };
 
@@ -93,7 +97,7 @@ pub const ThreadPool = struct {
             break :blk pool;
         };
         var this = initWithPool(v2, pool);
-        this.worker_pool_is_owned = false;
+        this.worker_pool_is_owned = (worker_pool == null);
         return this;
     }
 

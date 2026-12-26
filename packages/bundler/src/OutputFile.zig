@@ -253,6 +253,17 @@ pub fn init(options: Options) OutputFile {
     };
 }
 
+fn isSafeRelativeOutputPath(p: []const u8) bool {
+    if (p.len == 0) return false;
+    if (std.fs.path.isAbsolute(p)) return false;
+    if (std.mem.indexOfScalar(u8, p, 0) != null) return false;
+    var it = std.mem.splitAny(u8, p, "/\\");
+    while (it.next()) |seg| {
+        if (std.mem.eql(u8, seg, "..")) return false;
+    }
+    return true;
+}
+
 pub fn writeToDisk(f: OutputFile, root_dir: std.fs.Dir, root_dir_path: []const u8) !void {
     switch (f.value) {
         .noop => {},
@@ -263,10 +274,11 @@ pub fn writeToDisk(f: OutputFile, root_dir: std.fs.Dir, root_dir_path: []const u
             var rel_path = f.dest_path;
             if (f.dest_path.len > root_dir_path.len) {
                 rel_path = resolve_path.relative(root_dir_path, f.dest_path);
-                if (std.fs.path.dirname(rel_path)) |parent| {
-                    if (parent.len > root_dir_path.len) {
-                        try root_dir.makePath(parent);
-                    }
+            }
+            if (!isSafeRelativeOutputPath(rel_path)) return error.InvalidOutputPath;
+            if (std.fs.path.dirname(rel_path)) |parent| {
+                if (parent.len > 0) {
+                    try root_dir.makePath(parent);
                 }
             }
 
@@ -302,22 +314,20 @@ pub fn moveTo(file: *const OutputFile, _: string, rel_path: []const u8, dir: Fil
 }
 
 pub fn copyTo(file: *const OutputFile, _: string, rel_path: []const u8, dir: FileDescriptorType) !void {
+    if (!isSafeRelativeOutputPath(rel_path)) return error.InvalidOutputPath;
+
     const fd_out = bun.FD.fromStdFile(try dir.stdDir().createFile(rel_path, .{}));
-    var do_close = false;
+    var do_close = !Environment.isWindows;
+    defer if (do_close) fd_out.close();
+
     const fd_in = bun.FD.fromStdFile(try std.fs.cwd().openFile(file.src_path.text, .{ .mode = .read_only }));
+    defer if (do_close) fd_in.close();
 
     if (Environment.isWindows) {
         do_close = Fs.FileSystem.instance.fs.needToCloseFiles();
 
         // use paths instead of bun.getFdPathW()
         @panic("TODO windows");
-    }
-
-    defer {
-        if (do_close) {
-            fd_out.close();
-            fd_in.close();
-        }
     }
 
     try bun.copyFile(fd_in, fd_out).unwrap();

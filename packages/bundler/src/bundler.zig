@@ -489,6 +489,23 @@ fn findBlockEnd(js: []const u8, start: usize) ?usize {
             }
             continue;
         }
+        if (ch == '/' and isRegexContext(js[0..i])) {
+            i += 1;
+            var in_class = false;
+            while (i < js.len) {
+                const c2 = js[i];
+                if (c2 == '\\' and i + 1 < js.len) {
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                if (c2 == '[') in_class = true
+                else if (c2 == ']') in_class = false
+                else if (c2 == '/' and !in_class) break
+                else if (c2 == '\n') break;
+            }
+            continue;
+        }
         if (ch == '{') {
             depth += 1;
         } else if (ch == '}') {
@@ -574,7 +591,7 @@ fn minify(gpa: std.mem.Allocator, js: []const u8) ![]u8 {
         // Template literal `` `...` `` — copy verbatim, tracking nested `${...}`
         // brace depth (including nested template literals inside `${...}`).
         if (c == '`') {
-            try copyTemplateLiteral(gpa, js, &i, &pass1);
+            try copyTemplateLiteral(gpa, js, &i, &pass1, 0);
             prev_space = false;
             continue;
         }
@@ -667,7 +684,7 @@ fn minify(gpa: std.mem.Allocator, js: []const u8) ![]u8 {
             continue;
         }
         if (ch == '`') {
-            try copyTemplateLiteral(gpa, pass1.items, &k, &out);
+            try copyTemplateLiteral(gpa, pass1.items, &k, &out, 0);
             continue;
         }
 
@@ -696,18 +713,14 @@ fn minify(gpa: std.mem.Allocator, js: []const u8) ![]u8 {
             continue;
         }
 
-        // Skip `;` that is followed (after whitespace/newlines) by `}`.
-        if (ch == ';') {
-            var j: usize = k + 1;
-            while (j < pass1.items.len and (pass1.items[j] == ' ' or pass1.items[j] == '\n' or pass1.items[j] == '\t')) : (j += 1) {}
-            if (j < pass1.items.len and pass1.items[j] == '}') {
-                k += 1;
-                continue;
-            }
-        }
+        // Preserve `;` before `}` — stripping it breaks empty statements such
+        // as `{ if (cond); }`, `{ while (cond); }`, and `{ label:; }`.
 
-        // Drop redundant newlines, preserving mandatory ASI boundaries
-        // (e.g. `return\n{a:1}`, `throw\n...`, `break\n...`, `continue\n...`, `a\n++b`).
+        // Drop redundant newlines, preserving mandatory ASI boundaries:
+        // - restricted productions (`return`, `throw`, `break`, `continue`)
+        // - lines starting with `(`, `[`, `` ` ``, `+`, `-`, `/` (otherwise
+        //   `foo()\n[1]` fuses into `foo()[1]` and `a=b\n(c)()` into `a=b(c)()`)
+        // - token-merging pairs checked by `mustKeepSeparator`
         if (ch == '\n') {
             const left = if (out.items.len == 0) 0 else out.items[out.items.len - 1];
             const right = if (k + 1 < pass1.items.len) pass1.items[k + 1] else 0;
@@ -723,7 +736,9 @@ fn minify(gpa: std.mem.Allocator, js: []const u8) ![]u8 {
                 try out.append(gpa, '\n');
                 continue;
             }
-            if (isPunct(left) or isPunct(right)) continue;
+            // Only drop newlines when the boundary cannot trigger ASI fusion:
+            // safe after `;`, `{`, `,` or before `}`.
+            if (left == ';' or left == '{' or left == ',' or right == '}') continue;
             try out.append(gpa, '\n');
             continue;
         }
@@ -753,7 +768,10 @@ fn minify(gpa: std.mem.Allocator, js: []const u8) ![]u8 {
     return out.toOwnedSlice(gpa);
 }
 
-fn copyTemplateLiteral(gpa: std.mem.Allocator, src: []const u8, pos: *usize, out: *std.ArrayListUnmanaged(u8)) !void {
+const max_template_literal_depth: usize = 128;
+
+fn copyTemplateLiteral(gpa: std.mem.Allocator, src: []const u8, pos: *usize, out: *std.ArrayListUnmanaged(u8), depth: usize) !void {
+    if (depth >= max_template_literal_depth) return error.TemplateNestingTooDeep;
     try out.append(gpa, '`');
     pos.* += 1;
     var brace_depth: usize = 0;
@@ -776,7 +794,7 @@ fn copyTemplateLiteral(gpa: std.mem.Allocator, src: []const u8, pos: *usize, out
             if (ch == '`') break;
         } else {
             if (ch == '`') {
-                try copyTemplateLiteral(gpa, src, pos, out);
+                try copyTemplateLiteral(gpa, src, pos, out, depth + 1);
                 continue;
             }
             if (ch == '"' or ch == '\'') {
@@ -876,12 +894,15 @@ fn isPunct(c: u8) bool {
 }
 
 /// Slurp a file from `cwd` into a freshly-allocated buffer (caller
-/// frees with `gpa`).
+/// frees with `gpa`). Bounds file size and shrinks on early EOF so
+/// uninitialized bytes are never returned if the file shrinks mid-read.
 fn readAll(gpa: std.mem.Allocator, io: std.Io, cwd: std.Io.Dir, path: []const u8) ![]u8 {
+    const max_file_bytes: usize = 64 * 1024 * 1024;
     var file = try cwd.openFile(io, path, .{});
     defer file.close(io);
     const stat = try file.stat(io);
-    const size: usize = @intCast(stat.size);
+    const size = std.math.cast(usize, stat.size) orelse return error.FileTooBig;
+    if (size > max_file_bytes) return error.FileTooBig;
     const buf = try gpa.alloc(u8, size);
     errdefer gpa.free(buf);
     var read_total: usize = 0;
@@ -889,6 +910,9 @@ fn readAll(gpa: std.mem.Allocator, io: std.Io, cwd: std.Io.Dir, path: []const u8
         const n = try file.readPositionalAll(io, buf[read_total..], read_total);
         if (n == 0) break;
         read_total += n;
+    }
+    if (read_total < size) {
+        return try gpa.realloc(buf, read_total);
     }
     return buf;
 }

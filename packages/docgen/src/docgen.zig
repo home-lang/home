@@ -95,6 +95,7 @@ pub const DocumentationGenerator = struct {
 
         for (files) |file_path| {
             const items = try self.parser.parseFile(file_path);
+            defer self.allocator.free(items);
             try all_items.appendSlice(items);
         }
 

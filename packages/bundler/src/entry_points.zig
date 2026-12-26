@@ -32,12 +32,12 @@ pub const FallbackEntryPoint = struct {
         if (disable_css_imports) {
             const fmt =
                 \\globalThis.Bun_disableCSSImports = true;
-                \\import boot from '{s}';
+                \\import boot from '{f}';
                 \\boot(globalThis.__BUN_DATA__);
             ;
 
             const args = .{
-                input_path,
+                strings.formatEscapes(input_path, .{ .quote_char = '\'' }),
             };
 
             const count = std.fmt.count(fmt, args);
@@ -48,12 +48,12 @@ pub const FallbackEntryPoint = struct {
             }
         } else {
             const fmt =
-                \\import boot from '{s}';
+                \\import boot from '{f}';
                 \\boot(globalThis.__BUN_DATA__);
             ;
 
             const args = .{
-                input_path,
+                strings.formatEscapes(input_path, .{ .quote_char = '\'' }),
             };
 
             const count = std.fmt.count(fmt, args);
@@ -82,8 +82,12 @@ pub const ClientEntryPoint = struct {
         var joined_base_and_dir_parts = [_]string{ original_path.dir, original_path.base };
         var generated_path = Fs.FileSystem.instance.absBuf(&joined_base_and_dir_parts, outbuffer);
 
-        bun.copy(u8, outbuffer[generated_path.len..], ".entry");
-        generated_path = outbuffer[0 .. generated_path.len + ".entry".len];
+        const suffix = ".entry";
+        if (generated_path.len + suffix.len + original_path.ext.len > outbuffer.len) {
+            @panic("ClientEntryPoint path exceeds output buffer capacity");
+        }
+        bun.copy(u8, outbuffer[generated_path.len..], suffix);
+        generated_path = outbuffer[0 .. generated_path.len + suffix.len];
         bun.copy(u8, outbuffer[generated_path.len..], original_path.ext);
         return outbuffer[0 .. generated_path.len + original_path.ext.len];
     }
@@ -96,6 +100,9 @@ pub const ClientEntryPoint = struct {
             original_ext = original_path.ext[entry_i + "entry".len ..];
         }
 
+        if (generated_path.len + original_ext.len > outbuffer.len) {
+            @panic("ClientEntryPoint decoded path exceeds output buffer capacity");
+        }
         bun.copy(u8, outbuffer[generated_path.len..], original_ext);
 
         return outbuffer[0 .. generated_path.len + original_ext.len];
@@ -122,28 +129,28 @@ pub const ClientEntryPoint = struct {
             code = try std.fmt.bufPrint(
                 &entry.code_buffer,
                 \\globalThis.Bun_disableCSSImports = true;
-                \\import boot from '{s}';
-                \\import * as EntryPoint from '{s}{s}';
+                \\import boot from '{f}';
+                \\import * as EntryPoint from '{f}{f}';
                 \\boot(EntryPoint);
             ,
                 .{
-                    client,
-                    dir_to_use,
-                    original_path.filename,
+                    strings.formatEscapes(client, .{ .quote_char = '\'' }),
+                    strings.formatEscapes(dir_to_use, .{ .quote_char = '\'' }),
+                    strings.formatEscapes(original_path.filename, .{ .quote_char = '\'' }),
                 },
             );
         } else {
             code = try std.fmt.bufPrint(
                 &entry.code_buffer,
-                \\import boot from '{s}';
+                \\import boot from '{f}';
                 \\if ('setLoaded' in boot) boot.setLoaded(loaded);
-                \\import * as EntryPoint from '{s}{s}';
+                \\import * as EntryPoint from '{f}{f}';
                 \\boot(EntryPoint);
             ,
                 .{
-                    client,
-                    dir_to_use,
-                    original_path.filename,
+                    strings.formatEscapes(client, .{ .quote_char = '\'' }),
+                    strings.formatEscapes(dir_to_use, .{ .quote_char = '\'' }),
+                    strings.formatEscapes(original_path.filename, .{ .quote_char = '\'' }),
                 },
             );
         }
@@ -294,6 +301,7 @@ pub const MacroEntryPoint = struct {
         macro_label_: string,
     ) !void {
         const dir_to_use: string = if (import_path.dir.len == 0) "" else import_path.dirWithTrailingSlash();
+        if (macro_label_.len >= entry.code_buffer.len) return error.NoSpaceLeft;
         bun.copy(u8, &entry.code_buffer, macro_label_);
         const macro_label = entry.code_buffer[0..macro_label_.len];
 
@@ -309,16 +317,16 @@ pub const MacroEntryPoint = struct {
                     \\   console.error("Error importing macro");
                     \\   throw err;
                     \\}}
-                    \\const macro = Macros['{s}'];
+                    \\const macro = Macros['{f}'];
                     \\if (!macro) {{
-                    \\  throw new Error("Macro '{s}' not found in 'bun'");
+                    \\  throw new Error("Macro '{f}' not found in 'bun'");
                     \\}}
                     \\
                     \\Bun.registerMacro({d}, macro);
                 ,
                     .{
-                        function_name,
-                        function_name,
+                        strings.formatEscapes(function_name, .{ .quote_char = '\'' }),
+                        strings.formatEscapes(function_name, .{ .quote_char = '"' }),
                         macro_id,
                     },
                 );
@@ -334,29 +342,21 @@ pub const MacroEntryPoint = struct {
                 \\   console.error("Error importing macro");
                 \\   throw err;
                 \\}}
-                \\if (!('{s}' in Macros)) {{
-                \\  throw new Error("Macro '{s}' not found in '{f}{f}'");
+                \\if (!('{f}' in Macros)) {{
+                \\  throw new Error("Macro '{f}' not found in '{f}{f}'");
                 \\}}
                 \\
-                \\Bun.registerMacro({d}, Macros['{s}']);
+                \\Bun.registerMacro({d}, Macros['{f}']);
             ,
                 .{
-                    bun.fmt.fmtPath(u8, dir_to_use, .{
-                        .escape_backslashes = true,
-                    }),
-                    bun.fmt.fmtPath(u8, import_path.filename, .{
-                        .escape_backslashes = true,
-                    }),
-                    function_name,
-                    function_name,
-                    bun.fmt.fmtPath(u8, dir_to_use, .{
-                        .escape_backslashes = true,
-                    }),
-                    bun.fmt.fmtPath(u8, import_path.filename, .{
-                        .escape_backslashes = true,
-                    }),
+                    strings.formatEscapes(dir_to_use, .{ .quote_char = '\'' }),
+                    strings.formatEscapes(import_path.filename, .{ .quote_char = '\'' }),
+                    strings.formatEscapes(function_name, .{ .quote_char = '\'' }),
+                    strings.formatEscapes(function_name, .{ .quote_char = '"' }),
+                    strings.formatEscapes(dir_to_use, .{ .quote_char = '"' }),
+                    strings.formatEscapes(import_path.filename, .{ .quote_char = '"' }),
                     macro_id,
-                    function_name,
+                    strings.formatEscapes(function_name, .{ .quote_char = '\'' }),
                 },
             );
         };

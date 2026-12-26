@@ -47,6 +47,7 @@ pub const Check = struct {
         defer lex.deinit();
 
         const tokens = try lex.scanAllTokens();
+        defer self.allocator.free(tokens);
         self.stats.token_count = tokens.len;
 
         // Parse
@@ -54,6 +55,7 @@ pub const Check = struct {
         defer parse.deinit();
 
         const program = try parse.parse();
+        defer program.deinit(self.allocator);
         self.stats.node_count = program.statements.len;
 
         // Type check
@@ -69,7 +71,7 @@ pub const Check = struct {
         try self.runComplexityAnalysis(program);
 
         const end_time = std.time.milliTimestamp();
-        self.stats.check_time_ms = @intCast(end_time - start_time);
+        self.stats.check_time_ms = @intCast(@max(0, end_time - start_time));
 
         return CheckResult{
             .success = self.errors.items.len == 0,
@@ -81,44 +83,30 @@ pub const Check = struct {
 
     /// Run type checking
     fn runTypeCheck(self: *Check, program: *ast.Program) !void {
-        var type_system = types.TypeSystem.init(self.allocator);
-        defer type_system.deinit();
+        var checker = types.TypeChecker.init(self.allocator, program);
+        defer checker.deinit();
 
-        // Check all statements
-        for (program.statements) |stmt| {
-            self.checkStatementTypes(stmt, &type_system) catch |err| {
-                try self.addError(.{
-                    .kind = .TypeError,
-                    .message = try std.fmt.allocPrint(
-                        self.allocator,
-                        "Type error: {s}",
-                        .{@errorName(err)},
-                    ),
-                    .loc = ast.SourceLocation{ .line = 0, .column = 0 },
-                    .severity = .Error,
-                });
-            };
-        }
-    }
+        _ = checker.check() catch |err| {
+            try self.addError(.{
+                .kind = .TypeError,
+                .message = try std.fmt.allocPrint(
+                    self.allocator,
+                    "Type check failed: {s}",
+                    .{@errorName(err)},
+                ),
+                .loc = ast.SourceLocation{ .line = 0, .column = 0 },
+                .severity = .Error,
+            });
+            return;
+        };
 
-    /// Check statement types
-    fn checkStatementTypes(self: *Check, stmt: ast.Stmt, type_system: *types.TypeSystem) !void {
-        _ = self;
-        _ = type_system;
-
-        switch (stmt) {
-            .FnDecl => |fn_decl| {
-                // Check function parameters and return type
-                for (fn_decl.params) |_| {
-                    // Validate parameter types
-                }
-            },
-            .LetDecl => |let_decl| {
-                if (let_decl.type_name != null and let_decl.initializer != null) {
-                    // Check type matches initializer
-                }
-            },
-            else => {},
+        for (checker.errors.items) |type_err| {
+            try self.addError(.{
+                .kind = .TypeError,
+                .message = try self.allocator.dupe(u8, type_err.message),
+                .loc = type_err.loc,
+                .severity = .Error,
+            });
         }
     }
 

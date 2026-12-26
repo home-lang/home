@@ -108,6 +108,7 @@ pub const CLI = struct {
     /// Run the CLI command
     pub fn run(self: *CLI) !void {
         const options = try self.parseArgs();
+        defer self.allocator.free(options.source_dirs);
 
         switch (options.command) {
             .help => try self.printHelp(),
@@ -149,7 +150,10 @@ pub const CLI = struct {
 
         // Collect all source files
         var files = std.ArrayList([]const u8).init(self.allocator);
-        defer files.deinit();
+        defer {
+            for (files.items) |f| self.allocator.free(f);
+            files.deinit();
+        }
 
         for (options.source_dirs) |dir| {
             try self.collectSourceFiles(dir, &files);
@@ -179,7 +183,7 @@ pub const CLI = struct {
             var failed: usize = 0;
 
             // Extract and validate examples from all source files
-            for (source_files.items) |file_path| {
+            for (files.items) |file_path| {
                 const examples = try extractor.extractExamples(file_path);
                 defer {
                     for (examples) |ex| {
@@ -288,6 +292,11 @@ pub const CLI = struct {
     /// Handle a single HTTP connection
     fn handleConnection(self: *CLI, connection: std.net.Server.Connection, options: Options) !void {
         defer connection.stream.close();
+
+        // Enforce socket read/write timeouts to prevent Slowloris hangs
+        const timeout = std.posix.timeval{ .sec = 10, .usec = 0 };
+        std.posix.setsockopt(connection.stream.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, &std.mem.toBytes(timeout)) catch {};
+        std.posix.setsockopt(connection.stream.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, &std.mem.toBytes(timeout)) catch {};
 
         var buffer: [4096]u8 = undefined;
         const bytes_read = try connection.stream.read(&buffer);
@@ -417,6 +426,13 @@ pub const CLI = struct {
             return;
         };
         defer file.close();
+
+        // Reject directory/special-file targets
+        const stat = try file.stat();
+        if (stat.kind != .file) {
+            try self.sendResponse(connection.stream, 403, "Forbidden", "text/plain", "403 Forbidden");
+            return;
+        }
 
         // Read file content
         const content = try file.readToEndAlloc(self.allocator, 10 * 1024 * 1024); // 10MB max

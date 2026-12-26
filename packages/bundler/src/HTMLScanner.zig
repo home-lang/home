@@ -43,8 +43,11 @@ fn createImportRecord(this: *HTMLScanner, input_path: []const u8, kind: ImportKi
         break :blk if (bun.sys.exists(resolved)) resolved else input_path;
     } else input_path;
 
+    const owned_path = try this.allocator.dupe(u8, path_to_use);
+    errdefer this.allocator.free(owned_path);
+
     const record = ImportRecord{
-        .path = fs.Path.init(try bun.dupeZ(this.allocator, u8, path_to_use)),
+        .path = fs.Path.init(owned_path),
         .kind = kind,
         .range = logger.Range.None,
     };
