@@ -22,79 +22,71 @@ jobs:
         include:
           # Linux builds (native + cross-compile from Ubuntu) — unified `home` with zig-js runtime (#791, #1095)
           - runner: ubuntu-latest
-            target: x86_64-linux-gnu
+            target: x86_64-linux-gnu.2.31
             zig-js-target: x86_64-linux-gnu.2.31
             artifact-name: home-linux-x64
             binary-name: home
             ext: ''
             native: true
-            ship-js-runtime: true
           - runner: ubuntu-latest
-            target: aarch64-linux-gnu
+            target: aarch64-linux-gnu.2.31
             zig-js-target: aarch64-linux-gnu.2.31
             artifact-name: home-linux-arm64
             binary-name: home
             ext: ''
             native: false
-            ship-js-runtime: true
 
           # macOS builds (native arm64 + Zig cross-compile x64 from macos-15)
           - runner: macos-15
-            target: aarch64-macos
+            target: aarch64-macos.13.0
             zig-js-target: aarch64-macos.13.0
             artifact-name: home-darwin-arm64
             binary-name: home
             ext: ''
             native: true
-            ship-js-runtime: false
           - runner: macos-15
-            target: x86_64-macos
+            target: x86_64-macos.13.0
             zig-js-target: x86_64-macos.13.0
             artifact-name: home-darwin-x64
             binary-name: home
             ext: ''
             native: false
-            ship-js-runtime: false
 
           # Windows builds (native x64 + cross-compile arm64)
           - runner: windows-latest
-            target: x86_64-windows-msvc
+            target: x86_64-windows-gnu
             zig-js-target: x86_64-windows-gnu
             artifact-name: home-windows-x64
             binary-name: home
             ext: '.exe'
             native: true
-            ship-js-runtime: false
           - runner: ubuntu-latest
             target: aarch64-windows-gnu
-            zig-js-target: ''
+            zig-js-target: aarch64-windows-gnu
             artifact-name: home-windows-arm64
             binary-name: home
             ext: '.exe'
             native: false
-            ship-js-runtime: false
 
     steps:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
 
-      - name: Checkout zig-js (v0.2.5) for Linux JS/TS runtime
-        if: matrix.ship-js-runtime
+      - name: Checkout zig-js for the embedded JS/TS runtime
         uses: actions/checkout@v6
         with:
           repository: zig-utils/zig-js
-          ref: v0.2.5
+          # v0.2.5 plus the one commit that makes it compile for Windows.
+          ref: f3c397ec1a6be75082f84de14b3487702e6f1f45
           path: deps/zig-js
 
       - name: Setup Zig 0.18 for zig-js
-        if: matrix.ship-js-runtime
         uses: mlugg/setup-zig@v2
         with:
           version: '0.18.0-dev.146+35accc06e'
 
       - name: Build slim zig-js static archive for unified home release
-        if: matrix.ship-js-runtime
         shell: bash
         run: |
           set -euo pipefail
@@ -112,30 +104,27 @@ jobs:
       - name: Verify Zig Installation
         run: zig version
 
-      - name: Build Unified Home Binary (Native)
-        if: matrix.native
-        run: |
-          if [ "${{ matrix.ship-js-runtime }}" = "true" ]; then
-            zig build -Doptimize=ReleaseFast -Denable_jsc=false -Dzig-js-root=deps/zig-js
-          else
-            zig build -Doptimize=ReleaseFast -Denable_jsc=false
-          fi
-
-      - name: Build Unified Home Binary (Cross-compile)
-        if: ${{ !matrix.native }}
-        run: |
-          if [ "${{ matrix.ship-js-runtime }}" = "true" ]; then
-            zig build -Doptimize=ReleaseFast -Denable_jsc=false -Dtarget=${{ matrix.target }} -Dzig-js-root=deps/zig-js
-          else
-            zig build -Doptimize=ReleaseFast -Denable_jsc=false -Dtarget=${{ matrix.target }}
-          fi
-
+      # Before the release build: the test step installs its own zig-out/bin/home.
       - name: Run Tests (Native builds only)
         if: matrix.native
         run: zig build test -Doptimize=ReleaseFast -Denable_jsc=false --summary all
 
+      # The explicit target pins the oldest OS version the binary starts on,
+      # instead of whatever the runner has.
+      - name: Build Unified Home Binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          FLAGS=(-Dtarget=${{ matrix.target }} -Doptimize=ReleaseSmall -Dstrip=true -Denable_jsc=false
+            -Dtool-js-engine=zig-js -Dzig-js-root=deps/zig-js)
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            FLAGS+=(--search-prefix "$(xcrun --show-sdk-path)/usr")
+          fi
+          zig build home "${FLAGS[@]}"
+
+      # By target, not runner: Windows arm64 is cross-compiled on Linux.
       - name: Package Single Unified Home Binary (Unix)
-        if: runner.os != 'Windows'
+        if: matrix.ext == ''
         run: |
           mkdir -p release
           cp zig-out/bin/${{ matrix.binary-name }}${{ matrix.ext }} release/
@@ -149,19 +138,8 @@ jobs:
             shasum -a 256 ${{ matrix.artifact-name }}.tar.gz > ${{ matrix.artifact-name }}.tar.gz.sha256
           fi
 
-      - name: Verify Linux Release JS/TS Runtime Smoke Test
-        if: matrix.ship-js-runtime && matrix.native
-        shell: bash
-        run: |
-          set -euo pipefail
-          TMPDIR="$(mktemp -d)"
-          tar -xzf "${{ matrix.artifact-name }}.tar.gz" -C "$TMPDIR"
-          "$TMPDIR/home" --version
-          "$TMPDIR/home" compile --help
-          rm -rf "$TMPDIR"
-
       - name: Package Single Unified Home Binary (Windows)
-        if: runner.os == 'Windows'
+        if: matrix.ext == '.exe'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path release
@@ -169,6 +147,23 @@ jobs:
           Compress-Archive -Path release/* -DestinationPath ${{ matrix.artifact-name }}.zip
           $hash = (Get-FileHash -Algorithm SHA256 ${{ matrix.artifact-name }}.zip).Hash.ToLower()
           "$hash  ${{ matrix.artifact-name }}.zip" | Out-File -Encoding ascii ${{ matrix.artifact-name }}.zip.sha256
+
+      - name: Verify Release JS/TS Runtime Smoke Test
+        if: matrix.native
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="release/${{ matrix.binary-name }}${{ matrix.ext }}"
+          "$BIN" --version
+          "$BIN" compile --help
+          # Without `run`: that is the path that loads the host APIs packaged apps use.
+          OUT="$("$BIN" packages/runtime/test/home_app_smoke.js)"
+          echo "$OUT"
+          [[ "$OUT" == *"HOME APP RUNTIME SMOKE OK"* ]]
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            # Only system libraries: anything else is missing on a user's Mac.
+            if otool -L "$BIN" | tail -n +2 | grep -vE '^[[:space:]]+(/usr/lib/|/System/Library/)'; then exit 1; fi
+          fi
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
