@@ -598,9 +598,8 @@ pub const Network = struct {
 
         var idle = std.StringHashMap(CfValue).init(allocator);
         try idle.put("Key", CfValue.str("idle_timeout.timeout_seconds"));
-        var timeout_str: [16]u8 = undefined;
-        const timeout_len = std.fmt.formatIntBuf(&timeout_str, options.idle_timeout, 10, .lower, .{});
-        try idle.put("Value", CfValue.str(timeout_str[0..timeout_len]));
+        const timeout_owned = try std.fmt.allocPrint(allocator, "{d}", .{options.idle_timeout});
+        try idle.put("Value", .{ .owned_string = timeout_owned });
         attrs[attr_count] = .{ .object = idle };
         attr_count += 1;
 

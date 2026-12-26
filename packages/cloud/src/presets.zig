@@ -107,7 +107,7 @@ pub const Presets = struct {
         const template = builder.getTemplate();
 
         // S3 Bucket for website content
-        const bucket_id = try builder.logicalId("WebsiteBucket");
+        const bucket_id = try builder.ownedLogicalId("WebsiteBucket");
         const bucket_result = try resources.Storage.createBucket(allocator, .{
             .website = true,
             .website_index = options.index_document,
@@ -120,14 +120,14 @@ pub const Presets = struct {
 
         // Bucket policy
         if (bucket_result.bucket_policy) |policy| {
-            const policy_id = try builder.logicalId("WebsiteBucketPolicy");
+            const policy_id = try builder.ownedLogicalId("WebsiteBucketPolicy");
             try template.addResource(policy_id, policy);
         }
 
         // CloudFront distribution
         if (options.enable_cdn) {
             // Origin Access Identity
-            const oai_id = try builder.logicalId("CloudFrontOAI");
+            const oai_id = try builder.ownedLogicalId("CloudFrontOAI");
             var oai_props = std.StringHashMap(CfValue).init(allocator);
             var oai_config = std.StringHashMap(CfValue).init(allocator);
             try oai_config.put("Comment", CfValue.str("OAI for static website"));
@@ -138,7 +138,7 @@ pub const Presets = struct {
             });
 
             // CloudFront distribution
-            const dist_id = try builder.logicalId("CloudFrontDistribution");
+            const dist_id = try builder.ownedLogicalId("CloudFrontDistribution");
             var dist_props = std.StringHashMap(CfValue).init(allocator);
             var dist_config = std.StringHashMap(CfValue).init(allocator);
 
@@ -153,7 +153,9 @@ pub const Presets = struct {
             try origin.put("DomainName", Fn.getAtt(bucket_id, "RegionalDomainName"));
 
             var s3_config = std.StringHashMap(CfValue).init(allocator);
-            try s3_config.put("OriginAccessIdentity", .{ .sub = cf.Sub.init("origin-access-identity/cloudfront/${" ++ oai_id ++ "}") });
+            const oai_sub = try std.fmt.allocPrint(allocator, "origin-access-identity/cloudfront/${{{s}}}", .{oai_id});
+            errdefer allocator.free(oai_sub);
+            try s3_config.put("OriginAccessIdentity", .{ .sub = cf.Sub.initOwned(oai_sub) });
             try origin.put("S3OriginConfig", .{ .object = s3_config });
 
             const origins = try allocator.alloc(CfValue, 1);
@@ -235,7 +237,7 @@ pub const Presets = struct {
         const template = builder.getTemplate();
 
         // Lambda execution role
-        const role_id = try builder.logicalId("LambdaExecutionRole");
+        const role_id = try builder.ownedLogicalId("LambdaExecutionRole");
         var role_props = std.StringHashMap(CfValue).init(allocator);
         try role_props.put("RoleName", .{ .sub = cf.Sub.init("${AWS::StackName}-lambda-role") });
 
@@ -268,39 +270,39 @@ pub const Presets = struct {
 
         // DynamoDB tables
         for (options.dynamodb_tables) |table_config| {
-            const table_id = try builder.logicalId(table_config.name);
+            const table_id = try builder.ownedLogicalId(table_config.name);
             const sort_key: ?resources.DynamoDbOptions.KeyAttribute = if (table_config.sort_key) |sk|
                 .{ .name = sk, .type = .S }
             else
                 null;
 
             const table = try resources.Database.createDynamoDbTable(allocator, .{
-                .table_name = try builder.resourceName(table_config.name),
+                .table_name = try builder.ownedResourceName(table_config.name),
                 .partition_key = .{ .name = table_config.partition_key, .type = .S },
                 .sort_key = sort_key,
             });
             try template.addResource(table_id, table);
 
-            try template.addOutput(try std.fmt.allocPrint(allocator, "{s}TableName", .{table_config.name}), .{
-                .description = try std.fmt.allocPrint(allocator, "{s} DynamoDB table name", .{table_config.name}),
+            try template.addOutput(try builder.ownedFmt("{s}TableName", .{table_config.name}), .{
+                .description = try builder.ownedFmt("{s} DynamoDB table name", .{table_config.name}),
                 .value = Fn.ref(table_id),
             });
         }
 
         // Lambda function
-        const lambda_id = try builder.logicalId("ApiFunction");
+        const lambda_id = try builder.ownedLogicalId("ApiFunction");
 
         // Build environment variables
-        var env_vars = std.ArrayList(resources.LambdaOptions.EnvVar).init(allocator);
-        defer env_vars.deinit();
+        var env_vars = std.ArrayList(resources.LambdaOptions.EnvVar).empty;
+        defer env_vars.deinit(allocator);
 
         for (options.environment_variables) |env| {
-            try env_vars.append(.{ .key = env.key, .value = env.value });
+            try env_vars.append(allocator, .{ .key = env.key, .value = env.value });
         }
-        try env_vars.append(.{ .key = "ENVIRONMENT", .value = options.project.environment });
+        try env_vars.append(allocator, .{ .key = "ENVIRONMENT", .value = options.project.environment });
 
         const lambda = try resources.Compute.createLambda(allocator, .{
-            .function_name = try builder.resourceName("api"),
+            .function_name = try builder.ownedResourceName("api"),
             .runtime = options.runtime,
             .handler = "index.handler",
             .memory_size = options.memory_size,
@@ -312,7 +314,7 @@ pub const Presets = struct {
         try template.addResource(lambda_id, lambda);
 
         // HTTP API
-        const api_id = try builder.logicalId("HttpApi");
+        const api_id = try builder.ownedLogicalId("HttpApi");
         const cors_config: ?resources.HttpApiOptions.CorsConfig = if (options.enable_cors) .{
             .allow_origins = options.cors_origins,
             .allow_methods = &[_][]const u8{ "GET", "POST", "PUT", "DELETE", "OPTIONS" },
@@ -320,19 +322,21 @@ pub const Presets = struct {
         } else null;
 
         const http_api = try resources.Network.createHttpApi(allocator, .{
-            .name = try builder.resourceName("api"),
+            .name = try builder.ownedResourceName("api"),
             .description = "HTTP API for serverless backend",
             .cors_configuration = cors_config,
         });
         try template.addResource(api_id, http_api);
 
         // Lambda permission for API Gateway
-        const permission_id = try builder.logicalId("LambdaApiPermission");
+        const permission_id = try builder.ownedLogicalId("LambdaApiPermission");
         var perm_props = std.StringHashMap(CfValue).init(allocator);
         try perm_props.put("FunctionName", Fn.ref(lambda_id));
         try perm_props.put("Action", CfValue.str("lambda:InvokeFunction"));
         try perm_props.put("Principal", CfValue.str("apigateway.amazonaws.com"));
-        try perm_props.put("SourceArn", .{ .sub = cf.Sub.init("arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${" ++ api_id ++ "}/*") });
+        const source_arn = try std.fmt.allocPrint(allocator, "arn:aws:execute-api:${{AWS::Region}}:${{AWS::AccountId}}:${{{s}}}/*", .{api_id});
+        errdefer allocator.free(source_arn);
+        try perm_props.put("SourceArn", .{ .sub = cf.Sub.initOwned(source_arn) });
 
         try template.addResource(permission_id, .{
             .type = "AWS::Lambda::Permission",
@@ -340,7 +344,7 @@ pub const Presets = struct {
         });
 
         // API integration
-        const integration_id = try builder.logicalId("ApiIntegration");
+        const integration_id = try builder.ownedLogicalId("ApiIntegration");
         var int_props = std.StringHashMap(CfValue).init(allocator);
         try int_props.put("ApiId", Fn.ref(api_id));
         try int_props.put("IntegrationType", CfValue.str("AWS_PROXY"));
@@ -353,11 +357,13 @@ pub const Presets = struct {
         });
 
         // Default route
-        const route_id = try builder.logicalId("DefaultRoute");
+        const route_id = try builder.ownedLogicalId("DefaultRoute");
         var route_props = std.StringHashMap(CfValue).init(allocator);
         try route_props.put("ApiId", Fn.ref(api_id));
         try route_props.put("RouteKey", CfValue.str("$default"));
-        try route_props.put("Target", .{ .sub = cf.Sub.init("integrations/${" ++ integration_id ++ "}") });
+        const target_sub = try std.fmt.allocPrint(allocator, "integrations/${{{s}}}", .{integration_id});
+        errdefer allocator.free(target_sub);
+        try route_props.put("Target", .{ .sub = cf.Sub.initOwned(target_sub) });
 
         try template.addResource(route_id, .{
             .type = "AWS::ApiGatewayV2::Route",
@@ -365,7 +371,7 @@ pub const Presets = struct {
         });
 
         // Stage
-        const stage_id = try builder.logicalId("ApiStage");
+        const stage_id = try builder.ownedLogicalId("ApiStage");
         var stage_props = std.StringHashMap(CfValue).init(allocator);
         try stage_props.put("ApiId", Fn.ref(api_id));
         try stage_props.put("StageName", CfValue.str("$default"));
@@ -404,106 +410,106 @@ pub const Presets = struct {
         const template = builder.getTemplate();
 
         // VPC
-        const vpc_id = try builder.logicalId("VPC");
+        const vpc_id = try builder.ownedLogicalId("VPC");
         const vpc = try resources.Network.createVpc(allocator, .{
             .cidr_block = options.vpc_cidr,
             .tags = &[_]resources.VpcOptions.Tag{
-                .{ .key = "Name", .value = try builder.resourceName("vpc") },
+                .{ .key = "Name", .value = try builder.ownedResourceName("vpc") },
             },
         });
         try template.addResource(vpc_id, vpc);
 
         // Internet Gateway
-        const igw_id = try builder.logicalId("InternetGateway");
+        const igw_id = try builder.ownedLogicalId("InternetGateway");
         const igw = try resources.Network.createInternetGateway(allocator, &[_]resources.VpcOptions.Tag{
-            .{ .key = "Name", .value = try builder.resourceName("igw") },
+            .{ .key = "Name", .value = try builder.ownedResourceName("igw") },
         });
         try template.addResource(igw_id, igw);
 
         // Gateway attachment
-        const attach_id = try builder.logicalId("GatewayAttachment");
+        const attach_id = try builder.ownedLogicalId("GatewayAttachment");
         const attachment = try resources.Network.createGatewayAttachment(allocator, vpc_id, igw_id);
         try template.addResource(attach_id, attachment);
 
         // Public subnets (2 AZs)
-        const subnet1_id = try builder.logicalId("PublicSubnet1");
+        const subnet1_id = try builder.ownedLogicalId("PublicSubnet1");
         const subnet1 = try resources.Network.createSubnet(allocator, .{
             .vpc_ref = vpc_id,
             .cidr_block = "10.0.1.0/24",
-            .availability_zone = try std.fmt.allocPrint(allocator, "{s}a", .{options.project.region}),
+            .availability_zone = try builder.ownedFmt("{s}a", .{options.project.region}),
             .map_public_ip_on_launch = true,
             .tags = &[_]resources.SubnetOptions.Tag{
-                .{ .key = "Name", .value = try builder.resourceName("public-1") },
+                .{ .key = "Name", .value = try builder.ownedResourceName("public-1") },
             },
         });
         try template.addResource(subnet1_id, subnet1);
 
-        const subnet2_id = try builder.logicalId("PublicSubnet2");
+        const subnet2_id = try builder.ownedLogicalId("PublicSubnet2");
         const subnet2 = try resources.Network.createSubnet(allocator, .{
             .vpc_ref = vpc_id,
             .cidr_block = "10.0.2.0/24",
-            .availability_zone = try std.fmt.allocPrint(allocator, "{s}b", .{options.project.region}),
+            .availability_zone = try builder.ownedFmt("{s}b", .{options.project.region}),
             .map_public_ip_on_launch = true,
             .tags = &[_]resources.SubnetOptions.Tag{
-                .{ .key = "Name", .value = try builder.resourceName("public-2") },
+                .{ .key = "Name", .value = try builder.ownedResourceName("public-2") },
             },
         });
         try template.addResource(subnet2_id, subnet2);
 
         // Private subnets for database
-        const db_subnet1_id = try builder.logicalId("PrivateSubnet1");
+        const db_subnet1_id = try builder.ownedLogicalId("PrivateSubnet1");
         const db_subnet1 = try resources.Network.createSubnet(allocator, .{
             .vpc_ref = vpc_id,
             .cidr_block = "10.0.10.0/24",
-            .availability_zone = try std.fmt.allocPrint(allocator, "{s}a", .{options.project.region}),
+            .availability_zone = try builder.ownedFmt("{s}a", .{options.project.region}),
             .tags = &[_]resources.SubnetOptions.Tag{
-                .{ .key = "Name", .value = try builder.resourceName("private-1") },
+                .{ .key = "Name", .value = try builder.ownedResourceName("private-1") },
             },
         });
         try template.addResource(db_subnet1_id, db_subnet1);
 
-        const db_subnet2_id = try builder.logicalId("PrivateSubnet2");
+        const db_subnet2_id = try builder.ownedLogicalId("PrivateSubnet2");
         const db_subnet2 = try resources.Network.createSubnet(allocator, .{
             .vpc_ref = vpc_id,
             .cidr_block = "10.0.11.0/24",
-            .availability_zone = try std.fmt.allocPrint(allocator, "{s}b", .{options.project.region}),
+            .availability_zone = try builder.ownedFmt("{s}b", .{options.project.region}),
             .tags = &[_]resources.SubnetOptions.Tag{
-                .{ .key = "Name", .value = try builder.resourceName("private-2") },
+                .{ .key = "Name", .value = try builder.ownedResourceName("private-2") },
             },
         });
         try template.addResource(db_subnet2_id, db_subnet2);
 
         // Route table
-        const rt_id = try builder.logicalId("PublicRouteTable");
+        const rt_id = try builder.ownedLogicalId("PublicRouteTable");
         const route_table = try resources.Network.createRouteTable(allocator, vpc_id, &[_]resources.VpcOptions.Tag{
-            .{ .key = "Name", .value = try builder.resourceName("public-rt") },
+            .{ .key = "Name", .value = try builder.ownedResourceName("public-rt") },
         });
         try template.addResource(rt_id, route_table);
 
         // Default route to internet
-        const route_id = try builder.logicalId("DefaultRoute");
+        const route_id = try builder.ownedLogicalId("DefaultRoute");
         const route = try resources.Network.createRoute(allocator, rt_id, "0.0.0.0/0", igw_id);
         var route_resource = route;
         route_resource.depends_on = &[_][]const u8{attach_id};
         try template.addResource(route_id, route_resource);
 
         // Route table associations
-        const assoc1_id = try builder.logicalId("SubnetRouteTableAssociation1");
+        const assoc1_id = try builder.ownedLogicalId("SubnetRouteTableAssociation1");
         const assoc1 = try resources.Network.createSubnetRouteTableAssociation(allocator, subnet1_id, rt_id);
         try template.addResource(assoc1_id, assoc1);
 
-        const assoc2_id = try builder.logicalId("SubnetRouteTableAssociation2");
+        const assoc2_id = try builder.ownedLogicalId("SubnetRouteTableAssociation2");
         const assoc2 = try resources.Network.createSubnetRouteTableAssociation(allocator, subnet2_id, rt_id);
         try template.addResource(assoc2_id, assoc2);
 
         // Security Groups
-        const alb_sg_id = try builder.logicalId("ALBSecurityGroup");
-        const alb_sg = try resources.Network.createWebServerSecurityGroup(allocator, vpc_id, try builder.resourceName("alb-sg"));
+        const alb_sg_id = try builder.ownedLogicalId("ALBSecurityGroup");
+        const alb_sg = try resources.Network.createWebServerSecurityGroup(allocator, vpc_id, try builder.ownedResourceName("alb-sg"));
         try template.addResource(alb_sg_id, alb_sg);
 
-        const app_sg_id = try builder.logicalId("AppSecurityGroup");
+        const app_sg_id = try builder.ownedLogicalId("AppSecurityGroup");
         const app_sg = try resources.Network.createSecurityGroup(allocator, .{
-            .group_name = try builder.resourceName("app-sg"),
+            .group_name = try builder.ownedResourceName("app-sg"),
             .group_description = "Security group for ECS tasks",
             .vpc_ref = vpc_id,
             .ingress_rules = &[_]resources.SecurityGroupOptions.IngressRule{
@@ -512,10 +518,10 @@ pub const Presets = struct {
         });
         try template.addResource(app_sg_id, app_sg);
 
-        const db_sg_id = try builder.logicalId("DatabaseSecurityGroup");
+        const db_sg_id = try builder.ownedLogicalId("DatabaseSecurityGroup");
         const db_port = options.database_engine.defaultPort();
         const db_sg = try resources.Network.createSecurityGroup(allocator, .{
-            .group_name = try builder.resourceName("db-sg"),
+            .group_name = try builder.ownedResourceName("db-sg"),
             .group_description = "Security group for RDS",
             .vpc_ref = vpc_id,
             .ingress_rules = &[_]resources.SecurityGroupOptions.IngressRule{
@@ -525,22 +531,30 @@ pub const Presets = struct {
         try template.addResource(db_sg_id, db_sg);
 
         // DB Subnet Group
-        const db_subnet_group_id = try builder.logicalId("DBSubnetGroup");
+        const db_subnet_group_id = try builder.ownedLogicalId("DBSubnetGroup");
         const db_subnet_group = try resources.Database.createSubnetGroup(allocator, .{
-            .db_subnet_group_name = try builder.resourceName("db-subnet-group"),
+            .db_subnet_group_name = try builder.ownedResourceName("db-subnet-group"),
             .db_subnet_group_description = "Database subnet group",
             .subnet_refs = &[_][]const u8{ db_subnet1_id, db_subnet2_id },
         });
         try template.addResource(db_subnet_group_id, db_subnet_group);
 
+        // Database master password parameter (NoEcho — never hardcode plaintext passwords)
+        try template.addParameter("DatabaseMasterPassword", .{
+            .type = .String,
+            .description = "Master password for the RDS database instance (supply via Secrets Manager or parameter override)",
+            .no_echo = true,
+            .min_length = 16,
+        });
+
         // RDS Instance
-        const rds_id = try builder.logicalId("Database");
+        const rds_id = try builder.ownedLogicalId("Database");
         const rds = try resources.Database.createRdsInstance(allocator, .{
-            .db_instance_identifier = try builder.resourceName("db"),
+            .db_instance_identifier = try builder.ownedResourceName("db"),
             .engine = options.database_engine,
             .instance_class = options.database_instance_class,
             .master_username = "admin",
-            .master_password = "CHANGE_ME_USE_SECRETS_MANAGER", // Should use Secrets Manager
+            .master_password = "{{resolve:secretsmanager:db-master-password:SecretString:password}}",
             .db_subnet_group_ref = db_subnet_group_id,
             .vpc_security_group_refs = &[_][]const u8{db_sg_id},
             .multi_az = std.mem.eql(u8, options.project.environment, "production"),
@@ -548,12 +562,12 @@ pub const Presets = struct {
         try template.addResource(rds_id, rds);
 
         // ECS Cluster
-        const cluster_id = try builder.logicalId("ECSCluster");
-        const cluster = try resources.Compute.createEcsCluster(allocator, try builder.resourceName("cluster"));
+        const cluster_id = try builder.ownedLogicalId("ECSCluster");
+        const cluster = try resources.Compute.createEcsCluster(allocator, try builder.ownedResourceName("cluster"));
         try template.addResource(cluster_id, cluster);
 
         // Task execution role
-        const exec_role_id = try builder.logicalId("TaskExecutionRole");
+        const exec_role_id = try builder.ownedLogicalId("TaskExecutionRole");
         var exec_role_props = std.StringHashMap(CfValue).init(allocator);
         try exec_role_props.put("RoleName", .{ .sub = cf.Sub.init("${AWS::StackName}-task-execution-role") });
 
@@ -580,9 +594,9 @@ pub const Presets = struct {
         });
 
         // Task Definition
-        const task_id = try builder.logicalId("TaskDefinition");
+        const task_id = try builder.ownedLogicalId("TaskDefinition");
         const task = try resources.Compute.createFargateTask(allocator, .{
-            .family = try builder.resourceName("task"),
+            .family = try builder.ownedResourceName("task"),
             .cpu = options.cpu,
             .memory = options.memory,
             .execution_role_ref = exec_role_id,
@@ -596,7 +610,7 @@ pub const Presets = struct {
                     .log_configuration = .{
                         .log_driver = "awslogs",
                         .options = &[_]resources.FargateTaskOptions.LogConfig.LogOption{
-                            .{ .name = "awslogs-group", .value = try std.fmt.allocPrint(allocator, "/ecs/{s}", .{options.project.slug}) },
+                            .{ .name = "awslogs-group", .value = try builder.ownedFmt("/ecs/{s}", .{options.project.slug}) },
                             .{ .name = "awslogs-region", .value = options.project.region },
                             .{ .name = "awslogs-stream-prefix", .value = "ecs" },
                         },
@@ -607,18 +621,18 @@ pub const Presets = struct {
         try template.addResource(task_id, task);
 
         // ALB
-        const alb_id = try builder.logicalId("ApplicationLoadBalancer");
+        const alb_id = try builder.ownedLogicalId("ApplicationLoadBalancer");
         const alb = try resources.Network.createAlb(allocator, .{
-            .name = try builder.resourceName("alb"),
+            .name = try builder.ownedResourceName("alb"),
             .subnet_refs = &[_][]const u8{ subnet1_id, subnet2_id },
             .security_group_refs = &[_][]const u8{alb_sg_id},
         });
         try template.addResource(alb_id, alb);
 
         // Target Group
-        const tg_id = try builder.logicalId("TargetGroup");
+        const tg_id = try builder.ownedLogicalId("TargetGroup");
         const target_group = try resources.Network.createTargetGroup(allocator, .{
-            .name = try builder.resourceName("tg"),
+            .name = try builder.ownedResourceName("tg"),
             .port = options.container_port,
             .vpc_ref = vpc_id,
             .target_type = .ip,
@@ -629,26 +643,27 @@ pub const Presets = struct {
         });
         try template.addResource(tg_id, target_group);
 
-        // Listener
-        const listener_id = try builder.logicalId("Listener");
+        // Listener (HTTPS on port 443 by default)
+        const listener_id = try builder.ownedLogicalId("Listener");
         const listener = try resources.Network.createListener(allocator, .{
             .load_balancer_ref = alb_id,
-            .port = 80,
+            .port = 443,
+            .protocol = .HTTPS,
             .default_target_group_ref = tg_id,
         });
         try template.addResource(listener_id, listener);
 
-        // ECS Service
-        const service_id = try builder.logicalId("ECSService");
+        // ECS Service (tasks placed in private subnets with no public IP)
+        const service_id = try builder.ownedLogicalId("ECSService");
         var service = try resources.Compute.createEcsService(allocator, .{
-            .service_name = try builder.resourceName("service"),
+            .service_name = try builder.ownedResourceName("service"),
             .cluster_ref = cluster_id,
             .task_definition_ref = task_id,
             .desired_count = options.desired_count,
             .network_configuration = .{
                 .subnets = &[_][]const u8{ subnet1_id, subnet2_id },
                 .security_groups = &[_][]const u8{app_sg_id},
-                .assign_public_ip = true,
+                .assign_public_ip = false,
             },
             .load_balancers = &[_]resources.EcsServiceOptions.LoadBalancerConfig{
                 .{ .container_name = "app", .container_port = options.container_port, .target_group_ref = tg_id },
@@ -659,9 +674,9 @@ pub const Presets = struct {
         try template.addResource(service_id, service);
 
         // CloudWatch Log Group
-        const log_group_id = try builder.logicalId("LogGroup");
+        const log_group_id = try builder.ownedLogicalId("LogGroup");
         var log_props = std.StringHashMap(CfValue).init(allocator);
-        try log_props.put("LogGroupName", CfValue.str(try std.fmt.allocPrint(allocator, "/ecs/{s}", .{options.project.slug})));
+        try log_props.put("LogGroupName", CfValue.str(try builder.ownedFmt("/ecs/{s}", .{options.project.slug})));
         try log_props.put("RetentionInDays", CfValue.int(30));
         try template.addResource(log_group_id, .{
             .type = "AWS::Logs::LogGroup",
@@ -670,8 +685,8 @@ pub const Presets = struct {
 
         // Static assets bucket
         if (options.static_bucket) {
-            const assets_id = try builder.logicalId("AssetsBucket");
-            const assets_result = try resources.Storage.createPrivateBucket(allocator, try builder.resourceName("assets"));
+            const assets_id = try builder.ownedLogicalId("AssetsBucket");
+            const assets_result = try resources.Storage.createPrivateBucket(allocator, try builder.ownedResourceName("assets"));
             try template.addResource(assets_id, assets_result.bucket);
 
             try template.addOutput("AssetsBucketName", .{

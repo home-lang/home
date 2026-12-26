@@ -176,8 +176,6 @@ pub const Storage = struct {
                 }
 
                 if (rule.expiration_days) |days| {
-                    var expiration = std.StringHashMap(CfValue).init(allocator);
-                    try expiration.put("Days", CfValue.int(@intCast(days)));
                     try rule_obj.put("ExpirationInDays", CfValue.int(@intCast(days)));
                 }
 

@@ -153,28 +153,25 @@ pub const Client = struct {
         };
     }
 
-    /// Create a bucket
+    /// Create a bucket (requires live AWS HTTPS transport)
     pub fn createBucket(self: *Self, bucket_name: []const u8) !void {
         _ = self;
         _ = bucket_name;
+        return error.NotImplemented;
     }
 
-    /// Delete a bucket
+    /// Delete a bucket (requires live AWS HTTPS transport)
     pub fn deleteBucket(self: *Self, bucket_name: []const u8) !void {
         _ = self;
         _ = bucket_name;
+        return error.NotImplemented;
     }
 
-    /// List all buckets
-    pub fn listBuckets(_: *Self) ![]Bucket {
-        return &[_]Bucket{};
-    }
-
-    /// Check if bucket exists
+    /// Check if bucket exists (requires live AWS HTTPS transport)
     pub fn headBucket(self: *Self, bucket_name: []const u8) !bool {
         _ = self;
         _ = bucket_name;
-        return true;
+        return error.NotImplemented;
     }
 
     /// Put an object
@@ -321,63 +318,154 @@ pub const Client = struct {
         };
     }
 
-    /// Generate a presigned URL for GET
+    /// Build a genuine SigV4 query-string presigned URL for S3.
+    fn presignRequest(
+        self: *Self,
+        method: []const u8,
+        bucket: []const u8,
+        key: []const u8,
+        options: PresignOptions,
+    ) ![]const u8 {
+        const region = self.config.region.toString();
+        const expires: u32 = if (options.expires_in_seconds == 0) 3600 else @min(options.expires_in_seconds, 604800);
+        const now = std.Io.Clock.real.now(self.io).toSeconds();
+
+        var dt_buf: [16]u8 = undefined;
+        const datetime = formatSigV4Iso8601(&dt_buf, now);
+        const datestamp = datetime[0..8];
+
+        const host = try std.fmt.allocPrint(self.allocator, "{s}.s3.{s}.amazonaws.com", .{ bucket, region });
+        defer self.allocator.free(host);
+
+        const credential_scope = try std.fmt.allocPrint(self.allocator, "{s}/{s}/s3/aws4_request", .{ datestamp, region });
+        defer self.allocator.free(credential_scope);
+
+        const credential_encoded = try std.fmt.allocPrint(
+            self.allocator,
+            "{s}%2F{s}%2F{s}%2Fs3%2Faws4_request",
+            .{ self.config.credentials.access_key_id, datestamp, region },
+        );
+        defer self.allocator.free(credential_encoded);
+
+        const canonical_query = try std.fmt.allocPrint(
+            self.allocator,
+            "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential={s}&X-Amz-Date={s}&X-Amz-Expires={d}&X-Amz-SignedHeaders=host",
+            .{ credential_encoded, datetime, expires },
+        );
+        defer self.allocator.free(canonical_query);
+
+        const canonical_request = try std.fmt.allocPrint(
+            self.allocator,
+            "{s}\n/{s}\n{s}\nhost:{s}\n\nhost\nUNSIGNED-PAYLOAD",
+            .{ method, key, canonical_query, host },
+        );
+        defer self.allocator.free(canonical_request);
+
+        var creq_hash: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(canonical_request, &creq_hash, .{});
+        var creq_hex: [64]u8 = undefined;
+        _ = std.fmt.bufPrint(&creq_hex, "{x}", .{creq_hash}) catch unreachable;
+
+        const string_to_sign = try std.fmt.allocPrint(
+            self.allocator,
+            "AWS4-HMAC-SHA256\n{s}\n{s}\n{s}",
+            .{ datetime, credential_scope, &creq_hex },
+        );
+        defer self.allocator.free(string_to_sign);
+
+        const k_secret = try std.fmt.allocPrint(self.allocator, "AWS4{s}", .{self.config.credentials.secret_access_key});
+        defer self.allocator.free(k_secret);
+
+        var k_date: [32]u8 = undefined;
+        var k_region: [32]u8 = undefined;
+        var k_service: [32]u8 = undefined;
+        var k_signing: [32]u8 = undefined;
+        var sig_bytes: [32]u8 = undefined;
+        hmacSha256Raw(k_secret, datestamp, &k_date);
+        hmacSha256Raw(&k_date, region, &k_region);
+        hmacSha256Raw(&k_region, SERVICE, &k_service);
+        hmacSha256Raw(&k_service, "aws4_request", &k_signing);
+        hmacSha256Raw(&k_signing, string_to_sign, &sig_bytes);
+
+        var sig_hex: [64]u8 = undefined;
+        _ = std.fmt.bufPrint(&sig_hex, "{x}", .{sig_bytes}) catch unreachable;
+
+        return std.fmt.allocPrint(
+            self.allocator,
+            "https://{s}/{s}?{s}&X-Amz-Signature={s}",
+            .{ host, key, canonical_query, &sig_hex },
+        );
+    }
+
+    fn hmacSha256Raw(key: []const u8, data: []const u8, out: *[32]u8) void {
+        var mac = std.crypto.auth.hmac.sha2.HmacSha256.init(key);
+        mac.update(data);
+        mac.final(out);
+    }
+
+    fn formatSigV4Iso8601(buf: *[16]u8, timestamp: i64) []const u8 {
+        const epoch_secs: u64 = if (timestamp > 0) @intCast(timestamp) else 0;
+        var remaining_days = epoch_secs / 86400;
+        const time_of_day = epoch_secs % 86400;
+        var year: u32 = 1970;
+        while (true) {
+            const leap = (year % 4 == 0 and year % 100 != 0) or (year % 400 == 0);
+            const yd: u64 = if (leap) 366 else 365;
+            if (remaining_days < yd) break;
+            remaining_days -= yd;
+            year += 1;
+        }
+        const leap = (year % 4 == 0 and year % 100 != 0) or (year % 400 == 0);
+        const days_per_month = if (leap)
+            [_]u32{ 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 }
+        else
+            [_]u32{ 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+        var month: u32 = 1;
+        for (days_per_month) |dm| {
+            if (remaining_days < dm) break;
+            remaining_days -= dm;
+            month += 1;
+        }
+        const day: u32 = @as(u32, @intCast(remaining_days)) + 1;
+        const hour: u32 = @intCast(time_of_day / 3600);
+        const minute: u32 = @intCast((time_of_day % 3600) / 60);
+        const second: u32 = @intCast(time_of_day % 60);
+        return std.fmt.bufPrint(buf, "{d:0>4}{d:0>2}{d:0>2}T{d:0>2}{d:0>2}{d:0>2}Z", .{ year, month, day, hour, minute, second }) catch buf;
+    }
+
+    /// Generate a SigV4-signed presigned URL for GET
     pub fn presignGetObject(
         self: *Self,
         bucket: []const u8,
         key: []const u8,
         options: PresignOptions,
     ) ![]const u8 {
-        _ = options;
-
-        var url: std.Io.Writer.Allocating = .init(self.allocator);
-        defer url.deinit();
-        const writer = &url.writer;
-
-        try writer.print("https://{s}.s3.{s}.amazonaws.com/{s}?X-Amz-Expires=3600", .{
-            bucket,
-            self.config.region.toString(),
-            key,
-        });
-
-        return url.toOwnedSlice();
+        return self.presignRequest("GET", bucket, key, options);
     }
 
-    /// Generate a presigned URL for PUT
+    /// Generate a SigV4-signed presigned URL for PUT
     pub fn presignPutObject(
         self: *Self,
         bucket: []const u8,
         key: []const u8,
         options: PresignOptions,
     ) ![]const u8 {
-        _ = options;
-
-        var url: std.Io.Writer.Allocating = .init(self.allocator);
-        defer url.deinit();
-        const writer = &url.writer;
-
-        try writer.print("https://{s}.s3.{s}.amazonaws.com/{s}?X-Amz-Expires=3600", .{
-            bucket,
-            self.config.region.toString(),
-            key,
-        });
-
-        return url.toOwnedSlice();
+        return self.presignRequest("PUT", bucket, key, options);
     }
 
-    /// Start multipart upload
+    /// Start multipart upload (requires live AWS HTTPS transport)
     pub fn createMultipartUpload(
         self: *Self,
         bucket: []const u8,
         key: []const u8,
     ) ![]const u8 {
+        _ = self;
         _ = key;
         _ = bucket;
-
-        return try self.allocator.dupe(u8, "mock-upload-id-12345");
+        return error.NotImplemented;
     }
 
-    /// Upload a part
+    /// Upload a part (requires live AWS HTTPS transport)
     pub fn uploadPart(
         self: *Self,
         bucket: []const u8,
@@ -386,16 +474,16 @@ pub const Client = struct {
         part_number: u32,
         body: []const u8,
     ) ![]const u8 {
+        _ = self;
         _ = body;
         _ = part_number;
         _ = upload_id;
         _ = key;
         _ = bucket;
-
-        return try self.allocator.dupe(u8, "\"mock-part-etag\"");
+        return error.NotImplemented;
     }
 
-    /// Complete multipart upload
+    /// Complete multipart upload (requires live AWS HTTPS transport)
     pub fn completeMultipartUpload(
         self: *Self,
         bucket: []const u8,
@@ -403,18 +491,15 @@ pub const Client = struct {
         upload_id: []const u8,
         parts: []const struct { part_number: u32, etag: []const u8 },
     ) !PutObjectResult {
+        _ = self;
         _ = parts;
         _ = upload_id;
         _ = key;
         _ = bucket;
-
-        return PutObjectResult{
-            .etag = try self.allocator.dupe(u8, "\"mock-final-etag\""),
-            .allocator = self.allocator,
-        };
+        return error.NotImplemented;
     }
 
-    /// Abort multipart upload
+    /// Abort multipart upload (requires live AWS HTTPS transport)
     pub fn abortMultipartUpload(
         self: *Self,
         bucket: []const u8,
@@ -425,6 +510,7 @@ pub const Client = struct {
         _ = bucket;
         _ = key;
         _ = upload_id;
+        return error.NotImplemented;
     }
 };
 
@@ -467,16 +553,17 @@ test "s3 copy object and presigned URLs use runtime io" {
     defer copied.deinit();
     try std.testing.expect(copied.last_modified > 0);
 
-    const get_url = try client.presignGetObject("my-bucket", "my-key", .{});
+    const get_url = try client.presignGetObject("my-bucket", "my-key", .{ .expires_in_seconds = 900 });
     defer allocator.free(get_url);
-    try std.testing.expectEqualStrings(
-        "https://my-bucket.s3.us-east-1.amazonaws.com/my-key?X-Amz-Expires=3600",
-        get_url,
-    );
+    try std.testing.expect(std.mem.startsWith(u8, get_url, "https://my-bucket.s3.us-east-1.amazonaws.com/my-key?X-Amz-Algorithm=AWS4-HMAC-SHA256&"));
+    try std.testing.expect(std.mem.indexOf(u8, get_url, "X-Amz-Expires=900") != null);
+    try std.testing.expect(std.mem.indexOf(u8, get_url, "&X-Amz-Signature=") != null);
 
-    const put_url = try client.presignPutObject("my-bucket", "my-key", .{});
+    const put_url = try client.presignPutObject("my-bucket", "my-key", .{ .expires_in_seconds = 900 });
     defer allocator.free(put_url);
-    try std.testing.expectEqualStrings(get_url, put_url);
+    try std.testing.expect(std.mem.indexOf(u8, put_url, "&X-Amz-Signature=") != null);
+    // GET and PUT signatures must differ because the HTTP verb is signed.
+    try std.testing.expect(!std.mem.eql(u8, get_url, put_url));
 }
 
 test "storage class toString" {

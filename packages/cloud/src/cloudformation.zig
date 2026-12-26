@@ -37,9 +37,14 @@ pub const GetAtt = struct {
 pub const Sub = struct {
     template: []const u8,
     variables: ?std.StringHashMap(CfValue) = null,
+    owned_template: bool = false,
 
     pub fn init(template: []const u8) Sub {
         return .{ .template = template };
+    }
+
+    pub fn initOwned(template: []const u8) Sub {
+        return .{ .template = template, .owned_template = true };
     }
 
     pub fn withVars(template: []const u8, variables: std.StringHashMap(CfValue)) Sub {
@@ -71,6 +76,7 @@ pub const If = struct {
 /// CloudFormation value that can be a literal or intrinsic function
 pub const CfValue = union(enum) {
     string: []const u8,
+    owned_string: []const u8,
     integer: i64,
     float: f64,
     boolean: bool,
@@ -114,6 +120,7 @@ pub const CfValue = union(enum) {
     /// Recursively free all allocated memory in this CfValue
     pub fn deinit(self: *CfValue, allocator: std.mem.Allocator) void {
         switch (self.*) {
+            .owned_string => |s| allocator.free(s),
             .array => |arr| {
                 for (arr) |*item| {
                     var val = item.*;
@@ -128,6 +135,17 @@ pub const CfValue = union(enum) {
                     val.deinit(allocator);
                 }
                 obj.deinit();
+            },
+            .sub => |*s| {
+                if (s.owned_template) allocator.free(s.template);
+                if (s.variables) |*vars| {
+                    var iter = vars.iterator();
+                    while (iter.next()) |entry| {
+                        var val = entry.value_ptr.*;
+                        val.deinit(allocator);
+                    }
+                    vars.deinit();
+                }
             },
             else => {},
         }
@@ -240,19 +258,44 @@ pub const Template = struct {
     }
 
     pub fn deinit(self: *Template) void {
+        var param_iter = self.parameters.valueIterator();
+        while (param_iter.next()) |param| {
+            if (param.default) |*def| def.deinit(self.allocator);
+        }
         self.parameters.deinit();
+
+        var map_iter = self.mappings.valueIterator();
+        while (map_iter.next()) |inner_map| {
+            var inner_iter = inner_map.valueIterator();
+            while (inner_iter.next()) |leaf_map| {
+                leaf_map.deinit();
+            }
+            inner_map.deinit();
+        }
         self.mappings.deinit();
         self.conditions.deinit();
 
         var res_iter = self.resources.iterator();
         while (res_iter.next()) |entry| {
+            var prop_iter = entry.value_ptr.properties.valueIterator();
+            while (prop_iter.next()) |val| {
+                val.deinit(self.allocator);
+            }
             entry.value_ptr.properties.deinit();
             if (entry.value_ptr.metadata) |*meta| {
+                var meta_iter = meta.valueIterator();
+                while (meta_iter.next()) |val| {
+                    val.deinit(self.allocator);
+                }
                 meta.deinit();
             }
         }
         self.resources.deinit();
 
+        var out_iter = self.outputs.valueIterator();
+        while (out_iter.next()) |out| {
+            out.value.deinit(self.allocator);
+        }
         self.outputs.deinit();
     }
 
@@ -279,14 +322,12 @@ pub const Template = struct {
         const writer = &aw.writer;
 
         try writer.writeAll("{\n");
-        try writer.writeAll("  \"AWSTemplateFormatVersion\": \"");
-        try writer.writeAll(self.aws_template_format_version);
-        try writer.writeAll("\"");
+        try writer.writeAll("  \"AWSTemplateFormatVersion\": ");
+        try writeJsonString(writer, self.aws_template_format_version);
 
         if (self.description) |desc| {
-            try writer.writeAll(",\n  \"Description\": \"");
-            try writer.writeAll(desc);
-            try writer.writeAll("\"");
+            try writer.writeAll(",\n  \"Description\": ");
+            try writeJsonString(writer, desc);
         }
 
         // Parameters
@@ -347,16 +388,14 @@ pub const Template = struct {
 
     fn writeParameter(self: *const Template, writer: anytype, name: []const u8, param: Parameter) !void {
         _ = self;
-        try writer.writeAll("    \"");
-        try writer.writeAll(name);
-        try writer.writeAll("\": {\n      \"Type\": \"");
-        try writer.writeAll(param.type.toString());
-        try writer.writeAll("\"");
+        try writer.writeAll("    ");
+        try writeJsonString(writer, name);
+        try writer.writeAll(": {\n      \"Type\": ");
+        try writeJsonString(writer, param.type.toString());
 
         if (param.description) |desc| {
-            try writer.writeAll(",\n      \"Description\": \"");
-            try writer.writeAll(desc);
-            try writer.writeAll("\"");
+            try writer.writeAll(",\n      \"Description\": ");
+            try writeJsonString(writer, desc);
         }
 
         if (param.default) |def| {
@@ -372,28 +411,10 @@ pub const Template = struct {
     }
 
     fn writeCondition(self: *const Template, writer: anytype, name: []const u8, condition: Condition) !void {
-        try writer.writeAll("    \"");
-        try writer.writeAll(name);
-        try writer.writeAll("\": ");
-
-        switch (condition) {
-            .equals_cond => |eq| {
-                try writer.writeAll("{\"Fn::Equals\": [");
-                try writeValue(writer, eq.left, 0);
-                try writer.writeAll(", ");
-                try writeValue(writer, eq.right, 0);
-                try writer.writeAll("]}");
-            },
-            .cf_not => |cond| {
-                try writer.writeAll("{\"Fn::Not\": [");
-                try self.writeConditionValue(writer, cond.*);
-                try writer.writeAll("]}");
-            },
-            .cf_and, .cf_or => {
-                // TODO: Implement AND/OR conditions
-                try writer.writeAll("{}");
-            },
-        }
+        try writer.writeAll("    ");
+        try writeJsonString(writer, name);
+        try writer.writeAll(": ");
+        try self.writeConditionValue(writer, condition);
     }
 
     fn writeConditionValue(self: *const Template, writer: anytype, condition: Condition) !void {
@@ -410,39 +431,47 @@ pub const Template = struct {
                 try self.writeConditionValue(writer, cond.*);
                 try writer.writeAll("]}");
             },
-            .cf_and, .cf_or => {
-                try writer.writeAll("{}");
+            .cf_and => |conds| {
+                try writer.writeAll("{\"Fn::And\": [");
+                for (conds, 0..) |c, i| {
+                    if (i > 0) try writer.writeAll(", ");
+                    try self.writeConditionValue(writer, c.*);
+                }
+                try writer.writeAll("]}");
+            },
+            .cf_or => |conds| {
+                try writer.writeAll("{\"Fn::Or\": [");
+                for (conds, 0..) |c, i| {
+                    if (i > 0) try writer.writeAll(", ");
+                    try self.writeConditionValue(writer, c.*);
+                }
+                try writer.writeAll("]}");
             },
         }
     }
 
     fn writeResource(self: *const Template, writer: anytype, logical_id: []const u8, resource: Resource) !void {
         _ = self;
-        try writer.writeAll("    \"");
-        try writer.writeAll(logical_id);
-        try writer.writeAll("\": {\n      \"Type\": \"");
-        try writer.writeAll(resource.type);
-        try writer.writeAll("\"");
+        try writer.writeAll("    ");
+        try writeJsonString(writer, logical_id);
+        try writer.writeAll(": {\n      \"Type\": ");
+        try writeJsonString(writer, resource.type);
 
         if (resource.condition) |cond| {
-            try writer.writeAll(",\n      \"Condition\": \"");
-            try writer.writeAll(cond);
-            try writer.writeAll("\"");
+            try writer.writeAll(",\n      \"Condition\": ");
+            try writeJsonString(writer, cond);
         }
 
         if (resource.deletion_policy) |policy| {
-            try writer.writeAll(",\n      \"DeletionPolicy\": \"");
-            try writer.writeAll(policy.toString());
-            try writer.writeAll("\"");
+            try writer.writeAll(",\n      \"DeletionPolicy\": ");
+            try writeJsonString(writer, policy.toString());
         }
 
         if (resource.depends_on) |deps| {
             try writer.writeAll(",\n      \"DependsOn\": [");
             for (deps, 0..) |dep, i| {
                 if (i > 0) try writer.writeAll(", ");
-                try writer.writeAll("\"");
-                try writer.writeAll(dep);
-                try writer.writeAll("\"");
+                try writeJsonString(writer, dep);
             }
             try writer.writeAll("]");
         }
@@ -454,9 +483,9 @@ pub const Template = struct {
             while (prop_iter.next()) |entry| {
                 if (!first) try writer.writeAll(",\n");
                 first = false;
-                try writer.writeAll("        \"");
-                try writer.writeAll(entry.key_ptr.*);
-                try writer.writeAll("\": ");
+                try writer.writeAll("        ");
+                try writeJsonString(writer, entry.key_ptr.*);
+                try writer.writeAll(": ");
                 try writeValue(writer, entry.value_ptr.*, 8);
             }
             try writer.writeAll("\n      }");
@@ -467,53 +496,59 @@ pub const Template = struct {
 
     fn writeOutput(self: *const Template, writer: anytype, name: []const u8, output: Output) !void {
         _ = self;
-        try writer.writeAll("    \"");
-        try writer.writeAll(name);
-        try writer.writeAll("\": {\n");
+        try writer.writeAll("    ");
+        try writeJsonString(writer, name);
+        try writer.writeAll(": {\n");
 
         if (output.description) |desc| {
-            try writer.writeAll("      \"Description\": \"");
-            try writer.writeAll(desc);
-            try writer.writeAll("\",\n");
+            try writer.writeAll("      \"Description\": ");
+            try writeJsonString(writer, desc);
+            try writer.writeAll(",\n");
         }
 
         try writer.writeAll("      \"Value\": ");
         try writeValue(writer, output.value, 6);
 
         if (output.export_name) |export_name| {
-            try writer.writeAll(",\n      \"Export\": {\"Name\": \"");
-            try writer.writeAll(export_name);
-            try writer.writeAll("\"}");
+            try writer.writeAll(",\n      \"Export\": {\"Name\": ");
+            try writeJsonString(writer, export_name);
+            try writer.writeAll("}");
         }
 
         if (output.condition) |cond| {
-            try writer.writeAll(",\n      \"Condition\": \"");
-            try writer.writeAll(cond);
-            try writer.writeAll("\"");
+            try writer.writeAll(",\n      \"Condition\": ");
+            try writeJsonString(writer, cond);
         }
 
         try writer.writeAll("\n    }");
     }
 };
 
+fn writeJsonString(writer: anytype, s: []const u8) !void {
+    try writer.writeAll("\"");
+    for (s) |c| {
+        switch (c) {
+            '"' => try writer.writeAll("\\\""),
+            '\\' => try writer.writeAll("\\\\"),
+            '\n' => try writer.writeAll("\\n"),
+            '\r' => try writer.writeAll("\\r"),
+            '\t' => try writer.writeAll("\\t"),
+            0x08 => try writer.writeAll("\\b"),
+            0x0c => try writer.writeAll("\\f"),
+            else => if (c < 0x20) {
+                try writer.print("\\u{x:0>4}", .{c});
+            } else {
+                try writer.writeByte(c);
+            },
+        }
+    }
+    try writer.writeAll("\"");
+}
+
 fn writeValue(writer: anytype, value: CfValue, indent: usize) !void {
     _ = indent;
     switch (value) {
-        .string => |s| {
-            try writer.writeAll("\"");
-            // Escape special characters
-            for (s) |c| {
-                switch (c) {
-                    '"' => try writer.writeAll("\\\""),
-                    '\\' => try writer.writeAll("\\\\"),
-                    '\n' => try writer.writeAll("\\n"),
-                    '\r' => try writer.writeAll("\\r"),
-                    '\t' => try writer.writeAll("\\t"),
-                    else => try writer.writeByte(c),
-                }
-            }
-            try writer.writeAll("\"");
-        },
+        .string, .owned_string => |s| try writeJsonString(writer, s),
         .integer => |i| {
             try writer.print("{d}", .{i});
         },
@@ -538,24 +573,23 @@ fn writeValue(writer: anytype, value: CfValue, indent: usize) !void {
             while (iter.next()) |entry| {
                 if (!first) try writer.writeAll(", ");
                 first = false;
-                try writer.writeAll("\"");
-                try writer.writeAll(entry.key_ptr.*);
-                try writer.writeAll("\": ");
+                try writeJsonString(writer, entry.key_ptr.*);
+                try writer.writeAll(": ");
                 try writeValue(writer, entry.value_ptr.*, 0);
             }
             try writer.writeAll("}");
         },
         .ref => |r| {
-            try writer.writeAll("{\"Ref\": \"");
-            try writer.writeAll(r.ref);
-            try writer.writeAll("\"}");
+            try writer.writeAll("{\"Ref\": ");
+            try writeJsonString(writer, r.ref);
+            try writer.writeAll("}");
         },
         .get_att => |ga| {
-            try writer.writeAll("{\"Fn::GetAtt\": [\"");
-            try writer.writeAll(ga.resource);
-            try writer.writeAll("\", \"");
-            try writer.writeAll(ga.attribute);
-            try writer.writeAll("\"]}");
+            try writer.writeAll("{\"Fn::GetAtt\": [");
+            try writeJsonString(writer, ga.resource);
+            try writer.writeAll(", ");
+            try writeJsonString(writer, ga.attribute);
+            try writer.writeAll("]}");
         },
         .sub => |s| {
             try writer.writeAll("{\"Fn::Sub\": \"");
@@ -597,6 +631,7 @@ pub const Builder = struct {
     template: Template,
     project_name: []const u8,
     environment: []const u8,
+    owned_strings: std.ArrayList([]u8) = .empty,
 
     pub fn init(allocator: Allocator, project_name: []const u8, environment: []const u8) Builder {
         var template = Template.init(allocator);
@@ -607,11 +642,16 @@ pub const Builder = struct {
             .template = template,
             .project_name = project_name,
             .environment = environment,
+            .owned_strings = .empty,
         };
     }
 
     pub fn deinit(self: *Builder) void {
         self.template.deinit();
+        for (self.owned_strings.items) |s| {
+            self.allocator.free(s);
+        }
+        self.owned_strings.deinit(self.allocator);
     }
 
     pub fn withDescription(self: *Builder, description: []const u8) *Builder {
@@ -668,12 +708,36 @@ pub const Builder = struct {
         return try aw.toOwnedSlice();
     }
 
+    /// Generate a logical ID owned by the Builder (freed in Builder.deinit)
+    pub fn ownedLogicalId(self: *Builder, suffix: []const u8) ![]const u8 {
+        const owned = try self.logicalId(suffix);
+        errdefer self.allocator.free(owned);
+        try self.owned_strings.append(self.allocator, @constCast(owned));
+        return owned;
+    }
+
     /// Generate a resource name with project/environment prefix
     pub fn resourceName(self: *Builder, suffix: []const u8) ![]const u8 {
         var aw: std.Io.Writer.Allocating = .init(self.allocator);
         errdefer aw.deinit();
         try aw.writer.print("{s}-{s}-{s}", .{ self.project_name, self.environment, suffix });
         return try aw.toOwnedSlice();
+    }
+
+    /// Generate a resource name owned by the Builder (freed in Builder.deinit)
+    pub fn ownedResourceName(self: *Builder, suffix: []const u8) ![]const u8 {
+        const owned = try self.resourceName(suffix);
+        errdefer self.allocator.free(owned);
+        try self.owned_strings.append(self.allocator, @constCast(owned));
+        return owned;
+    }
+
+    /// Format a string owned by the Builder (freed in Builder.deinit)
+    pub fn ownedFmt(self: *Builder, comptime fmt: []const u8, args: anytype) ![]const u8 {
+        const owned = try std.fmt.allocPrint(self.allocator, fmt, args);
+        errdefer self.allocator.free(owned);
+        try self.owned_strings.append(self.allocator, owned);
+        return owned;
     }
 
     /// Add standard environment parameter
@@ -783,25 +847,23 @@ test "generate logical id" {
 test "CfValue ref serialization" {
     const allocator = std.testing.allocator;
 
-    var buffer: std.ArrayList(u8) = .empty;
-    defer buffer.deinit(allocator);
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
 
-    const writer = buffer.writer(allocator);
     const value = Fn.ref("MyBucket");
-    try writeValue(writer, value, 0);
+    try writeValue(&aw.writer, value, 0);
 
-    try std.testing.expectEqualStrings("{\"Ref\": \"MyBucket\"}", buffer.items);
+    try std.testing.expectEqualStrings("{\"Ref\": \"MyBucket\"}", aw.written());
 }
 
 test "CfValue getAtt serialization" {
     const allocator = std.testing.allocator;
 
-    var buffer: std.ArrayList(u8) = .empty;
-    defer buffer.deinit(allocator);
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
 
-    const writer = buffer.writer(allocator);
     const value = Fn.getAtt("MyBucket", "Arn");
-    try writeValue(writer, value, 0);
+    try writeValue(&aw.writer, value, 0);
 
-    try std.testing.expectEqualStrings("{\"Fn::GetAtt\": [\"MyBucket\", \"Arn\"]}", buffer.items);
+    try std.testing.expectEqualStrings("{\"Fn::GetAtt\": [\"MyBucket\", \"Arn\"]}", aw.written());
 }

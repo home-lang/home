@@ -300,10 +300,16 @@ pub const Signer = struct {
             &signature_hex,
         });
 
+        const auth = try auth_header.toOwnedSlice();
+        errdefer self.allocator.free(auth);
+        const dt = try self.allocator.dupe(u8, datetime);
+        errdefer self.allocator.free(dt);
+        const content_hash = try self.allocator.dupe(u8, &payload_hash);
+
         return SignedRequest{
-            .authorization = try auth_header.toOwnedSlice(),
-            .x_amz_date = try self.allocator.dupe(u8, datetime),
-            .x_amz_content_sha256 = try self.allocator.dupe(u8, &payload_hash),
+            .authorization = auth,
+            .x_amz_date = dt,
+            .x_amz_content_sha256 = content_hash,
             .allocator = self.allocator,
         };
     }
@@ -395,6 +401,13 @@ pub const HttpClient = struct {
         }
     }
 
+    fn hasControlOrCrlf(s: []const u8) bool {
+        for (s) |c| {
+            if (c == '\r' or c == '\n' or c == 0) return true;
+        }
+        return false;
+    }
+
     pub fn request(
         self: *Self,
         method: []const u8,
@@ -404,16 +417,26 @@ pub const HttpClient = struct {
         headers: []const [2][]const u8,
         body: []const u8,
     ) !Response {
-        // Create socket
-        const sock = posix.socket(posix.AF.INET, posix.SOCK.STREAM, 0) catch return error.SocketError;
-        defer posix.close(sock);
+        // Reject CRLF / NUL injection in request line and headers.
+        if (hasControlOrCrlf(method) or hasControlOrCrlf(host) or hasControlOrCrlf(path)) {
+            return error.InvalidHeader;
+        }
+        for (headers) |h| {
+            if (hasControlOrCrlf(h[0]) or hasControlOrCrlf(h[1])) return error.InvalidHeader;
+        }
 
-        // Connect (simplified - would need DNS resolution for real implementation)
+        // Parse numeric IPv4 host explicitly instead of silently sending traffic
+        // to hardcoded 127.0.0.1. Non-IP hostnames require DNS + TLS support.
+        const parsed_ip = std.Io.net.Ip4Address.parse(host, port) catch return error.UnsupportedHost;
         var addr: posix.sockaddr.in = .{
             .family = posix.AF.INET,
             .port = std.mem.nativeToBig(u16, port),
-            .addr = 0x0100007F, // 127.0.0.1 placeholder
+            .addr = @bitCast(parsed_ip.bytes),
         };
+
+        // Create socket
+        const sock = posix.socket(posix.AF.INET, posix.SOCK.STREAM, 0) catch return error.SocketError;
+        defer posix.close(sock);
 
         posix.connect(sock, @ptrCast(&addr), @sizeOf(posix.sockaddr.in)) catch return error.ConnectionFailed;
 
@@ -442,13 +465,15 @@ pub const HttpClient = struct {
         var response_buf: [16384]u8 = undefined;
         const n = posix.recv(sock, &response_buf, 0) catch return error.RecvFailed;
 
-        // Parse response (simplified)
+        // Parse response safely (bounds-checked status slice)
         const response_data = response_buf[0..n];
 
         // Find status code
         var status: u16 = 0;
         if (std.mem.indexOf(u8, response_data, "HTTP/1.1 ")) |idx| {
-            status = std.fmt.parseInt(u16, response_data[idx + 9 .. idx + 12], 10) catch 0;
+            if (idx + 12 <= response_data.len) {
+                status = std.fmt.parseInt(u16, response_data[idx + 9 .. idx + 12], 10) catch 0;
+            }
         }
 
         // Find body start

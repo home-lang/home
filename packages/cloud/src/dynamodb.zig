@@ -162,7 +162,7 @@ pub const Client = struct {
         };
     }
 
-    /// Create a table
+    /// Create a table (requires live AWS HTTPS transport)
     pub fn createTable(
         self: *Self,
         table_name: []const u8,
@@ -175,34 +175,34 @@ pub const Client = struct {
         _ = key_schema;
         _ = attribute_definitions;
         _ = billing_mode;
+        return error.NotImplemented;
     }
 
-    /// Delete a table
+    /// Delete a table (requires live AWS HTTPS transport)
     pub fn deleteTable(self: *Self, table_name: []const u8) !void {
         _ = self;
         _ = table_name;
+        return error.NotImplemented;
     }
 
-    /// List all tables
+    /// List all tables (requires live AWS HTTPS transport)
     pub fn listTables(_: *Self) ![][]const u8 {
-        return &[_][]const u8{};
+        return error.NotImplemented;
     }
 
-    /// Describe a table
+    /// Describe a table (requires live AWS HTTPS transport)
     pub fn describeTable(self: *Self, table_name: []const u8) !TableDescription {
-        return TableDescription{
-            .table_name = try self.allocator.dupe(u8, table_name),
-            .table_status = .ACTIVE,
-            .item_count = 0,
-            .allocator = self.allocator,
-        };
+        _ = self;
+        _ = table_name;
+        return error.NotImplemented;
     }
 
-    /// Put an item
+    /// Put an item (requires live AWS HTTPS transport)
     pub fn putItem(self: *Self, table_name: []const u8, item: Item) !void {
         _ = self;
         _ = table_name;
         _ = item;
+        return error.NotImplemented;
     }
 
     /// Put an item with options

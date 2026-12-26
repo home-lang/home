@@ -613,7 +613,9 @@ pub const Compute = struct {
         try props.put("Cpu", CfValue.str(options.cpu.toString()));
         try props.put("Memory", CfValue.str(options.memory.toString()));
         try props.put("NetworkMode", CfValue.str("awsvpc"));
-        try props.put("RequiresCompatibilities", .{ .array = &[_]CfValue{CfValue.str("FARGATE")} });
+        const compat = try allocator.alloc(CfValue, 1);
+        compat[0] = CfValue.str("FARGATE");
+        try props.put("RequiresCompatibilities", .{ .array = compat });
 
         // Execution role
         if (options.execution_role_ref) |role_ref| {
