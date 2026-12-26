@@ -90,8 +90,9 @@ const Worker = struct {
         return null;
     }
 
-    /// Execute a task
+    /// Execute a task (consumes the queue's retained reference to `raw_task`).
     fn runTask(self: *Worker, raw_task: RawTask) void {
+        defer raw_task.release();
         const runtime = self.runtime.?;
         var waker_data = WakerData{
             .task = raw_task,
@@ -143,21 +144,30 @@ const WakerData = struct {
         const self = @as(*WakerData, @ptrCast(@alignCast(ptr)));
         const task = self.task;
         const runtime = self.runtime;
-        defer if (self.owned) runtime.task_allocator.destroy(self);
+        const owned = self.owned;
+        if (owned) runtime.task_allocator.destroy(self);
 
-        // Re-queue the task
-        runtime.enqueueTask(task) catch {
-            std.log.err("Failed to re-queue task", .{});
-        };
+        // Notify the task atomically; only re-enqueue if it was parked in Pending.
+        if (task.notify()) {
+            task.retain();
+            runtime.enqueueTask(task) catch {
+                task.release();
+                std.log.err("Failed to re-queue task", .{});
+            };
+        }
+        if (owned) task.release();
     }
 
     fn wakeByRef(ptr: *anyopaque) void {
         const self = @as(*WakerData, @ptrCast(@alignCast(ptr)));
 
-        // Re-queue the task
-        self.runtime.enqueueTask(self.task) catch {
-            std.log.err("Failed to re-queue task", .{});
-        };
+        if (self.task.notify()) {
+            self.task.retain();
+            self.runtime.enqueueTask(self.task) catch {
+                self.task.release();
+                std.log.err("Failed to re-queue task", .{});
+            };
+        }
     }
 
     fn clone(ptr: *anyopaque) *anyopaque {
@@ -166,13 +176,18 @@ const WakerData = struct {
         const new_data = self.runtime.task_allocator.create(WakerData) catch @panic("OOM cloning WakerData");
         new_data.* = self.*;
         new_data.owned = true;
+        new_data.task.retain();
 
         return @ptrCast(new_data);
     }
 
     fn drop(ptr: *anyopaque) void {
         const self = @as(*WakerData, @ptrCast(@alignCast(ptr)));
-        if (self.owned) self.runtime.task_allocator.destroy(self);
+        if (self.owned) {
+            const task = self.task;
+            self.runtime.task_allocator.destroy(self);
+            task.release();
+        }
     }
 };
 
@@ -233,9 +248,15 @@ pub const Runtime = struct {
         self.requestShutdown();
         self.joinWorkers();
 
-        // Clean up workers
+        // Drain any unexecuted queued tasks so their retained refs are released cleanly.
         for (self.workers) |*worker| {
+            while (worker.local_queue.pop()) |task| {
+                task.release();
+            }
             worker.deinit();
+        }
+        while (self.global_queue.pop()) |task| {
+            task.release();
         }
 
         self.allocator.free(self.workers);
@@ -245,10 +266,14 @@ pub const Runtime = struct {
     /// Spawn a new task
     pub fn spawn(self: *Runtime, comptime T: type, fut: Future(T)) !JoinHandle(T) {
         const task = try Task(T).init(self.task_allocator, fut);
-        errdefer task.deinit();
+        errdefer task.release();
         const raw = RawTask.fromTask(T, task);
-
-        try self.enqueueTask(raw);
+        // Queue owns a separate ref released when Worker.runTask or Runtime.deinit drains it.
+        raw.retain();
+        self.enqueueTask(raw) catch |err| {
+            raw.release();
+            return err;
+        };
 
         return JoinHandle(T){ .task = task };
     }
@@ -354,10 +379,15 @@ pub const Runtime = struct {
     /// Block on a future until it completes
     pub fn blockOn(self: *Runtime, comptime T: type, fut: Future(T)) !T {
         const handle = try self.spawn(T, fut);
-        const runtime_thread = try std.Thread.spawn(.{}, Runtime.run, .{self});
+        const runtime_thread = std.Thread.spawn(.{}, Runtime.run, .{self}) catch |err| {
+            handle.cancel();
+            handle.deinit();
+            return err;
+        };
         const result = handle.await() catch |err| {
             self.requestShutdown();
             runtime_thread.join();
+            handle.deinit();
             return err;
         };
 

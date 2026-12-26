@@ -36,16 +36,19 @@ pub const Reactor = switch (builtin.os.tag) {
 const EpollReactor = struct {
     epoll_fd: i32,
     events: []std.os.linux.epoll_event,
-    registry: std.AutoHashMap(i32, *Waker),
+    registry: std.AutoHashMap(i32, Waker),
+    registry_mutex: std.Thread.Mutex,
     allocator: std.mem.Allocator,
 
     pub fn init(allocator: std.mem.Allocator) !EpollReactor {
         const epoll_fd = try std.os.epoll_create1(std.os.linux.EPOLL.CLOEXEC);
+        errdefer std.os.close(epoll_fd);
 
         return EpollReactor{
             .epoll_fd = epoll_fd,
             .events = try allocator.alloc(std.os.linux.epoll_event, 1024),
-            .registry = std.AutoHashMap(i32, *Waker).init(allocator),
+            .registry = std.AutoHashMap(i32, Waker).init(allocator),
+            .registry_mutex = .{},
             .allocator = allocator,
         };
     }
@@ -54,30 +57,49 @@ const EpollReactor = struct {
         std.os.close(self.epoll_fd);
         self.allocator.free(self.events);
 
-        // Free all wakers
+        self.registry_mutex.lock();
         var iter = self.registry.valueIterator();
         while (iter.next()) |waker| {
-            waker.*.drop();
+            waker.drop();
         }
-
         self.registry.deinit();
+        self.registry_mutex.unlock();
     }
 
-    /// Register a file descriptor with the reactor
-    pub fn register(self: *EpollReactor, fd: i32, interest: Interest, waker: *Waker) !void {
+    /// Register a file descriptor with the reactor (stores an owned cloned Waker
+    /// BEFORE arming epoll so edge-triggered readiness events are never missed).
+    pub fn register(self: *EpollReactor, fd: i32, interest: Interest, waker: *const Waker) !void {
+        const cloned = waker.clone();
+        errdefer cloned.drop();
+
+        self.registry_mutex.lock();
+        const prev = self.registry.fetchPut(fd, cloned) catch |err| {
+            self.registry_mutex.unlock();
+            return err;
+        };
+        self.registry_mutex.unlock();
+
         var event = std.os.linux.epoll_event{
             .events = interestToEpollEvents(interest),
             .data = .{ .fd = fd },
         };
 
-        try std.os.epoll_ctl(
+        std.os.epoll_ctl(
             self.epoll_fd,
             std.os.linux.EPOLL.CTL_ADD,
             fd,
             &event,
-        );
-
-        try self.registry.put(fd, waker);
+        ) catch |err| {
+            self.registry_mutex.lock();
+            if (prev) |old| {
+                self.registry.put(fd, old.value) catch {};
+            } else {
+                _ = self.registry.remove(fd);
+            }
+            self.registry_mutex.unlock();
+            return err;
+        };
+        if (prev) |old| old.value.drop();
     }
 
     /// Modify interest for a registered file descriptor
@@ -104,7 +126,10 @@ const EpollReactor = struct {
             null,
         );
 
-        if (self.registry.fetchRemove(fd)) |entry| {
+        self.registry_mutex.lock();
+        const removed = self.registry.fetchRemove(fd);
+        self.registry_mutex.unlock();
+        if (removed) |entry| {
             entry.value.drop();
         }
     }
@@ -124,8 +149,13 @@ const EpollReactor = struct {
         for (self.events[0..n]) |event| {
             const fd = event.data.fd;
 
-            if (self.registry.get(fd)) |waker| {
-                waker.wakeByRef();
+            self.registry_mutex.lock();
+            const maybe_waker = self.registry.get(fd);
+            const cloned = if (maybe_waker) |w| w.clone() else null;
+            self.registry_mutex.unlock();
+
+            if (cloned) |w| {
+                w.wake();
             }
         }
 
@@ -162,16 +192,19 @@ const EpollReactor = struct {
 const KqueueReactor = struct {
     kq: i32,
     events: []std.os.Kevent,
-    registry: std.AutoHashMap(i32, *Waker),
+    registry: std.AutoHashMap(i32, Waker),
+    registry_mutex: std.Thread.Mutex,
     allocator: std.mem.Allocator,
 
     pub fn init(allocator: std.mem.Allocator) !KqueueReactor {
         const kq = try std.os.kqueue();
+        errdefer std.os.close(kq);
 
         return KqueueReactor{
             .kq = kq,
             .events = try allocator.alloc(std.os.Kevent, 1024),
-            .registry = std.AutoHashMap(i32, *Waker).init(allocator),
+            .registry = std.AutoHashMap(i32, Waker).init(allocator),
+            .registry_mutex = .{},
             .allocator = allocator,
         };
     }
@@ -180,15 +213,26 @@ const KqueueReactor = struct {
         std.os.close(self.kq);
         self.allocator.free(self.events);
 
+        self.registry_mutex.lock();
         var iter = self.registry.valueIterator();
         while (iter.next()) |waker| {
-            waker.*.drop();
+            waker.drop();
         }
-
         self.registry.deinit();
+        self.registry_mutex.unlock();
     }
 
-    pub fn register(self: *KqueueReactor, fd: i32, interest: Interest, waker: *Waker) !void {
+    pub fn register(self: *KqueueReactor, fd: i32, interest: Interest, waker: *const Waker) !void {
+        const cloned = waker.clone();
+        errdefer cloned.drop();
+
+        self.registry_mutex.lock();
+        const prev = self.registry.fetchPut(fd, cloned) catch |err| {
+            self.registry_mutex.unlock();
+            return err;
+        };
+        self.registry_mutex.unlock();
+
         var changes: [2]std.os.Kevent = undefined;
         var change_count: usize = 0;
 
@@ -216,41 +260,49 @@ const KqueueReactor = struct {
             change_count += 1;
         }
 
-        _ = try std.os.kevent(self.kq, changes[0..change_count], &[_]std.os.Kevent{}, null);
-
-        try self.registry.put(fd, waker);
+        _ = std.os.kevent(self.kq, changes[0..change_count], &[_]std.os.Kevent{}, null) catch |err| {
+            self.registry_mutex.lock();
+            if (prev) |old| {
+                self.registry.put(fd, old.value) catch {};
+            } else {
+                _ = self.registry.remove(fd);
+            }
+            self.registry_mutex.unlock();
+            return err;
+        };
+        if (prev) |old| old.value.drop();
     }
 
     pub fn reregister(self: *KqueueReactor, fd: i32, interest: Interest) !void {
-        // For kqueue, we just modify the events
-        var changes: [2]std.os.Kevent = undefined;
-        var change_count: usize = 0;
-
+        // Explicitly EV_ADD active filters and EV_DELETE cleared filters so
+        // previously armed writable/readable filters do not busy-spin.
+        const read_change = [_]std.os.Kevent{.{
+            .ident = @intCast(fd),
+            .filter = std.os.system.EVFILT_READ,
+            .flags = if (interest.readable) (std.os.system.EV_ADD | std.os.system.EV_CLEAR) else std.os.system.EV_DELETE,
+            .fflags = 0,
+            .data = 0,
+            .udata = 0,
+        }};
         if (interest.readable) {
-            changes[change_count] = std.os.Kevent{
-                .ident = @intCast(fd),
-                .filter = std.os.system.EVFILT_READ,
-                .flags = std.os.system.EV_ADD | std.os.system.EV_CLEAR,
-                .fflags = 0,
-                .data = 0,
-                .udata = 0,
-            };
-            change_count += 1;
+            _ = try std.os.kevent(self.kq, &read_change, &[_]std.os.Kevent{}, null);
+        } else {
+            _ = std.os.kevent(self.kq, &read_change, &[_]std.os.Kevent{}, null) catch {};
         }
 
+        const write_change = [_]std.os.Kevent{.{
+            .ident = @intCast(fd),
+            .filter = std.os.system.EVFILT_WRITE,
+            .flags = if (interest.writable) (std.os.system.EV_ADD | std.os.system.EV_CLEAR) else std.os.system.EV_DELETE,
+            .fflags = 0,
+            .data = 0,
+            .udata = 0,
+        }};
         if (interest.writable) {
-            changes[change_count] = std.os.Kevent{
-                .ident = @intCast(fd),
-                .filter = std.os.system.EVFILT_WRITE,
-                .flags = std.os.system.EV_ADD | std.os.system.EV_CLEAR,
-                .fflags = 0,
-                .data = 0,
-                .udata = 0,
-            };
-            change_count += 1;
+            _ = try std.os.kevent(self.kq, &write_change, &[_]std.os.Kevent{}, null);
+        } else {
+            _ = std.os.kevent(self.kq, &write_change, &[_]std.os.Kevent{}, null) catch {};
         }
-
-        _ = try std.os.kevent(self.kq, changes[0..change_count], &[_]std.os.Kevent{}, null);
     }
 
     pub fn unregister(self: *KqueueReactor, fd: i32) !void {
@@ -275,15 +327,21 @@ const KqueueReactor = struct {
 
         _ = std.os.kevent(self.kq, &changes, &[_]std.os.Kevent{}, null) catch {};
 
-        if (self.registry.fetchRemove(fd)) |entry| {
+        self.registry_mutex.lock();
+        const removed = self.registry.fetchRemove(fd);
+        self.registry_mutex.unlock();
+        if (removed) |entry| {
             entry.value.drop();
         }
     }
 
     pub fn poll(self: *KqueueReactor, timeout_ms: ?i32) !usize {
-        const timespec = if (timeout_ms) |ms| std.os.timespec{
-            .tv_sec = @divFloor(ms, 1000),
-            .tv_nsec = @mod(ms, 1000) * 1_000_000,
+        const timespec: ?std.os.timespec = if (timeout_ms) |ms| blk: {
+            if (ms < 0) break :blk null;
+            break :blk std.os.timespec{
+                .tv_sec = @divTrunc(ms, 1000),
+                .tv_nsec = @rem(ms, 1000) * 1_000_000,
+            };
         } else null;
 
         const n = try std.os.kevent(
@@ -296,8 +354,13 @@ const KqueueReactor = struct {
         for (self.events[0..n]) |event| {
             const fd: i32 = @intCast(event.ident);
 
-            if (self.registry.get(fd)) |waker| {
-                waker.wakeByRef();
+            self.registry_mutex.lock();
+            const maybe_waker = self.registry.get(fd);
+            const cloned = if (maybe_waker) |w| w.clone() else null;
+            self.registry_mutex.unlock();
+
+            if (cloned) |w| {
+                w.wake();
             }
         }
 
@@ -312,7 +375,8 @@ const KqueueReactor = struct {
 const IOCPReactor = struct {
     iocp_handle: std.os.windows.HANDLE,
     entries: []std.os.windows.OVERLAPPED_ENTRY,
-    registry: std.AutoHashMap(usize, *Waker),
+    registry: std.AutoHashMap(usize, Waker),
+    registry_mutex: std.Thread.Mutex,
     allocator: std.mem.Allocator,
 
     pub fn init(allocator: std.mem.Allocator) !IOCPReactor {
@@ -322,11 +386,13 @@ const IOCPReactor = struct {
             0,
             0,
         );
+        errdefer std.os.windows.CloseHandle(iocp);
 
         return IOCPReactor{
             .iocp_handle = iocp,
             .entries = try allocator.alloc(std.os.windows.OVERLAPPED_ENTRY, 1024),
-            .registry = std.AutoHashMap(usize, *Waker).init(allocator),
+            .registry = std.AutoHashMap(usize, Waker).init(allocator),
+            .registry_mutex = .{},
             .allocator = allocator,
         };
     }
@@ -335,32 +401,54 @@ const IOCPReactor = struct {
         std.os.windows.CloseHandle(self.iocp_handle);
         self.allocator.free(self.entries);
 
+        self.registry_mutex.lock();
         var iter = self.registry.valueIterator();
         while (iter.next()) |waker| {
-            waker.*.drop();
+            waker.drop();
         }
-
         self.registry.deinit();
+        self.registry_mutex.unlock();
     }
 
     pub fn register(
         self: *IOCPReactor,
         handle: std.os.windows.HANDLE,
         key: usize,
-        waker: *Waker,
+        waker: *const Waker,
     ) !void {
-        _ = try std.os.windows.CreateIoCompletionPort(
+        const cloned = waker.clone();
+        errdefer cloned.drop();
+
+        self.registry_mutex.lock();
+        const prev = self.registry.fetchPut(key, cloned) catch |err| {
+            self.registry_mutex.unlock();
+            return err;
+        };
+        self.registry_mutex.unlock();
+
+        _ = std.os.windows.CreateIoCompletionPort(
             handle,
             self.iocp_handle,
             key,
             0,
-        );
-
-        try self.registry.put(key, waker);
+        ) catch |err| {
+            self.registry_mutex.lock();
+            if (prev) |old| {
+                self.registry.put(key, old.value) catch {};
+            } else {
+                _ = self.registry.remove(key);
+            }
+            self.registry_mutex.unlock();
+            return err;
+        };
+        if (prev) |old| old.value.drop();
     }
 
     pub fn unregister(self: *IOCPReactor, key: usize) void {
-        if (self.registry.fetchRemove(key)) |entry| {
+        self.registry_mutex.lock();
+        const removed = self.registry.fetchRemove(key);
+        self.registry_mutex.unlock();
+        if (removed) |entry| {
             entry.value.drop();
         }
     }
@@ -384,8 +472,13 @@ const IOCPReactor = struct {
         for (self.entries[0..num_entries]) |entry| {
             const key: usize = @intCast(entry.lpCompletionKey);
 
-            if (self.registry.get(key)) |waker| {
-                waker.wakeByRef();
+            self.registry_mutex.lock();
+            const maybe_waker = self.registry.get(key);
+            const cloned = if (maybe_waker) |w| w.clone() else null;
+            self.registry_mutex.unlock();
+
+            if (cloned) |w| {
+                w.wake();
             }
         }
 

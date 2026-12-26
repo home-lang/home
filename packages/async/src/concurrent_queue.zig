@@ -47,8 +47,8 @@ pub fn ConcurrentQueue(comptime T: type) type {
         enter_seq: std.atomic.Value(usize),
         /// Try-lock serializing reclamation of `deferred_head` and `retired_head`.
         reclaim_lock: std.atomic.Value(bool),
-        /// Approximate size (for statistics)
-        len: std.atomic.Value(usize),
+        /// Approximate size (signed so pop preceding push's fetchAdd temporarily goes -1 instead of wrapping)
+        len: std.atomic.Value(isize),
 
         pub fn init(allocator: std.mem.Allocator) !Self {
             // Create a dummy node
@@ -63,7 +63,7 @@ pub fn ConcurrentQueue(comptime T: type) type {
                 .active_operations = std.atomic.Value(usize).init(0),
                 .enter_seq = std.atomic.Value(usize).init(0),
                 .reclaim_lock = std.atomic.Value(bool).init(false),
-                .len = std.atomic.Value(usize).init(0),
+                .len = std.atomic.Value(isize).init(0),
             };
         }
 
@@ -267,7 +267,8 @@ pub fn ConcurrentQueue(comptime T: type) type {
         /// Note: This is not linearizable - the actual size may have changed
         /// by the time this function returns.
         pub fn size(self: *Self) usize {
-            return self.len.load(.monotonic);
+            const raw = self.len.load(.monotonic);
+            return if (raw <= 0) 0 else @intCast(raw);
         }
 
         /// Check if empty (approximate)

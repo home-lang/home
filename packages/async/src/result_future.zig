@@ -126,6 +126,11 @@ pub fn ResultFuture(comptime T: type, comptime E: type) type {
                         .Pending => return .Pending,
                     }
                 }
+                fn mapDeinit(state: *anyopaque, alloc: std.mem.Allocator) void {
+                    const s = @as(*@This(), @ptrCast(@alignCast(state)));
+                    s.fut.deinit();
+                    alloc.destroy(s);
+                }
             };
 
             const state = try allocator.create(MapState);
@@ -137,7 +142,9 @@ pub fn ResultFuture(comptime T: type, comptime E: type) type {
             return ResultFuture(U, E){
                 .inner = Future(Result(U, E)){
                     .poll_fn = MapState.mapPoll,
+                    .deinit_fn = MapState.mapDeinit,
                     .state = state,
+                    .allocator = allocator,
                 },
             };
         }
@@ -183,6 +190,12 @@ pub fn ResultFuture(comptime T: type, comptime E: type) type {
                         }
                     }
                 }
+                fn andThenDeinit(state: *anyopaque, alloc: std.mem.Allocator) void {
+                    const s = @as(*@This(), @ptrCast(@alignCast(state)));
+                    s.fut.deinit();
+                    if (s.next_fut) |*nf| nf.deinit();
+                    alloc.destroy(s);
+                }
             };
 
             const state = try allocator.create(AndThenState);
@@ -195,7 +208,9 @@ pub fn ResultFuture(comptime T: type, comptime E: type) type {
             return ResultFuture(U, E){
                 .inner = Future(Result(U, E)){
                     .poll_fn = AndThenState.andThenPoll,
+                    .deinit_fn = AndThenState.andThenDeinit,
                     .state = state,
+                    .allocator = allocator,
                 },
             };
         }
@@ -224,21 +239,8 @@ pub fn tryAwait(
     comptime E: type,
     fut: *Future(Result(T, E)),
     ctx: *Context,
-) PollResult(T) {
-    switch (fut.poll(ctx)) {
-        .Ready => |result| {
-            switch (result) {
-                .ok => |value| return .{ .Ready = value },
-                .err => |e| {
-                    // In the actual state machine, this would trigger
-                    // an early return with the error wrapped in Result
-                    _ = e;
-                    return .Pending; // Placeholder
-                },
-            }
-        },
-        .Pending => return .Pending,
-    }
+) PollResult(Result(T, E)) {
+    return fut.poll(ctx);
 }
 
 // =================================================================================

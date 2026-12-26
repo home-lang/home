@@ -16,10 +16,29 @@ pub fn WorkStealingDeque(comptime T: type) type {
     return struct {
         const Self = @This();
 
-        /// Circular buffer for storing tasks
+        /// Circular buffer for storing tasks using atomic slots (or synchronized
+        /// slots for wide types) so concurrent stealers never trigger a C/Zig data race.
         const Buffer = struct {
+            const use_atomic_slots = blk: {
+                const ti = @typeInfo(T);
+                if (ti != .pointer) break :blk false;
+                if (ti.pointer.size == .slice) break :blk false;
+                break :blk @sizeOf(?T) == @sizeOf(usize) and @alignOf(?T) >= @alignOf(usize);
+            };
+
             data: []?T,
+            slot_lock: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
             capacity: usize,
+
+            fn lockSlot(self: *Buffer) void {
+                while (self.slot_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+                    std.atomic.spinLoopHint();
+                }
+            }
+
+            fn unlockSlot(self: *Buffer) void {
+                self.slot_lock.store(false, .release);
+            }
 
             fn init(allocator: std.mem.Allocator, capacity: usize) !*Buffer {
                 const buf = try allocator.create(Buffer);
@@ -39,12 +58,29 @@ pub fn WorkStealingDeque(comptime T: type) type {
 
             fn get(self: *Buffer, index: i64) ?T {
                 const idx = @as(usize, @intCast(@mod(index, @as(i64, @intCast(self.capacity)))));
-                return self.data[idx];
+                if (comptime use_atomic_slots) {
+                    const ptr: *align(@alignOf(usize)) usize = @ptrCast(&self.data[idx]);
+                    const raw = @atomicLoad(usize, ptr, .monotonic);
+                    return if (raw == 0) null else @ptrFromInt(raw);
+                } else {
+                    self.lockSlot();
+                    defer self.unlockSlot();
+                    return self.data[idx];
+                }
             }
 
             fn put(self: *Buffer, index: i64, value: T) void {
                 const idx = @as(usize, @intCast(@mod(index, @as(i64, @intCast(self.capacity)))));
-                self.data[idx] = value;
+                const opt: ?T = value;
+                if (comptime use_atomic_slots) {
+                    const ptr: *align(@alignOf(usize)) usize = @ptrCast(&self.data[idx]);
+                    const raw: usize = @intFromPtr(value);
+                    @atomicStore(usize, ptr, raw, .monotonic);
+                } else {
+                    self.lockSlot();
+                    defer self.unlockSlot();
+                    self.data[idx] = opt;
+                }
             }
 
             fn grow(self: *Buffer, allocator: std.mem.Allocator, top: i64, bottom: i64) !*Buffer {
@@ -69,9 +105,10 @@ pub fn WorkStealingDeque(comptime T: type) type {
         bottom: std.atomic.Value(i64),
         /// Current buffer (atomic pointer for resizing)
         buffer: std.atomic.Value(?*Buffer),
-        /// Previous buffers stay alive until deinit because a thief may have
-        /// loaded an old pointer immediately before a grow publishes the new
-        /// buffer. Only the owner thread appends to this list.
+        /// Number of thieves currently inside `steal()` holding a buffer pointer.
+        /// When this reaches 0, the owner can safely reclaim retired buffers.
+        active_stealers: std.atomic.Value(usize),
+        /// Previous buffers kept alive until no thief can reference them.
         retired_buffers: std.ArrayList(*Buffer),
 
         /// Minimum capacity for the deque
@@ -85,6 +122,7 @@ pub fn WorkStealingDeque(comptime T: type) type {
                 .top = std.atomic.Value(i64).init(0),
                 .bottom = std.atomic.Value(i64).init(0),
                 .buffer = std.atomic.Value(?*Buffer).init(buf),
+                .active_stealers = std.atomic.Value(usize).init(0),
                 .retired_buffers = .empty,
             };
         }
@@ -99,11 +137,26 @@ pub fn WorkStealingDeque(comptime T: type) type {
             self.retired_buffers.deinit(self.allocator);
         }
 
+        fn reclaimRetiredIfQuiescent(self: *Self) void {
+            if (self.retired_buffers.items.len == 0) return;
+            // seq_cst pairs with steal()'s seq_cst active_stealers.fetchAdd and
+            // push()'s seq_cst buffer.store to form a full Store-Load barrier on
+            // weak memory models (e.g. ARM64).
+            if (self.active_stealers.load(.seq_cst) == 0) {
+                for (self.retired_buffers.items) |old| {
+                    old.deinit(self.allocator);
+                }
+                self.retired_buffers.clearRetainingCapacity();
+            }
+        }
+
         /// Push a task to the bottom (owner only)
         ///
         /// This is the fast path for the owner thread.
         /// No synchronization needed except for resizing.
         pub fn push(self: *Self, value: T) !void {
+            self.reclaimRetiredIfQuiescent();
+
             const b = self.bottom.load(.monotonic);
             const t = self.top.load(.acquire);
             var buf = self.buffer.load(.monotonic).?;
@@ -115,13 +168,13 @@ pub fn WorkStealingDeque(comptime T: type) type {
                 const new_buf = try buf.grow(self.allocator, t, b);
                 errdefer new_buf.deinit(self.allocator);
 
-                // Retire before publishing. If recording the old buffer fails,
-                // the new allocation is discarded and the deque is unchanged.
-                // Retired buffers are reclaimed only after all workers join.
+                // Retire before publishing so we never leak on OOM.
                 try self.retired_buffers.append(self.allocator, buf);
 
-                // Update buffer pointer atomically so stealers see the new buffer.
-                self.buffer.store(new_buf, .release);
+                // Update buffer pointer with seq_cst so stealers that entered after
+                // this store observe new_buf, and reclaimRetiredIfQuiescent() cannot
+                // reorder its active_stealers load before this publish.
+                self.buffer.store(new_buf, .seq_cst);
 
                 buf = new_buf;
             }
@@ -129,7 +182,6 @@ pub fn WorkStealingDeque(comptime T: type) type {
             buf.put(b, value);
 
             // Ensure the write to buffer happens before we increment bottom
-            // (fence removed in Zig 0.16, using release store which provides ordering)
             self.bottom.store(b + 1, .release);
         }
 
@@ -137,6 +189,8 @@ pub fn WorkStealingDeque(comptime T: type) type {
         ///
         /// Returns null if the deque is empty.
         pub fn pop(self: *Self) ?T {
+            self.reclaimRetiredIfQuiescent();
+
             const b = self.bottom.load(.monotonic) - 1;
             const buf = self.buffer.load(.monotonic).?;
 
@@ -153,14 +207,12 @@ pub fn WorkStealingDeque(comptime T: type) type {
 
                 if (t == b) {
                     // Last element - compete with stealers
-                    // cmpxchgStrong now returns null on success, previous value on failure
                     if (self.top.cmpxchgStrong(
                         t,
                         t + 1,
                         .seq_cst,
                         .monotonic,
                     )) |_| {
-                        // Lost race with stealer (got previous value)
                         result = null;
                     }
 
@@ -179,6 +231,9 @@ pub fn WorkStealingDeque(comptime T: type) type {
         /// Returns null if the deque is empty or if we lose the race
         /// with another thief or the owner.
         pub fn steal(self: *Self) ?T {
+            _ = self.active_stealers.fetchAdd(1, .seq_cst);
+            defer _ = self.active_stealers.fetchSub(1, .seq_cst);
+
             const t = self.top.load(.seq_cst);
 
             // Ensure we read top before bottom in the seq_cst total order
@@ -189,18 +244,16 @@ pub fn WorkStealingDeque(comptime T: type) type {
                 return null;
             }
 
-            const buf = self.buffer.load(.acquire).?;
+            const buf = self.buffer.load(.seq_cst).?;
             const item = buf.get(t);
 
             // Try to increment top
-            // cmpxchgStrong now returns null on success, previous value on failure
             if (self.top.cmpxchgStrong(
                 t,
                 t + 1,
                 .seq_cst,
                 .monotonic,
             )) |_| {
-                // Lost race with another stealer or owner (got previous value)
                 return null;
             }
 
@@ -307,7 +360,9 @@ test "WorkStealingDeque - growth" {
     }
 
     try testing.expectEqual(@as(usize, 100), deque.size());
-    try testing.expect(deque.retired_buffers.items.len > 0);
+    try testing.expect(deque.buffer.load(.acquire).?.capacity >= 128);
+    // Quiescent pushes reclaim previously retired buffers.
+    try testing.expectEqual(@as(usize, 0), deque.retired_buffers.items.len);
 
     // Pop all items
     var count: i32 = 99;

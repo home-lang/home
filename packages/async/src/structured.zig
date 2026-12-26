@@ -32,8 +32,13 @@ pub fn TaskScope(comptime T: type) type {
         }
 
         pub fn deinit(self: *Self) void {
+            self.mutex.lock();
+            for (self.tasks.items) |handle| {
+                handle.deinit();
+            }
             self.tasks.deinit();
             self.errors.deinit();
+            self.mutex.unlock();
         }
 
         /// Spawn a task within this scope
@@ -47,15 +52,26 @@ pub fn TaskScope(comptime T: type) type {
             self.mutex.lock();
             defer self.mutex.unlock();
 
-            try self.tasks.append(handle);
+            self.tasks.append(handle) catch |err| {
+                handle.cancel();
+                handle.deinit();
+                return err;
+            };
         }
 
         /// Wait for all tasks to complete
         pub fn join(self: *Self) ![]T {
-            var results = try self.allocator.alloc(T, self.tasks.items.len);
+            const snapshot = blk: {
+                self.mutex.lock();
+                defer self.mutex.unlock();
+                break :blk try self.allocator.dupe(task_mod.JoinHandle(T), self.tasks.items);
+            };
+            defer self.allocator.free(snapshot);
+
+            var results = try self.allocator.alloc(T, snapshot.len);
             errdefer self.allocator.free(results);
 
-            for (self.tasks.items, 0..) |handle, i| {
+            for (snapshot, 0..) |handle, i| {
                 results[i] = handle.await() catch |err| {
                     self.mutex.lock();
                     defer self.mutex.unlock();
@@ -64,7 +80,10 @@ pub fn TaskScope(comptime T: type) type {
                 };
             }
 
-            if (self.errors.items.len > 0) {
+            self.mutex.lock();
+            const has_errors = self.errors.items.len > 0;
+            self.mutex.unlock();
+            if (has_errors) {
                 return error.TaskFailed;
             }
 
@@ -74,22 +93,39 @@ pub fn TaskScope(comptime T: type) type {
         /// Wait for first task to complete
         pub fn raceAll(self: *Self) !T {
             while (true) {
-                for (self.tasks.items) |handle| {
-                    if (handle.tryGet()) |result| {
-                        // Cancel remaining tasks
+                const outcome: union(enum) { got: T, empty, all_failed, waiting } = blk: {
+                    self.mutex.lock();
+                    defer self.mutex.unlock();
+
+                    if (self.tasks.items.len == 0) break :blk .empty;
+                    var all_done = true;
+                    for (self.tasks.items) |handle| {
+                        if (handle.tryGet()) |result| {
+                            break :blk .{ .got = result };
+                        }
+                        if (!handle.isDone()) all_done = false;
+                    }
+                    break :blk if (all_done) .all_failed else .waiting;
+                };
+
+                switch (outcome) {
+                    .got => |result| {
                         self.cancelAll();
                         return result;
-                    }
+                    },
+                    .empty => return error.EmptyScope,
+                    .all_failed => return error.TaskFailed,
+                    .waiting => std.time.sleep(1 * std.time.ns_per_ms),
                 }
-
-                // Brief sleep before retrying
-                std.time.sleep(1 * std.time.ns_per_ms);
             }
         }
 
         /// Cancel all tasks in the scope
         pub fn cancelAll(self: *Self) void {
             self.cancelled.store(true, .release);
+
+            self.mutex.lock();
+            defer self.mutex.unlock();
 
             for (self.tasks.items) |*handle| {
                 handle.cancel();
@@ -112,6 +148,7 @@ pub const Nursery = struct {
     const AnyJoinHandle = struct {
         cancel_fn: *const fn (*anyopaque) void,
         is_done_fn: *const fn (*const anyopaque) bool,
+        deinit_fn: *const fn (*anyopaque, std.mem.Allocator) void,
         ptr: *anyopaque,
     };
 
@@ -126,6 +163,9 @@ pub const Nursery = struct {
     }
 
     pub fn deinit(self: *Nursery) void {
+        for (self.tasks.items) |handle| {
+            handle.deinit_fn(handle.ptr, self.allocator);
+        }
         self.tasks.deinit();
     }
 
@@ -136,7 +176,12 @@ pub const Nursery = struct {
         }
 
         const handle = try self.allocator.create(task_mod.JoinHandle(T));
+        errdefer self.allocator.destroy(handle);
         handle.* = try self.runtime.spawn(T, fut);
+        errdefer {
+            handle.cancel();
+            handle.deinit();
+        }
 
         const any_handle = AnyJoinHandle{
             .cancel_fn = struct {
@@ -148,9 +193,16 @@ pub const Nursery = struct {
             .is_done_fn = struct {
                 fn is_done(ptr: *const anyopaque) bool {
                     const h = @as(*const task_mod.JoinHandle(T), @ptrCast(@alignCast(ptr)));
-                    return h.tryGet() != null;
+                    return h.isDone();
                 }
             }.is_done,
+            .deinit_fn = struct {
+                fn destroy(ptr: *anyopaque, alloc: std.mem.Allocator) void {
+                    const h = @as(*task_mod.JoinHandle(T), @ptrCast(@alignCast(ptr)));
+                    h.deinit();
+                    alloc.destroy(h);
+                }
+            }.destroy,
             .ptr = @ptrCast(handle),
         };
 
@@ -167,13 +219,15 @@ pub const Nursery = struct {
         while (true) {
             var all_done = true;
 
-            self.mutex.lock();
-            defer self.mutex.unlock();
+            {
+                self.mutex.lock();
+                defer self.mutex.unlock();
 
-            for (self.tasks.items) |handle| {
-                if (!handle.is_done_fn(handle.ptr)) {
-                    all_done = false;
-                    break;
+                for (self.tasks.items) |handle| {
+                    if (!handle.is_done_fn(handle.ptr)) {
+                        all_done = false;
+                        break;
+                    }
                 }
             }
 
@@ -181,6 +235,7 @@ pub const Nursery = struct {
                 break;
             }
 
+            // Sleep with mutex unlocked so tasks/spawners can make progress.
             std.time.sleep(1 * std.time.ns_per_ms);
         }
     }
@@ -222,6 +277,7 @@ pub fn withNursery(
 
     func(&nursery) catch |err| {
         nursery.cancel();
+        nursery.wait() catch {};
         return err;
     };
 
@@ -339,18 +395,33 @@ pub fn timeout(
     duration_ms: i64,
     fut: future_mod.Future(T),
 ) !T {
-    var scope = TaskScope(T).init(allocator, rt);
+    const Outcome = union(enum) {
+        value: T,
+        timed_out: void,
+    };
+
+    var inner = fut;
+    const wrapped_fut = try inner.map(allocator, Outcome, struct {
+        fn wrap(v: T) Outcome {
+            return .{ .value = v };
+        }
+    }.wrap);
+
+    var scope = TaskScope(Outcome).init(allocator, rt);
     defer scope.deinit();
 
     // Spawn the actual future
-    try scope.spawn(fut);
+    try scope.spawn(wrapped_fut);
 
-    // Spawn timeout future
-    const timeout_fut = try future_mod.delay(T, @as(T, undefined), duration_ms, allocator);
+    // Spawn tagged timeout future (never returns undefined as T)
+    const timeout_fut = try future_mod.delay(Outcome, .timed_out, duration_ms, allocator);
     try scope.spawn(timeout_fut);
 
-    // Race them
-    return scope.raceAll() catch error.Timeout;
+    const outcome = try scope.raceAll();
+    return switch (outcome) {
+        .value => |v| v,
+        .timed_out => error.Timeout,
+    };
 }
 
 /// Retry wrapper with exponential backoff
@@ -364,6 +435,7 @@ pub fn retry(
 ) !T {
     var attempt: usize = 0;
     var delay = initial_delay_ms;
+    _ = allocator;
 
     while (attempt < max_attempts) : (attempt += 1) {
         const fut = create_future() catch |err| {

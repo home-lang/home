@@ -58,23 +58,73 @@ pub const Executor = struct {
 
         self.allocator.free(self.worker_threads);
 
+        // Drain and destroy any unexecuted tasks left in queues
         for (self.task_queues) |*queue| {
+            while (queue.pop()) |task| {
+                self.destroyTask(task);
+            }
             queue.deinit();
         }
         self.allocator.free(self.task_queues);
 
+        while (self.global_queue.pop()) |task| {
+            self.destroyTask(task);
+        }
         self.global_queue.deinit();
         self.parker.deinit();
     }
 
+    const TaskClosureHeader = struct {
+        destroy_fn: *const fn (*anyopaque, std.mem.Allocator) void,
+    };
+
+    fn destroyTask(self: *Executor, task: *async_runtime.Task) void {
+        if (task.data) |data| {
+            const hdr: *TaskClosureHeader = @ptrCast(@alignCast(data));
+            hdr.destroy_fn(data, self.allocator);
+            task.data = null;
+        }
+        self.allocator.destroy(task);
+    }
+
     /// Spawn a new async task
     pub fn spawn(self: *Executor, comptime F: type, func: F, args: anytype) !void {
+        const Args = @TypeOf(args);
+        const Closure = struct {
+            header: TaskClosureHeader,
+            func: F,
+            args: Args,
+
+            fn destroy(ptr: *anyopaque, alloc: std.mem.Allocator) void {
+                const c: *@This() = @ptrCast(@alignCast(ptr));
+                alloc.destroy(c);
+            }
+
+            fn poll(task: *async_runtime.Task) anyerror!void {
+                const c: *@This() = @ptrCast(@alignCast(task.data.?));
+                const result = @call(.auto, c.func, c.args);
+                if (@typeInfo(@TypeOf(result)) == .error_union) {
+                    _ = result catch |err| return err;
+                }
+                task.state = .Completed;
+            }
+        };
+
+        const closure = try self.allocator.create(Closure);
+        errdefer self.allocator.destroy(closure);
+        closure.* = .{
+            .header = .{ .destroy_fn = Closure.destroy },
+            .func = func,
+            .args = args,
+        };
+
         const task = try self.allocator.create(async_runtime.Task);
+        errdefer self.allocator.destroy(task);
         task.* = async_runtime.Task{
             .id = @atomicRmw(u64, &task_id_counter, .Add, 1, .monotonic),
             .state = .Pending,
-            .poll_fn = wrapFunction(F, func, args),
-            .data = null,
+            .poll_fn = Closure.poll,
+            .data = @ptrCast(closure),
         };
 
         // Add to global queue
@@ -86,19 +136,21 @@ pub const Executor = struct {
     pub fn run(self: *Executor) !void {
         self.running.store(true, .release);
 
-        // Spawn worker threads, tracking count so deinit never joins undefined threads
+        // Spawn N-1 background worker threads (worker_id 1..num_workers-1)
+        // so worker_id 0 is exclusively owned by the main thread.
         self.workers_started = 0;
-        for (self.worker_threads, 0..) |*thread, i| {
-            const worker_id = i;
-            thread.* = std.Thread.spawn(.{}, workerLoop, .{ self, worker_id }) catch |err| {
-                self.running.store(false, .release);
-                self.parker.shutdown();
-                return err;
-            };
-            self.workers_started += 1;
+        if (self.num_workers > 1) {
+            for (self.worker_threads[0 .. self.num_workers - 1], 1..) |*thread, worker_id| {
+                thread.* = std.Thread.spawn(.{}, workerLoop, .{ self, worker_id }) catch |err| {
+                    self.running.store(false, .release);
+                    self.parker.shutdown();
+                    return err;
+                };
+                self.workers_started += 1;
+            }
         }
 
-        // Main thread also participates in work
+        // Main thread participates as worker 0
         try self.workerLoop(0);
     }
 
@@ -138,11 +190,10 @@ pub const Executor = struct {
         }
     }
 
-    /// Execute a single task
+    /// Execute a single task and free it once terminal.
     fn executeTask(self: *Executor, task: *async_runtime.Task) !void {
-        _ = self;
-
         if (task.state == .Completed or task.state == .Failed) {
+            self.destroyTask(task);
             return;
         }
 
@@ -150,22 +201,17 @@ pub const Executor = struct {
             task.state = .Failed;
             std.log.err("Task {} failed: {}", .{ task.id, err });
         };
-    }
 
-    fn wrapFunction(comptime F: type, func: F, args: anytype) *const fn (*async_runtime.Task) anyerror!void {
-        // Use comptime to generate a specialized poll function that captures
-        // the function type and calls it when the task is polled.
-        return struct {
-            fn poll(task: *async_runtime.Task) anyerror!void {
-                _ = task;
-                // Call the wrapped function with its original arguments.
-                const result = @call(.auto, func, args);
-                // If the function returns an error, propagate it.
-                if (@typeInfo(@TypeOf(result)) == .error_union) {
-                    _ = result catch |err| return err;
-                }
-            }
-        }.poll;
+        if (task.state == .Completed or task.state == .Failed) {
+            self.destroyTask(task);
+        } else {
+            // Re-enqueue pending tasks so they are neither leaked nor permanently hung.
+            self.global_queue.push(task) catch {
+                self.destroyTask(task);
+                return;
+            };
+            self.parker.unpark();
+        }
     }
 };
 
@@ -286,26 +332,22 @@ pub const Parker = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        if (self.closed) return;
+        while (self.pending_unparks == 0 and !self.closed) {
+            _ = self.parked_count.fetchAdd(1, .monotonic);
+            self.condvar.wait(&self.mutex);
+            _ = self.parked_count.fetchSub(1, .monotonic);
+        }
         if (self.pending_unparks > 0) {
             self.pending_unparks -= 1;
-            return;
         }
-
-        _ = self.parked_count.fetchAdd(1, .monotonic);
-        self.condvar.wait(&self.mutex);
-        _ = self.parked_count.fetchSub(1, .monotonic);
     }
 
     pub fn unpark(self: *Parker) void {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        if (self.parked_count.load(.monotonic) > 0) {
-            self.condvar.signal();
-        } else {
-            self.pending_unparks +|= 1;
-        }
+        self.pending_unparks +|= 1;
+        self.condvar.signal();
     }
 
     pub fn unpark_all(self: *Parker) void {
@@ -348,7 +390,7 @@ pub fn Channel(comptime T: type) type {
                 .mutex = std.Thread.Mutex{},
                 .not_empty = std.Thread.Condition{},
                 .not_full = std.Thread.Condition{},
-                .capacity = capacity,
+                .capacity = @max(capacity, 1),
                 .closed = false,
             };
         }

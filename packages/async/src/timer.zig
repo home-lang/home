@@ -5,17 +5,24 @@ const PollResult = future_mod.PollResult;
 const Context = future_mod.Context;
 const Waker = future_mod.Waker;
 
-/// A timer entry in the timer wheel
+/// Monotonic nanosecond clock helper (never fails, never returns boolean 0/1).
+fn monotonicNowNs() u64 {
+    const ts = std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io());
+    if (ts.nanoseconds <= 0) return 0;
+    return @intCast(ts.nanoseconds);
+}
+
+/// A timer entry in the timer wheel (owns its cloned Waker value).
 const TimerEntry = struct {
-    deadline: u64,  // Absolute nanosecond timestamp
-    waker: *Waker,
+    deadline: u64, // Absolute monotonic nanosecond timestamp
+    waker: Waker,
     next: ?*TimerEntry,
 };
 
 /// Hierarchical timing wheel for efficient timer scheduling
 ///
 /// Uses 4 wheels with different granularities:
-/// - Wheel 0: 256 slots × 1ms  = 0-256ms
+/// - Wheel 0: 256 slots × 1ms   = 0-256ms
 /// - Wheel 1: 256 slots × 256ms = 256ms-65s
 /// - Wheel 2: 256 slots × 65s   = 65s-4.6h
 /// - Wheel 3: 256 slots × 4.6h  = 4.6h-49 days
@@ -24,10 +31,10 @@ pub const TimerWheel = struct {
     const NUM_WHEELS = 4;
 
     const WHEEL_DURATIONS = [NUM_WHEELS]u64{
-        std.time.ns_per_ms,            // 1ms
-        std.time.ns_per_ms * 256,      // 256ms
-        std.time.ns_per_s * 65,        // 65s
-        std.time.ns_per_hour * 4 + std.time.ns_per_min * 36, // 4.6h
+        std.time.ns_per_ms, // 1ms
+        std.time.ns_per_ms * 256, // 256ms
+        std.time.ns_per_ms * 256 * 256, // 65.536s
+        std.time.ns_per_ms * 256 * 256 * 256, // 4.66h
     };
 
     allocator: std.mem.Allocator,
@@ -35,7 +42,7 @@ pub const TimerWheel = struct {
     wheels: [NUM_WHEELS][SLOTS_PER_WHEEL]?*TimerEntry,
     /// Current tick count for each wheel
     current_ticks: [NUM_WHEELS]u64,
-    /// Start time (nanoseconds)
+    /// Start time (monotonic nanoseconds)
     start_time: u64,
     /// Mutex for thread safety
     mutex: std.Thread.Mutex,
@@ -44,12 +51,11 @@ pub const TimerWheel = struct {
         var wheel = TimerWheel{
             .allocator = allocator,
             .wheels = undefined,
-            .current_ticks = [_]u64{0} ** NUM_WHEELS,
-            .start_time = @intCast(@as(i64, @intCast((try std.time.Instant.now()).order(std.time.Instant{ .timestamp = if (builtin.os.tag == .windows or builtin.os.tag == .wasi or builtin.os.tag == .uefi) 0 else .{ .tv_sec = 0, .tv_nsec = 0 } }).compare(.gt)))),
+            .current_ticks = @splat(0),
+            .start_time = monotonicNowNs(),
             .mutex = .{},
         };
 
-        // Initialize all slots to null
         for (&wheel.wheels) |*w| {
             for (w) |*slot| {
                 slot.* = null;
@@ -60,7 +66,9 @@ pub const TimerWheel = struct {
     }
 
     pub fn deinit(self: *TimerWheel) void {
-        // Free all timer entries
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
         for (&self.wheels) |*wheel| {
             for (wheel) |*slot| {
                 var current = slot.*;
@@ -70,105 +78,112 @@ pub const TimerWheel = struct {
                     self.allocator.destroy(entry);
                     current = next;
                 }
+                slot.* = null;
             }
         }
     }
 
-    /// Schedule a timer
+    /// Schedule a timer. Clones `waker` so the caller need not keep it alive.
     ///
-    /// delay_ns: delay in nanoseconds from now
-    /// waker: waker to call when timer expires
-    pub fn schedule(self: *TimerWheel, delay_ns: u64, waker: *Waker) !void {
+    /// delay_ns: relative delay in nanoseconds from now.
+    pub fn schedule(self: *TimerWheel, delay_ns: u64, waker: *const Waker) !void {
+        const cloned_waker = waker.clone();
+        errdefer cloned_waker.drop();
+
+        const entry = try self.allocator.create(TimerEntry);
+        errdefer self.allocator.destroy(entry);
+
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        const now = @as(u64, @intCast(@as(i64, @intCast((try std.time.Instant.now()).order(std.time.Instant{ .timestamp = if (builtin.os.tag == .windows or builtin.os.tag == .wasi or builtin.os.tag == .uefi) 0 else .{ .tv_sec = 0, .tv_nsec = 0 } }).compare(.gt)))));
-        const deadline = now + delay_ns;
+        const now = monotonicNowNs();
+        const deadline = now +| delay_ns;
 
-        // Calculate which wheel and slot
         const ticks_from_now = delay_ns / WHEEL_DURATIONS[0];
         const wheel_idx = self.selectWheel(ticks_from_now);
         const slot_idx = self.calculateSlot(wheel_idx, ticks_from_now);
 
-        // Create entry
-        const entry = try self.allocator.create(TimerEntry);
         entry.* = .{
             .deadline = deadline,
-            .waker = waker,
+            .waker = cloned_waker,
             .next = self.wheels[wheel_idx][slot_idx],
         };
 
-        // Insert at head of slot list
         self.wheels[wheel_idx][slot_idx] = entry;
     }
 
-    /// Advance the timer wheels and trigger expired timers
-    ///
-    /// Should be called periodically by the runtime
+    /// Advance the timer wheels and trigger expired timers.
+    /// Detaches expired wakers under `self.mutex`, then wakes them after
+    /// unlocking so re-entrant wakers never deadlock on `self.mutex`.
     pub fn advance(self: *TimerWheel) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        var expired_head: ?*TimerEntry = null;
 
-        const now = @as(u64, @intCast(@as(i64, @intCast((try std.time.Instant.now()).order(std.time.Instant{ .timestamp = if (builtin.os.tag == .windows or builtin.os.tag == .wasi or builtin.os.tag == .uefi) 0 else .{ .tv_sec = 0, .tv_nsec = 0 } }).compare(.gt)))));
+        {
+            self.mutex.lock();
+            defer self.mutex.unlock();
 
-        // Process wheel 0 (finest granularity)
-        self.advanceWheel(0, now);
+            const now = monotonicNowNs();
 
-        // Check if we should cascade to next wheels
-        if (self.current_ticks[0] % SLOTS_PER_WHEEL == 0) {
-            self.advanceWheel(1, now);
+            // Process wheel 0 (finest granularity)
+            self.advanceWheel(0, now, &expired_head);
+            self.current_ticks[0] += 1;
 
-            if (self.current_ticks[1] % SLOTS_PER_WHEEL == 0) {
-                self.advanceWheel(2, now);
+            // Increment higher wheel tick BEFORE cascading so timers placed in slot
+            // `(current_ticks[w] + 1) % SLOTS_PER_WHEEL` cascade on time instead of 256ms late.
+            if (self.current_ticks[0] % SLOTS_PER_WHEEL == 0) {
+                self.current_ticks[1] += 1;
+                self.advanceWheel(1, now, &expired_head);
 
-                if (self.current_ticks[2] % SLOTS_PER_WHEEL == 0) {
-                    self.advanceWheel(3, now);
+                if (self.current_ticks[1] % SLOTS_PER_WHEEL == 0) {
+                    self.current_ticks[2] += 1;
+                    self.advanceWheel(2, now, &expired_head);
+
+                    if (self.current_ticks[2] % SLOTS_PER_WHEEL == 0) {
+                        self.current_ticks[3] += 1;
+                        self.advanceWheel(3, now, &expired_head);
+                    }
                 }
             }
         }
 
-        self.current_ticks[0] += 1;
+        // Wake expired entries outside the mutex lock.
+        var current = expired_head;
+        while (current) |entry| {
+            const next = entry.next;
+            entry.waker.wake();
+            self.allocator.destroy(entry);
+            current = next;
+        }
     }
 
-    fn advanceWheel(self: *TimerWheel, wheel_idx: usize, now: u64) void {
+    fn advanceWheel(self: *TimerWheel, wheel_idx: usize, now: u64, expired_head: *?*TimerEntry) void {
         const slot = self.current_ticks[wheel_idx] % SLOTS_PER_WHEEL;
 
         var current = self.wheels[wheel_idx][slot];
-        var prev: ?*TimerEntry = null;
+        self.wheels[wheel_idx][slot] = null;
 
         while (current) |entry| {
             const next = entry.next;
 
             if (entry.deadline <= now) {
-                // Timer expired - wake it
-                entry.waker.wake();
-                self.allocator.destroy(entry);
-
-                // Remove from list
-                if (prev) |p| {
-                    p.next = next;
-                } else {
-                    self.wheels[wheel_idx][slot] = next;
-                }
+                // Push to detached expired list
+                entry.next = expired_head.*;
+                expired_head.* = entry;
             } else if (wheel_idx > 0) {
-                // Timer not yet expired, move to lower wheel
+                // Timer not yet expired, cascade to lower wheel
                 const remaining = entry.deadline - now;
                 const lower_wheel = wheel_idx - 1;
-                const ticks = remaining / WHEEL_DURATIONS[lower_wheel];
+                const ticks = remaining / WHEEL_DURATIONS[0];
                 const lower_slot = self.calculateSlot(lower_wheel, ticks);
 
-                // Remove from current list
-                if (prev) |p| {
-                    p.next = next;
-                } else {
-                    self.wheels[wheel_idx][slot] = next;
-                }
-
-                // Insert into lower wheel
                 entry.next = self.wheels[lower_wheel][lower_slot];
                 self.wheels[lower_wheel][lower_slot] = entry;
             } else {
-                prev = entry;
+                // Wheel 0 entry whose deadline is still slightly in the future: move to next slot
+                // so advancing current_ticks[0] does not delay it by a full 256-tick rotation.
+                const next_slot = (slot + 1) % SLOTS_PER_WHEEL;
+                entry.next = self.wheels[0][next_slot];
+                self.wheels[0][next_slot] = entry;
             }
 
             current = next;
@@ -186,7 +201,7 @@ pub const TimerWheel = struct {
 
     fn calculateSlot(self: *TimerWheel, wheel_idx: usize, ticks: u64) usize {
         const offset = self.current_ticks[wheel_idx];
-        const divisor = switch (wheel_idx) {
+        const divisor: u64 = switch (wheel_idx) {
             0 => 1,
             1 => SLOTS_PER_WHEEL,
             2 => SLOTS_PER_WHEEL * SLOTS_PER_WHEEL,
@@ -205,19 +220,18 @@ pub const SleepFuture = struct {
     deadline_ns: u64,
 
     pub fn poll(self: *SleepFuture, ctx: *Context) PollResult(void) {
+        const now = monotonicNowNs();
         if (!self.registered) {
-            // Try to get timer wheel from context
+            self.deadline_ns = now +| self.duration_ns;
+
             if (ctx.getTimerWheel()) |tw_opaque| {
-                // Cast opaque pointer back to TimerWheel
                 const tw: *TimerWheel = @ptrCast(@alignCast(tw_opaque));
-
-                // Calculate absolute deadline
-                self.deadline_ns = std.time.nanoTimestamp() + @as(i64, @intCast(self.duration_ns));
-
-                // Register timer with the wheel
-                tw.schedule(self.deadline_ns, ctx.waker) catch {
-                    // If registration fails, fall back to blocking sleep
-                    std.posix.nanosleep(0, self.duration_ns);
+                // Pass relative delay (not absolute deadline) so TimerWheel does not double-add `now`.
+                tw.schedule(self.duration_ns, &ctx.waker) catch {
+                    std.Io.Threaded.global_single_threaded.io().sleep(
+                        std.Io.Duration.fromNanoseconds(@intCast(self.duration_ns)),
+                        .awake,
+                    ) catch {};
                     self.registered = true;
                     return .{ .Ready = {} };
                 };
@@ -225,15 +239,15 @@ pub const SleepFuture = struct {
                 self.registered = true;
                 return .{ .Pending = {} };
             } else {
-                // No timer wheel available, fall back to blocking sleep
-                std.posix.nanosleep(0, self.duration_ns);
+                std.Io.Threaded.global_single_threaded.io().sleep(
+                    std.Io.Duration.fromNanoseconds(@intCast(self.duration_ns)),
+                    .awake,
+                ) catch {};
                 self.registered = true;
                 return .{ .Ready = {} };
             }
         }
 
-        // Check if deadline has passed
-        const now = std.time.nanoTimestamp();
         if (now >= self.deadline_ns) {
             return .{ .Ready = {} };
         }
@@ -265,18 +279,23 @@ pub fn TimeoutFuture(comptime T: type) type {
         start_time: ?u64,
 
         pub fn poll(self: *Self, ctx: *Context) PollResult(error{Timeout}!T) {
-            // Initialize start time on first poll
+            const now = monotonicNowNs();
             if (self.start_time == null) {
-                self.start_time = @intCast(@as(i64, @intCast((try std.time.Instant.now()).order(std.time.Instant{ .timestamp = if (builtin.os.tag == .windows or builtin.os.tag == .wasi or builtin.os.tag == .uefi) 0 else .{ .tv_sec = 0, .tv_nsec = 0 } }).compare(.gt))));
+                self.start_time = now;
             }
 
-            // Check if timed out
-            const now = @as(u64, @intCast(@as(i64, @intCast((try std.time.Instant.now()).order(std.time.Instant{ .timestamp = if (builtin.os.tag == .windows or builtin.os.tag == .wasi or builtin.os.tag == .uefi) 0 else .{ .tv_sec = 0, .tv_nsec = 0 } }).compare(.gt)))));
-            if (now >= self.start_time.? + self.deadline_ns) {
+            if (now >= self.start_time.? +| self.deadline_ns) {
                 return .{ .Ready = TimeoutError.Timeout };
             }
 
-            // Poll inner future
+            if (!self.timer_registered) {
+                if (ctx.getTimerWheel()) |tw_opaque| {
+                    const tw: *TimerWheel = @ptrCast(@alignCast(tw_opaque));
+                    tw.schedule(self.deadline_ns, &ctx.waker) catch {};
+                    self.timer_registered = true;
+                }
+            }
+
             const result = self.inner.poll(ctx);
             return switch (result) {
                 .Ready => |val| .{ .Ready = val },
@@ -303,16 +322,23 @@ pub fn timeout(
         .start_time = null,
     };
 
-    const poll_fn = struct {
+    const Hooks = struct {
         fn poll(ptr: *anyopaque, ctx: *Context) PollResult(error{Timeout}!T) {
             const s = @as(*State, @ptrCast(@alignCast(ptr)));
             return s.poll(ctx);
         }
-    }.poll;
+        fn deinit(ptr: *anyopaque, alloc: std.mem.Allocator) void {
+            const s = @as(*State, @ptrCast(@alignCast(ptr)));
+            s.inner.deinit();
+            alloc.destroy(s);
+        }
+    };
 
     return Future(error{Timeout}!T){
-        .poll_fn = poll_fn,
+        .poll_fn = Hooks.poll,
+        .deinit_fn = Hooks.deinit,
         .state = @ptrCast(state),
+        .allocator = allocator,
     };
 }
 
@@ -380,7 +406,7 @@ test "TimerWheel - schedule and advance" {
 test "sleep - basic" {
     const testing = std.testing;
 
-    const start = @as(i64, @intCast((try std.time.Instant.now()).order(std.time.Instant{ .timestamp = if (builtin.os.tag == .windows or builtin.os.tag == .wasi or builtin.os.tag == .uefi) 0 else .{ .tv_sec = 0, .tv_nsec = 0 } }).compare(.gt)));
+    const start = monotonicNowNs();
     var sleep_fut = sleep(10 * std.time.ns_per_ms);
 
     const waker = Waker{
@@ -406,7 +432,7 @@ test "sleep - basic" {
     var ctx = Context.init(waker);
     const result = sleep_fut.poll(&ctx);
 
-    const elapsed = @as(i64, @intCast((try std.time.Instant.now()).order(std.time.Instant{ .timestamp = if (builtin.os.tag == .windows or builtin.os.tag == .wasi or builtin.os.tag == .uefi) 0 else .{ .tv_sec = 0, .tv_nsec = 0 } }).compare(.gt))) - start;
+    const elapsed = monotonicNowNs() - start;
 
     try testing.expect(result.isReady());
     try testing.expect(elapsed >= 9 * std.time.ns_per_ms); // Allow some slack

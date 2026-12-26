@@ -32,6 +32,7 @@ pub fn Task(comptime T: type) type {
 
         id: TaskId,
         state: std.atomic.Value(TaskState),
+        refs: std.atomic.Value(usize),
         future: Future(T),
         result: ?T,
         allocator: std.mem.Allocator,
@@ -41,6 +42,7 @@ pub fn Task(comptime T: type) type {
             task.* = .{
                 .id = TaskId.generate(),
                 .state = std.atomic.Value(TaskState).init(.Pending),
+                .refs = std.atomic.Value(usize).init(1),
                 .future = fut,
                 .result = null,
                 .allocator = allocator,
@@ -48,8 +50,21 @@ pub fn Task(comptime T: type) type {
             return task;
         }
 
-        /// Call only after the poll owner/executor has quiesced. Cancellation
-        /// marks an outcome; it does not stop a currently executing poll.
+        pub fn retain(self: *Self) void {
+            _ = self.refs.fetchAdd(1, .monotonic);
+        }
+
+        pub fn release(self: *Self) void {
+            if (self.refs.fetchSub(1, .acq_rel) == 1) {
+                self.deinit();
+            }
+        }
+
+        pub fn notify(self: *Self) bool {
+            return job_state.notify(&self.state);
+        }
+
+        /// Call only after all references and poll owners have quiesced.
         pub fn deinit(self: *Self) void {
             self.future.deinit();
             self.allocator.destroy(self);
@@ -62,8 +77,8 @@ pub fn Task(comptime T: type) type {
             // Only transition Pending → Running. If the task is already
             // Running or Completed, skip the poll entirely.
             const current = self.state.load(.acquire);
-            if (current == .Completed or current == .Failed or current == .Cancelled) return true;
-            if (current == .Running) return false;
+            if (job_state.terminal(current)) return true;
+            if (current == .Running or current == .RunningNotified) return false;
 
             if (self.state.cmpxchgStrong(
                 .Pending,
@@ -75,16 +90,22 @@ pub fn Task(comptime T: type) type {
                 return false;
             }
 
-            const result = self.future.poll(ctx);
+            while (true) {
+                const result = self.future.poll(ctx);
 
-            switch (result) {
-                .Ready => |value| {
-                    self.result = value;
-                    return job_state.finishPoll(&self.state, true);
-                },
-                .Pending => {
-                    return job_state.finishPoll(&self.state, false);
-                },
+                switch (result) {
+                    .Ready => |value| {
+                        self.result = value;
+                        return job_state.finishPoll(&self.state, true);
+                    },
+                    .Pending => {
+                        switch (job_state.finishPollOutcome(&self.state, false)) {
+                            .terminal => return true,
+                            .parked => return false,
+                            .repoll => continue,
+                        }
+                    },
+                }
             }
         }
 
@@ -114,11 +135,11 @@ pub fn JoinHandle(comptime T: type) type {
 
         task: *Task(T),
 
-        /// Release the completed task and its type-erased future state.
+        /// Release this handle's reference to the task (frees task once all wakers/queues drop).
         pub fn deinit(self: Self) void {
             const state = self.task.state.load(.acquire);
-            std.debug.assert(state == .Completed or state == .Failed);
-            self.task.deinit();
+            std.debug.assert(state == .Completed or state == .Failed or state == .Cancelled);
+            self.task.release();
         }
 
         /// Wait for the task to complete and get the result
@@ -164,19 +185,37 @@ pub fn JoinHandle(comptime T: type) type {
 /// This allows storing tasks of different types in the same queue.
 pub const RawTask = struct {
     poll_fn: *const fn (*RawTask, *Context) bool,
+    retain_fn: *const fn (*anyopaque) void,
+    release_fn: *const fn (*anyopaque) void,
+    notify_fn: *const fn (*anyopaque) bool,
     data: *anyopaque,
     id: TaskId,
 
     pub fn fromTask(comptime T: type, task: *Task(T)) RawTask {
-        const poll_fn = struct {
+        const Hooks = struct {
             fn poll(raw: *RawTask, ctx: *Context) bool {
                 const t = @as(*Task(T), @ptrCast(@alignCast(raw.data)));
                 return t.poll(ctx);
             }
-        }.poll;
+            fn retain(ptr: *anyopaque) void {
+                const t = @as(*Task(T), @ptrCast(@alignCast(ptr)));
+                t.retain();
+            }
+            fn release(ptr: *anyopaque) void {
+                const t = @as(*Task(T), @ptrCast(@alignCast(ptr)));
+                t.release();
+            }
+            fn notify(ptr: *anyopaque) bool {
+                const t = @as(*Task(T), @ptrCast(@alignCast(ptr)));
+                return t.notify();
+            }
+        };
 
         return .{
-            .poll_fn = poll_fn,
+            .poll_fn = Hooks.poll,
+            .retain_fn = Hooks.retain,
+            .release_fn = Hooks.release,
+            .notify_fn = Hooks.notify,
             .data = @ptrCast(task),
             .id = task.id,
         };
@@ -184,6 +223,18 @@ pub const RawTask = struct {
 
     pub fn poll(self: *RawTask, ctx: *Context) bool {
         return self.poll_fn(self, ctx);
+    }
+
+    pub fn retain(self: RawTask) void {
+        self.retain_fn(self.data);
+    }
+
+    pub fn release(self: RawTask) void {
+        self.release_fn(self.data);
+    }
+
+    pub fn notify(self: RawTask) bool {
+        return self.notify_fn(self.data);
     }
 };
 

@@ -164,9 +164,10 @@ pub const WorkStealingScheduler = struct {
     pub const Worker = struct {
         id: usize,
         local_queue: std.ArrayList(*Task),
+        local_mutex: std.Thread.Mutex = .{},
         thread: std.Thread,
         scheduler: *WorkStealingScheduler,
-        running: bool = true,
+        running: std.atomic.Value(bool) = std.atomic.Value(bool).init(true),
     };
 
     pub fn init(allocator: std.mem.Allocator, num_workers: usize) !WorkStealingScheduler {
@@ -203,27 +204,30 @@ pub const WorkStealingScheduler = struct {
 
     /// Worker thread function
     fn workerRun(worker: *Worker) void {
-        while (worker.running) {
-            // Try to get task from local queue
-            const task = worker.local_queue.popOrNull() orelse blk: {
-                // Try to steal from global queue
-                worker.scheduler.queue_mutex.lock();
-                defer worker.scheduler.queue_mutex.unlock();
-
-                if (worker.scheduler.global_queue.popOrNull()) |t| {
-                    break :blk t;
-                }
-
-                // Try to steal from other workers
-                break :blk worker.scheduler.steal(worker.id) orelse {
-                    // No work available, sleep briefly
-                    std.time.sleep(1 * std.time.ns_per_ms);
-                    continue;
-                };
+        while (worker.running.load(.acquire)) {
+            // Try to get task from local queue under per-worker lock
+            const local_task: ?*Task = blk_local: {
+                worker.local_mutex.lock();
+                defer worker.local_mutex.unlock();
+                break :blk_local worker.local_queue.popOrNull();
             };
 
-            // Execute task
-            _ = task.poll() catch continue;
+            const task = local_task orelse blk_global: {
+                // Try to steal from global queue under queue_mutex (never sleep under lock!)
+                worker.scheduler.queue_mutex.lock();
+                const global_task = worker.scheduler.global_queue.popOrNull();
+                worker.scheduler.queue_mutex.unlock();
+
+                if (global_task) |t| break :blk_global t;
+                break :blk_global worker.scheduler.steal(worker.id);
+            };
+
+            if (task) |t| {
+                _ = t.poll() catch continue;
+            } else {
+                // No work available: sleep outside all locks so submit() and other workers aren't starved.
+                std.time.sleep(1 * std.time.ns_per_ms);
+            }
         }
     }
 
@@ -231,6 +235,9 @@ pub const WorkStealingScheduler = struct {
     fn steal(self: *WorkStealingScheduler, excluding_id: usize) ?*Task {
         for (self.workers, 0..) |*worker, i| {
             if (i == excluding_id) continue;
+
+            worker.local_mutex.lock();
+            defer worker.local_mutex.unlock();
 
             if (worker.local_queue.items.len > 1) {
                 // Steal from the front (oldest task)
@@ -252,7 +259,7 @@ pub const WorkStealingScheduler = struct {
     /// Stop all workers
     pub fn stop(self: *WorkStealingScheduler) void {
         for (self.workers) |*worker| {
-            worker.running = false;
+            worker.running.store(false, .release);
         }
 
         for (self.workers) |*worker| {

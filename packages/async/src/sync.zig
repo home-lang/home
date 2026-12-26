@@ -17,36 +17,38 @@ pub fn Mutex(comptime T: type) type {
         data: T,
         /// Is the mutex currently locked?
         locked: std.atomic.Value(bool),
-        /// Queue of waiting tasks
-        waiters: std.ArrayList(*Waker),
+        /// Queue of owned waiting task wakers
+        waiters: std.ArrayList(Waker),
         /// Protects the waiter queue
         queue_mutex: std.Thread.Mutex,
+        allocator: std.mem.Allocator,
 
         pub fn init(data: T, allocator: std.mem.Allocator) Self {
             return .{
                 .data = data,
                 .locked = std.atomic.Value(bool).init(false),
-                .waiters = std.ArrayList(*Waker).init(allocator),
+                .waiters = .empty,
                 .queue_mutex = .{},
+                .allocator = allocator,
             };
         }
 
         pub fn deinit(self: *Self) void {
-            // Wake all waiters before cleanup
+            // Drop all waiters before cleanup
             self.queue_mutex.lock();
             for (self.waiters.items) |waker| {
                 waker.drop();
             }
             self.queue_mutex.unlock();
 
-            self.waiters.deinit();
+            self.waiters.deinit(self.allocator);
         }
 
         /// Lock the mutex, returning a future that resolves to a guard
         pub fn lock(self: *Self) LockFuture(T) {
             return LockFuture(T){
                 .mutex = self,
-                .registered: false,
+                .registered = false,
             };
         }
 
@@ -59,16 +61,17 @@ pub fn Mutex(comptime T: type) type {
         }
 
         fn unlock(self: *Self) void {
-            self.locked.store(false, .release);
-
-            // Wake one waiter
             self.queue_mutex.lock();
-            defer self.queue_mutex.unlock();
+            self.locked.store(false, .release);
+            // Wake all waiters so a cancelled waiter can never stall live waiters behind it.
+            var waiters = self.waiters;
+            self.waiters = .empty;
+            self.queue_mutex.unlock();
 
-            if (self.waiters.items.len > 0) {
-                const waker = self.waiters.orderedRemove(0);
+            for (waiters.items) |waker| {
                 waker.wake();
             }
+            waiters.deinit(self.allocator);
         }
     };
 }
@@ -83,25 +86,30 @@ fn LockFuture(comptime T: type) type {
         guard_storage: ?MutexGuard(T) = null,
 
         pub fn poll(self: *Self, ctx: *Context) PollResult(*MutexGuard(T)) {
-            // Try to acquire lock
             if (self.mutex.tryLock()) |guard| {
-                // Store the guard in the future's own state so the pointer
-                // remains valid after poll() returns (was returning &local).
+                self.registered = false;
                 self.guard_storage = guard;
                 return .{ .Ready = &self.guard_storage.? };
             }
 
-            // Register waker if not already registered
+            // Re-check under queue_mutex so unlock() cannot miss our registration.
+            self.mutex.queue_mutex.lock();
+            if (self.mutex.tryLock()) |guard| {
+                self.mutex.queue_mutex.unlock();
+                self.registered = false;
+                self.guard_storage = guard;
+                return .{ .Ready = &self.guard_storage.? };
+            }
             if (!self.registered) {
-                self.mutex.queue_mutex.lock();
-                defer self.mutex.queue_mutex.unlock();
-
-                self.mutex.waiters.append(&ctx.waker.*) catch {
+                const cloned = ctx.waker.clone();
+                self.mutex.waiters.append(self.mutex.allocator, cloned) catch {
+                    self.mutex.queue_mutex.unlock();
+                    cloned.drop();
                     return .Pending;
                 };
-
                 self.registered = true;
             }
+            self.mutex.queue_mutex.unlock();
 
             return .Pending;
         }
@@ -114,14 +122,17 @@ pub fn MutexGuard(comptime T: type) type {
         const Self = @This();
 
         mutex: *Mutex(T),
+        released: bool = false,
 
         /// Access the protected data
         pub fn get(self: *Self) *T {
             return &self.mutex.data;
         }
 
-        /// Release the lock (called automatically on deinit)
+        /// Release the lock (idempotent so explicit `unlock()` + `defer deinit()` never double-unlocks)
         pub fn unlock(self: *Self) void {
+            if (self.released) return;
+            self.released = true;
             self.mutex.unlock();
         }
 
@@ -144,19 +155,24 @@ pub fn RwLock(comptime T: type) type {
             WriteLocked,
         };
 
+        const WRITE_LOCKED: u32 = std.math.maxInt(u32);
+        const MAX_READERS: u32 = WRITE_LOCKED - 1;
+
         data: T,
-        state: std.atomic.Value(u8), // 0=unlocked, >0=readers, 255=writer
-        read_waiters: std.ArrayList(*Waker),
-        write_waiters: std.ArrayList(*Waker),
+        state: std.atomic.Value(u32), // 0=unlocked, 1..MAX_READERS=readers, WRITE_LOCKED=writer
+        read_waiters: std.ArrayList(Waker),
+        write_waiters: std.ArrayList(Waker),
         queue_mutex: std.Thread.Mutex,
+        allocator: std.mem.Allocator,
 
         pub fn init(data: T, allocator: std.mem.Allocator) Self {
             return .{
                 .data = data,
-                .state = std.atomic.Value(u8).init(0),
-                .read_waiters = std.ArrayList(*Waker).init(allocator),
-                .write_waiters = std.ArrayList(*Waker).init(allocator),
+                .state = std.atomic.Value(u32).init(0),
+                .read_waiters = .empty,
+                .write_waiters = .empty,
                 .queue_mutex = .{},
+                .allocator = allocator,
             };
         }
 
@@ -170,8 +186,8 @@ pub fn RwLock(comptime T: type) type {
             }
             self.queue_mutex.unlock();
 
-            self.read_waiters.deinit();
-            self.write_waiters.deinit();
+            self.read_waiters.deinit(self.allocator);
+            self.write_waiters.deinit(self.allocator);
         }
 
         /// Acquire read lock
@@ -195,8 +211,8 @@ pub fn RwLock(comptime T: type) type {
             while (true) {
                 const current = self.state.load(.acquire);
 
-                // Can't read if there's a writer
-                if (current == 255) return null;
+                // Can't read if there's a writer or reader count is saturated
+                if (current >= MAX_READERS) return null;
 
                 // Try to increment reader count
                 if (self.state.cmpxchgWeak(
@@ -212,43 +228,53 @@ pub fn RwLock(comptime T: type) type {
 
         /// Try to acquire write lock
         pub fn tryWrite(self: *Self) ?WriteGuard(T) {
-            if (self.state.cmpxchgStrong(0, 255, .acquire, .monotonic) == null) {
+            if (self.state.cmpxchgStrong(0, WRITE_LOCKED, .acquire, .monotonic) == null) {
                 return WriteGuard(T){ .rwlock = self };
             }
             return null;
         }
 
         fn unlockRead(self: *Self) void {
+            self.queue_mutex.lock();
+            const cur = self.state.load(.acquire);
+            std.debug.assert(cur > 0 and cur != WRITE_LOCKED);
+            if (cur == 0 or cur == WRITE_LOCKED) {
+                self.queue_mutex.unlock();
+                return;
+            }
             const prev = self.state.fetchSub(1, .release);
 
-            // If we were the last reader, wake a writer
-            if (prev == 1) {
-                self.queue_mutex.lock();
-                defer self.queue_mutex.unlock();
-
-                if (self.write_waiters.items.len > 0) {
-                    const waker = self.write_waiters.orderedRemove(0);
-                    waker.wake();
-                }
+            var writers_to_wake: std.ArrayList(Waker) = .empty;
+            if (prev == 1 and self.write_waiters.items.len > 0) {
+                writers_to_wake = self.write_waiters;
+                self.write_waiters = .empty;
             }
+            self.queue_mutex.unlock();
+
+            for (writers_to_wake.items) |waker| {
+                waker.wake();
+            }
+            writers_to_wake.deinit(self.allocator);
         }
 
         fn unlockWrite(self: *Self) void {
+            self.queue_mutex.lock();
             self.state.store(0, .release);
 
-            self.queue_mutex.lock();
-            defer self.queue_mutex.unlock();
+            var readers_to_wake = self.read_waiters;
+            self.read_waiters = .empty;
+            var writers_to_wake = self.write_waiters;
+            self.write_waiters = .empty;
+            self.queue_mutex.unlock();
 
-            // Wake all readers or one writer
-            if (self.read_waiters.items.len > 0) {
-                for (self.read_waiters.items) |waker| {
-                    waker.wake();
-                }
-                self.read_waiters.clearRetainingCapacity();
-            } else if (self.write_waiters.items.len > 0) {
-                const waker = self.write_waiters.orderedRemove(0);
+            for (readers_to_wake.items) |waker| {
                 waker.wake();
             }
+            readers_to_wake.deinit(self.allocator);
+            for (writers_to_wake.items) |waker| {
+                waker.wake();
+            }
+            writers_to_wake.deinit(self.allocator);
         }
     };
 }
@@ -264,20 +290,28 @@ fn ReadLockFuture(comptime T: type) type {
 
         pub fn poll(self: *Self, ctx: *Context) PollResult(*ReadGuard(T)) {
             if (self.rwlock.tryRead()) |guard| {
+                self.registered = false;
                 self.guard = guard;
                 return .{ .Ready = &self.guard.? };
             }
 
+            self.rwlock.queue_mutex.lock();
+            if (self.rwlock.tryRead()) |guard| {
+                self.rwlock.queue_mutex.unlock();
+                self.registered = false;
+                self.guard = guard;
+                return .{ .Ready = &self.guard.? };
+            }
             if (!self.registered) {
-                self.rwlock.queue_mutex.lock();
-                defer self.rwlock.queue_mutex.unlock();
-
-                self.rwlock.read_waiters.append(&ctx.waker.*) catch {
+                const cloned = ctx.waker.clone();
+                self.rwlock.read_waiters.append(self.rwlock.allocator, cloned) catch {
+                    self.rwlock.queue_mutex.unlock();
+                    cloned.drop();
                     return .Pending;
                 };
-
                 self.registered = true;
             }
+            self.rwlock.queue_mutex.unlock();
 
             return .Pending;
         }
@@ -295,20 +329,28 @@ fn WriteLockFuture(comptime T: type) type {
 
         pub fn poll(self: *Self, ctx: *Context) PollResult(*WriteGuard(T)) {
             if (self.rwlock.tryWrite()) |guard| {
+                self.registered = false;
                 self.guard = guard;
                 return .{ .Ready = &self.guard.? };
             }
 
+            self.rwlock.queue_mutex.lock();
+            if (self.rwlock.tryWrite()) |guard| {
+                self.rwlock.queue_mutex.unlock();
+                self.registered = false;
+                self.guard = guard;
+                return .{ .Ready = &self.guard.? };
+            }
             if (!self.registered) {
-                self.rwlock.queue_mutex.lock();
-                defer self.rwlock.queue_mutex.unlock();
-
-                self.rwlock.write_waiters.append(&ctx.waker.*) catch {
+                const cloned = ctx.waker.clone();
+                self.rwlock.write_waiters.append(self.rwlock.allocator, cloned) catch {
+                    self.rwlock.queue_mutex.unlock();
+                    cloned.drop();
                     return .Pending;
                 };
-
                 self.registered = true;
             }
+            self.rwlock.queue_mutex.unlock();
 
             return .Pending;
         }
@@ -320,12 +362,15 @@ pub fn ReadGuard(comptime T: type) type {
         const Self = @This();
 
         rwlock: *RwLock(T),
+        released: bool = false,
 
         pub fn get(self: *const Self) *const T {
             return &self.rwlock.data;
         }
 
         pub fn deinit(self: *Self) void {
+            if (self.released) return;
+            self.released = true;
             self.rwlock.unlockRead();
         }
     };
@@ -336,12 +381,15 @@ pub fn WriteGuard(comptime T: type) type {
         const Self = @This();
 
         rwlock: *RwLock(T),
+        released: bool = false,
 
         pub fn get(self: *Self) *T {
             return &self.rwlock.data;
         }
 
         pub fn deinit(self: *Self) void {
+            if (self.released) return;
+            self.released = true;
             self.rwlock.unlockWrite();
         }
     };
@@ -350,14 +398,16 @@ pub fn WriteGuard(comptime T: type) type {
 /// Async semaphore for limiting concurrent access
 pub const Semaphore = struct {
     permits: std.atomic.Value(usize),
-    waiters: std.ArrayList(*Waker),
+    waiters: std.ArrayList(Waker),
     mutex: std.Thread.Mutex,
+    allocator: std.mem.Allocator,
 
     pub fn init(allocator: std.mem.Allocator, permits: usize) Semaphore {
         return .{
             .permits = std.atomic.Value(usize).init(permits),
-            .waiters = std.ArrayList(*Waker).init(allocator),
+            .waiters = .empty,
             .mutex = .{},
+            .allocator = allocator,
         };
     }
 
@@ -368,7 +418,7 @@ pub const Semaphore = struct {
         }
         self.mutex.unlock();
 
-        self.waiters.deinit();
+        self.waiters.deinit(self.allocator);
     }
 
     pub fn acquire(self: *Semaphore) AcquireFuture {
@@ -395,15 +445,16 @@ pub const Semaphore = struct {
     }
 
     pub fn release(self: *Semaphore) void {
-        _ = self.permits.fetchAdd(1, .release);
-
         self.mutex.lock();
-        defer self.mutex.unlock();
+        _ = self.permits.fetchAdd(1, .release);
+        var waiters = self.waiters;
+        self.waiters = .empty;
+        self.mutex.unlock();
 
-        if (self.waiters.items.len > 0) {
-            const waker = self.waiters.orderedRemove(0);
+        for (waiters.items) |waker| {
             waker.wake();
         }
+        waiters.deinit(self.allocator);
     }
 
     const AcquireFuture = struct {
@@ -412,19 +463,26 @@ pub const Semaphore = struct {
 
         pub fn poll(self: *@This(), ctx: *Context) PollResult(void) {
             if (self.semaphore.tryAcquire()) {
+                self.registered = false;
                 return .{ .Ready = {} };
             }
 
+            self.semaphore.mutex.lock();
+            if (self.semaphore.tryAcquire()) {
+                self.semaphore.mutex.unlock();
+                self.registered = false;
+                return .{ .Ready = {} };
+            }
             if (!self.registered) {
-                self.semaphore.mutex.lock();
-                defer self.semaphore.mutex.unlock();
-
-                self.semaphore.waiters.append(&ctx.waker.*) catch {
+                const cloned = ctx.waker.clone();
+                self.semaphore.waiters.append(self.semaphore.allocator, cloned) catch {
+                    self.semaphore.mutex.unlock();
+                    cloned.drop();
                     return .Pending;
                 };
-
                 self.registered = true;
             }
+            self.semaphore.mutex.unlock();
 
             return .Pending;
         }

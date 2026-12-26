@@ -46,8 +46,14 @@ pub const RuntimeTimerManager = struct {
             thread.join();
         }
 
-        self.timer_wheel.deinit();
+        self.mutex.lock();
+        for (self.pending_wakers.items) |pending| {
+            pending.waker.drop();
+        }
         self.pending_wakers.deinit();
+        self.mutex.unlock();
+
+        self.timer_wheel.deinit();
         self.allocator.destroy(self);
     }
 
@@ -79,22 +85,30 @@ pub const RuntimeTimerManager = struct {
             // Check for expired timers
             const now = std.time.nanoTimestamp();
 
+            // Detach expired wakers under lock, then wake OUTSIDE lock so re-entrant wakers never deadlock.
+            var expired = std.ArrayList(Waker).init(self.allocator);
+            defer expired.deinit();
+
             self.mutex.lock();
             var i: usize = 0;
             while (i < self.pending_wakers.items.len) {
                 const pending = self.pending_wakers.items[i];
 
                 if (now >= pending.deadline_ns) {
-                    // Timer expired, wake the task
-                    pending.waker.wake();
-
-                    // Remove from pending list
+                    expired.append(pending.waker) catch {
+                        i += 1;
+                        continue;
+                    };
                     _ = self.pending_wakers.swapRemove(i);
                 } else {
                     i += 1;
                 }
             }
             self.mutex.unlock();
+
+            for (expired.items) |waker| {
+                waker.wake();
+            }
 
             // Sleep for a short duration (10ms tick rate)
             std.time.sleep(10 * std.time.ns_per_ms);
@@ -124,16 +138,22 @@ pub fn sleep(duration_ns: u64, allocator: std.mem.Allocator) !future_mod.Future(
         },
     };
 
-    const poll_fn = struct {
+    const Hooks = struct {
         fn poll(ptr: *anyopaque, ctx: *Context) future_mod.PollResult(void) {
             const s = @as(*State, @ptrCast(@alignCast(ptr)));
             return s.sleep_future.poll(ctx);
         }
-    }.poll;
+        fn deinit(ptr: *anyopaque, alloc: std.mem.Allocator) void {
+            const s = @as(*State, @ptrCast(@alignCast(ptr)));
+            alloc.destroy(s);
+        }
+    };
 
     return future_mod.Future(void){
-        .poll_fn = poll_fn,
+        .poll_fn = Hooks.poll,
+        .deinit_fn = Hooks.deinit,
         .state = @ptrCast(state),
+        .allocator = allocator,
     };
 }
 
@@ -166,7 +186,7 @@ pub fn timeout(comptime T: type, duration_ns: u64, future: future_mod.Future(T),
         .completed = false,
     };
 
-    const poll_fn = struct {
+    const Hooks = struct {
         fn poll(ptr: *anyopaque, ctx: *Context) future_mod.PollResult(?T) {
             const s = @as(*State, @ptrCast(@alignCast(ptr)));
 
@@ -191,11 +211,18 @@ pub fn timeout(comptime T: type, duration_ns: u64, future: future_mod.Future(T),
 
             return .Pending;
         }
-    }.poll;
+        fn deinit(ptr: *anyopaque, alloc: std.mem.Allocator) void {
+            const s = @as(*State, @ptrCast(@alignCast(ptr)));
+            s.future.deinit();
+            alloc.destroy(s);
+        }
+    };
 
     return future_mod.Future(?T){
-        .poll_fn = poll_fn,
+        .poll_fn = Hooks.poll,
+        .deinit_fn = Hooks.deinit,
         .state = @ptrCast(state),
+        .allocator = allocator,
     };
 }
 

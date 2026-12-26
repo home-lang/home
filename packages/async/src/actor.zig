@@ -10,30 +10,47 @@ const channel = @import("channel.zig");
 /// - Supervision trees
 /// - Error recovery
 pub const ActorSystem = struct {
+    const ResourceCleanup = struct {
+        ptr: *anyopaque,
+        cleanup_fn: *const fn (*anyopaque, std.mem.Allocator) void,
+    };
+
     allocator: std.mem.Allocator,
     runtime: *runtime.Runtime,
     actors: std.StringHashMap(*ActorContext),
+    actors_mutex: std.Thread.Mutex = .{},
     next_actor_id: std.atomic.Value(usize),
     supervisors: std.ArrayList(*Supervisor),
+    owned_resources: std.ArrayList(ResourceCleanup),
 
     pub fn init(allocator: std.mem.Allocator, rt: *runtime.Runtime) !ActorSystem {
         return .{
             .allocator = allocator,
             .runtime = rt,
             .actors = std.StringHashMap(*ActorContext).init(allocator),
+            .actors_mutex = .{},
             .next_actor_id = std.atomic.Value(usize).init(1),
             .supervisors = std.ArrayList(*Supervisor).init(allocator),
+            .owned_resources = std.ArrayList(ResourceCleanup).init(allocator),
         };
     }
 
     pub fn deinit(self: *ActorSystem) void {
+        self.actors_mutex.lock();
         var it = self.actors.iterator();
         while (it.next()) |entry| {
+            entry.value_ptr.*.is_alive.store(false, .release);
             entry.value_ptr.*.deinit();
             self.allocator.destroy(entry.value_ptr.*);
             self.allocator.free(entry.key_ptr.*);
         }
         self.actors.deinit();
+
+        for (self.owned_resources.items) |res| {
+            res.cleanup_fn(res.ptr, self.allocator);
+        }
+        self.owned_resources.deinit();
+        self.actors_mutex.unlock();
 
         for (self.supervisors.items) |supervisor| {
             supervisor.deinit();
@@ -63,19 +80,45 @@ pub const ActorSystem = struct {
             actor_id,
             actor_name,
         );
-
-        try self.actors.put(actor_name, ctx);
+        errdefer ctx.deinit();
 
         // Create mailbox
         const mailbox = try channel.unboundedChannel(ActorType.Message, self.allocator);
+        errdefer {
+            mailbox.deinit();
+            self.allocator.destroy(mailbox);
+        }
 
         // Spawn actor task
         const actor_instance = try self.allocator.create(ActorType);
+        errdefer self.allocator.destroy(actor_instance);
         actor_instance.* = ActorType{
             .state = init_state,
             .ctx = ctx,
             .mailbox = mailbox.receiver(),
         };
+
+        {
+            self.actors_mutex.lock();
+            defer self.actors_mutex.unlock();
+            try self.actors.put(actor_name, ctx);
+            errdefer _ = self.actors.remove(actor_name);
+
+            const Cleanup = struct {
+                fn destroyMailbox(ptr: *anyopaque, alloc: std.mem.Allocator) void {
+                    const mb = @as(@TypeOf(mailbox), @ptrCast(@alignCast(ptr)));
+                    mb.deinit();
+                    alloc.destroy(mb);
+                }
+                fn destroyActor(ptr: *anyopaque, alloc: std.mem.Allocator) void {
+                    const inst = @as(*ActorType, @ptrCast(@alignCast(ptr)));
+                    alloc.destroy(inst);
+                }
+            };
+            try self.owned_resources.append(.{ .ptr = @ptrCast(actor_instance), .cleanup_fn = Cleanup.destroyActor });
+            errdefer _ = self.owned_resources.pop();
+            try self.owned_resources.append(.{ .ptr = @ptrCast(mailbox), .cleanup_fn = Cleanup.destroyMailbox });
+        }
 
         // Start actor loop
         _ = try self.runtime.spawn(void, ActorType.run(actor_instance));
@@ -90,6 +133,8 @@ pub const ActorSystem = struct {
 
     /// Get actor by name
     pub fn get(self: *ActorSystem, name: []const u8) ?*ActorContext {
+        self.actors_mutex.lock();
+        defer self.actors_mutex.unlock();
         return self.actors.get(name);
     }
 
@@ -371,23 +416,69 @@ pub const CounterActor = struct {
 
 /// Message patterns
 pub const MessagePattern = struct {
-    /// Ask pattern: send and wait for response
+    /// Ask pattern: send and wait for response without stack/channel UAF.
     pub fn ask(
         comptime ActorType: type,
         comptime ResponseType: type,
         actor_ref: *ActorRef(ActorType.Message),
         make_message: fn (*channel.Sender(ResponseType)) ActorType.Message,
     ) !ResponseType {
-        const response_channel = try channel.boundedChannel(ResponseType, actor_ref.system.allocator, 1);
-        defer response_channel.deinit();
-
-        const sender = response_channel.sender();
+        const alloc = actor_ref.system.allocator;
+        const response_channel = try channel.boundedChannel(ResponseType, alloc, 1);
+        const sender_box = try alloc.create(channel.Sender(ResponseType));
+        sender_box.* = response_channel.sender();
         const receiver = response_channel.receiver();
 
-        const msg = make_message(&sender);
-        try actor_ref.send(msg);
+        const msg = make_message(sender_box);
+        actor_ref.send(msg) catch |err| {
+            alloc.destroy(sender_box);
+            response_channel.deinit();
+            alloc.destroy(response_channel);
+            return err;
+        };
 
-        return receiver.tryRecv() orelse error.NoResponse;
+        // Wait for the actor to reply before destroying the reply channel & sender box
+        // so the actor never dereferences a freed stack/heap pointer.
+        const max_wait_iters: usize = 5000;
+        var iter: usize = 0;
+        while (iter < max_wait_iters) : (iter += 1) {
+            if (receiver.tryRecv()) |reply| {
+                alloc.destroy(sender_box);
+                response_channel.deinit();
+                alloc.destroy(response_channel);
+                return reply;
+            }
+            if (actor_ref.system.get(actor_ref.name)) |ctx| {
+                if (!ctx.is_alive.load(.acquire)) break;
+            } else break;
+            std.time.sleep(1 * std.time.ns_per_ms);
+        }
+        // Close channel and register cleanup with system so a late reply never UAFs.
+        response_channel.close();
+        const Cleanup = struct {
+            const Pair = struct {
+                ch: @TypeOf(response_channel),
+                snd: *channel.Sender(ResponseType),
+            };
+            fn destroy(ptr: *anyopaque, a: std.mem.Allocator) void {
+                const pair: *Pair = @ptrCast(@alignCast(ptr));
+                pair.ch.deinit();
+                a.destroy(pair.ch);
+                a.destroy(pair.snd);
+                a.destroy(pair);
+            }
+        };
+        if (alloc.create(Cleanup.Pair)) |pair| {
+            pair.* = .{ .ch = response_channel, .snd = sender_box };
+            actor_ref.system.actors_mutex.lock();
+            actor_ref.system.owned_resources.append(.{ .ptr = @ptrCast(pair), .cleanup_fn = Cleanup.destroy }) catch {
+                actor_ref.system.actors_mutex.unlock();
+                alloc.destroy(pair);
+                return error.NoResponse;
+            };
+            actor_ref.system.actors_mutex.unlock();
+        } else |_| {}
+        return error.NoResponse;
     }
 
     /// Tell pattern: fire and forget

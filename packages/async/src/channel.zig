@@ -165,25 +165,26 @@ pub fn Channel(comptime T: type) type {
             return value;
         }
 
-        /// Close the channel
+        /// Close the channel (infallible waiter swap — never drops waiters on OOM)
         pub fn close(self: *Self) void {
             self.mutex.lock();
             self.closed.store(true, .release);
 
-            // Detach waiters under lock, then wake outside lock to avoid deadlock.
-            const senders = self.send_waiters.toOwnedSlice() catch &[_]Waker{};
-            const receivers = self.recv_waiters.toOwnedSlice() catch &[_]Waker{};
+            var senders = self.send_waiters;
+            self.send_waiters = .empty;
+            var receivers = self.recv_waiters;
+            self.recv_waiters = .empty;
             self.mutex.unlock();
 
-            for (senders) |waker| {
+            for (senders.items) |waker| {
                 waker.wake();
             }
-            if (senders.len > 0) self.allocator.free(senders);
+            senders.deinit(self.allocator);
 
-            for (receivers) |waker| {
+            for (receivers.items) |waker| {
                 waker.wake();
             }
-            if (receivers.len > 0) self.allocator.free(receivers);
+            receivers.deinit(self.allocator);
         }
     };
 }
@@ -197,35 +198,50 @@ fn SendFuture(comptime T: type) type {
         value: T,
         registered: bool,
 
-        pub fn poll(self: *Self, ctx: *Context) PollResult(void) {
-            // Try to send immediately
-            self.channel.trySend(self.value) catch |err| switch (err) {
-                SendError.Closed => return .{ .Ready = {} },
-                else => {
-                    // Register waker if not already registered
-                    if (!self.registered) {
-                        self.channel.mutex.lock();
-                        defer self.channel.mutex.unlock();
+        pub fn poll(self: *Self, ctx: *Context) PollResult(SendError!void) {
+            _ = ctx;
+            var waker_to_wake: ?Waker = null;
+            const outcome: union(enum) { sent, closed, oom } = blk: {
+                self.channel.mutex.lock();
+                defer self.channel.mutex.unlock();
 
-                        const cloned = ctx.waker.clone();
-                        self.channel.send_waiters.append(cloned) catch {
-                            cloned.drop();
-                            return .{ .Ready = {} };
-                        };
+                if (self.channel.closed.load(.acquire)) {
+                    self.registered = false;
+                    break :blk .closed;
+                }
 
-                        self.registered = true;
-                    }
-
-                    return .Pending;
-                },
+                const node = self.channel.allocator.create(Channel(T).Node) catch {
+                    self.registered = false;
+                    break :blk .oom;
+                };
+                node.* = .{ .value = self.value, .next = null };
+                if (self.channel.tail) |tail| {
+                    tail.next = node;
+                    self.channel.tail = node;
+                } else {
+                    self.channel.head = node;
+                    self.channel.tail = node;
+                }
+                if (self.channel.recv_waiters.items.len > 0) {
+                    waker_to_wake = self.channel.recv_waiters.orderedRemove(0);
+                }
+                self.registered = false;
+                break :blk .sent;
             };
 
-            return .{ .Ready = {} };
+            if (waker_to_wake) |waker| {
+                waker.wake();
+            }
+            return switch (outcome) {
+                .sent => .{ .Ready = {} },
+                .closed => .{ .Ready = SendError.Closed },
+                .oom => .{ .Ready = SendError.OutOfMemory },
+            };
         }
     };
 }
 
-/// Future for receiving a value
+/// Future for receiving a value (resolves to `null` when channel is closed and empty).
 fn RecvFuture(comptime T: type) type {
     return struct {
         const Self = @This();
@@ -233,34 +249,53 @@ fn RecvFuture(comptime T: type) type {
         channel: *Channel(T),
         registered: bool,
 
-        pub fn poll(self: *Self, ctx: *Context) PollResult(T) {
-            // Try to receive immediately
-            if (self.channel.tryRecv()) |value| {
-                return .{ .Ready = value };
-            } else |err| switch (err) {
-                RecvError.Closed => {
-                    // Channel closed, return error somehow
-                    // For now, just pend forever
-                    return .Pending;
-                },
-                else => {
-                    // Register waker if not already registered
-                    if (!self.registered) {
-                        self.channel.mutex.lock();
-                        defer self.channel.mutex.unlock();
+        pub fn poll(self: *Self, ctx: *Context) PollResult(?T) {
+            var waker_to_wake: ?Waker = null;
+            const outcome: union(enum) { value: T, closed, pending } = blk: {
+                self.channel.mutex.lock();
+                defer self.channel.mutex.unlock();
 
-                        const cloned = ctx.waker.clone();
-                        self.channel.recv_waiters.append(cloned) catch {
-                            cloned.drop();
-                            return .Pending;
-                        };
-
-                        self.registered = true;
+                if (self.channel.head) |head| {
+                    const next = head.next;
+                    self.channel.head = next;
+                    if (next == null) {
+                        self.channel.tail = null;
                     }
+                    const val = head.value;
+                    self.channel.allocator.destroy(head);
+                    if (self.channel.send_waiters.items.len > 0) {
+                        waker_to_wake = self.channel.send_waiters.orderedRemove(0);
+                    }
+                    self.registered = false;
+                    break :blk .{ .value = val };
+                }
 
-                    return .Pending;
-                },
+                if (self.channel.closed.load(.acquire)) {
+                    self.registered = false;
+                    break :blk .closed;
+                }
+
+                // Register cloned waker once atomically under channel.mutex (no duplicate waker leaks).
+                if (!self.registered) {
+                    const cloned = ctx.waker.clone();
+                    self.channel.recv_waiters.append(self.channel.allocator, cloned) catch {
+                        cloned.drop();
+                        break :blk .pending;
+                    };
+                    self.registered = true;
+                }
+                break :blk .pending;
+            };
+
+            if (waker_to_wake) |waker| {
+                waker.wake();
             }
+
+            return switch (outcome) {
+                .value => |v| .{ .Ready = v },
+                .closed => .{ .Ready = null },
+                .pending => .Pending,
+            };
         }
     };
 }
