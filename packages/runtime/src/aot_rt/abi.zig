@@ -2247,6 +2247,181 @@ pub export fn __home_rt_date_parse(s_opt: ?*const SimpleStr) callconv(.c) i64 {
     return daysFromCivil(y, m - 1, d) * 86_400_000 + hr * 3_600_000 + min * 60_000 + sec * 1000 + ms - tz_off_ms;
 }
 
+/// Mutate a single UTC calendar field on an epoch-ms timestamp (returns updated epoch-ms):
+/// field_id: 0=year, 1=month(0..11), 2=date(1..31), 4=hours, 5=minutes, 6=seconds, 7=milliseconds.
+pub export fn __home_rt_date_set_utc_part(ms: i64, field_id: i64, val: i64) callconv(.c) i64 {
+    const days = @divFloor(ms, 86_400_000);
+    const tod = @mod(ms, 86_400_000);
+    const cd = civilFromDays(days);
+    var y = cd.y;
+    var m = cd.m;
+    var d = cd.d;
+    var hr = @divTrunc(tod, 3_600_000);
+    var min = @mod(@divTrunc(tod, 60_000), 60);
+    var sec = @mod(@divTrunc(tod, 1000), 60);
+    var rms = @mod(tod, 1000);
+    switch (field_id) {
+        0 => y = val,
+        1 => m = val,
+        2 => d = val,
+        4 => hr = val,
+        5 => min = val,
+        6 => sec = val,
+        7 => rms = val,
+        else => return ms,
+    }
+    return daysFromCivil(y, m, d) * 86_400_000 + hr * 3_600_000 + min * 60_000 + sec * 1000 + rms;
+}
+
+/// Native `TextEncoder.prototype.encode(str)` -> packed byte array (`Uint8Array` view).
+pub export fn __home_rt_utf8_encode(s_opt: ?*const SimpleStr) callconv(.c) ?*PackedArray {
+    const src = (s_opt orelse return __home_rt_packed_arr_new(0)).slice();
+    const out = __home_rt_packed_arr_new(@max(src.len, 4)) orelse return null;
+    for (src) |b| _ = __home_rt_packed_arr_push(out, b);
+    return out;
+}
+
+/// Native `TextDecoder.prototype.decode(bytes)` -> UTF-8 string.
+pub export fn __home_rt_utf8_decode(arr_opt: ?*const PackedArray) callconv(.c) ?*SimpleStr {
+    const arr = arr_opt orelse return __home_rt_str_from_lit("", 0);
+    const n: usize = @intCast(arr.len);
+    if (n == 0) return __home_rt_str_from_lit("", 0);
+    const data = arr.data orelse return __home_rt_str_from_lit("", 0);
+    const raw = g_nursery.allocUninit(n) orelse return null;
+    const dst: [*]u8 = @ptrCast(raw);
+    for (0..n) |i| dst[i] = @truncate(data[i]);
+    return __home_rt_str_from_lit(dst, n);
+}
+
+/// ES2025 `Math.f16round(x)` — IEEE-754 binary16 round-to-nearest-even.
+pub export fn __home_rt_math_f16round(x: f64) callconv(.c) f64 {
+    return @as(f64, @floatCast(@as(f16, @floatCast(x))));
+}
+
+/// ES2025 `RegExp.escape(str)` — escapes RegExp syntax characters, leading ASCII alphanumerics, and ASCII punctuators.
+pub export fn __home_rt_regex_escape(s_opt: ?*const SimpleStr) callconv(.c) ?*SimpleStr {
+    const src = (s_opt orelse return __home_rt_str_from_lit("", 0)).slice();
+    if (src.len == 0) return __home_rt_str_from_lit("", 0);
+    const max_len = src.len * 4;
+    const raw = g_nursery.allocUninit(max_len) orelse return null;
+    const dst: [*]u8 = @ptrCast(raw);
+    const hex = "0123456789abcdef";
+    var w: usize = 0;
+    for (src, 0..) |c, i| {
+        if (i == 0 and ((c >= '0' and c <= '9') or (c >= 'A' and c <= 'Z') or (c >= 'a' and c <= 'z'))) {
+            dst[w] = '\\';
+            dst[w + 1] = 'x';
+            dst[w + 2] = hex[c >> 4];
+            dst[w + 3] = hex[c & 0xF];
+            w += 4;
+            continue;
+        }
+        switch (c) {
+            '^', '$', '\\', '.', '*', '+', '?', '(', ')', '[', ']', '{', '}', '|', '/' => {
+                dst[w] = '\\';
+                dst[w + 1] = c;
+                w += 2;
+            },
+            '\t' => {
+                dst[w] = '\\';
+                dst[w + 1] = 't';
+                w += 2;
+            },
+            '\n' => {
+                dst[w] = '\\';
+                dst[w + 1] = 'n';
+                w += 2;
+            },
+            0x0B => {
+                dst[w] = '\\';
+                dst[w + 1] = 'v';
+                w += 2;
+            },
+            0x0C => {
+                dst[w] = '\\';
+                dst[w + 1] = 'f';
+                w += 2;
+            },
+            '\r' => {
+                dst[w] = '\\';
+                dst[w + 1] = 'r';
+                w += 2;
+            },
+            ' ', ',', '-', '=', '<', '>', '#', '&', '!', '%', ':', ';', '@', '~', '\'', '`', '"' => {
+                dst[w] = '\\';
+                dst[w + 1] = 'x';
+                dst[w + 2] = hex[c >> 4];
+                dst[w + 3] = hex[c & 0xF];
+                w += 4;
+            },
+            else => {
+                dst[w] = c;
+                w += 1;
+            },
+        }
+    }
+    return __home_rt_str_from_lit(dst, w);
+}
+
+/// ES2024 `String.prototype.isWellFormed()` — validates UTF-8 codepoint structure (no lone surrogates/malformed sequences).
+pub export fn __home_rt_str_is_well_formed(s_opt: ?*const SimpleStr) callconv(.c) i64 {
+    const src = (s_opt orelse return 1).slice();
+    return if (std.unicode.utf8ValidateSlice(src)) 1 else 0;
+}
+
+/// ES2024 `String.prototype.toWellFormed()` — replaces invalid UTF-8 sequences with U+FFFD.
+pub export fn __home_rt_str_to_well_formed(s_opt: ?*const SimpleStr) callconv(.c) ?*SimpleStr {
+    const s = s_opt orelse return __home_rt_str_from_lit("", 0);
+    const src = s.slice();
+    if (std.unicode.utf8ValidateSlice(src)) return @constCast(s);
+    const raw = g_nursery.allocUninit(src.len * 3) orelse return null;
+    const dst: [*]u8 = @ptrCast(raw);
+    var i: usize = 0;
+    var w: usize = 0;
+    while (i < src.len) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(src[i]) catch 0;
+        if (seq_len > 0 and i + seq_len <= src.len) {
+            if (std.unicode.utf8Decode(src[i .. i + seq_len])) |_| {
+                @memcpy(dst[w .. w + seq_len], src[i .. i + seq_len]);
+                w += seq_len;
+                i += seq_len;
+                continue;
+            } else |_| {}
+        }
+        dst[w] = 0xEF;
+        dst[w + 1] = 0xBF;
+        dst[w + 2] = 0xBD;
+        w += 3;
+        i += 1;
+    }
+    return __home_rt_str_from_lit(dst, w);
+}
+
+/// Spread helper for `String.fromCharCode(...arr)` (`is_cp == 0`) and `String.fromCodePoint(...arr)` (`is_cp != 0`).
+pub export fn __home_rt_str_from_char_codes_arr(arr_opt: ?*const PackedArray, is_cp: i64) callconv(.c) ?*SimpleStr {
+    const arr = arr_opt orelse return __home_rt_str_from_lit("", 0);
+    const n: usize = @intCast(arr.len);
+    if (n == 0) return __home_rt_str_from_lit("", 0);
+    const data = arr.data orelse return __home_rt_str_from_lit("", 0);
+    const raw = g_nursery.allocUninit(n * 4) orelse return null;
+    const dst: [*]u8 = @ptrCast(raw);
+    var w: usize = 0;
+    for (0..n) |i| {
+        const v: i64 = @bitCast(data[i]);
+        const cp_u: u21 = if (is_cp != 0)
+            (if (v >= 0 and v <= 0x10FFFF) @intCast(v) else 0xFFFD)
+        else
+            @intCast(@as(u16, @truncate(@as(u64, @bitCast(v)))));
+        var enc: [4]u8 = undefined;
+        const elen = std.unicode.utf8Encode(cp_u, &enc) catch 0;
+        if (elen > 0) {
+            @memcpy(dst[w .. w + elen], enc[0..elen]);
+            w += elen;
+        }
+    }
+    return __home_rt_str_from_lit(dst, w);
+}
+
 pub export fn __home_rt_perf_now() callconv(.c) f64 {
     var ts: std.c.timespec = undefined;
     if (std.c.clock_gettime(.MONOTONIC, &ts) != 0) return 0.0;
@@ -4002,4 +4177,19 @@ test "Wave 8C runtime safety & spec regressions: ECMA float format, JSON surroga
     try testing.expectEqual(@as(i64, 59), __home_rt_date_part(d_ms, 5));
     try testing.expectEqual(@as(i64, 15), __home_rt_date_part(d_ms, 6));
     try testing.expectEqual(@as(i64, 250), __home_rt_date_part(d_ms, 7));
+    const d_upd = __home_rt_date_set_utc_part(d_ms, 0, 2030);
+    try testing.expectEqualStrings("2030-12-25T16:59:15.250Z", __home_rt_date_to_iso(d_upd).?.slice());
+
+    // 9. TextEncoder/TextDecoder UTF-8, Math.f16round, RegExp.escape, isWellFormed, and fromCharCode spread!
+    const enc_bytes = __home_rt_utf8_encode(__home_rt_str_from_lit("Hi!€", 6)).?;
+    try testing.expectEqual(@as(u64, 6), enc_bytes.len);
+    try testing.expectEqualStrings("Hi!€", __home_rt_utf8_decode(enc_bytes).?.slice());
+    try testing.expectEqual(@as(f64, 1.3369140625), __home_rt_math_f16round(1.337));
+    try testing.expectEqualStrings("\\x61\\.b\\+c\\?\\x20\\(1\\)", __home_rt_regex_escape(__home_rt_str_from_lit("a.b+c? (1)", 10)).?.slice());
+    try testing.expectEqual(@as(i64, 1), __home_rt_str_is_well_formed(__home_rt_str_from_lit("ok€", 5)));
+    const cc_arr = __home_rt_packed_arr_new(4).?;
+    _ = __home_rt_packed_arr_push(cc_arr, 72);
+    _ = __home_rt_packed_arr_push(cc_arr, 105);
+    _ = __home_rt_packed_arr_push(cc_arr, 33);
+    try testing.expectEqualStrings("Hi!", __home_rt_str_from_char_codes_arr(cc_arr, 0).?.slice());
 }
