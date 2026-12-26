@@ -688,9 +688,11 @@ pub const X64SsaBackend = struct {
                     inline for (.{ inst.b, inst.a }) |cand_id| {
                         if (!fused_s and cand_id != ir.NONE_VAL and cand_id < n and use_count[cand_id] == 1 and !crosses_block[cand_id] and def_block[cand_id] == bid) {
                             const cand = f.insts.items[cand_id];
-                            if (cand.op == .shl and cand.a != ir.NONE_VAL and cand.a < n and cand.b != ir.NONE_VAL and
-                                f.insts.items[cand.b].op == .const_i64 and f.insts.items[cand.b].imm_i64 >= 1 and f.insts.items[cand.b].imm_i64 <= 3)
-                            {
+                            const is_lea_scale = (cand.op == .shl and cand.a != ir.NONE_VAL and cand.a < n and cand.b != ir.NONE_VAL and
+                                f.insts.items[cand.b].op == .const_i64 and f.insts.items[cand.b].imm_i64 >= 1 and f.insts.items[cand.b].imm_i64 <= 3) or
+                                (cand.op == .mul_i64 and cand.a != ir.NONE_VAL and cand.a < n and cand.b != ir.NONE_VAL and
+                                    f.insts.items[cand.b].op == .const_i64 and (f.insts.items[cand.b].imm_i64 == 2 or f.insts.items[cand.b].imm_i64 == 4 or f.insts.items[cand.b].imm_i64 == 8));
+                            if (is_lea_scale) {
                                 var clean_s = true;
                                 var ks = bi;
                                 while (ks > 0) {
@@ -1890,13 +1892,16 @@ pub const X64SsaBackend = struct {
                     try self.storeRegToVal(plan, inst.id, dst);
                     return;
                 }
-                // Fused 3-operand scaled `LEA dst, [ra + rb*scale]` for `add_i64(a, shl(b, 1|2|3))`!
+                // Fused 3-operand scaled `LEA dst, [ra + rb*scale]` for `add_i64(a, shl(b, 1|2|3))` or `add_i64(a, mul_i64(b, 2|4|8))`!
                 if (inst.op == .add_i64 and ((inst.b != ir.NONE_VAL and plan.fused_shift[inst.b]) or (inst.a != ir.NONE_VAL and plan.fused_shift[inst.a]))) {
                     const b_is_s = (inst.b != ir.NONE_VAL and plan.fused_shift[inst.b]);
                     const sh_i = f.insts.items[if (b_is_s) inst.b else inst.a];
                     const base_id = if (b_is_s) inst.a else inst.b;
-                    const s_amt = f.insts.items[sh_i.b].imm_i64;
-                    const scale: x64.Assembler.SibScale = if (s_amt == 1) .two else if (s_amt == 2) .four else .eight;
+                    const s_val = f.insts.items[sh_i.b].imm_i64;
+                    const scale: x64.Assembler.SibScale = if (sh_i.op == .mul_i64)
+                        (if (s_val == 2) .two else if (s_val == 4) .four else .eight)
+                    else
+                        (if (s_val == 1) .two else if (s_val == 2) .four else .eight);
                     const ra_s = try self.loadValToReg(plan, base_id, .rax);
                     const rb_s = try self.loadValToReg(plan, sh_i.a, .r10);
                     try self.asm_buf.leaRegMemSib(dst, ra_s, rb_s, scale, 0);
@@ -2447,18 +2452,25 @@ pub const X64SsaBackend = struct {
             },
             .math_abs => {
                 if (plan.locs[inst.id] == .none) return;
-                const ra = try self.loadValToReg(plan, inst.a, .rax);
-                if (ra != .rax) try self.asm_buf.movRegReg(.rax, ra);
                 if (inst.ty == .f64_t) {
+                    const ra = try self.loadValToReg(plan, inst.a, .rax);
+                    if (ra != .rax) try self.asm_buf.movRegReg(.rax, ra);
                     try self.asm_buf.movRegImm64(.r10, @bitCast(@as(u64, 0x7FFF_FFFF_FFFF_FFFF)));
                     try self.asm_buf.andRegReg(.rax, .r10);
+                    try self.storeRegToVal(plan, inst.id, .rax);
                 } else {
-                    // Branchless i64 abs: cqo; xor rax, rdx; sub rax, rdx
-                    try self.asm_buf.cqo();
-                    try self.asm_buf.xorRegReg(.rax, .rdx);
-                    try self.asm_buf.subRegReg(.rax, .rdx);
+                    // Branchless i64 abs directly into `dst` without clobbering `rdx`:
+                    //   orig = ra; dst = -orig; if (SF != OF, i.e. orig > 0) dst = orig!
+                    const dst: x64.Register = if (plan.locs[inst.id] == .reg) plan.locs[inst.id].reg else .rax;
+                    const ra = try self.loadValToReg(plan, inst.a, .rax);
+                    const orig: x64.Register = if (ra == dst) .r10 else ra;
+                    if (ra == dst) try self.asm_buf.movRegReg(.r10, ra) else try self.asm_buf.movRegReg(dst, ra);
+                    try self.asm_buf.negReg(dst);
+                    const rex: u8 = 0x48 | (if (dst.needsRexPrefix()) @as(u8, 0x04) else 0) | (if (orig.needsRexPrefix()) @as(u8, 0x01) else 0);
+                    const modrm: u8 = 0xC0 | (@as(u8, dst.encodeModRM()) << 3) | orig.encodeModRM();
+                    try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ rex, 0x0F, 0x4C, modrm }); // cmovl dst, orig
+                    try self.storeRegToVal(plan, inst.id, dst);
                 }
-                try self.storeRegToVal(plan, inst.id, .rax);
             },
             .math_min, .math_max => {
                 if (plan.locs[inst.id] == .none) return;
@@ -2529,15 +2541,20 @@ pub const X64SsaBackend = struct {
             },
             .math_fround => {
                 if (plan.locs[inst.id] == .none) return;
-                const ra = try self.loadValToReg(plan, inst.a, .rax);
-                if (ra != .rax) try self.asm_buf.movRegReg(.rax, ra);
-                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{
-                    0x66, 0x48, 0x0F, 0x6E, 0xC0, // movq xmm0, rax
-                    0xF2, 0x0F, 0x5A, 0xC0, // cvtsd2ss xmm0, xmm0
-                    0xF3, 0x0F, 0x5A, 0xC0, // cvtss2sd xmm0, xmm0
-                    0x66, 0x48, 0x0F, 0x7E, 0xC0, // movq rax, xmm0
-                });
-                try self.storeRegToVal(plan, inst.id, .rax);
+                // Zero-GPR-bounce XMM fround: `cvtsd2ss xmm_d, xmm_a; cvtss2sd xmm_d, xmm_d`!
+                const xa = try self.loadValToXmm(plan, inst.a, 0);
+                const dst_x: u4 = if (plan.locs[inst.id] == .xmm_reg) plan.locs[inst.id].xmm_reg else 0;
+                const rex1: u8 = 0x40 | (if (dst_x >= 8) @as(u8, 0x04) else 0) | (if (xa >= 8) @as(u8, 0x01) else 0);
+                const modrm1: u8 = 0xC0 | (@as(u8, dst_x & 7) << 3) | @as(u8, xa & 7);
+                try self.asm_buf.code.append(self.asm_buf.allocator, 0xF2);
+                if (rex1 != 0x40) try self.asm_buf.code.append(self.asm_buf.allocator, rex1);
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x5A, modrm1 });
+                const rex2: u8 = 0x40 | (if (dst_x >= 8) @as(u8, 0x05) else 0);
+                const modrm2: u8 = 0xC0 | (@as(u8, dst_x & 7) << 3) | @as(u8, dst_x & 7);
+                try self.asm_buf.code.append(self.asm_buf.allocator, 0xF3);
+                if (rex2 != 0x40) try self.asm_buf.code.append(self.asm_buf.allocator, rex2);
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x5A, modrm2 });
+                try self.storeXmmToVal(plan, inst.id, dst_x);
             },
             .math_round, .math_sin, .math_cos, .math_tan, .math_exp, .math_log, .math_log2, .math_log10, .math_cbrt, .math_expm1, .math_log1p => {
                 if (plan.locs[inst.id] == .none) return;
@@ -3580,10 +3597,16 @@ test "X64SsaBackend emits fused ROR, MOVSXD/MOVSX sign-extension, and 3-byte SHR
     const mask_xy = try f.emit(b0, .{ .id = 0, .op = .bit_and, .ty = .i64_t, .a = x, .b = y });
     const tst_xy = try f.emit(b0, .{ .id = 0, .op = .cmp_ne, .ty = .bool_t, .a = mask_xy, .b = k0 }); // reg-reg TEST (0x85)!
     const sel_01 = try f.emit(b0, .{ .id = 0, .op = .select, .ty = .i64_t, .a = tst_xy, .b = k1, .c = k0 }); // setne al; movzx eax, al!
+    const k4 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 4 });
+    const y4 = try f.emit(b0, .{ .id = 0, .op = .mul_i64, .ty = .i64_t, .a = y, .b = k4 });
+    const lea_m4 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = x, .b = y4 }); // scaled LEA [x + y*4]!
+    const abs_y = try f.emit(b0, .{ .id = 0, .op = .math_abs, .ty = .i64_t, .a = y }); // neg + cmovl (0x0F 0x4C)!
     const s1 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = ror_v, .b = half });
     const s2 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s1, .b = zext8 });
     const s3 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s2, .b = zext32 });
-    const tot = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s3, .b = sel_01 });
+    const s4 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s3, .b = sel_01 });
+    const s5 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s4, .b = lea_m4 });
+    const tot = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s5, .b = abs_y });
     _ = try f.emit(b0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = tot });
     try mod.functions.append(testing.allocator, f);
     try mod.verify();
@@ -3599,4 +3622,5 @@ test "X64SsaBackend emits fused ROR, MOVSXD/MOVSX sign-extension, and 3-byte SHR
     try testing.expect(std.mem.indexOfScalar(u8, code, 0x89) != null); // movl zero-extend 32->64
     try testing.expect(std.mem.indexOfScalar(u8, code, 0x85) != null); // reg-reg test r64, r64
     try testing.expect(std.mem.indexOf(u8, code, &.{ 0x0F, 0x95, 0xC0, 0x0F, 0xB6, 0xC0 }) != null); // setne al; movzx eax, al
+    try testing.expect(std.mem.indexOf(u8, code, &.{ 0x0F, 0x4C }) != null); // branchless abs cmovl
 }
