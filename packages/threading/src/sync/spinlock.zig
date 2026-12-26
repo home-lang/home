@@ -79,7 +79,7 @@ pub const RwSpinlock = struct {
     pub fn lockRead(self: *RwSpinlock) void {
         while (true) {
             const current = self.state.load(.monotonic);
-            if (current >= UNLOCKED) {
+            if (current >= UNLOCKED and current < std.math.maxInt(i32)) {
                 if (self.state.cmpxchgWeak(current, current + 1, .acquire, .monotonic) == null) {
                     return;
                 }
@@ -89,7 +89,16 @@ pub const RwSpinlock = struct {
     }
 
     pub fn unlockRead(self: *RwSpinlock) void {
-        _ = self.state.fetchSub(1, .release);
+        var current = self.state.load(.monotonic);
+        while (true) {
+            std.debug.assert(current > UNLOCKED);
+            if (current <= UNLOCKED) return;
+            if (self.state.cmpxchgWeak(current, current - 1, .release, .monotonic)) |actual| {
+                current = actual;
+            } else {
+                return;
+            }
+        }
     }
 
     pub fn lockWrite(self: *RwSpinlock) void {
@@ -99,7 +108,8 @@ pub const RwSpinlock = struct {
     }
 
     pub fn unlockWrite(self: *RwSpinlock) void {
-        self.state.store(UNLOCKED, .release);
+        const prev = self.state.cmpxchgStrong(WRITER, UNLOCKED, .release, .monotonic);
+        std.debug.assert(prev == null);
     }
 };
 

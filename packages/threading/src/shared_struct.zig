@@ -50,7 +50,15 @@ pub const SharedHeader = extern struct {
 
     pub fn release(self: *SharedHeader) u32 {
         const rc_ptr: *std.atomic.Value(u32) = @ptrCast(&self.refcount);
-        return rc_ptr.fetchSub(1, .acq_rel) - 1;
+        var cur = rc_ptr.load(.monotonic);
+        while (true) {
+            if (cur == 0) return 0;
+            if (rc_ptr.cmpxchgWeak(cur, cur - 1, .acq_rel, .monotonic)) |actual| {
+                cur = actual;
+            } else {
+                return cur - 1;
+            }
+        }
     }
 };
 
@@ -86,9 +94,9 @@ pub const SharedCounterStruct = extern struct {
             const a = self.count_a;
             const b = self.count_b;
             const ops = self.total_ops;
-            self.count_a = a + delta_a;
-            self.count_b = b + delta_b;
-            self.total_ops = ops + 1;
+            self.count_a = a +% delta_a;
+            self.count_b = b +% delta_b;
+            self.total_ops = ops +% 1;
             self.header.releaseLock();
         }
     }
@@ -118,6 +126,7 @@ const NativeWorkerHandle = struct {
 /// Initialize a `SharedCounterStruct` backed by a JS `SharedArrayBuffer` raw pointer.
 export fn home_shared_struct_init(raw_ptr: ?*anyopaque) callconv(.c) i32 {
     const ptr = raw_ptr orelse return -1;
+    if ((@intFromPtr(ptr) % @alignOf(SharedCounterStruct)) != 0) return -1;
     const shared: *SharedCounterStruct = @ptrCast(@alignCast(ptr));
     shared.initInPlace();
     return 0;
@@ -132,6 +141,7 @@ export fn home_shared_struct_spawn_mutator(
     delta_b: i64,
 ) callconv(.c) ?*anyopaque {
     const ptr = raw_ptr orelse return null;
+    if ((@intFromPtr(ptr) % @alignOf(SharedCounterStruct)) != 0) return null;
     const shared: *SharedCounterStruct = @ptrCast(@alignCast(ptr));
     if (shared.header.magic != SHARED_STRUCT_MAGIC or
         shared.header.layout_hash != SHARED_COUNTER_LAYOUT_HASH)
@@ -159,6 +169,7 @@ export fn home_shared_struct_spawn_mutator(
 /// Join a native mutator thread spawned by `home_shared_struct_spawn_mutator`.
 export fn home_shared_struct_join(raw_handle: ?*anyopaque) callconv(.c) i32 {
     const ptr = raw_handle orelse return -1;
+    if ((@intFromPtr(ptr) % @alignOf(NativeWorkerHandle)) != 0) return -1;
     const handle: *NativeWorkerHandle = @ptrCast(@alignCast(ptr));
     handle.thread.join();
     _ = handle.shared.header.release();

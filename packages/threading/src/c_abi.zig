@@ -753,6 +753,15 @@ const ExecutorTask = struct {
     done_cv: CondVar,
     completed: bool = false,
     result: i64 = 0,
+    refs: std.atomic.Value(u32) = .init(2),
+
+    fn release(self: *ExecutorTask) void {
+        if (self.refs.fetchSub(1, .acq_rel) == 1) {
+            self.done_cv.deinit();
+            self.mutex.deinit();
+            c_allocator.destroy(self);
+        }
+    }
 };
 
 const Executor = struct {
@@ -790,11 +799,15 @@ const Executor = struct {
             self.mutex.unlock() catch {};
 
             const res = task.func(task.arg);
-            task.mutex.lock() catch continue;
+            task.mutex.lock() catch {
+                task.release();
+                continue;
+            };
             task.result = res;
             task.completed = true;
             task.done_cv.broadcast() catch {};
             task.mutex.unlock() catch {};
+            task.release();
         }
     }
 };
@@ -879,6 +892,13 @@ pub export fn executor_spawn(exec_handle: usize, func_ptr: usize, arg: usize) ca
         c_allocator.destroy(task);
         return 0;
     };
+    if (exec.shutdown) {
+        exec.mutex.unlock() catch {};
+        task.done_cv.deinit();
+        task.mutex.deinit();
+        c_allocator.destroy(task);
+        return 0;
+    }
     exec.queue.append(c_allocator, task) catch {
         exec.mutex.unlock() catch {};
         task.done_cv.deinit();
@@ -894,15 +914,16 @@ pub export fn executor_spawn(exec_handle: usize, func_ptr: usize, arg: usize) ca
 pub export fn executor_join(task_handle: usize) callconv(.c) i64 {
     if (task_handle == 0) return 0;
     const task: *ExecutorTask = @ptrFromInt(task_handle);
-    task.mutex.lock() catch return 0;
+    task.mutex.lock() catch {
+        task.release();
+        return 0;
+    };
     while (!task.completed) {
         task.done_cv.wait(&task.mutex) catch break;
     }
     const res = task.result;
     task.mutex.unlock() catch {};
-    task.done_cv.deinit();
-    task.mutex.deinit();
-    c_allocator.destroy(task);
+    task.release();
     return res;
 }
 

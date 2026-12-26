@@ -69,50 +69,70 @@ pub const AtomicFlag = struct {
 pub fn AtomicTaggedPtr(comptime T: type) type {
     return struct {
         const Self = @This();
-        const TaggedValue = packed struct {
-            ptr: usize,
+        const ADDR_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+        const SIGN_BIT: u64 = 1 << 47;
+        const UPPER_MASK: u64 = 0xFFFF_0000_0000_0000;
+
+        pub const Snapshot = struct {
+            ptr: ?*T,
             tag: u16,
         };
 
         value: std.atomic.Value(u64),
 
+        fn pack(ptr: ?*T, tag: u16) u64 {
+            const addr: u64 = if (ptr) |p| @intFromPtr(p) else 0;
+            // Verify canonical 48-bit pointer (upper 16 bits all 0 or all 1 matching bit 47).
+            const sign_extended_upper: u64 = if ((addr & SIGN_BIT) != 0) UPPER_MASK else 0;
+            std.debug.assert((addr & UPPER_MASK) == sign_extended_upper);
+            return (@as(u64, tag) << 48) | (addr & ADDR_MASK);
+        }
+
+        fn unpack(raw: u64) Snapshot {
+            const tag: u16 = @truncate(raw >> 48);
+            const low = raw & ADDR_MASK;
+            if (low == 0) return .{ .ptr = null, .tag = tag };
+            // Sign-extend bit 47 so canonical high-half kernel pointers survive unpacking.
+            const canonical = if ((low & SIGN_BIT) != 0) (low | UPPER_MASK) else low;
+            return .{ .ptr = @ptrFromInt(@as(usize, @intCast(canonical))), .tag = tag };
+        }
+
         pub fn init(ptr: ?*T) Self {
-            const addr = if (ptr) |p| @intFromPtr(p) else 0;
-            const tagged = (@as(u64, 0) << 48) | addr;
-            return .{ .value = std.atomic.Value(u64).init(tagged) };
+            return .{ .value = std.atomic.Value(u64).init(pack(ptr, 0)) };
+        }
+
+        pub fn loadTagged(self: *const Self) Snapshot {
+            return unpack(self.value.load(.acquire));
         }
 
         pub fn load(self: *const Self) ?*T {
-            const val = self.value.load(.acquire);
-            const addr = val & 0xFFFF_FFFF_FFFF;
-            if (addr == 0) return null;
-            return @ptrFromInt(addr);
+            return self.loadTagged().ptr;
         }
 
         pub fn store(self: *Self, ptr: ?*T) void {
-            const old = self.value.load(.monotonic);
-            const old_tag = (old >> 48) & 0xFFFF;
-            const new_tag = old_tag +% 1;
+            var old = self.value.load(.monotonic);
+            while (true) {
+                const old_tag: u16 = @truncate(old >> 48);
+                const new_val = pack(ptr, old_tag +% 1);
+                if (self.value.cmpxchgWeak(old, new_val, .acq_rel, .monotonic)) |actual| {
+                    old = actual;
+                } else {
+                    return;
+                }
+            }
+        }
 
-            const addr = if (ptr) |p| @intFromPtr(p) else 0;
-            const tagged = (@as(u64, new_tag) << 48) | addr;
-            self.value.store(tagged, .release);
+        /// True ABA-safe compare-and-swap matching BOTH pointer address and 16-bit tag.
+        pub fn compareAndSwapTagged(self: *Self, expected: Snapshot, desired: ?*T) bool {
+            const expected_raw = pack(expected.ptr, expected.tag);
+            const desired_raw = pack(desired, expected.tag +% 1);
+            return self.value.cmpxchgStrong(expected_raw, desired_raw, .acq_rel, .acquire) == null;
         }
 
         pub fn compareAndSwap(self: *Self, expected: ?*T, desired: ?*T) bool {
-            const exp_addr = if (expected) |p| @intFromPtr(p) else 0;
-            const des_addr = if (desired) |p| @intFromPtr(p) else 0;
-
-            const old = self.value.load(.monotonic);
-            const old_addr = old & 0xFFFF_FFFF_FFFF;
-
-            if (old_addr != exp_addr) return false;
-
-            const old_tag = (old >> 48) & 0xFFFF;
-            const new_tag = old_tag +% 1;
-            const new_val = (@as(u64, new_tag) << 48) | des_addr;
-
-            return self.value.cmpxchgStrong(old, new_val, .acq_rel, .acquire) == null;
+            const snap = self.loadTagged();
+            if (snap.ptr != expected) return false;
+            return self.compareAndSwapTagged(snap, desired);
         }
     };
 }

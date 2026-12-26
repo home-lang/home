@@ -7,14 +7,17 @@ const Futex = @import("threading_futex");
 
 pub const Barrier = struct {
     threshold: u32,
-    count: std.atomic.Value(u32),
+    /// Packed `(gen: u32) << 32 | (arrived: u32)` so advancing the generation and
+    /// resetting `arrived` to 0 happen atomically in a single CAS (preventing
+    /// over-arrival deadlocks when > `threshold` threads enter concurrently).
+    state: std.atomic.Value(u64),
     generation: std.atomic.Value(u32),
 
     pub fn init(count: u32) ThreadError!Barrier {
         if (count == 0) return ThreadError.InvalidArgument;
         return Barrier{
             .threshold = count,
-            .count = std.atomic.Value(u32).init(0),
+            .state = std.atomic.Value(u64).init(0),
             .generation = std.atomic.Value(u32).init(0),
         };
     }
@@ -24,16 +27,31 @@ pub const Barrier = struct {
     }
 
     pub fn wait(self: *Barrier) ThreadError!void {
-        const gen = self.generation.load(.acquire);
-        const old = self.count.fetchAdd(1, .acq_rel);
-
-        if (old + 1 == self.threshold) {
-            self.count.store(0, .release);
-            _ = self.generation.fetchAdd(1, .release);
-            Futex.wake(&self.generation, std.math.maxInt(u32));
-        } else {
-            while (self.generation.load(.acquire) == gen) {
-                Futex.waitForever(&self.generation, gen);
+        var cur = self.state.load(.acquire);
+        while (true) {
+            const gen: u32 = @truncate(cur >> 32);
+            const arrived: u32 = @truncate(cur);
+            if (arrived + 1 == self.threshold) {
+                const next_state: u64 = @as(u64, gen +% 1) << 32;
+                if (self.state.cmpxchgWeak(cur, next_state, .acq_rel, .acquire)) |actual| {
+                    cur = actual;
+                    continue;
+                }
+                _ = self.generation.fetchAdd(1, .release);
+                Futex.wake(&self.generation, std.math.maxInt(u32));
+                return;
+            } else {
+                const next_state: u64 = (@as(u64, gen) << 32) | @as(u64, arrived + 1);
+                if (self.state.cmpxchgWeak(cur, next_state, .acq_rel, .acquire)) |actual| {
+                    cur = actual;
+                    continue;
+                }
+                while (true) {
+                    const observed = self.generation.load(.acquire);
+                    // Wake as soon as `observed` has advanced past `gen` (handles wraparound and multi-wave bursts).
+                    if (@as(i32, @bitCast(observed -% gen)) > 0) return;
+                    Futex.waitForever(&self.generation, observed);
+                }
             }
         }
     }

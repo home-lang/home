@@ -180,9 +180,14 @@ const DarwinImpl = struct {
                 break :blk c.__ulock_wait2(flags, addr, expect, timeout_ns, 0);
             }
 
-            const timeout_us = std.math.cast(u32, timeout_ns / std.time.ns_per_us) orelse overflow: {
-                timeout_overflowed = true;
-                break :overflow std.math.maxInt(u32);
+            // For `__ulock_wait`, `timeout_us == 0` means INFINITE wait; round any non-null
+            // sub-microsecond timeout up to 1 us so it never turns into an infinite deadlock.
+            const timeout_us: u32 = if (timeout == null) 0 else blk_us: {
+                const rounded_us = (timeout_ns +| (std.time.ns_per_us - 1)) / std.time.ns_per_us;
+                break :blk_us std.math.cast(u32, @max(@as(u64, 1), rounded_us)) orelse overflow: {
+                    timeout_overflowed = true;
+                    break :overflow std.math.maxInt(u32);
+                };
             };
 
             break :blk c.__ulock_wait(flags, addr, expect, timeout_us);
@@ -232,9 +237,18 @@ const DarwinImpl = struct {
 const LinuxImpl = struct {
     fn wait(ptr: *const atomic.Value(u32), expect: u32, timeout: ?u64) error{Timeout}!void {
         var ts: linux.timespec = undefined;
+        var timeout_overflowed = false;
         if (timeout) |timeout_ns| {
-            ts.sec = @as(@TypeOf(ts.sec), @intCast(timeout_ns / std.time.ns_per_s));
-            ts.nsec = @as(@TypeOf(ts.nsec), @intCast(timeout_ns % std.time.ns_per_s));
+            const sec_u64 = timeout_ns / std.time.ns_per_s;
+            const max_sec: u64 = @intCast(std.math.maxInt(@TypeOf(ts.sec)));
+            if (sec_u64 > max_sec) {
+                ts.sec = std.math.maxInt(@TypeOf(ts.sec));
+                ts.nsec = 0;
+                timeout_overflowed = true;
+            } else {
+                ts.sec = @intCast(sec_u64);
+                ts.nsec = @intCast(timeout_ns % std.time.ns_per_s);
+            }
         }
 
         const rc = linux.futex_4arg(
@@ -250,7 +264,7 @@ const LinuxImpl = struct {
             .AGAIN => {}, // ptr.* != expect
             .TIMEDOUT => {
                 assert(timeout != null);
-                return error.Timeout;
+                if (!timeout_overflowed) return error.Timeout;
             },
             .INVAL => {}, // possibly timeout overflow
             .FAULT => @panic("futex_wait() returned EFAULT unexpectedly"), // ptr was invalid
@@ -276,6 +290,7 @@ const FreebsdImpl = struct {
         var tm_size: usize = 0;
         var tm: c._umtx_time = undefined;
         var tm_ptr: ?*const c._umtx_time = null;
+        var timeout_overflowed = false;
 
         if (timeout) |timeout_ns| {
             tm_ptr = &tm;
@@ -283,8 +298,16 @@ const FreebsdImpl = struct {
 
             tm.flags = 0; // use relative time not UMTX_ABSTIME
             tm.clockid = .MONOTONIC;
-            tm.timeout.sec = @as(@TypeOf(tm.timeout.sec), @intCast(timeout_ns / std.time.ns_per_s));
-            tm.timeout.nsec = @as(@TypeOf(tm.timeout.nsec), @intCast(timeout_ns % std.time.ns_per_s));
+            const sec_u64 = timeout_ns / std.time.ns_per_s;
+            const max_sec: u64 = @intCast(std.math.maxInt(@TypeOf(tm.timeout.sec)));
+            if (sec_u64 > max_sec) {
+                tm.timeout.sec = std.math.maxInt(@TypeOf(tm.timeout.sec));
+                tm.timeout.nsec = 0;
+                timeout_overflowed = true;
+            } else {
+                tm.timeout.sec = @intCast(sec_u64);
+                tm.timeout.nsec = @intCast(timeout_ns % std.time.ns_per_s);
+            }
         }
 
         const rc = c._umtx_op(
@@ -301,7 +324,7 @@ const FreebsdImpl = struct {
             .INVAL => {}, // possibly timeout overflow
             .TIMEDOUT => {
                 assert(timeout != null);
-                return error.Timeout;
+                if (!timeout_overflowed) return error.Timeout;
             },
             .INTR => {}, // spurious wake
             else => @panic("Unexpected _umtx_op() WAIT return code"),
@@ -335,7 +358,14 @@ const WasmImpl = struct {
         if (!comptime std.Target.wasm.featureSetHas(builtin.target.cpu.features, .atomics)) {
             @compileError("WASI target missing cpu feature 'atomics'");
         }
-        const to: i64 = if (timeout) |to| @intCast(to) else -1;
+        var timeout_overflowed = false;
+        const to: i64 = if (timeout) |raw_to| blk: {
+            if (raw_to > @as(u64, std.math.maxInt(i64))) {
+                timeout_overflowed = true;
+                break :blk std.math.maxInt(i64);
+            }
+            break :blk @intCast(raw_to);
+        } else -1;
         const result = asm volatile (
             \\local.get %[ptr]
             \\local.get %[expected]
@@ -350,7 +380,7 @@ const WasmImpl = struct {
         switch (result) {
             0 => {}, // ok
             1 => {}, // expected =! loaded
-            2 => return error.Timeout,
+            2 => if (!timeout_overflowed) return error.Timeout,
             else => @panic("Unexpected memory.atomic.wait32() return code"),
         }
     }

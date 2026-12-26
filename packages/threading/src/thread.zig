@@ -103,10 +103,18 @@ pub const Thread = struct {
         if (attr.priority) |priority| {
             const Args = @TypeOf(args);
             const Startup = struct {
+                allocator: std.mem.Allocator,
+                refs: std.atomic.Value(u32) = .init(2),
                 state: std.atomic.Value(u32) = .init(0),
                 result: PriorityStartupResult = .success,
                 priority: i32,
                 args: Args,
+
+                fn release(self: *@This()) void {
+                    if (self.refs.fetchSub(1, .acq_rel) == 1) {
+                        self.allocator.destroy(self);
+                    }
+                }
             };
             const Runner = struct {
                 fn run(startup: *Startup) void {
@@ -124,12 +132,15 @@ pub const Thread = struct {
                     const result = startup.result;
                     startup.state.store(3, .release);
                     Futex.wake(&startup.state, 1);
+                    startup.release();
                     if (result == .success) callThreadFunction(func, child_args);
                 }
             };
 
-            var startup = Startup{ .priority = priority, .args = args };
-            const inner = std.Thread.spawn(config, Runner.run, .{&startup}) catch {
+            const startup = allocator.create(Startup) catch return ThreadError.ThreadCreationFailed;
+            startup.* = .{ .allocator = allocator, .priority = priority, .args = args };
+            const inner = std.Thread.spawn(config, Runner.run, .{startup}) catch {
+                allocator.destroy(startup);
                 return ThreadError.ThreadCreationFailed;
             };
             while (startup.state.load(.acquire) != 1) {
@@ -141,6 +152,7 @@ pub const Thread = struct {
             while (startup.state.load(.acquire) != 3) {
                 Futex.waitForever(&startup.state, 2);
             }
+            startup.release();
             if (result != .success) {
                 inner.join();
                 return priorityError(result);
