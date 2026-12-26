@@ -81,7 +81,8 @@ pub const MacroExpander = struct {
 
         // Try each rule until one matches
         for (macro.rules) |rule| {
-            if (try self.matchPattern(rule.pattern, args)) |bindings| {
+            if (try self.matchPattern(rule.pattern, args)) |bindings_val| {
+                var bindings = bindings_val;
                 defer bindings.deinit();
 
                 // Expand the template with bindings
@@ -101,6 +102,7 @@ pub const MacroExpander = struct {
         args: []const ast.Expr,
     ) !?MacroBindings {
         var bindings = MacroBindings.init(self.allocator);
+        errdefer bindings.deinit();
 
         // Match pattern fragments against arguments
         var arg_idx: usize = 0;
@@ -108,37 +110,64 @@ pub const MacroExpander = struct {
             switch (fragment) {
                 .Literal => |lit| {
                     // Check literal matches
-                    if (arg_idx >= args.len) return null;
-                    if (!self.matchLiteral(args[arg_idx], lit)) return null;
+                    if (arg_idx >= args.len or !self.matchLiteral(args[arg_idx], lit)) {
+                        bindings.deinit();
+                        return null;
+                    }
                     arg_idx += 1;
                 },
                 .Variable => |var_info| {
                     // Bind variable to argument
-                    if (arg_idx >= args.len) return null;
+                    if (arg_idx >= args.len) {
+                        bindings.deinit();
+                        return null;
+                    }
                     const expr_slice = try self.allocator.alloc(ast.Expr, 1);
+                    errdefer self.allocator.free(expr_slice);
                     expr_slice[0] = args[arg_idx];
                     try bindings.bind(var_info.name, expr_slice);
                     arg_idx += 1;
                 },
                 .Repetition => |rep| {
-                    // Match repetition (zero or more)
-                    var rep_exprs = std.ArrayList(ast.Expr).init(self.allocator);
-                    defer rep_exprs.deinit();
+                    // Match repetition (zero or more / one or more / optional)
+                    var rep_exprs = std.ArrayList(ast.Expr).empty;
+                    defer rep_exprs.deinit(self.allocator);
 
                     while (arg_idx < args.len) {
-                        // Check if current arg matches repetition pattern
+                        // Separator only appears between items (i.e. once at least 1 item matched).
                         if (rep.separator) |sep| {
-                            if (arg_idx > 0 and !self.matchSeparator(args[arg_idx], sep)) break;
-                            if (arg_idx > 0) arg_idx += 1;
+                            if (rep_exprs.items.len > 0) {
+                                if (!self.matchSeparator(args[arg_idx], sep)) break;
+                                arg_idx += 1;
+                            }
                         }
                         if (arg_idx >= args.len) break;
-                        try rep_exprs.append(args[arg_idx]);
+                        try rep_exprs.append(self.allocator, args[arg_idx]);
                         arg_idx += 1;
                     }
 
-                    const rep_slice = try rep_exprs.toOwnedSlice();
-                    try bindings.bind(rep.name, rep_slice);
+                    if (rep.kind == .OneOrMore and rep_exprs.items.len == 0) {
+                        bindings.deinit();
+                        return null;
+                    }
+                    if (rep.kind == .ZeroOrOne and rep_exprs.items.len > 1) {
+                        bindings.deinit();
+                        return null;
+                    }
+
+                    var rep_name: []const u8 = "rep";
+                    for (rep.pattern.fragments) |inner| {
+                        if (inner == .Variable) {
+                            rep_name = inner.Variable.name;
+                            break;
+                        }
+                    }
+
+                    const rep_slice = try rep_exprs.toOwnedSlice(self.allocator);
+                    errdefer self.allocator.free(rep_slice);
+                    try bindings.bind(rep_name, rep_slice);
                 },
+                .Optional => {},
             }
         }
 
@@ -169,41 +198,42 @@ pub const MacroExpander = struct {
         bindings: MacroBindings,
         loc: ast.SourceLocation,
     ) ![]ast.Stmt {
-        var result = std.ArrayList(ast.Stmt).init(self.allocator);
-        errdefer result.deinit();
+        var result = std.ArrayList(ast.Stmt).empty;
+        errdefer result.deinit(self.allocator);
 
-        for (template.tokens) |token| {
-            switch (token) {
-                .Literal => |lit| {
-                    // Output literal token as-is
-                    const stmt = try self.tokenToStmt(lit, loc);
-                    if (stmt) |s| try result.append(s);
-                },
-                .Variable => |var_name| {
-                    // Substitute variable binding
-                    if (bindings.get(var_name)) |exprs| {
-                        for (exprs) |expr| {
-                            const stmt = try self.exprToStmt(expr, loc);
-                            if (stmt) |s| try result.append(s);
-                        }
-                    }
-                },
-                .Repetition => |rep| {
-                    // Expand repetition
-                    if (bindings.get(rep.var_name)) |exprs| {
-                        for (exprs, 0..) |expr, i| {
-                            if (i > 0 and rep.separator != null) {
-                                // Add separator between items
-                            }
-                            const stmt = try self.exprToStmt(expr, loc);
-                            if (stmt) |s| try result.append(s);
-                        }
-                    }
-                },
-            }
+        for (template.fragments) |frag| {
+            try self.expandTemplateFragment(&result, frag, bindings, loc);
         }
 
-        return try result.toOwnedSlice();
+        return try result.toOwnedSlice(self.allocator);
+    }
+
+    fn expandTemplateFragment(
+        self: *MacroExpander,
+        result: *std.ArrayList(ast.Stmt),
+        frag: macro_system.TemplateFragment,
+        bindings: MacroBindings,
+        loc: ast.SourceLocation,
+    ) !void {
+        switch (frag) {
+            .Literal => |lit| {
+                const stmt = try self.tokenToStmt(lit, loc);
+                if (stmt) |s| try result.append(self.allocator, s);
+            },
+            .Variable => |var_name| {
+                if (bindings.get(var_name)) |exprs| {
+                    for (exprs) |expr| {
+                        const stmt = try self.exprToStmt(expr, loc);
+                        if (stmt) |s| try result.append(self.allocator, s);
+                    }
+                }
+            },
+            .Repetition => |rep| {
+                for (rep.fragments) |sub| {
+                    try self.expandTemplateFragment(result, sub, bindings, loc);
+                }
+            },
+        }
     }
 
     fn tokenToStmt(self: *MacroExpander, token: []const u8, loc: ast.SourceLocation) !?ast.Stmt {
@@ -214,30 +244,33 @@ pub const MacroExpander = struct {
     }
 
     fn exprToStmt(self: *MacroExpander, expr: ast.Expr, loc: ast.SourceLocation) !?ast.Stmt {
-        _ = self;
         _ = loc;
-        return ast.Stmt{ .Expression = .{ .expr = expr } };
+        const heap_expr = try self.allocator.create(ast.Expr);
+        heap_expr.* = expr;
+        return ast.Stmt{ .ExprStmt = heap_expr };
     }
 
     /// Apply hygiene to prevent variable capture
     fn applyHygiene(self: *MacroExpander, stmt: *ast.Stmt) !void {
         // Walk the AST and rename local variables to prevent capture
         switch (stmt.*) {
-            .Let => |*let_stmt| {
-                // Rename the binding
+            .LetDecl => |let_stmt| {
+                if (let_stmt.value) |val| {
+                    try self.applyHygieneExpr(val);
+                }
                 const hygienic_name = try self.generateHygienicName(let_stmt.name);
-                self.hygiene_ctx.addRename(let_stmt.name, hygienic_name) catch {};
+                try self.hygiene_ctx.addRename(let_stmt.name, hygienic_name);
                 let_stmt.name = hygienic_name;
             },
-            .Block => |*block| {
-                self.hygiene_ctx.enterScope();
+            .BlockStmt => |block| {
+                try self.hygiene_ctx.enterScope();
                 defer self.hygiene_ctx.exitScope();
                 for (block.statements) |*child| {
                     try self.applyHygiene(child);
                 }
             },
-            .Expression => |*expr_stmt| {
-                try self.applyHygieneExpr(&expr_stmt.expr);
+            .ExprStmt => |expr| {
+                try self.applyHygieneExpr(expr);
             },
             else => {},
         }
@@ -246,17 +279,17 @@ pub const MacroExpander = struct {
     fn applyHygieneExpr(self: *MacroExpander, expr: *ast.Expr) !void {
         switch (expr.*) {
             .Identifier => |*id| {
-                // Check if this identifier needs renaming
                 if (self.hygiene_ctx.getRename(id.name)) |new_name| {
                     id.name = new_name;
                 }
             },
-            .Call => |*call| {
-                for (call.args) |*arg| {
+            .CallExpr => |call| {
+                try self.applyHygieneExpr(call.callee);
+                for (call.args) |arg| {
                     try self.applyHygieneExpr(arg);
                 }
             },
-            .Binary => |*bin| {
+            .BinaryExpr => |bin| {
                 try self.applyHygieneExpr(bin.left);
                 try self.applyHygieneExpr(bin.right);
             },
@@ -298,11 +331,17 @@ const MacroBindings = struct {
     }
 
     pub fn deinit(self: *MacroBindings) void {
+        var it = self.bindings.valueIterator();
+        while (it.next()) |slice| {
+            self.allocator.free(slice.*);
+        }
         self.bindings.deinit();
     }
 
     pub fn bind(self: *MacroBindings, name: []const u8, exprs: []const ast.Expr) !void {
-        try self.bindings.put(name, exprs);
+        if (try self.bindings.fetchPut(name, exprs)) |old| {
+            self.allocator.free(old.value);
+        }
     }
 
     pub fn get(self: *MacroBindings, name: []const u8) ?[]const ast.Expr {
@@ -310,46 +349,61 @@ const MacroBindings = struct {
     }
 };
 
-/// Hygiene context for preventing variable capture
+/// Hygiene context for preventing variable capture (lexically scoped).
 const HygieneContext = struct {
-    /// Map from original names to hygienic names
-    renames: std.StringHashMap([]const u8),
+    /// Stack of lexical scope maps (innermost scope last).
+    scopes: std.ArrayList(std.StringHashMap([]const u8)),
+    /// All allocated hygienic names (kept alive for AST lifetime until deinit).
+    allocated_names: std.ArrayList([]const u8),
     allocator: std.mem.Allocator,
-    /// Scope depth
-    scope_depth: usize,
 
     pub fn init(allocator: std.mem.Allocator) HygieneContext {
         return .{
-            .renames = std.StringHashMap([]const u8).init(allocator),
+            .scopes = .empty,
+            .allocated_names = .empty,
             .allocator = allocator,
-            .scope_depth = 0,
         };
     }
 
     pub fn deinit(self: *HygieneContext) void {
-        var it = self.renames.iterator();
-        while (it.next()) |entry| {
-            self.allocator.free(entry.value_ptr.*);
+        for (self.scopes.items) |*scope| {
+            scope.deinit();
         }
-        self.renames.deinit();
+        self.scopes.deinit(self.allocator);
+        for (self.allocated_names.items) |name| {
+            self.allocator.free(name);
+        }
+        self.allocated_names.deinit(self.allocator);
     }
 
-    pub fn enterScope(self: *HygieneContext) void {
-        self.scope_depth += 1;
+    pub fn enterScope(self: *HygieneContext) !void {
+        try self.scopes.append(self.allocator, std.StringHashMap([]const u8).init(self.allocator));
     }
 
     pub fn exitScope(self: *HygieneContext) void {
-        if (self.scope_depth > 0) {
-            self.scope_depth -= 1;
+        if (self.scopes.pop()) |scope| {
+            var s = scope;
+            s.deinit();
         }
     }
 
     pub fn addRename(self: *HygieneContext, original: []const u8, hygienic: []const u8) !void {
-        try self.renames.put(original, hygienic);
+        try self.allocated_names.append(self.allocator, hygienic);
+        if (self.scopes.items.len == 0) {
+            try self.enterScope();
+        }
+        try self.scopes.items[self.scopes.items.len - 1].put(original, hygienic);
     }
 
     pub fn getRename(self: *HygieneContext, name: []const u8) ?[]const u8 {
-        return self.renames.get(name);
+        var i = self.scopes.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (self.scopes.items[i].get(name)) |hygienic| {
+                return hygienic;
+            }
+        }
+        return null;
     }
 };
 
@@ -363,91 +417,61 @@ pub const DeriveMacro = struct {
 
     /// Generate Debug trait implementation
     pub fn deriveDebug(self: *DeriveMacro, struct_decl: *ast.StructDecl) ![]ast.Stmt {
-        var stmts = std.ArrayList(ast.Stmt).init(self.allocator);
-        errdefer stmts.deinit();
-
-        // Generate: fn debug_fmt(self: *Self, writer: anytype) !void { ... }
-        // The implementation writes struct name and all fields
+        var stmts = std.ArrayList(ast.Stmt).empty;
+        errdefer stmts.deinit(self.allocator);
 
         // Create format string for struct
-        var fmt_parts = std.ArrayList(u8).init(self.allocator);
-        defer fmt_parts.deinit();
+        var fmt_parts = std.ArrayList(u8).empty;
+        defer fmt_parts.deinit(self.allocator);
 
-        try fmt_parts.appendSlice(struct_decl.name);
-        try fmt_parts.appendSlice(" { ");
+        try fmt_parts.appendSlice(self.allocator, struct_decl.name);
+        try fmt_parts.appendSlice(self.allocator, " { ");
 
         for (struct_decl.fields, 0..) |field, i| {
-            if (i > 0) try fmt_parts.appendSlice(", ");
-            try fmt_parts.appendSlice(field.name);
-            try fmt_parts.appendSlice(": {any}");
+            if (i > 0) try fmt_parts.appendSlice(self.allocator, ", ");
+            try fmt_parts.appendSlice(self.allocator, field.name);
+            try fmt_parts.appendSlice(self.allocator, ": {any}");
         }
-        try fmt_parts.appendSlice(" }");
+        try fmt_parts.appendSlice(self.allocator, " }");
 
-        // Store format string for code generation
-        const fmt_str = try fmt_parts.toOwnedSlice();
-        _ = fmt_str;
-
-        return try stmts.toOwnedSlice();
+        return try stmts.toOwnedSlice(self.allocator);
     }
 
     /// Generate Clone trait implementation
     pub fn deriveClone(self: *DeriveMacro, struct_decl: *ast.StructDecl) ![]ast.Stmt {
-        var stmts = std.ArrayList(ast.Stmt).init(self.allocator);
-        errdefer stmts.deinit();
+        var stmts = std.ArrayList(ast.Stmt).empty;
+        errdefer stmts.deinit(self.allocator);
 
-        // Generate: fn clone(self: *const Self) Self { ... }
-        // The implementation creates a new instance copying all fields
-
-        // For each field, generate clone call or copy
         for (struct_decl.fields) |field| {
-            // Check if field type implements Clone
-            // If so: .field = self.field.clone()
-            // Otherwise: .field = self.field (copy)
             _ = field;
         }
 
-        return try stmts.toOwnedSlice();
+        return try stmts.toOwnedSlice(self.allocator);
     }
 
     /// Generate PartialEq trait implementation
     pub fn derivePartialEq(self: *DeriveMacro, struct_decl: *ast.StructDecl) ![]ast.Stmt {
-        var stmts = std.ArrayList(ast.Stmt).init(self.allocator);
-        errdefer stmts.deinit();
+        var stmts = std.ArrayList(ast.Stmt).empty;
+        errdefer stmts.deinit(self.allocator);
 
-        // Generate: fn eq(self: *const Self, other: *const Self) bool { ... }
-        // The implementation compares all fields
-
-        // Generate field comparisons: self.field == other.field && ...
         for (struct_decl.fields, 0..) |field, i| {
-            // Build comparison expression for this field
-            // self.field == other.field
             _ = field;
             _ = i;
         }
 
-        return try stmts.toOwnedSlice();
+        return try stmts.toOwnedSlice(self.allocator);
     }
 
     /// Generate Serialize trait implementation
     pub fn deriveSerialize(self: *DeriveMacro, struct_decl: *ast.StructDecl) ![]ast.Stmt {
-        var stmts = std.ArrayList(ast.Stmt).init(self.allocator);
-        errdefer stmts.deinit();
-
-        // Generate: fn serialize(self: *const Self, serializer: anytype) !void { ... }
-        // The implementation serializes all fields in order
-
-        // Serialize struct start
-        // serializer.beginStruct(struct_name, num_fields)
+        var stmts = std.ArrayList(ast.Stmt).empty;
+        errdefer stmts.deinit(self.allocator);
 
         for (struct_decl.fields) |field| {
-            // serializer.serializeField(field_name, self.field)
             _ = field;
         }
 
-        // Serialize struct end
-        // serializer.endStruct()
-
-        return try stmts.toOwnedSlice();
+        return try stmts.toOwnedSlice(self.allocator);
     }
 };
 

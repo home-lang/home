@@ -160,17 +160,17 @@ pub fn JsonSchema(comptime T: type) type {
     return struct {
         const Self = @This();
 
-        /// Parse JSON into the schema type
-        pub fn parse(allocator: Basics.mem.Allocator, json_str: []const u8) !T {
-            const parsed = try Basics.json.parseFromSlice(T, allocator, json_str, .{});
-            defer parsed.deinit();
-            return parsed.value;
+        /// Parse JSON into the schema type, returning an owned `Parsed(T)` handle
+        /// so slices inside `.value` remain valid until the caller calls `.deinit()`.
+        pub fn parse(allocator: Basics.mem.Allocator, json_str: []const u8) !Basics.json.Parsed(T) {
+            return try Basics.json.parseFromSlice(T, allocator, json_str, .{});
         }
 
         /// Parse JSON file at compile time
         pub fn parseFile(comptime file_path: []const u8) T {
             const json_str = @embedFile(file_path);
-            return parse(Basics.heap.page_allocator, json_str) catch @compileError("Failed to parse JSON file: " ++ file_path);
+            const parsed = parse(Basics.heap.page_allocator, json_str) catch @compileError("Failed to parse JSON file: " ++ file_path);
+            return parsed.value;
         }
     };
 }
@@ -302,6 +302,7 @@ test "import package.json with narrow types" {
             \\  "description": "A test package"
             \\}
         ;
+        _ = raw;
 
         break :blk PackageJson{
             .name = "my-package",

@@ -206,6 +206,9 @@ pub const MacroSystem = struct {
         self.macros.deinit();
         self.builtin_macros.deinit();
         self.expansion_stack.deinit(self.allocator);
+        for (self.errors.items) |err| {
+            self.allocator.free(err.message);
+        }
         self.errors.deinit(self.allocator);
     }
 
@@ -284,7 +287,7 @@ pub const MacroSystem = struct {
             }
         }
 
-        try self.expansion_stack.append(invocation.name);
+        try self.expansion_stack.append(self.allocator, invocation.name);
         defer _ = self.expansion_stack.pop();
 
         // Check for built-in macros first
@@ -304,8 +307,10 @@ pub const MacroSystem = struct {
 
         // Try each rule until one matches
         for (macro.rules) |*rule| {
-            if (try self.matchPattern(&rule.pattern, invocation.input)) |captures| {
-                return try self.instantiateTemplate(&rule.template, captures);
+            if (try self.matchPattern(&rule.pattern, invocation.input)) |*captures_val| {
+                var captures = captures_val.*;
+                defer captures.deinit();
+                return try self.instantiateTemplate(&rule.template, &captures);
             }
         }
 
@@ -321,39 +326,145 @@ pub const MacroSystem = struct {
         return error.NoMatchingRule;
     }
 
-    /// Match macro input against a pattern
+    /// Match macro input text against a declarative `MacroPattern`.
     fn matchPattern(self: *MacroSystem, pattern: *const MacroPattern, input: []const u8) !?MacroCaptures {
-        _ = self;
-        _ = pattern;
-        _ = input;
-        // This would implement pattern matching logic
-        // For now, return null (no match)
-        return null;
+        var captures = MacroCaptures.init(self.allocator);
+        errdefer captures.deinit();
+
+        var rest = std.mem.trim(u8, input, " \t\r\n");
+        for (pattern.fragments, 0..) |frag, frag_idx| {
+            rest = std.mem.trimStart(u8, rest, " \t\r\n");
+            switch (frag) {
+                .Literal => |lit| {
+                    if (!std.mem.startsWith(u8, rest, lit)) {
+                        captures.deinit();
+                        return null;
+                    }
+                    rest = rest[lit.len..];
+                },
+                .Variable => |v| {
+                    if (rest.len == 0) {
+                        captures.deinit();
+                        return null;
+                    }
+                    // Capture up to the next literal fragment if any, else to end of input.
+                    var end_pos: usize = rest.len;
+                    if (frag_idx + 1 < pattern.fragments.len) {
+                        if (pattern.fragments[frag_idx + 1] == .Literal) {
+                            const next_lit = pattern.fragments[frag_idx + 1].Literal;
+                            if (std.mem.indexOf(u8, rest, next_lit)) |pos| {
+                                end_pos = pos;
+                            } else {
+                                captures.deinit();
+                                return null;
+                            }
+                        }
+                    }
+                    const captured = std.mem.trim(u8, rest[0..end_pos], " \t\r\n");
+                    try captures.values.put(v.name, captured);
+                    rest = rest[end_pos..];
+                },
+                .Repetition => |rep| {
+                    const sep = rep.separator orelse ",";
+                    var items = std.ArrayList([]const u8).empty;
+                    defer items.deinit(self.allocator);
+                    if (rest.len > 0) {
+                        var split_it = std.mem.splitSequence(u8, rest, sep);
+                        while (split_it.next()) |part| {
+                            const trimmed = std.mem.trim(u8, part, " \t\r\n");
+                            if (trimmed.len > 0) try items.append(self.allocator, trimmed);
+                        }
+                    }
+                    if (rep.kind == .OneOrMore and items.items.len == 0) {
+                        captures.deinit();
+                        return null;
+                    }
+                    if (rep.kind == .ZeroOrOne and items.items.len > 1) {
+                        captures.deinit();
+                        return null;
+                    }
+                    // Bind first variable inside the repetition pattern (if any) to the joined list
+                    for (rep.pattern.fragments) |inner| {
+                        if (inner == .Variable) {
+                            try captures.values.put(inner.Variable.name, rest);
+                            try captures.repeated.put(inner.Variable.name, try items.toOwnedSlice(self.allocator));
+                            break;
+                        }
+                    }
+                    rest = "";
+                },
+                .Optional => {},
+            }
+        }
+        rest = std.mem.trim(u8, rest, " \t\r\n");
+        if (rest.len > 0) {
+            captures.deinit();
+            return null;
+        }
+        return captures;
     }
 
     /// Instantiate a template with captured values
-    fn instantiateTemplate(self: *MacroSystem, template: *const MacroTemplate, captures: MacroCaptures) ![]const u8 {
-        _ = captures;
-        var result = std.ArrayList(u8).init(self.allocator);
+    fn instantiateTemplate(self: *MacroSystem, template: *const MacroTemplate, captures: *const MacroCaptures) ![]const u8 {
+        var result = std.ArrayList(u8).empty;
+        errdefer result.deinit(self.allocator);
 
         for (template.fragments) |frag| {
-            switch (frag) {
-                .Literal => |lit| try result.appendSlice(lit),
-                .Variable => |var_name| {
-                    _ = var_name;
-                    // Look up captured value and append
-                },
-                .Repetition => {
-                    // Expand repetition
-                },
-            }
+            try self.emitTemplateFragment(&result, frag, captures);
         }
 
-        return result.toOwnedSlice();
+        return result.toOwnedSlice(self.allocator);
+    }
+
+    fn emitTemplateFragment(
+        self: *MacroSystem,
+        result: *std.ArrayList(u8),
+        frag: TemplateFragment,
+        captures: *const MacroCaptures,
+    ) !void {
+        switch (frag) {
+            .Literal => |lit| try result.appendSlice(self.allocator, lit),
+            .Variable => |var_name| {
+                if (captures.values.get(var_name)) |val| {
+                    try result.appendSlice(self.allocator, val);
+                }
+            },
+            .Repetition => |rep| {
+                // Find the repeated variable referenced by this repetition block.
+                var rep_var: ?[]const u8 = null;
+                for (rep.fragments) |sub| {
+                    if (sub == .Variable and captures.repeated.contains(sub.Variable)) {
+                        rep_var = sub.Variable;
+                        break;
+                    }
+                }
+                if (rep_var) |vname| {
+                    const items = captures.repeated.get(vname) orelse return;
+                    for (items, 0..) |item, i| {
+                        if (i > 0) {
+                            if (rep.separator) |sep| try result.appendSlice(self.allocator, sep);
+                        }
+                        for (rep.fragments) |sub| {
+                            switch (sub) {
+                                .Literal => |lit| try result.appendSlice(self.allocator, lit),
+                                .Variable => |vn| {
+                                    if (std.mem.eql(u8, vn, vname)) {
+                                        try result.appendSlice(self.allocator, item);
+                                    } else if (captures.values.get(vn)) |val| {
+                                        try result.appendSlice(self.allocator, val);
+                                    }
+                                },
+                                .Repetition => try self.emitTemplateFragment(result, sub, captures),
+                            }
+                        }
+                    }
+                }
+            },
+        }
     }
 
     fn addError(self: *MacroSystem, err: MacroError) !void {
-        try self.errors.append(err);
+        try self.errors.append(self.allocator, err);
     }
 };
 
@@ -366,16 +477,25 @@ pub const MacroInvocation = struct {
 
 /// Captured values from pattern matching
 pub const MacroCaptures = struct {
+    allocator: std.mem.Allocator,
     values: std.StringHashMap([]const u8),
+    repeated: std.StringHashMap([][]const u8),
 
     pub fn init(allocator: std.mem.Allocator) MacroCaptures {
         return .{
+            .allocator = allocator,
             .values = std.StringHashMap([]const u8).init(allocator),
+            .repeated = std.StringHashMap([][]const u8).init(allocator),
         };
     }
 
     pub fn deinit(self: *MacroCaptures) void {
         self.values.deinit();
+        var it = self.repeated.valueIterator();
+        while (it.next()) |slice| {
+            self.allocator.free(slice.*);
+        }
+        self.repeated.deinit();
     }
 };
 
@@ -410,19 +530,39 @@ fn expandFormat(system: *MacroSystem, invocation: MacroInvocation) ![]const u8 {
     );
 }
 
+fn escapeStringLiteral(allocator: std.mem.Allocator, raw: []const u8) ![]const u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    for (raw) |c| {
+        switch (c) {
+            '\\' => try out.appendSlice(allocator, "\\\\"),
+            '"' => try out.appendSlice(allocator, "\\\""),
+            '\n' => try out.appendSlice(allocator, "\\n"),
+            '\r' => try out.appendSlice(allocator, "\\r"),
+            '\t' => try out.appendSlice(allocator, "\\t"),
+            else => try out.append(allocator, c),
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
+
 fn expandAssert(system: *MacroSystem, invocation: MacroInvocation) ![]const u8 {
+    const escaped = try escapeStringLiteral(system.allocator, invocation.input);
+    defer system.allocator.free(escaped);
     return try std.fmt.allocPrint(
         system.allocator,
         "if (!({s})) {{ panic(\"assertion failed: {s}\"); }}",
-        .{ invocation.input, invocation.input },
+        .{ invocation.input, escaped },
     );
 }
 
 fn expandDebugAssert(system: *MacroSystem, invocation: MacroInvocation) ![]const u8 {
+    const escaped = try escapeStringLiteral(system.allocator, invocation.input);
+    defer system.allocator.free(escaped);
     return try std.fmt.allocPrint(
         system.allocator,
         "#if DEBUG\nif (!({s})) {{ panic(\"assertion failed: {s}\"); }}\n#endif",
-        .{ invocation.input, invocation.input },
+        .{ invocation.input, escaped },
     );
 }
 

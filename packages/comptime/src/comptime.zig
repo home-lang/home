@@ -6,6 +6,8 @@ pub const ComptimeError = error{
     UndefinedVariable,
     TypeMismatch,
     DivisionByZero,
+    IntegerOverflow,
+    RecursionLimitExceeded,
     NotAFunction,
     ArgumentCountMismatch,
     UnknownType,
@@ -104,6 +106,11 @@ pub const ComptimeExecutor = struct {
     allocator: std.mem.Allocator,
     scope: Scope,
     type_registry: TypeRegistry,
+    call_depth: usize = 0,
+    eval_depth: usize = 0,
+
+    const MAX_CALL_DEPTH: usize = 128;
+    const MAX_EVAL_DEPTH: usize = 256;
 
     pub const Scope = struct {
         bindings: std.StringHashMap(ComptimeValue),
@@ -212,6 +219,12 @@ pub const ComptimeExecutor = struct {
 
     /// Execute an expression at compile time
     pub fn eval(self: *ComptimeExecutor, expr: *ast.Expr) ComptimeError!ComptimeValue {
+        if (self.eval_depth >= MAX_EVAL_DEPTH) {
+            return error.RecursionLimitExceeded;
+        }
+        self.eval_depth += 1;
+        defer self.eval_depth -= 1;
+
         return switch (expr.*) {
             .IntegerLiteral => |lit| ComptimeValue{
                 // ComptimeValue.int is i64; AST stores values as i128 to
@@ -257,11 +270,15 @@ pub const ComptimeExecutor = struct {
     /// `ExprStmt`, or `void`-equivalent (here: `int = 0`) when the block is empty
     /// or only contains side-effecting statements.
     fn evalBlock(self: *ComptimeExecutor, block: *ast.BlockExpr) ComptimeError!ComptimeValue {
-        var inner = Scope.init(self.allocator, &self.scope);
-        defer inner.deinit();
-        const old_scope = self.scope;
-        self.scope = inner;
-        defer self.scope = old_scope;
+        // Save the outer scope into a fixed local slot BEFORE installing the child
+        // scope so `self.scope.parent` points to `saved_parent` (never `&self.scope`,
+        // which would create a self-cycle and double-free `bindings`).
+        var saved_parent = self.scope;
+        self.scope = Scope.init(self.allocator, &saved_parent);
+        defer {
+            self.scope.deinit();
+            self.scope = saved_parent;
+        }
 
         var result: ComptimeValue = .{ .int = 0 };
         for (block.statements) |stmt| {
@@ -284,13 +301,32 @@ pub const ComptimeExecutor = struct {
     }
 
     fn evalBinaryExpr(self: *ComptimeExecutor, expr: *ast.BinaryExpr) ComptimeError!ComptimeValue {
+        // Short-circuit logical operators before evaluating `expr.right`.
+        if (expr.op == .And) {
+            const left = try self.eval(expr.left);
+            if (left != .bool) return error.TypeMismatch;
+            if (!left.bool) return ComptimeValue{ .bool = false };
+            const right = try self.eval(expr.right);
+            if (right != .bool) return error.TypeMismatch;
+            return ComptimeValue{ .bool = right.bool };
+        }
+        if (expr.op == .Or) {
+            const left = try self.eval(expr.left);
+            if (left != .bool) return error.TypeMismatch;
+            if (left.bool) return ComptimeValue{ .bool = true };
+            const right = try self.eval(expr.right);
+            if (right != .bool) return error.TypeMismatch;
+            return ComptimeValue{ .bool = right.bool };
+        }
+
         const left = try self.eval(expr.left);
         const right = try self.eval(expr.right);
 
         return switch (expr.op) {
             .Add => blk: {
                 if (left == .int and right == .int) {
-                    break :blk ComptimeValue{ .int = left.int + right.int };
+                    const sum = std.math.add(i64, left.int, right.int) catch return error.IntegerOverflow;
+                    break :blk ComptimeValue{ .int = sum };
                 }
                 if (left == .float and right == .float) {
                     break :blk ComptimeValue{ .float = left.float + right.float };
@@ -299,7 +335,8 @@ pub const ComptimeExecutor = struct {
             },
             .Sub => blk: {
                 if (left == .int and right == .int) {
-                    break :blk ComptimeValue{ .int = left.int - right.int };
+                    const diff = std.math.sub(i64, left.int, right.int) catch return error.IntegerOverflow;
+                    break :blk ComptimeValue{ .int = diff };
                 }
                 if (left == .float and right == .float) {
                     break :blk ComptimeValue{ .float = left.float - right.float };
@@ -308,7 +345,8 @@ pub const ComptimeExecutor = struct {
             },
             .Mul => blk: {
                 if (left == .int and right == .int) {
-                    break :blk ComptimeValue{ .int = left.int * right.int };
+                    const prod = std.math.mul(i64, left.int, right.int) catch return error.IntegerOverflow;
+                    break :blk ComptimeValue{ .int = prod };
                 }
                 if (left == .float and right == .float) {
                     break :blk ComptimeValue{ .float = left.float * right.float };
@@ -318,6 +356,7 @@ pub const ComptimeExecutor = struct {
             .Div => blk: {
                 if (left == .int and right == .int) {
                     if (right.int == 0) return error.DivisionByZero;
+                    if (left.int == std.math.minInt(i64) and right.int == -1) return error.IntegerOverflow;
                     break :blk ComptimeValue{ .int = @divTrunc(left.int, right.int) };
                 }
                 if (left == .float and right == .float) {
@@ -329,6 +368,7 @@ pub const ComptimeExecutor = struct {
             .Mod => blk: {
                 if (left == .int and right == .int) {
                     if (right.int == 0) return error.DivisionByZero;
+                    if (left.int == std.math.minInt(i64) and right.int == -1) return error.IntegerOverflow;
                     break :blk ComptimeValue{ .int = @rem(left.int, right.int) };
                 }
                 return error.TypeMismatch;
@@ -411,6 +451,7 @@ pub const ComptimeExecutor = struct {
         return switch (expr.op) {
             .Neg => blk: {
                 if (operand == .int) {
+                    if (operand.int == std.math.minInt(i64)) return error.IntegerOverflow;
                     break :blk ComptimeValue{ .int = -operand.int };
                 }
                 if (operand == .float) {
@@ -429,6 +470,12 @@ pub const ComptimeExecutor = struct {
     }
 
     fn evalCallExpr(self: *ComptimeExecutor, expr: *ast.CallExpr) ComptimeError!ComptimeValue {
+        if (self.call_depth >= MAX_CALL_DEPTH) {
+            return error.RecursionLimitExceeded;
+        }
+        self.call_depth += 1;
+        defer self.call_depth -= 1;
+
         const callee = try self.eval(expr.callee);
 
         if (callee != .function) {
@@ -446,23 +493,22 @@ pub const ComptimeExecutor = struct {
             try args.append(self.allocator, value);
         }
 
-        // Create new scope for function execution
-        var func_scope = Scope.init(self.allocator, &self.scope);
-        defer func_scope.deinit();
-
-        // Bind parameters
+        // Bind parameters in a fresh child scope whose parent points to `saved_parent`
+        // (never `&self.scope`, avoiding self-cyclic parent chains and double-frees).
         if (func.params.len != args.items.len) {
             return error.ArgumentCountMismatch;
         }
 
-        for (func.params, args.items) |param, arg| {
-            try func_scope.set(param, arg);
+        var saved_parent = self.scope;
+        self.scope = Scope.init(self.allocator, &saved_parent);
+        defer {
+            self.scope.deinit();
+            self.scope = saved_parent;
         }
 
-        // Temporarily swap scope
-        const old_scope = self.scope;
-        self.scope = func_scope;
-        defer self.scope = old_scope;
+        for (func.params, args.items) |param, arg| {
+            try self.scope.set(param, arg);
+        }
 
         // Execute function body
         return try self.eval(func.body);

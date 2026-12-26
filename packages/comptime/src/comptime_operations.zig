@@ -178,6 +178,10 @@ pub const StringOps = struct {
 
     /// Replace all occurrences of substring
     pub fn replaceAll(allocator: std.mem.Allocator, s: []const u8, from: []const u8, to: []const u8) ![]const u8 {
+        if (from.len == 0) {
+            return try allocator.dupe(u8, s);
+        }
+
         var result = std.ArrayList(u8).fromOwnedSlice(&[_]u8{});
         defer result.deinit(allocator);
 
@@ -216,9 +220,10 @@ pub const StringOps = struct {
 
         var total_len: usize = 0;
         for (strings) |s| {
-            total_len += s.len;
+            total_len = std.math.add(usize, total_len, s.len) catch return error.Overflow;
         }
-        total_len += separator.len * (strings.len - 1);
+        const sep_total = std.math.mul(usize, separator.len, strings.len - 1) catch return error.Overflow;
+        total_len = std.math.add(usize, total_len, sep_total) catch return error.Overflow;
 
         var result = try allocator.alloc(u8, total_len);
         var pos: usize = 0;
@@ -244,7 +249,8 @@ pub const StringOps = struct {
 
     /// Repeat string n times
     pub fn repeat(allocator: std.mem.Allocator, s: []const u8, n: usize) ![]const u8 {
-        var result = try allocator.alloc(u8, s.len * n);
+        const total_len = std.math.mul(usize, s.len, n) catch return error.Overflow;
+        var result = try allocator.alloc(u8, total_len);
         for (0..n) |i| {
             @memcpy(result[i * s.len ..][0..s.len], s);
         }

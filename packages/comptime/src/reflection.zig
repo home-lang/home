@@ -8,6 +8,7 @@ pub const Reflection = struct {
     type_database: TypeDatabase,
 
     pub const TypeDatabase = struct {
+        allocator: std.mem.Allocator,
         structs: std.StringHashMap(StructMetadata),
         enums: std.StringHashMap(EnumMetadata),
         functions: std.StringHashMap(FunctionMetadata),
@@ -53,6 +54,7 @@ pub const Reflection = struct {
 
         pub fn init(allocator: std.mem.Allocator) TypeDatabase {
             return .{
+                .allocator = allocator,
                 .structs = std.StringHashMap(StructMetadata).init(allocator),
                 .enums = std.StringHashMap(EnumMetadata).init(allocator),
                 .functions = std.StringHashMap(FunctionMetadata).init(allocator),
@@ -60,8 +62,22 @@ pub const Reflection = struct {
         }
 
         pub fn deinit(self: *TypeDatabase) void {
+            var s_it = self.structs.valueIterator();
+            while (s_it.next()) |s| {
+                self.allocator.free(s.fields);
+            }
             self.structs.deinit();
+
+            var e_it = self.enums.valueIterator();
+            while (e_it.next()) |e| {
+                self.allocator.free(e.variants);
+            }
             self.enums.deinit();
+
+            var f_it = self.functions.valueIterator();
+            while (f_it.next()) |f| {
+                self.allocator.free(f.params);
+            }
             self.functions.deinit();
         }
     };
@@ -91,17 +107,12 @@ pub const Reflection = struct {
                     self.allocator,
                     struct_decl.fields.len,
                 );
-                defer fields.deinit();
+                defer fields.deinit(self.allocator);
 
                 var offset: usize = 0;
+                var max_align: usize = 1;
                 for (struct_decl.fields) |field| {
-                    try fields.append(.{
-                        .name = field.name,
-                        .type_name = field.type_name,
-                        .offset = offset,
-                        .is_public = true, // Home doesn't have visibility modifiers yet
-                    });
-                    // Calculate field size based on type name.
+                    // Calculate field size & natural alignment based on type name.
                     const field_size: usize = if (std.mem.eql(u8, field.type_name, "bool") or
                         std.mem.eql(u8, field.type_name, "u8") or
                         std.mem.eql(u8, field.type_name, "i8"))
@@ -115,20 +126,33 @@ pub const Reflection = struct {
                         4
                     else
                         8; // i64, f64, pointers, strings, etc.
+                    const field_align = field_size;
+                    if (field_align > max_align) max_align = field_align;
+                    offset = std.mem.alignForward(usize, offset, field_align);
+
+                    try fields.append(self.allocator, .{
+                        .name = field.name,
+                        .type_name = field.type_name,
+                        .offset = offset,
+                        .is_public = true, // Home doesn't have visibility modifiers yet
+                    });
                     offset += field_size;
                 }
+                const total_size = std.mem.alignForward(usize, offset, max_align);
 
-                const owned_fields = try fields.toOwnedSlice();
+                const owned_fields = try fields.toOwnedSlice(self.allocator);
                 errdefer self.allocator.free(owned_fields);
                 const metadata = TypeDatabase.StructMetadata{
                     .name = struct_decl.name,
                     .fields = owned_fields,
-                    .size = offset,
-                    .alignment = 8,
+                    .size = total_size,
+                    .alignment = max_align,
                     .generic_params = struct_decl.type_params,
                 };
 
-                try self.type_database.structs.put(struct_decl.name, metadata);
+                if (self.type_database.structs.fetchPut(struct_decl.name, metadata)) |old| {
+                    if (old) |prev| self.allocator.free(prev.value.fields);
+                } else |err| return err;
             },
 
             .EnumDecl => |enum_decl| {
@@ -136,16 +160,16 @@ pub const Reflection = struct {
                     self.allocator,
                     enum_decl.variants.len,
                 );
-                defer variants.deinit();
+                defer variants.deinit(self.allocator);
 
                 for (enum_decl.variants, 0..) |variant, i| {
-                    try variants.append(.{
+                    try variants.append(self.allocator, .{
                         .name = variant,
                         .value = @intCast(i),
                     });
                 }
 
-                const owned_variants = try variants.toOwnedSlice();
+                const owned_variants = try variants.toOwnedSlice(self.allocator);
                 errdefer self.allocator.free(owned_variants);
                 const metadata = TypeDatabase.EnumMetadata{
                     .name = enum_decl.name,
@@ -153,7 +177,9 @@ pub const Reflection = struct {
                     .underlying_type = "int",
                 };
 
-                try self.type_database.enums.put(enum_decl.name, metadata);
+                if (self.type_database.enums.fetchPut(enum_decl.name, metadata)) |old| {
+                    if (old) |prev| self.allocator.free(prev.value.variants);
+                } else |err| return err;
             },
 
             .FnDecl => |fn_decl| {
@@ -161,24 +187,28 @@ pub const Reflection = struct {
                     self.allocator,
                     fn_decl.params.len,
                 );
-                defer params.deinit();
+                defer params.deinit(self.allocator);
 
                 for (fn_decl.params) |param| {
-                    try params.append(.{
+                    try params.append(self.allocator, .{
                         .name = param.name,
                         .type_name = param.type_name,
                     });
                 }
 
+                const owned_params = try params.toOwnedSlice(self.allocator);
+                errdefer self.allocator.free(owned_params);
                 const metadata = TypeDatabase.FunctionMetadata{
                     .name = fn_decl.name,
-                    .params = try params.toOwnedSlice(),
+                    .params = owned_params,
                     .return_type = fn_decl.return_type orelse "void",
                     .generic_params = fn_decl.type_params,
                     .is_async = fn_decl.is_async,
                 };
 
-                try self.type_database.functions.put(fn_decl.name, metadata);
+                if (self.type_database.functions.fetchPut(fn_decl.name, metadata)) |old| {
+                    if (old) |prev| self.allocator.free(prev.value.params);
+                } else |err| return err;
             },
 
             else => {},
