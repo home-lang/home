@@ -2229,12 +2229,18 @@ pub const X64SsaBackend = struct {
             },
             .neg_f64 => {
                 if (plan.locs[inst.id] == .none) return;
-                const dst: x64.Register = if (plan.locs[inst.id] == .reg) plan.locs[inst.id].reg else .rax;
-                const ra = try self.loadValToReg(plan, inst.a, dst);
-                if (ra != dst) try self.asm_buf.movRegReg(dst, ra);
-                try self.asm_buf.movRegImm64(.r10, @bitCast(@as(u64, 0x8000_0000_0000_0000)));
-                try self.asm_buf.xorRegReg(dst, .r10);
-                try self.storeRegToVal(plan, inst.id, dst);
+                // Zero-GPR-bounce pure-XMM sign-bit flip: `pcmpeqd xmm1, xmm1; psllq xmm1, 63; xorpd dst_x, xmm1`!
+                const dst_x: u4 = if (plan.locs[inst.id] == .xmm_reg) plan.locs[inst.id].xmm_reg else 0;
+                const xa = try self.loadValToXmm(plan, inst.a, dst_x);
+                if (xa != dst_x) try self.emitMovapdXmmXmm(dst_x, xa);
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{
+                    0x66, 0x0F, 0x76, 0xC9, // pcmpeqd xmm1, xmm1
+                    0x66, 0x0F, 0x73, 0xF1, 0x3F, // psllq xmm1, 63 (0x8000000000000000)
+                    0x66,
+                });
+                try self.emitRexXmm(false, dst_x >= 8, false);
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x57, 0xC1 | (@as(u8, @truncate(dst_x)) << 3) }); // xorpd dst_x, xmm1
+                try self.storeXmmToVal(plan, inst.id, dst_x);
             },
             .i64_to_f64 => {
                 if (plan.locs[inst.id] == .none) return;
@@ -2260,42 +2266,39 @@ pub const X64SsaBackend = struct {
                 const is_fp = (inst.a != ir.NONE_VAL and f.insts.items[inst.a].ty == .f64_t) or
                     (inst.b != ir.NONE_VAL and f.insts.items[inst.b].ty == .f64_t);
                 if (is_fp) {
-                    const ra = try self.loadValToReg(plan, inst.a, .rax);
-                    if (ra != .rax) try self.asm_buf.movRegReg(.rax, ra);
-                    const rb = try self.loadValToReg(plan, inst.b, .r10);
-                    if (rb != .r10) try self.asm_buf.movRegReg(.r10, rb);
-                    // movq xmm0, rax; movq xmm1, r10
-                    try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x66, 0x48, 0x0F, 0x6E, 0xC0, 0x66, 0x49, 0x0F, 0x6E, 0xCA });
-                    try self.asm_buf.xorRegReg(.rax, .rax);
-                    if (plan.fused_shift[inst.id] or plan.fused_tst[inst.id] or plan.fused_ror[inst.id] or plan.fused_sext[inst.id]) return;
-        switch (inst.op) {
-                        .cmp_gt => {
-                            // ucomisd xmm0, xmm1; seta al (CF=0 && ZF=0 -> false on NaN!)
-                            try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x66, 0x0F, 0x2E, 0xC1, 0x0F, 0x97, 0xC0 });
-                        },
-                        .cmp_ge => {
-                            // ucomisd xmm0, xmm1; setae al (CF=0 -> false on NaN!)
-                            try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x66, 0x0F, 0x2E, 0xC1, 0x0F, 0x93, 0xC0 });
-                        },
-                        .cmp_lt => {
-                            // ucomisd xmm1, xmm0; seta al (b > a -> false on NaN!)
-                            try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x66, 0x0F, 0x2E, 0xC8, 0x0F, 0x97, 0xC0 });
-                        },
-                        .cmp_le => {
-                            // ucomisd xmm1, xmm0; setae al (b >= a -> false on NaN!)
-                            try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x66, 0x0F, 0x2E, 0xC8, 0x0F, 0x93, 0xC0 });
-                        },
-                        .cmp_eq => {
-                            // ucomisd xmm0, xmm1; sete al; setnp r10b; and al, r10b (uses r10b scratch, never clobbers rdx!)
-                            try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x66, 0x0F, 0x2E, 0xC1, 0x0F, 0x94, 0xC0, 0x41, 0x0F, 0x9B, 0xC2, 0x44, 0x20, 0xD0 });
-                        },
-                        .cmp_ne => {
-                            // ucomisd xmm0, xmm1; setne al; setp r10b; or al, r10b (uses r10b scratch, never clobbers rdx!)
-                            try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x66, 0x0F, 0x2E, 0xC1, 0x0F, 0x95, 0xC0, 0x41, 0x0F, 0x9A, 0xC2, 0x44, 0x08, 0xD0 });
-                        },
+                    // Zero-GPR-bounce pure-XMM `ucomisd` directly into `dst`!
+                    const xa = try self.loadValToXmm(plan, inst.a, 0);
+                    const xb = try self.loadValToXmm(plan, inst.b, 1);
+                    const dst: x64.Register = if (plan.locs[inst.id] == .reg) plan.locs[inst.id].reg else .rax;
+                    const swap_ops = (inst.op == .cmp_lt or inst.op == .cmp_le);
+                    const u_lhs: u4 = if (swap_ops) xb else xa;
+                    const u_rhs: u4 = if (swap_ops) xa else xb;
+                    try self.asm_buf.xorReg32Reg32(dst, dst);
+                    try self.asm_buf.code.append(self.asm_buf.allocator, 0x66);
+                    try self.emitRexXmm(false, u_lhs >= 8, u_rhs >= 8);
+                    try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x2E, 0xC0 | (@as(u8, @truncate(u_lhs)) << 3) | @as(u8, @truncate(u_rhs)) }); // ucomisd
+                    const set_op: u8 = switch (inst.op) {
+                        .cmp_gt, .cmp_lt => 0x97, // seta (CF=0 && ZF=0 -> false on NaN!)
+                        .cmp_ge, .cmp_le => 0x93, // setae (CF=0 -> false on NaN!)
+                        .cmp_eq => 0x94, // sete
+                        .cmp_ne => 0x95, // setne
                         else => unreachable,
+                    };
+                    if (dst.needsRexPrefix() or dst.encodeModRM() >= 4) {
+                        try self.asm_buf.code.append(self.asm_buf.allocator, if (dst.needsRexPrefix()) 0x41 else 0x40);
                     }
-                    try self.storeRegToVal(plan, inst.id, .rax);
+                    try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, set_op, 0xC0 | dst.encodeModRM() });
+                    if (inst.op == .cmp_eq or inst.op == .cmp_ne) {
+                        // Mask parity flag (PF=1 on NaN): `setnp r10b; and dst8, r10b` (eq) / `setp r10b; or dst8, r10b` (ne).
+                        const p_set: u8 = if (inst.op == .cmp_eq) 0x9B else 0x9A;
+                        const combine_op: u8 = if (inst.op == .cmp_eq) 0x20 else 0x08;
+                        const rex_c: u8 = 0x44 | (if (dst.needsRexPrefix()) @as(u8, 0x01) else 0);
+                        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{
+                            0x41, 0x0F, p_set, 0xC2,
+                            rex_c, combine_op, 0xD0 | dst.encodeModRM(),
+                        });
+                    }
+                    try self.storeRegToVal(plan, inst.id, dst);
                     return;
                 }
                 if ((inst.op == .cmp_eq or inst.op == .cmp_ne) and inst.a != ir.NONE_VAL and plan.fused_tst[inst.a]) {
@@ -2348,10 +2351,11 @@ pub const X64SsaBackend = struct {
             },
             .select => {
                 if (plan.locs[inst.id] == .none) return;
+                const dst: x64.Register = if (plan.locs[inst.id] == .reg) plan.locs[inst.id].reg else .rax;
                 if (inst.a != ir.NONE_VAL and plan.fused_cmp[inst.a]) {
                     const b_imm: ?i64 = if (inst.b != ir.NONE_VAL and plan.locs[inst.b] == .inline_const) plan.locs[inst.b].inline_const else null;
                     const c_imm: ?i64 = if (inst.c != ir.NONE_VAL and plan.locs[inst.c] == .inline_const) plan.locs[inst.c].inline_const else null;
-                    // Compact 6-byte `setCC al; movzx eax, al` for `cmp ? 1 : 0` or `cmp ? 0 : 1` (zero scratch regs, EFLAGS preserved!)
+                    // Compact direct-`dst` `setCC dst8; movzx dst32, dst8` for `cmp ? 1 : 0` or `cmp ? 0 : 1`!
                     if (b_imm != null and c_imm != null and ((b_imm.? == 1 and c_imm.? == 0) or (b_imm.? == 0 and c_imm.? == 1))) {
                         const inv = (b_imm.? == 0);
                         const cmp_op = f.insts.items[inst.a].op;
@@ -2364,15 +2368,23 @@ pub const X64SsaBackend = struct {
                             .cmp_ge => if (inv) 0x9C else 0x9D,
                             else => if (inv) 0x94 else 0x95,
                         };
-                        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, setcc_op, 0xC0, 0x0F, 0xB6, 0xC0 });
-                        try self.storeRegToVal(plan, inst.id, .rax);
+                        if (dst.needsRexPrefix() or dst.encodeModRM() >= 4) {
+                            try self.asm_buf.code.append(self.asm_buf.allocator, if (dst.needsRexPrefix()) 0x41 else 0x40);
+                        }
+                        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, setcc_op, 0xC0 | dst.encodeModRM() });
+                        if (dst.needsRexPrefix() or dst.encodeModRM() >= 4) {
+                            try self.asm_buf.code.append(self.asm_buf.allocator, if (dst.needsRexPrefix()) 0x45 else 0x40);
+                        }
+                        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0xB6, 0xC0 | (@as(u8, dst.encodeModRM()) << 3) | dst.encodeModRM() });
+                        try self.storeRegToVal(plan, inst.id, dst);
                         return;
                     }
-                    // Fused `cmp` + `select` -> direct `cmovCC rax, r10` without clobbering EFLAGS!
-                    const rc = try self.loadValToRegPreserveFlags(plan, inst.c, .rax);
-                    if (rc != .rax) try self.asm_buf.movRegReg(.rax, rc);
+                    // Direct-`dst` fused `cmp` + `select` -> `cmovCC work, rb` without clobbering EFLAGS!
+                    const rb_loc = if (inst.b != ir.NONE_VAL and inst.b < plan.locs.len) plan.locs[inst.b] else ValLoc.none;
+                    const work: x64.Register = if (rb_loc == .reg and rb_loc.reg == dst) .rax else dst;
+                    const rc = try self.loadValToRegPreserveFlags(plan, inst.c, work);
+                    if (rc != work) try self.asm_buf.movRegReg(work, rc);
                     const rb = try self.loadValToRegPreserveFlags(plan, inst.b, .r10);
-                    if (rb != .r10) try self.asm_buf.movRegReg(.r10, rb);
                     const cmov_op: u8 = switch (f.insts.items[inst.a].op) {
                         .cmp_eq => 0x44, // cmove
                         .cmp_ne => 0x45, // cmovne
@@ -2382,19 +2394,24 @@ pub const X64SsaBackend = struct {
                         .cmp_ge => 0x4D, // cmovge
                         else => 0x45,
                     };
-                    try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x49, 0x0F, cmov_op, 0xC2 });
-                    try self.storeRegToVal(plan, inst.id, .rax);
+                    const rex: u8 = 0x48 | (if (work.needsRexPrefix()) @as(u8, 0x04) else 0) | (if (rb.needsRexPrefix()) @as(u8, 0x01) else 0);
+                    const modrm: u8 = 0xC0 | (@as(u8, work.encodeModRM()) << 3) | rb.encodeModRM();
+                    try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ rex, 0x0F, cmov_op, modrm });
+                    try self.storeRegToVal(plan, inst.id, work);
                     return;
                 }
-                const rc = try self.loadValToReg(plan, inst.c, .rax);
-                if (rc != .rax) try self.asm_buf.movRegReg(.rax, rc);
+                const rb_loc = if (inst.b != ir.NONE_VAL and inst.b < plan.locs.len) plan.locs[inst.b] else ValLoc.none;
+                const ra_loc = if (inst.a != ir.NONE_VAL and inst.a < plan.locs.len) plan.locs[inst.a] else ValLoc.none;
+                const work: x64.Register = if ((rb_loc == .reg and rb_loc.reg == dst) or (ra_loc == .reg and ra_loc.reg == dst)) .rax else dst;
+                const rc = try self.loadValToReg(plan, inst.c, work);
+                if (rc != work) try self.asm_buf.movRegReg(work, rc);
                 const rb = try self.loadValToReg(plan, inst.b, .r10);
-                if (rb != .r10) try self.asm_buf.movRegReg(.r10, rb);
                 const rcond = try self.loadValToReg(plan, inst.a, .rcx);
                 try self.asm_buf.testRegReg(rcond, rcond);
-                // cmovne rax, r10 -> 49 0F 45 C2
-                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x49, 0x0F, 0x45, 0xC2 });
-                try self.storeRegToVal(plan, inst.id, .rax);
+                const rex: u8 = 0x48 | (if (work.needsRexPrefix()) @as(u8, 0x04) else 0) | (if (rb.needsRexPrefix()) @as(u8, 0x01) else 0);
+                const modrm: u8 = 0xC0 | (@as(u8, work.encodeModRM()) << 3) | rb.encodeModRM();
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ rex, 0x0F, 0x45, modrm }); // cmovne work, rb
+                try self.storeRegToVal(plan, inst.id, work);
             },
             .alloc_stack_obj => {
                 if (plan.locs[inst.id] == .none) return;
@@ -2453,11 +2470,18 @@ pub const X64SsaBackend = struct {
             .math_abs => {
                 if (plan.locs[inst.id] == .none) return;
                 if (inst.ty == .f64_t) {
-                    const ra = try self.loadValToReg(plan, inst.a, .rax);
-                    if (ra != .rax) try self.asm_buf.movRegReg(.rax, ra);
-                    try self.asm_buf.movRegImm64(.r10, @bitCast(@as(u64, 0x7FFF_FFFF_FFFF_FFFF)));
-                    try self.asm_buf.andRegReg(.rax, .r10);
-                    try self.storeRegToVal(plan, inst.id, .rax);
+                    // Zero-GPR-bounce pure-XMM sign-bit clear: `pcmpeqd xmm1, xmm1; psrlq xmm1, 1; andpd dst_x, xmm1`!
+                    const dst_x: u4 = if (plan.locs[inst.id] == .xmm_reg) plan.locs[inst.id].xmm_reg else 0;
+                    const xa = try self.loadValToXmm(plan, inst.a, dst_x);
+                    if (xa != dst_x) try self.emitMovapdXmmXmm(dst_x, xa);
+                    try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{
+                        0x66, 0x0F, 0x76, 0xC9, // pcmpeqd xmm1, xmm1
+                        0x66, 0x0F, 0x73, 0xD1, 0x01, // psrlq xmm1, 1 (0x7FFFFFFFFFFFFFFF)
+                        0x66,
+                    });
+                    try self.emitRexXmm(false, dst_x >= 8, false);
+                    try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x54, 0xC1 | (@as(u8, @truncate(dst_x)) << 3) }); // andpd dst_x, xmm1
+                    try self.storeXmmToVal(plan, inst.id, dst_x);
                 } else {
                     // Branchless i64 abs directly into `dst` without clobbering `rdx`:
                     //   orig = ra; dst = -orig; if (SF != OF, i.e. orig > 0) dst = orig!
@@ -2475,27 +2499,14 @@ pub const X64SsaBackend = struct {
             .math_min, .math_max => {
                 if (plan.locs[inst.id] == .none) return;
                 if (inst.ty == .f64_t) {
-                    const ra = try self.loadValToReg(plan, inst.a, .rax);
-                    if (ra != .rax) try self.asm_buf.movRegReg(.rax, ra);
-                    const rb = try self.loadValToReg(plan, inst.b, .r10);
-                    if (rb != .r10) try self.asm_buf.movRegReg(.r10, rb);
-                    // ECMA-262 Math.min/max: propagate NaN from EITHER operand and preserve -0.0 vs +0.0!
-                    //   ucomisd xmm0, xmm1
-                    //   jp nan_case (+14)
-                    //   je eq_case (+6)
-                    //   minsd/maxsd xmm0, xmm1 (4B)
-                    //   jmp done (+10)
-                    // eq_case:
-                    //   orpd/andpd xmm0, xmm1 (4B)
-                    //   jmp done (+4)
-                    // nan_case:
-                    //   addsd xmm0, xmm1 (4B)
-                    // done:
+                    // Zero-GPR-bounce pure-XMM ECMA-262 Math.min/max (propagates NaN, preserves -0.0 vs +0.0)!
+                    const xa = try self.loadValToXmm(plan, inst.a, 0);
+                    if (xa != 0) try self.emitMovapdXmmXmm(0, xa);
+                    const xb = try self.loadValToXmm(plan, inst.b, 1);
+                    if (xb != 1) try self.emitMovapdXmmXmm(1, xb);
                     const mm_opc: u8 = if (inst.op == .math_min) 0x5D else 0x5F; // minsd / maxsd
                     const eq_opc: u8 = if (inst.op == .math_min) 0x56 else 0x54; // orpd / andpd
                     try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{
-                        0x66, 0x48, 0x0F, 0x6E, 0xC0, // movq xmm0, rax
-                        0x66, 0x49, 0x0F, 0x6E, 0xCA, // movq xmm1, r10
                         0x66, 0x0F, 0x2E, 0xC1, // ucomisd xmm0, xmm1
                         0x7A, 14, // jp nan_case
                         0x74, 6, // je eq_case
@@ -2504,9 +2515,8 @@ pub const X64SsaBackend = struct {
                         0x66, 0x0F, eq_opc, 0xC1, // orpd/andpd xmm0, xmm1
                         0xEB, 4, // jmp done
                         0xF2, 0x0F, 0x58, 0xC1, // addsd xmm0, xmm1 (propagates NaN)
-                        0x66, 0x48, 0x0F, 0x7E, 0xC0, // movq rax, xmm0
                     });
-                    try self.storeRegToVal(plan, inst.id, .rax);
+                    try self.storeXmmToVal(plan, inst.id, 0);
                 } else {
                     // Direct `dst`-targeted integer `min`/`max`: `cmp work, rb; cmovg/cmovl work, rb` (zero forced rax/r10 moves!)
                     const dst: x64.Register = if (plan.locs[inst.id] == .reg) plan.locs[inst.id].reg else .rax;
@@ -2543,18 +2553,19 @@ pub const X64SsaBackend = struct {
             },
             .math_clz32 => {
                 if (plan.locs[inst.id] == .none) return;
+                // Direct `dst`-targeted branchless 4-instruction CLZ32 (zero forced rax moves!):
+                //   mov r10d, 63; bsr dst32, ra32; cmovz dst32, r10d; xor dst32, 31
+                const dst: x64.Register = if (plan.locs[inst.id] == .reg) plan.locs[inst.id].reg else .rax;
                 const ra = try self.loadValToReg(plan, inst.a, .rax);
-                if (ra != .rax) try self.asm_buf.movRegReg(.rax, ra);
-                // Branchless 4-instruction CLZ32:
-                //   mov r10d, 63; bsr eax, eax; cmovz eax, r10d; xor eax, 31
-                //   (if eax == 0 -> ZF=1 -> eax = 63; 63 ^ 31 = 32; else 31 - bsr(eax)!)
-                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{
-                    0x41, 0xBA, 0x3F, 0x00, 0x00, 0x00, // mov r10d, 63
-                    0x0F, 0xBD, 0xC0, // bsr eax, eax
-                    0x41, 0x0F, 0x44, 0xC2, // cmovz eax, r10d
-                    0x83, 0xF0, 0x1F, // xor eax, 31
-                });
-                try self.storeRegToVal(plan, inst.id, .rax);
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x41, 0xBA, 0x3F, 0x00, 0x00, 0x00 }); // mov r10d, 63
+                const rex_bsr: u8 = 0x40 | (if (dst.needsRexPrefix()) @as(u8, 0x04) else 0) | (if (ra.needsRexPrefix()) @as(u8, 0x01) else 0);
+                if (rex_bsr != 0x40) try self.asm_buf.code.append(self.asm_buf.allocator, rex_bsr);
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0xBD, 0xC0 | (@as(u8, dst.encodeModRM()) << 3) | ra.encodeModRM() }); // bsr dst32, ra32
+                const rex_cm: u8 = 0x41 | (if (dst.needsRexPrefix()) @as(u8, 0x04) else 0);
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ rex_cm, 0x0F, 0x44, 0xC2 | (@as(u8, dst.encodeModRM()) << 3) }); // cmovz dst32, r10d
+                if (dst.needsRexPrefix()) try self.asm_buf.code.append(self.asm_buf.allocator, 0x41);
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x83, 0xF0 | dst.encodeModRM(), 0x1F }); // xor dst32, 31
+                try self.storeRegToVal(plan, inst.id, dst);
             },
             .math_fround => {
                 if (plan.locs[inst.id] == .none) return;
@@ -3469,9 +3480,9 @@ test "X64SsaBackend emits fused cmp+select CMOVcc, 3-operand IMUL imm8, and TEST
     defer be.deinit();
     try be.emitFunction(&mod.functions.items[0], &mod);
     const code = be.asm_buf.code.items;
-    // Verify 3-operand `imul r64, r64, 7` (opcode 0x6B) and fused `cmovl rax, r10` (`49 0F 4C C2`)!
+    // Verify 3-operand `imul r64, r64, 7` (opcode 0x6B) and direct-dst fused `cmovl` (`0F 4C`)!
     try testing.expect(std.mem.indexOfScalar(u8, code, 0x6B) != null);
-    try testing.expect(std.mem.indexOf(u8, code, &.{ 0x49, 0x0F, 0x4C, 0xC2 }) != null);
+    try testing.expect(std.mem.indexOf(u8, code, &.{ 0x0F, 0x4C }) != null);
 }
 
 test "X64SsaBackend emits scaled LEA, INC/DEC, and fused TEST r64, imm32" {
@@ -3582,7 +3593,8 @@ test "X64SsaBackend Wave 11B: native XMM regalloc, leaf zero-prologue, TCO jmp, 
     try testing.expect(std.mem.indexOfScalar(u8, f1, 0xE8) == null); // no call rel32!
 
     const f2 = code[off2..];
-    try testing.expect(std.mem.indexOf(u8, f2, &.{ 0x41, 0x0F, 0x44, 0xC2 }) != null); // branchless cmovz eax, r10d!
+    try testing.expect(std.mem.indexOf(u8, f2, &.{ 0x0F, 0xBD }) != null); // direct-dst bsr!
+    try testing.expect(std.mem.indexOf(u8, f2, &.{ 0x0F, 0x44 }) != null); // direct-dst branchless cmovz!
     try testing.expect(std.mem.indexOf(u8, f2, &.{ 0x48, 0x83, 0xE0, 0x07 }) != null); // compact 4B `and rax, 7`!
 }
 
@@ -3638,6 +3650,38 @@ test "X64SsaBackend emits fused ROR, MOVSXD/MOVSX sign-extension, and 3-byte SHR
     try testing.expect(std.mem.indexOf(u8, code, &.{ 0x0F, 0xB6 }) != null); // movzbq
     try testing.expect(std.mem.indexOfScalar(u8, code, 0x89) != null); // movl zero-extend 32->64
     try testing.expect(std.mem.indexOfScalar(u8, code, 0x85) != null); // reg-reg test r64, r64
-    try testing.expect(std.mem.indexOf(u8, code, &.{ 0x0F, 0x95, 0xC0, 0x0F, 0xB6, 0xC0 }) != null); // setne al; movzx eax, al
+    try testing.expect(std.mem.indexOf(u8, code, &.{ 0x0F, 0x95 }) != null); // direct-dst setne!
     try testing.expect(std.mem.indexOf(u8, code, &.{ 0x0F, 0x4C }) != null); // branchless abs cmovl
+}
+
+test "X64SsaBackend emits zero-GPR-bounce pure-XMM neg_f64, math_abs, math_min/max, and FP comparisons" {
+    const testing = std.testing;
+    var mod = ir.ModuleIr.init(testing.allocator);
+    defer mod.deinit();
+
+    var f = try ir.FunctionIr.init(testing.allocator, "pureXmmFp", .f64_t);
+    try f.param_types.appendSlice(testing.allocator, &.{ .f64_t, .f64_t });
+    const b0 = try f.addBlock();
+    const a = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .f64_t, .imm_i64 = 0 });
+    const b = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .f64_t, .imm_i64 = 1 });
+    const na = try f.emit(b0, .{ .id = 0, .op = .neg_f64, .ty = .f64_t, .a = a });
+    const ab = try f.emit(b0, .{ .id = 0, .op = .math_abs, .ty = .f64_t, .a = b });
+    const mn = try f.emit(b0, .{ .id = 0, .op = .math_min, .ty = .f64_t, .a = na, .b = ab });
+    const mx = try f.emit(b0, .{ .id = 0, .op = .math_max, .ty = .f64_t, .a = mn, .b = a });
+    const lt = try f.emit(b0, .{ .id = 0, .op = .cmp_lt, .ty = .bool_t, .a = mn, .b = mx });
+    const ltf = try f.emit(b0, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = lt });
+    const res = try f.emit(b0, .{ .id = 0, .op = .add_f64, .ty = .f64_t, .a = mx, .b = ltf });
+    _ = try f.emit(b0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = res });
+    try mod.functions.append(testing.allocator, f);
+    try mod.verify();
+
+    var be = X64SsaBackend.init(testing.allocator, .sysv, .elf);
+    defer be.deinit();
+    try be.emitFunction(&mod.functions.items[0], &mod);
+    const code = be.asm_buf.code.items;
+    try testing.expect(std.mem.indexOf(u8, code, &.{ 0x66, 0x48, 0x0F, 0x6E }) == null); // zero movq xmm, gpr!
+    try testing.expect(std.mem.indexOf(u8, code, &.{ 0x66, 0x48, 0x0F, 0x7E }) == null); // zero movq gpr, xmm!
+    try testing.expect(std.mem.indexOf(u8, code, &.{ 0x66, 0x0F, 0x73, 0xF1, 0x3F }) != null); // psllq xmm1, 63 (neg_f64)
+    try testing.expect(std.mem.indexOf(u8, code, &.{ 0x66, 0x0F, 0x73, 0xD1, 0x01 }) != null); // psrlq xmm1, 1 (abs_f64)
+    try testing.expect(std.mem.indexOf(u8, code, &.{ 0x66, 0x0F, 0x2E }) != null); // pure-XMM ucomisd!
 }
