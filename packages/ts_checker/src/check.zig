@@ -35309,7 +35309,7 @@ pub const Checker = struct {
                     callee_t = try self.checkExpression(c.callee);
                 }
                 if (callee_t == types.Primitive.none or callee_t >= self.interner.pool.typeCount()) return null;
-                if (self.callUsesNonArrayReceiverForArrayCallback(c.callee)) return null;
+                if (try self.callUsesNonArrayReceiverForArrayCallback(c.callee)) return null;
                 if (try self.contextualSignatureForCall(parent, callee_t, args)) |sig| {
                     target_t = (try self.contextualCallArgumentType(sig, c.callee, args, idx)) orelse return null;
                 } else {
@@ -37831,14 +37831,20 @@ pub const Checker = struct {
         return self.typeIsArrayLikeObject(t);
     }
 
-    fn callUsesNonArrayReceiverForArrayCallback(self: *Checker, callee: NodeId) bool {
+    /// Whether an array iteration method is called on something that has no
+    /// such method. A receiver that declares its own `map` types the callback.
+    fn callUsesNonArrayReceiverForArrayCallback(self: *Checker, callee: NodeId) CheckError!bool {
         if (callee == hir_mod.none_node_id or self.hir.kindOf(callee) != .member_access) return false;
         const member = hir_mod.memberOf(self.hir, callee);
         if (!isArrayCallbackMethodName(self.string_interner.get(member.name))) return false;
-        const receiver_t = self.hir.typeOf(member.object);
+        const receiver_t = if (try self.staticClassMemberAccess(member.object, member.name)) |static_access|
+            static_access.receiver_t
+        else
+            self.hir.typeOf(member.object);
         return receiver_t != types.Primitive.none and
             !self.arrayCallbackReceiverIsArrayLike(receiver_t) and
-            !(self.isIteratorObjectType(receiver_t) catch false);
+            !(self.isIteratorObjectType(receiver_t) catch false) and
+            (try self.lookupObjectMember(receiver_t, member.name)) == null;
     }
 
     fn arrayCallbackParameterType(
@@ -247932,6 +247938,24 @@ test "checker: `satisfies number[]` preserves array type ÃÂ¢ÃÂÃÂ�
     const stmts = hir_mod.blockStmts(&s.hir, s.root);
     const v = hir_mod.varDeclOf(&s.hir, stmts[1]);
     try T.expectEqual(types.Primitive.number_t, s.hir.typeOf(v.init));
+}
+
+test "checker: a method that shares an array method's name types its callback" {
+    const s = try newSetup(
+        \\class Stream { map(cb: (x: number) => void): this { return this; } static some(cb: (x: string) => void) {} }
+        \\interface Tree { forEach(cb: (x: string) => void): void }
+        \\declare const tree: Tree;
+        \\new Stream().map(x => { x.toFixed(); }).map(x => { x.toFixed(); });
+        \\Stream.some(x => { x.length; });
+        \\tree.forEach(x => { x.length; });
+        \\({ filter(cb: (x: number) => void) {} }).filter(x => { x.toFixed(); });
+        \\tree.forEach(x => { x.missing; });
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 1), s.checker.diagnostics.items.len);
+    try T.expectEqual(TsCodes.property_does_not_exist, s.checker.diagnostics.items[0].code);
 }
 
 test "checker: noImplicitAny emits TS7006 for unannotated parameter" {
