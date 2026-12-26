@@ -160,14 +160,16 @@ pub fn formatJsonReportWithStats(
     if (opt_stats) |st| {
         const st_json = try std.fmt.allocPrint(
             allocator,
-            ",\"optStats\":{{\"inlinedCalls\":{d},\"localsPromoted\":{d},\"localLoadsForwarded\":{d},\"boxesEliminated\":{d},\"constantsFolded\":{d},\"algebraicSimplified\":{d},\"branchesFolded\":{d},\"blocksPruned\":{d},\"allocsStackPromoted\":{d},\"loadsForwarded\":{d},\"allocsEliminated\":{d},\"cseEliminated\":{d},\"licmHoisted\":{d},\"boundsChecksEliminated\":{d},\"loopsVectorized\":{d},\"tailLoopsCreated\":{d},\"guardsEliminated\":{d},\"deadInstsRemoved\":{d},\"deadFuncsStripped\":{d}}}",
+            ",\"optStats\":{{\"inlinedCalls\":{d},\"closuresDevirtualized\":{d},\"localsPromoted\":{d},\"localLoadsForwarded\":{d},\"boxesEliminated\":{d},\"constantsFolded\":{d},\"algebraicSimplified\":{d},\"vrpSimplified\":{d},\"branchesFolded\":{d},\"blocksPruned\":{d},\"allocsStackPromoted\":{d},\"loadsForwarded\":{d},\"allocsEliminated\":{d},\"cseEliminated\":{d},\"licmHoisted\":{d},\"loopsUnswitched\":{d},\"loopsUnrolled\":{d},\"boundsChecksEliminated\":{d},\"loopsVectorized\":{d},\"tailLoopsCreated\":{d},\"guardsEliminated\":{d},\"deadInstsRemoved\":{d},\"deadFuncsStripped\":{d},\"stringsGcFreed\":{d}}}",
             .{
                 st.inlined_calls,
+                st.closures_devirtualized,
                 st.locals_promoted,
                 st.local_loads_forwarded,
                 st.boxes_eliminated,
                 st.constants_folded,
                 st.algebraic_simplified,
+                st.vrp_simplified,
                 st.branches_folded,
                 st.blocks_pruned,
                 st.allocs_stack_promoted,
@@ -175,12 +177,15 @@ pub fn formatJsonReportWithStats(
                 st.allocs_eliminated,
                 st.cse_eliminated,
                 st.licm_hoisted,
+                st.loops_unswitched,
+                st.loops_unrolled,
                 st.bounds_checks_eliminated,
                 st.loops_vectorized,
                 st.tail_loops_created,
                 st.guards_eliminated,
                 st.dead_insts_removed,
                 st.dead_funcs_stripped,
+                st.strings_gc_freed,
             },
         );
         defer allocator.free(st_json);

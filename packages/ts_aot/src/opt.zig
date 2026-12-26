@@ -21,11 +21,13 @@ pub const OptLevel = enum { O0, O1, O2, O3, Os, Oz };
 
 pub const OptStats = struct {
     inlined_calls: usize = 0,
+    closures_devirtualized: usize = 0,
     locals_promoted: usize = 0,
     local_loads_forwarded: usize = 0,
     boxes_eliminated: usize = 0,
     constants_folded: usize = 0,
     algebraic_simplified: usize = 0,
+    vrp_simplified: usize = 0,
     branches_folded: usize = 0,
     blocks_pruned: usize = 0,
     allocs_stack_promoted: usize = 0,
@@ -33,12 +35,15 @@ pub const OptStats = struct {
     allocs_eliminated: usize = 0,
     cse_eliminated: usize = 0,
     licm_hoisted: usize = 0,
+    loops_unswitched: usize = 0,
+    loops_unrolled: usize = 0,
     bounds_checks_eliminated: usize = 0,
     loops_vectorized: usize = 0,
     tail_loops_created: usize = 0,
     guards_eliminated: usize = 0,
     dead_insts_removed: usize = 0,
     dead_funcs_stripped: usize = 0,
+    strings_gc_freed: usize = 0,
 };
 
 pub fn optimizeModule(allocator: std.mem.Allocator, mod: *ir.ModuleIr, level: OptLevel) !OptStats {
@@ -54,13 +59,18 @@ pub fn optimizeModule(allocator: std.mem.Allocator, mod: *ir.ModuleIr, level: Op
 
     for (0..max_rounds) |round| {
         const prev_total = totalChanges(stats);
-        if (round < 2 and (level == .O2 or level == .O3)) {
-            try inlineSmallFunctions(allocator, mod, &stats);
+        for (mod.functions.items) |*f| {
+            try devirtualizeClosures(allocator, f, &stats);
+        }
+        if (round < 2 and (level == .O2 or level == .O3 or level == .Os or level == .Oz)) {
+            try inlineSmallFunctions(allocator, mod, level, &stats);
         }
         try foldConstStrings(allocator, mod, &stats);
         for (mod.functions.items) |*f| {
             try optimizeFunctionRound(allocator, f, level, &stats);
         }
+        // Second string fold pass catches constants revealed by `foldAndSimplify` in the same round!
+        try foldConstStrings(allocator, mod, &stats);
         if (totalChanges(stats) == prev_total) break;
     }
 
@@ -72,9 +82,14 @@ pub fn optimizeModule(allocator: std.mem.Allocator, mod: *ir.ModuleIr, level: Op
         }
     }
 
-    // Module-level dead function stripping (keep `main` and `__mod_init_*` roots).
+    // Module-level dead function stripping (keep `main` and `__mod_init_*` roots) & unused string GC.
     if (level == .O2 or level == .O3 or level == .Os or level == .Oz) {
         try stripDeadFunctions(allocator, mod, &stats);
+    }
+    stats.strings_gc_freed += try mod.gcUnusedStrings(allocator);
+    for (mod.functions.items) |*f| {
+        _ = try f.compactDeadInsts(allocator);
+        try ir.verifyFunction(f);
     }
 
     return stats;
@@ -95,29 +110,96 @@ pub fn optimizeFunction(allocator: std.mem.Allocator, f: *ir.FunctionIr, level: 
 }
 
 fn totalChanges(s: OptStats) usize {
-    return s.inlined_calls + s.locals_promoted + s.local_loads_forwarded +
-        s.boxes_eliminated + s.constants_folded + s.algebraic_simplified +
-        s.branches_folded + s.blocks_pruned + s.allocs_stack_promoted +
-        s.loads_forwarded + s.allocs_eliminated + s.cse_eliminated +
-        s.licm_hoisted + s.loops_vectorized + s.tail_loops_created +
-        s.bounds_checks_eliminated + s.guards_eliminated + s.dead_insts_removed;
+    return s.inlined_calls + s.closures_devirtualized + s.locals_promoted +
+        s.local_loads_forwarded + s.boxes_eliminated + s.constants_folded +
+        s.algebraic_simplified + s.vrp_simplified + s.branches_folded +
+        s.blocks_pruned + s.allocs_stack_promoted + s.loads_forwarded +
+        s.allocs_eliminated + s.cse_eliminated + s.licm_hoisted +
+        s.loops_unswitched + s.loops_unrolled + s.loops_vectorized +
+        s.tail_loops_created + s.bounds_checks_eliminated + s.guards_eliminated +
+        s.dead_insts_removed;
 }
 
 fn optimizeFunctionRound(allocator: std.mem.Allocator, f: *ir.FunctionIr, level: OptLevel, stats: *OptStats) !void {
+    try devirtualizeClosures(allocator, f, stats);
     try promoteAndForwardLocals(allocator, f, stats);
     try eliminateBoxUnbox(allocator, f, stats);
     try foldAndSimplify(allocator, f, stats);
     try simplifyCfg(allocator, f, stats);
     if (level == .O2 or level == .O3 or level == .Os or level == .Oz) {
+        try propagateValueRanges(allocator, f, stats);
         try eliminateCommonSubexprsAndGuards(allocator, f, stats);
         try promoteNonEscapingObjectsAndSroa(allocator, f, stats);
         try hoistLoopInvariants(allocator, f, stats);
+        if (level == .O2 or level == .O3) {
+            if (try unswitchInvariantLoops(allocator, f, stats)) {
+                try foldAndSimplify(allocator, f, stats);
+                try simplifyCfg(allocator, f, stats);
+            }
+            if (try unrollSmallConstantLoops(allocator, f, stats)) {
+                try promoteAndForwardLocals(allocator, f, stats);
+                try foldAndSimplify(allocator, f, stats);
+            }
+        }
         try vectorizeArraySumLoops(allocator, f, stats);
         try eliminateLoopBoundsChecks(allocator, f, stats);
     }
     try deadCodeElimination(allocator, f, stats);
     markColdBlocks(f);
     try ir.verifyFunction(f);
+}
+
+// ============================================================================
+// Pass 0: Closure Devirtualization (`call_closure(alloc_closure(@f, NONE))` -> `call_static @f`)
+// ============================================================================
+
+fn devirtualizeClosures(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptStats) !void {
+    const n = f.insts.items.len;
+    if (n == 0) return;
+
+    // Track single-store `alloc_local` slots holding a zero-capture `alloc_closure`.
+    const slot_store_cnt = try allocator.alloc(u32, n);
+    defer allocator.free(slot_store_cnt);
+    @memset(slot_store_cnt, 0);
+    const slot_only_val = try allocator.alloc(ir.ValueId, n);
+    defer allocator.free(slot_only_val);
+    @memset(slot_only_val, ir.NONE_VAL);
+
+    for (f.blocks.items) |blk| {
+        if (blk.is_dead) continue;
+        for (blk.insts.items) |iid| {
+            const ins = f.insts.items[iid];
+            if (!ins.dead and ins.op == .store_local and ins.a != ir.NONE_VAL and ins.a < n) {
+                slot_store_cnt[ins.a] += 1;
+                slot_only_val[ins.a] = ins.b;
+            }
+        }
+    }
+
+    for (f.blocks.items) |blk| {
+        if (blk.is_dead) continue;
+        for (blk.insts.items) |iid| {
+            const ins = &f.insts.items[iid];
+            if (ins.dead or ins.op != .call_closure or ins.a == ir.NONE_VAL) continue;
+            var target_id = ins.a;
+            if (f.insts.items[target_id].op == .load_local) {
+                const slot = f.insts.items[target_id].a;
+                if (slot != ir.NONE_VAL and slot < n and slot_store_cnt[slot] == 1 and slot_only_val[slot] != ir.NONE_VAL) {
+                    target_id = slot_only_val[slot];
+                }
+            }
+            const clo = f.insts.items[target_id];
+            // Zero-capture closure (`clo.a == NONE_VAL`): callee takes no env pointer, so direct `call_static` is exact!
+            if (!clo.dead and clo.op == .alloc_closure and clo.a == ir.NONE_VAL) {
+                if (clo.symbol) |sym| {
+                    ins.op = .call_static;
+                    ins.a = ir.NONE_VAL;
+                    ins.symbol = try f.internSymbol(sym);
+                    stats.closures_devirtualized += 1;
+                }
+            }
+        }
+    }
 }
 
 fn replaceAllUses(f: *ir.FunctionIr, old_v: ir.ValueId, new_v: ir.ValueId) void {
@@ -195,14 +277,35 @@ fn isInlineableCallee(callee: *const ir.FunctionIr) bool {
     return live_blocks >= 1 and has_ret;
 }
 
-fn inlineSmallFunctions(allocator: std.mem.Allocator, mod: *ir.ModuleIr, stats: *OptStats) !void {
+fn inlineSmallFunctions(allocator: std.mem.Allocator, mod: *ir.ModuleIr, level: OptLevel, stats: *OptStats) !void {
     var name_to_idx = std.StringHashMap(usize).init(allocator);
     defer name_to_idx.deinit();
     for (mod.functions.items, 0..) |*f, idx| {
         try name_to_idx.put(f.name, idx);
     }
 
+    // Count global reference sites per function so `-Os`/`-Oz` can inline single-caller helpers
+    // (shrinking binary size once `stripDeadFunctions` removes the out-of-line copy!).
+    const call_site_count = try allocator.alloc(u32, mod.functions.items.len);
+    defer allocator.free(call_site_count);
+    @memset(call_site_count, 0);
+    for (mod.functions.items) |*f| {
+        for (f.insts.items) |ins| {
+            if (ins.dead) continue;
+            if (ins.symbol) |sym| {
+                if (name_to_idx.get(sym)) |tidx| {
+                    call_site_count[tidx] +|= 1;
+                }
+            }
+        }
+    }
+    const size_mode = (level == .Os or level == .Oz);
+
     for (mod.functions.items, 0..) |*caller, caller_idx| {
+        var live_caller_insts: usize = 0;
+        for (caller.insts.items) |ci| {
+            if (!ci.dead) live_caller_insts += 1;
+        }
         var inlined_in_fn: usize = 0;
         var bi: usize = 0;
         while (bi < caller.blocks.items.len) : (bi += 1) {
@@ -216,7 +319,7 @@ fn inlineSmallFunctions(allocator: std.mem.Allocator, mod: *ir.ModuleIr, stats: 
             while (ii < orig_len) : (ii += 1) {
                 const iid = caller.blocks.items[bi].insts.items[ii];
                 const call_inst = caller.insts.items[iid];
-                if (call_inst.dead or call_inst.op != .call_static or inlined_in_fn >= 16 or caller.insts.items.len > 512) {
+                if (call_inst.dead or call_inst.op != .call_static or inlined_in_fn >= 16 or live_caller_insts > 512) {
                     try new_insts.append(caller.allocator, iid);
                     continue;
                 }
@@ -233,6 +336,11 @@ fn inlineSmallFunctions(allocator: std.mem.Allocator, mod: *ir.ModuleIr, stats: 
                     continue;
                 }
                 const callee = &mod.functions.items[callee_idx];
+                // Under -Os/-Oz, only inline single-caller helpers (guaranteed code-size reduction).
+                if (size_mode and call_site_count[callee_idx] != 1) {
+                    try new_insts.append(caller.allocator, iid);
+                    continue;
+                }
                 if (!isInlineableCallee(callee)) {
                     try new_insts.append(caller.allocator, iid);
                     continue;
@@ -345,6 +453,7 @@ fn inlineSmallFunctions(allocator: std.mem.Allocator, mod: *ir.ModuleIr, stats: 
                     caller.insts.items[iid].dead = true;
                     did_inline_blk = true;
                     inlined_in_fn += 1;
+                    live_caller_insts += cblk.insts.items.len;
                     stats.inlined_calls += 1;
                 } else {
                     // Multi-block acyclic DAG inlining (splits caller block at `call_inst`!).
@@ -452,6 +561,7 @@ fn inlineSmallFunctions(allocator: std.mem.Allocator, mod: *ir.ModuleIr, stats: 
                     caller.insts.items[iid].dead = true;
                     did_inline_blk = true;
                     inlined_in_fn += 1;
+                    live_caller_insts += 16;
                     stats.inlined_calls += 1;
                     break;
                 }
@@ -1706,10 +1816,13 @@ fn simplifyCfg(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptStats
         }
     }
 
-    // 2.5. Diamond Branch-to-`select` If-Conversion:
-    // If block A ends in `br_if(cond, T, E)` where T and E each have 1 pred, hold only pure constants +
-    // a single `store_local(slot, v)` to the SAME slot, and both jump to M, replace the diamond with
-    // branchless `select(cond, v_t, v_e)` + `store_local(slot, sel)` + `br M`!
+    // 2.5. Pure-ALU Diamond & Triangle Branch-to-`select` If-Conversion:
+    // - Diamond: A ends in `br_if(cond, T, E)` where T and E each have 1 pred, hold only pure non-trapping
+    //   ALU/consts/load_local + a single `store_local(slot, v)` to the SAME slot, and both jump to M ->
+    //   hoist pure ops, emit `select(cond, v_t, v_e)` + `store_local(slot, sel)` + `br M`.
+    // - Triangle: A ends in `br_if(cond, T, M)` (or `br_if(cond, M, E)`) where the single arm has 1 pred,
+    //   pure non-trapping ops + single `store_local(slot, v)` + `br M` ->
+    //   emit `old = load_local(slot)`, hoist arm ops, emit `select(cond, v, old)` + `store_local(slot, sel)` + `br M`!
     const pred_count = try allocator.alloc(u32, nb);
     defer allocator.free(pred_count);
     @memset(pred_count, 0);
@@ -1733,37 +1846,62 @@ fn simplifyCfg(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptStats
         merge_bb: ir.BlockId,
         store_id: ir.ValueId,
         br_id: ir.ValueId,
+        has_non_const: bool,
     };
+    const isSpeculatableArmOp = struct {
+        fn check(op: ir.Opcode) bool {
+            return switch (op) {
+                .const_i64, .const_f64, .const_bool,
+                .add_i64, .sub_i64, .mul_i64, .neg_i64,
+                .bit_and, .bit_or, .bit_xor, .bit_not, .shl, .shr, .ushr,
+                .add_f64, .sub_f64, .mul_f64, .neg_f64,
+                .math_abs, .math_min, .math_max, .math_imul, .math_clz32,
+                .i64_to_f64, .select, .load_local,
+                .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge,
+                => true,
+                else => false,
+            };
+        }
+    }.check;
     const inspectArm = struct {
         fn run(func: *const ir.FunctionIr, bid: ir.BlockId) ?ArmInfo {
             const blk = &func.blocks.items[bid];
             if (blk.is_dead or blk.is_catch_pad) return null;
             var store_id: ir.ValueId = ir.NONE_VAL;
             var br_id: ir.ValueId = ir.NONE_VAL;
-            var const_cnt: usize = 0;
+            var op_cnt: usize = 0;
+            var has_non_const = false;
             for (blk.insts.items) |iid| {
                 const ins = func.insts.items[iid];
                 if (ins.dead) continue;
-                switch (ins.op) {
-                    .const_i64, .const_f64, .const_bool => {
-                        const_cnt += 1;
-                        if (const_cnt > 2) return null;
-                    },
-                    .store_local => {
-                        if (store_id != ir.NONE_VAL or br_id != ir.NONE_VAL) return null;
-                        store_id = iid;
-                    },
-                    .br => {
-                        if (br_id != ir.NONE_VAL) return null;
-                        br_id = iid;
-                    },
-                    else => return null,
+                if (isSpeculatableArmOp(ins.op)) {
+                    if (store_id != ir.NONE_VAL or br_id != ir.NONE_VAL) return null;
+                    op_cnt += 1;
+                    if (op_cnt > 4) return null;
+                    if (ins.op != .const_i64 and ins.op != .const_f64 and ins.op != .const_bool) {
+                        has_non_const = true;
+                    }
+                } else if (ins.op == .store_local) {
+                    if (store_id != ir.NONE_VAL or br_id != ir.NONE_VAL) return null;
+                    store_id = iid;
+                } else if (ins.op == .br) {
+                    if (br_id != ir.NONE_VAL) return null;
+                    br_id = iid;
+                } else {
+                    return null;
                 }
             }
             if (store_id == ir.NONE_VAL or br_id == ir.NONE_VAL) return null;
             const st = func.insts.items[store_id];
             const br = func.insts.items[br_id];
-            return .{ .slot = st.a, .val = st.b, .merge_bb = br.target_block, .store_id = store_id, .br_id = br_id };
+            return .{
+                .slot = st.a,
+                .val = st.b,
+                .merge_bb = br.target_block,
+                .store_id = store_id,
+                .br_id = br_id,
+                .has_non_const = has_non_const,
+            };
         }
     }.run;
 
@@ -1785,50 +1923,121 @@ fn simplifyCfg(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptStats
         const t_bb = term.target_block;
         const e_bb = term.else_block;
         if (t_bb == e_bb or t_bb == 0 or e_bb == 0 or t_bb == aid or e_bb == aid) continue;
-        if (pred_count[t_bb] != 1 or pred_count[e_bb] != 1) continue;
 
-        const t_arm = inspectArm(f, t_bb) orelse continue;
-        const e_arm = inspectArm(f, e_bb) orelse continue;
-        if (t_arm.slot != e_arm.slot or t_arm.merge_bb != e_arm.merge_bb) continue;
-        const slot_ty = f.insts.items[t_arm.slot].ty;
-        if (slot_ty != .i64_t and slot_ty != .f64_t and slot_ty != .bool_t and slot_ty != .js_string_t) continue;
-        if (f.insts.items[t_arm.val].ty != slot_ty or f.insts.items[e_arm.val].ty != slot_ty) continue;
+        // Case A: Diamond if-conversion (`br_if(cond, T, E)`, both T and E -> M).
+        if (pred_count[t_bb] == 1 and pred_count[e_bb] == 1) {
+            if (inspectArm(f, t_bb)) |t_arm| {
+                if (inspectArm(f, e_bb)) |e_arm| {
+                    if (t_arm.slot == e_arm.slot and t_arm.merge_bb == e_arm.merge_bb) {
+                        const slot_ty = f.insts.items[t_arm.slot].ty;
+                        if ((slot_ty == .i64_t or slot_ty == .f64_t or slot_ty == .bool_t or slot_ty == .js_string_t) and
+                            f.insts.items[t_arm.val].ty == slot_ty and f.insts.items[e_arm.val].ty == slot_ty)
+                        {
+                            f.insts.items[term_id].dead = true;
+                            var const_pos: usize = 0;
+                            while (const_pos < blk_a.insts.items.len and f.insts.items[blk_a.insts.items[const_pos]].op == .param) : (const_pos += 1) {}
+                            for ([_]ir.BlockId{ t_bb, e_bb }) |arm_bid| {
+                                for (f.blocks.items[arm_bid].insts.items) |ciid| {
+                                    const ci = f.insts.items[ciid];
+                                    if (ci.dead or ci.op == .store_local or ci.op == .br) continue;
+                                    if (ci.op == .const_i64 or ci.op == .const_f64 or ci.op == .const_bool) {
+                                        try blk_a.insts.insert(f.allocator, const_pos, ciid);
+                                        const_pos += 1;
+                                    } else {
+                                        try blk_a.insts.append(f.allocator, ciid);
+                                    }
+                                }
+                            }
+                            const sel_id: ir.ValueId = @intCast(f.insts.items.len);
+                            try f.insts.append(f.allocator, .{ .id = sel_id, .op = .select, .ty = slot_ty, .a = term.a, .b = t_arm.val, .c = e_arm.val });
+                            try blk_a.insts.append(f.allocator, sel_id);
+                            const st_id: ir.ValueId = @intCast(f.insts.items.len);
+                            try f.insts.append(f.allocator, .{ .id = st_id, .op = .store_local, .ty = .void_t, .a = t_arm.slot, .b = sel_id });
+                            try blk_a.insts.append(f.allocator, st_id);
+                            const br_id: ir.ValueId = @intCast(f.insts.items.len);
+                            try f.insts.append(f.allocator, .{ .id = br_id, .op = .br, .ty = .void_t, .target_block = t_arm.merge_bb });
+                            try blk_a.insts.append(f.allocator, br_id);
 
-        // Convert diamond to branchless `select`!
-        f.insts.items[term_id].dead = true;
-        // Hoist any pure constants from both arms to the top of block A (after params) so `cmp` stays adjacent to `select`!
-        var hoist_pos: usize = 0;
-        while (hoist_pos < blk_a.insts.items.len and f.insts.items[blk_a.insts.items[hoist_pos]].op == .param) : (hoist_pos += 1) {}
-        for ([_]ir.BlockId{ t_bb, e_bb }) |arm_bid| {
-            for (f.blocks.items[arm_bid].insts.items) |ciid| {
-                const ci = f.insts.items[ciid];
-                if (!ci.dead and (ci.op == .const_i64 or ci.op == .const_f64 or ci.op == .const_bool)) {
-                    try blk_a.insts.insert(f.allocator, hoist_pos, ciid);
-                    hoist_pos += 1;
+                            f.insts.items[t_arm.store_id].dead = true;
+                            f.insts.items[t_arm.br_id].dead = true;
+                            f.insts.items[e_arm.store_id].dead = true;
+                            f.insts.items[e_arm.br_id].dead = true;
+                            f.blocks.items[t_bb].is_dead = true;
+                            f.blocks.items[e_bb].is_dead = true;
+                            pred_count[t_bb] = 0;
+                            pred_count[e_bb] = 0;
+                            if (pred_count[t_arm.merge_bb] > 0) pred_count[t_arm.merge_bb] -= 1;
+                            stats.branches_folded += 1;
+                            stats.blocks_pruned += 2;
+                            continue;
+                        }
+                    }
                 }
             }
         }
-        const sel_id: ir.ValueId = @intCast(f.insts.items.len);
-        try f.insts.append(f.allocator, .{ .id = sel_id, .op = .select, .ty = slot_ty, .a = term.a, .b = t_arm.val, .c = e_arm.val });
-        try blk_a.insts.append(f.allocator, sel_id);
-        const st_id: ir.ValueId = @intCast(f.insts.items.len);
-        try f.insts.append(f.allocator, .{ .id = st_id, .op = .store_local, .ty = .void_t, .a = t_arm.slot, .b = sel_id });
-        try blk_a.insts.append(f.allocator, st_id);
-        const br_id: ir.ValueId = @intCast(f.insts.items.len);
-        try f.insts.append(f.allocator, .{ .id = br_id, .op = .br, .ty = .void_t, .target_block = t_arm.merge_bb });
-        try blk_a.insts.append(f.allocator, br_id);
 
-        f.insts.items[t_arm.store_id].dead = true;
-        f.insts.items[t_arm.br_id].dead = true;
-        f.insts.items[e_arm.store_id].dead = true;
-        f.insts.items[e_arm.br_id].dead = true;
-        f.blocks.items[t_bb].is_dead = true;
-        f.blocks.items[e_bb].is_dead = true;
-        pred_count[t_bb] = 0;
-        pred_count[e_bb] = 0;
-        if (pred_count[t_arm.merge_bb] > 0) pred_count[t_arm.merge_bb] -= 1;
-        stats.branches_folded += 1;
-        stats.blocks_pruned += 2;
+        // Case B: Triangle if-conversion (`if (cond) slot = val;` -> `select(cond, val, load_local(slot))`!).
+        // Matches either `T -> E` (true-arm triangle) or `E -> T` (false-arm triangle).
+        const tri: ?struct { arm_bb: ir.BlockId, merge_bb: ir.BlockId, is_true_arm: bool, info: ArmInfo } = blk_tri: {
+            if (pred_count[t_bb] == 1) {
+                if (inspectArm(f, t_bb)) |t_arm| {
+                    if (t_arm.merge_bb == e_bb) break :blk_tri .{ .arm_bb = t_bb, .merge_bb = e_bb, .is_true_arm = true, .info = t_arm };
+                }
+            }
+            if (pred_count[e_bb] == 1) {
+                if (inspectArm(f, e_bb)) |e_arm| {
+                    if (e_arm.merge_bb == t_bb) break :blk_tri .{ .arm_bb = e_bb, .merge_bb = t_bb, .is_true_arm = false, .info = e_arm };
+                }
+            }
+            break :blk_tri null;
+        };
+        if (tri) |tr| {
+            const slot_ty = f.insts.items[tr.info.slot].ty;
+            if ((slot_ty == .i64_t or slot_ty == .f64_t or slot_ty == .bool_t or slot_ty == .js_string_t) and
+                f.insts.items[tr.info.val].ty == slot_ty)
+            {
+                f.insts.items[term_id].dead = true;
+                var const_pos: usize = 0;
+                while (const_pos < blk_a.insts.items.len and f.insts.items[blk_a.insts.items[const_pos]].op == .param) : (const_pos += 1) {}
+                for (f.blocks.items[tr.arm_bb].insts.items) |ciid| {
+                    const ci = f.insts.items[ciid];
+                    if (ci.dead or ci.op == .store_local or ci.op == .br) continue;
+                    if (ci.op == .const_i64 or ci.op == .const_f64 or ci.op == .const_bool) {
+                        try blk_a.insts.insert(f.allocator, const_pos, ciid);
+                        const_pos += 1;
+                    } else {
+                        try blk_a.insts.append(f.allocator, ciid);
+                    }
+                }
+                const old_id: ir.ValueId = @intCast(f.insts.items.len);
+                try f.insts.append(f.allocator, .{ .id = old_id, .op = .load_local, .ty = slot_ty, .a = tr.info.slot });
+                try blk_a.insts.append(f.allocator, old_id);
+                const sel_id: ir.ValueId = @intCast(f.insts.items.len);
+                try f.insts.append(f.allocator, .{
+                    .id = sel_id,
+                    .op = .select,
+                    .ty = slot_ty,
+                    .a = term.a,
+                    .b = if (tr.is_true_arm) tr.info.val else old_id,
+                    .c = if (tr.is_true_arm) old_id else tr.info.val,
+                });
+                try blk_a.insts.append(f.allocator, sel_id);
+                const st_id: ir.ValueId = @intCast(f.insts.items.len);
+                try f.insts.append(f.allocator, .{ .id = st_id, .op = .store_local, .ty = .void_t, .a = tr.info.slot, .b = sel_id });
+                try blk_a.insts.append(f.allocator, st_id);
+                const br_id: ir.ValueId = @intCast(f.insts.items.len);
+                try f.insts.append(f.allocator, .{ .id = br_id, .op = .br, .ty = .void_t, .target_block = tr.merge_bb });
+                try blk_a.insts.append(f.allocator, br_id);
+
+                f.insts.items[tr.info.store_id].dead = true;
+                f.insts.items[tr.info.br_id].dead = true;
+                f.blocks.items[tr.arm_bb].is_dead = true;
+                pred_count[tr.arm_bb] = 0;
+                if (pred_count[tr.merge_bb] > 0) pred_count[tr.merge_bb] -= 1;
+                stats.branches_folded += 1;
+                stats.blocks_pruned += 1;
+            }
+        }
     }
 
     // 3. Linear block merging: if live block A ends with unconditional `br B` and B has exactly
@@ -2330,6 +2539,662 @@ fn findNaturalLoops(allocator: std.mem.Allocator, f: *const ir.FunctionIr, dom: 
         }
     }
     return loops;
+}
+
+// ============================================================================
+// Pass 6.5: Dominator-Tree Value-Range Propagation (VRP) & Known-Bits
+// ============================================================================
+
+const IntRange = struct {
+    min: i64 = std.math.minInt(i64),
+    max: i64 = std.math.maxInt(i64),
+    non_zero: bool = false,
+
+    const FULL: IntRange = .{};
+    const EXACT_F64_INT_MIN: i64 = -9007199254740992; // -2^53
+    const EXACT_F64_INT_MAX: i64 = 9007199254740992; // +2^53
+
+    fn exact(k: i64) IntRange {
+        return .{ .min = k, .max = k, .non_zero = (k != 0) };
+    }
+
+    fn intersect(a: IntRange, b: IntRange) IntRange {
+        const lo = @max(a.min, b.min);
+        const hi = @min(a.max, b.max);
+        return .{ .min = lo, .max = hi, .non_zero = a.non_zero or b.non_zero or lo > 0 or hi < 0 };
+    }
+
+    fn join(a: IntRange, b: IntRange) IntRange {
+        const lo = @min(a.min, b.min);
+        const hi = @max(a.max, b.max);
+        return .{ .min = lo, .max = hi, .non_zero = (a.non_zero and b.non_zero) or lo > 0 or hi < 0 };
+    }
+
+    fn isExactF64Int(self: IntRange) bool {
+        return self.min >= EXACT_F64_INT_MIN and self.max <= EXACT_F64_INT_MAX;
+    }
+};
+
+fn propagateValueRanges(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptStats) !void {
+    const n = f.insts.items.len;
+    if (n == 0 or f.blocks.items.len == 0) return;
+
+    var dom = try DomTree.build(allocator, f);
+    defer dom.deinit(allocator);
+    if (dom.rpo.len == 0) return;
+
+    var ranges = try allocator.alloc(IntRange, n);
+    defer allocator.free(ranges);
+    @memset(ranges, IntRange.FULL);
+
+    const UndoEntry = struct { vid: ir.ValueId, prev: IntRange };
+    var undo: std.ArrayListUnmanaged(UndoEntry) = .empty;
+    defer undo.deinit(allocator);
+
+    var remap: ?[]ir.ValueId = null;
+    defer if (remap) |r| allocator.free(r);
+
+    const Frame = struct { bid: ir.BlockId, undo_mark: usize, child_idx: usize };
+    var stack: std.ArrayListUnmanaged(Frame) = .empty;
+    defer stack.deinit(allocator);
+    try stack.append(allocator, .{ .bid = 0, .undo_mark = 0, .child_idx = 0 });
+
+    while (stack.items.len > 0) {
+        const fi = stack.items.len - 1;
+        if (stack.items[fi].child_idx == 0) {
+            const bid = stack.items[fi].bid;
+
+            // Apply branch-refined ranges along single-predecessor `br_if` edges (`idom[bid] -> bid`).
+            if (bid != 0 and dom.preds[bid].items.len == 1) {
+                const p_bid = dom.preds[bid].items[0];
+                const p_blk = &f.blocks.items[p_bid];
+                var term_opt: ?ir.Inst = null;
+                var si = p_blk.insts.items.len;
+                while (si > 0) {
+                    si -= 1;
+                    const ti = f.insts.items[p_blk.insts.items[si]];
+                    if (!ti.dead) {
+                        term_opt = ti;
+                        break;
+                    }
+                }
+                if (term_opt) |term| {
+                    if (term.op == .br_if and term.target_block != term.else_block and term.a != ir.NONE_VAL and term.a < n) {
+                        const cond = f.insts.items[term.a];
+                        if (!cond.dead and cond.a != ir.NONE_VAL and cond.b != ir.NONE_VAL and cond.a < n and cond.b < n) {
+                            const taken = (term.target_block == bid);
+                            const eff_op = if (taken) cond.op else (invertCmpOpcode(cond.op) orelse .ret);
+                            const rb = f.insts.items[cond.b];
+                            if (rb.op == .const_i64 and f.insts.items[cond.a].ty != .f64_t) {
+                                const k = rb.imm_i64;
+                                const x = cond.a;
+                                const refined: ?IntRange = switch (eff_op) {
+                                    .cmp_ge => .{ .min = k, .max = std.math.maxInt(i64), .non_zero = k > 0 },
+                                    .cmp_gt => if (k < std.math.maxInt(i64)) .{ .min = k + 1, .max = std.math.maxInt(i64), .non_zero = k >= 0 } else null,
+                                    .cmp_le => .{ .min = std.math.minInt(i64), .max = k, .non_zero = k < 0 },
+                                    .cmp_lt => if (k > std.math.minInt(i64)) .{ .min = std.math.minInt(i64), .max = k - 1, .non_zero = k <= 0 } else null,
+                                    .cmp_eq => IntRange.exact(k),
+                                    .cmp_ne => if (k == 0) .{ .min = std.math.minInt(i64), .max = std.math.maxInt(i64), .non_zero = true } else null,
+                                    else => null,
+                                };
+                                if (refined) |rf| {
+                                    try undo.append(allocator, .{ .vid = x, .prev = ranges[x] });
+                                    ranges[x] = IntRange.intersect(ranges[x], rf);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Visit instructions in `bid` (use original length because we may append new consts to bb0).
+            const blk_insts_len = f.blocks.items[bid].insts.items.len;
+            var bi: usize = 0;
+            while (bi < blk_insts_len) : (bi += 1) {
+                const iid = f.blocks.items[bid].insts.items[bi];
+                if (iid >= n) continue;
+                const inst = &f.insts.items[iid];
+                if (inst.dead) continue;
+                if (remap) |r| {
+                    if (inst.a != ir.NONE_VAL) inst.a = resolveRemap(r, inst.a);
+                    if (inst.b != ir.NONE_VAL) inst.b = resolveRemap(r, inst.b);
+                    if (inst.c != ir.NONE_VAL) inst.c = resolveRemap(r, inst.c);
+                }
+
+                // 1. Derive value range for `iid`.
+                var rng = IntRange.FULL;
+                switch (inst.op) {
+                    .const_i64 => rng = IntRange.exact(inst.imm_i64),
+                    .const_bool, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge, .str_eq, .str_ends_with => {
+                        rng = .{ .min = 0, .max = 1 };
+                    },
+                    .array_len, .str_len => rng = .{ .min = 0, .max = std.math.maxInt(i32) },
+                    .math_clz32 => rng = .{ .min = 0, .max = 32 },
+                    .math_abs => {
+                        if (inst.ty == .i64_t and inst.a != ir.NONE_VAL and inst.a < n) {
+                            const ra = ranges[inst.a];
+                            if (ra.min >= 0) {
+                                // `Math.abs(nonneg_i64) === nonneg_i64`!
+                                if (remap == null) {
+                                    const buf = try allocator.alloc(ir.ValueId, n);
+                                    @memset(buf, ir.NONE_VAL);
+                                    remap = buf;
+                                }
+                                remap.?[iid] = resolveRemap(remap.?, inst.a);
+                                inst.dead = true;
+                                stats.vrp_simplified += 1;
+                                continue;
+                            }
+                            rng = .{ .min = 0, .max = std.math.maxInt(i64) };
+                        }
+                    },
+                    .bit_and => {
+                        if (inst.a != ir.NONE_VAL and inst.b != ir.NONE_VAL and inst.a < n and inst.b < n) {
+                            const ra = ranges[inst.a];
+                            const rb = ranges[inst.b];
+                            if (ra.min >= 0 and rb.min >= 0) {
+                                rng = .{ .min = 0, .max = @min(ra.max, rb.max) };
+                            } else if (rb.min >= 0) {
+                                rng = .{ .min = 0, .max = rb.max };
+                            } else if (ra.min >= 0) {
+                                rng = .{ .min = 0, .max = ra.max };
+                            }
+                        }
+                    },
+                    .ushr => {
+                        if (inst.b != ir.NONE_VAL and inst.b < n and f.insts.items[inst.b].op == .const_i64) {
+                            const sh = f.insts.items[inst.b].imm_i64;
+                            if (sh >= 1 and sh <= 63) {
+                                const umax: u64 = @as(u64, std.math.maxInt(u64)) >> @as(u6, @intCast(sh));
+                                rng = .{ .min = 0, .max = @intCast(umax) };
+                            }
+                        }
+                    },
+                    .add_i64 => {
+                        if (inst.a != ir.NONE_VAL and inst.b != ir.NONE_VAL and inst.a < n and inst.b < n) {
+                            const ra = ranges[inst.a];
+                            const rb = ranges[inst.b];
+                            const lo = std.math.add(i64, ra.min, rb.min) catch null;
+                            const hi = std.math.add(i64, ra.max, rb.max) catch null;
+                            if (lo != null and hi != null) {
+                                rng = .{ .min = lo.?, .max = hi.?, .non_zero = lo.? > 0 or hi.? < 0 };
+                            }
+                        }
+                    },
+                    .sub_i64 => {
+                        if (inst.a != ir.NONE_VAL and inst.b != ir.NONE_VAL and inst.a < n and inst.b < n) {
+                            const ra = ranges[inst.a];
+                            const rb = ranges[inst.b];
+                            const lo = std.math.sub(i64, ra.min, rb.max) catch null;
+                            const hi = std.math.sub(i64, ra.max, rb.min) catch null;
+                            if (lo != null and hi != null) {
+                                rng = .{ .min = lo.?, .max = hi.?, .non_zero = lo.? > 0 or hi.? < 0 };
+                            }
+                        }
+                    },
+                    .math_min => {
+                        if (inst.ty == .i64_t and inst.a != ir.NONE_VAL and inst.b != ir.NONE_VAL and inst.a < n and inst.b < n) {
+                            const ra = ranges[inst.a];
+                            const rb = ranges[inst.b];
+                            rng = .{ .min = @min(ra.min, rb.min), .max = @min(ra.max, rb.max) };
+                        }
+                    },
+                    .math_max => {
+                        if (inst.ty == .i64_t and inst.a != ir.NONE_VAL and inst.b != ir.NONE_VAL and inst.a < n and inst.b < n) {
+                            const ra = ranges[inst.a];
+                            const rb = ranges[inst.b];
+                            rng = .{ .min = @max(ra.min, rb.min), .max = @max(ra.max, rb.max) };
+                        }
+                    },
+                    .select => {
+                        if (inst.b != ir.NONE_VAL and inst.c != ir.NONE_VAL and inst.b < n and inst.c < n) {
+                            rng = IntRange.join(ranges[inst.b], ranges[inst.c]);
+                        }
+                    },
+                    .f64_to_i64 => {
+                        // Exact 53-bit integer roundtrip elimination: `f64_to_i64(i64_to_f64(x)) -> x`!
+                        if (inst.a != ir.NONE_VAL and inst.a < n) {
+                            const src = f.insts.items[inst.a];
+                            if (!src.dead and src.op == .i64_to_f64 and src.a != ir.NONE_VAL and src.a < n and ranges[src.a].isExactF64Int()) {
+                                if (remap == null) {
+                                    const buf = try allocator.alloc(ir.ValueId, n);
+                                    @memset(buf, ir.NONE_VAL);
+                                    remap = buf;
+                                }
+                                remap.?[iid] = resolveRemap(remap.?, src.a);
+                                inst.dead = true;
+                                stats.vrp_simplified += 1;
+                                continue;
+                            }
+                        }
+                    },
+                    .div_i64, .mod_i64 => {
+                        if (inst.a != ir.NONE_VAL and inst.b != ir.NONE_VAL and inst.a < n and inst.b < n) {
+                            const ra = ranges[inst.a];
+                            const rb_i = f.insts.items[inst.b];
+                            if (rb_i.op == .const_i64) {
+                                const k = rb_i.imm_i64;
+                                if (inst.op == .div_i64 and k == -1 and ra.min > std.math.minInt(i64)) {
+                                    // Safe `x / -1 -> -x` when `x != minInt(i64)`!
+                                    inst.op = .neg_i64;
+                                    inst.b = ir.NONE_VAL;
+                                    stats.vrp_simplified += 1;
+                                } else if (k > 1 and ((@as(u64, @intCast(k)) & (@as(u64, @intCast(k)) - 1)) == 0) and ra.min >= 0) {
+                                    // Branch-refined or VRP-proven non-negative `x / 2^s -> x >>> s` and `x % 2^s -> x & (2^s - 1)`!
+                                    const new_imm: i64 = if (inst.op == .div_i64) @ctz(@as(u64, @intCast(k))) else k - 1;
+                                    const new_op: ir.Opcode = if (inst.op == .div_i64) .ushr else .bit_and;
+                                    const new_c_id: ir.ValueId = @intCast(f.insts.items.len);
+                                    try f.insts.append(f.allocator, .{ .id = new_c_id, .op = .const_i64, .ty = .i64_t, .imm_i64 = new_imm });
+                                    const bb0 = &f.blocks.items[0].insts;
+                                    var insert_at: usize = 0;
+                                    while (insert_at < bb0.items.len and f.insts.items[bb0.items[insert_at]].op == .param) : (insert_at += 1) {}
+                                    try bb0.insert(f.allocator, insert_at, new_c_id);
+                                    f.insts.items[iid].op = new_op;
+                                    f.insts.items[iid].b = new_c_id;
+                                    stats.vrp_simplified += 1;
+                                }
+                            }
+                        }
+                    },
+                    else => {},
+                }
+
+                // 2. Fold comparisons statically decided by proven VRP intervals!
+                if ((inst.op == .cmp_lt or inst.op == .cmp_le or inst.op == .cmp_gt or inst.op == .cmp_ge or inst.op == .cmp_eq or inst.op == .cmp_ne) and
+                    inst.a != ir.NONE_VAL and inst.b != ir.NONE_VAL and inst.a < n and inst.b < n and
+                    f.insts.items[inst.a].ty != .f64_t and f.insts.items[inst.b].ty != .f64_t)
+                {
+                    const ra = ranges[inst.a];
+                    const rb = ranges[inst.b];
+                    const decided: ?bool = switch (inst.op) {
+                        .cmp_lt => if (ra.max < rb.min) true else if (ra.min >= rb.max) false else null,
+                        .cmp_le => if (ra.max <= rb.min) true else if (ra.min > rb.max) false else null,
+                        .cmp_gt => if (ra.min > rb.max) true else if (ra.max <= rb.min) false else null,
+                        .cmp_ge => if (ra.min >= rb.max) true else if (ra.max < rb.min) false else null,
+                        .cmp_eq => if (ra.max < rb.min or ra.min > rb.max) false else if (ra.min == ra.max and rb.min == rb.max and ra.min == rb.min) true else null,
+                        .cmp_ne => if (ra.max < rb.min or ra.min > rb.max) true else if (ra.min == ra.max and rb.min == rb.max and ra.min == rb.min) false else null,
+                        else => null,
+                    };
+                    if (decided) |dv| {
+                        f.insts.items[iid].op = .const_bool;
+                        f.insts.items[iid].ty = .bool_t;
+                        f.insts.items[iid].a = ir.NONE_VAL;
+                        f.insts.items[iid].b = ir.NONE_VAL;
+                        f.insts.items[iid].imm_i64 = if (dv) 1 else 0;
+                        rng = IntRange.exact(if (dv) 1 else 0);
+                        stats.vrp_simplified += 1;
+                    }
+                }
+
+                ranges[iid] = rng;
+            }
+        }
+
+        const bid = stack.items[fi].bid;
+        const cidx = stack.items[fi].child_idx;
+        if (cidx < dom.children[bid].items.len) {
+            const child = dom.children[bid].items[cidx];
+            stack.items[fi].child_idx += 1;
+            try stack.append(allocator, .{ .bid = child, .undo_mark = undo.items.len, .child_idx = 0 });
+        } else {
+            const popped = stack.pop().?;
+            while (undo.items.len > popped.undo_mark) {
+                const u = undo.pop().?;
+                ranges[u.vid] = u.prev;
+            }
+        }
+    }
+
+    if (remap) |r| applyValueRemap(f, r);
+}
+
+// ============================================================================
+// Pass 8a: Invariant Loop Unswitching & Small Constant-Trip Loop Unrolling
+// ============================================================================
+
+/// Clones a small natural loop (`2..4` blocks, `<= 24` live insts) when its header ends with
+/// `br_if(inv_cond, T, E)` where `inv_cond` is loop-invariant and both `T` and `E` are inside
+/// the loop, hoisting the condition into the preheader so each copy becomes branchless!
+fn unswitchInvariantLoops(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptStats) !bool {
+    if (f.blocks.items.len < 3 or f.insts.items.len > 384) return false;
+
+    var dom = try DomTree.build(allocator, f);
+    defer dom.deinit(allocator);
+    var loops = try findNaturalLoops(allocator, f, &dom);
+    defer {
+        for (loops.items) |*l| l.deinit(allocator);
+        loops.deinit(allocator);
+    }
+
+    const n_insts = f.insts.items.len;
+    const def_block = try allocator.alloc(ir.BlockId, n_insts);
+    defer allocator.free(def_block);
+    @memset(def_block, 0);
+    for (f.blocks.items) |blk| {
+        if (blk.is_dead) continue;
+        for (blk.insts.items) |iid| {
+            if (iid < n_insts) def_block[iid] = blk.id;
+        }
+    }
+
+    for (loops.items) |*nl| {
+        if (nl.blocks.items.len < 2 or nl.blocks.items.len > 4) continue;
+        const header = nl.header;
+
+        // Require unique external preheader ending in unconditional `br header`.
+        var pre_opt: ?ir.BlockId = null;
+        var ext_preds: usize = 0;
+        for (dom.preds[header].items) |p| {
+            if (!nl.in_loop[p]) {
+                ext_preds += 1;
+                pre_opt = p;
+            }
+        }
+        if (ext_preds != 1) continue;
+        const pre_bid = pre_opt.?;
+
+        var pre_br_id: ?ir.InstId = null;
+        var pi = f.blocks.items[pre_bid].insts.items.len;
+        while (pi > 0) {
+            pi -= 1;
+            const ti = f.blocks.items[pre_bid].insts.items[pi];
+            if (!f.insts.items[ti].dead) {
+                if (f.insts.items[ti].op == .br and f.insts.items[ti].target_block == header) {
+                    pre_br_id = ti;
+                }
+                break;
+            }
+        }
+        const p_br = pre_br_id orelse continue;
+
+        // Find header's terminator: must be `br_if(inv_cond, T, E)` with BOTH T and E in `nl.in_loop`!
+        var hdr_term_id: ?ir.InstId = null;
+        var hi = f.blocks.items[header].insts.items.len;
+        while (hi > 0) {
+            hi -= 1;
+            const ti = f.blocks.items[header].insts.items[hi];
+            if (!f.insts.items[ti].dead) {
+                hdr_term_id = ti;
+                break;
+            }
+        }
+        const h_term = hdr_term_id orelse continue;
+        const h_br = f.insts.items[h_term];
+        if (h_br.op != .br_if or h_br.a == ir.NONE_VAL or h_br.a >= n_insts) continue;
+        if (h_br.target_block == h_br.else_block) continue;
+        if (!nl.in_loop[h_br.target_block] or !nl.in_loop[h_br.else_block]) continue;
+        if (nl.in_loop[def_block[h_br.a]] or !dom.dominates(def_block[h_br.a], pre_bid)) continue;
+
+        // Verify total live instructions <= 24 and no values defined inside loop are used outside the loop!
+        var live_in_loop: usize = 0;
+        var has_unsupported = false;
+        for (nl.blocks.items) |bid| {
+            if (f.blocks.items[bid].is_catch_pad) {
+                has_unsupported = true;
+                break;
+            }
+            for (f.blocks.items[bid].insts.items) |iid| {
+                const ins = f.insts.items[iid];
+                if (ins.dead) continue;
+                live_in_loop += 1;
+                if (ins.catch_block != null or ins.op == .coro_suspend or ins.op == .alloc_local) {
+                    has_unsupported = true;
+                    break;
+                }
+            }
+            if (has_unsupported) break;
+        }
+        if (has_unsupported or live_in_loop > 24) continue;
+
+        // Check no external block references a value defined inside `nl`.
+        var escapes_loop = false;
+        for (f.blocks.items) |blk| {
+            if (blk.is_dead or nl.in_loop[blk.id]) continue;
+            for (blk.insts.items) |iid| {
+                const ins = f.insts.items[iid];
+                if (ins.dead) continue;
+                if (ins.a != ir.NONE_VAL and ins.a < n_insts and nl.in_loop[def_block[ins.a]]) escapes_loop = true;
+                if (ins.b != ir.NONE_VAL and ins.b < n_insts and nl.in_loop[def_block[ins.b]]) escapes_loop = true;
+                if (ins.c != ir.NONE_VAL and ins.c < n_insts and nl.in_loop[def_block[ins.c]]) escapes_loop = true;
+                if (ins.args_len > 0) {
+                    for (f.argSlice(ins)) |av| {
+                        if (av != ir.NONE_VAL and av < n_insts and nl.in_loop[def_block[av]]) escapes_loop = true;
+                    }
+                }
+            }
+        }
+        if (escapes_loop) continue;
+
+        // Clone the entire loop for the `false` branch (keeping original loop for `true` branch!).
+        const blk_map = try allocator.alloc(ir.BlockId, dom.nb);
+        defer allocator.free(blk_map);
+        for (0..dom.nb) |i| blk_map[i] = @intCast(i);
+        for (nl.blocks.items) |bid| {
+            blk_map[bid] = try f.addBlock();
+        }
+        const val_map = try allocator.alloc(ir.ValueId, n_insts);
+        defer allocator.free(val_map);
+        for (0..n_insts) |i| val_map[i] = @intCast(i);
+
+        for (nl.blocks.items) |bid| {
+            const dst_bid = blk_map[bid];
+            const orig_len = f.blocks.items[bid].insts.items.len;
+            for (0..orig_len) |ii| {
+                const old_iid = f.blocks.items[bid].insts.items[ii];
+                const oi = f.insts.items[old_iid];
+                if (oi.dead) continue;
+                var cloned = oi;
+                if (old_iid == h_term) {
+                    // False copy unconditionally jumps to `else_block`!
+                    cloned.op = .br;
+                    cloned.a = ir.NONE_VAL;
+                    cloned.target_block = blk_map[h_br.else_block];
+                    cloned.else_block = 0;
+                } else {
+                    if (cloned.a != ir.NONE_VAL and cloned.a < n_insts) cloned.a = val_map[cloned.a];
+                    if (cloned.b != ir.NONE_VAL and cloned.b < n_insts) cloned.b = val_map[cloned.b];
+                    if (cloned.c != ir.NONE_VAL and cloned.c < n_insts) cloned.c = val_map[cloned.c];
+                    if (cloned.op == .br) {
+                        cloned.target_block = if (cloned.target_block < dom.nb) blk_map[cloned.target_block] else cloned.target_block;
+                    } else if (cloned.op == .br_if) {
+                        cloned.target_block = if (cloned.target_block < dom.nb) blk_map[cloned.target_block] else cloned.target_block;
+                        cloned.else_block = if (cloned.else_block < dom.nb) blk_map[cloned.else_block] else cloned.else_block;
+                    }
+                    if (cloned.symbol) |sym| cloned.symbol = try f.internSymbol(sym);
+                    if (cloned.args_len > 0) {
+                        const old_args = f.argSlice(oi);
+                        var m_args = try allocator.alloc(ir.ValueId, old_args.len);
+                        defer allocator.free(m_args);
+                        for (old_args, 0..) |oa, k| m_args[k] = if (oa < n_insts) val_map[oa] else oa;
+                        const span = try f.emitCallArgs(m_args);
+                        cloned.args_start = span.start;
+                        cloned.args_len = span.len;
+                    }
+                }
+                const nid = try f.emit(dst_bid, cloned);
+                val_map[old_iid] = nid;
+            }
+        }
+
+        // Specialize original loop's header for `true` branch (`br target_block`), and dispatch in `pre_bid`!
+        f.insts.items[h_term].op = .br;
+        f.insts.items[h_term].a = ir.NONE_VAL;
+        f.insts.items[h_term].target_block = h_br.target_block;
+        f.insts.items[h_term].else_block = 0;
+
+        f.insts.items[p_br].op = .br_if;
+        f.insts.items[p_br].a = h_br.a;
+        f.insts.items[p_br].target_block = header;
+        f.insts.items[p_br].else_block = blk_map[header];
+
+        stats.loops_unswitched += 1;
+        return true;
+    }
+    return false;
+}
+
+/// Fully unrolls tiny single-block counted self-loops (`for (let i = C0; i < C1; i += step)`)
+/// with `1 <= trips <= 8`, `<= 14` live instructions, and zero calls/allocs/throws!
+fn unrollSmallConstantLoops(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptStats) !bool {
+    if (f.blocks.items.len < 2 or f.insts.items.len > 384) return false;
+
+    const orig_nb = f.blocks.items.len;
+    var any_unrolled = false;
+
+    for (0..orig_nb) |bid_u| {
+        const body_blk = &f.blocks.items[bid_u];
+        if (body_blk.is_dead or body_blk.is_catch_pad) continue;
+        const body_bid: ir.BlockId = @intCast(bid_u);
+
+        var live: std.ArrayListUnmanaged(ir.InstId) = .empty;
+        defer live.deinit(allocator);
+        for (body_blk.insts.items) |iid| {
+            if (!f.insts.items[iid].dead) try live.append(allocator, iid);
+        }
+        if (live.items.len < 4 or live.items.len > 14) continue;
+
+        const br_iid = live.items[live.items.len - 1];
+        const br_i = f.insts.items[br_iid];
+        if (br_i.op != .br_if or br_i.target_block != body_bid or br_i.else_block == body_bid or br_i.a == ir.NONE_VAL) continue;
+        const exit_bid = br_i.else_block;
+
+        const cmp_i = f.insts.items[br_i.a];
+        if ((cmp_i.op != .cmp_lt and cmp_i.op != .cmp_le) or cmp_i.a == ir.NONE_VAL or cmp_i.b == ir.NONE_VAL) continue;
+        const limit_i = f.insts.items[cmp_i.b];
+        if (limit_i.op != .const_i64) continue;
+        const limit_val = limit_i.imm_i64;
+
+        const inc_i = f.insts.items[cmp_i.a];
+        if (inc_i.op != .add_i64 or inc_i.a == ir.NONE_VAL or inc_i.b == ir.NONE_VAL) continue;
+        const step_i = f.insts.items[inc_i.b];
+        if (step_i.op != .const_i64 or step_i.imm_i64 < 1) continue;
+        const step_val = step_i.imm_i64;
+        const ld_i = f.insts.items[inc_i.a];
+        if (ld_i.op != .load_local or ld_i.a == ir.NONE_VAL) continue;
+        const idx_slot = ld_i.a;
+
+        // Verify unique external preheader initializing `idx_slot` to constant `start_val`,
+        // and verify body has no calls, allocs, throws, or multiple stores to `idx_slot`.
+        var safe = true;
+        var idx_stores: u32 = 0;
+        for (live.items[0 .. live.items.len - 1]) |iid| {
+            const ins = f.insts.items[iid];
+            if (ins.catch_block != null) {
+                safe = false;
+                break;
+            }
+            switch (ins.op) {
+                .call_static, .call_closure, .call_rt, .alloc_local, .alloc_aot_obj, .alloc_stack_obj,
+                .alloc_array, .alloc_packed_array, .alloc_packed_array_sized, .alloc_closure, .alloc_cell,
+                .throw_exc, .catch_exc, .coro_suspend,
+                => {
+                    safe = false;
+                    break;
+                },
+                .store_local => {
+                    if (ins.a == idx_slot) {
+                        idx_stores += 1;
+                        if (ins.b != cmp_i.a) safe = false;
+                    }
+                },
+                else => {},
+            }
+            if (!safe) break;
+        }
+        if (!safe or idx_stores != 1) continue;
+
+        var pre_opt: ?ir.BlockId = null;
+        var ext_preds: usize = 0;
+        for (f.blocks.items) |other| {
+            if (other.is_dead or other.id == body_bid) continue;
+            for (other.insts.items) |iid| {
+                const ins = f.insts.items[iid];
+                if (ins.dead) continue;
+                if ((ins.op == .br and ins.target_block == body_bid) or
+                    (ins.op == .br_if and (ins.target_block == body_bid or ins.else_block == body_bid)))
+                {
+                    ext_preds += 1;
+                    pre_opt = other.id;
+                }
+            }
+        }
+        if (ext_preds != 1) continue;
+        const pre_blk = &f.blocks.items[pre_opt.?];
+        var start_opt: ?i64 = null;
+        for (pre_blk.insts.items) |iid| {
+            const ins = f.insts.items[iid];
+            if (!ins.dead and ins.op == .store_local and ins.a == idx_slot and ins.b != ir.NONE_VAL) {
+                const v = f.insts.items[ins.b];
+                start_opt = if (v.op == .const_i64) v.imm_i64 else null;
+            }
+        }
+        const start_val = start_opt orelse continue;
+
+        // Compute exact trip count (since loop body executes at least once before bottom test!).
+        var trips: usize = 0;
+        var cur: i64 = start_val;
+        while (trips <= 8) {
+            trips += 1;
+            const next = std.math.add(i64, cur, step_val) catch break;
+            const cont = if (cmp_i.op == .cmp_lt) (next < limit_val) else (next <= limit_val);
+            if (!cont) break;
+            cur = next;
+        }
+        if (trips < 1 or trips > 8) continue;
+
+        // Check no external block references an SSA value defined inside `body_bid`.
+        const n_insts = f.insts.items.len;
+        const in_body = try allocator.alloc(bool, n_insts);
+        defer allocator.free(in_body);
+        @memset(in_body, false);
+        for (live.items) |iid| in_body[iid] = true;
+
+        var escapes_body = false;
+        for (f.blocks.items) |other| {
+            if (other.is_dead or other.id == body_bid) continue;
+            for (other.insts.items) |iid| {
+                const ins = f.insts.items[iid];
+                if (ins.dead) continue;
+                if (ins.a != ir.NONE_VAL and ins.a < n_insts and in_body[ins.a]) escapes_body = true;
+                if (ins.b != ir.NONE_VAL and ins.b < n_insts and in_body[ins.b]) escapes_body = true;
+                if (ins.c != ir.NONE_VAL and ins.c < n_insts and in_body[ins.c]) escapes_body = true;
+                if (ins.args_len > 0) {
+                    for (f.argSlice(ins)) |av| {
+                        if (av != ir.NONE_VAL and av < n_insts and in_body[av]) escapes_body = true;
+                    }
+                }
+            }
+        }
+        if (escapes_body) continue;
+
+        // Replace `body_bid` with `trips` unrolled copies of `live[0 .. len-1]` (omitting the loop cmp/br_if) + `br exit_bid`!
+        const orig_body = live.items[0 .. live.items.len - 1];
+        const vmap = try allocator.alloc(ir.ValueId, n_insts);
+        defer allocator.free(vmap);
+
+        // Kill original `br_if` and loop `cmp_i`; keep iteration 0 in place and append iterations `1..trips`.
+        f.insts.items[br_iid].dead = true;
+        if (in_body[br_i.a]) f.insts.items[br_i.a].dead = true;
+
+        for (1..trips) |_| {
+            for (0..n_insts) |i| vmap[i] = @intCast(i);
+            for (orig_body) |old_iid| {
+                if (old_iid == br_i.a) continue;
+                var cloned = f.insts.items[old_iid];
+                if (cloned.dead) continue;
+                if (cloned.a != ir.NONE_VAL and cloned.a < n_insts) cloned.a = vmap[cloned.a];
+                if (cloned.b != ir.NONE_VAL and cloned.b < n_insts) cloned.b = vmap[cloned.b];
+                if (cloned.c != ir.NONE_VAL and cloned.c < n_insts) cloned.c = vmap[cloned.c];
+                if (cloned.symbol) |sym| cloned.symbol = try f.internSymbol(sym);
+                const nid = try f.emit(body_bid, cloned);
+                vmap[old_iid] = nid;
+            }
+        }
+        _ = try f.emit(body_bid, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = exit_bid });
+        stats.loops_unrolled += 1;
+        any_unrolled = true;
+    }
+    return any_unrolled;
 }
 
 // ============================================================================
@@ -3796,281 +4661,421 @@ fn markColdBlocks(f: *ir.FunctionIr) void {
     }
 }
 
-/// Module-level compile-time constant string folding: collapses `str_len`, `str_eq`,
-/// `str_ends_with`, `str_index_of`, `str_char_code_at`, `str_concat`, `str_trim`,
-/// `str_to_upper`, `str_to_lower`, `str_repeat`, `str_slice`, `str_substring`,
-/// `i64_to_str`, and `bool_to_str` on constant operands directly into `.rodata` constants!
+/// Module-level compile-time constant string folding & string peepholes: collapses `str_len`,
+/// `str_eq`, `str_ends_with`, `str_index_of`, `str_char_code_at`, `str_concat`, `str_trim`,
+/// `str_to_upper`, `str_to_lower`, `str_repeat`, `str_slice`, `str_substring`, `i64_to_str`,
+/// `f64_to_str`, and `bool_to_str`; reassociates `(x + "a") + "b" -> x + "ab"`, simplifies
+/// `str_len(str_concat(a, b)) -> str_len(a) + str_len(b)`, `str_eq(a, "") -> str_len(a) == 0`,
+/// `str_repeat(s, 1) -> s`, and idempotent `trim`/`toUpperCase`/`toLowerCase`!
 fn foldConstStrings(allocator: std.mem.Allocator, mod: *ir.ModuleIr, stats: *OptStats) !void {
     const MAX_FOLD_STR_LEN: usize = 4096;
     for (mod.functions.items) |*f| {
-        for (f.insts.items) |*inst| {
-            if (inst.dead) continue;
-            switch (inst.op) {
-                .str_len => {
-                    if (inst.a == ir.NONE_VAL) continue;
-                    const src = f.insts.items[inst.a];
-                    if (src.op == .const_str and src.imm_i64 >= 0 and @as(usize, @intCast(src.imm_i64)) < mod.strings.items.len) {
-                        const s = mod.strings.items[@intCast(src.imm_i64)];
-                        inst.op = .const_i64;
-                        inst.ty = .i64_t;
-                        inst.a = ir.NONE_VAL;
-                        inst.imm_i64 = @intCast(s.len);
-                        stats.constants_folded += 1;
-                    }
-                },
-                .str_eq, .str_ends_with, .str_index_of => {
-                    if (inst.a == ir.NONE_VAL or inst.b == ir.NONE_VAL) continue;
-                    if (inst.op == .str_eq and inst.a == inst.b) {
-                        inst.op = .const_bool;
-                        inst.ty = .bool_t;
-                        inst.a = ir.NONE_VAL;
-                        inst.b = ir.NONE_VAL;
-                        inst.imm_i64 = 1;
-                        stats.algebraic_simplified += 1;
-                        continue;
-                    }
-                    const la = f.insts.items[inst.a];
-                    const lb = f.insts.items[inst.b];
-                    if (la.op == .const_str and lb.op == .const_str and
-                        la.imm_i64 >= 0 and lb.imm_i64 >= 0 and
-                        @as(usize, @intCast(la.imm_i64)) < mod.strings.items.len and
-                        @as(usize, @intCast(lb.imm_i64)) < mod.strings.items.len)
-                    {
-                        const sa = mod.strings.items[@intCast(la.imm_i64)];
-                        const sb = mod.strings.items[@intCast(lb.imm_i64)];
-                        if (inst.op == .str_index_of) {
+        const orig_n = f.insts.items.len;
+        if (orig_n == 0) continue;
+
+        var remap: ?[]ir.ValueId = null;
+        defer if (remap) |r| allocator.free(r);
+
+        const setRemap = struct {
+            fn put(alloc: std.mem.Allocator, rm: *?[]ir.ValueId, count: usize, old_v: ir.ValueId, new_v: ir.ValueId) !void {
+                if (rm.* == null) {
+                    const buf = try alloc.alloc(ir.ValueId, count);
+                    @memset(buf, ir.NONE_VAL);
+                    rm.* = buf;
+                }
+                rm.*.?[old_v] = resolveRemap(rm.*.?, new_v);
+            }
+        }.put;
+
+        for (f.blocks.items, 0..) |_, bid_u| {
+            if (f.blocks.items[bid_u].is_dead) continue;
+            var pos: usize = 0;
+            while (pos < f.blocks.items[bid_u].insts.items.len) : (pos += 1) {
+                const iid = f.blocks.items[bid_u].insts.items[pos];
+                if (iid >= orig_n) continue;
+                const inst = &f.insts.items[iid];
+                if (inst.dead) continue;
+                if (remap) |r| {
+                    if (inst.a != ir.NONE_VAL) inst.a = resolveRemap(r, inst.a);
+                    if (inst.b != ir.NONE_VAL) inst.b = resolveRemap(r, inst.b);
+                    if (inst.c != ir.NONE_VAL) inst.c = resolveRemap(r, inst.c);
+                }
+
+                switch (inst.op) {
+                    .str_len => {
+                        if (inst.a == ir.NONE_VAL) continue;
+                        const src = f.insts.items[inst.a];
+                        if (src.op == .const_str and src.imm_i64 >= 0 and @as(usize, @intCast(src.imm_i64)) < mod.strings.items.len) {
+                            const s = mod.strings.items[@intCast(src.imm_i64)];
                             inst.op = .const_i64;
                             inst.ty = .i64_t;
-                            inst.imm_i64 = if (std.mem.indexOf(u8, sa, sb)) |pos| @intCast(pos) else -1;
-                        } else {
-                            const ok = if (inst.op == .str_eq) std.mem.eql(u8, sa, sb) else std.mem.endsWith(u8, sa, sb);
+                            inst.a = ir.NONE_VAL;
+                            inst.imm_i64 = @intCast(s.len);
+                            stats.constants_folded += 1;
+                        } else if (src.op == .str_concat and src.a != ir.NONE_VAL and src.b != ir.NONE_VAL and
+                            f.insts.items[src.a].ty == .js_string_t and f.insts.items[src.b].ty == .js_string_t)
+                        {
+                            // `str_len(str_concat(a, b)) -> add_i64(str_len(a), str_len(b))` (eliminates concat alloc!)
+                            const sa_id = src.a;
+                            const sb_id = src.b;
+                            const la_id: ir.ValueId = @intCast(f.insts.items.len);
+                            try f.insts.append(f.allocator, .{ .id = la_id, .op = .str_len, .ty = .i64_t, .a = sa_id });
+                            const lb_id: ir.ValueId = @intCast(f.insts.items.len);
+                            try f.insts.append(f.allocator, .{ .id = lb_id, .op = .str_len, .ty = .i64_t, .a = sb_id });
+                            try f.blocks.items[bid_u].insts.insert(f.allocator, pos, la_id);
+                            try f.blocks.items[bid_u].insts.insert(f.allocator, pos + 1, lb_id);
+                            pos += 2;
+                            f.insts.items[iid].op = .add_i64;
+                            f.insts.items[iid].ty = .i64_t;
+                            f.insts.items[iid].a = la_id;
+                            f.insts.items[iid].b = lb_id;
+                            stats.algebraic_simplified += 1;
+                        }
+                    },
+                    .str_eq, .str_ends_with, .str_index_of => {
+                        if (inst.a == ir.NONE_VAL or inst.b == ir.NONE_VAL) continue;
+                        if (inst.op == .str_eq and inst.a == inst.b) {
                             inst.op = .const_bool;
                             inst.ty = .bool_t;
-                            inst.imm_i64 = if (ok) 1 else 0;
-                        }
-                        inst.a = ir.NONE_VAL;
-                        inst.b = ir.NONE_VAL;
-                        stats.constants_folded += 1;
-                    }
-                },
-                .str_char_code_at => {
-                    if (inst.a == ir.NONE_VAL or inst.b == ir.NONE_VAL) continue;
-                    const la = f.insts.items[inst.a];
-                    const lb = f.insts.items[inst.b];
-                    if (la.op == .const_str and lb.op == .const_i64 and
-                        la.imm_i64 >= 0 and @as(usize, @intCast(la.imm_i64)) < mod.strings.items.len)
-                    {
-                        const sa = mod.strings.items[@intCast(la.imm_i64)];
-                        inst.op = .const_i64;
-                        inst.ty = .i64_t;
-                        inst.a = ir.NONE_VAL;
-                        inst.b = ir.NONE_VAL;
-                        inst.imm_i64 = if (lb.imm_i64 >= 0 and @as(usize, @intCast(lb.imm_i64)) < sa.len)
-                            sa[@intCast(lb.imm_i64)]
-                        else
-                            -1;
-                        stats.constants_folded += 1;
-                    }
-                },
-                .str_concat => {
-                    if (inst.a == ir.NONE_VAL or inst.b == ir.NONE_VAL) continue;
-                    const la = f.insts.items[inst.a];
-                    const lb = f.insts.items[inst.b];
-                    // Identity elimination: `"" + s -> s` and `s + "" -> s` when `s` is already a string!
-                    if (la.op == .const_str and la.imm_i64 >= 0 and @as(usize, @intCast(la.imm_i64)) < mod.strings.items.len and
-                        mod.strings.items[@intCast(la.imm_i64)].len == 0 and lb.ty == .js_string_t)
-                    {
-                        replaceAllUses(f, inst.id, inst.b);
-                        inst.dead = true;
-                        stats.algebraic_simplified += 1;
-                        continue;
-                    }
-                    if (lb.op == .const_str and lb.imm_i64 >= 0 and @as(usize, @intCast(lb.imm_i64)) < mod.strings.items.len and
-                        mod.strings.items[@intCast(lb.imm_i64)].len == 0 and la.ty == .js_string_t)
-                    {
-                        replaceAllUses(f, inst.id, inst.a);
-                        inst.dead = true;
-                        stats.algebraic_simplified += 1;
-                        continue;
-                    }
-                    var num_buf_a: [32]u8 = undefined;
-                    var num_buf_b: [32]u8 = undefined;
-                    const sa_opt: ?[]const u8 = switch (la.op) {
-                        .const_str => if (la.imm_i64 >= 0 and @as(usize, @intCast(la.imm_i64)) < mod.strings.items.len)
-                            mod.strings.items[@intCast(la.imm_i64)]
-                        else
-                            null,
-                        .const_i64 => std.fmt.bufPrint(&num_buf_a, "{d}", .{la.imm_i64}) catch null,
-                        .const_bool => if (la.imm_i64 != 0) "true" else "false",
-                        else => null,
-                    };
-                    const sb_opt: ?[]const u8 = switch (lb.op) {
-                        .const_str => if (lb.imm_i64 >= 0 and @as(usize, @intCast(lb.imm_i64)) < mod.strings.items.len)
-                            mod.strings.items[@intCast(lb.imm_i64)]
-                        else
-                            null,
-                        .const_i64 => std.fmt.bufPrint(&num_buf_b, "{d}", .{lb.imm_i64}) catch null,
-                        .const_bool => if (lb.imm_i64 != 0) "true" else "false",
-                        else => null,
-                    };
-                    if (sa_opt != null and sb_opt != null) {
-                        const sa = sa_opt.?;
-                        const sb = sb_opt.?;
-                        if (sa.len + sb.len <= MAX_FOLD_STR_LEN) {
-                            const buf = try allocator.alloc(u8, sa.len + sb.len);
-                            defer allocator.free(buf);
-                            @memcpy(buf[0..sa.len], sa);
-                            @memcpy(buf[sa.len..], sb);
-                            const sid = try mod.addString(buf);
-                            inst.op = .const_str;
-                            inst.ty = .js_string_t;
                             inst.a = ir.NONE_VAL;
                             inst.b = ir.NONE_VAL;
-                            inst.imm_i64 = sid;
-                            stats.constants_folded += 1;
+                            inst.imm_i64 = 1;
+                            stats.algebraic_simplified += 1;
+                            continue;
                         }
-                    }
-                },
-                .str_trim, .str_to_upper, .str_to_lower => {
-                    if (inst.a == ir.NONE_VAL) continue;
-                    const la = f.insts.items[inst.a];
-                    if (la.op == .const_str and la.imm_i64 >= 0 and @as(usize, @intCast(la.imm_i64)) < mod.strings.items.len) {
-                        const sa = mod.strings.items[@intCast(la.imm_i64)];
-                        if (sa.len <= MAX_FOLD_STR_LEN) {
-                            const sid: u32 = if (inst.op == .str_trim)
-                                try mod.addString(std.mem.trim(u8, sa, " \t\n\r\x0B\x0C"))
-                            else blk: {
-                                const buf = try allocator.alloc(u8, sa.len);
-                                defer allocator.free(buf);
-                                for (sa, 0..) |c, ci| {
-                                    buf[ci] = if (inst.op == .str_to_upper) std.ascii.toUpper(c) else std.ascii.toLower(c);
-                                }
-                                break :blk try mod.addString(buf);
-                            };
-                            inst.op = .const_str;
-                            inst.ty = .js_string_t;
-                            inst.a = ir.NONE_VAL;
-                            inst.imm_i64 = sid;
-                            stats.constants_folded += 1;
-                        }
-                    }
-                },
-                .str_repeat => {
-                    if (inst.a == ir.NONE_VAL or inst.b == ir.NONE_VAL) continue;
-                    const la = f.insts.items[inst.a];
-                    const lb = f.insts.items[inst.b];
-                    if (la.op == .const_str and lb.op == .const_i64 and
-                        la.imm_i64 >= 0 and @as(usize, @intCast(la.imm_i64)) < mod.strings.items.len)
-                    {
-                        const sa = mod.strings.items[@intCast(la.imm_i64)];
-                        if (lb.imm_i64 < 0) continue; // preserve RangeError on negative repeat counts!
-                        if (lb.imm_i64 == 0 or sa.len == 0) {
-                            inst.op = .const_str;
-                            inst.ty = .js_string_t;
+                        const la = f.insts.items[inst.a];
+                        const lb = f.insts.items[inst.b];
+                        if (la.op == .const_str and lb.op == .const_str and
+                            la.imm_i64 >= 0 and lb.imm_i64 >= 0 and
+                            @as(usize, @intCast(la.imm_i64)) < mod.strings.items.len and
+                            @as(usize, @intCast(lb.imm_i64)) < mod.strings.items.len)
+                        {
+                            const sa = mod.strings.items[@intCast(la.imm_i64)];
+                            const sb = mod.strings.items[@intCast(lb.imm_i64)];
+                            if (inst.op == .str_index_of) {
+                                inst.op = .const_i64;
+                                inst.ty = .i64_t;
+                                inst.imm_i64 = if (std.mem.indexOf(u8, sa, sb)) |p| @intCast(p) else -1;
+                            } else {
+                                const ok = if (inst.op == .str_eq) std.mem.eql(u8, sa, sb) else std.mem.endsWith(u8, sa, sb);
+                                inst.op = .const_bool;
+                                inst.ty = .bool_t;
+                                inst.imm_i64 = if (ok) 1 else 0;
+                            }
                             inst.a = ir.NONE_VAL;
                             inst.b = ir.NONE_VAL;
-                            inst.imm_i64 = try mod.addString("");
                             stats.constants_folded += 1;
-                        } else {
-                            const cnt: usize = @intCast(lb.imm_i64);
-                            const total = std.math.mul(usize, sa.len, cnt) catch continue;
-                            if (total <= MAX_FOLD_STR_LEN) {
-                                const buf = try allocator.alloc(u8, total);
-                                defer allocator.free(buf);
-                                var off: usize = 0;
-                                for (0..cnt) |_| {
-                                    @memcpy(buf[off .. off + sa.len], sa);
-                                    off += sa.len;
+                        } else if (inst.op == .str_eq) {
+                            // `str_eq(s, "")` or `str_eq("", s)` -> `cmp_eq(str_len(s), 0)` (zero runtime call!)
+                            const a_empty = (la.op == .const_str and la.imm_i64 >= 0 and @as(usize, @intCast(la.imm_i64)) < mod.strings.items.len and mod.strings.items[@intCast(la.imm_i64)].len == 0);
+                            const b_empty = (lb.op == .const_str and lb.imm_i64 >= 0 and @as(usize, @intCast(lb.imm_i64)) < mod.strings.items.len and mod.strings.items[@intCast(lb.imm_i64)].len == 0);
+                            const other_s: ?ir.ValueId = if (a_empty and lb.ty == .js_string_t) inst.b else if (b_empty and la.ty == .js_string_t) inst.a else null;
+                            if (other_s) |os| {
+                                const len_id: ir.ValueId = @intCast(f.insts.items.len);
+                                try f.insts.append(f.allocator, .{ .id = len_id, .op = .str_len, .ty = .i64_t, .a = os });
+                                const z_id: ir.ValueId = @intCast(f.insts.items.len);
+                                try f.insts.append(f.allocator, .{ .id = z_id, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+                                try f.blocks.items[bid_u].insts.insert(f.allocator, pos, len_id);
+                                try f.blocks.items[bid_u].insts.insert(f.allocator, pos + 1, z_id);
+                                pos += 2;
+                                f.insts.items[iid].op = .cmp_eq;
+                                f.insts.items[iid].ty = .bool_t;
+                                f.insts.items[iid].a = len_id;
+                                f.insts.items[iid].b = z_id;
+                                stats.algebraic_simplified += 1;
+                            }
+                        }
+                    },
+                    .str_char_code_at => {
+                        if (inst.a == ir.NONE_VAL or inst.b == ir.NONE_VAL) continue;
+                        const la = f.insts.items[inst.a];
+                        const lb = f.insts.items[inst.b];
+                        if (la.op == .const_str and lb.op == .const_i64 and
+                            la.imm_i64 >= 0 and @as(usize, @intCast(la.imm_i64)) < mod.strings.items.len)
+                        {
+                            const sa = mod.strings.items[@intCast(la.imm_i64)];
+                            inst.op = .const_i64;
+                            inst.ty = .i64_t;
+                            inst.a = ir.NONE_VAL;
+                            inst.b = ir.NONE_VAL;
+                            inst.imm_i64 = if (lb.imm_i64 >= 0 and @as(usize, @intCast(lb.imm_i64)) < sa.len)
+                                sa[@intCast(lb.imm_i64)]
+                            else
+                                -1;
+                            stats.constants_folded += 1;
+                        }
+                    },
+                    .str_concat => {
+                        if (inst.a == ir.NONE_VAL or inst.b == ir.NONE_VAL) continue;
+                        const la = f.insts.items[inst.a];
+                        const lb = f.insts.items[inst.b];
+                        // Identity elimination: `"" + s -> s` and `s + "" -> s` when `s` is already a string!
+                        if (la.op == .const_str and la.imm_i64 >= 0 and @as(usize, @intCast(la.imm_i64)) < mod.strings.items.len and
+                            mod.strings.items[@intCast(la.imm_i64)].len == 0 and lb.ty == .js_string_t)
+                        {
+                            try setRemap(allocator, &remap, orig_n, iid, inst.b);
+                            inst.dead = true;
+                            stats.algebraic_simplified += 1;
+                            continue;
+                        }
+                        if (lb.op == .const_str and lb.imm_i64 >= 0 and @as(usize, @intCast(lb.imm_i64)) < mod.strings.items.len and
+                            mod.strings.items[@intCast(lb.imm_i64)].len == 0 and la.ty == .js_string_t)
+                        {
+                            try setRemap(allocator, &remap, orig_n, iid, inst.a);
+                            inst.dead = true;
+                            stats.algebraic_simplified += 1;
+                            continue;
+                        }
+                        // Reassociate `(x + "a") + "b"` -> `x + "ab"`!
+                        if (la.op == .str_concat and la.a != ir.NONE_VAL and la.b != ir.NONE_VAL and
+                            f.insts.items[la.a].ty == .js_string_t and f.insts.items[la.b].op == .const_str and
+                            lb.op == .const_str)
+                        {
+                            const mid_c = f.insts.items[la.b];
+                            if (mid_c.imm_i64 >= 0 and lb.imm_i64 >= 0 and
+                                @as(usize, @intCast(mid_c.imm_i64)) < mod.strings.items.len and
+                                @as(usize, @intCast(lb.imm_i64)) < mod.strings.items.len)
+                            {
+                                const sm = mod.strings.items[@intCast(mid_c.imm_i64)];
+                                const sb = mod.strings.items[@intCast(lb.imm_i64)];
+                                if (sm.len + sb.len <= MAX_FOLD_STR_LEN) {
+                                    const buf = try allocator.alloc(u8, sm.len + sb.len);
+                                    defer allocator.free(buf);
+                                    @memcpy(buf[0..sm.len], sm);
+                                    @memcpy(buf[sm.len..], sb);
+                                    const sid = try mod.addString(buf);
+                                    const base_x = la.a;
+                                    const new_cs: ir.ValueId = @intCast(f.insts.items.len);
+                                    try f.insts.append(f.allocator, .{ .id = new_cs, .op = .const_str, .ty = .js_string_t, .imm_i64 = sid });
+                                    try f.blocks.items[bid_u].insts.insert(f.allocator, pos, new_cs);
+                                    pos += 1;
+                                    f.insts.items[iid].a = base_x;
+                                    f.insts.items[iid].b = new_cs;
+                                    stats.algebraic_simplified += 1;
+                                    continue;
                                 }
+                            }
+                        }
+                        var num_buf_a: [32]u8 = undefined;
+                        var num_buf_b: [32]u8 = undefined;
+                        const sa_opt: ?[]const u8 = switch (la.op) {
+                            .const_str => if (la.imm_i64 >= 0 and @as(usize, @intCast(la.imm_i64)) < mod.strings.items.len)
+                                mod.strings.items[@intCast(la.imm_i64)]
+                            else
+                                null,
+                            .const_i64 => std.fmt.bufPrint(&num_buf_a, "{d}", .{la.imm_i64}) catch null,
+                            .const_bool => if (la.imm_i64 != 0) "true" else "false",
+                            else => null,
+                        };
+                        const sb_opt: ?[]const u8 = switch (lb.op) {
+                            .const_str => if (lb.imm_i64 >= 0 and @as(usize, @intCast(lb.imm_i64)) < mod.strings.items.len)
+                                mod.strings.items[@intCast(lb.imm_i64)]
+                            else
+                                null,
+                            .const_i64 => std.fmt.bufPrint(&num_buf_b, "{d}", .{lb.imm_i64}) catch null,
+                            .const_bool => if (lb.imm_i64 != 0) "true" else "false",
+                            else => null,
+                        };
+                        if (sa_opt != null and sb_opt != null) {
+                            const sa = sa_opt.?;
+                            const sb = sb_opt.?;
+                            if (sa.len + sb.len <= MAX_FOLD_STR_LEN) {
+                                const buf = try allocator.alloc(u8, sa.len + sb.len);
+                                defer allocator.free(buf);
+                                @memcpy(buf[0..sa.len], sa);
+                                @memcpy(buf[sa.len..], sb);
+                                const sid = try mod.addString(buf);
                                 inst.op = .const_str;
                                 inst.ty = .js_string_t;
                                 inst.a = ir.NONE_VAL;
                                 inst.b = ir.NONE_VAL;
-                                inst.imm_i64 = try mod.addString(buf);
+                                inst.imm_i64 = sid;
                                 stats.constants_folded += 1;
                             }
                         }
-                    }
-                },
-                .str_slice, .str_substring => {
-                    if (inst.a == ir.NONE_VAL or inst.b == ir.NONE_VAL or inst.c == ir.NONE_VAL) continue;
-                    const la = f.insts.items[inst.a];
-                    const lb = f.insts.items[inst.b];
-                    const lc = f.insts.items[inst.c];
-                    if (la.op == .const_str and lb.op == .const_i64 and lc.op == .const_i64 and
-                        la.imm_i64 >= 0 and @as(usize, @intCast(la.imm_i64)) < mod.strings.items.len)
-                    {
-                        const sa = mod.strings.items[@intCast(la.imm_i64)];
-                        const len_i: i64 = @intCast(sa.len);
-                        var a_idx: usize = 0;
-                        var b_idx: usize = 0;
-                        if (inst.op == .str_substring) {
-                            a_idx = @intCast(std.math.clamp(lb.imm_i64, 0, len_i));
-                            b_idx = @intCast(std.math.clamp(lc.imm_i64, 0, len_i));
-                            if (a_idx > b_idx) std.mem.swap(usize, &a_idx, &b_idx);
-                        } else {
-                            a_idx = @intCast(std.math.clamp(if (lb.imm_i64 < 0) len_i + lb.imm_i64 else lb.imm_i64, 0, len_i));
-                            b_idx = @intCast(std.math.clamp(if (lc.imm_i64 < 0) len_i + lc.imm_i64 else lc.imm_i64, 0, len_i));
+                    },
+                    .str_trim, .str_to_upper, .str_to_lower => {
+                        if (inst.a == ir.NONE_VAL) continue;
+                        const la = f.insts.items[inst.a];
+                        // Idempotent string transforms: `s.trim().trim() -> s.trim()`, `s.toUpperCase().toUpperCase()`, etc.
+                        if (la.op == inst.op) {
+                            try setRemap(allocator, &remap, orig_n, iid, inst.a);
+                            inst.dead = true;
+                            stats.algebraic_simplified += 1;
+                            continue;
                         }
-                        const piece = if (b_idx > a_idx) sa[a_idx..b_idx] else "";
-                        inst.op = .const_str;
-                        inst.ty = .js_string_t;
-                        inst.a = ir.NONE_VAL;
-                        inst.b = ir.NONE_VAL;
-                        inst.c = ir.NONE_VAL;
-                        inst.imm_i64 = try mod.addString(piece);
-                        stats.constants_folded += 1;
-                    }
-                },
-                .i64_to_str => {
-                    if (inst.a == ir.NONE_VAL) continue;
-                    const la = f.insts.items[inst.a];
-                    if (la.op == .const_i64) {
-                        var buf: [32]u8 = undefined;
-                        const txt = std.fmt.bufPrint(&buf, "{d}", .{la.imm_i64}) catch continue;
-                        inst.op = .const_str;
-                        inst.ty = .js_string_t;
-                        inst.a = ir.NONE_VAL;
-                        inst.imm_i64 = try mod.addString(txt);
-                        stats.constants_folded += 1;
-                    }
-                },
-                .bool_to_str => {
-                    if (inst.a == ir.NONE_VAL) continue;
-                    const la = f.insts.items[inst.a];
-                    if (la.op == .const_bool or la.op == .const_i64) {
-                        inst.op = .const_str;
-                        inst.ty = .js_string_t;
-                        inst.a = ir.NONE_VAL;
-                        inst.imm_i64 = try mod.addString(if (la.imm_i64 != 0) "true" else "false");
-                        stats.constants_folded += 1;
-                    }
-                },
-                .str_to_f64 => {
-                    if (inst.a == ir.NONE_VAL) continue;
-                    const la = f.insts.items[inst.a];
-                    if (la.op == .const_str and la.imm_i64 >= 0 and @as(usize, @intCast(la.imm_i64)) < mod.strings.items.len) {
-                        const raw = std.mem.trim(u8, mod.strings.items[@intCast(la.imm_i64)], " \t\n\r\x0B\x0C");
-                        const parsed: ?f64 = if (raw.len == 0)
-                            0.0
-                        else if (std.mem.eql(u8, raw, "Infinity") or std.mem.eql(u8, raw, "+Infinity"))
-                            std.math.inf(f64)
-                        else if (std.mem.eql(u8, raw, "-Infinity"))
-                            -std.math.inf(f64)
-                        else
-                            std.fmt.parseFloat(f64, raw) catch null;
-                        if (parsed) |fv| {
-                            inst.op = .const_f64;
-                            inst.ty = .f64_t;
+                        if (la.op == .const_str and la.imm_i64 >= 0 and @as(usize, @intCast(la.imm_i64)) < mod.strings.items.len) {
+                            const sa = mod.strings.items[@intCast(la.imm_i64)];
+                            if (sa.len <= MAX_FOLD_STR_LEN) {
+                                const sid: u32 = if (inst.op == .str_trim)
+                                    try mod.addString(std.mem.trim(u8, sa, " \t\n\r\x0B\x0C"))
+                                else blk: {
+                                    const buf = try allocator.alloc(u8, sa.len);
+                                    defer allocator.free(buf);
+                                    for (sa, 0..) |c, ci| {
+                                        buf[ci] = if (inst.op == .str_to_upper) std.ascii.toUpper(c) else std.ascii.toLower(c);
+                                    }
+                                    break :blk try mod.addString(buf);
+                                };
+                                inst.op = .const_str;
+                                inst.ty = .js_string_t;
+                                inst.a = ir.NONE_VAL;
+                                inst.imm_i64 = sid;
+                                stats.constants_folded += 1;
+                            }
+                        }
+                    },
+                    .str_repeat => {
+                        if (inst.a == ir.NONE_VAL or inst.b == ir.NONE_VAL) continue;
+                        const la = f.insts.items[inst.a];
+                        const lb = f.insts.items[inst.b];
+                        if (lb.op == .const_i64 and lb.imm_i64 == 1 and la.ty == .js_string_t) {
+                            try setRemap(allocator, &remap, orig_n, iid, inst.a);
+                            inst.dead = true;
+                            stats.algebraic_simplified += 1;
+                            continue;
+                        }
+                        if (la.op == .const_str and lb.op == .const_i64 and
+                            la.imm_i64 >= 0 and @as(usize, @intCast(la.imm_i64)) < mod.strings.items.len)
+                        {
+                            const sa = mod.strings.items[@intCast(la.imm_i64)];
+                            if (lb.imm_i64 < 0) continue; // preserve RangeError on negative repeat counts!
+                            if (lb.imm_i64 == 0 or sa.len == 0) {
+                                inst.op = .const_str;
+                                inst.ty = .js_string_t;
+                                inst.a = ir.NONE_VAL;
+                                inst.b = ir.NONE_VAL;
+                                inst.imm_i64 = try mod.addString("");
+                                stats.constants_folded += 1;
+                            } else {
+                                const cnt: usize = @intCast(lb.imm_i64);
+                                const total = std.math.mul(usize, sa.len, cnt) catch continue;
+                                if (total <= MAX_FOLD_STR_LEN) {
+                                    const buf = try allocator.alloc(u8, total);
+                                    defer allocator.free(buf);
+                                    var off: usize = 0;
+                                    for (0..cnt) |_| {
+                                        @memcpy(buf[off .. off + sa.len], sa);
+                                        off += sa.len;
+                                    }
+                                    inst.op = .const_str;
+                                    inst.ty = .js_string_t;
+                                    inst.a = ir.NONE_VAL;
+                                    inst.b = ir.NONE_VAL;
+                                    inst.imm_i64 = try mod.addString(buf);
+                                    stats.constants_folded += 1;
+                                }
+                            }
+                        }
+                    },
+                    .str_slice, .str_substring => {
+                        if (inst.a == ir.NONE_VAL or inst.b == ir.NONE_VAL or inst.c == ir.NONE_VAL) continue;
+                        const la = f.insts.items[inst.a];
+                        const lb = f.insts.items[inst.b];
+                        const lc = f.insts.items[inst.c];
+                        if (la.op == .const_str and lb.op == .const_i64 and lc.op == .const_i64 and
+                            la.imm_i64 >= 0 and @as(usize, @intCast(la.imm_i64)) < mod.strings.items.len)
+                        {
+                            const sa = mod.strings.items[@intCast(la.imm_i64)];
+                            const len_i: i64 = @intCast(sa.len);
+                            var a_idx: usize = 0;
+                            var b_idx: usize = 0;
+                            if (inst.op == .str_substring) {
+                                a_idx = @intCast(std.math.clamp(lb.imm_i64, 0, len_i));
+                                b_idx = @intCast(std.math.clamp(lc.imm_i64, 0, len_i));
+                                if (a_idx > b_idx) std.mem.swap(usize, &a_idx, &b_idx);
+                            } else {
+                                a_idx = @intCast(std.math.clamp(if (lb.imm_i64 < 0) len_i + lb.imm_i64 else lb.imm_i64, 0, len_i));
+                                b_idx = @intCast(std.math.clamp(if (lc.imm_i64 < 0) len_i + lc.imm_i64 else lc.imm_i64, 0, len_i));
+                            }
+                            const piece = if (b_idx > a_idx) sa[a_idx..b_idx] else "";
+                            inst.op = .const_str;
+                            inst.ty = .js_string_t;
                             inst.a = ir.NONE_VAL;
-                            inst.imm_f64 = fv;
+                            inst.b = ir.NONE_VAL;
+                            inst.c = ir.NONE_VAL;
+                            inst.imm_i64 = try mod.addString(piece);
                             stats.constants_folded += 1;
                         }
-                    }
-                },
-                else => {},
+                    },
+                    .i64_to_str => {
+                        if (inst.a == ir.NONE_VAL) continue;
+                        const la = f.insts.items[inst.a];
+                        if (la.op == .const_i64) {
+                            var buf: [32]u8 = undefined;
+                            const txt = std.fmt.bufPrint(&buf, "{d}", .{la.imm_i64}) catch continue;
+                            inst.op = .const_str;
+                            inst.ty = .js_string_t;
+                            inst.a = ir.NONE_VAL;
+                            inst.imm_i64 = try mod.addString(txt);
+                            stats.constants_folded += 1;
+                        }
+                    },
+                    .f64_to_str => {
+                        if (inst.a == ir.NONE_VAL) continue;
+                        const la = f.insts.items[inst.a];
+                        if (la.op == .const_f64) {
+                            const fv = la.imm_f64;
+                            var buf: [32]u8 = undefined;
+                            const txt: ?[]const u8 = if (std.math.isNan(fv))
+                                "NaN"
+                            else if (std.math.isPositiveInf(fv))
+                                "Infinity"
+                            else if (std.math.isNegativeInf(fv))
+                                "-Infinity"
+                            else if (fv == 0.0)
+                                "0"
+                            else if (@trunc(fv) == fv and fv >= -9007199254740992.0 and fv <= 9007199254740992.0)
+                                (std.fmt.bufPrint(&buf, "{d}", .{@as(i64, @intFromFloat(fv))}) catch null)
+                            else
+                                null;
+                            if (txt) |t| {
+                                inst.op = .const_str;
+                                inst.ty = .js_string_t;
+                                inst.a = ir.NONE_VAL;
+                                inst.imm_i64 = try mod.addString(t);
+                                stats.constants_folded += 1;
+                            }
+                        }
+                    },
+                    .bool_to_str => {
+                        if (inst.a == ir.NONE_VAL) continue;
+                        const la = f.insts.items[inst.a];
+                        if (la.op == .const_bool or la.op == .const_i64) {
+                            inst.op = .const_str;
+                            inst.ty = .js_string_t;
+                            inst.a = ir.NONE_VAL;
+                            inst.imm_i64 = try mod.addString(if (la.imm_i64 != 0) "true" else "false");
+                            stats.constants_folded += 1;
+                        }
+                    },
+                    .str_to_f64 => {
+                        if (inst.a == ir.NONE_VAL) continue;
+                        const la = f.insts.items[inst.a];
+                        if (la.op == .const_str and la.imm_i64 >= 0 and @as(usize, @intCast(la.imm_i64)) < mod.strings.items.len) {
+                            const raw = std.mem.trim(u8, mod.strings.items[@intCast(la.imm_i64)], " \t\n\r\x0B\x0C");
+                            const parsed: ?f64 = if (raw.len == 0)
+                                0.0
+                            else if (std.mem.eql(u8, raw, "Infinity") or std.mem.eql(u8, raw, "+Infinity"))
+                                std.math.inf(f64)
+                            else if (std.mem.eql(u8, raw, "-Infinity"))
+                                -std.math.inf(f64)
+                            else
+                                std.fmt.parseFloat(f64, raw) catch null;
+                            if (parsed) |fv| {
+                                inst.op = .const_f64;
+                                inst.ty = .f64_t;
+                                inst.a = ir.NONE_VAL;
+                                inst.imm_f64 = fv;
+                                stats.constants_folded += 1;
+                            }
+                        }
+                    },
+                    else => {},
+                }
             }
         }
+        if (remap) |r| applyValueRemap(f, r);
     }
 }
 
@@ -4430,9 +5435,16 @@ test "SSA optimizer simplifies negated comparisons/selects, folds str_to_f64, an
         const out_f = &mod.functions.items[0];
         // `not_lt` folded via select-swap (or De Morgan) and `str_to_f64(" 12.5 ")` folded to 12!
         try testing.expect(stats.constants_folded >= 2);
-        try testing.expect(out_f.insts.items[not_lt].dead or out_f.insts.items[not_lt].op == .cmp_ge);
-        try testing.expectEqual(ir.Opcode.const_i64, out_f.insts.items[fi].op);
-        try testing.expectEqual(@as(i64, 12), out_f.insts.items[fi].imm_i64);
+        var saw_const_12 = false;
+        for (out_f.insts.items) |ins| {
+            try testing.expect(ins.op != .str_to_f64);
+            try testing.expect(ins.op != .cmp_eq);
+            if (ins.op == .const_i64 and ins.imm_i64 == 12) saw_const_12 = true;
+        }
+        try testing.expect(saw_const_12);
+        // Dead `" 12.5 "` string was GC'd after folding!
+        try testing.expectEqual(@as(usize, 0), mod.strings.items.len);
+        try testing.expectEqual(@as(usize, 1), stats.strings_gc_freed);
     }
 
     // 2. LICM hoists loop-invariant `load_local` out of self-loop!
@@ -4730,5 +5742,169 @@ test "SSA optimizer dominator-tree GVN, field/elem CSE & forwarding, multi-block
         try ir.verifyFunction(&f);
         try testing.expectEqual(@as(usize, 1), stats.bounds_checks_eliminated);
         try testing.expectEqual(@as(u32, 1), f.insts.items[elem].shape_id);
+    }
+}
+
+test "SSA optimizer devirtualizes closures, triangle if-converts max, applies VRP, folds string peepholes, and unrolls/unswitches loops" {
+    const testing = std.testing;
+
+    // 1. Closure devirtualization -> inlining -> constant folding!
+    {
+        var mod = ir.ModuleIr.init(testing.allocator);
+        defer mod.deinit();
+
+        var inc = try ir.FunctionIr.init(testing.allocator, "inc_cb", .i64_t);
+        try inc.param_types.append(testing.allocator, .i64_t);
+        const ib0 = try inc.addBlock();
+        const xp = try inc.emit(ib0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 0 });
+        const k1 = try inc.emit(ib0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 1 });
+        const add1 = try inc.emit(ib0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = xp, .b = k1 });
+        _ = try inc.emit(ib0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = add1 });
+        try mod.functions.append(testing.allocator, inc);
+
+        var main_f = try ir.FunctionIr.init(testing.allocator, "main", .i64_t);
+        const mb0 = try main_f.addBlock();
+        const clo = try main_f.emit(mb0, .{ .id = 0, .op = .alloc_closure, .ty = .js_closure_t, .symbol = try main_f.internSymbol("inc_cb") });
+        const k41 = try main_f.emit(mb0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 41 });
+        const cargs = try main_f.emitCallArgs(&.{k41});
+        const res = try main_f.emit(mb0, .{ .id = 0, .op = .call_closure, .ty = .i64_t, .a = clo, .args_start = cargs.start, .args_len = cargs.len });
+        _ = try main_f.emit(mb0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = res });
+        try mod.functions.append(testing.allocator, main_f);
+
+        const stats = try optimizeModule(testing.allocator, &mod, .O2);
+        try mod.verify();
+        try testing.expectEqual(@as(usize, 1), stats.closures_devirtualized);
+        try testing.expectEqual(@as(usize, 1), stats.inlined_calls);
+        try testing.expectEqual(@as(usize, 1), stats.dead_funcs_stripped);
+        const out_m = &mod.functions.items[0];
+        const ret_i = out_m.insts.items[out_m.blocks.items[0].insts.items[out_m.blocks.items[0].insts.items.len - 1]];
+        try testing.expectEqual(@as(i64, 42), out_m.insts.items[ret_i.a].imm_i64);
+    }
+
+    // 2. Triangle if-conversion (`if (x > cur) cur = x;`) -> branchless `math_max` + VRP branch refinement!
+    {
+        var f = try ir.FunctionIr.init(testing.allocator, "tri_and_vrp", .i64_t);
+        defer f.deinit();
+        try f.param_types.appendSlice(testing.allocator, &.{ .i64_t, .i64_t, .js_array_t });
+        const b0 = try f.addBlock();
+        const b_upd = try f.addBlock();
+        const b_merge = try f.addBlock();
+        const b_pos = try f.addBlock();
+        const b_neg = try f.addBlock();
+
+        const x = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 0 });
+        const y = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 1 });
+        const arr = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .js_array_t, .imm_i64 = 2 });
+        const max_slot = try f.emit(b0, .{ .id = 0, .op = .alloc_local, .ty = .i64_t });
+        _ = try f.emit(b0, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = max_slot, .b = y });
+        const gt = try f.emit(b0, .{ .id = 0, .op = .cmp_gt, .ty = .bool_t, .a = x, .b = y });
+        _ = try f.emit(b0, .{ .id = 0, .op = .br_if, .ty = .void_t, .a = gt, .target_block = b_upd, .else_block = b_merge });
+
+        _ = try f.emit(b_upd, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = max_slot, .b = x });
+        _ = try f.emit(b_upd, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = b_merge });
+
+        const mx = try f.emit(b_merge, .{ .id = 0, .op = .load_local, .ty = .i64_t, .a = max_slot });
+        const k0 = try f.emit(b_merge, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+        const ge0 = try f.emit(b_merge, .{ .id = 0, .op = .cmp_ge, .ty = .bool_t, .a = mx, .b = k0 });
+        _ = try f.emit(b_merge, .{ .id = 0, .op = .br_if, .ty = .void_t, .a = ge0, .target_block = b_pos, .else_block = b_neg });
+
+        // Inside `b_pos`, VRP knows `mx >= 0`, so `mx / 8` becomes `ushr(mx, 3)`!
+        // Also `f64_to_i64(i64_to_f64(arr.length))` collapses directly to `arr.length`!
+        const k8 = try f.emit(b_pos, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 8 });
+        const div8 = try f.emit(b_pos, .{ .id = 0, .op = .div_i64, .ty = .i64_t, .a = mx, .b = k8 });
+        const alen = try f.emit(b_pos, .{ .id = 0, .op = .array_len, .ty = .i64_t, .a = arr });
+        const flen = try f.emit(b_pos, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = alen });
+        const ilen = try f.emit(b_pos, .{ .id = 0, .op = .f64_to_i64, .ty = .i64_t, .a = flen });
+        const pos_sum = try f.emit(b_pos, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = div8, .b = ilen });
+        _ = try f.emit(b_pos, .{ .id = 0, .op = .ret, .ty = .void_t, .a = pos_sum });
+
+        _ = try f.emit(b_neg, .{ .id = 0, .op = .ret, .ty = .void_t, .a = k0 });
+
+        var stats = OptStats{};
+        try optimizeFunction(testing.allocator, &f, .O2, &stats);
+        try ir.verifyFunction(&f);
+        try testing.expect(f.blocks.items[b_upd].is_dead);
+        try testing.expectEqual(ir.Opcode.ushr, f.insts.items[div8].op);
+        try testing.expect(f.insts.items[ilen].dead);
+        try testing.expect(stats.vrp_simplified >= 2);
+    }
+
+    // 3. String peepholes: reassociate `(s + "a") + "b"`, `str_len(a + b)`, `str_eq(s, "")`, `str_repeat(s, 1)`, `f64_to_str(42.0)`
+    {
+        var mod = ir.ModuleIr.init(testing.allocator);
+        defer mod.deinit();
+
+        var f = try ir.FunctionIr.init(testing.allocator, "str_peepholes", .i64_t);
+        try f.param_types.append(testing.allocator, .js_string_t);
+        const b0 = try f.addBlock();
+        const s = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .js_string_t, .imm_i64 = 0 });
+        const sa = try f.emit(b0, .{ .id = 0, .op = .const_str, .ty = .js_string_t, .imm_i64 = try mod.addString("a") });
+        const sb = try f.emit(b0, .{ .id = 0, .op = .const_str, .ty = .js_string_t, .imm_i64 = try mod.addString("b") });
+        const empty = try f.emit(b0, .{ .id = 0, .op = .const_str, .ty = .js_string_t, .imm_i64 = try mod.addString("") });
+        const k1 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 1 });
+        const rep1 = try f.emit(b0, .{ .id = 0, .op = .str_repeat, .ty = .js_string_t, .a = s, .b = k1 });
+        const c1 = try f.emit(b0, .{ .id = 0, .op = .str_concat, .ty = .js_string_t, .a = rep1, .b = sa });
+        const c2 = try f.emit(b0, .{ .id = 0, .op = .str_concat, .ty = .js_string_t, .a = c1, .b = sb });
+        const clen = try f.emit(b0, .{ .id = 0, .op = .str_len, .ty = .i64_t, .a = c2 });
+        const is_emp = try f.emit(b0, .{ .id = 0, .op = .str_eq, .ty = .bool_t, .a = s, .b = empty });
+        const f42 = try f.emit(b0, .{ .id = 0, .op = .const_f64, .ty = .f64_t, .imm_f64 = 42.0 });
+        const f42s = try f.emit(b0, .{ .id = 0, .op = .f64_to_str, .ty = .js_string_t, .a = f42 });
+        const f42l = try f.emit(b0, .{ .id = 0, .op = .str_len, .ty = .i64_t, .a = f42s });
+        const t1 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = clen, .b = is_emp });
+        const t2 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = t1, .b = f42l });
+        _ = try f.emit(b0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = t2 });
+        try mod.functions.append(testing.allocator, f);
+
+        const stats = try optimizeModule(testing.allocator, &mod, .O2);
+        try mod.verify();
+        try testing.expect(stats.algebraic_simplified >= 3);
+        const out_f = &mod.functions.items[0];
+        // Every `str_concat`, `str_repeat`, `str_eq`, and `f64_to_str` should be eliminated!
+        for (out_f.insts.items) |ins| {
+            try testing.expect(ins.op != .str_concat);
+            try testing.expect(ins.op != .str_repeat);
+            try testing.expect(ins.op != .str_eq);
+            try testing.expect(ins.op != .f64_to_str);
+        }
+    }
+
+    // 4. Small constant-trip loop unrolling (`for (let i = 0; i < 4; i++) acc += i;` -> constant 6!)
+    {
+        var f = try ir.FunctionIr.init(testing.allocator, "unroll_sum4", .i64_t);
+        defer f.deinit();
+        const pre = try f.addBlock();
+        const body = try f.addBlock();
+        const exit = try f.addBlock();
+
+        const i_slot = try f.emit(pre, .{ .id = 0, .op = .alloc_local, .ty = .i64_t });
+        const acc_slot = try f.emit(pre, .{ .id = 0, .op = .alloc_local, .ty = .i64_t });
+        const k0 = try f.emit(pre, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+        const k1 = try f.emit(pre, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 1 });
+        const k4 = try f.emit(pre, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 4 });
+        _ = try f.emit(pre, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = i_slot, .b = k0 });
+        _ = try f.emit(pre, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = acc_slot, .b = k0 });
+        _ = try f.emit(pre, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = body });
+
+        const ic = try f.emit(body, .{ .id = 0, .op = .load_local, .ty = .i64_t, .a = i_slot });
+        const ac = try f.emit(body, .{ .id = 0, .op = .load_local, .ty = .i64_t, .a = acc_slot });
+        const an = try f.emit(body, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = ac, .b = ic });
+        _ = try f.emit(body, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = acc_slot, .b = an });
+        const inxt = try f.emit(body, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = ic, .b = k1 });
+        _ = try f.emit(body, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = i_slot, .b = inxt });
+        const cmp = try f.emit(body, .{ .id = 0, .op = .cmp_lt, .ty = .bool_t, .a = inxt, .b = k4 });
+        _ = try f.emit(body, .{ .id = 0, .op = .br_if, .ty = .void_t, .a = cmp, .target_block = body, .else_block = exit });
+
+        const out_a = try f.emit(exit, .{ .id = 0, .op = .load_local, .ty = .i64_t, .a = acc_slot });
+        _ = try f.emit(exit, .{ .id = 0, .op = .ret, .ty = .void_t, .a = out_a });
+
+        var stats = OptStats{};
+        try optimizeFunction(testing.allocator, &f, .O2, &stats);
+        try ir.verifyFunction(&f);
+        try testing.expectEqual(@as(usize, 1), stats.loops_unrolled);
+        // After unrolling + local forwarding + constant folding, the entire loop collapses to constant 6!
+        const ret_id = f.blocks.items[0].insts.items[f.blocks.items[0].insts.items.len - 1];
+        const ret_i = f.insts.items[ret_id];
+        try testing.expectEqual(ir.Opcode.ret, ret_i.op);
+        try testing.expectEqual(@as(i64, 6), f.insts.items[ret_i.a].imm_i64);
     }
 }
