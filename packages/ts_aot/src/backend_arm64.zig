@@ -4013,32 +4013,46 @@ pub const Arm64SsaBackend = struct {
                 }
             },
             .set_packed_elem => {
-                // Constant-index fast path (`0 <= idx <= 4095`): immediate-offset `str` + `cmp len, #idx`!
+                const is_zero_val = inst.c != ir.NONE_VAL and plan.locs[inst.c] == .inline_const and plan.locs[inst.c].inline_const == 0;
+                // Constant-index fast path (`0 <= idx <= 4095`): immediate-offset `str` (or zero-reg `STR XZR`) + `cmp len, #idx`!
                 if (inst.b != ir.NONE_VAL and plan.locs[inst.b] == .inline_const) {
                     const idx_i = plan.locs[inst.b].inline_const;
                     if (idx_i >= 0 and idx_i <= 4095) {
                         const byte_off: i32 = @intCast(idx_i * 8);
                         if (inst.shape_id == 1) {
                             const ra = try self.loadValToReg(plan, inst.a, .x16);
-                            const rc = try self.loadValToReg(plan, inst.c, .x8);
                             try self.asm_buf.ldrRegMem(.x17, ra, 0);
-                            try self.asm_buf.strRegMem(rc, .x17, byte_off);
+                            if (is_zero_val) {
+                                // `STR XZR, [x17, #idx*8]` — zero constant materialization!
+                                try self.emitRaw32(0xF900001F | (@as(u32, @intCast(idx_i)) << 10) | (@as(u32, @intFromEnum(arm64.Assembler.Register.x17)) << 5));
+                            } else {
+                                const rc = try self.loadValToReg(plan, inst.c, .x8);
+                                try self.asm_buf.strRegMem(rc, .x17, byte_off);
+                            }
                             return;
                         }
                         const ra = try self.loadValToReg(plan, inst.a, .x0);
-                        const rc = try self.loadValToReg(plan, inst.c, .x2);
+                        const rc: arm64.Assembler.Register = if (is_zero_val) .x2 else try self.loadValToReg(plan, inst.c, .x2);
                         try self.asm_buf.ldrRegMem(.x17, ra, 8); // len
                         try self.asm_buf.cmpRegImm(.x17, @intCast(idx_i));
                         const br_slow = self.asm_buf.getPosition();
                         try self.asm_buf.bcond(.ls, 0);
                         try self.asm_buf.ldrRegMem(.x8, ra, 0); // data
-                        try self.asm_buf.strRegMem(rc, .x8, byte_off);
+                        if (is_zero_val) {
+                            try self.emitRaw32(0xF900001F | (@as(u32, @intCast(idx_i)) << 10) | (@as(u32, @intFromEnum(arm64.Assembler.Register.x8)) << 5));
+                        } else {
+                            try self.asm_buf.strRegMem(rc, .x8, byte_off);
+                        }
                         const br_done = self.asm_buf.getPosition();
                         try self.asm_buf.b(0);
                         const slow_pos = self.asm_buf.getPosition();
                         try self.asm_buf.patchBcond(br_slow, .ls, slow_pos);
                         try self.asm_buf.movRegReg(.x16, ra);
-                        if (rc != .x2) try self.asm_buf.movRegReg(.x2, rc);
+                        if (is_zero_val) {
+                            try self.asm_buf.movRegImm64(.x2, 0);
+                        } else if (rc != .x2) {
+                            try self.asm_buf.movRegReg(.x2, rc);
+                        }
                         try self.asm_buf.movRegReg(.x0, .x16);
                         try self.asm_buf.movRegImm64(.x1, idx_i);
                         try self.emitCallSymbol("__home_rt_packed_arr_set");
@@ -4051,28 +4065,41 @@ pub const Arm64SsaBackend = struct {
                     // `x16`, `x17`, `x8` are scratch temps never assigned by regalloc, so `ldr x16, [ra, #0]` never clobbers `rb` or `rc`.
                     const ra = try self.loadValToReg(plan, inst.a, .x16);
                     const rb = try self.loadValToReg(plan, inst.b, .x17);
-                    const rc = try self.loadValToReg(plan, inst.c, .x8);
                     try self.asm_buf.ldrRegMem(.x16, ra, 0);
-                    try self.emitRaw32(0xF8207800 | (@as(u32, @intFromEnum(rb)) << 16) | (@as(u32, @intFromEnum(arm64.Assembler.Register.x16)) << 5) | @as(u32, @intFromEnum(rc)));
+                    if (is_zero_val) {
+                        // `STR XZR, [x16, rb, LSL #3]` — zero constant materialization!
+                        try self.emitRaw32(0xF820781F | (@as(u32, @intFromEnum(rb)) << 16) | (@as(u32, @intFromEnum(arm64.Assembler.Register.x16)) << 5));
+                    } else {
+                        const rc = try self.loadValToReg(plan, inst.c, .x8);
+                        try self.emitRaw32(0xF8207800 | (@as(u32, @intFromEnum(rb)) << 16) | (@as(u32, @intFromEnum(arm64.Assembler.Register.x16)) << 5) | @as(u32, @intFromEnum(rc)));
+                    }
                     return;
                 }
                 // Inline fast path when `idx < len` (zero call overhead!)
                 const ra = try self.loadValToReg(plan, inst.a, .x0);
                 const rb = try self.loadValToReg(plan, inst.b, .x1);
-                const rc = try self.loadValToReg(plan, inst.c, .x2);
+                const rc: arm64.Assembler.Register = if (is_zero_val) .x2 else try self.loadValToReg(plan, inst.c, .x2);
                 try self.asm_buf.ldrRegMem(.x17, ra, 8); // len
                 try self.asm_buf.cmpRegReg(rb, .x17);
                 const br_slow = self.asm_buf.getPosition();
                 try self.asm_buf.bcond(.hs, 0);
                 try self.asm_buf.ldrRegMem(.x8, ra, 0); // data
-                try self.emitRaw32(0xF8207800 | (@as(u32, @intFromEnum(rb)) << 16) | (@as(u32, @intFromEnum(arm64.Assembler.Register.x8)) << 5) | @as(u32, @intFromEnum(rc)));
+                if (is_zero_val) {
+                    try self.emitRaw32(0xF820781F | (@as(u32, @intFromEnum(rb)) << 16) | (@as(u32, @intFromEnum(arm64.Assembler.Register.x8)) << 5));
+                } else {
+                    try self.emitRaw32(0xF8207800 | (@as(u32, @intFromEnum(rb)) << 16) | (@as(u32, @intFromEnum(arm64.Assembler.Register.x8)) << 5) | @as(u32, @intFromEnum(rc)));
+                }
                 const br_done = self.asm_buf.getPosition();
                 try self.asm_buf.b(0);
                 const slow_pos = self.asm_buf.getPosition();
                 try self.asm_buf.patchBcond(br_slow, .hs, slow_pos);
                 if (ra != .x0) try self.asm_buf.movRegReg(.x0, ra);
                 if (rb != .x1) try self.asm_buf.movRegReg(.x1, rb);
-                if (rc != .x2) try self.asm_buf.movRegReg(.x2, rc);
+                if (is_zero_val) {
+                    try self.asm_buf.movRegImm64(.x2, 0);
+                } else if (rc != .x2) {
+                    try self.asm_buf.movRegReg(.x2, rc);
+                }
                 try self.emitCallSymbol("__home_rt_packed_arr_set");
                 try self.asm_buf.patchB(br_done, self.asm_buf.getPosition());
             },
@@ -5959,4 +5986,37 @@ test "Arm64SsaBackend emits zero-register STR XZR for store_field 0" {
         if ((w & 0xFFC0001F) == 0xF900001F) saw_str_xzr = true;
     }
     try testing.expect(saw_str_xzr);
+}
+
+test "Arm64SsaBackend emits zero-register STR XZR for packed array zero stores" {
+    const testing = std.testing;
+    var mod = ir.ModuleIr.init(testing.allocator);
+    defer mod.deinit();
+
+    var f = try ir.FunctionIr.init(testing.allocator, "zeroArrElems", .void_t);
+    try f.param_types.appendSlice(testing.allocator, &.{ .js_array_t, .i64_t });
+    const b0 = try f.addBlock();
+    const arr = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .js_array_t, .imm_i64 = 0 });
+    const idx = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 1 });
+    const k2 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 2 });
+    const z0 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+    _ = try f.emit(b0, .{ .id = 0, .op = .set_packed_elem, .ty = .void_t, .a = arr, .b = k2, .c = z0, .shape_id = 1 });
+    _ = try f.emit(b0, .{ .id = 0, .op = .set_packed_elem, .ty = .void_t, .a = arr, .b = idx, .c = z0, .shape_id = 1 });
+    _ = try f.emit(b0, .{ .id = 0, .op = .ret, .ty = .void_t });
+    try mod.functions.append(testing.allocator, f);
+    try mod.verify();
+
+    var be = Arm64SsaBackend.init(testing.allocator, .macho);
+    defer be.deinit();
+    try be.emitFunction(&mod.functions.items[0], &mod);
+    var saw_imm_xzr = false;
+    var saw_reg_xzr = false;
+    var i: usize = 0;
+    while (i + 4 <= be.asm_buf.code.items.len) : (i += 4) {
+        const w = std.mem.readInt(u32, be.asm_buf.code.items[i..][0..4], .little);
+        if ((w & 0xFFC0001F) == 0xF900001F) saw_imm_xzr = true; // STR XZR, [xn, #off]
+        if ((w & 0xFFE0FC1F) == 0xF820781F) saw_reg_xzr = true; // STR XZR, [xn, xm, LSL #3]
+    }
+    try testing.expect(saw_imm_xzr);
+    try testing.expect(saw_reg_xzr);
 }

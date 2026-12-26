@@ -441,6 +441,30 @@ pub const X64SsaBackend = struct {
         return v >= std.math.minInt(i32) and v <= std.math.maxInt(i32);
     }
 
+    /// Emits `mov qword ptr [base + disp], sign_ext(imm32)` (`REX.W C7 /0`).
+    fn emitMovMemImm32(self: *X64SsaBackend, base: x64.Register, disp: i32, imm: i32) !void {
+        const rex: u8 = 0x48 | (if (base.needsRexPrefix()) @as(u8, 0x01) else 0);
+        const rm: u8 = @as(u8, @intFromEnum(base)) & 0x7;
+        try self.asm_buf.code.append(self.asm_buf.allocator, rex);
+        try self.asm_buf.code.append(self.asm_buf.allocator, 0xC7);
+        if (disp == 0 and base != .rsp and base != .r12 and base != .rbp and base != .r13) {
+            try self.asm_buf.code.append(self.asm_buf.allocator, rm);
+        } else if (disp >= -128 and disp <= 127) {
+            try self.asm_buf.code.append(self.asm_buf.allocator, 0x40 | rm);
+            if (base == .rsp or base == .r12) try self.asm_buf.code.append(self.asm_buf.allocator, 0x24);
+            try self.asm_buf.code.append(self.asm_buf.allocator, @bitCast(@as(i8, @intCast(disp))));
+        } else {
+            try self.asm_buf.code.append(self.asm_buf.allocator, 0x80 | rm);
+            if (base == .rsp or base == .r12) try self.asm_buf.code.append(self.asm_buf.allocator, 0x24);
+            var db: [4]u8 = undefined;
+            std.mem.writeInt(i32, &db, disp, .little);
+            try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &db);
+        }
+        var ib: [4]u8 = undefined;
+        std.mem.writeInt(i32, &ib, imm, .little);
+        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &ib);
+    }
+
     fn buildColdAwareRpo(allocator: std.mem.Allocator, f: *const ir.FunctionIr) ![]ir.BlockId {
         const nb = f.blocks.items.len;
         if (nb == 0) return allocator.alloc(ir.BlockId, 0);
@@ -3539,6 +3563,10 @@ pub const X64SsaBackend = struct {
                 try self.storeRegToVal(plan, inst.id, .rax);
             },
             .set_packed_elem => {
+                const imm_val: ?i32 = if (inst.c != ir.NONE_VAL and plan.locs[inst.c] == .inline_const and fitsI32(plan.locs[inst.c].inline_const))
+                    @intCast(plan.locs[inst.c].inline_const)
+                else
+                    null;
                 // Constant-index fast path (`0 <= idx <= 268435455`): immediate displacement `[r10 + idx*8]` + `cmp r10, imm32`!
                 if (inst.b != ir.NONE_VAL and plan.locs[inst.b] == .inline_const) {
                     const idx_i = plan.locs[inst.b].inline_const;
@@ -3547,19 +3575,27 @@ pub const X64SsaBackend = struct {
                         if (inst.shape_id == 1) {
                             const ra = try self.loadValToReg(plan, inst.a, .r10);
                             try self.asm_buf.movRegMem(.r10, ra, 0); // r10 = data
-                            const rc = try self.loadValToReg(plan, inst.c, .rax);
-                            try self.asm_buf.movMemReg(.r10, byte_off, rc);
+                            if (imm_val) |iv| {
+                                try self.emitMovMemImm32(.r10, byte_off, iv);
+                            } else {
+                                const rc = try self.loadValToReg(plan, inst.c, .rax);
+                                try self.asm_buf.movMemReg(.r10, byte_off, rc);
+                            }
                             return;
                         }
                         const ra = try self.loadValToReg(plan, inst.a, .rdx);
-                        const rc = try self.loadValToReg(plan, inst.c, .rax);
+                        const rc: x64.Register = if (imm_val != null) .rax else try self.loadValToReg(plan, inst.c, .rax);
                         try self.asm_buf.movRegMem(.r10, ra, 8); // r10 = len
                         try self.asm_buf.cmpRegImm(.r10, @intCast(idx_i));
                         const br_slow = self.asm_buf.code.items.len;
                         try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x76, 0x00 }); // jbe slow (len <= idx)
                         const fast_start = self.asm_buf.code.items.len;
                         try self.asm_buf.movRegMem(.r10, ra, 0); // r10 = data
-                        try self.asm_buf.movMemReg(.r10, byte_off, rc);
+                        if (imm_val) |iv| {
+                            try self.emitMovMemImm32(.r10, byte_off, iv);
+                        } else {
+                            try self.asm_buf.movMemReg(.r10, byte_off, rc);
+                        }
                         const br_done = self.asm_buf.code.items.len;
                         try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0xEB, 0x00 }); // jmp done
                         const slow_pos = self.asm_buf.code.items.len;
@@ -3568,8 +3604,12 @@ pub const X64SsaBackend = struct {
                         const a1 = self.argReg(1);
                         const a2 = self.argReg(2);
                         if (ra != .r10) try self.asm_buf.movRegReg(.r10, ra);
-                        if (rc != .rax) try self.asm_buf.movRegReg(.rax, rc);
-                        try self.asm_buf.movRegReg(a2, .rax);
+                        if (imm_val) |iv| {
+                            try self.asm_buf.movRegImm64(a2, iv);
+                        } else {
+                            if (rc != .rax) try self.asm_buf.movRegReg(.rax, rc);
+                            try self.asm_buf.movRegReg(a2, .rax);
+                        }
                         try self.asm_buf.movRegImm64(a1, idx_i);
                         try self.asm_buf.movRegReg(a0, .r10);
                         _ = try self.emitCallSymbol("__home_rt_packed_arr_set");
@@ -3584,25 +3624,40 @@ pub const X64SsaBackend = struct {
                     try self.asm_buf.movRegMem(.r10, ra, 0); // r10 = data
                     const rb = try self.loadValToReg(plan, inst.b, .rcx);
                     if (rb != .rcx) try self.asm_buf.movRegReg(.rcx, rb);
-                    const rc = try self.loadValToReg(plan, inst.c, .rax);
-                    if (rc != .rax) try self.asm_buf.movRegReg(.rax, rc);
-                    // mov [r10 + rcx*8], rax (49 89 04 CA)
-                    try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x49, 0x89, 0x04, 0xCA });
+                    if (imm_val) |iv| {
+                        // mov qword ptr [r10 + rcx*8], imm32 (49 C7 04 CA imm32)
+                        var bytes: [8]u8 = .{ 0x49, 0xC7, 0x04, 0xCA, 0, 0, 0, 0 };
+                        std.mem.writeInt(i32, bytes[4..8], iv, .little);
+                        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &bytes);
+                    } else {
+                        const rc = try self.loadValToReg(plan, inst.c, .rax);
+                        if (rc != .rax) try self.asm_buf.movRegReg(.rax, rc);
+                        // mov [r10 + rcx*8], rax (49 89 04 CA)
+                        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x49, 0x89, 0x04, 0xCA });
+                    }
                     return;
                 }
                 // Inline fast path when `idx < len` (zero C call overhead on in-bounds writes!)
                 const ra = try self.loadValToReg(plan, inst.a, .rdx);
                 const rb = try self.loadValToReg(plan, inst.b, .rcx);
                 if (rb != .rcx) try self.asm_buf.movRegReg(.rcx, rb);
-                const rc = try self.loadValToReg(plan, inst.c, .rax);
-                if (rc != .rax) try self.asm_buf.movRegReg(.rax, rc);
+                if (imm_val == null) {
+                    const rc = try self.loadValToReg(plan, inst.c, .rax);
+                    if (rc != .rax) try self.asm_buf.movRegReg(.rax, rc);
+                }
                 try self.asm_buf.movRegMem(.r10, ra, 8); // r10 = len
                 try self.asm_buf.cmpRegReg(.rcx, .r10);
                 const br_slow = self.asm_buf.code.items.len;
                 try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x73, 0x00 }); // jae slow
                 const fast_start = self.asm_buf.code.items.len;
                 try self.asm_buf.movRegMem(.r10, ra, 0); // r10 = data
-                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x49, 0x89, 0x04, 0xCA }); // mov [r10 + rcx*8], rax
+                if (imm_val) |iv| {
+                    var bytes: [8]u8 = .{ 0x49, 0xC7, 0x04, 0xCA, 0, 0, 0, 0 };
+                    std.mem.writeInt(i32, bytes[4..8], iv, .little);
+                    try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &bytes);
+                } else {
+                    try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x49, 0x89, 0x04, 0xCA }); // mov [r10 + rcx*8], rax
+                }
                 const br_done = self.asm_buf.code.items.len;
                 try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0xEB, 0x00 }); // jmp done
                 const slow_pos = self.asm_buf.code.items.len;
@@ -3610,15 +3665,23 @@ pub const X64SsaBackend = struct {
                 const a0 = self.argReg(0);
                 const a1 = self.argReg(1);
                 const a2 = self.argReg(2);
-                // Move (ra, rcx, rax) -> (a0, a1, a2) cleanly without clobbering (Win64 a0=rcx, a1=rdx, a2=r8; SysV a0=rdi, a1=rsi, a2=rdx).
+                // Move (ra, rcx, val) -> (a0, a1, a2) cleanly without clobbering (Win64 a0=rcx, a1=rdx, a2=r8; SysV a0=rdi, a1=rsi, a2=rdx).
                 if (self.abi == .win64) {
                     if (ra != .r10) try self.asm_buf.movRegReg(.r10, ra);
-                    try self.asm_buf.movRegReg(.r8, .rax); // a2 = val
+                    if (imm_val) |iv| {
+                        try self.asm_buf.movRegImm64(.r8, iv);
+                    } else {
+                        try self.asm_buf.movRegReg(.r8, .rax); // a2 = val
+                    }
                     try self.asm_buf.movRegReg(.rdx, .rcx); // a1 = idx
                     try self.asm_buf.movRegReg(.rcx, .r10); // a0 = arr
                 } else {
                     if (ra != .r10) try self.asm_buf.movRegReg(.r10, ra);
-                    try self.asm_buf.movRegReg(a2, .rax); // rdx = val
+                    if (imm_val) |iv| {
+                        try self.asm_buf.movRegImm64(a2, iv);
+                    } else {
+                        try self.asm_buf.movRegReg(a2, .rax); // rdx = val
+                    }
                     try self.asm_buf.movRegReg(a1, .rcx); // rsi = idx
                     try self.asm_buf.movRegReg(a0, .r10); // rdi = arr
                 }
@@ -3636,9 +3699,14 @@ pub const X64SsaBackend = struct {
             },
             .store_field => {
                 const ra = try self.loadValToReg(plan, inst.a, .rax);
-                const rb = try self.loadValToReg(plan, inst.b, .r10);
                 const off: i32 = @intCast(aot_rt.AotObjectHeader.SLOTS_OFFSET + @as(usize, inst.slot_index) * 8);
-                try self.asm_buf.movMemReg(ra, off, rb);
+                if (inst.b != ir.NONE_VAL and plan.locs[inst.b] == .inline_const and fitsI32(plan.locs[inst.b].inline_const)) {
+                    // Single-instruction direct immediate store: `mov qword ptr [ra + off], imm32`!
+                    try self.emitMovMemImm32(ra, off, @intCast(plan.locs[inst.b].inline_const));
+                } else {
+                    const rb = try self.loadValToReg(plan, inst.b, .r10);
+                    try self.asm_buf.movMemReg(ra, off, rb);
+                }
             },
             .print_i64, .print_f64, .print_str, .print_val, .print_i64_raw, .print_f64_raw, .print_str_raw, .print_val_raw => {
                 if (inst.op == .print_f64 or inst.op == .print_f64_raw) {
@@ -4402,4 +4470,37 @@ test "X64SsaBackend emits compact TEST r8 imm8, select (-1,0) setcc+neg, and tes
     // Compact `test r8, 16` (`F6 ... 10` or `A8 10`) instead of 7-byte `REX.W F7 /0 imm32`!
     try testing.expect(std.mem.indexOf(u8, code, &.{ 0xF6 }) != null or std.mem.indexOf(u8, code, &.{ 0xA8, 0x10 }) != null);
     try testing.expect(std.mem.indexOf(u8, code, &.{ 0x45, 0x31, 0xD2 }) != null); // xor r10d, r10d
+}
+
+test "X64SsaBackend emits direct imm32 memory stores for store_field and packed array writes" {
+    const testing = std.testing;
+    var mod = ir.ModuleIr.init(testing.allocator);
+    defer mod.deinit();
+
+    var f = try ir.FunctionIr.init(testing.allocator, "immMemStores", .void_t);
+    try f.param_types.appendSlice(testing.allocator, &.{ .aot_obj_t, .js_array_t, .i64_t });
+    const b0 = try f.addBlock();
+    const obj = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .aot_obj_t, .imm_i64 = 0 });
+    const arr = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .js_array_t, .imm_i64 = 1 });
+    const idx = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 2 });
+    const k0 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+    const k2 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 2 });
+    const k42 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 42 });
+    _ = try f.emit(b0, .{ .id = 0, .op = .store_field, .ty = .void_t, .a = obj, .b = k0, .slot_index = 1 });
+    _ = try f.emit(b0, .{ .id = 0, .op = .set_packed_elem, .ty = .void_t, .a = arr, .b = k2, .c = k42, .shape_id = 1 });
+    _ = try f.emit(b0, .{ .id = 0, .op = .set_packed_elem, .ty = .void_t, .a = arr, .b = idx, .c = k0, .shape_id = 1 });
+    _ = try f.emit(b0, .{ .id = 0, .op = .ret, .ty = .void_t });
+    try mod.functions.append(testing.allocator, f);
+    try mod.verify();
+
+    var be = X64SsaBackend.init(testing.allocator, .sysv, .elf);
+    defer be.deinit();
+    try be.emitFunction(&mod.functions.items[0], &mod);
+    const code = be.asm_buf.code.items;
+    // Direct `mov qword ptr [r10 + 16], 42` (`49 C7 42 10 2A 00 00 00`)!
+    try testing.expect(std.mem.indexOf(u8, code, &.{ 0x49, 0xC7, 0x42, 0x10, 0x2A, 0x00, 0x00, 0x00 }) != null);
+    // Direct `mov qword ptr [r10 + rcx*8], 0` (`49 C7 04 CA 00 00 00 00`)!
+    try testing.expect(std.mem.indexOf(u8, code, &.{ 0x49, 0xC7, 0x04, 0xCA, 0x00, 0x00, 0x00, 0x00 }) != null);
+    // Zero reg-to-mem `[r10 + rcx*8]` store!
+    try testing.expect(std.mem.indexOf(u8, code, &.{ 0x49, 0x89, 0x04, 0xCA }) == null);
 }
