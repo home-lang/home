@@ -716,26 +716,122 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   };
 
   // ---- node:querystring ----
+  const qsNoEscape = new Int8Array(128);
+  for (let i = 0; i < 128; i++) {
+    // Unescaped in Node querystring.escape: A-Z a-z 0-9 - _ . ! ~ * ' ( )
+    if (
+      (i >= 0x30 && i <= 0x39) || (i >= 0x41 && i <= 0x5a) || (i >= 0x61 && i <= 0x7a) ||
+      i === 0x21 || i === 0x27 || i === 0x28 || i === 0x29 || i === 0x2a ||
+      i === 0x2d || i === 0x2e || i === 0x5f || i === 0x7e
+    ) qsNoEscape[i] = 1;
+  }
+  const qsHexTable = new Array(256);
+  for (let i = 0; i < 256; i++) qsHexTable[i] = '%' + (i < 16 ? '0' : '') + i.toString(16).toUpperCase();
+
   function qsEscape(str) {
-    return encodeURIComponent(String(str)).replace(/[!'()*]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+    if (typeof str !== 'string') {
+      if (typeof str === 'object') str = String(str);
+      else str = '' + str;
+    }
+    const len = str.length;
+    if (len === 0) return '';
+    let out = '';
+    let lastPos = 0;
+    for (let i = 0; i < len; i++) {
+      let c = str.charCodeAt(i);
+      if (c < 0x80) {
+        if (qsNoEscape[c] === 1) continue;
+        if (lastPos < i) out += str.slice(lastPos, i);
+        out += qsHexTable[c];
+        lastPos = i + 1;
+        continue;
+      }
+      if (lastPos < i) out += str.slice(lastPos, i);
+      if (c < 0x800) {
+        out += qsHexTable[0xc0 | (c >> 6)] + qsHexTable[0x80 | (c & 0x3f)];
+        lastPos = i + 1;
+        continue;
+      }
+      if (c < 0xd800 || c >= 0xe000) {
+        out += qsHexTable[0xe0 | (c >> 12)] + qsHexTable[0x80 | ((c >> 6) & 0x3f)] + qsHexTable[0x80 | (c & 0x3f)];
+        lastPos = i + 1;
+        continue;
+      }
+      if (c >= 0xdc00) {
+        const err = new URIError('URI malformed');
+        err.code = 'ERR_INVALID_URI';
+        throw err;
+      }
+      if (i + 1 >= len) {
+        const err = new URIError('URI malformed');
+        err.code = 'ERR_INVALID_URI';
+        throw err;
+      }
+      const c2 = str.charCodeAt(++i);
+      const cp = 0x10000 + (((c - 0xd800) << 10) + (c2 & 0x3ff));
+      out += qsHexTable[0xf0 | (cp >> 18)] +
+        qsHexTable[0x80 | ((cp >> 12) & 0x3f)] +
+        qsHexTable[0x80 | ((cp >> 6) & 0x3f)] +
+        qsHexTable[0x80 | (cp & 0x3f)];
+      lastPos = i + 1;
+    }
+    if (lastPos === 0) return str;
+    if (lastPos < len) return out + str.slice(lastPos);
+    return out;
   }
   function qsUnescape(str) {
-    const s = String(str).replace(/\+/g, ' ');
-    try { return decodeURIComponent(s); } catch { return s; }
+    const s = '' + str;
+    const plusFixed = s.indexOf('+') === -1 ? s : s.replace(/\+/g, ' ');
+    if (plusFixed.indexOf('%') === -1) return plusFixed;
+    try { return decodeURIComponent(plusFixed); } catch {}
+    // Fallback: preserve literal Unicode code units and decode valid %XX byte sequences
+    const hexVal = (c) => (c >= 48 && c <= 57 ? c - 48 : (c >= 65 && c <= 70 ? c - 55 : (c >= 97 && c <= 102 ? c - 87 : -1)));
+    let out = '';
+    const bytes = [];
+    const flushBytes = () => {
+      if (bytes.length > 0) {
+        out += Buffer.from(bytes).toString('utf8');
+        bytes.length = 0;
+      }
+    };
+    for (let i = 0; i < plusFixed.length; i++) {
+      const c = plusFixed.charCodeAt(i);
+      if (c === 37 && i + 2 < plusFixed.length) {
+        const hi = hexVal(plusFixed.charCodeAt(i + 1));
+        const lo = hexVal(plusFixed.charCodeAt(i + 2));
+        if (hi !== -1 && lo !== -1) {
+          bytes.push((hi << 4) | lo);
+          i += 2;
+          continue;
+        }
+      }
+      flushBytes();
+      out += plusFixed[i];
+    }
+    flushBytes();
+    return out;
   }
-  function qsParse(str, sep = '&', eq = '=', options = {}) {
+  function qsParse(str, sep, eq, options) {
     const obj = Object.create(null);
     if (typeof str !== 'string' || str.length === 0) return obj;
-    const maxKeys = typeof options.maxKeys === 'number' ? options.maxKeys : 1000;
-    const decode = typeof options.decodeURIComponent === 'function' ? options.decodeURIComponent : qsUnescape;
-    const parts = str.split(sep || '&');
-    const limit = maxKeys > 0 ? Math.min(parts.length, maxKeys) : parts.length;
-    for (let i = 0; i < limit; i++) {
+    const sepStr = (sep === undefined || sep === null || sep === '') ? '&' : String(sep);
+    const eqStr = (eq === undefined || eq === null || eq === '') ? '=' : String(eq);
+    let maxKeys = 1000;
+    if (options && typeof options.maxKeys === 'number') {
+      maxKeys = options.maxKeys;
+    }
+    const decode = (options && typeof options.decodeURIComponent === 'function') ? options.decodeURIComponent : qsUnescape;
+    const parts = str.split(sepStr);
+    const limit = (Number.isFinite(maxKeys) && maxKeys > 0) ? Math.min(parts.length, maxKeys) : parts.length;
+    let count = 0;
+    for (let i = 0; i < parts.length; i++) {
+      if (Number.isFinite(maxKeys) && maxKeys > 0 && count >= maxKeys) break;
       const part = parts[i];
       if (!part) continue;
-      const eqIdx = part.indexOf(eq || '=');
+      count++;
+      const eqIdx = part.indexOf(eqStr);
       const rawK = eqIdx >= 0 ? part.slice(0, eqIdx) : part;
-      const rawV = eqIdx >= 0 ? part.slice(eqIdx + (eq || '=').length) : '';
+      const rawV = eqIdx >= 0 ? part.slice(eqIdx + eqStr.length) : '';
       const k = decode(rawK);
       const v = decode(rawV);
       if (!(k in obj)) obj[k] = v;
@@ -744,24 +840,28 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     }
     return obj;
   }
-  function qsStringify(obj, sep = '&', eq = '=', options = {}) {
+  function qsStringifyPrimitive(v, encode) {
+    if (typeof v === 'string') return v.length ? encode(v) : '';
+    if (typeof v === 'number') return Number.isFinite(v) ? '' + v : '';
+    if (typeof v === 'bigint') return '' + v;
+    if (typeof v === 'boolean') return v ? 'true' : 'false';
+    return '';
+  }
+  function qsStringify(obj, sep, eq, options) {
     if (obj === null || typeof obj !== 'object') return '';
-    const encode = typeof options.encodeURIComponent === 'function' ? options.encodeURIComponent : qsEscape;
-    const s = sep === undefined || sep === null ? '&' : String(sep);
-    const e = eq === undefined || eq === null ? '=' : String(eq);
+    const encode = (options && typeof options.encodeURIComponent === 'function') ? options.encodeURIComponent : qsEscape;
+    const s = (sep === undefined || sep === null) ? '&' : String(sep);
+    const e = (eq === undefined || eq === null) ? '=' : String(eq);
     const pairs = [];
     for (const key of Object.keys(obj)) {
       const val = obj[key];
       const ks = encode(key) + e;
       if (Array.isArray(val)) {
         for (let i = 0; i < val.length; i++) {
-          const item = val[i];
-          const vs = (typeof item === 'string' || typeof item === 'boolean' || (typeof item === 'number' && Number.isFinite(item))) ? encode(String(item)) : '';
-          pairs.push(ks + vs);
+          pairs.push(ks + qsStringifyPrimitive(val[i], encode));
         }
       } else {
-        const vs = (typeof val === 'string' || typeof val === 'boolean' || (typeof val === 'number' && Number.isFinite(val))) ? encode(String(val)) : '';
-        pairs.push(ks + vs);
+        pairs.push(ks + qsStringifyPrimitive(val, encode));
       }
     }
     return pairs.join(s);
