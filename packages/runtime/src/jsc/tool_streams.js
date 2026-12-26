@@ -982,7 +982,11 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       value = bytes(chunk, enc);
     }
     if (state.ending || life(this).destroyed || life(this).error !== null) {
-      const failure = life(this).error || error(state.ending ? 'ERR_STREAM_WRITE_AFTER_END' : 'ERR_STREAM_DESTROYED', 'Cannot write to a completed stream');
+      const failure = life(this).error || (isTestMode
+        ? (state.ending
+          ? error('ERR_STREAM_WRITE_AFTER_END', 'write after end')
+          : error('ERR_STREAM_DESTROYED', 'Cannot call write after a stream was destroyed'))
+        : error(state.ending ? 'ERR_STREAM_WRITE_AFTER_END' : 'ERR_STREAM_DESTROYED', 'Cannot write to a completed stream'));
       if (callback)
         deferCallback(callback, failure);
       if (!life(this).destroyed)

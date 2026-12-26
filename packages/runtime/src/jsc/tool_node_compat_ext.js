@@ -622,8 +622,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return `an instance of ${val && val.constructor && val.constructor.name || 'Object'}`;
     }
 
-    function validateZlibOpts(opts, isInflate) {
-      if (opts === undefined || opts === null || typeof opts !== 'object') return {};
+    function validateZlibOpts(opts, windowBitsMode) {
+      if (opts === undefined || opts === null) return {};
+      if (typeof opts !== 'object') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object. Received ${fmtZlibReceived(opts)}`, TypeError);
+      }
       if (opts.chunkSize !== undefined) {
         if (typeof opts.chunkSize !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.chunkSize" property must be of type number. Received ${fmtZlibReceived(opts.chunkSize)}`, TypeError);
         if (!Number.isFinite(opts.chunkSize)) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.chunkSize" is out of range. It must be a finite number. Received ${opts.chunkSize}`, RangeError);
@@ -632,37 +635,43 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (opts.windowBits !== undefined) {
         if (typeof opts.windowBits !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.windowBits" property must be of type number. Received ${fmtZlibReceived(opts.windowBits)}`, TypeError);
         if (!Number.isFinite(opts.windowBits)) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.windowBits" is out of range. It must be a finite number. Received ${opts.windowBits}`, RangeError);
-        const minW = isInflate ? 0 : 8;
-        if ((isInflate ? (opts.windowBits !== 0 && (opts.windowBits < 8 || opts.windowBits > 15)) : (opts.windowBits < minW || opts.windowBits > 15))) {
+        const allowZero = windowBitsMode === 'inflate';
+        const minW = windowBitsMode === 'gzip' ? 9 : 8;
+        if (allowZero ? (opts.windowBits !== 0 && (opts.windowBits < minW || opts.windowBits > 15)) : (opts.windowBits < minW || opts.windowBits > 15)) {
           throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.windowBits" is out of range. It must be >= ${minW} and <= 15. Received ${opts.windowBits}`, RangeError);
         }
       }
       if (opts.level !== undefined) {
         if (typeof opts.level !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.level" property must be of type number. Received ${fmtZlibReceived(opts.level)}`, TypeError);
-        if (!Number.isFinite(opts.level) || opts.level < -1 || opts.level > 9) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.level" is out of range. It must be >= -1 and <= 9. Received ${opts.level}`, RangeError);
+        if (!Number.isFinite(opts.level)) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.level" is out of range. It must be a finite number. Received ${opts.level}`, RangeError);
+        if (opts.level < -1 || opts.level > 9) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.level" is out of range. It must be >= -1 and <= 9. Received ${opts.level}`, RangeError);
       }
       if (opts.memLevel !== undefined) {
         if (typeof opts.memLevel !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.memLevel" property must be of type number. Received ${fmtZlibReceived(opts.memLevel)}`, TypeError);
-        if (!Number.isFinite(opts.memLevel) || opts.memLevel < 1 || opts.memLevel > 9) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.memLevel" is out of range. It must be >= 1 and <= 9. Received ${opts.memLevel}`, RangeError);
+        if (!Number.isFinite(opts.memLevel)) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.memLevel" is out of range. It must be a finite number. Received ${opts.memLevel}`, RangeError);
+        if (opts.memLevel < 1 || opts.memLevel > 9) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.memLevel" is out of range. It must be >= 1 and <= 9. Received ${opts.memLevel}`, RangeError);
       }
       if (opts.strategy !== undefined) {
         if (typeof opts.strategy !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.strategy" property must be of type number. Received ${fmtZlibReceived(opts.strategy)}`, TypeError);
-        if (!Number.isFinite(opts.strategy) || opts.strategy < 0 || opts.strategy > 4) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.strategy" is out of range. Received ${opts.strategy}`, RangeError);
+        if (!Number.isFinite(opts.strategy)) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.strategy" is out of range. It must be a finite number. Received ${opts.strategy}`, RangeError);
+        if (opts.strategy < 0 || opts.strategy > 4) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.strategy" is out of range. It must be >= 0 and <= 4. Received ${opts.strategy}`, RangeError);
       }
       if (opts.flush !== undefined) {
         if (typeof opts.flush !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.flush" property must be of type number. Received ${fmtZlibReceived(opts.flush)}`, TypeError);
-        if (!Number.isFinite(opts.flush) || opts.flush < 0 || opts.flush > 5) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.flush" is out of range. Received ${opts.flush}`, RangeError);
+        if (!Number.isFinite(opts.flush)) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.flush" is out of range. It must be a finite number. Received ${opts.flush}`, RangeError);
+        if (opts.flush < 0 || opts.flush > 5) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.flush" is out of range. It must be >= 0 and <= 5. Received ${opts.flush}`, RangeError);
       }
       if (opts.finishFlush !== undefined) {
         if (typeof opts.finishFlush !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.finishFlush" property must be of type number. Received ${fmtZlibReceived(opts.finishFlush)}`, TypeError);
-        if (!Number.isFinite(opts.finishFlush) || opts.finishFlush < 0 || opts.finishFlush > 5) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.finishFlush" is out of range. Received ${opts.finishFlush}`, RangeError);
+        if (!Number.isFinite(opts.finishFlush)) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.finishFlush" is out of range. It must be a finite number. Received ${opts.finishFlush}`, RangeError);
+        if (opts.finishFlush < 0 || opts.finishFlush > 5) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.finishFlush" is out of range. It must be >= 0 and <= 5. Received ${opts.finishFlush}`, RangeError);
       }
       if (opts.dictionary !== undefined && !ArrayBuffer.isView(opts.dictionary) && !(opts.dictionary instanceof ArrayBuffer)) {
         throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.dictionary" property must be an instance of Buffer, TypedArray, DataView, or ArrayBuffer. Received ${fmtZlibReceived(opts.dictionary)}`, TypeError);
       }
       if (opts.maxOutputLength !== undefined) {
         if (typeof opts.maxOutputLength !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.maxOutputLength" property must be of type number. Received ${fmtZlibReceived(opts.maxOutputLength)}`, TypeError);
-        if (!Number.isFinite(opts.maxOutputLength) || opts.maxOutputLength < 0) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.maxOutputLength" is out of range. Received ${opts.maxOutputLength}`, RangeError);
+        if (!Number.isFinite(opts.maxOutputLength) || opts.maxOutputLength < 1) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.maxOutputLength" is out of range. Received ${opts.maxOutputLength}`, RangeError);
       }
       return opts;
     }
@@ -672,7 +681,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (ArrayBuffer.isView(input)) return Buffer.from(input.buffer, input.byteOffset, input.byteLength);
       if (input instanceof ArrayBuffer) return Buffer.from(input);
       if (typeof input === 'string') return Buffer.from(input, 'utf8');
-      throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "chunk" argument must be of type string or an instance of Buffer, TypedArray, DataView, or ArrayBuffer.', TypeError);
+      throw nodeErr('ERR_INVALID_ARG_TYPE', `The "buffer" argument must be of type string, Buffer, TypedArray, DataView, or ArrayBuffer. Received ${fmtZlibReceived(input)}`, TypeError);
     }
 
     function applyMaxOutput(buf, opts, EngineCtor, inputLen) {
@@ -770,23 +779,23 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
     let Gzip, Gunzip, Deflate, Inflate, DeflateRaw, InflateRaw, Unzip, ZstdCompress, ZstdDecompress;
 
-    function wrapSync(origFn, storedFn, getEngineCtor) {
+    function wrapSync(origFn, storedFn, getEngineCtor, windowBitsMode) {
       return function(input, opts) {
-        const o = validateZlibOpts(opts);
+        const o = validateZlibOpts(opts, windowBitsMode);
         const buf = toZlibInput(input);
         const res = (o.level === 0 && typeof storedFn === 'function') ? storedFn(buf) : origFn(buf);
         return applyMaxOutput(res, o, getEngineCtor ? getEngineCtor() : null, buf.byteLength);
       };
     }
 
-    zlib.gzipSync = wrapSync(origGzipSync, encodeGzipStored, () => Gzip);
-    zlib.gunzipSync = wrapSync(origGunzipSync, null, () => Gunzip);
-    zlib.deflateSync = wrapSync(origDeflateSync, encodeZlibStored, () => Deflate);
-    zlib.inflateSync = wrapSync(origInflateSync, null, () => Inflate);
-    zlib.deflateRawSync = wrapSync(origDeflateRawSync, encodeDeflateRawStored, () => DeflateRaw);
-    zlib.inflateRawSync = wrapSync(origInflateRawSync, null, () => InflateRaw);
+    zlib.gzipSync = wrapSync(origGzipSync, encodeGzipStored, () => Gzip, 'gzip');
+    zlib.gunzipSync = wrapSync(origGunzipSync, null, () => Gunzip, 'inflate');
+    zlib.deflateSync = wrapSync(origDeflateSync, encodeZlibStored, () => Deflate, 'deflate');
+    zlib.inflateSync = wrapSync(origInflateSync, null, () => Inflate, 'inflate');
+    zlib.deflateRawSync = wrapSync(origDeflateRawSync, encodeDeflateRawStored, () => DeflateRaw, 'deflate');
+    zlib.inflateRawSync = wrapSync(origInflateRawSync, null, () => InflateRaw, 'deflate');
     zlib.unzipSync = function unzipSync(input, opts) {
-      const o = validateZlibOpts(opts);
+      const o = validateZlibOpts(opts, 'inflate');
       const buf = toZlibInput(input);
       const isGzip = buf.byteLength >= 2 && buf[0] === 0x1f && buf[1] === 0x8b;
       const res = isGzip ? origGunzipSync(buf) : origInflateSync(buf);
@@ -833,12 +842,21 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     if (typeof zlib.zstdCompressSync === 'function') zlib.zstdCompress = wrapAsync(zlib.zstdCompressSync);
     if (typeof zlib.zstdDecompressSync === 'function') zlib.zstdDecompress = wrapAsync(zlib.zstdDecompressSync);
 
-    function ZlibBase(syncFn, opts, isInflate) {
-      if (!(this instanceof ZlibBase)) return new ZlibBase(syncFn, opts, isInflate);
-      const o = validateZlibOpts(opts, isInflate);
+    function makeZlibDataErr(msg, errno) {
+      const e = new Error(msg || 'incorrect header check');
+      e.code = 'Z_DATA_ERROR';
+      e.errno = errno !== undefined ? errno : -3;
+      return e;
+    }
+
+    function ZlibBase(syncFn, opts, windowBitsMode, modeName) {
+      if (!(this instanceof ZlibBase)) return new ZlibBase(syncFn, opts, windowBitsMode, modeName);
+      const o = validateZlibOpts(opts, windowBitsMode);
       Transform.call(this, o.highWaterMark !== undefined ? { highWaterMark: o.highWaterMark } : undefined);
       this._zlibSyncFn = syncFn;
       this._zlibOpts = o;
+      this._zlibMode = modeName || '';
+      this._zlibHeaderChecked = false;
       this._zlibChunks = [];
       this._handle = {};
       this.bytesWritten = 0;
@@ -846,6 +864,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
     Object.setPrototypeOf(ZlibBase.prototype, Transform.prototype);
     Object.setPrototypeOf(ZlibBase, Transform);
+    ZlibBase.prototype.write = function write(chunk, encoding, cb) {
+      if (typeof chunk !== 'string' && !ArrayBuffer.isView(chunk) && !(chunk instanceof ArrayBuffer)) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "chunk" argument must be of type string or an instance of Buffer or Uint8Array. Received ${fmtZlibReceived(chunk)}`, TypeError);
+      }
+      return Transform.prototype.write.call(this, chunk, encoding, cb);
+    };
     ZlibBase.prototype._destroy = function _destroy(err, cb) {
       this._handle = null;
       this._zlibChunks = [];
@@ -857,6 +881,46 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const b = toZlibInput(chunk);
         this.bytesWritten += b.byteLength;
         this._zlibChunks.push(b);
+        if (!this._zlibHeaderChecked) {
+          const all = this._zlibChunks.length === 1 ? this._zlibChunks[0] : Buffer.concat(this._zlibChunks);
+          const m = this._zlibMode;
+          if (m === 'Gunzip' && all.byteLength >= 2) {
+            this._zlibHeaderChecked = true;
+            if (all[0] !== 0x1f || all[1] !== 0x8b) { cb(makeZlibDataErr('incorrect header check', -3)); return; }
+          } else if (m === 'Inflate' && all.byteLength >= 2) {
+            this._zlibHeaderChecked = true;
+            if ((all[0] & 0x0f) !== 8 || (all[0] >> 4) > 7 || ((all[0] * 256 + all[1]) % 31) !== 0) {
+              cb(makeZlibDataErr('incorrect header check', -3)); return;
+            }
+          } else if (m === 'Unzip' && all.byteLength >= 2) {
+            this._zlibHeaderChecked = true;
+            const isGz = all[0] === 0x1f && all[1] === 0x8b;
+            const isZl = (all[0] & 0x0f) === 8 && (all[0] >> 4) <= 7 && ((all[0] * 256 + all[1]) % 31) === 0;
+            if (!isGz && !isZl) { cb(makeZlibDataErr('incorrect header check', -3)); return; }
+          } else if (m === 'ZstdDecompress' && all.byteLength >= 4) {
+            this._zlibHeaderChecked = true;
+            const isZstd = all[0] === 0x28 && all[1] === 0xb5 && all[2] === 0x2f && all[3] === 0xfd;
+            const isSkip = (all[0] & 0xf0) === 0x50 && all[1] === 0x2a && all[2] === 0x4d && all[3] === 0x18;
+            if (!isZstd && !isSkip) { cb(makeZlibDataErr('Unknown frame descriptor', -3)); return; }
+          } else if (m === 'InflateRaw' && all.byteLength >= 1) {
+            const btype = (all[0] >> 1) & 3;
+            if (btype === 3) {
+              this._zlibHeaderChecked = true;
+              cb(makeZlibDataErr('invalid block type', -3)); return;
+            }
+            if (all.byteLength >= 16) {
+              this._zlibHeaderChecked = true;
+              try {
+                this._zlibSyncFn(all, Object.assign({}, this._zlibOpts, { info: false }));
+              } catch (e) {
+                const em = String((e && e.message) || '');
+                if (!/eof|truncat|unexpected end|buf_error/i.test(em)) {
+                  cb(e); return;
+                }
+              }
+            }
+          }
+        }
         cb();
       } catch (err) {
         cb(err);
@@ -879,27 +943,33 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (typeof kind === 'function') { cb = kind; kind = 3; }
       if (kind !== undefined) {
         if (typeof kind !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "kind" argument must be of type number. Received ${fmtZlibReceived(kind)}`, TypeError);
-        if (!Number.isFinite(kind) || kind < 0 || kind > 5) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "kind" is out of range. Received ${kind}`, RangeError);
+        if (!Number.isFinite(kind)) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "kind" is out of range. It must be a finite number. Received ${kind}`, RangeError);
+        if (kind < 0 || kind > 5) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "kind" is out of range. It must be >= 0 and <= 5. Received ${kind}`, RangeError);
       }
       if (typeof cb === 'function') queueMicrotask(() => cb());
     };
     ZlibBase.prototype.params = function params(level, strategy, cb) {
-      if (typeof level !== 'number' || level < -1 || level > 9) throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "level" is out of range.', RangeError);
-      if (typeof strategy !== 'number' || strategy < 0 || strategy > 4) throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "strategy" is out of range.', RangeError);
+      if (typeof level !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "level" argument must be of type number. Received ${fmtZlibReceived(level)}`, TypeError);
+      if (!Number.isFinite(level)) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "level" is out of range. It must be a finite number. Received ${level}`, RangeError);
+      if (level < -1 || level > 9) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "level" is out of range. It must be >= -1 and <= 9. Received ${level}`, RangeError);
+      if (typeof strategy !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "strategy" argument must be of type number. Received ${fmtZlibReceived(strategy)}`, TypeError);
+      if (!Number.isFinite(strategy)) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "strategy" is out of range. It must be a finite number. Received ${strategy}`, RangeError);
+      if (strategy < 0 || strategy > 4) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "strategy" is out of range. It must be >= 0 and <= 4. Received ${strategy}`, RangeError);
       if (typeof cb === 'function') queueMicrotask(() => cb());
     };
     ZlibBase.prototype.reset = function reset() {
       this._zlibChunks = [];
+      this._zlibHeaderChecked = false;
     };
     ZlibBase.prototype.close = function close(cb) {
       this.destroy();
       if (typeof cb === 'function') queueMicrotask(() => cb());
     };
 
-    function makeZlibCtor(name, syncFn, isInflate) {
+    function makeZlibCtor(name, syncFn, windowBitsMode) {
       function Ctor(o) {
         if (!(this instanceof Ctor)) return new Ctor(o);
-        ZlibBase.call(this, syncFn, o, isInflate);
+        ZlibBase.call(this, syncFn, o, windowBitsMode, name);
       }
       Object.defineProperty(Ctor, 'name', { value: name });
       Object.setPrototypeOf(Ctor.prototype, ZlibBase.prototype);
@@ -907,15 +977,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return Ctor;
     }
 
-    Gzip = makeZlibCtor('Gzip', zlib.gzipSync, false);
-    Gunzip = makeZlibCtor('Gunzip', zlib.gunzipSync, true);
-    Deflate = makeZlibCtor('Deflate', zlib.deflateSync, false);
-    Inflate = makeZlibCtor('Inflate', zlib.inflateSync, true);
-    DeflateRaw = makeZlibCtor('DeflateRaw', zlib.deflateRawSync, false);
-    InflateRaw = makeZlibCtor('InflateRaw', zlib.inflateRawSync, true);
-    Unzip = makeZlibCtor('Unzip', zlib.unzipSync, true);
-    ZstdCompress = typeof zlib.zstdCompressSync === 'function' ? makeZlibCtor('ZstdCompress', zlib.zstdCompressSync, false) : null;
-    ZstdDecompress = typeof zlib.zstdDecompressSync === 'function' ? makeZlibCtor('ZstdDecompress', zlib.zstdDecompressSync, true) : null;
+    Gzip = makeZlibCtor('Gzip', zlib.gzipSync, 'gzip');
+    Gunzip = makeZlibCtor('Gunzip', zlib.gunzipSync, 'inflate');
+    Deflate = makeZlibCtor('Deflate', zlib.deflateSync, 'deflate');
+    Inflate = makeZlibCtor('Inflate', zlib.inflateSync, 'inflate');
+    DeflateRaw = makeZlibCtor('DeflateRaw', zlib.deflateRawSync, 'deflate');
+    InflateRaw = makeZlibCtor('InflateRaw', zlib.inflateRawSync, 'deflate');
+    Unzip = makeZlibCtor('Unzip', zlib.unzipSync, 'inflate');
+    ZstdCompress = typeof zlib.zstdCompressSync === 'function' ? makeZlibCtor('ZstdCompress', zlib.zstdCompressSync, 'deflate') : null;
+    ZstdDecompress = typeof zlib.zstdDecompressSync === 'function' ? makeZlibCtor('ZstdDecompress', zlib.zstdDecompressSync, 'inflate') : null;
 
     zlib.ZlibBase = ZlibBase;
     zlib.Zlib = ZlibBase;
@@ -17357,12 +17427,51 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       EXCESS_OUTPUT: { code: 'ERR_BUFFER_TOO_LARGE', errno: -2, msg: 'Cannot create a Buffer larger than maxOutputLength' },
     };
 
-    function makeBrotliErr(kind) {
+    function makeBrotliErr(kind, maxOut) {
       const info = BROTLI_ERRORS[kind] || BROTLI_ERRORS.INVALID_METABLOCK;
-      const err = new Error(info.msg);
+      const Ctor = kind === 'EXCESS_OUTPUT' ? RangeError : Error;
+      const msg = kind === 'EXCESS_OUTPUT' && maxOut !== undefined
+        ? `Cannot create a Buffer larger than ${maxOut} bytes`
+        : info.msg;
+      const err = new Ctor(msg);
       err.code = info.code;
       err.errno = info.errno;
       return err;
+    }
+
+    function validateBrotliOpts(opts) {
+      if (opts === undefined || opts === null) return {};
+      if (typeof opts !== 'object') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.`, TypeError);
+      }
+      if (opts.chunkSize !== undefined) {
+        if (typeof opts.chunkSize !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.chunkSize" property must be of type number.', TypeError);
+        if (!Number.isFinite(opts.chunkSize) || opts.chunkSize < 64) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.chunkSize" is out of range. Received ${opts.chunkSize}`, RangeError);
+      }
+      if (opts.maxOutputLength !== undefined) {
+        if (typeof opts.maxOutputLength !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.maxOutputLength" property must be of type number.', TypeError);
+        if (!Number.isFinite(opts.maxOutputLength) || opts.maxOutputLength < 1) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.maxOutputLength" is out of range. Received ${opts.maxOutputLength}`, RangeError);
+      }
+      if (opts.flush !== undefined) {
+        if (typeof opts.flush !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.flush" property must be of type number.', TypeError);
+        if (!Number.isFinite(opts.flush) || opts.flush < 0 || opts.flush > 3) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.flush" is out of range. It must be >= 0 and <= 3. Received ${opts.flush}`, RangeError);
+      }
+      if (opts.finishFlush !== undefined) {
+        if (typeof opts.finishFlush !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.finishFlush" property must be of type number.', TypeError);
+        if (!Number.isFinite(opts.finishFlush) || opts.finishFlush < 0 || opts.finishFlush > 3) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.finishFlush" is out of range. It must be >= 0 and <= 3. Received ${opts.finishFlush}`, RangeError);
+      }
+      if (opts.params !== undefined) {
+        if (opts.params === null || typeof opts.params !== 'object') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.params" property must be of type object.', TypeError);
+        }
+        for (const k of Object.keys(opts.params)) {
+          const v = opts.params[k];
+          if (typeof v !== 'number' && typeof v !== 'boolean') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.params[${k}]" property must be of type number or boolean.`, TypeError);
+          }
+        }
+      }
+      return opts;
     }
 
     // Minimal RFC 7932 Brotli framing (uncompressed metablocks) with exact format/EOF error mapping
@@ -17475,7 +17584,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const byteOff = bitPos >> 3;
         if (byteOff + mLen > buf.length) throw makeBrotliErr('UNEXPECTED_EOF');
         totalLen += mLen;
-        if (totalLen > maxOut) throw makeBrotliErr('EXCESS_OUTPUT');
+        if (totalLen > maxOut) throw makeBrotliErr('EXCESS_OUTPUT', maxOut);
         chunks.push(buf.subarray(byteOff, byteOff + mLen));
         bitPos += mLen * 8;
       }
@@ -17486,21 +17595,34 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (typeof input === 'string') return Buffer.from(input, 'utf8');
       if (input instanceof ArrayBuffer) return Buffer.from(new Uint8Array(input).slice());
       if (ArrayBuffer.isView(input)) return Buffer.from(new Uint8Array(input.buffer, input.byteOffset, input.byteLength).slice());
-      throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "buffer" argument must be of type string or an instance of Buffer, TypedArray, or DataView.', TypeError);
+      throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "buffer" argument must be of type string, Buffer, TypedArray, DataView, or ArrayBuffer.', TypeError);
     }
 
-    zlib.brotliCompressSync = function brotliCompressSync(input, _opts) {
-      return brotliEncodeUncompressed(snapshotBytes(input));
+    zlib.brotliCompressSync = function brotliCompressSync(input, opts) {
+      const o = validateBrotliOpts(opts);
+      const raw = snapshotBytes(input);
+      const out = brotliEncodeUncompressed(raw);
+      if (typeof o.maxOutputLength === 'number' && out.byteLength > o.maxOutputLength) {
+        throw makeBrotliErr('EXCESS_OUTPUT', o.maxOutputLength);
+      }
+      if (o.info) return { buffer: out, engine: { bytesWritten: raw.byteLength, bytesRead: out.byteLength } };
+      return out;
     };
     zlib.brotliDecompressSync = function brotliDecompressSync(input, opts) {
-      return brotliDecodeUncompressed(snapshotBytes(input), opts);
+      const o = validateBrotliOpts(opts);
+      const raw = snapshotBytes(input);
+      const out = brotliDecodeUncompressed(raw, o);
+      if (o.info) return { buffer: out, engine: { bytesWritten: raw.byteLength, bytesRead: out.byteLength } };
+      return out;
     };
     // #516: Pin async input buffers immediately (copy synchronously before yielding) so caller mutation never races!
     for (const [asyncName, syncName] of [
       ['gzip', 'gzipSync'], ['gunzip', 'gunzipSync'],
       ['deflate', 'deflateSync'], ['inflate', 'inflateSync'],
       ['deflateRaw', 'deflateRawSync'], ['inflateRaw', 'inflateRawSync'],
+      ['unzip', 'unzipSync'],
       ['brotliCompress', 'brotliCompressSync'], ['brotliDecompress', 'brotliDecompressSync'],
+      ['zstdCompress', 'zstdCompressSync'], ['zstdDecompress', 'zstdDecompressSync'],
     ]) {
       if (typeof zlib[syncName] === 'function') {
         const syncFn = zlib[syncName];
@@ -17518,70 +17640,96 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
     if (builtins.stream && typeof builtins.stream.Transform === 'function') {
       const Transform = builtins.stream.Transform;
-      class BrotliCompress extends Transform {
-        constructor(opts) {
-          super(opts && typeof opts === 'object' && opts.highWaterMark !== undefined ? { highWaterMark: opts.highWaterMark } : undefined);
-          this._brChunks = [];
-          this._brOpts = opts;
-          this.bytesWritten = 0;
-        }
-        _transform(chunk, _enc, cb) {
-          try {
-            const b = snapshotBytes(chunk);
-            this.bytesWritten += b.length;
-            this._brChunks.push(b);
-            cb();
-          } catch (err) { cb(err); }
-        }
-        _flush(cb) {
-          try {
-            const out = zlib.brotliCompressSync(Buffer.concat(this._brChunks), this._brOpts);
-            this._brChunks = [];
-            if (out.length > 0) this.push(out);
-            cb();
-          } catch (err) { cb(err); }
-        }
-        flush(_kind, cb) {
-          if (typeof _kind === 'function') cb = _kind;
-          if (typeof cb === 'function') queueMicrotask(cb);
-        }
-        close(cb) {
-          this.destroy();
-          if (typeof cb === 'function') queueMicrotask(cb);
-        }
+      const BaseCtor = typeof zlib.ZlibBase === 'function' ? zlib.ZlibBase : Transform;
+      function BrotliCompress(opts) {
+        if (!(this instanceof BrotliCompress)) return new BrotliCompress(opts);
+        const o = validateBrotliOpts(opts);
+        Transform.call(this, o.highWaterMark !== undefined ? { highWaterMark: o.highWaterMark } : undefined);
+        this._brChunks = [];
+        this._brOpts = o;
+        this.bytesWritten = 0;
+        this.bytesRead = 0;
       }
-      class BrotliDecompress extends Transform {
-        constructor(opts) {
-          super(opts && typeof opts === 'object' && opts.highWaterMark !== undefined ? { highWaterMark: opts.highWaterMark } : undefined);
+      Object.setPrototypeOf(BrotliCompress.prototype, BaseCtor.prototype);
+      Object.setPrototypeOf(BrotliCompress, BaseCtor);
+      BrotliCompress.prototype._transform = function _transform(chunk, _enc, cb) {
+        try {
+          const b = snapshotBytes(chunk);
+          this.bytesWritten += b.length;
+          this._brChunks.push(b);
+          cb();
+        } catch (err) { cb(err); }
+      };
+      BrotliCompress.prototype._flush = function _flush(cb) {
+        try {
+          const out = zlib.brotliCompressSync(Buffer.concat(this._brChunks), Object.assign({}, this._brOpts, { info: false }));
           this._brChunks = [];
-          this._brOpts = opts;
-          this.bytesWritten = 0;
-        }
-        _transform(chunk, _enc, cb) {
-          try {
-            const b = snapshotBytes(chunk);
-            this.bytesWritten += b.length;
-            this._brChunks.push(b);
-            cb();
-          } catch (err) { cb(err); }
-        }
-        _flush(cb) {
-          try {
-            const out = zlib.brotliDecompressSync(Buffer.concat(this._brChunks), this._brOpts);
-            this._brChunks = [];
-            if (out.length > 0) this.push(out);
-            cb();
-          } catch (err) { cb(err); }
-        }
-        flush(_kind, cb) {
-          if (typeof _kind === 'function') cb = _kind;
-          if (typeof cb === 'function') queueMicrotask(cb);
-        }
-        close(cb) {
-          this.destroy();
-          if (typeof cb === 'function') queueMicrotask(cb);
-        }
+          this.bytesRead = out.length;
+          if (out.length > 0) this.push(out);
+          cb();
+        } catch (err) { cb(err); }
+      };
+      BrotliCompress.prototype.flush = function flush(_kind, cb) {
+        if (typeof _kind === 'function') cb = _kind;
+        if (typeof cb === 'function') queueMicrotask(cb);
+      };
+      BrotliCompress.prototype.close = function close(cb) {
+        this.destroy();
+        if (typeof cb === 'function') queueMicrotask(cb);
+      };
+
+      function BrotliDecompress(opts) {
+        if (!(this instanceof BrotliDecompress)) return new BrotliDecompress(opts);
+        const o = validateBrotliOpts(opts);
+        Transform.call(this, o.highWaterMark !== undefined ? { highWaterMark: o.highWaterMark } : undefined);
+        this._brChunks = [];
+        this._brOpts = o;
+        this._brHeaderChecked = false;
+        this.bytesWritten = 0;
+        this.bytesRead = 0;
       }
+      Object.setPrototypeOf(BrotliDecompress.prototype, BaseCtor.prototype);
+      Object.setPrototypeOf(BrotliDecompress, BaseCtor);
+      BrotliDecompress.prototype._transform = function _transform(chunk, _enc, cb) {
+        try {
+          const b = snapshotBytes(chunk);
+          this.bytesWritten += b.length;
+          this._brChunks.push(b);
+          if (!this._brHeaderChecked) {
+            const all = this._brChunks.length === 1 ? this._brChunks[0] : Buffer.concat(this._brChunks);
+            if (all.length >= 2) {
+              try {
+                brotliDecodeUncompressed(all, this._brOpts);
+                this._brHeaderChecked = true;
+              } catch (e) {
+                if (e && e.code !== 'ERR_BROTLI_DECODER_ERROR_UNREACHABLE') {
+                  this._brHeaderChecked = true;
+                  cb(e);
+                  return;
+                }
+              }
+            }
+          }
+          cb();
+        } catch (err) { cb(err); }
+      };
+      BrotliDecompress.prototype._flush = function _flush(cb) {
+        try {
+          const out = zlib.brotliDecompressSync(Buffer.concat(this._brChunks), Object.assign({}, this._brOpts, { info: false }));
+          this._brChunks = [];
+          this.bytesRead = out.length;
+          if (out.length > 0) this.push(out);
+          cb();
+        } catch (err) { cb(err); }
+      };
+      BrotliDecompress.prototype.flush = function flush(_kind, cb) {
+        if (typeof _kind === 'function') cb = _kind;
+        if (typeof cb === 'function') queueMicrotask(cb);
+      };
+      BrotliDecompress.prototype.close = function close(cb) {
+        this.destroy();
+        if (typeof cb === 'function') queueMicrotask(cb);
+      };
       zlib.BrotliCompress = BrotliCompress;
       zlib.BrotliDecompress = BrotliDecompress;
       zlib.createBrotliCompress = (opts) => new BrotliCompress(opts);
