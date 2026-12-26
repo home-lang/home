@@ -7584,9 +7584,25 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return s;
     };
 
-    // 20g. Enhanced stream.finished & stream.promises.finished & stream.pipeline supporting AbortSignal, non-owned EventEmitters, and async iterable stages
+    // 20g. Enhanced stream.finished & stream.promises.finished & stream.pipeline supporting AbortSignal, non-owned EventEmitters, Web Streams, and async iterable stages
     const origFinishedPromise = stream.promises.finished;
     const origPipelinePromise = stream.promises.pipeline;
+
+    function makeStreamAbortError(signal) {
+      const err = new Error('The operation was aborted');
+      err.name = 'AbortError';
+      err.code = 'ABORT_ERR';
+      if (signal && signal.reason !== undefined) err.cause = signal.reason;
+      return err;
+    }
+
+    function isWebStreamLike(s) {
+      return Boolean(s && typeof s === 'object' && (
+        typeof s.getReader === 'function' ||
+        typeof s.getWriter === 'function' ||
+        (s.readable && typeof s.readable.getReader === 'function' && s.writable && typeof s.writable.getWriter === 'function')
+      ));
+    }
 
     async function enhancedFinishedPromise(s, options) {
       const opts = options === undefined ? {} : options;
@@ -7594,16 +7610,68 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
       }
       const signal = opts.signal;
-      if (signal && signal.aborted) {
-        throw signal.reason || nodeErr('ABORT_ERR', 'The operation was aborted');
+      if (signal !== undefined && (signal === null || typeof signal !== 'object' || typeof signal.aborted !== 'boolean' || typeof signal.addEventListener !== 'function')) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.signal" property must be an instance of AbortSignal.', TypeError);
       }
-      const isOwned = s instanceof stream.Stream;
-      if (isOwned && !signal && opts.error === undefined) {
-        return origFinishedPromise(s, {
-          readable: opts.readable,
-          writable: opts.writable,
-          cleanup: opts.cleanup,
-        });
+      if (signal && signal.aborted) {
+        throw makeStreamAbortError(signal);
+      }
+      if (isWebStreamLike(s)) {
+        const waits = [];
+        if (s.readable && typeof s.readable.getReader === 'function' && opts.readable !== false) {
+          waits.push(enhancedFinishedPromise(s.readable, { signal, readable: true, writable: false }));
+        }
+        if (s.writable && typeof s.writable.getWriter === 'function' && opts.writable !== false) {
+          waits.push(enhancedFinishedPromise(s.writable, { signal, readable: false, writable: true }));
+        }
+        if (waits.length > 0) { await Promise.all(waits); return; }
+        if (typeof s.getReader === 'function') {
+          if (opts.readable === false) return;
+          const reader = s.getReader();
+          try {
+            await new Promise((resolve, reject) => {
+              const onAbort = () => reject(makeStreamAbortError(signal));
+              if (signal) signal.addEventListener('abort', onAbort, { once: true });
+              reader.closed.then(
+                () => { if (signal) signal.removeEventListener('abort', onAbort); resolve(); },
+                (err) => { if (signal) signal.removeEventListener('abort', onAbort); reject(err); }
+              );
+            });
+          } finally {
+            try { reader.releaseLock(); } catch {}
+          }
+          return;
+        }
+        if (typeof s.getWriter === 'function') {
+          if (opts.writable === false) return;
+          const writer = s.getWriter();
+          try {
+            await new Promise((resolve, reject) => {
+              const onAbort = () => reject(makeStreamAbortError(signal));
+              if (signal) signal.addEventListener('abort', onAbort, { once: true });
+              writer.closed.then(
+                () => { if (signal) signal.removeEventListener('abort', onAbort); resolve(); },
+                (err) => { if (signal) signal.removeEventListener('abort', onAbort); reject(err); }
+              );
+            });
+          } finally {
+            try { writer.releaseLock(); } catch {}
+          }
+          return;
+        }
+      }
+      const isOwned = s instanceof stream.Stream && (typeof s._read === 'function' || typeof s._write === 'function' || 'readableEnded' in s || 'writableFinished' in s);
+      const neitherSide = opts.readable === false && opts.writable === false;
+      if (isOwned && !signal && opts.error === undefined && !neitherSide) {
+        try {
+          return await origFinishedPromise(s, {
+            readable: opts.readable,
+            writable: opts.writable,
+            cleanup: opts.cleanup,
+          });
+        } catch (err) {
+          if (!err || (err.code !== 'ERR_HOME_UNSUPPORTED' && err.message !== 'Expected an owned Home stream')) throw err;
+        }
       }
       if (!s || typeof s.on !== 'function') {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "stream" argument must be an instance of Stream.', TypeError);
@@ -7629,7 +7697,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           else resolve();
         };
         const checkDone = () => {
-          if (s.errored) { settle(s.errored); return; }
+          if (opts.error !== false && s.errored) { settle(s.errored); return; }
           if ((!wantR || ended) && (!wantW || finished)) settle();
         };
         const onEnd = () => { ended = true; checkDone(); };
@@ -7639,14 +7707,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if ((!wantR || ended) && (!wantW || finished)) settle();
           else settle(nodeErr('ERR_STREAM_PREMATURE_CLOSE', 'Premature close'));
         };
-        const onAbort = () => settle(signal.reason || nodeErr('ABORT_ERR', 'The operation was aborted'));
+        const onAbort = () => settle(makeStreamAbortError(signal));
         if (signal && typeof signal.addEventListener === 'function') signal.addEventListener('abort', onAbort, { once: true });
         s.on('end', onEnd);
         s.on('finish', onFinish);
         s.on('error', onError);
         s.on('close', onClose);
         process.nextTick(() => {
-          if (s.closed) onClose();
+          if (s.closed || s.destroyed) onClose();
           else checkDone();
         });
       });
@@ -7665,16 +7733,30 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return function cleanup() { cancelled = true; };
     }
 
+    function isPipelineOptionsObj(val) {
+      if (!val || typeof val !== 'object') return false;
+      if (val instanceof stream.Stream) return false;
+      if (typeof val.on === 'function' || typeof val.pipe === 'function' || typeof val.write === 'function') return false;
+      if (typeof val[Symbol.asyncIterator] === 'function' || typeof val[Symbol.iterator] === 'function') return false;
+      if (isWebStreamLike(val)) return false;
+      return ('signal' in val || 'end' in val);
+    }
+
     async function enhancedPipelinePromise(...args) {
       let opts = {};
-      let stages = args;
-      if (Array.isArray(args[0])) {
-        stages = args[0];
-        if (args.length > 1 && args[1] && typeof args[1] === 'object') opts = args[1];
+      let stages = args.slice();
+      if (Array.isArray(stages[0])) {
+        if (stages.length > 1 && stages[1] && typeof stages[1] === 'object') opts = stages[1];
+        stages = stages[0].slice();
+      } else if (stages.length > 1 && isPipelineOptionsObj(stages[stages.length - 1])) {
+        opts = stages.pop();
       }
       const signal = opts && opts.signal;
+      if (signal !== undefined && (signal === null || typeof signal !== 'object' || typeof signal.aborted !== 'boolean' || typeof signal.addEventListener !== 'function')) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.signal" property must be an instance of AbortSignal.', TypeError);
+      }
       if (signal && signal.aborted) {
-        throw signal.reason || nodeErr('ABORT_ERR', 'The operation was aborted');
+        throw makeStreamAbortError(signal);
       }
       if (stages.length < 2) {
         throw nodeErr('ERR_MISSING_ARGS', 'pipeline requires at least two streams', TypeError);
@@ -7686,7 +7768,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       );
       if (allOwned) return origPipelinePromise(...stages);
 
-      // General pipeline supporting async iterables, generator functions, and signal
+      // General pipeline supporting async iterables, generator functions, Web Streams, options, and signal
       const converted = [];
       let finalResult;
       const lastStage = stages[stages.length - 1];
@@ -7697,8 +7779,21 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const st = stages[i];
         if (st instanceof stream.Stream || (st && typeof st.on === 'function' && (typeof st.pipe === 'function' || typeof st.write === 'function'))) {
           converted.push(st);
+        } else if (isWebStreamLike(st)) {
+          if (st.readable && st.writable) converted.push(Duplex.fromWeb(st));
+          else if (typeof st.getReader === 'function') converted.push(Readable.fromWeb(st));
+          else converted.push(Writable.fromWeb(st));
         } else if (typeof st === 'function') {
-          converted.push(Duplex.from(st));
+          if (i === 0) {
+            const iter = st({ signal });
+            if (iter && (typeof iter[Symbol.asyncIterator] === 'function' || typeof iter[Symbol.iterator] === 'function')) {
+              converted.push(Readable.from(iter));
+            } else {
+              converted.push(Readable.from(Promise.resolve(iter).then((v) => v === undefined ? [] : [v])));
+            }
+          } else {
+            converted.push(Duplex.from(st));
+          }
         } else if (st && (typeof st[Symbol.asyncIterator] === 'function' || typeof st[Symbol.iterator] === 'function')) {
           converted.push(Readable.from(st));
         } else {
@@ -7710,6 +7805,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         for (const s of converted) stream.addAbortSignal(signal, s);
       }
 
+      const noopErr = () => {};
+      const destroyAll = (err) => {
+        for (const s of converted) {
+          if (err && typeof s.on === 'function') s.on('error', noopErr);
+          if (typeof s.destroy === 'function' && !s.destroyed) s.destroy(err);
+        }
+      };
+
       for (let i = 0; i < converted.length - 1; i++) {
         const endOpt = (i === converted.length - 2 && opts.end === false) ? { end: false } : undefined;
         converted[i].pipe(converted[i + 1], endOpt);
@@ -7717,8 +7820,23 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
       if (lastIsFn) {
         const lastInput = converted[converted.length - 1];
-        finalResult = await lastStage(lastInput, { signal });
-        return finalResult;
+        let upstreamErr = null;
+        const onUpErr = (err) => {
+          if (!upstreamErr) upstreamErr = err;
+          destroyAll(err);
+        };
+        for (const s of converted) s.on('error', onUpErr);
+        try {
+          finalResult = await lastStage(lastInput, { signal });
+          if (upstreamErr) throw upstreamErr;
+          destroyAll();
+          return finalResult;
+        } catch (err) {
+          destroyAll(err);
+          throw err;
+        } finally {
+          for (const s of converted) s.removeListener('error', onUpErr);
+        }
       }
 
       const waiters = converted.map((s, idx) => enhancedFinishedPromise(s, {
@@ -7729,9 +7847,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       try {
         await Promise.all(waiters);
       } catch (err) {
-        for (const s of converted) {
-          if (typeof s.destroy === 'function' && !s.destroyed) s.destroy(err);
-        }
+        destroyAll(err);
         throw err;
       }
       return undefined;
@@ -7751,6 +7867,20 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     stream.pipeline = enhancedPipeline;
     stream.promises.finished = enhancedFinishedPromise;
     stream.promises.pipeline = enhancedPipelinePromise;
+    if (builtins['node:stream'] && builtins['node:stream'] !== stream) {
+      builtins['node:stream'].finished = enhancedFinished;
+      builtins['node:stream'].pipeline = enhancedPipeline;
+      if (builtins['node:stream'].promises) {
+        builtins['node:stream'].promises.finished = enhancedFinishedPromise;
+        builtins['node:stream'].promises.pipeline = enhancedPipelinePromise;
+      }
+    }
+    for (const spKey of ['stream/promises', 'node:stream/promises']) {
+      if (builtins[spKey]) {
+        builtins[spKey].finished = enhancedFinishedPromise;
+        builtins[spKey].pipeline = enhancedPipelinePromise;
+      }
+    }
   }
 
   // ---- 21. Batch 21: StringDecoder hook, fs.ReadStream/WriteStream, fs.Dir/opendir, fs.statfs, url.format validation ----
