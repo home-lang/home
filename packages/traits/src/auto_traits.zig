@@ -21,20 +21,99 @@ pub const AutoTrait = enum {
 };
 
 pub fn isSend(type_name: []const u8, structs: ?*const std.StringHashMap(*const ast.StructDecl)) bool {
-    return checkTrait(.Send, type_name, structs, 0);
+    var visited = VisitedStack{};
+    return checkTrait(.Send, type_name, structs, null, &visited, 0);
 }
 
 pub fn isSync(type_name: []const u8, structs: ?*const std.StringHashMap(*const ast.StructDecl)) bool {
-    return checkTrait(.Sync, type_name, structs, 0);
+    var visited = VisitedStack{};
+    return checkTrait(.Sync, type_name, structs, null, &visited, 0);
+}
+
+pub fn isSendWithEnums(
+    type_name: []const u8,
+    structs: ?*const std.StringHashMap(*const ast.StructDecl),
+    enums: ?*const std.StringHashMap(*const ast.EnumDecl),
+) bool {
+    var visited = VisitedStack{};
+    return checkTrait(.Send, type_name, structs, enums, &visited, 0);
+}
+
+pub fn isSyncWithEnums(
+    type_name: []const u8,
+    structs: ?*const std.StringHashMap(*const ast.StructDecl),
+    enums: ?*const std.StringHashMap(*const ast.EnumDecl),
+) bool {
+    var visited = VisitedStack{};
+    return checkTrait(.Sync, type_name, structs, enums, &visited, 0);
+}
+
+const VisitedStack = struct {
+    names: [32][]const u8 = undefined,
+    len: usize = 0,
+
+    fn contains(self: *const VisitedStack, name: []const u8) bool {
+        for (self.names[0..self.len]) |n| {
+            if (std.mem.eql(u8, n, name)) return true;
+        }
+        return false;
+    }
+
+    fn push(self: *VisitedStack, name: []const u8) bool {
+        if (self.len >= self.names.len) return false;
+        self.names[self.len] = name;
+        self.len += 1;
+        return true;
+    }
+
+    fn pop(self: *VisitedStack) void {
+        if (self.len > 0) self.len -= 1;
+    }
+};
+
+fn isAtomicPrimitive(name: []const u8) bool {
+    const t = std.mem.trim(u8, name, " \t\r\n");
+    return std.mem.eql(u8, t, "bool") or
+        std.mem.eql(u8, t, "i8") or std.mem.eql(u8, t, "i16") or std.mem.eql(u8, t, "i32") or std.mem.eql(u8, t, "i64") or std.mem.eql(u8, t, "isize") or std.mem.eql(u8, t, "int") or
+        std.mem.eql(u8, t, "u8") or std.mem.eql(u8, t, "u16") or std.mem.eql(u8, t, "u32") or std.mem.eql(u8, t, "u64") or std.mem.eql(u8, t, "usize") or std.mem.eql(u8, t, "uint");
+}
+
+fn isBuiltinSendSyncPrimitive(t: []const u8) bool {
+    return isAtomicPrimitive(t) or
+        std.mem.eql(u8, t, "i128") or std.mem.eql(u8, t, "u128") or
+        std.mem.eql(u8, t, "f32") or std.mem.eql(u8, t, "f64") or std.mem.eql(u8, t, "float") or
+        std.mem.eql(u8, t, "str") or std.mem.eql(u8, t, "string") or std.mem.eql(u8, t, "String") or
+        std.mem.eql(u8, t, "char") or std.mem.eql(u8, t, "void") or std.mem.eql(u8, t, "never") or
+        std.mem.eql(u8, t, "()");
+}
+
+fn isKnownSafeGenericContainer(base: []const u8) bool {
+    return std.mem.eql(u8, base, "Vec") or
+        std.mem.eql(u8, base, "Option") or
+        std.mem.eql(u8, base, "Result") or
+        std.mem.eql(u8, base, "HashMap") or
+        std.mem.eql(u8, base, "Map") or
+        std.mem.eql(u8, base, "HashSet") or
+        std.mem.eql(u8, base, "Set") or
+        std.mem.eql(u8, base, "Box") or
+        std.mem.eql(u8, base, "List") or
+        std.mem.eql(u8, base, "Slice") or
+        std.mem.eql(u8, base, "Deque") or
+        std.mem.eql(u8, base, "Array") or
+        std.mem.eql(u8, base, "Future") or
+        std.mem.eql(u8, base, "Promise");
 }
 
 fn checkTrait(
     trait_kind: AutoTrait,
     raw_name: []const u8,
     structs: ?*const std.StringHashMap(*const ast.StructDecl),
+    enums: ?*const std.StringHashMap(*const ast.EnumDecl),
+    visited: *VisitedStack,
     depth: usize,
 ) bool {
-    if (depth > 32) return true; // Guard recursive nominal structs
+    // Fail closed on excessive non-cyclic nesting depth (never unsoundly certify `!Send` types).
+    if (depth > 32) return false;
     const t = std.mem.trim(u8, raw_name, " \t\r\n");
     if (t.len == 0) return true;
 
@@ -47,25 +126,25 @@ fn checkTrait(
     if (std.mem.startsWith(u8, t, "&mut ")) {
         const inner = std.mem.trim(u8, t[5..], " \t\r\n");
         return switch (trait_kind) {
-            .Send => checkTrait(.Send, inner, structs, depth + 1),
-            .Sync => checkTrait(.Sync, inner, structs, depth + 1),
+            .Send => checkTrait(.Send, inner, structs, enums, visited, depth + 1),
+            .Sync => checkTrait(.Sync, inner, structs, enums, visited, depth + 1),
         };
     }
 
     // Shared reference `&T`: `&T: Send` iff `T: Sync`; `&T: Sync` iff `T: Sync`.
     if (t[0] == '&') {
         const inner = std.mem.trim(u8, t[1..], " \t\r\n");
-        return checkTrait(.Sync, inner, structs, depth + 1);
+        return checkTrait(.Sync, inner, structs, enums, visited, depth + 1);
     }
 
     // Optional shorthand `?T`
     if (t[0] == '?') {
-        return checkTrait(trait_kind, t[1..], structs, depth + 1);
+        return checkTrait(trait_kind, t[1..], structs, enums, visited, depth + 1);
     }
 
     // Slice `[]T`
     if (std.mem.startsWith(u8, t, "[]")) {
-        return checkTrait(trait_kind, t[2..], structs, depth + 1);
+        return checkTrait(trait_kind, t[2..], structs, enums, visited, depth + 1);
     }
 
     // Fixed-size array `[N]T` or `[T]` / `[T; N]`
@@ -75,11 +154,11 @@ fn checkTrait(
             inner[0..semi]
         else
             inner;
-        return checkTrait(trait_kind, elem, structs, depth + 1);
+        return checkTrait(trait_kind, elem, structs, enums, visited, depth + 1);
     }
     if (t[0] == '[') {
         if (std.mem.indexOfScalar(u8, t, ']')) |close| {
-            return checkTrait(trait_kind, t[close + 1 ..], structs, depth + 1);
+            return checkTrait(trait_kind, t[close + 1 ..], structs, enums, visited, depth + 1);
         }
     }
 
@@ -89,7 +168,7 @@ fn checkTrait(
         if (inner.len == 0) return true;
         var iter = TopLevelSplit.init(inner, ',');
         while (iter.next()) |elem| {
-            if (!checkTrait(trait_kind, elem, structs, depth + 1)) return false;
+            if (!checkTrait(trait_kind, elem, structs, enums, visited, depth + 1)) return false;
         }
         return true;
     }
@@ -107,67 +186,151 @@ fn checkTrait(
             // Unsynchronized interior mutability: Send if T: Send, never Sync.
             if (std.mem.eql(u8, base, "Cell") or std.mem.eql(u8, base, "RefCell") or std.mem.eql(u8, base, "UnsafeCell")) {
                 return switch (trait_kind) {
-                    .Send => checkTrait(.Send, args_raw, structs, depth + 1),
+                    .Send => checkTrait(.Send, args_raw, structs, enums, visited, depth + 1),
                     .Sync => false,
                 };
             }
-            // Atomic<T>: always Send + Sync.
+            // Atomic<T>: Send + Sync ONLY for scalar atomic primitives (not `Atomic<Rc<T>>` / `Atomic<*u8>`).
             if (std.mem.eql(u8, base, "Atomic")) {
-                return true;
+                return isAtomicPrimitive(args_raw);
             }
             // Mutex<T>: Send if T: Send, Sync if T: Send.
             if (std.mem.eql(u8, base, "Mutex")) {
-                return checkTrait(.Send, args_raw, structs, depth + 1);
+                return checkTrait(.Send, args_raw, structs, enums, visited, depth + 1);
             }
             // RwLock<T>: Send if T: Send, Sync if T: Send + Sync.
             if (std.mem.eql(u8, base, "RwLock")) {
                 return switch (trait_kind) {
-                    .Send => checkTrait(.Send, args_raw, structs, depth + 1),
-                    .Sync => checkTrait(.Send, args_raw, structs, depth + 1) and
-                        checkTrait(.Sync, args_raw, structs, depth + 1),
+                    .Send => checkTrait(.Send, args_raw, structs, enums, visited, depth + 1),
+                    .Sync => checkTrait(.Send, args_raw, structs, enums, visited, depth + 1) and
+                        checkTrait(.Sync, args_raw, structs, enums, visited, depth + 1),
                 };
             }
             // Arc<T>: Send + Sync iff T: Send + Sync.
             if (std.mem.eql(u8, base, "Arc")) {
-                return checkTrait(.Send, args_raw, structs, depth + 1) and
-                    checkTrait(.Sync, args_raw, structs, depth + 1);
+                return checkTrait(.Send, args_raw, structs, enums, visited, depth + 1) and
+                    checkTrait(.Sync, args_raw, structs, enums, visited, depth + 1);
             }
-            // JoinHandle<T>, Sender<T>, Receiver<T>, Channel<T>
-            if (std.mem.eql(u8, base, "JoinHandle") or
-                std.mem.eql(u8, base, "Sender") or
-                std.mem.eql(u8, base, "Receiver") or
-                std.mem.eql(u8, base, "Channel"))
-            {
-                return checkTrait(.Send, args_raw, structs, depth + 1);
+            // Single-consumer / non-Sync channel endpoints: Send if T: Send, always !Sync.
+            if (std.mem.eql(u8, base, "Receiver") or std.mem.eql(u8, base, "Sender")) {
+                return switch (trait_kind) {
+                    .Send => checkTrait(.Send, args_raw, structs, enums, visited, depth + 1),
+                    .Sync => false,
+                };
+            }
+            // JoinHandle<T>, Channel<T>: Send + Sync iff T: Send.
+            if (std.mem.eql(u8, base, "JoinHandle") or std.mem.eql(u8, base, "Channel")) {
+                return checkTrait(.Send, args_raw, structs, enums, visited, depth + 1);
             }
 
-            // Structural containers (Vec, Option, Result, HashMap, Map, Box, etc.)
-            var iter = TopLevelSplit.init(args_raw, ',');
-            while (iter.next()) |arg| {
-                if (!checkTrait(trait_kind, arg, structs, depth + 1)) return false;
+            // User-defined generic struct: inspect actual struct fields (not just type arguments!)
+            // so `UnsafeWrap<i32>` containing a `*u8` field is rejected.
+            if (structs) |map| {
+                if (map.get(base)) |decl| {
+                    if (visited.contains(base)) return true; // Coinductive cycle on recursive struct
+                    if (!visited.push(base)) return false;
+                    defer visited.pop();
+
+                    // Collect concrete type arguments for parameter substitution
+                    var arg_list: [16][]const u8 = undefined;
+                    var arg_count: usize = 0;
+                    var a_it = TopLevelSplit.init(args_raw, ',');
+                    while (a_it.next()) |arg| {
+                        if (arg_count < arg_list.len) {
+                            arg_list[arg_count] = arg;
+                            arg_count += 1;
+                        }
+                    }
+
+                    for (decl.fields) |field| {
+                        var resolved_field = field.type_name;
+                        for (decl.type_params, 0..) |tp, idx| {
+                            if (idx < arg_count and std.mem.eql(u8, std.mem.trim(u8, field.type_name, " \t"), tp.name)) {
+                                resolved_field = arg_list[idx];
+                                break;
+                            }
+                        }
+                        if (!checkTrait(trait_kind, resolved_field, structs, enums, visited, depth + 1)) return false;
+                    }
+                    return true;
+                }
             }
-            return true;
+
+            // User-defined generic enum: inspect variant payload types.
+            if (enums) |emap| {
+                if (emap.get(base)) |edecl| {
+                    if (visited.contains(base)) return true;
+                    if (!visited.push(base)) return false;
+                    defer visited.pop();
+                    for (edecl.variants) |variant| {
+                        if (variant.data_type) |payload_ty| {
+                            if (!checkTrait(trait_kind, payload_ty, structs, enums, visited, depth + 1)) return false;
+                        }
+                    }
+                    // Also check all concrete type arguments
+                    var iter = TopLevelSplit.init(args_raw, ',');
+                    while (iter.next()) |arg| {
+                        if (!checkTrait(trait_kind, arg, structs, enums, visited, depth + 1)) return false;
+                    }
+                    return true;
+                }
+            }
+
+            // Known safe structural containers (Vec, Option, Result, HashMap, Box, etc.)
+            if (isKnownSafeGenericContainer(base)) {
+                var iter = TopLevelSplit.init(args_raw, ',');
+                while (iter.next()) |arg| {
+                    if (!checkTrait(trait_kind, arg, structs, enums, visited, depth + 1)) return false;
+                }
+                return true;
+            }
+
+            // Unknown generic nominal type: fail closed so unverified generic wrappers aren't certified Send/Sync.
+            return false;
         }
     }
 
     // Known non-Send / non-Sync nominal names without type args
     if (std.mem.eql(u8, t, "Rc") or std.mem.eql(u8, t, "Weak")) return false;
-    if (std.mem.eql(u8, t, "Cell") or std.mem.eql(u8, t, "RefCell") or std.mem.eql(u8, t, "UnsafeCell")) {
+    if (std.mem.eql(u8, t, "Cell") or std.mem.eql(u8, t, "RefCell") or std.mem.eql(u8, t, "UnsafeCell") or
+        std.mem.eql(u8, t, "Receiver") or std.mem.eql(u8, t, "Sender"))
+    {
         return trait_kind == .Send;
     }
 
-    // User-defined struct: derive structurally from all field types.
+    // Known Send + Sync primitives
+    if (isBuiltinSendSyncPrimitive(t)) return true;
+
+    // User-defined struct: derive structurally from all field types with cycle detection.
     if (structs) |map| {
         if (map.get(t)) |decl| {
+            if (visited.contains(t)) return true; // Coinductive cycle on recursive struct
+            if (!visited.push(t)) return false;
+            defer visited.pop();
             for (decl.fields) |field| {
-                if (!checkTrait(trait_kind, field.type_name, structs, depth + 1)) return false;
+                if (!checkTrait(trait_kind, field.type_name, structs, enums, visited, depth + 1)) return false;
             }
             return true;
         }
     }
 
-    // Primitives and opaque nominal values default to Send + Sync.
-    return true;
+    // User-defined enum: derive structurally from all variant payload types.
+    if (enums) |emap| {
+        if (emap.get(t)) |edecl| {
+            if (visited.contains(t)) return true;
+            if (!visited.push(t)) return false;
+            defer visited.pop();
+            for (edecl.variants) |variant| {
+                if (variant.data_type) |payload_ty| {
+                    if (!checkTrait(trait_kind, payload_ty, structs, enums, visited, depth + 1)) return false;
+                }
+            }
+            return true;
+        }
+    }
+
+    // Unknown nominal types fail closed (unless declared in `structs`/`enums`).
+    return false;
 }
 
 const TopLevelSplit = struct {

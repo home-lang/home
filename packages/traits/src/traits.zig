@@ -35,7 +35,8 @@ pub const TraitSystem = struct {
     allocator: std.mem.Allocator,
     traits: std.StringHashMap(TraitDef),
     impls: std.ArrayList(TraitImpl),
-    vtables: std.StringHashMap(VTable),
+    /// Heap-allocated `*VTable` entries so `TraitObject.vtable` pointers remain valid across map rehashes.
+    vtables: std.StringHashMap(*VTable),
 
     pub const TraitDef = struct {
         name: []const u8,
@@ -87,14 +88,37 @@ pub const TraitSystem = struct {
         return .{
             .allocator = allocator,
             .traits = std.StringHashMap(TraitDef).init(allocator),
-            .impls = std.ArrayList(TraitImpl).init(allocator),
-            .vtables = std.StringHashMap(VTable).init(allocator),
+            .impls = .empty,
+            .vtables = std.StringHashMap(*VTable).init(allocator),
         };
     }
 
     pub fn deinit(self: *TraitSystem) void {
+        var trait_it = self.traits.valueIterator();
+        while (trait_it.next()) |def| {
+            self.allocator.free(def.name);
+            self.allocator.free(def.methods);
+            self.allocator.free(def.associated_types);
+        }
         self.traits.deinit();
-        self.impls.deinit();
+
+        for (self.impls.items) |*impl| {
+            self.allocator.free(impl.trait_name);
+            self.allocator.free(impl.for_type);
+            self.allocator.free(impl.methods);
+            impl.associated_types.deinit();
+        }
+        self.impls.deinit(self.allocator);
+
+        var vt_it = self.vtables.iterator();
+        while (vt_it.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
+            const vt = entry.value_ptr.*;
+            self.allocator.free(vt.trait_name);
+            self.allocator.free(vt.type_name);
+            vt.methods.deinit();
+            self.allocator.destroy(vt);
+        }
         self.vtables.deinit();
     }
 
@@ -124,7 +148,11 @@ pub const TraitSystem = struct {
             .generic_params = generic_params,
         };
 
-        try self.traits.put(trait_def.name, trait_def);
+        if (try self.traits.fetchPut(trait_def.name, trait_def)) |old| {
+            self.allocator.free(old.value.name);
+            self.allocator.free(old.value.methods);
+            self.allocator.free(old.value.associated_types);
+        }
     }
 
     /// Implement a trait for a type
@@ -144,11 +172,11 @@ pub const TraitSystem = struct {
             var found = false;
             for (methods) |impl_method| {
                 if (std.mem.eql(u8, impl_method.name, method_sig.name)) {
-                    if (impl_method.param_count != method_sig.param_count) {
+                    if (impl_method.function.params.len != method_sig.params.len) {
                         return error.MethodSignatureMismatch;
                     }
                     if (method_sig.return_type) |expected_ret| {
-                        if (impl_method.return_type) |actual_ret| {
+                        if (impl_method.function.return_type) |actual_ret| {
                             if (!std.mem.eql(u8, actual_ret, expected_ret)) {
                                 return error.MethodSignatureMismatch;
                             }
@@ -180,7 +208,7 @@ pub const TraitSystem = struct {
             .associated_types = std.StringHashMap([]const u8).init(self.allocator),
         };
 
-        try self.impls.append(impl);
+        try self.impls.append(self.allocator, impl);
 
         // Generate vtable for dynamic dispatch
         try self.generateVTable(trait_name, for_type);
@@ -224,7 +252,9 @@ pub const TraitSystem = struct {
         const type_name_copy = try self.allocator.dupe(u8, type_name);
         errdefer self.allocator.free(type_name_copy);
 
-        var vtable = VTable{
+        const vtable = try self.allocator.create(VTable);
+        errdefer self.allocator.destroy(vtable);
+        vtable.* = VTable{
             .trait_name = trait_name_copy,
             .type_name = type_name_copy,
             .methods = std.StringHashMap(usize).init(self.allocator),
@@ -239,7 +269,13 @@ pub const TraitSystem = struct {
 
         const key = try std.fmt.allocPrint(self.allocator, "{s}::{s}", .{ type_name, trait_name });
         errdefer self.allocator.free(key);
-        try self.vtables.put(key, vtable);
+        if (try self.vtables.fetchPut(key, vtable)) |old| {
+            self.allocator.free(old.key);
+            self.allocator.free(old.value.trait_name);
+            self.allocator.free(old.value.type_name);
+            old.value.methods.deinit();
+            self.allocator.destroy(old.value);
+        }
     }
 
     /// Trait object for dynamic dispatch
@@ -263,10 +299,9 @@ pub const TraitSystem = struct {
         data: *anyopaque,
     ) !TraitObject {
         const key = try std.fmt.allocPrint(self.allocator, "{s}::{s}", .{ type_name, trait_name });
-        errdefer self.allocator.free(key);
         defer self.allocator.free(key);
 
-        const vtable = self.vtables.getPtr(key) orelse return error.NoVTable;
+        const vtable = self.vtables.get(key) orelse return error.NoVTable;
 
         return TraitObject{
             .data = data,

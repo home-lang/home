@@ -140,9 +140,9 @@ pub const TraitSystem = struct {
         var system = TraitSystem{
             .allocator = allocator,
             .traits = std.StringHashMap(*Trait).init(allocator),
-            .implementations = std.ArrayList(TraitImpl).init(allocator),
+            .implementations = .empty,
             .builtin_traits = std.StringHashMap(BuiltinTraitInfo).init(allocator),
-            .errors = std.ArrayList(TraitError).init(allocator),
+            .errors = .empty,
         };
 
         // Initialize built-in traits
@@ -161,10 +161,13 @@ pub const TraitSystem = struct {
         for (self.implementations.items) |*impl| {
             impl.deinit();
         }
-        self.implementations.deinit();
+        self.implementations.deinit(self.allocator);
 
         self.builtin_traits.deinit();
-        self.errors.deinit();
+        for (self.errors.items) |err| {
+            self.allocator.free(err.message);
+        }
+        self.errors.deinit(self.allocator);
     }
 
     /// Initialize built-in traits like Copy, Clone, Display, Debug
@@ -269,11 +272,31 @@ pub const TraitSystem = struct {
             }
         }
 
-        try self.implementations.append(impl);
+        try self.implementations.append(self.allocator, impl);
+    }
+
+    /// Check if `sub_trait` transitively extends `target_trait` with cycle detection.
+    fn isSubTraitOf(self: *const TraitSystem, sub_trait: []const u8, target_trait: []const u8, visited: *[64][]const u8, visited_len: *usize) bool {
+        if (std.mem.eql(u8, sub_trait, target_trait)) return true;
+        for (visited[0..visited_len.*]) |v| {
+            if (std.mem.eql(u8, v, sub_trait)) return false;
+        }
+        if (visited_len.* >= visited.len) return false;
+        visited[visited_len.*] = sub_trait;
+        visited_len.* += 1;
+
+        if (self.traits.get(sub_trait)) |trait_def| {
+            for (trait_def.super_traits) |super_name| {
+                if (self.isSubTraitOf(super_name, target_trait, visited, visited_len)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /// Check if a type implements a trait.
-    /// Also returns true if the type implements a sub-trait that extends `trait_name`.
+    /// Also returns true if the type implements a sub-trait that transitively extends `trait_name`.
     pub fn implementsTrait(self: *TraitSystem, typ: types.Type, trait_name: []const u8) bool {
         // Check for explicit implementation
         for (self.implementations.items) |*impl| {
@@ -291,16 +314,14 @@ pub const TraitSystem = struct {
             }
         }
 
-        // Check if the type implements a sub-trait whose super_traits include
-        // the requested trait (e.g. if Ord extends Eq, implementing Ord implies Eq).
+        // Check if the type implements a sub-trait whose transitive super_traits include
+        // the requested trait (e.g. Ord -> PartialOrd -> PartialEq) with cycle protection.
         for (self.implementations.items) |*impl| {
             if (self.typesEqual(impl.for_type, typ)) {
-                if (self.traits.get(impl.trait_name)) |trait_def| {
-                    for (trait_def.super_traits) |super_name| {
-                        if (std.mem.eql(u8, super_name, trait_name)) {
-                            return true;
-                        }
-                    }
+                var visited: [64][]const u8 = undefined;
+                var visited_len: usize = 0;
+                if (self.isSubTraitOf(impl.trait_name, trait_name, &visited, &visited_len)) {
+                    return true;
                 }
             }
         }
@@ -371,8 +392,28 @@ pub const TraitSystem = struct {
     }
 
     /// Find the implementation of a trait method for a given type.
-    /// If not found in the direct trait, searches super traits recursively.
+    /// If not found in the direct trait, searches super traits recursively with cycle detection.
     pub fn findMethod(self: *TraitSystem, typ: types.Type, trait_name: []const u8, method_name: []const u8) ?*TraitMethodImpl {
+        var visited: [64][]const u8 = undefined;
+        var visited_len: usize = 0;
+        return self.findMethodVisited(typ, trait_name, method_name, &visited, &visited_len);
+    }
+
+    fn findMethodVisited(
+        self: *TraitSystem,
+        typ: types.Type,
+        trait_name: []const u8,
+        method_name: []const u8,
+        visited: *[64][]const u8,
+        visited_len: *usize,
+    ) ?*TraitMethodImpl {
+        for (visited[0..visited_len.*]) |v| {
+            if (std.mem.eql(u8, v, trait_name)) return null;
+        }
+        if (visited_len.* >= visited.len) return null;
+        visited[visited_len.*] = trait_name;
+        visited_len.* += 1;
+
         // Direct lookup in implementations of this trait
         for (self.implementations.items) |*impl| {
             if (std.mem.eql(u8, impl.trait_name, trait_name) and
@@ -387,7 +428,7 @@ pub const TraitSystem = struct {
         // Method not found — search super traits.
         if (self.traits.get(trait_name)) |trait_def| {
             for (trait_def.super_traits) |super_name| {
-                if (self.findMethod(typ, super_name, method_name)) |method| {
+                if (self.findMethodVisited(typ, super_name, method_name, visited, visited_len)) |method| {
                     return method;
                 }
             }
@@ -433,7 +474,7 @@ pub const TraitSystem = struct {
     }
 
     fn addError(self: *TraitSystem, err: TraitError) !void {
-        try self.errors.append(err);
+        try self.errors.append(self.allocator, err);
     }
 };
 
