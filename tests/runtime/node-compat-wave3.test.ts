@@ -1372,4 +1372,60 @@ describe('Node.js compatibility wave 3', () => {
     expect(cluster.settings.args).toEqual(['--a']);
     await new Promise<void>((resolve) => cluster.disconnect(() => resolve()));
   });
+
+  test('Waves F85-F88: stream/iter, zlib/iter, stream compose/toWeb/finished/promises/awaitDrainWriters, timers Reflect.apply/_repeat', async () => {
+    const streamIter = require('node:stream/iter');
+    const zlibIter = require('node:zlib/iter');
+    const streamPromises = require('node:stream/promises');
+
+    // Waves F85-F86: node:stream/iter & node:zlib/iter
+    expect(Object.isFrozen(streamIter.Stream)).toBe(true);
+    expect(await streamIter.text(streamIter.from(['hello ', 'world']))).toBe('hello world');
+    expect(streamIter.textSync(streamIter.fromSync(['sync ', 'iter']))).toBe('sync iter');
+    const { writer, broadcast } = streamIter.Broadcast.from({ highWaterMark: 4 });
+    const c1 = broadcast.push();
+    await writer.write('alpha');
+    await writer.write('beta');
+    await writer.end();
+    expect(await streamIter.text(c1)).toBe('alphabeta');
+    const mergedText = await streamIter.text(streamIter.merge(streamIter.from(['A']), streamIter.from(['B'])));
+    expect(mergedText.includes('A') && mergedText.includes('B')).toBe(true);
+    const compressed = await streamIter.bytes(streamIter.pull(streamIter.from(['compress-me '.repeat(10)]), zlibIter.compressGzip()));
+    const decompressed = await streamIter.text(streamIter.pull(streamIter.from([compressed]), zlibIter.decompressGzip()));
+    expect(decompressed).toBe('compress-me '.repeat(10));
+
+    // Wave F87: stream Duplex.toWeb, Duplex.from, compose, finished/promises, awaitDrainWriters
+    const dWeb = stream.Duplex.toWeb(new stream.PassThrough(), { readableType: 'bytes' } as any);
+    expect(typeof dWeb.readable.getReader).toBe('function');
+    expect(typeof dWeb.writable.getWriter).toBe('function');
+    expect(() => stream.Duplex.from(() => {})).toThrow(/ERR_INVALID_RETURN_VALUE/);
+    const composedRO = (stream as any).compose(stream.Readable.from(['hi']), new stream.PassThrough());
+    expect(composedRO.readable).toBe(true);
+    expect(composedRO.writable).toBe(false);
+    expect(util.promisify(stream.pipeline)).toBe(streamPromises.pipeline);
+    expect(util.promisify(stream.finished)).toBe(streamPromises.finished);
+    const srcPipe = new stream.Readable({ read() {} });
+    const dstPipe = new stream.Writable({ highWaterMark: 2, write(_c, _e, _cb) {} });
+    srcPipe.pipe(dstPipe);
+    srcPipe.push('abcd');
+    expect((srcPipe as any)._readableState.awaitDrainWriters).toBe(dstPipe);
+
+    // Wave F88: timers Reflect.apply resilience & _repeat rescheduling
+    let timerHits = 0;
+    await new Promise<void>((resolve) => {
+      const cb: any = function(this: any) {
+        timerHits++;
+        if (timerHits === 1) {
+          this._repeat = 1;
+        } else {
+          clearInterval(this);
+          resolve();
+        }
+      };
+      cb.call = () => { throw new Error('must not invoke fn.call'); };
+      cb.apply = () => { throw new Error('must not invoke fn.apply'); };
+      setTimeout(cb, 1);
+    });
+    expect(timerHits).toBe(2);
+  });
 });
