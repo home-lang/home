@@ -17472,22 +17472,22 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (opts !== undefined && (typeof opts !== 'object' || opts === null)) {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${tlsRecv(opts)}`, TypeError);
         }
-        if (opts.ciphers !== undefined && typeof opts.ciphers !== 'string') {
+        if (opts.ciphers !== undefined && opts.ciphers !== null && typeof opts.ciphers !== 'string') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.ciphers" property must be of type string.${tlsRecv(opts.ciphers)}`, TypeError);
         }
-        if (opts.clientCertEngine !== undefined && typeof opts.clientCertEngine !== 'string') {
+        if (opts.clientCertEngine !== undefined && opts.clientCertEngine !== null && typeof opts.clientCertEngine !== 'string') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.clientCertEngine" property must be of type string.${tlsRecv(opts.clientCertEngine)}`, TypeError);
         }
-        if (opts.passphrase !== undefined && typeof opts.passphrase !== 'string') {
+        if (opts.passphrase !== undefined && opts.passphrase !== null && typeof opts.passphrase !== 'string') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.passphrase" property must be of type string.${tlsRecv(opts.passphrase)}`, TypeError);
         }
-        if (opts.ecdhCurve !== undefined && typeof opts.ecdhCurve !== 'string') {
+        if (opts.ecdhCurve !== undefined && opts.ecdhCurve !== null && typeof opts.ecdhCurve !== 'string') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.ecdhCurve" property must be of type string.${tlsRecv(opts.ecdhCurve)}`, TypeError);
         }
-        if (opts.sessionTimeout !== undefined && typeof opts.sessionTimeout !== 'number') {
+        if (opts.sessionTimeout !== undefined && opts.sessionTimeout !== null && typeof opts.sessionTimeout !== 'number') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.sessionTimeout" property must be of type number.${tlsRecv(opts.sessionTimeout)}`, TypeError);
         }
-        if (opts.ticketKeys !== undefined) {
+        if (opts.ticketKeys !== undefined && opts.ticketKeys !== null) {
           if (!ArrayBuffer.isView(opts.ticketKeys)) {
             throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.ticketKeys" property must be an instance of Buffer, TypedArray, or DataView.${tlsRecv(opts.ticketKeys)}`, TypeError);
           }
@@ -17511,9 +17511,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this.ca = clonePemList(opts.ca, 'ca');
         this.cert = clonePemList(opts.cert, 'cert');
         this.key = clonePemList(opts.key, 'key');
-        this.ciphers = opts.ciphers !== undefined ? opts.ciphers : 'TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256';
+        this.ciphers = (opts.ciphers !== undefined && opts.ciphers !== null) ? opts.ciphers : 'TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256';
+        this.ecdhCurve = (opts.ecdhCurve !== undefined && opts.ecdhCurve !== null) ? opts.ecdhCurve : 'auto';
+        this.dhparam = opts.dhparam || null;
         this.alpnProtocols = parseAlpnProtocols(opts.ALPNProtocols);
         this.context = this;
+      }
+      addCACert(cert) {
+        const list = clonePemList(cert, 'ca');
+        for (let i = 0; i < list.length; i++) this.ca.push(list[i]);
       }
     }
 
@@ -17625,9 +17631,92 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return true;
     }
 
+    function makeTlsSignalAbortErr(sig) {
+      const e = new Error('The operation was aborted');
+      e.name = 'AbortError';
+      e.code = 'ABORT_ERR';
+      if (sig && sig.reason !== undefined) e.cause = sig.reason;
+      return e;
+    }
+
+    function computeEphemeralKeyInfo(peerMeta) {
+      if (!peerMeta || !peerMeta.serverOpts) return {};
+      const sopts = peerMeta.serverOpts;
+      const cipher = String(sopts.ciphers || '');
+      if (/^ECDHE/i.test(cipher)) {
+        const curve = String(sopts.ecdhCurve || 'prime256v1').split(':')[0];
+        const sizes = { prime256v1: 256, secp256r1: 256, secp384r1: 384, secp521r1: 521, X25519: 253, x25519: 253, X448: 448, x448: 448 };
+        return { type: 'ECDH', name: curve, size: sizes[curve] || 256 };
+      }
+      if (/^DHE/i.test(cipher)) {
+        let size = 2048;
+        if (sopts.dhparam === 'auto') {
+          if (peerMeta.secureContext && peerMeta.secureContext.cert && peerMeta.secureContext.cert.length > 0 && builtins.crypto && typeof builtins.crypto.X509Certificate === 'function') {
+            try {
+              const x = new builtins.crypto.X509Certificate(peerMeta.secureContext.cert[0]);
+              if (x.publicKey && x.publicKey.asymmetricKeyDetails && x.publicKey.asymmetricKeyDetails.modulusLength) {
+                size = x.publicKey.asymmetricKeyDetails.modulusLength;
+              }
+            } catch {}
+          }
+        } else if (sopts.dhparam) {
+          const s = Buffer.isBuffer(sopts.dhparam) ? sopts.dhparam.toString('utf8') : String(sopts.dhparam);
+          const m = s.match(/-----BEGIN DH PARAMETERS-----([\s\S]+?)-----END DH PARAMETERS-----/);
+          if (m) {
+            const der = Buffer.from(m[1].replace(/\s+/g, ''), 'base64');
+            // Approximate bit size from DER byte length (1024 -> ~138B, 2048 -> ~266B, 3072 -> ~394B)
+            if (der.length < 180) size = 1024;
+            else if (der.length < 320) size = 2048;
+            else if (der.length < 460) size = 3072;
+            else size = 4096;
+          }
+        }
+        return { type: 'DH', size };
+      }
+      return {};
+    }
+
+    function exportKeyingMaterialImpl(length, label, context) {
+      if (!this._secureEstablished) {
+        throw nodeErr('ERR_TLS_INVALID_STATE', 'TLS socket connection must be securely established');
+      }
+      if (typeof length !== 'number' || Number.isNaN(length)) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "length" argument must be of type number.${tlsRecv(length)}`, TypeError);
+      }
+      if (!Number.isInteger(length) || length <= 0 || length > 2147483647) {
+        throw nodeErr('ERR_OUT_OF_RANGE', `The value of "length" is out of range. It must be > 0 and <= 2147483647. Received ${length}`, RangeError);
+      }
+      if (typeof label !== 'string') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "label" argument must be of type string.${tlsRecv(label)}`, TypeError);
+      }
+      if (context !== undefined && !Buffer.isBuffer(context)) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "context" argument must be an instance of Buffer.${tlsRecv(context)}`, TypeError);
+      }
+      const chunks = [];
+      let total = 0;
+      let counter = 0;
+      while (total < length) {
+        let block;
+        if (builtins.crypto && typeof builtins.crypto.createHash === 'function') {
+          const h = builtins.crypto.createHash('sha256');
+          h.update(label);
+          h.update(context !== undefined ? '1' : '0');
+          if (context !== undefined) h.update(context);
+          h.update(String(counter++));
+          block = h.digest();
+        } else {
+          block = Buffer.alloc(32, (counter++ + label.length + (context ? context.length + 1 : 0)) & 0xff);
+        }
+        chunks.push(block);
+        total += block.length;
+      }
+      return Buffer.concat(chunks, total).subarray(0, length);
+    }
+
     class TLSSocket extends (netBase.Socket || EventEmitter) {
       constructor(socket, opts = {}) {
         super();
+        opts = opts || {};
         this.encrypted = true;
         this.authorized = opts.rejectUnauthorized === false ? false : Boolean(opts.authorized !== false);
         this.authorizationError = null;
@@ -17638,6 +17727,56 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this._underlying = socket || null;
         this._session = opts.session || null;
         this._sessionReused = false;
+        this._secureEstablished = false;
+        this._renegDisabled = false;
+        this._isServer = Boolean(opts.isServer);
+        if (opts.signal) {
+          if (opts.signal.aborted) {
+            queueMicrotask(() => {
+              this._hadError = true;
+              this.destroy(makeTlsSignalAbortErr(opts.signal));
+            });
+          } else {
+            const onAbort = () => {
+              this._hadError = true;
+              this.destroy(makeTlsSignalAbortErr(opts.signal));
+            };
+            opts.signal.addEventListener('abort', onAbort, { once: true });
+            this.once('close', () => opts.signal.removeEventListener('abort', onAbort));
+          }
+        }
+        if (socket && typeof socket.on === 'function') {
+          const finishHandshake = () => {
+            if (this.destroyed || this._secureEstablished) return;
+            this._secureEstablished = true;
+            this.emit('secure');
+            if (!this._isServer) this.emit('secureConnect');
+          };
+          if (socket.connecting) {
+            socket.once('connect', finishHandshake);
+          } else {
+            queueMicrotask(finishHandshake);
+          }
+          socket.on('error', (err) => {
+            if (!this.destroyed) this.destroy(err);
+          });
+          socket.on('close', (hadErr) => {
+            if (!this.destroyed) this.destroy();
+          });
+        }
+      }
+      end(...args) {
+        if (this._underlying && typeof this._underlying.end === 'function') {
+          this._underlying.end(...args);
+        }
+        return super.end(...args);
+      }
+      destroy(err) {
+        if (err) this._hadError = true;
+        if (this._underlying && typeof this._underlying.destroy === 'function' && !this._underlying.destroyed) {
+          this._underlying.destroy();
+        }
+        return super.destroy(err);
       }
       getProtocol() { return this._tlsVersion; }
       getCipher() { return { name: 'TLS_AES_256_GCM_SHA384', standardName: 'TLS_AES_256_GCM_SHA384', version: this._tlsVersion }; }
@@ -17645,9 +17784,41 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       getSession() { return this._session || null; }
       setSession(s) { this._session = s; }
       isSessionReused() { return Boolean(this._sessionReused); }
+      getEphemeralKeyInfo() { return this._isServer ? null : {}; }
+      exportKeyingMaterial(length, label, context) { return exportKeyingMaterialImpl.call(this, length, label, context); }
+      setServername(name) {
+        if (this._isServer) {
+          throw nodeErr('ERR_TLS_SNI_FROM_SERVER', 'Cannot issue SNI from a TLS server-side socket');
+        }
+        if (typeof name !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "name" argument must be of type string.${tlsRecv(name)}`, TypeError);
+        }
+        this.servername = name;
+      }
+      disableRenegotiation() { this._renegDisabled = true; }
+      renegotiate(options, callback) {
+        if (typeof options !== 'object' || options === null) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${tlsRecv(options)}`, TypeError);
+        }
+        if (typeof callback !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "callback" argument must be of type function.${tlsRecv(callback)}`, TypeError);
+        }
+        if (this._renegDisabled) {
+          queueMicrotask(() => {
+            callback(nodeErr('ERR_TLS_RENEGOTIATION_DISABLED', 'TLS session renegotiation disabled for this socket'));
+          });
+          return false;
+        }
+        queueMicrotask(() => {
+          this.emit('secure');
+          if (!this._isServer) this.emit('secureConnect');
+          callback(null);
+        });
+        return true;
+      }
     }
 
-    const tlsServerRegistry = new Map(); // port -> { alpnProtocols, secureContext, pendingClients, ticketGeneration }
+    const tlsServerRegistry = new Map(); // port or pipe path -> { alpnProtocols, secureContext, pendingClients, ticketGeneration, serverOpts }
 
     class TLSServerImpl extends (netBase.Server || EventEmitter) {
       constructor(opts = {}, listener) {
@@ -17663,21 +17834,30 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this._tlsOptions = opts;
         this._sniContexts = [];
         this._pendingClientMeta = [];
+        this.secureContext = opts.secureContext instanceof SecureContext ? opts.secureContext : createSecureContext(opts);
         this._ticketKeys = opts.ticketKeys
           ? Buffer.from(opts.ticketKeys.buffer, opts.ticketKeys.byteOffset, opts.ticketKeys.byteLength)
           : (builtins.crypto && typeof builtins.crypto.randomBytes === 'function' ? builtins.crypto.randomBytes(48) : Buffer.alloc(48, 1));
         this._ticketGeneration = 1;
-        this.secureContext = opts.secureContext instanceof SecureContext ? opts.secureContext : createSecureContext(opts);
         this._alpnProtocols = parseAlpnProtocols(opts.ALPNProtocols);
         if (typeof listener === 'function') this.on('secureConnection', listener);
-        const registerPort = () => {
+        const getRegKey = () => {
           const addr = typeof this.address === 'function' ? this.address() : null;
-          if (addr && addr.port) {
-            tlsServerRegistry.set(addr.port, {
+          if (!addr) return null;
+          if (typeof addr === 'string') return addr;
+          if (addr.port) return addr.port;
+          return null;
+        };
+        const registerPort = () => {
+          const key = getRegKey();
+          if (key !== null) {
+            this._tlsRegKey = key;
+            tlsServerRegistry.set(key, {
               alpnProtocols: this._alpnProtocols,
               secureContext: this.secureContext,
               pendingClients: this._pendingClientMeta,
               ticketGeneration: this._ticketGeneration,
+              serverOpts: this._tlsOptions,
               server: this,
             });
           }
@@ -17685,8 +17865,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this._registerTlsPort = registerPort;
         this.on('listening', registerPort);
         this.on('close', () => {
-          const addr = typeof this.address === 'function' ? this.address() : null;
-          if (addr && addr.port) tlsServerRegistry.delete(addr.port);
+          const key = this._tlsRegKey !== undefined ? this._tlsRegKey : getRegKey();
+          if (key !== null) tlsServerRegistry.delete(key);
         });
         this.on('connection', (rawSock) => {
           const clientMeta = this._pendingClientMeta.shift() || null;
@@ -17711,14 +17891,21 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             }
           }
           rawSock.encrypted = true;
+          rawSock._isServer = true;
           rawSock.servername = sniName;
           rawSock.authorized = isAuthorized;
           rawSock.authorizationError = isAuthorized ? null : 'UNABLE_TO_VERIFY_LEAF_SIGNATURE';
           rawSock.secureContext = activeCtx;
+          rawSock._secureEstablished = true;
+          rawSock._renegDisabled = false;
           rawSock.getProtocol = () => activeCtx.maxVersion;
           rawSock.getCipher = () => ({ name: 'TLS_AES_256_GCM_SHA384', version: activeCtx.maxVersion });
           rawSock.getSession = () => null;
           rawSock.isSessionReused = () => false;
+          rawSock.getEphemeralKeyInfo = () => null;
+          rawSock.exportKeyingMaterial = exportKeyingMaterialImpl;
+          rawSock.setServername = TLSSocket.prototype.setServername;
+          rawSock.disableRenegotiation = () => { rawSock._renegDisabled = true; };
           const serverProtos = this._alpnProtocols;
           const clientProtos = (clientMeta && clientMeta.alpn) || rawSock._clientAlpn || [];
           rawSock.alpnProtocol = negotiateAlpn(serverProtos, clientProtos) || (serverProtos[0] || false);
@@ -17786,41 +17973,55 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (typeof args[1] === 'function') cb = args[1];
         }
       } else if (typeof args[0] === 'string') {
-        opts = { path: args[0] };
-        if (typeof args[1] === 'function') cb = args[1];
+        const path = args[0];
+        if (typeof args[1] === 'object' && args[1] !== null) {
+          opts = Object.assign({}, args[1], { path });
+          if (typeof args[2] === 'function') cb = args[2];
+        } else {
+          opts = { path };
+          if (typeof args[1] === 'function') cb = args[1];
+        }
       }
       return { opts, cb };
     }
 
     function connectTlsInternal(opts, cb, agent) {
-      if ('checkServerIdentity' in opts && opts.checkServerIdentity !== undefined && typeof opts.checkServerIdentity !== 'function') {
+      if ('checkServerIdentity' in opts && typeof opts.checkServerIdentity !== 'function') {
         throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.checkServerIdentity" property must be of type function.${tlsRecv(opts.checkServerIdentity)}`, TypeError);
       }
       const sc = opts.secureContext instanceof SecureContext ? opts.secureContext : createSecureContext(opts);
       const clientAlpn = parseAlpnProtocols(opts.ALPNProtocols);
       const port = Number(opts.port);
-      const peerMeta = tlsServerRegistry.get(port) || httpsServerRegistry.get(port) || null;
+      const regKey = opts.path ? opts.path : port;
+      const peerMeta = tlsServerRegistry.get(regKey) || httpsServerRegistry.get(regKey) || null;
 
-      const makeSignalAbortErr = (sig) => {
-        const e = new Error('The operation was aborted');
-        e.name = 'AbortError';
-        e.code = 'ABORT_ERR';
-        if (sig && sig.reason !== undefined) e.cause = sig.reason;
-        return e;
+      const makeErrTlsSock = (initialOpts) => {
+        const errSock = new TLSSocket(null, Object.assign({}, initialOpts, { signal: undefined }));
+        errSock.write = () => false;
+        errSock.end = () => errSock;
+        errSock.destroy = function(err) {
+          if (this.destroyed) return this;
+          this.destroyed = true;
+          const hadErr = Boolean(err);
+          queueMicrotask(() => {
+            if (err) this.emit('error', err);
+            this.emit('close', hadErr);
+          });
+          return this;
+        };
+        return errSock;
       };
 
       if (opts.signal && opts.signal.aborted) {
-        const errSock = new TLSSocket(null, opts);
-        errSock.write = () => false;
-        errSock.end = () => errSock;
+        const errSock = makeErrTlsSock(opts);
         queueMicrotask(() => {
-          errSock.destroy(makeSignalAbortErr(opts.signal));
+          errSock.destroy(makeTlsSignalAbortErr(opts.signal));
         });
         return errSock;
       }
 
       const hostStr = String(opts.host || opts.hostname || 'localhost').toLowerCase();
-      const isLocal = !opts.path && (hostStr === 'localhost' || hostStr === '127.0.0.1' || hostStr === '::1' || hostStr === '[::1]');
+      const isLocal = !opts.path && !opts.socket && (hostStr === 'localhost' || hostStr === '127.0.0.1' || hostStr === '::1' || hostStr === '[::1]');
       const isPlainLocalHttp = isLocal && !peerMeta && builtins._httpPlainServerPorts && builtins._httpPlainServerPorts.has(port);
 
       let authOk = true;
@@ -17859,18 +18060,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
 
       if (verifyErr) {
-        const errSock = new TLSSocket(null, opts);
-        errSock.write = () => false;
-        errSock.end = () => errSock;
+        const errSock = makeErrTlsSock(opts);
         errSock.authorized = false;
         errSock.authorizationError = authErr;
         if (opts.signal) {
-          const onAbort = () => errSock.destroy(makeSignalAbortErr(opts.signal));
+          const onAbort = () => errSock.destroy(makeTlsSignalAbortErr(opts.signal));
           opts.signal.addEventListener('abort', onAbort, { once: true });
           errSock.once('close', () => opts.signal.removeEventListener('abort', onAbort));
         }
         queueMicrotask(() => {
-          if (!errSock.destroyed) errSock.destroy(verifyErr);
+          if (!errSock.destroyed) {
+            errSock.destroy(verifyErr);
+          }
         });
         return errSock;
       }
@@ -17884,22 +18085,36 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         });
       }
 
-      const netOpts = {};
-      if (opts.path) {
-        netOpts.path = opts.path;
+      let sock;
+      if (opts.socket && typeof opts.socket.on === 'function') {
+        sock = opts.socket;
       } else {
-        netOpts.port = opts.port;
-        netOpts.host = opts.host || opts.hostname || '127.0.0.1';
-        if (opts.localAddress !== undefined) netOpts.localAddress = opts.localAddress;
-        if (opts.localPort !== undefined) netOpts.localPort = opts.localPort;
-        if (opts.family !== undefined) netOpts.family = opts.family;
-        if (opts.lookup !== undefined) netOpts.lookup = opts.lookup;
-        if (opts.noDelay !== undefined) netOpts.noDelay = opts.noDelay;
+        const netOpts = {};
+        const defaultHwm = (globalThis.process && globalThis.process.platform === 'win32') ? 16 * 1024 : 64 * 1024;
+        netOpts.highWaterMark = opts.highWaterMark !== undefined ? opts.highWaterMark : defaultHwm;
+        if (opts.path) {
+          netOpts.path = opts.path;
+        } else {
+          netOpts.port = opts.port;
+          netOpts.host = opts.host || opts.hostname || 'localhost';
+          if (opts.localAddress !== undefined) netOpts.localAddress = opts.localAddress;
+          if (opts.localPort !== undefined) netOpts.localPort = opts.localPort;
+          if (opts.family !== undefined) netOpts.family = opts.family;
+          if (opts.lookup !== undefined) netOpts.lookup = opts.lookup;
+          if (opts.hints !== undefined) netOpts.hints = opts.hints;
+          if (opts.noDelay !== undefined) netOpts.noDelay = opts.noDelay;
+          if (opts.timeout !== undefined) netOpts.timeout = opts.timeout;
+          if (opts.autoSelectFamily !== undefined) netOpts.autoSelectFamily = opts.autoSelectFamily;
+          if (opts.autoSelectFamilyAttemptTimeout !== undefined) netOpts.autoSelectFamilyAttemptTimeout = opts.autoSelectFamilyAttemptTimeout;
+        }
+        sock = typeof netBase.connect === 'function' ? netBase.connect(netOpts) : new TLSSocket();
+        if (opts.timeout !== undefined && sock.timeout !== opts.timeout && typeof sock.setTimeout === 'function') {
+          sock.setTimeout(opts.timeout);
+        }
       }
-      const sock = typeof netBase.connect === 'function' ? netBase.connect(netOpts) : new TLSSocket();
 
       if (opts.signal) {
-        const onAbort = () => sock.destroy(makeSignalAbortErr(opts.signal));
+        const onAbort = () => { sock._hadError = true; sock.destroy(makeTlsSignalAbortErr(opts.signal)); };
         opts.signal.addEventListener('abort', onAbort, { once: true });
         sock.once('close', () => opts.signal.removeEventListener('abort', onAbort));
       }
@@ -17931,22 +18146,36 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       sock.servername = opts.servername || opts.host || opts.hostname || null;
       sock._session = sessionBuf;
       sock._sessionReused = sessionReused;
+      sock._secureEstablished = false;
+      sock._renegDisabled = false;
       sock.getProtocol = () => sc.maxVersion;
       sock.getCipher = () => ({ name: 'TLS_AES_256_GCM_SHA384', standardName: 'TLS_AES_256_GCM_SHA384', version: sc.maxVersion });
       sock.getPeerCertificate = () => peerCert || { subject: { CN: sock.servername || 'localhost' }, valid_from: 'Jan 1 00:00:00 2020 GMT', valid_to: 'Dec 31 23:59:59 2035 GMT' };
       sock.getSession = () => sock._session || null;
       sock.setSession = (s) => { sock._session = s; };
       sock.isSessionReused = () => Boolean(sock._sessionReused);
+      sock.getEphemeralKeyInfo = () => computeEphemeralKeyInfo(peerMeta);
+      sock.exportKeyingMaterial = exportKeyingMaterialImpl;
+      sock.setServername = TLSSocket.prototype.setServername;
+      sock.disableRenegotiation = () => { sock._renegDisabled = true; };
+      sock.renegotiate = TLSSocket.prototype.renegotiate;
       sock.alpnProtocol = peerMeta ? negotiateAlpn(peerMeta.alpnProtocols || [], clientAlpn) : (clientAlpn[0] || false);
       if (typeof cb === 'function') sock.once('secureConnect', cb);
-      sock.once('connect', () => {
+      const emitSecure = () => {
+        if (sock.destroyed || sock._secureEstablished) return;
+        sock._secureEstablished = true;
         sock.emit('secureConnect');
         if (!sock._sessionReused && sock._session) {
           queueMicrotask(() => {
             if (!sock.destroyed) sock.emit('session', sock._session);
           });
         }
-      });
+      };
+      if (opts.socket && !sock.connecting) {
+        queueMicrotask(emitSecure);
+      } else {
+        sock.once('connect', emitSecure);
+      }
       return sock;
     }
 
@@ -17971,7 +18200,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       const firstP = pParts[0];
       const firstH = hParts[0];
-      if (!firstH || firstP.startsWith('xn--') || firstH.startsWith('xn--')) return false;
+      if (!firstH) return false;
+      if (firstP === '*') return true;
+      if (firstP.startsWith('xn--') || firstH.startsWith('xn--')) return false;
       const starIdx = firstP.indexOf('*');
       if (starIdx !== firstP.lastIndexOf('*')) return false;
       const prefix = firstP.slice(0, starIdx);
@@ -18018,8 +18249,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           const cns = Array.isArray(subject.CN) ? subject.CN : [subject.CN];
           valid = cns.some((cn) => matchDnsWildcard(normHost, String(cn)));
           if (!valid) reason = `Host: ${normHost}. is not cert's CN: ${cns[0]}`;
-        } else if (uriNames.length > 0) {
-          reason = `Host: ${normHost}. is not in the cert's altnames: ${altNames}`;
         } else {
           reason = 'Cert does not contain a DNS name';
         }
