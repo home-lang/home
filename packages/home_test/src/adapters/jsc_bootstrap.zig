@@ -5788,6 +5788,7 @@ fn runSpawnSyncNative(
             .cwd = if (cwd.path) |path| .{ .path = path } else .inherit,
             .environ_map = environ_map,
             .timeout_ms = timeout_ms,
+            .kill_process_group = true,
         }) catch |err| {
             setExceptionFmt(ctx, exception, "Bun.spawnSync() failed: {s} cmd={s} cwd={s}", .{ @errorName(err), argv_storage.items[0], cwd.path orelse "(inherit)" });
             return error.NativeException;
@@ -5798,6 +5799,7 @@ fn runSpawnSyncNative(
         timed_out = run_result.timed_out;
         captured = true;
     } else {
+        const use_process_group = comptime @import("builtin").os.tag != .windows;
         var child = std.process.spawn(io, .{
             .argv = argv_storage.items,
             .cwd = if (cwd.path) |path| .{ .path = path } else .inherit,
@@ -5805,11 +5807,49 @@ fn runSpawnSyncNative(
             .stdin = stdio.stdin,
             .stdout = stdio.stdout,
             .stderr = stdio.stderr,
+            .pgid = if (use_process_group) 0 else null,
         }) catch |err| {
             setExceptionFmt(ctx, exception, "Bun.spawnSync() failed: {s} cmd={s} cwd={s}", .{ @errorName(err), argv_storage.items[0], cwd.path orelse "(inherit)" });
             return error.NativeException;
         };
-        term = try child.wait(io);
+        defer if (child.id != null) {
+            forceTerminateSpawnSyncChild(&child, use_process_group);
+            child.kill(io);
+        };
+
+        if (comptime @import("builtin").os.tag != .windows) {
+            if (timeout_ms) |ms| {
+                const start_ns = Io.Clock.awake.now(io).nanoseconds;
+                const deadline_ns = start_ns + @as(i96, @max(@as(i64, 0), ms)) * std.time.ns_per_ms;
+                while (true) {
+                    var status: c_int = 0;
+                    const waited = std.c.waitpid(child.id.?, &status, std.c.W.NOHANG);
+                    if (waited == child.id.?) {
+                        child.id = null;
+                        if (std.c.W.IFEXITED(status)) {
+                            term = .{ .exited = @intCast(std.c.W.EXITSTATUS(status)) };
+                        } else if (std.c.W.IFSIGNALED(status)) {
+                            term = .{ .signal = @enumFromInt(std.c.W.TERMSIG(status)) };
+                        } else {
+                            term = .{ .unknown = @intCast(status) };
+                        }
+                        break;
+                    }
+                    if (Io.Clock.awake.now(io).nanoseconds >= deadline_ns) {
+                        timed_out = true;
+                        terminateSpawnSyncChild(&child, use_process_group);
+                        forceTerminateSpawnSyncChild(&child, use_process_group);
+                        term = try child.wait(io);
+                        break;
+                    }
+                    io.sleep(.fromMilliseconds(5), .awake) catch {};
+                }
+            } else {
+                term = try child.wait(io);
+            }
+        } else {
+            term = try child.wait(io);
+        }
     }
     defer if (captured) {
         allocator.free(stdout_text);

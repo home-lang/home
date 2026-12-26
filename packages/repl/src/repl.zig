@@ -87,7 +87,7 @@ pub const REPL = struct {
         const stdin = std.io.getStdIn().reader();
         const stdout = std.io.getStdOut().writer();
 
-        var line_buffer: [4096]u8 = undefined;
+        const max_repl_line_bytes: usize = 1024 * 1024;
         var multi_line_buffer = std.ArrayList(u8).init(self.allocator);
         defer multi_line_buffer.deinit();
 
@@ -98,8 +98,15 @@ pub const REPL = struct {
             const prompt = if (in_multi_line) self.config.continuation_prompt else self.config.prompt;
             try stdout.print("{s}", .{prompt});
 
-            // Read line
-            const line = (try stdin.readUntilDelimiterOrEof(&line_buffer, '\n')) orelse break;
+            // Read line dynamically (supports lines > 4096 bytes with bounded cap)
+            const line = (stdin.readUntilDelimiterOrEofAlloc(self.allocator, '\n', max_repl_line_bytes) catch |err| {
+                if (err == error.StreamTooLong) {
+                    try stdout.print("Error: input line exceeds {d} bytes\n", .{max_repl_line_bytes});
+                    continue;
+                }
+                return err;
+            }) orelse break;
+            defer self.allocator.free(line);
             const trimmed = std.mem.trim(u8, line, " \t\r");
 
             // Check for special commands
@@ -108,23 +115,21 @@ pub const REPL = struct {
                 continue;
             }
 
-            // Handle multi-line input
-            if (self.needsMoreInput(trimmed)) {
-                try multi_line_buffer.appendSlice(trimmed);
+            // Accumulate into full buffer and check delimiter balance across the whole expression
+            if (multi_line_buffer.items.len > 0) {
                 try multi_line_buffer.append('\n');
+            }
+            try multi_line_buffer.appendSlice(trimmed);
+
+            if (self.needsMoreInput(multi_line_buffer.items)) {
                 in_multi_line = true;
                 continue;
             }
 
-            // Complete input
-            const input = if (in_multi_line) blk: {
-                try multi_line_buffer.appendSlice(trimmed);
-                const result = try multi_line_buffer.toOwnedSlice();
-                multi_line_buffer = std.ArrayList(u8).init(self.allocator);
-                in_multi_line = false;
-                break :blk result;
-            } else try self.allocator.dupe(u8, trimmed);
+            const input = try multi_line_buffer.toOwnedSlice();
             defer self.allocator.free(input);
+            multi_line_buffer = std.ArrayList(u8).init(self.allocator);
+            in_multi_line = false;
 
             // Skip empty lines
             if (input.len == 0) continue;

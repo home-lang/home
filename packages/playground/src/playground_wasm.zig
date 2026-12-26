@@ -101,12 +101,36 @@ fn formatAstSummary(allocator: std.mem.Allocator, program: *const ast.Program) !
     return buf.toOwnedSlice();
 }
 
+fn formatParseErrors(allocator: std.mem.Allocator, errs: []const parser.ParseError) []const u8 {
+    var buf: std.Io.Writer.Allocating = .init(allocator);
+    const w = &buf.writer;
+    for (errs, 0..) |e, i| {
+        if (i > 0) w.writeByte('\n') catch {};
+        w.print("Parse error at {d}:{d}: {s}", .{ e.line, e.column, e.message }) catch {};
+    }
+    return buf.toOwnedSlice() catch "Parse error";
+}
+
 /// Compile Home source code in UTF-8 memory `[src_ptr .. src_ptr + src_len]`
 /// into a runnable WASI WebAssembly module.
 /// Returns 0 on success, non-zero on lex/parse/codegen error (details in get_error_*).
-pub export fn compile_home(src_ptr: [*]const u8, src_len: usize) i32 {
+pub export fn compile_home(src_ptr: ?[*]const u8, src_len: usize) i32 {
+    const max_source_bytes: usize = 4 * 1024 * 1024;
     const allocator = resetArena();
-    const source = src_ptr[0..src_len];
+
+    if (src_len > max_source_bytes) {
+        last_error = "Source exceeds maximum allowed size (4 MiB)";
+        return 1;
+    }
+
+    const source: []const u8 = if (src_len == 0)
+        ""
+    else if (src_ptr) |ptr|
+        ptr[0..src_len]
+    else {
+        last_error = "Null source pointer with non-zero length";
+        return 1;
+    };
 
     var lex = lexer.Lexer.init(allocator, source);
     const tokens = lex.tokenize() catch |err| {
@@ -121,12 +145,7 @@ pub export fn compile_home(src_ptr: [*]const u8, src_len: usize) i32 {
 
     const program = p.parse() catch |err| {
         if (p.errors.items.len > 0) {
-            const first = p.errors.items[0];
-            last_error = std.fmt.allocPrint(
-                allocator,
-                "Parse error at {d}:{d}: {s}",
-                .{ first.line, first.column, first.message },
-            ) catch "Parse error";
+            last_error = formatParseErrors(allocator, p.errors.items);
         } else {
             last_error = std.fmt.allocPrint(allocator, "Parse error: {s}", .{@errorName(err)}) catch "Parse error";
         }
@@ -134,12 +153,7 @@ pub export fn compile_home(src_ptr: [*]const u8, src_len: usize) i32 {
     };
 
     if (p.errors.items.len > 0) {
-        const first = p.errors.items[0];
-        last_error = std.fmt.allocPrint(
-            allocator,
-            "Parse error at {d}:{d}: {s}",
-            .{ first.line, first.column, first.message },
-        ) catch "Parse error";
+        last_error = formatParseErrors(allocator, p.errors.items);
         return 3;
     }
 

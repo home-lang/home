@@ -12,6 +12,7 @@ pub const MemoryProfiler = struct {
     allocator: std.mem.Allocator,
     allocations: std.AutoHashMap(usize, Allocation),
     allocation_sites: std.StringHashMap(AllocationSite),
+    mutex: std.Thread.Mutex,
     config: Config,
     enabled: bool,
     peak_memory: usize,
@@ -66,6 +67,7 @@ pub const MemoryProfiler = struct {
 
         pub fn deinit(self: *LeakReport) void {
             for (self.leaks.items) |leak| {
+                self.allocator.free(leak.allocation_site);
                 if (leak.stack_trace) |trace| {
                     self.allocator.free(trace);
                 }
@@ -87,6 +89,11 @@ pub const MemoryProfiler = struct {
             });
 
             // Group leaks by allocation site
+            const SiteLeaks = struct {
+                leaks: std.ArrayList(Leak),
+                total_bytes: usize,
+            };
+
             var sites = std.StringHashMap(SiteLeaks).init(self.allocator);
             defer {
                 var it = sites.iterator();
@@ -95,11 +102,6 @@ pub const MemoryProfiler = struct {
                 }
                 sites.deinit();
             }
-
-            const SiteLeaks = struct {
-                leaks: std.ArrayList(Leak),
-                total_bytes: usize,
-            };
 
             for (self.leaks.items) |leak| {
                 const entry = try sites.getOrPut(leak.allocation_site);
@@ -134,6 +136,7 @@ pub const MemoryProfiler = struct {
             .allocator = allocator,
             .allocations = std.AutoHashMap(usize, Allocation).init(allocator),
             .allocation_sites = std.StringHashMap(AllocationSite).init(allocator),
+            .mutex = .{},
             .config = config,
             .enabled = false,
             .peak_memory = 0,
@@ -146,6 +149,9 @@ pub const MemoryProfiler = struct {
     }
 
     pub fn deinit(self: *MemoryProfiler) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
         var alloc_it = self.allocations.valueIterator();
         while (alloc_it.next()) |alloc| {
             if (alloc.stack_trace) |trace| {
@@ -163,10 +169,14 @@ pub const MemoryProfiler = struct {
     }
 
     pub fn enable(self: *MemoryProfiler) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
         self.enabled = true;
     }
 
     pub fn disable(self: *MemoryProfiler) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
         self.enabled = false;
     }
 
@@ -177,6 +187,9 @@ pub const MemoryProfiler = struct {
         size: usize,
         site: []const u8,
     ) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
         if (!self.enabled) return;
 
         var stack_trace: ?[]usize = null;
@@ -189,16 +202,45 @@ pub const MemoryProfiler = struct {
             std.debug.captureStackTrace(@returnAddress(), &trace);
             stack_trace = try self.allocator.dupe(usize, buffer[0..trace.index]);
         }
+        errdefer if (stack_trace) |t| self.allocator.free(t);
+
+        // Ensure owned allocation site entry exists FIRST so both `allocation_sites`
+        // keys and `allocation.allocation_site` borrow the stable owned string.
+        const site_ptr = if (self.allocation_sites.getPtr(site)) |existing|
+            existing
+        else blk: {
+            const owned_site = try self.allocator.dupe(u8, site);
+            errdefer self.allocator.free(owned_site);
+            try self.allocation_sites.put(owned_site, .{
+                .location = owned_site,
+                .count = 0,
+                .total_bytes = 0,
+                .peak_bytes = 0,
+                .current_bytes = 0,
+                .allocations = std.ArrayList(usize).init(self.allocator),
+            });
+            break :blk self.allocation_sites.getPtr(owned_site).?;
+        };
 
         const allocation = Allocation{
             .address = address,
             .size = size,
             .timestamp = std.time.milliTimestamp(),
             .stack_trace = stack_trace,
-            .allocation_site = site,
+            .allocation_site = site_ptr.location,
         };
 
-        try self.allocations.put(address, allocation);
+        if (try self.allocations.fetchPut(address, allocation)) |prev| {
+            self.current_memory -|= prev.value.size;
+            if (self.allocation_sites.getPtr(prev.value.allocation_site)) |old_site| {
+                old_site.current_bytes -|= prev.value.size;
+            }
+            if (prev.value.stack_trace) |old_trace| {
+                self.allocator.free(old_trace);
+            }
+        }
+        // Ownership of `stack_trace` transferred to `self.allocations`.
+        stack_trace = null;
 
         // Update statistics
         self.current_memory += size;
@@ -209,54 +251,81 @@ pub const MemoryProfiler = struct {
             self.peak_memory = self.current_memory;
         }
 
-        // Update allocation site
-        const site_entry = try self.allocation_sites.getOrPut(site);
-        if (!site_entry.found_existing) {
-            site_entry.value_ptr.* = .{
-                .location = try self.allocator.dupe(u8, site),
-                .count = 0,
-                .total_bytes = 0,
-                .peak_bytes = 0,
-                .current_bytes = 0,
-                .allocations = std.ArrayList(usize).init(self.allocator),
-            };
+        site_ptr.count += 1;
+        site_ptr.total_bytes += size;
+        site_ptr.current_bytes += size;
+        try site_ptr.allocations.append(address);
+
+        if (site_ptr.current_bytes > site_ptr.peak_bytes) {
+            site_ptr.peak_bytes = site_ptr.current_bytes;
         }
+    }
 
-        site_entry.value_ptr.count += 1;
-        site_entry.value_ptr.total_bytes += size;
-        site_entry.value_ptr.current_bytes += size;
-        try site_entry.value_ptr.allocations.append(address);
+    /// Record an in-place resize so accounting stays accurate and never underflows on free.
+    pub fn recordResize(self: *MemoryProfiler, address: usize, new_size: usize) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
 
-        if (site_entry.value_ptr.current_bytes > site_entry.value_ptr.peak_bytes) {
-            site_entry.value_ptr.peak_bytes = site_entry.value_ptr.current_bytes;
+        if (!self.enabled) return;
+        const alloc = self.allocations.getPtr(address) orelse return;
+        const old_size = alloc.size;
+        alloc.size = new_size;
+        if (new_size >= old_size) {
+            const delta = new_size - old_size;
+            self.current_memory += delta;
+            self.total_allocated += delta;
+            if (self.current_memory > self.peak_memory) self.peak_memory = self.current_memory;
+            if (self.allocation_sites.getPtr(alloc.allocation_site)) |site| {
+                site.current_bytes += delta;
+                site.total_bytes += delta;
+                if (site.current_bytes > site.peak_bytes) site.peak_bytes = site.current_bytes;
+            }
+        } else {
+            const delta = old_size - new_size;
+            self.current_memory -|= delta;
+            self.total_freed += delta;
+            if (self.allocation_sites.getPtr(alloc.allocation_site)) |site| {
+                site.current_bytes -|= delta;
+            }
         }
     }
 
     /// Record a deallocation
     pub fn recordFree(self: *MemoryProfiler, address: usize) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
         if (!self.enabled) return;
 
-        const allocation = self.allocations.get(address) orelse return;
+        const kv = self.allocations.fetchRemove(address) orelse return;
+        const allocation = kv.value;
 
-        self.current_memory -= allocation.size;
+        self.current_memory -|= allocation.size;
         self.total_freed += allocation.size;
         self.free_count += 1;
 
-        // Update allocation site
+        // Update allocation site and prune freed address to prevent unbounded growth.
         if (self.allocation_sites.getPtr(allocation.allocation_site)) |site| {
-            site.current_bytes -= allocation.size;
+            site.current_bytes -|= allocation.size;
+            for (site.allocations.items, 0..) |addr, idx| {
+                if (addr == address) {
+                    _ = site.allocations.swapRemove(idx);
+                    break;
+                }
+            }
         }
 
         // Free stack trace if present
         if (allocation.stack_trace) |trace| {
             self.allocator.free(trace);
         }
-
-        _ = self.allocations.remove(address);
     }
 
     /// Take a memory snapshot
     pub fn snapshot(self: *MemoryProfiler) MemorySnapshot {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
         return .{
             .timestamp = std.time.milliTimestamp(),
             .current_memory = self.current_memory,
@@ -268,25 +337,32 @@ pub const MemoryProfiler = struct {
 
     /// Check for memory leaks
     pub fn checkLeaks(self: *MemoryProfiler) !LeakReport {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
         var report = LeakReport{
             .allocator = self.allocator,
             .leaks = std.ArrayList(LeakReport.Leak).init(self.allocator),
             .total_leaked = 0,
         };
+        errdefer report.deinit();
 
         var it = self.allocations.valueIterator();
         while (it.next()) |alloc| {
-            const leak = LeakReport.Leak{
+            const site_copy = try self.allocator.dupe(u8, alloc.allocation_site);
+            errdefer self.allocator.free(site_copy);
+            const trace_copy = if (alloc.stack_trace) |trace|
+                try self.allocator.dupe(usize, trace)
+            else
+                null;
+            errdefer if (trace_copy) |t| self.allocator.free(t);
+
+            try report.leaks.append(.{
                 .address = alloc.address,
                 .size = alloc.size,
-                .allocation_site = alloc.allocation_site,
-                .stack_trace = if (alloc.stack_trace) |trace|
-                    try self.allocator.dupe(usize, trace)
-                else
-                    null,
-            };
-
-            try report.leaks.append(leak);
+                .allocation_site = site_copy,
+                .stack_trace = trace_copy,
+            });
             report.total_leaked += alloc.size;
         }
 
@@ -295,6 +371,8 @@ pub const MemoryProfiler = struct {
 
     /// Print memory statistics
     pub fn printStats(self: *MemoryProfiler, writer: anytype) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
         try writer.print("\n=== Memory Profile Statistics ===\n\n", .{});
         try writer.print("Current memory:    {} bytes\n", .{self.current_memory});
         try writer.print("Peak memory:       {} bytes\n", .{self.peak_memory});
@@ -341,6 +419,10 @@ pub const MemoryProfiler = struct {
     }
 };
 
+/// Thread-local re-entrancy guard preventing recursive TrackingAllocator calls
+/// when the MemoryProfiler shares the same backing allocator.
+threadlocal var in_tracking_hook: bool = false;
+
 /// Tracking allocator wrapper for automatic profiling
 pub fn TrackingAllocator(comptime BaseAllocator: type) type {
     return struct {
@@ -372,12 +454,16 @@ pub fn TrackingAllocator(comptime BaseAllocator: type) type {
             const result = self.base.rawAlloc(len, ptr_align, ret_addr);
 
             if (result) |ptr| {
-                const address = @intFromPtr(ptr);
-                self.profiler.recordAllocation(
-                    address,
-                    len,
-                    "tracked_allocation",
-                ) catch {};
+                if (!in_tracking_hook) {
+                    in_tracking_hook = true;
+                    defer in_tracking_hook = false;
+                    const address = @intFromPtr(ptr);
+                    self.profiler.recordAllocation(
+                        address,
+                        len,
+                        "tracked_allocation",
+                    ) catch {};
+                }
             }
 
             return result;
@@ -391,14 +477,23 @@ pub fn TrackingAllocator(comptime BaseAllocator: type) type {
             ret_addr: usize,
         ) bool {
             const self: *Self = @ptrCast(@alignCast(ctx));
-            return self.base.rawResize(buf, buf_align, new_len, ret_addr);
+            const ok = self.base.rawResize(buf, buf_align, new_len, ret_addr);
+            if (ok and !in_tracking_hook) {
+                in_tracking_hook = true;
+                defer in_tracking_hook = false;
+                self.profiler.recordResize(@intFromPtr(buf.ptr), new_len);
+            }
+            return ok;
         }
 
         fn free(ctx: *anyopaque, buf: []u8, buf_align: u8, ret_addr: usize) void {
             const self: *Self = @ptrCast(@alignCast(ctx));
-            const address = @intFromPtr(buf.ptr);
-
-            self.profiler.recordFree(address) catch {};
+            if (!in_tracking_hook) {
+                in_tracking_hook = true;
+                defer in_tracking_hook = false;
+                const address = @intFromPtr(buf.ptr);
+                self.profiler.recordFree(address) catch {};
+            }
             self.base.rawFree(buf, buf_align, ret_addr);
         }
     };

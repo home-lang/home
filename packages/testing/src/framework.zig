@@ -201,29 +201,32 @@ pub const TestFramework = struct {
         }
 
         pub fn deinit(self: *Coverage) void {
-            // Each FileCoverage owns a lines map and branches list that
-            // also need to be released — deiniting just `files` leaks
-            // them.
-            var it = self.files.valueIterator();
-            while (it.next()) |fc| {
-                fc.lines.deinit();
-                fc.branches.deinit(self.allocator);
+            // Each FileCoverage owns its duped path key, lines map, and branches list.
+            var it = self.files.iterator();
+            while (it.next()) |entry| {
+                self.allocator.free(entry.key_ptr.*);
+                entry.value_ptr.lines.deinit();
+                entry.value_ptr.branches.deinit(self.allocator);
             }
             self.files.deinit();
             self.* = undefined;
         }
 
         pub fn recordLine(self: *Coverage, file: []const u8, line: u32) !void {
-            var file_cov = try self.files.getOrPut(file);
-            if (!file_cov.found_existing) {
-                file_cov.value_ptr.* = FileCoverage{
-                    .path = file,
+            const file_cov = if (self.files.getPtr(file)) |existing|
+                existing
+            else blk: {
+                const owned_path = try self.allocator.dupe(u8, file);
+                errdefer self.allocator.free(owned_path);
+                try self.files.put(owned_path, FileCoverage{
+                    .path = owned_path,
                     .lines = std.AutoHashMap(u32, u32).init(self.allocator),
                     .branches = .empty,
-                };
-            }
+                });
+                break :blk self.files.getPtr(owned_path).?;
+            };
 
-            const entry = try file_cov.value_ptr.lines.getOrPut(line);
+            const entry = try file_cov.lines.getOrPut(line);
             if (entry.found_existing) {
                 entry.value_ptr.* += 1;
             } else {
@@ -319,12 +322,14 @@ pub const TestFramework = struct {
         }
 
         pub fn nsPerOp(self: Benchmark) u64 {
+            if (self.iterations == 0) return 0;
             return self.duration_ns / self.iterations;
         }
 
         pub fn opsPerSec(self: Benchmark) f64 {
-            const ns_per_op = @as(f64, @floatFromInt(self.nsPerOp()));
-            return 1_000_000_000.0 / ns_per_op;
+            if (self.duration_ns == 0 or self.iterations == 0) return 0.0;
+            return (@as(f64, @floatFromInt(self.iterations)) * 1_000_000_000.0) /
+                @as(f64, @floatFromInt(self.duration_ns));
         }
 
         pub fn print(self: Benchmark, writer: anytype) !void {

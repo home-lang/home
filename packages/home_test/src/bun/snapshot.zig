@@ -80,7 +80,7 @@ pub const Snapshots = struct {
 
         const name, const counter = try this.addCount(expect, hint);
 
-        var counter_string_buf = [_]u8{0} ** 32;
+        var counter_string_buf: [32]u8 = @splat(0);
         const counter_string = try std.fmt.bufPrint(&counter_string_buf, "{d}", .{counter});
 
         var name_with_counter = try this.allocator.alloc(u8, name.len + 1 + counter_string.len);
@@ -119,7 +119,11 @@ pub const Snapshots = struct {
         );
 
         this.added += 1;
-        try this.values.put(name_hash, try this.allocator.dupe(u8, target_value));
+        const dup_val = try this.allocator.dupe(u8, target_value);
+        errdefer this.allocator.free(dup_val);
+        if (try this.values.fetchPut(name_hash, dup_val)) |prev| {
+            this.allocator.free(prev.value);
+        }
         return null;
     }
 
@@ -129,10 +133,14 @@ pub const Snapshots = struct {
         const vm = VirtualMachine.get();
         const opts = js_parser.Parser.Options.init(vm.transpiler.options.jsx, .js);
         var temp_log = logger.Log.init(this.allocator);
+        defer temp_log.deinit();
 
         const test_file = Jest.runner.?.files.get(file.id);
         const test_filename = test_file.source.path.name.filename;
         const dir_path = test_file.source.path.name.dirWithTrailingSlash();
+
+        const total_len = dir_path.len +| snapshots_dir_name.len +| test_filename.len +| ".snap".len;
+        if (total_len >= bun.MAX_PATH_BYTES) return error.NameTooLong;
 
         var snapshot_file_path_buf: bun.PathBuffer = undefined;
         var remain: []u8 = snapshot_file_path_buf[0..bun.MAX_PATH_BYTES];
@@ -184,9 +192,12 @@ pub const Snapshots = struct {
                                         if (!value_string.isUTF8()) this.allocator.free(value);
                                     }
                                     const value_clone = try this.allocator.alloc(u8, value.len);
+                                    errdefer this.allocator.free(value_clone);
                                     bun.copy(u8, value_clone, value);
                                     const name_hash = bun.hash(key);
-                                    try this.values.put(name_hash, value_clone);
+                                    if (try this.values.fetchPut(name_hash, value_clone)) |prev| {
+                                        this.allocator.free(prev.value);
+                                    }
                                 }
                             }
                         }
@@ -200,10 +211,13 @@ pub const Snapshots = struct {
     pub fn writeSnapshotFile(this: *Snapshots) !void {
         if (this._current_file) |_file| {
             var file = _file;
+            defer {
+                file.file.close();
+                this._current_file = null;
+            }
             file.file.writeAll(this.file_buf.items) catch {
                 return error.FailedToWriteSnapshotFile;
             };
-            file.file.close();
             this.file_buf.clearAndFree();
 
             var value_itr = this.values.valueIterator();
@@ -265,9 +279,10 @@ pub const Snapshots = struct {
                 .id = file_id,
                 .file = fd.stdFile(),
             };
-            errdefer file.file.close();
+            defer file.file.close();
 
-            const file_text = try file.file.readToEndAlloc(arena, std.math.maxInt(usize));
+            const max_inline_snapshot_file_bytes: usize = 64 * 1024 * 1024;
+            const file_text = try file.file.readToEndAlloc(arena, max_inline_snapshot_file_bytes);
 
             const source = &bun.logger.Source.initPathString(test_filename, file_text);
 
@@ -498,6 +513,9 @@ pub const Snapshots = struct {
             const test_file = Jest.runner.?.files.get(file_id);
             const test_filename = test_file.source.path.name.filename;
             const dir_path = test_file.source.path.name.dirWithTrailingSlash();
+
+            const total_len = dir_path.len +| snapshots_dir_name.len +| test_filename.len +| ".snap".len;
+            if (total_len >= bun.MAX_PATH_BYTES) return error.NameTooLong;
 
             var snapshot_file_path_buf: bun.PathBuffer = undefined;
             var remain: []u8 = snapshot_file_path_buf[0..bun.MAX_PATH_BYTES];

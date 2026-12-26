@@ -14,6 +14,7 @@ pub const CPUProfiler = struct {
     allocator: std.mem.Allocator,
     samples: std.ArrayList(Sample),
     thread_samples: std.AutoHashMap(std.Thread.Id, std.ArrayList(Sample)),
+    mutex: std.Thread.Mutex,
     config: Config,
     running: std.atomic.Value(bool),
     sample_thread: ?std.Thread,
@@ -108,6 +109,7 @@ pub const CPUProfiler = struct {
             .allocator = allocator,
             .samples = std.ArrayList(Sample).init(allocator),
             .thread_samples = std.AutoHashMap(std.Thread.Id, std.ArrayList(Sample)).init(allocator),
+            .mutex = .{},
             .config = config,
             .running = std.atomic.Value(bool).init(false),
             .sample_thread = null,
@@ -117,18 +119,25 @@ pub const CPUProfiler = struct {
     }
 
     pub fn deinit(self: *CPUProfiler) void {
-        self.stop() catch {};
+        // Stop sampling thread directly without allocating/leaking a ProfileResult.
+        self.running.store(false, .release);
+        if (self.sample_thread) |thread| {
+            thread.join();
+            self.sample_thread = null;
+        }
+
+        self.mutex.lock();
+        defer self.mutex.unlock();
 
         for (self.samples.items) |*sample| {
             sample.deinit(self.allocator);
         }
         self.samples.deinit();
 
+        // `thread_samples` holds borrowed copies of `sample.stack` already
+        // owned by `self.samples`; do not free `sample.stack` a second time.
         var it = self.thread_samples.valueIterator();
         while (it.next()) |thread_samples| {
-            for (thread_samples.items) |*sample| {
-                sample.deinit(self.allocator);
-            }
             thread_samples.deinit();
         }
         self.thread_samples.deinit();
@@ -175,13 +184,26 @@ pub const CPUProfiler = struct {
 
     fn takeSample(self: *CPUProfiler) !void {
         var stack_buffer: [64]usize = undefined;
-        const stack_trace = try self.captureStackTrace(&stack_buffer);
+        const max_depth = @min(self.config.max_stack_depth, stack_buffer.len);
+        const stack_trace = try self.captureStackTrace(stack_buffer[0..max_depth]);
+
+        const stack_copy = try self.allocator.dupe(usize, stack_trace);
+        errdefer self.allocator.free(stack_copy);
 
         const sample = Sample{
             .timestamp = std.time.milliTimestamp(),
             .thread_id = std.Thread.getCurrentId(),
-            .stack = try self.allocator.dupe(usize, stack_trace),
+            .stack = stack_copy,
         };
+
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        // Respect configured sample buffer cap to prevent unbounded memory growth.
+        if (self.config.buffer_size > 0 and self.samples.items.len >= self.config.buffer_size) {
+            self.allocator.free(stack_copy);
+            return;
+        }
 
         try self.samples.append(sample);
         self.total_samples += 1;
@@ -210,14 +232,23 @@ pub const CPUProfiler = struct {
     }
 
     fn analyze(self: *CPUProfiler, duration_ms: i64) !ProfileResult {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        const samples_per_second: f64 = if (duration_ms > 0)
+            @as(f64, @floatFromInt(self.total_samples)) /
+                (@as(f64, @floatFromInt(duration_ms)) / 1000.0)
+        else
+            0.0;
+
         var result = ProfileResult{
             .allocator = self.allocator,
             .total_samples = self.total_samples,
             .duration_ms = duration_ms,
-            .samples_per_second = @as(f64, @floatFromInt(self.total_samples)) /
-                                   (@as(f64, @floatFromInt(duration_ms)) / 1000.0),
+            .samples_per_second = samples_per_second,
             .functions = std.StringHashMap(ProfileResult.FunctionProfile).init(self.allocator),
         };
+        errdefer result.deinit();
 
         // Analyze samples and build function profiles
         for (self.samples.items) |sample| {
@@ -233,6 +264,8 @@ pub const CPUProfiler = struct {
                         .call_count = 0,
                         .percentage = 0.0,
                     };
+                } else {
+                    self.allocator.free(func_name);
                 }
 
                 entry.value_ptr.self_time += 1;
@@ -242,10 +275,12 @@ pub const CPUProfiler = struct {
         }
 
         // Calculate percentages
-        var it = result.functions.valueIterator();
-        while (it.next()) |func| {
-            func.percentage = @as(f64, @floatFromInt(func.self_time)) /
-                             @as(f64, @floatFromInt(self.total_samples)) * 100.0;
+        if (self.total_samples > 0) {
+            var it = result.functions.valueIterator();
+            while (it.next()) |func| {
+                func.percentage = @as(f64, @floatFromInt(func.self_time)) /
+                    @as(f64, @floatFromInt(self.total_samples)) * 100.0;
+            }
         }
 
         return result;
@@ -259,7 +294,11 @@ pub const CPUProfiler = struct {
 
     /// Generate flame graph data
     pub fn generateFlameGraph(self: *CPUProfiler) ![]const u8 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
         var buffer = std.ArrayList(u8).init(self.allocator);
+        errdefer buffer.deinit();
         const writer = buffer.writer();
 
         // Generate folded stack format for flame graphs
@@ -286,20 +325,21 @@ pub const CallGraphProfiler = struct {
     allocator: std.mem.Allocator,
     call_stack: std.ArrayList(CallFrame),
     call_graph: std.StringHashMap(FunctionStats),
-    start_time: i64,
+    start_time: i128,
     enabled: bool,
 
     pub const CallFrame = struct {
         function_name: []const u8,
-        start_time: i64,
-        parent: ?*CallFrame,
+        start_time: i128,
+        child_time: i128 = 0,
+        parent_index: ?usize,
     };
 
     pub const FunctionStats = struct {
         name: []const u8,
         call_count: usize,
-        total_time: i64,
-        self_time: i64,
+        total_time: i128,
+        self_time: i128,
         children: std.StringHashMap(usize),
     };
 
@@ -340,7 +380,8 @@ pub const CallGraphProfiler = struct {
         const frame = CallFrame{
             .function_name = function_name,
             .start_time = std.time.nanoTimestamp(),
-            .parent = if (self.call_stack.items.len > 0) &self.call_stack.items[self.call_stack.items.len - 1] else null,
+            .child_time = 0,
+            .parent_index = if (self.call_stack.items.len > 0) self.call_stack.items.len - 1 else null,
         };
 
         try self.call_stack.append(frame);
@@ -357,29 +398,35 @@ pub const CallGraphProfiler = struct {
         }
 
         const end_time = std.time.nanoTimestamp();
-        const duration = end_time - frame.start_time;
+        const duration = @max(@as(i128, 0), end_time - frame.start_time);
+        const self_duration = @max(@as(i128, 0), duration - frame.child_time);
 
-        // Update statistics
-        const entry = try self.call_graph.getOrPut(function_name);
-        if (!entry.found_existing) {
-            entry.value_ptr.* = .{
-                .name = try self.allocator.dupe(u8, function_name),
+        // Credit this frame's elapsed time to its caller's child_time so parent self_time is accurate.
+        if (frame.parent_index) |parent_idx| {
+            if (parent_idx < self.call_stack.items.len) {
+                self.call_stack.items[parent_idx].child_time += duration;
+            }
+        }
+
+        // Update statistics using an owned key so the map never holds a borrowed slice.
+        const entry = if (self.call_graph.getPtr(function_name)) |existing|
+            existing
+        else blk: {
+            const owned_name = try self.allocator.dupe(u8, function_name);
+            errdefer self.allocator.free(owned_name);
+            try self.call_graph.put(owned_name, .{
+                .name = owned_name,
                 .call_count = 0,
                 .total_time = 0,
                 .self_time = 0,
                 .children = std.StringHashMap(usize).init(self.allocator),
-            };
-        }
+            });
+            break :blk self.call_graph.getPtr(owned_name).?;
+        };
 
-        entry.value_ptr.call_count += 1;
-        entry.value_ptr.total_time += duration;
-        // self_time should exclude time spent in child calls.
-        // For leaf functions (no children), self_time == total_time.
-        // For parent functions, self_time is adjusted when children complete.
-        // Only add to self_time if this is a leaf call (no active children).
-        if (self.call_stack.items.len == 0) {
-            entry.value_ptr.self_time += duration;
-        }
+        entry.call_count += 1;
+        entry.total_time += duration;
+        entry.self_time += self_duration;
     }
 
     pub fn printReport(self: *CallGraphProfiler, writer: anytype) !void {

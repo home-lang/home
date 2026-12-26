@@ -187,13 +187,21 @@ pub const TestCache = struct {
 
         const directory = std.fs.path.dirname(self.cache_path) orelse return error.InvalidPath;
         try Io.Dir.cwd().createDirPath(self.io, directory);
-        const temporary_path = try std.fmt.allocPrint(self.allocator, "{s}.tmp", .{self.cache_path});
+        const nonce = cache_tmp_nonce.fetchAdd(1, .monotonic);
+        const now_ns: u96 = @bitCast(Io.Clock.awake.now(self.io).nanoseconds);
+        const temporary_path = try std.fmt.allocPrint(
+            self.allocator,
+            "{s}.tmp.{x}.{d}",
+            .{ self.cache_path, @as(u64, @truncate(now_ns)), nonce },
+        );
         defer self.allocator.free(temporary_path);
         errdefer Io.Dir.cwd().deleteFile(self.io, temporary_path) catch {};
         try Io.Dir.cwd().writeFile(self.io, .{ .sub_path = temporary_path, .data = output.written() });
         try Io.Dir.cwd().rename(temporary_path, Io.Dir.cwd(), self.cache_path, self.io);
         self.modified = false;
     }
+
+    var cache_tmp_nonce = std.atomic.Value(u64).init(0);
 
     pub fn isCached(self: *TestCache, suite: TestSuite) !bool {
         const entry = self.entries.get(suite.name) orelse return false;
@@ -247,39 +255,62 @@ pub const TestCache = struct {
         hasher.update(&.{0});
         hasher.update(content);
 
-        // Also hash sibling `src/` .zig files so edits to implementation invalidate cache
+        // Also recursively hash sibling `src/` .zig files so edits in any nested
+        // implementation file invalidate the test cache.
         if (std.fs.path.dirname(file_path)) |test_dir| {
             if (std.fs.path.dirname(test_dir)) |pkg_dir| {
                 const src_dir_path = std.fs.path.join(self.allocator, &.{ pkg_dir, "src" }) catch null;
                 if (src_dir_path) |sdp| {
                     defer self.allocator.free(sdp);
                     if (Io.Dir.cwd().openDir(self.io, sdp, .{ .iterate = true })) |dir_handle| {
-                        var dir = dir_handle;
-                        defer dir.close(self.io);
-                        var names: std.ArrayList([]u8) = .empty;
+                        var root_dir = dir_handle;
+                        defer root_dir.close(self.io);
+                        var rel_paths: std.ArrayList([]u8) = .empty;
                         defer {
-                            for (names.items) |n| self.allocator.free(n);
-                            names.deinit(self.allocator);
+                            for (rel_paths.items) |p| self.allocator.free(p);
+                            rel_paths.deinit(self.allocator);
                         }
-                        var it = dir.iterate();
-                        while (it.next(self.io) catch null) |entry| {
-                            if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".zig")) {
-                                const dup = self.allocator.dupe(u8, entry.name) catch continue;
-                                names.append(self.allocator, dup) catch {
-                                    self.allocator.free(dup);
-                                    continue;
-                                };
+                        var pending_dirs: std.ArrayList([]u8) = .empty;
+                        defer {
+                            for (pending_dirs.items) |d| self.allocator.free(d);
+                            pending_dirs.deinit(self.allocator);
+                        }
+                        if (self.allocator.dupe(u8, "")) |empty_rel| {
+                            pending_dirs.append(self.allocator, empty_rel) catch self.allocator.free(empty_rel);
+                        } else |_| {}
+
+                        while (pending_dirs.pop()) |rel_dir| {
+                            defer self.allocator.free(rel_dir);
+                            var sub_dir = if (rel_dir.len == 0)
+                                root_dir
+                            else
+                                (root_dir.openDir(self.io, rel_dir, .{ .iterate = true }) catch continue);
+                            defer if (rel_dir.len != 0) sub_dir.close(self.io);
+
+                            var it = sub_dir.iterate();
+                            while (it.next(self.io) catch null) |entry| {
+                                const child_rel = if (rel_dir.len == 0)
+                                    (self.allocator.dupe(u8, entry.name) catch continue)
+                                else
+                                    (std.fs.path.join(self.allocator, &.{ rel_dir, entry.name }) catch continue);
+                                if (entry.kind == .directory) {
+                                    pending_dirs.append(self.allocator, child_rel) catch self.allocator.free(child_rel);
+                                } else if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".zig")) {
+                                    rel_paths.append(self.allocator, child_rel) catch self.allocator.free(child_rel);
+                                } else {
+                                    self.allocator.free(child_rel);
+                                }
                             }
                         }
-                        std.mem.sort([]u8, names.items, {}, struct {
+                        std.mem.sort([]u8, rel_paths.items, {}, struct {
                             fn lt(_: void, a: []u8, b: []u8) bool {
                                 return std.mem.lessThan(u8, a, b);
                             }
                         }.lt);
-                        for (names.items) |fname| {
-                            const src_data = dir.readFileAlloc(self.io, fname, self.allocator, .limited(max_test_file_bytes)) catch continue;
+                        for (rel_paths.items) |rel_path| {
+                            const src_data = root_dir.readFileAlloc(self.io, rel_path, self.allocator, .limited(max_test_file_bytes)) catch continue;
                             defer self.allocator.free(src_data);
-                            hasher.update(fname);
+                            hasher.update(rel_path);
                             hasher.update(&.{0});
                             hasher.update(src_data);
                         }
@@ -357,7 +388,7 @@ pub const TestRunner = struct {
             .io = io,
             .suites = suites,
             .cache = try TestCache.initWithIo(allocator, io),
-            .max_parallel = max_parallel orelse @max(1, try std.Thread.getCpuCount() - 1),
+            .max_parallel = max_parallel orelse @min(@as(usize, 2), @max(@as(usize, 1), (try std.Thread.getCpuCount()) -| 1)),
         };
     }
 
@@ -373,7 +404,7 @@ pub const TestRunner = struct {
             .io = io,
             .suites = suites,
             .cache = try TestCache.initAtPath(allocator, io, cache_path),
-            .max_parallel = max_parallel orelse @max(1, try std.Thread.getCpuCount() - 1),
+            .max_parallel = max_parallel orelse @min(@as(usize, 2), @max(@as(usize, 1), (try std.Thread.getCpuCount()) -| 1)),
         };
     }
 
@@ -391,7 +422,7 @@ pub const TestRunner = struct {
             .io = io,
             .suites = suites,
             .cache = null,
-            .max_parallel = max_parallel orelse @max(1, try std.Thread.getCpuCount() - 1),
+            .max_parallel = max_parallel orelse @min(@as(usize, 2), @max(@as(usize, 1), (try std.Thread.getCpuCount()) -| 1)),
         };
     }
 
@@ -620,24 +651,66 @@ pub const TestRunner = struct {
             try argv.append(allocator, flag);
         }
 
-        var process_result = try std.process.run(allocator, io, .{
+        const use_pgid = comptime @import("builtin").os.tag != .windows;
+        var child = try std.process.spawn(io, .{
             .argv = argv.items,
-            .stdout_limit = .limited(10 * 1024 * 1024),
-            .stderr_limit = .limited(10 * 1024 * 1024),
+            .stdin = .ignore,
+            .stdout = .pipe,
+            .stderr = .pipe,
+            .pgid = if (use_pgid) 0 else null,
         });
-        var owns_stdout = true;
-        var owns_stderr = true;
-        errdefer {
-            if (owns_stdout) allocator.free(process_result.stdout);
-            if (owns_stderr) allocator.free(process_result.stderr);
+        defer if (child.id) |pid| {
+            if (use_pgid) {
+                _ = std.c.kill(-pid, std.c.SIG.KILL);
+            }
+            child.kill(io);
+        };
+
+        var mr_buf: Io.File.MultiReader.Buffer(2) = undefined;
+        var mr: Io.File.MultiReader = undefined;
+        mr.init(allocator, io, mr_buf.toStreams(), &.{ child.stdout.?, child.stderr.? });
+        defer mr.deinit();
+
+        const timeout: Io.Timeout = (Io.Timeout{
+            .duration = .{ .raw = .fromMilliseconds(120_000), .clock = .awake },
+        }).toDeadline(io);
+
+        var timed_out = false;
+        while (mr.fill(64, timeout)) |_| {
+            if (mr.reader(0).bufferedLen() > 10 * 1024 * 1024 or mr.reader(1).bufferedLen() > 10 * 1024 * 1024) {
+                break;
+            }
+        } else |err| switch (err) {
+            error.EndOfStream => {},
+            error.Timeout => {
+                timed_out = true;
+                if (child.id) |pid| {
+                    if (use_pgid) {
+                        _ = std.c.kill(-pid, std.c.SIG.KILL);
+                    }
+                }
+            },
+            else => |e| return e,
         }
 
-        const success = process_result.term.success();
-        const error_message = if (!success and process_result.stderr.len > 0) message: {
+        const term = try child.wait(io);
+        const stdout_bytes = try mr.toOwnedSlice(0);
+        var owns_stdout = true;
+        errdefer if (owns_stdout) allocator.free(stdout_bytes);
+        const stderr_bytes = try mr.toOwnedSlice(1);
+        var owns_stderr = true;
+        errdefer if (owns_stderr) allocator.free(stderr_bytes);
+
+        const success = !timed_out and term.success();
+        const error_message = if (timed_out) message: {
+            allocator.free(stderr_bytes);
             owns_stderr = false;
-            break :message process_result.stderr;
+            break :message try allocator.dupe(u8, "Test suite timed out");
+        } else if (!success and stderr_bytes.len > 0) message: {
+            owns_stderr = false;
+            break :message stderr_bytes;
         } else message: {
-            allocator.free(process_result.stderr);
+            allocator.free(stderr_bytes);
             owns_stderr = false;
             break :message null;
         };
@@ -645,8 +718,8 @@ pub const TestRunner = struct {
         return .{
             .suite_name = suite.name,
             .success = success,
-            .duration_ms = @intCast(start.durationTo(Io.Clock.awake.now(io)).toMilliseconds()),
-            .output = process_result.stdout,
+            .duration_ms = @intCast(@max(0, start.durationTo(Io.Clock.awake.now(io)).toMilliseconds())),
+            .output = stdout_bytes,
             .error_message = error_message,
         };
     }

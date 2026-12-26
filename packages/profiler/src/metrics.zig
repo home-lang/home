@@ -10,10 +10,10 @@ const std = @import("std");
 /// - Export to various formats (Prometheus, StatsD, JSON)
 pub const Metrics = struct {
     allocator: std.mem.Allocator,
-    counters: std.StringHashMap(Counter),
-    gauges: std.StringHashMap(Gauge),
-    histograms: std.StringHashMap(Histogram),
-    timers: std.StringHashMap(Timer),
+    counters: std.StringHashMap(*Counter),
+    gauges: std.StringHashMap(*Gauge),
+    histograms: std.StringHashMap(*Histogram),
+    timers: std.StringHashMap(*Timer),
     mutex: std.Thread.Mutex,
 
     pub const Counter = struct {
@@ -28,14 +28,20 @@ pub const Metrics = struct {
         }
 
         pub fn increment(self: *Counter) void {
-            _ = self.value.fetchAdd(1, .monotonic);
+            self.add(1);
         }
 
         pub fn add(self: *Counter, delta: u64) void {
-            // Saturate at u64::MAX instead of wrapping around silently.
-            const current = self.value.load(.monotonic);
-            const new_val = current +| delta; // saturating add
-            self.value.store(new_val, .monotonic);
+            // Atomic saturating addition via CAS loop (no lost updates under contention).
+            var current = self.value.load(.monotonic);
+            while (true) {
+                const new_val = current +| delta;
+                if (self.value.cmpxchgWeak(current, new_val, .monotonic, .monotonic)) |actual| {
+                    current = actual;
+                } else {
+                    break;
+                }
+            }
         }
 
         pub fn get(self: *Counter) u64 {
@@ -163,11 +169,11 @@ pub const Metrics = struct {
 
         pub const TimerHandle = struct {
             timer: *Timer,
-            start_time: i64,
+            start_time: i128,
 
             pub fn stop(self: *TimerHandle) void {
                 const end_time = std.time.nanoTimestamp();
-                const duration_ns = end_time - self.start_time;
+                const duration_ns = @max(@as(i128, 0), end_time - self.start_time);
                 const duration_ms = @as(f64, @floatFromInt(duration_ns)) / 1_000_000.0;
                 self.timer.histogram.observe(duration_ms);
             }
@@ -177,80 +183,145 @@ pub const Metrics = struct {
     pub fn init(allocator: std.mem.Allocator) Metrics {
         return .{
             .allocator = allocator,
-            .counters = std.StringHashMap(Counter).init(allocator),
-            .gauges = std.StringHashMap(Gauge).init(allocator),
-            .histograms = std.StringHashMap(Histogram).init(allocator),
-            .timers = std.StringHashMap(Timer).init(allocator),
+            .counters = std.StringHashMap(*Counter).init(allocator),
+            .gauges = std.StringHashMap(*Gauge).init(allocator),
+            .histograms = std.StringHashMap(*Histogram).init(allocator),
+            .timers = std.StringHashMap(*Timer).init(allocator),
             .mutex = std.Thread.Mutex{},
         };
     }
 
     pub fn deinit(self: *Metrics) void {
-        var hist_it = self.histograms.valueIterator();
-        while (hist_it.next()) |hist| {
-            hist.deinit();
+        var c_it = self.counters.iterator();
+        while (c_it.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
+            self.allocator.destroy(entry.value_ptr.*);
         }
-
         self.counters.deinit();
+
+        var g_it = self.gauges.iterator();
+        while (g_it.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
+            self.allocator.destroy(entry.value_ptr.*);
+        }
         self.gauges.deinit();
+
+        var h_it = self.histograms.iterator();
+        while (h_it.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
+            entry.value_ptr.*.deinit();
+            self.allocator.destroy(entry.value_ptr.*);
+        }
         self.histograms.deinit();
+
+        var t_it = self.timers.iterator();
+        while (t_it.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
+            entry.value_ptr.*.histogram.deinit();
+            self.allocator.destroy(entry.value_ptr.*);
+        }
         self.timers.deinit();
     }
 
-    /// Get or create a counter
+    /// Get or create a counter (returns a stable heap pointer across map rehashes)
     pub fn counter(self: *Metrics, name: []const u8) !*Counter {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        const entry = try self.counters.getOrPut(name);
-        if (!entry.found_existing) {
-            entry.value_ptr.* = Counter.init();
-        }
-        return entry.value_ptr;
+        if (self.counters.get(name)) |existing| return existing;
+
+        const key = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(key);
+        const ptr = try self.allocator.create(Counter);
+        errdefer self.allocator.destroy(ptr);
+        ptr.* = Counter.init();
+        try self.counters.put(key, ptr);
+        return ptr;
     }
 
-    /// Get or create a gauge
+    /// Get or create a gauge (returns a stable heap pointer across map rehashes)
     pub fn gauge(self: *Metrics, name: []const u8) !*Gauge {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        const entry = try self.gauges.getOrPut(name);
-        if (!entry.found_existing) {
-            entry.value_ptr.* = Gauge.init();
-        }
-        return entry.value_ptr;
+        if (self.gauges.get(name)) |existing| return existing;
+
+        const key = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(key);
+        const ptr = try self.allocator.create(Gauge);
+        errdefer self.allocator.destroy(ptr);
+        ptr.* = Gauge.init();
+        try self.gauges.put(key, ptr);
+        return ptr;
     }
 
-    /// Get or create a histogram
+    /// Get or create a histogram (returns a stable heap pointer across map rehashes)
     pub fn histogram(self: *Metrics, name: []const u8, buckets: []const f64) !*Histogram {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        const entry = try self.histograms.getOrPut(name);
-        if (!entry.found_existing) {
-            entry.value_ptr.* = try Histogram.init(self.allocator, buckets);
-        }
-        return entry.value_ptr;
+        if (self.histograms.get(name)) |existing| return existing;
+
+        const key = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(key);
+        const ptr = try self.allocator.create(Histogram);
+        errdefer self.allocator.destroy(ptr);
+        ptr.* = try Histogram.init(self.allocator, buckets);
+        errdefer ptr.deinit();
+        try self.histograms.put(key, ptr);
+        return ptr;
     }
 
-    /// Get or create a timer
+    /// Get or create a timer (returns a stable heap pointer across map rehashes)
     pub fn timer(self: *Metrics, name: []const u8) !*Timer {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        const entry = try self.timers.getOrPut(name);
-        if (!entry.found_existing) {
-            const default_buckets = [_]f64{ 1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000 };
-            entry.value_ptr.* = .{
-                .histogram = try Histogram.init(self.allocator, &default_buckets),
-            };
+        if (self.timers.get(name)) |existing| return existing;
+
+        const key = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(key);
+        const ptr = try self.allocator.create(Timer);
+        errdefer self.allocator.destroy(ptr);
+        const default_buckets = [_]f64{ 1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000 };
+        ptr.* = .{
+            .histogram = try Histogram.init(self.allocator, &default_buckets),
+        };
+        errdefer ptr.histogram.deinit();
+        try self.timers.put(key, ptr);
+        return ptr;
+    }
+
+    fn writeJsonEscaped(writer: anytype, s: []const u8) !void {
+        try writer.writeByte('"');
+        for (s) |c| {
+            switch (c) {
+                '"' => try writer.writeAll("\\\""),
+                '\\' => try writer.writeAll("\\\\"),
+                '\n' => try writer.writeAll("\\n"),
+                '\r' => try writer.writeAll("\\r"),
+                '\t' => try writer.writeAll("\\t"),
+                0x08 => try writer.writeAll("\\b"),
+                0x0c => try writer.writeAll("\\f"),
+                else => {
+                    if (c < 0x20) {
+                        try writer.print("\\u{x:0>4}", .{c});
+                    } else {
+                        try writer.writeByte(c);
+                    }
+                },
+            }
         }
-        return entry.value_ptr;
+        try writer.writeByte('"');
     }
 
     /// Export metrics in Prometheus format
     pub fn exportPrometheus(self: *Metrics) ![]const u8 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
         var buffer = std.ArrayList(u8).init(self.allocator);
+        errdefer buffer.deinit();
         const writer = buffer.writer();
 
         // Counters
@@ -299,7 +370,11 @@ pub const Metrics = struct {
 
     /// Export metrics in JSON format
     pub fn exportJSON(self: *Metrics) ![]const u8 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
         var buffer = std.ArrayList(u8).init(self.allocator);
+        errdefer buffer.deinit();
         const writer = buffer.writer();
 
         try writer.writeAll("{\n");
@@ -310,7 +385,9 @@ pub const Metrics = struct {
         var first = true;
         while (counter_it.next()) |entry| {
             if (!first) try writer.writeAll(",\n");
-            try writer.print("    \"{s}\": {d}", .{ entry.key_ptr.*, entry.value_ptr.get() });
+            try writer.writeAll("    ");
+            try writeJsonEscaped(writer, entry.key_ptr.*);
+            try writer.print(": {d}", .{entry.value_ptr.*.get()});
             first = false;
         }
         try writer.writeAll("\n  },\n");
@@ -321,7 +398,9 @@ pub const Metrics = struct {
         first = true;
         while (gauge_it.next()) |entry| {
             if (!first) try writer.writeAll(",\n");
-            try writer.print("    \"{s}\": {d}", .{ entry.key_ptr.*, entry.value_ptr.get() });
+            try writer.writeAll("    ");
+            try writeJsonEscaped(writer, entry.key_ptr.*);
+            try writer.print(": {d}", .{entry.value_ptr.*.get()});
             first = false;
         }
         try writer.writeAll("\n  },\n");
@@ -334,7 +413,9 @@ pub const Metrics = struct {
             if (!first) try writer.writeAll(",\n");
             const hist = entry.value_ptr.*;
 
-            try writer.print("    \"{s}\": {{\n", .{entry.key_ptr.*});
+            try writer.writeAll("    ");
+            try writeJsonEscaped(writer, entry.key_ptr.*);
+            try writer.writeAll(": {\n");
             try writer.print("      \"count\": {d},\n", .{hist.getCount()});
             try writer.print("      \"sum\": {d:.2},\n", .{hist.getSum()});
             try writer.print("      \"mean\": {d:.2}\n", .{hist.getMean()});
@@ -350,6 +431,9 @@ pub const Metrics = struct {
 
     /// Print summary report
     pub fn printReport(self: *Metrics, writer: anytype) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
         try writer.writeAll("\n=== Performance Metrics ===\n\n");
 
         // Counters
@@ -357,7 +441,7 @@ pub const Metrics = struct {
             try writer.writeAll("Counters:\n");
             var counter_it = self.counters.iterator();
             while (counter_it.next()) |entry| {
-                try writer.print("  {s:<40} {d}\n", .{ entry.key_ptr.*, entry.value_ptr.get() });
+                try writer.print("  {s:<40} {d}\n", .{ entry.key_ptr.*, entry.value_ptr.*.get() });
             }
             try writer.writeAll("\n");
         }
@@ -367,7 +451,7 @@ pub const Metrics = struct {
             try writer.writeAll("Gauges:\n");
             var gauge_it = self.gauges.iterator();
             while (gauge_it.next()) |entry| {
-                try writer.print("  {s:<40} {d}\n", .{ entry.key_ptr.*, entry.value_ptr.get() });
+                try writer.print("  {s:<40} {d}\n", .{ entry.key_ptr.*, entry.value_ptr.*.get() });
             }
             try writer.writeAll("\n");
         }

@@ -168,9 +168,9 @@ pub const LineEditor = struct {
                     // Clear from cursor to beginning
                     if (self.cursor > 0) {
                         const new_buffer = try self.allocator.dupe(u8, self.buffer.items[self.cursor..]);
+                        defer self.allocator.free(new_buffer);
                         self.buffer.clearRetainingCapacity();
                         try self.buffer.appendSlice(new_buffer);
-                        self.allocator.free(new_buffer);
                         self.cursor = 0;
                         try self.refresh(stdout);
                     }
@@ -306,10 +306,18 @@ pub const LineEditor = struct {
         if (c == '\t') return .{ .Tab = {} };
         if (c == 127 or c == 8) return .{ .Backspace = {} };
 
-        // Escape sequences
+        // Escape sequences: use a 25ms poll timeout so a bare ESC keypress
+        // returns promptly instead of blocking indefinitely for 2 more bytes.
         if (c == 27) {
+            var fds = [_]std.posix.pollfd{.{
+                .fd = stdin.handle,
+                .events = std.posix.POLL.IN,
+                .revents = 0,
+            }};
+            if ((std.posix.poll(&fds, 25) catch 0) <= 0) return .{ .Unknown = {} };
             var seq: [2]u8 = undefined;
             if ((try stdin.read(seq[0..1])) == 0) return .{ .Unknown = {} };
+            if ((std.posix.poll(&fds, 25) catch 0) <= 0) return .{ .Unknown = {} };
             if ((try stdin.read(seq[1..2])) == 0) return .{ .Unknown = {} };
             if (seq[0] == '[') {
                 return switch (seq[1]) {
@@ -320,9 +328,11 @@ pub const LineEditor = struct {
                     'H' => .{ .Home = {} },
                     'F' => .{ .End = {} },
                     '3' => blk: {
-                        // Consume trailing '~' from ESC[3~ so Delete does not insert '~'
-                        var tilde: [1]u8 = undefined;
-                        _ = stdin.read(&tilde) catch {};
+                        // Consume trailing '~' from ESC[3~ if available within timeout
+                        if ((std.posix.poll(&fds, 25) catch 0) > 0) {
+                            var tilde: [1]u8 = undefined;
+                            _ = stdin.read(&tilde) catch {};
+                        }
                         break :blk .{ .Delete = {} };
                     },
                     else => .{ .Unknown = {} },

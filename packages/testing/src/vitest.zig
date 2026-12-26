@@ -636,14 +636,12 @@ pub const ModernTest = struct {
         }
         try self.reporter.suiteStart(suite.name);
         if (suite.before_all) |hook| try hook();
-        var after_all_err: ?anyerror = null;
-        defer {
+        var after_all_ran = false;
+        errdefer if (!after_all_ran) {
             if (suite.after_all) |hook| {
-                hook() catch |err| {
-                    after_all_err = err;
-                };
+                hook() catch {};
             }
-        }
+        };
         for (suite.tests.items) |test_case| {
             if (self.config.bail and results.failed != 0) break;
             if (only_mode and !selected and !test_case.only) {
@@ -672,7 +670,8 @@ pub const ModernTest = struct {
             if (self.config.bail and results.failed != 0) break;
             try self.runSuite(nested, only_mode, selected, results);
         }
-        if (after_all_err) |err| return err;
+        after_all_ran = true;
+        if (suite.after_all) |hook| try hook();
     }
 
     fn runTest(self: *ModernTest, suite: *Suite, test_case: Test, results: *Results) !void {

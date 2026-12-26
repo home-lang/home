@@ -108,7 +108,7 @@ pub const TestRunner = struct {
                 self.printTestResult(&result);
             }
 
-            if (self.config.fail_fast and result.status == .Failed) {
+            if (self.config.fail_fast and (result.status == .Failed or result.status == .Timeout)) {
                 break;
             }
         }
@@ -213,6 +213,15 @@ pub const TestRunner = struct {
                 .message_allocator = work_allocator,
             };
         };
+
+        const init_elapsed = elapsedMilliseconds(self.io, start_time);
+        if (init_elapsed > self.config.timeout_ms) {
+            return .{
+                .test_case = test_case,
+                .status = .Timeout,
+                .duration_ms = init_elapsed,
+            };
+        }
 
         // Execute test function
         _ = interp.executeFunction(test_case.fn_decl, &.{}) catch |err| {
