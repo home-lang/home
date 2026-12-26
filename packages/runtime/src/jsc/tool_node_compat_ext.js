@@ -5548,6 +5548,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         for (const item of transferList) {
           if (seenTransfer.has(item)) {
+            if (item instanceof ArrayBuffer) throw makeDataCloneErr('Transfer list contains duplicate ArrayBuffer');
+            if (item instanceof WorkerMessagePort || (item && typeof item.postMessage === 'function')) throw makeDataCloneErr('Transfer list contains duplicate MessagePort');
             throw makeDataCloneErr('Duplicate entry in transfer list');
           }
           seenTransfer.add(item);
@@ -5778,8 +5780,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
 
     function receiveMessageOnPort(port) {
-      if (!port || typeof port !== 'object') {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "port" argument must be an instance of MessagePort.', TypeError);
+      if (!(port instanceof WorkerMessagePort)) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "port" argument must be a MessagePort instance', TypeError);
       }
       if (Array.isArray(port._queue)) {
         if (port._queue.length === 0) return undefined;
@@ -5789,11 +5791,29 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return undefined;
     }
 
+    const wtFmtRecv = (val) => {
+      if (val === undefined) return ' Received undefined';
+      if (val === null) return ' Received null';
+      if (typeof val === 'string') return ` Received type string ('${val}')`;
+      if (typeof val === 'number' || typeof val === 'boolean' || typeof val === 'bigint') return ` Received type ${typeof val} (${typeof val === 'bigint' ? `${val}n` : val})`;
+      if (typeof val === 'symbol') return ` Received type symbol (${String(val)})`;
+      if (typeof val === 'function') return ` Received function ${val.name}`;
+      if (Array.isArray(val)) return ' Received an instance of Array';
+      return ` Received an instance of ${(val && val.constructor && val.constructor.name) || 'Object'}`;
+    };
+
     class Worker extends EventEmitter {
       constructor(filename, options = {}) {
         super();
         if (options !== undefined && (typeof options !== 'object' || options === null)) {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+        }
+        const isEval = Boolean(options.eval);
+        if (!isEval && typeof filename !== 'string' && !(filename instanceof URL)) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "filename" argument must be of type string or an instance of URL.${wtFmtRecv(filename)}`, TypeError);
+        }
+        if (options.argv !== undefined && !Array.isArray(options.argv)) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.argv" property must be an instance of Array.${wtFmtRecv(options.argv)}`, TypeError);
         }
         this.threadId = nextThreadId++;
         this.resourceLimits = Object.assign({}, options.resourceLimits || {});
@@ -5801,12 +5821,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this.stdout = null;
         this.stderr = null;
         this._terminated = false;
+        this._exited = false;
         this._exitCode = null;
         this._child = null;
 
-        const isEval = Boolean(options.eval);
         const target = filename instanceof URL ? builtins.url.fileURLToPath(filename.href) : String(filename);
-        const childArgs = isEval ? ['-e', target] : [target];
+        const extraArgv = Array.isArray(options.argv) ? options.argv.map((a) => String(a)) : [];
+        const childArgs = isEval ? ['-e', target, ...extraArgv] : [target, ...extraArgv];
         const env = Object.assign({}, process.env, options.env && options.env !== SHARE_ENV ? options.env : {});
         env.HOME_WORKER_THREAD_ID = String(this.threadId);
         if (options.workerData !== undefined) {
@@ -5842,13 +5863,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           }
         };
 
+        if (globalThis.process && typeof globalThis.process.emit === 'function') {
+          globalThis.process.emit('worker', this);
+        }
+
         const cp = builtins.child_process;
         if (cp && typeof cp.spawn === 'function') {
           const child = cp.spawn(process.execPath, childArgs, { env });
           this._child = child;
           queueMicrotask(() => { if (!this._terminated) emitInWorkerScope('online'); });
           child.on('exit', (code) => {
+            this._exited = true;
             this._exitCode = code ?? 0;
+            this.threadId = -1;
             emitInWorkerScope('exit', this._exitCode);
             if (ah && workerAsyncId > 0) ah.emitDestroy(workerAsyncId);
           });
@@ -5856,14 +5883,34 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         } else {
           queueMicrotask(() => {
             emitInWorkerScope('online');
+            this._exited = true;
+            this._exitCode = 0;
+            this.threadId = -1;
             emitInWorkerScope('exit', 0);
             if (ah && workerAsyncId > 0) ah.emitDestroy(workerAsyncId);
           });
         }
       }
       postMessage(_value) {}
+      async getHeapSnapshot() {
+        const snap = JSON.stringify({
+          snapshot: {
+            meta: { node_fields: ['type', 'name', 'id', 'self_size', 'edge_count'], node_types: [['hidden'], 'string', 'number', 'number', 'number'], edge_fields: ['type', 'name_or_index', 'to_node'], edge_types: [['context'], 'string_or_number', 'node'] },
+            node_count: 0,
+            edge_count: 0,
+          },
+          nodes: [],
+          edges: [],
+          strings: [''],
+        });
+        const r = new Readable({ read() { this.push(snap); this.push(null); } });
+        return r;
+      }
       terminate() {
+        if (this._exited) return Promise.resolve(undefined);
         this._terminated = true;
+        this._exited = true;
+        this.threadId = -1;
         if (this._child && typeof this._child.kill === 'function') {
           try { this._child.kill(); } catch {}
         }
@@ -5999,7 +6046,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "transferList" argument must be an iterable.', TypeError);
         }
         for (const item of transferList) {
-          if (seenTransfer.has(item)) throw makeDataCloneErr('Duplicate entry in transfer list');
+          if (seenTransfer.has(item)) {
+            if (item instanceof ArrayBuffer) throw makeDataCloneErr('Transfer list contains duplicate ArrayBuffer');
+            if (item && typeof item === 'object' && typeof item.postMessage === 'function') throw makeDataCloneErr('Transfer list contains duplicate MessagePort');
+            throw makeDataCloneErr('Duplicate entry in transfer list');
+          }
           seenTransfer.add(item);
           if (isBrandedFh(item)) {
             if (item._closed || item._nativeFd < 0) throw makeDataCloneErr('Cannot transfer a closed FileHandle');
