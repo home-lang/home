@@ -675,11 +675,22 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "chunk" argument must be of type string or an instance of Buffer, TypedArray, DataView, or ArrayBuffer.', TypeError);
     }
 
-    function applyMaxOutput(buf, opts) {
+    function applyMaxOutput(buf, opts, EngineCtor, inputLen) {
       if (opts && typeof opts.maxOutputLength === 'number' && buf.byteLength > opts.maxOutputLength) {
         throw nodeErr('ERR_BUFFER_TOO_LARGE', `Cannot create a Buffer larger than ${opts.maxOutputLength} bytes`, RangeError);
       }
-      return opts && opts.info ? { buffer: buf, engine: {} } : buf;
+      if (opts && opts.info) {
+        let engine;
+        if (typeof EngineCtor === 'function') {
+          try { engine = new EngineCtor(Object.assign({}, opts, { info: false })); } catch { engine = Object.create(EngineCtor.prototype); }
+          engine.bytesWritten = inputLen || 0;
+          engine.bytesRead = buf.byteLength;
+        } else {
+          engine = { bytesWritten: inputLen || 0, bytesRead: buf.byteLength };
+        }
+        return { buffer: buf, engine };
+      }
+      return buf;
     }
 
     function encodeDeflateRawStored(buf) {
@@ -757,28 +768,50 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return out;
     }
 
-    function wrapSync(origFn, storedFn) {
+    let Gzip, Gunzip, Deflate, Inflate, DeflateRaw, InflateRaw, Unzip, ZstdCompress, ZstdDecompress;
+
+    function wrapSync(origFn, storedFn, getEngineCtor) {
       return function(input, opts) {
         const o = validateZlibOpts(opts);
         const buf = toZlibInput(input);
         const res = (o.level === 0 && typeof storedFn === 'function') ? storedFn(buf) : origFn(buf);
-        return applyMaxOutput(res, o);
+        return applyMaxOutput(res, o, getEngineCtor ? getEngineCtor() : null, buf.byteLength);
       };
     }
 
-    zlib.gzipSync = wrapSync(origGzipSync, encodeGzipStored);
-    zlib.gunzipSync = wrapSync(origGunzipSync);
-    zlib.deflateSync = wrapSync(origDeflateSync, encodeZlibStored);
-    zlib.inflateSync = wrapSync(origInflateSync);
-    zlib.deflateRawSync = wrapSync(origDeflateRawSync, encodeDeflateRawStored);
-    zlib.inflateRawSync = wrapSync(origInflateRawSync);
+    zlib.gzipSync = wrapSync(origGzipSync, encodeGzipStored, () => Gzip);
+    zlib.gunzipSync = wrapSync(origGunzipSync, null, () => Gunzip);
+    zlib.deflateSync = wrapSync(origDeflateSync, encodeZlibStored, () => Deflate);
+    zlib.inflateSync = wrapSync(origInflateSync, null, () => Inflate);
+    zlib.deflateRawSync = wrapSync(origDeflateRawSync, encodeDeflateRawStored, () => DeflateRaw);
+    zlib.inflateRawSync = wrapSync(origInflateRawSync, null, () => InflateRaw);
     zlib.unzipSync = function unzipSync(input, opts) {
       const o = validateZlibOpts(opts);
       const buf = toZlibInput(input);
       const isGzip = buf.byteLength >= 2 && buf[0] === 0x1f && buf[1] === 0x8b;
       const res = isGzip ? origGunzipSync(buf) : origInflateSync(buf);
-      return applyMaxOutput(res, o);
+      return applyMaxOutput(res, o, Unzip, buf.byteLength);
     };
+    if (typeof zlib.zstdCompressSync === 'function') {
+      const origZstdC = zlib.zstdCompressSync;
+      zlib.zstdCompressSync = function zstdCompressSync(input, opts) {
+        const o = validateZlibOpts(opts);
+        const buf = toZlibInput(input);
+        const innerOpts = o && o.info ? Object.assign({}, o, { info: false }) : o;
+        const res = origZstdC(buf, innerOpts);
+        return applyMaxOutput(res, o, ZstdCompress, buf.byteLength);
+      };
+    }
+    if (typeof zlib.zstdDecompressSync === 'function') {
+      const origZstdD = zlib.zstdDecompressSync;
+      zlib.zstdDecompressSync = function zstdDecompressSync(input, opts) {
+        const o = validateZlibOpts(opts);
+        const buf = toZlibInput(input);
+        const innerOpts = o && o.info ? Object.assign({}, o, { info: false }) : o;
+        const res = origZstdD(buf, innerOpts);
+        return applyMaxOutput(res, o, ZstdDecompress, buf.byteLength);
+      };
+    }
 
     function wrapAsync(syncFn) {
       return function(input, optsOrCb, maybeCb) {
@@ -797,6 +830,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     zlib.deflateRaw = wrapAsync(zlib.deflateRawSync);
     zlib.inflateRaw = wrapAsync(zlib.inflateRawSync);
     zlib.unzip = wrapAsync(zlib.unzipSync);
+    if (typeof zlib.zstdCompressSync === 'function') zlib.zstdCompress = wrapAsync(zlib.zstdCompressSync);
+    if (typeof zlib.zstdDecompressSync === 'function') zlib.zstdDecompress = wrapAsync(zlib.zstdDecompressSync);
 
     function ZlibBase(syncFn, opts, isInflate) {
       if (!(this instanceof ZlibBase)) return new ZlibBase(syncFn, opts, isInflate);
@@ -872,15 +907,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return Ctor;
     }
 
-    const Gzip = makeZlibCtor('Gzip', zlib.gzipSync, false);
-    const Gunzip = makeZlibCtor('Gunzip', zlib.gunzipSync, true);
-    const Deflate = makeZlibCtor('Deflate', zlib.deflateSync, false);
-    const Inflate = makeZlibCtor('Inflate', zlib.inflateSync, true);
-    const DeflateRaw = makeZlibCtor('DeflateRaw', zlib.deflateRawSync, false);
-    const InflateRaw = makeZlibCtor('InflateRaw', zlib.inflateRawSync, true);
-    const Unzip = makeZlibCtor('Unzip', zlib.unzipSync, true);
-    const ZstdCompress = typeof zlib.zstdCompressSync === 'function' ? makeZlibCtor('ZstdCompress', zlib.zstdCompressSync, false) : null;
-    const ZstdDecompress = typeof zlib.zstdDecompressSync === 'function' ? makeZlibCtor('ZstdDecompress', zlib.zstdDecompressSync, true) : null;
+    Gzip = makeZlibCtor('Gzip', zlib.gzipSync, false);
+    Gunzip = makeZlibCtor('Gunzip', zlib.gunzipSync, true);
+    Deflate = makeZlibCtor('Deflate', zlib.deflateSync, false);
+    Inflate = makeZlibCtor('Inflate', zlib.inflateSync, true);
+    DeflateRaw = makeZlibCtor('DeflateRaw', zlib.deflateRawSync, false);
+    InflateRaw = makeZlibCtor('InflateRaw', zlib.inflateRawSync, true);
+    Unzip = makeZlibCtor('Unzip', zlib.unzipSync, true);
+    ZstdCompress = typeof zlib.zstdCompressSync === 'function' ? makeZlibCtor('ZstdCompress', zlib.zstdCompressSync, false) : null;
+    ZstdDecompress = typeof zlib.zstdDecompressSync === 'function' ? makeZlibCtor('ZstdDecompress', zlib.zstdDecompressSync, true) : null;
 
     zlib.ZlibBase = ZlibBase;
     zlib.Zlib = ZlibBase;
@@ -5616,6 +5651,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this._sawReturnAt = 0;
         this._pendingBuf = '';
         this._questionCallback = null;
+        this._decoder = (builtins.string_decoder && typeof builtins.string_decoder.StringDecoder === 'function')
+          ? new builtins.string_decoder.StringDecoder('utf8')
+          : null;
+        this._iterQueue = null;
 
         if (opts.signal && typeof opts.signal === 'object') {
           const onAbort = () => this.close();
@@ -5625,11 +5664,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
         const onData = (chunk) => {
           if (this.closed) return;
-          const str = typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8');
+          const str = typeof chunk === 'string'
+            ? chunk
+            : (this._decoder ? this._decoder.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)) : Buffer.from(chunk).toString('utf8'));
           this._onString(str);
         };
         const onEnd = () => {
           if (this.closed) return;
+          if (this._decoder) {
+            const tail = this._decoder.end();
+            if (tail) this._onString(tail);
+          }
           if (this._pendingBuf.length > 0) {
             const line = this._pendingBuf;
             this._pendingBuf = '';
@@ -5640,14 +5685,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const onError = (err) => {
           this.emit('error', err);
         };
+        const onClose = () => {
+          if (!this.closed) this.close();
+        };
         this._onData = onData;
         this._onEnd = onEnd;
         this._onError = onError;
+        this._onClose = onClose;
 
         if (this.input && typeof this.input.on === 'function') {
           this.input.on('data', onData);
           this.input.on('end', onEnd);
           this.input.on('error', onError);
+          this.input.on('close', onClose);
           if (typeof this.input.resume === 'function') this.input.resume();
         }
       }
@@ -5732,8 +5782,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           else this.close();
           return;
         }
-        if (key && key.name === 'return') { this._onString('\n'); return; }
-        if (data !== null && data !== undefined) this._onString(String(data));
+        if (key && key.name === 'return') {
+          if (this.terminal && this.output && typeof this.output.write === 'function') this.output.write('\r\n');
+          this._onString('\n');
+          return;
+        }
+        if (data !== null && data !== undefined) {
+          const s = String(data);
+          if (this.terminal && this.output && typeof this.output.write === 'function') {
+            this.output.write(s.replace(/\r?\n/g, '\r\n'));
+          }
+          this._onString(s);
+        }
       }
       pause() {
         if (this.paused) return this;
@@ -5756,35 +5816,77 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           this.input.removeListener('data', this._onData);
           this.input.removeListener('end', this._onEnd);
           this.input.removeListener('error', this._onError);
+          this.input.removeListener('close', this._onClose);
         }
         this.emit('close');
       }
       [Symbol.dispose]() { this.close(); }
-      async *[Symbol.asyncIterator]() {
-        const lines = [];
-        let closed = this.closed;
-        let err = null;
-        let wake = null;
-        const notify = () => { if (wake) { const w = wake; wake = null; w(); } };
-        const onLine = (l) => { lines.push(l); notify(); };
-        const onClose = () => { closed = true; notify(); };
-        const onError = (e) => { err = e; closed = true; notify(); };
-        this.on('line', onLine);
-        this.once('close', onClose);
-        this.once('error', onError);
-        try {
-          while (true) {
-            while (lines.length > 0) yield lines.shift();
-            if (err) throw err;
-            if (closed) return;
-            await new Promise((r) => { wake = r; });
-          }
-        } finally {
-          this.removeListener('line', onLine);
-          this.removeListener('close', onClose);
-          this.removeListener('error', onError);
-          this.close();
+      [Symbol.asyncIterator]() {
+        const self = this;
+        if (!this._iterState) {
+          const state = {
+            lines: [],
+            closed: this.closed,
+            err: null,
+            waiters: [],
+            activeIters: 0,
+            onLine(l) {
+              if (state.waiters.length > 0) {
+                state.waiters.shift().resolve({ value: l, done: false });
+              } else {
+                state.lines.push(l);
+                self.pause();
+              }
+            },
+            onClose() {
+              state.closed = true;
+              while (state.waiters.length > 0) state.waiters.shift().resolve({ value: undefined, done: true });
+            },
+            onError(e) {
+              state.err = e;
+              state.closed = true;
+              if (state.waiters.length > 0) {
+                state.waiters.shift().reject(e);
+                while (state.waiters.length > 0) state.waiters.shift().resolve({ value: undefined, done: true });
+              }
+            },
+          };
+          this._iterState = state;
+          this.on('line', state.onLine);
+          this.once('close', state.onClose);
+          this.once('error', state.onError);
         }
+        const st = this._iterState;
+        st.activeIters++;
+        return {
+          next() {
+            if (st.lines.length > 0) {
+              const value = st.lines.shift();
+              if (st.lines.length === 0 && !st.closed) self.resume();
+              return Promise.resolve({ value, done: false });
+            }
+            if (st.err) {
+              const e = st.err;
+              st.err = null;
+              return Promise.reject(e);
+            }
+            if (st.closed) return Promise.resolve({ value: undefined, done: true });
+            self.resume();
+            return new Promise((resolve, reject) => st.waiters.push({ resolve, reject }));
+          },
+          return() {
+            st.activeIters--;
+            if (st.activeIters <= 0) {
+              self.removeListener('line', st.onLine);
+              self.removeListener('close', st.onClose);
+              self.removeListener('error', st.onError);
+              self._iterState = null;
+              self.close();
+            }
+            return Promise.resolve({ value: undefined, done: true });
+          },
+          [Symbol.asyncIterator]() { return this; },
+        };
       }
     }
 
