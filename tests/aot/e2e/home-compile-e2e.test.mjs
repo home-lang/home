@@ -1341,3 +1341,62 @@ console.log(fsOsBufCmpAndArr(7, 0, -2.25));
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('home compile AOT matches Node.js on fs stat/mkdtemp/rm-recursive, path.parse/format, Array.with, crypto.randomBytes, and bitwise/imul opts', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'home-compile-stat-parse-with-'))
+  try {
+    const src = `import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
+
+function fsStatPathParseWithAndCodegen(x: number, fx: number): string {
+  const td = fs.mkdtempSync("/tmp/home_aot_stat_e2e_");
+  const nested = path.join(td, "nested");
+  const emptyDir = path.join(td, "empty");
+  fs.mkdirSync(nested, { recursive: true });
+  fs.mkdirSync(emptyDir);
+  const fp = path.join(nested, "data.txt");
+  fs.writeFileSync(fp, "Hello Home!");
+  const stF = fs.statSync(fp);
+  const stD = fs.lstatSync(nested);
+  const rpOk = fs.realpathSync(fp).endsWith("data.txt") ? 1 : 0;
+  fs.rmdirSync(emptyDir);
+  const emptyGone = fs.existsSync(emptyDir) ? 0 : 1;
+  fs.rmSync(td, { recursive: true });
+  const treeGone = fs.existsSync(td) ? 0 : 1;
+  const fsInfo = \`\${stF.size}:\${stF.isFile() ? 1 : 0}:\${stF.isDirectory() ? 1 : 0}:\${stF.isSymbolicLink() ? 1 : 0}:\${stF.mtimeMs > 0 ? 1 : 0}|\${stD.isDirectory() ? 1 : 0}:\${stD.isFile() ? 1 : 0}|\${rpOk}:\${emptyGone}:\${treeGone}\`;
+  const p1 = path.parse("/home/user/dir/file.txt");
+  const p2 = path.parse("/a/b/.hidden");
+  const p3 = path.parse("/");
+  const pInfo = \`\${p1.root}|\${p1.dir}|\${p1.base}|\${p1.ext}|\${p1.name}|\${p2.base}:\${p2.ext}:\${p2.name}|\${p3.root}:\${p3.dir}:\${p3.base}|\${path.format(p1)}|\${path.format({ root: "/", name: "app", ext: ".ts" })}|\${path.format({ dir: "/opt/bin", base: "run" })}\`;
+  const ia = [10, 20, 30];
+  const iaW = ia.with(-1, 77).with(0, 5);
+  const fa = [1.5, 2.5, 3.5];
+  const faW = fa.with(1, 9.25);
+  const withInfo = \`\${ia.join(",")}|\${iaW.join(",")}|\${fa.join(",")}|\${faW.join(",")}\`;
+  const rb = crypto.randomBytes(16);
+  let nonZero = 0;
+  for (let i = 0; i < rb.length; i++) { if (rb[i] !== 0) nonZero = 1; }
+  const rndInfo = \`\${Buffer.isBuffer(rb) ? 1 : 0}:\${rb.length}:\${rb.toString("hex").length}:\${nonZero}\`;
+  const optV = (((x & 16) === 16) ? 1 : 0) + (((x & 32) !== 32) ? 2 : 0) + (((x | 0xF0) & 0x0F) + ((x & 0x0F) | 0xFF)) + (x < 0 ? 0 : x) + (x === 7 ? 7 : x);
+  const fOpt = -(fx / 4.0);
+  const aluV = ((x + 100000) - 100000) + (x * -10) + (x * -14) + Math.imul(x, 5) + Math.imul(x, -4) + Math.imul(x, -7);
+  return [fsInfo, pInfo, withInfo, rndInfo, \`\${optV}:\${fOpt}:\${aluV}\`].join("##");
+}
+console.log(fsStatPathParseWithAndCodegen(23, 12.0));
+console.log(fsStatPathParseWithAndCodegen(-5, -8.0));
+`
+    const tsFile = join(dir, 'stat_parse_with.ts')
+    const outBin = join(dir, 'stat_parse_with_aot')
+    writeFileSync(tsFile, src)
+
+    const nodeOut = runCmd(process.execPath, [tsFile], dir)
+    assert.equal(nodeOut.status, 0, nodeOut.stderr)
+
+    const { run } = compileAndRunAot(tsFile, outBin, ['--no-eval'])
+    assert.equal(run.stdout, nodeOut.stdout, 'AOT output must match Node.js byte-for-byte')
+  }
+  finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

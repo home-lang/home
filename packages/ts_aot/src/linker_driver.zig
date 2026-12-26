@@ -2144,3 +2144,101 @@ test "AOT native binary matches Node.js on fs sync I/O, os.*, path.resolve/relat
     ;
     try testing.expectEqualStrings(expected_stdout, aot_run.stdout);
 }
+
+test "AOT native binary matches Node.js on fs stat/mkdtemp/rm-recursive, path.parse/format, Array.with, crypto.randomBytes, and bitwise/imul opts" {
+    const testing = std.testing;
+    if (builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+
+    const alloc = testing.allocator;
+    const io = testing.io;
+    const dir = "/tmp/home_aot_stat_parse_with_test";
+    if (Io.Dir.cwd().openDir(io, dir, .{})) |d| {
+        var mut_d = d;
+        mut_d.close(io);
+        Io.Dir.cwd().deleteTree(io, dir) catch {};
+    } else |_| {}
+    defer Io.Dir.cwd().deleteTree(io, dir) catch {};
+    try Io.Dir.cwd().createDirPath(io, dir);
+
+    const src =
+        \\import fs from "node:fs";
+        \\import path from "node:path";
+        \\import crypto from "node:crypto";
+        \\function fsStatPathParseWithAndCodegen(x: number, fx: number): string {
+        \\  const td = fs.mkdtempSync("/tmp/home_aot_stat_native_");
+        \\  const nested = path.join(td, "nested");
+        \\  const emptyDir = path.join(td, "empty");
+        \\  fs.mkdirSync(nested, { recursive: true });
+        \\  fs.mkdirSync(emptyDir);
+        \\  const fp = path.join(nested, "data.txt");
+        \\  fs.writeFileSync(fp, "Hello Home!");
+        \\  const stF = fs.statSync(fp);
+        \\  const stD = fs.lstatSync(nested);
+        \\  const rpOk = fs.realpathSync(fp).endsWith("data.txt") ? 1 : 0;
+        \\  fs.rmdirSync(emptyDir);
+        \\  const emptyGone = fs.existsSync(emptyDir) ? 0 : 1;
+        \\  fs.rmSync(td, { recursive: true });
+        \\  const treeGone = fs.existsSync(td) ? 0 : 1;
+        \\  const fsInfo = `${stF.size}:${stF.isFile() ? 1 : 0}:${stF.isDirectory() ? 1 : 0}:${stF.isSymbolicLink() ? 1 : 0}:${stF.mtimeMs > 0 ? 1 : 0}|${stD.isDirectory() ? 1 : 0}:${stD.isFile() ? 1 : 0}|${rpOk}:${emptyGone}:${treeGone}`;
+        \\  const p1 = path.parse("/home/user/dir/file.txt");
+        \\  const p2 = path.parse("/a/b/.hidden");
+        \\  const p3 = path.parse("/");
+        \\  const pInfo = `${p1.root}|${p1.dir}|${p1.base}|${p1.ext}|${p1.name}|${p2.base}:${p2.ext}:${p2.name}|${p3.root}:${p3.dir}:${p3.base}|${path.format(p1)}|${path.format({ root: "/", name: "app", ext: ".ts" })}|${path.format({ dir: "/opt/bin", base: "run" })}`;
+        \\  const ia = [10, 20, 30];
+        \\  const iaW = ia.with(-1, 77).with(0, 5);
+        \\  const fa = [1.5, 2.5, 3.5];
+        \\  const faW = fa.with(1, 9.25);
+        \\  const withInfo = `${ia.join(",")}|${iaW.join(",")}|${fa.join(",")}|${faW.join(",")}`;
+        \\  const rb = crypto.randomBytes(16);
+        \\  let nonZero = 0;
+        \\  for (let i = 0; i < rb.length; i++) { if (rb[i] !== 0) nonZero = 1; }
+        \\  const rndInfo = `${Buffer.isBuffer(rb) ? 1 : 0}:${rb.length}:${rb.toString("hex").length}:${nonZero}`;
+        \\  const optV = (((x & 16) === 16) ? 1 : 0) + (((x & 32) !== 32) ? 2 : 0) + (((x | 0xF0) & 0x0F) + ((x & 0x0F) | 0xFF)) + (x < 0 ? 0 : x) + (x === 7 ? 7 : x);
+        \\  const fOpt = -(fx / 4.0);
+        \\  const aluV = ((x + 100000) - 100000) + (x * -10) + (x * -14) + Math.imul(x, 5) + Math.imul(x, -4) + Math.imul(x, -7);
+        \\  return [fsInfo, pInfo, withInfo, rndInfo, `${optV}:${fOpt}:${aluV}`].join("##");
+        \\}
+        \\console.log(fsStatPathParseWithAndCodegen(23, 12.0));
+        \\console.log(fsStatPathParseWithAndCodegen(-5, -8.0));
+    ;
+    const entry_path = dir ++ "/stat_parse_with.ts";
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = entry_path, .data = src });
+
+    const mg = @import("module_graph.zig");
+    const sema_mod = @import("sema.zig");
+    const cp_mod = @import("const_pool.zig");
+    const lower_mod = @import("lower.zig");
+
+    var graph = try mg.ModuleGraph.loadFromEntry(alloc, io, entry_path);
+    defer graph.deinit();
+    var sema = try sema_mod.ProgramSema.analyze(alloc, &graph);
+    defer sema.deinit();
+    var pool = cp_mod.ConstPool.init(alloc);
+    defer pool.deinit();
+    var mod_ir = try lower_mod.LowerContext.lowerGraph(alloc, &graph, &sema, &pool);
+    defer mod_ir.deinit();
+    _ = try opt_mod.optimizeModule(alloc, &mod_ir, .O2);
+    try mod_ir.verify();
+
+    const opts = LinkOptions{
+        .cache_dir = dir ++ "/cache",
+        .runtime_archive = "zig-out/lib/libhome-aot-rt.a",
+    };
+    var cached = try emitCachedObject(alloc, io, &mod_ir, src, entry_path, opts);
+    defer cached.deinit(alloc);
+
+    const exe_out = dir ++ "/stat_parse_with_bin";
+    try linkExecutable(alloc, io, &.{cached.obj_path}, exe_out, opts);
+
+    const aot_run = try std.process.run(alloc, io, .{ .argv = &.{exe_out} });
+    defer alloc.free(aot_run.stdout);
+    defer alloc.free(aot_run.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, aot_run.term);
+
+    const expected_stdout =
+        \\11:1:0:0:1|1:0|1:1:1##/|/home/user/dir|file.txt|.txt|file|.hidden::.hidden|/:/:|/home/user/dir/file.txt|/app.ts|/opt/bin/run##10,20,30|5,20,77|1.5,2.5,3.5|1.5,9.25,3.5##1:16:32:1##311:-3:-667
+        \\11:1:0:0:1|1:0|1:1:1##/|/home/user/dir|file.txt|.txt|file|.hidden::.hidden|/:/:|/home/user/dir/file.txt|/app.ts|/opt/bin/run##10,20,30|5,20,77|1.5,2.5,3.5|1.5,9.25,3.5##1:16:32:1##262:2:145
+        \\
+    ;
+    try testing.expectEqualStrings(expected_stdout, aot_run.stdout);
+}
