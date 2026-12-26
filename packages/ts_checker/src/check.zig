@@ -11928,13 +11928,13 @@ pub const Checker = struct {
                     if (ex.is_type_only) {
                         if (!try self.reportTypeOnlyImportAttributeGrammar(node)) {
                             if (self.importAttributesEmitCommonJsRequire(node)) {
-                                try self.report(node, TsCodes.import_attributes_commonjs_require, "Import attributes are not allowed on statements that compile to CommonJS 'require' calls.");
+                                try self.reportImportAttributesCommonJsRequire(node);
                             } else {
                                 try self.reportTypeOnlyImportAttributes(node);
                             }
                         }
                     } else if (self.importAttributesEmitCommonJsRequire(node)) {
-                        try self.report(node, TsCodes.import_attributes_commonjs_require, "Import attributes are not allowed on statements that compile to CommonJS 'require' calls.");
+                        try self.reportImportAttributesCommonJsRequire(node);
                     } else if (try self.reportResolutionModeRequiresTypeOnly(node)) {
                         // The specific TS1454 grammar diagnostic wins for
                         // valid `resolution-mode` attributes on value exports.
@@ -19480,7 +19480,8 @@ pub const Checker = struct {
             {
                 try self.reportErasableSyntaxOnly(info.export_assignment);
             }
-            if (target_is_esm and !self.virtualSectionIsDeclarationFile(info.export_assignment)) {
+            const module_emits_esm = target_is_esm or self.sourceModuleIsNodeFormatFamily();
+            if (module_emits_esm and self.exportAssignmentIsInEsm(info.export_assignment)) {
                 try self.report(info.export_assignment, TsCodes.export_assignment_es_module, "Export assignment cannot be used when targeting ECMAScript modules. Consider using 'export default' or another module format instead.");
                 continue;
             }
@@ -28339,10 +28340,13 @@ pub const Checker = struct {
             }
             return;
         }
+        if (self.has_parse_diagnostics) return;
         if (!self.rootHasTopLevelExternalModuleMarker(node)) {
             try self.reportAt(node, await_pos, TsCodes.for_await_script_not_module, "'for await' loops are only allowed at the top level of a file when that file is a module, but this file has no imports or exports. Consider adding an empty 'export {}' to make this file a module.");
         }
-        if (self.sourceDisallowsTopLevelForAwait()) {
+        if (self.sourceModuleIsNodeFormatFamily() and self.sectionFileIsCommonJsFormatForNodeMode(node)) {
+            try self.reportAt(node, await_pos, TsCodes.top_level_await_commonjs, "The current file is a CommonJS module and cannot use 'await' at the top level.");
+        } else if (self.sourceDisallowsTopLevelForAwait()) {
             try self.reportAt(node, await_pos, TsCodes.for_await_target_module, "Top-level 'for await' loops are only allowed when the 'module' option is set to 'es2022', 'esnext', 'system', 'node16', 'node18', 'node20', 'nodenext', or 'preserve', and the 'target' option is set to 'es2017' or higher.");
         }
     }
@@ -62176,6 +62180,20 @@ pub const Checker = struct {
         return std.mem.endsWith(u8, filename, ".cjs") or std.mem.endsWith(u8, filename, ".cts");
     }
 
+    /// tsgo `checkExportAssignment`: `export =` is rejected in implementation
+    /// files that do not emit CommonJS, and in ambient files that describe an
+    /// ECMAScript module.
+    fn exportAssignmentIsInEsm(self: *Checker, node: NodeId) bool {
+        const filename = self.virtualSectionFilenameForNode(node) orelse self.importer_path;
+        const is_ambient = self.nodeIsInAmbientContext(node);
+        if (sectionFilenameIsEsmFormat(filename)) return true;
+        if (self.sectionFileIsCommonJsFormat(node)) return false;
+        if (!self.sourceModuleIsNodeFormatFamily()) return !is_ambient;
+        if (self.package_type_module) return true;
+        const package_type = if (self.nearestVirtualPackageJson(filename)) |meta| meta.type_kind else .none;
+        return package_type == .module;
+    }
+
     fn sectionFileIsCommonJsFormatForNodeMode(self: *Checker, node: NodeId) bool {
         const filename = self.virtualSectionFilenameForNode(node) orelse self.importer_path;
         if (self.sectionFileIsCommonJsFormat(node)) return true;
@@ -63055,6 +63073,12 @@ pub const Checker = struct {
                     });
                     return;
                 }
+                if (self.importAttributesPos(node) != null and
+                    !(imp.is_type_only and self.nodeImportAttributesOnlyResolutionMode(node)) and
+                    self.importAttributesEmitCommonJsRequire(node))
+                {
+                    try self.reportImportAttributesCommonJsRequire(node);
+                }
                 try self.checkResolvedJsonImportAttributes(node, imp, spec);
                 return;
             }
@@ -63096,14 +63120,14 @@ pub const Checker = struct {
         if (imp.is_type_only and self.nodeSourceContainsImportAttributes(node)) {
             if (!try self.reportTypeOnlyImportAttributeGrammar(node)) {
                 if (self.importAttributesEmitCommonJsRequire(node)) {
-                    try self.report(node, TsCodes.import_attributes_commonjs_require, "Import attributes are not allowed on statements that compile to CommonJS 'require' calls.");
+                    try self.reportImportAttributesCommonJsRequire(node);
                 } else {
                     try self.reportTypeOnlyImportAttributes(node);
                 }
             }
         } else if (!imp.is_type_only and self.nodeSourceContainsImportAttributes(node)) {
             if (self.importAttributesEmitCommonJsRequire(node)) {
-                try self.report(node, TsCodes.import_attributes_commonjs_require, "Import attributes are not allowed on statements that compile to CommonJS 'require' calls.");
+                try self.reportImportAttributesCommonJsRequire(node);
             } else if (try self.reportResolutionModeRequiresTypeOnly(node)) {
                 // The specific TS1454 grammar diagnostic wins for
                 // valid `resolution-mode` attributes on value imports.
@@ -63571,11 +63595,29 @@ pub const Checker = struct {
     }
 
     fn importAttributesEmitCommonJsRequire(self: *Checker, node: NodeId) bool {
-        if (!self.sectionFileIsCommonJsFormat(node)) return false;
-        return self.sourceDirectiveValueMentions("module", "preserve") or
-            self.sourceDirectiveValueMentions("module", "node18") or
+        if (self.sourceDirectiveValueMentions("module", "preserve")) return self.sectionFileIsCommonJsFormat(node);
+        const node_module = self.sourceDirectiveValueMentions("module", "node18") or
             self.sourceDirectiveValueMentions("module", "node20") or
             self.sourceDirectiveValueMentions("module", "nodenext");
+        return node_module and self.sectionFileIsCommonJsFormatForNodeMode(node);
+    }
+
+    fn reportImportAttributesCommonJsRequire(self: *Checker, node: NodeId) CheckError!void {
+        try self.reportAt(
+            node,
+            self.importAttributesPos(node),
+            TsCodes.import_attributes_commonjs_require,
+            "Import attributes are not allowed on statements that compile to CommonJS 'require' calls.",
+        );
+    }
+
+    /// Start of the `with` or `assert` clause of an import or export.
+    fn importAttributesPos(self: *Checker, node: NodeId) ?u32 {
+        const src = self.source orelse return null;
+        const sp = self.hir.spanOf(node);
+        if (sp.start >= sp.end or sp.end > src.len) return null;
+        const keyword = importAttributesKeyword(src[sp.start..sp.end]) orelse return null;
+        return @intCast(sp.start + keyword.off);
     }
 
     /// Locate an import-attribute keyword (`with` / `assert`) inside a
@@ -63923,16 +63965,9 @@ pub const Checker = struct {
     }
 
     fn reportTypeOnlyImportAttributes(self: *Checker, node: NodeId) CheckError!void {
-        const pos: ?u32 = blk: {
-            const src = self.source orelse break :blk null;
-            const sp = self.hir.spanOf(node);
-            if (sp.start >= sp.end or sp.end > src.len) break :blk null;
-            const keyword = importAttributesKeyword(src[sp.start..sp.end]) orelse break :blk null;
-            break :blk @intCast(sp.start + keyword.off);
-        };
         try self.diagnostics.append(self.gpa, .{
             .node = node,
-            .pos = pos,
+            .pos = self.importAttributesPos(node),
             .code = TsCodes.import_attributes_type_only,
             .message = "Import attributes cannot be used with type-only imports or exports.",
         });
@@ -135152,7 +135187,7 @@ pub const Checker = struct {
 
     fn checkImportMetaDiagnostics(self: *Checker, node: NodeId) CheckError!void {
         if (self.moduleKindIsNodeFormat()) {
-            if (self.sectionFileIsCommonJsFormat(node)) {
+            if (self.sectionFileIsCommonJsFormatForNodeMode(node)) {
                 try self.report(node, TsCodes.import_meta_commonjs_output, "The 'import.meta' meta-property is not allowed in files which will build into CommonJS output.");
             }
             return;
@@ -322994,3 +323029,23 @@ test "checker: an overload set may extend an inherited method in any order" {
     try T.expectEqual(TsCodes.interface_incorrectly_extends, wrong.code);
     try T.expect(std.mem.startsWith(u8, wrong.message, "Interface 'Wrong' incorrectly extends interface 'Two'."));
 }
+test "checker: the package type decides CommonJS syntax errors under Node modules" {
+    const Case = struct { source: []const u8, code: u32, in_commonjs: usize, in_esm: usize };
+    for ([_]Case{
+        .{ .source = "export const u = import.meta;", .code = TsCodes.import_meta_commonjs_output, .in_commonjs = 1, .in_esm = 0 },
+        .{ .source = "import d from './d.json' with { type: 'json' };", .code = TsCodes.import_attributes_commonjs_require, .in_commonjs = 1, .in_esm = 0 },
+        .{ .source = "const a = {};\nexport = a;", .code = TsCodes.export_assignment_es_module, .in_commonjs = 0, .in_esm = 1 },
+    }) |case| {
+        for ([_]bool{ false, true }) |package_esm| {
+            const s = try newSetup(case.source);
+            defer destroySetup(s);
+            s.checker.setImporterPath("/src/a.ts");
+            s.checker.setModuleKind("nodenext");
+            s.checker.setPackageTypeModule(package_esm);
+            s.checker.setStrictFlags(.{ .resolve_json_module = true });
+            try s.checker.checkSourceFile(s.root);
+            try T.expectEqual(if (package_esm) case.in_esm else case.in_commonjs, checkerCountCode(s, case.code));
+        }
+    }
+}
+
