@@ -104,13 +104,34 @@ pub fn parse(gpa: std.mem.Allocator, body: []const u8) ![]Tag {
         const stripped = stripLeadingStar(line);
         if (stripped.len == 0) continue;
         if (stripped[0] != '@') continue;
+        // If a tag line opens `{` without closing it on the same line (multi-line
+        // JSDoc object/function types like `@param {{\n *   a: number\n * }} x`),
+        // extend a zero-copy slice directly over `body` until braces balance
+        // (or another `@tag` starts), so all Tag slices remain valid borrows of `body`.
+        const stripped_offset = @intFromPtr(stripped.ptr) - @intFromPtr(body.ptr);
+        var effective_line: []const u8 = stripped;
+        var brace_delta = netBraceDelta(stripped);
+        if (brace_delta > 0 and i < body.len) {
+            while (brace_delta > 0 and i < body.len) {
+                const next_start = i + 1;
+                const next_end = std.mem.indexOfScalarPos(u8, body, next_start, '\n') orelse body.len;
+                const next_stripped = stripLeadingStar(body[next_start..next_end]);
+                if (next_stripped.len > 0 and next_stripped[0] == '@') break;
+                i = next_end;
+                line_start = if (i < body.len) i + 1 else body.len;
+                if (next_stripped.len > 0) {
+                    brace_delta += netBraceDelta(next_stripped);
+                }
+            }
+            effective_line = body[stripped_offset..i];
+        }
         var tag_start: usize = 0;
-        while (tag_start < stripped.len) {
-            const next_tag = nextInlineTagStart(stripped, tag_start + 1) orelse stripped.len;
-            const tag_text = std.mem.trimEnd(u8, stripped[tag_start..next_tag], " \t\r");
+        while (tag_start < effective_line.len) {
+            const next_tag = nextInlineTagStart(effective_line, tag_start + 1) orelse effective_line.len;
+            const tag_text = std.mem.trimEnd(u8, effective_line[tag_start..next_tag], " \t\r");
             if (parseLine(tag_text)) |parsed| {
                 var tag = parsed;
-                if (next_tag == stripped.len and tag.kind == .param_tag and
+                if (next_tag == effective_line.len and tag.kind == .param_tag and
                     tag.name.len == 0 and tag.description.len == 0 and i < body.len)
                 {
                     const continuation_start = i + 1;
@@ -456,15 +477,57 @@ fn nextNonWhitespace(s: []const u8, start: usize) usize {
     return i;
 }
 
+/// Count net unbalanced `{` minus `}` in `s`, ignoring braces inside quoted strings.
+fn netBraceDelta(s: []const u8) i32 {
+    var depth: i32 = 0;
+    var quote: u8 = 0;
+    var escaped = false;
+    for (s) |ch| {
+        if (quote != 0) {
+            if (escaped) {
+                escaped = false;
+            } else if (ch == '\\') {
+                escaped = true;
+            } else if (ch == quote) {
+                quote = 0;
+            }
+            continue;
+        }
+        if (ch == '\'' or ch == '"' or ch == '`') {
+            quote = ch;
+            continue;
+        }
+        if (ch == '{') depth += 1 else if (ch == '}') depth -= 1;
+    }
+    return depth;
+}
+
 /// Returns the index *after* the matching `}` for a brace at offset 0.
-/// Handles nesting. Returns 0 on unmatched braces.
+/// Handles nesting and ignores braces inside quoted string literals. Returns 0 on unmatched braces.
 fn matchBalancedBrace(s: []const u8) usize {
     if (s.len == 0 or s[0] != '{') return 0;
     var depth: i32 = 1;
+    var quote: u8 = 0;
+    var escaped = false;
     var i: usize = 1;
     while (i < s.len) : (i += 1) {
-        if (s[i] == '{') depth += 1;
-        if (s[i] == '}') {
+        const ch = s[i];
+        if (quote != 0) {
+            if (escaped) {
+                escaped = false;
+            } else if (ch == '\\') {
+                escaped = true;
+            } else if (ch == quote) {
+                quote = 0;
+            }
+            continue;
+        }
+        if (ch == '\'' or ch == '"' or ch == '`') {
+            quote = ch;
+            continue;
+        }
+        if (ch == '{') depth += 1;
+        if (ch == '}') {
             depth -= 1;
             if (depth == 0) return i + 1;
         }
@@ -788,4 +851,20 @@ test "jsdoc: bracket-optional mixed with required parameters keeps each tag dist
     try T.expect(tags[1].optional);
     try T.expectEqualStrings("c", tags[2].name);
     try T.expect(!tags[2].optional);
+}
+
+test "jsdoc: multi-line braced types and quoted braces inside string literals" {
+    const body =
+        \\ * @param {{
+        \\ *   a: number,
+        \\ *   "k}": string
+        \\ * }} cfg The config
+    ;
+    const tags = try parse(T.allocator, body);
+    defer T.allocator.free(tags);
+    try T.expectEqual(@as(usize, 1), tags.len);
+    try T.expectEqual(TagKind.param_tag, tags[0].kind);
+    try T.expectEqualStrings("cfg", tags[0].name);
+    try T.expectEqualStrings("The config", tags[0].description);
+    try T.expect(std.mem.indexOf(u8, tags[0].type_text, "\"k}\"") != null);
 }

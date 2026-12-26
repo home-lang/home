@@ -43,6 +43,8 @@ test {
     _ = jsdoc;
 }
 
+pub const max_recursion_depth: u32 = 512;
+
 pub const ParseError = error{
     UnexpectedToken,
     UnexpectedEof,
@@ -373,6 +375,8 @@ pub const Parser = struct {
     saw_legacy_jsdoc_function_recovery: bool,
     report_jsdoc_diagnostics: bool = true,
     async_arrow_await_recovery_arrow_pos: ?u32 = null,
+    /// Guard against stack overflow on pathologically nested statements/expressions/types.
+    recursion_depth: u32 = 0,
     /// Indices into `diagnostics` of TS2463 ("A binding pattern parameter
     /// cannot be optional in an implementation signature.") diagnostics
     /// emitted while parsing parameter lists. Body-less overload
@@ -2780,6 +2784,14 @@ pub const Parser = struct {
         if (self.hasPendingStatement()) {
             return self.pending_statements.orderedRemove(0);
         }
+        if (self.recursion_depth >= max_recursion_depth) {
+            const cur = self.peek();
+            try self.reportCodeAt(cur.span.start, cur.line, 1005, "Maximum nesting depth exceeded.");
+            if (cur.kind != .eof) _ = self.advance();
+            return try self.builder.addBlock(tokenSpan(cur), &.{});
+        }
+        self.recursion_depth += 1;
+        defer self.recursion_depth -= 1;
 
         // Decorators that precede class declarations (and `export`+
         // `class` chains) attach to the next decorated statement.
@@ -13016,6 +13028,14 @@ pub const Parser = struct {
 
     fn parsePrimaryType(self: *Parser) ParseError!NodeId {
         const t = self.peek();
+        if (self.recursion_depth >= max_recursion_depth) {
+            try self.reportCodeAt(t.span.start, t.line, 1005, "Maximum type nesting depth exceeded.");
+            if (t.kind != .eof) _ = self.advance();
+            const any_id = self.interner.intern("any") catch return error.OutOfMemory;
+            return try self.builder.addTypeRef(tokenSpan(t), any_id, &.{}, &.{});
+        }
+        self.recursion_depth += 1;
+        defer self.recursion_depth -= 1;
         return switch (t.kind) {
             // Primitive type keywords — represented as type refs to
             // the global builtin name. The checker resolves them to
@@ -16428,6 +16448,14 @@ pub const Parser = struct {
     }
 
     fn parseExpressionWithIn(self: *Parser, allow_in: bool) ParseError!NodeId {
+        if (self.recursion_depth >= max_recursion_depth) {
+            const cur = self.peek();
+            try self.reportCodeAt(cur.span.start, cur.line, 1005, "Maximum expression nesting depth exceeded.");
+            if (cur.kind != .eof) _ = self.advance();
+            return try self.builder.addLiteralNumber(tokenSpan(cur), 0);
+        }
+        self.recursion_depth += 1;
+        defer self.recursion_depth -= 1;
         const left = try self.parseAssignmentExpressionWithIn(allow_in);
         return try self.parseExpressionRestWithIn(left, allow_in);
     }
