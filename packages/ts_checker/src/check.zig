@@ -18505,241 +18505,139 @@ pub const Checker = struct {
         return null;
     }
 
-    fn checkMultipleDefaultExports(self: *Checker, stmts: []const NodeId) CheckError!void {
-        if (self.sourceHasVirtualFilenameSections()) {
-            try self.checkMultipleDefaultExportsByVirtualSection(stmts);
-            return;
-        }
-        if (try self.reportDefaultExportClassInterfaceValueRedeclarations(stmts)) return;
-        var first_default: NodeId = hir_mod.none_node_id;
-        var default_fn_name: ?hir_mod.StringId = null;
-        var default_fn_impl: NodeId = hir_mod.none_node_id;
-        var first_reported = false;
-        for (stmts) |stmt| {
-            if (self.hir.kindOf(stmt) == .import_decl and first_default != hir_mod.none_node_id) {
-                first_default = hir_mod.none_node_id;
-                default_fn_name = null;
-                default_fn_impl = hir_mod.none_node_id;
-                first_reported = false;
-                continue;
-            }
-            if (self.hir.kindOf(stmt) != .export_decl) continue;
-            const ex = hir_mod.exportOf(self.hir, stmt);
-            if (!ex.is_default) continue;
-            if (first_default == hir_mod.none_node_id) {
-                first_default = stmt;
-                if (self.defaultExportFunctionInfo(stmt)) |info| {
-                    default_fn_name = info.name;
-                    if (info.has_body) default_fn_impl = stmt;
-                }
-                continue;
-            }
-            if (self.defaultExportFunctionInfo(stmt)) |info| {
-                // Two `export default function` declarations (with bodies)
-                // collapse into TS2323 + TS2393 on BOTH ÃÂ¢ÃÂÃÂ tsc never emits
-                // TS2528 in this case, even when the function names differ
-                // (`multipleDefaultExports02` / `multipleDefaultExports04`
-                // baselines). For same-name pairs the legacy duplicate-
-                // function checker already emits the TS2393 pair, so this
-                // branch only adds TS2393 when names differ.
-                if (info.has_body and default_fn_impl != hir_mod.none_node_id) {
-                    const same_name = if (default_fn_name) |n| (info.name == n) else false;
-                    const impl_name_node = self.defaultExportNameNode(default_fn_impl);
-                    const stmt_name_node = self.defaultExportNameNode(stmt);
-                    try self.reportAt(impl_name_node, self.defaultExportNamePos(default_fn_impl), TsCodes.export_default_redeclared, "Cannot redeclare exported variable 'default'.");
-                    if (!same_name) {
-                        try self.reportAt(impl_name_node, self.defaultExportNamePos(default_fn_impl), TsCodes.duplicate_function_implementation, "Duplicate function implementation.");
-                    }
-                    try self.reportAt(stmt_name_node, self.defaultExportNamePos(stmt), TsCodes.export_default_redeclared, "Cannot redeclare exported variable 'default'.");
-                    if (!same_name) {
-                        try self.reportAt(stmt_name_node, self.defaultExportNamePos(stmt), TsCodes.duplicate_function_implementation, "Duplicate function implementation.");
-                    }
-                    return;
-                }
-                if (default_fn_name) |name| {
-                    if (info.name == name) {
-                        if (info.has_body) default_fn_impl = stmt;
-                        continue;
-                    }
-                }
-            }
-            if (self.defaultExportClassNode(stmt)) |class_node| {
-                if (default_fn_impl != hir_mod.none_node_id) {
-                    const default_name = self.string_interner.intern("default") catch return error.OutOfMemory;
-                    const fn_node = self.unwrapExportDecl(default_fn_impl);
-                    const fn_name_node = self.defaultExportNameNode(default_fn_impl);
-                    const class_name_node = self.defaultExportNameNode(stmt);
-                    try self.reportAt(fn_name_node, self.defaultExportNamePos(default_fn_impl), TsCodes.export_default_redeclared, "Cannot redeclare exported variable 'default'.");
-                    try self.reportClassFunctionOverloadMerge(fn_node, default_name, false, class_node);
-                    try self.reportAt(class_name_node, self.defaultExportNamePos(stmt), TsCodes.export_default_redeclared, "Cannot redeclare exported variable 'default'.");
-                    try self.reportClassFunctionOverloadMerge(class_node, default_name, true, class_node);
-                    return;
-                }
-            }
-            // tsc reports TS2528 on every subsequent default export when
-            // a module declares more than two ÃÂ¢ÃÂÃÂ the first conflict pair
-            // anchors on the original `first_default`, then each later
-            // default piles on its own diagnostic. Mirrors upstream
-            // `multipleDefaultExports05` baseline.
-            if (!first_reported) {
-                try self.reportMultipleDefaultExport(first_default, stmt, TsCodes.another_export_default_here, "Another export default is here.");
-                first_reported = true;
-            }
-            try self.reportMultipleDefaultExport(stmt, first_default, TsCodes.first_export_default_here, "The first export default is here.");
-        }
-    }
+    /// How one `export default` takes part in the module's `default` symbol.
+    const DefaultExportKind = enum {
+        interface,
+        /// A function without a body.
+        overload,
+        function,
+        class,
+        /// `export default name`, an alias.
+        alias,
+        /// `export default <any other expression>`.
+        value,
 
-    const DefaultExportSection = struct {
-        first_default: NodeId = hir_mod.none_node_id,
-        default_fn_name: ?hir_mod.StringId = null,
-        default_fn_impl: NodeId = hir_mod.none_node_id,
-        default_class: NodeId = hir_mod.none_node_id,
-        default_count: usize = 0,
-        class_function_merge_handled: bool = false,
-        class_function_merge_pending: bool = false,
-        first_reported: bool = false,
+        /// tsgo's `SymbolFlags*Excludes` for each declaration kind.
+        fn conflictsWith(self: DefaultExportKind, earlier: DefaultExportKind) bool {
+            return switch (self) {
+                .interface => false,
+                .overload, .function => earlier == .value,
+                .class => earlier == .class or earlier == .value,
+                .alias, .value => true,
+            };
+        }
     };
 
-    fn checkMultipleDefaultExportsByVirtualSection(self: *Checker, stmts: []const NodeId) CheckError!void {
-        var by_section: std.AutoHashMapUnmanaged(usize, DefaultExportSection) = .empty;
+    const DefaultExport = struct {
+        stmt: NodeId,
+        kind: DefaultExportKind,
+        reported: bool = false,
+    };
+
+    fn defaultExportKind(self: *Checker, stmt: NodeId) DefaultExportKind {
+        const decl = hir_mod.exportOf(self.hir, stmt).decl;
+        if (decl == hir_mod.none_node_id) return .value;
+        return switch (self.hir.kindOf(decl)) {
+            .interface_decl => .interface,
+            .fn_decl => if (hir_mod.fnDeclOf(self.hir, decl).body == hir_mod.none_node_id) .overload else .function,
+            // A decorated default class is lowered with its decorator here.
+            .class_decl, .decorator => .class,
+            .identifier, .member_access => .alias,
+            else => .value,
+        };
+    }
+
+    /// Every `export default` of a module declares the same `default` symbol.
+    /// Declarations that cannot merge report TS2528, as tsgo's binder does.
+    /// Of those that merge, more than one implementation reports TS2323, as in
+    /// tsgo's `checkExternalModuleExports`.
+    fn checkMultipleDefaultExports(self: *Checker, stmts: []const NodeId) CheckError!void {
+        const arena = self.diag_arena.allocator();
+        var by_section: std.AutoArrayHashMapUnmanaged(usize, std.ArrayListUnmanaged(DefaultExport)) = .empty;
         defer by_section.deinit(self.gpa);
-
         for (stmts) |stmt| {
-            if (self.hir.kindOf(stmt) != .export_decl) continue;
-            const ex = hir_mod.exportOf(self.hir, stmt);
-            if (!ex.is_default) continue;
-            const section = self.virtualSectionStartForNode(stmt);
-            const gop = try by_section.getOrPut(self.gpa, section);
-            if (!gop.found_existing) gop.value_ptr.* = .{};
-            gop.value_ptr.default_count += 1;
-        }
-
-        for (stmts) |stmt| {
-            if (self.hir.kindOf(stmt) != .export_decl) continue;
-            const ex = hir_mod.exportOf(self.hir, stmt);
-            if (!ex.is_default) continue;
-
-            const section = self.virtualSectionStartForNode(stmt);
-            const state = by_section.getPtr(section) orelse continue;
-            if (state.first_default == hir_mod.none_node_id) {
-                state.first_default = stmt;
-                if (self.defaultExportFunctionInfo(stmt)) |info| {
-                    state.default_fn_name = info.name;
-                    if (info.has_body) state.default_fn_impl = stmt;
-                }
-                if (self.defaultExportClassNode(stmt)) |class_node| state.default_class = class_node;
+            if (self.hir.kindOf(stmt) != .export_decl or !hir_mod.exportOf(self.hir, stmt).is_default) continue;
+            const kind = self.defaultExportKind(stmt);
+            const section = try by_section.getOrPut(self.gpa, self.virtualSectionStartForNode(stmt));
+            if (!section.found_existing) section.value_ptr.* = .empty;
+            const merged = section.value_ptr;
+            const conflicts = for (merged.items) |earlier| {
+                if (kind.conflictsWith(earlier.kind)) break true;
+            } else false;
+            if (!conflicts) {
+                try merged.append(arena, .{ .stmt = stmt, .kind = kind });
                 continue;
             }
-            if (self.defaultExportFunctionInfo(stmt)) |info| {
-                // Mirror the non-virtual path: two `export default function`
-                // declarations (both with bodies, names need not match)
-                // collapse to TS2323 + TS2393 on BOTH defaults. No TS2528
-                // in this pure function-impl-duplicate case ÃÂ¢ÃÂÃÂ see
-                // `multipleDefaultExports02` baseline. For same-name pairs
-                // the legacy duplicate-function checker already emits the
-                // TS2393 pair, so this branch only adds it for the
-                // different-name case.
-                if (info.has_body and state.default_fn_impl != hir_mod.none_node_id) {
-                    const same_name = if (state.default_fn_name) |n| (info.name == n) else false;
-                    const impl_name_node = self.defaultExportNameNode(state.default_fn_impl);
-                    const stmt_name_node = self.defaultExportNameNode(stmt);
-                    try self.reportAt(impl_name_node, self.defaultExportNamePos(state.default_fn_impl), TsCodes.export_default_redeclared, "Cannot redeclare exported variable 'default'.");
-                    if (!same_name) {
-                        try self.reportAt(impl_name_node, self.defaultExportNamePos(state.default_fn_impl), TsCodes.duplicate_function_implementation, "Duplicate function implementation.");
-                    }
-                    try self.reportAt(stmt_name_node, self.defaultExportNamePos(stmt), TsCodes.export_default_redeclared, "Cannot redeclare exported variable 'default'.");
-                    if (!same_name) {
-                        try self.reportAt(stmt_name_node, self.defaultExportNamePos(stmt), TsCodes.duplicate_function_implementation, "Duplicate function implementation.");
-                    }
-                    state.first_reported = true;
-                    continue;
-                }
-                if (info.has_body and
-                    state.default_class != hir_mod.none_node_id and
-                    !state.class_function_merge_handled)
-                {
-                    const default_name = self.string_interner.intern("default") catch return error.OutOfMemory;
-                    const fn_node = self.unwrapExportDecl(stmt);
-                    const class_export = state.first_default;
-                    const fn_name_node = self.defaultExportNameNode(stmt);
-                    const class_name_node = self.defaultExportNameNode(class_export);
-                    try self.reportAt(class_name_node, self.defaultExportNamePos(class_export), TsCodes.export_default_redeclared, "Cannot redeclare exported variable 'default'.");
-                    try self.reportAt(fn_name_node, self.defaultExportNamePos(stmt), TsCodes.export_default_redeclared, "Cannot redeclare exported variable 'default'.");
-                    state.default_fn_impl = stmt;
-                    state.class_function_merge_handled = true;
-                    if (state.default_count == 2) {
-                        try self.reportClassFunctionOverloadMerge(state.default_class, default_name, true, state.default_class);
-                        try self.reportClassFunctionOverloadMerge(fn_node, default_name, false, state.default_class);
-                        state.first_reported = true;
-                        continue;
-                    }
-                    state.class_function_merge_pending = true;
-                }
-                if (state.default_fn_name) |name| {
-                    if (info.name == name) {
-                        if (info.has_body) state.default_fn_impl = stmt;
-                        continue;
-                    }
-                }
+            const firsts = try arena.alloc(RelatedInfo, merged.items.len);
+            for (merged.items, firsts, 0..) |*earlier, *first, index| {
+                first.* = self.defaultExportRelatedInfo(earlier.stmt, TsCodes.first_export_default_here, "The first export default is here.");
+                if (earlier.reported) continue;
+                earlier.reported = true;
+                const another = if (index == 0)
+                    self.defaultExportRelatedInfo(stmt, TsCodes.another_export_default_here, "Another export default is here.")
+                else
+                    self.defaultExportRelatedInfo(stmt, 6204, "and here.");
+                try self.reportMultipleDefaultExport(earlier.stmt, try arena.dupe(RelatedInfo, &.{another}));
             }
-            if (self.defaultExportClassNode(stmt)) |class_node| {
-                if (state.default_fn_impl != hir_mod.none_node_id) {
-                    const default_name = self.string_interner.intern("default") catch return error.OutOfMemory;
-                    const fn_node = self.unwrapExportDecl(state.default_fn_impl);
-                    const fn_name_node = self.defaultExportNameNode(state.default_fn_impl);
-                    const class_name_node = self.defaultExportNameNode(stmt);
-                    try self.reportAt(fn_name_node, self.defaultExportNamePos(state.default_fn_impl), TsCodes.export_default_redeclared, "Cannot redeclare exported variable 'default'.");
-                    try self.reportAt(class_name_node, self.defaultExportNamePos(stmt), TsCodes.export_default_redeclared, "Cannot redeclare exported variable 'default'.");
-                    state.default_class = class_node;
-                    state.class_function_merge_handled = true;
-                    if (state.default_count == 2) {
-                        try self.reportClassFunctionOverloadMerge(fn_node, default_name, false, class_node);
-                        try self.reportClassFunctionOverloadMerge(class_node, default_name, true, class_node);
-                        state.first_reported = true;
-                        continue;
-                    }
-                    state.class_function_merge_pending = true;
-                }
-            }
-            // Each subsequent default export piles on its own TS2528
-            // (matches `multipleDefaultExports05` baseline). We only
-            // anchor the first-default diagnostic once.
-            if (!state.first_reported) {
-                try self.reportMultipleDefaultExport(state.first_default, stmt, TsCodes.another_export_default_here, "Another export default is here.");
-                state.first_reported = true;
-            }
-            try self.reportMultipleDefaultExport(stmt, state.first_default, TsCodes.first_export_default_here, "The first export default is here.");
+            try self.reportMultipleDefaultExport(stmt, firsts);
         }
+        for (by_section.values()) |merged| try self.checkMergedDefaultExports(merged.items);
+    }
 
-        var states = by_section.valueIterator();
-        while (states.next()) |state| {
-            if (!state.class_function_merge_pending or
-                state.default_class == hir_mod.none_node_id or
-                state.default_fn_impl == hir_mod.none_node_id)
-            {
-                continue;
+    fn checkMergedDefaultExports(self: *Checker, merged: []const DefaultExport) CheckError!void {
+        var implementations: usize = 0;
+        var class_node: NodeId = hir_mod.none_node_id;
+        for (merged) |declaration| {
+            switch (declaration.kind) {
+                .interface, .overload => continue,
+                .class => class_node = self.unwrapExportDecl(declaration.stmt),
+                .function, .alias, .value => {},
             }
-            const default_name = self.string_interner.intern("default") catch return error.OutOfMemory;
-            const fn_node = self.unwrapExportDecl(state.default_fn_impl);
-            try self.reportClassFunctionOverloadMerge(state.default_class, default_name, true, state.default_class);
-            try self.reportClassFunctionOverloadMerge(fn_node, default_name, false, state.default_class);
+            implementations += 1;
+        }
+        if (implementations < 2) return;
+        const default_name = self.string_interner.intern("default") catch return error.OutOfMemory;
+        for (merged) |declaration| {
+            if (declaration.kind == .overload) continue;
+            // TS2323 covers the whole statement of an expression default.
+            const is_expression = declaration.kind == .alias or declaration.kind == .value;
+            const name_node = if (is_expression) declaration.stmt else self.defaultExportNameNode(declaration.stmt);
+            const name_pos: ?u32 = if (is_expression) null else self.defaultExportNamePos(declaration.stmt);
+            try self.reportAt(name_node, name_pos, TsCodes.export_default_redeclared, "Cannot redeclare exported variable 'default'.");
+            if (declaration.kind == .function) {
+                // The duplicate-function check already covers equal names.
+                const name = self.defaultExportFunctionName(declaration.stmt);
+                var duplicate = false;
+                var same_name = false;
+                for (merged) |other| {
+                    if (other.kind != .function or other.stmt == declaration.stmt) continue;
+                    duplicate = true;
+                    if (name != null and self.defaultExportFunctionName(other.stmt) == name) same_name = true;
+                }
+                if (duplicate and !same_name)
+                    try self.reportAt(name_node, name_pos, TsCodes.duplicate_function_implementation, "Duplicate function implementation.");
+            }
+            if (class_node != hir_mod.none_node_id and (declaration.kind == .class or declaration.kind == .function)) {
+                const has_function = for (merged) |other| {
+                    if (other.kind == .function) break true;
+                } else false;
+                if (has_function)
+                    try self.reportClassFunctionOverloadMerge(self.unwrapExportDecl(declaration.stmt), default_name, declaration.kind == .class, class_node);
+            }
         }
     }
 
-    fn reportMultipleDefaultExport(
-        self: *Checker,
-        node: NodeId,
-        related_node: NodeId,
-        related_code: u32,
-        related_message: []const u8,
-    ) CheckError!void {
+    fn defaultExportRelatedInfo(self: *Checker, stmt: NodeId, code: u32, message: []const u8) RelatedInfo {
+        return .{
+            .node = self.defaultExportNameNode(stmt),
+            .pos = self.defaultExportNamePos(stmt),
+            .code = code,
+            .message = message,
+        };
+    }
+
+    fn reportMultipleDefaultExport(self: *Checker, node: NodeId, related: []const RelatedInfo) CheckError!void {
         const msg = try self.diag_arena.allocator().dupe(u8, "A module cannot have multiple default exports.");
-        const related = try self.diag_arena.allocator().dupe(RelatedInfo, &.{.{
-            .node = self.defaultExportNameNode(related_node),
-            .pos = self.defaultExportNamePos(related_node),
-            .code = related_code,
-            .message = related_message,
-        }});
         try self.diagnostics.append(self.gpa, .{
             .node = self.defaultExportNameNode(node),
             .pos = self.defaultExportNamePos(node),
@@ -18989,74 +18887,10 @@ pub const Checker = struct {
         }
     }
 
-    const DefaultFunctionInfo = struct {
-        name: hir_mod.StringId,
-        has_body: bool,
-    };
-
-    fn reportDefaultExportClassInterfaceValueRedeclarations(self: *Checker, stmts: []const NodeId) CheckError!bool {
-        var defaults: std.ArrayListUnmanaged(NodeId) = .empty;
-        defer defaults.deinit(self.gpa);
-        var reported = false;
-        for (stmts) |stmt| {
-            if (self.hir.kindOf(stmt) == .import_decl) {
-                if (try self.flushDefaultExportClassInterfaceValueRedeclarations(defaults.items)) reported = true;
-                defaults.clearRetainingCapacity();
-                continue;
-            }
-            if (self.hir.kindOf(stmt) != .export_decl) continue;
-            const ex = hir_mod.exportOf(self.hir, stmt);
-            if (!ex.is_default) continue;
-            try defaults.append(self.gpa, stmt);
-        }
-        if (try self.flushDefaultExportClassInterfaceValueRedeclarations(defaults.items)) reported = true;
-        return reported;
-    }
-
-    fn flushDefaultExportClassInterfaceValueRedeclarations(self: *Checker, defaults: []const NodeId) CheckError!bool {
-        if (defaults.len < 3) return false;
-        var has_class = false;
-        var has_interface = false;
-        var has_value = false;
-        for (defaults) |stmt| {
-            const ex = hir_mod.exportOf(self.hir, stmt);
-            if (ex.decl == hir_mod.none_node_id) {
-                has_value = true;
-            } else switch (self.hir.kindOf(ex.decl)) {
-                .class_decl => has_class = true,
-                .interface_decl => has_interface = true,
-                else => has_value = true,
-            }
-        }
-        if (!has_class or !has_interface or !has_value) return false;
-        for (defaults) |stmt| {
-            try self.reportAt(
-                self.defaultExportNameNode(stmt),
-                self.defaultExportNamePos(stmt),
-                TsCodes.export_default_redeclared,
-                "Cannot redeclare exported variable 'default'.",
-            );
-        }
-        return true;
-    }
-
-    fn defaultExportFunctionInfo(self: *Checker, node: NodeId) ?DefaultFunctionInfo {
-        if (node == hir_mod.none_node_id or self.hir.kindOf(node) != .export_decl) return null;
-        const ex = hir_mod.exportOf(self.hir, node);
-        if (!ex.is_default or ex.decl == hir_mod.none_node_id or self.hir.kindOf(ex.decl) != .fn_decl) return null;
-        const fd = hir_mod.fnDeclOf(self.hir, ex.decl);
+    fn defaultExportFunctionName(self: *Checker, node: NodeId) ?hir_mod.StringId {
+        const fd = hir_mod.fnDeclOf(self.hir, hir_mod.exportOf(self.hir, node).decl);
         if (fd.name == hir_mod.none_node_id or self.hir.kindOf(fd.name) != .identifier) return null;
-        return .{
-            .name = hir_mod.identifierOf(self.hir, fd.name).name,
-            .has_body = fd.body != hir_mod.none_node_id,
-        };
-    }
-
-    fn defaultExportClassNode(self: *Checker, node: NodeId) ?NodeId {
-        if (node == hir_mod.none_node_id or self.hir.kindOf(node) != .export_decl) return null;
-        const ex = hir_mod.exportOf(self.hir, node);
-        if (!ex.is_default or ex.decl == hir_mod.none_node_id or self.hir.kindOf(ex.decl) != .class_decl) return null;
-        return ex.decl;
+        return hir_mod.identifierOf(self.hir, fd.name).name;
     }
 
     /// For an `export default <decl>` statement, return the name node
@@ -158527,6 +158361,15 @@ pub const Checker = struct {
     /// no named specifiers). Used to suppress TS2708 ÃÂ¢ÃÂÃÂ a CJS
     /// namespace export is allowed even when the named binding
     /// has no runtime value.
+    /// `export default N` exports every meaning of `N`, so `N` need not be a
+    /// value.
+    fn identifierIsExportDefaultTarget(self: *Checker, node: NodeId) bool {
+        const parent = self.hir.parentOf(node);
+        if (parent == hir_mod.none_node_id or self.hir.kindOf(parent) != .export_decl) return false;
+        const ex = hir_mod.exportOf(self.hir, parent);
+        return ex.is_default and ex.decl == node;
+    }
+
     fn identifierIsExportEqualsTarget(self: *Checker, node: NodeId) bool {
         const parent = self.hir.parentOf(node);
         if (parent == hir_mod.none_node_id) return false;
@@ -317151,7 +316994,7 @@ test "checker: parity 351 FormData optional constructor remains iterable" {
     try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.yield_star_not_iterable));
 }
 
-test "checker: default expression export diagnostics anchor on the identifier" {
+test "checker: default expression export diagnostics anchor on the statement" {
     const source =
         \\const foo = 1
         \\export default foo
@@ -317161,8 +317004,7 @@ test "checker: default expression export diagnostics anchor on the identifier" {
     const s = try newSetup(source);
     defer destroySetup(s);
     try s.checker.checkSourceFile(s.root);
-    const export_pos = std.mem.indexOf(u8, source, "export default foo") orelse return error.MissingDiagnostic;
-    const expected_pos: u32 = @intCast(export_pos + "export default ".len);
+    const expected_pos: u32 = @intCast(std.mem.indexOf(u8, source, "export default foo") orelse return error.MissingDiagnostic);
     var found = false;
     for (s.checker.diagnostics.items) |diagnostic| {
         if (diagnostic.code != TsCodes.export_default_redeclared) continue;
@@ -323050,6 +322892,27 @@ test "checker: an overload set may extend an inherited method in any order" {
     try T.expectEqual(TsCodes.interface_incorrectly_extends, wrong.code);
     try T.expect(std.mem.startsWith(u8, wrong.message, "Interface 'Wrong' incorrectly extends interface 'Two'."));
 }
+
+test "checker: default declarations merge like one symbol" {
+    const Case = struct { source: []const u8, multiple: usize = 0, redeclared: usize = 0, implementations: usize = 0 };
+    for ([_]Case{
+        .{ .source = "export default interface A { a: string }\nexport default function f() { return 1 }" },
+        .{ .source = "export default interface A { a: string }\nexport default class A { b = 1 }" },
+        .{ .source = "const v = 1;\nexport default v;\nexport default interface A { a: string }" },
+        .{ .source = "export default interface A { a: string }\nexport default 1;\nexport default interface B { b: string }", .multiple = 2 },
+        .{ .source = "export default interface A { a: string }\nexport default function() { return 1 }\nexport default function() { return 2 }", .redeclared = 3, .implementations = 2 },
+        .{ .source = "const v = 1;\nexport default v;\nexport default class A {}\nexport default interface A {}", .redeclared = 3 },
+        .{ .source = "export default function f(a: number): void;\nexport default function f(a: string): void;\nexport default function f(a: any) {}\nexport default 1;", .multiple = 4 },
+    }) |case| {
+        const s = try newSetup(case.source);
+        defer destroySetup(s);
+        try s.checker.checkSourceFile(s.root);
+        try T.expectEqual(case.multiple, checkerCountCode(s, TsCodes.multiple_default_exports));
+        try T.expectEqual(case.redeclared, checkerCountCode(s, TsCodes.export_default_redeclared));
+        try T.expectEqual(case.implementations, checkerCountCode(s, TsCodes.duplicate_function_implementation));
+    }
+}
+
 test "checker: the package type decides CommonJS syntax errors under Node modules" {
     const Case = struct { source: []const u8, code: u32, in_commonjs: usize, in_esm: usize };
     for ([_]Case{
