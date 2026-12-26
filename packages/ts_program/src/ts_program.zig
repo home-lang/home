@@ -10561,6 +10561,58 @@ test "Program: an imported class keeps the members of same-named interfaces" {
     try T.expectEqual(@as(usize, 1), mismatched);
 }
 
+test "Program: imported namespaces keep every runtime member" {
+    const lib =
+        \\export namespace N {
+        \\  export const v = 1;
+        \\  export enum E { A }
+        \\  export const { d1, d2: [d3] } = { d1: 1, d2: ["a"] };
+        \\  export namespace In { export enum Deep { Z } export namespace Only { export interface T { t: 1 } } }
+        \\  export import Al = In.Deep;
+        \\  namespace Priv { export const no = 1 }
+        \\}
+        \\export namespace N { export const w = "s"; export namespace In { export const more = 1 } }
+    ;
+    const equals =
+        \\declare function e(a: number): e.App;
+        \\declare namespace e { interface App { use(x: string): void } function json(): string; enum Kind { A } }
+        \\declare namespace e { const late: number }
+        \\export = e;
+    ;
+    const enumeration = "enum E { A } export = E;";
+    const main =
+        \\import { N } from "./lib"; import e = require("./equals"); import E = require("./enumeration");
+        \\[N.v, N.E.A, N.d1, N.d3, N.In.Deep.Z, N.Al.Z, N.w, N.In.more, E.A];
+        \\e(1).use("a"); e.json(); e.Kind.A; e.late;
+        \\N.Priv; N.nope; e.nope;
+        \\const wrong: number = e.json();
+    ;
+    var vfs = ts_resolver.VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    try vfs.addFile("/lib.ts", lib);
+    try vfs.addFile("/equals.d.ts", equals);
+    try vfs.addFile("/enumeration.ts", enumeration);
+    try vfs.addFile("/main.ts", main);
+    var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+    defer resolver.deinit();
+    var program = Program.init(T.allocator, &resolver);
+    defer program.deinit();
+    _ = try program.add("/lib.ts", lib);
+    _ = try program.add("/equals.d.ts", equals);
+    _ = try program.add("/enumeration.ts", enumeration);
+    const main_id = try program.add("/main.ts", main);
+    try compileWithSourceExports(&program, &resolver);
+    var missing: usize = 0;
+    var mismatched: usize = 0;
+    for (program.fileById(main_id).compilation.?.diagnostics.items) |diagnostic| switch (diagnostic.code) {
+        2339 => missing += 1,
+        2322 => mismatched += 1,
+        else => return error.TestUnexpectedResult,
+    };
+    try T.expectEqual(@as(usize, 3), missing);
+    try T.expectEqual(@as(usize, 1), mismatched);
+}
+
 test "Program: export stars forward types from packages, folders and ambient modules" {
     const main =
         \\import { I, F, k, Root, Amb, v, Missing } from "./barrel";
@@ -10643,6 +10695,83 @@ test "Program: an imported class keeps every member form" {
     };
     try T.expectEqual(@as(usize, 1), mismatched);
     try T.expectEqual(@as(usize, 1), no_overload);
+}
+
+test "Program: named imports read the members of an export= target" {
+    const Case = struct { path: []const u8, source: []const u8 };
+    const cases = [_]Case{
+        .{ .path = "/lib.d.ts", .source =
+        \\declare function lib(a: number): lib.App;
+        \\declare namespace lib { interface App { use(x: string): void } function json(): string; enum Kind { A } namespace sub { const z: 1 } }
+        \\declare namespace lib { const late: number }
+        \\export = lib;
+        },
+        .{ .path = "/plain.d.ts", .source = "declare const o: { a: number; m(): void };\nexport = o;" },
+        .{ .path = "/literal.ts", .source = "export = { direct: 1 };" },
+        .{ .path = "/shape.d.ts", .source = "interface Shape { s: string }\ndeclare const o: Shape;\nexport = o;" },
+        .{ .path = "/main.ts", .source =
+        \\import { json, App, Kind, sub, late } from "./lib";
+        \\import { a, m } from "./plain";
+        \\import { s } from "./shape";
+        \\import { direct } from "./literal"; direct.toFixed();
+        \\let app: App; [json, Kind.A, sub.z, late, a, m, s];
+        \\const wrong: number = json();
+        \\import { missing } from "./lib";
+        \\import { absent } from "./plain";
+        },
+    };
+    var vfs = ts_resolver.VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    for (cases) |case| try vfs.addFile(case.path, case.source);
+    var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+    defer resolver.deinit();
+    var program = Program.init(T.allocator, &resolver);
+    defer program.deinit();
+    var main_id: FileId = undefined;
+    for (cases) |case| main_id = try program.add(case.path, case.source);
+    try compileWithSourceExports(&program, &resolver);
+    var missing: usize = 0;
+    var mismatched: usize = 0;
+    for (program.fileById(main_id).compilation.?.diagnostics.items) |diagnostic| switch (diagnostic.code) {
+        2305 => missing += 1,
+        2322 => mismatched += 1,
+        else => return error.TestUnexpectedResult,
+    };
+    try T.expectEqual(@as(usize, 2), missing);
+    try T.expectEqual(@as(usize, 1), mismatched);
+}
+
+test "Program: an ambient module can share its name with its export= target" {
+    const Case = struct { path: []const u8, source: []const u8 };
+    const cases = [_]Case{
+        .{ .path = "/amb.d.ts", .source =
+        \\declare module "amb" {
+        \\  function amb(a: number): amb.App;
+        \\  namespace amb { interface App { use(x: string): void } function json(): string; enum Kind { A } }
+        \\  export = amb;
+        \\}
+        \\declare module "cls" {
+        \\  class K { k: number; static st: string }
+        \\  namespace K { interface O { o: number } const v: number }
+        \\  export = K;
+        \\}
+        },
+        .{ .path = "/main.ts", .source =
+        \\import amb = require("amb"); import K = require("cls"); import * as star from "amb";
+        \\amb(1).use("a"); amb.json(); amb.Kind.A; star.json(); new K().k; K.st; K.v;
+        },
+    };
+    var vfs = ts_resolver.VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    for (cases) |case| try vfs.addFile(case.path, case.source);
+    var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+    defer resolver.deinit();
+    var program = Program.init(T.allocator, &resolver);
+    defer program.deinit();
+    var ids: [cases.len]FileId = undefined;
+    for (cases, &ids) |case, *id| id.* = try program.add(case.path, case.source);
+    try compileWithSourceExports(&program, &resolver);
+    for (ids) |id| try T.expectEqual(@as(usize, 0), program.fileById(id).compilation.?.diagnostics.items.len);
 }
 
 test "Program: import aliases reach namespaces of other modules" {
@@ -13606,6 +13735,10 @@ fn evaluateModuleExportFacts(
         facts.export_assignment_member = !facts.exported_value;
         facts.exported_value = true;
     }
+    if (name.len != 0 and !std.mem.eql(u8, name, "default") and !facts.exported_type and !facts.exported_value) {
+        try addExportAssignmentMemberFacts(origin_query, module_path, compilation, name, &facts);
+        facts.export_assignment_member = facts.exported_type or facts.exported_value;
+    }
     if (compilation.interner.lookup(name)) |name_id| {
         facts.exported_value_readonly = moduleRootCommonJsDefinePropertyReadonlyStatus(
             &compilation.hir,
@@ -13899,6 +14032,113 @@ fn addAmbientReexportFacts(facts: *ModuleExportFacts, origins: export_origins.Or
         facts.call_only_function = facts.call_only_function or origin.call_only_function;
     }
     if (origins.value == null and origins.restriction != null and facts.type_only_pos == null) facts.type_only_pos = position;
+}
+
+/// `import { name }` from an `export =` module reads a member of the target:
+/// an export of its namespace, or a property of its value. A target whose
+/// members cannot be listed here is not proof that the member is missing.
+fn addExportAssignmentMemberFacts(
+    query: *export_origins.Query,
+    module_path: []const u8,
+    compilation: *const ts_driver.Compilation,
+    name: []const u8,
+    facts: *ModuleExportFacts,
+) !void {
+    const target = for (hir_mod_ns.blockStmts(&compilation.hir, compilation.root)) |stmt| {
+        if (compilation.hir.kindOf(stmt) != .export_decl) continue;
+        const ex = hir_mod_ns.exportOf(&compilation.hir, stmt);
+        if (ex.is_export_equals and ex.decl != hir_mod_ns.none_node_id) break ex.decl;
+    } else return;
+    if (compilation.hir.kindOf(target) != .identifier) {
+        facts.exported_value = expressionHasMember(&compilation.hir, &compilation.interner, target, name) orelse true;
+        return;
+    }
+    const target_name = compilation.interner.get(hir_mod_ns.identifierOf(&compilation.hir, target).name);
+    const origins = try query.resolveLocal(module_path, target_name);
+    const known = origins.complete and !origins.ambiguous;
+    if (known) if (origins.namespace) |owner| {
+        if (try query.resolveNamespaceMember(owner, name)) |member| {
+            const member_known = member.complete and !member.ambiguous;
+            facts.exported_type = !member_known or member.type != null;
+            facts.exported_value = !member_known or member.value != null;
+            facts.namespace_meaning = if (member_known) member.namespace != null else null;
+            return;
+        }
+    };
+    if (!known) {
+        facts.exported_type = true;
+        facts.exported_value = true;
+        return;
+    }
+    const value = origins.value orelse return;
+    const owner = query.files.get(value.path) orelse {
+        facts.exported_value = true;
+        return;
+    };
+    const owner_hir = &owner.compilation.hir;
+    const declaration = if (owner_hir.kindOf(owner.compilation.root) != .block_stmt) null else for (hir_mod_ns.blockStmts(owner_hir, owner.compilation.root)) |raw| {
+        const decl = if (owner_hir.kindOf(raw) == .export_decl) hir_mod_ns.exportOf(owner_hir, raw).decl else raw;
+        if (decl != hir_mod_ns.none_node_id and owner_hir.spanOf(decl).start == value.position) break decl;
+    } else null;
+    facts.exported_value = if (declaration) |decl|
+        declarationValueHasMember(owner_hir, &owner.compilation.interner, decl, name) orelse true
+    else
+        true;
+}
+
+/// Null when the declaration does not list its own members.
+fn declarationValueHasMember(
+    hir: *const hir_mod_ns.Hir,
+    interner: anytype,
+    declaration: hir_mod_ns.NodeId,
+    name: []const u8,
+) ?bool {
+    switch (hir.kindOf(declaration)) {
+        // A namespace or function has no members beyond its exports.
+        .namespace_decl, .fn_decl => return false,
+        .enum_decl => {
+            for (hir_mod_ns.enumMembers(hir, declaration)) |member| {
+                if (hir.kindOf(member) != .object_property) return null;
+                const key = moduleObjectPropertyName(hir, hir_mod_ns.objectPropertyOf(hir, member).key) orelse return null;
+                if (std.mem.eql(u8, interner.get(key), name)) return true;
+            }
+            return false;
+        },
+        .var_decl, .let_decl, .const_decl => {
+            const variable = hir_mod_ns.varDeclOf(hir, declaration);
+            if (variable.type_annotation == hir_mod_ns.none_node_id) {
+                if (variable.init == hir_mod_ns.none_node_id) return null;
+                return expressionHasMember(hir, interner, variable.init, name);
+            }
+            if (hir.kindOf(variable.type_annotation) != .object_type) return null;
+            for (hir_mod_ns.objectTypeMembers(hir, variable.type_annotation)) |member| {
+                if (hir.kindOf(member) != .interface_member) return null;
+                const key = hir_mod_ns.interfaceMemberOf(hir, member).name;
+                if (key == 0) return null;
+                if (std.mem.eql(u8, interner.get(key), name)) return true;
+            }
+            return false;
+        },
+        else => return null,
+    }
+}
+
+fn expressionHasMember(hir: *const hir_mod_ns.Hir, interner: anytype, expression: hir_mod_ns.NodeId, name: []const u8) ?bool {
+    if (hir.kindOf(expression) != .object_literal) return null;
+    var listed = true;
+    for (hir_mod_ns.objectLiteralProps(hir, expression)) |prop| {
+        if (hir.kindOf(prop) != .object_property) {
+            listed = false;
+            continue;
+        }
+        const property = hir_mod_ns.objectPropertyOf(hir, prop);
+        const key = (if (property.is_computed) null else moduleObjectPropertyName(hir, property.key)) orelse {
+            listed = false;
+            continue;
+        };
+        if (std.mem.eql(u8, interner.get(key), name)) return true;
+    }
+    return if (listed) false else null;
 }
 
 fn moduleRootExportAssignmentHasValueMember(

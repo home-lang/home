@@ -10,6 +10,9 @@ const export_origins = @import("export_origins.zig");
 const jsdoc_types = @import("jsdoc_types.zig");
 
 pub const Source = schemas.Source;
+/// The namespace path that holds the members of an `export =` target. It is
+/// not an identifier, so no export can have the same name.
+pub const export_assignment_route = "export=";
 const Binding = struct { source: usize, name: []const u8 };
 const BindingContext = struct {
     pub fn hash(_: BindingContext, key: Binding) u64 {
@@ -414,14 +417,18 @@ fn appendNamespaceValueRoute(
 ) !void {
     const c = source.compilation;
     const ambient = hir.namespaceOf(&c.hir, node).is_ambient or c.is_declaration_file;
+    const first_value = values.items.len;
     for (hir.namespaceBody(&c.hir, node)) |raw| {
         const member = if (c.hir.kindOf(raw) == .export_decl) hir.exportOf(&c.hir, raw).decl else if (ambient) raw else continue;
         if (member == hir.none_node_id) continue;
         if (declarationName(c, member)) |name| {
             const visible = try builder.query.resolveInNamespace(source.path, node, name);
             const origin = visible.value orelse visible.type_only_value orelse visible.namespace orelse continue;
-            const same_origin = std.mem.eql(u8, origin.path, source.path) and origin.position == c.hir.spanOf(member).start;
             const kind = c.hir.kindOf(member);
+            // Each block of a split namespace contributes its own exports.
+            const same_origin = std.mem.eql(u8, origin.path, source.path) and
+                (origin.position == c.hir.spanOf(member).start or
+                    (kind == .namespace_decl and isNamespaceBlockAt(c, member, origin.position)));
             const merged_contributor = if (!same_origin and (kind == .class_decl or kind == .namespace_decl) and class_namespace_merges != null) blk: {
                 const full = try std.fmt.allocPrint(arena, "{s}.{s}", .{ namespace_path, name });
                 break :blk class_namespace_merges.?.contains(full);
@@ -506,6 +513,63 @@ fn appendNamespaceValueRoute(
             .projection_only = !support.value_ptr.*,
         });
     }
+    // A merge counts its exact routes and rejects the group itself.
+    if (class_namespace_merges != null or merged_enums != null) return;
+    // Enums, destructured names, aliases and nested namespaces can lack an
+    // exact route. The member still exists, so publish its name alone.
+    const exported = try builder.query.exportNamesInNamespace(source.path, node);
+    for (exported.names) |name| {
+        if (namespaceMemberIsRouted(values.items[first_value..], namespace_path, name)) continue;
+        const visible = try builder.query.resolveInNamespace(source.path, node, name);
+        if (visible.complete and !visible.ambiguous) {
+            const origin = visible.value orelse continue;
+            if (namespaceMemberIsTypeOnly(source, node, origin)) continue;
+        }
+        try values.append(arena, .{
+            .target_path = target_path,
+            .namespace_path = namespace_path,
+            .export_name = name,
+            .kind = .variable,
+            .projection_only = true,
+        });
+    }
+}
+
+fn isNamespaceBlockAt(c: *const driver.Compilation, node: hir.NodeId, position: u32) bool {
+    var blocks = export_origins.Query.NamespaceBlocks.init(c, node);
+    while (blocks.next()) |block| if (c.hir.spanOf(block).start == position) return true;
+    return false;
+}
+
+fn namespaceMemberIsRouted(routes: []const driver.ProgramExportedValue, namespace_path: []const u8, name: []const u8) bool {
+    for (routes) |route| {
+        if (std.mem.eql(u8, route.namespace_path, namespace_path)) {
+            if (std.mem.eql(u8, route.export_name, name)) return true;
+            continue;
+        }
+        // Members of a nested namespace carry its name in their path.
+        if (!std.mem.startsWith(u8, route.namespace_path, namespace_path)) continue;
+        const nested = if (namespace_path.len == 0) route.namespace_path else blk: {
+            if (route.namespace_path[namespace_path.len] != '.') continue;
+            break :blk route.namespace_path[namespace_path.len + 1 ..];
+        };
+        if (std.mem.eql(u8, nested[0 .. std.mem.indexOfScalar(u8, nested, '.') orelse nested.len], name)) return true;
+    }
+    return false;
+}
+
+/// The binder gives every namespace a value symbol; one that holds only types
+/// has no runtime value.
+fn namespaceMemberIsTypeOnly(source: Source, namespace_node: hir.NodeId, origin: export_origins.Origin) bool {
+    const c = source.compilation;
+    if (!std.mem.eql(u8, origin.path, source.path)) return false;
+    for (hir.namespaceBody(&c.hir, namespace_node)) |raw| {
+        const member = if (c.hir.kindOf(raw) == .export_decl) hir.exportOf(&c.hir, raw).decl else raw;
+        if (member == hir.none_node_id or c.hir.spanOf(member).start != origin.position) continue;
+        return c.hir.kindOf(member) == .namespace_decl and
+            !@import("ts_program.zig").namespaceBodyHasRuntimeValue(&c.hir, member);
+    }
+    return false;
 }
 
 fn appendNamespaceTypeRoute(
@@ -943,6 +1007,84 @@ fn isShorthandAmbientModule(c: *const driver.Compilation, node: hir.NodeId) bool
     return rest.len == 0 or rest[0] != '{';
 }
 
+fn ambientValueRoute(
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    builder: *schemas.Builder,
+    supported: *std.AutoHashMapUnmanaged(*const driver.ProgramClassSchema.Declaration, bool),
+    key: schemas.Key,
+    target_path: []const u8,
+    specifier: []const u8,
+    name: []const u8,
+) !driver.ProgramExportedValue {
+    const declaration = try builder.declaration(key);
+    const support = try supported.getOrPut(arena, declaration);
+    if (!support.found_existing) support.value_ptr.* = try driver.ProgramClassSchema.Schema.declarationSupported(declaration, gpa);
+    var value_declaration = declaration;
+    if (declaration.is_class) {
+        const expression = try arena.create(driver.ProgramClassSchema.Expression);
+        expression.* = .{ .typeof_class = declaration };
+        const wrapper = try arena.create(driver.ProgramClassSchema.Declaration);
+        wrapper.* = .{ .path = declaration.path, .position = declaration.position, .name = declaration.name, .body = expression, .value_side = true };
+        value_declaration = wrapper;
+    }
+    return .{
+        .target_path = target_path,
+        .ambient_module_name = specifier,
+        .export_name = name,
+        .kind = if (declaration.is_function) .function else .variable,
+        .declaration = value_declaration,
+        .projection_only = !support.value_ptr.*,
+    };
+}
+
+/// Publish the target of `export =` in an ambient module: its value under
+/// `export_assignment_route`, and its namespace members below that path.
+/// Returns whether the module has an `export =` at all.
+fn appendAmbientExportAssignment(
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    builder: *schemas.Builder,
+    supported: *std.AutoHashMapUnmanaged(*const driver.ProgramClassSchema.Declaration, bool),
+    sources: []const Source,
+    owners: []const ModuleOwner,
+    by_path: *const std.StringHashMapUnmanaged(usize),
+    declarations: *const std.AutoHashMapUnmanaged(Position, hir.NodeId),
+    target_path: []const u8,
+    specifier: []const u8,
+    values: *std.ArrayListUnmanaged(driver.ProgramExportedValue),
+) !bool {
+    for (owners) |owner| {
+        const source = sources[owner.source];
+        const c = source.compilation;
+        for (hir.namespaceBody(&c.hir, owner.node)) |statement| {
+            if (c.hir.kindOf(statement) != .export_decl) continue;
+            const ex = hir.exportOf(&c.hir, statement);
+            if (!ex.is_export_equals) continue;
+            if (ex.decl == hir.none_node_id or c.hir.kindOf(ex.decl) != .identifier) return true;
+            const name = c.interner.get(hir.identifierOf(&c.hir, ex.decl).name);
+            const target = try builder.query.resolveLocalInNamespace(source.path, owner.node, name);
+            if (!target.complete or target.ambiguous) return true;
+            if (target.value) |origin| if (originKey(by_path, declarations, origin)) |key| {
+                if (sources[key.source].compilation.hir.kindOf(key.node) != .namespace_decl)
+                    try values.append(arena, try ambientValueRoute(gpa, arena, builder, supported, key, target_path, specifier, export_assignment_route));
+            };
+            if (target.namespace) |origin| if (originKey(by_path, declarations, origin)) |key| {
+                const target_c = sources[key.source].compilation;
+                if (target_c.hir.kindOf(key.node) == .namespace_decl) {
+                    const first = values.items.len;
+                    var blocks = export_origins.Query.NamespaceBlocks.init(target_c, key.node);
+                    while (blocks.next()) |block|
+                        try appendNamespaceValueRoute(gpa, arena, builder, supported, key.source, sources[key.source], block, target_path, export_assignment_route, null, null, values);
+                    for (values.items[first..]) |*route| route.ambient_module_name = specifier;
+                }
+            };
+            return true;
+        }
+    }
+    return false;
+}
+
 fn collectAmbientModules(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
@@ -1149,18 +1291,9 @@ fn collectAmbientModules(
                 if (originKey(by_path, declarations, origin)) |key| {
                     const c = sources[key.source].compilation;
                     if (c.hir.kindOf(key.node) != .namespace_decl) {
-                        const declaration = try builder.declaration(key);
-                        const support = try supported.getOrPut(arena, declaration);
-                        if (!support.found_existing) support.value_ptr.* = try driver.ProgramClassSchema.Schema.declarationSupported(declaration, gpa);
-                        var value_declaration = declaration;
-                        if (declaration.is_class) {
-                            const expression = try arena.create(driver.ProgramClassSchema.Expression);
-                            expression.* = .{ .typeof_class = declaration };
-                            const wrapper = try arena.create(driver.ProgramClassSchema.Declaration);
-                            wrapper.* = .{ .path = declaration.path, .position = declaration.position, .name = declaration.name, .body = expression, .value_side = true };
-                            value_declaration = wrapper;
-                        }
-                        try values.append(arena, .{ .target_path = host.path, .ambient_module_name = specifier, .export_name = name.*, .kind = if (declaration.is_function) .function else .variable, .declaration = value_declaration, .runtime_value = resolved.value != null, .projection_only = !support.value_ptr.* });
+                        var exported = try ambientValueRoute(gpa, arena, builder, supported, key, host.path, specifier, name.*);
+                        exported.runtime_value = resolved.value != null;
+                        try values.append(arena, exported);
                     }
                 }
             }
@@ -1180,7 +1313,14 @@ fn collectAmbientModules(
                 if (resolved.value != null and values.items.len == namespace_values_start) try values.append(arena, .{ .target_path = host.path, .ambient_module_name = specifier, .export_name = name.*, .kind = .variable });
             }
         }
-        try result.append(arena, .{ .specifier = specifier, .rendered_name = rendered, .exports = try facts.toOwnedSlice(arena), .complete = complete });
+        const has_export_assignment = try appendAmbientExportAssignment(gpa, arena, builder, supported, sources, owners, by_path, declarations, host.path, specifier, values);
+        try result.append(arena, .{
+            .specifier = specifier,
+            .rendered_name = rendered,
+            .exports = try facts.toOwnedSlice(arena),
+            .complete = complete,
+            .has_export_assignment = has_export_assignment,
+        });
     }
     // Dotted augmentations and module-namespace aliases can themselves be
     // reexported. Resolve their dependency graph after every direct module
@@ -1219,6 +1359,11 @@ fn collectAmbientModules(
             var exact = true;
             for (values.items) |route| {
                 if (!std.mem.eql(u8, route.ambient_module_name, forward.source_module)) continue;
+                // An `export =` target is not a set of forwarded exports.
+                if (std.mem.eql(u8, route.export_name, export_assignment_route)) {
+                    exact = false;
+                    break;
+                }
                 const path = try forwardedNamespacePath(arena, route.namespace_path, forward.source_name, forward.public_name) orelse continue;
                 if (route.projection_only or (route.declaration == null and route.enum_members == null)) {
                     exact = false;
@@ -1345,6 +1490,20 @@ pub fn collect(gpa: std.mem.Allocator, resolver: *resolver_mod.Resolver, sources
         for (hir.blockStmts(&c.hir, c.root)) |statement| {
             if (c.hir.kindOf(statement) != .export_decl) continue;
             const ex = hir.exportOf(&c.hir, statement);
+            if (ex.is_export_equals and ex.decl != hir.none_node_id and c.hir.kindOf(ex.decl) == .identifier) {
+                const name = c.interner.get(hir.identifierOf(&c.hir, ex.decl).name);
+                const target = try builder.query.resolveLocal(source.path, name);
+                if (target.complete and !target.ambiguous) if (target.namespace) |origin| if (by_path.get(origin.path)) |owner| {
+                    if (declarations.get(.{ .source = owner, .position = origin.position })) |node| {
+                        const owner_source = sources[owner];
+                        if (owner_source.compilation.hir.kindOf(node) == .namespace_decl) {
+                            var blocks = export_origins.Query.NamespaceBlocks.init(owner_source.compilation, node);
+                            while (blocks.next()) |block|
+                                try appendNamespaceValueRoute(gpa, arena, &builder, &supported, owner, owner_source, block, source.path, export_assignment_route, null, null, &values);
+                        }
+                    }
+                };
+            }
             if (ex.is_default and !ex.is_export_equals) {
                 try pending.append(arena, .{ .source = index, .name = "default" });
                 if (jsdoc_types.isJavaScriptPath(source.path) and ex.decl != hir.none_node_id) {
@@ -1431,8 +1590,11 @@ pub fn collect(gpa: std.mem.Allocator, resolver: *resolver_mod.Resolver, sources
             if (by_path.get(origin.path)) |owner| {
                 if (declarations.get(.{ .source = owner, .position = origin.position })) |node| {
                     if (sources[owner].compilation.hir.kindOf(node) == .namespace_decl) {
-                        try appendNamespaceValueRoute(gpa, arena, &builder, &supported, owner, sources[owner], node, sources[binding.source].path, binding.name, null, null, &values);
-                        try appendNamespaceTypeRoute(gpa, arena, &builder, &supported, owner, sources[owner], node, sources[binding.source].path, binding.name, &types);
+                        var blocks = export_origins.Query.NamespaceBlocks.init(sources[owner].compilation, node);
+                        while (blocks.next()) |block| {
+                            try appendNamespaceValueRoute(gpa, arena, &builder, &supported, owner, sources[owner], block, sources[binding.source].path, binding.name, null, null, &values);
+                            try appendNamespaceTypeRoute(gpa, arena, &builder, &supported, owner, sources[owner], block, sources[binding.source].path, binding.name, &types);
+                        }
                     }
                 }
             }
@@ -1468,6 +1630,8 @@ pub fn collect(gpa: std.mem.Allocator, resolver: *resolver_mod.Resolver, sources
             if (sources[owner].compilation.hir.kindOf(node) == .namespace_decl or
                 sources[owner].compilation.hir.kindOf(node) == .class_decl) continue;
             const declaration = try builder.declaration(.{ .source = owner, .node = node });
+            // An interface merged into a class is published with the class.
+            if (space == 0 and declaration.is_class) continue;
             const is_supported = supported.get(declaration) orelse blk_sup: {
                 const computed = try driver.ProgramClassSchema.Schema.declarationSupportedWithCache(declaration, gpa, &supported);
                 try supported.put(arena, declaration, computed);

@@ -910,6 +910,7 @@ pub const ProgramAmbientModule = struct {
     rendered_name: []const u8,
     exports: []const ProgramAmbientModuleExport,
     complete: bool,
+    has_export_assignment: bool = false,
 };
 
 pub const ProgramAmbientModuleInterfaceExport = struct {
@@ -34168,8 +34169,13 @@ pub const Checker = struct {
                 if (try self.virtualExportAssignmentTargetStaticType(stmt, imp.module)) |static_t| return static_t;
                 if (try self.virtualCommonJsRepeatedWholeObjectExportType(stmt, imp.module)) |whole_t| return whole_t;
                 if (try self.virtualCommonJsModuleExportObjectType(stmt, self.string_interner.get(imp.module))) |commonjs_t| return commonjs_t;
-                if (try self.programCommonJsWholeExportType(stmt, self.string_interner.get(imp.module))) |whole_t| return whole_t;
+                if (try self.programCommonJsWholeExportType(stmt, self.string_interner.get(imp.module))) |whole_t|
+                    return try self.withExportAssignmentNamespace(whole_t, self.string_interner.get(imp.module));
                 if (try self.programCommonJsNamedExportObjectType(stmt, self.string_interner.get(imp.module), false)) |commonjs_t| return commonjs_t;
+                // The binding names the `export =` target, not a namespace of
+                // the module's exports. A target without a transferable type
+                // is unmodeled, not empty.
+                if (self.requiredModuleHasExportAssignment(self.string_interner.get(imp.module))) return types.Primitive.any;
             }
             if (imp.namespace_binding == binding and self.sourceDirectiveValueMentions("esModuleInterop", "true")) {
                 const export_t = (try self.virtualExportAssignmentExpressionType(stmt, imp.module)) orelse
@@ -34179,9 +34185,69 @@ pub const Checker = struct {
             if (imp.namespace_binding == binding) {
                 if (try self.programCommonJsNamedExportObjectType(stmt, self.string_interner.get(imp.module), true)) |commonjs_t| return commonjs_t;
             }
+            if (try self.programAmbientExportAssignmentType(self.string_interner.get(imp.module))) |target_t| {
+                if (imp.namespace_binding != binding or self.typeIsAnyLike(target_t)) return target_t;
+                // `import * as ns` adds `default` under `esModuleInterop`.
+                const interop_t = try self.commonJsInteropNamespaceType(target_t);
+                return self.interner.internIntersection(&.{ target_t, interop_t }) catch return error.OutOfMemory;
+            }
             return try self.moduleNamespaceTypeForSpecifier(imp.module, stmt);
         }
         return null;
+    }
+
+    /// The type of everything `export = target` in `declare module "spec"`
+    /// means, or null when the module has no `export =`. A target without an
+    /// exact type is unmodeled, not empty.
+    fn programAmbientExportAssignmentType(self: *Checker, spec: []const u8) CheckError!?TypeId {
+        if (self.sourceHasVirtualFilenameSections()) return null;
+        for (self.program_ambient_modules) |module| {
+            if (std.mem.eql(u8, module.specifier, spec)) {
+                if (!module.has_export_assignment) return null;
+                break;
+            }
+        } else return null;
+        var value_t: ?TypeId = null;
+        var target_path: []const u8 = "";
+        for (self.program_exported_values) |value| {
+            if (!std.mem.eql(u8, value.ambient_module_name, spec)) continue;
+            if (std.mem.eql(u8, value.export_name, "export=")) {
+                value_t = (try self.programExportedValueType(value)) orelse return types.Primitive.any;
+                target_path = value.target_path;
+            } else if (std.mem.eql(u8, value.namespace_path, "export=") or std.mem.startsWith(u8, value.namespace_path, "export=.")) {
+                target_path = value.target_path;
+            }
+        }
+        if (target_path.len == 0) return types.Primitive.any;
+        const namespace_t = (try self.programNamespaceValueTypeForModule(target_path, "export=", spec)) orelse
+            return value_t orelse types.Primitive.any;
+        const whole_t = value_t orelse return namespace_t;
+        return self.interner.internIntersection(&.{ whole_t, namespace_t }) catch return error.OutOfMemory;
+    }
+
+    /// `export = f` exports everything `f` means, including the members of a
+    /// namespace merged with it. The checked type of `f` holds only the
+    /// function or class.
+    fn withExportAssignmentNamespace(self: *Checker, whole_t: TypeId, spec: []const u8) CheckError!TypeId {
+        if (whole_t == types.Primitive.any or self.sourceHasVirtualFilenameSections()) return whole_t;
+        const resolver = self.external_resolver orelse return whole_t;
+        const resolution = resolver.resolve(spec, self.importer_path) orelse return whole_t;
+        const namespace_t = (try self.programNamespaceValueTypeForModule(resolution.path, "export=", "")) orelse return whole_t;
+        const missing = for (self.interner.objectMembers(namespace_t)) |member| {
+            if ((try self.lookupObjectMember(whole_t, member.name)) == null) break true;
+        } else false;
+        if (!missing) return whole_t;
+        const merged_t = self.interner.internIntersection(&.{ whole_t, namespace_t }) catch return error.OutOfMemory;
+        if (self.program_type_display_names.get(whole_t)) |display| try self.program_type_display_names.put(self.gpa, merged_t, display);
+        return merged_t;
+    }
+
+    fn requiredModuleHasExportAssignment(self: *Checker, spec: []const u8) bool {
+        if (self.sourceHasVirtualFilenameSections() or self.programAmbientModuleExists(spec)) return false;
+        const resolver = self.external_resolver orelse return false;
+        const info = resolver.moduleExport(spec, self.importer_path, "default") orelse return false;
+        const owner = info.default_import_info orelse return false;
+        return owner.has_export_assignment and !owner.is_javascript;
     }
 
     /// The resolver can locate a JavaScript implementation without admitting
@@ -37316,7 +37382,7 @@ pub const Checker = struct {
         const root = self.rootBlockFor(type_node);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return false;
         const root_stmts = hir_mod.blockStmts(self.hir, root);
-        const ns_node = self.findNamespaceByPath(root_stmts, path_slice) orelse
+        const ns_node = self.findNamedNamespaceByPath(root_stmts, path_slice) orelse
             (self.findRelativeNamespaceByPathNoAlloc(type_node, root_stmts, path_slice) orelse return true);
         if (self.findVisibleTypeDeclInNamespace(ns_node, r.name, type_node) != null) return false;
         return self.findExportedValueDeclInNamespace(ns_node, r.name) != null;
@@ -88561,7 +88627,7 @@ pub const Checker = struct {
             return null;
         var relative_path: std.ArrayListUnmanaged(hir_mod.StringId) = .empty;
         defer relative_path.deinit(self.gpa);
-        const absolute_ns_node = self.findNamespaceByPath(root_stmts, resolved_path) orelse
+        const absolute_ns_node = self.findNamedNamespaceByPath(root_stmts, resolved_path) orelse
             self.findGlobalAugmentedNamespaceByPath(root_stmts, resolved_path);
         const relative_ns_node = if (absolute_ns_node == null)
             try self.findRelativeNamespaceByPath(type_node, root_stmts, resolved_path, &relative_path)
@@ -89017,7 +89083,7 @@ pub const Checker = struct {
         if (self.hir.kindOf(root) != .block_stmt) return;
         const root_stmts = hir_mod.blockStmts(self.hir, root);
         const path = [_]hir_mod.StringId{root_name};
-        const ns_node = self.findNamespaceByPath(root_stmts, &path) orelse return;
+        const ns_node = self.findNamedNamespaceByPath(root_stmts, &path) orelse return;
         if (self.findVisibleTypeDeclInNamespace(ns_node, r.name, type_node) != null) return;
         if (self.findExportedValueDeclInNamespace(ns_node, r.name) != null) {
             try self.reportQualifiedValueUsedAsTypeDidYouMeanTypeofOnce(type_node);
@@ -90509,6 +90575,25 @@ pub const Checker = struct {
         if (!std.mem.eql(u8, src[i - "declare".len .. i], "declare")) return false;
         if (i > "declare".len and isAsciiWordChar(src[i - "declare".len - 1])) return false;
         return true;
+    }
+
+    /// `findNamespaceByPath` for a name written in source. The name `amb`
+    /// never refers to `declare module "amb"`.
+    fn findNamedNamespaceByPath(self: *Checker, stmts: []const NodeId, path: []const hir_mod.StringId) ?NodeId {
+        const found = self.findNamespaceByPath(stmts, path) orelse return null;
+        var outermost = found;
+        var current = self.hir.parentOf(found);
+        while (current != hir_mod.none_node_id) : (current = self.hir.parentOf(current)) {
+            if (self.hir.kindOf(current) == .namespace_decl) outermost = current;
+        }
+        if (!self.namespaceNameIsStringLiteral(hir_mod.namespaceOf(self.hir, outermost).name)) return found;
+        for (stmts) |raw| {
+            const node = self.unwrapExportDecl(raw);
+            if (node == hir_mod.none_node_id or self.hir.kindOf(node) != .namespace_decl) continue;
+            if (self.namespaceNameIsStringLiteral(hir_mod.namespaceOf(self.hir, node).name)) continue;
+            if (self.findNamespaceByPath(&.{raw}, path)) |named| return named;
+        }
+        return null;
     }
 
     fn findRelativeNamespaceByPath(
@@ -122765,6 +122850,15 @@ pub const Checker = struct {
                 return try self.programExportedValueType(value);
             }
             if (try self.programNamespaceValueTypeForImportedRoot(import_node, spec, export_name)) |namespace| return namespace;
+            // A named import from an `export =` module reads its target.
+            for (self.program_exported_values) |value| {
+                if (!value.runtime_value or !std.mem.eql(u8, value.namespace_path, "export=")) continue;
+                if (!std.mem.eql(u8, value.export_name, export_name)) continue;
+                if (try self.programExportRouteMatches(import_node, spec, value.target_path, value.ambient_module_name)) return self.programExportedValueType(value);
+            }
+            const nested_root = try std.fmt.allocPrint(self.gpa, "export=.{s}", .{export_name});
+            defer self.gpa.free(nested_root);
+            if (try self.programNamespaceValueTypeForImportedRoot(import_node, spec, nested_root)) |namespace| return namespace;
         }
         return null;
     }
@@ -124725,6 +124819,8 @@ pub const Checker = struct {
         // has no checked namespace shape. The import site reports TS7016;
         // downstream accesses recover as `any`, as they do in TypeScript.
         if (isResolverImplementationExtension(resolved.path) and !resolved.is_declaration) return types.Primitive.any;
+        // A JSON module has no export table. Its default import is `any` too.
+        if (std.mem.endsWith(u8, resolved.path, ".json")) return types.Primitive.any;
         return self.programModuleNamespaceTypeForPath(resolved.path, anchor);
     }
 
@@ -124929,6 +125025,8 @@ pub const Checker = struct {
             if (!value.runtime_value) continue;
             if (!std.mem.eql(u8, value.ambient_module_name, ambient_module)) continue;
             if (!std.mem.eql(u8, value.namespace_path, namespace_path)) continue;
+            // The target of `export =` is not itself an export.
+            if (std.mem.eql(u8, value.export_name, "export=")) continue;
             try self.appendOrReplaceObjectMember(&members, .{
                 .name = self.string_interner.intern(value.export_name) catch return error.OutOfMemory,
                 .type = (try self.programExportedValueType(value)) orelse types.Primitive.any,
@@ -124947,6 +125045,7 @@ pub const Checker = struct {
                     value.namespace_path[namespace_path.len] != '.')) continue;
             const suffix = value.namespace_path[if (namespace_path.len == 0) 0 else namespace_path.len + 1..];
             const child_name = suffix[0 .. std.mem.indexOfScalar(u8, suffix, '.') orelse suffix.len];
+            if (std.mem.eql(u8, child_name, "export=")) continue;
             const child_id = self.string_interner.intern(child_name) catch return error.OutOfMemory;
             var present: ?*types.ObjectMember = null;
             for (members.items) |*member| if (member.name == child_id) {
@@ -198034,7 +198133,7 @@ pub const Checker = struct {
         const root = self.rootBlockFor(node);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
         const statements = hir_mod.blockStmts(self.hir, root);
-        const absolute = self.findNamespaceByPath(statements, resolved_path) orelse
+        const absolute = self.findNamedNamespaceByPath(statements, resolved_path) orelse
             self.findGlobalAugmentedNamespaceByPath(statements, resolved_path);
         var relative_path: std.ArrayListUnmanaged(hir_mod.StringId) = .empty;
         defer relative_path.deinit(self.gpa);
