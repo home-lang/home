@@ -81,13 +81,24 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
     try { return JSON.parse(raw); } catch { return null; }
   }
 
+  function fmtNetReceived(val) {
+    if (val === undefined) return ' Received undefined';
+    if (val === null) return ' Received null';
+    if (typeof val === 'string') return ` Received type string ('${val}')`;
+    if (typeof val === 'number' || typeof val === 'boolean' || typeof val === 'bigint') return ` Received type ${typeof val} (${typeof val === 'bigint' ? `${val}n` : val})`;
+    if (typeof val === 'symbol') return ` Received type symbol (${String(val)})`;
+    if (Array.isArray(val)) return ' Received an instance of Array';
+    return ` Received an instance of ${(val && val.constructor && val.constructor.name) || 'Object'}`;
+  }
+
   function validatePort(port, name = 'port', allowZero = true) {
+    const cmp = allowZero ? '>= 0' : '> 0';
     if (typeof port !== 'number' && typeof port !== 'string') {
-      throw makeNodeError('ERR_SOCKET_BAD_PORT', `${name} should be >= ${allowZero ? 0 : 1} and < 65536. Received ${port}.`, RangeError);
+      throw makeNodeError('ERR_SOCKET_BAD_PORT', `${name} should be ${cmp} and < 65536. Received ${port}.`, RangeError);
     }
     const n = typeof port === 'string' ? (port.trim() === '' ? NaN : Number(port)) : port;
     if (!Number.isInteger(n) || n < (allowZero ? 0 : 1) || n > 65535) {
-      throw makeNodeError('ERR_SOCKET_BAD_PORT', `${name} should be >= ${allowZero ? 0 : 1} and < 65536. Received ${port}.`, RangeError);
+      throw makeNodeError('ERR_SOCKET_BAD_PORT', `${name} should be ${cmp} and < 65536. Received ${port}.`, RangeError);
     }
     return n;
   }
@@ -1204,6 +1215,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       this._fd = native.udpCreate(this._family);
       this._refd = true;
       this._bound = false;
+      this._connecting = false;
       this._connected = false;
       this._closed = false;
       this._address = null;
@@ -1302,8 +1314,8 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
     connect(port, address, cb) {
       if (typeof address === 'function') { cb = address; address = undefined; }
       if (this._closed || this._fd < 0) throw makeNodeError('ERR_SOCKET_DGRAM_NOT_RUNNING', 'Not running');
-      if (this._connected) throw makeNodeError('ERR_SOCKET_DGRAM_IS_CONNECTED', 'Already connected');
-      const p = validatePort(port, 'port', false);
+      const p = validatePort(port, 'Port', false);
+      if (this._connecting || this._connected) throw makeNodeError('ERR_SOCKET_DGRAM_IS_CONNECTED', 'Already connected');
       const host = address ? String(address) : (this._family === 6 ? '::1' : '127.0.0.1');
       if (!this._bound) {
         const bres = parseJson(native.udpBind(this._fd, this._family === 6 ? '::' : '0.0.0.0', 0, this._family, this._reuseAddr));
@@ -1319,10 +1331,13 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         else queueMicrotask(() => this.emit('error', err));
         return;
       }
-      this._connected = true;
+      this._connecting = true;
       this._remoteAddress = { address: host === 'localhost' ? (this._family === 6 ? '::1' : '127.0.0.1') : host, family: this._family === 6 ? 'IPv6' : 'IPv4', port: p };
       this._ensureRegistered();
       queueMicrotask(() => {
+        if (this._closed) return;
+        this._connecting = false;
+        this._connected = true;
         if (typeof cb === 'function') cb(null);
         this.emit('connect');
       });
@@ -1330,8 +1345,25 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
 
     disconnect() {
       if (!this._connected) throw makeNodeError('ERR_SOCKET_DGRAM_NOT_CONNECTED', 'Not connected');
+      this._connecting = false;
       this._connected = false;
       this._remoteAddress = null;
+    }
+
+    sendto(buffer, offset, length, port, address, callback) {
+      if (typeof offset !== 'number') {
+        throw makeNodeError('ERR_INVALID_ARG_TYPE', `The "offset" argument must be of type number.${fmtNetReceived(offset)}`, TypeError);
+      }
+      if (typeof length !== 'number') {
+        throw makeNodeError('ERR_INVALID_ARG_TYPE', `The "length" argument must be of type number.${fmtNetReceived(length)}`, TypeError);
+      }
+      if (typeof port !== 'number') {
+        throw makeNodeError('ERR_INVALID_ARG_TYPE', `The "port" argument must be of type number.${fmtNetReceived(port)}`, TypeError);
+      }
+      if (typeof address !== 'string') {
+        throw makeNodeError('ERR_INVALID_ARG_TYPE', `The "address" argument must be of type string.${fmtNetReceived(address)}`, TypeError);
+      }
+      return this.send(buffer, offset, length, port, address, callback);
     }
 
     send(msg, offset, length, port, address, cb) {
@@ -1362,7 +1394,15 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       };
 
       if (Array.isArray(msg)) {
-        const parts = msg.map(m => toDgramBuf(m));
+        const parts = [];
+        for (let i = 0; i < msg.length; i++) {
+          const item = msg[i];
+          if (typeof item === 'string' || ArrayBuffer.isView(item)) {
+            parts.push(toBytes(item));
+          } else {
+            throw makeNodeError('ERR_INVALID_ARG_TYPE', 'The "buffer list arguments" argument must be of type string, Buffer, TypedArray, or DataView. Received an instance of Array', TypeError);
+          }
+        }
         buf = Buffer.concat(parts);
         len = buf.byteLength;
         const rest = Array.prototype.slice.call(arguments, 1);
@@ -1465,6 +1505,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       }
       this._closed = true;
       this._bound = false;
+      this._connecting = false;
       this._connected = false;
       const fd = this._fd;
       this._fd = -1;
@@ -1480,22 +1521,74 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
     }
 
     setBroadcast(flag) {
-      if (this._fd >= 0) native.setOpt(this._fd, 'broadcast', flag ? 1 : 0);
+      if (this._closed || this._fd < 0) throw makeNodeError('ERR_SOCKET_DGRAM_NOT_RUNNING', 'Not running');
+      if (!this._bound) throw makeSysError('EBADF', 'setBroadcast');
+      native.setOpt(this._fd, 'broadcast', flag ? 1 : 0);
     }
 
     setTTL(ttl) {
-      if (typeof ttl !== 'number' || ttl < 1 || ttl > 255) {
-        throw makeNodeError('ERR_OUT_OF_RANGE', 'The value of "ttl" is out of range. It must be >= 1 and <= 255.', RangeError);
+      if (this._closed || this._fd < 0) throw makeNodeError('ERR_SOCKET_DGRAM_NOT_RUNNING', 'Not running');
+      if (typeof ttl !== 'number') {
+        throw makeNodeError('ERR_INVALID_ARG_TYPE', `The "ttl" argument must be of type number.${fmtNetReceived(ttl)}`, TypeError);
       }
-      if (this._fd >= 0) native.setOpt(this._fd, 'ttl', ttl);
+      if (!Number.isFinite(ttl) || ttl < 1 || ttl > 255) {
+        throw makeSysError('EINVAL', 'setTTL');
+      }
+      native.setOpt(this._fd, 'ttl', ttl);
       return ttl;
     }
 
-    setMulticastTTL(ttl) { return ttl; }
-    setMulticastLoopback(flag) { return Boolean(flag); }
-    setMulticastInterface() {}
-    addMembership() {}
-    dropMembership() {}
+    setMulticastTTL(ttl) {
+      if (this._closed || this._fd < 0) throw makeNodeError('ERR_SOCKET_DGRAM_NOT_RUNNING', 'Not running');
+      if (typeof ttl !== 'number') {
+        throw makeNodeError('ERR_INVALID_ARG_TYPE', `The "ttl" argument must be of type number.${fmtNetReceived(ttl)}`, TypeError);
+      }
+      if (!Number.isFinite(ttl) || ttl < 1 || ttl > 255) {
+        throw makeSysError('EINVAL', 'setMulticastTTL');
+      }
+      return ttl;
+    }
+    setMulticastLoopback(flag) {
+      if (this._closed || this._fd < 0) throw makeNodeError('ERR_SOCKET_DGRAM_NOT_RUNNING', 'Not running');
+      return Boolean(flag);
+    }
+    setMulticastInterface(iface) {
+      if (this._closed || this._fd < 0) throw makeNodeError('ERR_SOCKET_DGRAM_NOT_RUNNING', 'Not running');
+      if (typeof iface !== 'string') {
+        throw makeNodeError('ERR_INVALID_ARG_TYPE', `The "interfaceAddress" argument must be of type string.${fmtNetReceived(iface)}`, TypeError);
+      }
+    }
+    _isValidIpAddr(addr) {
+      if (typeof addr !== 'string' || !addr.length) return false;
+      if (builtins.net && typeof builtins.net.isIP === 'function') return builtins.net.isIP(addr) !== 0;
+      const parts = addr.split('.');
+      if (parts.length === 4 && parts.every((p) => /^\d+$/.test(p) && Number(p) >= 0 && Number(p) <= 255)) return true;
+      return addr.includes(':');
+    }
+    addMembership(multicastAddress, interfaceAddress) {
+      if (this._closed || this._fd < 0) throw makeNodeError('ERR_SOCKET_DGRAM_NOT_RUNNING', 'Not running');
+      if (!multicastAddress) throw makeNodeError('ERR_MISSING_ARGS', 'The "multicastAddress" argument must be specified', TypeError);
+      if (!this._isValidIpAddr(multicastAddress)) throw makeSysError('EINVAL', 'addMembership');
+    }
+    dropMembership(multicastAddress, interfaceAddress) {
+      if (this._closed || this._fd < 0) throw makeNodeError('ERR_SOCKET_DGRAM_NOT_RUNNING', 'Not running');
+      if (!multicastAddress) throw makeNodeError('ERR_MISSING_ARGS', 'The "multicastAddress" argument must be specified', TypeError);
+      if (!this._isValidIpAddr(multicastAddress)) throw makeSysError('EINVAL', 'dropMembership');
+    }
+    addSourceSpecificMembership(sourceAddress, groupAddress, multicastInterface) {
+      if (this._closed || this._fd < 0) throw makeNodeError('ERR_SOCKET_DGRAM_NOT_RUNNING', 'Not running');
+      if (typeof sourceAddress !== 'string') throw makeNodeError('ERR_INVALID_ARG_TYPE', `The "sourceAddress" argument must be of type string.${fmtNetReceived(sourceAddress)}`, TypeError);
+      if (typeof groupAddress !== 'string') throw makeNodeError('ERR_INVALID_ARG_TYPE', `The "groupAddress" argument must be of type string.${fmtNetReceived(groupAddress)}`, TypeError);
+      if (multicastInterface !== undefined && typeof multicastInterface !== 'string') throw makeNodeError('ERR_INVALID_ARG_TYPE', `The "multicastInterface" argument must be of type string.${fmtNetReceived(multicastInterface)}`, TypeError);
+      if (!this._isValidIpAddr(sourceAddress) || !this._isValidIpAddr(groupAddress)) throw makeSysError('EINVAL', 'addSourceSpecificMembership');
+    }
+    dropSourceSpecificMembership(sourceAddress, groupAddress, multicastInterface) {
+      if (this._closed || this._fd < 0) throw makeNodeError('ERR_SOCKET_DGRAM_NOT_RUNNING', 'Not running');
+      if (typeof sourceAddress !== 'string') throw makeNodeError('ERR_INVALID_ARG_TYPE', `The "sourceAddress" argument must be of type string.${fmtNetReceived(sourceAddress)}`, TypeError);
+      if (typeof groupAddress !== 'string') throw makeNodeError('ERR_INVALID_ARG_TYPE', `The "groupAddress" argument must be of type string.${fmtNetReceived(groupAddress)}`, TypeError);
+      if (multicastInterface !== undefined && typeof multicastInterface !== 'string') throw makeNodeError('ERR_INVALID_ARG_TYPE', `The "multicastInterface" argument must be of type string.${fmtNetReceived(multicastInterface)}`, TypeError);
+      if (!this._isValidIpAddr(sourceAddress) || !this._isValidIpAddr(groupAddress)) throw makeSysError('EINVAL', 'dropSourceSpecificMembership');
+    }
     setRecvBufferSize(size) {
       this._recvBufSize = size;
       if (this._fd >= 0) native.setOpt(this._fd, 'recvBufSize', size);
