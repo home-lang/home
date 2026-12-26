@@ -1731,3 +1731,109 @@ test "AOT end-to-end compiles and runs Error.isError, Set(str), BYTES_PER_ELEMEN
     ;
     try testing.expectEqualStrings(expected_stdout, aot_run.stdout);
 }
+
+test "AOT end-to-end compiles and runs multi-alg crypto/HMAC, randomInt, timingSafeEqual, Uint8Array hex/base64, URL.canParse, Map.getOrInsert, and bitwise/math/ARM64 shifted opts" {
+    const testing = std.testing;
+    if (builtin.cpu.arch != .aarch64 or builtin.os.tag != .macos) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    var threaded = Io.Threaded.init(alloc, .{ .environ = std.testing.environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    Io.Dir.cwd().access(io, "zig-out/lib/libhome-aot-rt.a", .{}) catch return error.SkipZigTest;
+
+    const dir = "/tmp/home_aot_crypto_hex_upsert_e2e";
+    {
+        const rm = std.process.run(alloc, io, .{ .argv = &.{ "rm", "-rf", dir } }) catch null;
+        if (rm) |r| {
+            alloc.free(r.stdout);
+            alloc.free(r.stderr);
+        }
+    }
+    defer {
+        const rm = std.process.run(alloc, io, .{ .argv = &.{ "rm", "-rf", dir } }) catch null;
+        if (rm) |r| {
+            alloc.free(r.stdout);
+            alloc.free(r.stderr);
+        }
+    }
+    try Io.Dir.cwd().createDirPath(io, dir);
+
+    const src =
+        \\function cryptoHexUrlUpsertAndOpt(x: number, y: number, fx: number, s: string): string {
+        \\  const sha512 = crypto.createHash("sha512").update("hello").digest("hex").slice(0, 16);
+        \\  const sha384 = crypto.createHash("sha384").update("hello").digest("hex").slice(0, 16);
+        \\  const sha1 = crypto.createHash("sha1").update("hello").digest("hex");
+        \\  const md5 = crypto.createHash("md5").update("hello").digest("hex");
+        \\  const b64 = crypto.createHash("sha256").update("hello").digest("base64");
+        \\  const b64u = crypto.createHash("sha256").update("hello").digest("base64url");
+        \\  const hm512 = crypto.createHmac("sha512", "secret").update("msg").digest("base64url").slice(0, 16);
+        \\  const ri = crypto.randomInt(10, 20);
+        \\  const riOk = (ri >= 10 && ri < 20) ? 1 : 0;
+        \\  const u8a = Uint8Array.fromHex("486f6d65");
+        \\  const u8b = Uint8Array.fromBase64("SG9tZQ==");
+        \\  const u8c = Uint8Array.fromBase64("SG9tZQ", { alphabet: "base64url" });
+        \\  const eq1 = crypto.timingSafeEqual(u8a, u8b) ? 1 : 0;
+        \\  const u8d = Uint8Array.fromHex("486f6d66");
+        \\  const eq2 = crypto.timingSafeEqual(u8a, u8d) ? 1 : 0;
+        \\  const u8Hex = `${u8a.toHex()}:${u8b.toBase64()}:${u8c.toBase64({ alphabet: "base64url" })}:${u8c.toBase64({ alphabet: "base64url", omitPadding: true })}`;
+        \\  const urlOk = `${URL.canParse("https://example.com/a") ? 1 : 0}:${URL.canParse("not-a-url") ? 1 : 0}:${URL.canParse("/rel", "https://example.com") ? 1 : 0}:${URL.canParse("https://example.com:99999") ? 1 : 0}`;
+        \\  const mp = new Map([["a", 10]]);
+        \\  const m1 = mp.getOrInsert("a", 99);
+        \\  const m2 = mp.getOrInsert("b", 42);
+        \\  const m3 = mp.getOrInsert("b", 77);
+        \\  const rx = /abc/uy;
+        \\  const rxFlags = `${rx.unicode ? 1 : 0}:${rx.sticky ? 1 : 0}`;
+        \\  const hdV = (((x & ~y) | y) + ((x | y) + (x & y)) + ((x ^ y) + (x & y)) + ((x | y) - (x & y)));
+        \\  const mathOpt = (Math.abs(x) * Math.abs(x)) + Math.min(x, Math.max(x, y)) + Math.floor(Math.ceil(fx)) + Math.pow(fx, -1) + s.indexOf("") + s.slice(y, y).length;
+        \\  const armSh = (x & ~(y << 4)) + (((x & (y << 4)) !== 0) ? 1 : 0) + ((x === -(y << 4)) ? 2 : 0) + Math.imul(y, 8);
+        \\  return [
+        \\    `${sha512}:${sha384}:${sha1}:${md5}`,
+        \\    `${b64}:${b64u}:${hm512}:${riOk}`,
+        \\    `${u8Hex}:${eq1}:${eq2}`,
+        \\    `${urlOk}|${m1}:${m2}:${m3}:${mp.size}|${rxFlags}`,
+        \\    `${hdV}:${mathOpt}:${armSh}`,
+        \\  ].join("##");
+        \\}
+        \\console.info(cryptoHexUrlUpsertAndOpt(0x1FE, 5, 4.0, "Home"));
+    ;
+    const entry_path = dir ++ "/crypto_hex_upsert.ts";
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = entry_path, .data = src });
+
+    const mg = @import("module_graph.zig");
+    const sema_mod = @import("sema.zig");
+    const cp_mod = @import("const_pool.zig");
+    const lower_mod = @import("lower.zig");
+
+    var graph = try mg.ModuleGraph.loadFromEntry(alloc, io, entry_path);
+    defer graph.deinit();
+    var sema = try sema_mod.ProgramSema.analyze(alloc, &graph);
+    defer sema.deinit();
+    var pool = cp_mod.ConstPool.init(alloc);
+    defer pool.deinit();
+    var mod_ir = try lower_mod.LowerContext.lowerGraph(alloc, &graph, &sema, &pool);
+    defer mod_ir.deinit();
+    _ = try opt_mod.optimizeModule(alloc, &mod_ir, .O2);
+    try mod_ir.verify();
+
+    const opts = LinkOptions{
+        .cache_dir = dir ++ "/cache",
+        .runtime_archive = "zig-out/lib/libhome-aot-rt.a",
+    };
+    var cached = try emitCachedObject(alloc, io, &mod_ir, src, entry_path, opts);
+    defer cached.deinit(alloc);
+
+    const exe_out = dir ++ "/crypto_hex_upsert_bin";
+    try linkExecutable(alloc, io, &.{cached.obj_path}, exe_out, opts);
+
+    const aot_run = try std.process.run(alloc, io, .{ .argv = &.{exe_out} });
+    defer alloc.free(aot_run.stdout);
+    defer alloc.free(aot_run.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, aot_run.term);
+
+    const expected_stdout =
+        \\9b71d224bd62f378:59e1748777448c69:aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d:5d41402abc4b2a76b9719d911017c592##LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=:LPJNul-wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ:HNq0vPV9YPq13umv:1##486f6d65:SG9tZQ==:SG9tZQ==:SG9tZQ:1:0##1:0:1:0|10:42:42:2|1:1##2044:260614.25:471
+        \\
+    ;
+    try testing.expectEqualStrings(expected_stdout, aot_run.stdout);
+}

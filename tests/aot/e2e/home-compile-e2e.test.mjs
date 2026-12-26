@@ -1151,3 +1151,40 @@ console.log("stdlib_codegen_opts", stdlibAndCodegenOpts(0x137, 5, 3.5, 1.5, "hi"
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('home compile AOT matches Node.js on Uint8Array hex/base64, URL.canParse, Map.getOrInsert, RegExp flags, and bitwise/math/shifted codegen opts', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'home-compile-hex-url-upsert-'))
+  try {
+    const src = `function hexUrlUpsertAndOpt(x: number, y: number, fx: number, s: string): string {
+  const u8a = Uint8Array.fromHex("486f6d65");
+  const u8b = Uint8Array.fromBase64("SG9tZQ==");
+  const u8c = Uint8Array.fromBase64("SG9tZQ", { alphabet: "base64url" });
+  const u8Hex = \`\${u8a.toHex()}:\${u8b.toBase64()}:\${u8c.toBase64({ alphabet: "base64url" })}:\${u8c.toBase64({ alphabet: "base64url", omitPadding: true })}\`;
+  const urlOk = \`\${URL.canParse("https://example.com/a") ? 1 : 0}:\${URL.canParse("not-a-url") ? 1 : 0}:\${URL.canParse("/rel", "https://example.com") ? 1 : 0}:\${URL.canParse("https://example.com:99999") ? 1 : 0}\`;
+  const mp = new Map([["a", 10]]);
+  const m1 = mp.getOrInsert("a", 99);
+  const m2 = mp.getOrInsert("b", 42);
+  const m3 = mp.getOrInsert("b", 77);
+  const rx = /abc/uy;
+  const rxFlags = \`\${rx.unicode ? 1 : 0}:\${rx.sticky ? 1 : 0}\`;
+  const hdV = (((x & ~y) | y) + ((x | y) + (x & y)) + ((x ^ y) + (x & y)) + ((x | y) - (x & y)));
+  const mathOpt = (Math.abs(x) * Math.abs(x)) + Math.min(x, Math.max(x, y)) + Math.floor(Math.ceil(fx)) + Math.pow(fx, -1) + s.indexOf("") + s.slice(y, y).length;
+  const armSh = (x & ~(y << 4)) + (((x & (y << 4)) !== 0) ? 1 : 0) + ((x === -(y << 4)) ? 2 : 0) + Math.imul(y, 8);
+  return [u8Hex, \`\${urlOk}|\${m1}:\${m2}:\${m3}:\${mp.size}|\${rxFlags}\`, \`\${hdV}:\${mathOpt}:\${armSh}\`].join("##");
+}
+console.info("hex_url_upsert_opt", hexUrlUpsertAndOpt(0x1FE, 5, 4.0, "Home"));
+`
+    const tsFile = join(dir, 'hex_url_upsert.ts')
+    const outBin = join(dir, 'hex_url_upsert_aot')
+    writeFileSync(tsFile, src)
+
+    const nodeOut = runCmd(process.execPath, [tsFile], dir)
+    assert.equal(nodeOut.status, 0, nodeOut.stderr)
+
+    const { run } = compileAndRunAot(tsFile, outBin, ['--no-eval'])
+    assert.equal(run.stdout, nodeOut.stdout, 'AOT output must match Node.js byte-for-byte')
+  }
+  finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
