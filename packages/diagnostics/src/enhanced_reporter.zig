@@ -112,12 +112,25 @@ pub const EnhancedReporter = struct {
         try self.source_files.put(path_copy, source_copy);
     }
 
-    /// Report an enhanced diagnostic
+    /// Report an enhanced diagnostic with location and source context
     pub fn report(self: *EnhancedReporter, diagnostic: EnhancedDiagnostic, file_path: []const u8) !void {
-        // Simplified reporting for now - just print the diagnostic message
-        _ = self;
-        _ = file_path;
-        std.debug.print("{s}: {s}\n", .{ diagnostic.severity.label(), diagnostic.message });
+        var buf = std.ArrayList(u8).init(self.allocator);
+        defer buf.deinit();
+        const writer = buf.writer();
+
+        if (self.use_color) {
+            try writer.print("{s}{s}{s}: {s}\n", .{
+                Color.Bold.code(),
+                diagnostic.severity.label(),
+                Color.Reset.code(),
+                diagnostic.message,
+            });
+        } else {
+            try writer.print("{s}: {s}\n", .{ diagnostic.severity.label(), diagnostic.message });
+        }
+        try self.printLocation(writer, file_path, diagnostic.location);
+        try self.printSourceContext(writer, file_path, diagnostic);
+        std.debug.print("{s}", .{buf.items});
     }
 
     fn printLocation(self: *EnhancedReporter, writer: anytype, file_path: []const u8, location: ast.SourceLocation) !void {
@@ -161,11 +174,12 @@ pub const EnhancedReporter = struct {
 
             // Line number and content
             if (self.use_color) {
-                try writer.print(" {s}{d:>[1]}{s} {s}|{s} ", .{
+                try writer.print(" {s}{d:>[2]}{s} {s}|{s} ", .{
                     Color.Blue.code(),
                     line_num,
                     max_line_width,
                     Color.Reset.code(),
+                    Color.Blue.code(),
                     if (is_primary) Color.Reset.code() else Color.Dim.code(),
                 });
             } else {
@@ -236,28 +250,29 @@ pub const EnhancedReporter = struct {
         // Support multi-character spans by examining primary label
         var span_len: usize = 1; // Default to single character
 
-        // Check if we have a primary label to get span info from
+        // Check if we have a primary label to get span info from (col is 1-based)
+        const col0 = if (col > 0) col - 1 else 0;
         if (diagnostic.labels.len > 0) {
             const primary_label = diagnostic.labels[0];
             if (primary_label.style == .primary) {
-                // Try to determine span length from the error context
-                // For identifiers, span the whole identifier
-                if (col < line.len) {
-                    var pos = col;
+                // For identifiers, span the whole identifier starting at col0
+                if (col0 < line.len) {
+                    var pos = col0;
                     while (pos < line.len and isIdentifierChar(line[pos])) {
-                        span_len += 1;
                         pos += 1;
                     }
-                    span_len -= 1; // Adjust for initial count
+                    if (pos > col0) {
+                        span_len = pos - col0;
+                    }
                 }
             }
         }
 
         // If still just 1, try to infer from context
-        if (span_len == 1 and col < line.len) {
+        if (span_len == 1 and col0 < line.len) {
             // Check for common multi-char tokens
-            if (col + 1 < line.len) {
-                const two_char = line[col .. col + 2];
+            if (col0 + 1 < line.len) {
+                const two_char = line[col0 .. col0 + 2];
                 // Check for two-character operators
                 if (std.mem.eql(u8, two_char, "==") or
                     std.mem.eql(u8, two_char, "!=") or

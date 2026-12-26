@@ -48,9 +48,11 @@ pub const LintFormat = struct {
         // Second pass: apply auto-fixes if requested
         if (options.fix and diagnostics.len > 0) {
             const auto_fixed = try self.linter.autoFix();
-            if (auto_fixed.len > 0) {
+            if (!std.mem.eql(u8, auto_fixed, source)) {
                 fixed_source = auto_fixed;
                 needs_free = true;
+            } else {
+                self.allocator.free(auto_fixed);
             }
         }
 

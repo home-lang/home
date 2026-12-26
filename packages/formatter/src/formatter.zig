@@ -61,15 +61,30 @@ pub const Formatter = struct {
         return try self.output.toOwnedSlice(self.allocator);
     }
 
+    fn writeOpenBrace(self: *Formatter) !void {
+        switch (self.opts.brace_style) {
+            .same_line => try self.output.appendSlice(self.allocator, " {\n"),
+            .next_line => {
+                try self.output.append(self.allocator, '\n');
+                try self.writeIndent();
+                try self.output.appendSlice(self.allocator, "{\n");
+            },
+        }
+    }
+
     fn formatStatement(self: *Formatter, stmt: ast.Stmt) std.mem.Allocator.Error!void {
         switch (stmt) {
             .LetDecl => |decl| try self.formatLetDecl(decl),
             .FnDecl => |fn_decl| try self.formatFnDecl(fn_decl),
+            .StructDecl => |struct_decl| try self.formatStructDecl(struct_decl),
+            .EnumDecl => |enum_decl| try self.formatEnumDecl(enum_decl),
+            .ForStmt => |for_stmt| try self.formatForStmt(for_stmt),
             .ReturnStmt => |ret| try self.formatReturnStmt(ret),
             .IfStmt => |if_stmt| try self.formatIfStmt(if_stmt),
             .ExprStmt => |expr| {
                 try self.writeIndent();
                 try self.formatExpression(expr);
+                try self.writeSemicolonIfEnabled();
             },
             .BlockStmt => |block| try self.formatBlockStmt(block),
             .ImportDecl => |decl| {
@@ -79,12 +94,13 @@ pub const Formatter = struct {
                     if (i > 0) try self.output.append(self.allocator, '.');
                     try self.output.appendSlice(self.allocator, seg);
                 }
+                try self.writeSemicolonIfEnabled();
             },
             .WhileStmt => |while_stmt| {
                 try self.writeIndent();
                 try self.output.appendSlice(self.allocator, "while ");
                 try self.formatExpression(while_stmt.condition);
-                try self.output.appendSlice(self.allocator, " {\n");
+                try self.writeOpenBrace();
                 self.indent_level += 1;
                 for (while_stmt.body.statements) |s| {
                     try self.formatStatement(s);
@@ -98,22 +114,98 @@ pub const Formatter = struct {
                 try self.writeIndent();
                 try self.output.appendSlice(self.allocator, "defer ");
                 try self.formatExpression(defer_stmt.body);
+                try self.writeSemicolonIfEnabled();
             },
             .BreakStmt => {
                 try self.writeIndent();
                 try self.output.appendSlice(self.allocator, "break");
+                try self.writeSemicolonIfEnabled();
             },
             .ContinueStmt => {
                 try self.writeIndent();
                 try self.output.appendSlice(self.allocator, "continue");
+                try self.writeSemicolonIfEnabled();
             },
             else => {},
         }
     }
 
+    fn formatStructDecl(self: *Formatter, decl: *const ast.StructDecl) !void {
+        try self.writeIndent();
+        if (decl.is_public) try self.output.appendSlice(self.allocator, "pub ");
+        try self.output.appendSlice(self.allocator, "struct ");
+        try self.output.appendSlice(self.allocator, decl.name);
+        try self.writeOpenBrace();
+        self.indent_level += 1;
+        for (decl.fields, 0..) |field, i| {
+            try self.writeIndent();
+            try self.output.appendSlice(self.allocator, field.name);
+            try self.output.appendSlice(self.allocator, ": ");
+            try self.output.appendSlice(self.allocator, field.type_name);
+            if (i + 1 < decl.fields.len or self.opts.trailing_comma) {
+                try self.output.append(self.allocator, ',');
+            }
+            try self.output.append(self.allocator, '\n');
+        }
+        for (decl.methods) |method| {
+            try self.formatFnDecl(method);
+            try self.output.append(self.allocator, '\n');
+        }
+        self.indent_level -= 1;
+        try self.writeIndent();
+        try self.output.append(self.allocator, '}');
+    }
+
+    fn formatEnumDecl(self: *Formatter, decl: *const ast.EnumDecl) !void {
+        try self.writeIndent();
+        if (decl.is_public) try self.output.appendSlice(self.allocator, "pub ");
+        try self.output.appendSlice(self.allocator, "enum ");
+        try self.output.appendSlice(self.allocator, decl.name);
+        try self.writeOpenBrace();
+        self.indent_level += 1;
+        for (decl.variants, 0..) |variant, i| {
+            try self.writeIndent();
+            try self.output.appendSlice(self.allocator, variant.name);
+            if (i + 1 < decl.variants.len or self.opts.trailing_comma) {
+                try self.output.append(self.allocator, ',');
+            }
+            try self.output.append(self.allocator, '\n');
+        }
+        self.indent_level -= 1;
+        try self.writeIndent();
+        try self.output.append(self.allocator, '}');
+    }
+
+    fn formatForStmt(self: *Formatter, for_stmt: *const ast.ForStmt) !void {
+        try self.writeIndent();
+        try self.output.appendSlice(self.allocator, "for ");
+        if (for_stmt.index) |idx| {
+            try self.output.appendSlice(self.allocator, idx);
+            try self.output.appendSlice(self.allocator, ", ");
+        }
+        try self.output.appendSlice(self.allocator, for_stmt.iterator);
+        try self.output.appendSlice(self.allocator, " in ");
+        try self.formatExpression(for_stmt.iterable);
+        try self.writeOpenBrace();
+        self.indent_level += 1;
+        for (for_stmt.body.statements) |s| {
+            try self.formatStatement(s);
+            try self.output.append(self.allocator, '\n');
+        }
+        self.indent_level -= 1;
+        try self.writeIndent();
+        try self.output.append(self.allocator, '}');
+    }
+
     fn formatLetDecl(self: *Formatter, decl: *const ast.LetDecl) !void {
         try self.writeIndent();
-        try self.output.appendSlice(self.allocator, "let ");
+        if (decl.is_public) try self.output.appendSlice(self.allocator, "pub ");
+        if (decl.is_static) {
+            try self.output.appendSlice(self.allocator, "static ");
+        } else {
+            try self.output.appendSlice(self.allocator, "let ");
+        }
+        if (decl.is_mutable) try self.output.appendSlice(self.allocator, "mut ");
         try self.output.appendSlice(self.allocator, decl.name);
 
         if (decl.type_name) |type_name| {
@@ -125,10 +217,16 @@ pub const Formatter = struct {
             try self.output.appendSlice(self.allocator, " = ");
             try self.formatExpression(value);
         }
+        try self.writeSemicolonIfEnabled();
     }
 
     fn formatFnDecl(self: *Formatter, fn_decl: *const ast.FnDecl) !void {
         try self.writeIndent();
+        if (fn_decl.is_public) try self.output.appendSlice(self.allocator, "pub ");
+        if (fn_decl.is_exported) try self.output.appendSlice(self.allocator, "export ");
+        if (fn_decl.is_inline) try self.output.appendSlice(self.allocator, "inline ");
+        if (fn_decl.is_unsafe) try self.output.appendSlice(self.allocator, "unsafe ");
+        if (fn_decl.is_async) try self.output.appendSlice(self.allocator, "async ");
         try self.output.appendSlice(self.allocator, "fn ");
         try self.output.appendSlice(self.allocator, fn_decl.name);
         try self.output.append(self.allocator, '(');
@@ -149,7 +247,7 @@ pub const Formatter = struct {
             try self.output.appendSlice(self.allocator, ret_type);
         }
 
-        try self.output.appendSlice(self.allocator, " {\n");
+        try self.writeOpenBrace();
         self.indent_level += 1;
 
         for (fn_decl.body.statements) |stmt| {
@@ -170,13 +268,14 @@ pub const Formatter = struct {
             try self.output.append(self.allocator, ' ');
             try self.formatExpression(value);
         }
+        try self.writeSemicolonIfEnabled();
     }
 
     fn formatIfStmt(self: *Formatter, if_stmt: *const ast.IfStmt) !void {
         try self.writeIndent();
         try self.output.appendSlice(self.allocator, "if ");
         try self.formatExpression(if_stmt.condition);
-        try self.output.appendSlice(self.allocator, " {\n");
+        try self.writeOpenBrace();
 
         self.indent_level += 1;
         for (if_stmt.then_block.statements) |stmt| {
@@ -189,7 +288,8 @@ pub const Formatter = struct {
         try self.output.append(self.allocator, '}');
 
         if (if_stmt.else_block) |else_block| {
-            try self.output.appendSlice(self.allocator, " else {\n");
+            try self.output.appendSlice(self.allocator, " else");
+            try self.writeOpenBrace();
             self.indent_level += 1;
             for (else_block.statements) |stmt| {
                 try self.formatStatement(stmt);
@@ -228,20 +328,7 @@ pub const Formatter = struct {
                 defer self.allocator.free(str);
                 try self.output.appendSlice(self.allocator, str);
             },
-            .StringLiteral => |lit| {
-                try self.output.append(self.allocator, '"');
-                for (lit.value) |ch| {
-                    switch (ch) {
-                        '"' => try self.output.appendSlice(self.allocator, "\\\""),
-                        '\\' => try self.output.appendSlice(self.allocator, "\\\\"),
-                        '\n' => try self.output.appendSlice(self.allocator, "\\n"),
-                        '\r' => try self.output.appendSlice(self.allocator, "\\r"),
-                        '\t' => try self.output.appendSlice(self.allocator, "\\t"),
-                        else => try self.output.append(self.allocator, ch),
-                    }
-                }
-                try self.output.append(self.allocator, '"');
-            },
+            .StringLiteral => |lit| try self.writeStringLiteral(lit.value),
             .BooleanLiteral => |lit| {
                 if (lit.value) {
                     try self.output.appendSlice(self.allocator, "true");
@@ -253,11 +340,21 @@ pub const Formatter = struct {
                 try self.output.appendSlice(self.allocator, id.name);
             },
             .BinaryExpr => |binary| {
+                const parent_prec = binaryPrecedence(binary.op);
+                const wrap_left = binary.left.* == .BinaryExpr and binaryPrecedence(binary.left.BinaryExpr.op) < parent_prec;
+                const wrap_right = binary.right.* == .BinaryExpr and binaryPrecedence(binary.right.BinaryExpr.op) <= parent_prec;
+
+                if (wrap_left) try self.output.append(self.allocator, '(');
                 try self.formatExpression(binary.left);
+                if (wrap_left) try self.output.append(self.allocator, ')');
+
                 try self.output.append(self.allocator, ' ');
                 try self.formatBinaryOp(binary.op);
                 try self.output.append(self.allocator, ' ');
+
+                if (wrap_right) try self.output.append(self.allocator, '(');
                 try self.formatExpression(binary.right);
+                if (wrap_right) try self.output.append(self.allocator, ')');
             },
             .UnaryExpr => |unary| {
                 try self.formatUnaryOp(unary.op);
@@ -314,6 +411,23 @@ pub const Formatter = struct {
             },
             else => {},
         }
+    }
+
+    fn binaryPrecedence(op: ast.BinaryOp) u8 {
+        return switch (op) {
+            .Assign => 1,
+            .Or => 2,
+            .And => 3,
+            .BitOr => 4,
+            .BitXor => 5,
+            .BitAnd => 6,
+            .Equal, .NotEqual => 7,
+            .Less, .LessEq, .Greater, .GreaterEq => 8,
+            .LeftShift, .RightShift => 9,
+            .Add, .Sub, .CheckedAdd, .CheckedSub, .SaturatingAdd, .SaturatingSub, .ClampAdd, .ClampSub => 10,
+            .Mul, .Div, .IntDiv, .Mod, .CheckedMul, .CheckedDiv, .SaturatingMul, .SaturatingDiv, .ClampMul => 11,
+            .Power => 12,
+        };
     }
 
     fn formatBinaryOp(self: *Formatter, op: ast.BinaryOp) !void {

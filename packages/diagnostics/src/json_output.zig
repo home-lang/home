@@ -5,15 +5,12 @@ const ast = @import("ast");
 /// JSON diagnostic output for editor integration
 pub const JsonDiagnosticWriter = struct {
     allocator: std.mem.Allocator,
-    writer: std.ArrayList(u8).Writer,
     buffer: std.ArrayList(u8),
 
     pub fn init(allocator: std.mem.Allocator) JsonDiagnosticWriter {
-        var buffer = std.ArrayList(u8).init(allocator);
         return .{
             .allocator = allocator,
-            .writer = buffer.writer(),
-            .buffer = buffer,
+            .buffer = std.ArrayList(u8).init(allocator),
         };
     }
 
@@ -23,99 +20,102 @@ pub const JsonDiagnosticWriter = struct {
 
     /// Write diagnostics in JSON format (LSP-compatible)
     pub fn write(self: *JsonDiagnosticWriter, diags: []diagnostics.Diagnostic, file_path: []const u8) ![]const u8 {
-        try self.writer.writeAll("{\n");
-        try self.writer.writeAll("  \"diagnostics\": [\n");
+        const writer = self.buffer.writer();
+        try writer.writeAll("{\n");
+        try writer.writeAll("  \"diagnostics\": [\n");
 
         for (diags, 0..) |diag, i| {
             try self.writeDiagnostic(diag, file_path);
             if (i < diags.len - 1) {
-                try self.writer.writeAll(",\n");
+                try writer.writeAll(",\n");
             } else {
-                try self.writer.writeAll("\n");
+                try writer.writeAll("\n");
             }
         }
 
-        try self.writer.writeAll("  ]\n");
-        try self.writer.writeAll("}\n");
+        try writer.writeAll("  ]\n");
+        try writer.writeAll("}\n");
 
         return try self.buffer.toOwnedSlice();
     }
 
     fn writeDiagnostic(self: *JsonDiagnosticWriter, diag: diagnostics.Diagnostic, file_path: []const u8) !void {
-        try self.writer.writeAll("    {\n");
+        const writer = self.buffer.writer();
+        try writer.writeAll("    {\n");
 
         // Severity
-        try self.writer.writeAll("      \"severity\": ");
-        try self.writer.print("{d},\n", .{@intFromEnum(diag.severity)});
+        try writer.writeAll("      \"severity\": ");
+        try writer.print("{d},\n", .{@intFromEnum(diag.severity)});
 
         // Message
-        try self.writer.writeAll("      \"message\": ");
+        try writer.writeAll("      \"message\": ");
         try self.writeJsonString(diag.message);
-        try self.writer.writeAll(",\n");
+        try writer.writeAll(",\n");
 
         // Source
-        try self.writer.writeAll("      \"source\": \"home\",\n");
+        try writer.writeAll("      \"source\": \"home\",\n");
 
         // Location/Range
-        try self.writer.writeAll("      \"range\": {\n");
-        try self.writer.writeAll("        \"start\": {\n");
-        try self.writer.print("          \"line\": {d},\n", .{diag.location.line});
-        try self.writer.print("          \"character\": {d}\n", .{diag.location.column});
-        try self.writer.writeAll("        },\n");
-        try self.writer.writeAll("        \"end\": {\n");
-        try self.writer.print("          \"line\": {d},\n", .{diag.location.line});
-        try self.writer.print("          \"character\": {d}\n", .{diag.location.column + 1});
-        try self.writer.writeAll("        }\n");
-        try self.writer.writeAll("      }");
+        try writer.writeAll("      \"range\": {\n");
+        try writer.writeAll("        \"start\": {\n");
+        try writer.print("          \"line\": {d},\n", .{diag.location.line});
+        try writer.print("          \"character\": {d}\n", .{diag.location.column});
+        try writer.writeAll("        },\n");
+        try writer.writeAll("        \"end\": {\n");
+        try writer.print("          \"line\": {d},\n", .{diag.location.line});
+        try writer.print("          \"character\": {d}\n", .{diag.location.column + 1});
+        try writer.writeAll("        }\n");
+        try writer.writeAll("      }");
 
         // Code (if available)
         if (diag.suggestion) |suggestion| {
-            try self.writer.writeAll(",\n");
-            try self.writer.writeAll("      \"code\": ");
+            try writer.writeAll(",\n");
+            try writer.writeAll("      \"code\": ");
             try self.writeJsonString(suggestion);
         }
 
         // Related information (source line)
         if (diag.source_line) |source_line| {
-            try self.writer.writeAll(",\n");
-            try self.writer.writeAll("      \"relatedInformation\": [{\n");
-            try self.writer.writeAll("        \"location\": {\n");
-            try self.writer.writeAll("          \"uri\": ");
+            try writer.writeAll(",\n");
+            try writer.writeAll("      \"relatedInformation\": [{\n");
+            try writer.writeAll("        \"location\": {\n");
+            try writer.writeAll("          \"uri\": ");
             try self.writeJsonString(file_path);
-            try self.writer.writeAll(",\n");
-            try self.writer.writeAll("          \"range\": {\n");
-            try self.writer.writeAll("            \"start\": { \"line\": ");
-            try self.writer.print("{d}", .{diag.location.line});
-            try self.writer.writeAll(", \"character\": 0 },\n");
-            try self.writer.writeAll("            \"end\": { \"line\": ");
-            try self.writer.print("{d}", .{diag.location.line});
-            try self.writer.writeAll(", \"character\": ");
-            try self.writer.print("{d}", .{source_line.len});
-            try self.writer.writeAll(" }\n");
-            try self.writer.writeAll("          }\n");
-            try self.writer.writeAll("        },\n");
-            try self.writer.writeAll("        \"message\": ");
+            try writer.writeAll(",\n");
+            try writer.writeAll("          \"range\": {\n");
+            try writer.writeAll("            \"start\": { \"line\": ");
+            try writer.print("{d}", .{diag.location.line});
+            try writer.writeAll(", \"character\": 0 },\n");
+            try writer.writeAll("            \"end\": { \"line\": ");
+            try writer.print("{d}", .{diag.location.line});
+            try writer.writeAll(", \"character\": ");
+            try writer.print("{d}", .{source_line.len});
+            try writer.writeAll(" }\n");
+            try writer.writeAll("          }\n");
+            try writer.writeAll("        },\n");
+            try writer.writeAll("        \"message\": ");
             try self.writeJsonString(source_line);
-            try self.writer.writeAll("\n");
-            try self.writer.writeAll("      }]");
+            try writer.writeAll("\n");
+            try writer.writeAll("      }]");
         }
 
         // Code actions (suggestions)
         if (diag.suggestion) |suggestion| {
-            try self.writer.writeAll(",\n");
-            try self.writer.writeAll("      \"codeActions\": [{\n");
-            try self.writer.writeAll("        \"title\": ");
+            try writer.writeAll(",\n");
+            try writer.writeAll("      \"codeActions\": [{\n");
+            try writer.writeAll("        \"title\": ");
             try self.writeJsonString(suggestion);
-            try self.writer.writeAll(",\n");
-            try self.writer.writeAll("        \"kind\": \"quickfix\"\n");
-            try self.writer.writeAll("      }]");
+            try writer.writeAll(",\n");
+            try writer.writeAll("        \"kind\": \"quickfix\"\n");
+            try writer.writeAll("      }]");
         }
 
-        try self.writer.writeAll("\n    }");
+        try writer.writeAll("\n    }");
     }
 
     fn writeJsonString(self: *JsonDiagnosticWriter, s: []const u8) !void {
-        try self.writer.writeByte('"');
+        const writer = self.buffer.writer();
+        try writer.writeByte('"');
         for (s) |c| {
             switch (c) {
                 '"' => try self.writer.writeAll("\\\""),
@@ -234,6 +234,29 @@ pub const SarifWriter = struct {
         return buffer.toOwnedSlice();
     }
 
+    fn writeEscapedJson(writer: anytype, s: []const u8) !void {
+        try writer.writeByte('"');
+        for (s) |c| {
+            switch (c) {
+                '"' => try writer.writeAll("\\\""),
+                '\\' => try writer.writeAll("\\\\"),
+                '\n' => try writer.writeAll("\\n"),
+                '\r' => try writer.writeAll("\\r"),
+                '\t' => try writer.writeAll("\\t"),
+                0x08 => try writer.writeAll("\\b"),
+                0x0C => try writer.writeAll("\\f"),
+                else => {
+                    if (c < 0x20) {
+                        try writer.print("\\u{x:0>4}", .{c});
+                    } else {
+                        try writer.writeByte(c);
+                    }
+                },
+            }
+        }
+        try writer.writeByte('"');
+    }
+
     fn writeResult(self: *SarifWriter, writer: anytype, diag: diagnostics.Diagnostic, file_path: []const u8) !void {
         _ = self;
 
@@ -241,9 +264,9 @@ pub const SarifWriter = struct {
 
         // Rule ID
         if (diag.code) |code| {
-            try writer.writeAll("        \"ruleId\": \"");
-            try writer.writeAll(code);
-            try writer.writeAll("\",\n");
+            try writer.writeAll("        \"ruleId\": ");
+            try writeEscapedJson(writer, code);
+            try writer.writeAll(",\n");
         }
 
         // Level
@@ -258,25 +281,18 @@ pub const SarifWriter = struct {
 
         // Message
         try writer.writeAll("        \"message\": {\n");
-        try writer.writeAll("          \"text\": \"");
-        for (diag.message) |c| {
-            switch (c) {
-                '"' => try writer.writeAll("\\\""),
-                '\\' => try writer.writeAll("\\\\"),
-                '\n' => try writer.writeAll("\\n"),
-                else => try writer.writeByte(c),
-            }
-        }
-        try writer.writeAll("\"\n");
+        try writer.writeAll("          \"text\": ");
+        try writeEscapedJson(writer, diag.message);
+        try writer.writeAll("\n");
         try writer.writeAll("        },\n");
 
         // Locations
         try writer.writeAll("        \"locations\": [{\n");
         try writer.writeAll("          \"physicalLocation\": {\n");
         try writer.writeAll("            \"artifactLocation\": {\n");
-        try writer.writeAll("              \"uri\": \"");
-        try writer.writeAll(file_path);
-        try writer.writeAll("\"\n");
+        try writer.writeAll("              \"uri\": ");
+        try writeEscapedJson(writer, file_path);
+        try writer.writeAll("\n");
         try writer.writeAll("            },\n");
         try writer.writeAll("            \"region\": {\n");
         try writer.print("              \"startLine\": {d},\n", .{diag.location.line + 1});

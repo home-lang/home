@@ -79,19 +79,17 @@ pub const SemicolonStyle = struct {
             // Check for missing semicolons (always style)
             if (self.config.style == .always) {
                 if (self.isStatementEnd(tokens, i) and !self.hasTrailingSemicolon(tokens, i)) {
-                    // Check if next token is on same line
-                    if (i + 1 < tokens.len) {
-                        const next = tokens[i + 1];
-                        if (token.line == next.line and self.isStatementStart(next)) {
-                            try errors.append(allocator, .{
-                                .message = try allocator.dupe(u8, "Missing semicolon (style: always)"),
-                                .line = token.line,
-                                .column = token.column + token.lexeme.len,
-                                .severity = self.severity,
-                                .rule = self.name,
-                                .fix = .{ .add_semicolon = .{ .position = i + 1 } },
-                            });
-                        }
+                    const at_line_end = (i + 1 >= tokens.len) or (tokens[i + 1].line > token.line);
+                    const same_line_stmt = (i + 1 < tokens.len) and (token.line == tokens[i + 1].line and self.isStatementStart(tokens[i + 1]));
+                    if (at_line_end or same_line_stmt) {
+                        try errors.append(allocator, .{
+                            .message = try allocator.dupe(u8, "Missing semicolon (style: always)"),
+                            .line = token.line,
+                            .column = token.column + token.lexeme.len,
+                            .severity = self.severity,
+                            .rule = self.name,
+                            .fix = .{ .add_semicolon = .{ .position = i + 1 } },
+                        });
                     }
                 }
             }
@@ -127,8 +125,10 @@ pub const SemicolonStyle = struct {
 
         const current = tokens[index];
 
-        // Check if this looks like a statement end
-        if (!self.isStatementEnd(tokens, index)) return false;
+        // When inspecting an existing semicolon token, check whether the preceding
+        // token ends a statement and the next token on the same line starts one.
+        const stmt_end_idx = if (current.type == .Semicolon) index - 1 else index;
+        if (!self.isStatementEnd(tokens, stmt_end_idx)) return false;
 
         // Check if next token is on same line and starts a statement
         if (index + 1 < tokens.len) {
@@ -147,6 +147,26 @@ pub const SemicolonStyle = struct {
         if (index >= tokens.len) return false;
 
         const token = tokens[index];
+        // Avoid treating `if (cond)` / `while (cond)` / `for (...)` closing paren as a statement end.
+        if (token.type == .RightParen) {
+            var depth: usize = 0;
+            var j = index;
+            while (j > 0) {
+                if (tokens[j].type == .RightParen) {
+                    depth += 1;
+                } else if (tokens[j].type == .LeftParen) {
+                    depth -= 1;
+                    if (depth == 0) {
+                        if (j > 0) {
+                            const kw = tokens[j - 1].type;
+                            if (kw == .If or kw == .While or kw == .For or kw == .Match) return false;
+                        }
+                        break;
+                    }
+                }
+                j -= 1;
+            }
+        }
         return switch (token.type) {
             .Identifier,
             .Integer,

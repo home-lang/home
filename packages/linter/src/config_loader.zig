@@ -108,10 +108,31 @@ pub const LinterConfigLoader = struct {
     }
 
     fn parseTomlConfig(self: *LinterConfigLoader, content: []const u8) !LinterConfig {
-        _ = content;
-        // Simplified - use default config for now
-        // Full TOML parsing would go here
-        return try linter_mod.createDefaultConfig(self.allocator);
+        var config = try linter_mod.createDefaultConfig(self.allocator);
+        errdefer config.deinit();
+
+        var lines = std.mem.splitScalar(u8, content, '\n');
+        while (lines.next()) |raw_line| {
+            const line = std.mem.trim(u8, raw_line, " \t\r");
+            if (line.len == 0 or line[0] == '#' or line[0] == '[') continue;
+            const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
+            const key = std.mem.trim(u8, line[0..eq], " \t");
+            const val = std.mem.trim(u8, line[eq + 1 ..], " \t\"'");
+            if (std.mem.eql(u8, key, "max_line_length")) {
+                config.max_line_length = std.fmt.parseInt(usize, val, 10) catch config.max_line_length;
+            } else if (std.mem.eql(u8, key, "indent_size")) {
+                config.indent_size = std.fmt.parseInt(usize, val, 10) catch config.indent_size;
+            } else if (std.mem.eql(u8, key, "use_spaces")) {
+                config.use_spaces = std.mem.eql(u8, val, "true");
+            } else if (std.mem.eql(u8, key, "trailing_comma")) {
+                config.trailing_comma = std.mem.eql(u8, val, "true");
+            } else if (std.mem.eql(u8, key, "semicolons")) {
+                config.semicolons = std.mem.eql(u8, val, "true");
+            } else if (std.mem.eql(u8, key, "quote_style")) {
+                config.quote_style = if (std.mem.eql(u8, val, "single")) .single else .double;
+            }
+        }
+        return config;
     }
 
     fn parseRuleConfig(self: *LinterConfigLoader, value: std.json.Value) !RuleConfig {

@@ -75,11 +75,21 @@ pub const LinterConfig = struct {
     }
 
     pub fn deinit(self: *LinterConfig) void {
+        var it = self.rules.keyIterator();
+        while (it.next()) |key_ptr| {
+            self.rules.allocator.free(key_ptr.*);
+        }
         self.rules.deinit();
     }
 
     pub fn setRule(self: *LinterConfig, rule_id: []const u8, config: RuleConfig) !void {
-        try self.rules.put(rule_id, config);
+        if (self.rules.getPtr(rule_id)) |existing| {
+            existing.* = config;
+            return;
+        }
+        const owned_key = try self.rules.allocator.dupe(u8, rule_id);
+        errdefer self.rules.allocator.free(owned_key);
+        try self.rules.put(owned_key, config);
     }
 
     pub fn getRule(self: *const LinterConfig, rule_id: []const u8) ?RuleConfig {
@@ -157,13 +167,26 @@ pub const Linter = struct {
         return self.diagnostics.items;
     }
 
+    fn lineColToOffset(source: []const u8, target_line: usize, target_col: usize) ?usize {
+        if (target_line == 0 or target_col == 0) return null;
+        var line: usize = 1;
+        var offset: usize = 0;
+        while (line < target_line and offset < source.len) : (offset += 1) {
+            if (source[offset] == '\n') line += 1;
+        }
+        if (line != target_line) return null;
+        const col_offset = offset + (target_col - 1);
+        if (col_offset > source.len) return null;
+        return col_offset;
+    }
+
     pub fn autoFix(self: *Linter) ![]const u8 {
         var fixed_source = std.ArrayList(u8).empty;
-        defer fixed_source.deinit(self.allocator);
+        errdefer fixed_source.deinit(self.allocator);
 
         try fixed_source.appendSlice(self.allocator, self.source);
 
-        // Sort diagnostics by position (reverse order for safe editing)
+        // Sort diagnostics by position (reverse order for safe in-place editing)
         const Context = struct {};
         std.mem.sort(LintDiagnostic, self.diagnostics.items, Context{}, struct {
             fn lessThan(_: Context, a: LintDiagnostic, b: LintDiagnostic) bool {
@@ -172,16 +195,19 @@ pub const Linter = struct {
             }
         }.lessThan);
 
-        // Apply fixes
+        // Apply non-overlapping text edits in reverse document order
+        var last_applied_start: usize = fixed_source.items.len;
         for (self.diagnostics.items) |diag| {
             if (diag.fix) |fix| {
                 const rule_config = self.config.getRule(diag.rule_id) orelse continue;
                 if (!rule_config.auto_fix) continue;
 
                 for (fix.edits) |edit| {
-                    // Apply text edit
-                    // This is simplified - a real implementation would need proper offset calculation
-                    _ = edit;
+                    const start_off = lineColToOffset(fixed_source.items, edit.start_line, edit.start_column) orelse continue;
+                    const end_off = lineColToOffset(fixed_source.items, edit.end_line, edit.end_column) orelse continue;
+                    if (start_off > end_off or end_off > last_applied_start) continue;
+                    try fixed_source.replaceRange(self.allocator, start_off, end_off - start_off, edit.new_text);
+                    last_applied_start = start_off;
                 }
             }
         }
@@ -307,24 +333,29 @@ pub const Linter = struct {
         var line_num: usize = 1;
         var line_start: usize = 0;
 
-        for (self.source, 0..) |char, i| {
-            if (char == '\n') {
-                // Check if previous character is a space or tab
-                if (i > 0 and (self.source[i - 1] == ' ' or self.source[i - 1] == '\t')) {
-                    var end = i - 1;
-                    while (end > line_start and (self.source[end] == ' ' or self.source[end] == '\t')) {
-                        end -= 1;
+        var i: usize = 0;
+        while (i <= self.source.len) : (i += 1) {
+            const is_eol = (i == self.source.len) or (self.source[i] == '\n');
+            if (is_eol) {
+                var line_end = i;
+                if (line_end > line_start and self.source[line_end - 1] == '\r') {
+                    line_end -= 1;
+                }
+                if (line_end > line_start and (self.source[line_end - 1] == ' ' or self.source[line_end - 1] == '\t')) {
+                    var ws_start = line_end;
+                    while (ws_start > line_start and (self.source[ws_start - 1] == ' ' or self.source[ws_start - 1] == '\t')) {
+                        ws_start -= 1;
                     }
 
-                    const fix = LintDiagnostic.Fix{
-                        .message = "Remove trailing whitespace",
-                        .edits = try self.allocator.alloc(LintDiagnostic.TextEdit, 1),
-                    };
-                    fix.edits[0] = .{
+                    const start_col = (ws_start - line_start) + 1;
+                    const end_col = (line_end - line_start) + 1;
+
+                    const edits = try self.allocator.alloc(LintDiagnostic.TextEdit, 1);
+                    edits[0] = .{
                         .start_line = line_num,
-                        .start_column = end + 1,
+                        .start_column = start_col,
                         .end_line = line_num,
-                        .end_column = i,
+                        .end_column = end_col,
                         .new_text = "",
                     };
 
@@ -333,10 +364,13 @@ pub const Linter = struct {
                         .severity = config.severity,
                         .message = "Trailing whitespace detected",
                         .line = line_num,
-                        .column = end + 1,
+                        .column = start_col,
                         .end_line = line_num,
-                        .end_column = i,
-                        .fix = fix,
+                        .end_column = end_col,
+                        .fix = .{
+                            .message = "Remove trailing whitespace",
+                            .edits = edits,
+                        },
                     });
                 }
 
@@ -354,9 +388,12 @@ pub const Linter = struct {
         var line_num: usize = 1;
         var line_start: usize = 0;
 
-        for (self.source, 0..) |char, i| {
-            if (char == '\n') {
-                const line_length = i - line_start;
+        var i: usize = 0;
+        while (i <= self.source.len) : (i += 1) {
+            if (i == self.source.len or self.source[i] == '\n') {
+                var line_end = i;
+                if (line_end > line_start and self.source[line_end - 1] == '\r') line_end -= 1;
+                const line_length = line_end - line_start;
                 if (line_length > self.config.max_line_length) {
                     try self.diagnostics.append(self.allocator, .{
                         .rule_id = rule_id,
