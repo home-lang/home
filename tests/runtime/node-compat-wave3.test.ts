@@ -313,6 +313,11 @@ describe('Node.js compatibility wave 3', () => {
     });
     expect(roundTrip).toBe(payload);
 
+    const brC = zlib.createBrotliCompress();
+    expect(brC instanceof zlib.BrotliCompress).toBe(true);
+    const brD = zlib.createBrotliDecompress();
+    expect(brD instanceof zlib.BrotliDecompress).toBe(true);
+
     expect(http.isValidHeaderName('X-Custom-Header')).toBe(true);
     expect(http.isValidHeaderName('Bad Header')).toBe(false);
     expect(http.isValidHeaderValue('ok-value')).toBe(true);

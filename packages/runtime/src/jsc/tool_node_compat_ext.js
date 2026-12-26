@@ -15153,21 +15153,80 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
     if (builtins.stream && typeof builtins.stream.Transform === 'function') {
       const Transform = builtins.stream.Transform;
-      const makeBrotliStream = (syncFn, opts) => {
-        const chunks = [];
-        return new Transform({
-          transform(chunk, _enc, cb) { chunks.push(snapshotBytes(chunk)); cb(); },
-          flush(cb) {
-            try {
-              const out = syncFn(Buffer.concat(chunks), opts);
-              if (out.length > 0) this.push(out);
-              cb();
-            } catch (err) { cb(err); }
-          },
-        });
-      };
-      zlib.createBrotliCompress = (opts) => makeBrotliStream(zlib.brotliCompressSync, opts);
-      zlib.createBrotliDecompress = (opts) => makeBrotliStream(zlib.brotliDecompressSync, opts);
+      class BrotliCompress extends Transform {
+        constructor(opts) {
+          super(opts && typeof opts === 'object' && opts.highWaterMark !== undefined ? { highWaterMark: opts.highWaterMark } : undefined);
+          this._brChunks = [];
+          this._brOpts = opts;
+          this.bytesWritten = 0;
+        }
+        _transform(chunk, _enc, cb) {
+          try {
+            const b = snapshotBytes(chunk);
+            this.bytesWritten += b.length;
+            this._brChunks.push(b);
+            cb();
+          } catch (err) { cb(err); }
+        }
+        _flush(cb) {
+          try {
+            const out = zlib.brotliCompressSync(Buffer.concat(this._brChunks), this._brOpts);
+            this._brChunks = [];
+            if (out.length > 0) this.push(out);
+            cb();
+          } catch (err) { cb(err); }
+        }
+        flush(_kind, cb) {
+          if (typeof _kind === 'function') cb = _kind;
+          if (typeof cb === 'function') queueMicrotask(cb);
+        }
+        close(cb) {
+          this.destroy();
+          if (typeof cb === 'function') queueMicrotask(cb);
+        }
+      }
+      class BrotliDecompress extends Transform {
+        constructor(opts) {
+          super(opts && typeof opts === 'object' && opts.highWaterMark !== undefined ? { highWaterMark: opts.highWaterMark } : undefined);
+          this._brChunks = [];
+          this._brOpts = opts;
+          this.bytesWritten = 0;
+        }
+        _transform(chunk, _enc, cb) {
+          try {
+            const b = snapshotBytes(chunk);
+            this.bytesWritten += b.length;
+            this._brChunks.push(b);
+            cb();
+          } catch (err) { cb(err); }
+        }
+        _flush(cb) {
+          try {
+            const out = zlib.brotliDecompressSync(Buffer.concat(this._brChunks), this._brOpts);
+            this._brChunks = [];
+            if (out.length > 0) this.push(out);
+            cb();
+          } catch (err) { cb(err); }
+        }
+        flush(_kind, cb) {
+          if (typeof _kind === 'function') cb = _kind;
+          if (typeof cb === 'function') queueMicrotask(cb);
+        }
+        close(cb) {
+          this.destroy();
+          if (typeof cb === 'function') queueMicrotask(cb);
+        }
+      }
+      zlib.BrotliCompress = BrotliCompress;
+      zlib.BrotliDecompress = BrotliDecompress;
+      zlib.createBrotliCompress = (opts) => new BrotliCompress(opts);
+      zlib.createBrotliDecompress = (opts) => new BrotliDecompress(opts);
+      if (builtins['node:zlib'] && builtins['node:zlib'] !== zlib) {
+        builtins['node:zlib'].BrotliCompress = BrotliCompress;
+        builtins['node:zlib'].BrotliDecompress = BrotliDecompress;
+        builtins['node:zlib'].createBrotliCompress = zlib.createBrotliCompress;
+        builtins['node:zlib'].createBrotliDecompress = zlib.createBrotliDecompress;
+      }
     }
     const brotliConsts = {
       BROTLI_OPERATION_PROCESS: 0,
