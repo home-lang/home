@@ -269,7 +269,10 @@ const tool_runner = if (build_options.has_tool_runner) struct {
     }
 
     pub fn runUnifiedCli(init: std.process.Init) !void {
-        _ = home_tool_run_unified_cli(@ptrCast(&init));
+        const rc = home_tool_run_unified_cli(@ptrCast(&init));
+        if (rc != 0) {
+            std.process.exit(@intCast(@min(@max(rc, 1), 255)));
+        }
     }
 } else struct {};
 const home_rt = if (build_options.enable_jsc) @import("home_rt") else @import("home_rt_no_jsc.zig");
@@ -817,10 +820,32 @@ fn emitAxiomsManifest(
     return emitAxiomsManifestWithVerification(allocator, source_path, program, custom_path, null);
 }
 
+fn writeJsonEscapedString(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, s: []const u8) !void {
+    try buf.append(allocator, '"');
+    for (s) |ch| {
+        switch (ch) {
+            '"' => try buf.appendSlice(allocator, "\\\""),
+            '\\' => try buf.appendSlice(allocator, "\\\\"),
+            '\n' => try buf.appendSlice(allocator, "\\n"),
+            '\r' => try buf.appendSlice(allocator, "\\r"),
+            '\t' => try buf.appendSlice(allocator, "\\t"),
+            else => if (ch < 0x20) {
+                var tmp: [6]u8 = undefined;
+                const esc = std.fmt.bufPrint(&tmp, "\\u{x:0>4}", .{ch}) catch unreachable;
+                try buf.appendSlice(allocator, esc);
+            } else {
+                try buf.append(allocator, ch);
+            },
+        }
+    }
+    try buf.append(allocator, '"');
+}
+
 fn verifyFile(
     allocator: std.mem.Allocator,
     file_path: []const u8,
     opts: build_cli_options.VerifyOptions,
+    json_out: ?*std.ArrayList(u8),
 ) !bool {
     const source = Io.Dir.cwd().readFileAlloc(g_io, file_path, allocator, std.Io.Limit.unlimited) catch |err| {
         std.debug.print("{s}Error:{s} Failed to read file '{s}': {}\n", .{ Color.Red.code(), Color.Reset.code(), file_path, err });
@@ -852,10 +877,42 @@ fn verifyFile(
     type_checker.kernel_mode = opts.kernel_mode;
     defer type_checker.deinit();
 
-    const passed = try type_checker.check();
+    const passed = type_checker.check() catch |err| blk: {
+        if (err == error.OutOfMemory) return err;
+        if (type_checker.errors.items.len == 0) return err;
+        break :blk false;
+    };
     if (!build_cli_options.checkPassed(had_parse_errors, passed)) {
-        for (type_checker.errors.items) |err_info| {
-            try printEnhancedError(file_path, source, err_info);
+        if (opts.format == .json) {
+            var jbuf = std.ArrayList(u8).empty;
+            defer jbuf.deinit(allocator);
+            try jbuf.appendSlice(allocator, "{\"file\":");
+            try writeJsonEscapedString(&jbuf, allocator, file_path);
+            try jbuf.appendSlice(allocator, ",\"passed\":false,\"stage\":");
+            try writeJsonEscapedString(&jbuf, allocator, if (had_parse_errors) "parse" else "typecheck");
+            try jbuf.appendSlice(allocator, ",\"errors\":[");
+            var first_err = true;
+            for (parser.errors.items) |pe| {
+                if (!first_err) try jbuf.append(allocator, ',');
+                first_err = false;
+                try writeJsonEscapedString(&jbuf, allocator, pe.message);
+            }
+            for (type_checker.errors.items) |err_info| {
+                if (!first_err) try jbuf.append(allocator, ',');
+                first_err = false;
+                try writeJsonEscapedString(&jbuf, allocator, err_info.message);
+            }
+            try jbuf.appendSlice(allocator, "]}");
+            if (json_out) |out| {
+                try out.appendSlice(allocator, jbuf.items);
+            } else {
+                try jbuf.append(allocator, '\n');
+                try writeStdout(jbuf.items);
+            }
+        } else {
+            for (type_checker.errors.items) |err_info| {
+                try printEnhancedError(file_path, source, err_info);
+            }
         }
         return false;
     }
@@ -865,18 +922,32 @@ fn verifyFile(
     });
     defer report.deinit(allocator);
 
+    const matched_any = opts.only_prefix == null or report.functions_checked > 0;
     const rendered = switch (opts.format) {
         .text => try report.formatTextAlloc(allocator),
         .json => try report.formatJsonAlloc(allocator),
     };
     defer allocator.free(rendered);
-    try writeStdout(rendered);
+    if (json_out) |out| {
+        try out.appendSlice(allocator, std.mem.trimEnd(u8, rendered, "\r\n"));
+    } else {
+        try writeStdout(rendered);
+    }
+
+    if (!matched_any and json_out == null and opts.format == .text) {
+        std.debug.print("{s}Error:{s} '--only {s}' matched 0 functions in '{s}'\n", .{
+            Color.Red.code(),
+            Color.Reset.code(),
+            opts.only_prefix.?,
+            file_path,
+        });
+    }
 
     if (opts.emit_axioms) {
         try emitAxiomsManifestWithVerification(allocator, file_path, program, opts.axioms_path, &report);
     }
 
-    return report.allDischarged();
+    return report.allDischarged() and (matched_any or json_out != null);
 }
 
 fn verifyPathCommand(allocator: std.mem.Allocator, opts: build_cli_options.VerifyOptions) !void {
@@ -886,7 +957,7 @@ fn verifyPathCommand(allocator: std.mem.Allocator, opts: build_cli_options.Verif
     };
 
     if (stat.kind == .file) {
-        if (!try verifyFile(allocator, opts.target, opts)) {
+        if (!try verifyFile(allocator, opts.target, opts, null)) {
             std.process.exit(1);
         }
         return;
@@ -912,14 +983,32 @@ fn verifyPathCommand(allocator: std.mem.Allocator, opts: build_cli_options.Verif
 
     try collectHomeSourceFiles(allocator, opts.target, &files);
     if (files.items.len == 0) {
-        std.debug.print("{s}No Home source files found in {s}.{s}\n", .{ Color.Yellow.code(), opts.target, Color.Reset.code() });
+        if (opts.format == .json) {
+            try writeStdout("[]\n");
+        } else {
+            std.debug.print("{s}No Home source files found in {s}.{s}\n", .{ Color.Yellow.code(), opts.target, Color.Reset.code() });
+        }
         return;
     }
 
     var failed: usize = 0;
-    for (files.items) |file| {
-        if (!try verifyFile(allocator, file, opts)) {
-            failed += 1;
+    if (opts.format == .json) {
+        var combined = std.ArrayList(u8).empty;
+        defer combined.deinit(allocator);
+        try combined.appendSlice(allocator, "[\n");
+        for (files.items, 0..) |file, idx| {
+            if (idx > 0) try combined.appendSlice(allocator, ",\n");
+            if (!try verifyFile(allocator, file, opts, &combined)) {
+                failed += 1;
+            }
+        }
+        try combined.appendSlice(allocator, "\n]\n");
+        try writeStdout(combined.items);
+    } else {
+        for (files.items) |file| {
+            if (!try verifyFile(allocator, file, opts, null)) {
+                failed += 1;
+            }
         }
     }
     if (failed > 0) {
@@ -983,7 +1072,11 @@ fn checkFile(
 
     std.debug.print("{s}Checking:{s} {s}\n\n", .{ Color.Blue.code(), Color.Reset.code(), file_path });
 
-    const passed = try type_checker.check();
+    const passed = type_checker.check() catch |err| blk: {
+        if (err == error.OutOfMemory) return err;
+        if (type_checker.errors.items.len == 0) return err;
+        break :blk false;
+    };
 
     if (!build_cli_options.checkPassed(had_parse_errors, passed)) {
         // Display rich type errors with enhanced formatting
@@ -1089,6 +1182,20 @@ const diagnostic_explanations = [_]DiagnosticExplanation{
     .{ .code = "W0001", .title = "Unreachable code", .meaning = "Code appears after a control-flow terminator like return or panic.", .fix = "Remove the dead code or move it before the terminating statement." },
     .{ .code = "W0002", .title = "Unused variable", .meaning = "A binding is declared but not read.", .fix = "Remove it, use it, or add an explicit lint-disable comment when intentional." },
     .{ .code = "C0001", .title = "Comptime error", .meaning = "Compile-time evaluation failed.", .fix = "Inspect the comptime expression and make sure it is deterministic and valid at compile time." },
+    .{ .code = "HM9001", .title = "Explicit 'any' in sound mode", .meaning = "An explicit `any` type annotation bypasses static type safety in `home.sound` mode.", .fix = "Replace `any` with `unknown`, a concrete type, or a generic type parameter." },
+    .{ .code = "HM9002", .title = "Readonly-to-mutable aliasing", .meaning = "Assigning a `readonly` array or object to a mutable target would allow mutation through the alias.", .fix = "Keep the target `readonly` or explicitly copy the value before mutating." },
+    .{ .code = "HM9003", .title = "Unsound variance in sound mode", .meaning = "Mutable container covariance or method parameter bivariance can violate type soundness at runtime.", .fix = "Use `readonly` for covariant inputs or match parameter types contravariantly." },
+    .{ .code = "HM9004", .title = "Unsafe index access in sound mode", .meaning = "Indexing into an array/record may produce `undefined` unless bounds or key presence is checked.", .fix = "Guard the index against `.length`, check for `undefined`, or enable `noUncheckedIndexedAccess`." },
+    .{ .code = "HM9005", .title = "Unchecked type assertion ('as T')", .meaning = "A type assertion narrows or downcasts a value without static proof of compatibility.", .fix = "Use a runtime type guard, narrowing check, or safe upcast instead of `as T`." },
+    .{ .code = "HM9006", .title = "Non-null assertion ('expr!')", .meaning = "The postfix `!` operator suppresses null/undefined checks without proving the value is non-null.", .fix = "Narrow with an `if (x != null)` check, optional chaining, or nullish coalescing." },
+    .{ .code = "HM9007", .title = "TS suppression directive in sound mode", .meaning = "`@ts-ignore` and `@ts-expect-error` silence type errors in `home.sound` mode.", .fix = "Remove the suppression directive and resolve the underlying type error." },
+    .{ .code = "HM9008", .title = "Unverified user-defined type predicate", .meaning = "User-defined `x is T` / `asserts x is T` predicates cannot be blindly trusted in sound mode unless provably sound.", .fix = "Use a simple `typeof` guard or inline narrowing checks at the call site." },
+    .{ .code = "HM9009", .title = "Machine numeric type mismatch", .meaning = "Distinct machine numeric types (`i8`..`i64`, `u8`..`u64`, `f32`, `f64`) cannot be implicitly mixed in sound mode.", .fix = "Use matching machine numeric types or an explicit checked conversion." },
+    .{ .code = "HM9101", .title = "Unproved postcondition ('ensures')", .meaning = "A function's `ensures` contract could not be statically discharged on every return path.", .fix = "Strengthen control-flow guards, add helper invariants, or check the return expression." },
+    .{ .code = "HM9102", .title = "Unproved callee precondition ('requires')", .meaning = "A call site did not establish the callee's `requires` precondition.", .fix = "Validate or narrow the arguments before calling the function." },
+    .{ .code = "HM9103", .title = "Unproved bounds check", .meaning = "The verifier could not prove `0 <= idx && idx < arr.len` at an array/slice index expression.", .fix = "Add explicit bounds guards or loop invariants establishing the index range." },
+    .{ .code = "HM9104", .title = "Unproved non-zero divisor", .meaning = "The verifier could not prove the divisor of `/` or `%` is non-zero.", .fix = "Guard against zero (`if denom == 0`) or add `requires denom != 0`." },
+    .{ .code = "HM9105", .title = "Unproved checked arithmetic overflow", .meaning = "A checked arithmetic operator (`+!`, `-!`, `*!`) could overflow its declared machine integer width.", .fix = "Constrain operand ranges with `requires` or runtime checks before the operation." },
 };
 
 fn explainCommand(code: []const u8) void {
@@ -1107,6 +1214,7 @@ fn explainCommand(code: []const u8) void {
         std.debug.print(" {s}", .{entry.code});
     }
     std.debug.print("\n", .{});
+    std.process.exit(1);
 }
 
 /// Print an enhanced error message with colors, context, and suggestions
@@ -4020,7 +4128,11 @@ fn buildCommand(allocator: std.mem.Allocator, options: BuildCliOptions) !void {
     type_checker.kernel_mode = options.kernel_mode;
     defer type_checker.deinit();
 
-    const type_check_passed = try type_checker.check();
+    const type_check_passed = type_checker.check() catch |err| blk: {
+        if (err == error.OutOfMemory) return err;
+        if (type_checker.errors.items.len == 0) return err;
+        break :blk false;
+    };
     const type_check_outcome = build_cli_options.typeCheckOutcome(options, type_check_passed);
     if (type_check_outcome != .passed) {
         const continuing = type_check_outcome == .continue_by_request;
@@ -6534,25 +6646,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }
     if (std.mem.eql(u8, program_name, "homecheck")) {
-        // Rebuild args to inject 'test' command
-        var test_args: std.ArrayList([:0]const u8) = .empty;
-        defer test_args.deinit(allocator);
-
-        try test_args.append(allocator, args[0]); // Program name
-        try test_args.append(allocator, blk: {
-            const s = "test";
-            const buf = try allocator.allocSentinel(u8, s.len, 0);
-            @memcpy(buf, s);
-            break :blk buf;
-        }); // Inject 'test' command
-
-        // Add remaining args (skip program name)
-        if (args.len > 1) {
-            for (args[1..]) |arg| {
-                try test_args.append(allocator, arg);
-            }
-        } else {
-            // No args provided - show help
+        if (args.len <= 1) {
             printTestUsage();
             return;
         }
@@ -6602,6 +6696,10 @@ pub fn main(init: std.process.Init) !void {
     // `--revision` prints the version+sha. Tests and tooling spawn
     // `bunExe() --version`, so accept it at the top level (it previously errored
     // "Unknown command").
+    if (std.mem.eql(u8, command, "--help") or std.mem.eql(u8, command, "-h")) {
+        printUsage();
+        return;
+    }
     if (std.mem.eql(u8, command, "--version") or std.mem.eql(u8, command, "-v")) {
         const stdout_file = std.Io.File.stdout();
         stdout_file.writeStreamingAll(g_io, home_rt.Global.package_json_version ++ "\n") catch {};
