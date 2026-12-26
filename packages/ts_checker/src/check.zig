@@ -15976,38 +15976,94 @@ pub const Checker = struct {
         var cand_path: std.ArrayListUnmanaged(hir_mod.StringId) = .empty;
         defer cand_path.deinit(self.gpa);
 
-        if (self.hir_index_root != hir_mod.none_node_id) {
-            const list = self.hir_namespace_by_first.get(own_path.items[0]) orelse return false;
-            for (list.items) |i| {
-                if (i == ns_node) continue;
-                cand_path.clearRetainingCapacity();
-                self.collectNamespaceOwnPath(i, &cand_path) catch continue;
-                if (cand_path.items.len == 0 or cand_path.items.len > own_path.items.len) continue;
-                if (!qualifiedPathsEqual(cand_path.items, own_path.items[0..cand_path.items.len])) continue;
-                if (cand_path.items.len == own_path.items.len) {
-                    if (self.namespaceBodyExportsValueName(hir_mod.namespaceBody(self.hir, i), name)) return true;
-                    continue;
-                }
-                if (self.namespaceBodyDeclaresValueName(hir_mod.namespaceBody(self.hir, i), name)) return true;
-            }
-            return false;
-        }
-
-        var i: hir_mod.NodeId = 1;
-        while (i < self.hir.nodeCount()) : (i += 1) {
-            if (self.hir.kindOf(i) != .namespace_decl) continue;
+        var blocks: std.ArrayListUnmanaged(NodeId) = .empty;
+        defer blocks.deinit(self.gpa);
+        try self.collectNamespaceBlocksOnPath(own_path.items, &blocks);
+        for (blocks.items) |i| {
             if (i == ns_node) continue;
             cand_path.clearRetainingCapacity();
             self.collectNamespaceOwnPath(i, &cand_path) catch continue;
-            if (cand_path.items.len == 0 or cand_path.items.len > own_path.items.len) continue;
-            if (!qualifiedPathsEqual(cand_path.items, own_path.items[0..cand_path.items.len])) continue;
-            if (cand_path.items.len == own_path.items.len) {
-                if (self.namespaceBodyExportsValueName(hir_mod.namespaceBody(self.hir, i), name)) return true;
-                continue;
+            const cand = cand_path.items;
+            // `namespace A.B { }` declares and exports `B` inside `A`.
+            const header_start = cand.len - @min(cand.len, self.namespaceHeaderSegments(i));
+            for (cand, 0..) |segment, depth| {
+                if (depth <= header_start or depth > own_path.items.len or segment != name) continue;
+                if (qualifiedPathsEqual(cand[0..depth], own_path.items[0..depth])) return true;
             }
-            if (self.namespaceBodyDeclaresValueName(hir_mod.namespaceBody(self.hir, i), name)) return true;
+            if (cand.len == 0 or cand.len > own_path.items.len) continue;
+            if (!qualifiedPathsEqual(cand, own_path.items[0..cand.len])) continue;
+            const body = hir_mod.namespaceBody(self.hir, i);
+            // Another block of the same namespace shares only its exports; an
+            // enclosing block shares everything.
+            const shares_all = self.nodeHasAncestor(ns_node, i) or self.nodeIsInAmbientContext(i);
+            if (if (shares_all) self.namespaceBodyDeclaresValueName(body, name) else self.namespaceBodyExportsValueName(body, name)) return true;
         }
         return false;
+    }
+
+    /// Every namespace block that could name part of `path`. The index files a
+    /// block under the first name of its own header.
+    fn collectNamespaceBlocksOnPath(self: *Checker, path: []const hir_mod.StringId, blocks: *std.ArrayListUnmanaged(NodeId)) CheckError!void {
+        if (self.hir_index_root == hir_mod.none_node_id) {
+            var node: NodeId = 1;
+            while (node < self.hir.nodeCount()) : (node += 1) {
+                if (self.hir.kindOf(node) == .namespace_decl) try blocks.append(self.gpa, node);
+            }
+            return;
+        }
+        for (path, 0..) |segment, index| {
+            if (std.mem.indexOfScalar(hir_mod.StringId, path[0..index], segment) != null) continue;
+            if (self.hir_namespace_by_first.get(segment)) |list| try blocks.appendSlice(self.gpa, list.items);
+        }
+    }
+
+    fn namespaceHeaderSegments(self: *Checker, ns_node: NodeId) usize {
+        const name = hir_mod.namespaceOf(self.hir, ns_node).name;
+        if (name == hir_mod.none_node_id or self.hir.kindOf(name) != .identifier) return 0;
+        return std.mem.countScalar(u8, self.string_interner.get(hir_mod.identifierOf(self.hir, name).name), '.') + 1;
+    }
+
+    /// The type `name` that `ns_node` can use unqualified because another block
+    /// of the same namespace, or of an outer one named in its dotted header,
+    /// exports it. The innermost namespace wins.
+    fn findMergedNamespaceTypeDecl(self: *Checker, ns_node: NodeId, name: hir_mod.StringId) ?NodeId {
+        var own_path: std.ArrayListUnmanaged(hir_mod.StringId) = .empty;
+        defer own_path.deinit(self.gpa);
+        self.collectNamespaceOwnPath(ns_node, &own_path) catch return null;
+        if (own_path.items.len == 0) return null;
+        var blocks: std.ArrayListUnmanaged(NodeId) = .empty;
+        defer blocks.deinit(self.gpa);
+        self.collectNamespaceBlocksOnPath(own_path.items, &blocks) catch return null;
+        if (blocks.items.len < 2) return null;
+        const outer_len = own_path.items.len - @min(own_path.items.len, self.namespaceHeaderSegments(ns_node));
+        const section = self.virtualSectionStartForNode(ns_node);
+
+        var cand_path: std.ArrayListUnmanaged(hir_mod.StringId) = .empty;
+        defer cand_path.deinit(self.gpa);
+        var found: ?NodeId = null;
+        var found_len: usize = 0;
+        for (blocks.items) |block| {
+            if (block == ns_node or self.virtualSectionStartForNode(block) != section) continue;
+            cand_path.clearRetainingCapacity();
+            self.collectNamespaceOwnPath(block, &cand_path) catch return null;
+            const cand = cand_path.items;
+            if (cand.len <= outer_len or cand.len <= found_len or cand.len > own_path.items.len) continue;
+            if (!qualifiedPathsEqual(cand, own_path.items[0..cand.len])) continue;
+            const is_ambient = self.nodeIsInAmbientContext(block);
+            for (hir_mod.namespaceBody(self.hir, block)) |raw| {
+                if (!is_ambient and self.hir.kindOf(raw) != .export_decl) continue;
+                const decl = self.unwrapExportDecl(raw);
+                switch (self.hir.kindOf(decl)) {
+                    .interface_decl, .type_alias_decl, .class_decl, .enum_decl => {},
+                    else => continue,
+                }
+                if ((self.declarationName(decl) orelse continue) != name) continue;
+                found = decl;
+                found_len = cand.len;
+                break;
+            }
+        }
+        return found;
     }
 
     /// True if `receiver` (an identifier or member_access) resolves to
@@ -82825,6 +82881,8 @@ pub const Checker = struct {
                 if (decl_name != name) continue;
                 return self.typeParamNodesOfDecl(decl).len > 0;
             }
+            if (k != .namespace_decl) continue;
+            if (self.findMergedNamespaceTypeDecl(cur, name)) |decl| return self.typeParamNodesOfDecl(decl).len > 0;
         }
         if (self.sourceHasVirtualFilenameSections()) {
             if (self.classDeclInAnyVirtualSection(name)) |decl| {
@@ -83803,6 +83861,11 @@ pub const Checker = struct {
                     .name = name,
                     .virtual_section_start = anchor_section,
                 })) |decl| return decl;
+                if (k == .namespace_decl) {
+                    if (self.findMergedNamespaceTypeDecl(cur, name)) |decl| {
+                        if (self.hir.kindOf(decl) != .enum_decl) return decl;
+                    }
+                }
                 continue;
             }
 
@@ -84239,6 +84302,7 @@ pub const Checker = struct {
                 const decl_name = self.declarationName(decl) orelse continue;
                 if (decl_name == name) return true;
             }
+            if (k == .namespace_decl and self.findMergedNamespaceTypeDecl(cur, name) != null) return true;
         }
         return false;
     }
@@ -89928,7 +89992,8 @@ pub const Checker = struct {
             // an outer declaration is considered only after its namespaces.
             if (cur == local_container and self.hir.kindOf(cur) != .namespace_decl) return null;
             if (self.hir.kindOf(cur) != .namespace_decl) continue;
-            const decl = self.findNamedTypeDeclInNamespace(cur, name) orelse {
+            const own_decl = self.findNamedTypeDeclInNamespace(cur, name);
+            const decl = own_decl orelse self.findMergedNamespaceTypeDecl(cur, name) orelse {
                 // Ambient namespace fragments in other source files share
                 // the enclosing namespace's type space.
                 var path: std.ArrayListUnmanaged(hir_mod.StringId) = .empty;
@@ -89981,6 +90046,11 @@ pub const Checker = struct {
                     if (c.name != hir_mod.none_node_id and self.hir.kindOf(c.name) == .identifier) {
                         const cid = hir_mod.identifierOf(self.hir, c.name);
                         if (self.class_instance_types.get(cid.name)) |ct| break :blk ct;
+                        // A later block of the namespace may declare the class.
+                        if (own_decl == null) {
+                            try self.checkClassDecl(decl);
+                            if (self.class_instance_types.get(cid.name)) |ct| break :blk ct;
+                        }
                     }
                     break :blk null;
                 },
@@ -322998,3 +323068,45 @@ test "checker: re-exporting a missing default and naming an export= target" {
     }
 }
 
+test "checker: a dotted namespace sees exports of its merged outer namespaces" {
+    const s = try newSetup(
+        \\namespace T.P {
+        \\    export class U { n(): Node1 { return null!; } k: Syn.K = 1; box!: Box<string>; m() { return Syn.f() + v; } }
+        \\    const bad: number = (null! as Node1).a;
+        \\    let hiddenType: Hidden;
+        \\    const sum = hiddenValue + 1;
+        \\}
+        \\namespace T {
+        \\    export class Node1 { a = "" }
+        \\    export interface Box<X> { value: X }
+        \\    export const v = 1;
+        \\    class Hidden { }
+        \\    const hiddenValue = 1;
+        \\}
+        \\namespace T.Syn { export function f() { return 1; } export type K = number; }
+        \\export {};
+    );
+    defer destroySetup(s);
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 2), checkerCountCode(s, TsCodes.cannot_find_name));
+    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.type_not_assignable));
+    try T.expectEqual(@as(usize, 3), s.checker.diagnostics.items.len);
+}
+
+test "checker: a class from a later block of the same namespace is a type" {
+    const source =
+        \\namespace T.P {
+        \\  export class U { n(p: N1): N1 { return p; } k!: N1; }
+        \\  export function f(): N1 { return null!; }
+        \\}
+        \\namespace T { export class U2 { n(): N1 { return null!; } } }
+        \\namespace T { export class N1 { a = 1; back!: P.U; } }
+        \\const wrong: string = new T.P.U().k.a;
+    ;
+    const s = try newSetup(source);
+    defer destroySetup(s);
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.cannot_find_name));
+    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.type_not_assignable));
+    try T.expectEqual(@as(usize, 1), s.checker.diagnostics.items.len);
+}
