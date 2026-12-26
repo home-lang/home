@@ -15287,10 +15287,43 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return out;
     }
 
+    function tlsRecv(val) {
+      if (val === null) return ' Received null';
+      if (val === undefined) return ' Received undefined';
+      const t = typeof val;
+      if (t === 'string') return ` Received type string ('${val}')`;
+      if (t === 'number' || t === 'boolean') return ` Received type ${t} (${val})`;
+      if (t === 'bigint') return ` Received type bigint (${val}n)`;
+      if (t === 'symbol') return ` Received type symbol (${String(val)})`;
+      if (t === 'function') return ` Received function ${val.name || ''}`.trimEnd();
+      const ctor = val.constructor && val.constructor.name ? val.constructor.name : 'Object';
+      return ` Received an instance of ${ctor}`;
+    }
+
     class SecureContext {
       constructor(opts = {}) {
         if (opts !== undefined && (typeof opts !== 'object' || opts === null)) {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${tlsRecv(opts)}`, TypeError);
+        }
+        if (opts.ciphers !== undefined && typeof opts.ciphers !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.ciphers" property must be of type string.${tlsRecv(opts.ciphers)}`, TypeError);
+        }
+        if (opts.passphrase !== undefined && typeof opts.passphrase !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.passphrase" property must be of type string.${tlsRecv(opts.passphrase)}`, TypeError);
+        }
+        if (opts.ecdhCurve !== undefined && typeof opts.ecdhCurve !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.ecdhCurve" property must be of type string.${tlsRecv(opts.ecdhCurve)}`, TypeError);
+        }
+        if (opts.sessionTimeout !== undefined && typeof opts.sessionTimeout !== 'number') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.sessionTimeout" property must be of type number.${tlsRecv(opts.sessionTimeout)}`, TypeError);
+        }
+        if (opts.ticketKeys !== undefined) {
+          if (!ArrayBuffer.isView(opts.ticketKeys)) {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.ticketKeys" property must be an instance of Buffer, TypedArray, or DataView.${tlsRecv(opts.ticketKeys)}`, TypeError);
+          }
+          if (opts.ticketKeys.byteLength !== 48) {
+            throw nodeErr('ERR_INVALID_ARG_VALUE', `The property 'options.ticketKeys' must be exactly 48 bytes. Received ${opts.ticketKeys.byteLength}`, TypeError);
+          }
         }
         const minVersion = opts.minVersion || 'TLSv1.2';
         const maxVersion = opts.maxVersion || 'TLSv1.3';
@@ -15308,7 +15341,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this.ca = clonePemList(opts.ca, 'ca');
         this.cert = clonePemList(opts.cert, 'cert');
         this.key = clonePemList(opts.key, 'key');
-        this.ciphers = opts.ciphers ? String(opts.ciphers) : 'TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256';
+        this.ciphers = opts.ciphers !== undefined ? opts.ciphers : 'TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256';
         this.alpnProtocols = parseAlpnProtocols(opts.ALPNProtocols);
         this.context = this;
       }
@@ -15340,8 +15373,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     class TLSServer extends (netBase.Server || EventEmitter) {
       constructor(opts = {}, listener) {
         if (typeof opts === 'function') { listener = opts; opts = {}; }
+        if (opts && typeof opts === 'object' && opts.handshakeTimeout !== undefined && typeof opts.handshakeTimeout !== 'number') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.handshakeTimeout" property must be of type number.${tlsRecv(opts.handshakeTimeout)}`, TypeError);
+        }
         super();
         this._tlsOptions = opts || {};
+        this._sniContexts = [];
         this.secureContext = opts.secureContext instanceof SecureContext ? opts.secureContext : createSecureContext(opts);
         this._alpnProtocols = parseAlpnProtocols(opts.ALPNProtocols);
         if (typeof listener === 'function') this.on('secureConnection', listener);
@@ -15364,6 +15401,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           rawSock.alpnProtocol = negotiateAlpn(serverProtos, clientProtos) || (serverProtos[0] || false);
           this.emit('secureConnection', rawSock);
         });
+      }
+      addContext(servername, context) {
+        if (typeof servername !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "servername" argument must be of type string.${tlsRecv(servername)}`, TypeError);
+        }
+        const sc = context instanceof SecureContext ? context : createSecureContext(context || {});
+        this._sniContexts.push([servername, sc]);
       }
       setSecureContext(opts = {}) {
         this.secureContext = createSecureContext(opts);
@@ -15399,10 +15443,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
 
     function matchDnsWildcard(host, pattern) {
+      const normP = pattern.endsWith('.') ? pattern.slice(0, -1) : pattern;
       const h = host.toLowerCase();
-      const p = pattern.toLowerCase();
+      const p = normP.toLowerCase();
+      if (!h || !p || p.startsWith('.')) return false;
       if (h === p) return true;
       if (!p.includes('*')) return false;
+      if (/[\r\n]/.test(h)) return false;
       const pParts = p.split('.');
       const hParts = h.split('.');
       if (pParts.length !== hParts.length || pParts.length < 3) return false;
@@ -15411,7 +15458,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       const firstP = pParts[0];
       const firstH = hParts[0];
-      if (firstP.startsWith('xn--') || firstH.startsWith('xn--')) return false;
+      if (!firstH || firstP.startsWith('xn--') || firstH.startsWith('xn--')) return false;
       const starIdx = firstP.indexOf('*');
       if (starIdx !== firstP.lastIndexOf('*')) return false;
       const prefix = firstP.slice(0, starIdx);
@@ -15429,18 +15476,21 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       let dnsNames = [];
       let ips = [];
       let uriNames = [];
+      const isIpFn = typeof netBase.isIP === 'function' ? netBase.isIP : () => 0;
       if (typeof altNames === 'string' && altNames.length > 0) {
         const parts = altNames.split(/,\s*/);
         for (let i = 0; i < parts.length; i++) {
           const item = parts[i];
           if (item.startsWith('DNS:')) dnsNames.push(item.slice(4));
-          else if (item.startsWith('IP Address:')) ips.push(item.slice(11));
-          else if (item.startsWith('URI:')) uriNames.push(item.slice(4));
+          else if (item.startsWith('IP Address:')) {
+            const candidate = item.slice(11);
+            if (isIpFn(candidate) !== 0) ips.push(candidate);
+          } else if (item.startsWith('URI:')) uriNames.push(item.slice(4));
         }
       }
       let host = String(hostname);
       if (host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1);
-      const ipVer = typeof netBase.isIP === 'function' ? netBase.isIP(host) : 0;
+      const ipVer = isIpFn(host);
       let valid = false;
       let reason = 'Unknown reason';
       if (ipVer !== 0) {
@@ -15483,13 +15533,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             ? Buffer.from(protocols[i], 'utf8')
             : Buffer.from(protocols[i].buffer, protocols[i].byteOffset, protocols[i].byteLength);
           if (p.length === 0 || p.length > 255) {
-            throw nodeErr('ERR_OUT_OF_RANGE', 'ALPN protocol length must be between 1 and 255 bytes.', RangeError);
+            throw nodeErr('ERR_OUT_OF_RANGE', `The byte length of the protocol at index ${i} exceeds the maximum length. It must be <= 255. Received ${p.length}`, RangeError);
           }
           parts.push(Buffer.from([p.length]), p);
         }
         out.ALPNProtocols = Buffer.concat(parts);
       } else if (ArrayBuffer.isView(protocols)) {
-        out.ALPNProtocols = Buffer.from(protocols.buffer, protocols.byteOffset, protocols.byteLength);
+        const copy = Buffer.allocUnsafe(protocols.byteLength);
+        copy.set(new Uint8Array(protocols.buffer, protocols.byteOffset, protocols.byteLength));
+        out.ALPNProtocols = copy;
       } else {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "protocols" argument must be an Array, TypedArray, or DataView.', TypeError);
       }
@@ -15547,10 +15599,58 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     builtins._tls_common = builtins['node:_tls_common'] = { createSecureContext };
     builtins._tls_wrap = builtins['node:_tls_wrap'] = { TLSSocket, Server: TLSServer, connect: tlsConnect, createServer: tlsMod.createServer };
 
-    // Forward ALPNProtocols on node:https Server (#875)
+    // node:https Agent, globalAgent, Server, createServer, request, get (#875)
     if (builtins.http) {
       const httpBase = builtins.http;
+      const HttpAgentBase = httpBase.Agent || EventEmitter;
+      function HttpsAgent(options) {
+        if (!(this instanceof HttpsAgent)) return new HttpsAgent(options);
+        if (HttpAgentBase === EventEmitter) EventEmitter.call(this);
+        else {
+          try { HttpAgentBase.call(this, options); } catch { EventEmitter.call(this); }
+        }
+        this.options = Object.assign({}, options || {});
+        this.defaultPort = 443;
+        this.protocol = 'https:';
+        this.maxCachedSessions = (options && options.maxCachedSessions !== undefined) ? options.maxCachedSessions : 100;
+        this._sessionCache = { map: {}, list: [] };
+      }
+      Object.setPrototypeOf(HttpsAgent.prototype, HttpAgentBase.prototype);
+      Object.setPrototypeOf(HttpsAgent, HttpAgentBase);
+      HttpsAgent.prototype.getName = function getName(options = {}) {
+        const o = options || {};
+        const fmt = (v) => {
+          if (v === undefined || v === null) return '';
+          if (Array.isArray(v)) return v.map((x) => (Buffer.isBuffer(x) ? x.toString() : String(x))).join(',');
+          return Buffer.isBuffer(v) ? v.toString() : String(v);
+        };
+        let name = `${o.host || 'localhost'}:${o.port !== undefined && o.port !== null ? o.port : ''}:${o.localAddress || ''}`;
+        name += ':' + fmt(o.ca);
+        name += ':' + fmt(o.cert);
+        name += ':' + fmt(o.clientCertEngine);
+        name += ':' + fmt(o.ciphers);
+        name += ':' + fmt(o.key);
+        name += ':' + fmt(o.pfx);
+        name += ':' + (o.rejectUnauthorized !== undefined ? String(o.rejectUnauthorized) : '');
+        name += ':' + fmt(o.servername);
+        name += ':' + fmt(o.minVersion);
+        name += ':' + fmt(o.maxVersion);
+        name += ':' + fmt(o.secureProtocol);
+        name += ':' + fmt(o.crl);
+        name += ':' + (o.honorCipherOrder !== undefined ? String(o.honorCipherOrder) : '');
+        name += ':' + fmt(o.ecdhCurve);
+        name += ':' + fmt(o.dhparam);
+        name += ':' + (o.secureOptions !== undefined ? String(o.secureOptions) : '');
+        name += ':' + fmt(o.sessionIdContext);
+        name += ':' + (o.sigalgs !== undefined ? JSON.stringify(o.sigalgs) : '');
+        name += ':' + fmt(o.privateKeyIdentifier);
+        name += ':' + fmt(o.privateKeyEngine);
+        return name;
+      };
+      const httpsGlobalAgent = new HttpsAgent();
       const httpsMod = Object.assign({}, httpBase, {
+        Agent: HttpsAgent,
+        globalAgent: httpsGlobalAgent,
         createServer(opts, listener) {
           if (typeof opts === 'function') { listener = opts; opts = {}; }
           const sc = opts && opts.secureContext instanceof SecureContext ? opts.secureContext : createSecureContext(opts || {});
@@ -15558,6 +15658,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           const srv = httpBase.createServer(listener);
           srv.secureContext = sc;
           srv.alpnProtocols = alpn;
+          srv.addContext = (servername, ctx) => TLSServer.prototype.addContext.call(srv, servername, ctx);
+          srv._sniContexts = [];
           srv.setSecureContext = (nextOpts = {}) => {
             srv.secureContext = createSecureContext(nextOpts);
             if (nextOpts.ALPNProtocols !== undefined) srv.alpnProtocols = parseAlpnProtocols(nextOpts.ALPNProtocols);
