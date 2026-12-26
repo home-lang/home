@@ -1112,3 +1112,42 @@ console.log("dv64_hypot_ubfx_opt", dataViewHypotAndOpt(0x1FE, 5, "Home"));
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('home compile AOT matches Node.js on Error.isError, Set(str), BYTES_PER_ELEMENT, RegExp.toString, Date.toJSON, Array keys/values, substr, and shift-align/bijection/pow2-mul opts', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'home-compile-error-set-substr-'))
+  try {
+    const src = `function stdlibAndCodegenOpts(x: number, y: number, fx: number, fy: number, s: string): string {
+  const errChecks = \`\${Error.isError(new TypeError("x")) ? 1 : 0}:\${Error.isError(new Error("e")) ? 1 : 0}:\${Error.isError({ a: 1 }) ? 1 : 0}:\${Error.isError(42) ? 1 : 0}\`;
+  const setFromStr = new Set("abracadabra");
+  const setInfo = \`\${setFromStr.size}:\${[...setFromStr].join("")}\`;
+  const bpe = \`\${Uint8Array.BYTES_PER_ELEMENT}:\${Int16Array.BYTES_PER_ELEMENT}:\${Int32Array.BYTES_PER_ELEMENT}:\${Float64Array.BYTES_PER_ELEMENT}:\${BigInt64Array.BYTES_PER_ELEMENT}\`;
+  const reStr = (/abc\\d+/gi).toString();
+  const dateJson = new Date(Date.UTC(2026, 5, 1, 8, 30, 0)).toJSON();
+  const arr = ["p", "q", "r"];
+  const arrIter = \`\${[...arr.keys()].join(",")}|\${[...arr.values()].join(",")}\`;
+  const sub = \`\${"abcdef".substr(2, 3)}:\${"abcdef".substr(-3, 2)}:\${"abcdef".substr(3)}:\${"abcdef".substr(2, 0)}\`;
+  const alignV = ((x >>> 4) << 4) + ((x >> 3) << 3);
+  const negV = ((-x) * (-y)) + ((-x) * 5);
+  const fnegV = (fx + (-fy)) + ((-fx) * (-fy));
+  const bijV = ((~x) < (~y) ? 1 : 0) + (((-x) < (-y)) ? 2 : 0) + ((x + y) === (x + 5) ? 4 : 0) + (((x ^ 0x55) === (y ^ 0x55)) ? 8 : 0);
+  const strCse = (s === "hi" ? 1 : 0) + ("hi" === s ? 2 : 0);
+  const pow2Mul = (x + y * 8) + (x - y * 16) + (-(y * 4)) + (~(y * 8)) + (x & (y * 4)) + (x < y * 8 ? 1 : 0);
+  const imulMinMax = Math.imul(x, y) + Math.min(x, y) + Math.max(x, y);
+  return [errChecks, setInfo, bpe, reStr, dateJson, arrIter, sub, \`\${alignV}:\${negV}:\${fnegV}:\${bijV}:\${strCse}:\${pow2Mul}:\${imulMinMax}\`].join("##");
+}
+console.log("stdlib_codegen_opts", stdlibAndCodegenOpts(0x137, 5, 3.5, 1.5, "hi"));
+`
+    const tsFile = join(dir, 'error_set_substr_pow2.ts')
+    const outBin = join(dir, 'error_set_substr_pow2_aot')
+    writeFileSync(tsFile, src)
+
+    const nodeOut = runCmd(process.execPath, [tsFile], dir)
+    assert.equal(nodeOut.status, 0, nodeOut.stderr)
+
+    const { run } = compileAndRunAot(tsFile, outBin, ['--no-eval'])
+    assert.equal(run.stdout, nodeOut.stdout, 'AOT output must match Node.js byte-for-byte')
+  }
+  finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

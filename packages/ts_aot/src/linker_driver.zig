@@ -1641,3 +1641,93 @@ test "AOT end-to-end compiles and runs crypto SHA-256/HMAC, DataView BigInt64, A
     ;
     try testing.expectEqualStrings(expected_stdout, aot_run.stdout);
 }
+
+test "AOT end-to-end compiles and runs Error.isError, Set(str), BYTES_PER_ELEMENT, RegExp.toString, Date.toJSON, Array keys/values, substr, and shift-align/bijection/pow2-mul opts" {
+    const testing = std.testing;
+    if (builtin.cpu.arch != .aarch64 or builtin.os.tag != .macos) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    var threaded = Io.Threaded.init(alloc, .{ .environ = std.testing.environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    Io.Dir.cwd().access(io, "zig-out/lib/libhome-aot-rt.a", .{}) catch return error.SkipZigTest;
+
+    const dir = "/tmp/home_aot_error_set_substr_pow2_e2e";
+    {
+        const rm = std.process.run(alloc, io, .{ .argv = &.{ "rm", "-rf", dir } }) catch null;
+        if (rm) |r| {
+            alloc.free(r.stdout);
+            alloc.free(r.stderr);
+        }
+    }
+    defer {
+        const rm = std.process.run(alloc, io, .{ .argv = &.{ "rm", "-rf", dir } }) catch null;
+        if (rm) |r| {
+            alloc.free(r.stdout);
+            alloc.free(r.stderr);
+        }
+    }
+    try Io.Dir.cwd().createDirPath(io, dir);
+
+    const src =
+        \\function stdlibAndCodegenOpts(x: number, y: number, fx: number, fy: number, s: string): string {
+        \\  const errChecks = `${Error.isError(new TypeError("x")) ? 1 : 0}:${Error.isError(new Error("e")) ? 1 : 0}:${Error.isError({ a: 1 }) ? 1 : 0}:${Error.isError(42) ? 1 : 0}`;
+        \\  const setFromStr = new Set("abracadabra");
+        \\  const setInfo = `${setFromStr.size}:${[...setFromStr].join("")}`;
+        \\  const bpe = `${Uint8Array.BYTES_PER_ELEMENT}:${Int16Array.BYTES_PER_ELEMENT}:${Int32Array.BYTES_PER_ELEMENT}:${Float64Array.BYTES_PER_ELEMENT}:${BigInt64Array.BYTES_PER_ELEMENT}`;
+        \\  const reStr = (/abc\d+/gi).toString();
+        \\  const dateJson = new Date(Date.UTC(2026, 5, 1, 8, 30, 0)).toJSON();
+        \\  const arr = ["p", "q", "r"];
+        \\  const arrIter = `${[...arr.keys()].join(",")}|${[...arr.values()].join(",")}`;
+        \\  const sub = `${"abcdef".substr(2, 3)}:${"abcdef".substr(-3, 2)}:${"abcdef".substr(3)}:${"abcdef".substr(2, 0)}`;
+        \\  const alignV = ((x >>> 4) << 4) + ((x >> 3) << 3);
+        \\  const negV = ((-x) * (-y)) + ((-x) * 5);
+        \\  const fnegV = (fx + (-fy)) + ((-fx) * (-fy));
+        \\  const bijV = ((~x) < (~y) ? 1 : 0) + (((-x) < (-y)) ? 2 : 0) + ((x + y) === (x + 5) ? 4 : 0) + (((x ^ 0x55) === (y ^ 0x55)) ? 8 : 0);
+        \\  const strCse = (s === "hi" ? 1 : 0) + ("hi" === s ? 2 : 0);
+        \\  const pow2Mul = (x + y * 8) + (x - y * 16) + (-(y * 4)) + (~(y * 8)) + (x & (y * 4)) + (x < y * 8 ? 1 : 0);
+        \\  const imulMinMax = Math.imul(x, y) + Math.min(x, y) + Math.max(x, y);
+        \\  return [errChecks, setInfo, bpe, reStr, dateJson, arrIter, sub, `${alignV}:${negV}:${fnegV}:${bijV}:${strCse}:${pow2Mul}:${imulMinMax}`].join("##");
+        \\}
+        \\console.log(stdlibAndCodegenOpts(0x137, 5, 3.5, 1.5, "hi"));
+    ;
+    const entry_path = dir ++ "/error_set_substr_pow2.ts";
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = entry_path, .data = src });
+
+    const mg = @import("module_graph.zig");
+    const sema_mod = @import("sema.zig");
+    const cp_mod = @import("const_pool.zig");
+    const lower_mod = @import("lower.zig");
+
+    var graph = try mg.ModuleGraph.loadFromEntry(alloc, io, entry_path);
+    defer graph.deinit();
+    var sema = try sema_mod.ProgramSema.analyze(alloc, &graph);
+    defer sema.deinit();
+    var pool = cp_mod.ConstPool.init(alloc);
+    defer pool.deinit();
+    var mod_ir = try lower_mod.LowerContext.lowerGraph(alloc, &graph, &sema, &pool);
+    defer mod_ir.deinit();
+    _ = try opt_mod.optimizeModule(alloc, &mod_ir, .O2);
+    try mod_ir.verify();
+
+    const opts = LinkOptions{
+        .cache_dir = dir ++ "/cache",
+        .runtime_archive = "zig-out/lib/libhome-aot-rt.a",
+    };
+    var cached = try emitCachedObject(alloc, io, &mod_ir, src, entry_path, opts);
+    defer cached.deinit(alloc);
+
+    const exe_out = dir ++ "/error_set_substr_pow2_bin";
+    try linkExecutable(alloc, io, &.{cached.obj_path}, exe_out, opts);
+
+    const aot_run = try std.process.run(alloc, io, .{ .argv = &.{exe_out} });
+    defer alloc.free(aot_run.stdout);
+    defer alloc.free(aot_run.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, aot_run.term);
+
+    const expected_stdout =
+        \\1:1:0:0##5:abrcd##1:2:4:8:8##/abc\d+/gi##2026-06-01T08:30:00.000Z##0,1,2|p,q,r##cde:de:def:##608:0:7.25:7:3:541:1871
+        \\
+    ;
+    try testing.expectEqualStrings(expected_stdout, aot_run.stdout);
+}
