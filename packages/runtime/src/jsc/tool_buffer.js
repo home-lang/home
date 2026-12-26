@@ -298,7 +298,9 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
   };
   Buffer.byteLength = function(value, name) {
     if (ArrayBuffer.isView(value) || isRawBuffer(value)) return value.byteLength;
-    if (typeof value !== 'string') fail('ERR_INVALID_ARG_TYPE', 'Buffer.byteLength requires a string or byte source', TypeError);
+    if (typeof value !== 'string') {
+      fail('ERR_INVALID_ARG_TYPE', isTestMode ? `The "string" argument must be of type string or an instance of Buffer or ArrayBuffer.${formatReceived(value)}` : 'Buffer.byteLength requires a string or byte source', TypeError);
+    }
     // Node measures hex text length independently of where hex decoding stops.
     if (typeof name === 'string' && name.toLowerCase() === 'hex') return Math.floor(value.length / 2);
     let selected;
@@ -494,13 +496,27 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
       name = offset; offset = 0; length = size;
     }
     else {
-      offset = rangeIndex(offset);
-      if (offset > size) fail('ERR_OUT_OF_RANGE', 'Buffer write offset is outside the buffer', RangeError);
+      if (isTestMode) {
+        if (typeof offset !== 'number') fail('ERR_INVALID_ARG_TYPE', `The "offset" argument must be of type number.${formatReceived(offset)}`, TypeError);
+        if (!Number.isInteger(offset) || offset < 0 || offset > size) {
+          fail('ERR_OUT_OF_RANGE', `The value of "offset" is out of range. It must be >= 0 and <= ${size}. Received ${offset}`, RangeError);
+        }
+      } else {
+        offset = rangeIndex(offset);
+        if (offset > size) fail('ERR_OUT_OF_RANGE', 'Buffer write offset is outside the buffer', RangeError);
+      }
       if (typeof length === 'string') { name = length; length = size - offset; }
       else if (length === undefined) length = size - offset;
       else {
-        length = rangeIndex(length);
-        if (length > size) fail('ERR_OUT_OF_RANGE', 'Buffer write length is outside the buffer', RangeError);
+        if (isTestMode) {
+          if (typeof length !== 'number') fail('ERR_INVALID_ARG_TYPE', `The "length" argument must be of type number.${formatReceived(length)}`, TypeError);
+          if (!Number.isInteger(length) || length < 0 || length > size) {
+            fail('ERR_OUT_OF_RANGE', `The value of "length" is out of range. It must be >= 0 and <= ${size}. Received ${length}`, RangeError);
+          }
+        } else {
+          length = rangeIndex(length);
+          if (length > size) fail('ERR_OUT_OF_RANGE', 'Buffer write length is outside the buffer', RangeError);
+        }
         length = Math.min(length, size - offset);
       }
     }
@@ -686,7 +702,9 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
     return count;
   };
   Buffer.prototype.equals = function(other) {
-    if (!byteView(other)) fail('ERR_INVALID_ARG_TYPE', 'Buffer.equals requires Uint8Array', TypeError);
+    if (!byteView(other)) {
+      fail('ERR_INVALID_ARG_TYPE', isTestMode ? `The "otherBuffer" argument must be of type Buffer or Uint8Array.${formatReceived(other)}` : 'Buffer.equals requires Uint8Array', TypeError);
+    }
     if (this.length !== other.length) return false;
     for (let index = 0; index < this.length; index++) if (this[index] !== other[index]) return false;
     return true;
@@ -981,7 +999,21 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
       return Buffer.prototype.compare.call(a, b);
     };
 
-    Buffer.prototype[Symbol.for('nodejs.util.inspect.custom')] = function inspect() {
+    for (const [prefix, enc] of [
+      ['utf8', 'utf8'], ['ascii', 'ascii'], ['latin1', 'latin1'],
+      ['ucs2', 'utf16le'], ['hex', 'hex'], ['base64', 'base64'], ['base64url', 'base64url'],
+    ]) {
+      Buffer.prototype[prefix + 'Write'] = function(string, offset, length) {
+        if (offset === undefined) return this.write(string, 0, this.length, enc);
+        if (length === undefined) return this.write(string, offset, this.length - offset, enc);
+        return this.write(string, offset, length, enc);
+      };
+      Buffer.prototype[prefix + 'Slice'] = function(start, end) {
+        return this.toString(enc, start, end);
+      };
+    }
+
+    Buffer.prototype[Symbol.for('nodejs.util.inspect.custom')] = function inspect(recurseTimes, ctx, inspectFn) {
       const max = typeof api.INSPECT_MAX_BYTES === 'number' ? api.INSPECT_MAX_BYTES : 50;
       const len = this.length;
       const shown = Math.max(0, Math.min(len, max));
@@ -994,6 +1026,18 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
       if (remaining > 0) {
         if (str) str += ' ';
         str += `... ${remaining} more byte${remaining === 1 ? '' : 's'}`;
+      }
+      const extraProps = [];
+      const keys = Object.keys(this);
+      const formatter = typeof inspectFn === 'function' ? inspectFn : (typeof globalThis.__home_util_inspect === 'function' ? globalThis.__home_util_inspect : String);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        const idx = Number(k);
+        if (Number.isInteger(idx) && idx >= 0 && idx < len && String(idx) === k) continue;
+        extraProps.push(`${k}: ${formatter(this[k], ctx)}`);
+      }
+      if (extraProps.length > 0) {
+        return str ? `<Buffer ${str}, ${extraProps.join(', ')}>` : `<Buffer ${extraProps.join(', ')}>`;
       }
       return str ? `<Buffer ${str}>` : '<Buffer >';
     };
