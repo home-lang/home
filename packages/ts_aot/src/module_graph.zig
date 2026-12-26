@@ -215,6 +215,15 @@ pub const ModuleGraph = struct {
             if (matchKeywordAt(src, i, "import")) {
                 var j = i + 6;
                 while (j < src.len and (src[j] == ' ' or src[j] == '\t' or src[j] == '\n' or src[j] == '\r')) : (j += 1) {}
+                // Skip TypeScript `import type ... from "..."` so type-only imports never pull runtime modules!
+                if (matchKeywordAt(src, j, "type")) {
+                    var k = j + 4;
+                    while (k < src.len and (src[k] == ' ' or src[k] == '\t')) : (k += 1) {}
+                    if (k < src.len and (src[k] == '{' or src[k] == '*' or isIdentChar(src[k]))) {
+                        while (i < src.len and src[i] != '\n' and src[i] != ';') : (i += 1) {}
+                        continue;
+                    }
+                }
                 if (j < src.len and (src[j] == '"' or src[j] == '\'')) {
                     // Side-effect import: `import "./polyfill";`
                     if (readQuoted(src, j)) |q| {
@@ -238,6 +247,19 @@ pub const ModuleGraph = struct {
                             .specifier = try self.allocator.dupe(u8, "<dynamic>"),
                             .is_dynamic = true,
                         });
+                    }
+                }
+                i += 6;
+                continue;
+            } else if (matchKeywordAt(src, i, "export")) {
+                var j = i + 6;
+                while (j < src.len and (src[j] == ' ' or src[j] == '\t')) : (j += 1) {}
+                if (matchKeywordAt(src, j, "type")) {
+                    var k = j + 4;
+                    while (k < src.len and (src[k] == ' ' or src[k] == '\t')) : (k += 1) {}
+                    if (k < src.len and (src[k] == '{' or src[k] == '*')) {
+                        while (i < src.len and src[i] != '\n' and src[i] != ';') : (i += 1) {}
+                        continue;
                     }
                 }
                 i += 6;
@@ -277,11 +299,19 @@ pub const ModuleGraph = struct {
                 i += 7;
                 continue;
             } else if (brace_depth == 0 and matchKeywordAt(src, i, "await")) {
-                mod.has_top_level_await = true;
+                // Only set `has_top_level_await` from HIR below so `const f = async () => await p`
+                // (expression-body async arrow with brace_depth == 0) is NOT misflagged!
                 i += 5;
                 continue;
             }
             i += 1;
+        }
+
+        // Detect true top-level `await` from HIR (stopping at function/arrow boundaries!).
+        if (mod.root != hir_mod.none_node_id and mod.hir.kindOf(mod.root) == .block_stmt) {
+            if (hirHasTopLevelAwait(&mod.hir, mod.root)) {
+                mod.has_top_level_await = true;
+            }
         }
 
         // Record exports from HIR top-level statements.
@@ -521,6 +551,104 @@ fn normalizePath(allocator: std.mem.Allocator, p: []const u8) ![]u8 {
     return std.fs.path.resolve(allocator, &.{p});
 }
 
+fn hirHasTopLevelAwait(hir: *const Hir, node: NodeId) bool {
+    if (node == hir_mod.none_node_id) return false;
+    return switch (hir.kindOf(node)) {
+        .await_expr => true,
+        // Never descend into nested functions, arrows, or class methods!
+        .fn_decl, .fn_expr, .arrow_fn, .class_decl, .class_expr => false,
+        .block_stmt => blk: {
+            for (hir_mod.blockStmts(hir, node)) |s| {
+                if (hirHasTopLevelAwait(hir, s)) break :blk true;
+            }
+            break :blk false;
+        },
+        .export_decl => hirHasTopLevelAwait(hir, hir_mod.exportOf(hir, node).decl),
+        .let_decl, .const_decl, .var_decl => hirHasTopLevelAwait(hir, hir_mod.varDeclOf(hir, node).init),
+        .if_stmt => blk: {
+            const ip = hir_mod.ifOf(hir, node);
+            break :blk hirHasTopLevelAwait(hir, ip.cond) or hirHasTopLevelAwait(hir, ip.then_branch) or hirHasTopLevelAwait(hir, ip.else_branch);
+        },
+        .while_stmt, .do_while_stmt => blk: {
+            const wp = hir_mod.whileOf(hir, node);
+            break :blk hirHasTopLevelAwait(hir, wp.cond) or hirHasTopLevelAwait(hir, wp.body);
+        },
+        .for_stmt => blk: {
+            const fp = hir_mod.forStmtOf(hir, node);
+            break :blk hirHasTopLevelAwait(hir, fp.init) or hirHasTopLevelAwait(hir, fp.cond) or hirHasTopLevelAwait(hir, fp.update) or hirHasTopLevelAwait(hir, fp.body);
+        },
+        .for_of_stmt, .for_in_stmt => blk: {
+            const fp = hir_mod.forInOf(hir, node);
+            break :blk hirHasTopLevelAwait(hir, fp.source) or hirHasTopLevelAwait(hir, fp.body);
+        },
+        .try_stmt => blk: {
+            const tp = hir_mod.tryOf(hir, node);
+            break :blk hirHasTopLevelAwait(hir, tp.block) or hirHasTopLevelAwait(hir, tp.catch_block) or hirHasTopLevelAwait(hir, tp.finally_block);
+        },
+        .binary_op => blk: {
+            const bp = hir_mod.binopOf(hir, node);
+            break :blk hirHasTopLevelAwait(hir, bp.lhs) or hirHasTopLevelAwait(hir, bp.rhs);
+        },
+        .unary_op => hirHasTopLevelAwait(hir, hir_mod.unaryOf(hir, node).operand),
+        .logical_op => blk: {
+            const lp = hir_mod.logicalOf(hir, node);
+            break :blk hirHasTopLevelAwait(hir, lp.lhs) or hirHasTopLevelAwait(hir, lp.rhs);
+        },
+        .conditional => blk: {
+            const cp = hir_mod.conditionalOf(hir, node);
+            break :blk hirHasTopLevelAwait(hir, cp.cond) or hirHasTopLevelAwait(hir, cp.then_branch) or hirHasTopLevelAwait(hir, cp.else_branch);
+        },
+        .assignment => blk: {
+            const ap = hir_mod.assignmentOf(hir, node);
+            break :blk hirHasTopLevelAwait(hir, ap.target) or hirHasTopLevelAwait(hir, ap.value);
+        },
+        .call_expr, .new_expr => blk: {
+            const cp = hir_mod.callOf(hir, node);
+            if (hirHasTopLevelAwait(hir, cp.callee)) break :blk true;
+            for (hir_mod.callArgs(hir, node)) |a| {
+                if (hirHasTopLevelAwait(hir, a)) break :blk true;
+            }
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
+fn tryPackageJsonEntry(allocator: std.mem.Allocator, io: Io, pkg_dir: []const u8) !?[]u8 {
+    const pkg_path = try std.fs.path.resolve(allocator, &.{ pkg_dir, "package.json" });
+    defer allocator.free(pkg_path);
+    const raw = Io.Dir.cwd().readFileAlloc(io, pkg_path, allocator, std.Io.Limit.limited(256 * 1024)) catch return null;
+    defer allocator.free(raw);
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const obj = parsed.value.object;
+    // Prefer "module" -> "main" -> "exports" string entry.
+    const candidates = [_]?std.json.Value{ obj.get("module"), obj.get("main"), obj.get("exports") };
+    for (candidates) |maybe_v| {
+        const v = maybe_v orelse continue;
+        const rel: ?[]const u8 = switch (v) {
+            .string => |s| s,
+            .object => |eo| blk: {
+                if (eo.get(".")) |dot| {
+                    if (dot == .string) break :blk dot.string;
+                    if (dot == .object) {
+                        if (dot.object.get("import")) |im| if (im == .string) break :blk im.string;
+                        if (dot.object.get("default")) |df| if (df == .string) break :blk df.string;
+                    }
+                }
+                break :blk null;
+            },
+            else => null,
+        };
+        if (rel) |r| {
+            const cand = try std.fs.path.resolve(allocator, &.{ pkg_dir, r });
+            if (Io.Dir.cwd().access(io, cand, .{})) |_| return cand else |_| allocator.free(cand);
+        }
+    }
+    return null;
+}
+
 fn resolveModulePath(allocator: std.mem.Allocator, io: Io, base_dir: []const u8, spec: []const u8) !?[]u8 {
     if (!std.mem.startsWith(u8, spec, "./") and !std.mem.startsWith(u8, spec, "../") and !std.mem.startsWith(u8, spec, "/")) {
         // Walk parent directories for `node_modules/<spec>` resolution!
@@ -528,9 +656,10 @@ fn resolveModulePath(allocator: std.mem.Allocator, io: Io, base_dir: []const u8,
         const nm_exts = [_][]const u8{ "/index.ts", "/index.js", "/index.mjs", "/index.cjs", ".ts", ".js" };
         var depth: usize = 0;
         while (depth < 16) : (depth += 1) {
+            const nm = try std.fs.path.resolve(allocator, &.{ cur_dir, "node_modules", spec });
+            defer allocator.free(nm);
+            if (try tryPackageJsonEntry(allocator, io, nm)) |entry| return entry;
             for (nm_exts) |ext| {
-                const nm = try std.fs.path.resolve(allocator, &.{ cur_dir, "node_modules", spec });
-                defer allocator.free(nm);
                 const cand = try std.fmt.allocPrint(allocator, "{s}{s}", .{ nm, ext });
                 if (Io.Dir.cwd().access(io, cand, .{})) |_| return cand else |_| allocator.free(cand);
             }
@@ -546,6 +675,19 @@ fn resolveModulePath(allocator: std.mem.Allocator, io: Io, base_dir: []const u8,
     if (Io.Dir.cwd().access(io, base, .{})) |_| {
         return try allocator.dupe(u8, base);
     } else |_| {}
+
+    // TypeScript NodeNext `.js` -> `.ts`/`.tsx`/`.mts` and `.mjs` -> `.mts` remapping!
+    if (std.mem.endsWith(u8, base, ".js")) {
+        const stem = base[0 .. base.len - 3];
+        for ([_][]const u8{ ".ts", ".tsx", ".mts" }) |alt| {
+            const cand = try std.fmt.allocPrint(allocator, "{s}{s}", .{ stem, alt });
+            if (Io.Dir.cwd().access(io, cand, .{})) |_| return cand else |_| allocator.free(cand);
+        }
+    } else if (std.mem.endsWith(u8, base, ".mjs")) {
+        const stem = base[0 .. base.len - 4];
+        const cand = try std.fmt.allocPrint(allocator, "{s}.mts", .{stem});
+        if (Io.Dir.cwd().access(io, cand, .{})) |_| return cand else |_| allocator.free(cand);
+    }
 
     const exts = [_][]const u8{ ".ts", ".tsx", ".mts", ".js", ".mjs", ".cjs", ".json", "/index.ts", "/index.js" };
     for (exts) |ext| {

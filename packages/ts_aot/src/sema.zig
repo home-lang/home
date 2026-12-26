@@ -33,6 +33,8 @@ pub const InferredShape = struct {
     is_class: bool = true,
     is_sealed: bool = true,
     has_dynamic_mutation: bool = false,
+    has_subclasses: bool = false,
+    has_inheritance_cycle: bool = false,
     parent_name: ?[]u8 = null,
     parent_shape: ?ShapeId = null,
     fields: std.ArrayListUnmanaged(InferredField) = .empty,
@@ -60,6 +62,13 @@ pub const InferredShape = struct {
             if (std.mem.eql(u8, f.name, name)) return f.kind;
         }
         return null;
+    }
+
+    pub fn hasOwnMethod(self: *const InferredShape, name: []const u8) bool {
+        for (self.methods.items) |m| {
+            if (std.mem.eql(u8, m, name)) return true;
+        }
+        return false;
     }
 
     pub fn deinit(self: *InferredShape, allocator: std.mem.Allocator) void {
@@ -236,6 +245,10 @@ pub const ProgramSema = struct {
                         }
                     } else if (mod.hir.kindOf(member) == .fn_decl or mod.hir.kindOf(member) == .fn_expr) {
                         const fp = hir_mod.fnDeclOf(&mod.hir, member);
+                        if (fp.flags.is_constructor or (fp.name != hir_mod.none_node_id and mod.hir.kindOf(fp.name) == .identifier and std.mem.eql(u8, mod.sint.get(hir_mod.identifierOf(&mod.hir, fp.name).name), "constructor"))) {
+                            // Infer JS class fields initialized in `constructor` via `this.prop = ...`!
+                            try self.inferConstructorThisFields(&mod.hir, &mod.sint, fp.body, &shape);
+                        }
                         if (fp.name != hir_mod.none_node_id and mod.hir.kindOf(fp.name) == .identifier) {
                             const mname = mod.sint.get(hir_mod.identifierOf(&mod.hir, fp.name).name);
                             try shape.methods.append(self.allocator, try self.allocator.dupe(u8, mname));
@@ -250,33 +263,124 @@ pub const ProgramSema = struct {
         }
     }
 
-    fn resolveInheritance(self: *ProgramSema) !void {
-        // First link `parent_shape` IDs.
-        for (self.shapes.items) |*shape| {
-            if (shape.parent_name) |pn| {
-                shape.parent_shape = self.class_to_shape.get(pn);
-            }
-        }
-        // Then flatten ancestor fields in root-to-child order so every subclass layout
-        // is strictly prefix-compatible with its base class!
-        const n = self.shapes.items.len;
-        const resolved = try self.allocator.alloc(bool, n);
-        defer self.allocator.free(resolved);
-        @memset(resolved, false);
-
-        for (0..n) |i| {
-            try self.flattenShapeFields(i, resolved, 0);
+    fn inferConstructorThisFields(
+        self: *ProgramSema,
+        hir: *const Hir,
+        sint: *const StringInterner,
+        node: NodeId,
+        shape: *InferredShape,
+    ) !void {
+        if (node == hir_mod.none_node_id) return;
+        switch (hir.kindOf(node)) {
+            .block_stmt => {
+                for (hir_mod.blockStmts(hir, node)) |s| try self.inferConstructorThisFields(hir, sint, s, shape);
+            },
+            .if_stmt => {
+                const ip = hir_mod.ifOf(hir, node);
+                try self.inferConstructorThisFields(hir, sint, ip.then_branch, shape);
+                try self.inferConstructorThisFields(hir, sint, ip.else_branch, shape);
+            },
+            .assignment => {
+                const ap = hir_mod.assignmentOf(hir, node);
+                if (ap.target != hir_mod.none_node_id and hir.kindOf(ap.target) == .member_access) {
+                    const mp = hir_mod.memberOf(hir, ap.target);
+                    if (mp.object != hir_mod.none_node_id and hir.kindOf(mp.object) == .this_expr) {
+                        const fname = sint.get(mp.name);
+                        const fkind = inferFieldKindFromHir(hir, sint, ap.value);
+                        if (shape.findFieldSlot(fname)) |slot| {
+                            // Widen existing i64 field to f64 if assigned a float!
+                            if (slot < shape.fields.items.len and shape.fields.items[slot].kind == .i64_val and fkind == .f64_val) {
+                                shape.fields.items[slot].kind = .f64_val;
+                            }
+                        } else {
+                            try shape.fields.append(self.allocator, .{
+                                .name = try self.allocator.dupe(u8, fname),
+                                .kind = if (fkind == .nanbox) .i64_val else fkind,
+                                .slot_index = @intCast(shape.fields.items.len),
+                            });
+                        }
+                    }
+                }
+            },
+            else => {},
         }
     }
 
-    fn flattenShapeFields(self: *ProgramSema, idx: usize, resolved: []bool, depth: usize) !void {
-        if (resolved[idx] or depth >= 32) return;
-        resolved[idx] = true;
+    /// True if any subclass of `base_sid` overrides `method_name`.
+    pub fn isMethodOverridden(self: *const ProgramSema, base_sid: ShapeId, method_name: []const u8) bool {
+        if (base_sid == 0 or base_sid > self.shapes.items.len) return false;
+        if (!self.shapes.items[base_sid - 1].has_subclasses) return false;
+        for (self.shapes.items) |*sh| {
+            if (sh.id == base_sid) continue;
+            if (!sh.hasOwnMethod(method_name)) continue;
+            // Walk ancestry to see if `sh` inherits from `base_sid`.
+            var cur = sh.parent_shape;
+            var steps: usize = 0;
+            while (cur) |cid| : (steps += 1) {
+                if (steps >= 64) break;
+                if (cid == base_sid) return true;
+                cur = if (cid > 0 and cid <= self.shapes.items.len) self.shapes.items[cid - 1].parent_shape else null;
+            }
+        }
+        return false;
+    }
+
+    fn resolveInheritance(self: *ProgramSema) !void {
+        // First link `parent_shape` IDs and mark base classes with `has_subclasses = true`.
+        for (self.shapes.items) |*shape| {
+            if (shape.parent_name) |pn| {
+                if (self.class_to_shape.get(pn)) |psid| {
+                    shape.parent_shape = psid;
+                    if (psid > 0 and psid <= self.shapes.items.len and psid != shape.id) {
+                        self.shapes.items[psid - 1].has_subclasses = true;
+                    }
+                }
+            }
+        }
+        // Propagate `has_subclasses` transitively up multi-level inheritance chains.
+        for (self.shapes.items) |*shape| {
+            var cur = shape.parent_shape;
+            var steps: usize = 0;
+            while (cur) |psid| : (steps += 1) {
+                if (steps >= 64 or psid == 0 or psid > self.shapes.items.len) break;
+                self.shapes.items[psid - 1].has_subclasses = true;
+                cur = self.shapes.items[psid - 1].parent_shape;
+            }
+        }
+        // Then flatten ancestor fields in root-to-child order using 3-color DFS (0=unvisited, 1=visiting, 2=done)
+        // so inheritance cycles are explicitly flagged instead of silently truncated.
+        const n = self.shapes.items.len;
+        const color = try self.allocator.alloc(u8, n);
+        defer self.allocator.free(color);
+        @memset(color, 0);
+
+        for (0..n) |i| {
+            try self.flattenShapeFields(i, color);
+        }
+    }
+
+    fn flattenShapeFields(self: *ProgramSema, idx: usize, color: []u8) !void {
+        if (color[idx] == 2) return;
+        if (color[idx] == 1) {
+            self.shapes.items[idx].has_inheritance_cycle = true;
+            try self.recordDeopt(.shape_mutation, "<class>", self.shapes.items[idx].name, 0, 100, "cyclic class inheritance hierarchy detected", "Remove circular `extends` relationship between classes");
+            return;
+        }
+        color[idx] = 1;
+        defer color[idx] = 2;
         const parent_sid = self.shapes.items[idx].parent_shape orelse return;
         if (parent_sid == 0 or parent_sid > self.shapes.items.len) return;
         const pidx = parent_sid - 1;
-        if (pidx == idx) return;
-        try self.flattenShapeFields(pidx, resolved, depth + 1);
+        if (pidx == idx) {
+            self.shapes.items[idx].has_inheritance_cycle = true;
+            return;
+        }
+        if (color[pidx] == 1) {
+            self.shapes.items[idx].has_inheritance_cycle = true;
+            self.shapes.items[pidx].has_inheritance_cycle = true;
+            return;
+        }
+        try self.flattenShapeFields(pidx, color);
 
         // Build combined field list: all parent fields first, then non-shadowed own fields.
         var merged: std.ArrayListUnmanaged(InferredField) = .empty;
@@ -324,13 +428,13 @@ pub const ProgramSema = struct {
                 for (hir_mod.blockStmts(hir, id)) |s| try self.analyzeNode(mod, s, fn_name, loop_depth);
             },
             .export_decl => try self.analyzeNode(mod, hir_mod.exportOf(hir, id).decl, fn_name, loop_depth),
-            .fn_decl, .fn_expr => {
+            .fn_decl, .fn_expr, .arrow_fn => {
                 const fp = hir_mod.fnDeclOf(hir, id);
                 const cur_fn = if (fp.name != hir_mod.none_node_id and hir.kindOf(fp.name) == .identifier)
                     sint.get(hir_mod.identifierOf(hir, fp.name).name)
                 else
                     fn_name;
-                // Check for untyped `any` parameters.
+                // Check for untyped `any` parameters & analyze default value expressions.
                 for (hir_mod.fnParams(hir, id)) |pid| {
                     const pp = hir_mod.parameterOf(hir, pid);
                     if (pp.type_annotation != hir_mod.none_node_id and hir.kindOf(pp.type_annotation) == .type_ref) {
@@ -339,10 +443,26 @@ pub const ProgramSema = struct {
                             try self.recordDeopt(.untyped_prop_access, mod.path, cur_fn, loop_depth, 30, "parameter typed as `any` forces NaN-boxed dynamic property/call fallbacks", "Replace `any` with a concrete interface, class, or `unknown` + type guard");
                         }
                     }
+                    try self.analyzeNode(mod, pp.default_value, cur_fn, loop_depth);
                 }
                 try self.analyzeNode(mod, fp.body, cur_fn, loop_depth);
             },
-            .while_stmt => {
+            .class_decl, .class_expr => {
+                const cp = hir_mod.classOf(hir, id);
+                const cname = if (cp.name != hir_mod.none_node_id and hir.kindOf(cp.name) == .identifier)
+                    sint.get(hir_mod.identifierOf(hir, cp.name).name)
+                else
+                    fn_name;
+                for (hir_mod.classMembers(hir, id)) |member| {
+                    if (hir.kindOf(member) == .object_property) {
+                        const op = hir_mod.objectPropertyOf(hir, member);
+                        try self.analyzeNode(mod, op.value, cname, loop_depth);
+                    } else {
+                        try self.analyzeNode(mod, member, cname, loop_depth);
+                    }
+                }
+            },
+            .while_stmt, .do_while_stmt => {
                 const wp = hir_mod.whileOf(hir, id);
                 try self.analyzeNode(mod, wp.cond, fn_name, loop_depth +| 1);
                 try self.analyzeNode(mod, wp.body, fn_name, loop_depth +| 1);
@@ -354,6 +474,68 @@ pub const ProgramSema = struct {
                 try self.analyzeNode(mod, fp.update, fn_name, loop_depth +| 1);
                 try self.analyzeNode(mod, fp.body, fn_name, loop_depth +| 1);
             },
+            .for_of_stmt, .for_in_stmt => {
+                const fp = hir_mod.forInOf(hir, id);
+                try self.analyzeNode(mod, fp.source, fn_name, loop_depth);
+                try self.analyzeNode(mod, fp.body, fn_name, loop_depth +| 1);
+            },
+            .try_stmt => {
+                const tp = hir_mod.tryOf(hir, id);
+                try self.analyzeNode(mod, tp.block, fn_name, loop_depth);
+                try self.analyzeNode(mod, tp.catch_block, fn_name, loop_depth);
+                try self.analyzeNode(mod, tp.finally_block, fn_name, loop_depth);
+            },
+            .switch_stmt => {
+                const sp = hir_mod.switchOf(hir, id);
+                try self.analyzeNode(mod, sp.discriminant, fn_name, loop_depth);
+                for (hir.childSlice(sp.cases_start, sp.cases_len)) |cid| {
+                    const cp = hir_mod.switchCaseOf(hir, cid);
+                    try self.analyzeNode(mod, cp.value, fn_name, loop_depth);
+                    for (hir.childSlice(cp.stmts_start, cp.stmts_len)) |st| {
+                        try self.analyzeNode(mod, st, fn_name, loop_depth);
+                    }
+                }
+            },
+            .labeled_stmt => try self.analyzeNode(mod, hir_mod.labeledStmtOf(hir, id).body, fn_name, loop_depth),
+            .throw_stmt => try self.analyzeNode(mod, hir_mod.throwOf(hir, id).value, fn_name, loop_depth),
+            .conditional => {
+                const cp = hir_mod.conditionalOf(hir, id);
+                try self.analyzeNode(mod, cp.cond, fn_name, loop_depth);
+                try self.analyzeNode(mod, cp.then_branch, fn_name, loop_depth);
+                try self.analyzeNode(mod, cp.else_branch, fn_name, loop_depth);
+            },
+            .logical_op => {
+                const lp = hir_mod.logicalOf(hir, id);
+                try self.analyzeNode(mod, lp.lhs, fn_name, loop_depth);
+                try self.analyzeNode(mod, lp.rhs, fn_name, loop_depth);
+            },
+            .assignment => {
+                const ap = hir_mod.assignmentOf(hir, id);
+                try self.analyzeNode(mod, ap.target, fn_name, loop_depth);
+                try self.analyzeNode(mod, ap.value, fn_name, loop_depth);
+            },
+            .array_literal => {
+                const al = hir_mod.arrayLiteralOf(hir, id);
+                for (hir.childSlice(al.elements_start, al.elements_len)) |el| {
+                    try self.analyzeNode(mod, el, fn_name, loop_depth);
+                }
+            },
+            .template_literal => {
+                const tl = hir_mod.templateLiteralOf(hir, id);
+                for (hir.childSlice(tl.exprs_start, tl.exprs_len)) |ex| {
+                    try self.analyzeNode(mod, ex, fn_name, loop_depth);
+                }
+            },
+            .member_access => try self.analyzeNode(mod, hir_mod.memberOf(hir, id).object, fn_name, loop_depth),
+            .element_access => {
+                const ep = hir_mod.elementOf(hir, id);
+                try self.analyzeNode(mod, ep.object, fn_name, loop_depth);
+                try self.analyzeNode(mod, ep.index, fn_name, loop_depth);
+            },
+            .as_expr, .satisfies_expr, .type_assertion, .non_null_expr => try self.analyzeNode(mod, hir_mod.asExpressionOf(hir, id).expr, fn_name, loop_depth),
+            .spread => try self.analyzeNode(mod, hir_mod.spreadOf(hir, id).expression, fn_name, loop_depth),
+            .await_expr => try self.analyzeNode(mod, hir_mod.awaitExprOf(hir, id).expr, fn_name, loop_depth),
+            .yield_expr => try self.analyzeNode(mod, hir_mod.yieldExprOf(hir, id).expr, fn_name, loop_depth),
             .if_stmt => {
                 const ip = hir_mod.ifOf(hir, id);
                 try self.analyzeNode(mod, ip.cond, fn_name, loop_depth);
@@ -422,6 +604,7 @@ pub const ProgramSema = struct {
                 } else {
                     self.dynamic_calls += 1;
                 }
+                try self.analyzeNode(mod, cp.callee, fn_name, loop_depth);
                 for (hir_mod.callArgs(hir, id)) |arg| try self.analyzeNode(mod, arg, fn_name, loop_depth);
             },
             .object_literal => {
