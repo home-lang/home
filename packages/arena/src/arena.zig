@@ -117,7 +117,7 @@ pub const Arena = struct {
                 self.live_bytes += (new_len - buf.len);
                 if (self.live_bytes > self.peak_live_bytes) self.peak_live_bytes = self.live_bytes;
             } else if (new_len < buf.len) {
-                self.live_bytes -= (buf.len - new_len);
+                self.live_bytes -|= (buf.len - new_len);
             }
         }
         return ok;
@@ -132,7 +132,7 @@ pub const Arena = struct {
             self.live_bytes += (new_len - buf.len);
             if (self.live_bytes > self.peak_live_bytes) self.peak_live_bytes = self.live_bytes;
         } else if (new_len < buf.len) {
-            self.live_bytes -= (buf.len - new_len);
+            self.live_bytes -|= (buf.len - new_len);
         }
         return ptr;
     }

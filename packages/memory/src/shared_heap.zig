@@ -54,7 +54,7 @@ pub const SharedHeap = struct {
     free_list: ?*FreeBlock,
     total_allocated: usize,
     /// Track dynamically allocated regions for proper cleanup
-    allocated_regions: std.ArrayList([*]u8),
+    allocated_regions: std.ArrayList([]align(@alignOf(FreeBlock)) u8),
 
     const FreeBlock = struct {
         size: usize,
@@ -71,20 +71,14 @@ pub const SharedHeap = struct {
             .parent_allocator = parent,
             .free_list = null,
             .total_allocated = 0,
-            .allocated_regions = std.ArrayList([*]u8).empty,
+            .allocated_regions = std.ArrayList([]align(@alignOf(FreeBlock)) u8).empty,
         };
     }
 
     pub fn deinit(self: *SharedHeap) void {
-        // Free all dynamically allocated regions
-        for (self.allocated_regions.items) |ptr| {
-            // Find the corresponding region to get the size
-            for (self.regions.items) |region| {
-                if (region.start == @intFromPtr(ptr)) {
-                    self.parent_allocator.free(ptr[0..region.size]);
-                    break;
-                }
-            }
+        // Free all dynamically allocated regions with matching FreeBlock alignment
+        for (self.allocated_regions.items) |slice| {
+            self.parent_allocator.free(slice);
         }
         self.allocated_regions.deinit(self.parent_allocator);
         self.regions.deinit(self.parent_allocator);
@@ -92,6 +86,18 @@ pub const SharedHeap = struct {
 
     /// Register a memory region (user, kernel, or shared)
     pub fn registerRegion(self: *SharedHeap, region: MemoryRegion) !void {
+        // Validate region bounds and alignment before mutating state
+        const region_end = std.math.add(usize, region.start, region.size) catch return AllocatorError.OutOfMemory;
+        var aligned_start: usize = region.start;
+        var usable_size: usize = region.size;
+        if (region.writable) {
+            aligned_start = std.mem.alignForward(usize, region.start, @alignOf(FreeBlock));
+            if (aligned_start >= region_end or region_end - aligned_start < @sizeOf(FreeBlock)) {
+                return AllocatorError.OutOfMemory;
+            }
+            usable_size = region_end - aligned_start;
+        }
+
         // Check for overlaps with existing regions
         for (self.regions.items) |existing| {
             if (existing.overlaps(region)) {
@@ -103,8 +109,8 @@ pub const SharedHeap = struct {
 
         // Add region to free list if it's allocatable
         if (region.writable) {
-            const block: *FreeBlock = @ptrFromInt(region.start);
-            block.size = region.size;
+            const block: *FreeBlock = @ptrFromInt(aligned_start);
+            block.size = usable_size;
             block.next = self.free_list;
             self.free_list = block;
         }
@@ -138,66 +144,85 @@ pub const SharedHeap = struct {
 
     fn alloc(ctx: *anyopaque, len: usize, ptr_align: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
         const self: *SharedHeap = @ptrCast(@alignCast(ctx));
+        _ = ret_addr;
+
+        if (len == 0) return null;
 
         const alignment = @max(ptr_align.toByteUnits(), @alignOf(FreeBlock));
         const min_payload = if (@sizeOf(FreeBlock) > BLOCK_HEADER_SIZE) @sizeOf(FreeBlock) - BLOCK_HEADER_SIZE else 0;
         const alloc_len = @max(len, min_payload);
         const total_size = std.math.add(usize, alloc_len, BLOCK_HEADER_SIZE) catch return null;
 
-        // Search free list for suitable block
-        var current = &self.free_list;
-        while (current.*) |block| {
-            const block_addr = @intFromPtr(block);
-            const aligned_addr = std.mem.alignForward(usize, block_addr + BLOCK_HEADER_SIZE, alignment);
-            const aligned_size = std.math.add(usize, aligned_addr - block_addr, alloc_len) catch {
-                current = &block.next;
-                continue;
-            };
+        // Try up to 2 passes: initial free-list search, then at most one heap growth
+        // (eliminating unbounded recursive retry on large alignments).
+        var attempt: u8 = 0;
+        while (attempt < 2) : (attempt += 1) {
+            var current = &self.free_list;
+            while (current.*) |block| {
+                const block_addr = @intFromPtr(block);
+                const min_data = std.math.add(usize, block_addr, BLOCK_HEADER_SIZE) catch {
+                    current = &block.next;
+                    continue;
+                };
+                const aligned_addr = std.mem.alignForward(usize, min_data, alignment);
+                const aligned_size = std.math.add(usize, aligned_addr - block_addr, alloc_len) catch {
+                    current = &block.next;
+                    continue;
+                };
 
-            if (block.size >= aligned_size) {
-                // Remove from free list
-                current.* = block.next;
+                if (block.size >= aligned_size) {
+                    // Remove from free list
+                    current.* = block.next;
 
-                // Split block only if the aligned remainder can hold a FreeBlock
-                const split_addr = std.mem.alignForward(usize, block_addr + aligned_size, @alignOf(FreeBlock));
-                const block_end = block_addr + block.size;
-                var consumed_total = block.size;
-                if (split_addr < block_end and block_end - split_addr >= @sizeOf(FreeBlock)) {
-                    const new_block: *FreeBlock = @ptrFromInt(split_addr);
-                    new_block.size = block_end - split_addr;
-                    new_block.next = self.free_list;
-                    self.free_list = new_block;
-                    consumed_total = split_addr - block_addr;
+                    // Split block only if the aligned remainder can hold a FreeBlock
+                    const split_addr = std.mem.alignForward(usize, block_addr + aligned_size, @alignOf(FreeBlock));
+                    const block_end = block_addr + block.size;
+                    var consumed_total = block.size;
+                    if (split_addr < block_end and block_end - split_addr >= @sizeOf(FreeBlock)) {
+                        const new_block: *FreeBlock = @ptrFromInt(split_addr);
+                        new_block.size = block_end - split_addr;
+                        new_block.next = self.free_list;
+                        self.free_list = new_block;
+                        consumed_total = split_addr - block_addr;
+                    }
+
+                    // Store actual reclaimable payload size from (aligned_addr - BLOCK_HEADER_SIZE)
+                    const reclaimable_payload = (block_addr + consumed_total) - aligned_addr;
+                    const size_ptr: *usize = @ptrFromInt(aligned_addr - BLOCK_HEADER_SIZE);
+                    size_ptr.* = reclaimable_payload;
+
+                    self.stats.recordAlloc(len);
+                    self.total_allocated += reclaimable_payload + BLOCK_HEADER_SIZE;
+
+                    return @ptrFromInt(aligned_addr);
                 }
 
-                // Store actual reclaimable payload size from (aligned_addr - BLOCK_HEADER_SIZE)
-                const reclaimable_payload = (block_addr + consumed_total) - aligned_addr;
-                const size_ptr: *usize = @ptrFromInt(aligned_addr - BLOCK_HEADER_SIZE);
-                size_ptr.* = reclaimable_payload;
-
-                self.stats.recordAlloc(len);
-                self.total_allocated += reclaimable_payload + BLOCK_HEADER_SIZE;
-
-                return @ptrFromInt(aligned_addr);
+                current = &block.next;
             }
 
-            current = &block.next;
-        }
+            // Only attempt growth once
+            if (attempt > 0 or !self.config.auto_grow) break;
 
-        // Try to grow heap if enabled
-        if (self.config.auto_grow) {
-            const growth_size = @max(
-                self.config.min_growth,
-                @as(usize, @intFromFloat(@as(f64, @floatFromInt(total_size)) * self.config.growth_factor)),
-            );
+            // Include alignment padding so the newly grown region always satisfies `aligned_size`
+            const padded_required = std.math.add(usize, total_size, alignment) catch return null;
+            const gf = if (std.math.isNan(self.config.growth_factor) or !std.math.isFinite(self.config.growth_factor) or self.config.growth_factor < 1.0)
+                1.0
+            else
+                self.config.growth_factor;
+            const raw_scaled = @as(f64, @floatFromInt(padded_required)) * gf;
+            const max_usize_f: f64 = @floatFromInt(std.math.maxInt(usize));
+            const scaled: usize = if (!std.math.isFinite(raw_scaled) or raw_scaled >= max_usize_f)
+                std.math.maxInt(usize)
+            else
+                @intFromFloat(raw_scaled);
+            const growth_size = @max(self.config.min_growth, @max(padded_required, scaled));
 
-            // Check max size limit
-            if (self.config.max_size > 0 and self.total_allocated + growth_size > self.config.max_size) {
+            if (self.config.max_size > 0 and (growth_size > self.config.max_size or self.total_allocated > self.config.max_size - growth_size)) {
                 return null;
             }
 
-            // Allocate new region from parent
-            const new_memory = self.parent_allocator.alloc(u8, growth_size) catch return null;
+            // Allocate aligned region from parent so `*FreeBlock` cast is always properly aligned
+            const new_memory = self.parent_allocator.alignedAlloc(u8, .fromByteUnits(@alignOf(FreeBlock)), growth_size) catch return null;
             const region = MemoryRegion{
                 .start = @intFromPtr(new_memory.ptr),
                 .size = growth_size,
@@ -207,16 +232,16 @@ pub const SharedHeap = struct {
                 .executable = false,
             };
 
-            // Track allocated region for cleanup
-            self.allocated_regions.append(self.parent_allocator, new_memory.ptr) catch {
+            self.allocated_regions.append(self.parent_allocator, new_memory) catch {
                 self.parent_allocator.free(new_memory);
                 return null;
             };
 
-            self.registerRegion(region) catch return null;
-
-            // Retry allocation
-            return alloc(ctx, len, ptr_align, ret_addr);
+            self.registerRegion(region) catch {
+                _ = self.allocated_regions.pop();
+                self.parent_allocator.free(new_memory);
+                return null;
+            };
         }
 
         return null;
@@ -227,21 +252,21 @@ pub const SharedHeap = struct {
         _ = buf_align;
         _ = ret_addr;
 
+        if (buf.len == 0) return new_len == 0;
+
         // Get current block size
         const size_ptr: *usize = @ptrFromInt(@intFromPtr(buf.ptr) - BLOCK_HEADER_SIZE);
         const old_size = size_ptr.*;
 
         if (new_len <= old_size) {
-            // Shrinking - succeeds in place without shrinking stored capacity
-            // (so free() always sees the full reserved block >= @sizeOf(FreeBlock)).
-            if (new_len < buf.len) {
+            if (new_len > buf.len) {
+                self.stats.recordAlloc(new_len - buf.len);
+            } else if (new_len < buf.len) {
                 self.stats.recordFree(buf.len - new_len);
             }
             return true;
         }
 
-        // Growing - check if we can expand in place
-        // For simplicity, return false to force reallocation
         return false;
     }
 
@@ -249,6 +274,8 @@ pub const SharedHeap = struct {
         const self: *SharedHeap = @ptrCast(@alignCast(ctx));
         _ = buf_align;
         _ = ret_addr;
+
+        if (buf.len == 0) return;
 
         // Get block size (guaranteed >= @sizeOf(FreeBlock) - BLOCK_HEADER_SIZE)
         const header_addr = @intFromPtr(buf.ptr) - BLOCK_HEADER_SIZE;

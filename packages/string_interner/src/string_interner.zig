@@ -59,7 +59,11 @@ const SHARD_BITS: u32 = 6;
 const LOCAL_BITS: u32 = 32 - SHARD_BITS; // 26
 const SHARD_MASK: u32 = N_SHARDS - 1; // 0x3F
 const LOCAL_MASK: u32 = (@as(u32, 1) << @intCast(LOCAL_BITS)) - 1; // 0x03FF_FFFF
-const MAX_LOCAL: u32 = LOCAL_MASK; // largest valid local index
+const MAX_CHUNKS: usize = 20;
+const FIRST_CHUNK_CAP: u32 = 64;
+// Chunks 0..19 hold sum_{k=0..19} (64 << k) = (64 << 20) - 64 = 67,108,800 entries.
+// Capping MAX_LOCAL here avoids allocating a 1 GiB chunk 20 for the final 63 entries.
+const MAX_LOCAL: u32 = (FIRST_CHUNK_CAP << 20) - FIRST_CHUNK_CAP;
 const HOT_CACHE_LEN: usize = 64;
 const HOT_CACHE_MASK: u64 = HOT_CACHE_LEN - 1;
 
@@ -118,14 +122,21 @@ pub const RwLock = struct {
     }
 
     pub fn lockShared(self: *RwLock) void {
+        var spins: u32 = 0;
         while (true) {
             const s = self.state.load(.acquire);
-            if ((s & WRITER_BIT) == 0) {
+            if ((s & WRITER_BIT) == 0 and s < WRITER_BIT - 1) {
                 if (self.state.cmpxchgWeak(s, s + 1, .acquire, .monotonic) == null) {
                     return;
                 }
             }
-            std.atomic.spinLoopHint();
+            spins +|= 1;
+            if (spins >= 64) {
+                std.Thread.yield() catch {};
+                spins = 0;
+            } else {
+                std.atomic.spinLoopHint();
+            }
         }
     }
 
@@ -154,9 +165,6 @@ pub const RwLock = struct {
         _ = self.state.fetchAnd(~WRITER_BIT, .release);
     }
 };
-
-const MAX_CHUNKS: usize = 21;
-const FIRST_CHUNK_CAP: u32 = 64;
 
 inline fn chunkCapacity(chunk_idx: usize) usize {
     return @as(usize, FIRST_CHUNK_CAP) << @intCast(chunk_idx);
@@ -332,10 +340,10 @@ pub const Interner = struct {
 
         const key: PrehashedString = .{ .bytes = bytes, .hash = hash };
 
-        // Read path: optimistic shared-lock lookup.
+        // Read path: optimistic shared-lock lookup. Never mutate `hot_cache`
+        // under `lockShared()` so concurrent readers never bounce cache lines.
         shard.mu.lockShared();
         if (shard.table.getAdapted(key, PrehashedStringContext{})) |local| {
-            shard.remember(hash, local);
             shard.mu.unlockShared();
             return packId(shard_idx, local);
         }

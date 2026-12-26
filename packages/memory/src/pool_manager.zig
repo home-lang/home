@@ -45,11 +45,17 @@ pub const PoolManager = struct {
 
     pub fn initWithConfigs(parent: std.mem.Allocator, configs: []const PoolConfig) !PoolManager {
         var pools = try std.ArrayList(ManagedPool).initCapacity(parent, configs.len);
-        errdefer pools.deinit(parent);
+        errdefer {
+            for (pools.items) |*managed| {
+                managed.pool.deinit();
+            }
+            pools.deinit(parent);
+        }
 
         // Create pools for each size class
         for (configs) |config| {
-            const pool = try Pool.init(parent, config.block_size, config.initial_count);
+            var pool = try Pool.init(parent, config.block_size, config.initial_count);
+            errdefer pool.deinit();
             try pools.append(parent, .{
                 .pool = pool,
                 .config = config,
@@ -57,11 +63,19 @@ pub const PoolManager = struct {
             });
         }
 
-        // Set fallback threshold to largest pool size
-        const fallback_threshold = if (configs.len > 0)
-            configs[configs.len - 1].block_size
+        // Sort pools by effective block_size ascending so `findPool` always picks
+        // the smallest fitting pool even when caller configs are unsorted.
+        std.mem.sort(ManagedPool, pools.items, {}, struct {
+            fn lessThan(_: void, a: ManagedPool, b: ManagedPool) bool {
+                return a.pool.block_size < b.pool.block_size;
+            }
+        }.lessThan);
+
+        // Set fallback threshold to the true largest pool block size.
+        const fallback_threshold = if (pools.items.len > 0)
+            pools.items[pools.items.len - 1].pool.block_size
         else
-            4096;
+            0;
 
         return .{
             .pools = pools,
@@ -127,15 +141,28 @@ pub const PoolManager = struct {
         if (self.findPoolForPointer(buf.ptr)) |old_idx| {
             // Never pass a pool-allocated pointer to parent_allocator.rawResize!
             if (self.findPool(new_len)) |new_idx| {
-                if (old_idx == new_idx and new_len <= self.pools.items[old_idx].config.block_size) {
+                if (old_idx == new_idx and new_len <= self.pools.items[old_idx].pool.block_size) {
+                    if (new_len > buf.len) {
+                        self.stats.recordAlloc(new_len - buf.len);
+                    } else if (new_len < buf.len) {
+                        self.stats.recordFree(buf.len - new_len);
+                    }
                     return true;
                 }
             }
             return false;
         }
 
-        // Pointer came from parent allocator; delegate resize safely
-        return self.parent_allocator.rawResize(buf, buf_align, new_len, ret_addr);
+        // Pointer came from parent allocator; delegate resize safely and keep stats in sync.
+        const ok = self.parent_allocator.rawResize(buf, buf_align, new_len, ret_addr);
+        if (ok) {
+            if (new_len > buf.len) {
+                self.stats.recordAlloc(new_len - buf.len);
+            } else if (new_len < buf.len) {
+                self.stats.recordFree(buf.len - new_len);
+            }
+        }
+        return ok;
     }
 
     fn free(ctx: *anyopaque, buf: []u8, buf_align: std.mem.Alignment, ret_addr: usize) void {
@@ -184,20 +211,11 @@ pub const PoolManager = struct {
         return null;
     }
 
-    /// Get statistics for all pools
+    /// Get aggregate statistics for all managed allocations (pool + parent fallback).
+    /// `self.stats` already records every allocation and free across all pools and
+    /// parent fallback, so returning it directly avoids double-counting.
     pub fn getStats(self: *const PoolManager) MemStats {
-        var total_stats = self.stats;
-
-        for (self.pools.items) |managed| {
-            const pool_stats = managed.pool.getStats();
-            total_stats.total_allocated += pool_stats.total_allocated;
-            total_stats.current_usage += pool_stats.current_usage;
-            total_stats.peak_usage = @max(total_stats.peak_usage, pool_stats.peak_usage);
-            total_stats.num_allocations += pool_stats.num_allocations;
-            total_stats.num_frees += pool_stats.num_frees;
-        }
-
-        return total_stats;
+        return self.stats;
     }
 
     /// Get pool utilization statistics
@@ -231,8 +249,9 @@ pub const PoolManager = struct {
 
     /// Add a new pool with custom configuration
     pub fn addPool(self: *PoolManager, config: PoolConfig) !void {
-        const pool = try Pool.init(self.parent_allocator, config.block_size, config.initial_count);
-        try self.pools.append(.{
+        var pool = try Pool.init(self.parent_allocator, config.block_size, config.initial_count);
+        errdefer pool.deinit();
+        try self.pools.append(self.parent_allocator, .{
             .pool = pool,
             .config = config,
             .active_allocations = 0,

@@ -10,6 +10,7 @@ pub const Pool = struct {
     block_count: usize,
     free_list: ?*FreeNode,
     buffer: []align(@alignOf(FreeNode)) u8,
+    occupied_bits: []u64,
     stats: MemStats,
     parent_allocator: std.mem.Allocator,
 
@@ -24,12 +25,18 @@ pub const Pool = struct {
         const actual_block_size = padded_size & ~@as(usize, alignment - 1);
         const buffer_size = std.math.mul(usize, actual_block_size, block_count) catch return AllocatorError.OutOfMemory;
         const buffer = parent.alignedAlloc(u8, .fromByteUnits(alignment), buffer_size) catch return AllocatorError.OutOfMemory;
+        errdefer parent.free(buffer);
+
+        const bit_words = (block_count + 63) / 64;
+        const occupied_bits = parent.alloc(u64, bit_words) catch return AllocatorError.OutOfMemory;
+        @memset(occupied_bits, 0);
 
         var pool = Pool{
             .block_size = actual_block_size,
             .block_count = block_count,
             .free_list = null,
             .buffer = buffer,
+            .occupied_bits = occupied_bits,
             .stats = MemStats.init(),
             .parent_allocator = parent,
         };
@@ -46,6 +53,7 @@ pub const Pool = struct {
     }
 
     pub fn deinit(self: *Pool) void {
+        self.parent_allocator.free(self.occupied_bits);
         self.parent_allocator.free(self.buffer);
     }
 
@@ -61,6 +69,19 @@ pub const Pool = struct {
         };
     }
 
+    fn blockIndex(self: *const Pool, ptr: [*]u8) ?usize {
+        if (self.block_count == 0) return null;
+        const start = @intFromPtr(self.buffer.ptr);
+        const end = start + self.buffer.len;
+        const addr = @intFromPtr(ptr);
+        if (addr < start or addr >= end) return null;
+        const offset = addr - start;
+        if (offset % self.block_size != 0) return null;
+        const idx = offset / self.block_size;
+        if (idx >= self.block_count) return null;
+        return idx;
+    }
+
     fn alloc(ctx: *anyopaque, len: usize, ptr_align: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
         const self: *Pool = @ptrCast(@alignCast(ctx));
         _ = ret_addr;
@@ -71,9 +92,13 @@ pub const Pool = struct {
 
         const node = self.free_list orelse return null; // Pool exhausted
         self.free_list = node.next;
+        const ptr: [*]u8 = @ptrCast(node);
+        if (self.blockIndex(ptr)) |idx| {
+            self.occupied_bits[idx / 64] |= (@as(u64, 1) << @intCast(idx % 64));
+        }
         self.stats.recordAlloc(self.block_size);
 
-        return @ptrCast(node);
+        return ptr;
     }
 
     fn resize(ctx: *anyopaque, buf: []u8, buf_align: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
@@ -88,6 +113,12 @@ pub const Pool = struct {
         const self: *Pool = @ptrCast(@alignCast(ctx));
         _ = buf_align;
         _ = ret_addr;
+
+        const idx = self.blockIndex(buf.ptr) orelse return;
+        const mask = @as(u64, 1) << @intCast(idx % 64);
+        // Guard against double-free creating a cycle in `free_list`.
+        if ((self.occupied_bits[idx / 64] & mask) == 0) return;
+        self.occupied_bits[idx / 64] &= ~mask;
 
         const node: *FreeNode = @ptrCast(@alignCast(buf.ptr));
         node.next = self.free_list;

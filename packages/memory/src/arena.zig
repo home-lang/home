@@ -106,20 +106,32 @@ pub const Arena = struct {
 
     /// Grow the arena by allocating a new buffer segment
     fn grow(self: *Arena, min_size: usize) !bool {
-        // Calculate new buffer size, clamping the float→int conversion so
-        // a very large current_size × growth_factor can't overflow usize.
+        if (self.config.max_size > 0 and self.total_capacity >= self.config.max_size) {
+            return false;
+        }
+
+        // Calculate new buffer size, sanitizing growth_factor and clamping float→int.
         const current_size = self.buffer.len;
-        const raw = @as(f64, @floatFromInt(current_size)) * self.config.growth_factor;
-        const from_growth: usize = if (raw >= @as(f64, @floatFromInt(std.math.maxInt(usize))))
+        const gf = if (std.math.isNan(self.config.growth_factor) or !std.math.isFinite(self.config.growth_factor) or self.config.growth_factor < 1.0)
+            1.0
+        else
+            self.config.growth_factor;
+        const raw = @as(f64, @floatFromInt(current_size)) * gf;
+        const max_usize_f: f64 = @floatFromInt(std.math.maxInt(usize));
+        const from_growth: usize = if (!std.math.isFinite(raw) or raw >= max_usize_f)
             std.math.maxInt(usize)
         else
             @intFromFloat(raw);
-        const growth_size = @max(min_size, from_growth);
+        var growth_size = @max(min_size, from_growth);
 
-        // Check max size limit with overflow-safe arithmetic.
+        // Check max size limit with overflow-safe arithmetic and clamp to remaining capacity.
         if (self.config.max_size > 0) {
-            if (growth_size > self.config.max_size - self.total_capacity) {
+            const remaining = self.config.max_size - self.total_capacity;
+            if (min_size > remaining) {
                 return false;
+            }
+            if (growth_size > remaining) {
+                growth_size = remaining;
             }
         }
 

@@ -65,16 +65,17 @@ pub const FunctionMetadata = struct {
 
     /// Determine if function should be inlined based on heuristics
     pub fn shouldInline(self: FunctionMetadata, strategy: InlineStrategy) bool {
-        // Always respect explicit hints
+        if (self.hint == .NoInline) return false;
+
+        // Recursive functions should not be inlined (even with @inline suggestion)
+        if (self.is_recursive) return false;
+
+        // Respect explicit positive hints
         switch (self.hint) {
             .AlwaysInline => return true,
-            .NoInline => return false,
             .Inline => return true, // Treat as strong suggestion
-            .None => {},
+            .None, .NoInline => {},
         }
-
-        // Recursive functions should not be inlined
-        if (self.is_recursive) return false;
 
         // Apply strategy
         return switch (strategy) {
@@ -139,7 +140,7 @@ pub const InlineDecisionEngine = struct {
     /// Update function call count
     pub fn recordCall(self: *InlineDecisionEngine, name: []const u8) !void {
         if (self.functions.getPtr(name)) |func| {
-            func.call_count += 1;
+            func.call_count +|= 1;
         }
     }
 
@@ -156,11 +157,11 @@ pub const InlineDecisionEngine = struct {
         var it = self.functions.iterator();
         while (it.next()) |entry| {
             const func = entry.value_ptr.*;
-            stats.total_functions += 1;
+            stats.total_functions +|= 1;
 
             if (func.shouldInline(self.strategy)) {
-                stats.inlined_functions += 1;
-                stats.total_inlined_size += func.size_bytes;
+                stats.inlined_functions +|= 1;
+                stats.total_inlined_size +|= func.size_bytes;
             }
         }
 
@@ -171,7 +172,7 @@ pub const InlineDecisionEngine = struct {
 pub const Statistics = struct {
     total_functions: u32,
     inlined_functions: u32,
-    total_inlined_size: u32,
+    total_inlined_size: u64,
 
     pub fn init() Statistics {
         return .{
@@ -289,18 +290,19 @@ pub const CostModel = struct {
     /// Cost of stack frame setup
     frame_cost: u32 = 5,
 
-    pub fn calculateCallCost(self: CostModel, param_count: u32) u32 {
-        return self.call_overhead + self.frame_cost + (param_count * self.parameter_cost);
+    pub fn calculateCallCost(self: CostModel, param_count: u32) u64 {
+        return @as(u64, self.call_overhead) +| @as(u64, self.frame_cost) +| (@as(u64, param_count) *| @as(u64, self.parameter_cost));
     }
 
-    pub fn calculateInlineCost(self: CostModel, instruction_count: u32) u32 {
-        return instruction_count * self.instruction_cost;
+    pub fn calculateInlineCost(self: CostModel, instruction_count: u32) u64 {
+        return @as(u64, instruction_count) *| @as(u64, self.instruction_cost);
     }
 
     /// Returns true if inlining would reduce cost
     pub fn benefitsFromInlining(self: CostModel, func: FunctionMetadata, param_count: u32) bool {
-        const call_cost = self.calculateCallCost(param_count) * func.call_count;
-        const inline_cost = self.calculateInlineCost(func.instruction_count) * func.call_count;
+        if (func.call_count == 0) return false;
+        const call_cost = self.calculateCallCost(param_count) *| @as(u64, func.call_count);
+        const inline_cost = self.calculateInlineCost(func.instruction_count) *| @as(u64, func.call_count);
         return inline_cost < call_cost;
     }
 };

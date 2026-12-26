@@ -56,7 +56,7 @@ pub const TrackingAllocator = struct {
     fn alloc(ctx: *anyopaque, len: usize, ptr_align: u8, ret_addr: usize) ?[*]u8 {
         const self: *TrackingAllocator = @ptrCast(@alignCast(ctx));
         const result = self.backing_allocator.rawAlloc(len, ptr_align, ret_addr);
-        if (result) |ptr| {
+        if (result != null) {
             self.stats.total_allocated += len;
             self.stats.current_allocated += len;
             self.stats.allocation_count += 1;
@@ -76,11 +76,13 @@ pub const TrackingAllocator = struct {
                 const diff = new_len - old_len;
                 self.stats.total_allocated += diff;
                 self.stats.current_allocated += diff;
+                if (self.stats.current_allocated > self.stats.peak_allocated) {
+                    self.stats.peak_allocated = self.stats.current_allocated;
+                }
             } else {
                 const diff = old_len - new_len;
                 self.stats.total_freed += diff;
-                self.stats.current_allocated -= diff;
-                self.stats.free_count += 1;
+                self.stats.current_allocated -|= diff;
             }
         }
         return result;
@@ -90,7 +92,7 @@ pub const TrackingAllocator = struct {
         const self: *TrackingAllocator = @ptrCast(@alignCast(ctx));
         self.backing_allocator.rawFree(buf, buf_align, ret_addr);
         self.stats.total_freed += buf.len;
-        self.stats.current_allocated -= buf.len;
+        self.stats.current_allocated -|= buf.len;
         self.stats.free_count += 1;
     }
 
@@ -109,9 +111,11 @@ pub const TrackingAllocator = struct {
     }
 };
 
-/// Copy memory
+/// Copy memory (clamped if `source.len > dest.len` after asserting precondition in debug)
 pub fn copy(dest: []u8, source: []const u8) void {
-    @memcpy(dest[0..source.len], source);
+    std.debug.assert(source.len <= dest.len);
+    const n = @min(dest.len, source.len);
+    @memcpy(dest[0..n], source[0..n]);
 }
 
 /// Set memory to a value
