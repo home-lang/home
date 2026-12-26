@@ -191,7 +191,11 @@ pub const Assembler = struct {
     /// MOV (register) - Move register to register
     /// mov xd, xn
     pub fn movRegReg(self: *Assembler, dest: Register, src: Register) !void {
-        // ORR xd, xzr, xn (equivalent to MOV)
+        // In AArch64 ORR, register 31 encodes XZR rather than SP; use ADD xd, xn, #0 for SP moves.
+        if (dest == .sp or src == .sp) {
+            return self.addRegImm(dest, src, 0);
+        }
+        // ORR xd, xzr, xn (equivalent to MOV for X0..X30)
         const rd = @intFromEnum(dest);
         const rn = @intFromEnum(src);
         const instr = 0xAA0003E0 | (@as(u32, rn) << 16) | rd;
@@ -251,14 +255,13 @@ pub const Assembler = struct {
     /// B.cond - Conditional branch
     /// b.eq label
     pub fn beq(self: *Assembler, offset: i32) !void {
-        const imm19 = @as(u32, @bitCast(offset >> 2)) & 0x7FFFF;
-        const instr = 0x54000000 | (imm19 << 5) | 0x0; // EQ condition
-        try self.emitU32(instr);
+        return self.bcond(.eq, offset);
     }
 
     /// B - Unconditional branch
     /// b label
     pub fn b(self: *Assembler, offset: i32) !void {
+        if ((offset & 0x3) != 0 or offset < -(1 << 27) or offset > ((1 << 27) - 4)) return error.BranchOutOfRange;
         const imm26 = @as(u32, @bitCast(offset >> 2)) & 0x3FFFFFF;
         const instr = 0x14000000 | imm26;
         try self.emitU32(instr);
@@ -267,6 +270,7 @@ pub const Assembler = struct {
     /// BL - Branch with link (call)
     /// bl label
     pub fn bl(self: *Assembler, offset: i32) !void {
+        if ((offset & 0x3) != 0 or offset < -(1 << 27) or offset > ((1 << 27) - 4)) return error.BranchOutOfRange;
         const imm26 = @as(u32, @bitCast(offset >> 2)) & 0x3FFFFFF;
         const instr = 0x94000000 | imm26;
         try self.emitU32(instr);
@@ -316,6 +320,7 @@ pub const Assembler = struct {
     /// STP - Store pair of registers
     /// stp x1, x2, [sp, #-16]!
     pub fn stpPreIndex(self: *Assembler, rt1: Register, rt2: Register, base: Register, offset: i32) !void {
+        if ((offset & 0x7) != 0 or offset < -512 or offset > 504) return error.InvalidOffset;
         const r1 = @intFromEnum(rt1);
         const r2 = @intFromEnum(rt2);
         const rn = @intFromEnum(base);
@@ -327,6 +332,7 @@ pub const Assembler = struct {
     /// LDP - Load pair of registers
     /// ldp x1, x2, [sp], #16
     pub fn ldpPostIndex(self: *Assembler, rt1: Register, rt2: Register, base: Register, offset: i32) !void {
+        if ((offset & 0x7) != 0 or offset < -512 or offset > 504) return error.InvalidOffset;
         const r1 = @intFromEnum(rt1);
         const r2 = @intFromEnum(rt2);
         const rn = @intFromEnum(base);
@@ -371,6 +377,7 @@ pub const Assembler = struct {
     /// `offset` is byte-relative to this instruction; must be a multiple of 4
     /// and within ±1 MiB (signed 21-bit byte range).
     pub fn bcond(self: *Assembler, cond: Cond, offset: i32) !void {
+        if ((offset & 0x3) != 0 or offset < -(1 << 20) or offset > ((1 << 20) - 4)) return error.BranchOutOfRange;
         const imm19 = @as(u32, @bitCast(offset >> 2)) & 0x7FFFF;
         const instr = 0x54000000 | (imm19 << 5) | @as(u32, @intFromEnum(cond));
         try self.emitU32(instr);
@@ -511,6 +518,7 @@ pub const Assembler = struct {
     /// ADR Xd, label - PC-relative byte address (signed 21-bit, ±1 MiB).
     /// `offset` is the byte offset from this instruction to the target.
     pub fn adr(self: *Assembler, dest: Register, offset: i32) !void {
+        if (offset < -(1 << 20) or offset > ((1 << 20) - 1)) return error.InvalidOffset;
         const imm_u: u32 = @as(u32, @bitCast(offset)) & 0x1FFFFF; // 21 bits
         const immlo: u32 = imm_u & 0x3;
         const immhi: u32 = (imm_u >> 2) & 0x7FFFF;
@@ -522,7 +530,9 @@ pub const Assembler = struct {
     /// Patch a previously-emitted ADR at `position` to point at byte
     /// offset `target` within the code buffer.
     pub fn patchAdr(self: *Assembler, position: usize, dest: Register, target: usize) !void {
-        const offset: i32 = @as(i32, @intCast(target)) - @as(i32, @intCast(position));
+        const diff: i64 = @as(i64, @intCast(target)) - @as(i64, @intCast(position));
+        if (diff < -(1 << 20) or diff > ((1 << 20) - 1)) return error.InvalidOffset;
+        const offset: i32 = @intCast(diff);
         const imm_u: u32 = @as(u32, @bitCast(offset)) & 0x1FFFFF;
         const immlo: u32 = imm_u & 0x3;
         const immhi: u32 = (imm_u >> 2) & 0x7FFFF;
@@ -534,6 +544,7 @@ pub const Assembler = struct {
 
     /// ADRP Xd, #page_delta - PC-relative 4 KiB page address (signed 21-bit page delta, ±4 GiB).
     pub fn adrp(self: *Assembler, dest: Register, page_delta: i32) !void {
+        if (page_delta < -(1 << 20) or page_delta > ((1 << 20) - 1)) return error.InvalidOffset;
         const imm_u: u32 = @as(u32, @bitCast(page_delta)) & 0x1FFFFF;
         const immlo: u32 = imm_u & 0x3;
         const immhi: u32 = (imm_u >> 2) & 0x7FFFF;
@@ -544,6 +555,7 @@ pub const Assembler = struct {
 
     /// Patch a previously-emitted ADRP at `position` with a signed 4 KiB `page_delta`.
     pub fn patchAdrp(self: *Assembler, position: usize, dest: Register, page_delta: i32) !void {
+        if (page_delta < -(1 << 20) or page_delta > ((1 << 20) - 1)) return error.InvalidOffset;
         const imm_u: u32 = @as(u32, @bitCast(page_delta)) & 0x1FFFFF;
         const immlo: u32 = imm_u & 0x3;
         const immhi: u32 = (imm_u >> 2) & 0x7FFFF;
@@ -618,7 +630,9 @@ pub const Assembler = struct {
 
     /// Patch a previously-emitted B.cond at `position` to target `target`.
     pub fn patchBcond(self: *Assembler, position: usize, cond: Cond, target: usize) !void {
-        const offset = @as(i32, @intCast(target)) - @as(i32, @intCast(position));
+        const diff: i64 = @as(i64, @intCast(target)) - @as(i64, @intCast(position));
+        if ((diff & 0x3) != 0 or diff < -(1 << 20) or diff > ((1 << 20) - 4)) return error.BranchOutOfRange;
+        const offset: i32 = @intCast(diff);
         const imm19 = @as(u32, @bitCast(offset >> 2)) & 0x7FFFF;
         const instr = 0x54000000 | (imm19 << 5) | @as(u32, @intFromEnum(cond));
         const buf = std.mem.toBytes(instr);
@@ -631,16 +645,13 @@ pub const Assembler = struct {
     }
 
     pub fn patchBeq(self: *Assembler, position: usize, target: usize) !void {
-        const offset = @as(i32, @intCast(target)) - @as(i32, @intCast(position));
-        const imm19 = @as(u32, @bitCast(offset >> 2)) & 0x7FFFF;
-        const instr = 0x54000000 | (imm19 << 5) | 0x0;
-
-        const bytes = std.mem.toBytes(instr);
-        @memcpy(self.code.items[position .. position + 4], &bytes);
+        return self.patchBcond(position, .eq, target);
     }
 
     pub fn patchB(self: *Assembler, position: usize, target: usize) !void {
-        const offset = @as(i32, @intCast(target)) - @as(i32, @intCast(position));
+        const diff: i64 = @as(i64, @intCast(target)) - @as(i64, @intCast(position));
+        if ((diff & 0x3) != 0 or diff < -(1 << 27) or diff > ((1 << 27) - 4)) return error.BranchOutOfRange;
+        const offset: i32 = @intCast(diff);
         const imm26 = @as(u32, @bitCast(offset >> 2)) & 0x3FFFFFF;
         const instr = 0x14000000 | imm26;
 
@@ -650,7 +661,9 @@ pub const Assembler = struct {
 
     /// Patch a previously-emitted BL at `position` to call `target`.
     pub fn patchBl(self: *Assembler, position: usize, target: usize) !void {
-        const offset = @as(i32, @intCast(target)) - @as(i32, @intCast(position));
+        const diff: i64 = @as(i64, @intCast(target)) - @as(i64, @intCast(position));
+        if ((diff & 0x3) != 0 or diff < -(1 << 27) or diff > ((1 << 27) - 4)) return error.BranchOutOfRange;
+        const offset: i32 = @intCast(diff);
         const imm26 = @as(u32, @bitCast(offset >> 2)) & 0x3FFFFFF;
         const instr = 0x94000000 | imm26;
 

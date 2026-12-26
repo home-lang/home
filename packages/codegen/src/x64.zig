@@ -775,65 +775,45 @@ pub const Assembler = struct {
         std.mem.writeInt(i32, self.code.items[pos + 2 ..][0..4], offset, .little);
     }
 
-    /// sete reg (set byte on equal)
-    pub fn seteReg(self: *Assembler, dst: Register) !void {
-        // REX (if needed) + 0F 94 /r
-        if (dst.needsRexPrefix()) {
-            try self.emitRex(false, false, false, true);
+    fn emitSetcc(self: *Assembler, opcode: u8, dst: Register) !void {
+        // Low-byte registers spl/bpl/sil/dil (4..7) require a bare REX (0x40) prefix
+        // so x86-64 encodes them instead of ah/ch/dh/bh.
+        if (dst.needsRexPrefix() or (@intFromEnum(dst) >= 4 and @intFromEnum(dst) <= 7)) {
+            try self.emitRex(false, false, false, dst.needsRexPrefix());
         }
         try self.code.append(self.allocator, 0x0F);
-        try self.code.append(self.allocator, 0x94);
+        try self.code.append(self.allocator, opcode);
         try self.emitModRM(0b11, 0, @intFromEnum(dst));
+    }
+
+    /// sete reg (set byte on equal)
+    pub fn seteReg(self: *Assembler, dst: Register) !void {
+        return self.emitSetcc(0x94, dst);
     }
 
     /// setne reg (set byte on not equal)
     pub fn setneReg(self: *Assembler, dst: Register) !void {
-        if (dst.needsRexPrefix()) {
-            try self.emitRex(false, false, false, true);
-        }
-        try self.code.append(self.allocator, 0x0F);
-        try self.code.append(self.allocator, 0x95);
-        try self.emitModRM(0b11, 0, @intFromEnum(dst));
+        return self.emitSetcc(0x95, dst);
     }
 
     /// setl reg (set byte on less than, signed)
     pub fn setlReg(self: *Assembler, dst: Register) !void {
-        if (dst.needsRexPrefix()) {
-            try self.emitRex(false, false, false, true);
-        }
-        try self.code.append(self.allocator, 0x0F);
-        try self.code.append(self.allocator, 0x9C);
-        try self.emitModRM(0b11, 0, @intFromEnum(dst));
+        return self.emitSetcc(0x9C, dst);
     }
 
     /// setle reg (set byte on less than or equal, signed)
     pub fn setleReg(self: *Assembler, dst: Register) !void {
-        if (dst.needsRexPrefix()) {
-            try self.emitRex(false, false, false, true);
-        }
-        try self.code.append(self.allocator, 0x0F);
-        try self.code.append(self.allocator, 0x9E);
-        try self.emitModRM(0b11, 0, @intFromEnum(dst));
+        return self.emitSetcc(0x9E, dst);
     }
 
     /// setg reg (set byte on greater than, signed)
     pub fn setgReg(self: *Assembler, dst: Register) !void {
-        if (dst.needsRexPrefix()) {
-            try self.emitRex(false, false, false, true);
-        }
-        try self.code.append(self.allocator, 0x0F);
-        try self.code.append(self.allocator, 0x9F);
-        try self.emitModRM(0b11, 0, @intFromEnum(dst));
+        return self.emitSetcc(0x9F, dst);
     }
 
     /// setge reg (set byte on greater than or equal, signed)
     pub fn setgeReg(self: *Assembler, dst: Register) !void {
-        if (dst.needsRexPrefix()) {
-            try self.emitRex(false, false, false, true);
-        }
-        try self.code.append(self.allocator, 0x0F);
-        try self.code.append(self.allocator, 0x9D);
-        try self.emitModRM(0b11, 0, @intFromEnum(dst));
+        return self.emitSetcc(0x9D, dst);
     }
 
     // --- Unsigned setcc variants. These test CF/ZF rather than SF/OF and
@@ -846,51 +826,24 @@ pub const Assembler = struct {
     //   setbe / setna   — below or eq   (CF=1 OR ZF=1)    0F 96
 
     pub fn setaReg(self: *Assembler, dst: Register) !void {
-        if (dst.needsRexPrefix()) {
-            try self.emitRex(false, false, false, true);
-        }
-        try self.code.append(self.allocator, 0x0F);
-        try self.code.append(self.allocator, 0x97);
-        try self.emitModRM(0b11, 0, @intFromEnum(dst));
+        return self.emitSetcc(0x97, dst);
     }
 
     pub fn setaeReg(self: *Assembler, dst: Register) !void {
-        if (dst.needsRexPrefix()) {
-            try self.emitRex(false, false, false, true);
-        }
-        try self.code.append(self.allocator, 0x0F);
-        try self.code.append(self.allocator, 0x93);
-        try self.emitModRM(0b11, 0, @intFromEnum(dst));
+        return self.emitSetcc(0x93, dst);
     }
 
     pub fn setbReg(self: *Assembler, dst: Register) !void {
-        if (dst.needsRexPrefix()) {
-            try self.emitRex(false, false, false, true);
-        }
-        try self.code.append(self.allocator, 0x0F);
-        try self.code.append(self.allocator, 0x92);
-        try self.emitModRM(0b11, 0, @intFromEnum(dst));
+        return self.emitSetcc(0x92, dst);
     }
 
     pub fn setbeReg(self: *Assembler, dst: Register) !void {
-        if (dst.needsRexPrefix()) {
-            try self.emitRex(false, false, false, true);
-        }
-        try self.code.append(self.allocator, 0x0F);
-        try self.code.append(self.allocator, 0x96);
-        try self.emitModRM(0b11, 0, @intFromEnum(dst));
+        return self.emitSetcc(0x96, dst);
     }
 
     /// setz reg (set byte on zero flag, alias for sete)
     pub fn setzReg(self: *Assembler, dst: Register) !void {
-        // SETZ is the same as SETE (both check ZF=1)
-        // REX (if needed) + 0F 94 /r
-        if (dst.needsRexPrefix()) {
-            try self.emitRex(false, false, false, true);
-        }
-        try self.code.append(self.allocator, 0x0F);
-        try self.code.append(self.allocator, 0x94);
-        try self.emitModRM(0b11, 0, @intFromEnum(dst));
+        return self.emitSetcc(0x94, dst);
     }
 
     /// neg reg (two's complement negation)
@@ -1182,77 +1135,33 @@ pub const Assembler = struct {
 
     /// movzx reg64, byte [base + offset] - Zero-extend byte from memory to 64-bit register
     pub fn movzxReg64Mem8(self: *Assembler, dst: Register, base: Register, offset: i32) !void {
-        // REX.W + 0F B6 /r [base + disp32]
+        // REX.W + 0F B6 /r [base + disp]
         try self.emitRex(true, dst.needsRexPrefix(), false, base.needsRexPrefix());
         try self.code.append(self.allocator, 0x0F);
         try self.code.append(self.allocator, 0xB6);
-
-        // r12 and rsp require SIB byte even with offset=0
-        const needs_sib = (base == .r12 or base == .rsp);
-
-        if (offset == 0 and base != .rbp and base != .r13 and !needs_sib) {
-            // [base] with no displacement (ModRM = 00)
-            try self.emitModRM(0b00, @intFromEnum(dst), @intFromEnum(base));
-        } else if (offset == 0 and needs_sib) {
-            // [base] with SIB byte but no displacement
-            try self.emitModRM(0b00, @intFromEnum(dst), 0b100); // 0b100 indicates SIB follows
-            try self.code.append(self.allocator, 0x24); // SIB: scale=0, index=rsp(4), base=r12/rsp
-        } else {
-            // [base + disp32] (ModRM = 10)
-            try self.emitModRM(0b10, @intFromEnum(dst), @intFromEnum(base));
-            const offset_bytes = @as([4]u8, @bitCast(offset));
-            try self.code.appendSlice(self.allocator, &offset_bytes);
-        }
+        try self.emitMemModRM(@intFromEnum(dst), base, offset);
     }
 
     /// mov byte [base + offset], reg8 - Store low 8 bits of register to memory
     pub fn movByteMemReg(self: *Assembler, base: Register, offset: i32, src: Register) !void {
-        // 88 /r [base + disp32]
-        // No REX prefix needed for byte access to low 8 bits
-        try self.code.append(self.allocator, 0x88);
-
-        const needs_sib = (base == .r12 or base == .rsp);
-
-        if (offset == 0 and base != .rbp and base != .r13 and !needs_sib) {
-            try self.emitModRM(0b00, @intFromEnum(src), @intFromEnum(base));
-        } else if (offset == 0 and needs_sib) {
-            try self.emitModRM(0b00, @intFromEnum(src), 0b100);
-            try self.code.append(self.allocator, 0x24);
-        } else {
-            if (needs_sib) {
-                try self.emitModRM(0b10, @intFromEnum(src), 0b100);
-                try self.code.append(self.allocator, 0x24);
-            } else {
-                try self.emitModRM(0b10, @intFromEnum(src), @intFromEnum(base));
-            }
-            const offset_bytes = @as([4]u8, @bitCast(offset));
-            try self.code.appendSlice(self.allocator, &offset_bytes);
+        // [REX] + 88 /r [base + disp]
+        // Emit REX for r8..r15 or spl/bpl/sil/dil (4..7) so low byte is addressed accurately.
+        const src_needs_rex = src.needsRexPrefix() or (@intFromEnum(src) >= 4 and @intFromEnum(src) <= 7);
+        if (src_needs_rex or base.needsRexPrefix()) {
+            try self.emitRex(false, src.needsRexPrefix(), false, base.needsRexPrefix());
         }
+        try self.code.append(self.allocator, 0x88);
+        try self.emitMemModRM(@intFromEnum(src), base, offset);
     }
 
     /// mov byte [base + offset], imm8 - Store immediate byte to memory
     pub fn movByteMemImm(self: *Assembler, base: Register, offset: i32, value: u8) !void {
-        // C6 /0 [base + disp32] imm8
-        try self.code.append(self.allocator, 0xC6);
-
-        const needs_sib = (base == .r12 or base == .rsp);
-
-        if (offset == 0 and base != .rbp and base != .r13 and !needs_sib) {
-            try self.emitModRM(0b00, 0, @intFromEnum(base));
-        } else if (offset == 0 and needs_sib) {
-            try self.emitModRM(0b00, 0, 0b100);
-            try self.code.append(self.allocator, 0x24);
-        } else {
-            if (needs_sib) {
-                try self.emitModRM(0b10, 0, 0b100);
-                try self.code.append(self.allocator, 0x24);
-            } else {
-                try self.emitModRM(0b10, 0, @intFromEnum(base));
-            }
-            const offset_bytes = @as([4]u8, @bitCast(offset));
-            try self.code.appendSlice(self.allocator, &offset_bytes);
+        // [REX.B] + C6 /0 [base + disp] imm8
+        if (base.needsRexPrefix()) {
+            try self.emitRex(false, false, false, true);
         }
-
+        try self.code.append(self.allocator, 0xC6);
+        try self.emitMemModRM(0, base, offset);
         try self.code.append(self.allocator, value);
     }
 
@@ -1917,30 +1826,24 @@ pub const Assembler = struct {
 
     /// movaps xmm, [base + offset] - Move aligned packed single-precision
     pub fn movapsXmmMem(self: *Assembler, dst: XmmRegister, base: Register, offset: i32) !void {
-        // 0F 28 /r [base + disp32]
+        // 0F 28 /r [base + disp]
         if (dst.needsRexPrefix() or base.needsRexPrefix()) {
             try self.emitRex(false, dst.needsRexPrefix(), false, base.needsRexPrefix());
         }
         try self.code.append(self.allocator, 0x0F);
         try self.code.append(self.allocator, 0x28);
-        try self.emitModRM(0b10, dst.encodeModRM(), @intFromEnum(base));
-        var bytes: [4]u8 = undefined;
-        std.mem.writeInt(i32, &bytes, offset, .little);
-        try self.code.appendSlice(self.allocator, &bytes);
+        try self.emitMemModRM(dst.encodeModRM(), base, offset);
     }
 
     /// movaps [base + offset], xmm - Store aligned packed single-precision
     pub fn movapsMemXmm(self: *Assembler, base: Register, offset: i32, src: XmmRegister) !void {
-        // 0F 29 /r [base + disp32]
+        // 0F 29 /r [base + disp]
         if (src.needsRexPrefix() or base.needsRexPrefix()) {
             try self.emitRex(false, src.needsRexPrefix(), false, base.needsRexPrefix());
         }
         try self.code.append(self.allocator, 0x0F);
         try self.code.append(self.allocator, 0x29);
-        try self.emitModRM(0b10, src.encodeModRM(), @intFromEnum(base));
-        var bytes: [4]u8 = undefined;
-        std.mem.writeInt(i32, &bytes, offset, .little);
-        try self.code.appendSlice(self.allocator, &bytes);
+        try self.emitMemModRM(src.encodeModRM(), base, offset);
     }
 
     // ============ VEX-encoded Helper ============
@@ -2169,10 +2072,7 @@ pub const Assembler = struct {
             0b01,
         );
         try self.code.append(self.allocator, 0x6F);
-        try self.emitModRM(0b10, dst.encodeModRM(), @intFromEnum(base));
-        var bytes: [4]u8 = undefined;
-        std.mem.writeInt(i32, &bytes, offset, .little);
-        try self.code.appendSlice(self.allocator, &bytes);
+        try self.emitMemModRM(dst.encodeModRM(), base, offset);
     }
 
     /// vmovdqa [base + offset], ymm - Store aligned 256-bit integer to memory
@@ -2189,10 +2089,7 @@ pub const Assembler = struct {
             0b01,
         );
         try self.code.append(self.allocator, 0x7F);
-        try self.emitModRM(0b10, src.encodeModRM(), @intFromEnum(base));
-        var bytes: [4]u8 = undefined;
-        std.mem.writeInt(i32, &bytes, offset, .little);
-        try self.code.appendSlice(self.allocator, &bytes);
+        try self.emitMemModRM(src.encodeModRM(), base, offset);
     }
 
     /// vpxor ymm1, ymm2, ymm3 - AVX2 packed XOR (common way to zero a YMM register)
@@ -2403,10 +2300,7 @@ pub const Assembler = struct {
             0b01,
         );
         try self.code.append(self.allocator, 0x18);
-        try self.emitModRM(0b10, dst.encodeModRM(), @intFromEnum(base));
-        var bytes: [4]u8 = undefined;
-        std.mem.writeInt(i32, &bytes, offset, .little);
-        try self.code.appendSlice(self.allocator, &bytes);
+        try self.emitMemModRM(dst.encodeModRM(), base, offset);
     }
 
     /// vbroadcastss ymm, m32 - Broadcast single float to all 8 elements
@@ -2423,10 +2317,7 @@ pub const Assembler = struct {
             0b01,
         );
         try self.code.append(self.allocator, 0x18);
-        try self.emitModRM(0b10, dst.encodeModRM(), @intFromEnum(base));
-        var bytes: [4]u8 = undefined;
-        std.mem.writeInt(i32, &bytes, offset, .little);
-        try self.code.appendSlice(self.allocator, &bytes);
+        try self.emitMemModRM(dst.encodeModRM(), base, offset);
     }
 
     /// vbroadcastsd ymm, m64 - Broadcast single double to all 4 elements
@@ -2443,10 +2334,7 @@ pub const Assembler = struct {
             0b01,
         );
         try self.code.append(self.allocator, 0x19);
-        try self.emitModRM(0b10, dst.encodeModRM(), @intFromEnum(base));
-        var bytes: [4]u8 = undefined;
-        std.mem.writeInt(i32, &bytes, offset, .little);
-        try self.code.appendSlice(self.allocator, &bytes);
+        try self.emitMemModRM(dst.encodeModRM(), base, offset);
     }
 
     // ============ Conversion Instructions ============
@@ -2507,10 +2395,7 @@ pub const Assembler = struct {
         }
         try self.code.append(self.allocator, 0x0F);
         try self.code.append(self.allocator, 0x10);
-        try self.emitModRM(0b10, dst.encodeModRM(), @intFromEnum(base));
-        var bytes: [4]u8 = undefined;
-        std.mem.writeInt(i32, &bytes, offset, .little);
-        try self.code.appendSlice(self.allocator, &bytes);
+        try self.emitMemModRM(dst.encodeModRM(), base, offset);
     }
 
     /// movups [base + offset], xmm - Store unaligned packed single-precision
@@ -2521,10 +2406,7 @@ pub const Assembler = struct {
         }
         try self.code.append(self.allocator, 0x0F);
         try self.code.append(self.allocator, 0x11);
-        try self.emitModRM(0b10, src.encodeModRM(), @intFromEnum(base));
-        var bytes: [4]u8 = undefined;
-        std.mem.writeInt(i32, &bytes, offset, .little);
-        try self.code.appendSlice(self.allocator, &bytes);
+        try self.emitMemModRM(src.encodeModRM(), base, offset);
     }
 
     /// movdqu xmm, [base + offset] - Move unaligned 128-bit integer
@@ -2536,10 +2418,7 @@ pub const Assembler = struct {
         }
         try self.code.append(self.allocator, 0x0F);
         try self.code.append(self.allocator, 0x6F);
-        try self.emitModRM(0b10, dst.encodeModRM(), @intFromEnum(base));
-        var bytes: [4]u8 = undefined;
-        std.mem.writeInt(i32, &bytes, offset, .little);
-        try self.code.appendSlice(self.allocator, &bytes);
+        try self.emitMemModRM(dst.encodeModRM(), base, offset);
     }
 
     /// movdqu [base + offset], xmm - Store unaligned 128-bit integer
@@ -2551,10 +2430,7 @@ pub const Assembler = struct {
         }
         try self.code.append(self.allocator, 0x0F);
         try self.code.append(self.allocator, 0x7F);
-        try self.emitModRM(0b10, src.encodeModRM(), @intFromEnum(base));
-        var bytes: [4]u8 = undefined;
-        std.mem.writeInt(i32, &bytes, offset, .little);
-        try self.code.appendSlice(self.allocator, &bytes);
+        try self.emitMemModRM(src.encodeModRM(), base, offset);
     }
 
     // ============ Bit Manipulation ============
@@ -2720,22 +2596,27 @@ pub const Assembler = struct {
         w64,
     };
 
-    fn emitAtomicRex(self: *Assembler, width: AtomicWidth, reg: Register, base: Register) !void {
+    fn emitAtomicRexExt(self: *Assembler, width: AtomicWidth, reg: Register, rm: Register, rm_is_byte_reg: bool) !void {
         switch (width) {
-            .w64 => try self.emitRex(true, reg.needsRexPrefix(), false, base.needsRexPrefix()),
+            .w64 => try self.emitRex(true, reg.needsRexPrefix(), false, rm.needsRexPrefix()),
             .w32 => {
-                if (reg.needsRexPrefix() or base.needsRexPrefix()) {
-                    try self.emitRex(false, reg.needsRexPrefix(), false, base.needsRexPrefix());
+                if (reg.needsRexPrefix() or rm.needsRexPrefix()) {
+                    try self.emitRex(false, reg.needsRexPrefix(), false, rm.needsRexPrefix());
                 }
             },
             .w8 => {
-                // Low-byte registers spl/bpl/sil/dil (4..7) require a REX prefix.
+                // Low-byte registers spl/bpl/sil/dil (4..7) require a REX prefix in either reg or r/m.
                 const reg_needs_rex = reg.needsRexPrefix() or (@intFromEnum(reg) >= 4 and @intFromEnum(reg) <= 7);
-                if (reg_needs_rex or base.needsRexPrefix()) {
-                    try self.emitRex(false, reg.needsRexPrefix(), false, base.needsRexPrefix());
+                const rm_needs_rex = rm.needsRexPrefix() or (rm_is_byte_reg and @intFromEnum(rm) >= 4 and @intFromEnum(rm) <= 7);
+                if (reg_needs_rex or rm_needs_rex) {
+                    try self.emitRex(false, reg.needsRexPrefix(), false, rm.needsRexPrefix());
                 }
             },
         }
+    }
+
+    fn emitAtomicRex(self: *Assembler, width: AtomicWidth, reg: Register, base: Register) !void {
+        return self.emitAtomicRexExt(width, reg, base, false);
     }
 
     /// Encode ModRM (+ optional SIB / disp8=0) for zero-displacement `[base]`.
@@ -2782,10 +2663,18 @@ pub const Assembler = struct {
     /// Atomic load from `[addr]` into `dst`.
     /// On x86-64 TSO, aligned loads inherently provide acquire semantics and pair
     /// with `seq_cst` stores (which emit `mfence` / `xchg`).
+    /// For `.w8`, emits `movzx r64, byte [addr]` so upper 56 bits are zero-extended.
     pub fn atomicLoad(self: *Assembler, dst: Register, addr: Register, width: AtomicWidth, ordering: AtomicOrder) !void {
         _ = ordering;
+        if (width == .w8) {
+            try self.emitRex(true, dst.needsRexPrefix(), false, addr.needsRexPrefix());
+            try self.code.append(self.allocator, 0x0F);
+            try self.code.append(self.allocator, 0xB6);
+            try self.emitZeroDispMem(dst.encodeModRM(), addr);
+            return;
+        }
         try self.emitAtomicRex(width, dst, addr);
-        try self.code.append(self.allocator, if (width == .w8) 0x8A else 0x8B);
+        try self.code.append(self.allocator, 0x8B);
         try self.emitZeroDispMem(dst.encodeModRM(), addr);
     }
 
@@ -2844,7 +2733,7 @@ pub const Assembler = struct {
     pub fn atomicFetchSub(self: *Assembler, addr: Register, delta: Register, width: AtomicWidth, ordering: AtomicOrder) !void {
         _ = ordering;
         // NEG delta
-        try self.emitAtomicRex(width, .rax, delta);
+        try self.emitAtomicRexExt(width, .rax, delta, true);
         try self.code.append(self.allocator, if (width == .w8) 0xF6 else 0xF7);
         try self.emitModRM(0b11, 3, delta.encodeModRM());
         try self.lockXaddMemReg(addr, delta, width);
@@ -2865,11 +2754,11 @@ pub const Assembler = struct {
         try self.atomicLoad(.rax, addr, width, .relaxed);
         const loop_pos = self.code.items.len;
         // mov scratch, rax
-        try self.emitAtomicRex(width, .rax, scratch);
+        try self.emitAtomicRexExt(width, .rax, scratch, true);
         try self.code.append(self.allocator, if (width == .w8) 0x88 else 0x89);
         try self.emitModRM(0b11, Register.rax.encodeModRM(), scratch.encodeModRM());
         // and scratch, mask
-        try self.emitAtomicRex(width, mask, scratch);
+        try self.emitAtomicRexExt(width, mask, scratch, true);
         try self.code.append(self.allocator, if (width == .w8) 0x20 else 0x21);
         try self.emitModRM(0b11, mask.encodeModRM(), scratch.encodeModRM());
         // lock cmpxchg [addr], scratch
@@ -2888,11 +2777,11 @@ pub const Assembler = struct {
         try self.atomicLoad(.rax, addr, width, .relaxed);
         const loop_pos = self.code.items.len;
         // mov scratch, rax
-        try self.emitAtomicRex(width, .rax, scratch);
+        try self.emitAtomicRexExt(width, .rax, scratch, true);
         try self.code.append(self.allocator, if (width == .w8) 0x88 else 0x89);
         try self.emitModRM(0b11, Register.rax.encodeModRM(), scratch.encodeModRM());
         // or scratch, mask
-        try self.emitAtomicRex(width, mask, scratch);
+        try self.emitAtomicRexExt(width, mask, scratch, true);
         try self.code.append(self.allocator, if (width == .w8) 0x08 else 0x09);
         try self.emitModRM(0b11, mask.encodeModRM(), scratch.encodeModRM());
         // lock cmpxchg [addr], scratch
