@@ -90287,9 +90287,7 @@ pub const Checker = struct {
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id) return false;
         if (self.hir.kindOf(root) != .block_stmt) return false;
-        const stmts = hir_mod.blockStmts(self.hir, root);
-        var path_buf: [1]hir_mod.StringId = .{name};
-        return self.findNamespaceByPath(stmts, path_buf[0..]) != null;
+        return self.findVisibleNamespaceByPath(anchor, &.{name}) != null;
     }
 
     fn findNamespaceByPath(
@@ -101024,7 +101022,8 @@ pub const Checker = struct {
             const skip_bare_report = !unresolved_type_annotation and
                 self.hir.kindOf(v.type_annotation) == .type_ref and blk_skip: {
                 const tr = hir_mod.typeRefOf(self.hir, v.type_annotation);
-                break :blk_skip tr.args_len == 0 and tr.qualifier_len == 0;
+                break :blk_skip tr.args_len == 0 and tr.qualifier_len == 0 and
+                    !self.typeRefNameResolvesToValueOnlyNamespace(v.type_annotation, tr.name);
             };
             if (!skip_bare_report) {
                 try self.reportUnresolvedBareTypeRefsInAnnotation(v.type_annotation);
@@ -133457,6 +133456,12 @@ pub const Checker = struct {
                     }
                     break :blk self.literalizeForAsConst(a.expr, inner_t) catch inner_t;
                 }
+                if (self.hir.kindOf(a.type_node) == .type_ref) {
+                    const reference = hir_mod.typeRefOf(self.hir, a.type_node);
+                    if (reference.args_len == 0 and reference.qualifier_len == 0 and
+                        self.typeRefNameResolvesToValueOnlyNamespace(a.type_node, reference.name))
+                        try self.reportUnresolvedBareTypeRefsInAnnotation(a.type_node);
+                }
                 const target_t = try self.lowererLowerWithTypeParams(a.type_node);
                 const inner_kind = self.hir.kindOf(a.expr);
                 var contextual_inner_t: TypeId = types.Primitive.none;
@@ -157089,7 +157094,7 @@ pub const Checker = struct {
                 // CommonJS namespace-export form; tsc does not
                 // flag it with TS2708 since the assignment targets
                 // the module shape, not a runtime value slot.
-                if (!self.identifierIsExportEqualsTarget(node)) {
+                if (!self.identifierIsExportEqualsTarget(node) and !self.identifierIsExportDefaultTarget(node)) {
                     self.reportNamespaceAsValue(node, id.name) catch {};
                 }
                 return types.Primitive.any;
@@ -158314,10 +158319,11 @@ pub const Checker = struct {
                 .class_expr,
                 .enum_decl,
                 => return true,
-                .block_stmt => return true,
                 .namespace_decl => if (self.namespaceHasRuntimeValueDepth(s, depth + 1)) return true,
                 .import_decl => if (self.importEqualsTargetHasRuntimeValue(s, depth + 1)) return true,
-                else => {},
+                // Any other statement runs, so it instantiates the namespace
+                // (tsgo `getModuleInstanceStateWorker`).
+                else => |kind| if (kind.isStatement() or kind.isExpression()) return true,
             }
         }
         return false;
@@ -301715,14 +301721,20 @@ test "checker: TS2709 does NOT fire when name resolves to a type" {
     }
 }
 
-// TS2709 positive-case detection (`namespace N {}; let bad: N`) is
-// staged: the constant is wired into the unresolved-type-ref path
-// and the predicate `typeRefNameResolvesToValueOnlyNamespace` exists,
-// but the lowerer currently short-circuits before reaching the
-// reporter for the value-only namespace case. The follow-up is to
-// route the value-only-namespace check at the `lowererLowerWithType-
-// ParamsInner` identifier arm directly, anchored at the type_ref
-// node. Test re-enabled once that path lands.
+test "checker: a bare namespace name in a type position reports TS2709" {
+    const s = try newSetup(
+        \\namespace A { export class C { } }
+        \\var a: A;
+        \\const c = <A>null;
+        \\const d = null as A;
+        \\namespace O { export namespace P { export type X = 1 } let w: P; }
+        \\let ok: A.C;
+    );
+    defer destroySetup(s);
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 4), checkerCountCode(s, TsCodes.namespace_used_as_type));
+    try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.cannot_find_name));
+}
 
 test "checker: TS2475 fires for invalid const enum value use" {
     const s = try newSetup(
@@ -323041,6 +323053,18 @@ test "checker: the package type decides CommonJS syntax errors under Node module
             try T.expectEqual(if (package_esm) case.in_esm else case.in_commonjs, checkerCountCode(s, case.code));
         }
     }
+}
+
+test "checker: a namespace of plain statements is a value" {
+    const b = try newBoundSetup(
+        \\namespace Runs { try { } catch { } }
+        \\Runs;
+        \\namespace Types { export interface I { } }
+        \\export default Types;
+    );
+    defer destroyBoundSetup(b);
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expectEqual(@as(usize, 0), checkerCountCode(b.base, TsCodes.namespace_as_value));
 }
 
 test "checker: re-exporting a missing default and naming an export= target" {
