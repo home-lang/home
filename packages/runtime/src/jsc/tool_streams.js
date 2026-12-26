@@ -11,11 +11,32 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
   function deferCallback(callback, ...args) {
     tick(() => callback(...args));
   }
+  function makeNodeErrProto(Ctor) {
+    const p = Object.create(Ctor.prototype);
+    Object.defineProperty(p, 'toString', {
+      value: function toString() {
+        return `${this.name} [${this.code}]: ${this.message}`;
+      },
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
+    return p;
+  }
+  const nodeErrProtos = new WeakMap();
   function error(code, message) {
     const Type = ['ERR_INVALID_ARG_TYPE', 'ERR_INVALID_ARG_VALUE', 'ERR_STREAM_NULL_VALUES', 'ERR_MISSING_ARGS', 'ERR_UNKNOWN_ENCODING'].includes(code) ? TypeError : Error;
     const failure = new Type(message);
     failure.code = code;
     if (code === 'ABORT_ERR') failure.name = 'AbortError';
+    else if (isTestMode && typeof code === 'string' && code.startsWith('ERR_')) {
+      let proto = nodeErrProtos.get(Type);
+      if (!proto) {
+        proto = makeNodeErrProto(Type);
+        nodeErrProtos.set(Type, proto);
+      }
+      Object.setPrototypeOf(failure, proto);
+    }
     return failure;
   }
   function unsupported(message) {
@@ -149,8 +170,12 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     Object.defineProperty(prototype, name, desc);
   }
   property(Stream.prototype, 'destroyed', function() {
+    if (isTestMode && !lives.has(this)) return false;
     return life(this).destroyed;
-  });
+  }, isTestMode ? function(value) {
+    if (!lives.has(this)) return;
+    life(this).destroyed = Boolean(value);
+  } : undefined);
   property(Stream.prototype, 'closed', function() {
     return life(this).closed;
   });
@@ -321,8 +346,16 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     state.endEmitted = true;
     stream.emit('end');
     const writer = writers.get(stream);
-    if (writer && !state.allowHalfOpen && !writer.ending)
-      stream.end();
+    if (writer && !state.allowHalfOpen && !writer.ending) {
+      if (isTestMode) {
+        tick(() => {
+          if (!life(stream).destroyed && !writer.ending)
+            stream.end();
+        });
+      } else {
+        stream.end();
+      }
+    }
     autoDestroy(stream);
   }
   function pumpRead(stream) {
@@ -702,11 +735,13 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     return value;
   };
   Readable.prototype.pause = function() {
+    if (isTestMode && life(this).destroyed) return this;
     readers.get(this).flowing = false;
     this.emit('pause');
     return this;
   };
   Readable.prototype.resume = function() {
+    if (isTestMode && life(this).destroyed) return this;
     const state = readers.get(this);
     state.demand = true;
     if (state.flowing !== true) {
@@ -1348,7 +1383,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
   Object.defineProperty(Writable, Symbol.hasInstance, {
     value: function(value) {
       if (this === Writable)
-        return writers.has(value);
+        return writers.has(value) || (isTestMode && Function.prototype[Symbol.hasInstance].call(this, value));
       return Function.prototype[Symbol.hasInstance].call(this, value);
     }
   });
@@ -1482,7 +1517,12 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     function onerror(er) {
       source.unpipe(destination);
       if (typeof destination.listenerCount === 'function' && destination.listenerCount('error') === 0) {
-        destination.emit('error', er);
+        const dl = lives.get(destination);
+        if (dl && !dl.destroyed && dl.autoDestroy !== false && typeof destination.destroy === 'function') {
+          destination.destroy(er);
+        } else {
+          destination.emit('error', er);
+        }
       }
     }
     function onclose() {

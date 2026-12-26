@@ -8,9 +8,29 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   const stream = builtins.stream;
   const { Readable, Writable, Duplex, Transform, PassThrough } = stream;
 
+  const nodeErrProtos = new WeakMap();
+  function getNodeErrProto(Ctor) {
+    let proto = nodeErrProtos.get(Ctor);
+    if (!proto) {
+      proto = Object.create(Ctor.prototype);
+      Object.defineProperty(proto, 'toString', {
+        value: function toString() {
+          return this.code ? `${this.name} [${this.code}]: ${this.message}` : Ctor.prototype.toString.call(this);
+        },
+        writable: true,
+        enumerable: false,
+        configurable: true,
+      });
+      nodeErrProtos.set(Ctor, proto);
+    }
+    return proto;
+  }
   function nodeErr(code, message, Ctor = Error) {
     const e = new Ctor(message);
     e.code = code;
+    if (typeof code === 'string' && code.startsWith('ERR_')) {
+      Object.setPrototypeOf(e, getNodeErrProto(Ctor));
+    }
     return e;
   }
 
@@ -8552,6 +8572,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     Readable.prototype.filter = function filter(fn, options) {
       validateHelperFn(fn);
       const opts = validateHelperOpts(options);
+      const concurrency = opts.concurrency !== undefined ? Math.floor(Number(opts.concurrency)) : 1;
       const src = this;
       const ac = new AbortController();
       if (opts.signal) {
@@ -8560,9 +8581,35 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       async function* gen() {
         checkHelperSignal(ac.signal);
-        for await (const chunk of src) {
+        if (concurrency <= 1) {
+          for await (const chunk of src) {
+            checkHelperSignal(ac.signal);
+            if (await fn(chunk, { signal: ac.signal })) yield chunk;
+          }
+          return;
+        }
+        const iter = src[Symbol.asyncIterator]();
+        const queue = [];
+        let done = false;
+        const fill = async () => {
+          while (!done && queue.length < concurrency) {
+            checkHelperSignal(ac.signal);
+            const next = await iter.next();
+            if (next.done) { done = true; break; }
+            const val = next.value;
+            const p = Promise.resolve().then(() => fn(val, { signal: ac.signal }));
+            p.catch(() => {});
+            queue.push({ val, p });
+          }
+        };
+        await fill();
+        while (queue.length > 0) {
           checkHelperSignal(ac.signal);
-          if (await fn(chunk, { signal: ac.signal })) yield chunk;
+          const { val, p } = queue.shift();
+          const keep = await p;
+          checkHelperSignal(ac.signal);
+          if (keep) yield val;
+          await fill();
         }
       }
       return Readable.from(gen(), { objectMode: true, signal: opts.signal });
@@ -9464,6 +9511,40 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
 
     stream.finished = enhancedFinished;
+    if (typeof stream.destroy !== 'function') {
+      const destroyStreamHelper = function destroy(s, err) {
+        if (!s || typeof s !== 'object') return s;
+        let destroyErr = err;
+        if (destroyErr === undefined) {
+          const hasReadable = typeof s.readableEnded === 'boolean' || typeof s.complete === 'boolean';
+          const hasWritable = typeof s.writableFinished === 'boolean';
+          const readableDone = !hasReadable || Boolean(s.readableEnded || s.complete);
+          const writableDone = !hasWritable || Boolean(s.writableFinished);
+          const alreadyDone = (hasReadable || hasWritable) && readableDone && writableDone;
+          if (!alreadyDone) {
+            destroyErr = new Error('The operation was aborted');
+            destroyErr.name = 'AbortError';
+            destroyErr.code = 'ABORT_ERR';
+          }
+        }
+        const isServerReq = Boolean(s.headers && s.rawHeaders && typeof s.setTimeout === 'function' && s.socket);
+        if (isServerReq) {
+          s.socket = null;
+          if (typeof s.destroy === 'function') s.destroy(destroyErr);
+        } else if (typeof s.destroy === 'function') {
+          s.destroy(destroyErr);
+        } else if (typeof s.abort === 'function') {
+          s.abort(destroyErr);
+        } else if (typeof s.close === 'function') {
+          s.close();
+        }
+        return s;
+      };
+      stream.destroy = destroyStreamHelper;
+      if (stream.Stream && typeof stream.Stream.destroy !== 'function') {
+        stream.Stream.destroy = destroyStreamHelper;
+      }
+    }
     stream.pipeline = enhancedPipeline;
     stream.promises.finished = enhancedFinishedPromise;
     stream.promises.pipeline = enhancedPipelinePromise;
