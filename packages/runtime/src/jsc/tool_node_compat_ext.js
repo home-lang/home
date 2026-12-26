@@ -22741,8 +22741,25 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         chunks.push(buf.subarray(byteOff, byteOff + mLen));
         bitPos += mLen * 8;
       }
+      const remEnd = bitPos & 7;
+      if (remEnd !== 0) {
+        const padEnd = readBits(8 - remEnd);
+        if (padEnd !== 0) {
+          const e = new Error('Brotli decompression failed');
+          e.code = 'ERR__ERROR_FORMAT_PADDING_2';
+          throw e;
+        }
+      }
+      if ((bitPos >> 3) < buf.length) {
+        const e = new Error('Brotli decompression failed');
+        e.code = 'ERR__ERROR_FORMAT_PADDING_2';
+        throw e;
+      }
       return chunks.length > 0 ? Buffer.concat(chunks) : Buffer.alloc(0);
     }
+
+    const origBrotliCompressSync = typeof zlib.brotliCompressSync === 'function' ? zlib.brotliCompressSync.bind(zlib) : null;
+    const origBrotliDecompressSync = typeof zlib.brotliDecompressSync === 'function' ? zlib.brotliDecompressSync.bind(zlib) : null;
 
     function snapshotBytes(input) {
       if (typeof input === 'string') return Buffer.from(input, 'utf8');
@@ -22754,6 +22771,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     zlib.brotliCompressSync = function brotliCompressSync(input, opts) {
       const o = validateBrotliOpts(opts);
       const raw = snapshotBytes(input);
+      if (origBrotliCompressSync) {
+        return origBrotliCompressSync(raw, opts);
+      }
       const out = brotliEncodeUncompressed(raw);
       if (typeof o.maxOutputLength === 'number' && out.byteLength > o.maxOutputLength) {
         throw makeBrotliErr('EXCESS_OUTPUT', o.maxOutputLength);
@@ -22769,6 +22789,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     zlib.brotliDecompressSync = function brotliDecompressSync(input, opts) {
       const o = validateBrotliOpts(opts);
       const raw = snapshotBytes(input);
+      if (origBrotliDecompressSync) {
+        return origBrotliDecompressSync(raw, opts);
+      }
       const out = brotliDecodeUncompressed(raw, o);
       if (o.info) {
         const engine = typeof zlib.BrotliDecompress === 'function'
@@ -24548,13 +24571,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     const textEncoder = new TextEncoder();
 
     function siAbortErr(signal) {
-      if (signal && signal.reason !== undefined && signal.reason !== null) {
-        if (signal.reason instanceof Error && signal.reason.name === 'AbortError') return signal.reason;
+      if (signal && signal.reason !== undefined) {
+        return signal.reason;
       }
       const err = new Error('The operation was aborted');
       err.name = 'AbortError';
       err.code = 'ABORT_ERR';
-      if (signal && signal.reason !== undefined) err.cause = signal.reason;
       return err;
     }
 
@@ -25027,17 +25049,24 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           for (let i = 0; i < transforms.length; i++) {
             current = applyTransformAsync(current, transforms[i], ac.signal);
           }
+          let finished = false;
           try {
             for await (const batch of current) {
               if (ac.signal.aborted) throw siAbortErr(ac.signal);
               yield batch;
+              if (ac.signal.aborted) throw siAbortErr(ac.signal);
             }
+            if (ac.signal.aborted) throw siAbortErr(ac.signal);
+            finished = true;
           } catch (err) {
             if (!ac.signal.aborted) {
               try { ac.abort(err); } catch {}
             }
             throw err;
           } finally {
+            if (!finished && !ac.signal.aborted) {
+              try { ac.abort(); } catch {}
+            }
             if (userSignal) userSignal.removeEventListener('abort', onUserAbort);
           }
         },
@@ -25213,20 +25242,59 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (!writer || typeof writer !== 'object' || (typeof writer.writeSync !== 'function' && typeof writer.writevSync !== 'function')) {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "writer" argument must implement writeSync or writevSync.', TypeError);
       }
-      const stream = transforms.length > 0 ? pullSync(source, ...transforms) : pullSync(source);
+      if (!source || typeof source[Symbol.iterator] !== 'function') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "source" argument must be a sync iterable.', TypeError);
+      }
+      const hasWritev = typeof writer.writevSync === 'function';
       let totalBytes = 0;
+      let sawEndSyncPending = false;
       try {
-        for (const batch of stream) {
-          if (batch.length === 0) continue;
-          for (let i = 0; i < batch.length; i++) totalBytes += batch[i].byteLength;
-          if (typeof writer.writevSync === 'function') {
+        if (transforms.length === 0 && hasWritev) {
+          let pending = [];
+          const flushPending = () => {
+            if (pending.length === 0) return;
+            const batch = pending;
+            pending = [];
             writer.writevSync(batch);
-          } else {
-            for (let i = 0; i < batch.length; i++) writer.writeSync(batch[i]);
+          };
+          for (const raw of source) {
+            if (Array.isArray(raw)) {
+              flushPending();
+              const norm = normalizeTransformOutputSync(raw);
+              if (norm.length === 0) continue;
+              for (let i = 0; i < norm.length; i++) totalBytes += norm[i].byteLength;
+              if (norm.length === 1 && typeof writer.writeSync === 'function') {
+                writer.writeSync(norm[0]);
+              } else {
+                writer.writevSync(norm);
+              }
+            } else {
+              const norm = normalizeTransformOutputSync(raw);
+              for (let i = 0; i < norm.length; i++) {
+                totalBytes += norm[i].byteLength;
+                pending.push(norm[i]);
+                if (pending.length >= 128) flushPending();
+              }
+            }
+          }
+          flushPending();
+        } else {
+          const stream = transforms.length > 0 ? pullSync(source, ...transforms) : pullSync(source);
+          for (const batch of stream) {
+            if (batch.length === 0) continue;
+            for (let i = 0; i < batch.length; i++) totalBytes += batch[i].byteLength;
+            if (hasWritev && (batch.length > 1 || typeof writer.writeSync !== 'function')) {
+              writer.writevSync(batch);
+            } else {
+              for (let i = 0; i < batch.length; i++) writer.writeSync(batch[i]);
+            }
           }
         }
-        if (!opts.preventClose && typeof writer.endSync === 'function') {
-          writer.endSync();
+        if (!opts.preventClose) {
+          const endRes = typeof writer.endSync === 'function' ? writer.endSync() : -1;
+          if ((typeof endRes !== 'number' || endRes < 0) && typeof writer.end === 'function') {
+            writer.end();
+          }
         }
         return totalBytes;
       } catch (err) {
@@ -25245,7 +25313,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       let endIdx = rest.length;
       if (rest.length >= 2 && isOptionsObj(rest[rest.length - 1]) &&
           typeof rest[rest.length - 1].write !== 'function' && typeof rest[rest.length - 1].writev !== 'function' &&
-          typeof rest[rest.length - 1].writeSync !== 'function') {
+          typeof rest[rest.length - 1].writeSync !== 'function' && typeof rest[rest.length - 1].writevSync !== 'function') {
         opts = rest[rest.length - 1];
         endIdx--;
       }
@@ -25253,24 +25321,67 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (signal && signal.aborted) throw siAbortErr(signal);
       const writer = rest[endIdx - 1];
       const transforms = rest.slice(0, endIdx - 1);
-      if (!writer || typeof writer !== 'object' || (typeof writer.write !== 'function' && typeof writer.writev !== 'function')) {
+      if (!writer || typeof writer !== 'object' ||
+          (typeof writer.write !== 'function' && typeof writer.writev !== 'function' &&
+           typeof writer.writeSync !== 'function' && typeof writer.writevSync !== 'function')) {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "writer" argument must implement write or writev.', TypeError);
       }
-      const stream = transforms.length > 0 ? pull(source, ...transforms, { signal }) : pull(source, { signal });
+      const writeBatchAsync = async (batch) => {
+        if (batch.length === 0) return;
+        if (batch.length > 1 && typeof writer.writevSync === 'function') {
+          if (writer.writevSync(batch) === true) return;
+        }
+        if (batch.length === 1 && typeof writer.writeSync === 'function') {
+          if (writer.writeSync(batch[0]) === true) return;
+        }
+        if (batch.length > 1 && typeof writer.writev === 'function') {
+          await writer.writev(batch);
+          return;
+        }
+        if (typeof writer.write === 'function') {
+          for (let i = 0; i < batch.length; i++) {
+            if (typeof writer.writeSync === 'function' && writer.writeSync(batch[i]) === true) continue;
+            await writer.write(batch[i]);
+          }
+          return;
+        }
+        if (typeof writer.writev === 'function') {
+          await writer.writev(batch);
+          return;
+        }
+        for (let i = 0; i < batch.length; i++) writer.writeSync(batch[i]);
+      };
       let totalBytes = 0;
+      let sawEndSyncPending = false;
       try {
-        for await (const batch of stream) {
-          if (signal && signal.aborted) throw siAbortErr(signal);
-          if (batch.length === 0) continue;
-          for (let i = 0; i < batch.length; i++) totalBytes += batch[i].byteLength;
-          if (typeof writer.writev === 'function') {
-            await writer.writev(batch);
-          } else {
-            for (let i = 0; i < batch.length; i++) await writer.write(batch[i]);
+        // Fast path for plain sync iterables without transforms: pull incrementally and try writeSync
+        if (transforms.length === 0 && source && typeof source[Symbol.asyncIterator] !== 'function' &&
+            typeof source[toAsyncStreamable] !== 'function' && typeof source[Symbol.iterator] === 'function') {
+          for (const raw of source) {
+            if (signal && signal.aborted) throw siAbortErr(signal);
+            const batch = normalizeTransformOutputSync(raw);
+            if (batch.length === 0) continue;
+            for (let i = 0; i < batch.length; i++) totalBytes += batch[i].byteLength;
+            await writeBatchAsync(batch);
+          }
+        } else {
+          const stream = transforms.length > 0 ? pull(source, ...transforms, { signal }) : pull(source, { signal });
+          for await (const batch of stream) {
+            if (signal && signal.aborted) throw siAbortErr(signal);
+            if (batch.length === 0) continue;
+            for (let i = 0; i < batch.length; i++) totalBytes += batch[i].byteLength;
+            await writeBatchAsync(batch);
           }
         }
-        if (!opts.preventClose && typeof writer.end === 'function') {
-          await writer.end();
+        if (!opts.preventClose) {
+          let closedSync = false;
+          if (typeof writer.endSync === 'function') {
+            const r = writer.endSync();
+            if (typeof r === 'number' && r >= 0) closedSync = true;
+          }
+          if (!closedSync && typeof writer.end === 'function') {
+            await writer.end();
+          }
         }
         return totalBytes;
       } catch (err) {
@@ -25306,6 +25417,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       let failed = false;
       let failError = null;
       let totalBytes = 0;
+      let sawEndSyncPending = false;
 
       const wakeReader = () => {
         if (readerWait) {
@@ -25424,6 +25536,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         },
         endSync() {
           if (failed) return -1;
+          if (slots.length > 0 || pendingWrites.length > 0) {
+            sawEndSyncPending = true;
+            return -1;
+          }
           closed = true;
           while (drainWaiters.length > 0) drainWaiters.shift()(false);
           wakeReader();
@@ -25432,8 +25548,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         async end() {
           if (failed) throw failError;
           closed = true;
-          while (pendingWrites.length > 0) {
-            await new Promise((r) => queueMicrotask(r));
+          wakeReader();
+          while (pendingWrites.length > 0 || (sawEndSyncPending && slots.length > 0 && !consumerClosed)) {
+            await new Promise((r) => setImmediate(r));
             if (failed) throw failError;
           }
           while (drainWaiters.length > 0) drainWaiters.shift()(false);
@@ -25529,7 +25646,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this._backpressure = validateSiBackpressure(opts.backpressure);
         this._signal = validateSiSignal(opts.signal);
         this._consumers = new Set();
-        this._buffer = []; // retained batches for late-joining consumers
+        this._buffer = []; // array of batches
+        this._baseIndex = 0;
+        this._waiters = new Set();
+        this._drainWaiters = [];
         this._closed = false;
         this._failed = false;
         this._failError = null;
@@ -25540,9 +25660,42 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
       }
       get consumerCount() { return this._consumers.size; }
-      _recordBatch(batch) {
+      get bufferSize() { return this._buffer.length; }
+      _wakeAll() {
+        for (const fn of Array.from(this._waiters)) {
+          this._waiters.delete(fn);
+          fn();
+        }
+      }
+      _trimBuffer() {
+        if (this._consumers.size === 0) return;
+        let minCursor = Infinity;
+        for (const c of this._consumers) {
+          if (c.cursor < minCursor) minCursor = c.cursor;
+        }
+        const drop = minCursor - this._baseIndex;
+        if (drop > 0) {
+          this._buffer.splice(0, drop);
+          this._baseIndex += drop;
+          if (this._buffer.length < this._hwm) {
+            while (this._drainWaiters.length > 0) this._drainWaiters.shift()(true);
+          }
+        }
+      }
+      _enqueueBatch(batch) {
+        if (this._buffer.length >= this._hwm) {
+          if (this._backpressure === 'drop-oldest') {
+            this._buffer.shift();
+            this._baseIndex++;
+            for (const c of this._consumers) {
+              if (c.cursor < this._baseIndex) c.cursor = this._baseIndex;
+            }
+          } else if (this._backpressure === 'drop-newest') {
+            return;
+          }
+        }
         this._buffer.push(batch);
-        while (this._buffer.length > this._hwm) this._buffer.shift();
+        this._wakeAll();
       }
       push(...args) {
         let opts = {};
@@ -25551,31 +25704,37 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           opts = args[args.length - 1];
           transforms = args.slice(0, -1);
         }
-        const pair = push({
-          highWaterMark: this._hwm,
-          backpressure: this._backpressure,
-          signal: opts.signal,
-        });
-        for (let i = 0; i < this._buffer.length; i++) {
-          pair.writer.writevSync(this._buffer[i]);
-        }
-        const entry = { writer: pair.writer, detached: false };
-        if (this._failed) {
-          pair.writer.fail(this._failError);
-        } else if (this._closed) {
-          pair.writer.endSync();
-        } else {
-          this._consumers.add(entry);
-        }
+        const sig = validateSiSignal(opts.signal);
+        const consumer = { cursor: this._baseIndex, detached: false };
+        if (!this._failed) this._consumers.add(consumer);
         const self = this;
         const wrapped = {
           async *[Symbol.asyncIterator]() {
+            if (sig && sig.aborted) throw siAbortErr(sig);
+            let onAbort = null;
+            if (sig) {
+              onAbort = () => self._wakeAll();
+              sig.addEventListener('abort', onAbort, { once: true });
+            }
             try {
-              for await (const batch of pair.readable) {
-                yield batch;
+              while (true) {
+                if (sig && sig.aborted) throw siAbortErr(sig);
+                const idx = consumer.cursor - self._baseIndex;
+                if (idx < self._buffer.length) {
+                  const batch = self._buffer[idx];
+                  consumer.cursor++;
+                  self._trimBuffer();
+                  yield batch;
+                  continue;
+                }
+                if (self._failed) throw self._failError;
+                if (self._closed || consumer.detached) break;
+                await new Promise((r) => self._waiters.add(r));
               }
             } finally {
-              self._consumers.delete(entry);
+              if (sig && onAbort) sig.removeEventListener('abort', onAbort);
+              self._consumers.delete(consumer);
+              self._trimBuffer();
             }
           },
         };
@@ -25584,33 +25743,37 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       cancel(reason) {
         this._closed = true;
         this._buffer.length = 0;
-        if (reason !== undefined) {
+        if (reason !== undefined && !this._failed) {
           this._failed = true;
           this._failError = reason;
         }
         for (const c of Array.from(this._consumers)) {
+          c.detached = true;
           this._consumers.delete(c);
-          if (reason !== undefined) c.writer.fail(reason);
-          else c.writer.endSync();
         }
+        while (this._drainWaiters.length > 0) this._drainWaiters.shift()(false);
+        this._wakeAll();
       }
+      [Symbol.dispose]() { this.cancel(); }
+      [Symbol.asyncDispose]() { this.cancel(); return Promise.resolve(); }
       [broadcastProtocol]() { return this; }
       static from(source, options = {}) {
-        if (source === null || source === undefined) {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "source" argument cannot be null or undefined.', TypeError);
+        if (source === null || source === undefined || typeof source !== 'object') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "source" argument must be an iterable or implement Stream.broadcastProtocol.', TypeError);
         }
-        if (typeof source === 'object' && typeof source[broadcastProtocol] === 'function') {
+        if (typeof source[broadcastProtocol] === 'function') {
           const res = source[broadcastProtocol](options);
           if (!res || typeof res !== 'object' || (!(res instanceof Broadcast) && !(res.broadcast instanceof Broadcast))) {
             throw nodeErr('ERR_INVALID_RETURN_VALUE', 'Expected Broadcast instance from broadcastProtocol.', TypeError);
           }
           return res instanceof Broadcast ? { writer: null, broadcast: res } : res;
         }
-        const iterable = (typeof source[Symbol.asyncIterator] === 'function' || typeof source[Symbol.iterator] === 'function')
-          ? source
-          : from(source);
+        if (typeof source[Symbol.asyncIterator] !== 'function' && typeof source[Symbol.iterator] !== 'function' &&
+            typeof source[toAsyncStreamable] !== 'function' && typeof source[toStreamable] !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "source" argument must be an iterable.', TypeError);
+        }
         const pair = broadcast(options);
-        pipeTo(iterable, pair.writer).catch((err) => pair.broadcast.cancel(err));
+        Promise.resolve().then(() => pipeTo(source, pair.writer)).catch((err) => pair.broadcast.cancel(err));
         return pair;
       }
     }
@@ -25620,91 +25783,88 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const writer = {
         get desiredSize() {
           if (bc._closed || bc._failed) return null;
-          if (bc._consumers.size === 0) return Math.max(0, bc._hwm - bc._buffer.length);
-          let min = Infinity;
-          for (const c of bc._consumers) {
-            const ds = c.writer.desiredSize;
-            if (ds !== null && ds < min) min = ds;
-          }
-          return min === Infinity ? bc._hwm : min;
+          return Math.max(0, bc._hwm - bc._buffer.length);
         },
         writeSync(chunk) {
           const u8 = encodeWriterChunk(chunk);
           if (bc._closed || bc._failed) return false;
-          if (bc._consumers.size === 0) {
-            if (bc._backpressure === 'strict' && bc._buffer.length >= bc._hwm) return false;
-            if (bc._backpressure !== 'drop-newest' || bc._buffer.length < bc._hwm) bc._recordBatch([u8]);
-            bc._totalBytes += u8.byteLength;
-            return true;
-          }
-          if (bc._backpressure === 'strict') {
-            for (const c of bc._consumers) {
-              if (c.writer.desiredSize === 0) return false;
-            }
-          }
+          if (bc._buffer.length >= bc._hwm && bc._backpressure === 'strict') return false;
+          if (bc._buffer.length >= bc._hwm && bc._backpressure === 'drop-newest') return true;
           bc._totalBytes += u8.byteLength;
-          bc._recordBatch([u8]);
-          let ok = true;
-          for (const c of bc._consumers) {
-            if (!c.writer.writeSync(u8)) ok = false;
-          }
-          return ok;
+          bc._enqueueBatch([u8]);
+          return bc._buffer.length <= bc._hwm || bc._backpressure !== 'block';
         },
         writevSync(chunks) {
           if (!Array.isArray(chunks)) throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "chunks" argument must be an instance of Array.', TypeError);
           const batch = chunks.map((c) => encodeWriterChunk(c));
           if (bc._closed || bc._failed) return false;
-          if (bc._consumers.size === 0) {
-            if (bc._backpressure === 'strict' && bc._buffer.length >= bc._hwm) return false;
-            if (bc._backpressure !== 'drop-newest' || bc._buffer.length < bc._hwm) bc._recordBatch(batch);
-            for (const u of batch) bc._totalBytes += u.byteLength;
-            return true;
-          }
-          if (bc._backpressure === 'strict') {
-            for (const c of bc._consumers) {
-              if (c.writer.desiredSize === 0) return false;
-            }
-          }
+          if (bc._buffer.length >= bc._hwm && bc._backpressure === 'strict') return false;
+          if (bc._buffer.length >= bc._hwm && bc._backpressure === 'drop-newest') return true;
           for (const u of batch) bc._totalBytes += u.byteLength;
-          bc._recordBatch(batch);
-          let ok = true;
-          for (const c of bc._consumers) {
-            if (!c.writer.writevSync(batch)) ok = false;
-          }
-          return ok;
+          bc._enqueueBatch(batch);
+          return bc._buffer.length <= bc._hwm || bc._backpressure !== 'block';
         },
-        async write(chunk) {
+        write(chunk) {
           const u8 = encodeWriterChunk(chunk);
-          if (bc._failed) throw bc._failError;
-          if (bc._closed) throw nodeErr('ERR_INVALID_STATE', 'Broadcast writer is closed');
-          bc._totalBytes += u8.byteLength;
-          bc._recordBatch([u8]);
-          await Promise.all(Array.from(bc._consumers).map((c) => c.writer.write(u8)));
+          if (bc._failed) return Promise.reject(bc._failError);
+          if (bc._closed) return Promise.reject(nodeErr('ERR_INVALID_STATE', 'Broadcast writer is closed'));
+          return (async () => {
+            if (bc._buffer.length >= bc._hwm && bc._backpressure === 'block' && bc._consumers.size > 0) {
+              await new Promise((r) => bc._drainWaiters.push(r));
+              if (bc._failed) throw bc._failError;
+              if (bc._closed) throw nodeErr('ERR_INVALID_STATE', 'Broadcast writer is closed');
+            }
+            if (bc._buffer.length >= bc._hwm && bc._backpressure === 'strict') {
+              throw nodeErr('ERR_INVALID_STATE', 'Backpressure queue limit exceeded', RangeError);
+            }
+            if (bc._buffer.length >= bc._hwm && bc._backpressure === 'drop-newest') return;
+            bc._totalBytes += u8.byteLength;
+            bc._enqueueBatch([u8]);
+          })();
         },
-        async writev(chunks) {
+        writev(chunks) {
           if (!Array.isArray(chunks)) throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "chunks" argument must be an instance of Array.', TypeError);
           const batch = chunks.map((c) => encodeWriterChunk(c));
-          if (bc._failed) throw bc._failError;
-          if (bc._closed) throw nodeErr('ERR_INVALID_STATE', 'Broadcast writer is closed');
-          for (const u of batch) bc._totalBytes += u.byteLength;
-          bc._recordBatch(batch);
-          await Promise.all(Array.from(bc._consumers).map((c) => c.writer.writev(batch)));
+          if (bc._failed) return Promise.reject(bc._failError);
+          if (bc._closed) return Promise.reject(nodeErr('ERR_INVALID_STATE', 'Broadcast writer is closed'));
+          return (async () => {
+            if (bc._buffer.length >= bc._hwm && bc._backpressure === 'block' && bc._consumers.size > 0) {
+              await new Promise((r) => bc._drainWaiters.push(r));
+              if (bc._failed) throw bc._failError;
+              if (bc._closed) throw nodeErr('ERR_INVALID_STATE', 'Broadcast writer is closed');
+            }
+            if (bc._buffer.length >= bc._hwm && bc._backpressure === 'strict') {
+              throw nodeErr('ERR_INVALID_STATE', 'Backpressure queue limit exceeded', RangeError);
+            }
+            if (bc._buffer.length >= bc._hwm && bc._backpressure === 'drop-newest') return;
+            for (const u of batch) bc._totalBytes += u.byteLength;
+            bc._enqueueBatch(batch);
+          })();
         },
         endSync() {
           if (bc._failed) return -1;
           bc._closed = true;
-          for (const c of Array.from(bc._consumers)) c.writer.endSync();
+          while (bc._drainWaiters.length > 0) bc._drainWaiters.shift()(false);
+          bc._wakeAll();
           return bc._totalBytes;
         },
         async end() {
           if (bc._failed) throw bc._failError;
           bc._closed = true;
-          await Promise.all(Array.from(bc._consumers).map((c) => c.writer.end()));
+          while (bc._drainWaiters.length > 0) bc._drainWaiters.shift()(false);
+          bc._wakeAll();
           return bc._totalBytes;
         },
         fail(reason) {
           bc.cancel(reason !== undefined ? reason : new Error('Broadcast failed'));
         },
+        [drainableProtocol]() {
+          if (bc._closed || bc._failed) return null;
+          if (bc._buffer.length < bc._hwm) return Promise.resolve(true);
+          return new Promise((r) => bc._drainWaiters.push(r));
+        },
+        [Symbol.dispose]() { this.endSync(); },
+        [Symbol.asyncDispose]() { return this.end(); },
       };
       return { writer, broadcast: bc };
     }
@@ -25772,9 +25932,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                     return;
                   }
                   if (this._backpressure === 'drop-newest') {
-                    return;
-                  }
-                  if (this._backpressure === 'drop-oldest') {
+                    // Async share allows buffer growth under drop-newest so slow consumers still see items
+                  } else if (this._backpressure === 'drop-oldest') {
                     const excess = this._buffer.length - this._hwm + 1;
                     this._buffer.splice(0, excess);
                     this._baseIndex += excess;
@@ -25809,29 +25968,49 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (!this._cancelled) this._consumers.add(consumer);
         const self = this;
         const readable = {
-          async *[Symbol.asyncIterator]() {
-            try {
-              while (true) {
-                if (consumer.detached) {
-                  if (self._error) throw self._error;
-                  break;
-                }
-                const idx = consumer.cursor - self._baseIndex;
-                if (idx < self._buffer.length) {
-                  const batch = self._buffer[idx];
-                  consumer.cursor++;
-                  self._pruneBuffer();
-                  yield batch;
-                  continue;
-                }
-                if (self._error) throw self._error;
-                if (self._done || self._cancelled) break;
-                await self._pullNext();
-              }
-            } finally {
+          [Symbol.asyncIterator]() {
+            let doneIter = false;
+            const detach = () => {
+              doneIter = true;
+              consumer.detached = true;
               self._consumers.delete(consumer);
               self._pruneBuffer();
-            }
+            };
+            return {
+              async next() {
+                if (doneIter) return { value: undefined, done: true };
+                try {
+                  while (true) {
+                    if (consumer.detached) {
+                      detach();
+                      if (self._error) throw self._error;
+                      return { value: undefined, done: true };
+                    }
+                    const idx = consumer.cursor - self._baseIndex;
+                    if (idx < self._buffer.length) {
+                      const batch = self._buffer[idx];
+                      consumer.cursor++;
+                      self._pruneBuffer();
+                      return { value: batch, done: false };
+                    }
+                    if (self._error) { detach(); throw self._error; }
+                    if (self._done || self._cancelled) { detach(); return { value: undefined, done: true }; }
+                    await self._pullNext();
+                  }
+                } catch (err) {
+                  detach();
+                  throw err;
+                }
+              },
+              async return() {
+                detach();
+                return { value: undefined, done: true };
+              },
+              async throw() {
+                detach();
+                return { value: undefined, done: true };
+              },
+            };
           },
         };
         return transforms.length > 0 ? pull(readable, ...transforms, opts) : readable;
@@ -25848,6 +26027,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           try { Promise.resolve(this._iterator.return()).catch(() => {}); } catch {}
         }
       }
+      [Symbol.dispose]() { this.cancel(); }
+      [Symbol.asyncDispose]() { this.cancel(); return Promise.resolve(); }
       [shareProtocol]() { return this; }
       static from(source, options) {
         if (source === null || source === undefined) {
@@ -25919,29 +26100,43 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (!this._cancelled) this._consumers.add(consumer);
         const self = this;
         const readable = {
-          *[Symbol.iterator]() {
-            try {
-              while (true) {
-                if (consumer.detached) {
-                  if (self._error) throw self._error;
-                  break;
-                }
-                const idx = consumer.cursor - self._baseIndex;
-                if (idx < self._buffer.length) {
-                  const batch = self._buffer[idx];
-                  consumer.cursor++;
-                  self._pruneBuffer();
-                  yield batch;
-                  continue;
-                }
-                if (self._error) throw self._error;
-                if (self._done || self._cancelled) break;
-                self._pullNextSync();
-              }
-            } finally {
+          [Symbol.iterator]() {
+            let doneIter = false;
+            const detach = () => {
+              doneIter = true;
+              consumer.detached = true;
               self._consumers.delete(consumer);
               self._pruneBuffer();
-            }
+            };
+            return {
+              next() {
+                if (doneIter) return { value: undefined, done: true };
+                while (true) {
+                  if (consumer.detached) {
+                    detach();
+                    return { value: undefined, done: true };
+                  }
+                  const idx = consumer.cursor - self._baseIndex;
+                  if (idx < self._buffer.length) {
+                    const batch = self._buffer[idx];
+                    consumer.cursor++;
+                    self._pruneBuffer();
+                    return { value: batch, done: false };
+                  }
+                  if (self._error) { detach(); throw self._error; }
+                  if (self._done || self._cancelled) { detach(); return { value: undefined, done: true }; }
+                  self._pullNextSync();
+                }
+              },
+              return() {
+                detach();
+                return { value: undefined, done: true };
+              },
+              throw() {
+                detach();
+                return { value: undefined, done: true };
+              },
+            };
           },
         };
         return transforms.length > 0 ? pullSync(readable, ...transforms) : readable;
@@ -25958,6 +26153,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           try { this._iterator.return(); } catch {}
         }
       }
+      [Symbol.dispose]() { this.cancel(); }
+      [Symbol.asyncDispose]() { this.cancel(); return Promise.resolve(); }
       [shareSyncProtocol]() { return this; }
       static fromSync(source, options) {
         if (source === null || source === undefined) {
@@ -26112,7 +26309,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         },
         destroy(err, cb) {
           if (iter && typeof iter.return === 'function') {
-            try { Promise.resolve(iter.return()).catch(() => {}); } catch {}
+            const it = iter;
+            iter = null;
+            try {
+              Promise.resolve(it.return()).then(() => cb(err), () => cb(err));
+              return;
+            } catch {}
           }
           cb(err);
         },
@@ -26183,7 +26385,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       const opts = options || {};
       const backpressure = validateSiBackpressure(opts.backpressure);
+      if (backpressure === 'drop-oldest') {
+        throw nodeErr('ERR_INVALID_ARG_VALUE', "The property \"options.backpressure\" cannot be 'drop-oldest' for fromWritable()", TypeError);
+      }
       let totalBytes = 0;
+      let sawEndSyncPending = false;
       let closed = false;
       let failed = false;
       let failError = null;
@@ -26220,22 +26426,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           return needDrain ? 0 : 1;
         },
         writeSync(chunk) {
-          const u8 = encodeWriterChunk(chunk);
-          if (closed || failed || writable.destroyed || writable.writableEnded) return false;
-          if (needDrain && backpressure === 'strict') return false;
-          if (needDrain && backpressure === 'drop-newest') return true;
-          totalBytes += u8.byteLength;
-          const ok = writable.write(Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength));
-          if (!ok) needDrain = true;
-          return ok;
+          encodeWriterChunk(chunk);
+          return false;
         },
         writevSync(chunks) {
           if (!Array.isArray(chunks)) throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "chunks" argument must be an instance of Array.', TypeError);
-          let ok = true;
-          for (let i = 0; i < chunks.length; i++) {
-            if (!this.writeSync(chunks[i])) ok = false;
-          }
-          return ok;
+          for (let i = 0; i < chunks.length; i++) encodeWriterChunk(chunks[i]);
+          return false;
         },
         async write(chunk) {
           const u8 = encodeWriterChunk(chunk);
@@ -26259,12 +26456,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           for (let i = 0; i < chunks.length; i++) await this.write(chunks[i]);
         },
         endSync() {
-          if (failed) return -1;
-          if (!closed && !writable.writableEnded) {
-            closed = true;
-            writable.end();
-          }
-          return totalBytes;
+          return -1;
         },
         end() {
           if (failed) return Promise.reject(failError);
@@ -26293,11 +26485,71 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       };
     }
 
+    function toWritable(writer, options = {}) {
+      if (!writer || typeof writer !== 'object' || typeof writer.write !== 'function') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "writer" argument must be a Writer with a write() method.', TypeError);
+      }
+      if (options !== undefined && (typeof options !== 'object' || options === null)) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+      }
+      const opts = options || {};
+      const WritableCtor = builtins.stream && builtins.stream.Writable;
+      if (typeof WritableCtor !== 'function') throw new Error('stream.Writable is not available');
+      return new WritableCtor({
+        highWaterMark: opts.highWaterMark,
+        signal: opts.signal,
+        write(chunk, encoding, cb) {
+          try {
+            const u8 = typeof chunk === 'string'
+              ? Buffer.from(chunk, encoding || 'utf8')
+              : encodeSiChunk(chunk);
+            const p = writer.write(new Uint8Array(u8.buffer, u8.byteOffset, u8.byteLength));
+            Promise.resolve(p).then(() => cb(), (err) => cb(err));
+          } catch (err) {
+            cb(err);
+          }
+        },
+        writev: typeof writer.writev === 'function' ? function(chunks, cb) {
+          try {
+            const list = chunks.map((entry) => {
+              const c = entry.chunk;
+              const u8 = typeof c === 'string'
+                ? Buffer.from(c, entry.encoding || 'utf8')
+                : encodeSiChunk(c);
+              return new Uint8Array(u8.buffer, u8.byteOffset, u8.byteLength);
+            });
+            Promise.resolve(writer.writev(list)).then(() => cb(), (err) => cb(err));
+          } catch (err) {
+            cb(err);
+          }
+        } : undefined,
+        final(cb) {
+          if (typeof writer.end === 'function') {
+            try {
+              Promise.resolve(writer.end()).then(() => cb(), (err) => cb(err));
+              return;
+            } catch (err) {
+              cb(err);
+              return;
+            }
+          }
+          cb();
+        },
+        destroy(err, cb) {
+          if (err && typeof writer.fail === 'function') {
+            try { writer.fail(err); } catch {}
+          }
+          cb(err);
+        },
+      });
+    }
+
     if (builtins.stream && builtins.stream.Readable && builtins.stream.Readable.prototype) {
       if (typeof builtins.stream.Readable.prototype[toAsyncStreamable] !== 'function') {
         builtins.stream.Readable.prototype[toAsyncStreamable] = function readableToAsyncStreamable() {
           const self = this;
           return {
+            stream: self,
             async *[Symbol.asyncIterator]() {
               for await (const chunk of self) {
                 const u8 = encodeSiChunk(chunk);
@@ -26339,6 +26591,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       toReadable,
       toReadableSync,
       fromWritable,
+      toWritable,
       toStreamable,
       toAsyncStreamable,
       broadcastProtocol,
@@ -26357,24 +26610,44 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (options !== undefined && (typeof options !== 'object' || options === null)) {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
         }
-        const chunks = [];
-        return function zlibTransformFn(batch) {
-          if (batch !== null) {
-            const list = Array.isArray(batch) ? batch : [batch];
-            for (let i = 0; i < list.length; i++) {
-              const u8 = encodeSiChunk(list[i]);
-              if (u8.byteLength > 0) chunks.push(Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength));
+        return {
+          transform(src, trOpts) {
+            const sig = trOpts && trOpts.signal;
+            if (src && typeof src[Symbol.asyncIterator] === 'function') {
+              return (async function*() {
+                const chunks = [];
+                for await (const batch of src) {
+                  if (sig && sig.aborted) throw siAbortErr(sig);
+                  if (batch === null) break;
+                  const list = Array.isArray(batch) ? batch : [batch];
+                  for (let i = 0; i < list.length; i++) {
+                    const u8 = encodeSiChunk(list[i]);
+                    if (u8.byteLength > 0) chunks.push(Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength));
+                  }
+                }
+                if (sig && sig.aborted) throw siAbortErr(sig);
+                const inputBuf = Buffer.concat(chunks);
+                if (typeof zMod[syncFnName] !== 'function') throw new Error(`zlib.${syncFnName} is not available`);
+                const out = zMod[syncFnName](inputBuf, options);
+                if (out && out.byteLength > 0) yield [new Uint8Array(out.buffer, out.byteOffset, out.byteLength)];
+              })();
             }
-            return null;
-          }
-          const inputBuf = Buffer.concat(chunks);
-          chunks.length = 0;
-          if (typeof zMod[syncFnName] === 'function') {
-            const out = zMod[syncFnName](inputBuf, options);
-            if (out && out.byteLength > 0) return [new Uint8Array(out.buffer, out.byteOffset, out.byteLength)];
-            return null;
-          }
-          throw new Error(`zlib.${syncFnName} is not available`);
+            return (function*() {
+              const chunks = [];
+              for (const batch of src) {
+                if (batch === null) break;
+                const list = Array.isArray(batch) ? batch : [batch];
+                for (let i = 0; i < list.length; i++) {
+                  const u8 = encodeSiChunk(list[i]);
+                  if (u8.byteLength > 0) chunks.push(Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength));
+                }
+              }
+              const inputBuf = Buffer.concat(chunks);
+              if (typeof zMod[syncFnName] !== 'function') throw new Error(`zlib.${syncFnName} is not available`);
+              const out = zMod[syncFnName](inputBuf, options);
+              if (out && out.byteLength > 0) yield [new Uint8Array(out.buffer, out.byteOffset, out.byteLength)];
+            })();
+          },
         };
       };
       const zlibIterMod = {
