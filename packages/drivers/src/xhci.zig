@@ -283,10 +283,10 @@ pub const TrbRing = struct {
 
         self.enqueue_ptr += 1;
         if (self.enqueue_ptr >= self.trbs.len - 1) {
-            // Wrap around with link TRB
+            // Wrap around with link TRB (set Toggle Cycle bit 1 so hardware flips its cycle state)
             var link_trb = Basics.mem.zeroes(Trb);
             link_trb.parameter = self.phys_addr;
-            link_trb.control = (@intFromEnum(TrbType.Link) << 10) | @as(u32, if (self.cycle_state) 1 else 0);
+            link_trb.control = (@intFromEnum(TrbType.Link) << 10) | (1 << 1) | @as(u32, if (self.cycle_state) 1 else 0);
             self.trbs[self.enqueue_ptr] = link_trb;
 
             self.enqueue_ptr = 0;
@@ -351,6 +351,8 @@ pub const XhciController = struct {
     dcbaa: []?*DeviceContext,
     /// Device contexts (one per slot)
     device_contexts: [MAX_SLOTS]?*DeviceContext,
+    /// Endpoint 0 transfer rings (owned per slot so they are freed on deinit)
+    ep0_rings: [MAX_SLOTS]?TrbRing,
 
     /// Lock for controller access
     lock: SpinLock,
@@ -412,8 +414,8 @@ pub const XhciController = struct {
         ctrl.last_cmd_status = 0;
         ctrl.cmd_pending = false;
 
-        // Map port registers (starts right after operational registers)
-        const port_regs_base = mmio_base + op_offset + @sizeOf(XhciOpRegs);
+        // Map port registers (per xHCI spec §5.4, Port Register Sets begin at op_base + 0x400)
+        const port_regs_base = mmio_base + op_offset + 0x400;
         const port_regs_ptr: [*]volatile XhciPortRegs = @ptrFromInt(port_regs_base);
         ctrl.port_regs = port_regs_ptr[0..ctrl.num_ports];
 
@@ -441,6 +443,7 @@ pub const XhciController = struct {
         @memset(ctrl.dcbaa, null);
 
         @memset(&ctrl.device_contexts, null);
+        @memset(&ctrl.ep0_rings, null);
 
         // Reset and initialize controller
         try ctrl.reset();
@@ -454,6 +457,13 @@ pub const XhciController = struct {
         self.event_ring.deinit(self.allocator);
         self.allocator.free(self.erst);
         self.allocator.free(self.dcbaa);
+
+        for (&self.ep0_rings) |*maybe_ring| {
+            if (maybe_ring.*) |*ring| {
+                ring.deinit(self.allocator);
+                maybe_ring.* = null;
+            }
+        }
 
         for (self.device_contexts) |maybe_ctx| {
             if (maybe_ctx) |ctx| {
@@ -613,22 +623,34 @@ pub const XhciController = struct {
             return error.CommandTimeout;
         }
 
-        // Check command status (0 = success)
-        if (self.last_cmd_status != 0) {
+        // Check command status (xHCI Completion Code 1 = Success)
+        if (self.last_cmd_status != 1) {
             return error.CommandFailed;
         }
 
         return self.last_slot_id;
     }
 
-    /// Address a device
+    /// Address a device and wait for command completion so caller DMA input context is safe to free
     pub fn addressDevice(self: *XhciController, slot_id: u8, input_ctx_phys: u64, bsr: bool) !void {
         var trb = Basics.mem.zeroes(Trb);
         trb.parameter = input_ctx_phys;
         trb.control = (@intFromEnum(TrbType.AddressDevice) << 10) | (@as(u32, slot_id) << 24);
         if (bsr) trb.control |= (1 << 9); // Block Set Address Request
 
+        self.cmd_pending = true;
         try self.issueCommand(trb);
+
+        var timeout: u32 = 10000;
+        while (self.cmd_pending and timeout > 0) : (timeout -= 1) {
+            try self.processEvents();
+            var delay: u32 = 0;
+            while (delay < 100) : (delay += 1) {
+                asm volatile ("pause");
+            }
+        }
+        if (timeout == 0) return error.CommandTimeout;
+        if (self.last_cmd_status != 1) return error.CommandFailed;
     }
 
     /// Configure endpoint
@@ -690,17 +712,26 @@ pub const XhciController = struct {
     fn enumeratePort(self: *XhciController, port_num: u8) !void {
         // Enable slot
         const slot_id = try self.enableSlot();
+        if (slot_id == 0 or slot_id >= MAX_SLOTS) {
+            return error.InvalidSlotId;
+        }
 
         Basics.debug.print("xHCI: Assigned slot {} to port {}\n", .{ slot_id, port_num });
 
-        // Allocate device context
+        // Allocate device context (free previous if slot reused)
         const dev_ctx = try self.allocator.create(DeviceContext);
+        errdefer self.allocator.destroy(dev_ctx);
         dev_ctx.* = DeviceContext.init();
-        self.device_contexts[slot_id] = dev_ctx;
-        self.dcbaa[slot_id] = dev_ctx;
 
-        // Allocate input context
-        var input_ctx = InputContext.init();
+        // Create transfer ring for endpoint 0
+        var ep0_ring = try TrbRing.init(self.allocator, 16);
+        errdefer ep0_ring.deinit(self.allocator);
+        const tr_ptr = ep0_ring.phys_addr;
+
+        // Heap-allocate input context so DMA never references a stack frame
+        const input_ctx = try self.allocator.create(InputContext);
+        defer self.allocator.destroy(input_ctx);
+        input_ctx.* = InputContext.init();
 
         // Set up slot context
         input_ctx.control.add_flags = 0x3; // Add slot context and EP0
@@ -710,18 +741,25 @@ pub const XhciController = struct {
 
         // Set up endpoint 0 context (control endpoint)
         input_ctx.endpoints[0].dw0 = 0; // EP state = disabled
-        input_ctx.endpoints[0].dw1 = (4 << 3) | (0 << 16) | (8 << 16); // EP type = control, max packet = 8
-
-        // Create transfer ring for endpoint 0
-        const ep0_ring = try TrbRing.init(self.allocator, 16);
-        const tr_ptr = ep0_ring.phys_addr;
+        input_ctx.endpoints[0].dw1 = (4 << 3) | (8 << 16); // EP type = control, max packet = 8
 
         // Set TR dequeue pointer (dw2 = low 32 bits with DCS bit, dw3 = high 32 bits)
         input_ctx.endpoints[0].dw2 = @intCast((tr_ptr & 0xFFFFFFFF) | 1); // DCS = 1
         input_ctx.endpoints[0].dw3 = @intCast(tr_ptr >> 32);
 
-        // Address device
-        const input_ctx_phys = @intFromPtr(&input_ctx);
+        if (self.device_contexts[slot_id]) |old_ctx| {
+            self.allocator.destroy(old_ctx);
+        }
+        self.device_contexts[slot_id] = dev_ctx;
+        self.dcbaa[slot_id] = dev_ctx;
+
+        if (self.ep0_rings[slot_id]) |*old_ring| {
+            old_ring.deinit(self.allocator);
+        }
+        self.ep0_rings[slot_id] = ep0_ring;
+
+        // Address device (waits for completion before defer destroys input_ctx)
+        const input_ctx_phys = @intFromPtr(input_ctx);
         try self.addressDevice(slot_id, input_ctx_phys, false);
 
         Basics.debug.print("xHCI: Device on slot {} addressed\n", .{slot_id});
@@ -733,15 +771,15 @@ pub const XhciController = struct {
         defer self.lock.unlock();
 
         const event_ring = &self.event_ring;
-        const cycle = event_ring.cycle_state;
+        var processed: usize = 0;
 
-        while (event_ring.dequeue_ptr < event_ring.trbs.len) {
-            const trb = &event_ring.trbs[event_ring.dequeue_ptr];
+        while (processed < event_ring.trbs.len) : (processed += 1) {
+            const trb: *const volatile Trb = &event_ring.trbs[event_ring.dequeue_ptr];
 
-            // Check if TRB is valid (cycle bit matches)
-            if (trb.getCyclebit() != cycle) break;
+            // Check if TRB is valid (cycle bit matches current consumer cycle state)
+            if (((trb.control & 1) != 0) != event_ring.cycle_state) break;
 
-            const trb_type = trb.getType();
+            const trb_type: u8 = @intCast((trb.control >> 10) & 0x3F);
             switch (@as(TrbType, @enumFromInt(trb_type))) {
                 .TransferEvent => {
                     // Handle transfer completion
@@ -771,6 +809,10 @@ pub const XhciController = struct {
             }
 
             event_ring.dequeue_ptr += 1;
+            if (event_ring.dequeue_ptr >= event_ring.trbs.len) {
+                event_ring.dequeue_ptr = 0;
+                event_ring.cycle_state = !event_ring.cycle_state;
+            }
         }
 
         // Update event ring dequeue pointer in hardware

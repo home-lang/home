@@ -203,13 +203,20 @@ pub const MailboxDriver = struct {
 
     /// Send property message (most common operation)
     pub fn sendPropertyMessage(self: *MailboxDriver, buffer: []align(16) u8) !void {
-        const buffer_addr: u32 = @truncate(@intFromPtr(buffer.ptr) & 0x3FFFFFFF); // Physical address
+        const start_addr = @intFromPtr(buffer.ptr);
+        const end_addr = start_addr + buffer.len;
+        const cache_line: usize = 64;
+        const aligned_start = start_addr & ~(cache_line - 1);
+        const buffer_addr: u32 = @truncate(start_addr & 0x3FFFFFFF); // Physical address
 
-        // Ensure data cache is flushed
-        asm volatile ("dc cvac, %[addr]"
-            :
-            : [addr] "r" (@intFromPtr(buffer.ptr)),
-        );
+        // Clean data cache across the entire buffer before VideoCore DMA reads it
+        var addr = aligned_start;
+        while (addr < end_addr) : (addr += cache_line) {
+            asm volatile ("dc cvac, %[addr]"
+                :
+                : [addr] "r" (addr),
+            );
+        }
         asm volatile ("dsb sy");
 
         // Write to mailbox
@@ -218,11 +225,14 @@ pub const MailboxDriver = struct {
         // Read response
         _ = self.read(.PropertyTagsARMToVC);
 
-        // Invalidate cache for response
-        asm volatile ("dc ivac, %[addr]"
-            :
-            : [addr] "r" (@intFromPtr(buffer.ptr)),
-        );
+        // Invalidate data cache across the entire buffer before CPU reads VideoCore response
+        addr = aligned_start;
+        while (addr < end_addr) : (addr += cache_line) {
+            asm volatile ("dc ivac, %[addr]"
+                :
+                : [addr] "r" (addr),
+            );
+        }
         asm volatile ("dsb sy");
 
         // Check response code

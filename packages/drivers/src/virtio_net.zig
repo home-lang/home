@@ -145,9 +145,10 @@ pub const Used = extern struct {
 
 /// VirtIO Net Queue
 pub const Queue = struct {
+    memory: []align(4096) u8,
     descriptors: []Descriptor,
-    available: *Available,
-    used: *Used,
+    available: *volatile Available,
+    used: *volatile Used,
     queue_size: u16,
     last_used_idx: u16,
     free_head: u16,
@@ -155,17 +156,20 @@ pub const Queue = struct {
     allocator: std.mem.Allocator,
 
     pub fn init(allocator: std.mem.Allocator, queue_size: u16) !Queue {
-        const desc_size = @sizeOf(Descriptor) * queue_size;
-        const avail_size = @sizeOf(Available) + (@sizeOf(u16) * queue_size) + @sizeOf(u16);
-        const used_size = @sizeOf(Used) + (@sizeOf(UsedElement) * queue_size) + @sizeOf(u16);
+        if (queue_size == 0) return error.InvalidQueueSize;
+        const desc_size = @sizeOf(Descriptor) * @as(usize, queue_size);
+        const avail_size = @sizeOf(Available) + (@sizeOf(u16) * @as(usize, queue_size)) + @sizeOf(u16);
+        const used_offset = std.mem.alignForward(usize, desc_size + avail_size, 4);
+        const used_size = @sizeOf(Used) + (@sizeOf(UsedElement) * @as(usize, queue_size)) + @sizeOf(u16);
 
-        // Allocate aligned memory for queue
-        const total_size = desc_size + avail_size + used_size;
-        const memory = try allocator.alignedAlloc(u8, 4096, total_size);
+        // Allocate aligned memory for queue and zero-initialize ring headers
+        const total_size = used_offset + used_size;
+        const memory = try allocator.alignedAlloc(u8, .fromByteUnits(4096), total_size);
+        @memset(memory, 0);
 
         const descriptors = @as([*]Descriptor, @ptrCast(@alignCast(memory.ptr)))[0..queue_size];
-        const available = @as(*Available, @ptrCast(@alignCast(&memory[desc_size])));
-        const used = @as(*Used, @ptrCast(@alignCast(&memory[desc_size + avail_size])));
+        const available = @as(*volatile Available, @ptrCast(@alignCast(&memory[desc_size])));
+        const used = @as(*volatile Used, @ptrCast(@alignCast(&memory[used_offset])));
 
         // Initialize descriptor chain
         for (0..queue_size) |i| {
@@ -173,6 +177,7 @@ pub const Queue = struct {
         }
 
         return Queue{
+            .memory = memory,
             .descriptors = descriptors,
             .available = available,
             .used = used,
@@ -185,8 +190,24 @@ pub const Queue = struct {
     }
 
     pub fn deinit(self: *Queue) void {
-        const desc_ptr: [*]u8 = @ptrCast(self.descriptors.ptr);
-        self.allocator.free(desc_ptr[0 .. @sizeOf(Descriptor) * self.queue_size]);
+        self.allocator.free(self.memory);
+    }
+
+    pub fn reclaimChain(self: *Queue, head_idx: u16) void {
+        if (head_idx >= self.queue_size) return;
+        var idx = head_idx;
+        var count: u16 = 0;
+        while (count < self.queue_size) : (count += 1) {
+            const desc = &self.descriptors[idx];
+            const has_next = (desc.flags & Descriptor.FLAG_NEXT) != 0;
+            const next_idx = desc.next;
+            desc.flags = 0;
+            desc.next = self.free_head;
+            self.free_head = idx;
+            self.num_free += 1;
+            if (!has_next or next_idx >= self.queue_size) break;
+            idx = next_idx;
+        }
     }
 
     pub fn addBuffer(self: *Queue, addr: u64, len: u32, writable: bool) !u16 {
@@ -208,6 +229,7 @@ pub const Queue = struct {
     }
 
     pub fn addBufferChain(self: *Queue, buffers: []const Buffer) !u16 {
+        if (buffers.len == 0) return error.InvalidBuffer;
         if (self.num_free < buffers.len) {
             return error.QueueFull;
         }
@@ -237,13 +259,13 @@ pub const Queue = struct {
 
     pub fn submit(self: *Queue, desc_idx: u16) void {
         const avail_idx = self.available.idx;
-        const ring = @as([*]u16, @ptrFromInt(@intFromPtr(self.available) + @sizeOf(Available)));
+        const ring = @as([*]volatile u16, @ptrFromInt(@intFromPtr(self.available) + @sizeOf(Available)));
         ring[avail_idx % self.queue_size] = desc_idx;
 
-        // Memory barrier (compiler fence to prevent reordering)
+        // Memory barrier before exposing descriptor to device
         std.atomic.compilerFence(.seq_cst);
 
-        self.available.idx +%= 1;
+        self.available.idx = avail_idx +% 1;
     }
 
     pub const Buffer = struct {
@@ -258,6 +280,7 @@ pub const Device = struct {
     config: *volatile Config,
     rx_queue: Queue,
     tx_queue: Queue,
+    tx_buffers: []?[]u8,
     ctrl_queue: ?Queue,
     features: u64,
     mac_address: [6]u8,
@@ -270,8 +293,14 @@ pub const Device = struct {
     ) !Device {
         const config = @as(*volatile Config, @ptrFromInt(config_base));
 
-        const rx_queue = try Queue.init(allocator, 256);
-        const tx_queue = try Queue.init(allocator, 256);
+        var rx_queue = try Queue.init(allocator, 256);
+        errdefer rx_queue.deinit();
+        var tx_queue = try Queue.init(allocator, 256);
+        errdefer tx_queue.deinit();
+        const tx_buffers = try allocator.alloc(?[]u8, tx_queue.queue_size);
+        errdefer allocator.free(tx_buffers);
+        @memset(tx_buffers, null);
+
         const ctrl_queue = if ((features & Feature.CTRL_VQ) != 0)
             try Queue.init(allocator, 64)
         else
@@ -281,6 +310,7 @@ pub const Device = struct {
             .config = config,
             .rx_queue = rx_queue,
             .tx_queue = tx_queue,
+            .tx_buffers = tx_buffers,
             .ctrl_queue = ctrl_queue,
             .features = features,
             .mac_address = config.mac,
@@ -289,6 +319,10 @@ pub const Device = struct {
     }
 
     pub fn deinit(self: *Device) void {
+        for (self.tx_buffers) |maybe_buf| {
+            if (maybe_buf) |buf| self.allocator.free(buf);
+        }
+        self.allocator.free(self.tx_buffers);
         self.rx_queue.deinit();
         self.tx_queue.deinit();
         if (self.ctrl_queue) |*q| {
@@ -296,11 +330,31 @@ pub const Device = struct {
         }
     }
 
-    /// Send a packet
+    /// Reclaim completed TX descriptors and free their DMA buffers safely after NIC completion.
+    pub fn reclaimTx(self: *Device) void {
+        const ring = @as([*]const volatile UsedElement, @ptrFromInt(@intFromPtr(self.tx_queue.used) + @sizeOf(Used)));
+        while (self.tx_queue.last_used_idx != self.tx_queue.used.idx) {
+            const elem = ring[self.tx_queue.last_used_idx % self.tx_queue.queue_size];
+            self.tx_queue.last_used_idx +%= 1;
+
+            if (elem.id < self.tx_queue.queue_size) {
+                const desc_id: u16 = @intCast(elem.id);
+                if (self.tx_buffers[desc_id]) |buf| {
+                    self.allocator.free(buf);
+                    self.tx_buffers[desc_id] = null;
+                }
+                self.tx_queue.reclaimChain(desc_id);
+            }
+        }
+    }
+
+    /// Send a packet (retains DMA buffer until device marks it used in TX ring)
     pub fn sendPacket(self: *Device, data: []const u8) !void {
-        // Allocate buffer for header + data
+        self.reclaimTx();
+
+        // Allocate buffer for header + data; ownership transfers to tx_buffers until completion
         const buffer = try self.allocator.alloc(u8, @sizeOf(Header) + data.len);
-        defer self.allocator.free(buffer);
+        errdefer self.allocator.free(buffer);
 
         // Write header
         const header = Header.init();
@@ -319,6 +373,10 @@ pub const Device = struct {
         };
 
         const desc_idx = try self.tx_queue.addBufferChain(&buffers);
+        if (self.tx_buffers[desc_idx]) |stale| {
+            self.allocator.free(stale);
+        }
+        self.tx_buffers[desc_idx] = buffer;
         self.tx_queue.submit(desc_idx);
 
         // Notify device (implementation specific)
@@ -333,14 +391,23 @@ pub const Device = struct {
             return error.NoPackets;
         }
 
-        const ring = @as([*]UsedElement, @ptrFromInt(@intFromPtr(self.rx_queue.used) + @sizeOf(Used)));
+        const ring = @as([*]const volatile UsedElement, @ptrFromInt(@intFromPtr(self.rx_queue.used) + @sizeOf(Used)));
         const elem = ring[self.rx_queue.last_used_idx % self.rx_queue.queue_size];
 
         self.rx_queue.last_used_idx +%= 1;
 
-        // Validate length
+        if (elem.id >= self.rx_queue.queue_size) {
+            return error.InvalidDescriptor;
+        }
+
+        const desc = &self.rx_queue.descriptors[elem.id];
+
+        // Validate length against header and descriptor capacity
         if (elem.len < @sizeOf(Header)) {
             return error.PacketTooSmall;
+        }
+        if (elem.len > desc.len) {
+            return error.InvalidPacketLength;
         }
 
         const packet_len = elem.len - @sizeOf(Header);
@@ -349,7 +416,6 @@ pub const Device = struct {
         }
 
         // Copy packet data (skipping header)
-        const desc = &self.rx_queue.descriptors[elem.id];
         const packet_data = @as([*]const u8, @ptrFromInt(desc.addr))[@sizeOf(Header)..elem.len];
         @memcpy(buffer[0..packet_len], packet_data);
 

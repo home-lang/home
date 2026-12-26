@@ -402,15 +402,17 @@ pub const E1000Device = struct {
 
         while (attempt < MAX_TX_RETRIES) : (attempt += 1) {
             const tail = self.tx_tail.load(.Acquire);
-            const desc = &self.tx_ring[tail % TX_RING_SIZE];
+            const desc: *volatile TxDescriptor = &self.tx_ring[tail % TX_RING_SIZE];
+            var timed_out = false;
 
-            // Wait for descriptor to be available with timeout
+            // Wait for descriptor to be available with timeout (volatile poll)
             const timeout_iterations: u64 = 5_000_000_000; // ~5 seconds
             var iterations: u64 = 0;
             while ((desc.status & TxDescriptor.STATUS_DD) == 0) {
                 iterations += 1;
                 if (iterations >= timeout_iterations) {
                     last_err = error.TransmitTimeout;
+                    timed_out = true;
                     break;
                 }
                 if (iterations % 1000 == 0) {
@@ -418,9 +420,8 @@ pub const E1000Device = struct {
                 }
             }
 
-            // If we got a timeout, retry
-            if (last_err) |_| {
-                // Wait a bit before retry
+            // If this attempt timed out, wait briefly before retrying
+            if (timed_out) {
                 var delay: u32 = 0;
                 while (delay < 10000) : (delay += 1) {
                     asm volatile ("pause");
@@ -436,10 +437,11 @@ pub const E1000Device = struct {
                 continue;
             };
 
-            // Setup descriptor
+            // Setup descriptor with volatile writes before exposing via TDT
             desc.length = @intCast(data.len);
             desc.cmd = TxDescriptor.CMD_EOP | TxDescriptor.CMD_IFCS | TxDescriptor.CMD_RS;
             desc.status = 0;
+            @import("std").atomic.compilerFence(.seq_cst);
 
             // Update tail
             const new_tail = (tail + 1) % TX_RING_SIZE;
@@ -459,32 +461,34 @@ pub const E1000Device = struct {
     pub fn receive(self: *E1000Device) void {
         while (true) {
             const tail = self.rx_tail.load(.Acquire);
-            const desc = &self.rx_ring[tail % RX_RING_SIZE];
+            const idx = tail % RX_RING_SIZE;
+            const desc: *volatile RxDescriptor = &self.rx_ring[idx];
 
-            // Check if descriptor is done
+            // Check if descriptor is done (volatile read)
             if ((desc.status & RxDescriptor.STATUS_DD) == 0) break;
 
-            // Allocate packet buffer
-            const skb = netdev.PacketBuffer.alloc(self.allocator, desc.length) catch break;
+            const pkt_len = desc.length;
+            const rx_buf = &self.rx_buffers[idx];
 
-            // Copy data
-            const rx_buf = &self.rx_buffers[tail % RX_RING_SIZE];
-            const data = skb.getData();
-            rx_buf.copyTo(data[0..desc.length]) catch {
-                skb.free();
-                break;
-            };
+            // Reset descriptor and return slot `idx` to hardware via RDT = idx
+            if (pkt_len > 0 and pkt_len <= rx_buf.size) {
+                if (netdev.PacketBuffer.alloc(self.allocator, pkt_len)) |skb| {
+                    const data = skb.getData();
+                    if (rx_buf.copyTo(data[0..pkt_len])) |_| {
+                        self.net_device.receive(skb);
+                    } else |_| {
+                        skb.free();
+                    }
+                } else |_| {}
+            }
 
-            // Reset descriptor
+            // Reset descriptor status and advance software tail; RDT gets the freed index `idx`
             desc.status = 0;
+            @import("std").atomic.compilerFence(.seq_cst);
 
-            // Update tail
-            const new_tail = (tail + 1) % RX_RING_SIZE;
+            const new_tail = (idx + 1) % RX_RING_SIZE;
             self.rx_tail.store(new_tail, .Release);
-            self.writeReg(E1000Regs.RDT, new_tail);
-
-            // Hand packet to network stack
-            self.net_device.receive(skb);
+            self.writeReg(E1000Regs.RDT, idx);
         }
     }
 };

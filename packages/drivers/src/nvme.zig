@@ -166,7 +166,9 @@ pub const NvmeQueue = struct {
         defer self.lock.release();
 
         const command_id = self.sq_tail;
-        self.submission[self.sq_tail] = cmd;
+        var tagged_cmd = cmd;
+        tagged_cmd.command_id = command_id;
+        self.submission[self.sq_tail] = tagged_cmd;
         self.sq_tail = (self.sq_tail + 1) % @as(u16, @intCast(self.submission.len));
 
         // Ring submission doorbell
@@ -176,8 +178,10 @@ pub const NvmeQueue = struct {
     }
 
     pub fn pollCompletion(self: *NvmeQueue, command_id: u16) ?NvmeCompletion {
-        const entry = &self.completion[self.cq_head];
-        const status_phase = @as(u8, @intCast((entry.status >> 8) & 1));
+        const entry: *const volatile NvmeCompletion = &self.completion[self.cq_head];
+        const status = entry.status;
+        // NVMe CQE DW3 Phase Tag (P) is bit 0 of the 16-bit status field.
+        const status_phase: u8 = @intCast(status & 1);
 
         if (status_phase != self.phase) {
             return null; // Not ready
@@ -469,19 +473,20 @@ pub const NvmeController = struct {
             if (timeout > 1000000) return error.Timeout;
         }
 
-        // Create I/O completion queue
-        try self.createIoCompletionQueue(1, queue_depth);
-
-        // Create I/O submission queue
-        try self.createIoSubmissionQueue(1, 1, queue_depth);
-
-        // Create I/O queue wrapper
+        // Allocate I/O queue backing memory before submitting CREATE_IO_CQ/SQ commands
         self.io_queue = try NvmeQueue.init(
             self.allocator,
             doorbell_base,
             1,
             queue_depth,
         );
+        errdefer self.io_queue.deinit();
+
+        // Create I/O completion queue
+        try self.createIoCompletionQueue(1, queue_depth);
+
+        // Create I/O submission queue
+        try self.createIoSubmissionQueue(1, 1, queue_depth);
     }
 
     fn createIoCompletionQueue(self: *NvmeController, queue_id: u16, queue_size: u16) !void {
@@ -492,11 +497,15 @@ pub const NvmeController = struct {
 
         const command_id = self.admin_queue.submitCommand(cmd);
 
-        while (self.admin_queue.pollCompletion(command_id)) |completion| {
-            if (completion.isError()) {
-                return error.CreateQueueFailed;
+        var timeout: u32 = 0;
+        while (timeout < 1_000_000) : (timeout += 1) {
+            if (self.admin_queue.pollCompletion(command_id)) |completion| {
+                if (completion.isError()) {
+                    return error.CreateQueueFailed;
+                }
+                return;
             }
-            return;
+            asm volatile ("pause");
         }
 
         return error.Timeout;
@@ -510,11 +519,15 @@ pub const NvmeController = struct {
 
         const command_id = self.admin_queue.submitCommand(cmd);
 
-        while (self.admin_queue.pollCompletion(command_id)) |completion| {
-            if (completion.isError()) {
-                return error.CreateQueueFailed;
+        var timeout: u32 = 0;
+        while (timeout < 1_000_000) : (timeout += 1) {
+            if (self.admin_queue.pollCompletion(command_id)) |completion| {
+                if (completion.isError()) {
+                    return error.CreateQueueFailed;
+                }
+                return;
             }
-            return;
+            asm volatile ("pause");
         }
 
         return error.Timeout;

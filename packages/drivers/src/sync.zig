@@ -80,12 +80,13 @@ pub const Semaphore = struct {
 
     pub fn wait(self: *Semaphore) void {
         while (true) {
-            const current = self.count.load(.acquire);
-            if (current > 0) {
-                const old = self.count.fetchSub(1, .acquire);
-                if (old > 0) break;
-                // Race condition, retry
-                _ = self.count.increment();
+            var current = self.count.load(.acquire);
+            while (current > 0) {
+                if (self.count.value.cmpxchgWeak(current, current - 1, .acquire, .monotonic)) |actual| {
+                    current = actual;
+                } else {
+                    return;
+                }
             }
             std.atomic.spinLoopHint();
         }
@@ -96,12 +97,13 @@ pub const Semaphore = struct {
     }
 
     pub fn tryWait(self: *Semaphore) bool {
-        const current = self.count.load(.acquire);
-        if (current > 0) {
-            const old = self.count.fetchSub(1, .acquire);
-            if (old > 0) return true;
-            // Race condition, restore and fail
-            _ = self.count.increment();
+        var current = self.count.load(.acquire);
+        while (current > 0) {
+            if (self.count.value.cmpxchgWeak(current, current - 1, .acquire, .monotonic)) |actual| {
+                current = actual;
+            } else {
+                return true;
+            }
         }
         return false;
     }

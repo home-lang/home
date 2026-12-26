@@ -169,6 +169,11 @@ pub const Framebuffer = struct {
         }
     }
 
+    fn putPixelSigned(self: *Framebuffer, x: i32, y: i32, color: Color) void {
+        if (x < 0 or y < 0) return;
+        self.putPixel(@intCast(x), @intCast(y), color);
+    }
+
     /// Draw a circle (Midpoint algorithm)
     pub fn drawCircle(self: *Framebuffer, cx: i32, cy: i32, radius: u32, color: Color) void {
         var x: i32 = @intCast(radius);
@@ -176,14 +181,14 @@ pub const Framebuffer = struct {
         var err: i32 = 0;
 
         while (x >= y) {
-            self.putPixel(@intCast(cx + x), @intCast(cy + y), color);
-            self.putPixel(@intCast(cx + y), @intCast(cy + x), color);
-            self.putPixel(@intCast(cx - y), @intCast(cy + x), color);
-            self.putPixel(@intCast(cx - x), @intCast(cy + y), color);
-            self.putPixel(@intCast(cx - x), @intCast(cy - y), color);
-            self.putPixel(@intCast(cx - y), @intCast(cy - x), color);
-            self.putPixel(@intCast(cx + y), @intCast(cy - x), color);
-            self.putPixel(@intCast(cx + x), @intCast(cy - y), color);
+            self.putPixelSigned(cx + x, cy + y, color);
+            self.putPixelSigned(cx + y, cy + x, color);
+            self.putPixelSigned(cx - y, cy + x, color);
+            self.putPixelSigned(cx - x, cy + y, color);
+            self.putPixelSigned(cx - x, cy - y, color);
+            self.putPixelSigned(cx - y, cy - x, color);
+            self.putPixelSigned(cx + y, cy - x, color);
+            self.putPixelSigned(cx + x, cy - y, color);
 
             if (err <= 0) {
                 y += 1;
@@ -203,45 +208,48 @@ pub const Framebuffer = struct {
         defer self.lock.release();
 
         if (pixels >= self.height) {
-            self.clear(Color.BLACK);
+            // Clear directly while holding self.lock (calling self.clear would self-deadlock)
+            @memset(self.buffer, 0);
             return;
         }
 
-        const bytes_per_pixel = self.bpp / 8;
-        const scroll_bytes = pixels * self.pitch;
-        const remaining_bytes = (self.height - pixels) * self.pitch;
+        const scroll_bytes: usize = @as(usize, pixels) * @as(usize, self.pitch);
+        const remaining_bytes: usize = @as(usize, self.height - pixels) * @as(usize, self.pitch);
+        const bounded_remaining = @min(remaining_bytes, if (scroll_bytes < self.buffer.len) self.buffer.len - scroll_bytes else 0);
 
         // Move rows up
-        for (0..remaining_bytes) |i| {
+        for (0..bounded_remaining) |i| {
             self.buffer[i] = self.buffer[i + scroll_bytes];
         }
 
         // Clear bottom rows
-        const clear_start = remaining_bytes;
+        const clear_start = bounded_remaining;
         for (clear_start..self.buffer.len) |i| {
             self.buffer[i] = 0;
         }
-
-        _ = bytes_per_pixel;
     }
 
     /// Blit (copy) data to framebuffer
     pub fn blit(self: *Framebuffer, x: u32, y: u32, w: u32, h: u32, data: []const u8) void {
         if (x >= self.width or y >= self.height) return;
 
-        const bytes_per_pixel = self.bpp / 8;
-        const max_w = std.math.min(w, self.width - x);
-        const max_h = std.math.min(h, self.height - y);
+        const bytes_per_pixel: usize = self.bpp / 8;
+        if (bytes_per_pixel == 0) return;
+        const max_w: usize = @min(w, self.width - x);
+        const max_h: usize = @min(h, self.height - y);
+        const src_stride: usize = @as(usize, w) * bytes_per_pixel;
+        const copy_bytes: usize = max_w * bytes_per_pixel;
 
         self.lock.acquire();
         defer self.lock.release();
 
         for (0..max_h) |row| {
-            const dst_offset = (y + @as(u32, @intCast(row))) * self.pitch + x * bytes_per_pixel;
-            const src_offset = row * w * bytes_per_pixel;
-            const copy_bytes = max_w * bytes_per_pixel;
+            const dst_offset: usize = (@as(usize, y) + row) * @as(usize, self.pitch) + @as(usize, x) * bytes_per_pixel;
+            const src_offset: usize = row * src_stride;
+            if (src_offset >= data.len or dst_offset >= self.buffer.len) break;
+            const avail = @min(copy_bytes, @min(data.len - src_offset, self.buffer.len - dst_offset));
 
-            for (0..copy_bytes) |i| {
+            for (0..avail) |i| {
                 self.buffer[dst_offset + i] = data[src_offset + i];
             }
         }

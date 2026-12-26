@@ -175,8 +175,12 @@ pub const UsbMassStorage = struct {
         var capacity_data: ScsiCapacity10 = undefined;
         try self.readCapacity10(&capacity_data);
 
-        self.block_count = capacity_data.getLastLba() + 1;
-        self.block_size = capacity_data.getBlockSize();
+        const block_size = capacity_data.getBlockSize();
+        if (block_size == 0) return error.InvalidBlockSize;
+
+        // Widen to u64 before + 1 so last_lba == maxInt(u32) (>= 2 TB) doesn't overflow u32.
+        self.block_count = @as(u64, capacity_data.getLastLba()) + 1;
+        self.block_size = block_size;
     }
 
     fn sendCommand(self: *UsbMassStorage, cbw: *CommandBlockWrapper, data_buffer: ?[]u8, data_in: bool) !CommandStatusWrapper {
@@ -255,7 +259,7 @@ pub const UsbMassStorage = struct {
             return error.InquiryFailed;
         }
 
-        data.* = @as(*const ScsiInquiryData, @ptrCast(@alignCast(&buffer))).*;
+        @memcpy(Basics.mem.asBytes(data), &buffer);
     }
 
     pub fn testUnitReady(self: *UsbMassStorage) !bool {
@@ -293,11 +297,13 @@ pub const UsbMassStorage = struct {
             return error.ReadCapacityFailed;
         }
 
-        capacity.* = @as(*const ScsiCapacity10, @ptrCast(@alignCast(&buffer))).*;
+        @memcpy(Basics.mem.asBytes(capacity), &buffer);
     }
 
     pub fn readBlocks(self: *UsbMassStorage, lba: u32, num_blocks: u16, buffer: []u8) !void {
-        const transfer_size = num_blocks * self.block_size;
+        if (self.block_size == 0) return error.InvalidBlockSize;
+        const transfer_size_u64 = @as(u64, num_blocks) * @as(u64, self.block_size);
+        const transfer_size = Basics.math.cast(u32, transfer_size_u64) orelse return error.TransferTooLarge;
         if (buffer.len < transfer_size) {
             return error.BufferTooSmall;
         }
@@ -327,7 +333,9 @@ pub const UsbMassStorage = struct {
     }
 
     pub fn writeBlocks(self: *UsbMassStorage, lba: u32, num_blocks: u16, buffer: []const u8) !void {
-        const transfer_size = num_blocks * self.block_size;
+        if (self.block_size == 0) return error.InvalidBlockSize;
+        const transfer_size_u64 = @as(u64, num_blocks) * @as(u64, self.block_size);
+        const transfer_size = Basics.math.cast(u32, transfer_size_u64) orelse return error.TransferTooLarge;
         if (buffer.len < transfer_size) {
             return error.BufferTooSmall;
         }
@@ -361,20 +369,24 @@ pub const UsbMassStorage = struct {
     // Block device interface implementation
     fn read(device: *block.BlockDevice, lba: u64, buffer: []u8) !usize {
         const self: *UsbMassStorage = @fieldParentPtr("block_device", device);
+        if (self.block_size == 0) return error.InvalidBlockSize;
+        const lba32 = Basics.math.cast(u32, lba) orelse return error.LbaOutOfRange;
 
         const num_blocks: u16 = @intCast(@min(buffer.len / self.block_size, 65535));
-        try self.readBlocks(@intCast(lba), num_blocks, buffer);
+        try self.readBlocks(lba32, num_blocks, buffer);
 
-        return num_blocks * self.block_size;
+        return @as(usize, num_blocks) * @as(usize, self.block_size);
     }
 
     fn write(device: *block.BlockDevice, lba: u64, buffer: []const u8) !usize {
         const self: *UsbMassStorage = @fieldParentPtr("block_device", device);
+        if (self.block_size == 0) return error.InvalidBlockSize;
+        const lba32 = Basics.math.cast(u32, lba) orelse return error.LbaOutOfRange;
 
         const num_blocks: u16 = @intCast(@min(buffer.len / self.block_size, 65535));
-        try self.writeBlocks(@intCast(lba), num_blocks, buffer);
+        try self.writeBlocks(lba32, num_blocks, buffer);
 
-        return num_blocks * self.block_size;
+        return @as(usize, num_blocks) * @as(usize, self.block_size);
     }
 
     fn flush(device: *block.BlockDevice) !void {

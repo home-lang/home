@@ -73,6 +73,7 @@ pub const RSDP = packed struct {
 
         // If ACPI 2.0+, validate extended checksum
         if (self.revision >= 2) {
+            if (self.length < 36) return false;
             sum = 0;
             for (0..self.length) |i| {
                 sum +%= bytes[i];
@@ -100,6 +101,7 @@ pub const SDTHeader = extern struct {
     creator_revision: u32,
 
     pub fn validate(self: *const SDTHeader) bool {
+        if (self.length < @sizeOf(SDTHeader)) return false;
         const bytes: [*]const u8 = @ptrCast(self);
         var sum: u8 = 0;
         for (0..self.length) |i| {
@@ -156,15 +158,19 @@ pub const RSDT = struct {
 
 pub const XSDT = struct {
     header: *const SDTHeader,
-    entries: []const u64,
+    // SDTHeader is 36 bytes (36 % 8 == 4), so 64-bit table pointers are only 4-byte aligned.
+    entries: []align(1) const u64,
 
     pub fn parse(header: *const SDTHeader) !XSDT {
         if (!header.validate()) {
             return drivers.DriverError.InvalidConfiguration;
         }
+        if (header.length < @sizeOf(SDTHeader)) {
+            return drivers.DriverError.InvalidConfiguration;
+        }
 
         const entry_count = (header.length - @sizeOf(SDTHeader)) / @sizeOf(u64);
-        const entries_ptr: [*]const u64 = @ptrCast(@alignCast(@as([*]const u8, @ptrCast(header)) + @sizeOf(SDTHeader)));
+        const entries_ptr: [*]align(1) const u64 = @ptrCast(@as([*]const u8, @ptrCast(header)) + @sizeOf(SDTHeader));
         const entries = entries_ptr[0..entry_count];
 
         return .{
@@ -175,7 +181,8 @@ pub const XSDT = struct {
 
     pub fn findTable(self: XSDT, signature: Signature) ?*const SDTHeader {
         for (self.entries) |entry| {
-            const table: *const SDTHeader = @ptrFromInt(entry);
+            const addr = std.mem.littleToNative(u64, entry);
+            const table: *const SDTHeader = @ptrFromInt(addr);
             if (table.getSignature() == signature) {
                 return table;
             }
@@ -233,11 +240,15 @@ pub const MADT = struct {
             return drivers.DriverError.InvalidConfiguration;
         }
 
+        const entries_start = @sizeOf(SDTHeader) + 8;
+        if (header.length < entries_start) {
+            return drivers.DriverError.InvalidConfiguration;
+        }
+
         const data: [*]const u8 = @ptrCast(header);
         const local_apic_address = std.mem.readInt(u32, data[@sizeOf(SDTHeader)..][0..4], .little);
         const flags = std.mem.readInt(u32, data[@sizeOf(SDTHeader) + 4 ..][0..4], .little);
 
-        const entries_start = @sizeOf(SDTHeader) + 8;
         const entries_len = header.length - entries_start;
         const entries = data[entries_start..][0..entries_len];
 
@@ -251,8 +262,11 @@ pub const MADT = struct {
 
     pub fn iterateEntries(self: MADT, callback: anytype) void {
         var offset: usize = 0;
-        while (offset < self.entries.len) {
-            const entry_header: *const EntryHeader = @ptrCast(@alignCast(&self.entries[offset]));
+        while (offset + @sizeOf(EntryHeader) <= self.entries.len) {
+            const entry_header: *align(1) const EntryHeader = @ptrCast(&self.entries[offset]);
+            if (entry_header.length < @sizeOf(EntryHeader) or entry_header.length > self.entries.len - offset) {
+                break;
+            }
             callback(entry_header);
             offset += entry_header.length;
         }
@@ -265,7 +279,7 @@ pub const MADT = struct {
 
 pub const MCFG = struct {
     header: *const SDTHeader,
-    entries: []const Entry,
+    entries: []align(1) const Entry,
 
     pub const Entry = packed struct {
         base_address: u64,
@@ -280,8 +294,13 @@ pub const MCFG = struct {
             return drivers.DriverError.InvalidConfiguration;
         }
 
-        const entry_count = (header.length - @sizeOf(SDTHeader) - 8) / @sizeOf(Entry);
-        const entries_ptr: [*]const Entry = @ptrCast(@alignCast(@as([*]const u8, @ptrCast(header)) + @sizeOf(SDTHeader) + 8));
+        const entries_start = @sizeOf(SDTHeader) + 8;
+        if (header.length < entries_start) {
+            return drivers.DriverError.InvalidConfiguration;
+        }
+
+        const entry_count = (header.length - entries_start) / @sizeOf(Entry);
+        const entries_ptr: [*]align(1) const Entry = @ptrCast(@as([*]const u8, @ptrCast(header)) + entries_start);
         const entries = entries_ptr[0..entry_count];
 
         return .{
@@ -316,9 +335,12 @@ pub const HPET = struct {
         if (!header.validate()) {
             return drivers.DriverError.InvalidConfiguration;
         }
+        const offset = @sizeOf(SDTHeader);
+        if (header.length < offset + 20) {
+            return drivers.DriverError.InvalidConfiguration;
+        }
 
         const data: [*]const u8 = @ptrCast(header);
-        const offset = @sizeOf(SDTHeader);
 
         return .{
             .header = header,

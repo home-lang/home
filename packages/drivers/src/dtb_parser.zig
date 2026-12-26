@@ -52,8 +52,17 @@ pub const MemReserveEntry = extern struct {
 pub const DTBNode = struct {
     name: []const u8,
     properties: []DTBProperty,
-    children: []DTBNode,
+    children: []*DTBNode,
     parent: ?*DTBNode,
+
+    pub fn deinit(self: *DTBNode, allocator: std.mem.Allocator) void {
+        for (self.children) |child| {
+            child.deinit(allocator);
+        }
+        allocator.free(self.children);
+        allocator.free(self.properties);
+        allocator.destroy(self);
+    }
 
     pub fn findProperty(self: *const DTBNode, name: []const u8) ?*const DTBProperty {
         for (self.properties) |*prop| {
@@ -65,7 +74,7 @@ pub const DTBNode = struct {
     }
 
     pub fn findChild(self: *const DTBNode, name: []const u8) ?*const DTBNode {
-        for (self.children) |*child| {
+        for (self.children) |child| {
             if (std.mem.eql(u8, child.name, name)) {
                 return child;
             }
@@ -117,13 +126,11 @@ pub const DTBProperty = struct {
         return self.value;
     }
 
-    pub fn getU32Array(self: *const DTBProperty) []const u32 {
+    pub fn getU32Array(self: *const DTBProperty, allocator: std.mem.Allocator) ![]u32 {
         const count = self.value.len / 4;
-        var result: []u32 = undefined;
-        result.len = count;
-        result.ptr = @ptrCast(@alignCast(self.value.ptr));
+        const result = try allocator.alloc(u32, count);
 
-        // Convert from big endian
+        // Convert from big endian into owned slice without mutating ROM in-place
         var i: usize = 0;
         while (i < count) : (i += 1) {
             const bytes = self.value[i * 4 .. (i + 1) * 4];
@@ -133,11 +140,9 @@ pub const DTBProperty = struct {
         return result;
     }
 
-    pub fn getU64Array(self: *const DTBProperty) []const u64 {
+    pub fn getU64Array(self: *const DTBProperty, allocator: std.mem.Allocator) ![]u64 {
         const count = self.value.len / 8;
-        var result: []u64 = undefined;
-        result.len = count;
-        result.ptr = @ptrCast(@alignCast(self.value.ptr));
+        const result = try allocator.alloc(u64, count);
 
         var i: usize = 0;
         while (i < count) : (i += 1) {
@@ -221,14 +226,14 @@ pub const DTBParser = struct {
         return entries[0..count];
     }
 
-    pub fn parseRoot(self: *DTBParser) !DTBNode {
+    pub fn parseRoot(self: *DTBParser) !*DTBNode {
         const off_dt_struct = bigEndianToHost(u32, @as(*const [4]u8, @ptrCast(&self.header.off_dt_struct)));
         var offset = off_dt_struct;
 
         return try self.parseNode(&offset, null);
     }
 
-    fn parseNode(self: *DTBParser, offset: *u32, parent: ?*DTBNode) !DTBNode {
+    fn parseNode(self: *DTBParser, offset: *u32, parent: ?*DTBNode) !*DTBNode {
         // Expect BeginNode token
         const token = self.readU32(offset);
         if (token != @intFromEnum(DTBToken.BeginNode)) {
@@ -241,27 +246,37 @@ pub const DTBParser = struct {
         // Align to 4 bytes
         offset.* = alignForward(offset.*, 4);
 
-        var properties = std.ArrayList(DTBProperty).init(self.allocator);
-        var children = std.ArrayList(DTBNode).init(self.allocator);
+        // Heap-allocate the node upfront so children receive a stable parent pointer
+        const node = try self.allocator.create(DTBNode);
+        errdefer self.allocator.destroy(node);
+        node.* = .{
+            .name = name,
+            .properties = &[_]DTBProperty{},
+            .children = &[_]*DTBNode{},
+            .parent = parent,
+        };
 
-        // Parse properties and child nodes
+        var properties: std.ArrayList(DTBProperty) = .empty;
+        errdefer properties.deinit(self.allocator);
+        var children: std.ArrayList(*DTBNode) = .empty;
+        errdefer {
+            for (children.items) |child| child.deinit(self.allocator);
+            children.deinit(self.allocator);
+        }
+
+        // Parse properties and child nodes without clobbering parent properties
         while (true) {
             const next_token = self.readU32(offset);
 
             if (next_token == @intFromEnum(DTBToken.Prop)) {
                 const prop = try self.parseProperty(offset);
-                try properties.append(prop);
+                try properties.append(self.allocator, prop);
             } else if (next_token == @intFromEnum(DTBToken.BeginNode)) {
                 // Rewind to re-read BeginNode in parseNode
                 offset.* -= 4;
-                var node = DTBNode{
-                    .name = name,
-                    .properties = try properties.toOwnedSlice(),
-                    .children = &[_]DTBNode{},
-                    .parent = parent,
-                };
-                const child = try self.parseNode(offset, &node);
-                try children.append(child);
+                const child = try self.parseNode(offset, node);
+                errdefer child.deinit(self.allocator);
+                try children.append(self.allocator, child);
             } else if (next_token == @intFromEnum(DTBToken.EndNode)) {
                 break;
             } else if (next_token == @intFromEnum(DTBToken.Nop)) {
@@ -271,12 +286,10 @@ pub const DTBParser = struct {
             }
         }
 
-        return DTBNode{
-            .name = name,
-            .properties = try properties.toOwnedSlice(),
-            .children = try children.toOwnedSlice(),
-            .parent = parent,
-        };
+        node.properties = try properties.toOwnedSlice(self.allocator);
+        errdefer self.allocator.free(node.properties);
+        node.children = try children.toOwnedSlice(self.allocator);
+        return node;
     }
 
     fn parseProperty(self: *DTBParser, offset: *u32) !DTBProperty {
@@ -354,7 +367,7 @@ pub const DTBParser = struct {
         }
 
         // Recursively check children
-        for (root.children) |*child| {
+        for (root.children) |child| {
             try self.findCompatibleNodes(child, compat, results);
         }
     }

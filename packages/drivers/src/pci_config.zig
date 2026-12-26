@@ -159,9 +159,10 @@ pub const BAR = union(enum) {
             const is_64bit = bar_type == 2;
 
             var address: u64 = bar_value & 0xFFFFFFF0;
+            var upper_bar: u32 = 0;
 
             if (is_64bit and bar_index < 5) {
-                const upper_bar = readConfigDword(bus, device, function, bar_offset + 4);
+                upper_bar = readConfigDword(bus, device, function, bar_offset + 4);
                 address |= (@as(u64, upper_bar) << 32);
             }
 
@@ -175,9 +176,9 @@ pub const BAR = union(enum) {
                 size_mask |= (@as(u64, upper_mask) << 32);
             }
 
-            writeConfigDword(bus, device, function, bar_offset, @truncate(bar_value));
-            if (is_64bit) {
-                writeConfigDword(bus, device, function, bar_offset + 4, @truncate(bar_value >> 32));
+            writeConfigDword(bus, device, function, bar_offset, bar_value);
+            if (is_64bit and bar_index < 5) {
+                writeConfigDword(bus, device, function, bar_offset + 4, upper_bar);
             }
 
             // Two's-complement negation of the mask. Use wrapping add so a
@@ -220,11 +221,12 @@ pub const ExtendedConfigSpace = struct {
         _,
     };
 
-    /// Find capability in extended config space
+    /// Find capability in extended config space (bounded to prevent cycle hangs)
     pub fn findExtendedCapability(bus: u8, device: u5, function: u3, cap_id: CapabilityID) ?u16 {
         var offset: u16 = 0x100;
+        var steps: usize = 0;
 
-        while (offset < 0x1000) {
+        while (offset >= 0x100 and offset < 0x1000 and steps < 480) : (steps += 1) {
             const header = readExtendedConfigDword(bus, device, function, offset);
 
             if (header == 0 or header == 0xFFFFFFFF) {
@@ -232,13 +234,13 @@ pub const ExtendedConfigSpace = struct {
             }
 
             const id: u16 = @truncate(header & 0xFFFF);
-            const next: u16 = @truncate((header >> 20) & 0xFFF);
+            const next: u16 = @truncate((header >> 20) & 0xFFC);
 
             if (@as(u16, @intFromEnum(cap_id)) == id) {
                 return offset;
             }
 
-            if (next == 0) {
+            if (next == 0 or next == offset) {
                 return null;
             }
 
@@ -383,7 +385,9 @@ pub const CapabilityWalker = struct {
         var cap_ptr = readConfigByte(bus, device, function, 0x34);
         cap_ptr &= 0xFC; // Align to 4-byte boundary
 
-        while (cap_ptr != 0 and cap_ptr != 0xFF) {
+        // Standard PCI config space (0x40..0xFF) holds at most 48 4-byte-aligned capabilities.
+        var steps: usize = 0;
+        while (cap_ptr >= 0x40 and cap_ptr != 0xFF and steps < 48) : (steps += 1) {
             const cap_header = readConfigWord(bus, device, function, cap_ptr);
             const id: u8 = @truncate(cap_header & 0xFF);
             const next: u8 = @truncate((cap_header >> 8) & 0xFF);
@@ -392,7 +396,9 @@ pub const CapabilityWalker = struct {
                 return cap_ptr;
             }
 
-            cap_ptr = next & 0xFC;
+            const next_aligned = next & 0xFC;
+            if (next_aligned == cap_ptr) break;
+            cap_ptr = next_aligned;
         }
 
         return null;

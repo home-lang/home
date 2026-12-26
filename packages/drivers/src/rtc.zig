@@ -152,26 +152,33 @@ pub const CMOS = struct {
 
         var second = readRegister(.second);
         var minute = readRegister(.minute);
-        var hour = readRegister(.hour);
+        const raw_hour = readRegister(.hour);
+        const is_pm = (raw_hour & 0x80) != 0;
+        var hour = raw_hour & 0x7F;
         const weekday = readRegister(.weekday);
         var day = readRegister(.day);
         var month = readRegister(.month);
         var year = readRegister(.year);
-        const century = readRegister(.century);
+        var century = readRegister(.century);
 
-        // Convert from BCD if necessary
+        // Convert from BCD if necessary (including century)
         if (!is_binary) {
             second = bcdToBinary(second);
             minute = bcdToBinary(minute);
-            hour = bcdToBinary(hour & 0x7F);
+            hour = bcdToBinary(hour);
             day = bcdToBinary(day);
             month = bcdToBinary(month);
             year = bcdToBinary(year);
+            century = bcdToBinary(century);
         }
 
-        // Handle 12-hour format
-        if (!is_24hour and (hour & 0x80) != 0) {
-            hour = ((hour & 0x7F) + 12) % 24;
+        // Handle 12-hour format using the preserved PM bit
+        if (!is_24hour) {
+            if (is_pm) {
+                if (hour != 12) hour = (hour + 12) % 24;
+            } else if (hour == 12) {
+                hour = 0;
+            }
         }
 
         // Calculate full year
@@ -184,7 +191,7 @@ pub const CMOS = struct {
             .hour = hour,
             .minute = minute,
             .second = second,
-            .weekday = weekday - 1, // CMOS uses 1-7, we use 0-6
+            .weekday = if (weekday >= 1 and weekday <= 7) weekday - 1 else 0,
         };
     }
 

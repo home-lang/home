@@ -418,14 +418,11 @@ pub const AhciPort = struct {
     }
 
     pub fn start(self: *AhciPort) !void {
-        // Wait for CR to clear
+        // Wait for CR and FR to clear before modifying CLB/FB
         while ((self.port_regs.command_and_status & HbaPort.CMD_CR) != 0) {}
+        while ((self.port_regs.command_and_status & HbaPort.CMD_FR) != 0) {}
 
-        // Set FRE and ST
-        self.port_regs.command_and_status |= HbaPort.CMD_FRE;
-        self.port_regs.command_and_status |= HbaPort.CMD_ST;
-
-        // Set command list and FIS base addresses
+        // Program command list and FIS base addresses BEFORE enabling FRE/ST
         const cmd_list_addr = @intFromPtr(self.command_list.ptr);
         self.port_regs.command_list_base = @truncate(cmd_list_addr);
         self.port_regs.command_list_base_upper = @truncate(cmd_list_addr >> 32);
@@ -433,6 +430,10 @@ pub const AhciPort = struct {
         const fis_addr = @intFromPtr(self.fis_base.ptr);
         self.port_regs.fis_base = @truncate(fis_addr);
         self.port_regs.fis_base_upper = @truncate(fis_addr >> 32);
+
+        // Enable FIS receive first, then start command engine (AHCI 1.3.1 §10.3.1)
+        self.port_regs.command_and_status |= HbaPort.CMD_FRE;
+        self.port_regs.command_and_status |= HbaPort.CMD_ST;
     }
 
     pub fn stop(self: *AhciPort) void {
@@ -449,77 +450,107 @@ pub const AhciPort = struct {
         while ((self.port_regs.command_and_status & HbaPort.CMD_FR) != 0) {}
     }
 
+    const MAX_DMA_SECTORS: u32 = 8192 / 512;
+
     pub fn read(self: *AhciPort, lba: u64, count: u32, buffer: []u8) !void {
         self.lock.acquire();
         defer self.lock.release();
 
         // Compute transfer size in usize so `count * 512` can't overflow u32.
-        const xfer: usize = @as(usize, count) * 512;
-        if (buffer.len < xfer) return error.BufferTooSmall;
+        const total_xfer: usize = @as(usize, count) * 512;
+        if (buffer.len < total_xfer) return error.BufferTooSmall;
+        if (count == 0) return;
 
-        const slot = try self.findCommandSlot();
-        const cmd_header = &self.command_list[slot];
-        const cmd_table = &self.command_tables[slot];
+        var remaining: u32 = count;
+        var cur_lba: u64 = lba;
+        var buf_offset: usize = 0;
 
-        // Setup command header
-        cmd_header.* = CommandHeader.init(
-            @sizeOf(FisRegH2D) / 4,
-            false,
-            1, // One PRDT entry
-        );
+        while (remaining > 0) {
+            const chunk: u32 = @min(remaining, MAX_DMA_SECTORS);
+            const xfer: usize = @as(usize, chunk) * 512;
 
-        const cmd_table_addr = @intFromPtr(cmd_table);
-        cmd_header.ctba = @truncate(cmd_table_addr);
-        cmd_header.ctba_upper = @truncate(cmd_table_addr >> 32);
+            const slot = try self.findCommandSlot();
+            const cmd_header = &self.command_list[slot];
+            const cmd_table = &self.command_tables[slot];
 
-        // Setup PRDT
-        cmd_table.prdt[0] = PrdtEntry.init(self.dma_buffer.physical, xfer);
+            // Setup command header
+            cmd_header.* = CommandHeader.init(
+                @sizeOf(FisRegH2D) / 4,
+                false,
+                1, // One PRDT entry
+            );
 
-        // Setup Command FIS
-        const fis: *FisRegH2D = @ptrCast(@alignCast(&cmd_table.cfis));
-        fis.* = FisRegH2D.init(@intFromEnum(AtaCommand.ReadDma), lba, @intCast(count));
+            const cmd_table_addr = @intFromPtr(cmd_table);
+            cmd_header.ctba = @truncate(cmd_table_addr);
+            cmd_header.ctba_upper = @truncate(cmd_table_addr >> 32);
 
-        // Execute command with retry
-        try self.executeWithRetry(slot);
+            // Setup PRDT
+            cmd_table.prdt[0] = PrdtEntry.init(self.dma_buffer.physical, xfer);
 
-        // Copy from DMA buffer
-        try self.dma_buffer.copyTo(buffer[0..xfer]);
+            // Setup Command FIS
+            const fis: *FisRegH2D = @ptrCast(@alignCast(&cmd_table.cfis));
+            fis.* = FisRegH2D.init(@intFromEnum(AtaCommand.ReadDma), cur_lba, @intCast(chunk));
+
+            // Execute command with retry
+            try self.executeWithRetry(slot);
+
+            // Copy from DMA buffer
+            try self.dma_buffer.copyTo(buffer[buf_offset .. buf_offset + xfer]);
+
+            remaining -= chunk;
+            cur_lba += chunk;
+            buf_offset += xfer;
+        }
     }
 
     pub fn write(self: *AhciPort, lba: u64, count: u32, buffer: []const u8) !void {
         self.lock.acquire();
         defer self.lock.release();
 
-        const xfer: usize = @as(usize, count) * 512;
-        if (buffer.len < xfer) return error.BufferTooSmall;
+        const total_xfer: usize = @as(usize, count) * 512;
+        if (buffer.len < total_xfer) return error.BufferTooSmall;
+        if (count == 0) return;
 
-        // Copy to DMA buffer
-        try self.dma_buffer.copyFrom(buffer[0..xfer]);
+        var remaining: u32 = count;
+        var cur_lba: u64 = lba;
+        var buf_offset: usize = 0;
 
-        const slot = try self.findCommandSlot();
-        const cmd_header = &self.command_list[slot];
-        const cmd_table = &self.command_tables[slot];
+        while (remaining > 0) {
+            const chunk: u32 = @min(remaining, MAX_DMA_SECTORS);
+            const xfer: usize = @as(usize, chunk) * 512;
 
-        // Setup command header
-        cmd_header.* = CommandHeader.init(
-            @sizeOf(FisRegH2D) / 4,
-            true, // Write
-            1,
-        );
+            // Copy chunk to DMA buffer (bounded by 8192-byte DMA buffer)
+            try self.dma_buffer.copyFrom(buffer[buf_offset .. buf_offset + xfer]);
 
-        const cmd_table_addr = @intFromPtr(cmd_table);
-        cmd_header.ctba = @truncate(cmd_table_addr);
-        cmd_header.ctba_upper = @truncate(cmd_table_addr >> 32);
+            const slot = try self.findCommandSlot();
+            const cmd_header = &self.command_list[slot];
+            const cmd_table = &self.command_tables[slot];
 
-        // Setup PRDT
-        cmd_table.prdt[0] = PrdtEntry.init(self.dma_buffer.physical, xfer);
+            // Setup command header
+            cmd_header.* = CommandHeader.init(
+                @sizeOf(FisRegH2D) / 4,
+                true, // Write
+                1,
+            );
 
-        // Setup Command FIS
-        const fis: *FisRegH2D = @ptrCast(@alignCast(&cmd_table.cfis));
-        fis.* = FisRegH2D.init(@intFromEnum(AtaCommand.WriteDma), lba, @intCast(count));
+            const cmd_table_addr = @intFromPtr(cmd_table);
+            cmd_header.ctba = @truncate(cmd_table_addr);
+            cmd_header.ctba_upper = @truncate(cmd_table_addr >> 32);
 
-        // Execute command with retry
-        try self.executeWithRetry(slot);
+            // Setup PRDT
+            cmd_table.prdt[0] = PrdtEntry.init(self.dma_buffer.physical, xfer);
+
+            // Setup Command FIS
+            const fis: *FisRegH2D = @ptrCast(@alignCast(&cmd_table.cfis));
+            fis.* = FisRegH2D.init(@intFromEnum(AtaCommand.WriteDma), cur_lba, @intCast(chunk));
+
+            // Execute command with retry
+            try self.executeWithRetry(slot);
+
+            remaining -= chunk;
+            cur_lba += chunk;
+            buf_offset += xfer;
+        }
     }
 
     fn findCommandSlot(self: *AhciPort) !u8 {
