@@ -70,12 +70,38 @@ pub const Field = struct {
         return .{ .key = key, .value = .{ .null_val = {} } };
     }
 
+    pub fn writeJsonEscaped(writer: anytype, s: []const u8) !void {
+        try writer.writeByte('"');
+        for (s) |c| {
+            switch (c) {
+                '"' => try writer.writeAll("\\\""),
+                '\\' => try writer.writeAll("\\\\"),
+                '\n' => try writer.writeAll("\\n"),
+                '\r' => try writer.writeAll("\\r"),
+                '\t' => try writer.writeAll("\\t"),
+                0x08 => try writer.writeAll("\\b"),
+                0x0C => try writer.writeAll("\\f"),
+                else => {
+                    if (c < 0x20) {
+                        try writer.print("\\u{x:0>4}", .{c});
+                    } else {
+                        try writer.writeByte(c);
+                    }
+                },
+            }
+        }
+        try writer.writeByte('"');
+    }
+
     pub fn formatValue(self: Field, writer: anytype) !void {
         switch (self.value) {
-            .string => |s| try writer.print("\"{s}\"", .{s}),
+            .string => |s| try writeJsonEscaped(writer, s),
             .int => |i| try writer.print("{d}", .{i}),
             .uint => |u| try writer.print("{d}", .{u}),
-            .float => |f| try writer.print("{d:.6}", .{f}),
+            .float => |f| if (std.math.isFinite(f))
+                try writer.print("{d:.6}", .{f})
+            else
+                try writer.writeAll("null"),
             .boolean => |b| try writer.print("{}", .{b}),
             .null_val => try writer.writeAll("null"),
         }
@@ -259,8 +285,9 @@ pub const JsonHandler = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
+        const active_file = self.file orelse return error.FileClosed;
         var buffer: [4096]u8 = undefined;
-        var file_writer = self.file.writerStreaming(self.io, &buffer);
+        var file_writer = active_file.writerStreaming(self.io, &buffer);
         const writer = &file_writer.interface;
 
         const dt = timestampToDateTime(record.timestamp);
@@ -272,13 +299,18 @@ pub const JsonHandler = struct {
         });
 
         if (record.logger_name) |name| {
-            try writer.print("\"logger\":\"{s}\",", .{name});
+            try writer.writeAll("\"logger\":");
+            try Field.writeJsonEscaped(writer, name);
+            try writer.writeByte(',');
         }
 
-        try writer.print("\"message\":\"{s}\"", .{record.message});
+        try writer.writeAll("\"message\":");
+        try Field.writeJsonEscaped(writer, record.message);
 
         for (record.fields) |field| {
-            try writer.print(",\"{s}\":", .{field.key});
+            try writer.writeByte(',');
+            try Field.writeJsonEscaped(writer, field.key);
+            try writer.writeByte(':');
             try field.formatValue(writer);
         }
 
@@ -309,7 +341,7 @@ pub const JsonHandler = struct {
 pub const FileHandler = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
-    file: std.Io.File,
+    file: ?std.Io.File,
     path: []const u8,
     min_level: Level,
     mutex: std.Io.Mutex,
@@ -319,10 +351,24 @@ pub const FileHandler = struct {
 
     const Self = @This();
 
+    fn enableAppendMode(file: std.Io.File) void {
+        if (comptime @import("builtin").os.tag != .windows) {
+            const cur_flags = std.c.fcntl(file.handle, std.c.F.GETFL, @as(c_int, 0));
+            if (cur_flags >= 0) {
+                const o_append: c_int = @bitCast(std.c.O{ .APPEND = true });
+                _ = std.c.fcntl(file.handle, std.c.F.SETFL, cur_flags | o_append);
+            }
+        }
+    }
+
     pub fn init(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !*Self {
         const file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false });
+        errdefer file.close(io);
+        enableAppendMode(file);
+        const initial_size = if (file.stat(io)) |st| st.size else |_| 0;
 
         const self = try allocator.create(Self);
+        errdefer allocator.destroy(self);
         self.* = .{
             .allocator = allocator,
             .io = io,
@@ -330,12 +376,16 @@ pub const FileHandler = struct {
             .path = try allocator.dupe(u8, path),
             .min_level = .trace,
             .mutex = .init,
+            .current_size = initial_size,
         };
         return self;
     }
 
     pub fn deinit(self: *Self) void {
-        self.file.close(self.io);
+        if (self.file) |f| {
+            f.close(self.io);
+            self.file = null;
+        }
         self.allocator.free(self.path);
         self.allocator.destroy(self);
     }
@@ -361,8 +411,9 @@ pub const FileHandler = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
+        const active_file = self.file orelse return error.FileClosed;
         var buffer: [4096]u8 = undefined;
-        var file_writer = self.file.writerStreaming(self.io, &buffer);
+        var file_writer = active_file.writerStreaming(self.io, &buffer);
         const writer = &file_writer.interface;
 
         // Format log line
@@ -410,7 +461,10 @@ pub const FileHandler = struct {
     }
 
     fn rotate(self: *Self) !void {
-        self.file.close(self.io);
+        if (self.file) |f| {
+            f.close(self.io);
+            self.file = null;
+        }
 
         // Rotate files: log.4 -> log.5, log.3 -> log.4, etc.
         var i: u8 = self.rotate_count;
@@ -430,8 +484,10 @@ pub const FileHandler = struct {
             std.Io.Dir.cwd().rename(old_name, std.Io.Dir.cwd(), new_name, self.io) catch {};
         }
 
-        // Create new file
-        self.file = try std.Io.Dir.cwd().createFile(self.io, self.path, .{ .truncate = true });
+        // Create new file (self.file remains null if this fails, preventing FD UAF/double-close)
+        const new_file = try std.Io.Dir.cwd().createFile(self.io, self.path, .{ .truncate = true });
+        enableAppendMode(new_file);
+        self.file = new_file;
         self.current_size = 0;
     }
 
@@ -439,7 +495,9 @@ pub const FileHandler = struct {
         const self: *Self = @ptrCast(@alignCast(ptr));
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        try self.file.sync(self.io);
+        if (self.file) |f| {
+            try f.sync(self.io);
+        }
     }
 
     fn deinitFn(ptr: *anyopaque) void {
@@ -694,25 +752,30 @@ const DateTime = struct {
 };
 
 fn timestampToDateTime(timestamp: i64) DateTime {
-    var remaining = timestamp;
+    // Use Euclidean floor division so negative (pre-1970) timestamps never underflow/panic
+    const secs_per_day: i64 = 86400;
+    var days = @divFloor(timestamp, secs_per_day);
+    var day_secs: u32 = @intCast(@mod(timestamp, secs_per_day));
 
-    const second: u8 = @intCast(@mod(remaining, 60));
-    remaining = @divTrunc(remaining, 60);
-    const minute: u8 = @intCast(@mod(remaining, 60));
-    remaining = @divTrunc(remaining, 60);
-    const hour: u8 = @intCast(@mod(remaining, 24));
-    remaining = @divTrunc(remaining, 24);
+    const hour: u8 = @intCast(day_secs / 3600);
+    day_secs %= 3600;
+    const minute: u8 = @intCast(day_secs / 60);
+    const second: u8 = @intCast(day_secs % 60);
 
-    var days = remaining;
-    var year: u16 = 1970;
+    var year: i32 = 1970;
+    while (days < 0) {
+        year -= 1;
+        const days_in_year: i64 = if (isLeapYearSigned(year)) 366 else 365;
+        days += days_in_year;
+    }
     while (true) {
-        const days_in_year: i64 = if (isLeapYear(year)) 366 else 365;
+        const days_in_year: i64 = if (isLeapYearSigned(year)) 366 else 365;
         if (days < days_in_year) break;
         days -= days_in_year;
         year += 1;
     }
 
-    const days_in_months = if (isLeapYear(year))
+    const days_in_months = if (isLeapYearSigned(year))
         [_]u8{ 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 }
     else
         [_]u8{ 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
@@ -725,13 +788,17 @@ fn timestampToDateTime(timestamp: i64) DateTime {
     }
 
     return .{
-        .year = year,
+        .year = if (year >= 0 and year <= 65535) @intCast(year) else 0,
         .month = month,
         .day = @intCast(days + 1),
         .hour = hour,
         .minute = minute,
         .second = second,
     };
+}
+
+fn isLeapYearSigned(year: i32) bool {
+    return (@mod(year, 4) == 0 and @mod(year, 100) != 0) or @mod(year, 400) == 0;
 }
 
 fn isLeapYear(year: u16) bool {

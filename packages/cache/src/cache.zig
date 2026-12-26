@@ -366,31 +366,38 @@ pub const MemoryCacheDriver = struct {
 
         const effective_ttl = ttl orelse self.config.default_ttl;
 
-        // Check if key exists
+        // Check if key exists — allocate new entry BEFORE freeing old entry to avoid OOM double-free
         if (self.cache.get(key)) |existing| {
-            // Update existing entry
+            const new_entry = try CacheEntry.init(self.allocator, self.config.io, value, effective_ttl);
             existing.entry.deinit();
-            existing.entry = try CacheEntry.init(self.allocator, self.config.io, value, effective_ttl);
+            existing.entry = new_entry;
             self.moveToFront(existing);
             return;
         }
 
-        // Evict if necessary
+        // Evict if necessary (guard max == 0 and empty list to avoid infinite spin deadlock)
         if (self.config.max_size) |max| {
-            while (self.current_size >= max) {
+            if (max == 0) return;
+            while (self.current_size >= max and self.tail != null) {
                 self.evictLRU();
             }
         }
 
-        // Create new entry
-        const entry = try CacheEntry.init(self.allocator, self.config.io, value, effective_ttl);
+        // Create new entry with errdefer cleanup on partial OOM
+        var entry = try CacheEntry.init(self.allocator, self.config.io, value, effective_ttl);
+        errdefer entry.deinit();
+        const key_copy = try self.allocator.dupe(u8, key);
+        errdefer self.allocator.free(key_copy);
         const node = try self.allocator.create(LRUNode);
+        errdefer self.allocator.destroy(node);
         node.* = .{
-            .key = try self.allocator.dupe(u8, key),
+            .key = key_copy,
             .entry = entry,
             .prev = null,
             .next = self.head,
         };
+
+        try self.cache.put(node.key, node);
 
         if (self.head) |head| {
             head.prev = node;
@@ -399,8 +406,6 @@ pub const MemoryCacheDriver = struct {
         if (self.tail == null) {
             self.tail = node;
         }
-
-        try self.cache.put(node.key, node);
         self.current_size += 1;
     }
 
@@ -552,17 +557,11 @@ pub const FilesystemCacheDriver = struct {
     }
 
     fn getCachePath(self: *Self, key: []const u8) ![]const u8 {
-        // Hash the key for filename
-        var hash: u64 = 0;
-        for (key) |c| {
-            hash = hash *% 31 +% c;
-        }
-
-        // Use a larger buffer than 256 bytes so long `directory` values
-        // don't blow up bufPrint's fixed buffer when combined with the hash.
-        var buf: [4096]u8 = undefined;
-        const path = try std.fmt.bufPrint(&buf, "{s}/{x}.cache", .{ self.directory, hash });
-        return try self.allocator.dupe(u8, path);
+        // Use cryptographic SHA-256 digest for filename to prevent collision overwrites
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(key, &digest, .{});
+        const hex = std.fmt.bytesToHex(digest, .lower);
+        return try std.fmt.allocPrint(self.allocator, "{s}/{s}.cache", .{ self.directory, hex });
     }
 
     fn get(ptr: *anyopaque, key: []const u8) ?[]const u8 {
@@ -606,16 +605,18 @@ pub const FilesystemCacheDriver = struct {
         const stat = file.stat(self.config.io) catch return null;
         const file_size: usize = std.math.cast(usize, stat.size) orelse return null;
         const value_start: usize = 12 + @as(usize, key_len);
-        if (file_size <= value_start) return null;
+        if (file_size < value_start) return null;
         const value_size = file_size - value_start;
         const value = self.allocator.alloc(u8, value_size) catch return null;
-        const value_read = file.readPositionalAll(self.config.io, value, value_start) catch {
-            self.allocator.free(value);
-            return null;
-        };
-        if (value_read != value.len) {
-            self.allocator.free(value);
-            return null;
+        if (value_size > 0) {
+            const value_read = file.readPositionalAll(self.config.io, value, value_start) catch {
+                self.allocator.free(value);
+                return null;
+            };
+            if (value_read != value.len) {
+                self.allocator.free(value);
+                return null;
+            }
         }
         return value;
     }
@@ -647,7 +648,12 @@ pub const FilesystemCacheDriver = struct {
     }
 
     fn has(ptr: *anyopaque, key: []const u8) bool {
-        return get(ptr, key) != null;
+        const self: *Self = @ptrCast(@alignCast(ptr));
+        if (get(ptr, key)) |val| {
+            self.allocator.free(val);
+            return true;
+        }
+        return false;
     }
 
     fn del(ptr: *anyopaque, key: []const u8) bool {
@@ -731,8 +737,12 @@ pub const RedisCacheDriver = struct {
         read_buffer: [8192]u8 = undefined,
         read_pos: usize = 0,
         read_len: usize = 0,
+        tls: bool = false,
 
-        const ResponseReadError = std.mem.Allocator.Error || error{ ConnectionClosed, ResponseTooLarge };
+        const ResponseReadError = std.mem.Allocator.Error || error{ ConnectionClosed, ResponseTooLarge, NestingTooDeep };
+        const max_line_bytes: usize = 1024 * 1024;
+        const max_array_len: usize = 100_000;
+        const max_resp_depth: usize = 32;
 
         pub fn init(allocator: std.mem.Allocator, io: std.Io, host: []const u8, port: u16, password: ?[]const u8, database: u8) Redis {
             return .{
@@ -742,11 +752,13 @@ pub const RedisCacheDriver = struct {
                 .port = port,
                 .password = password,
                 .database = database,
+                .tls = false,
             };
         }
 
         pub fn connect(self: *Redis) anyerror!void {
             if (self.stream != null) return;
+            if (self.tls) return error.TlsNotSupported;
 
             self.stream = self.connectToHost() catch return error.ConnectionFailed;
             errdefer self.disconnect();
@@ -822,6 +834,11 @@ pub const RedisCacheDriver = struct {
         }
 
         fn readResponse(self: *Redis) ResponseReadError!?[]const u8 {
+            return self.readResponseDepth(0);
+        }
+
+        fn readResponseDepth(self: *Redis, depth: usize) ResponseReadError!?[]const u8 {
+            if (depth >= max_resp_depth) return error.NestingTooDeep;
             const byte = try self.readByte();
             return switch (byte) {
                 '+' => try self.readLine(), // Simple string
@@ -839,11 +856,13 @@ pub const RedisCacheDriver = struct {
                     const len = try self.readInteger();
                     if (len <= 0) break :blk null;
                     const array_len = std.math.cast(usize, len) orelse return error.ResponseTooLarge;
-                    const first = try self.readResponse();
+                    if (array_len > max_array_len) return error.ResponseTooLarge;
+                    const first = try self.readResponseDepth(depth + 1);
+                    errdefer if (first) |f| self.allocator.free(f);
                     // Skip remaining elements
                     var i: usize = 1;
                     while (i < array_len) : (i += 1) {
-                        if (try self.readResponse()) |v| self.allocator.free(v);
+                        if (try self.readResponseDepth(depth + 1)) |v| self.allocator.free(v);
                     }
                     break :blk first;
                 },
@@ -904,6 +923,7 @@ pub const RedisCacheDriver = struct {
                     _ = try self.readByte(); // consume \n
                     break;
                 }
+                if (line.items.len >= max_line_bytes) return error.ResponseTooLarge;
                 try line.append(self.allocator, byte);
             }
             return line.toOwnedSlice(self.allocator);
@@ -915,11 +935,14 @@ pub const RedisCacheDriver = struct {
             return std.fmt.parseInt(i64, line, 10) catch 0;
         }
 
+        const max_bulk_bytes: usize = 64 * 1024 * 1024;
+
         fn readBulkString(self: *Redis) !?[]const u8 {
             const len = try self.readInteger();
             if (len < 0) return null;
 
             const data_size = std.math.cast(usize, len) orelse return error.ResponseTooLarge;
+            if (data_size > max_bulk_bytes) return error.ResponseTooLarge;
             var data = try self.allocator.alloc(u8, data_size);
             errdefer self.allocator.free(data);
 
@@ -939,6 +962,7 @@ pub const RedisCacheDriver = struct {
     };
 
     pub fn init(allocator: std.mem.Allocator, config: CacheConfig) !*Self {
+        if (config.redis_tls) return error.TlsNotSupported;
         const self = try allocator.create(Self);
         self.* = .{
             .allocator = allocator,

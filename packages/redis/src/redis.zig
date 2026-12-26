@@ -162,7 +162,11 @@ pub const Redis = struct {
     read_len: usize = 0,
 
     const Self = @This();
-    const ResponseReadError = RedisError || std.mem.Allocator.Error || error{ResponseTooLarge};
+    const ResponseReadError = RedisError || std.mem.Allocator.Error || error{ ResponseTooLarge, NestingTooDeep };
+    const MAX_LINE_BYTES: usize = 1024 * 1024;
+    const MAX_BULK_BYTES: usize = 64 * 1024 * 1024;
+    const MAX_ARRAY_LEN: usize = 100_000;
+    const MAX_RESP_DEPTH: usize = 32;
 
     pub fn init(allocator: std.mem.Allocator, config: RedisConfig) Self {
         return .{
@@ -178,6 +182,8 @@ pub const Redis = struct {
     /// Connect to Redis server
     pub fn connect(self: *Self) !void {
         if (self.stream != null) return;
+        // Never silently downgrade TLS (`rediss://` / `tls: true`) to plaintext TCP
+        if (self.config.tls) return error.TlsNotSupported;
 
         self.stream = self.connectToHost() catch {
             return RedisError.ConnectionFailed;
@@ -454,23 +460,31 @@ pub const Redis = struct {
         return self.commandString(&[_][]const u8{ "TYPE", key });
     }
 
+    fn collectStringsFromArray(self: *Self, arr: []const RespValue) ![][]const u8 {
+        var out: std.ArrayList([]const u8) = .empty;
+        errdefer {
+            for (out.items) |s| self.allocator.free(s);
+            out.deinit(self.allocator);
+        }
+        for (arr) |item| {
+            if (item.asString()) |s| {
+                const duped = try self.allocator.dupe(u8, s);
+                errdefer self.allocator.free(duped);
+                try out.append(self.allocator, duped);
+            }
+        }
+        return out.toOwnedSlice(self.allocator);
+    }
+
     /// KEYS pattern
     pub fn keys(self: *Self, pattern: []const u8) ![][]const u8 {
         var result = try self.command(&[_][]const u8{ "KEYS", pattern });
         defer result.deinit(self.allocator);
 
         if (result.asArray()) |arr| {
-            var key_list = try self.allocator.alloc([]const u8, arr.len);
-            var count: usize = 0;
-            for (arr) |item| {
-                if (item.asString()) |s| {
-                    key_list[count] = try self.allocator.dupe(u8, s);
-                    count += 1;
-                }
-            }
-            return key_list[0..count];
+            return try self.collectStringsFromArray(arr);
         }
-        return &[_][]const u8{};
+        return try self.allocator.alloc([]const u8, 0);
     }
 
     /// SCAN cursor [MATCH pattern] [COUNT count]
@@ -509,20 +523,12 @@ pub const Redis = struct {
                     0;
 
                 if (arr[1].asArray()) |key_arr| {
-                    var key_list = try self.allocator.alloc([]const u8, key_arr.len);
-                    var key_count: usize = 0;
-                    for (key_arr) |item| {
-                        if (item.asString()) |s| {
-                            key_list[key_count] = try self.allocator.dupe(u8, s);
-                            key_count += 1;
-                        }
-                    }
-                    return .{ .cursor = new_cursor, .keys = key_list[0..key_count] };
+                    return .{ .cursor = new_cursor, .keys = try self.collectStringsFromArray(key_arr) };
                 }
             }
         }
 
-        return .{ .cursor = 0, .keys = &[_][]const u8{} };
+        return .{ .cursor = 0, .keys = try self.allocator.alloc([]const u8, 0) };
     }
 
     /// FLUSHDB [ASYNC|SYNC]
@@ -648,17 +654,9 @@ pub const Redis = struct {
         defer result.deinit(self.allocator);
 
         if (result.asArray()) |arr| {
-            var field_list = try self.allocator.alloc([]const u8, arr.len);
-            var count: usize = 0;
-            for (arr) |item| {
-                if (item.asString()) |s| {
-                    field_list[count] = try self.allocator.dupe(u8, s);
-                    count += 1;
-                }
-            }
-            return field_list[0..count];
+            return try self.collectStringsFromArray(arr);
         }
-        return &[_][]const u8{};
+        return try self.allocator.alloc([]const u8, 0);
     }
 
     /// HINCRBY key field increment
@@ -784,17 +782,9 @@ pub const Redis = struct {
         defer result.deinit(self.allocator);
 
         if (result.asArray()) |arr| {
-            var list = try self.allocator.alloc([]const u8, arr.len);
-            var count: usize = 0;
-            for (arr) |item| {
-                if (item.asString()) |s| {
-                    list[count] = try self.allocator.dupe(u8, s);
-                    count += 1;
-                }
-            }
-            return list[0..count];
+            return try self.collectStringsFromArray(arr);
         }
-        return &[_][]const u8{};
+        return try self.allocator.alloc([]const u8, 0);
     }
 
     /// LLEN key
@@ -860,17 +850,9 @@ pub const Redis = struct {
         defer result.deinit(self.allocator);
 
         if (result.asArray()) |arr| {
-            var members = try self.allocator.alloc([]const u8, arr.len);
-            var count: usize = 0;
-            for (arr) |item| {
-                if (item.asString()) |s| {
-                    members[count] = try self.allocator.dupe(u8, s);
-                    count += 1;
-                }
-            }
-            return members[0..count];
+            return try self.collectStringsFromArray(arr);
         }
-        return &[_][]const u8{};
+        return try self.allocator.alloc([]const u8, 0);
     }
 
     /// SISMEMBER key member
@@ -941,17 +923,9 @@ pub const Redis = struct {
         defer result.deinit(self.allocator);
 
         if (result.asArray()) |arr| {
-            var list = try self.allocator.alloc([]const u8, arr.len);
-            var count: usize = 0;
-            for (arr) |item| {
-                if (item.asString()) |s| {
-                    list[count] = try self.allocator.dupe(u8, s);
-                    count += 1;
-                }
-            }
-            return list[0..count];
+            return try self.collectStringsFromArray(arr);
         }
-        return &[_][]const u8{};
+        return try self.allocator.alloc([]const u8, 0);
     }
 
     /// ZSCORE key member
@@ -1005,16 +979,20 @@ pub const Redis = struct {
         return result.isOk();
     }
 
-    /// EXEC
+    /// EXEC — transfers ownership of returned RespValue array directly (no outer-slice leak)
     pub fn exec(self: *Self) !?[]RespValue {
         var result = try self.command(&[_][]const u8{"EXEC"});
 
-        if (result.asArray()) |arr| {
-            const owned = try self.allocator.dupe(RespValue, arr);
-            return owned;
+        switch (result) {
+            .array => |maybe_arr| {
+                if (maybe_arr) |arr| return arr;
+                return null;
+            },
+            else => {
+                result.deinit(self.allocator);
+                return null;
+            },
         }
-        result.deinit(self.allocator);
-        return null;
     }
 
     /// DISCARD
@@ -1110,6 +1088,11 @@ pub const Redis = struct {
     }
 
     fn readResponse(self: *Self) ResponseReadError!RespValue {
+        return self.readResponseDepth(0);
+    }
+
+    fn readResponseDepth(self: *Self, depth: usize) ResponseReadError!RespValue {
+        if (depth >= MAX_RESP_DEPTH) return error.NestingTooDeep;
         const byte = try self.readByte();
 
         return switch (byte) {
@@ -1117,7 +1100,7 @@ pub const Redis = struct {
             '-' => RespValue{ .err = try self.readLine() },
             ':' => RespValue{ .integer = try self.readInteger() },
             '$' => try self.readBulkString(),
-            '*' => try self.readArray(),
+            '*' => try self.readArray(depth + 1),
             else => RedisError.InvalidResponse,
         };
     }
@@ -1151,6 +1134,7 @@ pub const Redis = struct {
                 _ = try self.readByte(); // consume \n
                 break;
             }
+            if (line.items.len >= MAX_LINE_BYTES) return error.ResponseTooLarge;
             try line.append(self.allocator, byte);
         }
 
@@ -1170,6 +1154,7 @@ pub const Redis = struct {
         }
 
         const size = std.math.cast(usize, len) orelse return error.ResponseTooLarge;
+        if (size > MAX_BULK_BYTES) return error.ResponseTooLarge;
         var data = try self.allocator.alloc(u8, size);
         errdefer self.allocator.free(data);
 
@@ -1191,18 +1176,24 @@ pub const Redis = struct {
         return RespValue{ .bulk_string = data };
     }
 
-    fn readArray(self: *Self) !RespValue {
+    fn readArray(self: *Self, depth: usize) ResponseReadError!RespValue {
         const len = try self.readInteger();
         if (len < 0) {
             return RespValue{ .array = null };
         }
 
         const size = std.math.cast(usize, len) orelse return error.ResponseTooLarge;
+        if (size > MAX_ARRAY_LEN) return error.ResponseTooLarge;
         var items = try self.allocator.alloc(RespValue, size);
-        errdefer self.allocator.free(items);
+        var built: usize = 0;
+        errdefer {
+            for (items[0..built]) |*item| item.deinit(self.allocator);
+            self.allocator.free(items);
+        }
 
         for (0..size) |i| {
-            items[i] = try self.readResponse();
+            items[i] = try self.readResponseDepth(depth);
+            built += 1;
         }
 
         return RespValue{ .array = items };
@@ -1228,11 +1219,14 @@ pub const RedisPool = struct {
             .available = .empty,
             .mutex = .init,
         };
+        errdefer self.deinit();
 
         // Pre-create connections
         for (0..config.pool_size) |_| {
             const conn = try allocator.create(Redis);
+            errdefer allocator.destroy(conn);
             conn.* = Redis.init(allocator, config);
+            errdefer conn.deinit();
             try conn.connect();
             try self.connections.append(allocator, conn);
             try self.available.append(allocator, conn);

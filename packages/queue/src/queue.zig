@@ -174,17 +174,34 @@ pub const BackoffConfig = struct {
             .none => 0,
             .fixed => self.base_delay_ms,
             .linear => blk: {
-                const increment: u64 = @intFromFloat(self.factor);
-                break :blk self.base_delay_ms + (@as(u64, attempt) * increment);
+                if (!std.math.isFinite(self.factor) or self.factor <= 0) {
+                    break :blk self.base_delay_ms;
+                }
+                const max_f: f64 = @floatFromInt(self.max_delay_ms);
+                const inc_f = @min(self.factor, max_f);
+                const increment: u64 = @intFromFloat(inc_f);
+                const extra = @as(u64, attempt) *| increment;
+                break :blk self.base_delay_ms +| extra;
             },
             .exponential => blk: {
+                if (!std.math.isFinite(self.factor) or self.factor < 0) {
+                    break :blk self.base_delay_ms;
+                }
                 const multiplier = std.math.pow(f64, self.factor, @floatFromInt(attempt));
+                if (!std.math.isFinite(multiplier) or multiplier < 0) {
+                    break :blk self.max_delay_ms;
+                }
                 const result = @as(f64, @floatFromInt(self.base_delay_ms)) * multiplier;
-                break :blk @intFromFloat(@min(result, @as(f64, @floatFromInt(self.max_delay_ms))));
+                const max_f: f64 = @floatFromInt(self.max_delay_ms);
+                if (!std.math.isFinite(result) or result >= max_f) {
+                    break :blk self.max_delay_ms;
+                }
+                break :blk @intFromFloat(@max(0.0, result));
             },
             .custom => blk: {
                 if (self.custom_delays) |delays| {
-                    const idx = @min(attempt, @as(u32, @intCast(delays.len - 1)));
+                    if (delays.len == 0) break :blk self.base_delay_ms;
+                    const idx = @min(@as(usize, attempt), delays.len - 1);
                     break :blk delays[idx];
                 }
                 break :blk self.base_delay_ms;
@@ -196,7 +213,7 @@ pub const BackoffConfig = struct {
         if (self.jitter and delay > 0) {
             const jitter_amount = delay / 4;
             const time_ns: u64 = @intCast(@mod(getNanoTimestamp(), @as(i128, @intCast(jitter_amount + 1))));
-            delay += time_ns;
+            delay = delay +| time_ns;
         }
 
         return delay;
@@ -225,9 +242,15 @@ pub const JobContext = struct {
     }
 
     pub fn set(self: *JobContext, key: []const u8, value: []const u8) !void {
+        const owned_value = try self.allocator.dupe(u8, value);
+        errdefer self.allocator.free(owned_value);
+        if (self.data.getPtr(key)) |existing_val| {
+            self.allocator.free(existing_val.*);
+            existing_val.* = owned_value;
+            return;
+        }
         const owned_key = try self.allocator.dupe(u8, key);
         errdefer self.allocator.free(owned_key);
-        const owned_value = try self.allocator.dupe(u8, value);
         try self.data.put(owned_key, owned_value);
     }
 
@@ -957,53 +980,57 @@ pub const RedisQueueDriver = struct {
             }
         }
 
+        const max_line_bytes: usize = 64 * 1024;
+        const max_bulk_bytes: usize = 64 * 1024 * 1024;
+        const max_array_elements: usize = 100_000;
+        const max_resp_depth: usize = 32;
+
+        fn buildCommand(self: *Redis, args: []const []const u8) ![]u8 {
+            var cmd_buf: std.ArrayList(u8) = .empty;
+            errdefer cmd_buf.deinit(self.allocator);
+
+            var header_buf: [64]u8 = undefined;
+            const arr_hdr = std.fmt.bufPrint(&header_buf, "*{d}\r\n", .{args.len}) catch return error.CommandTooLarge;
+            try cmd_buf.appendSlice(self.allocator, arr_hdr);
+
+            for (args) |arg| {
+                const bulk_hdr = std.fmt.bufPrint(&header_buf, "${d}\r\n", .{arg.len}) catch return error.CommandTooLarge;
+                try cmd_buf.appendSlice(self.allocator, bulk_hdr);
+                try cmd_buf.appendSlice(self.allocator, arg);
+                try cmd_buf.appendSlice(self.allocator, "\r\n");
+            }
+
+            return cmd_buf.toOwnedSlice(self.allocator);
+        }
+
         pub fn command(self: *Redis, args: []const []const u8) !?[]const u8 {
             if (self.socket == null) try self.connect();
             const sock = self.socket orelse return error.ConnectionClosed;
 
-            // Build RESP command into fixed buffer
-            var cmd_buf: [4096]u8 = undefined;
-            var pos: usize = 0;
+            const cmd_bytes = try self.buildCommand(args);
+            defer self.allocator.free(cmd_bytes);
 
-            // Array header
-            pos += (std.fmt.bufPrint(cmd_buf[pos..], "*{d}\r\n", .{args.len}) catch return error.ConnectionClosed).len;
-
-            for (args) |arg| {
-                pos += (std.fmt.bufPrint(cmd_buf[pos..], "${d}\r\n", .{arg.len}) catch return error.ConnectionClosed).len;
-                @memcpy(cmd_buf[pos .. pos + arg.len], arg);
-                pos += arg.len;
-                cmd_buf[pos] = '\r';
-                cmd_buf[pos + 1] = '\n';
-                pos += 2;
-            }
-
-            if (!socketSend(sock, cmd_buf[0..pos])) return error.ConnectionClosed;
-            return self.readResponse();
+            if (!socketSend(sock, cmd_bytes)) return error.ConnectionClosed;
+            return self.readResponseDepth(0);
         }
 
         pub fn commandInt(self: *Redis, args: []const []const u8) !i64 {
             if (self.socket == null) try self.connect();
             const sock = self.socket orelse return error.ConnectionClosed;
 
-            var cmd_buf: [4096]u8 = undefined;
-            var pos: usize = 0;
+            const cmd_bytes = try self.buildCommand(args);
+            defer self.allocator.free(cmd_bytes);
 
-            pos += (std.fmt.bufPrint(cmd_buf[pos..], "*{d}\r\n", .{args.len}) catch return error.ConnectionClosed).len;
-
-            for (args) |arg| {
-                pos += (std.fmt.bufPrint(cmd_buf[pos..], "${d}\r\n", .{arg.len}) catch return error.ConnectionClosed).len;
-                @memcpy(cmd_buf[pos .. pos + arg.len], arg);
-                pos += arg.len;
-                cmd_buf[pos] = '\r';
-                cmd_buf[pos + 1] = '\n';
-                pos += 2;
-            }
-
-            if (!socketSend(sock, cmd_buf[0..pos])) return error.ConnectionClosed;
+            if (!socketSend(sock, cmd_bytes)) return error.ConnectionClosed;
             return self.readIntResponse();
         }
 
         fn readResponse(self: *Redis) !?[]const u8 {
+            return self.readResponseDepth(0);
+        }
+
+        fn readResponseDepth(self: *Redis, depth: usize) anyerror!?[]const u8 {
+            if (depth >= max_resp_depth) return error.ResponseDepthExceeded;
             const byte = try self.readByte();
             return switch (byte) {
                 '+' => try self.readLine(),
@@ -1017,10 +1044,13 @@ pub const RedisQueueDriver = struct {
                 '*' => blk: {
                     const len = try self.readInteger();
                     if (len <= 0) break :blk null;
-                    const first = try self.readResponse();
+                    const count = std.math.cast(usize, len) orelse return error.ResponseTooLarge;
+                    if (count > max_array_elements) return error.ResponseTooLarge;
+                    const first = try self.readResponseDepth(depth + 1);
+                    errdefer if (first) |f| self.allocator.free(f);
                     var i: usize = 1;
-                    while (i < @as(usize, @intCast(len))) : (i += 1) {
-                        if (try self.readResponse()) |v| self.allocator.free(v);
+                    while (i < count) : (i += 1) {
+                        if (try self.readResponseDepth(depth + 1)) |v| self.allocator.free(v);
                     }
                     break :blk first;
                 },
@@ -1071,12 +1101,14 @@ pub const RedisQueueDriver = struct {
 
         fn readLine(self: *Redis) ![]const u8 {
             var line: std.ArrayList(u8) = .empty;
+            errdefer line.deinit(self.allocator);
             while (true) {
                 const b = try self.readByte();
                 if (b == '\r') {
                     _ = try self.readByte();
                     break;
                 }
+                if (line.items.len >= max_line_bytes) return error.ResponseTooLarge;
                 try line.append(self.allocator, b);
             }
             return line.toOwnedSlice(self.allocator);
@@ -1091,8 +1123,10 @@ pub const RedisQueueDriver = struct {
         fn readBulkString(self: *Redis) !?[]const u8 {
             const len = try self.readInteger();
             if (len < 0) return null;
-            const size: usize = @intCast(len);
+            const size = std.math.cast(usize, len) orelse return error.ResponseTooLarge;
+            if (size > max_bulk_bytes) return error.ResponseTooLarge;
             var data = try self.allocator.alloc(u8, size);
+            errdefer self.allocator.free(data);
             var read: usize = 0;
             while (read < size) {
                 if (self.read_pos >= self.read_len) try self.fillBuffer();
@@ -1134,8 +1168,8 @@ pub const RedisQueueDriver = struct {
     }
 
     fn getQueueKey(config: QueueConfig, queue_name: []const u8) [128]u8 {
-        var buf: [128]u8 = undefined;
-        _ = std.fmt.bufPrint(&buf, "queue:{s}:{s}", .{ config.default_queue, queue_name }) catch {};
+        var buf: [128]u8 = @splat(0);
+        _ = std.fmt.bufPrint(buf[0 .. buf.len - 1], "queue:{s}:{s}", .{ config.default_queue, queue_name }) catch {};
         return buf;
     }
 
@@ -1242,9 +1276,20 @@ pub const DatabaseQueueDriver = struct {
             return .{ .allocator = allocator, .path = path };
         }
 
-        fn getFilePath(self: *Storage, queue_name: []const u8, buf: *[512]u8) []const u8 {
-            const result = std.fmt.bufPrint(buf, "{s}/queue_{s}.dat", .{ self.path, queue_name }) catch return "";
-            return result;
+        const max_queue_file_bytes: usize = 64 * 1024 * 1024;
+
+        fn isSafeQueueName(queue_name: []const u8) bool {
+            if (queue_name.len == 0) return false;
+            if (std.mem.eql(u8, queue_name, ".") or std.mem.eql(u8, queue_name, "..")) return false;
+            for (queue_name) |ch| {
+                if (ch == '/' or ch == '\\' or ch == 0) return false;
+            }
+            return true;
+        }
+
+        fn getFilePath(self: *Storage, queue_name: []const u8, buf: *[512]u8) ![]const u8 {
+            if (!isSafeQueueName(queue_name)) return error.InvalidQueueName;
+            return std.fmt.bufPrint(buf, "{s}/queue_{s}.dat", .{ self.path, queue_name }) catch return error.PathTooLong;
         }
 
         pub fn ensureDir(self: *Storage) void {
@@ -1258,7 +1303,7 @@ pub const DatabaseQueueDriver = struct {
             self.ensureDir();
 
             var path_buf: [512]u8 = undefined;
-            const file_path = self.getFilePath(queue_name, &path_buf);
+            const file_path = try self.getFilePath(queue_name, &path_buf);
 
             var threaded = Io.Threaded.init(self.allocator, .{});
             defer threaded.deinit();
@@ -1275,14 +1320,14 @@ pub const DatabaseQueueDriver = struct {
 
             // Append job entry: priority:job_id\n
             const file_len = try file.length(io);
-            var entry_buf: [256]u8 = undefined;
-            const entry = std.fmt.bufPrint(&entry_buf, "{d}:{s}\n", .{ priority, job_id }) catch return;
+            const entry = try std.fmt.allocPrint(self.allocator, "{d}:{s}\n", .{ priority, job_id });
+            defer self.allocator.free(entry);
             try file.writePositionalAll(io, entry, file_len);
         }
 
         pub fn pop(self: *Storage, queue_name: []const u8) !?[]const u8 {
             var path_buf: [512]u8 = undefined;
-            const file_path = self.getFilePath(queue_name, &path_buf);
+            const file_path = try self.getFilePath(queue_name, &path_buf);
 
             var threaded = Io.Threaded.init(self.allocator, .{});
             defer threaded.deinit();
@@ -1291,26 +1336,32 @@ pub const DatabaseQueueDriver = struct {
             const file = Io.Dir.cwd().openFile(io, file_path, .{ .mode = .read_write }) catch return null;
             defer file.close(io);
 
-            // Read all entries using pread
-            var content_buf: [8192]u8 = undefined;
-            const content_len = file.readPositionalAll(io, &content_buf, 0) catch return null;
+            const file_len_u64 = file.length(io) catch return null;
+            if (file_len_u64 == 0) return null;
+            const file_len = std.math.cast(usize, file_len_u64) orelse return error.QueueFileTooLarge;
+            if (file_len > max_queue_file_bytes) return error.QueueFileTooLarge;
+
+            const content_buf = try self.allocator.alloc(u8, file_len);
+            defer self.allocator.free(content_buf);
+            const content_len = file.readPositionalAll(io, content_buf, 0) catch return null;
             const content = content_buf[0..content_len];
 
             if (content.len == 0) return null;
 
-            // Find lowest priority (highest priority job)
+            // Find lowest priority (highest priority job); use u16 sentinel so priority 255 works
             var lines = std.mem.splitScalar(u8, content, '\n');
-            var best_line: ?[]const u8 = null;
-            var best_priority: u8 = 255;
+            var best_line_idx: ?usize = null;
+            var best_priority: u16 = 256;
             var best_job_id: ?[]const u8 = null;
+            var line_idx: usize = 0;
 
-            while (lines.next()) |line| {
+            while (lines.next()) |line| : (line_idx += 1) {
                 if (line.len == 0) continue;
                 if (std.mem.indexOf(u8, line, ":")) |colon| {
                     const priority = std.fmt.parseInt(u8, line[0..colon], 10) catch continue;
-                    if (priority < best_priority) {
+                    if (@as(u16, priority) < best_priority) {
                         best_priority = priority;
-                        best_line = line;
+                        best_line_idx = line_idx;
                         best_job_id = line[colon + 1 ..];
                     }
                 }
@@ -1319,22 +1370,21 @@ pub const DatabaseQueueDriver = struct {
             if (best_job_id == null) return null;
 
             // Rewrite file without the popped entry
-            var new_content_buf: [8192]u8 = undefined;
-            var new_pos: usize = 0;
+            var new_content: std.ArrayList(u8) = .empty;
+            defer new_content.deinit(self.allocator);
             var new_lines = std.mem.splitScalar(u8, content, '\n');
-            while (new_lines.next()) |line| {
+            var cur_idx: usize = 0;
+            while (new_lines.next()) |line| : (cur_idx += 1) {
                 if (line.len == 0) continue;
-                if (best_line != null and std.mem.eql(u8, line, best_line.?)) continue;
+                if (best_line_idx != null and cur_idx == best_line_idx.?) continue;
 
-                @memcpy(new_content_buf[new_pos .. new_pos + line.len], line);
-                new_pos += line.len;
-                new_content_buf[new_pos] = '\n';
-                new_pos += 1;
+                try new_content.appendSlice(self.allocator, line);
+                try new_content.append(self.allocator, '\n');
             }
 
             // Write new content and truncate
-            file.writePositionalAll(io, new_content_buf[0..new_pos], 0) catch {};
-            file.setLength(io, new_pos) catch {};
+            file.writePositionalAll(io, new_content.items, 0) catch {};
+            file.setLength(io, new_content.items.len) catch {};
 
             // Return owned copy
             return try self.allocator.dupe(u8, best_job_id.?);
@@ -1342,7 +1392,7 @@ pub const DatabaseQueueDriver = struct {
 
         pub fn size(self: *Storage, queue_name: []const u8) usize {
             var path_buf: [512]u8 = undefined;
-            const file_path = self.getFilePath(queue_name, &path_buf);
+            const file_path = self.getFilePath(queue_name, &path_buf) catch return 0;
 
             var threaded = Io.Threaded.init(self.allocator, .{});
             defer threaded.deinit();
@@ -1351,8 +1401,14 @@ pub const DatabaseQueueDriver = struct {
             const file = Io.Dir.cwd().openFile(io, file_path, .{}) catch return 0;
             defer file.close(io);
 
-            var content_buf: [8192]u8 = undefined;
-            const content_len = file.readPositionalAll(io, &content_buf, 0) catch return 0;
+            const file_len_u64 = file.length(io) catch return 0;
+            if (file_len_u64 == 0) return 0;
+            const file_len = std.math.cast(usize, file_len_u64) orelse return 0;
+            if (file_len > max_queue_file_bytes) return 0;
+
+            const content_buf = self.allocator.alloc(u8, file_len) catch return 0;
+            defer self.allocator.free(content_buf);
+            const content_len = file.readPositionalAll(io, content_buf, 0) catch return 0;
             const content = content_buf[0..content_len];
 
             var count: usize = 0;
@@ -1365,7 +1421,7 @@ pub const DatabaseQueueDriver = struct {
 
         pub fn clear(self: *Storage, queue_name: []const u8) void {
             var path_buf: [512]u8 = undefined;
-            const file_path = self.getFilePath(queue_name, &path_buf);
+            const file_path = self.getFilePath(queue_name, &path_buf) catch return;
             var threaded = Io.Threaded.init(self.allocator, .{});
             defer threaded.deinit();
             const io = threaded.io();
@@ -1501,11 +1557,26 @@ pub const Queue = struct {
         };
     }
 
+    fn freeUniqueKeys(self: *Self) void {
+        var it = self.unique_keys.keyIterator();
+        while (it.next()) |key_ptr| {
+            self.allocator.free(key_ptr.*);
+        }
+        self.unique_keys.clearRetainingCapacity();
+    }
+
+    fn removeUniqueKey(self: *Self, key: []const u8) void {
+        if (self.unique_keys.fetchRemove(key)) |kv| {
+            self.allocator.free(kv.key);
+        }
+    }
+
     pub fn deinit(self: *Self) void {
         for (self.failed_jobs.items) |j| {
             j.deinit();
         }
         self.failed_jobs.deinit(self.allocator);
+        self.freeUniqueKeys();
         self.unique_keys.deinit();
         self.driver.deinitDriver();
     }
@@ -1515,6 +1586,7 @@ pub const Queue = struct {
     }
 
     pub fn addJob(self: *Self, new_job: *Job) !*Job {
+        var added_unique: ?[]const u8 = null;
         if (new_job.unique_key) |key| {
             self.mutex.lock();
             defer self.mutex.unlock();
@@ -1522,8 +1594,16 @@ pub const Queue = struct {
                 new_job.deinit();
                 return error.DuplicateJob;
             }
-            try self.unique_keys.put(key, {});
+            const owned_key = try self.allocator.dupe(u8, key);
+            errdefer self.allocator.free(owned_key);
+            try self.unique_keys.put(owned_key, {});
+            added_unique = owned_key;
         }
+        errdefer if (added_unique) |k| {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            self.removeUniqueKey(k);
+        };
 
         try self.driver.push(new_job);
         return new_job;
@@ -1576,7 +1656,7 @@ pub const Queue = struct {
                 defer self.mutex.unlock();
                 try self.failed_jobs.append(self.allocator, process_job);
                 if (process_job.unique_key) |key| {
-                    _ = self.unique_keys.remove(key);
+                    self.removeUniqueKey(key);
                 }
             }
 
@@ -1587,7 +1667,7 @@ pub const Queue = struct {
         if (process_job.unique_key) |key| {
             self.mutex.lock();
             defer self.mutex.unlock();
-            _ = self.unique_keys.remove(key);
+            self.removeUniqueKey(key);
         }
     }
 
@@ -1625,15 +1705,18 @@ pub const Queue = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        for (self.failed_jobs.items) |j| {
+        while (self.failed_jobs.items.len > 0) {
+            const j = self.failed_jobs.items[0];
             j.status = .pending;
             j.attempts = 0;
-            j.error_message = null;
+            if (j.error_message) |msg| {
+                j.allocator.free(msg);
+                j.error_message = null;
+            }
             j.delay_until = null;
             try self.driver.push(j);
+            _ = self.failed_jobs.orderedRemove(0);
         }
-
-        self.failed_jobs.clearRetainingCapacity();
     }
 
     pub fn retryFailedById(self: *Self, id: []const u8) !bool {
@@ -1644,7 +1727,11 @@ pub const Queue = struct {
             if (std.mem.eql(u8, j.id, id)) {
                 j.status = .pending;
                 j.attempts = 0;
-                j.error_message = null;
+                if (j.error_message) |msg| {
+                    j.allocator.free(msg);
+                    j.error_message = null;
+                }
+                j.delay_until = null;
                 try self.driver.push(j);
                 _ = self.failed_jobs.swapRemove(i);
                 return true;
@@ -1657,7 +1744,9 @@ pub const Queue = struct {
     pub fn flush(self: *Self) void {
         self.driver.clear(self.config.default_queue);
         self.clearFailed();
-        self.unique_keys.clearRetainingCapacity();
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.freeUniqueKeys();
     }
 };
 

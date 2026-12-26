@@ -115,6 +115,9 @@ pub const Engine = struct {
     allocator: std.mem.Allocator,
     templates: std.StringHashMap([]const u8),
     cache_enabled: bool = true,
+    auto_escape: bool = true,
+    max_include_depth: usize = 16,
+    max_block_depth: usize = 64,
 
     // Delimiters
     var_start: []const u8 = "{{",
@@ -186,6 +189,19 @@ pub const Engine = struct {
 
     /// Render a template string directly
     pub fn renderString(self: *Self, template: []const u8, ctx: *const Context) ![]const u8 {
+        return self.renderStringDepth(template, ctx, 0, 0);
+    }
+
+    fn renderStringDepth(
+        self: *Self,
+        template: []const u8,
+        ctx: *const Context,
+        include_depth: usize,
+        block_depth: usize,
+    ) anyerror![]const u8 {
+        if (include_depth > self.max_include_depth) return error.MaxIncludeDepthExceeded;
+        if (block_depth > self.max_block_depth) return error.MaxBlockDepthExceeded;
+
         var result: std.ArrayListUnmanaged(u8) = .empty;
         errdefer result.deinit(self.allocator);
 
@@ -211,9 +227,16 @@ pub const Engine = struct {
                 };
 
                 const tag_content = std.mem.trim(u8, template[i + self.block_start.len .. tag_end], " \t\n\r");
-                const processed = try self.processBlock(template, tag_end + self.block_end.len, tag_content, ctx);
+                const processed = try self.processBlock(
+                    template,
+                    tag_end + self.block_end.len,
+                    tag_content,
+                    ctx,
+                    include_depth,
+                    block_depth,
+                );
+                defer self.allocator.free(processed.content);
                 try result.appendSlice(self.allocator, processed.content);
-                self.allocator.free(processed.content);
                 i = processed.end_pos;
                 continue;
             }
@@ -254,21 +277,44 @@ pub const Engine = struct {
     }
 
     fn evaluateExpr(self: *Self, expr: []const u8, ctx: *const Context) ![]const u8 {
-        // Check for filters (expr | filter)
-        if (std.mem.indexOf(u8, expr, "|")) |pipe_pos| {
-            const var_name = std.mem.trim(u8, expr[0..pipe_pos], " \t");
-            const filter_name = std.mem.trim(u8, expr[pipe_pos + 1 ..], " \t");
+        var parts = std.mem.splitScalar(u8, expr, '|');
+        const var_name = std.mem.trim(u8, parts.next() orelse "", " \t");
 
-            const value = ctx.get(var_name) orelse return try self.allocator.dupe(u8, "");
-            const str_value = try value.toString(self.allocator);
-            defer self.allocator.free(str_value);
+        const value = ctx.get(var_name) orelse return try self.allocator.dupe(u8, "");
+        var current = try value.toString(self.allocator);
+        errdefer self.allocator.free(current);
 
-            return self.applyFilter(str_value, filter_name);
+        var is_raw = false;
+        var was_escaped = false;
+
+        while (parts.next()) |raw_filter| {
+            const filter_name = std.mem.trim(u8, raw_filter, " \t");
+            if (filter_name.len == 0) continue;
+
+            if (std.mem.eql(u8, filter_name, "raw") or std.mem.eql(u8, filter_name, "safe")) {
+                is_raw = true;
+                continue;
+            }
+            if (std.mem.eql(u8, filter_name, "escape") or std.mem.eql(u8, filter_name, "e")) {
+                const escaped = try self.escapeHtml(current);
+                self.allocator.free(current);
+                current = escaped;
+                was_escaped = true;
+                continue;
+            }
+
+            const next_val = try self.applyFilter(current, filter_name);
+            self.allocator.free(current);
+            current = next_val;
         }
 
-        // Simple variable lookup
-        const value = ctx.get(expr) orelse return try self.allocator.dupe(u8, "");
-        return value.toString(self.allocator);
+        if (self.auto_escape and !is_raw and !was_escaped) {
+            const escaped = try self.escapeHtml(current);
+            self.allocator.free(current);
+            current = escaped;
+        }
+
+        return current;
     }
 
     fn applyFilter(self: *Self, value: []const u8, filter: []const u8) ![]const u8 {
@@ -328,7 +374,15 @@ pub const Engine = struct {
         end_pos: usize,
     };
 
-    fn processBlock(self: *Self, template: []const u8, start: usize, tag: []const u8, ctx: *const Context) anyerror!BlockResult {
+    fn processBlock(
+        self: *Self,
+        template: []const u8,
+        start: usize,
+        tag: []const u8,
+        ctx: *const Context,
+        include_depth: usize,
+        block_depth: usize,
+    ) anyerror!BlockResult {
         // Parse tag type
         var tokens = std.mem.tokenizeAny(u8, tag, " \t");
         const keyword = tokens.next() orelse return .{ .content = try self.allocator.dupe(u8, ""), .end_pos = start };
@@ -336,19 +390,19 @@ pub const Engine = struct {
         // if block
         if (std.mem.eql(u8, keyword, "if")) {
             const condition = tokens.rest();
-            return self.processIf(template, start, condition, ctx);
+            return self.processIf(template, start, condition, ctx, include_depth, block_depth);
         }
 
         // for block
         if (std.mem.eql(u8, keyword, "for")) {
-            return self.processFor(template, start, tokens.rest(), ctx);
+            return self.processFor(template, start, tokens.rest(), ctx, include_depth, block_depth);
         }
 
         // include
         if (std.mem.eql(u8, keyword, "include")) {
             const template_name = std.mem.trim(u8, tokens.rest(), " \t\"'");
             if (self.templates.get(template_name)) |included| {
-                const rendered = try self.renderString(included, ctx);
+                const rendered = try self.renderStringDepth(included, ctx, include_depth + 1, block_depth);
                 return .{ .content = rendered, .end_pos = start };
             }
             return .{ .content = try self.allocator.dupe(u8, ""), .end_pos = start };
@@ -357,7 +411,15 @@ pub const Engine = struct {
         return .{ .content = try self.allocator.dupe(u8, ""), .end_pos = start };
     }
 
-    fn processIf(self: *Self, template: []const u8, start: usize, condition: []const u8, ctx: *const Context) !BlockResult {
+    fn processIf(
+        self: *Self,
+        template: []const u8,
+        start: usize,
+        condition: []const u8,
+        ctx: *const Context,
+        include_depth: usize,
+        block_depth: usize,
+    ) !BlockResult {
         // Find endif
         const endif_tag = "{% endif %}";
         const else_tag = "{% else %}";
@@ -382,6 +444,8 @@ pub const Engine = struct {
             i += 1;
         }
 
+        if (depth != 0) return error.UnclosedBlock;
+
         // Evaluate condition
         const is_true = self.evaluateCondition(condition, ctx);
 
@@ -389,11 +453,11 @@ pub const Engine = struct {
         const true_block = template[start..true_end];
 
         if (is_true) {
-            const rendered = try self.renderString(true_block, ctx);
+            const rendered = try self.renderStringDepth(true_block, ctx, include_depth, block_depth + 1);
             return .{ .content = rendered, .end_pos = end_pos };
         } else if (else_pos) |ep| {
             const false_block = template[ep + else_tag.len .. end_pos - endif_tag.len];
-            const rendered = try self.renderString(false_block, ctx);
+            const rendered = try self.renderStringDepth(false_block, ctx, include_depth, block_depth + 1);
             return .{ .content = rendered, .end_pos = end_pos };
         }
 
@@ -416,7 +480,15 @@ pub const Engine = struct {
         return value.isTruthy();
     }
 
-    fn processFor(self: *Self, template: []const u8, start: usize, loop_expr: []const u8, ctx: *const Context) !BlockResult {
+    fn processFor(
+        self: *Self,
+        template: []const u8,
+        start: usize,
+        loop_expr: []const u8,
+        ctx: *const Context,
+        include_depth: usize,
+        block_depth: usize,
+    ) !BlockResult {
         // Parse "item in items"
         var parts = std.mem.tokenizeAny(u8, loop_expr, " \t");
         const item_name = parts.next() orelse return .{ .content = try self.allocator.dupe(u8, ""), .end_pos = start };
@@ -445,6 +517,8 @@ pub const Engine = struct {
             i += 1;
         }
 
+        if (depth != 0) return error.UnclosedBlock;
+
         const loop_body = template[start .. end_pos - endfor_tag.len];
 
         // Get array
@@ -466,7 +540,7 @@ pub const Engine = struct {
             try loop_ctx.setBool("loop.first", idx == 0);
             try loop_ctx.setBool("loop.last", idx == array_value.array.len - 1);
 
-            const rendered = try self.renderString(loop_body, &loop_ctx);
+            const rendered = try self.renderStringDepth(loop_body, &loop_ctx, include_depth, block_depth + 1);
             defer self.allocator.free(rendered);
             try result.appendSlice(self.allocator, rendered);
         }
@@ -662,4 +736,40 @@ test "value truthiness" {
 
     const null_val = Value{ .null_val = {} };
     try std.testing.expect(!null_val.isTruthy());
+}
+
+test "auto-escape, raw filter, chained filters, unclosed block, and recursive include guard" {
+    const allocator = std.testing.allocator;
+
+    var ctx = Context.init(allocator);
+    defer ctx.deinit();
+    try ctx.setString("xss", "<b>hi</b>");
+    try ctx.setString("padded", "  hello  ");
+    try ctx.setBool("show", true);
+
+    var engine = Engine.init(allocator);
+    defer engine.deinit();
+
+    // Auto-escape by default
+    const escaped = try engine.renderString("{{ xss }}", &ctx);
+    defer allocator.free(escaped);
+    try std.testing.expectEqualStrings("&lt;b&gt;hi&lt;/b&gt;", escaped);
+
+    // Explicit raw opt-out
+    const raw = try engine.renderString("{{ xss | raw }}", &ctx);
+    defer allocator.free(raw);
+    try std.testing.expectEqualStrings("<b>hi</b>", raw);
+
+    // Chained filters
+    const chained = try engine.renderString("{{ padded | trim | upper }}", &ctx);
+    defer allocator.free(chained);
+    try std.testing.expectEqualStrings("HELLO", chained);
+
+    // Unclosed if/for blocks return error.UnclosedBlock instead of underflowing
+    try std.testing.expectError(error.UnclosedBlock, engine.renderString("{% if show %}oops", &ctx));
+    try std.testing.expectError(error.UnclosedBlock, engine.renderString("{% for x in xs %}oops", &ctx));
+
+    // Self-recursive include hits max_include_depth cleanly
+    try engine.register("loop", "{% include 'loop' %}");
+    try std.testing.expectError(error.MaxIncludeDepthExceeded, engine.render("loop", &ctx));
 }

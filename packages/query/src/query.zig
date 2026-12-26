@@ -256,9 +256,6 @@ pub fn Slot(comptime K: type, comptime V: type) type {
             var it = self.cells.iterator();
             while (it.next()) |entry| {
                 entry.value_ptr.deps.deinit(db.gpa);
-                if (entry.value_ptr.owned_key) |ok| {
-                    db.gpa.free(ok);
-                }
                 if (V == []const u8) {
                     if (@as(?[]const u8, entry.value_ptr.value)) |v| {
                         db.gpa.free(v);
@@ -266,23 +263,33 @@ pub fn Slot(comptime K: type, comptime V: type) type {
                 }
             }
             self.cells.deinit(db.gpa);
+            // key_ids owns all duped K==[]const u8 keys uniformly (no leaks or dangling keys)
+            if (K == []const u8) {
+                var kit = self.key_ids.keyIterator();
+                while (kit.next()) |k| {
+                    db.gpa.free(k.*);
+                }
+            }
             self.key_ids.deinit(db.gpa);
         }
 
-        fn assignKeyId(self: *Self, db: *Db, key: K) QueryError!struct { id: u32, owned_key: ?[]const u8 } {
+        fn assignKeyId(self: *Self, db: *Db, key: K) QueryError!struct { id: u32, stable_key: K } {
             if (K == []const u8) {
-                if (self.key_ids.get(key)) |id| return .{ .id = id, .owned_key = null };
+                if (self.key_ids.getEntry(key)) |entry| {
+                    return .{ .id = entry.value_ptr.*, .stable_key = entry.key_ptr.* };
+                }
                 const owned = try db.gpa.dupe(u8, key);
+                errdefer db.gpa.free(owned);
                 const id = self.next_key_id;
-                self.next_key_id += 1;
                 try self.key_ids.put(db.gpa, owned, id);
-                return .{ .id = id, .owned_key = owned };
-            } else {
-                if (self.key_ids.get(key)) |id| return .{ .id = id, .owned_key = null };
-                const id = self.next_key_id;
                 self.next_key_id += 1;
+                return .{ .id = id, .stable_key = owned };
+            } else {
+                if (self.key_ids.get(key)) |id| return .{ .id = id, .stable_key = key };
+                const id = self.next_key_id;
                 try self.key_ids.put(db.gpa, key, id);
-                return .{ .id = id, .owned_key = null };
+                self.next_key_id += 1;
+                return .{ .id = id, .stable_key = key };
             }
         }
 
@@ -296,24 +303,33 @@ pub fn Slot(comptime K: type, comptime V: type) type {
             std.debug.assert(self.is_input);
             const new_rev = db.bumpRevision();
             const idassign = try self.assignKeyId(db, key);
-            const lookup_key = if (K == []const u8) (idassign.owned_key orelse key) else key;
+            const lookup_key = idassign.stable_key;
             const gop = try self.cells.getOrPut(db.gpa, lookup_key);
             if (gop.found_existing) {
                 if (V == []const u8) {
+                    // Allocate replacement BEFORE freeing old value so OOM never leaves a dangling pointer
+                    const new_val = try db.gpa.dupe(u8, value);
                     db.gpa.free(gop.value_ptr.value);
-                    gop.value_ptr.value = try db.gpa.dupe(u8, value);
+                    gop.value_ptr.value = new_val;
                 } else {
                     gop.value_ptr.value = value;
                 }
                 gop.value_ptr.changed_at = new_rev;
                 gop.value_ptr.verified_at = new_rev;
             } else {
+                const stored_val = if (V == []const u8)
+                    db.gpa.dupe(u8, value) catch |err| {
+                        _ = self.cells.remove(lookup_key);
+                        return err;
+                    }
+                else
+                    value;
                 gop.value_ptr.* = .{
-                    .value = if (V == []const u8) try db.gpa.dupe(u8, value) else value,
+                    .value = stored_val,
                     .changed_at = new_rev,
                     .verified_at = new_rev,
                     .deps = .empty,
-                    .owned_key = idassign.owned_key,
+                    .owned_key = null,
                 };
             }
         }
@@ -331,15 +347,11 @@ pub fn Slot(comptime K: type, comptime V: type) type {
             // recorded even on early-exit paths.
             try db.recordDep(cell_ref);
 
-            const lookup_key = if (K == []const u8) (idassign.owned_key orelse key) else key;
+            const lookup_key = idassign.stable_key;
 
             if (self.is_input) {
                 if (self.cells.get(lookup_key)) |c| {
-                    if (V == []const u8) {
-                        return c.value;
-                    } else {
-                        return c.value;
-                    }
+                    return c.value;
                 }
                 // Inputs that have never been set are an error.
                 return error.InputNotSet;
@@ -353,11 +365,11 @@ pub fn Slot(comptime K: type, comptime V: type) type {
                 // Stale: re-execute. After execution, if value
                 // matches, bump verified_at without bumping
                 // changed_at — downstream consumers need not re-run.
-                return try self.executeAndUpdate(db, cell_ref, key, idassign.owned_key, cell);
+                return try self.executeAndUpdate(db, cell_ref, lookup_key, cell);
             }
 
             // Cold: compute fresh.
-            return try self.executeFresh(db, cell_ref, key, idassign.owned_key);
+            return try self.executeFresh(db, cell_ref, lookup_key);
         }
 
         fn isCellCurrent(self: *Self, db: *Db, cell: *Cell) !bool {
@@ -382,38 +394,41 @@ pub fn Slot(comptime K: type, comptime V: type) type {
             return cell.verified_at == db.current_revision;
         }
 
-        fn executeFresh(self: *Self, db: *Db, cell_ref: CellRef, key: K, owned_key: ?[]const u8) anyerror!V {
+        fn executeFresh(self: *Self, db: *Db, cell_ref: CellRef, stable_key: K) anyerror!V {
             try db.pushFrame(cell_ref);
             errdefer {
                 var f = db.popFrame();
                 f.deps.deinit(db.gpa);
             }
 
-            const value = try self.compute.?(db, key);
-            const frame = db.popFrame();
+            const value = try self.compute.?(db, stable_key);
+            var frame = db.popFrame();
+            errdefer frame.deps.deinit(db.gpa);
 
-            const lookup_key = if (K == []const u8) (owned_key orelse key) else key;
+            const stored_val = if (V == []const u8) try db.gpa.dupe(u8, value) else value;
+            errdefer if (V == []const u8) db.gpa.free(stored_val);
+
             const new_rev = db.current_revision; // do *not* bump revision for derived
-            try self.cells.put(db.gpa, lookup_key, .{
-                .value = if (V == []const u8) try db.gpa.dupe(u8, value) else value,
+            try self.cells.put(db.gpa, stable_key, .{
+                .value = stored_val,
                 .changed_at = new_rev,
                 .verified_at = new_rev,
                 .deps = frame.deps, // transfer ownership
-                .owned_key = owned_key,
+                .owned_key = null,
             });
-            return value;
+            return stored_val;
         }
 
-        fn executeAndUpdate(self: *Self, db: *Db, cell_ref: CellRef, key: K, owned_key: ?[]const u8, cell: *Cell) anyerror!V {
-            _ = owned_key;
+        fn executeAndUpdate(self: *Self, db: *Db, cell_ref: CellRef, stable_key: K, cell: *Cell) anyerror!V {
             try db.pushFrame(cell_ref);
             errdefer {
                 var f = db.popFrame();
                 f.deps.deinit(db.gpa);
             }
 
-            const new_value = try self.compute.?(db, key);
-            const frame = db.popFrame();
+            const new_value = try self.compute.?(db, stable_key);
+            var frame = db.popFrame();
+            errdefer frame.deps.deinit(db.gpa);
 
             const same = if (V == []const u8)
                 std.mem.eql(u8, cell.value, new_value)
@@ -422,26 +437,17 @@ pub fn Slot(comptime K: type, comptime V: type) type {
             else
                 cell.value == new_value;
 
-            // Replace deps with the freshly captured ones — the new
-            // computation may have a different dep set.
-            cell.deps.deinit(db.gpa);
-            cell.deps = frame.deps;
-
             if (same) {
-                // Back-date: the value didn't change, so consumers
-                // don't need to re-run.
+                cell.deps.deinit(db.gpa);
+                cell.deps = frame.deps;
                 cell.verified_at = db.current_revision;
-                if (V == []const u8) {
-                    db.gpa.free(new_value);
-                }
                 return cell.value;
             } else {
-                if (V == []const u8) {
-                    db.gpa.free(cell.value);
-                    cell.value = try db.gpa.dupe(u8, new_value);
-                } else {
-                    cell.value = new_value;
-                }
+                const stored_val = if (V == []const u8) try db.gpa.dupe(u8, new_value) else new_value;
+                if (V == []const u8) db.gpa.free(cell.value);
+                cell.value = stored_val;
+                cell.deps.deinit(db.gpa);
+                cell.deps = frame.deps;
                 cell.changed_at = db.current_revision;
                 cell.verified_at = db.current_revision;
                 return cell.value;
