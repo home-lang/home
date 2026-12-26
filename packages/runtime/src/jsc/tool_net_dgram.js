@@ -41,6 +41,41 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
     return err;
   }
 
+  function makeAbortError(reason) {
+    const err = reason !== undefined
+      ? new Error('The operation was aborted', { cause: reason })
+      : new Error('The operation was aborted');
+    err.name = 'AbortError';
+    err.code = 'ABORT_ERR';
+    return err;
+  }
+
+  const normalizedArgsSymbol = Symbol('normalizedArgs');
+  function normalizeArgs(args) {
+    let arr;
+    if (!args || args.length === 0) {
+      arr = [{}, null];
+      arr[normalizedArgsSymbol] = true;
+      return arr;
+    }
+    const arg0 = args[0];
+    let options = {};
+    if (typeof arg0 === 'object' && arg0 !== null) {
+      options = arg0;
+    } else if (typeof arg0 === 'string' && arg0.trim() !== '' && isNaN(Number(arg0))) {
+      options.path = arg0;
+    } else {
+      options.port = arg0;
+      if (args.length > 1 && typeof args[1] === 'string') {
+        options.host = args[1];
+      }
+    }
+    const cb = args[args.length - 1];
+    arr = typeof cb !== 'function' ? [options, null] : [options, cb];
+    arr[normalizedArgsSymbol] = true;
+    return arr;
+  }
+
   function parseJson(raw) {
     if (typeof raw !== 'string') return null;
     try { return JSON.parse(raw); } catch { return null; }
@@ -244,8 +279,9 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
 
   class NetSocket extends Duplex {
     constructor(options) {
-      const opts = options && typeof options === 'object' ? options : {};
-      super(opts);
+      const opts = options && typeof options === 'object' && !Array.isArray(options) ? options : {};
+      const superOpts = opts.signal !== undefined ? Object.assign({}, opts, { signal: undefined }) : opts;
+      super(superOpts);
       this._fd = -1;
       this._handle = null;
       this._refd = true;
@@ -284,10 +320,33 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       if (typeof opts.fd === 'number' && opts.fd >= 0) {
         this._attachFd(opts.fd, {});
       }
-      if (opts.signal && typeof opts.signal.addEventListener === 'function') {
-        const onAbort = () => this.destroy(opts.signal.reason || makeNodeError('ABORT_ERR', 'The operation was aborted'));
-        if (opts.signal.aborted) queueMicrotask(onAbort);
-        else opts.signal.addEventListener('abort', onAbort, { once: true });
+      this._aborted = false;
+      this._signal = null;
+      this._onSignalAbort = null;
+      if (opts.signal !== undefined) {
+        this._attachAbortSignal(opts.signal);
+      }
+    }
+
+    _attachAbortSignal(signal) {
+      if (signal === null || typeof signal !== 'object' || typeof signal.aborted !== 'boolean' || typeof signal.addEventListener !== 'function') {
+        const desc = signal === null ? 'null' : `type ${typeof signal} (${String(signal)})`;
+        throw makeNodeError('ERR_INVALID_ARG_TYPE', `The "signal" argument must be an instance of AbortSignal. Received ${desc}`, TypeError);
+      }
+      if (this._signal === signal) return;
+      if (this._signal && this._onSignalAbort) {
+        try { this._signal.removeEventListener('abort', this._onSignalAbort); } catch {}
+      }
+      this._signal = signal;
+      const onAbort = () => {
+        if (!this._destroyed) this.destroy(makeAbortError(signal.reason));
+      };
+      this._onSignalAbort = onAbort;
+      if (signal.aborted) {
+        this._aborted = true;
+        queueMicrotask(onAbort);
+      } else {
+        signal.addEventListener('abort', onAbort, { once: true });
       }
     }
 
@@ -516,6 +575,11 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         clearTimeout(this._timeoutTimer);
         this._timeoutTimer = null;
       }
+      if (this._signal && this._onSignalAbort) {
+        try { this._signal.removeEventListener('abort', this._onSignalAbort); } catch {}
+        this._signal = null;
+        this._onSignalAbort = null;
+      }
       const fd = this._fd;
       this._fd = -1;
       this._handle = null;
@@ -532,24 +596,33 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
     }
 
     connect(...args) {
-      let opts = {};
-      let cb;
-      if (typeof args[0] === 'object' && args[0] !== null) {
-        opts = args[0];
-        if (typeof args[1] === 'function') cb = args[1];
-      } else if (typeof args[0] === 'string' && isNaN(Number(args[0]))) {
-        opts = { path: args[0] };
-        if (typeof args[1] === 'function') cb = args[1];
-      } else {
-        opts = { port: args[0] };
-        if (typeof args[1] === 'string') {
-          opts.host = args[1];
-          if (typeof args[2] === 'function') cb = args[2];
-        } else if (typeof args[1] === 'function') {
-          cb = args[1];
+      let normalized;
+      if (args.length > 0 && Array.isArray(args[0])) {
+        if (args[0][normalizedArgsSymbol]) {
+          normalized = args[0];
+        } else {
+          normalized = normalizeArgs(args[0]);
         }
+      } else {
+        normalized = normalizeArgs(args);
       }
+      const opts = normalized[0] && typeof normalized[0] === 'object' ? normalized[0] : {};
+      const cb = typeof normalized[1] === 'function' ? normalized[1] : undefined;
+
+      if (opts.signal !== undefined && this._signal !== opts.signal) {
+        this._attachAbortSignal(opts.signal);
+      }
+
+      if (opts.path === undefined && opts.port === undefined) {
+        throw makeNodeError('ERR_MISSING_ARGS', 'The "options" or "port" or "path" argument must be specified', TypeError);
+      }
+
       if (typeof cb === 'function') this.once('connect', cb);
+
+      if (this._aborted) {
+        this.connecting = true;
+        return this;
+      }
 
       if (opts.path) {
         const res = parseJson(native.ipcConnect(String(opts.path)));
@@ -1077,8 +1150,15 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
   }
 
   function connect(...args) {
-    const sock = new NetSocket();
-    return sock.connect(...args);
+    let normalized;
+    if (args.length > 0 && Array.isArray(args[0])) {
+      normalized = args[0][normalizedArgsSymbol] ? args[0] : normalizeArgs(args[0]);
+    } else {
+      normalized = normalizeArgs(args);
+    }
+    const options = normalized[0];
+    const sock = new NetSocket(options);
+    return sock.connect(normalized);
   }
 
   const netApi = builtins.net || {};
@@ -1088,6 +1168,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
   netApi.createServer = createServer;
   netApi.createConnection = connect;
   netApi.connect = connect;
+  netApi._normalizeArgs = normalizeArgs;
   netApi._setSimultaneousAccepts = function() {};
   netApi.getDefaultAutoSelectFamily = () => defaultAutoSelectFamily;
   netApi.setDefaultAutoSelectFamily = (v) => {

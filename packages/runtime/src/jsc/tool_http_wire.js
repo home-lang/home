@@ -170,10 +170,10 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       this.httpVersion = '1.1';
       this.complete = false;
       this.headers = {};
-      this.headersDistinct = {};
+      this.headersDistinct = Object.create(null);
       this.rawHeaders = [];
       this.trailers = {};
-      this.trailersDistinct = {};
+      this.trailersDistinct = Object.create(null);
       this.rawTrailers = [];
       this.aborted = false;
       this.upgrade = false;
@@ -1355,6 +1355,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       }
     }
     getName(options = {}) {
+      if (!options || typeof options !== 'object') options = {};
       let name = `${options.host || options.hostname || 'localhost'}:${options.port ? options.port : ''}:`;
       if (options.localAddress) name += options.localAddress;
       if (options.family === 4 || options.family === 6) name += `:${options.family}`;

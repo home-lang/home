@@ -333,11 +333,31 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       this._read = options.read;
     if (options.destroy)
       this._destroy = options.destroy;
-    if (isTestMode && options.signal && typeof options.signal.addEventListener === 'function') {
+    if (isTestMode && options.signal !== undefined) {
+      const sig = options.signal;
+      if (sig === null || typeof sig !== 'object' || typeof sig.aborted !== 'boolean' || typeof sig.addEventListener !== 'function') {
+        const e = new TypeError('The "signal" argument must be an instance of AbortSignal.');
+        e.code = 'ERR_INVALID_ARG_TYPE';
+        throw e;
+      }
       const self = this;
-      const onAbort = () => self.destroy(options.signal.reason || error('ABORT_ERR', 'The operation was aborted'));
-      if (options.signal.aborted) tick(onAbort);
-      else options.signal.addEventListener('abort', onAbort, { once: true });
+      const makeAbortErr = () => {
+        const err = sig.reason !== undefined
+          ? new Error('The operation was aborted', { cause: sig.reason })
+          : new Error('The operation was aborted');
+        err.name = 'AbortError';
+        err.code = 'ABORT_ERR';
+        return err;
+      };
+      const onAbort = () => self.destroy(makeAbortErr());
+      if (sig.aborted) {
+        tick(onAbort);
+      } else {
+        sig.addEventListener('abort', onAbort, { once: true });
+        self.once('close', () => {
+          try { sig.removeEventListener('abort', onAbort); } catch {}
+        });
+      }
     }
   }
   if (isTestMode) {
