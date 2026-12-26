@@ -12644,6 +12644,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       builtins.perf_hooks.PerformanceObserverEntryList = PerformanceObserverEntryList;
       builtins.perf_hooks.monitorEventLoopDelay = monitorEventLoopDelay;
       builtins.perf_hooks.createHistogram = createHistogram;
+      builtins.perf_hooks.createSlidingWindowHistogram = function createSlidingWindowHistogram(options = {}) {
+        return createHistogram(options);
+      };
+      builtins.perf_hooks.importHistogram = function importHistogram(data) {
+        const h = createHistogram();
+        if (Array.isArray(data)) {
+          for (let i = 0; i < data.length; i++) if (typeof data[i] === 'number' && data[i] >= 1) h.record(data[i]);
+        }
+        return h;
+      };
       builtins.perf_hooks.Histogram = IntervalHistogram;
       builtins.perf_hooks.IntervalHistogram = IntervalHistogram;
       builtins.perf_hooks.RecordableHistogram = RecordableHistogram;

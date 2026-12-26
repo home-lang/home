@@ -330,6 +330,14 @@ describe('Node.js compatibility wave 3', () => {
     expect(http.isValidHeaderValue('bad\r\nvalue')).toBe(false);
     expect(http.maxHeaderSize).toBe(16384);
 
+    const wsSrc = Buffer.from('hello');
+    const wsMask = Buffer.from([1, 2, 3, 4]);
+    const wsOut = Buffer.alloc(5);
+    (http as any).websocketMask(wsSrc, wsMask, wsOut, 0, 5);
+    expect(wsOut.toString('hex')).toBe('69676f686e');
+    (http as any).websocketUnmask(wsOut, wsMask);
+    expect(wsOut.toString('utf8')).toBe('hello');
+
     expect(bufferMod.isLatin1('caf\u00e9')).toBe(true);
     expect(bufferMod.isLatin1('hello \u2603')).toBe(false);
     expect(qs.unescapeBuffer('hello+world%21', true).toString('utf8')).toBe('hello world!');

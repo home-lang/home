@@ -6414,9 +6414,42 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         }
       };
     }
+    if (typeof builtins.http.websocketMask !== 'function') {
+      builtins.http.websocketMask = function websocketMask(source, mask, output, offset, length) {
+        if (!ArrayBuffer.isView(source) || !ArrayBuffer.isView(mask) || !ArrayBuffer.isView(output)) {
+          argError('ERR_INVALID_ARG_TYPE', 'websocketMask requires Buffer or Uint8Array arguments.');
+        }
+        const s = new Uint8Array(source.buffer, source.byteOffset, source.byteLength);
+        const m = new Uint8Array(mask.buffer, mask.byteOffset, mask.byteLength);
+        const o = new Uint8Array(output.buffer, output.byteOffset, output.byteLength);
+        const off = offset === undefined ? 0 : offset | 0;
+        const len = length === undefined ? s.length : length | 0;
+        for (let i = 0; i < len; i++) o[off + i] = s[i] ^ m[i & 3];
+      };
+    }
+    if (typeof builtins.http.websocketUnmask !== 'function') {
+      builtins.http.websocketUnmask = function websocketUnmask(buffer, mask) {
+        if (!ArrayBuffer.isView(buffer) || !ArrayBuffer.isView(mask)) {
+          argError('ERR_INVALID_ARG_TYPE', 'websocketUnmask requires Buffer or Uint8Array arguments.');
+        }
+        const b = new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+        const m = new Uint8Array(mask.buffer, mask.byteOffset, mask.byteLength);
+        for (let i = 0; i < b.length; i++) b[i] ^= m[i & 3];
+      };
+    }
+    if (typeof builtins.http.setGlobalProxyFromEnv !== 'function') {
+      builtins.http.setGlobalProxyFromEnv = function setGlobalProxyFromEnv() {
+        return () => {};
+      };
+    }
+    if (builtins['node:http'] && builtins['node:http'] !== builtins.http) {
+      builtins['node:http'].websocketMask = builtins.http.websocketMask;
+      builtins['node:http'].websocketUnmask = builtins.http.websocketUnmask;
+      builtins['node:http'].setGlobalProxyFromEnv = builtins.http.setGlobalProxyFromEnv;
+    }
   }
 
-  // ---- buffer.isLatin1 & util.transferableAbortController / transferableAbortSignal ----
+  // ---- buffer.isLatin1 & util.transferableAbort* / debounce / throttle / setTraceSigInt ----
   if (builtins.buffer && typeof builtins.buffer.isLatin1 !== 'function') {
     builtins.buffer.isLatin1 = function isLatin1(input) {
       if (typeof input !== 'string') {
@@ -6442,6 +6475,56 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         argError('ERR_INVALID_ARG_TYPE', 'The "signal" argument must be an instance of AbortSignal.');
       }
       return signal;
+    };
+  }
+  if (typeof utilApi.debounce !== 'function') {
+    utilApi.debounce = function debounce(fn, wait = 0, options) {
+      if (typeof fn !== 'function') argError('ERR_INVALID_ARG_TYPE', 'The "fn" argument must be of type function.');
+      const ms = Number(wait) || 0;
+      const leading = Boolean(options && options.leading);
+      let timer = null;
+      function debounced(...args) {
+        const invokeNow = leading && timer === null;
+        if (timer !== null) clearTimeout(timer);
+        timer = setTimeout(() => {
+          timer = null;
+          if (!leading) fn.apply(this, args);
+        }, ms);
+        if (invokeNow) return fn.apply(this, args);
+      }
+      debounced.cancel = () => { if (timer !== null) { clearTimeout(timer); timer = null; } };
+      return debounced;
+    };
+  }
+  if (typeof utilApi.throttle !== 'function') {
+    utilApi.throttle = function throttle(fn, wait = 0) {
+      if (typeof fn !== 'function') argError('ERR_INVALID_ARG_TYPE', 'The "fn" argument must be of type function.');
+      const ms = Number(wait) || 0;
+      let last = 0;
+      let timer = null;
+      function throttled(...args) {
+        const now = Date.now();
+        const remaining = ms - (now - last);
+        if (remaining <= 0) {
+          if (timer !== null) { clearTimeout(timer); timer = null; }
+          last = now;
+          return fn.apply(this, args);
+        }
+        if (timer === null) {
+          timer = setTimeout(() => {
+            timer = null;
+            last = Date.now();
+            fn.apply(this, args);
+          }, remaining);
+        }
+      }
+      throttled.cancel = () => { if (timer !== null) { clearTimeout(timer); timer = null; } };
+      return throttled;
+    };
+  }
+  if (typeof utilApi.setTraceSigInt !== 'function') {
+    utilApi.setTraceSigInt = function setTraceSigInt(enable) {
+      if (typeof enable !== 'boolean') argError('ERR_INVALID_ARG_TYPE', 'The "enable" argument must be of type boolean.');
     };
   }
 
