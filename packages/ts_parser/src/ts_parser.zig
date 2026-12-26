@@ -14360,6 +14360,7 @@ pub const Parser = struct {
                 const accessor_tok = self.advance();
                 const is_getter = accessor_tok.kind == .kw_get;
                 var key_expr: NodeId = hir_mod.none_node_id;
+                var written_name: hir_mod.StringId = 0;
                 const name_span: Span = if (self.peek().kind == .open_bracket) blk: {
                     const open = self.advance();
                     key_expr = try self.parseExpression();
@@ -14367,6 +14368,7 @@ pub const Parser = struct {
                     break :blk .{ .start = open.span.start, .end = close.span.end };
                 } else blk: {
                     const name_tok = self.advance();
+                    written_name = try self.internPropertyName(name_tok, tokenSpan(name_tok));
                     break :blk tokenSpan(name_tok);
                 };
                 const resolved_key = if (key_expr != hir_mod.none_node_id)
@@ -14376,7 +14378,7 @@ pub const Parser = struct {
                 const name_id = if (key_expr != hir_mod.none_node_id)
                     resolved_key orelse 0
                 else
-                    self.interner.intern(self.source[name_span.start..name_span.end]) catch return error.OutOfMemory;
+                    written_name;
                 const display_name = if (key_expr != hir_mod.none_node_id)
                     self.interner.intern(self.source[name_span.start..name_span.end]) catch return error.OutOfMemory
                 else

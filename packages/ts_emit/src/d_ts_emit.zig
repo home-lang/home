@@ -5123,3 +5123,21 @@ test "d.ts: inferred promises print as Promise" {
         \\
     );
 }
+
+test "d.ts: a quoted accessor signature is read by its unquoted name" {
+    try expectInferred(
+        \\export interface I { get "x-y"(): number; get 'z'(): string }
+        \\declare const a: I;
+        \\export const v = a["x-y"];
+        \\export const w = a.z;
+        \\
+    ,
+        \\export interface I {
+        \\    get "x-y"(): number;
+        \\    get 'z'(): string;
+        \\}
+        \\export declare const v: number;
+        \\export declare const w: string;
+        \\
+    );
+}
