@@ -4119,6 +4119,12 @@ const FnBuilder = struct {
                             if (std.mem.eql(u8, mname, "getRandomValues") and lowered_args.items.len >= 1) {
                                 const buf_v = lowered_args.items[0];
                                 const sp = try self.f.emitCallArgs(&.{buf_v});
+                                if (self.f.insts.items[buf_v].ty == .js_array_t) {
+                                    const ety = self.array_elem_types.get(buf_v) orelse .i64_t;
+                                    const res = try self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .js_array_t, .symbol = try self.f.internSymbol("__home_rt_crypto_get_random_values_arr"), .args_start = sp.start, .args_len = sp.len });
+                                    try self.array_elem_types.put(res, ety);
+                                    return res;
+                                }
                                 const res = try self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .raw_ptr_t, .symbol = try self.f.internSymbol("__home_rt_crypto_get_random_values"), .args_start = sp.start, .args_len = sp.len });
                                 if (self.ab_vals.contains(buf_v)) try self.ab_vals.put(res, {});
                                 if (self.dv_vals.contains(buf_v)) try self.dv_vals.put(res, {});

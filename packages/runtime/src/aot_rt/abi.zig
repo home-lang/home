@@ -5446,14 +5446,43 @@ pub export fn __home_rt_process_init(argc: c_int, argv: ?[*]const [*:0]const u8)
     g_proc_argv = argv;
 }
 
+extern "c" fn _NSGetArgc() *c_int;
+extern "c" fn _NSGetArgv() *[*]const [*:0]const u8;
+
 pub export fn __home_rt_process_argv() callconv(.c) ?*PackedArray {
-    const n: u64 = if (g_proc_argc > 0) @intCast(g_proc_argc) else 0;
+    const builtin = @import("builtin");
+    var argc = g_proc_argc;
+    var argv = g_proc_argv;
+    if (argv == null and builtin.os.tag == .macos) {
+        argc = _NSGetArgc().*;
+        argv = _NSGetArgv().*;
+    }
+    const n: u64 = if (argc > 0) @intCast(argc) else 0;
     const arr = __home_rt_packed_arr_new(@max(n, 4)) orelse return null;
-    if (g_proc_argv) |av| {
+    if (argv) |av| {
         for (0..@intCast(n)) |i| {
             const s = std.mem.span(av[i]);
             const ss = strCopyNursery(s) orelse continue;
             _ = __home_rt_packed_arr_push(arr, @intFromPtr(ss));
+        }
+    } else if (builtin.os.tag == .linux) {
+        const fd = std.c.open("/proc/self/cmdline", .{ .ACCMODE = .RDONLY }, 0);
+        if (fd >= 0) {
+            defer _ = std.c.close(fd);
+            var buf: [8192]u8 = undefined;
+            const nr = std.c.read(fd, &buf, buf.len);
+            if (nr > 0) {
+                var start: usize = 0;
+                const slice = buf[0..@intCast(nr)];
+                for (slice, 0..) |b, i| {
+                    if (b == 0) {
+                        if (strCopyNursery(slice[start..i])) |ss| {
+                            _ = __home_rt_packed_arr_push(arr, @intFromPtr(ss));
+                        }
+                        start = i + 1;
+                    }
+                }
+            }
         }
     }
     return arr;
@@ -5563,6 +5592,21 @@ pub export fn __home_rt_crypto_get_random_values(ab_opt: ?*ByteBuf) callconv(.c)
         if (ab.len > 0) fillCsprngBytes(d[0..@intCast(ab.len)]);
     }
     return ab;
+}
+
+pub export fn __home_rt_crypto_get_random_values_arr(arr_opt: ?*PackedArray) callconv(.c) ?*PackedArray {
+    const arr = arr_opt orelse return null;
+    const data = arr.data orelse return arr;
+    var tmp: [256]u8 = undefined;
+    var off: usize = 0;
+    const n: usize = @intCast(arr.len);
+    while (off < n) {
+        const chunk = @min(tmp.len, n - off);
+        fillCsprngBytes(tmp[0..chunk]);
+        for (0..chunk) |i| data[off + i] = tmp[i];
+        off += chunk;
+    }
+    return arr;
 }
 
 pub export fn __home_rt_crypto_random_uuid() callconv(.c) ?*SimpleStr {
