@@ -10514,6 +10514,53 @@ test "Program: merged ambient namespaces retain exact function and variable rout
     }
 }
 
+test "Program: an imported class keeps the members of same-named interfaces" {
+    const lib =
+        \\export interface Before { early: number }
+        \\export class Before { own = "s"; }
+        \\interface Base { base: boolean }
+        \\export class Mixed { a: number = 1; }
+        \\export interface Mixed extends Base { m(x: string): number }
+        \\class Parent { up: number = 1; }
+        \\export class Child extends Parent { c: number = 1; }
+        \\export interface Child { d: string }
+        \\export class Emitter<T> { value!: T; }
+        \\export interface Emitter<T> { extra: T }
+        \\class Default { p: number = 1; }
+        \\interface Default { q: string }
+        \\export default Default;
+    ;
+    const main =
+        \\import Def, { Before, Mixed, Child, Emitter } from "./lib";
+        \\const ok: [number, boolean, number, number, string, string] = [new Before().early, new Mixed().base, new Mixed().m("a"), new Child().up, new Child().d, new Def().q];
+        \\const e: number = new Emitter<number>().extra;
+        \\new Before().nope;
+        \\new Mixed().nope;
+        \\new Child().nope;
+        \\const wrong: string = new Mixed().m("a");
+    ;
+    var vfs = ts_resolver.VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    try vfs.addFile("/lib.ts", lib);
+    try vfs.addFile("/main.ts", main);
+    var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+    defer resolver.deinit();
+    var program = Program.init(T.allocator, &resolver);
+    defer program.deinit();
+    _ = try program.add("/lib.ts", lib);
+    const main_id = try program.add("/main.ts", main);
+    try compileWithSourceExports(&program, &resolver);
+    var missing: usize = 0;
+    var mismatched: usize = 0;
+    for (program.fileById(main_id).compilation.?.diagnostics.items) |diagnostic| switch (diagnostic.code) {
+        2339 => missing += 1,
+        2322 => mismatched += 1,
+        else => return error.TestUnexpectedResult,
+    };
+    try T.expectEqual(@as(usize, 3), missing);
+    try T.expectEqual(@as(usize, 1), mismatched);
+}
+
 test "Program: export stars forward types from packages, folders and ambient modules" {
     const main =
         \\import { I, F, k, Root, Amb, v, Missing } from "./barrel";
@@ -10544,6 +10591,58 @@ test "Program: export stars forward types from packages, folders and ambient mod
     const diagnostics = program.fileById(main_id).compilation.?.diagnostics.items;
     try T.expectEqual(@as(usize, 1), diagnostics.len);
     try T.expectEqual(@as(u32, 2305), diagnostics[0].code);
+}
+
+test "Program: an imported class keeps every member form" {
+    const lib =
+        \\export class Point<T = string> { constructor(public v: T, protected readonly tag = 1, private hidden?: string) {} get up() { return this.v; } map(cb: (x: T) => void) { return 1; } }
+        \\export class Emitter {
+        \\  constructor(public name: string) {}
+        \\  on(e: "a", cb: (n: number) => void): this;
+        \\  on(e: "b", cb: (s: string) => void): this;
+        \\  on(e: string, cb: any): this { return this; }
+        \\  get size() { return 1; }
+        \\  each(cb: (n: number) => void) { return 1; }
+        \\  static make(cb: (n: number) => void) { return 1; }
+        \\  static version = 1;
+        \\  handle = (cb: (n: number) => void) => 1;
+        \\}
+        \\export class Bag { [key: string]: unknown; [Symbol.iterator]() { return [1][Symbol.iterator](); } }
+        \\export declare class Declared { m(e: "a", cb: (n: number) => void): this; m(e: "b", cb: (s: string) => void): this; }
+        \\export const isText = (x: unknown): x is string => typeof x === "string";
+    ;
+    const main =
+        \\import { Point, Emitter, Declared, isText } from "./lib";
+        \\new Point("a").v.length; new Point(1).map(x => x.toFixed()); new Point("a").up;
+        \\class Sub extends Point<number> { q() { return this.v.toFixed() + this.tag; } } new Sub(1).v.toFixed();
+        \\new Emitter("e").on("a", n => n.toFixed()).on("b", s => s.length).name.length;
+        \\new Emitter("e").each(n => n.toFixed()); new Emitter("e").size;
+        \\Emitter.make(n => n.toFixed()); Emitter.version.toFixed(); new Emitter("e").handle(n => n.toFixed());
+        \\new Declared().m("b", s => s.length);
+        \\declare const u: string | number; if (isText(u)) u.length; else u.toFixed();
+        \\const wrong: number = new Emitter("e").name;
+        \\new Emitter("e").on("c", 1);
+    ;
+    var vfs = ts_resolver.VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    try vfs.addFile("/lib.ts", lib);
+    try vfs.addFile("/main.ts", main);
+    var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+    defer resolver.deinit();
+    var program = Program.init(T.allocator, &resolver);
+    defer program.deinit();
+    _ = try program.add("/lib.ts", lib);
+    const main_id = try program.add("/main.ts", main);
+    try compileWithSourceExports(&program, &resolver);
+    var mismatched: usize = 0;
+    var no_overload: usize = 0;
+    for (program.fileById(main_id).compilation.?.diagnostics.items) |diagnostic| switch (diagnostic.code) {
+        2322 => mismatched += 1,
+        2769 => no_overload += 1,
+        else => return error.TestUnexpectedResult,
+    };
+    try T.expectEqual(@as(usize, 1), mismatched);
+    try T.expectEqual(@as(usize, 1), no_overload);
 }
 
 test "Program: import aliases reach namespaces of other modules" {

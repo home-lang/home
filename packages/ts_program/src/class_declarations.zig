@@ -66,6 +66,11 @@ pub fn collect(gpa: std.mem.Allocator, resolver: *resolver_mod.Resolver, sources
         for (c.hir.kinds.items, 0..) |kind, node| {
             if (kind != .class_decl and kind != .class_expr) continue;
             try declarations.put(gpa, .{ .source = index, .position = c.hir.spanOf(@intCast(node)).start }, @intCast(node));
+            // The type is found at its first declaration, which can be an
+            // interface the class merges with.
+            const fragments = class_schema.Builder.classFragments(c, @intCast(node));
+            if (fragments.len != 0)
+                try declarations.put(gpa, .{ .source = index, .position = c.hir.spanOf(fragments[0]).start }, @intCast(node));
         }
     }
     for (sources, 0..) |source, index| {
@@ -198,18 +203,37 @@ fn classFacts(gpa: std.mem.Allocator, schemas: *class_schema.Collection, source:
             },
             .fn_decl, .fn_expr, .arrow_fn => {
                 const function = hir.fnDeclOf(&c.hir, member_node);
-                if (function.flags.is_constructor) continue;
+                if (function.flags.is_constructor) {
+                    for (hir.fnParams(&c.hir, member_node)) |param_node| {
+                        const param = hir.parameterOf(&c.hir, param_node);
+                        if (!param.flags.is_parameter_property) continue;
+                        const param_name = nodeName(c, param.name) orelse continue;
+                        if (hasMember(members.items, param_name)) continue;
+                        try members.append(gpa, .{
+                            .name = param_name,
+                            .type_name = simpleTypeName(c, param.type_annotation, param.default_value),
+                            .visibility = if (param.flags.is_private) .private else if (param.flags.is_protected) .protected else .public,
+                        });
+                    }
+                    continue;
+                }
                 const name = nodeName(c, function.name) orelse continue;
                 const list = if (function.flags.is_static) &statics else &members;
+                if (function.flags.is_getter or function.flags.is_setter) {
+                    // A getter and its setter are one property.
+                    if (hasMember(list.items, name)) continue;
+                } else if (class_schema.Builder.isOverloadImplementation(c, node, member_node)) continue;
                 try list.append(gpa, .{
                     .name = name,
                     // Function signatures still require source-owned checked
                     // metadata; retain the legacy projection's explicit limit.
                     .type_name = "any",
-                    .is_method = true,
+                    .is_method = !function.flags.is_getter and !function.flags.is_setter,
                     .visibility = if (function.flags.is_private) .private else if (function.flags.is_protected) .protected else .public,
                 });
             },
+            // Only the schema can represent an index signature.
+            .index_signature => requires_schema_members = true,
             else => {},
         }
     }
@@ -237,6 +261,19 @@ fn classFacts(gpa: std.mem.Allocator, schemas: *class_schema.Collection, source:
                 },
                 else => {},
             }
+        }
+    }
+    for (class_schema.Builder.classFragments(c, node)) |fragment| {
+        if (c.hir.kindOf(fragment) != .interface_decl) continue;
+        // Only the schema knows the interface's bases and exact types.
+        requires_schema_members = true;
+        for (hir.interfaceMembers(&c.hir, fragment)) |member_node| {
+            if (c.hir.kindOf(member_node) != .interface_member) continue;
+            const member = hir.interfaceMemberOf(&c.hir, member_node);
+            const member_name = c.interner.get(member.name);
+            // Same-named methods are overloads; any other repeat is the same property.
+            if (member.name == 0 or (!member.is_method and hasMember(members.items, member_name))) continue;
+            try members.append(gpa, .{ .name = member_name, .type_name = simpleTypeName(c, member.type_node, 0), .is_method = member.is_method });
         }
     }
     const name = nodeName(c, class.name) orelse "default";
@@ -275,6 +312,7 @@ fn classFacts(gpa: std.mem.Allocator, schemas: *class_schema.Collection, source:
         // module boundary.
         .schema = source_schema,
         .static_schema_members = static_schema_members,
+        .static_projection_members = try schemas.staticMemberProjection(source, node),
         .schema_member_projection_only = owned_params.len == 0 and class.extends == 0 and !requires_schema_members,
         .members = owned_members,
         .static_members = owned_statics,

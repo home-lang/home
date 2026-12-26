@@ -86,6 +86,13 @@ pub const Collection = struct {
         unreachable;
     }
 
+    pub fn staticMemberProjection(self: *Collection, source: Source, node: hir.NodeId) ![]const schema.Member {
+        for (self.builder.sources, 0..) |owner, index| {
+            if (owner.compilation == source.compilation) return self.builder.classStaticMemberProjection(.{ .source = index, .node = node });
+        }
+        unreachable;
+    }
+
     pub fn staticJSDocFieldMembers(self: *Collection, source: Source, node: hir.NodeId) !?[]const schema.Member {
         for (self.builder.sources, 0..) |owner, index| {
             if (owner.compilation == source.compilation) return self.builder.classStaticJSDocFieldMembers(.{ .source = index, .node = node });
@@ -888,6 +895,8 @@ pub const Builder = struct {
             const name = hir.identifierOf(&c.hir, hir.interfaceOf(&c.hir, key.node).name).name;
             if (declarationSymbol(c, key.node, name, false)) |symbol| {
                 if (symbol.decls.items.len > 1) {
+                    if (mergedClass(c, symbol.decls.items)) |class_node|
+                        return self.declaration(.{ .source = key.source, .node = class_node });
                     const fragments = try self.arena.alloc(Key, symbol.decls.items.len);
                     for (symbol.decls.items, fragments) |node, *fragment| fragment.* = .{ .source = key.source, .node = node };
                     return self.mergedInterface(fragments);
@@ -1010,6 +1019,20 @@ pub const Builder = struct {
                 defer active.deinit(self.gpa);
                 break :blk try self.inferredInitializerType(context, variable.init, &active);
             }
+            if (kind == .const_decl and variable.type_annotation == 0 and !jsdoc_types.isJavaScriptPath(source.path) and
+                (c.hir.kindOf(variable.init) == .arrow_fn or c.hir.kindOf(variable.init) == .fn_expr) and
+                hir.fnDeclOf(&c.hir, variable.init).return_type != hir.none_node_id)
+            {
+                // A written signature keeps its type guard and its generics,
+                // which the checked type of the constant does not carry.
+                break :blk try self.functionType(
+                    context,
+                    hir.fnTypeParams(&c.hir, variable.init),
+                    hir.fnParams(&c.hir, variable.init),
+                    hir.fnDeclOf(&c.hir, variable.init).return_type,
+                    false,
+                );
+            }
             if (kind == .const_decl and variable.type_annotation == 0 and
                 c.hir.kindOf(variable.init) == .identifier)
             {
@@ -1032,6 +1055,32 @@ pub const Builder = struct {
             def.constructors = try self.classConstructors(context, key.node);
         }
         return def;
+    }
+
+    /// The class among declarations that are otherwise all interfaces. It owns
+    /// the type it shares with them.
+    fn mergedClass(c: *const driver.Compilation, declarations: []const hir.NodeId) ?hir.NodeId {
+        var class: ?hir.NodeId = null;
+        for (declarations) |node| switch (c.hir.kindOf(node)) {
+            .interface_decl => {},
+            .class_decl => {
+                if (class != null) return null;
+                class = node;
+            },
+            else => return null,
+        };
+        return class;
+    }
+
+    /// Every declaration of the type a class shares with same-named interfaces,
+    /// or nothing when the class stands alone.
+    pub fn classFragments(c: *const driver.Compilation, node: hir.NodeId) []const hir.NodeId {
+        if (c.hir.kindOf(node) != .class_decl) return &.{};
+        const name = hir.classOf(&c.hir, node).name;
+        if (name == 0 or c.hir.kindOf(name) != .identifier) return &.{};
+        const symbol = declarationSymbol(c, node, hir.identifierOf(&c.hir, name).name, false) orelse return &.{};
+        if (symbol.decls.items.len < 2 or mergedClass(c, symbol.decls.items) == null) return &.{};
+        return symbol.decls.items;
     }
 
     fn mergedInterface(self: *Builder, fragments: []const Key) error{OutOfMemory}!*schema.Declaration {
@@ -1559,6 +1608,56 @@ pub const Builder = struct {
         return try members.toOwnedSlice(self.arena);
     }
 
+    /// The static methods and callable fields of a class whose parameters can
+    /// be transferred, whether or not its other static members can. A result
+    /// the source does not annotate stays `any`.
+    pub fn classStaticMemberProjection(self: *Builder, key: Key) ![]const schema.Member {
+        const source = self.sources[key.source];
+        if (jsdoc_types.isJavaScriptPath(source.path)) return &.{};
+        const c = source.compilation;
+        const context: Context = .{ .source = key.source, .declaration = try self.declaration(key) };
+        var members: std.ArrayListUnmanaged(schema.Member) = .empty;
+        for (hir.classMembers(&c.hir, key.node)) |member| {
+            var projected: schema.Member = switch (c.hir.kindOf(member)) {
+                .object_property => blk: {
+                    const property = hir.objectPropertyOf(&c.hir, member);
+                    if (!property.is_static or property.is_computed or c.hir.kindOf(property.key) != .identifier) continue;
+                    break :blk .{
+                        .name = c.interner.get(hir.identifierOf(&c.hir, property.key).name),
+                        .type = (try self.functionFieldType(context, property)) orelse continue,
+                        .readonly = property.is_readonly,
+                        .visibility = switch (property.visibility) {
+                            .public => .public,
+                            .private => .private,
+                            .protected => .protected,
+                        },
+                    };
+                },
+                .fn_decl, .fn_expr, .arrow_fn => blk: {
+                    const function = hir.fnDeclOf(&c.hir, member);
+                    if (!function.flags.is_static or function.flags.is_getter or function.flags.is_setter or
+                        function.name == hir.none_node_id or c.hir.kindOf(function.name) != .identifier or
+                        isOverloadImplementation(c, key.node, member)) continue;
+                    break :blk .{
+                        .name = c.interner.get(hir.identifierOf(&c.hir, function.name).name),
+                        .type = try self.functionType(context, hir.fnTypeParams(&c.hir, member), hir.fnParams(&c.hir, member), function.return_type, false),
+                        .method = true,
+                        .optional = function.flags.is_optional,
+                        .visibility = if (function.flags.is_private) .private else if (function.flags.is_protected) .protected else .public,
+                    };
+                },
+                else => continue,
+            };
+            if (projected.type.* == .function and projected.type.function.result.* == .unsupported) {
+                var function = projected.type.function;
+                function.result = try self.expression(.{ .primitive = Primitive.any });
+                projected.type = try self.expression(.{ .function = function });
+            }
+            if (try schema.Schema.expressionSupported(projected.type, self.gpa)) try members.append(self.arena, projected);
+        }
+        return try members.toOwnedSlice(self.arena);
+    }
+
     /// Preserve independently typed checked-JS static fields even when an
     /// unrelated static method cannot enter the complete schema surface.
     pub fn classStaticJSDocFieldMembers(self: *Builder, key: Key) !?[]const schema.Member {
@@ -1594,6 +1693,7 @@ pub const Builder = struct {
     fn classBody(self: *Builder, context: Context, node: hir.NodeId) !*const schema.Expression {
         const c = self.sources[context.source].compilation;
         var members: std.ArrayListUnmanaged(schema.Member) = .empty;
+        var indices: std.ArrayListUnmanaged(schema.IndexSignature) = .empty;
         for (hir.classMembers(&c.hir, node)) |member| {
             switch (c.hir.kindOf(member)) {
                 .object_property => {
@@ -1613,7 +1713,10 @@ pub const Builder = struct {
                     // when its initializer is `any` or a different literal.
                     // Otherwise use the owner's checked field type, not a
                     // guess from the initializer expression.
-                    const field_type = (try self.classFieldJSDocType(context, member)) orelse try self.lower(context, property.type_annotation);
+                    const field_type = (try self.classFieldJSDocType(context, member)) orelse
+                        (try self.literalFieldType(context, property)) orelse
+                        (try self.functionFieldType(context, property)) orelse
+                        try self.lower(context, property.type_annotation);
                     try members.append(self.arena, .{ .name = name, .type = field_type, .optional = property.is_optional, .readonly = property.is_readonly, .visibility = switch (property.visibility) {
                         .public => .public,
                         .private => .private,
@@ -1625,11 +1728,30 @@ pub const Builder = struct {
                     if (function.flags.is_static) continue;
                     const params = c.hir.child_pool.items[function.params_start..][0..function.params_len];
                     if (function.flags.is_constructor) {
-                        for (params) |param| if (hir.parameterOf(&c.hir, param).flags.is_parameter_property) return self.expression(.unsupported);
+                        for (params) |param_node| {
+                            const param = hir.parameterOf(&c.hir, param_node);
+                            if (!param.flags.is_parameter_property or c.hir.kindOf(param.name) != .identifier) continue;
+                            const name = c.interner.get(hir.identifierOf(&c.hir, param.name).name);
+                            if (hasMember(members.items, name)) continue;
+                            try members.append(self.arena, .{
+                                .name = name,
+                                // A parameter widens its initializer even when readonly.
+                                .type = (try self.widenedLiteralType(context, param.type_annotation, param.default_value)) orelse
+                                    try self.lower(context, param.type_annotation),
+                                .optional = param.flags.is_optional,
+                                .readonly = param.flags.is_readonly,
+                                .visibility = if (param.flags.is_private) .private else if (param.flags.is_protected) .protected else .public,
+                            });
+                        }
                         continue;
                     }
-                    if (function.name == 0) return self.expression(.unsupported);
-                    if (c.hir.kindOf(function.name) != .identifier) return self.expression(.unsupported);
+                    if (function.name == 0 or c.hir.kindOf(function.name) != .identifier) {
+                        // A computed member cannot be named here. It keeps the
+                        // class inexact without hiding the other members.
+                        try members.append(self.arena, .{ .name = "", .type = try self.expression(.unsupported) });
+                        continue;
+                    }
+                    if (isOverloadImplementation(c, node, member)) continue;
                     if (function.flags.is_setter) {
                         const name = c.interner.get(hir.identifierOf(&c.hir, function.name).name);
                         if (self.hasAccessorGetter(context, node, name, false)) continue;
@@ -1645,7 +1767,7 @@ pub const Builder = struct {
                         continue;
                     }
                     if (function.flags.is_getter) {
-                        if (function.return_type == hir.none_node_id or params.len != 0) return self.expression(.unsupported);
+                        if (params.len != 0) return self.expression(.unsupported);
                         const name = c.interner.get(hir.identifierOf(&c.hir, function.name).name);
                         const write_type = try self.pairedAccessorWriteType(context, node, name, false);
                         try members.append(self.arena, .{
@@ -1659,7 +1781,15 @@ pub const Builder = struct {
                     }
                     try members.append(self.arena, .{ .name = c.interner.get(hir.identifierOf(&c.hir, function.name).name), .type = try self.functionType(context, hir.fnTypeParams(&c.hir, member), params, function.return_type, false), .method = true, .optional = function.flags.is_optional, .visibility = if (function.flags.is_private) .private else if (function.flags.is_protected) .protected else .public });
                 },
-                .index_signature => return self.expression(.unsupported),
+                .index_signature => {
+                    const index = hir.indexSignatureOf(&c.hir, member);
+                    try indices.append(self.arena, .{
+                        .name = if (index.key_name == 0) "" else c.interner.get(index.key_name),
+                        .key = try self.lower(context, index.key_type),
+                        .value = try self.lower(context, index.value_type),
+                        .readonly = index.is_readonly,
+                    });
+                },
                 else => {},
             }
         }
@@ -1698,13 +1828,126 @@ pub const Builder = struct {
                 }
             }
         }
-        const own = try self.expression(.{ .object = try members.toOwnedSlice(self.arena) });
+        var parts: std.ArrayListUnmanaged(*const schema.Expression) = .empty;
         const base = hir.classOf(&c.hir, node).extends;
-        if (base == 0) return own;
-        return self.expression(.{ .intersection = try self.arena.dupe(*const schema.Expression, &.{
-            try self.classHeritage(context, base),
-            own,
-        }) });
+        if (base != 0) try parts.append(self.arena, try self.classHeritage(context, base));
+        if (indices.items.len != 0) try parts.append(self.arena, try self.expression(.{ .indexed_object = .{
+            .members = &.{},
+            .indices = try indices.toOwnedSlice(self.arena),
+        } }));
+        const has_overloads = try self.mergeClassInterfaces(context, node, &members, &parts) orelse return self.expression(.unsupported);
+        const own = try self.expression(.{ .object = try members.toOwnedSlice(self.arena) });
+        if (has_overloads) context.declaration.interface_own_body = own;
+        if (parts.items.len == 0) return own;
+        // Consumers find the class's own surface last.
+        try parts.append(self.arena, own);
+        return self.expression(.{ .intersection = try parts.toOwnedSlice(self.arena) });
+    }
+
+    /// The type of an unannotated field with a literal initializer: the literal
+    /// itself for a readonly field, its primitive otherwise.
+    fn literalFieldType(self: *Builder, context: Context, property: hir.ObjectPropertyPayload) !?*const schema.Expression {
+        const widened = try self.widenedLiteralType(context, property.type_annotation, property.value) orelse return null;
+        return if (property.is_readonly) try self.lower(context, property.value) else widened;
+    }
+
+    /// The signature of an unannotated field that holds a function.
+    fn functionFieldType(self: *Builder, context: Context, property: hir.ObjectPropertyPayload) !?*const schema.Expression {
+        const c = self.sources[context.source].compilation;
+        if (property.type_annotation != hir.none_node_id or property.value == hir.none_node_id or
+            jsdoc_types.isJavaScriptPath(self.sources[context.source].path)) return null;
+        switch (c.hir.kindOf(property.value)) {
+            .arrow_fn, .fn_expr => {},
+            else => return null,
+        }
+        const function = hir.fnDeclOf(&c.hir, property.value);
+        return try self.functionType(context, hir.fnTypeParams(&c.hir, property.value), hir.fnParams(&c.hir, property.value), function.return_type, false);
+    }
+
+    /// The primitive an unannotated declaration gets from a literal
+    /// initializer. A checked-JS declaration keeps its owner's type, which
+    /// later assignments can widen.
+    fn widenedLiteralType(self: *Builder, context: Context, annotation: hir.NodeId, initializer: hir.NodeId) !?*const schema.Expression {
+        if (annotation != hir.none_node_id or initializer == hir.none_node_id or
+            jsdoc_types.isJavaScriptPath(self.sources[context.source].path)) return null;
+        switch (self.sources[context.source].compilation.hir.kindOf(initializer)) {
+            .literal_string, .literal_number, .literal_bool => {},
+            else => return null,
+        }
+        var active: std.AutoHashMapUnmanaged(Key, void) = .empty;
+        defer active.deinit(self.gpa);
+        return try self.inferredInitializerType(context, initializer, &active);
+    }
+
+    /// Add what same-named interfaces contribute to a class: their members to
+    /// `members`, their bases and index signatures to `parts`. Returns whether
+    /// a method gained overloads, or null when a fragment cannot transfer.
+    fn mergeClassInterfaces(
+        self: *Builder,
+        context: Context,
+        node: hir.NodeId,
+        members: *std.ArrayListUnmanaged(schema.Member),
+        parts: *std.ArrayListUnmanaged(*const schema.Expression),
+    ) !?bool {
+        const c = self.sources[context.source].compilation;
+        const parameters = context.declaration.parameters;
+        const class_member_count = members.items.len;
+        var has_overloads = false;
+        for (classFragments(c, node)) |fragment| {
+            if (c.hir.kindOf(fragment) != .interface_decl) continue;
+            const info = hir.interfaceOf(&c.hir, fragment);
+            // Merged declarations must spell identical type parameters, so
+            // the interface's names bind to the class's own parameters.
+            if (info.type_params_len != parameters.len) return null;
+            for (c.hir.child_pool.items[info.type_params_start..][0..info.type_params_len], parameters) |parameter_node, parameter| {
+                if (!std.mem.eql(u8, c.interner.get(hir.typeParameterOf(&c.hir, parameter_node).name), parameter.name)) return null;
+            }
+            const own = try self.object(context, hir.interfaceMembers(&c.hir, fragment));
+            const own_members = switch (own.*) {
+                .object => |value| value,
+                .indexed_object => |value| blk: {
+                    try parts.append(self.arena, try self.expression(.{ .indexed_object = .{ .members = &.{}, .indices = value.indices } }));
+                    break :blk value.members;
+                },
+                else => return null,
+            };
+            for (own_members) |member| {
+                var declared = false;
+                for (members.items, 0..) |existing, index| {
+                    if (!std.mem.eql(u8, existing.name, member.name)) continue;
+                    if (existing.method and member.method) {
+                        has_overloads = has_overloads or index < class_member_count;
+                        continue;
+                    }
+                    declared = true;
+                    break;
+                }
+                if (!declared) try members.append(self.arena, member);
+            }
+            for (hir.interfaceExtends(&c.hir, fragment)) |base| try parts.append(self.arena, try self.lower(context, base));
+        }
+        return has_overloads;
+    }
+
+    /// Callers see a method's overload signatures, never the implementation
+    /// that follows them.
+    pub fn isOverloadImplementation(c: *const driver.Compilation, class_node: hir.NodeId, member: hir.NodeId) bool {
+        const function = hir.fnDeclOf(&c.hir, member);
+        if (function.body == hir.none_node_id or function.flags.is_getter or function.flags.is_setter or
+            function.name == hir.none_node_id or c.hir.kindOf(function.name) != .identifier) return false;
+        const name = hir.identifierOf(&c.hir, function.name).name;
+        for (hir.classMembers(&c.hir, class_node)) |candidate| {
+            switch (c.hir.kindOf(candidate)) {
+                .fn_decl, .fn_expr, .arrow_fn => {},
+                else => continue,
+            }
+            if (candidate == member) return false;
+            const overload = hir.fnDeclOf(&c.hir, candidate);
+            if (overload.body == hir.none_node_id and overload.flags.is_static == function.flags.is_static and
+                overload.name != hir.none_node_id and c.hir.kindOf(overload.name) == .identifier and
+                hir.identifierOf(&c.hir, overload.name).name == name) return true;
+        }
+        return false;
     }
 
     fn hasMember(members: []const schema.Member, name: []const u8) bool {
@@ -1991,7 +2234,8 @@ pub const Builder = struct {
                 this_type = try self.lowerTransferable(function_context, value.type_annotation);
                 continue;
             }
-            var param_type = try self.lowerTransferable(function_context, value.type_annotation);
+            var param_type = (try self.widenedLiteralType(function_context, value.type_annotation, value.default_value)) orelse
+                try self.lowerTransferable(function_context, value.type_annotation);
             if (param_type.* == .reference) {
                 const reference = param_type.reference;
                 if (try self.contextualReadProjection(reference)) |read| {
@@ -2389,6 +2633,7 @@ pub const Builder = struct {
                     break;
                 };
                 if (all_interfaces) return .{ .declaration = .{ .source = source, .node = bound.decls.items[0] } };
+                if (mergedClass(c, bound.decls.items)) |class_node| return .{ .declaration = .{ .source = source, .node = class_node } };
             }
             var local_declaration: ?hir.NodeId = null;
             for (bound.decls.items) |declaration_node| {

@@ -768,6 +768,9 @@ pub const ProgramExportedClass = struct {
     /// member could not be transferred exactly; the legacy name-only facts
     /// remain available for unrelated top-level class projections.
     static_schema_members: ?[]const ProgramClassSchema.Member = null,
+    /// Static signatures that could be transferred while another member could
+    /// not. They refine the legacy facts and never make the class exact.
+    static_projection_members: []const ProgramClassSchema.Member = &.{},
 
     pub fn exportedName(self: ProgramExportedClass) []const u8 {
         return if (self.export_name.len > 0) self.export_name else self.class_name;
@@ -127015,6 +127018,8 @@ pub const Checker = struct {
         declaration: *const ProgramClassSchema.Declaration,
         args: []const TypeId,
         member_name: hir_mod.StringId,
+        /// Which of the same-named members to project: overloads repeat a name.
+        occurrence: usize,
     ) CheckError!?types.ObjectMember {
         if (declaration.contextual_only or declaration.parameters.len != args.len) return null;
         var own = declaration.body orelse return null;
@@ -127024,8 +127029,24 @@ pub const Checker = struct {
             own = own.intersection[own.intersection.len - 1];
         }
         if (own.* != .object) return null;
-        for (own.object) |member| {
-            if (!std.mem.eql(u8, member.name, self.string_interner.get(member_name))) continue;
+        var skipped: usize = 0;
+        for (own.object) |source_member| {
+            if (!std.mem.eql(u8, source_member.name, self.string_interner.get(member_name))) continue;
+            if (skipped != occurrence) {
+                skipped += 1;
+                continue;
+            }
+            var member = source_member;
+            if (member.type.* == .function and !try ProgramClassSchema.Schema.expressionSupported(member.type.function.result, self.gpa)) {
+                // An inferred result is unmodeled. The written parameters
+                // still give callbacks their contextual types.
+                const result_any = try self.diag_arena.allocator().create(ProgramClassSchema.Expression);
+                result_any.* = .{ .primitive = types.Primitive.any };
+                const partial = try self.diag_arena.allocator().create(ProgramClassSchema.Expression);
+                partial.* = member.type.*;
+                partial.function.result = result_any;
+                member.type = partial;
+            }
             if (!try ProgramClassSchema.Schema.expressionSupported(member.type, self.gpa)) return null;
             if (member.write_type) |write_type| if (!try ProgramClassSchema.Schema.expressionSupported(write_type, self.gpa)) return null;
             const member_t = self.lowerProgramExpression(member.type, declaration, args) catch |err| switch (err) {
@@ -127048,6 +127069,78 @@ pub const Checker = struct {
             };
         }
         return null;
+    }
+
+    /// Add the members a class inherits to a projection of its own ones. A
+    /// member whose type cannot be projected is `any` rather than missing.
+    fn appendProgramClassInheritedMembers(
+        self: *Checker,
+        declaration: *const ProgramClassSchema.Declaration,
+        args: []const TypeId,
+        members: *std.ArrayListUnmanaged(types.ObjectMember),
+        depth: usize,
+    ) CheckError!void {
+        const body = declaration.body orelse return;
+        if (body.* != .intersection or body.intersection.len == 0 or depth == 32) return;
+        for (body.intersection[0 .. body.intersection.len - 1]) |part| {
+            // Overloads of one base repeat a name; a name from any nearer
+            // declaration hides them all.
+            const nearer = members.items.len;
+            if (part.* != .reference) {
+                if (!try ProgramClassSchema.Schema.expressionSupported(part, self.gpa)) continue;
+                const base_t = self.lowerProgramExpression(part, declaration, args) catch |err| switch (err) {
+                    error.UnsupportedProgramType => continue,
+                    error.OutOfMemory => return error.OutOfMemory,
+                };
+                if (base_t >= self.interner.pool.typeCount() or !self.interner.pool.flagsOf(base_t).is_object_type) continue;
+                for (0..self.interner.objectMembers(base_t).len) |index| {
+                    const member = self.interner.objectMembers(base_t)[index];
+                    if (!objectMemberNamed(members.items[0..nearer], member.name)) try members.append(self.gpa, member);
+                }
+                continue;
+            }
+            const base = part.reference.declaration;
+            const base_args = try self.gpa.alloc(TypeId, part.reference.arguments.len);
+            defer self.gpa.free(base_args);
+            for (part.reference.arguments, base_args) |argument, *base_arg| {
+                base_arg.* = self.lowerProgramExpression(argument, declaration, args) catch |err| switch (err) {
+                    error.UnsupportedProgramType => types.Primitive.any,
+                    error.OutOfMemory => return error.OutOfMemory,
+                };
+            }
+            var own = base.body orelse continue;
+            if (own.* == .intersection) {
+                if (own.intersection.len == 0) continue;
+                own = own.intersection[own.intersection.len - 1];
+            }
+            const own_members = switch (own.*) {
+                .object => |value| value,
+                .indexed_object => |value| value.members,
+                else => &.{},
+            };
+            for (own_members, 0..) |member, index| {
+                if (member.name.len == 0) continue;
+                const name = self.string_interner.intern(member.name) catch return error.OutOfMemory;
+                if (objectMemberNamed(members.items[0..nearer], name)) continue;
+                var occurrence: usize = 0;
+                for (own_members[0..index]) |previous| occurrence += @intFromBool(std.mem.eql(u8, previous.name, member.name));
+                try members.append(self.gpa, try self.programClassOwnMember(base, base_args, name, occurrence) orelse .{
+                    .name = name,
+                    .type = types.Primitive.any,
+                    .is_optional = member.optional,
+                    .is_readonly = member.readonly,
+                    .is_method = member.method,
+                    .visibility = member.visibility,
+                    .declaration_origin = if (member.visibility == .public) 0 else try self.programSchemaDeclarationOrigin(base),
+                });
+            }
+            try self.appendProgramClassInheritedMembers(base, base_args, members, depth + 1);
+        }
+    }
+
+    fn objectMemberNamed(members: []const types.ObjectMember, name: hir_mod.StringId) bool {
+        for (members) |member| if (member.name == name) return true;
+        return false;
     }
 
     fn syntheticProgramClassStaticType(
@@ -127149,10 +127242,14 @@ pub const Checker = struct {
         var instance_members: std.ArrayListUnmanaged(types.ObjectMember) = .empty;
         defer instance_members.deinit(self.gpa);
         if (schema_instance == null) {
-            for (exported_class.members) |member| {
+            for (exported_class.members, 0..) |member, member_index| {
                 const member_name = self.string_interner.intern(member.name) catch return error.OutOfMemory;
                 if (projection_declaration) |declaration| {
-                    if (try self.programClassOwnMember(declaration, class_params.items, member_name)) |projected| {
+                    var occurrence: usize = 0;
+                    for (exported_class.members[0..member_index]) |previous| {
+                        if (std.mem.eql(u8, previous.name, member.name)) occurrence += 1;
+                    }
+                    if (try self.programClassOwnMember(declaration, class_params.items, member_name, occurrence)) |projected| {
                         try instance_members.append(self.gpa, projected);
                         continue;
                     }
@@ -127172,6 +127269,8 @@ pub const Checker = struct {
                     .declaration_origin = if (member.visibility == .public) 0 else origin,
                 });
             }
+            if (projection_declaration) |declaration|
+                try self.appendProgramClassInheritedMembers(declaration, class_params.items, &instance_members, 0);
         }
         var instance_t = schema_instance orelse self.interner.internObjectType(instance_members.items) catch return error.OutOfMemory;
         if (projection_definition) |definition| {
@@ -127265,7 +127364,28 @@ pub const Checker = struct {
             }
         } else if (strict) return error.UnsupportedProgramType;
         if (!strict) {
+            var projected_names: std.StringHashMapUnmanaged(void) = .empty;
+            defer projected_names.deinit(self.gpa);
+            if (exported_class.static_schema_members == null) if (exported_class.schema) |schema| {
+                for (exported_class.static_projection_members) |member| {
+                    const member_t = self.lowerProgramExpression(member.type, schema.declaration, class_params.items) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.UnsupportedProgramType => continue,
+                    };
+                    try projected_names.put(self.gpa, member.name, {});
+                    try static_members.append(self.gpa, .{
+                        .name = self.string_interner.intern(member.name) catch return error.OutOfMemory,
+                        .type = member_t,
+                        .is_optional = member.optional,
+                        .is_readonly = member.readonly,
+                        .is_method = member.method,
+                        .visibility = member.visibility,
+                        .declaration_origin = if (member.visibility == .public) 0 else origin,
+                    });
+                }
+            };
             for (exported_class.static_members) |member| {
+                if (projected_names.contains(member.name)) continue;
                 if (exported_class.static_schema_members) |source_members| {
                     var covered = false;
                     for (source_members) |source_member| {
