@@ -332,7 +332,16 @@ fn writeHirTypeAsTs(
             switch (hir.kindOf(lt.literal)) {
                 .literal_string => {
                     try out.append(gpa, '"');
-                    try out.appendSlice(gpa, interner.get(hir_mod.literalStringOf(hir, lt.literal).value));
+                    for (interner.get(hir_mod.literalStringOf(hir, lt.literal).value)) |ch| {
+                        switch (ch) {
+                            '\\' => try out.appendSlice(gpa, "\\\\"),
+                            '"' => try out.appendSlice(gpa, "\\\""),
+                            '\n' => try out.appendSlice(gpa, "\\n"),
+                            '\r' => try out.appendSlice(gpa, "\\r"),
+                            '\t' => try out.appendSlice(gpa, "\\t"),
+                            else => try out.append(gpa, ch),
+                        }
+                    }
                     try out.append(gpa, '"');
                 },
                 .literal_number => {
@@ -346,6 +355,39 @@ fn writeHirTypeAsTs(
                 },
                 else => try out.appendSlice(gpa, "unknown"),
             }
+        },
+        .readonly_type => {
+            try out.appendSlice(gpa, "readonly ");
+            try writeHirTypeAsTs(gpa, out, hir, interner, hir_mod.readonlyTypeOf(hir, node).operand);
+        },
+        .keyof_type => {
+            try out.appendSlice(gpa, "keyof ");
+            try writeHirTypeAsTs(gpa, out, hir, interner, hir_mod.keyofTypeOf(hir, node).operand);
+        },
+        .optional_type => {
+            try writeHirTypeAsTs(gpa, out, hir, interner, hir_mod.optionalTypeOf(hir, node).operand);
+            try out.append(gpa, '?');
+        },
+        .rest_type => {
+            try out.appendSlice(gpa, "...");
+            try writeHirTypeAsTs(gpa, out, hir, interner, hir_mod.restTypeOf(hir, node).operand);
+        },
+        .indexed_access_type => {
+            const ia = hir_mod.indexedAccessTypeOf(hir, node);
+            try writeHirTypeAsTs(gpa, out, hir, interner, ia.object);
+            try out.append(gpa, '[');
+            try writeHirTypeAsTs(gpa, out, hir, interner, ia.index);
+            try out.append(gpa, ']');
+        },
+        .conditional_type => {
+            const ct = hir_mod.conditionalTypeOf(hir, node);
+            try writeHirTypeAsTs(gpa, out, hir, interner, ct.check);
+            try out.appendSlice(gpa, " extends ");
+            try writeHirTypeAsTs(gpa, out, hir, interner, ct.extends);
+            try out.appendSlice(gpa, " ? ");
+            try writeHirTypeAsTs(gpa, out, hir, interner, ct.true_branch);
+            try out.appendSlice(gpa, " : ");
+            try writeHirTypeAsTs(gpa, out, hir, interner, ct.false_branch);
         },
         else => try out.appendSlice(gpa, "unknown"),
     }
@@ -366,6 +408,40 @@ fn collectDecl(
             const ex = hir_mod.exportOf(hir, node);
             if (ex.decl != hir_mod.none_node_id) {
                 try collectDecl(arena_alloc, gpa, hir, interner, exports, ex.decl, true, is_declaration_file);
+            } else if (ex.is_default) {
+                try exports.append(arena_alloc, .{
+                    .name = try arena_alloc.dupe(u8, "default"),
+                    .kind = .variable,
+                    .return_type = try arena_alloc.dupe(u8, "unknown"),
+                });
+            } else if (ex.is_namespace) {
+                const alias = interner.get(ex.namespace_alias);
+                const exp_name = if (alias.len > 0) alias else "*";
+                try exports.append(arena_alloc, .{
+                    .name = try arena_alloc.dupe(u8, exp_name),
+                    .kind = .variable,
+                    .return_type = try arena_alloc.dupe(u8, "unknown"),
+                });
+            } else {
+                for (hir_mod.exportNamed(hir, node)) |spec| {
+                    if (hir.kindOf(spec) != .import_specifier) continue;
+                    const sp = hir_mod.importSpecifierOf(hir, spec);
+                    const exported_name = interner.get(sp.local);
+                    if (exported_name.len == 0) continue;
+                    try exports.append(arena_alloc, .{
+                        .name = try arena_alloc.dupe(u8, exported_name),
+                        .kind = if (sp.is_type_only) .type_alias else .variable,
+                        .return_type = try arena_alloc.dupe(u8, "unknown"),
+                    });
+                }
+            }
+        },
+        .namespace_decl => {
+            if (!is_exported and !is_declaration_file) return;
+            const ns = hir_mod.namespaceOf(hir, node);
+            const members = hir.child_pool.items[ns.body_start .. ns.body_start + ns.body_len];
+            for (members) |member| {
+                try collectDecl(arena_alloc, gpa, hir, interner, exports, member, true, is_declaration_file);
             }
         },
         .fn_decl => {

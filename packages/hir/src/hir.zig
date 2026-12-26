@@ -235,6 +235,7 @@ pub const NodeKind = enum(u8) {
 
     /// Returns true if the kind is in the "expression" category.
     pub fn isExpression(self: NodeKind) bool {
+        if (self == .index_signature) return false;
         const v = @backingInt(self);
         if (v >= @backingInt(NodeKind.identifier) and
             v <= @backingInt(NodeKind.import_call)) return true;
@@ -249,7 +250,7 @@ pub const NodeKind = enum(u8) {
     pub fn isType(self: NodeKind) bool {
         const v = @backingInt(self);
         return v >= @backingInt(NodeKind.type_ref) and
-            v <= @backingInt(NodeKind.object_type);
+            v <= @backingInt(NodeKind.type_predicate_type);
     }
 
     /// Returns true if the kind is in the "statement" category (excludes
@@ -363,10 +364,10 @@ pub const CallPayload = struct {
     callee: NodeId,
     /// Children-pool slice: arguments.
     args_start: u32,
-    args_len: u16,
+    args_len: u32,
     /// Children-pool slice: type arguments (for `f<T>(x)`).
     type_args_start: u32,
-    type_args_len: u16,
+    type_args_len: u32,
     /// True for `?.(...)` optional call chains.
     optional: bool,
     /// True when this call is the desugaring of a tagged template
@@ -1802,13 +1803,13 @@ pub const Builder = struct {
     }
 
     fn addCallWithTypeArgsAndOptional(self: *Builder, span: Span, callee: NodeId, args: []const NodeId, type_args: []const NodeId, optional: bool) !NodeId {
-        const args_start: u32 = @intCast(self.hir.child_pool.items.len);
+        const args_start = std.math.cast(u32, self.hir.child_pool.items.len) orelse return error.OutOfMemory;
+        const args_len = std.math.cast(u32, args.len) orelse return error.OutOfMemory;
         try self.hir.child_pool.appendSlice(self.hir.gpa, args);
-        const args_len: u16 = @intCast(args.len);
-        const type_args_start: u32 = @intCast(self.hir.child_pool.items.len);
+        const type_args_start = std.math.cast(u32, self.hir.child_pool.items.len) orelse return error.OutOfMemory;
+        const type_args_len = std.math.cast(u32, type_args.len) orelse return error.OutOfMemory;
         try self.hir.child_pool.appendSlice(self.hir.gpa, type_args);
-        const type_args_len: u16 = @intCast(type_args.len);
-        const payload_idx: u32 = @intCast(self.hir.call_payloads.items.len);
+        const payload_idx = std.math.cast(u32, self.hir.call_payloads.items.len) orelse return error.OutOfMemory;
         try self.hir.call_payloads.append(self.hir.gpa, .{
             .callee = callee,
             .args_start = args_start,
@@ -1832,13 +1833,13 @@ pub const Builder = struct {
     }
 
     pub fn addNewWithTypeArgs(self: *Builder, span: Span, callee: NodeId, args: []const NodeId, type_args: []const NodeId) !NodeId {
-        const args_start: u32 = @intCast(self.hir.child_pool.items.len);
+        const args_start = std.math.cast(u32, self.hir.child_pool.items.len) orelse return error.OutOfMemory;
+        const args_len = std.math.cast(u32, args.len) orelse return error.OutOfMemory;
         try self.hir.child_pool.appendSlice(self.hir.gpa, args);
-        const args_len: u16 = @intCast(args.len);
-        const type_args_start: u32 = @intCast(self.hir.child_pool.items.len);
+        const type_args_start = std.math.cast(u32, self.hir.child_pool.items.len) orelse return error.OutOfMemory;
+        const type_args_len = std.math.cast(u32, type_args.len) orelse return error.OutOfMemory;
         try self.hir.child_pool.appendSlice(self.hir.gpa, type_args);
-        const type_args_len: u16 = @intCast(type_args.len);
-        const payload_idx: u32 = @intCast(self.hir.call_payloads.items.len);
+        const payload_idx = std.math.cast(u32, self.hir.call_payloads.items.len) orelse return error.OutOfMemory;
         try self.hir.call_payloads.append(self.hir.gpa, .{
             .callee = callee,
             .args_start = args_start,

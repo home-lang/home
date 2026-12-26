@@ -1475,11 +1475,14 @@ pub const Program = struct {
             for (self.files.items) |candidate| {
                 if (candidate.redirect_target != canonical_id or !candidate.present) continue;
                 if (!self.resolver.fs.fileExists(candidate.path)) continue;
-                const source = self.resolver.fs.readFile(self.gpa, candidate.path) catch |err| switch (err) {
+                const raw_source = self.resolver.fs.readFile(self.gpa, candidate.path) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.FileNotFound => continue,
                     else => return error.NotFound,
                 };
+                defer self.gpa.free(raw_source);
+                const stripped = stripUtf8Bom(raw_source);
+                const source = try normalizeHomeModuleSource(self.gpa, candidate.path, stripped);
                 promoted_source = source;
                 promoted_key = try self.gpa.dupe(u8, candidate.path);
                 try self.sources.ensureUnusedCapacityContext(self.gpa, 1, self.file_name_context);
@@ -5474,7 +5477,7 @@ pub const Program = struct {
         try self.prepareNameStore();
         var present_count: usize = 0;
         for (self.files.items) |file| {
-            if (file.present) present_count += 1;
+            if (file.present and file.redirect_target == null and !file.is_declaration) present_count += 1;
         }
         const out = self.gpa.alloc(EmitSummary, present_count) catch return error.OutOfMemory;
         var emitted: usize = 0;
@@ -5483,9 +5486,10 @@ pub const Program = struct {
             self.gpa.free(out);
         }
         for (self.files.items) |f| {
-            if (!f.present) continue;
+            if (!f.present or f.redirect_target != null or f.is_declaration) continue;
             var per_file = options;
             per_file.shared_strings = &self.strings.?;
+            per_file.importer_path = f.path;
             per_file.is_tsx = f.is_tsx;
             per_file.package_type_module = f.package_type_module;
             per_file.is_declaration_file = f.is_declaration;
@@ -7811,6 +7815,20 @@ pub const Program = struct {
         self.closeRevisionImporters(affected);
 
         try self.prepareNameStore();
+        // Check BEFORE invalidating compilations whether any edited/affected file
+        // contributes global or ambient declarations (e.g. editing an existing
+        // `globals.d.ts`, script, or `declare global`/`declare module` file).
+        var edited_may_affect_program_scope = false;
+        for (self.files.items) |file| {
+            if (!file.present or file.redirect_target != null or !affected[file.id]) continue;
+            if (file.is_declaration or isJsLikePath(file.path) or
+                (file.compilation != null and !boundSourceIsExternalModule(file.compilation.?)) or
+                file.sourceContains("declare") or file.sourceContains("namespace"))
+            {
+                edited_may_affect_program_scope = true;
+                break;
+            }
+        }
         var count: u32 = 0;
         for (self.files.items) |file| {
             if (file.present and file.redirect_target == null and affected[file.id]) count += 1;
@@ -7826,7 +7844,8 @@ pub const Program = struct {
         // files bound and check only that closure plus the new dependencies.
         const first_new_id = self.files.items.len;
         _ = try self.loadImportClosureImpl(options, false, null, false);
-        var program_scope_changed = try self.retireUnreachableSources();
+        const retired_scope_changed = try self.retireUnreachableSources();
+        var program_scope_changed = edited_may_affect_program_scope or retired_scope_changed;
         count = 0;
         for (self.files.items[0..affected.len]) |file| {
             if (file.present and file.redirect_target == null and affected[file.id]) count += 1;

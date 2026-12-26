@@ -304,13 +304,17 @@ pub const Watcher = struct {
 
 pub const RealStatFs = struct {
     gpa: std.mem.Allocator,
+    threaded: std.Io.Threaded,
 
     pub fn init(gpa: std.mem.Allocator) RealStatFs {
-        return .{ .gpa = gpa };
+        return .{
+            .gpa = gpa,
+            .threaded = std.Io.Threaded.init(gpa, .{}),
+        };
     }
 
     pub fn deinit(self: *RealStatFs) void {
-        _ = self;
+        self.threaded.deinit();
     }
 
     pub fn fs(self: *RealStatFs) StatFs {
@@ -321,12 +325,18 @@ pub const RealStatFs = struct {
 
     fn realStat(p: *anyopaque, path: []const u8) StatFs.Error!?Stat {
         const self: *RealStatFs = @ptrCast(@alignCast(p));
-        var threaded = std.Io.Threaded.init(self.gpa, .{});
-        defer threaded.deinit();
-        const io = threaded.io();
+        const io = self.threaded.io();
         const cwd = std.Io.Dir.cwd();
         const s = cwd.statFile(io, path, .{}) catch |err| switch (err) {
-            error.FileNotFound, error.NotDir => return null,
+            // Treat missing, unreadable, or cyclic symlink paths as absent so
+            // a single broken node_modules entry never aborts the entire watch poll.
+            error.FileNotFound,
+            error.NotDir,
+            error.AccessDenied,
+            error.PermissionDenied,
+            error.SymLinkLoop,
+            error.NameTooLong,
+            => return null,
             else => return err,
         };
         // Resolver failed-lookup interests are file candidates. A candidate

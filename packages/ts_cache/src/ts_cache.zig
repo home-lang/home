@@ -150,9 +150,12 @@ pub const Cache = struct {
         if (self.root_path == null) return null;
         const loaded = try self.loadFromDisk(hex);
         if (loaded) |entry| {
+            errdefer self.gpa.free(entry.js);
             // Promote into memory so the next lookup is O(1).
             const hex_owned = self.gpa.dupe(u8, hex) catch return error.OutOfMemory;
+            errdefer self.gpa.free(hex_owned);
             const js_for_mem = self.gpa.dupe(u8, entry.js) catch return error.OutOfMemory;
+            errdefer self.gpa.free(js_for_mem);
             self.mem.put(self.gpa, hex_owned, .{
                 .js = js_for_mem,
                 .diagnostic_count = entry.diagnostic_count,
@@ -271,7 +274,7 @@ pub const Cache = struct {
         const diag_count = std.mem.readInt(u32, buf[4..8], .little);
         const has_errors = buf[8] != 0;
         const js_len = std.mem.readInt(u32, buf[9..13], .little);
-        if (buf.len < 13 + js_len) return error.CorruptCacheEntry;
+        if (buf.len != 13 + @as(usize, js_len)) return error.CorruptCacheEntry;
 
         const js = self.gpa.alloc(u8, js_len) catch return error.OutOfMemory;
         if (js_len > 0) @memcpy(js, buf[13 .. 13 + js_len]);
@@ -282,8 +285,7 @@ pub const Cache = struct {
         return self.mem.count();
     }
 
-    /// Drop every entry. Useful for tests + watchers that want
-    /// to invalidate the whole cache on a tsconfig change.
+    /// Drop every entry (both in-memory and on-disk backing directory).
     pub fn clear(self: *Cache) void {
         var it = self.mem.iterator();
         while (it.next()) |entry| {
@@ -291,6 +293,10 @@ pub const Cache = struct {
             self.gpa.free(entry.value_ptr.*.js);
         }
         self.mem.clearRetainingCapacity();
+        if (self.root_path) |root| {
+            deleteTree(self.gpa, root);
+            ensureDir(self.gpa, root) catch {};
+        }
     }
 };
 
@@ -318,19 +324,40 @@ fn ensureDir(gpa: std.mem.Allocator, path: []const u8) FileError!void {
     cwd.createDirPath(io, path) catch return error.IoFailure;
 }
 
+var tmp_write_counter: std.atomic.Value(u64) = .{ .raw = 0 };
+
 fn writeFileBytes(gpa: std.mem.Allocator, path: []const u8, bytes: []const u8) FileError!void {
     var threaded = std.Io.Threaded.init(gpa, .{});
     defer threaded.deinit();
     const io = threaded.io();
     const cwd = std.Io.Dir.cwd();
-    var file = cwd.createFile(io, path, .{ .truncate = true }) catch |err| switch (err) {
-        error.FileNotFound => return error.FileNotFound,
-        error.AccessDenied, error.PermissionDenied => return error.AccessDenied,
-        else => return error.IoFailure,
+
+    // Write to a sibling temporary file and atomically rename into place so
+    // concurrent builds never observe a truncated or partially-written cache entry.
+    const seq = tmp_write_counter.fetchAdd(1, .monotonic);
+    const tmp_path = std.fmt.allocPrint(gpa, "{s}.tmp.{d}", .{ path, seq }) catch return error.OutOfMemory;
+    defer gpa.free(tmp_path);
+
+    {
+        var file = cwd.createFile(io, tmp_path, .{ .truncate = true }) catch |err| switch (err) {
+            error.FileNotFound => return error.FileNotFound,
+            error.AccessDenied, error.PermissionDenied => return error.AccessDenied,
+            else => return error.IoFailure,
+        };
+        errdefer {
+            file.close(io);
+            cwd.deleteFile(io, tmp_path) catch {};
+        }
+        if (bytes.len > 0) {
+            file.writeStreamingAll(io, bytes) catch return error.IoFailure;
+        }
+        file.close(io);
+    }
+
+    cwd.rename(tmp_path, cwd, path, io) catch {
+        cwd.deleteFile(io, tmp_path) catch {};
+        return error.IoFailure;
     };
-    defer file.close(io);
-    if (bytes.len == 0) return;
-    file.writeStreamingAll(io, bytes) catch return error.IoFailure;
 }
 
 fn readFileBytes(gpa: std.mem.Allocator, path: []const u8) FileError![]u8 {

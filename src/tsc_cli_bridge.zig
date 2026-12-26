@@ -295,7 +295,7 @@ export fn home_tsc_transpile_module(
                 const imp = hir_mod.importOf(&compilation.hir, statement);
                 if (imp.is_require_equals) continue;
                 is_esm = true;
-                if (!imp.is_type_only) imports.append(c_alloc, compilation.interner.get(imp.module)) catch return 1;
+                if (isRuntimeImportDecl(&compilation.hir, statement)) imports.append(c_alloc, compilation.interner.get(imp.module)) catch return 1;
             } else if (compilation.hir.kindOf(statement) == .export_decl) {
                 const ex = hir_mod.exportOf(&compilation.hir, statement);
                 if (ex.is_export_equals) continue;
@@ -305,8 +305,9 @@ export fn home_tsc_transpile_module(
             }
         }
     }
+    var committed = false;
     const static_json = std.json.Stringify.valueAlloc(c_alloc, imports.items, .{}) catch return 1;
-    errdefer c_alloc.free(static_json);
+    defer if (!committed) c_alloc.free(static_json);
 
     if (compilation.has_syntactic_parse_diagnostics) {
         for (compilation.diagnostics.items) |diagnostic| {
@@ -320,6 +321,7 @@ export fn home_tsc_transpile_module(
     var buffer: [80]u8 = undefined;
     var suffix: usize = 0;
     var meta_binding: []u8 = &.{};
+    defer if (!committed and meta_binding.len > 0) c_alloc.free(meta_binding);
     while (true) : (suffix += 1) {
         const name = std.fmt.bufPrint(&buffer, "__home_import_meta_{d}", .{suffix}) catch return 1;
         if (compilation.interner.lookup(name) == null) {
@@ -327,11 +329,11 @@ export fn home_tsc_transpile_module(
             break;
         }
     }
-    errdefer c_alloc.free(meta_binding);
     options.emit.import_meta_binding = meta_binding;
 
     suffix = 0;
     var dynamic_binding: []u8 = &.{};
+    defer if (!committed and dynamic_binding.len > 0) c_alloc.free(dynamic_binding);
     while (true) : (suffix += 1) {
         const name = std.fmt.bufPrint(&buffer, "__home_dynamic_import_{d}", .{suffix}) catch return 1;
         if (compilation.interner.lookup(name) == null) {
@@ -339,15 +341,14 @@ export fn home_tsc_transpile_module(
             break;
         }
     }
-    errdefer c_alloc.free(dynamic_binding);
     options.emit.commonjs_dynamic_import_binding = dynamic_binding;
 
     var module_binding: ?[]u8 = null;
-    errdefer if (module_binding) |b| c_alloc.free(b);
+    defer if (!committed) if (module_binding) |b| c_alloc.free(b);
     var import_binding: ?[]u8 = null;
-    errdefer if (import_binding) |b| c_alloc.free(b);
+    defer if (!committed) if (import_binding) |b| c_alloc.free(b);
     var eval_deps_binding: ?[]u8 = null;
-    errdefer if (eval_deps_binding) |b| c_alloc.free(b);
+    defer if (!committed) if (eval_deps_binding) |b| c_alloc.free(b);
 
     if (is_esm) {
         suffix = 0;
@@ -403,6 +404,7 @@ export fn home_tsc_transpile_module(
         .is_esm = if (is_esm) 1 else 0,
         .top_await = if (top_await) 1 else 0,
     };
+    committed = true;
     return 0;
 }
 
@@ -489,6 +491,57 @@ pub const TranspileBundleModuleOut = extern struct {
     top_await: u8 = 0,
 };
 
+fn isRuntimeImportDecl(hir: *const hir_mod.Hir, stmt: hir_mod.NodeId) bool {
+    const imp = hir_mod.importOf(hir, stmt);
+    if (imp.is_type_only) return false;
+    if (imp.default_binding != hir_mod.none_node_id or imp.namespace_binding != hir_mod.none_node_id) return true;
+    const named = hir_mod.importNamed(hir, stmt);
+    if (named.len == 0) return true; // side-effect import `import "mod"`
+    for (named) |spec| {
+        if (hir.kindOf(spec) != .import_specifier) continue;
+        if (!hir_mod.importSpecifierOf(hir, spec).is_type_only) return true;
+    }
+    return false;
+}
+
+fn collectBindingExportNames(
+    hir: *const hir_mod.Hir,
+    interner: anytype,
+    node: hir_mod.NodeId,
+    export_names: *std.ArrayListUnmanaged([]const u8),
+) !void {
+    if (node == hir_mod.none_node_id) return;
+    switch (hir.kindOf(node)) {
+        .identifier => {
+            try appendUniqueString(export_names, interner.get(hir_mod.identifierOf(hir, node).name));
+        },
+        .object_pattern => {
+            for (hir_mod.objectPatternProps(hir, node)) |prop| {
+                if (hir.kindOf(prop) == .rest_pattern) {
+                    try collectBindingExportNames(hir, interner, hir_mod.restPatternOf(hir, prop).binding, export_names);
+                } else if (hir.kindOf(prop) == .object_property) {
+                    const op = hir_mod.objectPropertyOf(hir, prop);
+                    const target = if (op.value != hir_mod.none_node_id) op.value else op.key;
+                    try collectBindingExportNames(hir, interner, target, export_names);
+                }
+            }
+        },
+        .array_pattern => {
+            for (hir_mod.arrayPatternElems(hir, node)) |el| {
+                if (el == hir_mod.none_node_id) continue;
+                try collectBindingExportNames(hir, interner, el, export_names);
+            }
+        },
+        .rest_pattern => {
+            try collectBindingExportNames(hir, interner, hir_mod.restPatternOf(hir, node).binding, export_names);
+        },
+        .assign_expr => {
+            try collectBindingExportNames(hir, interner, hir_mod.binaryOf(hir, node).lhs, export_names);
+        },
+        else => {},
+    }
+}
+
 fn appendUniqueString(list: *std.ArrayListUnmanaged([]const u8), item: []const u8) !void {
     if (item.len == 0) return;
     for (list.items) |existing| {
@@ -564,7 +617,7 @@ export fn home_tsc_transpile_bundle_module(
                 const imp = hir_mod.importOf(&compilation.hir, statement);
                 if (imp.is_require_equals) continue;
                 is_esm = true;
-                if (!imp.is_type_only) {
+                if (isRuntimeImportDecl(&compilation.hir, statement)) {
                     const mod_spec = compilation.interner.get(imp.module);
                     imports.append(c_alloc, mod_spec) catch return 1;
                 }
@@ -612,8 +665,8 @@ export fn home_tsc_transpile_bundle_module(
                         },
                         .var_decl, .let_decl, .const_decl => {
                             const v = hir_mod.varDeclOf(&compilation.hir, ex.decl);
-                            if (!v.is_ambient and v.name != hir_mod.none_node_id and compilation.hir.kindOf(v.name) == .identifier) {
-                                appendUniqueString(&export_names, compilation.interner.get(hir_mod.identifierOf(&compilation.hir, v.name).name)) catch return 1;
+                            if (!v.is_ambient and v.name != hir_mod.none_node_id) {
+                                collectBindingExportNames(&compilation.hir, &compilation.interner, v.name, &export_names) catch return 1;
                             }
                         },
                         else => {},
@@ -639,16 +692,18 @@ export fn home_tsc_transpile_bundle_module(
         }
     }
 
+    var committed = false;
     const static_json = std.json.Stringify.valueAlloc(c_alloc, imports.items, .{}) catch return 1;
-    errdefer c_alloc.free(static_json);
+    defer if (!committed) c_alloc.free(static_json);
     const exports_json = std.json.Stringify.valueAlloc(c_alloc, export_names.items, .{}) catch return 1;
-    errdefer c_alloc.free(exports_json);
+    defer if (!committed) c_alloc.free(exports_json);
     const stars_json = std.json.Stringify.valueAlloc(c_alloc, star_exports.items, .{}) catch return 1;
-    errdefer c_alloc.free(stars_json);
+    defer if (!committed) c_alloc.free(stars_json);
 
     var buffer: [80]u8 = undefined;
     var suffix: usize = 0;
     var meta_binding: []u8 = &.{};
+    defer if (!committed and meta_binding.len > 0) c_alloc.free(meta_binding);
     while (true) : (suffix += 1) {
         const name = std.fmt.bufPrint(&buffer, "__home_import_meta_{d}", .{suffix}) catch return 1;
         if (compilation.interner.lookup(name) == null) {
@@ -656,11 +711,11 @@ export fn home_tsc_transpile_bundle_module(
             break;
         }
     }
-    errdefer c_alloc.free(meta_binding);
     options.emit.import_meta_binding = meta_binding;
 
     suffix = 0;
     var dynamic_binding: []u8 = &.{};
+    defer if (!committed and dynamic_binding.len > 0) c_alloc.free(dynamic_binding);
     while (true) : (suffix += 1) {
         const name = std.fmt.bufPrint(&buffer, "__home_dynamic_import_{d}", .{suffix}) catch return 1;
         if (compilation.interner.lookup(name) == null) {
@@ -668,13 +723,12 @@ export fn home_tsc_transpile_bundle_module(
             break;
         }
     }
-    errdefer c_alloc.free(dynamic_binding);
     options.emit.commonjs_dynamic_import_binding = dynamic_binding;
 
     var module_binding: ?[]u8 = null;
-    errdefer if (module_binding) |b| c_alloc.free(b);
+    defer if (!committed) if (module_binding) |b| c_alloc.free(b);
     var import_binding: ?[]u8 = null;
-    errdefer if (import_binding) |b| c_alloc.free(b);
+    defer if (!committed) if (import_binding) |b| c_alloc.free(b);
 
     if (is_esm) {
         suffix = 0;
@@ -725,5 +779,6 @@ export fn home_tsc_transpile_bundle_module(
         .is_esm = if (is_esm) 1 else 0,
         .top_await = if (top_await) 1 else 0,
     };
+    committed = true;
     return 0;
 }

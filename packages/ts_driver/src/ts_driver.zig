@@ -2444,7 +2444,26 @@ pub fn emitWithCache(
     config_blob: []const u8,
     options: CompileOptions,
 ) !EmitResult {
-    const key = ts_cache.Cache.computeKey(source, config_blob);
+    // Fold per-file CompileOptions into the cache key so `.mts`/`.cts`/`.tsx`,
+    // `module_kind`, `es_target`, and JSX mode never collide on identical source bytes.
+    const ext = if (options.importer_path) |p| std.fs.path.extension(p) else "";
+    const effective_config = try std.fmt.allocPrint(
+        gpa,
+        "{s}\x00tsx={d};decl={d};esm={d};mod={s};tgt={s};jsx={s};ext={s}",
+        .{
+            config_blob,
+            @intFromBool(options.is_tsx),
+            @intFromBool(options.is_declaration_file),
+            @intFromBool(options.package_type_module),
+            @tagName(options.emit.module_kind),
+            @tagName(options.emit.es_target),
+            @tagName(options.emit.jsx_mode),
+            ext,
+        },
+    );
+    defer gpa.free(effective_config);
+
+    const key = ts_cache.Cache.computeKey(source, effective_config);
     if (cache.get(key) catch null) |cached| {
         return .{
             .js = cached.js,
@@ -2459,6 +2478,7 @@ pub fn emitWithCache(
         gpa.destroy(c);
     }
     const js_dupe = try gpa.dupe(u8, c.js);
+    errdefer gpa.free(js_dupe);
     try cache.put(key, .{
         .js = c.js,
         .diagnostic_count = @intCast(c.diagnostics.items.len),
