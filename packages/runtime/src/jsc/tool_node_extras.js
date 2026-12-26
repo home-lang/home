@@ -936,6 +936,18 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   const channels = new Map();
   const kDcSubscribers = Symbol('kDcSubscribers');
   const kDcStores = Symbol('kDcStores');
+  function dcTriggerUncaught(err) {
+    const proc = globalThis.process;
+    const fire = () => {
+      if (proc && typeof proc.listenerCount === 'function' && proc.listenerCount('uncaughtException') > 0) {
+        proc.emit('uncaughtException', err);
+      } else {
+        throw err;
+      }
+    };
+    if (proc && typeof proc.nextTick === 'function') proc.nextTick(fire);
+    else queueMicrotask(fire);
+  }
   class Channel {
     constructor(name) {
       if (typeof name !== 'string' && typeof name !== 'symbol') {
@@ -971,26 +983,35 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     }
     publish(message) {
       const snap = this[kDcSubscribers].slice();
-      for (let i = 0; i < snap.length; i++) snap[i](message, this.name);
+      for (let i = 0; i < snap.length; i++) {
+        try {
+          snap[i](message, this.name);
+        } catch (err) {
+          dcTriggerUncaught(err);
+        }
+      }
     }
     runStores(context, fn, thisArg, ...args) {
       const entries = Array.from(this[kDcStores].entries());
-      const runBody = () => {
-        if (this[kDcSubscribers].length > 0) this.publish(context);
-        return fn.apply(thisArg, args);
+      const runAt = (idx) => {
+        if (idx >= entries.length) {
+          if (this[kDcSubscribers].length > 0) this.publish(context);
+          return fn.apply(thisArg, args);
+        }
+        const store = entries[idx][0];
+        const transform = entries[idx][1];
+        let val = context;
+        if (transform) {
+          try {
+            val = transform(context);
+          } catch (err) {
+            dcTriggerUncaught(err);
+            return runAt(idx + 1);
+          }
+        }
+        return store.run(val, () => runAt(idx + 1));
       };
-      if (entries.length === 0) return runBody();
-      let runner = runBody;
-      for (let i = entries.length - 1; i >= 0; i--) {
-        const store = entries[i][0];
-        const transform = entries[i][1];
-        const next = runner;
-        runner = () => {
-          const val = transform ? transform(context) : context;
-          return store.run(val, next);
-        };
-      }
-      return runner();
+      return runAt(0);
     }
   }
   function getChannel(name) {
@@ -1065,13 +1086,13 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       function reject(err) {
         context.error = err;
         error.publish(context);
-        asyncStart.runStores(context, () => {});
+        asyncStart.publish(context);
         asyncEnd.publish(context);
         return Promise.reject(err);
       }
       function resolve(res) {
         context.result = res;
-        asyncStart.runStores(context, () => {});
+        asyncStart.publish(context);
         asyncEnd.publish(context);
         return res;
       }
@@ -1112,6 +1133,10 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         return asyncStart.runStores(context, () => {
           try {
             return origCb.apply(this, arguments);
+          } catch (cbErr) {
+            context.error = cbErr;
+            error.publish(context);
+            throw cbErr;
           } finally {
             asyncEnd.publish(context);
           }

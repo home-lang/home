@@ -1148,6 +1148,10 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         if (opts.signal.aborted) queueMicrotask(onAbort);
         else opts.signal.addEventListener('abort', onAbort, { once: true });
       }
+      if (builtins.diagnostics_channel && typeof builtins.diagnostics_channel.channel === 'function') {
+        const udpCh = builtins.diagnostics_channel.channel('udp.socket');
+        if (udpCh && udpCh.hasSubscribers) udpCh.publish({ socket: this });
+      }
     }
 
     _ensureRegistered() {
