@@ -920,9 +920,14 @@ pub const TypeInferencer = struct {
                 }
 
                 for (func1.params, func2.params) |p1, p2| {
-                    var p1_copy = p1;
-                    var p2_copy = p2;
-                    try self.unify(&p1_copy, &p2_copy);
+                    // Allocate in the inferencer arena rather than passing
+                    // stack-local addresses to `unify` (which stores `*Type`
+                    // directly in `Substitution.bindings`).
+                    const p1_ptr = try self.allocator.create(Type);
+                    p1_ptr.* = p1;
+                    const p2_ptr = try self.allocator.create(Type);
+                    p2_ptr.* = p2;
+                    try self.unify(p1_ptr, p2_ptr);
                 }
 
                 try self.unify(@constCast(func1.return_type), @constCast(func2.return_type));
@@ -940,7 +945,11 @@ pub const TypeInferencer = struct {
                 }
 
                 for (tuple1.element_types, tuple2.element_types) |e1, e2| {
-                    try self.unify(@constCast(&e1), @constCast(&e2));
+                    const e1_ptr = try self.allocator.create(Type);
+                    e1_ptr.* = e1;
+                    const e2_ptr = try self.allocator.create(Type);
+                    e2_ptr.* = e2;
+                    try self.unify(e1_ptr, e2_ptr);
                 }
             },
             else => {
@@ -1028,10 +1037,9 @@ pub const TypeInferencer = struct {
 
     /// Check if a type satisfies a trait bound
     fn checkTraitBound(self: *TypeInferencer, ty: *Type, trait_name: []const u8) !void {
-        _ = self;
-
-        // Resolve the type
-        const resolved_ty = ty; // Would call resolveType in full implementation
+        // Resolve type variables through the current substitution before
+        // checking trait satisfaction.
+        const resolved_ty = try self.substitution.apply(ty, self.allocator);
 
         // Check built-in trait implementations
         switch (resolved_ty.*) {
@@ -1279,8 +1287,9 @@ pub const Substitution = struct {
                 defer params.deinit(allocator);
 
                 for (func.params) |param| {
-                    var param_copy = param;
-                    const param_ty = try self.apply(&param_copy, allocator);
+                    const param_ptr = try allocator.create(Type);
+                    param_ptr.* = param;
+                    const param_ty = try self.apply(param_ptr, allocator);
                     try params.append(allocator, param_ty.*);
                 }
 

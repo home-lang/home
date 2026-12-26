@@ -65,6 +65,9 @@ pub const VerifiedChecks = struct {
     open_ensures: std.AutoHashMap(*const ast.Expr, void),
     checked_call_requires_open: std.StringHashMap(usize),
     checked_call_requires_discharged: std.StringHashMap(usize),
+    /// Internal functions referenced as first-class values (function pointers
+    /// or callbacks) where indirect callers cannot be statically audited.
+    address_taken_functions: std.StringHashMap(void),
 
     pub fn init(allocator: std.mem.Allocator) VerifiedChecks {
         return .{
@@ -75,6 +78,7 @@ pub const VerifiedChecks = struct {
             .open_ensures = std.AutoHashMap(*const ast.Expr, void).init(allocator),
             .checked_call_requires_open = std.StringHashMap(usize).init(allocator),
             .checked_call_requires_discharged = std.StringHashMap(usize).init(allocator),
+            .address_taken_functions = std.StringHashMap(void).init(allocator),
         };
     }
 
@@ -86,6 +90,7 @@ pub const VerifiedChecks = struct {
         self.open_ensures.deinit();
         self.checked_call_requires_open.deinit();
         self.checked_call_requires_discharged.deinit();
+        self.address_taken_functions.deinit();
     }
 
     pub fn isDivNonZeroProved(self: *const VerifiedChecks, expr: *const ast.BinaryExpr) bool {
@@ -601,16 +606,35 @@ pub const FactState = struct {
         _ = self.non_zero.remove(var_name);
         _ = self.non_null.remove(var_name);
 
-        // Also forget any derived property like `<var_name>.len` if the array itself was reassigned.
-        var iv_to_remove = std.ArrayList([]const u8).empty;
-        defer iv_to_remove.deinit(self.allocator);
+        // Also forget any derived property like `<var_name>.len` across
+        // intervals, non_zero, and non_null when the owning variable is reassigned.
+        var keys_to_remove = std.ArrayList([]const u8).empty;
+        defer keys_to_remove.deinit(self.allocator);
         var it = self.intervals.iterator();
         while (it.next()) |e| {
             if (isOwnedByVar(e.key_ptr.*, var_name)) {
-                iv_to_remove.append(self.allocator, e.key_ptr.*) catch {};
+                keys_to_remove.append(self.allocator, e.key_ptr.*) catch {};
             }
         }
-        for (iv_to_remove.items) |k| _ = self.intervals.remove(k);
+        for (keys_to_remove.items) |k| _ = self.intervals.remove(k);
+
+        keys_to_remove.clearRetainingCapacity();
+        var nz_it = self.non_zero.keyIterator();
+        while (nz_it.next()) |k| {
+            if (isOwnedByVar(k.*, var_name)) {
+                keys_to_remove.append(self.allocator, k.*) catch {};
+            }
+        }
+        for (keys_to_remove.items) |k| _ = self.non_zero.remove(k);
+
+        keys_to_remove.clearRetainingCapacity();
+        var nn_it = self.non_null.keyIterator();
+        while (nn_it.next()) |k| {
+            if (isOwnedByVar(k.*, var_name)) {
+                keys_to_remove.append(self.allocator, k.*) catch {};
+            }
+        }
+        for (keys_to_remove.items) |k| _ = self.non_null.remove(k);
 
         var i: usize = 0;
         while (i < self.diffs.items.len) {
@@ -1668,6 +1692,9 @@ const Verifier = struct {
     report: *VerificationReport,
     interner: *KeyInterner,
     functions: std.StringHashMap(*const ast.FnDecl),
+    /// Methods indexed by name; `null` marks an ambiguous method name defined
+    /// on multiple types so distinct types never collide or cross-discharge.
+    methods: std.StringHashMap(?*const ast.FnDecl),
     /// Immutable top-level `const` integer definitions (`const N: u32 = 64`).
     const_ints: std.StringHashMap(i128),
     /// Module-level fixed-size array lengths (`var arr: [64]u8`, `var arr: [T; 64]`).
@@ -1695,6 +1722,7 @@ const Verifier = struct {
             .report = report,
             .interner = interner,
             .functions = std.StringHashMap(*const ast.FnDecl).init(allocator),
+            .methods = std.StringHashMap(?*const ast.FnDecl).init(allocator),
             .const_ints = std.StringHashMap(i128).init(allocator),
             .global_array_lens = std.StringHashMap(usize).init(allocator),
             .global_type_intervals = std.StringHashMap(Interval).init(allocator),
@@ -1707,6 +1735,7 @@ const Verifier = struct {
 
     fn deinit(self: *Verifier) void {
         self.functions.deinit();
+        self.methods.deinit();
         self.const_ints.deinit();
         self.global_array_lens.deinit();
         self.global_type_intervals.deinit();
@@ -1745,21 +1774,32 @@ const Verifier = struct {
         }
     }
 
+    fn registerMethod(self: *Verifier, m: *const ast.FnDecl) std.mem.Allocator.Error!void {
+        const gop = try self.methods.getOrPut(m.name);
+        if (gop.found_existing) {
+            // Multiple types define a method with this name: mark ambiguous so
+            // receiver-untyped lookup cannot cross-discharge or mis-check contracts.
+            gop.value_ptr.* = null;
+        } else {
+            gop.value_ptr.* = m;
+        }
+    }
+
     fn indexFunctions(self: *Verifier, program: *const ast.Program) std.mem.Allocator.Error!void {
         for (program.statements) |stmt| {
             switch (stmt) {
                 .FnDecl => |fn_decl| try self.functions.put(fn_decl.name, fn_decl),
                 .StructDecl => |sd| {
-                    for (sd.methods) |m| try self.functions.put(m.name, m);
+                    for (sd.methods) |m| try self.registerMethod(m);
                 },
                 .EnumDecl => |ed| {
-                    for (ed.methods) |m| try self.functions.put(m.name, m);
+                    for (ed.methods) |m| try self.registerMethod(m);
                 },
                 .ImplDecl => |id| {
-                    for (id.methods) |m| try self.functions.put(m.name, m);
+                    for (id.methods) |m| try self.registerMethod(m);
                 },
                 .ExtendDecl => |ed| {
-                    for (ed.methods) |m| try self.functions.put(m.name, m);
+                    for (ed.methods) |m| try self.registerMethod(m);
                 },
                 else => {},
             }
@@ -2371,11 +2411,12 @@ const Verifier = struct {
         }
 
         const val_iv = try state.evalInterval(val);
-        // Only assert exact affine/interval equality when the RHS cannot wrap
-        // outside the variable's declared machine type.
+        // Only assert exact affine/interval equality when the RHS is statically
+        // proven to fit inside the variable's declared machine type without wrapping.
+        // An unbounded RHS (`val_iv == null`) must NOT be assumed to fit a narrow type.
         const val_fits_type = blk: {
             const tiv = decl_type_iv orelse break :blk true;
-            const iv = val_iv orelse break :blk true;
+            const iv = val_iv orelse break :blk false;
             break :blk iv.min >= tiv.min and iv.max <= tiv.max;
         };
 
@@ -2536,7 +2577,12 @@ const Verifier = struct {
                 }
             },
             .CallExpr => |call| {
-                try self.verifyExpr(call.callee, state);
+                // Direct `foo(...)` calls are audited below; only verify non-identifier
+                // callees as general expressions so indirect calls / function pointers
+                // still trigger `address_taken_functions` tracking.
+                if (call.callee.* != .Identifier) {
+                    try self.verifyExpr(call.callee, state);
+                }
                 for (call.args) |arg| try self.verifyExpr(arg, state);
                 for (call.named_args) |na| try self.verifyExpr(na.value, state);
 
@@ -2547,8 +2593,10 @@ const Verifier = struct {
                     }
                 } else if (call.callee.* == .MemberExpr) {
                     const mem = call.callee.MemberExpr;
-                    if (self.functions.get(mem.member)) |callee_fn| {
-                        try self.checkCalleeRequiresMethod(callee_fn, mem.object, call, state);
+                    if (self.methods.get(mem.member)) |maybe_method| {
+                        if (maybe_method) |callee_fn| {
+                            try self.checkCalleeRequiresMethod(callee_fn, mem.object, call, state);
+                        }
                     }
                 }
 
@@ -2581,9 +2629,36 @@ const Verifier = struct {
             .BlockExpr => |be| {
                 var sub = try state.clone();
                 defer sub.deinit();
+                var block_locals = std.StringHashMap(void).init(self.allocator);
+                defer block_locals.deinit();
+                var shadowed_locals = std.StringHashMap(void).init(self.allocator);
+                defer shadowed_locals.deinit();
                 for (be.statements) |s| {
+                    if (s == .LetDecl) {
+                        const name = s.LetDecl.name;
+                        if (self.local_names.contains(name)) {
+                            try shadowed_locals.put(name, {});
+                        } else {
+                            try block_locals.put(name, {});
+                        }
+                    }
                     if ((try self.verifyStmt(s, &sub, null)) != .normal) break;
                 }
+                // Drop block-local variables and conservatively havoc shadowed
+                // names, while propagating all mutations/havocs of outer
+                // variables back into `state` so side effects are never lost.
+                var bl_it = block_locals.keyIterator();
+                while (bl_it.next()) |k| {
+                    sub.clearTypeInterval(k.*);
+                    sub.havoc(k.*);
+                    _ = self.local_names.remove(k.*);
+                }
+                var sh_it = shadowed_locals.keyIterator();
+                while (sh_it.next()) |k| {
+                    sub.havoc(k.*);
+                }
+                state.deinit();
+                state.* = try sub.clone();
             },
             .TernaryExpr => |t| {
                 try self.verifyExpr(t.condition, state);
@@ -2600,6 +2675,11 @@ const Verifier = struct {
                 try then_s.joinWith(&else_s);
                 state.deinit();
                 state.* = try then_s.clone();
+            },
+            .Identifier => |id| {
+                if (!self.local_names.contains(id.name) and self.functions.contains(id.name)) {
+                    try self.report.checks.address_taken_functions.put(id.name, {});
+                }
             },
             .MemberExpr => |m| try self.verifyExpr(m.object, state),
             .ArrayLiteral => |al| {
@@ -2785,10 +2865,15 @@ const Verifier = struct {
             // parameter itself is named `result` and no explicit binder was used).
             const should_bind = clause.result_binding != null or !hasParamNamed(fn_decl, "result");
             if (should_bind) {
+                // Always clear any pre-existing local variable named `binder`
+                // before binding the returned expression (even when `rx` is not
+                // affine or `ret_expr` is null) so stale local facts can never
+                // falsely discharge a postcondition.
+                eval_state.havoc(binder);
                 if (ret_expr) |rx| {
-                    // Use an internal fresh-like alias if needed; directly bind `binder`.
+                    // Evaluate `rx` in the pre-havoc `state`, then bind `binder`
+                    // in `eval_state`.
                     if (try state.toAffineTerm(rx)) |aff| {
-                        eval_state.havoc(binder);
                         if (aff.term == null) {
                             try eval_state.tightenInterval(binder, Interval.fromConst(aff.offset));
                         } else if (!std.mem.eql(u8, binder, aff.term.?)) {

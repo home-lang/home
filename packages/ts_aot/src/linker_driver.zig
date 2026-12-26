@@ -64,6 +64,7 @@ pub const LinkOptions = struct {
     strip: bool = true,
     gc_sections: bool = true,
     windows_gui: bool = false,
+    lto: bool = false,
     /// Additional cache-key discriminator (e.g. trim/eval/keep policies & ABI flags).
     cache_salt: []const u8 = "",
 };
@@ -257,6 +258,9 @@ pub fn buildLinkArgv(
         } else if (is_windows) {
             try argv.append(allocator, "-Wl,/DEBUG:NONE");
         }
+    }
+    if (opts.lto) {
+        try argv.append(allocator, "-flto");
     }
     if (opts.windows_gui and is_windows) {
         try argv.append(allocator, "-Wl,/SUBSYSTEM:WINDOWS");

@@ -230,7 +230,7 @@ fn compileImpl(io: Io, args: *const AotCompileArgs) !void {
 
     const out_path = output_path orelse "a.out";
     const link_target = if (target_str) |t|
-        ts_aot.linker_driver.TargetTriple.parse(t) orelse ts_aot.linker_driver.TargetTriple.host()
+        ts_aot.linker_driver.TargetTriple.parse(t) orelse return error.InvalidTargetTriple
     else
         ts_aot.linker_driver.TargetTriple.host();
     const rt_lib_owned = resolveRuntimeArchive(c_alloc, io);
@@ -251,6 +251,7 @@ fn compileImpl(io: Io, args: *const AotCompileArgs) !void {
         .runtime_archive = rt_lib_owned,
         .gc_sections = true,
         .windows_gui = args.windows_gui != 0,
+        .lto = args.lto != 0,
         .cache_salt = cache_salt_buf.items,
     };
 
@@ -265,10 +266,22 @@ fn compileImpl(io: Io, args: *const AotCompileArgs) !void {
         Io.Dir.cwd().createDirPath(io, macos_dir) catch {};
         const plist_path = try std.fmt.allocPrint(c_alloc, "{s}/Info.plist", .{contents_dir});
         defer c_alloc.free(plist_path);
+        var escaped_name: std.ArrayListUnmanaged(u8) = .empty;
+        defer escaped_name.deinit(c_alloc);
+        for (app_name) |ch| {
+            switch (ch) {
+                '&' => try escaped_name.appendSlice(c_alloc, "&amp;"),
+                '<' => try escaped_name.appendSlice(c_alloc, "&lt;"),
+                '>' => try escaped_name.appendSlice(c_alloc, "&gt;"),
+                '"' => try escaped_name.appendSlice(c_alloc, "&quot;"),
+                '\'' => try escaped_name.appendSlice(c_alloc, "&apos;"),
+                else => try escaped_name.append(c_alloc, ch),
+            }
+        }
         const plist = try std.fmt.allocPrint(
             c_alloc,
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>CFBundleExecutable</key><string>{s}</string><key>CFBundlePackageType</key><string>APPL</string></dict></plist>\n",
-            .{app_name},
+            .{escaped_name.items},
         );
         defer c_alloc.free(plist);
         try Io.Dir.cwd().writeFile(io, .{ .sub_path = plist_path, .data = plist });

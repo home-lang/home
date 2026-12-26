@@ -228,11 +228,59 @@ pub const GenericHandler = struct {
             .String => try buf.appendSlice("string"),
             .Void => try buf.appendSlice("void"),
             .Never => try buf.appendSlice("never"),
-            .Struct => |s| try buf.appendSlice(s.name),
-            .Enum => |e| try buf.appendSlice(e.name),
+            .Unknown => try buf.appendSlice("unknown"),
+            .TypeVar => |tv| try buf.writer().print("tv_{d}", .{tv.id}),
+            .Struct => |s| {
+                try buf.appendSlice("struct_");
+                try buf.appendSlice(s.name);
+            },
+            .Enum => |e| {
+                try buf.appendSlice("enum_");
+                try buf.appendSlice(e.name);
+            },
+            .Generic => |g| {
+                try buf.appendSlice("gen_");
+                try buf.appendSlice(g.name);
+            },
             .Array => |a| {
                 try buf.appendSlice("arr_");
                 try self.appendTypeName(buf, a.element_type.*);
+            },
+            .Map => |m| {
+                try buf.appendSlice("map_");
+                try self.appendTypeName(buf, m.key_type.*);
+                try buf.appendSlice("_to_");
+                try self.appendTypeName(buf, m.value_type.*);
+            },
+            .Function => |f| {
+                try buf.writer().print("fn_{d}_", .{f.params.len});
+                for (f.params) |p| {
+                    try self.appendTypeName(buf, p);
+                    try buf.append('_');
+                }
+                try buf.appendSlice("ret_");
+                try self.appendTypeName(buf, f.return_type.*);
+            },
+            .Tuple => |t| {
+                try buf.writer().print("tup_{d}", .{t.element_types.len});
+                for (t.element_types) |el| {
+                    try buf.append('_');
+                    try self.appendTypeName(buf, el);
+                }
+            },
+            .Result => |r| {
+                try buf.appendSlice("res_");
+                try self.appendTypeName(buf, r.ok_type.*);
+                try buf.appendSlice("_err_");
+                try self.appendTypeName(buf, r.err_type.*);
+            },
+            .Future => |f| {
+                try buf.appendSlice("fut_");
+                try self.appendTypeName(buf, f.*);
+            },
+            .Union => |u| {
+                try buf.appendSlice("union_");
+                try buf.appendSlice(u.name);
             },
             .Optional => |o| {
                 try buf.appendSlice("opt_");
@@ -246,7 +294,20 @@ pub const GenericHandler = struct {
                 try buf.appendSlice("mutref_");
                 try self.appendTypeName(buf, r.*);
             },
-            else => try buf.appendSlice("T"),
+            .Keyof => |k| {
+                try buf.appendSlice("keyof_");
+                try self.appendTypeName(buf, k.*);
+            },
+            .Branded => |b| {
+                try buf.appendSlice("brand_");
+                try buf.appendSlice(b.brand);
+                try buf.append('_');
+                try self.appendTypeName(buf, b.base_type.*);
+            },
+            else => {
+                try buf.appendSlice("other_");
+                try buf.appendSlice(@tagName(typ));
+            },
         }
     }
 

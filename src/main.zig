@@ -1578,6 +1578,10 @@ fn readLspMessage(allocator: std.mem.Allocator, reader: *std.Io.Reader) !?[]u8 {
         // instead of killing the stdio loop.
         if (!saw_header or content_length == 0) continue;
 
+        // Guard against unbounded `Content-Length` headers causing OOM DoS.
+        const max_lsp_content_length: usize = 64 * 1024 * 1024;
+        if (content_length > max_lsp_content_length) return error.MessageTooLarge;
+
         const body = try allocator.alloc(u8, content_length);
         errdefer allocator.free(body);
         try reader.readSliceAll(body);
@@ -4292,8 +4296,12 @@ fn buildCommand(allocator: std.mem.Allocator, options: BuildCliOptions) !void {
             });
 
             std.debug.print("\n{s}Success:{s} Generated kernel assembly: {s}\n", .{ Color.Green.code(), Color.Reset.code(), out_path });
+            const obj_stem = if (std.mem.endsWith(u8, out_path, ".s") or std.mem.endsWith(u8, out_path, ".S"))
+                out_path[0 .. out_path.len - 2]
+            else
+                out_path;
             std.debug.print("{s}Info:{s} Assemble with: zig cc -c -x assembler -target {s}-freestanding {s} -o {s}.o\n", .{
-                Color.Blue.code(), Color.Reset.code(), kernel_arch.triplePrefix(), out_path, out_path[0 .. out_path.len - 2],
+                Color.Blue.code(), Color.Reset.code(), kernel_arch.triplePrefix(), out_path, obj_stem,
             });
         }
     } else {
@@ -5085,7 +5093,11 @@ fn runZigTests(allocator: std.mem.Allocator, test_dir: []const u8, verbose: bool
             return err;
         };
 
-        if (term.exited == 0) {
+        const build_passed = switch (term) {
+            .exited => |code| code == 0,
+            else => false,
+        };
+        if (build_passed) {
             std.debug.print("{s}PASS{s} {s}\n", .{
                 Color.Green.code(),
                 Color.Reset.code(),
@@ -5135,7 +5147,11 @@ fn runZigTests(allocator: std.mem.Allocator, test_dir: []const u8, verbose: bool
                     continue;
                 };
 
-                if (term.exited != 0) {
+                const test_passed = switch (term) {
+                    .exited => |code| code == 0,
+                    else => false,
+                };
+                if (!test_passed) {
                     any_failed = true;
                 }
             }

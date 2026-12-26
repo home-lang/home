@@ -248,6 +248,9 @@ fn collectFnDecl(
             break :blk false;
         }
         if (report.partial_filter != null) break :blk false;
+        // If the function's address was taken (indirect call / callback), not
+        // all callers can be audited statically — retain the unproved_requires axiom.
+        if (c.address_taken_functions.contains(fn_decl.name)) break :blk false;
         const discharged_calls = c.checked_call_requires_discharged.get(fn_decl.name) orelse 0;
         const open_calls = c.checked_call_requires_open.get(fn_decl.name) orelse 0;
         break :blk discharged_calls > 0 and open_calls == 0;

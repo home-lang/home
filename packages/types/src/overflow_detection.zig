@@ -386,6 +386,9 @@ pub const OverflowTracker = struct {
             }
         }
 
+        if (self.default_mode == .Wrapping and left.canOverflowMul(right, int_info)) {
+            return ValueRange.init(int_info.min_value, int_info.max_value);
+        }
         return left.mul(right, int_info);
     }
 
