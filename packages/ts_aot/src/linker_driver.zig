@@ -973,3 +973,104 @@ test "AOT end-to-end compile-time TypeScript enum folding (numeric, negative, an
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, aot_run.term);
     try testing.expectEqualStrings("0 10 11 -1 UP DOWN 21 0 1\n", aot_run.stdout);
 }
+
+test "AOT Wave 10 parity: mutable closure cells, try/finally, float div, 32-bit bitwise, polymorphic dispatch, and console.log" {
+    const testing = std.testing;
+    if (builtin.cpu.arch != .aarch64 or builtin.os.tag != .macos) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    const io = testing.io;
+    const dir = "/tmp/home_aot_wave10_test";
+    Io.Dir.cwd().deleteTree(io, dir) catch {};
+    try Io.Dir.cwd().createDirPath(io, dir);
+    defer Io.Dir.cwd().deleteTree(io, dir) catch {};
+
+    const src =
+        \\class Animal {
+        \\  name: string;
+        \\  constructor(name: string) { this.name = name; }
+        \\  speak(): string { return this.name + ":..."; }
+        \\}
+        \\class Dog extends Animal {
+        \\  constructor(name: string) { super(name); }
+        \\  speak(): string { return this.name + ":woof"; }
+        \\}
+        \\function callSpeak(a: Animal): string {
+        \\  return a.speak();
+        \\}
+        \\function isDog(a: Animal): boolean {
+        \\  return a instanceof Dog;
+        \\}
+        \\function testTryFinally(): number {
+        \\  let log = 0;
+        \\  function inner(): number {
+        \\    try {
+        \\      log += 1;
+        \\      return 42;
+        \\    } finally {
+        \\      log += 10;
+        \\    }
+        \\  }
+        \\  const r = inner();
+        \\  return r + log;
+        \\}
+        \\function testClosureCell(): number {
+        \\  let c = 0;
+        \\  const inc = () => { c += 1; return c; };
+        \\  const a = inc();
+        \\  const b = inc();
+        \\  c += 10;
+        \\  const d = inc();
+        \\  return a * 1000 + b * 100 + d;
+        \\}
+        \\const a1 = new Animal("cat");
+        \\const d1 = new Dog("rex");
+        \\console.log(callSpeak(a1), callSpeak(d1), isDog(a1), isDog(d1));
+        \\console.log(testTryFinally(), testClosureCell());
+        \\console.log(5 / 2, (-1) >>> 0, (0x80000000 | 0), 1 << 32);
+        \\console.log(true, false, [1, 2, 3], Object.keys([10, 20]));
+        \\console.log(Math.sign(NaN), Math.sign(-5), Math.sign(0), Math.sign(5));
+    ;
+    const entry_path = dir ++ "/wave10_entry.ts";
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = entry_path, .data = src });
+
+    const mg = @import("module_graph.zig");
+    const sema_mod = @import("sema.zig");
+    const cp_mod = @import("const_pool.zig");
+    const lower_mod = @import("lower.zig");
+
+    var graph = try mg.ModuleGraph.loadFromEntry(alloc, io, entry_path);
+    defer graph.deinit();
+    var sema = try sema_mod.ProgramSema.analyze(alloc, &graph);
+    defer sema.deinit();
+    var pool = cp_mod.ConstPool.init(alloc);
+    defer pool.deinit();
+    var mod_ir = try lower_mod.LowerContext.lowerGraph(alloc, &graph, &sema, &pool);
+    defer mod_ir.deinit();
+    _ = try opt_mod.optimizeModule(alloc, &mod_ir, .O2);
+    try mod_ir.verify();
+
+    const opts = LinkOptions{
+        .cache_dir = dir ++ "/cache",
+        .runtime_archive = "zig-out/lib/libhome-aot-rt.a",
+    };
+    var cached = try emitCachedObject(alloc, io, &mod_ir, src, entry_path, opts);
+    defer cached.deinit(alloc);
+
+    const exe_out = dir ++ "/wave10_bin";
+    try linkExecutable(alloc, io, &.{cached.obj_path}, exe_out, opts);
+
+    const aot_run = try std.process.run(alloc, io, .{ .argv = &.{exe_out} });
+    defer alloc.free(aot_run.stdout);
+    defer alloc.free(aot_run.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, aot_run.term);
+
+    const expected =
+        \\cat:... rex:woof false true
+        \\53 1213
+        \\2.5 4294967295 -2147483648 1
+        \\true false [ 1, 2, 3 ] [ '0', '1' ]
+        \\NaN -1 0 1
+        \\
+    ;
+    try testing.expectEqualStrings(expected, aot_run.stdout);
+}
