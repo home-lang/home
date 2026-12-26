@@ -468,8 +468,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               buf += ch;
               i++;
             }
-            val = closed ? buf : text.slice(start - 1, i).trim();
-            while (i < len && text[i] !== '\n') i++;
+            if (closed) {
+              val = buf;
+              while (i < len && text[i] !== '\n') i++;
+            } else {
+              const endLine = nlIdx === -1 ? len : nlIdx;
+              let raw = text.slice(start - 1, endLine);
+              const hashIdx = raw.indexOf('#');
+              if (hashIdx !== -1) raw = raw.slice(0, hashIdx);
+              val = raw.trim();
+              i = endLine;
+            }
           } else {
             const endLine = nlIdx === -1 ? len : nlIdx;
             let raw = text.slice(i, endLine);
@@ -482,6 +491,25 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         return Object.assign({}, out);
       };
+    }
+
+    // Wrap util.inherits with Node.js exact ERR_INVALID_ARG_TYPE messages in compat mode
+    if (typeof util.inherits === 'function') {
+      const origInherits = util.inherits;
+      const fmtRecv = (v) => v === null ? 'null' : (v === undefined ? 'undefined' : (typeof v === 'function' ? `function ${v.name}` : (typeof v === 'object' ? `an instance of ${(v.constructor && v.constructor.name) || 'Object'}` : `type ${typeof v} (${String(v)})`)));
+      util.inherits = function inherits(ctor, superCtor) {
+        if (ctor === undefined || ctor === null) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "ctor" argument must be of type function. Received ${fmtRecv(ctor)}`, TypeError);
+        }
+        if (superCtor === undefined || superCtor === null) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "superCtor" argument must be of type function. Received ${fmtRecv(superCtor)}`, TypeError);
+        }
+        if (superCtor.prototype === undefined) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "superCtor.prototype" property must be of type object. Received ${fmtRecv(superCtor.prototype)}`, TypeError);
+        }
+        return origInherits.call(this, ctor, superCtor);
+      };
+      if (builtins['node:util'] && builtins['node:util'] !== util) builtins['node:util'].inherits = util.inherits;
     }
 
     const SYS_ERRS = new Map([
