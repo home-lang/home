@@ -272,6 +272,11 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       for (const entry of this._pipes) {
         if (entry.end !== false && typeof entry.dest.end === 'function') entry.dest.end();
       }
+      if (typeof this._onEndCleanup === 'function') {
+        const fn = this._onEndCleanup;
+        this._onEndCleanup = null;
+        fn();
+      }
       if (!this._closeEmitted) {
         this._closeEmitted = true;
         this.emit('close');
@@ -563,6 +568,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
 
     writeHead(statusCode, statusMessage, headers) {
       if (this.headersSent) throw makeErr('ERR_HTTP_HEADERS_SENT', 'Cannot write headers after they are sent to the client');
+      this._explicitWriteHead = true;
       let code = NaN;
       if (typeof statusCode === 'number') {
         code = statusCode;
@@ -651,7 +657,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       const teReq = this.req && this.req.headers ? this.req.headers.te : '';
       const clientAcceptsChunked = Boolean(teReq && String(teReq).toLowerCase().includes('chunked'));
       if (hasBody && !this.hasHeader('content-length') && !this.hasHeader('transfer-encoding')) {
-        if (typeof knownLength === 'number') {
+        if (typeof knownLength === 'number' && !this._explicitWriteHead) {
           this._headers.set('content-length', { name: 'Content-Length', value: String(knownLength) });
           this.chunkedEncoding = false;
         } else if (this._httpVersionMinor >= 1 || clientAcceptsChunked) {
@@ -693,6 +699,16 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
 
     flushHeaders() {
       this._sendHead(undefined);
+    }
+
+    _send(data, encoding, cb) {
+      if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
+      if (!this._headSentToSocket) this._sendHead(undefined);
+      if (data === '' || data === undefined || data === null) {
+        if (typeof cb === 'function') queueMicrotask(() => cb(null));
+        return true;
+      }
+      return this.write(data, encoding, cb);
     }
 
     write(chunk, encoding, cb) {
@@ -869,8 +885,8 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     function finish() {
       if (chunkState === 'done') return Buffer.alloc(0);
       chunkState = 'done';
-      msg._pushChunk(null);
       if (typeof onDone === 'function') onDone();
+      msg._pushChunk(null);
       return chunkBuf;
     }
 
@@ -1512,10 +1528,26 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           if (map[name].length === 0) delete map[name];
         }
       }
-      queueMicrotask(() => this._drainQueue(name));
+      if (s && s._homeIdleErrListener) {
+        s.removeListener('error', s._homeIdleErrListener);
+        s._homeIdleErrListener = null;
+      }
+      if (s && s._homeAgentRemoveListener) {
+        s.removeListener('agentRemove', s._homeAgentRemoveListener);
+        s._homeAgentRemoveListener = null;
+      }
+      this._drainQueue(name);
     }
     addRequest(req, options) {
-      if (typeof options === 'string') options = { host: options, port: arguments[2] };
+      if (typeof options === 'string') {
+        options = { host: options, port: arguments[2], localAddress: arguments[3] };
+      }
+      const name = this.getName(options);
+      if (!this._canOpenSocket(name)) {
+        if (!this.requests[name]) this.requests[name] = [];
+        this.requests[name].push(req);
+        return req;
+      }
       if (req && typeof req._startWithAgent === 'function') req._startWithAgent(this, options);
       return req;
     }
@@ -1622,7 +1654,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           throw makeErr('ERR_INVALID_ARG_TYPE', `The "options.agent" property must be of type Agent-like Object, undefined, or false.${fmtHttpReceived(opts.agent)}`, TypeError);
         }
       }
-      this._agent = (opts.agent === false || (opts.createConnection && opts.agent === undefined)) ? null : (opts.agent || globalAgent);
+      this._agent = (opts.agent === false || (opts.createConnection && opts.agent === undefined)) ? null : (opts.agent || httpMod.globalAgent);
       this._createConnection = opts.createConnection || (this._agent ? this._agent.createConnection.bind(this._agent) : net.createConnection);
       const defaultPort = opts.defaultPort || (this._agent && this._agent.defaultPort) || (this.protocol === 'https:' ? 443 : 80);
       this._defaultPort = defaultPort;
@@ -1702,6 +1734,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       }
 
       if (typeof cb === 'function') this.once('response', cb);
+      let preAbortedErr = null;
       if (opts.signal) {
         const makeAbortErr = () => {
           const e = makeErr('ABORT_ERR', 'The operation was aborted');
@@ -1711,35 +1744,63 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         };
         const onAbort = () => this.destroy(makeAbortErr());
         if (opts.signal.aborted) {
-          queueMicrotask(onAbort);
+          preAbortedErr = makeAbortErr();
         } else {
           opts.signal.addEventListener('abort', onAbort, { once: true });
           this.once('close', () => opts.signal.removeEventListener('abort', onAbort));
         }
       }
 
-      const connOpts = this._socketPath
-        ? { path: this._socketPath }
-        : {
-            host: this.host,
-            port: this._port,
-            family: opts.family,
-            localAddress: opts.localAddress,
-            localPort: opts.localPort,
-          };
+      const connOpts = Object.create(null);
+      if (this._socketPath) {
+        connOpts.path = this._socketPath;
+      } else {
+        connOpts.host = this.host;
+        connOpts.port = this._port;
+        if (opts.family !== undefined) connOpts.family = opts.family;
+        if (opts.localAddress !== undefined) connOpts.localAddress = opts.localAddress;
+        if (opts.localPort !== undefined) connOpts.localPort = opts.localPort;
+      }
       this._connOpts = connOpts;
       this._agentKey = this._agent ? this._agent.getName(connOpts) : null;
       this._res = null;
       this._queuedBuffers = [];
+      this._closeEmitted = false;
+      this._socketReleased = false;
+      this._responseDone = false;
+
+      if (preAbortedErr) {
+        this.destroy(preAbortedErr);
+        return;
+      }
 
       const attachSocket = (s) => {
         if (!s || this.socket) return;
         this.socket = s;
         this.connection = s;
+        s._httpMessage = this;
+        if (s._homeIdleErrListener) {
+          s.removeListener('error', s._homeIdleErrListener);
+          s._homeIdleErrListener = null;
+        }
+        if (s._homeIdleCloseListener) {
+          s.removeListener('close', s._homeIdleCloseListener);
+          s._homeIdleCloseListener = null;
+        }
+        if (s._homeIdleEndListener) {
+          s.removeListener('end', s._homeIdleEndListener);
+          s._homeIdleEndListener = null;
+        }
         if (opts.timeout) this.setTimeout(opts.timeout);
         if (this._agent && this._agentKey) {
           if (!this._agent.sockets[this._agentKey]) this._agent.sockets[this._agentKey] = [];
           if (!this._agent.sockets[this._agentKey].includes(s)) this._agent.sockets[this._agentKey].push(s);
+          if (!s._homeAgentRemoveListener) {
+            const agentRef = this._agent;
+            const optsRef = this._connOpts;
+            s._homeAgentRemoveListener = () => agentRef.removeSocket(s, optsRef);
+            s.once('agentRemove', s._homeAgentRemoveListener);
+          }
         }
         this._attachResponseParser(s);
         const onErr = (err) => {
@@ -1749,7 +1810,6 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           }
         };
         const onClose = () => {
-          if (this._agent && this._agentKey) this._agent.removeSocket(s, this._connOpts);
           if (this._responseEmitted && this._res && !this._res.complete) {
             const res = this._res;
             if (!res.aborted) {
@@ -1766,7 +1826,8 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             this._errorEmitted = true;
             this.emit('error', makeErr('ECONNRESET', 'socket hang up'));
           }
-          this.emit('close');
+          if (this._agent && this._agentKey) this._agent.removeSocket(s, this._connOpts);
+          this._emitCloseOnce();
         };
         this._sockOnErr = onErr;
         this._sockOnClose = onClose;
@@ -1819,12 +1880,21 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       this._path = val;
     }
 
+    _emitCloseOnce() {
+      if (this._closeEmitted) return;
+      this._closeEmitted = true;
+      this.emit('close');
+    }
+
     _releaseOrCloseSocket(sock, res) {
+      if (this._socketReleased) return;
+      this._socketReleased = true;
       const canReuse = Boolean(
         this._agent &&
         this._agent.keepAlive &&
         this._agentKey &&
         !sock.destroyed &&
+        !this.destroyed &&
         res &&
         String(res.headers.connection || '').toLowerCase() !== 'close' &&
         (res.httpVersionMinor >= 1 || String(res.headers.connection || '').toLowerCase() === 'keep-alive')
@@ -1833,17 +1903,27 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (this._sockOnEnd) { sock.removeListener('end', this._sockOnEnd); this._sockOnEnd = null; }
       if (this._sockOnErr) { sock.removeListener('error', this._sockOnErr); this._sockOnErr = null; }
       if (this._sockOnClose) { sock.removeListener('close', this._sockOnClose); this._sockOnClose = null; }
+      if (sock._httpMessage === this) sock._httpMessage = null;
+      if (this.writableFinished && res && res.readableEnded) {
+        this.destroyed = true;
+      }
       if (canReuse) {
         const agent = this._agent;
         const key = this._agentKey;
-        const moveToFree = () => {
-          if (sock.destroyed) { agent._drainQueue(key); return; }
+        const connOpts = this._connOpts;
+        const finishFree = () => {
+          agent.emit('free', sock, connOpts);
+          if (sock.destroyed) {
+            agent.removeSocket(sock, connOpts);
+            this._emitCloseOnce();
+            return;
+          }
           if (agent.sockets[key]) {
             const idx = agent.sockets[key].indexOf(sock);
             if (idx >= 0) agent.sockets[key].splice(idx, 1);
             if (agent.sockets[key].length === 0) delete agent.sockets[key];
           }
-          // Immediately hand off to a queued request on the same key if waiting!
+          // Immediately hand off to a queued request on the same key if waiting
           if (agent.requests[key] && agent.requests[key].length > 0) {
             while (agent.requests[key] && agent.requests[key].length > 0) {
               const waiting = agent.requests[key].shift();
@@ -1851,6 +1931,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
               if (waiting && !waiting.destroyed) {
                 agent.reuseSocket(sock, waiting);
                 waiting._attachQueuedSocket(sock);
+                this._emitCloseOnce();
                 return;
               }
             }
@@ -1859,17 +1940,34 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           if (agent.freeSockets[key].length < agent.maxFreeSockets) {
             agent.freeSockets[key].push(sock);
             agent.keepSocketAlive(sock);
-            sock.once('close', () => agent.removeSocket(sock, this._connOpts));
-            sock.once('end', () => { if (!sock.destroyed) sock.destroy(); });
+            sock._homeIdleErrListener = () => {
+              agent.removeSocket(sock, connOpts);
+              if (!sock.destroyed) sock.destroy();
+            };
+            sock._homeIdleCloseListener = () => agent.removeSocket(sock, connOpts);
+            sock._homeIdleEndListener = () => { if (!sock.destroyed) sock.destroy(); };
+            sock.on('error', sock._homeIdleErrListener);
+            sock.once('close', sock._homeIdleCloseListener);
+            sock.once('end', sock._homeIdleEndListener);
           } else {
             sock.destroy();
           }
           agent._drainQueue(key);
+          this._emitCloseOnce();
         };
-        queueMicrotask(moveToFree);
+        if (sock.writableLength > 0) {
+          sock.once('drain', finishFree);
+          this._emitCloseOnce();
+        } else {
+          finishFree();
+        }
       } else {
-        if (this._agent && this._agentKey) this._agent.removeSocket(sock, this._connOpts);
+        if (this._agent && this._agentKey) {
+          this._agent.emit('free', sock, this._connOpts);
+          this._agent.removeSocket(sock, this._connOpts);
+        }
         if (!sock.destroyed) sock.destroy();
+        this._emitCloseOnce();
       }
     }
 
@@ -1878,8 +1976,11 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       let activeDecoder = null;
       let detached = false;
 
-      const failParse = (err) => {
+      const failParse = (err, packet, bytesParsed, reason) => {
         detached = true;
+        if (reason) err.reason = reason;
+        if (packet !== undefined) err.rawPacket = packet;
+        if (typeof bytesParsed === 'number') err.bytesParsed = bytesParsed;
         if (this._sockOnData) { sock.removeListener('data', this._sockOnData); this._sockOnData = null; }
         if (this._sockOnEnd) { sock.removeListener('end', this._sockOnEnd); this._sockOnEnd = null; }
         this.destroy(err);
@@ -1895,52 +1996,56 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         while (!detached && !this.destroyed) {
           if (activeDecoder) {
             if (rawBuf.byteLength === 0) break;
+            const packetSnap = rawBuf;
             const rem = activeDecoder.feed(rawBuf);
             if (rem && rem.error) {
               activeDecoder = null;
-              failParse(rem.error);
+              failParse(rem.error, packetSnap, 0, rem.error.message.replace(/^Parse Error:\s*/, ''));
               return;
             }
             rawBuf = rem;
             if (!activeDecoder.isDone()) break;
             activeDecoder = null;
             if (rawBuf.byteLength > 0) {
-              failParse(makeErr('HPE_INVALID_CONSTANT', 'Parse Error: Expected HTTP/, RTSP/ or ICE/'));
+              failParse(makeErr('HPE_INVALID_CONSTANT', 'Parse Error: Expected HTTP/, RTSP/ or ICE/'), rawBuf, 0, 'Expected HTTP/, RTSP/ or ICE/');
             }
             return;
           }
 
           if (rawBuf.byteLength > 0 && !isValidStatusPrefix(rawBuf)) {
-            failParse(makeErr('HPE_INVALID_CONSTANT', 'Parse Error: Expected HTTP/, RTSP/ or ICE/'));
+            failParse(makeErr('HPE_INVALID_CONSTANT', 'Parse Error: Expected HTTP/, RTSP/ or ICE/'), rawBuf, 0, 'Expected HTTP/, RTSP/ or ICE/');
             return;
           }
           const headEnd = rawBuf.indexOf('\r\n\r\n');
           if (headEnd === -1) break;
+          const packetSnap = rawBuf;
           const headText = rawBuf.subarray(0, headEnd).toString('latin1');
           rawBuf = rawBuf.subarray(headEnd + 4);
           const lines = headText.split('\r\n');
           const statusLine = lines[0];
           const m = /^HTTP\/(\d+)\.(\d+)\s+(\d{3})(?:\s+(.*))?$/.exec(statusLine);
           if (!m) {
-            failParse(makeErr('HPE_INVALID_CONSTANT', 'Parse Error: Expected HTTP/, RTSP/ or ICE/'));
+            failParse(makeErr('HPE_INVALID_CONSTANT', 'Parse Error: Expected HTTP/, RTSP/ or ICE/'), packetSnap, 0, 'Expected HTTP/, RTSP/ or ICE/');
             return;
           }
           const major = Number(m[1]), minor = Number(m[2]), statusCode = Number(m[3]), statusMessage = m[4] || '';
           const parsed = parseHeaderLines(lines.slice(1));
           if (!parsed) {
-            failParse(makeErr('HPE_INVALID_HEADER_TOKEN', 'Parse Error: Invalid header'));
+            failParse(makeErr('HPE_INVALID_HEADER_TOKEN', 'Parse Error: Invalid header'), packetSnap, statusLine.length + 2, 'Invalid header');
             return;
           }
           if (parsed.error) {
-            failParse(parsed.error);
+            failParse(parsed.error, packetSnap, statusLine.length + 2, parsed.error.message.replace(/^Parse Error:\s*/, ''));
             return;
           }
           if (parsed.headersDistinct['content-length'] && parsed.headersDistinct['content-length'].length > 1) {
-            failParse(makeErr('HPE_UNEXPECTED_CONTENT_LENGTH', 'Parse Error: Unexpected Content-Length'));
+            failParse(makeErr('HPE_UNEXPECTED_CONTENT_LENGTH', 'Parse Error: Unexpected Content-Length'), packetSnap, headEnd, 'Unexpected Content-Length');
             return;
           }
           if (parsed.headers['transfer-encoding'] !== undefined && parsed.headers['content-length'] !== undefined) {
-            failParse(makeErr('HPE_INVALID_TRANSFER_ENCODING', 'Parse Error: Invalid Transfer-Encoding'));
+            const reason = "Transfer-Encoding can't be present with Content-Length";
+            const tePos = headText.toLowerCase().indexOf('transfer-encoding');
+            failParse(makeErr('HPE_INVALID_TRANSFER_ENCODING', `Parse Error: ${reason}`), packetSnap, tePos >= 0 ? tePos : headEnd, reason);
             return;
           }
 
@@ -1984,7 +2089,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           }
 
           if (mode === 'none' && rawBuf.byteLength > 0) {
-            failParse(makeErr('HPE_INVALID_CONSTANT', 'Parse Error: Expected HTTP/, RTSP/ or ICE/'));
+            failParse(makeErr('HPE_INVALID_CONSTANT', 'Parse Error: Expected HTTP/, RTSP/ or ICE/'), packetSnap, headEnd + 4, 'Expected HTTP/, RTSP/ or ICE/');
             return;
           }
 
@@ -2000,12 +2105,20 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           res.headersDistinct = parsed.headersDistinct;
           res.rawHeaders = parsed.rawHeaders;
           res.req = this;
+          res._onEndCleanup = () => {
+            if (this._responseDone) this._releaseOrCloseSocket(sock, res);
+          };
 
           const dec = createBodyDecoder(mode, cl, res, () => {
-            this._releaseOrCloseSocket(sock, res);
+            this._responseDone = true;
+            if (res.readableEnded) this._releaseOrCloseSocket(sock, res);
           });
           activeDecoder = dec;
+          const hadResponseListener = this.listenerCount('response') > 0;
           this.emit('response', res);
+          if (!hadResponseListener) {
+            res.resume();
+          }
 
           if (mode === 'none') {
             dec.feed(Buffer.alloc(0));
@@ -2013,13 +2126,14 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             return;
           }
           if (rawBuf.byteLength > 0) {
+            const bodySnap = rawBuf;
             const rem = dec.feed(rawBuf);
-            if (rem && rem.error) { failParse(rem.error); return; }
+            if (rem && rem.error) { failParse(rem.error, bodySnap, 0, rem.error.message.replace(/^Parse Error:\s*/, '')); return; }
             rawBuf = rem;
             if (dec.isDone()) {
               activeDecoder = null;
               if (rawBuf.byteLength > 0) {
-                failParse(makeErr('HPE_INVALID_CONSTANT', 'Parse Error: Expected HTTP/, RTSP/ or ICE/'));
+                failParse(makeErr('HPE_INVALID_CONSTANT', 'Parse Error: Expected HTTP/, RTSP/ or ICE/'), rawBuf, 0, 'Expected HTTP/, RTSP/ or ICE/');
               }
             }
           }
@@ -2184,9 +2298,23 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     destroy(err) {
       if (this.destroyed) return this;
       this.destroyed = true;
-      if (err) queueMicrotask(() => this.emit('error', err));
-      if (this.socket && !this.socket.destroyed) this.socket.destroy(err);
-      queueMicrotask(() => this.emit('close'));
+      const emitErr = err || (this.socket && !this._responseEmitted && !this.aborted ? makeErr('ECONNRESET', 'socket hang up') : null);
+      if (this.socket) {
+        if (this._sockOnClose) { this.socket.removeListener('close', this._sockOnClose); this._sockOnClose = null; }
+        if (this._sockOnErr) { this.socket.removeListener('error', this._sockOnErr); this._sockOnErr = null; }
+        if (this._sockOnData) { this.socket.removeListener('data', this._sockOnData); this._sockOnData = null; }
+        if (this._sockOnEnd) { this.socket.removeListener('end', this._sockOnEnd); this._sockOnEnd = null; }
+        if (this._agent && this._agentKey) this._agent.removeSocket(this.socket, this._connOpts);
+        if (!this.socket.destroyed) this.socket.destroy();
+      }
+      const sched = (globalThis.process && typeof globalThis.process.nextTick === 'function') ? globalThis.process.nextTick : queueMicrotask;
+      sched(() => {
+        if (emitErr && !this._errorEmitted) {
+          this._errorEmitted = true;
+          this.emit('error', emitErr);
+        }
+        this._emitCloseOnce();
+      });
       return this;
     }
   }
