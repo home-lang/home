@@ -110,17 +110,18 @@ pub fn parse(gpa: std.mem.Allocator, body: []const u8) ![]Tag {
         // (or another `@tag` starts), so all Tag slices remain valid borrows of `body`.
         const stripped_offset = @intFromPtr(stripped.ptr) - @intFromPtr(body.ptr);
         var effective_line: []const u8 = stripped;
-        var brace_delta = netBraceDelta(stripped);
+        var scan_state: BraceScanState = .{};
+        var brace_delta = scanBraceDelta(stripped, &scan_state);
         if (brace_delta > 0 and i < body.len) {
             while (brace_delta > 0 and i < body.len) {
                 const next_start = i + 1;
                 const next_end = std.mem.indexOfScalarPos(u8, body, next_start, '\n') orelse body.len;
                 const next_stripped = stripLeadingStar(body[next_start..next_end]);
-                if (next_stripped.len > 0 and next_stripped[0] == '@') break;
+                if (scan_state.quote == 0 and next_stripped.len > 0 and next_stripped[0] == '@') break;
                 i = next_end;
                 line_start = if (i < body.len) i + 1 else body.len;
                 if (next_stripped.len > 0) {
-                    brace_delta += netBraceDelta(next_stripped);
+                    brace_delta += scanBraceDelta(next_stripped, &scan_state);
                 }
             }
             effective_line = body[stripped_offset..i];
@@ -275,7 +276,7 @@ fn parseLine(line: []const u8) ?Tag {
             const close = matchingBracketNameClose(rest) orelse return null;
             const inner = rest[1..close];
             optional = true;
-            if (std.mem.indexOfScalar(u8, inner, '=')) |eq| {
+            if (findTopLevelEquals(inner)) |eq| {
                 has_default = true;
                 name_text = std.mem.trim(u8, inner[0..eq], " \t");
                 default_text = std.mem.trim(u8, inner[eq + 1 ..], " \t");
@@ -327,10 +328,54 @@ fn parseLine(line: []const u8) ?Tag {
     };
 }
 
+fn findTopLevelEquals(text: []const u8) ?usize {
+    var quote: u8 = 0;
+    var escaped = false;
+    var depth: usize = 0;
+    for (text, 0..) |c, idx| {
+        if (quote != 0) {
+            if (escaped) {
+                escaped = false;
+            } else if (c == '\\') {
+                escaped = true;
+            } else if (c == quote) {
+                quote = 0;
+            }
+            continue;
+        }
+        switch (c) {
+            '\'', '"', '`' => quote = c,
+            '(', '[', '{' => depth += 1,
+            ')', ']', '}' => if (depth > 0) {
+                depth -= 1;
+            },
+            '=' => if (depth == 0) return idx,
+            else => {},
+        }
+    }
+    return null;
+}
+
 fn matchingBracketNameClose(text: []const u8) ?usize {
     if (text.len == 0 or text[0] != '[') return null;
     var depth: usize = 0;
+    var quote: u8 = 0;
+    var escaped = false;
     for (text, 0..) |c, index| {
+        if (quote != 0) {
+            if (escaped) {
+                escaped = false;
+            } else if (c == '\\') {
+                escaped = true;
+            } else if (c == quote) {
+                quote = 0;
+            }
+            continue;
+        }
+        if (c == '\'' or c == '"' or c == '`') {
+            quote = c;
+            continue;
+        }
         if (c == '[') {
             depth += 1;
         } else if (c == ']') {
@@ -340,6 +385,28 @@ fn matchingBracketNameClose(text: []const u8) ?usize {
         }
     }
     return null;
+}
+
+/// Strip leading JSDoc `* ` comment margins from every continuation line of a
+/// multi-line `Tag.type_text` so downstream type parsers see clean TS syntax.
+pub fn stripMultilineTypeMargins(gpa: std.mem.Allocator, type_text: []const u8) ![]u8 {
+    if (std.mem.indexOfScalar(u8, type_text, '\n') == null) {
+        return gpa.dupe(u8, type_text);
+    }
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var first = true;
+    var it = std.mem.splitScalar(u8, type_text, '\n');
+    while (it.next()) |line| {
+        if (!first) try out.append(gpa, '\n');
+        if (first) {
+            try out.appendSlice(gpa, std.mem.trimEnd(u8, line, "\r"));
+            first = false;
+        } else {
+            try out.appendSlice(gpa, stripLeadingStar(line));
+        }
+    }
+    return out.toOwnedSlice(gpa);
 }
 
 fn applyParamContinuation(tag: *Tag, line: []const u8) void {
@@ -432,7 +499,7 @@ pub fn firstInvalidPostfixNullableOffset(type_text: []const u8) ?usize {
             }
             continue;
         }
-        if (c == '\'' or c == '"') {
+        if (c == '\'' or c == '"' or c == '`') {
             quote = c;
             continue;
         }
@@ -477,24 +544,28 @@ fn nextNonWhitespace(s: []const u8, start: usize) usize {
     return i;
 }
 
-/// Count net unbalanced `{` minus `}` in `s`, ignoring braces inside quoted strings.
-fn netBraceDelta(s: []const u8) i32 {
+const BraceScanState = struct {
+    quote: u8 = 0,
+    escaped: bool = false,
+};
+
+/// Count net unbalanced `{` minus `}` in `s`, ignoring braces inside quoted
+/// strings and carrying quote/escape state across multi-line JSDoc spans.
+fn scanBraceDelta(s: []const u8, state: *BraceScanState) i32 {
     var depth: i32 = 0;
-    var quote: u8 = 0;
-    var escaped = false;
     for (s) |ch| {
-        if (quote != 0) {
-            if (escaped) {
-                escaped = false;
+        if (state.quote != 0) {
+            if (state.escaped) {
+                state.escaped = false;
             } else if (ch == '\\') {
-                escaped = true;
-            } else if (ch == quote) {
-                quote = 0;
+                state.escaped = true;
+            } else if (ch == state.quote) {
+                state.quote = 0;
             }
             continue;
         }
         if (ch == '\'' or ch == '"' or ch == '`') {
-            quote = ch;
+            state.quote = ch;
             continue;
         }
         if (ch == '{') depth += 1 else if (ch == '}') depth -= 1;

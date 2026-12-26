@@ -755,6 +755,13 @@ pub const Parser = struct {
         }) catch {};
     }
 
+    fn previousTokenEnd(self: *const Parser) u32 {
+        if (self.pending_type_angle > 0) return self.pending_type_angle_pos;
+        if (self.pending_type_eq) return self.pending_type_eq_pos;
+        if (self.cursor > 0) return self.tokens[self.cursor - 1].span.end;
+        return 0;
+    }
+
     fn pendingTypeAngleToken(self: *const Parser, offset: u32) Token {
         const pos = self.pending_type_angle_pos + offset;
         return .{
@@ -6151,6 +6158,14 @@ pub const Parser = struct {
     /// renaming, no nested patterns) — the binding is reused as both
     /// the property key (interned name) and the local identifier.
     fn parseBindingPattern(self: *Parser) ParseError!NodeId {
+        if (self.recursion_depth >= max_recursion_depth) {
+            const cur = self.peek();
+            try self.reportCodeAt(cur.span.start, cur.line, 1005, "Maximum destructuring nesting depth exceeded.");
+            if (cur.kind != .eof) _ = self.advance();
+            return try self.builder.addPattern(.object_pattern, tokenSpan(cur), &.{});
+        }
+        self.recursion_depth += 1;
+        defer self.recursion_depth -= 1;
         const open = self.advance();
         const is_object = open.kind == .open_brace;
         const close_kind: TokenKind = if (is_object) .close_brace else .close_bracket;
@@ -12702,6 +12717,14 @@ pub const Parser = struct {
     /// through to `parseArrayType`.
     fn parseTypeOperator(self: *Parser) ParseError!NodeId {
         const t = self.peek();
+        if (self.recursion_depth >= max_recursion_depth) {
+            try self.reportCodeAt(t.span.start, t.line, 1005, "Maximum type nesting depth exceeded.");
+            if (t.kind != .eof) _ = self.advance();
+            const any_id = self.interner.intern("any") catch return error.OutOfMemory;
+            return try self.builder.addTypeRef(tokenSpan(t), any_id, &.{}, &.{});
+        }
+        self.recursion_depth += 1;
+        defer self.recursion_depth -= 1;
         switch (t.kind) {
             .kw_keyof => {
                 _ = self.advance();
@@ -12766,7 +12789,7 @@ pub const Parser = struct {
                 const ref_id = self.interner.intern(self.source[ref_start.span.start..ref_name_end]) catch return error.OutOfMemory;
                 const ref = try self.builder.addIdentifier(.{ .start = ref_start.span.start, .end = ref_name_end }, ref_id);
                 const operand = if (has_type_args) blk: {
-                    const end_pos = self.tokens[self.cursor - 1].span.end;
+                    const end_pos = self.previousTokenEnd();
                     break :blk try self.builder.addInstantiationExpression(
                         .{ .start = ref_start.span.start, .end = end_pos },
                         ref,
@@ -17684,8 +17707,8 @@ pub const Parser = struct {
             {
                 next += 1;
             }
-            if (next == self.cursor) next += 1;
-            self.cursor = next;
+            if (next == self.cursor and next < self.tokens.len and self.tokens[next].kind != .eof) next += 1;
+            self.cursor = @min(next, self.tokens.len - 1);
             return try self.builder.addLiteralRegex(.{ .start = start_tok.span.start, .end = recovery_end });
         };
         try self.reportUnbalancedRegexGroup(start_tok, end);
@@ -17715,8 +17738,8 @@ pub const Parser = struct {
         {
             next += 1;
         }
-        if (next == self.cursor) next += 1;
-        self.cursor = next;
+        if (next == self.cursor and next < self.tokens.len and self.tokens[next].kind != .eof) next += 1;
+        self.cursor = @min(next, self.tokens.len - 1);
         return try self.builder.addLiteralRegex(.{ .start = start_tok.span.start, .end = end });
     }
 
@@ -19454,6 +19477,14 @@ pub const Parser = struct {
     }
 
     fn parseConditionalExpressionWithIn(self: *Parser, allow_in: bool) ParseError!NodeId {
+        if (self.recursion_depth >= max_recursion_depth) {
+            const cur = self.peek();
+            try self.reportCodeAt(cur.span.start, cur.line, 1109, "Maximum expression nesting depth exceeded.");
+            if (cur.kind != .eof) _ = self.advance();
+            return try self.builder.addLiteralNumber(tokenSpan(cur), 0);
+        }
+        self.recursion_depth += 1;
+        defer self.recursion_depth -= 1;
         const cond = try self.parseBinaryExpressionWithIn(.nullish, allow_in);
         if (self.peek().kind == .question) {
             _ = self.advance();
@@ -19491,6 +19522,14 @@ pub const Parser = struct {
     }
 
     fn parseBinaryExpressionWithIn(self: *Parser, min_prec: prec_mod.Prec, allow_in: bool) ParseError!NodeId {
+        if (self.recursion_depth >= max_recursion_depth) {
+            const cur = self.peek();
+            try self.reportCodeAt(cur.span.start, cur.line, 1109, "Maximum expression nesting depth exceeded.");
+            if (cur.kind != .eof) _ = self.advance();
+            return try self.builder.addLiteralNumber(tokenSpan(cur), 0);
+        }
+        self.recursion_depth += 1;
+        defer self.recursion_depth -= 1;
         self.skipInvalidNullTokens();
         var left = try self.parseUnaryExpression();
         var last_binary_prec: ?prec_mod.Prec = null;
@@ -19879,6 +19918,13 @@ pub const Parser = struct {
 
     fn parseUnaryExpression(self: *Parser) ParseError!NodeId {
         const t = self.peek();
+        if (self.recursion_depth >= max_recursion_depth) {
+            try self.reportCodeAt(t.span.start, t.line, 1109, "Maximum expression nesting depth exceeded.");
+            if (t.kind != .eof) _ = self.advance();
+            return try self.builder.addLiteralNumber(tokenSpan(t), 0);
+        }
+        self.recursion_depth += 1;
+        defer self.recursion_depth -= 1;
         switch (t.kind) {
             .plus => {
                 _ = self.advance();
@@ -21832,13 +21878,21 @@ pub const Parser = struct {
     }
 
     fn parseJsxElementOrFragment(self: *Parser, parent_tag: ?NodeId) ParseError!NodeId {
+        if (self.recursion_depth >= max_recursion_depth) {
+            const cur = self.peek();
+            try self.reportCodeAt(cur.span.start, cur.line, 1005, "Maximum JSX nesting depth exceeded.");
+            if (cur.kind != .eof) _ = self.advance();
+            return try self.builder.addLiteralNumber(tokenSpan(cur), 0);
+        }
+        self.recursion_depth += 1;
+        defer self.recursion_depth -= 1;
         const open = try self.expect(.less_than, "'<' to start JSX element");
         // Fragment: `<>...</>`
         if (self.peek().kind == .greater_than) {
             _ = self.advance(); // `>`
             var children: std.ArrayListUnmanaged(NodeId) = .empty;
             defer children.deinit(self.gpa);
-            const content_start = self.tokens[self.cursor - 1].span.end;
+            const content_start = self.previousTokenEnd();
             const virtual_eof = try self.parseJsxChildren(&children, content_start, null);
             // Closing `</>`. Recover when the user wrote a NAMED
             // closing tag (`</div>`) instead of the empty `</>` —

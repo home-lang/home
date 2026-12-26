@@ -217,20 +217,30 @@ pub const Module = struct {
 };
 
 fn mergeScope(into: *Scope, from: *const Scope, ar: std.mem.Allocator) !void {
-    try mergeSymbolMap(&into.values, &from.values, ar);
-    try mergeSymbolMap(&into.types, &from.types, ar);
-    try mergeSymbolMap(&into.namespaces, &from.namespaces, ar);
+    try mergeSymbolMap(&into.values, &from.values, into, ar);
+    try mergeSymbolMap(&into.types, &from.types, into, ar);
+    try mergeSymbolMap(&into.namespaces, &from.namespaces, into, ar);
 }
 
-fn mergeSymbolMap(into: *SymbolMap, from: *const SymbolMap, ar: std.mem.Allocator) !void {
+fn mergeSymbolMap(into: *SymbolMap, from: *const SymbolMap, parent_scope: *Scope, ar: std.mem.Allocator) !void {
     var it = from.iterator();
     while (it.next()) |entry| {
         const name = entry.key_ptr.*;
         const src = entry.value_ptr.*;
         const gop = try into.getOrPut(ar, name);
         if (!gop.found_existing) {
-            // Move the symbol pointer into the destination scope.
-            gop.value_ptr.* = src;
+            // Deep-clone into `ar` so `into` never aliases a `*Symbol` owned
+            // by `other.arena` (which would become a UAF when `other.deinit()` runs).
+            const cloned = try ar.create(Symbol);
+            cloned.* = .{
+                .name = src.name,
+                .flags = src.flags,
+                .decls = .empty,
+                .members = null,
+                .parent_scope = parent_scope,
+            };
+            try cloned.decls.appendSlice(ar, src.decls.items);
+            gop.value_ptr.* = cloned;
             continue;
         }
         // Merge: extend decls list + OR-fold flags + mark as merged.
@@ -458,23 +468,25 @@ pub const Binder = struct {
                 const p = hir_mod.tryOf(self.hir, node);
                 try self.bindStatement(p.block);
                 if (p.catch_block != hir_mod.none_node_id) {
-                    // Open a block scope for the catch param.
+                    // Open a block scope for the catch param (supports plain
+                    // identifiers as well as destructured `{ msg }` / `[err]`).
                     _ = try self.openScope(.block, node);
-                    if (p.catch_param != hir_mod.none_node_id and
-                        self.hir.kindOf(p.catch_param) == .identifier)
-                    {
-                        const id = hir_mod.identifierOf(self.hir, p.catch_param);
-                        _ = try self.declare(.value, id.name, .{
+                    defer self.closeScope();
+                    if (p.catch_param != hir_mod.none_node_id) {
+                        try self.bindVarDeclName(p.catch_param, p.catch_param, .{
                             .is_value = true,
                             .is_let = true,
-                        }, p.catch_param);
+                        });
                     }
                     try self.bindStatement(p.catch_block);
-                    self.closeScope();
                 }
                 if (p.finally_block != hir_mod.none_node_id) try self.bindStatement(p.finally_block);
             },
             .switch_stmt => {
+                // ECMAScript gives the entire switch body a single lexical
+                // block scope shared across all case/default clauses.
+                _ = try self.openScope(.block, node);
+                defer self.closeScope();
                 const cases = hir_mod.switchCases(self.hir, node);
                 for (cases) |c| {
                     const stmts = hir_mod.switchCaseStmts(self.hir, c);
@@ -782,17 +794,15 @@ pub const Binder = struct {
         // `export <decl>` introduces a binding *and* exports it.
         if (ex.decl != hir_mod.none_node_id) {
             try self.bindStatement(ex.decl);
-            // Tag the just-created symbol as exported.
-            if (firstIdentifier(self.hir, ex.decl)) |name_node| {
+            // Tag every just-created symbol (including destructured exports
+            // and namespace/enum declarations) as exported.
+            const decl_kind = self.hir.kindOf(ex.decl);
+            if (decl_kind == .var_decl or decl_kind == .let_decl or decl_kind == .const_decl) {
+                const v = hir_mod.varDeclOf(self.hir, ex.decl);
+                self.tagExportedPattern(v.name, ex.is_default);
+            } else if (firstIdentifier(self.hir, ex.decl)) |name_node| {
                 const id = hir_mod.identifierOf(self.hir, name_node);
-                if (self.currentScope().values.get(id.name)) |s| {
-                    s.flags.is_export = true;
-                    if (ex.is_default) s.flags.is_default_export = true;
-                }
-                if (self.currentScope().types.get(id.name)) |s| {
-                    s.flags.is_export = true;
-                    if (ex.is_default) s.flags.is_default_export = true;
-                }
+                self.tagExportedName(id.name, ex.is_default);
             }
         } else if (ex.is_default) {
             // `export default <expr>` synthesizes a `default` binding.
@@ -802,6 +812,37 @@ pub const Binder = struct {
                 .is_export = true,
                 .is_default_export = true,
             }, node);
+        }
+    }
+
+    fn tagExportedName(self: *Binder, name: StringId, is_default: bool) void {
+        const scope = self.currentScope();
+        if (scope.values.get(name)) |s| {
+            s.flags.is_export = true;
+            if (is_default) s.flags.is_default_export = true;
+        }
+        if (scope.types.get(name)) |s| {
+            s.flags.is_export = true;
+            if (is_default) s.flags.is_default_export = true;
+        }
+        if (scope.namespaces.get(name)) |s| {
+            s.flags.is_export = true;
+            if (is_default) s.flags.is_default_export = true;
+        }
+    }
+
+    fn tagExportedPattern(self: *Binder, name_node: NodeId, is_default: bool) void {
+        if (name_node == hir_mod.none_node_id) return;
+        const k = self.hir.kindOf(name_node);
+        if (k == .identifier) {
+            const id = hir_mod.identifierOf(self.hir, name_node);
+            self.tagExportedName(id.name, is_default);
+        } else if (k == .object_pattern or k == .array_pattern) {
+            for (hir_mod.patternElements(self.hir, name_node)) |e| {
+                if (self.hir.kindOf(e) != .parameter) continue;
+                const ep = hir_mod.parameterOf(self.hir, e);
+                self.tagExportedPattern(ep.name, is_default);
+            }
         }
     }
 };
