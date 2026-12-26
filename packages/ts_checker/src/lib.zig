@@ -32,6 +32,10 @@ pub const LibCache = struct {
     /// `string` itself. Built once and reused for every `string`-typed
     /// member access.
     string_proto: TypeId = types.Primitive.none,
+    /// Apparent prototype object types for primitives (0=string, 1=number,
+    /// 2=boolean, 3=symbol, 4=bigint) combining their prototype with inherited
+    /// `Object.prototype` members for structural assignability checks.
+    apparent_primitive_protos: [5]TypeId = @splat(types.Primitive.none),
     /// ES2020 String overloads that accept Intl.LocalesArgument.
     string_intl_protos: [2]TypeId = @splat(types.Primitive.none),
     /// `Number.prototype` shape — common formatting/conversion

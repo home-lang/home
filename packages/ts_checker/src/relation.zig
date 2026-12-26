@@ -444,6 +444,13 @@ pub const Engine = struct {
         context: *anyopaque,
         resolve: *const fn (*anyopaque, TypeId) anyerror!?TypeId,
     } = null,
+    /// Apparent prototype object type for primitive sources (`string`, `number`,
+    /// `boolean`, `symbol`, `bigint`) supplied by the checker so structural
+    /// assignability checks member types rather than only member names.
+    primitive_apparent_type: ?struct {
+        context: *anyopaque,
+        resolve: *const fn (*anyopaque, TypeId) anyerror!?TypeId,
+    } = null,
     /// When true, function-type parameters are checked
     /// contravariantly (sound — matches `strictFunctionTypes`).
     /// When false (TS default for method declarations), parameters
@@ -605,9 +612,7 @@ pub const Engine = struct {
         for (members) |m| {
             const name = si.get(m.name);
             if (std.mem.eql(u8, name, "length")) {
-                const f = self.pool().flagsOf(m.type);
-                if (!f.is_literal or !f.is_number) return false;
-                const lit = self.interner.literalOf(m.type);
+                const lit = self.interner.literalOfOrNull(m.type) orelse return false;
                 switch (lit) {
                     .number_lit => |bits| {
                         const fv: f64 = @bitCast(bits);
@@ -666,29 +671,123 @@ pub const Engine = struct {
     }
 
     fn typeContainsTypeParameter(self: *Engine, t: TypeId) bool {
-        if (t >= self.pool().typeCount()) return false;
+        var visited: [64]TypeId = undefined;
+        var visited_len: usize = 0;
+        return self.typeContainsTypeParameterWalk(t, &visited, &visited_len, 0);
+    }
+
+    fn typeContainsTypeParameterWalk(
+        self: *Engine,
+        t: TypeId,
+        visited: *[64]TypeId,
+        visited_len: *usize,
+        depth: u8,
+    ) bool {
+        if (depth >= 32 or t >= self.pool().typeCount()) return false;
         const flags = self.pool().flagsOf(t);
-        if (flags.is_type_parameter) return true;
         if (flags.is_union) {
-            for (self.interner.unionMembers(t)) |member| if (self.typeContainsTypeParameter(member)) return true;
+            for (self.interner.unionMembers(t)) |member| {
+                if (self.typeContainsTypeParameterWalk(member, visited, visited_len, depth + 1)) return true;
+            }
             return false;
         }
         if (flags.is_intersection) {
-            for (self.interner.intersectionMembers(t)) |member| if (self.typeContainsTypeParameter(member)) return true;
+            for (self.interner.intersectionMembers(t)) |member| {
+                if (self.typeContainsTypeParameterWalk(member, visited, visited_len, depth + 1)) return true;
+            }
             return false;
         }
+        if (flags.is_type_parameter) return true;
+        for (visited[0..visited_len.*]) |seen| {
+            if (seen == t) return false;
+        }
+        if (visited_len.* < visited.len) {
+            visited[visited_len.*] = t;
+            visited_len.* += 1;
+        }
         if (flags.is_object_type) {
-            for (self.interner.objectMembers(t)) |member| if (self.typeContainsTypeParameter(member.type)) return true;
+            for (self.interner.objectMembers(t)) |member| {
+                if (self.typeContainsTypeParameterWalk(member.type, visited, visited_len, depth + 1)) return true;
+            }
             const str_idx = self.interner.objectStringIndex(t);
             const num_idx = self.interner.objectNumberIndex(t);
             const sym_idx = self.interner.objectSymbolIndex(t);
-            return (str_idx != Primitive.none and self.typeContainsTypeParameter(str_idx)) or
-                (num_idx != Primitive.none and self.typeContainsTypeParameter(num_idx)) or
-                (sym_idx != Primitive.none and self.typeContainsTypeParameter(sym_idx));
+            return (str_idx != Primitive.none and self.typeContainsTypeParameterWalk(str_idx, visited, visited_len, depth + 1)) or
+                (num_idx != Primitive.none and self.typeContainsTypeParameterWalk(num_idx, visited, visited_len, depth + 1)) or
+                (sym_idx != Primitive.none and self.typeContainsTypeParameterWalk(sym_idx, visited, visited_len, depth + 1));
         }
         if (flags.is_signature) {
-            for (self.interner.signatureParams(t)) |param| if (self.typeContainsTypeParameter(param)) return true;
-            if (self.interner.signatureReturn(t)) |ret| return self.typeContainsTypeParameter(ret);
+            for (self.interner.signatureParams(t)) |param| {
+                if (self.typeContainsTypeParameterWalk(param, visited, visited_len, depth + 1)) return true;
+            }
+            if (self.interner.signatureReturn(t)) |ret| {
+                return self.typeContainsTypeParameterWalk(ret, visited, visited_len, depth + 1);
+            }
+            return false;
+        }
+        if (flags.is_tuple) {
+            const pi = self.pool().payloadOf(t);
+            if (pi < self.pool().tuple_payloads.items.len) {
+                const tp = self.pool().tuple_payloads.items[pi];
+                const elems = self.pool().tuple_element_pool.items[tp.elements_start .. tp.elements_start + tp.elements_len];
+                for (elems) |el| {
+                    if (self.typeContainsTypeParameterWalk(el.type, visited, visited_len, depth + 1)) return true;
+                }
+            }
+            return false;
+        }
+        if (flags.is_conditional) {
+            if (self.interner.conditionalPayloadOrNull(t)) |c| {
+                return self.typeContainsTypeParameterWalk(c.check_type, visited, visited_len, depth + 1) or
+                    self.typeContainsTypeParameterWalk(c.extends_type, visited, visited_len, depth + 1) or
+                    self.typeContainsTypeParameterWalk(c.true_branch, visited, visited_len, depth + 1) or
+                    self.typeContainsTypeParameterWalk(c.false_branch, visited, visited_len, depth + 1);
+            }
+            return false;
+        }
+        if (flags.is_mapped) {
+            if (self.interner.mappedPayloadOrNull(t)) |m| {
+                return self.typeContainsTypeParameterWalk(m.constraint, visited, visited_len, depth + 1) or
+                    self.typeContainsTypeParameterWalk(m.template, visited, visited_len, depth + 1);
+            }
+            return false;
+        }
+        if (flags.is_keyof) {
+            const pi = self.pool().payloadOf(t);
+            if (pi < self.pool().keyof_payloads.items.len) {
+                return self.typeContainsTypeParameterWalk(self.pool().keyof_payloads.items[pi].operand, visited, visited_len, depth + 1);
+            }
+            return false;
+        }
+        if (flags.is_indexed_access) {
+            const pi = self.pool().payloadOf(t);
+            if (pi < self.pool().indexed_access_payloads.items.len) {
+                const ia = self.pool().indexed_access_payloads.items[pi];
+                return self.typeContainsTypeParameterWalk(ia.object, visited, visited_len, depth + 1) or
+                    self.typeContainsTypeParameterWalk(ia.index, visited, visited_len, depth + 1);
+            }
+            return false;
+        }
+        if (flags.is_template_literal) {
+            for (self.interner.templateLiteralTypes(t)) |part| {
+                if (self.typeContainsTypeParameterWalk(part, visited, visited_len, depth + 1)) return true;
+            }
+            return false;
+        }
+        if (flags.is_string_mapping) {
+            return self.typeContainsTypeParameterWalk(self.interner.stringMappingPayload(t).inner, visited, visited_len, depth + 1);
+        }
+        if (flags.is_instantiation) {
+            const pi = self.pool().payloadOf(t);
+            if (pi < self.pool().instantiation_payloads.items.len) {
+                const inst = self.pool().instantiation_payloads.items[pi];
+                if (self.typeContainsTypeParameterWalk(inst.origin, visited, visited_len, depth + 1)) return true;
+                const args = self.pool().type_arg_pool.items[inst.args_start .. inst.args_start + inst.args_len];
+                for (args) |arg| {
+                    if (self.typeContainsTypeParameterWalk(arg, visited, visited_len, depth + 1)) return true;
+                }
+            }
+            return false;
         }
         return false;
     }
@@ -862,14 +961,21 @@ pub const Engine = struct {
             defer if (bm_alloc) |owned| self.gpa.free(owned);
             const bm = bm_alloc orelse bm_local[0..raw_bm.len];
             @memcpy(bm, raw_bm);
+            var bm_matched_local: [16]bool = @splat(false);
+            const bm_matched_alloc = if (bm.len > bm_matched_local.len) try self.gpa.alloc(bool, bm.len) else null;
+            defer if (bm_matched_alloc) |owned| self.gpa.free(owned);
+            const bm_matched = bm_matched_alloc orelse bm_matched_local[0..bm.len];
+            @memset(bm_matched, false);
             for (am) |x| {
                 var matched = false;
-                for (bm) |y| {
+                for (bm, 0..) |y, yi| {
+                    if (bm_matched[yi]) continue;
                     if (x.name != y.name) continue;
-                    if (x.is_optional != y.is_optional) return false;
-                    if (x.is_readonly != y.is_readonly) return false;
-                    if (!memberOriginsCompatible(x, y)) return false;
-                    if (!try self.isIdenticalTo(x.type, y.type)) return false;
+                    if (x.is_optional != y.is_optional) continue;
+                    if (x.is_readonly != y.is_readonly) continue;
+                    if (!memberOriginsCompatible(x, y)) continue;
+                    if (!try self.isIdenticalTo(x.type, y.type)) continue;
+                    bm_matched[yi] = true;
                     matched = true;
                     break;
                 }
@@ -1010,13 +1116,14 @@ pub const Engine = struct {
         if (self.isDeeplyNestedPair(source, target)) return true;
 
         try self.cache.put(.assignable, source, target, .pending);
+        errdefer _ = self.cache.active_pending.remove(packKey(.assignable, source, target));
         try self.source_stack.append(self.gpa, source);
+        errdefer _ = self.source_stack.pop();
         try self.target_stack.append(self.gpa, target);
+        errdefer _ = self.target_stack.pop();
         self.relate_depth += 1;
         const result = self.computeAssignable(source, target) catch |err| {
             self.relate_depth -= 1;
-            _ = self.source_stack.pop();
-            _ = self.target_stack.pop();
             return err;
         };
         self.relate_depth -= 1;
@@ -1031,10 +1138,13 @@ pub const Engine = struct {
     }
 
     fn mappedConstraintOperand(self: *Engine, mapped_t: TypeId) ?TypeId {
-        if (mapped_t >= self.pool().typeCount() or !self.pool().flagsOf(mapped_t).is_mapped) return null;
-        const mapped = self.interner.mappedPayload(mapped_t);
-        if (mapped.constraint >= self.pool().typeCount() or !self.pool().flagsOf(mapped.constraint).is_keyof) return null;
-        return self.pool().keyof_payloads.items[self.pool().payloadOf(mapped.constraint)].operand;
+        const mapped = self.interner.mappedPayloadOrNull(mapped_t) orelse return null;
+        if (mapped.constraint >= self.pool().typeCount()) return null;
+        const kflags = self.pool().flagsOf(mapped.constraint);
+        if (!kflags.is_keyof or kflags.is_union or kflags.is_intersection) return null;
+        const kidx = self.pool().payloadOf(mapped.constraint);
+        if (kidx >= self.pool().keyof_payloads.items.len) return null;
+        return self.pool().keyof_payloads.items[kidx].operand;
     }
 
     fn mappedOptionality(t: types.ModifierState) i8 {
@@ -1684,7 +1794,7 @@ pub const Engine = struct {
                 source != Primitive.unknown;
         }
 
-        if (tf.is_object_type and self.primitiveApparentAssignableToObject(source, target)) return true;
+        if (tf.is_object_type and try self.primitiveApparentAssignableToObject(source, target)) return true;
 
         // Object types: structural subtyping. Source must have all
         // properties target requires, and each shared property type
@@ -1847,11 +1957,8 @@ pub const Engine = struct {
     /// (value 0), or a `Choice.Yes`/`Choice.No` swap, relate strictly
     /// by value. Both ids must be literal types.
     fn literalValuesEqual(self: *Engine, a: TypeId, b: TypeId) bool {
-        const af = self.pool().flagsOf(a);
-        const bf = self.pool().flagsOf(b);
-        if (!af.is_literal or !bf.is_literal) return false;
-        const la = self.interner.literalOf(a);
-        const lb = self.interner.literalOf(b);
+        const la = self.interner.literalOfOrNull(a) orelse return false;
+        const lb = self.interner.literalOfOrNull(b) orelse return false;
         if (@as(types.LiteralTag, la) != @as(types.LiteralTag, lb)) return false;
         return switch (la) {
             .string_lit => |sid| sid == lb.string_lit,
@@ -2058,34 +2165,123 @@ pub const Engine = struct {
         return (had_props or had_signature) and !had_common;
     }
 
-    fn primitiveApparentAssignableToObject(self: *Engine, source: TypeId, target: TypeId) bool {
+    fn primitiveApparentAssignableToObject(self: *Engine, source: TypeId, target: TypeId) anyerror!bool {
         if (self.interner.objectStringIndex(target) != Primitive.none) return false;
         if (self.interner.objectNumberIndex(target) != Primitive.none) return false;
         if (self.interner.objectSymbolIndex(target) != Primitive.none) return false;
         const sf = self.pool().flagsOf(source);
+        if (sf.is_union or sf.is_intersection) return false;
         const is_string = source == Primitive.string_t or
             (sf.is_literal and sf.is_string) or
             sf.is_template_literal or
             sf.is_string_mapping;
         const is_number = source == Primitive.number_t or (sf.is_literal and sf.is_number);
-        // `boolean`, `true`, and `false` are all boxable into `Boolean`,
-        // so the apparent-type check must accept them too. The `Boolean`
-        // lib shape only exposes the universal `toString`/`valueOf`,
-        // both of which are whitelisted regardless of source — but the
-        // gate above rejects non-string/number sources outright, so add
-        // boolean to the accept list. Pins `validBooleanAssignments.ts(6,5)`.
         const is_boolean = source == Primitive.boolean_t or
             source == Primitive.true_lit or
             source == Primitive.false_lit;
-        // `symbol` boxes into the `Symbol` interface (apparent type). The
-        // `Symbol` shape's required members are only the universal
-        // `toString`/`valueOf` (`description` is optional), so the member
-        // loop below accepts it. Pins `symbolType15` (`var x: Symbol = sym`).
-        const is_symbol = source == Primitive.symbol_t;
-        if (!is_string and !is_number and !is_boolean and !is_symbol) return false;
-        for (self.interner.objectMembers(target)) |member| {
+        const is_symbol = source == Primitive.symbol_t or sf.is_unique_symbol;
+        const is_bigint = source == Primitive.bigint_t or (sf.is_literal and sf.is_bigint);
+        if (!is_string and !is_number and !is_boolean and !is_symbol and !is_bigint) return false;
+
+        // When the checker supplies the apparent prototype object type, relate
+        // structurally so both member presence AND member types are verified
+        // (e.g. rejecting `const x: { length: boolean } = "hello"`).
+        if (self.primitive_apparent_type) |hook| {
+            if (try hook.resolve(hook.context, source)) |apparent| {
+                if (apparent != Primitive.none and apparent < self.pool().typeCount() and
+                    self.pool().flagsOf(apparent).is_object_type)
+                {
+                    return self.computeObjectAssignable(apparent, target);
+                }
+            }
+        }
+
+        // Standalone-engine fallback (no checker wired): verify member presence
+        // AND structural compatibility of member types.
+        const members = try self.gpa.dupe(types.ObjectMember, self.interner.objectMembers(target));
+        defer self.gpa.free(members);
+        for (members) |member| {
             if (member.is_optional) continue;
             if (!self.primitiveApparentHasMember(member.name, is_string, is_number, is_symbol)) return false;
+            if (!try self.primitiveApparentMemberTypeCompatible(member, is_string, is_number, is_boolean, is_symbol, is_bigint)) return false;
+        }
+        return true;
+    }
+
+    fn primitiveApparentMemberTypeCompatible(
+        self: *Engine,
+        member: types.ObjectMember,
+        is_string: bool,
+        is_number: bool,
+        is_boolean: bool,
+        is_symbol: bool,
+        is_bigint: bool,
+    ) anyerror!bool {
+        const si = self.string_interner orelse return false;
+        const name = si.getOptional(member.name) orelse return false;
+        if (is_string and std.mem.eql(u8, name, "length")) {
+            return self.isAssignableTo(Primitive.number_t, member.type);
+        }
+        if (is_symbol and std.mem.eql(u8, name, "Symbol.toStringTag")) {
+            return self.isAssignableTo(Primitive.string_t, member.type);
+        }
+        // All other whitelisted primitive prototype members are methods; a
+        // non-signature target type (other than any/unknown/object) cannot
+        // match a function member.
+        if (Primitive.isAnyLike(member.type) or member.type == Primitive.unknown or member.type == Primitive.object_t) {
+            return true;
+        }
+        if (!self.interner.isSignature(member.type)) return false;
+        const expected_ret: TypeId = if (std.mem.eql(u8, name, "valueOf")) blk: {
+            if (is_string) break :blk Primitive.string_t;
+            if (is_number) break :blk Primitive.number_t;
+            if (is_boolean) break :blk Primitive.boolean_t;
+            if (is_symbol) break :blk Primitive.symbol_t;
+            if (is_bigint) break :blk Primitive.bigint_t;
+            break :blk Primitive.object_t;
+        } else if (std.mem.eql(u8, name, "hasOwnProperty") or
+            std.mem.eql(u8, name, "propertyIsEnumerable") or
+            std.mem.eql(u8, name, "startsWith") or
+            std.mem.eql(u8, name, "endsWith") or
+            std.mem.eql(u8, name, "includes"))
+            Primitive.boolean_t
+        else if (std.mem.eql(u8, name, "charCodeAt") or
+            std.mem.eql(u8, name, "indexOf") or
+            std.mem.eql(u8, name, "lastIndexOf") or
+            std.mem.eql(u8, name, "search") or
+            std.mem.eql(u8, name, "localeCompare"))
+            Primitive.number_t
+        else if (std.mem.eql(u8, name, "toString") or
+            std.mem.eql(u8, name, "toLocaleString") or
+            std.mem.eql(u8, name, "toFixed") or
+            std.mem.eql(u8, name, "toExponential") or
+            std.mem.eql(u8, name, "toPrecision") or
+            std.mem.eql(u8, name, "charAt") or
+            std.mem.eql(u8, name, "toUpperCase") or
+            std.mem.eql(u8, name, "toLowerCase") or
+            std.mem.eql(u8, name, "toLocaleUpperCase") or
+            std.mem.eql(u8, name, "toLocaleLowerCase") or
+            std.mem.eql(u8, name, "slice") or
+            std.mem.eql(u8, name, "substring") or
+            std.mem.eql(u8, name, "substr") or
+            std.mem.eql(u8, name, "trim") or
+            std.mem.eql(u8, name, "trimStart") or
+            std.mem.eql(u8, name, "trimEnd") or
+            std.mem.eql(u8, name, "trimLeft") or
+            std.mem.eql(u8, name, "trimRight") or
+            std.mem.eql(u8, name, "concat") or
+            std.mem.eql(u8, name, "repeat") or
+            std.mem.eql(u8, name, "replace") or
+            std.mem.eql(u8, name, "replaceAll") or
+            std.mem.eql(u8, name, "padStart") or
+            std.mem.eql(u8, name, "padEnd") or
+            std.mem.eql(u8, name, "normalize"))
+            Primitive.string_t
+        else
+            Primitive.any;
+        const target_ret = self.interner.signatureReturn(member.type) orelse Primitive.void_t;
+        if (target_ret != Primitive.void_t and !try self.isAssignableTo(expected_ret, target_ret)) {
+            return false;
         }
         return true;
     }
@@ -3446,7 +3642,11 @@ pub const Engine = struct {
         {
             return false;
         }
-        if (target_members.len > 0 and source_members.len > 0) {
+        if (target_members.len > 0 and source_members.len > 0 and
+            target_str_idx == Primitive.none and
+            target_num_idx == Primitive.none and
+            target_sym_idx == Primitive.none)
+        {
             var target_has_required = false;
             var has_common_member = false;
             for (target_members) |tm| {
@@ -3643,10 +3843,8 @@ pub const Engine = struct {
         const length_id = self.lengthStringId() orelse return null;
         for (self.interner.objectMembers(t)) |m| {
             if (m.name != length_id) continue;
-            if (m.type >= self.pool().typeCount()) return null;
-            const flags = self.pool().flagsOf(m.type);
-            if (!flags.is_literal or !flags.is_number) return null;
-            return switch (self.interner.literalOf(m.type)) {
+            const lit = self.interner.literalOfOrNull(m.type) orelse return null;
+            return switch (lit) {
                 .number_lit => |bits| blk: {
                     const fv: f64 = @bitCast(bits);
                     if (fv < 0 or fv != @floor(fv) or fv > 1024) break :blk null;
@@ -3877,6 +4075,7 @@ pub const Engine = struct {
         source: TypeId,
         target_idx: TypeId,
     ) anyerror!bool {
+        var saw_contributor = false;
         const members = try self.gpa.dupe(TypeId, self.interner.intersectionMembers(source));
         defer self.gpa.free(members);
         for (members) |raw_member_t| {
@@ -3885,6 +4084,7 @@ pub const Engine = struct {
             const mf = self.pool().flagsOf(member_t);
             if (mf.is_intersection) {
                 if (!try self.intersectionObjectAssignableToNumberIndex(member_t, target_idx)) return false;
+                saw_contributor = true;
                 continue;
             }
             if (!mf.is_object_type) continue;
@@ -3892,6 +4092,7 @@ pub const Engine = struct {
             const source_str_idx = self.interner.objectStringIndex(member_t);
             const source_idx_alt = if (source_num_idx != Primitive.none) source_num_idx else source_str_idx;
             if (source_idx_alt != Primitive.none) {
+                saw_contributor = true;
                 if (!try self.isAssignableTo(source_idx_alt, target_idx)) return false;
                 continue;
             }
@@ -3899,11 +4100,12 @@ pub const Engine = struct {
             for (self.interner.objectMembers(member_t)) |sm| {
                 const name_bytes = si.getOptional(sm.name) orelse continue;
                 if (!isNumericName(name_bytes)) continue;
+                saw_contributor = true;
                 const sm_eff = try self.effectiveOptionalMemberType(sm);
                 if (!try self.isAssignableTo(sm_eff, target_idx)) return false;
             }
         }
-        return true;
+        return saw_contributor;
     }
 
     fn intersectionObjectAssignableToSymbolIndex(
@@ -3977,12 +4179,11 @@ pub const Engine = struct {
         const has_synthetic_call = self.objectMembersHaveSyntheticSignature(target_members);
         for (target_members) |tm| {
             if (tm.type >= self.interner.pool.typeCount()) continue;
-            if (self.pool().flagsOf(tm.type).is_signature) signature_member_count += 1;
+            if (self.interner.isSignature(tm.type)) signature_member_count += 1;
         }
         for (target_members) |tm| {
             if (tm.type >= self.interner.pool.typeCount()) return false;
-            const tf = self.pool().flagsOf(tm.type);
-            if (tf.is_signature) {
+            if (self.interner.isSignature(tm.type)) {
                 if (has_synthetic_call and
                     !self.isCallOrConstructMember(tm.name) and
                     self.isFunctionPrototypeSignatureName(tm.name))

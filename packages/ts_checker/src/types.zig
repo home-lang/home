@@ -475,8 +475,11 @@ pub const Pool = struct {
             .object_member_pool = .empty,
         };
         errdefer p.deinit();
-        // Reserve slot 0 in every payload column ("no payload").
+        // Reserve slot 0 in every payload column ("no payload"), plus slot 1
+        // in `literal_payloads` so `Primitive.true_lit` decodes as `true` and
+        // `Primitive.false_lit` decodes as `false`.
         try p.literal_payloads.append(gpa, .{ .boolean_lit = false });
+        try p.literal_payloads.append(gpa, .{ .boolean_lit = true });
         try p.union_payloads.append(gpa, .{ .members_start = 0, .members_len = 0 });
         try p.intersection_payloads.append(gpa, .{ .members_start = 0, .members_len = 0 });
         try p.conditional_payloads.append(gpa, std.mem.zeroes(ConditionalPayload));
@@ -512,7 +515,7 @@ pub const Pool = struct {
         try p.headers.append(gpa, .{ .flags = .{ .is_bigint = true }, .symbol = 0, .payload = 0 });
         try p.headers.append(gpa, .{ .flags = .{ .is_symbol = true }, .symbol = 0, .payload = 0 });
         try p.headers.append(gpa, .{ .flags = .{ .is_object = true }, .symbol = 0, .payload = 0 });
-        try p.headers.append(gpa, .{ .flags = .{ .is_boolean = true, .is_literal = true }, .symbol = 0, .payload = 0 }); // true_lit
+        try p.headers.append(gpa, .{ .flags = .{ .is_boolean = true, .is_literal = true }, .symbol = 0, .payload = 1 }); // true_lit
         try p.headers.append(gpa, .{ .flags = .{ .is_boolean = true, .is_literal = true }, .symbol = 0, .payload = 0 }); // false_lit
         try p.headers.append(gpa, .{ .flags = .{ .is_any = true, .is_unmodeled = true }, .symbol = 0, .payload = 0 });
 

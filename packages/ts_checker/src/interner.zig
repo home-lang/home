@@ -606,6 +606,8 @@ pub const Interner = struct {
     pub fn enumLiteralInfo(self: *const Interner, id: TypeId) ?types.EnumLiteralInfo {
         if (id >= self.pool.typeCount()) return null;
         if (!self.pool.flagsOf(id).is_enum_literal) return null;
+        if (!self.exclusive) @constCast(&self.pool_mu).lock();
+        defer if (!self.exclusive) @constCast(&self.pool_mu).unlock();
         return self.enum_literal_info.get(id);
     }
 
@@ -1594,6 +1596,11 @@ pub const Interner = struct {
         try shard.table.ensureUnusedCapacity(self.gpa, 1);
         self.lockPool();
         defer self.unlockPool();
+        if (key == .enum_lit) {
+            // Reserve before publishing the header so an OOM cannot leave an
+            // enum-literal TypeId in `pool.headers` without its metadata.
+            try self.enum_literal_info.ensureUnusedCapacity(self.gpa, 1);
+        }
         if (key == .union_t) {
             if (key.union_t.alias != null) {
                 // Reserve before publishing the header: an OOM here must not
@@ -1730,13 +1737,13 @@ pub const Interner = struct {
             .payload = payload_idx,
         });
         if (key == .enum_lit) {
-            try self.enum_literal_info.put(self.gpa, id, .{
+            self.enum_literal_info.putAssumeCapacity(id, .{
                 .enum_name = key.enum_lit.enum_name,
                 .member_name = key.enum_lit.member_name,
             });
         }
         if (key == .union_t) {
-            if (key.union_t.alias) |identity| try self.union_alias_info.put(self.gpa, id, identity);
+            if (key.union_t.alias) |identity| self.union_alias_info.putAssumeCapacity(id, identity);
         }
         const probe: PrehashedTypeKey = .{ .key = key, .hash = hash };
         const entry = shard.table.getOrPutAssumeCapacityAdapted(probe, PrehashedTypeKeyContext{});
@@ -1772,6 +1779,8 @@ pub const Interner = struct {
     }
 
     pub fn literalOf(self: *const Interner, id: TypeId) types.LiteralData {
+        if (id == Primitive.true_lit) return .{ .boolean_lit = true };
+        if (id == Primitive.false_lit) return .{ .boolean_lit = false };
         const flags = self.pool.flagsOf(id);
         std.debug.assert(flags.is_literal and !flags.is_union and !flags.is_intersection);
         return self.pool.literal_payloads.items[self.pool.payloadOf(id)];
@@ -1782,6 +1791,8 @@ pub const Interner = struct {
     /// or intersection aggregates constituent flags (`is_literal` may be set)
     /// while owning a union/intersection payload, so exclude compound types!
     pub fn literalOfOrNull(self: *const Interner, id: TypeId) ?types.LiteralData {
+        if (id == Primitive.true_lit) return .{ .boolean_lit = true };
+        if (id == Primitive.false_lit) return .{ .boolean_lit = false };
         if (id >= self.pool.typeCount()) return null;
         const flags = self.pool.flagsOf(id);
         if (!flags.is_literal or flags.is_union or flags.is_intersection) return null;

@@ -121,7 +121,10 @@ fn renderTypeIntoCtx(
         return;
     }
     const flags = ti.pool.flagsOf(id);
-    const tracks_children = flags.is_object_type or flags.is_signature or flags.is_union or flags.is_intersection;
+    const tracks_children = flags.is_object_type or flags.is_signature or flags.is_union or flags.is_intersection or
+        flags.is_tuple or flags.is_conditional or flags.is_mapped or flags.is_indexed_access or
+        flags.is_keyof or flags.is_template_literal or flags.is_string_mapping or
+        flags.is_instantiation or flags.is_generic_definition;
     if (tracks_children) {
         if (ctx.contains(id)) return error.CyclicStructure;
         try ctx.stack.append(gpa, id);
@@ -225,8 +228,10 @@ fn renderTypeIntoCtx(
         const payload = ti.pool.object_type_payloads.items[ti.pool.payloadOf(id)];
         const members = ti.pool.object_member_pool.items[payload.members_start .. payload.members_start + payload.members_len];
         try buf.appendSlice(gpa, "{ ");
-        for (members, 0..) |m, i| {
-            if (i > 0) try buf.appendSlice(gpa, "; ");
+        var emitted_any = false;
+        for (members) |m| {
+            if (emitted_any) try buf.appendSlice(gpa, "; ");
+            emitted_any = true;
             const member_name = sint.get(m.name);
             // `__call` / `__construct` are the internal member names used
             // for an object type's call/construct signatures. tsc renders
@@ -281,6 +286,26 @@ fn renderTypeIntoCtx(
                 try buf.appendSlice(gpa, ": ");
                 try renderTypeIntoCtx(buf, gpa, ti, sint, m.type, depth + 1, ctx);
             }
+        }
+        const str_idx = ti.objectStringIndex(id);
+        if (str_idx != types.Primitive.none) {
+            if (emitted_any) try buf.appendSlice(gpa, "; ");
+            emitted_any = true;
+            try buf.appendSlice(gpa, "[x: string]: ");
+            try renderTypeIntoCtx(buf, gpa, ti, sint, str_idx, depth + 1, ctx);
+        }
+        const num_idx = ti.objectNumberIndex(id);
+        if (num_idx != types.Primitive.none) {
+            if (emitted_any) try buf.appendSlice(gpa, "; ");
+            emitted_any = true;
+            try buf.appendSlice(gpa, "[x: number]: ");
+            try renderTypeIntoCtx(buf, gpa, ti, sint, num_idx, depth + 1, ctx);
+        }
+        const sym_idx = ti.objectSymbolIndex(id);
+        if (sym_idx != types.Primitive.none) {
+            if (emitted_any) try buf.appendSlice(gpa, "; ");
+            try buf.appendSlice(gpa, "[x: symbol]: ");
+            try renderTypeIntoCtx(buf, gpa, ti, sint, sym_idx, depth + 1, ctx);
         }
         try buf.appendSlice(gpa, " }");
         return;
@@ -405,6 +430,33 @@ fn renderTypeIntoCtx(
         try renderTypeIntoCtx(buf, gpa, ti, sint, sm.inner, depth + 1, ctx);
         try buf.append(gpa, '>');
         return;
+    }
+    if (flags.is_instantiation) {
+        const pi = ti.pool.payloadOf(id);
+        if (pi < ti.pool.instantiation_payloads.items.len) {
+            const inst = ti.pool.instantiation_payloads.items[pi];
+            try renderTypeIntoCtx(buf, gpa, ti, sint, inst.origin, depth + 1, ctx);
+            const args = ti.pool.type_arg_pool.items[inst.args_start .. inst.args_start + inst.args_len];
+            if (args.len > 0) {
+                try buf.append(gpa, '<');
+                for (args, 0..) |arg, i| {
+                    if (i > 0) try buf.appendSlice(gpa, ", ");
+                    try renderTypeIntoCtx(buf, gpa, ti, sint, arg, depth + 1, ctx);
+                }
+                try buf.append(gpa, '>');
+            }
+            return;
+        }
+    }
+    if (flags.is_generic_definition) {
+        const pi = ti.pool.payloadOf(id);
+        if (pi < ti.pool.generic_definition_payloads.items.len) {
+            const def = ti.pool.generic_definition_payloads.items[pi];
+            if (def.body != types.Primitive.none) {
+                try renderTypeIntoCtx(buf, gpa, ti, sint, def.body, depth + 1, ctx);
+                return;
+            }
+        }
     }
     if (flags.is_string) return buf.appendSlice(gpa, "string");
     if (flags.is_number) return buf.appendSlice(gpa, "number");

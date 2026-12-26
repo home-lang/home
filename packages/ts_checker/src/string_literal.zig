@@ -25,9 +25,30 @@ pub fn appendCookedStringText(
             continue;
         }
         const esc = raw[i + 1];
+        // ECMAScript LineContinuation: `\` followed by U+2028 (LS: E2 80 A8)
+        // or U+2029 (PS: E2 80 A9) elides both the backslash and separator.
+        if (esc == 0xE2 and i + 3 < raw.len and raw[i + 2] == 0x80 and (raw[i + 3] == 0xA8 or raw[i + 3] == 0xA9)) {
+            i += 4;
+            continue;
+        }
         i += 2;
         switch (esc) {
-            '0' => try out.append(allocator, 0),
+            '0'...'7' => {
+                // Annex B LegacyOctalEscapeSequence: `\0` is NUL when not
+                // followed by an octal digit; otherwise consume up to 3 octal
+                // digits when the first digit is `0..3` (max 0o377 = 255) or
+                // up to 2 octal digits when the first digit is `4..7`.
+                var val: u21 = esc - '0';
+                if (i < raw.len and raw[i] >= '0' and raw[i] <= '7') {
+                    val = (val << 3) | (raw[i] - '0');
+                    i += 1;
+                    if (esc <= '3' and i < raw.len and raw[i] >= '0' and raw[i] <= '7') {
+                        val = (val << 3) | (raw[i] - '0');
+                        i += 1;
+                    }
+                }
+                try appendJsStringCodePoint(allocator, out, val);
+            },
             'b' => try out.append(allocator, 0x08),
             'f' => try out.append(allocator, 0x0c),
             'n' => try out.append(allocator, '\n'),

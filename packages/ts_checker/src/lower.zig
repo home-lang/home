@@ -154,7 +154,10 @@ pub const Lowerer = struct {
             .type_literal => try self.lowerLiteralType(node),
             .array_type => try self.lowerArray(node),
             .tuple_type => try self.lowerTuple(node),
-            .optional_type => try self.lower(hir_mod.optionalTypeOf(self.hir, node).operand),
+            .optional_type => blk: {
+                const inner = try self.lower(hir_mod.optionalTypeOf(self.hir, node).operand);
+                break :blk self.interner.internUnion(&.{ inner, types.Primitive.undefined_t }) catch error.OutOfMemory;
+            },
             .object_type => try self.lowerObjectType(node),
             .fn_type, .constructor_type => try self.lowerFnType(node),
             .mapped_type => types.Primitive.unknown, // mapped pending
@@ -305,9 +308,12 @@ pub const Lowerer = struct {
         // literals. Other operand shapes (type parameters, etc.)
         // fall back to the symbolic `keyof T` representation, which
         // future substitution can re-evaluate.
-        if (self.interner.pool.flagsOf(operand).is_object_type) {
+        const op_flags = self.interner.pool.flagsOf(operand);
+        if (op_flags.is_object_type and !op_flags.is_union and !op_flags.is_intersection) {
             const members = self.interner.objectMembers(operand);
-            if (members.len == 0) return types.Primitive.never;
+            const str_idx = self.interner.objectStringIndex(operand);
+            const num_idx = self.interner.objectNumberIndex(operand);
+            const sym_idx = self.interner.objectSymbolIndex(operand);
             var lits: std.ArrayListUnmanaged(TypeId) = .empty;
             defer lits.deinit(self.gpa);
             for (members) |m| {
@@ -316,6 +322,15 @@ pub const Lowerer = struct {
                 }
                 const lit = self.interner.internStringLiteral(m.name) catch continue;
                 try lits.append(self.gpa, lit);
+            }
+            if (str_idx != types.Primitive.none) {
+                try lits.append(self.gpa, types.Primitive.string_t);
+                try lits.append(self.gpa, types.Primitive.number_t);
+            } else if (num_idx != types.Primitive.none) {
+                try lits.append(self.gpa, types.Primitive.number_t);
+            }
+            if (sym_idx != types.Primitive.none) {
+                try lits.append(self.gpa, types.Primitive.symbol_t);
             }
             if (lits.items.len == 0) return types.Primitive.never;
             if (lits.items.len == 1) return lits.items[0];
@@ -584,12 +599,10 @@ pub const Lowerer = struct {
             // Append the substituted type's literal value, if any.
             if (i < type_parts.len) {
                 const sub = try self.lower(type_parts[i]);
-                const flags = self.interner.pool.flagsOf(sub);
-                if (!(flags.is_literal and flags.is_string)) {
-                    // Non-string-literal interpolation — bail out.
+                const lit = self.interner.literalOfOrNull(sub) orelse {
+                    // Non-string-literal interpolation (or union) — bail out.
                     return types.Primitive.string_t;
-                }
-                const lit = self.interner.literalOf(sub);
+                };
                 switch (lit) {
                     .string_lit => |sid| {
                         const bytes = self.string_interner.get(sid);

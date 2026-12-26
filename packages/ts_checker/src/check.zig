@@ -7438,6 +7438,15 @@ pub const Checker = struct {
         if (self.engine.indexed_access_constraint) |hook| {
             if (hook.context == @as(*anyopaque, @ptrCast(self))) self.engine.indexed_access_constraint = null;
         }
+        if (self.engine.indexed_access_write_constraint) |hook| {
+            if (hook.context == @as(*anyopaque, @ptrCast(self))) self.engine.indexed_access_write_constraint = null;
+        }
+        if (self.engine.enum_member_union) |hook| {
+            if (hook.context == @as(*anyopaque, @ptrCast(self))) self.engine.enum_member_union = null;
+        }
+        if (self.engine.primitive_apparent_type) |hook| {
+            if (hook.context == @as(*anyopaque, @ptrCast(self))) self.engine.primitive_apparent_type = null;
+        }
         self.program_generic_defaults_active.deinit(self.gpa);
         self.program_schema_support.deinit(self.gpa);
         self.free_type_parameter_pending.deinit(self.gpa);
@@ -8212,6 +8221,7 @@ pub const Checker = struct {
         self.engine.indexed_access_constraint = .{ .context = self, .resolve = indexedAccessConstraintForEngine };
         self.engine.indexed_access_write_constraint = .{ .context = self, .resolve = indexedAccessWriteConstraintForEngine };
         self.engine.enum_member_union = .{ .context = self, .resolve = enumMemberUnionForEngine };
+        self.engine.primitive_apparent_type = .{ .context = self, .resolve = primitiveApparentTypeForEngine };
         self.engine.setThisTypeMarkers(&self.this_type_markers);
         if (self.source) |src| try self.scanDirectives(src);
         try self.checkReferenceLibDirectives(root);
@@ -84500,10 +84510,8 @@ pub const Checker = struct {
     }
 
     fn typeIsStringOrNumberLiteral(self: *Checker, t: TypeId) bool {
-        if (t >= self.interner.pool.typeCount()) return false;
-        const flags = self.interner.pool.flagsOf(t);
-        if (!flags.is_literal) return false;
-        return switch (self.interner.literalOf(t)) {
+        const lit = self.interner.literalOfOrNull(t) orelse return false;
+        return switch (lit) {
             .string_lit, .number_lit => true,
             else => false,
         };
@@ -93280,58 +93288,81 @@ pub const Checker = struct {
     }
 
     fn containsTemplateLiteralType(self: *Checker, t: TypeId) bool {
-        if (t >= self.interner.pool.typeCount()) return false;
+        var visited: [64]TypeId = undefined;
+        var visited_len: usize = 0;
+        return self.containsTemplateLiteralTypeWalk(t, &visited, &visited_len, 0);
+    }
+
+    fn containsTemplateLiteralTypeWalk(
+        self: *Checker,
+        t: TypeId,
+        visited: *[64]TypeId,
+        visited_len: *usize,
+        depth: u8,
+    ) bool {
+        if (depth >= 32 or t >= self.interner.pool.typeCount()) return false;
         const flags = self.interner.pool.flagsOf(t);
-        if (flags.is_template_literal) return true;
         if (flags.is_union) {
-            for (self.interner.unionMembers(t)) |m| if (self.containsTemplateLiteralType(m)) return true;
+            for (self.interner.unionMembers(t)) |m| if (self.containsTemplateLiteralTypeWalk(m, visited, visited_len, depth + 1)) return true;
             return false;
         }
         if (flags.is_intersection) {
-            for (self.interner.intersectionMembers(t)) |m| if (self.containsTemplateLiteralType(m)) return true;
+            for (self.interner.intersectionMembers(t)) |m| if (self.containsTemplateLiteralTypeWalk(m, visited, visited_len, depth + 1)) return true;
             return false;
+        }
+        if (flags.is_template_literal) return true;
+        for (visited[0..visited_len.*]) |seen| if (seen == t) return false;
+        if (visited_len.* < visited.len) {
+            visited[visited_len.*] = t;
+            visited_len.* += 1;
         }
         if (flags.is_object_type) {
             for (self.interner.objectMembers(t)) |m| {
-                if (self.containsTemplateLiteralType(m.type)) return true;
-                if (m.write_type) |write_type| if (self.containsTemplateLiteralType(write_type)) return true;
+                if (self.containsTemplateLiteralTypeWalk(m.type, visited, visited_len, depth + 1)) return true;
+                if (m.write_type) |write_type| if (self.containsTemplateLiteralTypeWalk(write_type, visited, visited_len, depth + 1)) return true;
             }
             const string_idx = self.interner.objectStringIndex(t);
-            if (string_idx != types.Primitive.none and self.containsTemplateLiteralType(string_idx)) return true;
+            if (string_idx != types.Primitive.none and self.containsTemplateLiteralTypeWalk(string_idx, visited, visited_len, depth + 1)) return true;
             const number_idx = self.interner.objectNumberIndex(t);
-            if (number_idx != types.Primitive.none and self.containsTemplateLiteralType(number_idx)) return true;
+            if (number_idx != types.Primitive.none and self.containsTemplateLiteralTypeWalk(number_idx, visited, visited_len, depth + 1)) return true;
             return false;
         }
         if (flags.is_signature) {
-            for (self.interner.signatureParams(t)) |p| if (self.containsTemplateLiteralType(p)) return true;
-            if (self.interner.signatureReturn(t)) |r| if (self.containsTemplateLiteralType(r)) return true;
+            for (self.interner.signatureParams(t)) |p| if (self.containsTemplateLiteralTypeWalk(p, visited, visited_len, depth + 1)) return true;
+            if (self.interner.signatureReturn(t)) |r| if (self.containsTemplateLiteralTypeWalk(r, visited, visited_len, depth + 1)) return true;
             return false;
         }
         if (flags.is_keyof) {
             const payload_idx = self.interner.pool.payloadOf(t);
             if (payload_idx >= self.interner.pool.keyof_payloads.items.len) return false;
             const k = self.interner.pool.keyof_payloads.items[payload_idx];
-            return self.containsTemplateLiteralType(k.operand);
+            return self.containsTemplateLiteralTypeWalk(k.operand, visited, visited_len, depth + 1);
         }
         if (flags.is_indexed_access) {
             const payload_idx = self.interner.pool.payloadOf(t);
             if (payload_idx >= self.interner.pool.indexed_access_payloads.items.len) return false;
             const ia = self.interner.pool.indexed_access_payloads.items[payload_idx];
-            return self.containsTemplateLiteralType(ia.object) or self.containsTemplateLiteralType(ia.index);
+            return self.containsTemplateLiteralTypeWalk(ia.object, visited, visited_len, depth + 1) or
+                self.containsTemplateLiteralTypeWalk(ia.index, visited, visited_len, depth + 1);
         }
         if (flags.is_conditional) {
-            const c = self.interner.conditionalPayload(t);
-            return self.containsTemplateLiteralType(c.check_type) or
-                self.containsTemplateLiteralType(c.extends_type) or
-                self.containsTemplateLiteralType(c.true_branch) or
-                self.containsTemplateLiteralType(c.false_branch);
+            if (self.interner.conditionalPayloadOrNull(t)) |c| {
+                return self.containsTemplateLiteralTypeWalk(c.check_type, visited, visited_len, depth + 1) or
+                    self.containsTemplateLiteralTypeWalk(c.extends_type, visited, visited_len, depth + 1) or
+                    self.containsTemplateLiteralTypeWalk(c.true_branch, visited, visited_len, depth + 1) or
+                    self.containsTemplateLiteralTypeWalk(c.false_branch, visited, visited_len, depth + 1);
+            }
+            return false;
         }
         if (flags.is_mapped) {
-            const m = self.interner.mappedPayload(t);
-            return self.containsTemplateLiteralType(m.constraint) or self.containsTemplateLiteralType(m.template);
+            if (self.interner.mappedPayloadOrNull(t)) |m| {
+                return self.containsTemplateLiteralTypeWalk(m.constraint, visited, visited_len, depth + 1) or
+                    self.containsTemplateLiteralTypeWalk(m.template, visited, visited_len, depth + 1);
+            }
+            return false;
         }
         if (flags.is_string_mapping) {
-            return self.containsTemplateLiteralType(self.interner.stringMappingPayload(t).inner);
+            return self.containsTemplateLiteralTypeWalk(self.interner.stringMappingPayload(t).inner, visited, visited_len, depth + 1);
         }
         return false;
     }
@@ -93366,21 +93397,38 @@ pub const Checker = struct {
     }
 
     fn containsTemplatePatternSurface(self: *Checker, t: TypeId) bool {
-        if (t >= self.interner.pool.typeCount()) return false;
+        var visited: [32]TypeId = undefined;
+        var visited_len: usize = 0;
+        return self.containsTemplatePatternSurfaceWalk(t, &visited, &visited_len, 0);
+    }
+
+    fn containsTemplatePatternSurfaceWalk(
+        self: *Checker,
+        t: TypeId,
+        visited: *[32]TypeId,
+        visited_len: *usize,
+        depth: u8,
+    ) bool {
+        if (depth >= 32 or t >= self.interner.pool.typeCount()) return false;
         const flags = self.interner.pool.flagsOf(t);
-        if (flags.is_template_literal or flags.is_string_mapping) return true;
         if (flags.is_union) {
-            for (self.interner.unionMembers(t)) |m| if (self.containsTemplatePatternSurface(m)) return true;
+            for (self.interner.unionMembers(t)) |m| if (self.containsTemplatePatternSurfaceWalk(m, visited, visited_len, depth + 1)) return true;
             return false;
         }
         if (flags.is_intersection) {
-            for (self.interner.intersectionMembers(t)) |m| if (self.containsTemplatePatternSurface(m)) return true;
+            for (self.interner.intersectionMembers(t)) |m| if (self.containsTemplatePatternSurfaceWalk(m, visited, visited_len, depth + 1)) return true;
             return false;
         }
+        if (flags.is_template_literal or flags.is_string_mapping) return true;
         if (flags.is_type_parameter) {
+            for (visited[0..visited_len.*]) |seen| if (seen == t) return false;
+            if (visited_len.* < visited.len) {
+                visited[visited_len.*] = t;
+                visited_len.* += 1;
+            }
             const constraint = self.typeParameterConstraint(t) orelse return false;
             if (constraint == t) return false;
-            return self.containsTemplatePatternSurface(constraint);
+            return self.containsTemplatePatternSurfaceWalk(constraint, visited, visited_len, depth + 1);
         }
         return false;
     }
@@ -93445,59 +93493,78 @@ pub const Checker = struct {
     }
 
     fn firstFreeTypeParameter(self: *Checker, t: TypeId) ?TypeId {
-        if (t >= self.interner.pool.typeCount()) return null;
+        var visited: [64]TypeId = undefined;
+        var visited_len: usize = 0;
+        return self.firstFreeTypeParameterWalk(t, &visited, &visited_len, 0);
+    }
+
+    fn firstFreeTypeParameterWalk(
+        self: *Checker,
+        t: TypeId,
+        visited: *[64]TypeId,
+        visited_len: *usize,
+        depth: u8,
+    ) ?TypeId {
+        if (depth >= 32 or t >= self.interner.pool.typeCount()) return null;
         const flags = self.interner.pool.flagsOf(t);
         // Union/intersection flags are the OR of their members' flags. Their
         // payload indexes a compound pool, not the type-parameter pool.
         if (flags.is_union) {
             for (self.interner.unionMembers(t)) |m| {
-                if (self.firstFreeTypeParameter(m)) |tp| return tp;
+                if (self.firstFreeTypeParameterWalk(m, visited, visited_len, depth + 1)) |tp| return tp;
             }
             return null;
         }
         if (flags.is_intersection) {
             for (self.interner.intersectionMembers(t)) |m| {
-                if (self.firstFreeTypeParameter(m)) |tp| return tp;
+                if (self.firstFreeTypeParameterWalk(m, visited, visited_len, depth + 1)) |tp| return tp;
             }
             return null;
         }
         if (flags.is_type_parameter) return t;
+        for (visited[0..visited_len.*]) |seen| if (seen == t) return null;
+        if (visited_len.* < visited.len) {
+            visited[visited_len.*] = t;
+            visited_len.* += 1;
+        }
         if (flags.is_object_type) {
             for (self.interner.objectMembers(t)) |m| {
-                if (self.firstFreeTypeParameter(m.type)) |tp| return tp;
+                if (self.firstFreeTypeParameterWalk(m.type, visited, visited_len, depth + 1)) |tp| return tp;
             }
             const string_idx = self.interner.objectStringIndex(t);
             if (string_idx != types.Primitive.none) {
-                if (self.firstFreeTypeParameter(string_idx)) |tp| return tp;
+                if (self.firstFreeTypeParameterWalk(string_idx, visited, visited_len, depth + 1)) |tp| return tp;
             }
             const number_idx = self.interner.objectNumberIndex(t);
             if (number_idx != types.Primitive.none) {
-                if (self.firstFreeTypeParameter(number_idx)) |tp| return tp;
+                if (self.firstFreeTypeParameterWalk(number_idx, visited, visited_len, depth + 1)) |tp| return tp;
             }
             return null;
         }
         if (flags.is_signature) {
             for (self.interner.signatureParams(t)) |p| {
-                if (self.firstFreeTypeParameter(p)) |tp| return tp;
+                if (self.firstFreeTypeParameterWalk(p, visited, visited_len, depth + 1)) |tp| return tp;
             }
             if (self.interner.signatureReturn(t)) |r| {
-                if (self.firstFreeTypeParameter(r)) |tp| return tp;
+                if (self.firstFreeTypeParameterWalk(r, visited, visited_len, depth + 1)) |tp| return tp;
             }
             return null;
         }
         if (flags.is_mapped) {
-            const m = self.interner.mappedPayload(t);
-            if (self.firstFreeTypeParameter(m.constraint)) |tp| return tp;
-            return self.firstFreeTypeParameter(m.template);
+            if (self.interner.mappedPayloadOrNull(t)) |m| {
+                if (self.firstFreeTypeParameterWalk(m.constraint, visited, visited_len, depth + 1)) |tp| return tp;
+                return self.firstFreeTypeParameterWalk(m.template, visited, visited_len, depth + 1);
+            }
+            return null;
         }
         if (flags.is_template_literal) {
             for (self.interner.templateLiteralTypes(t)) |part| {
-                if (self.firstFreeTypeParameter(part)) |tp| return tp;
+                if (self.firstFreeTypeParameterWalk(part, visited, visited_len, depth + 1)) |tp| return tp;
             }
             return null;
         }
         if (flags.is_string_mapping) {
-            return self.firstFreeTypeParameter(self.interner.stringMappingPayload(t).inner);
+            return self.firstFreeTypeParameterWalk(self.interner.stringMappingPayload(t).inner, visited, visited_len, depth + 1);
         }
         return null;
     }
@@ -99042,28 +99109,39 @@ pub const Checker = struct {
     }
 
     fn numericLiteralSortValue(self: *Checker, t: TypeId) ?f64 {
-        if (t >= self.interner.pool.typeCount()) return null;
-        const flags = self.interner.pool.flagsOf(t);
-        if (!flags.is_literal or !flags.is_number) return null;
-        return switch (self.interner.literalOf(t)) {
+        const lit = self.interner.literalOfOrNull(t) orelse return null;
+        return switch (lit) {
             .number_lit => |bits| @bitCast(bits),
             else => null,
         };
     }
 
     fn objectPropertyTypeByName(self: *Checker, source_t: TypeId, key_name: hir_mod.StringId) ?TypeId {
-        if (source_t >= self.interner.pool.typeCount()) return null;
-        const flags = self.interner.pool.flagsOf(source_t);
-        if (flags.is_type_parameter) {
-            const constraint = self.typeParameterConstraint(source_t) orelse return null;
-            if (constraint == source_t) return null;
-            return self.objectPropertyTypeByName(constraint, key_name);
+        var visited: [32]TypeId = undefined;
+        var visited_len: usize = 0;
+        return self.objectPropertyTypeByNameWalk(source_t, key_name, &visited, &visited_len, 0);
+    }
+
+    fn objectPropertyTypeByNameWalk(
+        self: *Checker,
+        source_t: TypeId,
+        key_name: hir_mod.StringId,
+        visited: *[32]TypeId,
+        visited_len: *usize,
+        depth: u8,
+    ) ?TypeId {
+        if (depth >= 32 or source_t >= self.interner.pool.typeCount()) return null;
+        for (visited[0..visited_len.*]) |seen| if (seen == source_t) return null;
+        if (visited_len.* < visited.len) {
+            visited[visited_len.*] = source_t;
+            visited_len.* += 1;
         }
+        const flags = self.interner.pool.flagsOf(source_t);
         if (flags.is_union) {
             var vals: std.ArrayListUnmanaged(TypeId) = .empty;
             defer vals.deinit(self.gpa);
             for (self.interner.unionMembers(source_t)) |member| {
-                if (self.objectPropertyTypeByName(member, key_name)) |t| {
+                if (self.objectPropertyTypeByNameWalk(member, key_name, visited, visited_len, depth + 1)) |t| {
                     vals.append(self.gpa, t) catch return null;
                 }
             }
@@ -99073,13 +99151,13 @@ pub const Checker = struct {
         }
         if (flags.is_intersection) {
             if (self.distributeDiscriminatedIntersection(source_t) catch null) |reduced| {
-                return self.objectPropertyTypeByName(reduced, key_name);
+                return self.objectPropertyTypeByNameWalk(reduced, key_name, visited, visited_len, depth + 1);
             }
             var vals: std.ArrayListUnmanaged(TypeId) = .empty;
             defer vals.deinit(self.gpa);
             var saw_unknown = false;
             for (self.interner.intersectionMembers(source_t)) |member| {
-                if (self.objectPropertyTypeByName(member, key_name)) |t| {
+                if (self.objectPropertyTypeByNameWalk(member, key_name, visited, visited_len, depth + 1)) |t| {
                     if (t == types.Primitive.unknown) {
                         saw_unknown = true;
                         continue;
@@ -99093,6 +99171,11 @@ pub const Checker = struct {
             if (vals.items.len == 0) return if (saw_unknown) types.Primitive.unknown else null;
             if (vals.items.len == 1) return vals.items[0];
             return self.interner.internIntersection(vals.items) catch null;
+        }
+        if (flags.is_type_parameter) {
+            const constraint = self.typeParameterConstraint(source_t) orelse return null;
+            if (constraint == source_t) return null;
+            return self.objectPropertyTypeByNameWalk(constraint, key_name, visited, visited_len, depth + 1);
         }
         if (!flags.is_object_type) return null;
         if (self.interner.objectMember(source_t, key_name)) |t| return t;
@@ -105481,14 +105564,10 @@ pub const Checker = struct {
     }
 
     fn typeParameterSourceAssignableToMappedTarget(self: *Checker, source_t: TypeId, target_t: TypeId) bool {
-        if (source_t >= self.interner.pool.typeCount() or target_t >= self.interner.pool.typeCount()) return false;
-        if (!self.interner.pool.flagsOf(source_t).is_type_parameter) return false;
-        if (!self.interner.pool.flagsOf(target_t).is_mapped) return false;
-        const mapped = self.interner.mappedPayload(target_t);
+        if (!self.interner.isDirectTypeParameter(source_t)) return false;
+        const mapped = self.interner.mappedPayloadOrNull(target_t) orelse return false;
         if (mapped.optional == .remove) return false;
-        if (mapped.template >= self.interner.pool.typeCount()) return false;
-        if (!self.interner.pool.flagsOf(mapped.template).is_indexed_access) return false;
-        const ia = self.interner.pool.indexed_access_payloads.items[self.interner.pool.payloadOf(mapped.template)];
+        const ia = self.indexedAccessPayloadOrNull(mapped.template) orelse return false;
         return ia.object == source_t;
     }
 
@@ -105794,17 +105873,6 @@ pub const Checker = struct {
         if (self.variance_relation_in_progress.contains(relation_key)) return true;
         try self.variance_relation_in_progress.put(self.gpa, relation_key, {});
         defer _ = self.variance_relation_in_progress.remove(relation_key);
-        const source_flags = self.interner.pool.flagsOf(source_t);
-        const target_flags = self.interner.pool.flagsOf(target_t);
-        if (!source_flags.is_union and !source_flags.is_intersection and !source_flags.is_signature and
-            !target_flags.is_union and !target_flags.is_intersection and !target_flags.is_signature)
-        {
-            if (self.alias_display_names.get(source_t)) |source_display| {
-                if (self.alias_display_names.get(target_t)) |target_display| {
-                    if (std.mem.eql(u8, source_display, target_display)) return true;
-                }
-            }
-        }
         const source_args = self.alias_type_args.get(source_t) orelse return null;
         const target_args = self.alias_type_args.get(target_t) orelse return null;
         if (source_args.len != target_args.len) return null;
@@ -124993,6 +125061,93 @@ pub const Checker = struct {
         return try self.interner.internUnion(members.items);
     }
 
+    fn primitiveApparentTypeForEngine(context: *anyopaque, source: TypeId) anyerror!?TypeId {
+        const self: *Checker = @ptrCast(@alignCast(context));
+        if (source >= self.interner.pool.typeCount()) return null;
+        const sf = self.interner.pool.flagsOf(source);
+        if (sf.is_union or sf.is_intersection) return null;
+        const slot: usize = if (source == types.Primitive.string_t or
+            (sf.is_literal and sf.is_string) or
+            sf.is_template_literal or
+            sf.is_string_mapping)
+            0
+        else if (source == types.Primitive.number_t or (sf.is_literal and sf.is_number))
+            1
+        else if (source == types.Primitive.boolean_t or
+            source == types.Primitive.true_lit or
+            source == types.Primitive.false_lit)
+            2
+        else if (source == types.Primitive.symbol_t or sf.is_unique_symbol)
+            3
+        else if (source == types.Primitive.bigint_t or (sf.is_literal and sf.is_bigint))
+            4
+        else
+            return null;
+
+        if (self.lib_cache.apparent_primitive_protos[slot] != types.Primitive.none) {
+            return self.lib_cache.apparent_primitive_protos[slot];
+        }
+
+        const base_proto: TypeId = switch (slot) {
+            0 => try self.stringPrototype(),
+            1 => try lib.numberProto(&self.lib_cache, self.interner, self.string_interner),
+            2 => try lib.booleanProto(&self.lib_cache, self.interner, self.string_interner),
+            3 => try lib.symbolProto(&self.lib_cache, self.interner, self.string_interner),
+            4 => try lib.bigintProto(&self.lib_cache, self.interner, self.string_interner),
+            else => unreachable,
+        };
+
+        var members: std.ArrayListUnmanaged(types.ObjectMember) = .empty;
+        defer members.deinit(self.gpa);
+        if (base_proto < self.interner.pool.typeCount() and
+            self.interner.pool.flagsOf(base_proto).is_object_type)
+        {
+            try members.appendSlice(self.gpa, self.interner.objectMembers(base_proto));
+        }
+
+        // Supplement with inherited `Object.prototype` methods when not
+        // already overridden by the primitive wrapper prototype.
+        const prop_key = try self.interner.internUnion(&.{
+            types.Primitive.string_t,
+            types.Primitive.number_t,
+            types.Primitive.symbol_t,
+        });
+        const sig_to_string = try self.interner.internSignature(&.{}, types.Primitive.string_t, false);
+        const sig_value_of = try self.interner.internSignature(&.{}, types.Primitive.object_t, false);
+        const sig_prop_bool = try self.interner.internSignature(&.{prop_key}, types.Primitive.boolean_t, false);
+
+        const inherited = [_]struct { name: []const u8, ty: TypeId }{
+            .{ .name = "toString", .ty = sig_to_string },
+            .{ .name = "toLocaleString", .ty = sig_to_string },
+            .{ .name = "valueOf", .ty = sig_value_of },
+            .{ .name = "hasOwnProperty", .ty = sig_prop_bool },
+            .{ .name = "propertyIsEnumerable", .ty = sig_prop_bool },
+        };
+        for (inherited) |entry| {
+            const name_id = try self.string_interner.intern(entry.name);
+            var exists = false;
+            for (members.items) |m| {
+                if (m.name == name_id) {
+                    exists = true;
+                    break;
+                }
+            }
+            if (!exists) {
+                try members.append(self.gpa, .{
+                    .name = name_id,
+                    .type = entry.ty,
+                    .is_optional = false,
+                    .is_readonly = false,
+                    .is_method = true,
+                });
+            }
+        }
+
+        const apparent = try self.interner.internObjectType(members.items);
+        self.lib_cache.apparent_primitive_protos[slot] = apparent;
+        return apparent;
+    }
+
     fn indexedAccessWriteConstraintForEngine(context: *anyopaque, t: TypeId) anyerror!?TypeId {
         const self: *Checker = @ptrCast(@alignCast(context));
         const indexed = self.indexedAccessPayloadOrNull(t) orelse return null;
@@ -140366,20 +140521,17 @@ pub const Checker = struct {
     /// component tag types. Returns `null` when nothing renders, in
     /// which case the caller suppresses the chained sub-message.
     fn allocJsxTagTypeName(self: *Checker, t: TypeId) CheckError!?[]const u8 {
-        if (t < self.interner.pool.typeCount()) {
-            const flags = self.interner.pool.flagsOf(t);
-            if (flags.is_literal and flags.is_string) {
-                switch (self.interner.literalOf(t)) {
-                    .string_lit => |sid| {
-                        const text = self.string_interner.get(sid);
-                        return std.fmt.allocPrint(
-                            self.diag_arena.allocator(),
-                            "\"{s}\"",
-                            .{text},
-                        ) catch return error.OutOfMemory;
-                    },
-                    else => {},
-                }
+        if (self.interner.literalOfOrNull(t)) |lit| {
+            switch (lit) {
+                .string_lit => |sid| {
+                    const text = self.string_interner.get(sid);
+                    return std.fmt.allocPrint(
+                        self.diag_arena.allocator(),
+                        "\"{s}\"",
+                        .{text},
+                    ) catch return error.OutOfMemory;
+                },
+                else => {},
             }
         }
         if (try self.allocSimpleTypeName(t)) |name| return name;
@@ -152120,8 +152272,7 @@ pub const Checker = struct {
         const id = hir_mod.identifierOf(self.hir, operand);
         const type_name = (try self.staticStringValue(comparison)) orelse return true;
         const lit_str = self.string_interner.get(type_name);
-        const narrowed = typeOfTypeofString(lit_str) orelse
-            (if (std.mem.eql(u8, lit_str, "Object")) types.Primitive.object_t else return true);
+        const narrowed = typeOfTypeofString(lit_str) orelse return true;
         const target = try self.typeofNarrowType(lit_str, narrowed);
         if (!self.identifierHasNarrowableValueBinding(operand)) return true;
         const declared = self.visibleAnnotatedIdentifierType(operand) orelse
@@ -154629,7 +154780,15 @@ pub const Checker = struct {
         defer self.gpa.free(members);
         for (members) |variant| {
             const candidate = self.resolveGenericType(variant) catch variant;
-            const disc_t = (try self.lookupObjectMember(candidate, prop_name)) orelse continue;
+            const disc_t = (try self.lookupObjectMember(candidate, prop_name)) orelse {
+                // On negative narrowing (`x.kind !== "a"`), a variant lacking
+                // `kind` evaluates `x.kind` to `undefined`, so keep it unless
+                // we are excluding `undefined`.
+                if (!positive and lit_t != types.Primitive.undefined_t) {
+                    try keep.append(self.gpa, candidate);
+                }
+                continue;
+            };
             saw_discriminant = true;
             const keep_variant = if (positive)
                 try self.discriminantTypeMatchesLiteral(disc_t, lit_t)
@@ -154685,10 +154844,8 @@ pub const Checker = struct {
         }
         if (self.engine.isAssignableTo(lit_t, disc_t) catch false) return true;
         if (self.engine.isAssignableTo(disc_t, lit_t) catch false) return true;
-        if (lit_t >= types.Primitive.first_dynamic and lit_t < self.interner.pool.typeCount() and
-            self.interner.pool.flagsOf(lit_t).is_literal)
-        {
-            switch (self.interner.literalOf(lit_t)) {
+        if (self.interner.literalOfOrNull(lit_t)) |lit| {
+            switch (lit) {
                 .string_lit => |sid| return try self.stringLiteralAssignableToType(sid, disc_t),
                 else => {},
             }
@@ -175151,12 +175308,11 @@ pub const Checker = struct {
             }
             return try self.templateLiteralSourceAssignableToTarget(source_t, constraint_t);
         }
-        if (source_flags.is_union and target_flags.is_template_literal) {
+        if (source_flags.is_union and target_flags.is_template_literal and
+            !target_flags.is_union and !target_flags.is_intersection)
+        {
             for (self.interner.unionMembers(source_t)) |member| {
-                if (member >= self.interner.pool.typeCount()) return false;
-                const member_flags = self.interner.pool.flagsOf(member);
-                if (!member_flags.is_literal or !member_flags.is_string) return false;
-                const lit = self.interner.literalOf(member);
+                const lit = self.interner.literalOfOrNull(member) orelse return false;
                 const sid = switch (lit) {
                     .string_lit => |value| value,
                     else => return false,
@@ -175165,13 +175321,13 @@ pub const Checker = struct {
             }
             return true;
         }
+        if (source_flags.is_union or source_flags.is_intersection or target_flags.is_union or target_flags.is_intersection) return false;
         if (source_flags.is_template_literal and target_flags.is_string_mapping) {
             return try self.templateLiteralSourceAssignableToStringMapping(source_t, target_t);
         }
         if (source_flags.is_string_mapping and target_flags.is_template_literal) {
             return try self.stringMappingSourceAssignableToTemplateLiteral(source_t, target_t);
         }
-        if (source_flags.is_union or source_flags.is_intersection or target_flags.is_union or target_flags.is_intersection) return false;
         if (!source_flags.is_template_literal or !target_flags.is_template_literal) return false;
         if (source_t == target_t) return true;
         const source_texts = self.interner.templateLiteralTexts(source_t);
@@ -182519,41 +182675,59 @@ pub const Checker = struct {
         t: TypeId,
         subs: *const std.AutoHashMapUnmanaged(TypeId, TypeId),
     ) ?TypeId {
-        if (t >= self.interner.pool.typeCount()) return null;
+        var visited: [64]TypeId = undefined;
+        var visited_len: usize = 0;
+        return self.firstSubstitutedFreeTypeParameterWalk(t, subs, &visited, &visited_len, 0);
+    }
+
+    fn firstSubstitutedFreeTypeParameterWalk(
+        self: *Checker,
+        t: TypeId,
+        subs: *const std.AutoHashMapUnmanaged(TypeId, TypeId),
+        visited: *[64]TypeId,
+        visited_len: *usize,
+        depth: u8,
+    ) ?TypeId {
+        if (depth >= 32 or t >= self.interner.pool.typeCount()) return null;
         const flags = self.interner.pool.flagsOf(t);
         if (self.interner.isDirectTypeParameter(t)) return if (subs.contains(t)) t else null;
         if (flags.is_union) {
             for (self.interner.unionMembers(t)) |m| {
-                if (self.firstSubstitutedFreeTypeParameter(m, subs)) |tp| return tp;
+                if (self.firstSubstitutedFreeTypeParameterWalk(m, subs, visited, visited_len, depth + 1)) |tp| return tp;
             }
             return null;
         }
         if (flags.is_intersection) {
             for (self.interner.intersectionMembers(t)) |m| {
-                if (self.firstSubstitutedFreeTypeParameter(m, subs)) |tp| return tp;
+                if (self.firstSubstitutedFreeTypeParameterWalk(m, subs, visited, visited_len, depth + 1)) |tp| return tp;
             }
             return null;
         }
+        for (visited[0..visited_len.*]) |seen| if (seen == t) return null;
+        if (visited_len.* < visited.len) {
+            visited[visited_len.*] = t;
+            visited_len.* += 1;
+        }
         if (flags.is_object_type) {
             for (self.interner.objectMembers(t)) |m| {
-                if (self.firstSubstitutedFreeTypeParameter(m.type, subs)) |tp| return tp;
+                if (self.firstSubstitutedFreeTypeParameterWalk(m.type, subs, visited, visited_len, depth + 1)) |tp| return tp;
             }
             const string_idx = self.interner.objectStringIndex(t);
             if (string_idx != types.Primitive.none) {
-                if (self.firstSubstitutedFreeTypeParameter(string_idx, subs)) |tp| return tp;
+                if (self.firstSubstitutedFreeTypeParameterWalk(string_idx, subs, visited, visited_len, depth + 1)) |tp| return tp;
             }
             const number_idx = self.interner.objectNumberIndex(t);
             if (number_idx != types.Primitive.none) {
-                if (self.firstSubstitutedFreeTypeParameter(number_idx, subs)) |tp| return tp;
+                if (self.firstSubstitutedFreeTypeParameterWalk(number_idx, subs, visited, visited_len, depth + 1)) |tp| return tp;
             }
             return null;
         }
         if (flags.is_signature) {
             for (self.interner.signatureParams(t)) |p| {
-                if (self.firstSubstitutedFreeTypeParameter(p, subs)) |tp| return tp;
+                if (self.firstSubstitutedFreeTypeParameterWalk(p, subs, visited, visited_len, depth + 1)) |tp| return tp;
             }
             if (self.interner.signatureReturn(t)) |r| {
-                if (self.firstSubstitutedFreeTypeParameter(r, subs)) |tp| return tp;
+                if (self.firstSubstitutedFreeTypeParameterWalk(r, subs, visited, visited_len, depth + 1)) |tp| return tp;
             }
             return null;
         }
@@ -182561,35 +182735,39 @@ pub const Checker = struct {
             const payload_idx = self.interner.pool.payloadOf(t);
             if (payload_idx >= self.interner.pool.keyof_payloads.items.len) return null;
             const k = self.interner.pool.keyof_payloads.items[payload_idx];
-            return self.firstSubstitutedFreeTypeParameter(k.operand, subs);
+            return self.firstSubstitutedFreeTypeParameterWalk(k.operand, subs, visited, visited_len, depth + 1);
         }
         if (flags.is_indexed_access) {
             const payload_idx = self.interner.pool.payloadOf(t);
             if (payload_idx >= self.interner.pool.indexed_access_payloads.items.len) return null;
             const ia = self.interner.pool.indexed_access_payloads.items[payload_idx];
-            return self.firstSubstitutedFreeTypeParameter(ia.object, subs) orelse
-                self.firstSubstitutedFreeTypeParameter(ia.index, subs);
+            return self.firstSubstitutedFreeTypeParameterWalk(ia.object, subs, visited, visited_len, depth + 1) orelse
+                self.firstSubstitutedFreeTypeParameterWalk(ia.index, subs, visited, visited_len, depth + 1);
         }
         if (flags.is_conditional) {
-            const c = self.interner.conditionalPayload(t);
-            return self.firstSubstitutedFreeTypeParameter(c.check_type, subs) orelse
-                self.firstSubstitutedFreeTypeParameter(c.extends_type, subs) orelse
-                self.firstSubstitutedFreeTypeParameter(c.true_branch, subs) orelse
-                self.firstSubstitutedFreeTypeParameter(c.false_branch, subs);
+            if (self.interner.conditionalPayloadOrNull(t)) |c| {
+                return self.firstSubstitutedFreeTypeParameterWalk(c.check_type, subs, visited, visited_len, depth + 1) orelse
+                    self.firstSubstitutedFreeTypeParameterWalk(c.extends_type, subs, visited, visited_len, depth + 1) orelse
+                    self.firstSubstitutedFreeTypeParameterWalk(c.true_branch, subs, visited, visited_len, depth + 1) orelse
+                    self.firstSubstitutedFreeTypeParameterWalk(c.false_branch, subs, visited, visited_len, depth + 1);
+            }
+            return null;
         }
         if (flags.is_mapped) {
-            const m = self.interner.mappedPayload(t);
-            return self.firstSubstitutedFreeTypeParameter(m.constraint, subs) orelse
-                self.firstSubstitutedFreeTypeParameter(m.template, subs);
+            if (self.interner.mappedPayloadOrNull(t)) |m| {
+                return self.firstSubstitutedFreeTypeParameterWalk(m.constraint, subs, visited, visited_len, depth + 1) orelse
+                    self.firstSubstitutedFreeTypeParameterWalk(m.template, subs, visited, visited_len, depth + 1);
+            }
+            return null;
         }
         if (flags.is_template_literal) {
             for (self.interner.templateLiteralTypes(t)) |part| {
-                if (self.firstSubstitutedFreeTypeParameter(part, subs)) |tp| return tp;
+                if (self.firstSubstitutedFreeTypeParameterWalk(part, subs, visited, visited_len, depth + 1)) |tp| return tp;
             }
             return null;
         }
         if (flags.is_string_mapping) {
-            return self.firstSubstitutedFreeTypeParameter(self.interner.stringMappingPayload(t).inner, subs);
+            return self.firstSubstitutedFreeTypeParameterWalk(self.interner.stringMappingPayload(t).inner, subs, visited, visited_len, depth + 1);
         }
         return null;
     }
