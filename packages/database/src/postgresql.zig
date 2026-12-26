@@ -141,6 +141,15 @@ pub const PostgreSQL = struct {
         idle = 'I',
         in_transaction = 'T',
         in_failed_transaction = 'E',
+
+        pub fn fromByte(b: u8) !TransactionStatus {
+            return switch (b) {
+                'I' => .idle,
+                'T' => .in_transaction,
+                'E' => .in_failed_transaction,
+                else => error.MalformedReadyForQuery,
+            };
+        }
     };
 
     pub const Config = struct {
@@ -191,6 +200,10 @@ pub const PostgreSQL = struct {
     };
 
     pub fn connect(allocator: std.mem.Allocator, config: Config) !PostgreSQL {
+        // Never silently downgrade to plaintext when caller explicitly requires TLS
+        if (config.ssl_mode == .require) {
+            return error.TlsNotSupported;
+        }
         const stream = try connectToHost(config);
         errdefer stream.close(config.io);
 
@@ -264,7 +277,7 @@ pub const PostgreSQL = struct {
                     if (msg.payload.len < 4) return error.MalformedAuthMessage;
                     const auth_type = std.mem.readInt(u32, msg.payload[0..4], .big);
                     switch (auth_type) {
-                        0 => break, // Auth OK
+                        0 => {}, // Auth OK; continue reading ParameterStatus/BackendKeyData until ReadyForQuery ('Z')
                         3 => { // Clear text password
                             if (config.password) |pwd| {
                                 try self.sendPasswordMessage(pwd);
@@ -309,7 +322,7 @@ pub const PostgreSQL = struct {
                 },
                 'Z' => { // ReadyForQuery
                     if (msg.payload.len < 1) return error.MalformedReadyForQuery;
-                    self.transaction_status = @fromBackingInt(@intCast(msg.payload[0]));
+                    self.transaction_status = try TransactionStatus.fromByte(msg.payload[0]);
                     break;
                 },
                 'E' => { // Error
@@ -322,8 +335,13 @@ pub const PostgreSQL = struct {
 
     /// Execute a query
     pub fn query(self: *PostgreSQL, sql: []const u8) !QueryResult {
-        // Send query message
-        try self.sendMessage('Q', sql);
+        // PostgreSQL Simple Query ('Q') requires a NUL-terminated query string
+        const terminated = try self.allocator.alloc(u8, sql.len + 1);
+        defer self.allocator.free(terminated);
+        @memcpy(terminated[0..sql.len], sql);
+        terminated[sql.len] = 0;
+
+        try self.sendMessage('Q', terminated);
 
         var result = QueryResult{
             .allocator = self.allocator,
@@ -350,7 +368,7 @@ pub const PostgreSQL = struct {
                 },
                 'Z' => { // ReadyForQuery
                     if (msg.payload.len < 1) return error.MalformedReadyForQuery;
-                    self.transaction_status = @fromBackingInt(@intCast(msg.payload[0]));
+                    self.transaction_status = try TransactionStatus.fromByte(msg.payload[0]);
                     break;
                 },
                 'E' => { // ErrorResponse
@@ -418,6 +436,8 @@ pub const PostgreSQL = struct {
         const encoded_len = std.mem.readInt(u32, &len_bytes, .big);
         if (encoded_len < 4) return error.MalformedMessageLength;
         const len = encoded_len - 4;
+        const max_message_bytes: u32 = 64 * 1024 * 1024;
+        if (len > max_message_bytes) return error.MessageTooLarge;
 
         const payload = try self.allocator.alloc(u8, len);
         errdefer self.allocator.free(payload);

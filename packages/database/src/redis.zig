@@ -127,10 +127,15 @@ pub const Redis = struct {
 
         // Receive all responses
         var results = try self.allocator.alloc(Value, commands.len);
-        errdefer self.allocator.free(results);
+        var initialized: usize = 0;
+        errdefer {
+            for (results[0..initialized]) |*v| v.deinit(self.allocator);
+            self.allocator.free(results);
+        }
 
         for (0..commands.len) |i| {
             results[i] = try self.receiveResponse();
+            initialized += 1;
         }
 
         return results;
@@ -139,6 +144,7 @@ pub const Redis = struct {
     /// String operations
     pub fn get(self: *Redis, key: []const u8) !?[]const u8 {
         const result = try self.command(&.{ "GET", key });
+        defer result.deinit(self.allocator);
         switch (result) {
             .bulk_string => |bs| {
                 if (bs) |s| {
@@ -254,6 +260,7 @@ pub const Redis = struct {
 
     pub fn lpop(self: *Redis, key: []const u8) !?[]const u8 {
         const result = try self.command(&.{ "LPOP", key });
+        defer result.deinit(self.allocator);
         switch (result) {
             .bulk_string => |bs| {
                 if (bs) |s| {
@@ -273,10 +280,18 @@ pub const Redis = struct {
         const stop_slice = try std.fmt.bufPrint(&stop_str, "{d}", .{stop});
 
         const result = try self.command(&.{ "LRANGE", key, start_slice, stop_slice });
+        defer result.deinit(self.allocator);
 
         switch (result) {
             .array => |arr| {
                 var list = try self.allocator.alloc([]const u8, arr.len);
+                var initialized: usize = 0;
+                errdefer {
+                    for (list[0..initialized]) |s| {
+                        if (s.len > 0) self.allocator.free(s);
+                    }
+                    self.allocator.free(list);
+                }
                 for (arr, 0..) |item, i| {
                     switch (item) {
                         .bulk_string => |bs| {
@@ -285,6 +300,7 @@ pub const Redis = struct {
                             } else {
                                 list[i] = "";
                             }
+                            initialized += 1;
                         },
                         else => return error.UnexpectedResponse,
                     }
@@ -308,6 +324,7 @@ pub const Redis = struct {
 
     pub fn hget(self: *Redis, key: []const u8, field: []const u8) !?[]const u8 {
         const result = try self.command(&.{ "HGET", key, field });
+        defer result.deinit(self.allocator);
         switch (result) {
             .bulk_string => |bs| {
                 if (bs) |s| {
@@ -322,12 +339,21 @@ pub const Redis = struct {
 
     pub fn hgetall(self: *Redis, key: []const u8) !std.StringHashMap([]const u8) {
         const result = try self.command(&.{ "HGETALL", key });
+        defer result.deinit(self.allocator);
 
         var map = std.StringHashMap([]const u8).init(self.allocator);
-        errdefer map.deinit();
+        errdefer {
+            var it = map.iterator();
+            while (it.next()) |entry| {
+                self.allocator.free(entry.key_ptr.*);
+                self.allocator.free(entry.value_ptr.*);
+            }
+            map.deinit();
+        }
 
         switch (result) {
             .array => |arr| {
+                if (arr.len % 2 != 0) return error.UnexpectedResponse;
                 var i: usize = 0;
                 while (i < arr.len) : (i += 2) {
                     const field = switch (arr[i]) {
@@ -378,15 +404,22 @@ pub const Redis = struct {
 
     pub fn smembers(self: *Redis, key: []const u8) ![][]const u8 {
         const result = try self.command(&.{ "SMEMBERS", key });
+        defer result.deinit(self.allocator);
 
         switch (result) {
             .array => |arr| {
                 var members = try self.allocator.alloc([]const u8, arr.len);
+                var initialized: usize = 0;
+                errdefer {
+                    for (members[0..initialized]) |m| self.allocator.free(m);
+                    self.allocator.free(members);
+                }
                 for (arr, 0..) |item, i| {
                     switch (item) {
                         .bulk_string => |bs| {
                             if (bs) |s| {
                                 members[i] = try self.allocator.dupe(u8, s);
+                                initialized += 1;
                             } else {
                                 return error.UnexpectedResponse;
                             }
@@ -420,14 +453,14 @@ pub const Redis = struct {
 
         switch (result) {
             .array => |arr| {
-                var results = try self.allocator.alloc(Value, arr.len);
-                for (arr, 0..) |item, i| {
-                    results[i] = item;
-                }
-                return results;
+                // Transfer ownership directly without leaking the original array slice
+                return arr;
             },
             .nil => return error.TransactionAborted,
-            else => return error.UnexpectedResponse,
+            else => {
+                result.deinit(self.allocator);
+                return error.UnexpectedResponse;
+            },
         }
     }
 
@@ -462,8 +495,9 @@ pub const Redis = struct {
         try args.append(self.allocator, "SUBSCRIBE");
         try args.appendSlice(self.allocator, channels);
 
-        // Subscribe and store callback
-        _ = try self.command(args.items);
+        // Subscribe and free response
+        const sub_resp = try self.command(args.items);
+        defer sub_resp.deinit(self.allocator);
 
         for (channels) |channel| {
             const ch_copy = try self.allocator.dupe(u8, channel);
@@ -490,7 +524,16 @@ pub const Redis = struct {
         try self.writeAll(buffer.items);
     }
 
+    const max_bulk_string_len: usize = 64 * 1024 * 1024;
+    const max_array_len: usize = 1_000_000;
+    const max_resp_depth: u16 = 64;
+
     fn receiveResponse(self: *Redis) !Value {
+        return self.receiveResponseDepth(0);
+    }
+
+    fn receiveResponseDepth(self: *Redis, depth: u16) anyerror!Value {
+        if (depth >= max_resp_depth) return error.RespDepthExceeded;
         const type_byte = try self.readByte();
 
         return switch (type_byte) {
@@ -498,7 +541,7 @@ pub const Redis = struct {
             '-' => try self.readError(), // Error
             ':' => try self.readInteger(), // Integer
             '$' => try self.readBulkString(), // Bulk string
-            '*' => try self.readArray(), // Array
+            '*' => try self.readArrayDepth(depth + 1), // Array
             else => error.InvalidRESPType,
         };
     }
@@ -528,6 +571,7 @@ pub const Redis = struct {
         if (len < 0) return error.InvalidBulkStringLength;
 
         const str_len: usize = @intCast(len);
+        if (str_len > max_bulk_string_len) return error.InvalidBulkStringLength;
         const data = try self.allocator.alloc(u8, str_len);
         errdefer self.allocator.free(data);
 
@@ -540,7 +584,7 @@ pub const Redis = struct {
         return .{ .bulk_string = data };
     }
 
-    fn readArray(self: *Redis) !Value {
+    fn readArrayDepth(self: *Redis, depth: u16) anyerror!Value {
         const line = try self.readLine();
         defer self.allocator.free(line);
         const count = try std.fmt.parseInt(i64, line, 10);
@@ -551,6 +595,7 @@ pub const Redis = struct {
         if (count < 0) return error.InvalidArrayLength;
 
         const array_len: usize = @intCast(count);
+        if (array_len > max_array_len) return error.InvalidArrayLength;
         var array = try self.allocator.alloc(Value, array_len);
         var initialized: usize = 0;
         errdefer {
@@ -559,7 +604,7 @@ pub const Redis = struct {
         }
 
         for (0..array_len) |i| {
-            array[i] = try self.receiveResponse();
+            array[i] = try self.receiveResponseDepth(depth);
             initialized += 1;
         }
 

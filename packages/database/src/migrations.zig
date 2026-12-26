@@ -82,12 +82,24 @@ pub const SchemaBuilder = struct {
         try self.connection.exec(sql);
     }
 
+    fn writeQuotedIdent(writer: anytype, ident: []const u8) !void {
+        try writer.writeByte('"');
+        for (ident) |c| {
+            if (c == '"') try writer.writeByte('"');
+            try writer.writeByte(c);
+        }
+        try writer.writeByte('"');
+    }
+
     /// Check if table exists
     pub fn hasTable(self: *SchemaBuilder, name: []const u8) !bool {
+        const escaped = try Migrator.escapeSqlString(self.allocator, name);
+        defer self.allocator.free(escaped);
+
         const sql = try std.fmt.allocPrint(
             self.allocator,
             "SELECT name FROM sqlite_master WHERE type='table' AND name='{s}'",
-            .{name},
+            .{escaped},
         );
         defer self.allocator.free(sql);
 
@@ -98,11 +110,12 @@ pub const SchemaBuilder = struct {
 
     /// Check if column exists in table
     pub fn hasColumn(self: *SchemaBuilder, table: []const u8, column: []const u8) !bool {
-        const sql = try std.fmt.allocPrint(
-            self.allocator,
-            "PRAGMA table_info({s})",
-            .{table},
-        );
+        var sql_buf: std.Io.Writer.Allocating = .init(self.allocator);
+        defer sql_buf.deinit();
+        try sql_buf.writer.writeAll("PRAGMA table_info(");
+        try writeQuotedIdent(&sql_buf.writer, table);
+        try sql_buf.writer.writeByte(')');
+        const sql = try sql_buf.toOwnedSlice();
         defer self.allocator.free(sql);
 
         var result = try self.connection.query(sql);
@@ -338,10 +351,14 @@ pub const TableBuilder = struct {
 
         switch (operation) {
             .create => {
-                try writer.print("CREATE TABLE IF NOT EXISTS {s} (\n", .{self.table_name});
+                try writer.writeAll("CREATE TABLE IF NOT EXISTS ");
+                try SchemaBuilder.writeQuotedIdent(writer, self.table_name);
+                try writer.writeAll(" (\n");
 
                 for (self.columns.items, 0..) |col, i| {
-                    try writer.print("  {s} {s}", .{ col.name, col.column_type });
+                    try writer.writeAll("  ");
+                    try SchemaBuilder.writeQuotedIdent(writer, col.name);
+                    try writer.print(" {s}", .{col.column_type});
 
                     if (col.primary) {
                         try writer.writeAll(" PRIMARY KEY");
@@ -369,11 +386,13 @@ pub const TableBuilder = struct {
 
                 // Add foreign keys
                 for (self.foreign_keys.items, 0..) |fk, i| {
-                    try writer.print("  FOREIGN KEY ({s}) REFERENCES {s}({s})", .{
-                        fk.column,
-                        fk.references_table,
-                        fk.references_column,
-                    });
+                    try writer.writeAll("  FOREIGN KEY (");
+                    try SchemaBuilder.writeQuotedIdent(writer, fk.column);
+                    try writer.writeAll(") REFERENCES ");
+                    try SchemaBuilder.writeQuotedIdent(writer, fk.references_table);
+                    try writer.writeByte('(');
+                    try SchemaBuilder.writeQuotedIdent(writer, fk.references_column);
+                    try writer.writeByte(')');
 
                     if (fk.on_delete) |action| {
                         try writer.print(" ON DELETE {s}", .{action});
@@ -391,12 +410,14 @@ pub const TableBuilder = struct {
                 try writer.writeAll("\n)");
             },
             .alter => {
-                // SQLite has limited ALTER TABLE support
-                // This is a simplified version
-                try writer.print("ALTER TABLE {s}\n", .{self.table_name});
-
+                // SQLite requires one ALTER TABLE ... ADD COLUMN statement per column
                 for (self.columns.items, 0..) |col, i| {
-                    try writer.print("ADD COLUMN {s} {s}", .{ col.name, col.column_type });
+                    if (i > 0) try writer.writeAll(";\n");
+                    try writer.writeAll("ALTER TABLE ");
+                    try SchemaBuilder.writeQuotedIdent(writer, self.table_name);
+                    try writer.writeAll(" ADD COLUMN ");
+                    try SchemaBuilder.writeQuotedIdent(writer, col.name);
+                    try writer.print(" {s}", .{col.column_type});
 
                     if (!col.nullable) {
                         try writer.writeAll(" NOT NULL");
@@ -404,10 +425,6 @@ pub const TableBuilder = struct {
 
                     if (col.default) |default| {
                         try writer.print(" DEFAULT {s}", .{default});
-                    }
-
-                    if (i < self.columns.items.len - 1) {
-                        try writer.writeAll(",\n");
                     }
                 }
             },

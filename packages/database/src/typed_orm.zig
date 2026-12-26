@@ -281,8 +281,17 @@ pub fn Model(comptime T: type) type {
                 },
                 .pointer => |ptr| {
                     if (ptr.size == .slice and ptr.child == u8) {
-                        // String
-                        return try std.fmt.allocPrint(allocator, "'{s}'", .{value});
+                        // Properly SQL-escape single quotes and reject NUL bytes
+                        var buf = std.ArrayList(u8).empty;
+                        errdefer buf.deinit(allocator);
+                        try buf.append(allocator, '\'');
+                        for (value) |ch| {
+                            if (ch == 0) return error.InvalidSqlValue;
+                            if (ch == '\'') try buf.append(allocator, '\'');
+                            try buf.append(allocator, ch);
+                        }
+                        try buf.append(allocator, '\'');
+                        return try buf.toOwnedSlice(allocator);
                     }
                     @compileError("Unsupported pointer type for ORM");
                 },
@@ -416,12 +425,26 @@ pub fn Query(comptime T: type) type {
                 }
             }
 
+            // Validate SQL comparison operator against strict allowlist
+            const valid_op = std.mem.eql(u8, operator, "=") or
+                std.mem.eql(u8, operator, "!=") or
+                std.mem.eql(u8, operator, "<>") or
+                std.mem.eql(u8, operator, "<") or
+                std.mem.eql(u8, operator, "<=") or
+                std.mem.eql(u8, operator, ">") or
+                std.mem.eql(u8, operator, ">=") or
+                std.ascii.eqlIgnoreCase(operator, "LIKE") or
+                std.ascii.eqlIgnoreCase(operator, "ILIKE") or
+                std.ascii.eqlIgnoreCase(operator, "IS") or
+                std.ascii.eqlIgnoreCase(operator, "IS NOT");
+            if (!valid_op) return error.InvalidSqlOperator;
+
             const value_str = try ModelType.valueToString(self.allocator, value);
             defer self.allocator.free(value_str);
 
             const clause = try std.fmt.allocPrint(
                 self.allocator,
-                "{s} {s} {s}",
+                "\"{s}\" {s} {s}",
                 .{ field, operator, value_str },
             );
             defer self.allocator.free(clause);
@@ -447,15 +470,12 @@ pub fn Query(comptime T: type) type {
                 }
             }
 
-            const dir_str = if (direction == .asc) "ASC" else "DESC";
-            const order = std.fmt.allocPrint(
-                self.allocator,
-                "{s} {s}",
-                .{ field, dir_str },
-            ) catch unreachable;
-            defer self.allocator.free(order);
+            const order_literal = if (direction == .asc)
+                comptime "\"" ++ field ++ "\" ASC"
+            else
+                comptime "\"" ++ field ++ "\" DESC";
 
-            _ = self.builder.orderBy(order);
+            _ = self.builder.orderBy(order_literal);
             return self;
         }
 
@@ -497,6 +517,7 @@ pub fn Query(comptime T: type) type {
         pub fn first(self: *Self) !?ModelType {
             _ = self.builder.limit(1);
             const results = try self.get();
+            defer self.allocator.free(results);
 
             if (results.len == 0) {
                 return null;
@@ -572,7 +593,9 @@ pub fn Query(comptime T: type) type {
                 },
                 .pointer => |ptr| {
                     if (ptr.size == .slice and ptr.child == u8) {
-                        return try row.getText(@intCast(index));
+                        // Dupe text so it outlives the SQLite statement/QueryResult
+                        const text = try row.getText(@intCast(index));
+                        return try self.allocator.dupe(u8, text);
                     }
                     @compileError("Unsupported pointer type");
                 },

@@ -78,8 +78,8 @@ pub const QueryBuilder = struct {
     select_fields: std.ArrayList([]const u8),
     /// WHERE clause conditions
     where_conditions: std.ArrayList([]const u8),
-    /// ORDER BY clause
-    order_by: ?[]const u8,
+    /// ORDER BY clause (owned copy when set via orderBy)
+    order_by: ?[]u8,
     /// LIMIT value (max rows)
     limit_value: ?usize,
     /// OFFSET value (skip rows)
@@ -87,11 +87,11 @@ pub const QueryBuilder = struct {
     // For INSERT queries
     /// Column names for INSERT
     insert_columns: std.ArrayList([]const u8),
-    /// Values for INSERT
-    insert_values: std.ArrayList([]const u8),
+    /// Values for INSERT (owned copies)
+    insert_values: std.ArrayList([]u8),
     // For UPDATE queries
-    /// SET clauses for UPDATE
-    update_sets: std.ArrayList([]const u8),
+    /// SET clauses for UPDATE (owned copies)
+    update_sets: std.ArrayList([]u8),
 
     /// Create a new query builder.
     ///
@@ -110,15 +110,20 @@ pub const QueryBuilder = struct {
             .limit_value = null,
             .offset_value = null,
             .insert_columns = std.ArrayList([]const u8).empty,
-            .insert_values = std.ArrayList([]const u8).empty,
-            .update_sets = std.ArrayList([]const u8).empty,
+            .insert_values = std.ArrayList([]u8).empty,
+            .update_sets = std.ArrayList([]u8).empty,
         };
     }
 
     /// Clean up query builder resources.
     ///
-    /// Frees all allocated query component lists.
+    /// Frees all allocated query component lists and owned clause strings.
     pub fn deinit(self: *QueryBuilder) void {
+        for (self.where_conditions.items) |cond| self.allocator.free(cond);
+        for (self.insert_values.items) |val| self.allocator.free(val);
+        for (self.update_sets.items) |set_str| self.allocator.free(set_str);
+        if (self.order_by) |ob| self.allocator.free(ob);
+
         self.select_fields.deinit(self.allocator);
         self.where_conditions.deinit(self.allocator);
         self.insert_columns.deinit(self.allocator);
@@ -193,43 +198,47 @@ pub const QueryBuilder = struct {
             try self.insert_columns.append(self.allocator, col);
         }
         for (values) |val| {
-            try self.insert_values.append(self.allocator, val);
+            const owned = try self.allocator.dupe(u8, val);
+            errdefer self.allocator.free(owned);
+            try self.insert_values.append(self.allocator, owned);
         }
         return self;
     }
 
     pub fn set(self: *QueryBuilder, column: []const u8, value: []const u8) !*QueryBuilder {
-        const set_str = try std.fmt.allocPrint(self.allocator, "\"{s}\" = '{s}'", .{
-            column, escapeSqlString(value),
-        });
+        var buf = std.ArrayList(u8).empty;
+        errdefer buf.deinit(self.allocator);
+        try self.quoteIdentifier(&buf, column);
+        try buf.appendSlice(self.allocator, " = ");
+        try appendEscapedSqlString(self.allocator, &buf, value);
+        const set_str = try buf.toOwnedSlice(self.allocator);
         errdefer self.allocator.free(set_str);
         try self.update_sets.append(self.allocator, set_str);
         return self;
     }
 
-    fn escapeSqlString(s: []const u8) []const u8 {
-        // Quick check: if no single-quotes, the string is already safe.
-        var has_quote = false;
+    /// Append a SQL-escaped single-quoted string literal (doubling every `'`).
+    pub fn appendEscapedSqlString(allocator: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
+        try out.append(allocator, '\'');
         for (s) |c| {
-            if (c == '\'') {
-                has_quote = true;
-                break;
-            }
+            if (c == '\'') try out.append(allocator, '\'');
+            try out.append(allocator, c);
         }
-        if (!has_quote) return s;
-        // For strings with quotes, the full escaping (doubling every ')
-        // requires allocation. In this non-allocating path, use a
-        // parameterized placeholder to avoid SQL injection entirely.
-        return "?";
+        try out.append(allocator, '\'');
     }
 
     pub fn where(self: *QueryBuilder, condition: []const u8) !*QueryBuilder {
-        try self.where_conditions.append(self.allocator, condition);
+        const owned = try self.allocator.dupe(u8, condition);
+        errdefer self.allocator.free(owned);
+        try self.where_conditions.append(self.allocator, owned);
         return self;
     }
 
     pub fn orderBy(self: *QueryBuilder, order: []const u8) *QueryBuilder {
-        self.order_by = order;
+        if (self.allocator.dupe(u8, order)) |owned| {
+            if (self.order_by) |prev| self.allocator.free(prev);
+            self.order_by = owned;
+        } else |_| {}
         return self;
     }
 

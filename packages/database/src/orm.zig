@@ -227,6 +227,14 @@ pub const Model = struct {
         self.is_dirty = false;
     }
 
+    fn formatWhereId(allocator: std.mem.Allocator, id_str: []const u8) ![]u8 {
+        var buf = std.ArrayList(u8).empty;
+        errdefer buf.deinit(allocator);
+        try buf.appendSlice(allocator, "\"id\" = ");
+        try database.QueryBuilder.appendEscapedSqlString(allocator, &buf, id_str);
+        return buf.toOwnedSlice(allocator);
+    }
+
     /// Update existing record
     fn update(self: *Model) !void {
         var builder = database.QueryBuilder.init(self.allocator);
@@ -242,11 +250,7 @@ pub const Model = struct {
 
         // Add WHERE clause for primary key
         const id_str = self.data.get("id") orelse return error.NoPrimaryKey;
-        const where_clause = try std.fmt.allocPrint(
-            self.allocator,
-            "id = {s}",
-            .{id_str},
-        );
+        const where_clause = try formatWhereId(self.allocator, id_str);
         defer self.allocator.free(where_clause);
         _ = try builder.where(where_clause);
 
@@ -267,11 +271,7 @@ pub const Model = struct {
 
         _ = builder.deleteFrom(self.schema.table_name);
 
-        const where_clause = try std.fmt.allocPrint(
-            self.allocator,
-            "id = {s}",
-            .{id_str},
-        );
+        const where_clause = try formatWhereId(self.allocator, id_str);
         defer self.allocator.free(where_clause);
         _ = try builder.where(where_clause);
 
@@ -291,19 +291,23 @@ pub const Model = struct {
         _ = builder.from(self.schema.table_name);
         _ = try builder.select(&.{"*"});
 
-        const where_clause = try std.fmt.allocPrint(
-            self.allocator,
-            "id = {s}",
-            .{id_str},
-        );
+        const where_clause = try formatWhereId(self.allocator, id_str);
         defer self.allocator.free(where_clause);
         _ = try builder.where(where_clause);
 
         const sql = try builder.build();
         defer self.allocator.free(sql);
 
-        // Execute query and update data
-        // This would integrate with actual query execution
+        var result = try self.connection.query(sql);
+        defer result.deinit();
+
+        if (try result.next()) |row| {
+            for (self.schema.columns, 0..) |col, i| {
+                const val = row.getText(@intCast(i)) catch continue;
+                try self.data.put(col.name, try self.allocator.dupe(u8, val));
+            }
+            self.is_dirty = false;
+        }
     }
 
     /// Define has-one relationship
@@ -455,7 +459,12 @@ pub const ModelQuery = struct {
         const sql = try self.builder.build();
         defer self.allocator.free(sql);
 
-        // Execute and return count
+        var result = try self.connection.query(sql);
+        defer result.deinit();
+
+        if (try result.next()) |row| {
+            return @intCast(@max(0, row.getInt(0)));
+        }
         return 0;
     }
 
@@ -482,7 +491,10 @@ pub const Paginator = struct {
         per_page: usize,
         total: usize,
     ) Paginator {
-        const last_page = (total + per_page - 1) / per_page;
+        const last_page = if (per_page == 0 or total == 0)
+            0
+        else
+            (total - 1) / per_page + 1;
 
         return .{
             .allocator = allocator,
