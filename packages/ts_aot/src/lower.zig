@@ -765,6 +765,8 @@ const FnBuilder = struct {
     ab_vals: std.AutoHashMap(ir.ValueId, void),
     dv_vals: std.AutoHashMap(ir.ValueId, void),
     buf_vals: std.AutoHashMap(ir.ValueId, void),
+    frozen_vals: std.AutoHashMap(ir.ValueId, void),
+    sealed_vals: std.AutoHashMap(ir.ValueId, void),
     bigint_vals: std.AutoHashMap(ir.ValueId, void),
     entry_pair_val_types: std.AutoHashMap(ir.ValueId, ir.ValType),
     pair_val_types: std.AutoHashMap(ir.ValueId, ir.ValType),
@@ -811,6 +813,8 @@ const FnBuilder = struct {
             .ab_vals = std.AutoHashMap(ir.ValueId, void).init(ctx.allocator),
             .dv_vals = std.AutoHashMap(ir.ValueId, void).init(ctx.allocator),
             .buf_vals = std.AutoHashMap(ir.ValueId, void).init(ctx.allocator),
+            .frozen_vals = std.AutoHashMap(ir.ValueId, void).init(ctx.allocator),
+            .sealed_vals = std.AutoHashMap(ir.ValueId, void).init(ctx.allocator),
             .bigint_vals = std.AutoHashMap(ir.ValueId, void).init(ctx.allocator),
             .entry_pair_val_types = std.AutoHashMap(ir.ValueId, ir.ValType).init(ctx.allocator),
             .pair_val_types = std.AutoHashMap(ir.ValueId, ir.ValType).init(ctx.allocator),
@@ -840,6 +844,8 @@ const FnBuilder = struct {
         self.ab_vals.deinit();
         self.dv_vals.deinit();
         self.buf_vals.deinit();
+        self.frozen_vals.deinit();
+        self.sealed_vals.deinit();
         self.bigint_vals.deinit();
         self.entry_pair_val_types.deinit();
         self.pair_val_types.deinit();
@@ -3579,6 +3585,15 @@ const FnBuilder = struct {
                         if (std.mem.eql(u8, fname, "MIN_VALUE")) {
                             return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_f64, .ty = .f64_t, .imm_f64 = 5e-324 });
                         }
+                    } else if (std.mem.eql(u8, oname, "path")) {
+                        if (std.mem.eql(u8, fname, "sep")) {
+                            const sid = try self.ctx.module_ir.addString("/");
+                            return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_str, .ty = .js_string_t, .imm_i64 = sid });
+                        }
+                        if (std.mem.eql(u8, fname, "delimiter")) {
+                            const sid = try self.ctx.module_ir.addString(":");
+                            return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_str, .ty = .js_string_t, .imm_i64 = sid });
+                        }
                     } else if (std.mem.eql(u8, oname, "process")) {
                         if (std.mem.eql(u8, fname, "platform")) {
                             return self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .js_string_t, .symbol = try self.f.internSymbol("__home_rt_process_platform") });
@@ -4808,8 +4823,12 @@ const FnBuilder = struct {
                                 return u_v;
                             }
                         }
-                        // Node.js `Buffer` static APIs (`from`, `alloc`, `allocUnsafe`, `byteLength`, `concat`, `isBuffer`)!
+                        // Node.js `Buffer` static APIs (`from`, `alloc`, `allocUnsafe`, `byteLength`, `concat`, `compare`, `isBuffer`)!
                         if (std.mem.eql(u8, oname, "Buffer") and lowered_args.items.len >= 1) {
+                            if (std.mem.eql(u8, mname, "compare") and lowered_args.items.len >= 2) {
+                                const sp = try self.f.emitCallArgs(&.{ lowered_args.items[0], lowered_args.items[1] });
+                                return self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .i64_t, .symbol = try self.f.internSymbol("__home_rt_buf_compare"), .args_start = sp.start, .args_len = sp.len });
+                            }
                             if (std.mem.eql(u8, mname, "isBuffer")) {
                                 const is_b = self.buf_vals.contains(lowered_args.items[0]);
                                 return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_bool, .ty = .bool_t, .imm_i64 = if (is_b) 1 else 0 });
@@ -4899,6 +4918,41 @@ const FnBuilder = struct {
                                 return self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .i64_t, .symbol = try self.f.internSymbol("__home_rt_date_parse"), .args_start = sp.start, .args_len = sp.len });
                             }
                         }
+                        if (std.mem.eql(u8, oname, "path")) {
+                            if (std.mem.eql(u8, mname, "join")) {
+                                const cap_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = @intCast(@max(lowered_args.items.len, 1)) });
+                                const seg_arr = try self.f.emit(self.cur_block, .{ .id = 0, .op = .alloc_packed_array, .ty = .js_array_t, .a = cap_v });
+                                for (lowered_args.items) |sv| {
+                                    _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .packed_array_push, .ty = .void_t, .a = seg_arr, .b = sv });
+                                }
+                                const sp = try self.f.emitCallArgs(&.{seg_arr});
+                                return self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .js_string_t, .symbol = try self.f.internSymbol("__home_rt_path_join"), .args_start = sp.start, .args_len = sp.len });
+                            }
+                            if (std.mem.eql(u8, mname, "normalize") and lowered_args.items.len >= 1) {
+                                const sp = try self.f.emitCallArgs(&.{lowered_args.items[0]});
+                                return self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .js_string_t, .symbol = try self.f.internSymbol("__home_rt_path_normalize"), .args_start = sp.start, .args_len = sp.len });
+                            }
+                            if (std.mem.eql(u8, mname, "basename") and lowered_args.items.len >= 1) {
+                                const ext_v = if (lowered_args.items.len >= 2)
+                                    lowered_args.items[1]
+                                else
+                                    try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+                                const sp = try self.f.emitCallArgs(&.{ lowered_args.items[0], ext_v });
+                                return self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .js_string_t, .symbol = try self.f.internSymbol("__home_rt_path_basename"), .args_start = sp.start, .args_len = sp.len });
+                            }
+                            if (std.mem.eql(u8, mname, "dirname") and lowered_args.items.len >= 1) {
+                                const sp = try self.f.emitCallArgs(&.{lowered_args.items[0]});
+                                return self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .js_string_t, .symbol = try self.f.internSymbol("__home_rt_path_dirname"), .args_start = sp.start, .args_len = sp.len });
+                            }
+                            if (std.mem.eql(u8, mname, "extname") and lowered_args.items.len >= 1) {
+                                const sp = try self.f.emitCallArgs(&.{lowered_args.items[0]});
+                                return self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .js_string_t, .symbol = try self.f.internSymbol("__home_rt_path_extname"), .args_start = sp.start, .args_len = sp.len });
+                            }
+                            if (std.mem.eql(u8, mname, "isAbsolute") and lowered_args.items.len >= 1) {
+                                const sp = try self.f.emitCallArgs(&.{lowered_args.items[0]});
+                                return self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .bool_t, .symbol = try self.f.internSymbol("__home_rt_path_is_absolute"), .args_start = sp.start, .args_len = sp.len });
+                            }
+                        }
                         if (std.mem.eql(u8, oname, "performance") and std.mem.eql(u8, mname, "now")) {
                             return self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .f64_t, .symbol = try self.f.internSymbol("__home_rt_perf_now") });
                         }
@@ -4933,8 +4987,28 @@ const FnBuilder = struct {
                                 }
                                 return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_bool, .ty = .bool_t, .imm_i64 = if (has) 1 else 0 });
                             }
-                            if ((std.mem.eql(u8, mname, "freeze") or std.mem.eql(u8, mname, "seal")) and lowered_args.items.len >= 1) {
-                                return lowered_args.items[0];
+                            if (std.mem.eql(u8, mname, "freeze") and lowered_args.items.len >= 1) {
+                                const av = lowered_args.items[0];
+                                try self.frozen_vals.put(av, {});
+                                try self.sealed_vals.put(av, {});
+                                return av;
+                            }
+                            if ((std.mem.eql(u8, mname, "seal") or std.mem.eql(u8, mname, "preventExtensions")) and lowered_args.items.len >= 1) {
+                                const av = lowered_args.items[0];
+                                try self.sealed_vals.put(av, {});
+                                return av;
+                            }
+                            if ((std.mem.eql(u8, mname, "isFrozen") or std.mem.eql(u8, mname, "isSealed") or std.mem.eql(u8, mname, "isExtensible")) and lowered_args.items.len >= 1) {
+                                const av = lowered_args.items[0];
+                                const aty = self.f.insts.items[av].ty;
+                                const is_prim = (aty == .i64_t or aty == .i32_t or aty == .f64_t or aty == .bool_t or aty == .js_string_t);
+                                const res_b: bool = if (std.mem.eql(u8, mname, "isFrozen"))
+                                    (is_prim or self.frozen_vals.contains(av))
+                                else if (std.mem.eql(u8, mname, "isSealed"))
+                                    (is_prim or self.sealed_vals.contains(av) or self.frozen_vals.contains(av))
+                                else
+                                    (!is_prim and !self.sealed_vals.contains(av) and !self.frozen_vals.contains(av));
+                                return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_bool, .ty = .bool_t, .imm_i64 = if (res_b) 1 else 0 });
                             }
                             if ((std.mem.eql(u8, mname, "keys") or std.mem.eql(u8, mname, "getOwnPropertyNames")) and lowered_args.items.len >= 1) {
                                 return self.emitObjectKeys(args_hir[0], lowered_args.items[0]);
@@ -5834,6 +5908,80 @@ const FnBuilder = struct {
                             const inner_ety = self.nested_array_elem_types.get(recv) orelse .i64_t;
                             try self.array_elem_types.put(cur_arr, inner_ety);
                             return cur_arr;
+                        }
+                        if (self.buf_vals.contains(recv)) {
+                            if (std.mem.eql(u8, mname, "compare") and lowered_args.items.len >= 1) {
+                                const sp = try self.f.emitCallArgs(&.{ recv, lowered_args.items[0] });
+                                return self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .i64_t, .symbol = try self.f.internSymbol("__home_rt_buf_compare"), .args_start = sp.start, .args_len = sp.len });
+                            }
+                            if (std.mem.eql(u8, mname, "equals") and lowered_args.items.len >= 1) {
+                                const sp = try self.f.emitCallArgs(&.{ recv, lowered_args.items[0] });
+                                const cmp = try self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .i64_t, .symbol = try self.f.internSymbol("__home_rt_buf_compare"), .args_start = sp.start, .args_len = sp.len });
+                                const z0 = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+                                return self.f.emit(self.cur_block, .{ .id = 0, .op = .cmp_eq, .ty = .bool_t, .a = cmp, .b = z0 });
+                            }
+                            const buf_rd_kind: ?i64 = if (std.mem.eql(u8, mname, "readUInt8") or std.mem.eql(u8, mname, "readUint8"))
+                                0
+                            else if (std.mem.eql(u8, mname, "readInt8"))
+                                1
+                            else if (std.mem.eql(u8, mname, "readUInt16BE") or std.mem.eql(u8, mname, "readUint16BE"))
+                                2
+                            else if (std.mem.eql(u8, mname, "readUInt16LE") or std.mem.eql(u8, mname, "readUint16LE"))
+                                3
+                            else if (std.mem.eql(u8, mname, "readInt16BE"))
+                                4
+                            else if (std.mem.eql(u8, mname, "readInt16LE"))
+                                5
+                            else if (std.mem.eql(u8, mname, "readUInt32BE") or std.mem.eql(u8, mname, "readUint32BE"))
+                                6
+                            else if (std.mem.eql(u8, mname, "readUInt32LE") or std.mem.eql(u8, mname, "readUint32LE"))
+                                7
+                            else if (std.mem.eql(u8, mname, "readInt32BE"))
+                                8
+                            else if (std.mem.eql(u8, mname, "readInt32LE"))
+                                9
+                            else
+                                null;
+                            if (buf_rd_kind) |rk| {
+                                var off_v = if (lowered_args.items.len >= 1)
+                                    lowered_args.items[0]
+                                else
+                                    try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+                                if (self.f.insts.items[off_v].ty == .f64_t) {
+                                    off_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .f64_to_i64, .ty = .i64_t, .a = off_v });
+                                }
+                                const kv = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = rk });
+                                const sp = try self.f.emitCallArgs(&.{ recv, off_v, kv });
+                                return self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .i64_t, .symbol = try self.f.internSymbol("__home_rt_buf_read_int"), .args_start = sp.start, .args_len = sp.len });
+                            }
+                            const buf_wr_kind: ?i64 = if (std.mem.eql(u8, mname, "writeUInt8") or std.mem.eql(u8, mname, "writeUint8") or std.mem.eql(u8, mname, "writeInt8"))
+                                0
+                            else if (std.mem.eql(u8, mname, "writeUInt16BE") or std.mem.eql(u8, mname, "writeUint16BE") or std.mem.eql(u8, mname, "writeInt16BE"))
+                                1
+                            else if (std.mem.eql(u8, mname, "writeUInt16LE") or std.mem.eql(u8, mname, "writeUint16LE") or std.mem.eql(u8, mname, "writeInt16LE"))
+                                2
+                            else if (std.mem.eql(u8, mname, "writeUInt32BE") or std.mem.eql(u8, mname, "writeUint32BE") or std.mem.eql(u8, mname, "writeInt32BE"))
+                                3
+                            else if (std.mem.eql(u8, mname, "writeUInt32LE") or std.mem.eql(u8, mname, "writeUint32LE") or std.mem.eql(u8, mname, "writeInt32LE"))
+                                4
+                            else
+                                null;
+                            if (buf_wr_kind != null and lowered_args.items.len >= 1) {
+                                var val_v = lowered_args.items[0];
+                                if (self.f.insts.items[val_v].ty == .f64_t) {
+                                    val_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .f64_to_i64, .ty = .i64_t, .a = val_v });
+                                }
+                                var off_v = if (lowered_args.items.len >= 2)
+                                    lowered_args.items[1]
+                                else
+                                    try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+                                if (self.f.insts.items[off_v].ty == .f64_t) {
+                                    off_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .f64_to_i64, .ty = .i64_t, .a = off_v });
+                                }
+                                const kv = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = buf_wr_kind.? });
+                                const sp = try self.f.emitCallArgs(&.{ recv, val_v, off_v, kv });
+                                return self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .i64_t, .symbol = try self.f.internSymbol("__home_rt_buf_write_int"), .args_start = sp.start, .args_len = sp.len });
+                            }
                         }
                         if (std.mem.eql(u8, mname, "toString") and self.buf_vals.contains(recv)) {
                             var enc_kind: u8 = 0; // 0=utf8, 1=hex, 2=base64, 3=base64url
