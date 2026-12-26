@@ -13514,6 +13514,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     };
     dnsMod.lookup = function lookup(hostname, options, cb) {
       if (typeof options === 'function') { cb = options; options = undefined; }
+      if (hostname && typeof hostname !== 'string') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "hostname" argument must be of type string. Received type ${typeof hostname}`, TypeError);
+      }
       if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
       const opts = validateLookupArgs(hostname, options, false);
       if (!hostname) {
@@ -13763,6 +13766,22 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return { value: answers };
     }
 
+    function ipToArpaDomain(ip) {
+      const s = String(ip).trim();
+      if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(s)) {
+        return s.split('.').reverse().join('.') + '.in-addr.arpa';
+      }
+      if (s.includes(':')) {
+        const halves = s.split('::');
+        const left = halves[0] ? halves[0].split(':') : [];
+        const right = halves.length > 1 && halves[1] ? halves[1].split(':') : [];
+        const fill = Math.max(0, 8 - left.length - right.length);
+        const groups = left.concat(new Array(fill).fill('0'), right).map((g) => g.padStart(4, '0'));
+        return groups.join('').split('').reverse().join('.') + '.ip6.arpa';
+      }
+      return s;
+    }
+
     function querySyscallName(rrtype) {
       const s = String(rrtype || 'A');
       if (s.toUpperCase() === 'A') return 'queryA';
@@ -13855,7 +13874,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           const isV6 = host.includes(':');
           try {
             sock = builtins.dgram.createSocket(isV6 ? 'udp6' : 'udp4');
-            const { id, packet } = encodeDnsQuery(hostname, rrtype);
+            const queryDomain = syscall === 'getHostByAddr' ? ipToArpaDomain(hostname) : hostname;
+            const { id, packet } = encodeDnsQuery(queryDomain, rrtype);
             sock.on('message', (msg) => {
               if (done) return;
               const decoded = decodeDnsResponse(msg, id, rrtype, includeTtl);
