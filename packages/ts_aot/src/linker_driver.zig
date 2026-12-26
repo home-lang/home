@@ -141,7 +141,7 @@ pub fn emitCachedObject(
         @intCast(@as(i64, std.c.getpid()))
     else
         0;
-    const rand_tag: u64 = @truncate(@as(u128, @bitCast(std.Io.Timestamp.now(io, .real).nanoseconds)));
+    const rand_tag: u64 = @truncate(@as(u96, @bitCast(std.Io.Timestamp.now(io, .real).nanoseconds)));
     const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp.{s}.{x}.{x}.{x}", .{
         obj_path,
         hash[32..40],

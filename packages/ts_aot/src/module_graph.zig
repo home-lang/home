@@ -813,8 +813,8 @@ fn hirHasTopLevelAwaitDepth(hir: *const Hir, node: NodeId, depth: u32) bool {
             break :blk false;
         },
         .spread => hirHasTopLevelAwaitDepth(hir, hir_mod.spreadOf(hir, node).expression, next_d),
-        .as_expr, .type_assertion, .satisfies_expr, .non_null_expr => hirHasTopLevelAwaitDepth(hir, hir_mod.asExpressionOf(hir, node).expression, next_d),
-        .yield_expr => hirHasTopLevelAwaitDepth(hir, hir_mod.yieldExprOf(hir, node).expression, next_d),
+        .as_expr, .type_assertion, .satisfies_expr, .non_null_expr => hirHasTopLevelAwaitDepth(hir, hir_mod.asExpressionOf(hir, node).expr, next_d),
+        .yield_expr => hirHasTopLevelAwaitDepth(hir, hir_mod.yieldExprOf(hir, node).expr, next_d),
         else => false,
     };
 }

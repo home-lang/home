@@ -1977,9 +1977,11 @@ const FnBuilder = struct {
             },
             .throw_stmt => {
                 const val_id = hir_mod.throwOf(self.hir, id).value;
-                const exc = try self.lowerExpr(val_id);
+                var exc = try self.lowerExpr(val_id);
                 if (self.shapeOfValue(val_id, exc)) |esid| {
                     self.active_thrown_shape = esid;
+                } else {
+                    exc = try self.boxToNanbox(exc);
                 }
                 _ = try self.f.emit(self.cur_block, .{
                     .id = 0,
