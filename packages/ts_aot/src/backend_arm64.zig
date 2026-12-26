@@ -33,6 +33,11 @@ pub const EmitResult = struct {
     pub fn deinit(self: *EmitResult, allocator: std.mem.Allocator) void {
         allocator.free(self.stackmaps);
     }
+
+    /// Encode recorded safepoint entries into the `.home_stackmaps` (`HOMESM01`) binary section format.
+    pub fn encodeStackMaps(self: *const EmitResult, allocator: std.mem.Allocator) ![]u8 {
+        return aot_rt.stackmap.StackMapTable.encode(allocator, self.stackmaps);
+    }
 };
 
 const PendingCall = struct {
@@ -67,6 +72,7 @@ pub const Arm64SsaBackend = struct {
     pending_calls: std.ArrayListUnmanaged(PendingCall) = .empty,
     pending_adrs: std.ArrayListUnmanaged(PendingAdr) = .empty,
     stackmaps: std.ArrayListUnmanaged(aot_rt.stackmap.StackMapEntry) = .empty,
+    active_plan: ?*const RegPlan = null,
 
     const CALLEE_REGS = [_]arm64.Assembler.Register{
         .x19, .x20, .x21, .x22, .x23, .x24, .x25, .x26, .x27, .x28,
@@ -1995,6 +2001,8 @@ pub const Arm64SsaBackend = struct {
 
         var plan = try self.buildRegPlan(f);
         defer plan.deinit(self.allocator);
+        self.active_plan = &plan;
+        defer self.active_plan = null;
 
         var block_offsets = try self.allocator.alloc(usize, f.blocks.items.len);
         defer self.allocator.free(block_offsets);
@@ -2210,6 +2218,15 @@ pub const Arm64SsaBackend = struct {
             .is_tail = false,
         });
         try self.asm_buf.bl(0);
+        // Record a precise `.home_stackmaps` safepoint at every static & allocating runtime call.
+        if (self.active_plan) |plan| {
+            try self.stackmaps.append(self.allocator, .{
+                .return_pc = @intCast(self.asm_buf.getPosition()),
+                .frame_size = plan.total_frame_bytes,
+                .reg_bitmap = plan.gc_reg_bitmap,
+                .stack_slot_bitmap = plan.gc_slot_bitmap,
+            });
+        }
     }
 
     fn emitTailCallSymbol(self: *Arm64SsaBackend, sym: []const u8) !void {
@@ -3728,13 +3745,6 @@ pub const Arm64SsaBackend = struct {
                     try self.emitRaw32(0x54000040 | condBits(cmpCond(guard_op))); // b.<cond> +2 insns (skip BL!)
                 }
                 try self.emitCallSymbol(inst.symbol orelse "__home_rt_noop");
-                // Precise `.home_stackmaps` safepoint with BOTH callee-saved reg bitmap and spill bitmap!
-                try self.stackmaps.append(self.allocator, .{
-                    .return_pc = @intCast(self.asm_buf.getPosition()),
-                    .frame_size = plan.total_frame_bytes,
-                    .reg_bitmap = plan.gc_reg_bitmap,
-                    .stack_slot_bitmap = plan.gc_slot_bitmap,
-                });
                 if (inst.ty != .void_t) {
                     if (inst.ty == .f64_t) {
                         try self.storeFpRegToVal(plan, inst.id, 0);

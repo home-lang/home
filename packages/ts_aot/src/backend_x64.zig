@@ -34,6 +34,11 @@ pub const EmitResult = struct {
     pub fn deinit(self: *EmitResult, allocator: std.mem.Allocator) void {
         allocator.free(self.stackmaps);
     }
+
+    /// Encode recorded safepoint entries into the `.home_stackmaps` (`HOMESM01`) binary section format.
+    pub fn encodeStackMaps(self: *const EmitResult, allocator: std.mem.Allocator) ![]u8 {
+        return aot_rt.stackmap.StackMapTable.encode(allocator, self.stackmaps);
+    }
 };
 
 const PendingCall = struct {
@@ -120,6 +125,7 @@ pub const X64SsaBackend = struct {
     pending_calls: std.ArrayListUnmanaged(PendingCall) = .empty,
     pending_leas: std.ArrayListUnmanaged(PendingRipLea) = .empty,
     stackmaps: std.ArrayListUnmanaged(aot_rt.stackmap.StackMapEntry) = .empty,
+    active_plan: ?*const RegPlan = null,
 
     pub fn init(allocator: std.mem.Allocator, abi: X64Abi, format: X64ObjFormat) X64SsaBackend {
         return .{
@@ -1550,6 +1556,15 @@ pub const X64SsaBackend = struct {
             .symbol = try self.allocator.dupe(u8, sym),
             .is_tail = false,
         });
+        // Record a precise `.home_stackmaps` safepoint at every static & allocating runtime call.
+        if (self.active_plan) |plan| {
+            try self.stackmaps.append(self.allocator, .{
+                .return_pc = @intCast(next_ip),
+                .frame_size = plan.total_frame_bytes,
+                .reg_bitmap = plan.gc_reg_bitmap,
+                .stack_slot_bitmap = plan.gc_slot_bitmap,
+            });
+        }
         return next_ip;
     }
 
@@ -1605,6 +1620,8 @@ pub const X64SsaBackend = struct {
 
         var plan = try self.buildRegPlan(f);
         defer plan.deinit(self.allocator);
+        self.active_plan = &plan;
+        defer self.active_plan = null;
 
         try self.emitPrologue(&plan);
 
@@ -2988,13 +3005,7 @@ pub const X64SsaBackend = struct {
                     try self.emitTailCallSymbol(inst.symbol orelse "__home_rt_noop");
                     return;
                 }
-                const next_ip = try self.emitCallSymbol(inst.symbol orelse "__home_rt_noop");
-                try self.stackmaps.append(self.allocator, .{
-                    .return_pc = @intCast(next_ip),
-                    .frame_size = plan.total_frame_bytes,
-                    .reg_bitmap = plan.gc_reg_bitmap,
-                    .stack_slot_bitmap = plan.gc_slot_bitmap,
-                });
+                _ = try self.emitCallSymbol(inst.symbol orelse "__home_rt_noop");
                 if (inst.ty != .void_t) {
                     if (inst.ty == .f64_t) {
                         try self.storeXmmToVal(plan, inst.id, 0);

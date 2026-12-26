@@ -195,6 +195,7 @@ fn compileImpl(io: Io, args: *const AotCompileArgs) !void {
     defer pool.deinit();
     var mod_ir = try ts_aot.lower.LowerContext.lowerGraph(c_alloc, &graph, &sema_res, &pool);
     defer mod_ir.deinit();
+    _ = try ts_aot.coroutine_lower.lowerModuleCoroutines(c_alloc, &mod_ir);
 
     const ir_opt_level: ts_aot.opt.OptLevel = switch (args.opt_level) {
         0 => .O0,

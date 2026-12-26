@@ -1,9 +1,12 @@
 //! Stackless State-Machine Coroutine Lowering for `async`/`await` & Generators (#1085, D017).
 //!
 //! Splits any SSA function containing `coro_suspend` points into:
-//! - A GC-traced state struct layout (`AsyncStateDesc`: `state_id` + only values live across awaits)
-//! - A native `resume(rt, state_ptr, resume_val, is_throw)` state-dispatch SSA function
-//! running directly on `libhome-aot-rt`'s microtask queue with ZERO bytecode VM!
+//! - A GC-traced state struct layout (`CoroutineStateLayout`: `state_id`, result promise,
+//!   `resume_fn`, parameters, and only SSA values live across `coro_suspend` boundaries)
+//! - A native `<fn>__resume(rt, state_ptr, resume_val, is_throw)` state-dispatch SSA function
+//!   that preserves all real body computations, spills/reloads cross-suspend live values into
+//!   state-frame slots, uses the NaN-box-safe `__home_rt_await_attach_val` ABI, and resolves or
+//!   rejects the coroutine's result promise on `libhome-aot-rt`'s microtask queue.
 
 const std = @import("std");
 const ir = @import("ir.zig");
@@ -39,25 +42,60 @@ pub const CoroutineTransformResult = struct {
     }
 };
 
-/// Transform an async/generator `FunctionIr` into a verified stackless resume state machine.
+fn isBlockTerminated(f: *const ir.FunctionIr, bb: ir.BlockId) bool {
+    const insts = f.blocks.items[bb].insts.items;
+    if (insts.len == 0) return false;
+    const last = f.insts.items[insts[insts.len - 1]];
+    return last.op == .br or last.op == .br_if or last.op == .ret;
+}
+
+/// Transform an async/generator `FunctionIr` into a verified stackless resume state machine
+/// preserving real instructions, intra-segment control flow, and cross-suspend live values.
 pub fn lowerCoroutine(allocator: std.mem.Allocator, src: *const ir.FunctionIr) !CoroutineTransformResult {
+    const n_insts = src.insts.items.len;
+
+    // 1. Collect all non-dead `coro_suspend` instructions in CFG block order and assign every
+    //    instruction to its linear segment index `0..suspend_count`.
     var suspend_insts: std.ArrayListUnmanaged(ir.InstId) = .empty;
     defer suspend_insts.deinit(allocator);
 
-    for (src.insts.items) |inst| {
-        if (!inst.dead and inst.op == .coro_suspend) {
-            try suspend_insts.append(allocator, inst.id);
+    const inst_seg = try allocator.alloc(u32, n_insts);
+    defer allocator.free(inst_seg);
+    @memset(inst_seg, 0);
+
+    var cur_seg: u32 = 0;
+    for (src.blocks.items) |blk| {
+        if (blk.is_dead) continue;
+        for (blk.insts.items) |iid| {
+            const ins = src.insts.items[iid];
+            if (ins.dead) continue;
+            if (ins.op == .coro_suspend) {
+                // `coro_suspend` consumes its operand in `cur_seg` and produces its resumed
+                // value at the start of `cur_seg + 1`.
+                inst_seg[iid] = cur_seg + 1;
+                try suspend_insts.append(allocator, iid);
+                cur_seg += 1;
+            } else {
+                inst_seg[iid] = cur_seg;
+            }
         }
     }
 
+    const num_suspends = suspend_insts.items.len;
+    const num_states: usize = num_suspends + 1;
+
     var layout = CoroutineStateLayout{
         .fn_name = try allocator.dupe(u8, src.name),
-        .suspend_count = @intCast(suspend_insts.items.len),
+        .suspend_count = @intCast(num_suspends),
     };
     errdefer layout.deinit(allocator);
 
-    // Slot 0 = state_id (i64), Slot 1 = result promise (raw_ptr), Slot 2 = resume_fn (raw_ptr),
-    // followed by live params/locals.
+    // Fixed header slots:
+    //   Slot 0 = state_id (i64)
+    //   Slot 1 = result promise (raw_ptr)
+    //   Slot 2 = resume_fn (raw_ptr)
+    //   Slots 3..3+P-1 = function parameters
+    //   Slots 3+P.. = SSA values live across any `coro_suspend` boundary
     try layout.live_slot_types.append(allocator, .i64_t);
     try layout.live_slot_types.append(allocator, .raw_ptr_t);
     try layout.live_slot_types.append(allocator, .raw_ptr_t);
@@ -65,6 +103,60 @@ pub fn lowerCoroutine(allocator: std.mem.Allocator, src: *const ir.FunctionIr) !
         try layout.live_slot_types.append(allocator, pt);
     }
 
+    // 2. Identify every SSA value live across a `coro_suspend` boundary and assign state slots.
+    const slot_of = try allocator.alloc(?u16, n_insts);
+    defer allocator.free(slot_of);
+    @memset(slot_of, null);
+
+    // Map `.param` instructions directly to their parameter slots (3 + param_idx).
+    for (src.insts.items) |ins| {
+        if (ins.dead) continue;
+        if (ins.op == .param and ins.imm_i64 >= 0) {
+            const p_idx: usize = @intCast(ins.imm_i64);
+            if (p_idx < src.param_types.items.len) {
+                slot_of[ins.id] = @intCast(3 + p_idx);
+            }
+        }
+    }
+
+    const markCrossLive = struct {
+        fn check(
+            alloc: std.mem.Allocator,
+            src_fn: *const ir.FunctionIr,
+            i_seg: []const u32,
+            slots: []?u16,
+            lay: *CoroutineStateLayout,
+            use_seg: u32,
+            operand: ir.ValueId,
+        ) !void {
+            if (operand == ir.NONE_VAL or operand >= src_fn.insts.items.len) return;
+            if (slots[operand] != null) return;
+            const def_ins = src_fn.insts.items[operand];
+            if (def_ins.dead or def_ins.op == .param) return;
+            if (i_seg[operand] != use_seg) {
+                slots[operand] = @intCast(lay.live_slot_types.items.len);
+                try lay.live_slot_types.append(alloc, def_ins.ty);
+            }
+        }
+    }.check;
+
+    for (src.blocks.items) |blk| {
+        if (blk.is_dead) continue;
+        for (blk.insts.items) |iid| {
+            const ins = src.insts.items[iid];
+            if (ins.dead) continue;
+            // `coro_suspend` reads its awaited operand in the segment BEFORE suspending (`inst_seg[iid] - 1`).
+            const use_seg: u32 = if (ins.op == .coro_suspend and inst_seg[iid] > 0) inst_seg[iid] - 1 else inst_seg[iid];
+            try markCrossLive(allocator, src, inst_seg, slot_of, &layout, use_seg, ins.a);
+            try markCrossLive(allocator, src, inst_seg, slot_of, &layout, use_seg, ins.b);
+            try markCrossLive(allocator, src, inst_seg, slot_of, &layout, use_seg, ins.c);
+            for (src.argSlice(ins)) |arg_v| {
+                try markCrossLive(allocator, src, inst_seg, slot_of, &layout, use_seg, arg_v);
+            }
+        }
+    }
+
+    // 3. Build `<name>__resume(rt_p, state_p, val_p, is_throw_p)`.
     const resume_name = try std.fmt.allocPrint(allocator, "{s}__resume", .{src.name});
     defer allocator.free(resume_name);
     var rf = try ir.FunctionIr.init(allocator, resume_name, .void_t);
@@ -96,8 +188,6 @@ pub fn lowerCoroutine(allocator: std.mem.Allocator, src: *const ir.FunctionIr) !
         .slot_index = 0,
     });
 
-    // Build one continuation block per state (state 0 = initial, state k = post-suspend k).
-    const num_states: usize = suspend_insts.items.len + 1;
     var state_blocks = try allocator.alloc(ir.BlockId, num_states);
     defer allocator.free(state_blocks);
     for (0..num_states) |si| {
@@ -140,40 +230,214 @@ pub fn lowerCoroutine(allocator: std.mem.Allocator, src: *const ir.FunctionIr) !
         cur_dispatch = next_dispatch;
     }
 
-    // Populate each state block: advance state_id & attach await (4-arg ABI) or resolve promise at final state.
-    const attach_sym = try rf.internSymbol("__home_rt_await_attach");
+    // 4. Lower each state segment's real instructions, spilling/reloading cross-suspend values
+    //    and emitting `__home_rt_await_attach_val` (NaN-box safe) at suspends & `__home_rt_promise_resolve` at returns.
+    const attach_sym = try rf.internSymbol("__home_rt_await_attach_val");
     const resolve_sym = try rf.internSymbol("__home_rt_promise_resolve");
-    for (0..num_states) |si| {
-        const bb = state_blocks[si];
-        if (si < suspend_insts.items.len) {
-            const next_id = try rf.emit(bb, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = @intCast(si + 1) });
-            _ = try rf.emit(bb, .{ .id = 0, .op = .store_field, .ty = .void_t, .a = state_p, .b = next_id, .slot_index = 0 });
-            const resume_fn_p = try rf.emit(bb, .{ .id = 0, .op = .load_field, .ty = .raw_ptr_t, .a = state_p, .slot_index = 2 });
-            // Exact C ABI: __home_rt_await_attach(rt, promise, resume_fn, state_ptr)
-            const args = try rf.emitCallArgs(&.{ rt_p, val_p, resume_fn_p, state_p });
-            _ = try rf.emit(bb, .{
-                .id = 0,
-                .op = .call_static,
-                .ty = .void_t,
-                .symbol = attach_sym,
-                .args_start = args.start,
-                .args_len = args.len,
-            });
-            _ = try rf.emit(bb, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = done_bb });
-        } else {
-            const term_id = try rf.emit(bb, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = -1 });
-            _ = try rf.emit(bb, .{ .id = 0, .op = .store_field, .ty = .void_t, .a = state_p, .b = term_id, .slot_index = 0 });
-            const prom = try rf.emit(bb, .{ .id = 0, .op = .load_field, .ty = .raw_ptr_t, .a = state_p, .slot_index = 1 });
-            const args = try rf.emitCallArgs(&.{ rt_p, prom, val_p });
-            _ = try rf.emit(bb, .{
+
+    // Pre-allocate cloned intra-segment blocks for any source block that starts a new CFG block
+    // within a segment (after the first block of that segment).
+    const src_block_to_rf = try allocator.alloc(?ir.BlockId, src.blocks.items.len);
+    defer allocator.free(src_block_to_rf);
+    @memset(src_block_to_rf, null);
+
+    var seg_first_block_assigned = try allocator.alloc(bool, num_states);
+    defer allocator.free(seg_first_block_assigned);
+    @memset(seg_first_block_assigned, false);
+
+    {
+        var scan_seg: u32 = 0;
+        for (src.blocks.items, 0..) |blk, bi| {
+            if (blk.is_dead) continue;
+            if (!seg_first_block_assigned[scan_seg]) {
+                src_block_to_rf[bi] = state_blocks[scan_seg];
+                seg_first_block_assigned[scan_seg] = true;
+            } else {
+                src_block_to_rf[bi] = try rf.addBlock();
+            }
+            for (blk.insts.items) |iid| {
+                const ins = src.insts.items[iid];
+                if (!ins.dead and ins.op == .coro_suspend) {
+                    scan_seg += 1;
+                    seg_first_block_assigned[scan_seg] = true;
+                }
+            }
+        }
+    }
+
+    const val_map = try allocator.alloc(ir.ValueId, n_insts);
+    defer allocator.free(val_map);
+    @memset(val_map, ir.NONE_VAL);
+
+    const Helper = struct {
+        fn resolveOp(
+            rf_fn: *ir.FunctionIr,
+            src_fn: *const ir.FunctionIr,
+            cur_bb: ir.BlockId,
+            st_ptr: ir.ValueId,
+            slots: []const ?u16,
+            vmap: []ir.ValueId,
+            orig_v: ir.ValueId,
+        ) !ir.ValueId {
+            if (orig_v == ir.NONE_VAL or orig_v >= src_fn.insts.items.len) return ir.NONE_VAL;
+            if (vmap[orig_v] != ir.NONE_VAL) return vmap[orig_v];
+            if (slots[orig_v]) |sl| {
+                const ty = src_fn.insts.items[orig_v].ty;
+                const loaded = try rf_fn.emit(cur_bb, .{
+                    .id = 0,
+                    .op = .load_field,
+                    .ty = ty,
+                    .a = st_ptr,
+                    .slot_index = sl,
+                });
+                vmap[orig_v] = loaded;
+                return loaded;
+            }
+            return ir.NONE_VAL;
+        }
+    };
+
+    var cur_emit_seg: u32 = 0;
+    var tmp_args: std.ArrayListUnmanaged(ir.ValueId) = .empty;
+    defer tmp_args.deinit(allocator);
+
+    for (src.blocks.items, 0..) |blk, bi| {
+        if (blk.is_dead) continue;
+        var cur_bb = src_block_to_rf[bi] orelse state_blocks[cur_emit_seg];
+
+        for (blk.insts.items) |iid| {
+            const ins = src.insts.items[iid];
+            if (ins.dead) continue;
+            if (ins.op == .param) continue;
+
+            if (ins.op == .coro_suspend) {
+                const awaited = if (ins.a != ir.NONE_VAL)
+                    try Helper.resolveOp(&rf, src, cur_bb, state_p, slot_of, val_map, ins.a)
+                else
+                    val_p;
+                const next_id = try rf.emit(cur_bb, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = @intCast(cur_emit_seg + 1) });
+                _ = try rf.emit(cur_bb, .{ .id = 0, .op = .store_field, .ty = .void_t, .a = state_p, .b = next_id, .slot_index = 0 });
+                const resume_fn_p = try rf.emit(cur_bb, .{ .id = 0, .op = .load_field, .ty = .raw_ptr_t, .a = state_p, .slot_index = 2 });
+                // NaN-box-safe 4-arg C ABI: __home_rt_await_attach_val(rt, awaited_val, resume_fn, state_ptr)
+                const args = try rf.emitCallArgs(&.{ rt_p, if (awaited != ir.NONE_VAL) awaited else val_p, resume_fn_p, state_p });
+                _ = try rf.emit(cur_bb, .{
+                    .id = 0,
+                    .op = .call_static,
+                    .ty = .void_t,
+                    .symbol = attach_sym,
+                    .args_start = args.start,
+                    .args_len = args.len,
+                });
+                _ = try rf.emit(cur_bb, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = done_bb });
+
+                // Switch to the continuation state block and reset per-segment SSA value cache!
+                cur_emit_seg += 1;
+                cur_bb = state_blocks[cur_emit_seg];
+                @memset(val_map, ir.NONE_VAL);
+                val_map[iid] = val_p;
+                // If this suspend's result itself is live across a later suspend, spill it immediately.
+                if (slot_of[iid]) |sl| {
+                    _ = try rf.emit(cur_bb, .{
+                        .id = 0,
+                        .op = .store_field,
+                        .ty = .void_t,
+                        .a = state_p,
+                        .b = val_p,
+                        .slot_index = sl,
+                    });
+                }
+                continue;
+            }
+
+            if (ins.op == .ret) {
+                const ret_v = if (ins.a != ir.NONE_VAL)
+                    try Helper.resolveOp(&rf, src, cur_bb, state_p, slot_of, val_map, ins.a)
+                else
+                    val_p;
+                const term_id = try rf.emit(cur_bb, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = -1 });
+                _ = try rf.emit(cur_bb, .{ .id = 0, .op = .store_field, .ty = .void_t, .a = state_p, .b = term_id, .slot_index = 0 });
+                const prom = try rf.emit(cur_bb, .{ .id = 0, .op = .load_field, .ty = .raw_ptr_t, .a = state_p, .slot_index = 1 });
+                const rargs = try rf.emitCallArgs(&.{ rt_p, prom, if (ret_v != ir.NONE_VAL) ret_v else val_p });
+                _ = try rf.emit(cur_bb, .{
+                    .id = 0,
+                    .op = .call_static,
+                    .ty = .void_t,
+                    .symbol = resolve_sym,
+                    .args_start = rargs.start,
+                    .args_len = rargs.len,
+                });
+                _ = try rf.emit(cur_bb, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = done_bb });
+                continue;
+            }
+
+            // Clone real instruction with remapped operands, call arguments, symbols, and branch targets.
+            var cloned = ins;
+            cloned.id = 0;
+            cloned.a = try Helper.resolveOp(&rf, src, cur_bb, state_p, slot_of, val_map, ins.a);
+            cloned.b = try Helper.resolveOp(&rf, src, cur_bb, state_p, slot_of, val_map, ins.b);
+            cloned.c = try Helper.resolveOp(&rf, src, cur_bb, state_p, slot_of, val_map, ins.c);
+            if (ins.symbol) |sym| {
+                cloned.symbol = try rf.internSymbol(sym);
+            }
+            if (ins.args_len > 0) {
+                tmp_args.clearRetainingCapacity();
+                for (src.argSlice(ins)) |av| {
+                    try tmp_args.append(allocator, try Helper.resolveOp(&rf, src, cur_bb, state_p, slot_of, val_map, av));
+                }
+                const ca = try rf.emitCallArgs(tmp_args.items);
+                cloned.args_start = ca.start;
+                cloned.args_len = ca.len;
+            }
+            if (ins.op == .br) {
+                cloned.target_block = if (ins.target_block < src_block_to_rf.len)
+                    (src_block_to_rf[ins.target_block] orelse done_bb)
+                else
+                    done_bb;
+            } else if (ins.op == .br_if) {
+                cloned.target_block = if (ins.target_block < src_block_to_rf.len)
+                    (src_block_to_rf[ins.target_block] orelse done_bb)
+                else
+                    done_bb;
+                cloned.else_block = if (ins.else_block < src_block_to_rf.len)
+                    (src_block_to_rf[ins.else_block] orelse done_bb)
+                else
+                    done_bb;
+            }
+            if (ins.catch_block) |cb| {
+                cloned.catch_block = if (cb < src_block_to_rf.len) src_block_to_rf[cb] else null;
+            }
+
+            const new_id = try rf.emit(cur_bb, cloned);
+            val_map[iid] = new_id;
+            if (slot_of[iid]) |sl| {
+                _ = try rf.emit(cur_bb, .{
+                    .id = 0,
+                    .op = .store_field,
+                    .ty = .void_t,
+                    .a = state_p,
+                    .b = new_id,
+                    .slot_index = sl,
+                });
+            }
+        }
+    }
+
+    // Ensure every state block (and any cloned block) has a valid terminator.
+    for (state_blocks) |sb| {
+        if (!isBlockTerminated(&rf, sb)) {
+            const term_id = try rf.emit(sb, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = -1 });
+            _ = try rf.emit(sb, .{ .id = 0, .op = .store_field, .ty = .void_t, .a = state_p, .b = term_id, .slot_index = 0 });
+            const prom = try rf.emit(sb, .{ .id = 0, .op = .load_field, .ty = .raw_ptr_t, .a = state_p, .slot_index = 1 });
+            const rargs = try rf.emitCallArgs(&.{ rt_p, prom, val_p });
+            _ = try rf.emit(sb, .{
                 .id = 0,
                 .op = .call_static,
                 .ty = .void_t,
                 .symbol = resolve_sym,
-                .args_start = args.start,
-                .args_len = args.len,
+                .args_start = rargs.start,
+                .args_len = rargs.len,
             });
-            _ = try rf.emit(bb, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = done_bb });
+            _ = try rf.emit(sb, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = done_bb });
         }
     }
     _ = try rf.emit(done_bb, .{ .id = 0, .op = .ret, .ty = .void_t });
@@ -183,6 +447,30 @@ pub fn lowerCoroutine(allocator: std.mem.Allocator, src: *const ir.FunctionIr) !
         .state_layout = layout,
         .resume_fn = rf,
     };
+}
+
+/// Scan `mod` for functions containing `coro_suspend` points, lower each to a stackless
+/// `<fn>__resume` state machine, and append the generated resume functions to `mod.functions`.
+pub fn lowerModuleCoroutines(allocator: std.mem.Allocator, mod: *ir.ModuleIr) !usize {
+    const orig_len = mod.functions.items.len;
+    var lowered: usize = 0;
+    for (0..orig_len) |fi| {
+        const f = &mod.functions.items[fi];
+        var has_suspend = false;
+        for (f.insts.items) |ins| {
+            if (!ins.dead and ins.op == .coro_suspend) {
+                has_suspend = true;
+                break;
+            }
+        }
+        if (!has_suspend) continue;
+        var res = try lowerCoroutine(allocator, f);
+        res.state_layout.deinit(allocator);
+        errdefer res.resume_fn.deinit();
+        try mod.functions.append(allocator, res.resume_fn);
+        lowered += 1;
+    }
+    return lowered;
 }
 
 test "lowerCoroutine transforms async function with 2 await points into verified stackless state machine (#1085)" {
@@ -207,7 +495,7 @@ test "lowerCoroutine transforms async function with 2 await points into verified
     // Slot 3 (nanbox param) = 0 (GC-traced)!
     try testing.expectEqual(@as(u64, 0b111), res.state_layout.unboxedBitmap());
 
-    // Verify rejection path and 4-arg __home_rt_await_attach ABI are both emitted!
+    // Verify rejection path and 4-arg NaN-box-safe __home_rt_await_attach_val ABI are both emitted!
     var saw_reject = false;
     var attach_count: usize = 0;
     for (res.resume_fn.insts.items) |ins| {
@@ -216,7 +504,7 @@ test "lowerCoroutine transforms async function with 2 await points into verified
             if (std.mem.eql(u8, sym, "__home_rt_promise_reject")) {
                 saw_reject = true;
                 try testing.expectEqual(@as(u16, 3), ins.args_len);
-            } else if (std.mem.eql(u8, sym, "__home_rt_await_attach")) {
+            } else if (std.mem.eql(u8, sym, "__home_rt_await_attach_val")) {
                 attach_count += 1;
                 try testing.expectEqual(@as(u16, 4), ins.args_len);
             }
@@ -224,5 +512,58 @@ test "lowerCoroutine transforms async function with 2 await points into verified
     }
     try testing.expect(saw_reject);
     try testing.expectEqual(@as(usize, 2), attach_count);
+    try ir.verifyFunction(&res.resume_fn);
+}
+
+test "lowerCoroutine Wave 12B: preserves real body arithmetic and spills/reloads cross-suspend live values" {
+    const testing = std.testing;
+    // async function compute(x: i64): i64 {
+    //   const doubled = x + x;          // defined in seg 0, live across BOTH awaits!
+    //   const a = await doubled;        // suspend 0 (result `a` live across suspend 1!)
+    //   const mid = a + doubled;        // seg 1 arithmetic
+    //   const b = await mid;            // suspend 1
+    //   return a + b + doubled;         // seg 2 arithmetic
+    // }
+    var f = try ir.FunctionIr.init(testing.allocator, "compute", .i64_t);
+    defer f.deinit();
+    f.is_async = true;
+    try f.param_types.append(testing.allocator, .i64_t);
+
+    const bb0 = try f.addBlock();
+    const x = try f.emit(bb0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 0 });
+    const doubled = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = x, .b = x });
+    const a = try f.emit(bb0, .{ .id = 0, .op = .coro_suspend, .ty = .i64_t, .a = doubled });
+    const mid = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = a, .b = doubled });
+    const b = try f.emit(bb0, .{ .id = 0, .op = .coro_suspend, .ty = .i64_t, .a = mid });
+    const ab = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = a, .b = b });
+    const total = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = ab, .b = doubled });
+    _ = try f.emit(bb0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = total });
+
+    var res = try lowerCoroutine(testing.allocator, &f);
+    defer res.deinit(testing.allocator);
+
+    // Header (3) + param x (1) + cross-suspend live values (`doubled`, `a`) (2) = 6 slots!
+    try testing.expectEqual(@as(usize, 6), res.state_layout.live_slot_types.items.len);
+    // All 6 slots are unboxed scalars/raw pointers -> low 6 bits = 0b111111!
+    try testing.expectEqual(@as(u64, 0b111111), res.state_layout.unboxedBitmap());
+
+    // All 4 `add_i64` body ops MUST be preserved in the lowered resume function, and cross-suspend
+    // slots 4 & 5 MUST be stored before suspend and reloaded after suspend!
+    var add_count: usize = 0;
+    var saw_spill_slot4 = false;
+    var saw_reload_slot4 = false;
+    var saw_spill_slot5 = false;
+    var saw_reload_slot5 = false;
+    for (res.resume_fn.insts.items) |ins| {
+        if (ins.dead) continue;
+        if (ins.op == .add_i64) add_count += 1;
+        if (ins.op == .store_field and ins.slot_index == 4) saw_spill_slot4 = true;
+        if (ins.op == .load_field and ins.slot_index == 4) saw_reload_slot4 = true;
+        if (ins.op == .store_field and ins.slot_index == 5) saw_spill_slot5 = true;
+        if (ins.op == .load_field and ins.slot_index == 5) saw_reload_slot5 = true;
+    }
+    try testing.expectEqual(@as(usize, 4), add_count);
+    try testing.expect(saw_spill_slot4 and saw_reload_slot4);
+    try testing.expect(saw_spill_slot5 and saw_reload_slot5);
     try ir.verifyFunction(&res.resume_fn);
 }
