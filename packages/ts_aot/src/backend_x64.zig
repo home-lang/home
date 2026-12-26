@@ -2024,6 +2024,11 @@ pub const X64SsaBackend = struct {
                     }
                     return;
                 }
+                if (bits == 0 and plan.locs[inst.id] == .spill) {
+                    // Single-instruction direct immediate zero store to spill slot!
+                    try self.emitMovMemImm32(spillBase(plan), plan.locs[inst.id].spill, 0);
+                    return;
+                }
                 const dst: x64.Register = if (plan.locs[inst.id] == .reg) plan.locs[inst.id].reg else .rax;
                 if (bits == 0) {
                     try self.asm_buf.xorReg32Reg32(dst, dst);
@@ -2086,8 +2091,14 @@ pub const X64SsaBackend = struct {
                     return;
                 }
                 if (plan.locs[inst.b] == .inline_const) {
+                    const imm = plan.locs[inst.b].inline_const;
+                    if (plan.locs[inst.a] == .spill and fitsI32(imm)) {
+                        // Single-instruction direct `mov qword ptr [spillBase + off], imm32`!
+                        try self.emitMovMemImm32(spillBase(plan), plan.locs[inst.a].spill, @intCast(imm));
+                        return;
+                    }
                     const dst: x64.Register = if (plan.locs[inst.a] == .reg) plan.locs[inst.a].reg else .rax;
-                    try self.emitLoadImm64(dst, plan.locs[inst.b].inline_const, false);
+                    try self.emitLoadImm64(dst, imm, false);
                     try self.storeRegToVal(plan, inst.a, dst);
                 } else {
                     const src = try self.loadValToReg(plan, inst.b, .rax);
@@ -3517,9 +3528,24 @@ pub const X64SsaBackend = struct {
                             return;
                         }
                         try self.asm_buf.movRegMem(.r10, ra, 8); // r10 = len
-                        try self.asm_buf.cmpRegImm(.r10, @intCast(idx_i));
-                        const br_oob = self.asm_buf.code.items.len;
-                        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x76, 0x00 }); // jbe oob (len <= idx)
+                        const br_oob = if (idx_i == 0) blk_z: {
+                            // 3-byte `test r10, r10` + 2-byte `jz oob` (5B vs 9B!)
+                            try self.asm_buf.testRegReg(.r10, .r10);
+                            const p = self.asm_buf.code.items.len;
+                            try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x74, 0x00 });
+                            break :blk_z p;
+                        } else if (idx_i <= 127) blk_i8: {
+                            // 4-byte `cmp r10, imm8` + 2-byte `jbe oob` (6B vs 9B!)
+                            try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x49, 0x83, 0xFA, @intCast(idx_i) });
+                            const p = self.asm_buf.code.items.len;
+                            try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x76, 0x00 });
+                            break :blk_i8 p;
+                        } else blk_i32: {
+                            try self.asm_buf.cmpRegImm(.r10, @intCast(idx_i));
+                            const p = self.asm_buf.code.items.len;
+                            try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x76, 0x00 });
+                            break :blk_i32 p;
+                        };
                         const body_start = self.asm_buf.code.items.len;
                         try self.asm_buf.movRegMem(.r10, ra, 0); // r10 = data
                         try self.asm_buf.movRegMem(dst, .r10, byte_off);
@@ -3586,9 +3612,24 @@ pub const X64SsaBackend = struct {
                         const ra = try self.loadValToReg(plan, inst.a, .rdx);
                         const rc: x64.Register = if (imm_val != null) .rax else try self.loadValToReg(plan, inst.c, .rax);
                         try self.asm_buf.movRegMem(.r10, ra, 8); // r10 = len
-                        try self.asm_buf.cmpRegImm(.r10, @intCast(idx_i));
-                        const br_slow = self.asm_buf.code.items.len;
-                        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x76, 0x00 }); // jbe slow (len <= idx)
+                        const br_slow = if (idx_i == 0) blk_z: {
+                            // 3-byte `test r10, r10` + 2-byte `jz slow` (5B vs 9B!)
+                            try self.asm_buf.testRegReg(.r10, .r10);
+                            const p = self.asm_buf.code.items.len;
+                            try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x74, 0x00 });
+                            break :blk_z p;
+                        } else if (idx_i <= 127) blk_i8: {
+                            // 4-byte `cmp r10, imm8` + 2-byte `jbe slow` (6B vs 9B!)
+                            try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x49, 0x83, 0xFA, @intCast(idx_i) });
+                            const p = self.asm_buf.code.items.len;
+                            try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x76, 0x00 });
+                            break :blk_i8 p;
+                        } else blk_i32: {
+                            try self.asm_buf.cmpRegImm(.r10, @intCast(idx_i));
+                            const p = self.asm_buf.code.items.len;
+                            try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x76, 0x00 });
+                            break :blk_i32 p;
+                        };
                         const fast_start = self.asm_buf.code.items.len;
                         try self.asm_buf.movRegMem(.r10, ra, 0); // r10 = data
                         if (imm_val) |iv| {
@@ -4503,4 +4544,34 @@ test "X64SsaBackend emits direct imm32 memory stores for store_field and packed 
     try testing.expect(std.mem.indexOf(u8, code, &.{ 0x49, 0xC7, 0x04, 0xCA, 0x00, 0x00, 0x00, 0x00 }) != null);
     // Zero reg-to-mem `[r10 + rcx*8]` store!
     try testing.expect(std.mem.indexOf(u8, code, &.{ 0x49, 0x89, 0x04, 0xCA }) == null);
+}
+
+test "X64SsaBackend emits compact TEST r10,r10 + JZ for idx-0 and CMP r10,imm8 for small-idx bounds checks" {
+    const testing = std.testing;
+    var mod = ir.ModuleIr.init(testing.allocator);
+    defer mod.deinit();
+
+    var f = try ir.FunctionIr.init(testing.allocator, "compactIdxBounds", .i64_t);
+    try f.param_types.appendSlice(testing.allocator, &.{ .js_array_t, .i64_t });
+    const b0 = try f.addBlock();
+    const arr = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .js_array_t, .imm_i64 = 0 });
+    const val = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 1 });
+    const z0 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+    const k5 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 5 });
+    _ = try f.emit(b0, .{ .id = 0, .op = .set_packed_elem, .ty = .void_t, .a = arr, .b = k5, .c = val });
+    const e0 = try f.emit(b0, .{ .id = 0, .op = .get_packed_elem, .ty = .i64_t, .a = arr, .b = z0 });
+    _ = try f.emit(b0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = e0 });
+    try mod.functions.append(testing.allocator, f);
+    try mod.verify();
+
+    var be = X64SsaBackend.init(testing.allocator, .sysv, .elf);
+    defer be.deinit();
+    try be.emitFunction(&mod.functions.items[0], &mod);
+    const code = be.asm_buf.code.items;
+    // `test r10, r10; jz` (`4D 85 D2 74`) for idx == 0!
+    try testing.expect(std.mem.indexOf(u8, code, &.{ 0x4D, 0x85, 0xD2, 0x74 }) != null);
+    // 4-byte `cmp r10, 5; jbe` (`49 83 FA 05 76`) for idx == 5!
+    try testing.expect(std.mem.indexOf(u8, code, &.{ 0x49, 0x83, 0xFA, 0x05, 0x76 }) != null);
+    // Zero 7-byte `cmp r10, imm32` (`49 81 FA`)!
+    try testing.expect(std.mem.indexOf(u8, code, &.{ 0x49, 0x81, 0xFA }) == null);
 }

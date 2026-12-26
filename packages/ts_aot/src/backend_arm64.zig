@@ -2659,9 +2659,17 @@ pub const Arm64SsaBackend = struct {
             .const_i64, .const_bool => {}, // inlined at uses
             .const_f64 => {
                 if (plan.locs[inst.id] == .none) return;
+                const bits_u: u64 = @bitCast(inst.imm_f64);
+                if (bits_u == 0 and plan.locs[inst.id] == .spill) {
+                    const off = plan.locs[inst.id].spill;
+                    if (off >= 0 and off <= 32760 and @rem(off, 8) == 0) {
+                        // Single-instruction `STR XZR, [sp, #off]` for spilled `+0.0`!
+                        try self.emitRaw32(0xF90003FF | (@as(u32, @intCast(@divExact(off, 8))) << 10));
+                        return;
+                    }
+                }
                 const d = destFpReg(plan, inst.id, FP_TMP_A);
                 // 1-instruction ARM64 `fmov d, #imm8` / `fmov d, xzr` for common FP constants!
-                const bits_u: u64 = @bitCast(inst.imm_f64);
                 if (bits_u == 0) {
                     try self.emitRaw32(0x9E6703E0 | @as(u32, d)); // fmov d, xzr
                 } else if (encodeArm64FmovImm8(bits_u)) |imm8| {
@@ -2731,8 +2739,17 @@ pub const Arm64SsaBackend = struct {
                     const d = try self.loadValToFpReg(plan, inst.b, FP_TMP_A);
                     try self.storeFpRegToVal(plan, inst.a, d);
                 } else if (plan.locs[inst.b] == .inline_const) {
+                    const imm = plan.locs[inst.b].inline_const;
+                    if (imm == 0 and plan.locs[inst.a] == .spill) {
+                        const off = plan.locs[inst.a].spill;
+                        if (off >= 0 and off <= 32760 and @rem(off, 8) == 0) {
+                            // Single-instruction `STR XZR, [sp, #off]` (zero constant materialization)!
+                            try self.emitRaw32(0xF90003FF | (@as(u32, @intCast(@divExact(off, 8))) << 10));
+                            return;
+                        }
+                    }
                     const dst = destReg(plan, inst.a, .x16);
-                    try self.asm_buf.movRegImm64(dst, plan.locs[inst.b].inline_const);
+                    try self.asm_buf.movRegImm64(dst, imm);
                     try self.storeRegToVal(plan, inst.a, dst);
                 } else {
                     const src = try self.loadValToReg(plan, inst.b, .x16);
@@ -3952,8 +3969,13 @@ pub const Arm64SsaBackend = struct {
                             return;
                         }
                         try self.asm_buf.ldrRegMem(.x17, ra, 8);
-                        try self.asm_buf.cmpRegImm(.x17, @intCast(idx_i));
-                        try self.emitRaw32(0x54000089); // b.ls +4 (len <= idx -> oob zero)
+                        if (idx_i == 0) {
+                            // Single-instruction `cbz x17, +4` (`len == 0` -> oob zero, eliminates `cmp x17, #0`!)
+                            try self.emitRaw32(0xB4000091);
+                        } else {
+                            try self.asm_buf.cmpRegImm(.x17, @intCast(idx_i));
+                            try self.emitRaw32(0x54000089); // b.ls +4 (len <= idx -> oob zero)
+                        }
                         try self.asm_buf.ldrRegMem(.x17, ra, 0);
                         if (inst.ty == .f64_t) {
                             const dst_d = destFpReg(plan, inst.id, FP_TMP_A);
@@ -4034,9 +4056,17 @@ pub const Arm64SsaBackend = struct {
                         const ra = try self.loadValToReg(plan, inst.a, .x0);
                         const rc: arm64.Assembler.Register = if (is_zero_val) .x2 else try self.loadValToReg(plan, inst.c, .x2);
                         try self.asm_buf.ldrRegMem(.x17, ra, 8); // len
-                        try self.asm_buf.cmpRegImm(.x17, @intCast(idx_i));
-                        const br_slow = self.asm_buf.getPosition();
-                        try self.asm_buf.bcond(.ls, 0);
+                        const br_slow = if (idx_i == 0) blk_cbz: {
+                            // Single-instruction `cbz x17, slow` (`len == 0` -> slow path, eliminates `cmp x17, #0`!)
+                            const pos = self.asm_buf.getPosition();
+                            try self.emitRaw32(0xB4000011);
+                            break :blk_cbz pos;
+                        } else blk_cmp: {
+                            try self.asm_buf.cmpRegImm(.x17, @intCast(idx_i));
+                            const pos = self.asm_buf.getPosition();
+                            try self.asm_buf.bcond(.ls, 0);
+                            break :blk_cmp pos;
+                        };
                         try self.asm_buf.ldrRegMem(.x8, ra, 0); // data
                         if (is_zero_val) {
                             try self.emitRaw32(0xF900001F | (@as(u32, @intCast(idx_i)) << 10) | (@as(u32, @intFromEnum(arm64.Assembler.Register.x8)) << 5));
@@ -4046,7 +4076,12 @@ pub const Arm64SsaBackend = struct {
                         const br_done = self.asm_buf.getPosition();
                         try self.asm_buf.b(0);
                         const slow_pos = self.asm_buf.getPosition();
-                        try self.asm_buf.patchBcond(br_slow, .ls, slow_pos);
+                        if (idx_i == 0) {
+                            const imm19: u32 = @intCast((slow_pos - br_slow) >> 2);
+                            std.mem.writeInt(u32, self.asm_buf.code.items[br_slow..][0..4], 0xB4000011 | ((imm19 & 0x7FFFF) << 5), .little);
+                        } else {
+                            try self.asm_buf.patchBcond(br_slow, .ls, slow_pos);
+                        }
                         try self.asm_buf.movRegReg(.x16, ra);
                         if (is_zero_val) {
                             try self.asm_buf.movRegImm64(.x2, 0);
@@ -6019,4 +6054,33 @@ test "Arm64SsaBackend emits zero-register STR XZR for packed array zero stores" 
     }
     try testing.expect(saw_imm_xzr);
     try testing.expect(saw_reg_xzr);
+}
+
+test "Arm64SsaBackend emits CBZ for index-0 packed array bounds checks" {
+    const testing = std.testing;
+    var mod = ir.ModuleIr.init(testing.allocator);
+    defer mod.deinit();
+
+    var f = try ir.FunctionIr.init(testing.allocator, "idxZeroCbz", .i64_t);
+    try f.param_types.appendSlice(testing.allocator, &.{ .js_array_t, .i64_t });
+    const b0 = try f.addBlock();
+    const arr = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .js_array_t, .imm_i64 = 0 });
+    const val = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 1 });
+    const z0 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+    _ = try f.emit(b0, .{ .id = 0, .op = .set_packed_elem, .ty = .void_t, .a = arr, .b = z0, .c = val });
+    const e0 = try f.emit(b0, .{ .id = 0, .op = .get_packed_elem, .ty = .i64_t, .a = arr, .b = z0 });
+    _ = try f.emit(b0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = e0 });
+    try mod.functions.append(testing.allocator, f);
+    try mod.verify();
+
+    var be = Arm64SsaBackend.init(testing.allocator, .macho);
+    defer be.deinit();
+    try be.emitFunction(&mod.functions.items[0], &mod);
+    var cbz_count: usize = 0;
+    var i: usize = 0;
+    while (i + 4 <= be.asm_buf.code.items.len) : (i += 4) {
+        const w = std.mem.readInt(u32, be.asm_buf.code.items[i..][0..4], .little);
+        if ((w & 0xFF00001F) == 0xB4000011) cbz_count += 1; // CBZ x17, target
+    }
+    try testing.expectEqual(@as(usize, 2), cbz_count);
 }
