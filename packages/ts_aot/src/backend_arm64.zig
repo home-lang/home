@@ -807,13 +807,13 @@ pub const Arm64SsaBackend = struct {
                             (f.insts.items[prev.b].op == .const_i64 or f.insts.items[prev.b].op == .const_bool) and
                             f.insts.items[prev.b].imm_i64 == 0 and
                             (prev.op == .cmp_eq or prev.op == .cmp_ne or
-                                (n <= 64 and (prev.op == .cmp_lt or prev.op == .cmp_ge) and f.insts.items[prev.a].ty == .i64_t)))
+                                (n <= 512 and (prev.op == .cmp_lt or prev.op == .cmp_ge) and f.insts.items[prev.a].ty == .i64_t)))
                         {
                             fused_cbz[pid] = true;
                             if (prev.a < n and def_pos[iid] > last_use_pos[prev.a]) last_use_pos[prev.a] = def_pos[iid];
                             // Further fuse single-use `bit_and(x, 1 << k)` + `cmp_eq/ne(..., 0)` + `br_if` -> single `tbz`/`tbnz`!
-                            // Conservative 64-inst cap guarantees expanded code stays well within TBZ's ±32 KB range.
-                            if (n <= 64 and (prev.op == .cmp_eq or prev.op == .cmp_ne) and prev.a < n and use_count[prev.a] == 1 and !crosses_block[prev.a] and def_block[prev.a] == bid) {
+                            // 512-inst cap keeps expanded code well within TBZ's ±32 KB (±8,192 insns) range.
+                            if (n <= 512 and (prev.op == .cmp_eq or prev.op == .cmp_ne) and prev.a < n and use_count[prev.a] == 1 and !crosses_block[prev.a] and def_block[prev.a] == bid) {
                                 const cand = f.insts.items[prev.a];
                                 if (cand.op == .bit_and and cand.a != ir.NONE_VAL and cand.a < n and !fused_shift[cand.a] and cand.b != ir.NONE_VAL and
                                     f.insts.items[cand.b].op == .const_i64 and f.insts.items[cand.b].imm_i64 != 0)
@@ -3631,6 +3631,10 @@ pub const Arm64SsaBackend = struct {
                 if (f.insts.items[inst.b].ty == .f64_t) {
                     const db = try self.loadValToFpReg(plan, inst.b, FP_TMP_B);
                     try self.emitFpStrBase(db, ra, off);
+                } else if (plan.locs[inst.b] == .inline_const and plan.locs[inst.b].inline_const == 0 and off >= 0 and off <= 32760 and (off & 7) == 0) {
+                    // Single-instruction `STR XZR, [ra, #off]` (saves `movz x17, #0` + scratch reg!)
+                    const imm12: u32 = @intCast(@as(u32, @intCast(off)) >> 3);
+                    try self.emitRaw32(0xF900001F | (imm12 << 10) | (@as(u32, @intFromEnum(ra)) << 5));
                 } else {
                     const rb = try self.loadValToReg(plan, inst.b, .x17);
                     try self.emitGprStrBase(rb, ra, off);
@@ -5692,4 +5696,32 @@ test "Arm64SsaBackend executes 24-bit add/sub, shifted neg-mul, and shift-based 
     defer testing.allocator.free(run.stdout);
     defer testing.allocator.free(run.stderr);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, run.term);
+}
+
+test "Arm64SsaBackend emits zero-register STR XZR for store_field 0" {
+    const testing = std.testing;
+    var mod = ir.ModuleIr.init(testing.allocator);
+    defer mod.deinit();
+
+    var f = try ir.FunctionIr.init(testing.allocator, "clearField", .void_t);
+    try f.param_types.append(testing.allocator, .aot_obj_t);
+    const b0 = try f.addBlock();
+    const obj = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .aot_obj_t, .imm_i64 = 0 });
+    const z0 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+    _ = try f.emit(b0, .{ .id = 0, .op = .store_field, .ty = .void_t, .a = obj, .b = z0, .slot_index = 2 });
+    _ = try f.emit(b0, .{ .id = 0, .op = .ret, .ty = .void_t });
+    try mod.functions.append(testing.allocator, f);
+    try mod.verify();
+
+    var be = Arm64SsaBackend.init(testing.allocator, .macho);
+    defer be.deinit();
+    try be.emitFunction(&mod.functions.items[0], &mod);
+    // Verify `STR XZR, [xn, #off]` (`(word & 0xFFC0001F) == 0xF900001F`).
+    var saw_str_xzr = false;
+    var i: usize = 0;
+    while (i + 4 <= be.asm_buf.code.items.len) : (i += 4) {
+        const w = std.mem.readInt(u32, be.asm_buf.code.items[i..][0..4], .little);
+        if ((w & 0xFFC0001F) == 0xF900001F) saw_str_xzr = true;
+    }
+    try testing.expect(saw_str_xzr);
 }
