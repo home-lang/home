@@ -663,8 +663,12 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           this.shouldKeepAlive = false;
           this._headers.set('connection', { name: 'Connection', value: 'close' });
         }
-      } else if (this.hasHeader('transfer-encoding') && String(this.getHeader('transfer-encoding')).toLowerCase().includes('chunked')) {
+      } else if (hasBody && this.hasHeader('transfer-encoding') && String(this.getHeader('transfer-encoding')).toLowerCase().includes('chunked')) {
         this.chunkedEncoding = true;
+      } else if (!hasBody && (this.statusCode === 204 || this.statusCode === 304) && this.hasHeader('transfer-encoding')) {
+        this.chunkedEncoding = false;
+        this.shouldKeepAlive = false;
+        this._headers.set('connection', { name: 'Connection', value: 'close' });
       }
 
       let head = `HTTP/1.1 ${this.statusCode} ${msg}\r\n`;
@@ -1118,11 +1122,47 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             rawBuf = res;
             if (!activeDecoder.isDone()) break;
             activeDecoder = null;
-            if (responsePending) break; // Wait until current response completes before next pipelined req
+            if (responsePending) {
+            if (!activeDecoder && rawBuf.byteLength > 0) {
+              const firstByte = rawBuf[0];
+              if (firstByte === 0x0d || firstByte === 0x0a) {
+                handleClientError(makeErr('HPE_INVALID_METHOD', 'Parse Error: Invalid HTTP request line'));
+                return;
+              }
+              const nlIdx = rawBuf.indexOf(0x0a);
+              if (nlIdx !== -1) {
+                const peekLine = rawBuf.subarray(0, nlIdx).toString('latin1').replace(/\r$/, '');
+                const peekParts = peekLine.split(' ');
+                if (peekParts.length !== 3 || !peekParts[2].startsWith('HTTP/')) {
+                  handleClientError(makeErr('HPE_INVALID_METHOD', 'Parse Error: Invalid HTTP request line'));
+                  return;
+                }
+              }
+            }
+            break;
+          } // Wait until current response completes before next pipelined req
             continue;
           }
 
-          if (responsePending) break;
+          if (responsePending) {
+            if (!activeDecoder && rawBuf.byteLength > 0) {
+              const firstByte = rawBuf[0];
+              if (firstByte === 0x0d || firstByte === 0x0a) {
+                handleClientError(makeErr('HPE_INVALID_METHOD', 'Parse Error: Invalid HTTP request line'));
+                return;
+              }
+              const nlIdx = rawBuf.indexOf(0x0a);
+              if (nlIdx !== -1) {
+                const peekLine = rawBuf.subarray(0, nlIdx).toString('latin1').replace(/\r$/, '');
+                const peekParts = peekLine.split(' ');
+                if (peekParts.length !== 3 || !peekParts[2].startsWith('HTTP/')) {
+                  handleClientError(makeErr('HPE_INVALID_METHOD', 'Parse Error: Invalid HTTP request line'));
+                  return;
+                }
+              }
+            }
+            break;
+          }
           const headEnd = rawBuf.indexOf(CRLF2_BUF);
           const headerLen = headEnd === -1 ? rawBuf.byteLength : headEnd;
           if (headerLen > this.maxHeaderSize) {
@@ -1289,7 +1329,25 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             this.emit('request', req, res);
           }
 
-          if (responsePending) break;
+          if (responsePending) {
+            if (!activeDecoder && rawBuf.byteLength > 0) {
+              const firstByte = rawBuf[0];
+              if (firstByte === 0x0d || firstByte === 0x0a) {
+                handleClientError(makeErr('HPE_INVALID_METHOD', 'Parse Error: Invalid HTTP request line'));
+                return;
+              }
+              const nlIdx = rawBuf.indexOf(0x0a);
+              if (nlIdx !== -1) {
+                const peekLine = rawBuf.subarray(0, nlIdx).toString('latin1').replace(/\r$/, '');
+                const peekParts = peekLine.split(' ');
+                if (peekParts.length !== 3 || !peekParts[2].startsWith('HTTP/')) {
+                  handleClientError(makeErr('HPE_INVALID_METHOD', 'Parse Error: Invalid HTTP request line'));
+                  return;
+                }
+              }
+            }
+            break;
+          }
         }
       };
 
@@ -1485,6 +1543,14 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
   class ClientRequest extends OutgoingMessage {
     constructor(input, options, cb) {
       super();
+      const decodeUrlAuth = (u) => {
+        if (!u.username && !u.password) return undefined;
+        let user = u.username || '';
+        let pass = u.password || '';
+        try { user = decodeURIComponent(user); } catch {}
+        try { pass = decodeURIComponent(pass); } catch {}
+        return `${user}:${pass}`;
+      };
       let opts = {};
       if (typeof input === 'string') {
         const u = new URL(input);
@@ -1493,7 +1559,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           hostname: u.hostname,
           port: u.port ? Number(u.port) : (u.protocol === 'https:' ? 443 : 80),
           path: (u.pathname || '/') + (u.search || ''),
-          auth: u.username ? `${u.username}:${u.password}` : undefined,
+          auth: decodeUrlAuth(u),
         };
         if (typeof options === 'function') { cb = options; }
         else if (options && typeof options === 'object') { opts = Object.assign(opts, options); }
@@ -1503,7 +1569,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           hostname: input.hostname,
           port: input.port ? Number(input.port) : (input.protocol === 'https:' ? 443 : 80),
           path: (input.pathname || '/') + (input.search || ''),
-          auth: input.username ? `${input.username}:${input.password}` : undefined,
+          auth: decodeUrlAuth(input),
         };
         if (typeof options === 'function') { cb = options; }
         else if (options && typeof options === 'object') { opts = Object.assign(opts, options); }
@@ -1530,12 +1596,8 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       } else {
         this.method = 'GET';
       }
+      this._path = '/';
       this.path = opts.path || '/';
-      if (typeof this.path === 'string' && /[^\x21-\x7e\x80-\xff]/.test(this.path)) {
-        const e = new TypeError('Request path contains unescaped characters');
-        e.code = 'ERR_UNESCAPED_CHARACTERS';
-        throw e;
-      }
       const expectedProtocol = opts._defaultProtocol || (opts.agent && opts.agent.protocol) || 'http:';
       this.protocol = opts.protocol || expectedProtocol;
       if (this.protocol !== expectedProtocol && !opts.createConnection) {
@@ -1633,7 +1695,8 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         this._headers.set('authorization', { name: 'Authorization', value: 'Basic ' + Buffer.from(opts.auth).toString('base64') });
       }
       if (this._setDefaultHeaders && !this.hasHeader('connection')) {
-        this._headers.set('connection', { name: 'Connection', value: (this._agent && this._agent.keepAlive) ? 'keep-alive' : 'close' });
+        const useKeepAlive = Boolean(this._agent && (this._agent.keepAlive || this._agent.maxSockets < Infinity));
+        this._headers.set('connection', { name: 'Connection', value: useKeepAlive ? 'keep-alive' : 'close' });
       }
 
       if (typeof cb === 'function') this.once('response', cb);
@@ -1739,6 +1802,19 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       } else {
         this._openNewSocket();
       }
+    }
+
+    get path() {
+      return this._path;
+    }
+
+    set path(val) {
+      if (typeof val === 'string' && /[^\x21-\x7e\x80-\xff]/.test(val)) {
+        const e = new TypeError('Request path contains unescaped characters');
+        e.code = 'ERR_UNESCAPED_CHARACTERS';
+        throw e;
+      }
+      this._path = val;
     }
 
     _releaseOrCloseSocket(sock, res) {
