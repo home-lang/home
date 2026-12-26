@@ -2886,6 +2886,27 @@ pub export fn __home_rt_usp_to_string(usp_opt: ?*const UrlSearchParams) callconv
     return __home_rt_str_from_lit(dst, w);
 }
 
+fn uspCollectField(usp_opt: ?*const UrlSearchParams, want_val: bool) ?*PackedArray {
+    const usp = usp_opt orelse return __home_rt_packed_arr_new(4);
+    const n: usize = @intCast(usp.len);
+    const out = __home_rt_packed_arr_new(@max(n, 4)) orelse return null;
+    if (usp.entries) |ents| {
+        for (0..n) |i| {
+            const s = if (want_val) ents[i].v else ents[i].k;
+            _ = __home_rt_packed_arr_push(out, @intFromPtr(s));
+        }
+    }
+    return out;
+}
+
+pub export fn __home_rt_usp_keys(usp_opt: ?*const UrlSearchParams) callconv(.c) ?*PackedArray {
+    return uspCollectField(usp_opt, false);
+}
+
+pub export fn __home_rt_usp_values(usp_opt: ?*const UrlSearchParams) callconv(.c) ?*PackedArray {
+    return uspCollectField(usp_opt, true);
+}
+
 pub const AotUrl = extern struct {
     parts: [11]?*SimpleStr = @splat(null),
 };
@@ -3089,7 +3110,23 @@ pub export fn __home_rt_ab_byte_len(ab_opt: ?*const ByteBuf) callconv(.c) i64 {
     return @intCast(ab.len);
 }
 
-/// DataView integer reader: kind 0=i8, 1=u8, 2=i16, 3=u16, 4=i32, 5=u32.
+pub export fn __home_rt_ab_slice(ab_opt: ?*const ByteBuf, start_raw: i64, end_raw: i64) callconv(.c) ?*ByteBuf {
+    const ab = ab_opt orelse return __home_rt_ab_new(0);
+    const len_i: i64 = @intCast(ab.len);
+    const s = std.math.clamp(if (start_raw < 0) len_i + start_raw else start_raw, 0, len_i);
+    const e = std.math.clamp(if (end_raw < 0) len_i + end_raw else end_raw, 0, len_i);
+    const span: usize = if (e > s) @intCast(e - s) else 0;
+    const out = __home_rt_ab_new(@intCast(span)) orelse return null;
+    if (span > 0) {
+        const s_off: usize = @intCast(s);
+        if (ab.data) |src| {
+            if (out.data) |dst| @memcpy(dst[0..span], src[s_off .. s_off + span]);
+        }
+    }
+    return out;
+}
+
+/// DataView integer reader: kind 0=i8, 1=u8, 2=i16, 3=u16, 4=i32, 5=u32, 6=i64/u64.
 pub export fn __home_rt_ab_get_int(ab_opt: ?*const ByteBuf, off_raw: i64, kind: i64, le: i64) callconv(.c) i64 {
     const ab = ab_opt orelse return 0;
     const data = ab.data orelse return 0;
@@ -3104,11 +3141,12 @@ pub export fn __home_rt_ab_get_int(ab_opt: ?*const ByteBuf, off_raw: i64, kind: 
         3 => if (off + 2 <= n) @as(i64, std.mem.readInt(u16, data[off .. off + 2][0..2], endian)) else 0,
         4 => if (off + 4 <= n) @as(i64, std.mem.readInt(i32, data[off .. off + 4][0..4], endian)) else 0,
         5 => if (off + 4 <= n) @as(i64, std.mem.readInt(u32, data[off .. off + 4][0..4], endian)) else 0,
+        6 => if (off + 8 <= n) std.mem.readInt(i64, data[off .. off + 8][0..8], endian) else 0,
         else => 0,
     };
 }
 
-/// DataView integer writer: kind 0=i8, 1=u8, 2=i16, 3=u16, 4=i32, 5=u32.
+/// DataView integer writer: kind 0=i8, 1=u8, 2=i16, 3=u16, 4=i32, 5=u32, 6=i64/u64.
 pub export fn __home_rt_ab_set_int(ab_opt: ?*ByteBuf, off_raw: i64, kind: i64, val: i64, le: i64) callconv(.c) void {
     const ab = ab_opt orelse return;
     const data = ab.data orelse return;
@@ -3123,6 +3161,7 @@ pub export fn __home_rt_ab_set_int(ab_opt: ?*ByteBuf, off_raw: i64, kind: i64, v
         },
         2, 3 => if (off + 2 <= n) std.mem.writeInt(u16, data[off .. off + 2][0..2], @truncate(uv), endian),
         4, 5 => if (off + 4 <= n) std.mem.writeInt(u32, data[off .. off + 4][0..4], @truncate(uv), endian),
+        6 => if (off + 8 <= n) std.mem.writeInt(u64, data[off .. off + 8][0..8], uv, endian),
         else => {},
     }
 }
@@ -5160,6 +5199,8 @@ test "Wave 8C runtime safety & spec regressions: ECMA float format, JSON surroga
     __home_rt_usp_sort(usp);
     try testing.expectEqual(@as(i64, 3), __home_rt_usp_size(usp));
     try testing.expectEqualStrings("a=hello+world&a=3&b=99", __home_rt_usp_to_string(usp).?.slice());
+    try testing.expectEqual(@as(u64, 3), __home_rt_usp_keys(usp).?.len);
+    try testing.expectEqual(@as(u64, 3), __home_rt_usp_values(usp).?.len);
 
     const ab = __home_rt_ab_new(16).?;
     __home_rt_ab_set_int(ab, 0, 2, -1234, 0);
@@ -5168,6 +5209,14 @@ test "Wave 8C runtime safety & spec regressions: ECMA float format, JSON surroga
     try testing.expectEqual(@as(i64, -1234), __home_rt_ab_get_int(ab, 0, 2, 0));
     try testing.expectEqual(@as(i64, 0xABCD), __home_rt_ab_get_int(ab, 2, 3, 1));
     try testing.expectEqual(@as(f64, 3.141592653589793), __home_rt_ab_get_float(ab, 8, 1, 1));
+    const ab64 = __home_rt_ab_new(16).?;
+    __home_rt_ab_set_int(ab64, 0, 6, 0x0102030405060708, 0);
+    __home_rt_ab_set_int(ab64, 8, 6, -9876543210123, 1);
+    try testing.expectEqual(@as(i64, 0x0102030405060708), __home_rt_ab_get_int(ab64, 0, 6, 0));
+    try testing.expectEqual(@as(i64, -9876543210123), __home_rt_ab_get_int(ab64, 8, 6, 1));
+    const sl = __home_rt_ab_slice(ab64, 8, 16).?;
+    try testing.expectEqual(@as(i64, 8), __home_rt_ab_byte_len(sl));
+    try testing.expectEqual(@as(i64, -9876543210123), __home_rt_ab_get_int(sl, 0, 6, 1));
 }
 
 // ============================================================================
