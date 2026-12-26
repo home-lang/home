@@ -38,7 +38,7 @@ pub const BinaryReader = struct {
     /// Read integer with specified endianness
     pub fn readInt(self: *BinaryReader, comptime T: type, endian: std.builtin.Endian) !T {
         const size = @sizeOf(T);
-        if (self.pos + size > self.data.len) return error.EndOfStream;
+        if (size > self.data.len - self.pos) return error.EndOfStream;
 
         var bytes: [@sizeOf(T)]u8 = undefined;
         @memcpy(&bytes, self.data[self.pos..][0..size]);
@@ -50,7 +50,7 @@ pub const BinaryReader = struct {
     /// Read struct from binary data
     pub fn readStruct(self: *BinaryReader, comptime T: type) !T {
         const size = @sizeOf(T);
-        if (self.pos + size > self.data.len) return error.EndOfStream;
+        if (size > self.data.len - self.pos) return error.EndOfStream;
 
         var result: T = undefined;
         const bytes = std.mem.asBytes(&result);
@@ -130,15 +130,15 @@ pub const BinaryReader = struct {
             if (abs_amt > self.pos) return error.SeekBeforeStart;
             self.pos -= @intCast(abs_amt);
         } else {
-            const new_pos = self.pos + @as(usize, @intCast(amt));
-            if (new_pos > self.data.len) return error.EndOfStream;
-            self.pos = new_pos;
+            const forward = std.math.cast(usize, amt) orelse return error.EndOfStream;
+            if (forward > self.data.len - self.pos) return error.EndOfStream;
+            self.pos += forward;
         }
     }
 
     /// Skip bytes
     pub fn skipBytes(self: *BinaryReader, num_bytes: usize) !void {
-        if (self.pos + num_bytes > self.data.len) return error.EndOfStream;
+        if (num_bytes > self.data.len - self.pos) return error.EndOfStream;
         self.pos += num_bytes;
     }
 
@@ -171,24 +171,22 @@ pub const BinaryReader = struct {
         return try allocator.dupe(u8, self.data[start..][0..len]);
     }
 
-    /// Read fixed-length string
+    /// Read fixed-length string (returns an exact-sized owned slice trimmed at the first NUL)
     pub fn readFixedString(self: *BinaryReader, allocator: Allocator, len: usize) ![]u8 {
-        if (self.pos + len > self.data.len) return error.EndOfStream;
+        if (len > self.data.len - self.pos) return error.EndOfStream;
 
-        const str = try allocator.dupe(u8, self.data[self.pos..][0..len]);
+        const raw = self.data[self.pos..][0..len];
         self.pos += len;
 
-        // Find null terminator if present
-        const null_pos = std.mem.indexOfScalar(u8, str, 0);
-        if (null_pos) |pos| {
-            return str[0..pos];
-        }
-
-        return str;
+        const effective_len = std.mem.indexOfScalar(u8, raw, 0) orelse raw.len;
+        return try allocator.dupe(u8, raw[0..effective_len]);
     }
 
     /// Read array of type T
     pub fn readArray(self: *BinaryReader, comptime T: type, allocator: Allocator, count: usize) ![]T {
+        if (@sizeOf(T) > 0 and count > (self.data.len - self.pos) / @sizeOf(T)) {
+            return error.EndOfStream;
+        }
         const array = try allocator.alloc(T, count);
         errdefer allocator.free(array);
 

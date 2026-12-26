@@ -86,7 +86,11 @@ pub const Symbol = struct {
         if (self.value) |value| {
             try writer.print("0x{x:0>16}", .{value});
         } else if (self.section) |section| {
-            try writer.print("ADDR({s})", .{section});
+            if (std.mem.endsWith(u8, self.name, "_end")) {
+                try writer.print("ADDR({s}) + SIZEOF({s})", .{ section, section });
+            } else {
+                try writer.print("ADDR({s})", .{section});
+            }
         } else {
             try writer.print(".", .{});
         }

@@ -113,14 +113,17 @@ pub const StandardRegions = struct {
         };
     }
 
-    // ARM64 kernel regions
+    // ARM64 kernel regions (non-overlapping kernel + user address space)
     pub fn arm64_kernel() [2]MemoryRegion {
+        const kernel_base = linker.CommonAddresses.ARM64_KERNEL_BASE;
+        const kernel_size: u64 = 0x4000_0000; // 1GB
+        const user_base = kernel_base + kernel_size;
         return .{
             // Kernel at 1MB
             MemoryRegion.init(
                 "kernel",
-                linker.CommonAddresses.ARM64_KERNEL_BASE,
-                0x4000_0000, // 1GB
+                kernel_base,
+                kernel_size,
                 .{
                     .readable = true,
                     .writable = true,
@@ -128,11 +131,11 @@ pub const StandardRegions = struct {
                     .cacheable = true,
                 },
             ),
-            // User space
+            // User space strictly above kernel
             MemoryRegion.init(
                 "user",
-                0x0000_0000_0000_1000,
-                linker.CommonAddresses.ARM64_USER_END,
+                user_base,
+                linker.CommonAddresses.ARM64_USER_END - user_base,
                 .{
                     .readable = true,
                     .writable = true,

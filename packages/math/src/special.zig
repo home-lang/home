@@ -20,9 +20,48 @@ pub const Gamma = struct {
         return lanczos(T, x);
     }
 
-    // Natural log of gamma function
+    // Natural log of |Γ(x)| computed directly in log space to avoid overflow for large x
     pub fn lgamma(comptime T: type, x: T) T {
-        return @log(gamma(T, x));
+        const pi: T = 3.14159265358979323846;
+        const log_sqrt_2pi: T = 0.91893853320467274178;
+
+        if (x <= 0.0 and @floor(x) == x) return std.math.inf(T);
+
+        if (x < 0.5) {
+            const s = @abs(@sin(pi * x));
+            if (s == 0.0) return std.math.inf(T);
+            return @log(pi / s) - lgamma(T, 1.0 - x);
+        }
+
+        if (x > 12.0) {
+            // Stirling series in log space (accurate without overflowing intermediate Γ(x))
+            const inv_x = 1.0 / x;
+            const inv_x2 = inv_x * inv_x;
+            return (x - 0.5) * @log(x) - x + log_sqrt_2pi +
+                inv_x * (1.0 / 12.0 - inv_x2 * (1.0 / 360.0 - inv_x2 / 1260.0));
+        }
+
+        const g: T = 7.0;
+        const coef = [_]T{
+            0.99999999999980993,
+            676.5203681218851,
+            -1259.1392167224028,
+            771.32342877765313,
+            -176.61502916214059,
+            12.507343278686905,
+            -0.13857109526572012,
+            9.9843695780195716e-6,
+            1.5056327351493116e-7,
+        };
+
+        const z = x - 1.0;
+        var accum: T = coef[0];
+        for (coef[1..], 0..) |c, i| {
+            accum += c / (z + @as(T, @floatFromInt(i + 1)));
+        }
+
+        const t = z + g + 0.5;
+        return log_sqrt_2pi + (z + 0.5) * @log(t) - t + @log(accum);
     }
 
     // Lanczos approximation for gamma function
@@ -189,22 +228,23 @@ pub fn zeta(comptime T: type, s: T) T {
     return sum;
 }
 
-// Exponential integral Ei(x)
+// Exponential integral Ei(x) for x > 0
 pub fn expIntegral(comptime T: type, x: T) T {
     const euler_mascheroni: T = 0.5772156649015329;
 
     if (x <= 0.0) return std.math.nan(T);
 
-    if (x < 1.0) {
-        // Series expansion
+    // Convergent power series: Ei(x) = γ + ln(x) + Σ_{n=1..∞} x^n / (n * n!)
+    if (x < 25.0) {
         var sum: T = 0.0;
         var term: T = x;
         var n: T = 1.0;
 
         var i: usize = 0;
-        while (i < 100) : (i += 1) {
-            sum += term / n;
-            if (@abs(term) < 1e-10) break;
+        while (i < 200) : (i += 1) {
+            const delta = term / n;
+            sum += delta;
+            if (@abs(delta) < 1e-12 * @abs(sum) and i > 4) break;
             n += 1.0;
             term *= x / n;
         }
@@ -212,21 +252,20 @@ pub fn expIntegral(comptime T: type, x: T) T {
         return euler_mascheroni + @log(x) + sum;
     }
 
-    // Asymptotic expansion
-    var sum: T = 0.0;
+    // Asymptotic expansion for large x: Ei(x) ~ (e^x / x) * Σ_{k=0} (k! / x^k)
+    // Truncate optimally before terms begin growing (k >= x).
+    var sum: T = 1.0;
     var term: T = 1.0;
-
     var k: T = 1.0;
-    var i: usize = 0;
-    while (i < 100) : (i += 1) {
-        const new_term = term / x;
-        sum += new_term;
-        if (@abs(new_term) < 1e-10) break;
-        term *= k;
-        k += 1.0;
+    while (k < x) : (k += 1.0) {
+        const next_term = term * (k / x);
+        if (next_term > term) break;
+        term = next_term;
+        sum += term;
+        if (term < 1e-12) break;
     }
 
-    return @exp(x) * sum / x;
+    return (@exp(x) / x) * sum;
 }
 
 test "gamma function" {

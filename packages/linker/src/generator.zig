@@ -226,7 +226,8 @@ pub const Generator = struct {
             try writer.writeAll(".");
         }
 
-        try writer.print(";{s}\n", .{vis_suffix});
+        // Closing `)` for PROVIDE/HIDDEN/... must precede the terminating `;`.
+        try writer.print("{s};\n", .{vis_suffix});
     }
 
     fn writeFooter(self: *Generator, writer: anytype) !void {

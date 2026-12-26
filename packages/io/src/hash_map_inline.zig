@@ -214,7 +214,7 @@ pub fn HashMap(comptime K: type, comptime V: type) type {
             return self.get(key) != null;
         }
 
-        /// Remove a key-value pair
+        /// Remove a key-value pair using backward-shift deletion to preserve linear-probing chains
         pub fn remove(self: *Self, key: K) bool {
             if (self.capacity == 0) return false;
 
@@ -222,13 +222,29 @@ pub fn HashMap(comptime K: type, comptime V: type) type {
             const index = self.findSlot(key, hash);
             const entry = &self.entries[index];
 
-            if (entry.occupied and entry.hash == hash and keysEqual(entry.key, key)) {
-                entry.occupied = false;
-                self.count -= 1;
-                return true;
+            if (!(entry.occupied and entry.hash == hash and keysEqual(entry.key, key))) {
+                return false;
             }
 
-            return false;
+            var hole = index;
+            var cur = (hole + 1) % self.capacity;
+            while (self.entries[cur].occupied) {
+                const ideal = self.entries[cur].hash % self.capacity;
+                const should_move = if (hole < cur)
+                    (ideal <= hole or ideal > cur)
+                else
+                    (ideal <= hole and ideal > cur);
+                if (should_move) {
+                    self.entries[hole] = self.entries[cur];
+                    hole = cur;
+                }
+                cur = (cur + 1) % self.capacity;
+                if (cur == index) break;
+            }
+
+            self.entries[hole].occupied = false;
+            self.count -= 1;
+            return true;
         }
 
         /// Clear all entries

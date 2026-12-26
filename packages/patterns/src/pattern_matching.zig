@@ -115,6 +115,13 @@ pub const PatternChecker = struct {
     }
 
     pub fn deinit(self: *PatternChecker) void {
+        for (self.errors.items) |err| {
+            self.allocator.free(err.message);
+            self.allocator.free(err.missing_patterns);
+        }
+        for (self.warnings.items) |warn| {
+            self.allocator.free(warn.message);
+        }
         self.errors.deinit();
         self.warnings.deinit();
     }
@@ -177,29 +184,39 @@ pub const PatternChecker = struct {
 
     /// Check if pattern A is subsumed by pattern B (B covers all cases of A)
     fn isPatternSubsumed(self: *PatternChecker, a: Pattern, b: Pattern) !bool {
-        _ = self;
+        // A guarded arm has a runtime predicate and can never guarantee subsumption.
+        if (b == .Guard) return false;
 
-        // Wildcard subsumes everything
-        if (b == .Wildcard) return true;
+        // Unconditional wildcard or variable pattern subsumes everything.
+        if (b == .Wildcard or b == .Variable) return true;
 
         // Same pattern kind checks
         return switch (a) {
             .Wildcard => false,
+            .Variable => false,
             .Literal => |lit_a| switch (b) {
                 .Literal => |lit_b| self.literalsEqual(lit_a.value, lit_b.value),
                 else => false,
             },
-            .Variable => true, // Variable patterns are subsumed by wildcard (checked above)
             .Enum => |enum_a| switch (b) {
-                .Enum => |enum_b| std.mem.eql(u8, enum_a.variant, enum_b.variant),
+                .Enum => |enum_b| blk: {
+                    if (!std.mem.eql(u8, enum_a.variant, enum_b.variant)) break :blk false;
+                    if (enum_b.inner_pattern) |b_inner| {
+                        const a_inner = enum_a.inner_pattern orelse break :blk false;
+                        break :blk try self.isPatternSubsumed(a_inner.*, b_inner.*);
+                    }
+                    break :blk true;
+                },
                 else => false,
             },
+            .Guard => |guard_a| try self.isPatternSubsumed(guard_a.pattern.*, b),
             else => false,
         };
     }
 
     /// Check if a type is fully covered by patterns
     fn isTypeFullyCovered(self: *PatternChecker, typ: types.Type, coverage: *PatternCoverage) !bool {
+        _ = self;
         // Wildcard pattern covers everything
         if (coverage.has_wildcard) return true;
 
@@ -239,6 +256,8 @@ pub const PatternChecker = struct {
 
     fn literalsEqual(self: *PatternChecker, a: ast.Expr, b: ast.Expr) bool {
         _ = self;
+        _ = a;
+        _ = b;
         // Simplified literal comparison
         // In reality, would need to evaluate constant expressions
         return false;
@@ -279,6 +298,31 @@ const PatternCoverage = struct {
         self.covered_strings.deinit();
     }
 
+    fn isIrrefutable(pattern: Pattern) bool {
+        return switch (pattern) {
+            .Wildcard, .Variable => true,
+            .Tuple => |tup| blk: {
+                for (tup.elements) |elem| {
+                    if (!isIrrefutable(elem.*)) break :blk false;
+                }
+                break :blk true;
+            },
+            .Struct => |st| blk: {
+                for (st.fields) |f| {
+                    if (!isIrrefutable(f.pattern.*)) break :blk false;
+                }
+                break :blk true;
+            },
+            .Or => |or_pat| blk: {
+                for (or_pat.patterns) |sub| {
+                    if (isIrrefutable(sub.*)) break :blk true;
+                }
+                break :blk false;
+            },
+            .Guard, .Literal, .Range, .Enum => false,
+        };
+    }
+
     pub fn addPattern(self: *PatternCoverage, pattern: Pattern) !void {
         switch (pattern) {
             .Wildcard => self.has_wildcard = true,
@@ -289,18 +333,22 @@ const PatternCoverage = struct {
             .Range => {},
             .Or => |or_pat| {
                 for (or_pat.patterns) |sub| {
-                    try self.addPattern(sub);
+                    try self.addPattern(sub.*);
                 }
             },
-            .Guard => |guard| {
-                // The inner pattern contributes to coverage; the guard
-                // condition does NOT — it's a runtime predicate, so a
-                // guarded arm can never prove static exhaustiveness.
-                try self.addPattern(guard.pattern.*);
+            .Guard => {
+                // Guard conditions are runtime predicates and may evaluate to false,
+                // so a guarded arm can never contribute to static exhaustiveness.
             },
-            .Struct => self.has_wildcard = true,
-            .Tuple => self.has_wildcard = true,
-            .Enum => self.has_wildcard = true,
+            .Struct => {
+                if (isIrrefutable(pattern)) self.has_wildcard = true;
+            },
+            .Tuple => {
+                if (isIrrefutable(pattern)) self.has_wildcard = true;
+            },
+            .Enum => {
+                // A single enum variant never covers all variants of the enum.
+            },
         }
     }
 

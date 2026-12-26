@@ -187,7 +187,7 @@ pub fn Ray(comptime T: type) type {
 
             const edge1 = v1.sub(v0);
             const edge2 = v2.sub(v0);
-            const h = cross3(self.direction, edge2);
+            const h = self.direction.cross(edge2);
             const a = edge1.dot(h);
 
             // Ray parallel to triangle
@@ -203,7 +203,7 @@ pub fn Ray(comptime T: type) type {
                 return null;
             }
 
-            const q = cross3(s, edge1);
+            const q = s.cross(edge1);
             const v = f * self.direction.dot(q);
 
             if (v < 0.0 or u + v > 1.0) {
@@ -268,7 +268,9 @@ pub fn LineSegment(comptime T: type) type {
         /// Get closest point on segment to a given point
         pub fn closestPointTo(self: Self, point: Vec3) Vec3 {
             const ab = self.end.sub(self.start);
-            const t = point.sub(self.start).dot(ab) / ab.dot(ab);
+            const len_sq = ab.dot(ab);
+            if (len_sq == 0) return self.start;
+            const t = point.sub(self.start).dot(ab) / len_sq;
             const clamped_t = @max(0, @min(1, t));
             return self.getPoint(clamped_t);
         }

@@ -189,7 +189,7 @@ pub fn Transform(comptime T: type) type {
             };
         }
 
-        /// Get the inverse transform
+        /// Get the inverse transform (so self.combine(self.inverse()) == identity)
         pub fn inverse(self: Self) Self {
             const inv_rot = self.rotation.conjugate();
             const inv_scale = Vec3.init(
@@ -197,11 +197,16 @@ pub fn Transform(comptime T: type) type {
                 1.0 / self.scale.y,
                 1.0 / self.scale.z,
             );
-            const inv_pos = inv_rot.rotateVector(Vec3.init(
-                -self.position.x * inv_scale.x,
-                -self.position.y * inv_scale.y,
-                -self.position.z * inv_scale.z,
+            const rotated_neg = inv_rot.rotateVector(Vec3.init(
+                -self.position.x,
+                -self.position.y,
+                -self.position.z,
             ));
+            const inv_pos = Vec3.init(
+                rotated_neg.x * inv_scale.x,
+                rotated_neg.y * inv_scale.y,
+                rotated_neg.z * inv_scale.z,
+            );
 
             return .{
                 .position = inv_pos,
@@ -230,7 +235,7 @@ pub fn Transform(comptime T: type) type {
                 @abs(self.scale.z - other.scale.z) < epsilon;
 
             // For quaternions, q and -q represent the same rotation
-            const rot_eq = self.rotation.dot(other.rotation) > (1.0 - epsilon);
+            const rot_eq = @abs(self.rotation.dot(other.rotation)) > (1.0 - epsilon);
 
             return pos_eq and scale_eq and rot_eq;
         }
@@ -263,8 +268,14 @@ pub fn TransformNode(comptime T: type) type {
             self.children.deinit();
         }
 
-        /// Set parent (removes from old parent if any)
+        /// Set parent (removes from old parent if any; rejects cycles)
         pub fn setParent(self: *Self, new_parent: ?*Self) void {
+            // Prevent self-parenting or ancestor cycles that would cause infinite recursion.
+            var ancestor = new_parent;
+            while (ancestor) |node| : (ancestor = node.parent) {
+                if (node == self) return;
+            }
+
             // Remove from old parent
             if (self.parent) |old_parent| {
                 var i: usize = 0;
