@@ -665,22 +665,23 @@ pub const LanguageServer = struct {
 
         // Format the entire document by pretty-printing the AST
         const formatted = try self.formatAST(doc.ast.?);
-        defer self.allocator.free(formatted);
+        errdefer self.allocator.free(formatted);
 
-        // Return a single edit that replaces the entire document
-        const edit = try self.allocator.create(TextEdit);
-        edit.* = .{
+        // Return a heap-allocated slice owning `formatted` (no dangling stack slice or UAF)
+        const edits = try self.allocator.alloc(TextEdit, 1);
+        const last_line_start = if (std.mem.lastIndexOfScalar(u8, doc.text, '\n')) |idx| idx + 1 else 0;
+        edits[0] = .{
             .range = Range{
                 .start = .{ .line = 0, .character = 0 },
                 .end = .{
                     .line = @intCast(std.mem.count(u8, doc.text, "\n")),
-                    .character = 0,
+                    .character = @intCast(doc.text.len - last_line_start),
                 },
             },
             .new_text = formatted,
         };
 
-        return &[_]TextEdit{edit.*};
+        return edits;
     }
 
     pub const TextEdit = struct {

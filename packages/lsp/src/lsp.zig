@@ -21,6 +21,10 @@ pub const LanguageServer = struct {
         pub fn deinit(self: *Document, allocator: std.mem.Allocator) void {
             allocator.free(self.uri);
             allocator.free(self.text);
+            if (self.ast) |program| {
+                program.deinit(allocator);
+                allocator.destroy(program);
+            }
             self.diagnostics.deinit();
         }
     };
@@ -598,11 +602,10 @@ pub const LanguageServer = struct {
         };
     }
 
-    /// Format a type annotation for display
+    /// Format a type annotation for display (always returns an allocator-owned slice)
     fn formatTypeAnnotation(self: *LanguageServer, type_ann: *const ast.TypeAnnotation) ![]const u8 {
-        _ = self;
         return switch (type_ann.*) {
-            .Simple => |simple| simple,
+            .Simple => |simple| try self.allocator.dupe(u8, simple),
             .Generic => |generic| blk: {
                 var buf = std.ArrayList(u8).init(self.allocator);
                 defer buf.deinit();
@@ -610,7 +613,9 @@ pub const LanguageServer = struct {
                 try buf.append('<');
                 for (generic.args, 0..) |arg, i| {
                     if (i > 0) try buf.appendSlice(", ");
-                    try buf.appendSlice(try self.formatTypeAnnotation(arg));
+                    const formatted_arg = try self.formatTypeAnnotation(arg);
+                    defer self.allocator.free(formatted_arg);
+                    try buf.appendSlice(formatted_arg);
                 }
                 try buf.append('>');
                 break :blk try buf.toOwnedSlice();

@@ -437,19 +437,40 @@ pub const SignatureHelpProvider = struct {
 
         const function_name = try self.allocator.dupe(u8, line_text[func_start..func_end]);
 
-        // Count commas to determine active parameter
-        var active_parameter: u32 = 0;
-        paren_depth = 0;
-        i = func_end + 1; // Start after opening paren
+        // Locate the actual opening '(' after the function name (skip whitespace)
+        var open_paren = func_end;
+        while (open_paren < character and open_paren < line_text.len and line_text[open_paren] != '(') {
+            open_paren += 1;
+        }
 
-        while (i < character) : (i += 1) {
+        // Count top-level commas, ignoring string/char literals and nested delimiters
+        var active_parameter: u32 = 0;
+        var nested_depth: usize = 0;
+        var in_string: ?u8 = null;
+        var escaped = false;
+        i = open_paren + 1;
+
+        while (i < character and i < line_text.len) : (i += 1) {
             const c = line_text[i];
 
-            if (c == '(') {
-                paren_depth += 1;
-            } else if (c == ')') {
-                paren_depth -= 1;
-            } else if (c == ',' and paren_depth == 0) {
+            if (in_string) |quote| {
+                if (escaped) {
+                    escaped = false;
+                } else if (c == '\\') {
+                    escaped = true;
+                } else if (c == quote) {
+                    in_string = null;
+                }
+                continue;
+            }
+
+            if (c == '"' or c == '\'') {
+                in_string = c;
+            } else if (c == '(' or c == '[' or c == '{') {
+                nested_depth += 1;
+            } else if (c == ')' or c == ']' or c == '}') {
+                if (nested_depth > 0) nested_depth -= 1;
+            } else if (c == ',' and nested_depth == 0) {
                 active_parameter += 1;
             }
         }

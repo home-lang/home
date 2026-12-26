@@ -46,6 +46,8 @@ pub const LSPServer = struct {
 
             // Parse JSON-RPC message
             const request = try self.parseRequest(message);
+            defer self.allocator.free(request.method);
+            defer if (request.params) |p| self.allocator.free(p);
 
             // Handle request and send response
             const response = try self.handleRequest(request);
@@ -75,14 +77,18 @@ pub const LSPServer = struct {
             // Empty line indicates end of headers
             if (trimmed.len == 0) break;
 
-            // Parse Content-Length header
-            if (std.mem.startsWith(u8, trimmed, "Content-Length: ")) {
-                const length_str = trimmed["Content-Length: ".len..];
-                content_length = try std.fmt.parseInt(usize, length_str, 10);
+            // Parse Content-Length header (case-insensitive, bounded)
+            if (std.mem.indexOfScalar(u8, trimmed, ':')) |colon| {
+                const name = std.mem.trim(u8, trimmed[0..colon], " \t");
+                if (std.ascii.eqlIgnoreCase(name, "content-length")) {
+                    const length_str = std.mem.trim(u8, trimmed[colon + 1 ..], " \t");
+                    content_length = try std.fmt.parseInt(usize, length_str, 10);
+                }
             }
         }
 
-        if (content_length == 0) return error.InvalidMessage;
+        const max_lsp_message_bytes: usize = 16 * 1024 * 1024;
+        if (content_length == 0 or content_length > max_lsp_message_bytes) return error.InvalidMessage;
 
         // Read content
         const content = try self.allocator.alloc(u8, content_length);
@@ -101,13 +107,31 @@ pub const LSPServer = struct {
 
     /// Parse JSON-RPC request
     fn parseRequest(self: *LSPServer, message: []const u8) !LSPRequest {
-        _ = self;
-        _ = message;
-        // Would use JSON parser here
+        var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, message, .{}) catch {
+            return error.InvalidMessage;
+        };
+        defer parsed.deinit();
+
+        if (parsed.value != .object) return error.InvalidMessage;
+        const obj = parsed.value.object;
+
+        const id: i64 = if (obj.get("id")) |id_val| switch (id_val) {
+            .integer => |n| n,
+            else => 0,
+        } else 0;
+
+        const method_val = obj.get("method") orelse return error.InvalidMessage;
+        if (method_val != .string) return error.InvalidMessage;
+        const method_copy = try self.allocator.dupe(u8, method_val.string);
+        errdefer self.allocator.free(method_copy);
+
+        // Preserve raw message so notification handlers can parse `params` fields directly
+        const raw_params = try self.allocator.dupe(u8, message);
+
         return LSPRequest{
-            .id = 1,
-            .method = "textDocument/completion",
-            .params = null,
+            .id = id,
+            .method = method_copy,
+            .params = raw_params,
         };
     }
 
@@ -162,15 +186,43 @@ pub const LSPServer = struct {
     }
 
     fn handleDidOpen(self: *LSPServer, request: LSPRequest) !void {
-        _ = self;
-        _ = request;
-        // Open document and parse
+        const raw = request.params orelse return;
+        var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, raw, .{}) catch return;
+        defer parsed.deinit();
+
+        if (parsed.value != .object) return;
+        const params = parsed.value.object.get("params") orelse return;
+        if (params != .object) return;
+        const td = params.object.get("textDocument") orelse return;
+        if (td != .object) return;
+        const uri_val = td.object.get("uri") orelse return;
+        const text_val = td.object.get("text") orelse return;
+        if (uri_val != .string or text_val != .string) return;
+
+        try self.workspace.openDocument(uri_val.string, text_val.string);
     }
 
     fn handleDidChange(self: *LSPServer, request: LSPRequest) !void {
-        _ = self;
-        _ = request;
-        // Update document and reparse
+        const raw = request.params orelse return;
+        var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, raw, .{}) catch return;
+        defer parsed.deinit();
+
+        if (parsed.value != .object) return;
+        const params = parsed.value.object.get("params") orelse return;
+        if (params != .object) return;
+        const td = params.object.get("textDocument") orelse return;
+        if (td != .object) return;
+        const uri_val = td.object.get("uri") orelse return;
+        if (uri_val != .string) return;
+
+        const changes = params.object.get("contentChanges") orelse return;
+        if (changes != .array or changes.array.items.len == 0) return;
+        const last_change = changes.array.items[changes.array.items.len - 1];
+        if (last_change != .object) return;
+        const text_val = last_change.object.get("text") orelse return;
+        if (text_val != .string) return;
+
+        try self.workspace.openDocument(uri_val.string, text_val.string);
     }
 
     fn handleCompletion(self: *LSPServer, request: LSPRequest) ![]const u8 {
@@ -298,6 +350,7 @@ pub const Workspace = struct {
     pub fn deinit(self: *Workspace) void {
         var doc_iter = self.documents.iterator();
         while (doc_iter.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
             entry.value_ptr.*.deinit();
         }
         self.documents.deinit();
@@ -305,7 +358,16 @@ pub const Workspace = struct {
 
     pub fn openDocument(self: *Workspace, uri: []const u8, text: []const u8) !void {
         const doc = try Document.init(self.allocator, uri, text);
-        try self.documents.put(uri, doc);
+        errdefer doc.deinit();
+
+        if (self.documents.fetchRemove(uri)) |prev| {
+            self.allocator.free(prev.key);
+            prev.value.deinit();
+        }
+
+        const owned_uri = try self.allocator.dupe(u8, uri);
+        errdefer self.allocator.free(owned_uri);
+        try self.documents.put(owned_uri, doc);
     }
 
     pub fn closeDocument(self: *Workspace, uri: []const u8) !void {
