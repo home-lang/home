@@ -846,7 +846,7 @@ globalThis.__home_tool_inspect_factory = function(deps) {
     }
 
     if (isURLValue(val)) {
-      return formatURLObject(val, indentStr, nextIndent, colors);
+      return formatURLObject(val, indentStr, nextIndent, colors, opts, depth, maxDepth);
     }
 
     if (isURLSearchParamsValue(val)) {
@@ -1083,7 +1083,11 @@ globalThis.__home_tool_inspect_factory = function(deps) {
     return out;
   }
 
-  function formatURLObject(url, indentStr, nextIndent, colors) {
+  function formatURLObject(url, indentStr, nextIndent, colors, opts, depth, maxDepth) {
+    const ctorName = getConstructorName(url) || 'URL';
+    if (typeof depth === 'number' && typeof maxDepth === 'number' && depth > maxDepth) {
+      return `${ctorName} {}`;
+    }
     const spEntries = [];
     try {
       for (const [k, v] of url.searchParams.entries()) {
@@ -1106,7 +1110,49 @@ globalThis.__home_tool_inspect_factory = function(deps) {
       `searchParams: ${spStr}`,
       `hash: ${s(url.hash)}`,
     ];
-    return `URL {\n${fields.map(f => nextIndent + f).join(',\n')}\n${indentStr}}`;
+    if (opts && opts.showHidden) {
+      const href = StringCtor(url.href || '');
+      const proto = StringCtor(url.protocol || '');
+      const user = StringCtor(url.username || '');
+      const pass = StringCtor(url.password || '');
+      const hostname = StringCtor(url.hostname || '');
+      const portStr = StringCtor(url.port || '');
+      const pathname = StringCtor(url.pathname || '');
+      const search = StringCtor(url.search || '');
+      const hash = StringCtor(url.hash || '');
+      const protocolEnd = proto.length;
+      const hasAuthority = href.slice(protocolEnd, protocolEnd + 2) === '//';
+      const authStart = hasAuthority ? protocolEnd + 2 : protocolEnd;
+      const usernameEnd = authStart + user.length;
+      const hasCreds = user.length > 0 || pass.length > 0;
+      const hostStart = hasCreds ? (usernameEnd + (pass.length > 0 ? 1 + pass.length : 0)) : authStart;
+      const hostActualStart = hasCreds ? hostStart + 1 : hostStart;
+      const hostEnd = hostActualStart + hostname.length;
+      const pathnameStart = hostEnd + (portStr.length > 0 ? 1 + portStr.length : 0);
+      const searchStart = pathnameStart + pathname.length;
+      const hashStart = searchStart + search.length;
+      const schemeTypes = { 'http:': 0, 'https:': 2, 'ws:': 3, 'ftp:': 4, 'wss:': 5, 'file:': 6 };
+      const schemeType = ObjectPrototype.hasOwnProperty.call(schemeTypes, proto) ? schemeTypes[proto] : 1;
+      const portVal = portStr.length > 0 ? Number(portStr) : null;
+      const ctxIndent = nextIndent + '  ';
+      const ctxFields = [
+        `href: ${s(href)}`,
+        `protocol_end: ${protocolEnd}`,
+        `username_end: ${usernameEnd}`,
+        `host_start: ${hostStart}`,
+        `host_end: ${hostEnd}`,
+        `pathname_start: ${pathnameStart}`,
+        `search_start: ${searchStart}`,
+        `hash_start: ${hashStart}`,
+        `port: ${portVal}`,
+        `scheme_type: ${schemeType}`,
+        `[hasPort]: [Getter]`,
+        `[hasSearch]: [Getter]`,
+        `[hasHash]: [Getter]`,
+      ];
+      fields.push(`Symbol(context): URLContext {\n${ctxFields.map(f => ctxIndent + f).join(',\n')}\n${nextIndent}}`);
+    }
+    return `${ctorName} {\n${fields.map(f => nextIndent + f).join(',\n')}\n${indentStr}}`;
   }
 
   function bunInspect(value, options) {
@@ -1293,7 +1339,7 @@ globalThis.__home_tool_inspect_factory = function(deps) {
     }
 
     if (isURLValue(val)) {
-      return formatURLObject(val, indentStr, nextIndent, Boolean(opts.colors));
+      return formatURLObject(val, indentStr, nextIndent, Boolean(opts.colors), opts, depth, maxDepth);
     }
 
     if (isURLSearchParamsValue(val)) {
