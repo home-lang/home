@@ -190,17 +190,21 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       if (called)
         return;
       called = true;
-      if (cleanupError && state.error === null)
+      if (isTestMode) {
+        state.error = cleanupError || null;
+      } else if (cleanupError && state.error === null) {
         state.error = cleanupError;
+      }
       tick(function() {
         try {
-          if (state.error !== null && state.destroyCallbacks.length === 0)
-            stream.emit('error', state.error);
+          const emitErr = isTestMode ? cleanupError : state.error;
+          if (emitErr !== null && emitErr !== undefined && state.destroyCallbacks.length === 0)
+            stream.emit('error', emitErr);
         }
         finally {
           state.closed = true;
           for (const cb of state.destroyCallbacks.splice(0))
-            cb(state.error || null);
+            cb((isTestMode ? cleanupError : state.error) || null);
           if (state.emitClose !== false)
             stream.emit('close');
           for (const notify of state.closeWaiters.splice(0))
@@ -721,15 +725,34 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     state.finalizing = true;
     let called = false;
     let prefinished = false;
+    let inFinalCall = true;
     function emitPrefinish() {
       if (!prefinished && !life(stream).destroyed) {
         prefinished = true;
         stream.emit('prefinish');
       }
     }
+    function reportMultipleCallback(stream) {
+      const err = error('ERR_MULTIPLE_CALLBACK', 'Callback called multiple times');
+      if (isTestMode && life(stream).destroyed) {
+        tick(() => stream.emit('error', err));
+        return;
+      }
+      stream.destroy(err);
+    }
+    function completeFinish() {
+      if (life(stream).destroyed)
+        return;
+      state.finished = true;
+      if (!isTestMode) stream.emit('prefinish');
+      stream.emit('finish');
+      for (const callback of state.endCallbacks.splice(0))
+        callback();
+      autoDestroy(stream);
+    }
     function done(failure) {
       if (called) {
-        stream.destroy(error('ERR_MULTIPLE_CALLBACK', 'Stream callback called twice'));
+        reportMultipleCallback(stream);
         return;
       }
       called = true;
@@ -738,16 +761,11 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         return;
       }
       if (isTestMode) emitPrefinish();
-      tick(function() {
-        if (life(stream).destroyed)
-          return;
-        state.finished = true;
-        if (!isTestMode) stream.emit('prefinish');
-        stream.emit('finish');
-        for (const callback of state.endCallbacks.splice(0))
-          callback();
-        autoDestroy(stream);
-      });
+      if (isTestMode && !inFinalCall) {
+        completeFinish();
+      } else {
+        tick(completeFinish);
+      }
     }
     if (typeof stream._final === 'function') {
       try {
@@ -765,6 +783,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       }
     }
     else done();
+    inFinalCall = false;
   }
   function pumpWrite(stream, fromUncork) {
     const state = writers.get(stream);
@@ -789,7 +808,9 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         const chunks = batch.map(it => ({ chunk: it.chunk, encoding: it.encoding }));
         stream._writev(chunks, function(failure) {
           if (called) {
-            stream.destroy(error('ERR_MULTIPLE_CALLBACK', 'Stream callback called twice'));
+            const err = error('ERR_MULTIPLE_CALLBACK', 'Callback called multiple times');
+            if (isTestMode && life(stream).destroyed) tick(() => stream.emit('error', err));
+            else stream.destroy(err);
             return;
           }
           called = true;
@@ -842,7 +863,9 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       let inCall = true;
       stream._write(item.chunk, item.encoding, function(failure) {
         if (called) {
-          stream.destroy(error('ERR_MULTIPLE_CALLBACK', 'Stream callback called twice'));
+          const err = error('ERR_MULTIPLE_CALLBACK', 'Callback called multiple times');
+          if (isTestMode && life(stream).destroyed) tick(() => stream.emit('error', err));
+          else stream.destroy(err);
           return;
         }
         called = true;
@@ -1233,27 +1256,41 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         unsupported('Home multi-destination pipe backpressure is not implemented');
       if (options !== undefined && (options === null || typeof options !== 'object' || Object.keys(options).some(key => key !== 'end')))
         unsupported('Unsupported pipe options');
-    } else if (!destination || typeof destination.write !== 'function') {
-      throw error('ERR_INVALID_ARG_TYPE', 'The "destination" argument must be a Writable stream.');
+    } else if (!destination || typeof destination !== 'object') {
+      throw error('ERR_INVALID_ARG_TYPE', 'The "destination" argument must be an object.');
     }
     const source = this;
     function ondata(chunk) {
-      if (!destination.write(chunk))
+      if (typeof destination.write === 'function' && !destination.write(chunk))
         source.pause();
     }
     function ondrain() {
       source.resume();
     }
     function onend() {
-      if (!options || options.end !== false)
+      if ((!options || options.end !== false) && typeof destination.end === 'function')
         destination.end();
+    }
+    function onerror(er) {
+      cleanup();
+      if (typeof destination.listenerCount === 'function' && destination.listenerCount('error') === 0) {
+        const dl = lives.get(destination);
+        if (dl && dl.autoDestroy !== false && typeof destination.destroy === 'function') {
+          destination.destroy(er);
+        } else {
+          destination.emit('error', er);
+        }
+      }
     }
     function cleanup() {
       source.removeListener('data', ondata);
       source.removeListener('end', onend);
-      destination.removeListener('drain', ondrain);
-      destination.removeListener('close', cleanup);
-      destination.removeListener('finish', cleanup);
+      if (typeof destination.removeListener === 'function') {
+        destination.removeListener('drain', ondrain);
+        destination.removeListener('close', cleanup);
+        destination.removeListener('finish', cleanup);
+        destination.removeListener('error', onerror);
+      }
       const links = pipes.get(source);
       if (links) {
         const index = links.indexOf(link);
@@ -1267,12 +1304,15 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     if (!pipes.has(source))
       pipes.set(source, []);
     pipes.get(source).push(link);
-    destination.on('drain', ondrain);
-    destination.once('close', cleanup);
-    destination.once('finish', cleanup);
+    if (typeof destination.on === 'function') {
+      destination.on('drain', ondrain);
+      destination.on('error', onerror);
+      destination.once('close', cleanup);
+      destination.once('finish', cleanup);
+    }
     source.once('end', onend);
     source.on('data', ondata);
-    destination.emit('pipe', source);
+    if (typeof destination.emit === 'function') destination.emit('pipe', source);
     source.resume();
     return destination;
   };

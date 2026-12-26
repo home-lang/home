@@ -1062,15 +1062,29 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
   if (typeof stream.addAbortSignal !== 'function') {
     stream.addAbortSignal = function addAbortSignal(signal, s) {
-      if (!signal || typeof signal !== 'object' || !('aborted' in signal)) {
+      if (!signal || typeof signal !== 'object' || !('aborted' in signal) || typeof signal.addEventListener !== 'function') {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "signal" argument must be an instance of AbortSignal.', TypeError);
       }
+      if (!s || typeof s !== 'object' || (typeof s.destroy !== 'function' && typeof s.cancel !== 'function' && typeof s.abort !== 'function' && !(s instanceof EventEmitter))) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "stream" argument must be an instance of Stream.', TypeError);
+      }
       const onAbort = () => {
-        const err = signal.reason !== undefined ? signal.reason : nodeErr('ABORT_ERR', 'The operation was aborted');
-        if (s && typeof s.destroy === 'function') s.destroy(err);
+        const err = new Error('The operation was aborted');
+        err.name = 'AbortError';
+        err.code = 'ABORT_ERR';
+        if (signal.reason !== undefined) err.cause = signal.reason;
+        if (typeof s.destroy === 'function') s.destroy(err);
       };
-      if (signal.aborted) onAbort();
-      else signal.addEventListener('abort', onAbort, { once: true });
+      if (signal.aborted) {
+        onAbort();
+      } else {
+        signal.addEventListener('abort', onAbort, { once: true });
+        if (typeof s.once === 'function') {
+          s.once('close', () => {
+            try { signal.removeEventListener('abort', onAbort); } catch {}
+          });
+        }
+      }
       return s;
     };
   }
