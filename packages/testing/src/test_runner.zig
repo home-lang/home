@@ -151,6 +151,14 @@ pub const TestRunner = struct {
                 context.mutex.unlock(context.runner.io);
                 return;
             }
+            if (context.runner.config.fail_fast) {
+                for (context.runner.results.items) |r| {
+                    if (r.status == .Failed or r.status == .Timeout) {
+                        context.mutex.unlock(context.runner.io);
+                        return;
+                    }
+                }
+            }
 
             const index = context.next_index;
             if (index >= context.runner.tests.items.len) {
@@ -169,6 +177,9 @@ pub const TestRunner = struct {
             };
 
             context.mutex.lockUncancelable(context.runner.io);
+            if (context.runner.config.verbose) {
+                context.runner.printTestResult(&result);
+            }
             context.runner.results.append(context.runner.allocator, result) catch |err| {
                 result.deinit();
                 if (context.first_error == null) context.first_error = err;
@@ -187,7 +198,21 @@ pub const TestRunner = struct {
         const interp = try interpreter.Interpreter.init(work_allocator, self.program);
         defer interp.deinit();
         interp.setVerboseTests(false);
-        try interp.interpret();
+        interp.interpret() catch |err| {
+            if (err == error.OutOfMemory) return err;
+            const message = try std.fmt.allocPrint(
+                work_allocator,
+                "Top-level initialization failed with error: {s}",
+                .{@errorName(err)},
+            );
+            return .{
+                .test_case = test_case,
+                .status = .Failed,
+                .duration_ms = elapsedMilliseconds(self.io, start_time),
+                .message = message,
+                .message_allocator = work_allocator,
+            };
+        };
 
         // Execute test function
         _ = interp.executeFunction(test_case.fn_decl, &.{}) catch |err| {

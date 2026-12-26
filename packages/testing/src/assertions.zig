@@ -123,6 +123,12 @@ pub const Assert = struct {
 
     /// Assert that two floating-point numbers are approximately equal
     pub fn approxEqual(comptime T: type, expected: T, actual: T, tolerance: T) !void {
+        if (@typeInfo(T) == .float) {
+            if (std.math.isNan(expected) or std.math.isNan(actual) or std.math.isNan(tolerance)) {
+                std.debug.print("Assertion failed: NaN is not approximately equal (actual: {d}, expected: {d})\n", .{ actual, expected });
+                return error.AssertionFailed;
+            }
+        }
         const diff = if (expected > actual) expected - actual else actual - expected;
         if (diff > tolerance) {
             std.debug.print("Assertion failed: {d} is not approximately equal to {d} (tolerance: {d})\n", .{ actual, expected, tolerance });

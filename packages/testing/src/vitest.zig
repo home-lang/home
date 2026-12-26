@@ -636,6 +636,14 @@ pub const ModernTest = struct {
         }
         try self.reporter.suiteStart(suite.name);
         if (suite.before_all) |hook| try hook();
+        var after_all_err: ?anyerror = null;
+        defer {
+            if (suite.after_all) |hook| {
+                hook() catch |err| {
+                    after_all_err = err;
+                };
+            }
+        }
         for (suite.tests.items) |test_case| {
             if (self.config.bail and results.failed != 0) break;
             if (only_mode and !selected and !test_case.only) {
@@ -664,7 +672,7 @@ pub const ModernTest = struct {
             if (self.config.bail and results.failed != 0) break;
             try self.runSuite(nested, only_mode, selected, results);
         }
-        if (suite.after_all) |hook| try hook();
+        if (after_all_err) |err| return err;
     }
 
     fn runTest(self: *ModernTest, suite: *Suite, test_case: Test, results: *Results) !void {
@@ -676,17 +684,34 @@ pub const ModernTest = struct {
         var attempt: usize = 0;
         while (attempt < attempts) : (attempt += 1) {
             clearFailures(self.allocator, &failures);
-            if (suite.before_each) |hook| try hook();
-            const start = Io.Clock.awake.now(self.io);
-            var expectation = Expect{ .allocator = self.allocator, .value = .{ .null_value = {} }, .failures = &failures };
-            test_case.func(&expectation) catch |err| {
-                if (err == error.OutOfMemory) return err;
-                try appendErrorFailure(self.allocator, &failures, err);
-            };
-            duration_ms = @floatFromInt(start.durationTo(Io.Clock.awake.now(self.io)).toMilliseconds());
-            const timeout = test_case.timeout_ms orelse self.config.timeout_ms;
-            if (duration_ms > @as(f64, @floatFromInt(timeout))) try appendTimeoutFailure(self.allocator, &failures, duration_ms, timeout);
-            if (suite.after_each) |hook| try hook();
+            var ran_before_each = false;
+            if (suite.before_each) |hook| {
+                hook() catch |err| {
+                    if (err == error.OutOfMemory) return err;
+                    try appendErrorFailure(self.allocator, &failures, err);
+                };
+                ran_before_each = failures.items.len == 0;
+            } else {
+                ran_before_each = true;
+            }
+            if (ran_before_each) {
+                const start = Io.Clock.awake.now(self.io);
+                var expectation = Expect{ .allocator = self.allocator, .value = .{ .null_value = {} }, .failures = &failures };
+                test_case.func(&expectation) catch |err| {
+                    if (err == error.OutOfMemory) return err;
+                    try appendErrorFailure(self.allocator, &failures, err);
+                };
+                duration_ms = @floatFromInt(start.durationTo(Io.Clock.awake.now(self.io)).toMilliseconds());
+                const timeout = test_case.timeout_ms orelse self.config.timeout_ms;
+                if (duration_ms > @as(f64, @floatFromInt(timeout))) try appendTimeoutFailure(self.allocator, &failures, duration_ms, timeout);
+            }
+            // Always run after_each teardown even when before_each or test body fails
+            if (suite.after_each) |hook| {
+                hook() catch |err| {
+                    if (err == error.OutOfMemory) return err;
+                    try appendErrorFailure(self.allocator, &failures, err);
+                };
+            }
             if (failures.items.len == 0) break;
         }
         if (failures.items.len == 0) {

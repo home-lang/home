@@ -233,6 +233,9 @@ pub const TestCache = struct {
     }
 
     fn computeFileHash(self: *TestCache, file_path: []const u8) ![32]u8 {
+        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+
+        // Hash the test file itself
         const content = try Io.Dir.cwd().readFileAlloc(
             self.io,
             file_path,
@@ -240,8 +243,53 @@ pub const TestCache = struct {
             .limited(max_test_file_bytes),
         );
         defer self.allocator.free(content);
+        hasher.update(file_path);
+        hasher.update(&.{0});
+        hasher.update(content);
+
+        // Also hash sibling `src/` .zig files so edits to implementation invalidate cache
+        if (std.fs.path.dirname(file_path)) |test_dir| {
+            if (std.fs.path.dirname(test_dir)) |pkg_dir| {
+                const src_dir_path = std.fs.path.join(self.allocator, &.{ pkg_dir, "src" }) catch null;
+                if (src_dir_path) |sdp| {
+                    defer self.allocator.free(sdp);
+                    if (Io.Dir.cwd().openDir(self.io, sdp, .{ .iterate = true })) |dir_handle| {
+                        var dir = dir_handle;
+                        defer dir.close(self.io);
+                        var names: std.ArrayList([]u8) = .empty;
+                        defer {
+                            for (names.items) |n| self.allocator.free(n);
+                            names.deinit(self.allocator);
+                        }
+                        var it = dir.iterate();
+                        while (it.next(self.io) catch null) |entry| {
+                            if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".zig")) {
+                                const dup = self.allocator.dupe(u8, entry.name) catch continue;
+                                names.append(self.allocator, dup) catch {
+                                    self.allocator.free(dup);
+                                    continue;
+                                };
+                            }
+                        }
+                        std.mem.sort([]u8, names.items, {}, struct {
+                            fn lt(_: void, a: []u8, b: []u8) bool {
+                                return std.mem.lessThan(u8, a, b);
+                            }
+                        }.lt);
+                        for (names.items) |fname| {
+                            const src_data = dir.readFileAlloc(self.io, fname, self.allocator, .limited(max_test_file_bytes)) catch continue;
+                            defer self.allocator.free(src_data);
+                            hasher.update(fname);
+                            hasher.update(&.{0});
+                            hasher.update(src_data);
+                        }
+                    } else |_| {}
+                }
+            }
+        }
+
         var digest: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(content, &digest, .{});
+        hasher.final(&digest);
         return digest;
     }
 
@@ -554,8 +602,26 @@ pub const TestRunner = struct {
 
     fn executeZigTest(_: ?*anyopaque, allocator: std.mem.Allocator, io: Io, suite: TestSuite) !TestResult {
         const start = Io.Clock.awake.now(io);
+        var argv: std.ArrayList([]const u8) = .empty;
+        defer argv.deinit(allocator);
+        var owned_flags: std.ArrayList([]u8) = .empty;
+        defer {
+            for (owned_flags.items) |flag| allocator.free(flag);
+            owned_flags.deinit(allocator);
+        }
+
+        try argv.appendSlice(allocator, &.{ "zig", "test", suite.test_file });
+        if (suite.requires_libc) {
+            try argv.append(allocator, "-lc");
+        }
+        for (suite.system_libs) |lib| {
+            const flag = try std.fmt.allocPrint(allocator, "-l{s}", .{lib});
+            try owned_flags.append(allocator, flag);
+            try argv.append(allocator, flag);
+        }
+
         var process_result = try std.process.run(allocator, io, .{
-            .argv = &.{ "zig", "test", suite.test_file },
+            .argv = argv.items,
             .stdout_limit = .limited(10 * 1024 * 1024),
             .stderr_limit = .limited(10 * 1024 * 1024),
         });

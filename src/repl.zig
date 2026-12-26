@@ -29,11 +29,17 @@ const Color = enum {
 
 pub const Repl = struct {
     allocator: std.mem.Allocator,
+    session_defs: std.ArrayList(u8),
 
     pub fn init(allocator: std.mem.Allocator) Repl {
         return .{
             .allocator = allocator,
+            .session_defs = .empty,
         };
+    }
+
+    pub fn deinit(self: *Repl) void {
+        self.session_defs.deinit(self.allocator);
     }
 
     pub fn run(self: *Repl) !void {
@@ -114,9 +120,28 @@ pub const Repl = struct {
             multi_line_buf[multi_line_len] = '\n';
             multi_line_len += 1;
 
-            // Count braces to detect multi-line input
-            for (trimmed) |c| {
-                if (c == '{' or c == '[' or c == '(') {
+            // Count braces/brackets/parens outside string literals and comments
+            var in_string: ?u8 = null;
+            var escaped = false;
+            var ti: usize = 0;
+            while (ti < trimmed.len) : (ti += 1) {
+                const c = trimmed[ti];
+                if (in_string) |quote| {
+                    if (escaped) {
+                        escaped = false;
+                    } else if (c == '\\') {
+                        escaped = true;
+                    } else if (c == quote) {
+                        in_string = null;
+                    }
+                    continue;
+                }
+                if (c == '/' and ti + 1 < trimmed.len and trimmed[ti + 1] == '/') {
+                    break; // rest of line is comment
+                }
+                if (c == '"' or c == '\'') {
+                    in_string = c;
+                } else if (c == '{' or c == '[' or c == '(') {
                     brace_count += 1;
                 } else if (c == '}' or c == ']' or c == ')') {
                     brace_count -= 1;
@@ -211,8 +236,16 @@ pub const Repl = struct {
     }
 
     fn executeInput(self: *Repl, input: []const u8) !void {
+        // Build combined program from persisted definitions + current input so
+        // variables, functions, and types survive across REPL prompts.
+        var combined = std.ArrayList(u8).empty;
+        defer combined.deinit(self.allocator);
+        try combined.appendSlice(self.allocator, self.session_defs.items);
+        try combined.appendSlice(self.allocator, input);
+        const full_source = combined.items;
+
         // Tokenize
-        var lexer = Lexer.init(self.allocator, input);
+        var lexer = Lexer.init(self.allocator, full_source);
         var tokens = lexer.tokenize() catch |err| {
             std.debug.print("{s}Lexer error:{s} {}\n\n", .{ Color.Red.code(), Color.Reset.code(), err });
             return;
@@ -224,12 +257,14 @@ pub const Repl = struct {
             std.debug.print("{s}Parser initialization error:{s} {}\n\n", .{ Color.Red.code(), Color.Reset.code(), err });
             return;
         };
-        parser.source_text = input;
+        defer parser.deinit();
+        parser.source_text = full_source;
         parser.source_file = "<repl>";
         const program = parser.parse() catch |err| {
             std.debug.print("{s}Parser error:{s} {}\n\n", .{ Color.Red.code(), Color.Reset.code(), err });
             return;
         };
+        defer program.deinit(self.allocator);
 
         // Interpret
         const interpreter = Interpreter.init(self.allocator, program) catch |err| {
@@ -240,16 +275,30 @@ pub const Repl = struct {
 
         interpreter.interpret() catch |err| {
             if (err == error.Return) {
-                // Normal return from main, not an error
                 return;
             }
             std.debug.print("{s}Runtime error:{s} {}\n\n", .{ Color.Red.code(), Color.Reset.code(), err });
             return;
         };
+
+        // Persist declarations (let/const/fn/struct/enum/type/import) across prompts
+        const trimmed = std.mem.trim(u8, input, " \t\r\n");
+        if (std.mem.startsWith(u8, trimmed, "let ") or
+            std.mem.startsWith(u8, trimmed, "const ") or
+            std.mem.startsWith(u8, trimmed, "fn ") or
+            std.mem.startsWith(u8, trimmed, "pub ") or
+            std.mem.startsWith(u8, trimmed, "struct ") or
+            std.mem.startsWith(u8, trimmed, "enum ") or
+            std.mem.startsWith(u8, trimmed, "type ") or
+            std.mem.startsWith(u8, trimmed, "import "))
+        {
+            try self.session_defs.appendSlice(self.allocator, input);
+        }
     }
 };
 
 pub fn start(allocator: std.mem.Allocator) !void {
     var repl = Repl.init(allocator);
+    defer repl.deinit();
     try repl.run();
 }

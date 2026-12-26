@@ -193,11 +193,35 @@ pub const REPL = struct {
 
     fn needsMoreInput(self: *REPL, line: []const u8) bool {
         _ = self;
-        // Simple heuristic: needs more input if line ends with {, [, or (
-        if (line.len == 0) return false;
-
-        const last_char = line[line.len - 1];
-        return last_char == '{' or last_char == '[' or last_char == '(';
+        var depth: i32 = 0;
+        var in_string: ?u8 = null;
+        var escaped = false;
+        var i: usize = 0;
+        while (i < line.len) : (i += 1) {
+            const c = line[i];
+            if (in_string) |quote| {
+                if (escaped) {
+                    escaped = false;
+                } else if (c == '\\') {
+                    escaped = true;
+                } else if (c == quote) {
+                    in_string = null;
+                }
+                continue;
+            }
+            if (c == '/' and i + 1 < line.len and line[i + 1] == '/') {
+                while (i < line.len and line[i] != '\n') : (i += 1) {}
+                continue;
+            }
+            if (c == '"' or c == '\'') {
+                in_string = c;
+            } else if (c == '{' or c == '[' or c == '(') {
+                depth += 1;
+            } else if (c == '}' or c == ']' or c == ')') {
+                depth -= 1;
+            }
+        }
+        return depth > 0 or in_string != null;
     }
 
     fn handleCommand(self: *REPL, cmd: []const u8) !void {
@@ -313,14 +337,15 @@ pub const History = struct {
     }
 
     pub fn add(self: *History, entry: []const u8) !void {
-        // Don't add empty or duplicate entries
-        if (entry.len == 0) return;
+        // Don't add if history disabled, empty, or duplicate
+        if (self.max_size == 0 or entry.len == 0) return;
         if (self.entries.items.len > 0) {
             const last = self.entries.items[self.entries.items.len - 1];
             if (std.mem.eql(u8, last, entry)) return;
         }
 
         const owned = try self.allocator.dupe(u8, entry);
+        errdefer self.allocator.free(owned);
 
         if (self.entries.items.len >= self.max_size) {
             const old = self.entries.orderedRemove(0);

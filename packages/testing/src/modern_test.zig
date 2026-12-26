@@ -21,20 +21,12 @@ pub const t = struct {
     }
 
     pub fn expect(allocator: std.mem.Allocator, value: anytype, failures: *std.ArrayListUnmanaged(Failure)) ModernTest.Expect {
-        const T = @TypeOf(value);
-        const Result = struct { stored: i128, is_error: bool };
-        const result: Result = switch (@typeInfo(T)) {
-            .bool => .{ .stored = if (value) 1 else 0, .is_error = false },
-            .comptime_int => .{ .stored = @as(i128, value), .is_error = false },
-            .int => .{ .stored = @as(i128, @intCast(value)), .is_error = false },
-            .error_union => if (value) |_| .{ .stored = 0, .is_error = false } else |_| .{ .stored = 1, .is_error = true },
-            else => .{ .stored = 0, .is_error = false },
-        };
+        const val = ModernTest.Expect.Value.fromAny(value);
         return ModernTest.Expect{
             .allocator = allocator,
-            .value = result.stored,
-            .value_is_bool = @typeInfo(T) == .bool,
-            .value_is_error = result.is_error,
+            .value = val,
+            .value_is_bool = val == .bool_val,
+            .value_is_error = val == .error_val,
             .failures = failures,
         };
     }
@@ -81,8 +73,77 @@ pub const ModernTest = struct {
     failures: std.ArrayListUnmanaged(Failure),
 
     pub const Expect = struct {
+        pub const Value = union(enum) {
+            int_val: i128,
+            float_val: f64,
+            bool_val: bool,
+            string_val: []const u8,
+            error_val: void,
+            other_val: void,
+
+            pub fn fromAny(v: anytype) Value {
+                const T = @TypeOf(v);
+                return switch (@typeInfo(T)) {
+                    .bool => .{ .bool_val = v },
+                    .comptime_int => .{ .int_val = @as(i128, v) },
+                    .int => .{ .int_val = @as(i128, @intCast(v)) },
+                    .comptime_float => .{ .float_val = @as(f64, v) },
+                    .float => .{ .float_val = @as(f64, @floatCast(v)) },
+                    .pointer => |ptr| blk: {
+                        if (ptr.size == .slice and ptr.child == u8) {
+                            break :blk .{ .string_val = v };
+                        }
+                        if (ptr.size == .one) {
+                            const child_info = @typeInfo(ptr.child);
+                            if (child_info == .array and child_info.array.child == u8) {
+                                break :blk .{ .string_val = v[0..] };
+                            }
+                        }
+                        break :blk .{ .other_val = {} };
+                    },
+                    .error_union => if (v) |payload| fromAny(payload) else |_| .{ .error_val = {} },
+                    else => .{ .other_val = {} },
+                };
+            }
+
+            pub fn eql(a: Value, b: Value) bool {
+                return switch (a) {
+                    .int_val => |av| switch (b) {
+                        .int_val => |bv| av == bv,
+                        .float_val => |bv| @as(f64, @floatFromInt(av)) == bv,
+                        else => false,
+                    },
+                    .float_val => |av| switch (b) {
+                        .float_val => |bv| !std.math.isNan(av) and !std.math.isNan(bv) and av == bv,
+                        .int_val => |bv| !std.math.isNan(av) and av == @as(f64, @floatFromInt(bv)),
+                        else => false,
+                    },
+                    .bool_val => |av| switch (b) {
+                        .bool_val => |bv| av == bv,
+                        else => false,
+                    },
+                    .string_val => |av| switch (b) {
+                        .string_val => |bv| std.mem.eql(u8, av, bv),
+                        else => false,
+                    },
+                    .error_val => b == .error_val,
+                    .other_val => false,
+                };
+            }
+
+            pub fn isTruthy(v: Value) bool {
+                return switch (v) {
+                    .int_val => |n| n != 0,
+                    .float_val => |f| f != 0.0 and !std.math.isNan(f),
+                    .bool_val => |b| b,
+                    .string_val => |s| s.len > 0,
+                    .error_val, .other_val => false,
+                };
+            }
+        };
+
         allocator: std.mem.Allocator,
-        value: i128,
+        value: Value,
         value_is_bool: bool,
         value_is_error: bool = false,
         failures: *std.ArrayListUnmanaged(Failure),
@@ -98,14 +159,8 @@ pub const ModernTest = struct {
         }
 
         pub fn toBe(self: *Expect, expected: anytype) !void {
-            const T = @TypeOf(expected);
-            const expected_val: i128 = switch (@typeInfo(T)) {
-                .bool => if (expected) 1 else 0,
-                .comptime_int => @as(i128, expected),
-                .int => @as(i128, @intCast(expected)),
-                else => 0,
-            };
-            if (self.value != expected_val) {
+            const expected_val = Value.fromAny(expected);
+            if (!self.value.eql(expected_val)) {
                 try self.failures.append(self.allocator, .{
                     .test_name = "assertion",
                     .message = "expected values to be equal",
@@ -115,14 +170,21 @@ pub const ModernTest = struct {
         }
 
         pub fn toBeGreaterThan(self: *Expect, expected: anytype) !void {
-            const T = @TypeOf(expected);
-            const expected_val: i128 = switch (@typeInfo(T)) {
-                .bool => if (expected) 1 else 0,
-                .comptime_int => @as(i128, expected),
-                .int => @as(i128, @intCast(expected)),
-                else => 0,
+            const expected_val = Value.fromAny(expected);
+            const is_gt = switch (self.value) {
+                .int_val => |av| switch (expected_val) {
+                    .int_val => |bv| av > bv,
+                    .float_val => |bv| @as(f64, @floatFromInt(av)) > bv,
+                    else => false,
+                },
+                .float_val => |av| switch (expected_val) {
+                    .float_val => |bv| av > bv,
+                    .int_val => |bv| av > @as(f64, @floatFromInt(bv)),
+                    else => false,
+                },
+                else => false,
             };
-            if (self.value <= expected_val) {
+            if (!is_gt) {
                 try self.failures.append(self.allocator, .{
                     .test_name = "assertion",
                     .message = "expected value to be greater than",
@@ -132,7 +194,7 @@ pub const ModernTest = struct {
         }
 
         pub fn toBeTruthy(self: *Expect) !void {
-            if (self.value == 0) {
+            if (!self.value.isTruthy()) {
                 try self.failures.append(self.allocator, .{
                     .test_name = "assertion",
                     .message = "expected truthy value",
@@ -142,7 +204,7 @@ pub const ModernTest = struct {
         }
 
         pub fn toBeFalsy(self: *Expect) !void {
-            if (self.value != 0) {
+            if (self.value.isTruthy()) {
                 try self.failures.append(self.allocator, .{
                     .test_name = "assertion",
                     .message = "expected falsy value",

@@ -12,7 +12,7 @@ pub const LineEditor = struct {
     allocator: std.mem.Allocator,
     buffer: std.ArrayList(u8),
     cursor: usize,
-    history: *History,
+    history: ?*History,
     completer: ?*Completer,
     prompt: []const u8,
 
@@ -47,7 +47,7 @@ pub const LineEditor = struct {
             .allocator = allocator,
             .buffer = std.ArrayList(u8).init(allocator),
             .cursor = 0,
-            .history = undefined,
+            .history = null,
             .completer = null,
             .prompt = prompt,
         };
@@ -132,26 +132,30 @@ pub const LineEditor = struct {
                     try self.moveCursor(stdout);
                 },
                 .Up => {
-                    if (self.history.previous()) |entry| {
-                        temp_history_index = self.history.current_index;
-                        self.buffer.clearRetainingCapacity();
-                        try self.buffer.appendSlice(entry);
-                        self.cursor = self.buffer.items.len;
-                        try self.refresh(stdout);
-                    }
-                },
-                .Down => {
-                    if (temp_history_index) |_| {
-                        if (self.history.next()) |entry| {
+                    if (self.history) |hist| {
+                        if (hist.previous()) |entry| {
+                            temp_history_index = hist.current_index;
                             self.buffer.clearRetainingCapacity();
                             try self.buffer.appendSlice(entry);
                             self.cursor = self.buffer.items.len;
                             try self.refresh(stdout);
-                        } else {
-                            temp_history_index = null;
-                            self.buffer.clearRetainingCapacity();
-                            self.cursor = 0;
-                            try self.refresh(stdout);
+                        }
+                    }
+                },
+                .Down => {
+                    if (self.history) |hist| {
+                        if (temp_history_index) |_| {
+                            if (hist.next()) |entry| {
+                                self.buffer.clearRetainingCapacity();
+                                try self.buffer.appendSlice(entry);
+                                self.cursor = self.buffer.items.len;
+                                try self.refresh(stdout);
+                            } else {
+                                temp_history_index = null;
+                                self.buffer.clearRetainingCapacity();
+                                self.cursor = 0;
+                                try self.refresh(stdout);
+                            }
                         }
                     }
                 },
@@ -282,12 +286,13 @@ pub const LineEditor = struct {
 
     fn readKey(self: *LineEditor, stdin: std.fs.File) !KeyWithChar {
         _ = self;
-        var buf: [3]u8 = undefined;
-        const n = try stdin.read(&buf);
+        // Read 1 byte at a time so multi-byte pasted input is never discarded
+        var single: [1]u8 = undefined;
+        const n = try stdin.read(&single);
 
         if (n == 0) return .{ .CtrlD = {} };
 
-        const c = buf[0];
+        const c = single[0];
 
         // Control characters
         if (c == 3) return .{ .CtrlC = {} }; // Ctrl-C
@@ -303,15 +308,23 @@ pub const LineEditor = struct {
 
         // Escape sequences
         if (c == 27) {
-            if (n >= 3 and buf[1] == '[') {
-                return switch (buf[2]) {
+            var seq: [2]u8 = undefined;
+            if ((try stdin.read(seq[0..1])) == 0) return .{ .Unknown = {} };
+            if ((try stdin.read(seq[1..2])) == 0) return .{ .Unknown = {} };
+            if (seq[0] == '[') {
+                return switch (seq[1]) {
                     'A' => .{ .Up = {} },
                     'B' => .{ .Down = {} },
                     'C' => .{ .Right = {} },
                     'D' => .{ .Left = {} },
                     'H' => .{ .Home = {} },
                     'F' => .{ .End = {} },
-                    '3' => .{ .Delete = {} }, // Delete key sends ESC[3~
+                    '3' => blk: {
+                        // Consume trailing '~' from ESC[3~ so Delete does not insert '~'
+                        var tilde: [1]u8 = undefined;
+                        _ = stdin.read(&tilde) catch {};
+                        break :blk .{ .Delete = {} };
+                    },
                     else => .{ .Unknown = {} },
                 };
             }
@@ -323,9 +336,9 @@ pub const LineEditor = struct {
     }
 };
 
-/// Enable raw mode for terminal
-fn enableRawMode(file: std.fs.File) !std.os.termios {
-    const original = try std.os.tcgetattr(file.handle);
+/// Enable raw mode for terminal (portable POSIX termios; blocking read for >= 1 byte)
+fn enableRawMode(file: std.fs.File) !std.posix.termios {
+    const original = try std.posix.tcgetattr(file.handle);
     var raw = original;
 
     // Disable canonical mode and echo
@@ -344,15 +357,15 @@ fn enableRawMode(file: std.fs.File) !std.os.termios {
     // Disable output processing
     raw.oflag.OPOST = false;
 
-    // Set read timeout
-    raw.cc[@intFromEnum(std.os.linux.V.MIN)] = 0;
-    raw.cc[@intFromEnum(std.os.linux.V.TIME)] = 1;
+    // Wait for at least 1 byte (never time out after 100ms as false EOF)
+    raw.cc[@intFromEnum(std.posix.V.MIN)] = 1;
+    raw.cc[@intFromEnum(std.posix.V.TIME)] = 0;
 
-    try std.os.tcsetattr(file.handle, .FLUSH, raw);
+    try std.posix.tcsetattr(file.handle, .FLUSH, raw);
     return original;
 }
 
 /// Disable raw mode for terminal
-fn disableRawMode(file: std.fs.File, original: std.os.termios) !void {
-    try std.os.tcsetattr(file.handle, .FLUSH, original);
+fn disableRawMode(file: std.fs.File, original: std.posix.termios) !void {
+    try std.posix.tcsetattr(file.handle, .FLUSH, original);
 }
