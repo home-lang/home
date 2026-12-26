@@ -1214,9 +1214,54 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       href: parsed.href,
     };
   };
-  urlApi.format = function formatUrl(urlObj) {
+  function formatReceivedType(val) {
+    if (val === null) return ' Received null';
+    if (val === undefined) return ' Received undefined';
+    if (typeof val === 'function') return ` Received function ${val.name}`;
+    if (typeof val === 'object') {
+      return val.constructor && val.constructor.name ? ` Received an instance of ${val.constructor.name}` : ' Received [Object]';
+    }
+    if (typeof val === 'string') return ` Received type string ('${val.length > 28 ? val.slice(0, 25) + '...' : val}')`;
+    return ` Received type ${typeof val} (${String(val)})`;
+  }
+  urlApi.format = function formatUrl(urlObj, options) {
     if (typeof urlObj === 'string') return urlObj;
-    if (urlObj && typeof urlObj.href === 'string' && urlObj instanceof (urlApi.URL || globalThis.URL)) return urlObj.href;
+    if (urlObj === null || typeof urlObj !== 'object') {
+      argError('ERR_INVALID_ARG_TYPE', 'The "urlObject" argument must be one of type Object or string.' + formatReceivedType(urlObj));
+    }
+    const URLCtor = urlApi.URL || globalThis.URL;
+    if (URLCtor && urlObj instanceof URLCtor) {
+      if (options !== undefined && (options === null || typeof options !== 'object')) {
+        argError('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.' + formatReceivedType(options));
+      }
+      const opts = options || {};
+      const auth = opts.auth === undefined ? true : Boolean(opts.auth);
+      const fragment = opts.fragment === undefined ? true : Boolean(opts.fragment);
+      const search = opts.search === undefined ? true : Boolean(opts.search);
+      const unicode = Boolean(opts.unicode);
+      if (auth && fragment && search && !unicode) return urlObj.href;
+      let out = urlObj.protocol || '';
+      const hasAuthority = Boolean(urlObj.host || urlObj.hostname || urlObj.username || urlObj.password || urlObj.protocol === 'file:');
+      if (hasAuthority && urlObj.href && urlObj.href.startsWith(out + '//')) out += '//';
+      if (auth && (urlObj.username || urlObj.password)) {
+        out += urlObj.username || '';
+        if (urlObj.password) out += ':' + urlObj.password;
+        out += '@';
+      }
+      if (urlObj.hostname) {
+        const host = unicode && typeof urlApi.domainToUnicode === 'function'
+          ? urlApi.domainToUnicode(urlObj.hostname)
+          : urlObj.hostname;
+        out += host;
+        if (urlObj.port) out += ':' + urlObj.port;
+      } else if (urlObj.host) {
+        out += urlObj.host;
+      }
+      out += urlObj.pathname || '';
+      if (search && urlObj.search) out += urlObj.search;
+      if (fragment && urlObj.hash) out += urlObj.hash;
+      return out;
+    }
     const proto = urlObj.protocol ? (urlObj.protocol.endsWith(':') ? urlObj.protocol : urlObj.protocol + ':') : '';
     const slashes = urlObj.slashes || (proto && urlObj.host !== undefined && urlObj.host !== null) ? '//' : '';
     const auth = urlObj.auth ? urlObj.auth + '@' : '';
@@ -4554,16 +4599,16 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       if (basic < 0) basic = 0;
       for (let j = 0; j < basic; j++) {
         const cp = str.charCodeAt(j);
-        if (cp >= 0x80) throw new RangeError('Illegal input >= 0x80');
+        if (cp >= 0x80) throw new RangeError('Illegal input >= 0x80 (not a basic code point)');
         output.push(cp);
       }
       let n = INITIAL_N, i = 0, bias = INITIAL_BIAS;
       for (let idx = basic > 0 ? basic + 1 : 0; idx < str.length;) {
         const oldi = i;
         for (let w = 1, k = BASE; ; k += BASE) {
-          if (idx >= str.length) throw new RangeError('Invalid punycode input');
+          if (idx >= str.length) throw new RangeError('Invalid input');
           const digit = basicToDigit(str.charCodeAt(idx++));
-          if (digit >= BASE) throw new RangeError('Invalid punycode digit');
+          if (digit >= BASE) throw new RangeError('Invalid input');
           i += digit * w;
           const t = k <= bias ? TMIN : (k >= bias + TMAX ? TMAX : k - bias);
           if (digit < t) break;
@@ -4577,22 +4622,55 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       }
       return ucs2.encode(output);
     }
+    const regexSeparators = /[\x2E\u3002\uFF0E\uFF61]/g;
+    const regexNonASCII = /[^\0-\x7F]/;
+    function mapDomain(str, fn) {
+      const parts = str.split('@');
+      let result = '';
+      if (parts.length > 1) {
+        result = parts[0] + '@';
+        str = parts[1];
+      }
+      str = str.replace(regexSeparators, '\x2E');
+      const labels = str.split('.');
+      const encoded = labels.map(fn).join('.');
+      return result + encoded;
+    }
     const punycodeApi = {
       version: '2.3.1',
       ucs2,
       encode: pEncode,
       decode: pDecode,
       toASCII(domain) {
-        return String(domain).replace(/[^\x00-\x7f]+/g, () => '').length === String(domain).length
-          ? String(domain)
-          : String(domain).split(/[\.\u3002\uFF0E\uFF61]/).map(lbl => /[^\x00-\x7f]/.test(lbl) ? 'xn--' + pEncode(lbl.toLowerCase()) : lbl).join('.');
+        return mapDomain(String(domain), (lbl) => regexNonASCII.test(lbl) ? 'xn--' + pEncode(lbl) : lbl);
       },
       toUnicode(domain) {
-        return String(domain).split('.').map(lbl => lbl.toLowerCase().startsWith('xn--') ? pDecode(lbl.slice(4)) : lbl).join('.');
+        return mapDomain(String(domain), (lbl) => /^xn--/i.test(lbl) ? pDecode(lbl.slice(4).toLowerCase()) : lbl);
       },
     };
     builtins.punycode = punycodeApi;
     builtins['node:punycode'] = punycodeApi;
+    if (urlApi) {
+      if (typeof urlApi.domainToASCII !== 'function') {
+        urlApi.domainToASCII = function domainToASCII(domain) {
+          const s = String(domain);
+          if (!s) return '';
+          try {
+            return s.replace(regexSeparators, '.').split('.').map((lbl) => {
+              const lower = lbl.toLowerCase();
+              return regexNonASCII.test(lower) ? 'xn--' + pEncode(lower) : lower;
+            }).join('.');
+          } catch { return ''; }
+        };
+      }
+      if (typeof urlApi.domainToUnicode !== 'function') {
+        urlApi.domainToUnicode = function domainToUnicode(domain) {
+          const s = String(domain);
+          if (!s) return '';
+          try { return punycodeApi.toUnicode(s); } catch { return ''; }
+        };
+      }
+    }
   }
   if (globalThis.process && globalThis.process.config === undefined) {
     globalThis.process.config = {
