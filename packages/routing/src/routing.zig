@@ -65,6 +65,11 @@ pub const Params = struct {
         const key_copy = try self.allocator.dupe(u8, key);
         errdefer self.allocator.free(key_copy);
         const value_copy = try self.allocator.dupe(u8, value);
+        errdefer self.allocator.free(value_copy);
+        if (self.map.fetchRemove(key)) |old| {
+            self.allocator.free(old.key);
+            self.allocator.free(old.value);
+        }
         try self.map.put(self.allocator, key_copy, value_copy);
     }
 
@@ -84,6 +89,11 @@ pub const Context = struct {
     path: []const u8,
     params: Params,
     query: ?[]const u8 = null,
+    // Internal middleware dispatch chain state (per-request, thread-safe)
+    _global_middlewares: []const MiddlewareFn = &.{},
+    _route_middlewares: []const MiddlewareFn = &.{},
+    _middleware_idx: usize = 0,
+    _final_handler: ?HandlerFn = null,
 
     pub fn init(allocator: std.mem.Allocator, method: Method, path: []const u8) Context {
         return .{
@@ -164,6 +174,7 @@ pub const Router = struct {
             self.allocator.free(route.pattern);
             self.allocator.free(route.segments);
             if (route.name) |n| self.allocator.free(n);
+            if (route.middlewares.len > 0) self.allocator.free(route.middlewares);
         }
         self.routes.deinit(self.allocator);
 
@@ -179,11 +190,23 @@ pub const Router = struct {
         try self.global_middlewares.append(self.allocator, middleware);
     }
 
-    /// Register a route
-    pub fn add(self: *Self, method: Method, pattern: []const u8, handler: HandlerFn) !void {
+    /// Register a route with optional route-specific middlewares
+    pub fn addWithMiddlewares(
+        self: *Self,
+        method: Method,
+        pattern: []const u8,
+        handler: HandlerFn,
+        middlewares: []const MiddlewareFn,
+    ) !void {
         const pattern_copy = try self.allocator.dupe(u8, pattern);
         errdefer self.allocator.free(pattern_copy);
         const segments = try self.compilePattern(pattern_copy);
+        errdefer self.allocator.free(segments);
+        const mw_copy: []const MiddlewareFn = if (middlewares.len > 0)
+            try self.allocator.dupe(MiddlewareFn, middlewares)
+        else
+            &.{};
+        errdefer if (mw_copy.len > 0) self.allocator.free(mw_copy);
 
         try self.routes.append(self.allocator, .{
             .method = method,
@@ -191,8 +214,13 @@ pub const Router = struct {
             .segments = segments,
             .handler = handler,
             .name = null,
-            .middlewares = &.{},
+            .middlewares = mw_copy,
         });
+    }
+
+    /// Register a route
+    pub fn add(self: *Self, method: Method, pattern: []const u8, handler: HandlerFn) !void {
+        try self.addWithMiddlewares(method, pattern, handler, &.{});
     }
 
     /// Register a named route
@@ -200,7 +228,9 @@ pub const Router = struct {
         const pattern_copy = try self.allocator.dupe(u8, pattern);
         errdefer self.allocator.free(pattern_copy);
         const segments = try self.compilePattern(pattern_copy);
+        errdefer self.allocator.free(segments);
         const name_copy = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(name_copy);
 
         try self.routes.append(self.allocator, .{
             .method = method,
@@ -270,18 +300,70 @@ pub const Router = struct {
         return null;
     }
 
+    fn runMiddlewareChain(ctx: *Context) anyerror!void {
+        const global_len = ctx._global_middlewares.len;
+        const route_len = ctx._route_middlewares.len;
+        const idx = ctx._middleware_idx;
+
+        if (idx < global_len) {
+            ctx._middleware_idx = idx + 1;
+            return ctx._global_middlewares[idx](ctx, runMiddlewareChain);
+        }
+        if (idx < global_len + route_len) {
+            ctx._middleware_idx = idx + 1;
+            return ctx._route_middlewares[idx - global_len](ctx, runMiddlewareChain);
+        }
+        if (ctx._final_handler) |handler| {
+            return handler(ctx);
+        }
+    }
+
     /// Dispatch a request
     pub fn dispatch(self: *Self, ctx: *Context) !void {
-        if (self.match(ctx.method, ctx.path)) |result| {
+        // Populate ctx.query if the path includes a query string
+        if (ctx.query == null) {
+            if (std.mem.indexOfScalar(u8, ctx.path, '?')) |q_idx| {
+                const after_q = ctx.path[q_idx + 1 ..];
+                ctx.query = if (std.mem.indexOfScalar(u8, after_q, '#')) |h_idx|
+                    after_q[0..h_idx]
+                else
+                    after_q;
+            }
+        }
+
+        if (self.match(ctx.method, ctx.path)) |matched| {
+            var result = matched;
+            defer result.params.deinit(self.allocator);
+
             // Copy params to context
             for (result.params.items) |param| {
                 try ctx.params.set(param.name, param.value);
             }
 
-            // Execute handler
-            try result.route.handler(ctx);
+            // Execute global middlewares -> route/group middlewares -> handler
+            ctx._global_middlewares = self.global_middlewares.items;
+            ctx._route_middlewares = result.route.middlewares;
+            ctx._middleware_idx = 0;
+            ctx._final_handler = result.route.handler;
+            defer {
+                ctx._global_middlewares = &.{};
+                ctx._route_middlewares = &.{};
+                ctx._middleware_idx = 0;
+                ctx._final_handler = null;
+            }
+            try runMiddlewareChain(ctx);
         } else if (self.not_found_handler) |handler| {
-            try handler(ctx);
+            ctx._global_middlewares = self.global_middlewares.items;
+            ctx._route_middlewares = &.{};
+            ctx._middleware_idx = 0;
+            ctx._final_handler = handler;
+            defer {
+                ctx._global_middlewares = &.{};
+                ctx._route_middlewares = &.{};
+                ctx._middleware_idx = 0;
+                ctx._final_handler = null;
+            }
+            try runMiddlewareChain(ctx);
         } else {
             return error.RouteNotFound;
         }
@@ -299,6 +381,24 @@ pub const Router = struct {
         return null;
     }
 
+    fn appendPercentEncodedSegment(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), value: []const u8) !void {
+        // Reject dot-segment traversal
+        if (std.mem.eql(u8, value, ".") or std.mem.eql(u8, value, "..")) {
+            return error.InvalidParam;
+        }
+        const hex = "0123456789ABCDEF";
+        for (value) |c| {
+            const unreserved = std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.' or c == '~';
+            if (unreserved) {
+                try out.append(allocator, c);
+            } else {
+                try out.append(allocator, '%');
+                try out.append(allocator, hex[c >> 4]);
+                try out.append(allocator, hex[c & 0x0F]);
+            }
+        }
+    }
+
     /// Generate URL for named route
     pub fn urlFor(self: *Self, name: []const u8, params: std.StringHashMap([]const u8)) !?[]const u8 {
         const route = self.getByName(name) orelse return null;
@@ -312,7 +412,7 @@ pub const Router = struct {
                 .static => |s| try result.appendSlice(self.allocator, s),
                 .param => |p| {
                     const value = params.get(p) orelse return error.MissingParam;
-                    try result.appendSlice(self.allocator, value);
+                    try appendPercentEncodedSegment(self.allocator, &result, value);
                 },
                 .wildcard => try result.append(self.allocator, '*'),
             }
@@ -322,7 +422,7 @@ pub const Router = struct {
             try result.append(self.allocator, '/');
         }
 
-        return result.toOwnedSlice(self.allocator);
+        return try result.toOwnedSlice(self.allocator);
     }
 
     fn compilePattern(self: *Self, pattern: []const u8) ![]Segment {
@@ -358,8 +458,14 @@ pub const Router = struct {
         params: std.ArrayListUnmanaged(MatchParam),
     };
 
-    fn matchPattern(self: *Self, segments: []const Segment, path: []const u8) ?std.ArrayListUnmanaged(MatchParam) {
+    fn matchPattern(self: *Self, segments: []const Segment, raw_path: []const u8) ?std.ArrayListUnmanaged(MatchParam) {
         var params: std.ArrayListUnmanaged(MatchParam) = .empty;
+
+        // Strip query string and fragment before matching path segments
+        var path = raw_path;
+        if (std.mem.indexOfAny(u8, path, "?#")) |cut| {
+            path = path[0..cut];
+        }
 
         var path_iter = std.mem.splitScalar(u8, path, '/');
         var seg_idx: usize = 0;
@@ -394,7 +500,10 @@ pub const Router = struct {
             seg_idx += 1;
         }
 
-        // Check if all segments were matched
+        // Check if all segments were matched (allow trailing wildcard to match empty tail)
+        if (seg_idx < segments.len and segments[seg_idx] == .wildcard and seg_idx + 1 == segments.len) {
+            return params;
+        }
         if (seg_idx != segments.len) {
             params.deinit(self.allocator);
             return null;
@@ -435,13 +544,21 @@ pub const RouteGroup = struct {
         if (self.prefix.len == 0) {
             return self.allocator.dupe(u8, pattern);
         }
-        return std.fmt.allocPrint(self.allocator, "{s}{s}", .{ self.prefix, pattern });
+        const trimmed_prefix = std.mem.trimEnd(u8, self.prefix, "/");
+        if (pattern.len == 0 or std.mem.eql(u8, pattern, "/")) {
+            return if (trimmed_prefix.len == 0)
+                self.allocator.dupe(u8, "/")
+            else
+                self.allocator.dupe(u8, trimmed_prefix);
+        }
+        const trimmed_pattern = std.mem.trimStart(u8, pattern, "/");
+        return std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ trimmed_prefix, trimmed_pattern });
     }
 
     pub fn add(self: *Self, method: Method, pattern: []const u8, handler: HandlerFn) !void {
         const full = try self.fullPath(pattern);
         defer self.allocator.free(full);
-        try self.router.add(method, full, handler);
+        try self.router.addWithMiddlewares(method, full, handler, self.middlewares.items);
     }
 
     pub fn get(self: *Self, pattern: []const u8, handler: HandlerFn) !void {
@@ -659,4 +776,52 @@ test "context with params" {
     try std.testing.expectEqualStrings("123", ctx.params.get("id").?);
     try std.testing.expectEqual(@as(i64, 123), ctx.params.getInt("id").?);
     try std.testing.expectEqualStrings("json", ctx.params.get("format").?);
+}
+
+test "router executes global and group middlewares, strips query, and encodes urlFor" {
+    const allocator = std.testing.allocator;
+    var router = Router.init(allocator);
+    defer router.deinit();
+
+    const State = struct {
+        var order: [3]u8 = .{ 0, 0, 0 };
+        var idx: usize = 0;
+        fn globalMw(ctx: *Context, next: HandlerFn) anyerror!void {
+            order[idx] = 'G';
+            idx += 1;
+            try next(ctx);
+        }
+        fn groupMw(ctx: *Context, next: HandlerFn) anyerror!void {
+            order[idx] = 'R';
+            idx += 1;
+            try next(ctx);
+        }
+        fn handle(_: *Context) anyerror!void {
+            order[idx] = 'H';
+            idx += 1;
+        }
+    };
+    State.idx = 0;
+
+    try router.use(State.globalMw);
+    var grp = try router.group("/api/");
+    defer grp.deinit();
+    _ = try grp.use(State.groupMw);
+    try grp.get("/users/:id", State.handle);
+
+    var ctx = Context.init(allocator, .GET, "/api/users/42?tab=profile");
+    defer ctx.deinit();
+    try router.dispatch(&ctx);
+
+    try std.testing.expectEqualStrings("GRH", &State.order);
+    try std.testing.expectEqualStrings("42", ctx.params.get("id").?);
+    try std.testing.expectEqualStrings("tab=profile", ctx.query.?);
+
+    try router.addNamed(.GET, "/files/:name", State.handle, "file");
+    var p = std.StringHashMap([]const u8).init(allocator);
+    defer p.deinit();
+    try p.put("name", "../etc/passwd");
+    const encoded = (try router.urlFor("file", p)).?;
+    defer allocator.free(encoded);
+    try std.testing.expectEqualStrings("/files/..%2Fetc%2Fpasswd", encoded);
 }

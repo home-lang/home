@@ -13,6 +13,7 @@ pub const FrameType = enum(u8) {
     GOAWAY = 0x07,
     WINDOW_UPDATE = 0x08,
     CONTINUATION = 0x09,
+    _,
 };
 
 pub const Frame = struct {
@@ -189,7 +190,7 @@ pub const PingFrame = struct {
 
     pub fn init() PingFrame {
         return .{
-            .data = [_]u8{0} ** 8,
+            .data = @splat(0),
             .ack = false,
         };
     }

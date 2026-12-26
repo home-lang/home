@@ -48,19 +48,46 @@ pub const Headers = struct {
         self.map.deinit(self.allocator);
     }
 
+    fn isValidHeaderName(name: []const u8) bool {
+        if (name.len == 0) return false;
+        for (name) |c| {
+            // RFC 9110 tchar: disallow CTLs, whitespace, and separators including ':'
+            if (c <= 0x20 or c >= 0x7f or c == ':' or c == '\r' or c == '\n') return false;
+        }
+        return true;
+    }
+
+    fn isValidHeaderValue(value: []const u8) bool {
+        for (value) |c| {
+            if (c == '\r' or c == '\n' or c == 0) return false;
+        }
+        return true;
+    }
+
     pub fn set(self: *Self, name: []const u8, value: []const u8) !void {
+        if (!isValidHeaderName(name) or !isValidHeaderValue(value)) {
+            return error.InvalidHeader;
+        }
         // Replace semantics: drop any pre-existing entry first so the old
         // key/value don't leak. Also errdefer the value_copy so a put
         // failure doesn't leak it.
-        if (self.map.fetchRemove(name)) |old| {
-            self.allocator.free(old.key);
-            self.allocator.free(old.value);
-        }
         const name_copy = try self.allocator.dupe(u8, name);
         errdefer self.allocator.free(name_copy);
         const value_copy = try self.allocator.dupe(u8, value);
         errdefer self.allocator.free(value_copy);
+        if (self.map.fetchRemove(name)) |old| {
+            self.allocator.free(old.key);
+            self.allocator.free(old.value);
+        }
         try self.map.put(self.allocator, name_copy, value_copy);
+    }
+
+    pub fn hasIgnoreCase(self: *const Self, name: []const u8) bool {
+        var iter = self.map.keyIterator();
+        while (iter.next()) |k| {
+            if (std.ascii.eqlIgnoreCase(k.*, name)) return true;
+        }
+        return false;
     }
 
     pub fn get(self: *const Self, name: []const u8) ?[]const u8 {
@@ -94,6 +121,11 @@ pub const Url = struct {
     }
 
     pub fn parse(url: []const u8) !Url {
+        // Reject CRLF, NUL, and whitespace to prevent request smuggling
+        for (url) |c| {
+            if (c <= 0x20 or c == 0x7f) return error.InvalidUrl;
+        }
+
         var result = Url{ .host = "" };
 
         var remaining = url;
@@ -101,26 +133,46 @@ pub const Url = struct {
         // Parse scheme
         if (std.mem.indexOf(u8, remaining, "://")) |idx| {
             result.scheme = remaining[0..idx];
+            if (result.scheme.len == 0) return error.InvalidUrl;
             remaining = remaining[idx + 3 ..];
         }
 
-        // Parse host and port
-        const path_start = std.mem.indexOfScalar(u8, remaining, '/') orelse remaining.len;
-        const host_port = remaining[0..path_start];
+        // Parse authority (ends at '/', '?', or '#')
+        const authority_end = std.mem.indexOfAny(u8, remaining, "/?#") orelse remaining.len;
+        const host_port = remaining[0..authority_end];
 
-        if (std.mem.indexOfScalar(u8, host_port, ':')) |colon| {
+        if (host_port.len == 0) return error.InvalidUrl;
+
+        if (host_port[0] == '[') {
+            // IPv6 literal: [::1] or [::1]:8080
+            const close_bracket = std.mem.indexOfScalar(u8, host_port, ']') orelse return error.InvalidUrl;
+            if (close_bracket <= 1) return error.InvalidUrl;
+            result.host = host_port[1..close_bracket];
+            const after = host_port[close_bracket + 1 ..];
+            if (after.len > 0) {
+                if (after[0] != ':' or after.len == 1) return error.InvalidPort;
+                result.port = std.fmt.parseInt(u16, after[1..], 10) catch return error.InvalidPort;
+            }
+        } else if (std.mem.lastIndexOfScalar(u8, host_port, ':')) |colon| {
             result.host = host_port[0..colon];
-            result.port = std.fmt.parseInt(u16, host_port[colon + 1 ..], 10) catch null;
+            const port_str = host_port[colon + 1 ..];
+            if (port_str.len == 0) return error.InvalidPort;
+            result.port = std.fmt.parseInt(u16, port_str, 10) catch return error.InvalidPort;
         } else {
             result.host = host_port;
         }
 
-        remaining = remaining[path_start..];
+        remaining = remaining[authority_end..];
+
+        // Strip fragment if present
+        if (std.mem.indexOfScalar(u8, remaining, '#')) |hash_idx| {
+            remaining = remaining[0..hash_idx];
+        }
 
         // Parse path and query
         if (remaining.len > 0) {
             if (std.mem.indexOfScalar(u8, remaining, '?')) |q_idx| {
-                result.path = remaining[0..q_idx];
+                result.path = if (q_idx == 0) "/" else remaining[0..q_idx];
                 result.query = remaining[q_idx + 1 ..];
             } else {
                 result.path = remaining;
@@ -315,7 +367,16 @@ pub const Client = struct {
 
     /// Execute a request (stub implementation - actual TCP/TLS would need more work)
     pub fn execute(self: *Self, request: *Request) !Response {
-        _ = self;
+        // Apply client default headers that are not already set on the request
+        var def_iter = self.default_headers.map.iterator();
+        while (def_iter.next()) |entry| {
+            if (!request.headers.hasIgnoreCase(entry.key_ptr.*)) {
+                try request.headers.set(entry.key_ptr.*, entry.value_ptr.*);
+            }
+        }
+        if (request.timeout_ms == 30000 and self.default_timeout_ms != 30000) {
+            request.timeout_ms = self.default_timeout_ms;
+        }
 
         // Build raw HTTP request
         var raw_request: std.ArrayListUnmanaged(u8) = .empty;
@@ -339,13 +400,15 @@ pub const Client = struct {
             try raw_request.appendSlice(request.allocator, "\r\n");
         }
 
-        // Content-Length for body
+        // Content-Length for body (never emit duplicate Content-Length header)
         if (request.body) |body| {
-            var len_buf: [32]u8 = undefined;
-            const len_str = std.fmt.bufPrint(&len_buf, "{d}", .{body.len}) catch unreachable;
-            try raw_request.appendSlice(request.allocator, "Content-Length: ");
-            try raw_request.appendSlice(request.allocator, len_str);
-            try raw_request.appendSlice(request.allocator, "\r\n");
+            if (!request.headers.hasIgnoreCase("Content-Length")) {
+                var len_buf: [32]u8 = undefined;
+                const len_str = std.fmt.bufPrint(&len_buf, "{d}", .{body.len}) catch unreachable;
+                try raw_request.appendSlice(request.allocator, "Content-Length: ");
+                try raw_request.appendSlice(request.allocator, len_str);
+                try raw_request.appendSlice(request.allocator, "\r\n");
+            }
         }
 
         try raw_request.appendSlice(request.allocator, "\r\n");

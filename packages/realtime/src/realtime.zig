@@ -248,6 +248,8 @@ pub const PusherDriver = struct {
 
     fn isConnected(ptr: *anyopaque) bool {
         const self: *Self = @ptrCast(@alignCast(ptr));
+        self.mutex.lockUncancelable(self.config.io);
+        defer self.mutex.unlock(self.config.io);
         return self.state == .connected;
     }
 
@@ -365,6 +367,8 @@ pub const SocketIODriver = struct {
 
     fn isConnected(ptr: *anyopaque) bool {
         const self: *Self = @ptrCast(@alignCast(ptr));
+        self.mutex.lockUncancelable(self.config.io);
+        defer self.mutex.unlock(self.config.io);
         return self.state == .connected;
     }
 
@@ -394,17 +398,22 @@ pub const SocketIODriver = struct {
 
     fn broadcast(ptr: *anyopaque, message: BroadcastMessage) anyerror!void {
         const self: *Self = @ptrCast(@alignCast(ptr));
-        self.mutex.lockUncancelable(self.config.io);
-        defer self.mutex.unlock(self.config.io);
+        const maybe_cb = blk: {
+            self.mutex.lockUncancelable(self.config.io);
+            defer self.mutex.unlock(self.config.io);
+            break :blk self.subscriptions.get(message.channel);
+        };
 
-        // Emit to room (channel)
-        if (self.subscriptions.get(message.channel)) |callback| {
+        // Invoke callback outside the mutex to prevent re-entrant self-deadlock
+        if (maybe_cb) |callback| {
             callback(message.event, message.data);
         }
     }
 
     fn getSubscribers(ptr: *anyopaque, channel: []const u8) []const []const u8 {
         const self: *Self = @ptrCast(@alignCast(ptr));
+        self.mutex.lockUncancelable(self.config.io);
+        defer self.mutex.unlock(self.config.io);
         if (self.rooms.get(channel)) |members| {
             return members.items;
         }
@@ -437,6 +446,7 @@ pub const MemoryDriver = struct {
     state: ConnectionState,
     subscriptions: std.StringHashMap(SubscriptionCallback),
     messages: std.ArrayList(BroadcastMessage),
+    subscriber_snapshot: std.ArrayList([]const u8),
     mutex: std.Io.Mutex,
 
     const Self = @This();
@@ -449,6 +459,7 @@ pub const MemoryDriver = struct {
             .state = .disconnected,
             .subscriptions = std.StringHashMap(SubscriptionCallback).init(allocator),
             .messages = .empty,
+            .subscriber_snapshot = .empty,
             .mutex = .init,
         };
         return self;
@@ -472,16 +483,22 @@ pub const MemoryDriver = struct {
 
     fn connect(ptr: *anyopaque) anyerror!void {
         const self: *Self = @ptrCast(@alignCast(ptr));
+        self.mutex.lockUncancelable(self.config.io);
+        defer self.mutex.unlock(self.config.io);
         self.state = .connected;
     }
 
     fn disconnect(ptr: *anyopaque) void {
         const self: *Self = @ptrCast(@alignCast(ptr));
+        self.mutex.lockUncancelable(self.config.io);
+        defer self.mutex.unlock(self.config.io);
         self.state = .disconnected;
     }
 
     fn isConnected(ptr: *anyopaque) bool {
         const self: *Self = @ptrCast(@alignCast(ptr));
+        self.mutex.lockUncancelable(self.config.io);
+        defer self.mutex.unlock(self.config.io);
         return self.state == .connected;
     }
 
@@ -490,7 +507,12 @@ pub const MemoryDriver = struct {
         self.mutex.lockUncancelable(self.config.io);
         defer self.mutex.unlock(self.config.io);
 
+        if (self.subscriptions.getPtr(channel)) |cb| {
+            cb.* = callback;
+            return;
+        }
         const channel_copy = try self.allocator.dupe(u8, channel);
+        errdefer self.allocator.free(channel_copy);
         try self.subscriptions.put(channel_copy, callback);
     }
 
@@ -506,13 +528,15 @@ pub const MemoryDriver = struct {
 
     fn broadcast(ptr: *anyopaque, message: BroadcastMessage) anyerror!void {
         const self: *Self = @ptrCast(@alignCast(ptr));
-        self.mutex.lockUncancelable(self.config.io);
-        defer self.mutex.unlock(self.config.io);
+        const maybe_cb = blk: {
+            self.mutex.lockUncancelable(self.config.io);
+            defer self.mutex.unlock(self.config.io);
+            try self.messages.append(self.allocator, message);
+            break :blk self.subscriptions.get(message.channel);
+        };
 
-        try self.messages.append(self.allocator, message);
-
-        // Deliver to subscribers
-        if (self.subscriptions.get(message.channel)) |callback| {
+        // Invoke callback outside the mutex to prevent re-entrant self-deadlock
+        if (maybe_cb) |callback| {
             callback(message.event, message.data);
         }
     }
@@ -520,13 +544,16 @@ pub const MemoryDriver = struct {
     fn getSubscribers(ptr: *anyopaque, channel: []const u8) []const []const u8 {
         const self: *Self = @ptrCast(@alignCast(ptr));
         _ = channel;
-        // Return channel names as "subscribers" for testing
-        var result: std.ArrayList([]const u8) = .empty;
+        self.mutex.lockUncancelable(self.config.io);
+        defer self.mutex.unlock(self.config.io);
+
+        // Return borrowed slice owned by driver (consistent with PusherDriver & SocketIODriver)
+        self.subscriber_snapshot.clearRetainingCapacity();
         var it = self.subscriptions.keyIterator();
         while (it.next()) |key| {
-            result.append(self.allocator, key.*) catch continue;
+            self.subscriber_snapshot.append(self.allocator, key.*) catch break;
         }
-        return result.toOwnedSlice(self.allocator) catch &[_][]const u8{};
+        return self.subscriber_snapshot.items;
     }
 
     fn deinit(ptr: *anyopaque) void {
@@ -538,16 +565,21 @@ pub const MemoryDriver = struct {
         }
         self.subscriptions.deinit();
         self.messages.deinit(self.allocator);
+        self.subscriber_snapshot.deinit(self.allocator);
         self.allocator.destroy(self);
     }
 
     /// Get all broadcast messages (for testing)
     pub fn getMessages(self: *Self) []const BroadcastMessage {
+        self.mutex.lockUncancelable(self.config.io);
+        defer self.mutex.unlock(self.config.io);
         return self.messages.items;
     }
 
     /// Clear messages (for testing)
     pub fn clearMessages(self: *Self) void {
+        self.mutex.lockUncancelable(self.config.io);
+        defer self.mutex.unlock(self.config.io);
         self.messages.clearRetainingCapacity();
     }
 };

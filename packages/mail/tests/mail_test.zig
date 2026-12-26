@@ -20,7 +20,8 @@ test "public memory transport records a message" {
     _ = message.setText("body");
 
     try transport.transport().send(&message);
-    const sent = transport.getSentMessages();
+    const sent = try transport.getSentMessages(std.testing.allocator);
+    defer mail.MemoryTransport.freeSentMessages(std.testing.allocator, sent);
     try std.testing.expectEqual(@as(usize, 1), sent.len);
     try std.testing.expectEqualStrings("sender@example.com", sent[0].from);
     try std.testing.expectEqualStrings("recipient@example.com", sent[0].to[0]);

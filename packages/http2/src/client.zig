@@ -262,6 +262,10 @@ pub const HTTP2Client = struct {
             (@as(u32, header_buf[7]) << 8) |
             @as(u32, header_buf[8]);
 
+        // Enforce configured max frame size BEFORE allocating payload
+        const max_frame = @min(self.settings.max_frame_size, 16_777_215);
+        if (length > max_frame) return error.FrameTooLarge;
+
         // Read payload
         const payload = try self.allocator.alloc(u8, length);
         errdefer self.allocator.free(payload);
@@ -285,8 +289,23 @@ pub const HTTP2Client = struct {
             .HEADERS => {
                 const stream_ptr = self.streams.get(received_frame.stream_id) orelse return;
 
+                // Strip optional PADDED (0x08) and PRIORITY (0x20) fields
+                var fragment = received_frame.payload;
+                var pad_len: usize = 0;
+                if ((received_frame.flags & 0x08) != 0) {
+                    if (fragment.len < 1) return error.MalformedFrame;
+                    pad_len = fragment[0];
+                    fragment = fragment[1..];
+                }
+                if ((received_frame.flags & 0x20) != 0) {
+                    if (fragment.len < 5) return error.MalformedFrame;
+                    fragment = fragment[5..];
+                }
+                if (pad_len > fragment.len) return error.MalformedFrame;
+                fragment = fragment[0 .. fragment.len - pad_len];
+
                 // Decode HPACK headers
-                const headers = try self.hpack_decoder.decode(received_frame.payload);
+                const headers = try self.hpack_decoder.decode(fragment);
                 defer {
                     for (headers) |header| {
                         self.allocator.free(header.name);
@@ -296,10 +315,11 @@ pub const HTTP2Client = struct {
                 }
 
                 for (headers) |header| {
-                    try stream_ptr.headers.put(
-                        try self.allocator.dupe(u8, header.name),
-                        try self.allocator.dupe(u8, header.value),
-                    );
+                    const name_copy = try self.allocator.dupe(u8, header.name);
+                    errdefer self.allocator.free(name_copy);
+                    const value_copy = try self.allocator.dupe(u8, header.value);
+                    errdefer self.allocator.free(value_copy);
+                    try stream_ptr.headers.put(name_copy, value_copy);
                 }
 
                 if ((received_frame.flags & 0x01) != 0) { // END_STREAM
@@ -308,13 +328,25 @@ pub const HTTP2Client = struct {
             },
             .DATA => {
                 const stream_ptr = self.streams.get(received_frame.stream_id) orelse return;
-                try stream_ptr.data.appendSlice(received_frame.payload);
+                var data_slice = received_frame.payload;
+                if ((received_frame.flags & 0x08) != 0) {
+                    if (data_slice.len < 1) return error.MalformedFrame;
+                    const pad_len: usize = data_slice[0];
+                    data_slice = data_slice[1..];
+                    if (pad_len > data_slice.len) return error.MalformedFrame;
+                    data_slice = data_slice[0 .. data_slice.len - pad_len];
+                }
+                try stream_ptr.data.appendSlice(data_slice);
 
                 if ((received_frame.flags & 0x01) != 0) { // END_STREAM
                     stream_ptr.response_complete = true;
                 }
             },
             .SETTINGS => {
+                if ((received_frame.flags & 0x01) != 0) {
+                    if (received_frame.payload.len != 0) return error.MalformedFrame;
+                    return;
+                }
                 // Send SETTINGS ACK
                 var ack_frame = frame.SettingsFrame.init();
                 ack_frame.ack = true;
@@ -323,19 +355,25 @@ pub const HTTP2Client = struct {
                 try self.stream.writeAll(encoded);
             },
             .WINDOW_UPDATE => {
-                // Update window size
+                if (received_frame.payload.len != 4) return error.MalformedFrame;
                 const increment = (@as(u32, received_frame.payload[0] & 0x7F) << 24) |
                     (@as(u32, received_frame.payload[1]) << 16) |
                     (@as(u32, received_frame.payload[2]) << 8) |
                     @as(u32, received_frame.payload[3]);
+                if (increment == 0) return error.ProtocolError;
 
                 if (received_frame.stream_id == 0) {
-                    self.window_size += increment;
+                    const new_win = std.math.add(u32, self.window_size, increment) catch return error.FlowControlError;
+                    if (new_win > 0x7FFFFFFF) return error.FlowControlError;
+                    self.window_size = new_win;
                 } else if (self.streams.get(received_frame.stream_id)) |stream_ptr| {
-                    stream_ptr.window_size += increment;
+                    const new_win = std.math.add(u32, stream_ptr.window_size, increment) catch return error.FlowControlError;
+                    if (new_win > 0x7FFFFFFF) return error.FlowControlError;
+                    stream_ptr.window_size = new_win;
                 }
             },
             .PING => {
+                if (received_frame.payload.len != 8) return error.MalformedFrame;
                 // Send PING ACK
                 var pong_frame = frame.PingFrame.init();
                 pong_frame.ack = true;

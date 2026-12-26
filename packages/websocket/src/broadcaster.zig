@@ -7,6 +7,7 @@ pub const Broadcaster = struct {
     ws_server: *server.Server,
     private_channel_auth: ?*const fn (*server.Client, []const u8) bool,
     presence_channel_auth: ?*const fn (*server.Client, []const u8) ?PresenceInfo,
+    owned_user_ids: std.ArrayList(*u64),
 
     const Self = @This();
 
@@ -22,11 +23,16 @@ pub const Broadcaster = struct {
             .ws_server = ws_server,
             .private_channel_auth = null,
             .presence_channel_auth = null,
+            .owned_user_ids = .empty,
         };
         return self;
     }
 
     pub fn deinit(self: *Self) void {
+        for (self.owned_user_ids.items) |uid| {
+            self.allocator.destroy(uid);
+        }
+        self.owned_user_ids.deinit(self.allocator);
         self.allocator.destroy(self);
     }
 
@@ -108,6 +114,9 @@ pub const Broadcaster = struct {
         const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, message.data, .{}) catch return;
         defer parsed.deinit();
 
+        // Guard against non-object JSON payloads (arrays, numbers, strings, null)
+        if (parsed.value != .object) return;
+
         const event = parsed.value.object.get("event") orelse return;
         if (event != .string) return;
 
@@ -115,7 +124,7 @@ pub const Broadcaster = struct {
             try self.handleSubscribe(client, parsed.value);
         } else if (std.mem.eql(u8, event.string, "pusher:unsubscribe")) {
             try self.handleUnsubscribe(client, parsed.value);
-        } else if (std.mem.eql(u8, event.string, "client-")) {
+        } else if (std.mem.startsWith(u8, event.string, "client-")) {
             // Client events (whispers)
             try self.handleClientEvent(client, parsed.value);
         }
@@ -129,48 +138,62 @@ pub const Broadcaster = struct {
         if (channel_name_val != .string) return;
         const channel_name = channel_name_val.string;
 
-        // Check if private channel
+        // Fail CLOSED for private channels if no auth callback is configured
         if (std.mem.startsWith(u8, channel_name, "private-")) {
-            if (self.private_channel_auth) |auth_fn| {
-                if (!auth_fn(client, channel_name)) {
-                    try self.sendError(client, "Subscription failed: unauthorized");
-                    return;
-                }
+            const auth_fn = self.private_channel_auth orelse {
+                try self.sendError(client, "Subscription failed: unauthorized");
+                return;
+            };
+            if (!auth_fn(client, channel_name)) {
+                try self.sendError(client, "Subscription failed: unauthorized");
+                return;
             }
         }
 
-        // Check if presence channel
+        // Fail CLOSED for presence channels if no auth callback is configured
         if (std.mem.startsWith(u8, channel_name, "presence-")) {
-            if (self.presence_channel_auth) |auth_fn| {
-                if (auth_fn(client, channel_name)) |presence_info| {
-                    // Store user info
-                    const user_id = try self.allocator.create(u64);
-                    user_id.* = presence_info.user_id;
-                    client.setUserData(user_id);
-
-                    // Create presence channel
-                    const ch = try self.ws_server.presenceChannel(channel_name);
-                    try ch.addMember(client);
-
-                    // Mark in client's channel list
-                    const name_copy = try self.allocator.dupe(u8, channel_name);
-                    try client.channels.put(name_copy, {});
+            const auth_fn = self.presence_channel_auth orelse {
+                try self.sendError(client, "Subscription failed: unauthorized");
+                return;
+            };
+            if (auth_fn(client, channel_name)) |presence_info| {
+                // Store user info without leaking on repeated subscriptions
+                if (client.getUserData(u64)) |existing_id| {
+                    existing_id.* = presence_info.user_id;
                 } else {
-                    try self.sendError(client, "Subscription failed: unauthorized");
-                    return;
+                    const user_id = try self.allocator.create(u64);
+                    errdefer self.allocator.destroy(user_id);
+                    user_id.* = presence_info.user_id;
+                    try self.owned_user_ids.append(self.allocator, user_id);
+                    client.setUserData(user_id);
                 }
+
+                // Create presence channel
+                const ch = try self.ws_server.presenceChannel(channel_name);
+                try ch.addMember(client);
+
+                // Mark in client's channel list without leaking duplicate key
+                if (!client.channels.contains(channel_name)) {
+                    const name_copy = try self.allocator.dupe(u8, channel_name);
+                    errdefer self.allocator.free(name_copy);
+                    try client.channels.put(name_copy, {});
+                }
+            } else {
+                try self.sendError(client, "Subscription failed: unauthorized");
+                return;
             }
         } else {
             // Regular channel
             try client.join(channel_name);
         }
 
-        // Send subscription confirmation
-        var confirm_buf: [512]u8 = undefined;
-        const confirm = try std.fmt.bufPrint(&confirm_buf,
-            \\{{"event":"pusher_internal:subscription_succeeded","channel":"{s}"}}
-        , .{channel_name});
-        try client.send(confirm);
+        // Send subscription confirmation with properly escaped channel name
+        var aw: std.Io.Writer.Allocating = .init(self.allocator);
+        defer aw.deinit();
+        try aw.writer.writeAll("{\"event\":\"pusher_internal:subscription_succeeded\",\"channel\":");
+        try std.json.Stringify.value(channel_name, .{}, &aw.writer);
+        try aw.writer.writeByte('}');
+        try client.send(aw.written());
     }
 
     fn handleUnsubscribe(self: *Self, client: *server.Client, msg: std.json.Value) !void {

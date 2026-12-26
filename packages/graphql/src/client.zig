@@ -249,11 +249,35 @@ pub const QueryBuilder = struct {
         return self;
     }
 
+    const MAX_QUERY_DEPTH: usize = 64;
+
+    fn isValidGraphQLName(name: []const u8) bool {
+        if (name.len == 0) return false;
+        const first = name[0];
+        if (!(std.ascii.isAlphabetic(first) or first == '_')) return false;
+        for (name[1..]) |c| {
+            if (!(std.ascii.isAlphanumeric(c) or c == '_')) return false;
+        }
+        return true;
+    }
+
+    fn isValidGraphQLTypeName(type_name: []const u8) bool {
+        if (type_name.len == 0) return false;
+        var s = type_name;
+        if (s[s.len - 1] == '!') s = s[0 .. s.len - 1];
+        if (s.len == 0) return false;
+        if (s[0] == '[') {
+            if (s[s.len - 1] != ']') return false;
+            return isValidGraphQLTypeName(s[1 .. s.len - 1]);
+        }
+        return isValidGraphQLName(s);
+    }
+
     /// Build the GraphQL query string
     pub fn build(self: *QueryBuilder) ![]u8 {
-        var output = std.ArrayList(u8).init(self.allocator);
-        errdefer output.deinit();
-        const writer = output.writer();
+        var aw: std.Io.Writer.Allocating = .init(self.allocator);
+        errdefer aw.deinit();
+        const writer = &aw.writer;
 
         // Write operation type
         switch (self.operation_type) {
@@ -264,6 +288,7 @@ pub const QueryBuilder = struct {
 
         // Write operation name if present
         if (self.operation_name) |name| {
+            if (!isValidGraphQLName(name)) return error.InvalidIdentifier;
             try writer.writeAll(" ");
             try writer.writeAll(name);
         }
@@ -272,6 +297,8 @@ pub const QueryBuilder = struct {
         if (self.variables.items.len > 0) {
             try writer.writeAll("(");
             for (self.variables.items, 0..) |variable, i| {
+                if (!isValidGraphQLName(variable.name)) return error.InvalidIdentifier;
+                if (!isValidGraphQLTypeName(variable.type_name)) return error.InvalidTypeName;
                 if (i > 0) try writer.writeAll(", ");
                 try writer.writeAll("$");
                 try writer.writeAll(variable.name);
@@ -280,7 +307,7 @@ pub const QueryBuilder = struct {
 
                 if (variable.default_value) |default| {
                     try writer.writeAll(" = ");
-                    try self.writeValue(writer, default);
+                    try self.writeValue(writer, default, 0);
                 }
             }
             try writer.writeAll(")");
@@ -295,6 +322,8 @@ pub const QueryBuilder = struct {
 
         // Write fragments
         for (self.fragments.items) |fragment| {
+            if (!isValidGraphQLName(fragment.name)) return error.InvalidIdentifier;
+            if (!isValidGraphQLName(fragment.type_condition)) return error.InvalidIdentifier;
             try writer.writeAll("\n\nfragment ");
             try writer.writeAll(fragment.name);
             try writer.writeAll(" on ");
@@ -306,10 +335,13 @@ pub const QueryBuilder = struct {
             try writer.writeAll("}");
         }
 
-        return try output.toOwnedSlice();
+        return try aw.toOwnedSlice();
     }
 
     fn writeField(self: *QueryBuilder, writer: anytype, field: Field, indent: usize) !void {
+        if (indent > MAX_QUERY_DEPTH) return error.MaxDepthExceeded;
+        if (!isValidGraphQLName(field.name)) return error.InvalidIdentifier;
+
         // Indentation
         for (0..indent) |_| {
             try writer.writeAll("  ");
@@ -317,6 +349,7 @@ pub const QueryBuilder = struct {
 
         // Alias
         if (field.alias) |alias| {
+            if (!isValidGraphQLName(alias)) return error.InvalidIdentifier;
             try writer.writeAll(alias);
             try writer.writeAll(": ");
         }
@@ -328,10 +361,11 @@ pub const QueryBuilder = struct {
         if (field.arguments.items.len > 0) {
             try writer.writeAll("(");
             for (field.arguments.items, 0..) |arg, i| {
+                if (!isValidGraphQLName(arg.name)) return error.InvalidIdentifier;
                 if (i > 0) try writer.writeAll(", ");
                 try writer.writeAll(arg.name);
                 try writer.writeAll(": ");
-                try self.writeValue(writer, arg.value);
+                try self.writeValue(writer, arg.value, 0);
             }
             try writer.writeAll(")");
         }
@@ -351,8 +385,8 @@ pub const QueryBuilder = struct {
         }
     }
 
-    fn writeValue(self: *QueryBuilder, writer: anytype, value: Value) !void {
-        _ = self;
+    fn writeValue(self: *QueryBuilder, writer: anytype, value: Value, depth: usize) !void {
+        if (depth > MAX_QUERY_DEPTH) return error.MaxDepthExceeded;
         switch (value) {
             .int => |v| try writer.print("{d}", .{v}),
             .float => |v| try writer.print("{d}", .{v}),
@@ -365,33 +399,44 @@ pub const QueryBuilder = struct {
                         '\n' => try writer.writeAll("\\n"),
                         '\r' => try writer.writeAll("\\r"),
                         '\t' => try writer.writeAll("\\t"),
-                        else => try writer.writeByte(ch),
+                        else => {
+                            if (ch < 0x20) {
+                                try writer.print("\\u{x:0>4}", .{ch});
+                            } else {
+                                try writer.writeByte(ch);
+                            }
+                        },
                     }
                 }
                 try writer.writeAll("\"");
             },
             .boolean => |v| try writer.writeAll(if (v) "true" else "false"),
             .null => try writer.writeAll("null"),
-            .@"enum" => |v| try writer.writeAll(v),
+            .@"enum" => |v| {
+                if (!isValidGraphQLName(v)) return error.InvalidIdentifier;
+                try writer.writeAll(v);
+            },
             .list => |items| {
                 try writer.writeAll("[");
                 for (items, 0..) |item, i| {
                     if (i > 0) try writer.writeAll(", ");
-                    try self.writeValue(writer, item);
+                    try self.writeValue(writer, item, depth + 1);
                 }
                 try writer.writeAll("]");
             },
             .object => |fields| {
                 try writer.writeAll("{");
                 for (fields, 0..) |field, i| {
+                    if (!isValidGraphQLName(field.name)) return error.InvalidIdentifier;
                     if (i > 0) try writer.writeAll(", ");
                     try writer.writeAll(field.name);
                     try writer.writeAll(": ");
-                    try self.writeValue(writer, field.value);
+                    try self.writeValue(writer, field.value, depth + 1);
                 }
                 try writer.writeAll("}");
             },
             .variable => |v| {
+                if (!isValidGraphQLName(v)) return error.InvalidIdentifier;
                 try writer.writeAll("$");
                 try writer.writeAll(v);
             },
@@ -409,9 +454,9 @@ pub const Introspection = struct {
         var schema_field = QueryBuilder.Field.init(allocator, "__schema");
         var types_field = QueryBuilder.Field.init(allocator, "types");
 
-        var name_field = QueryBuilder.Field.init(allocator, "name");
-        var kind_field = QueryBuilder.Field.init(allocator, "kind");
-        var description_field = QueryBuilder.Field.init(allocator, "description");
+        const name_field = QueryBuilder.Field.init(allocator, "name");
+        const kind_field = QueryBuilder.Field.init(allocator, "kind");
+        const description_field = QueryBuilder.Field.init(allocator, "description");
 
         try types_field.select(name_field);
         try types_field.select(kind_field);
@@ -433,8 +478,8 @@ test "query builder basic query" {
     var user_field = QueryBuilder.Field.init(allocator, "user");
     try user_field.withArg("id", QueryBuilder.Value{ .int = 123 });
 
-    var id_field = QueryBuilder.Field.init(allocator, "id");
-    var name_field = QueryBuilder.Field.init(allocator, "name");
+    const id_field = QueryBuilder.Field.init(allocator, "id");
+    const name_field = QueryBuilder.Field.init(allocator, "name");
 
     try user_field.select(id_field);
     try user_field.select(name_field);
@@ -462,7 +507,7 @@ test "query builder with variables" {
     var user_field = QueryBuilder.Field.init(allocator, "user");
     try user_field.withArg("id", QueryBuilder.Value{ .variable = "userId" });
 
-    var id_field = QueryBuilder.Field.init(allocator, "id");
+    const id_field = QueryBuilder.Field.init(allocator, "id");
     try user_field.select(id_field);
 
     try builder.addField(user_field);
@@ -484,7 +529,7 @@ test "query builder mutation" {
     try create_user_field.withArg("name", QueryBuilder.Value{ .string = "John Doe" });
     try create_user_field.withArg("age", QueryBuilder.Value{ .int = 30 });
 
-    var id_field = QueryBuilder.Field.init(allocator, "id");
+    const id_field = QueryBuilder.Field.init(allocator, "id");
     try create_user_field.select(id_field);
 
     try builder.addField(create_user_field);

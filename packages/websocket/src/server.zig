@@ -10,6 +10,7 @@ pub const Server = struct {
     clients: std.AutoHashMap(u64, *Client),
     channels: std.StringHashMap(*Channel),
     next_client_id: u64,
+    max_message_size: usize,
     on_connect: ?*const fn (*Client) void,
     on_disconnect: ?*const fn (*Client) void,
     on_message: ?*const fn (*Client, Message) void,
@@ -56,6 +57,7 @@ pub const Server = struct {
             .clients = std.AutoHashMap(u64, *Client).init(allocator),
             .channels = std.StringHashMap(*Channel).init(allocator),
             .next_client_id = 1,
+            .max_message_size = config.max_message_size,
             .on_connect = null,
             .on_disconnect = null,
             .on_message = null,
@@ -96,10 +98,17 @@ pub const Server = struct {
             return err;
         };
 
-        // Perform WebSocket handshake
-        const client = try self.createClient(client_socket);
-        try self.performHandshake(client);
+        // Perform WebSocket handshake — clean up client/FD on any failure
+        const client = self.createClient(client_socket) catch |err| {
+            posix.close(client_socket);
+            return err;
+        };
+        errdefer {
+            client.deinit();
+            self.allocator.destroy(client);
+        }
 
+        try self.performHandshake(client);
         try self.clients.put(client.id, client);
 
         if (self.on_connect) |callback| {
@@ -131,6 +140,15 @@ pub const Server = struct {
         if (bytes_read == 0) return error.ConnectionClosed;
 
         const request = buf[0..bytes_read];
+
+        // Validate RFC 6455 §4.2.1 client opening handshake headers
+        if (!std.mem.startsWith(u8, request, "GET ")) return error.InvalidHandshake;
+        const upgrade_val = compat.httpHeaderValue(request, "Upgrade") orelse return error.InvalidHandshake;
+        if (!std.ascii.eqlIgnoreCase(upgrade_val, "websocket")) return error.InvalidHandshake;
+        const conn_val = compat.httpHeaderValue(request, "Connection") orelse return error.InvalidHandshake;
+        if (std.ascii.indexOfIgnoreCase(conn_val, "upgrade") == null) return error.InvalidHandshake;
+        const ver_val = compat.httpHeaderValue(request, "Sec-WebSocket-Version") orelse return error.InvalidHandshake;
+        if (!std.mem.eql(u8, ver_val, "13")) return error.InvalidHandshake;
 
         // Find Sec-WebSocket-Key header (HTTP field names are case-insensitive).
         const ws_key = compat.httpHeaderValue(request, "Sec-WebSocket-Key") orelse return error.InvalidHandshake;
@@ -176,16 +194,21 @@ pub const Server = struct {
         }
 
         const ch = try self.allocator.create(Channel);
+        errdefer self.allocator.destroy(ch);
+        const ch_name = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(ch_name);
         ch.* = .{
-            .name = try self.allocator.dupe(u8, name),
+            .name = ch_name,
             .members = std.AutoHashMap(u64, *Client).init(self.allocator),
             .allocator = self.allocator,
             .on_join = null,
             .on_leave = null,
             .is_presence = false,
         };
+        errdefer ch.members.deinit();
 
         const name_copy = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(name_copy);
         try self.channels.put(name_copy, ch);
 
         return ch;
@@ -230,6 +253,10 @@ pub const Client = struct {
     const Self = @This();
 
     pub fn deinit(self: *Self) void {
+        var iter = self.channels.keyIterator();
+        while (iter.next()) |key| {
+            self.allocator.free(key.*);
+        }
         self.channels.deinit();
         posix.close(self.socket);
     }
@@ -291,6 +318,15 @@ pub const Client = struct {
         _ = try posix.send(self.socket, data, 0);
     }
 
+    fn recvExact(socket: posix.socket_t, buf: []u8) !void {
+        var offset: usize = 0;
+        while (offset < buf.len) {
+            const n = try posix.recv(socket, buf[offset..], 0);
+            if (n == 0) return error.ConnectionClosed;
+            offset += n;
+        }
+    }
+
     /// Receive a message (non-blocking)
     pub fn receive(self: *Self) !?Server.Message {
         var header: [2]u8 = undefined;
@@ -300,49 +336,52 @@ pub const Client = struct {
         };
 
         if (bytes_read == 0) return error.ConnectionClosed;
-        if (bytes_read < 2) return error.InvalidFrame;
+        if (bytes_read == 1) {
+            try recvExact(self.socket, header[1..2]);
+        }
 
         const opcode = header[0] & 0x0F;
         const masked = (header[1] & 0x80) != 0;
+        // RFC 6455 §5.1: client-to-server frames MUST be masked
+        if (!masked) return error.UnmaskedClientFrame;
+
         var payload_len: u64 = header[1] & 0x7F;
 
         // Extended payload length
         if (payload_len == 126) {
             var len_bytes: [2]u8 = undefined;
-            _ = try posix.recv(self.socket, &len_bytes, 0);
+            try recvExact(self.socket, &len_bytes);
             payload_len = (@as(u64, len_bytes[0]) << 8) | @as(u64, len_bytes[1]);
         } else if (payload_len == 127) {
             var len_bytes: [8]u8 = undefined;
-            _ = try posix.recv(self.socket, &len_bytes, 0);
+            try recvExact(self.socket, &len_bytes);
+            if ((len_bytes[0] & 0x80) != 0) return error.InvalidFrame;
             payload_len = 0;
             for (len_bytes) |byte| {
                 payload_len = (payload_len << 8) | @as(u64, byte);
             }
         }
 
+        // RFC 6455 §5.5: control frames must have payload <= 125 bytes
+        if (opcode >= 0x8 and payload_len > 125) return error.InvalidFrame;
+        // Enforce server max_message_size BEFORE @intCast / allocation
+        const max_len = self.server.max_message_size;
+        if (payload_len > max_len) return error.FrameTooLarge;
+
         // Masking key
         var mask: [4]u8 = undefined;
-        if (masked) {
-            _ = try posix.recv(self.socket, &mask, 0);
-        }
+        try recvExact(self.socket, &mask);
 
         // Payload
         const payload = try self.allocator.alloc(u8, @intCast(payload_len));
         errdefer self.allocator.free(payload);
 
         if (payload_len > 0) {
-            var total_read: usize = 0;
-            while (total_read < payload_len) {
-                const n = try posix.recv(self.socket, payload[total_read..], 0);
-                if (n == 0) return error.ConnectionClosed;
-                total_read += n;
-            }
+            try recvExact(self.socket, payload);
 
             // Unmask
-            if (masked) {
-                for (payload, 0..) |*byte, i| {
-                    byte.* ^= mask[i % 4];
-                }
+            for (payload, 0..) |*byte, i| {
+                byte.* ^= mask[i % 4];
             }
         }
 
@@ -372,8 +411,11 @@ pub const Client = struct {
         const ch = try self.server.channel(channel_name);
         try ch.addMember(self);
 
-        const name_copy = try self.allocator.dupe(u8, channel_name);
-        try self.channels.put(name_copy, {});
+        if (!self.channels.contains(channel_name)) {
+            const name_copy = try self.allocator.dupe(u8, channel_name);
+            errdefer self.allocator.free(name_copy);
+            try self.channels.put(name_copy, {});
+        }
     }
 
     /// Leave a channel
@@ -419,6 +461,7 @@ pub const Channel = struct {
     const Self = @This();
 
     pub fn deinit(self: *Self) void {
+        self.allocator.free(self.name);
         self.members.deinit();
     }
 
@@ -477,39 +520,24 @@ pub const Channel = struct {
     }
 
     fn broadcastPresenceUpdate(self: *Self) !void {
-        // Build presence list
-        var members_buf: [256]u64 = undefined;
-        var count: usize = 0;
+        // Build JSON dynamically to prevent any fixed-buffer stack overflow
+        var aw: std.Io.Writer.Allocating = .init(self.allocator);
+        defer aw.deinit();
+        const w = &aw.writer;
+
+        try w.writeAll("{\"type\":\"presence\",\"channel\":");
+        try std.json.Stringify.value(self.name, .{}, w);
+        try w.writeAll(",\"members\":[");
 
         var iter = self.members.keyIterator();
-        while (iter.next()) |id| {
-            if (count < members_buf.len) {
-                members_buf[count] = id.*;
-                count += 1;
-            }
+        var i: usize = 0;
+        while (iter.next()) |id| : (i += 1) {
+            if (i > 0) try w.writeByte(',');
+            try w.print("{d}", .{id.*});
         }
 
-        // Build JSON message
-        var json_buf: [4096]u8 = undefined;
-        const json_len = std.fmt.bufPrint(&json_buf,
-            \\{{"type":"presence","channel":"{s}","members":[
-        , .{self.name}) catch return;
-
-        var pos = json_len;
-        for (members_buf[0..count], 0..) |id, i| {
-            if (i > 0) {
-                json_buf[pos] = ',';
-                pos += 1;
-            }
-            const id_len = std.fmt.bufPrint(json_buf[pos..], "{d}", .{id}) catch break;
-            pos += id_len;
-        }
-
-        const closing = "]}";
-        @memcpy(json_buf[pos .. pos + closing.len], closing);
-        pos += closing.len;
-
-        try self.broadcast(json_buf[0..pos], false);
+        try w.writeAll("]}");
+        try self.broadcast(aw.written(), false);
     }
 
     /// Get all member IDs

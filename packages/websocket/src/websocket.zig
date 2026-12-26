@@ -85,25 +85,29 @@ pub const WebSocket = struct {
             .addr = 0,
         };
 
-        // Simple IP parsing
-        var ip_parts: [4]u8 = undefined;
+        // Strictly parse IPv4 address (4 decimal octets in 0..255)
+        var ip_parts: [4]u8 = .{ 0, 0, 0, 0 };
         var part_idx: usize = 0;
         var current: u32 = 0;
+        var has_digit = false;
 
         for (host) |c| {
             if (c == '.') {
-                if (part_idx < 4) {
-                    ip_parts[part_idx] = @intCast(current);
-                    part_idx += 1;
-                    current = 0;
-                }
+                if (!has_digit or part_idx >= 3 or current > 255) return error.InvalidHost;
+                ip_parts[part_idx] = @intCast(current);
+                part_idx += 1;
+                current = 0;
+                has_digit = false;
             } else if (c >= '0' and c <= '9') {
                 current = current * 10 + (c - '0');
+                if (current > 255) return error.InvalidHost;
+                has_digit = true;
+            } else {
+                return error.InvalidHost;
             }
         }
-        if (part_idx < 4) {
-            ip_parts[part_idx] = @intCast(current);
-        }
+        if (!has_digit or part_idx != 3 or current > 255) return error.InvalidHost;
+        ip_parts[3] = @intCast(current);
 
         addr.addr = @as(u32, ip_parts[0]) | (@as(u32, ip_parts[1]) << 8) | (@as(u32, ip_parts[2]) << 16) | (@as(u32, ip_parts[3]) << 24);
 
@@ -116,6 +120,15 @@ pub const WebSocket = struct {
     }
 
     fn performHandshake(self: *WebSocket, host: []const u8, path: []const u8) !void {
+        // Reject CRLF/control chars/spaces to prevent HTTP request smuggling
+        if (host.len == 0 or path.len == 0 or path[0] != '/') return error.InvalidHandshake;
+        for (host) |c| {
+            if (c <= 0x20 or c == 0x7f) return error.InvalidHandshake;
+        }
+        for (path) |c| {
+            if (c <= 0x20 or c == 0x7f) return error.InvalidHandshake;
+        }
+
         // Generate WebSocket key
         var key_bytes: [16]u8 = undefined;
         try compat.randomSecure(&key_bytes);
@@ -195,8 +208,9 @@ pub const WebSocket = struct {
 
     /// Receive a message
     pub fn receive(self: *WebSocket) !Message {
-        var fragments_buf: [65536]u8 = undefined;
-        var fragments_len: usize = 0;
+        const max_message_size: usize = 16 * 1024 * 1024;
+        var fragments: std.ArrayList(u8) = .empty;
+        errdefer fragments.deinit(self.allocator);
 
         var message_opcode: Frame.Opcode = undefined;
         var first_frame = true;
@@ -205,12 +219,8 @@ pub const WebSocket = struct {
             const frame_data = try self.receiveFrame();
             defer self.allocator.free(frame_data.payload);
 
-            if (first_frame) {
-                message_opcode = frame_data.opcode;
-                first_frame = false;
-            }
-
-            // Handle control frames
+            // Handle control frames BEFORE latching data message_opcode so an
+            // interleaved ping/pong cannot corrupt a fragmented message's opcode.
             switch (frame_data.opcode) {
                 .close => {
                     self.closed = true;
@@ -235,21 +245,26 @@ pub const WebSocket = struct {
                 else => {},
             }
 
-            // Append to fragments
-            const copy_len = @min(frame_data.payload.len, fragments_buf.len - fragments_len);
-            @memcpy(fragments_buf[fragments_len .. fragments_len + copy_len], frame_data.payload[0..copy_len]);
-            fragments_len += copy_len;
+            if (first_frame) {
+                if (frame_data.opcode == .continuation) return error.InvalidFrame;
+                message_opcode = frame_data.opcode;
+                first_frame = false;
+            } else if (frame_data.opcode != .continuation) {
+                return error.InvalidFrame;
+            }
+
+            // Enforce max message size instead of silently truncating at 64 KiB
+            if (frame_data.payload.len > max_message_size - fragments.items.len) {
+                return error.MessageTooLarge;
+            }
+            try fragments.appendSlice(self.allocator, frame_data.payload);
 
             if (frame_data.fin) break;
         }
 
-        // Copy to allocated buffer
-        const result = try self.allocator.alloc(u8, fragments_len);
-        @memcpy(result, fragments_buf[0..fragments_len]);
-
         return Message{
             .opcode = message_opcode,
-            .data = result,
+            .data = try fragments.toOwnedSlice(self.allocator),
             .allocator = self.allocator,
         };
     }

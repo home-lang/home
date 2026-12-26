@@ -1,22 +1,42 @@
 const std = @import("std");
 
+fn hasHeaderInjection(s: []const u8) bool {
+    for (s) |c| {
+        if (c == '\r' or c == '\n' or c == 0) return true;
+    }
+    return false;
+}
+
 /// Email address with optional display name
 pub const Address = struct {
     email: []const u8,
     name: ?[]const u8 = null,
 
     pub fn format(self: Address, allocator: std.mem.Allocator) ![]const u8 {
+        if (hasHeaderInjection(self.email)) return error.HeaderInjection;
         if (self.name) |n| {
-            return std.fmt.allocPrint(allocator, "\"{s}\" <{s}>", .{ n, self.email });
+            if (hasHeaderInjection(n)) return error.HeaderInjection;
+            // Escape backslashes and quotes in RFC 5322 quoted-string display name
+            var out: std.ArrayListUnmanaged(u8) = .empty;
+            errdefer out.deinit(allocator);
+            try out.append(allocator, '"');
+            for (n) |c| {
+                if (c == '"' or c == '\\') try out.append(allocator, '\\');
+                try out.append(allocator, c);
+            }
+            try out.appendSlice(allocator, "\" <");
+            try out.appendSlice(allocator, self.email);
+            try out.append(allocator, '>');
+            return out.toOwnedSlice(allocator);
         }
         return allocator.dupe(u8, self.email);
     }
 
     pub fn parse(input: []const u8) Address {
         // Simple parser: "Name" <email> or just email
-        if (std.mem.indexOf(u8, input, "<")) |start| {
-            if (std.mem.indexOf(u8, input, ">")) |end| {
-                const email = input[start + 1 .. end];
+        if (std.mem.indexOfScalar(u8, input, '<')) |start| {
+            if (std.mem.indexOfScalarPos(u8, input, start + 1, '>')) |end| {
+                const email = std.mem.trim(u8, input[start + 1 .. end], " ");
                 const name_part = std.mem.trim(u8, input[0..start], " \"");
                 return .{
                     .email = email,
@@ -122,8 +142,46 @@ pub const Message = struct {
     }
 
     pub fn addHeader(self: *Message, name: []const u8, value: []const u8) !*Message {
+        if (name.len == 0 or hasHeaderInjection(name) or hasHeaderInjection(value)) {
+            return error.HeaderInjection;
+        }
+        for (name) |c| {
+            if (c == ':' or c <= 0x20 or c >= 0x7f) return error.HeaderInjection;
+        }
         try self.headers.put(self.allocator, name, value);
         return self;
+    }
+
+    pub fn validateHeaders(self: *const Message) !void {
+        if (self.from) |f| {
+            if (hasHeaderInjection(f.email)) return error.HeaderInjection;
+            if (f.name) |n| if (hasHeaderInjection(n)) return error.HeaderInjection;
+        }
+        for (self.to.items) |addr| {
+            if (hasHeaderInjection(addr.email)) return error.HeaderInjection;
+            if (addr.name) |n| if (hasHeaderInjection(n)) return error.HeaderInjection;
+        }
+        for (self.cc.items) |addr| {
+            if (hasHeaderInjection(addr.email)) return error.HeaderInjection;
+            if (addr.name) |n| if (hasHeaderInjection(n)) return error.HeaderInjection;
+        }
+        for (self.bcc.items) |addr| {
+            if (hasHeaderInjection(addr.email)) return error.HeaderInjection;
+            if (addr.name) |n| if (hasHeaderInjection(n)) return error.HeaderInjection;
+        }
+        if (self.reply_to) |r| {
+            if (hasHeaderInjection(r.email)) return error.HeaderInjection;
+            if (r.name) |n| if (hasHeaderInjection(n)) return error.HeaderInjection;
+        }
+        if (self.subject) |s| {
+            if (hasHeaderInjection(s)) return error.HeaderInjection;
+        }
+        var it = self.headers.iterator();
+        while (it.next()) |entry| {
+            if (hasHeaderInjection(entry.key_ptr.*) or hasHeaderInjection(entry.value_ptr.*)) {
+                return error.HeaderInjection;
+            }
+        }
     }
 
     pub fn setPriority(self: *Message, priority: Priority) *Message {
@@ -242,13 +300,14 @@ pub const SmtpTransport = struct {
         // 5. Send message content
         // For now, this is a stub that validates the message
 
-        // Validate message has required fields
+        // Validate message has required fields and no CRLF header injection
         if (message.from == null) return error.NoFromAddress;
         if (message.to.items.len == 0) return error.NoRecipients;
         if (message.subject == null) return error.NoSubject;
         if (message.text_body == null and message.html_body == null) {
             return error.NoBody;
         }
+        try message.validateHeaders();
     }
 
     fn deinitFn(ptr: *anyopaque) void {
@@ -311,10 +370,63 @@ pub const MemoryTransport = struct {
         };
     }
 
-    pub fn getSentMessages(self: *Self) []const SentMessage {
+    /// Returns an owned deep-copied snapshot of sent messages so callers
+    /// cannot observe UAF or data races if send()/clear() runs concurrently.
+    /// Free with `freeSentMessages(allocator, msgs)`.
+    pub fn getSentMessages(self: *Self, allocator: std.mem.Allocator) ![]SentMessage {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        return self.sent_messages.items;
+
+        const copy = try allocator.alloc(SentMessage, self.sent_messages.items.len);
+        var built: usize = 0;
+        errdefer {
+            for (copy[0..built]) |msg| {
+                allocator.free(msg.from);
+                for (msg.to) |t| allocator.free(t);
+                allocator.free(msg.to);
+                allocator.free(msg.subject);
+                allocator.free(msg.body);
+            }
+            allocator.free(copy);
+        }
+
+        for (self.sent_messages.items, 0..) |msg, idx| {
+            const from_copy = try allocator.dupe(u8, msg.from);
+            errdefer allocator.free(from_copy);
+            const to_copy = try allocator.alloc([]const u8, msg.to.len);
+            var to_copied: usize = 0;
+            errdefer {
+                for (to_copy[0..to_copied]) |t| allocator.free(t);
+                allocator.free(to_copy);
+            }
+            while (to_copied < msg.to.len) : (to_copied += 1) {
+                to_copy[to_copied] = try allocator.dupe(u8, msg.to[to_copied]);
+            }
+            const subject_copy = try allocator.dupe(u8, msg.subject);
+            errdefer allocator.free(subject_copy);
+            const body_copy = try allocator.dupe(u8, msg.body);
+
+            copy[idx] = .{
+                .from = from_copy,
+                .to = to_copy,
+                .subject = subject_copy,
+                .body = body_copy,
+                .sent_at = msg.sent_at,
+            };
+            built += 1;
+        }
+        return copy;
+    }
+
+    pub fn freeSentMessages(allocator: std.mem.Allocator, msgs: []const SentMessage) void {
+        for (msgs) |msg| {
+            allocator.free(msg.from);
+            for (msg.to) |t| allocator.free(t);
+            allocator.free(msg.to);
+            allocator.free(msg.subject);
+            allocator.free(msg.body);
+        }
+        allocator.free(msgs);
     }
 
     pub fn clear(self: *Self) void {
@@ -339,6 +451,7 @@ pub const MemoryTransport = struct {
         // Validate
         if (message.from == null) return error.NoFromAddress;
         if (message.to.items.len == 0) return error.NoRecipients;
+        try message.validateHeaders();
 
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -513,6 +626,8 @@ pub const Base64 = struct {
     const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
     pub fn encode(allocator: std.mem.Allocator, data: []const u8) ![]const u8 {
+        const max_input_len = (std.math.maxInt(usize) / 4) * 3 - 2;
+        if (data.len > max_input_len) return error.InputTooLarge;
         const out_len = ((data.len + 2) / 3) * 4;
         var result = try allocator.alloc(u8, out_len);
 
@@ -581,10 +696,19 @@ test "memory transport" {
 
     try mailer.send(&msg);
 
-    const sent = mem_transport.getSentMessages();
+    const sent = try mem_transport.getSentMessages(allocator);
+    defer MemoryTransport.freeSentMessages(allocator, sent);
     try std.testing.expectEqual(@as(usize, 1), sent.len);
     try std.testing.expectEqualStrings("noreply@example.com", sent[0].from);
     try std.testing.expectEqualStrings("Welcome!", sent[0].subject);
+}
+
+test "address parse handles reversed angle brackets and rejects header injection" {
+    const weird = Address.parse(">a<b");
+    try std.testing.expectEqualStrings(">a<b", weird.email);
+
+    const bad_addr = Address{ .email = "a@b.com\r\nBcc: evil@attacker.com" };
+    try std.testing.expectError(error.HeaderInjection, bad_addr.format(std.testing.allocator));
 }
 
 test "template rendering" {
