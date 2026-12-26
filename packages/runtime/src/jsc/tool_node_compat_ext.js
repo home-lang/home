@@ -4326,7 +4326,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           this._closed = true;
           this._nativeFd = -1;
           this.fd = -1;
-          if (fd >= 0) fs.closeSync(fd);
+          if (fd >= 0) {
+            try {
+              fs.closeSync(fd);
+            } catch (err) {
+              if (err && typeof err === 'object') {
+                if (!err.syscall) err.syscall = 'close';
+                if (!err.code) err.code = 'EBADF';
+              }
+              throw err;
+            }
+          }
           this.emit('close');
         }
         async [Symbol.asyncDispose]() { await this.close(); }
@@ -4722,9 +4732,26 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (resolved.includes('\0')) throw nodeErr('ERR_INVALID_ARG_VALUE', 'The argument \'path\' must be a string, Uint8Array, or URL without null bytes.', TypeError);
         return resolved;
       };
+      const validateOpenFlagsAndMode = (flags, mode) => {
+        if (typeof flags === 'number') {
+          if (!Number.isInteger(flags) || flags < -2147483648 || flags > 2147483647) {
+            throw nodeErr('ERR_OUT_OF_RANGE', `The value of "flags" is out of range. It must be >= -2147483648 and <= 2147483647. Received ${flags}`, RangeError);
+          }
+        }
+        let m = mode;
+        if (typeof m === 'string' && /^[0-7]+$/.test(m)) {
+          m = parseInt(m, 8);
+        }
+        if (typeof m === 'number') {
+          if (!Number.isInteger(m) || m < 0 || m > 0xffffffff) {
+            throw nodeErr('ERR_OUT_OF_RANGE', `The value of "mode" is out of range. It must be >= 0 and <= 4294967295. Received ${m}`, RangeError);
+          }
+        }
+        return m;
+      };
       fs.openSync = function openSync(p, flags, mode) {
         const resolved = checkOpenPath(p);
-        const m = typeof mode === 'string' && /^[0-7]+$/.test(mode) ? parseInt(mode, 8) : mode;
+        const m = validateOpenFlagsAndMode(flags, mode);
         return arguments.length <= 1 ? origOpenSync.call(this, resolved)
           : (arguments.length === 2 ? origOpenSync.call(this, resolved, flags) : origOpenSync.call(this, resolved, flags, m));
       };
@@ -4733,7 +4760,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         else if (typeof mode === 'function') { cb = mode; mode = 0o666; }
         if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
         const resolved = checkOpenPath(p);
-        queueMicrotask(() => { try { cb(null, fs.openSync(resolved, flags, mode)); } catch (e) { cb(e); } });
+        const m = validateOpenFlagsAndMode(flags, mode);
+        queueMicrotask(() => { try { cb(null, fs.openSync(resolved, flags, m)); } catch (e) { cb(e); } });
       };
     }
     if (typeof fs.closeSync === 'function') {
@@ -9318,15 +9346,25 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               }
             }
             handle.close = async function close() {
-              if (handle._homeClosed || handle._closed) return;
+              if (handle._homeClosed) return;
               handle._homeClosed = true;
-              handle._closed = true;
-              handle._nativeFd = -1;
-              const r = await origClose();
-              try { handle.fd = -1; } catch {
-                try { Object.defineProperty(handle, 'fd', { value: -1, writable: true, configurable: true }); } catch {}
+              let r;
+              try {
+                r = await origClose();
+              } catch (err) {
+                if (err && typeof err === 'object') {
+                  if (!err.syscall) err.syscall = 'close';
+                  if (!err.code) err.code = 'EBADF';
+                }
+                throw err;
+              } finally {
+                handle._closed = true;
+                handle._nativeFd = -1;
+                try { handle.fd = -1; } catch {
+                  try { Object.defineProperty(handle, 'fd', { value: -1, writable: true, configurable: true }); } catch {}
+                }
               }
-              if (typeof handle.emit === 'function') handle.emit('close');
+              if (!handle[kFileHandleBrand] && typeof handle.emit === 'function') handle.emit('close');
               return r;
             };
             if (typeof Symbol.asyncDispose === 'symbol' && typeof handle[Symbol.asyncDispose] !== 'function') {
@@ -14029,17 +14067,31 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
     };
     const toWebString = (v) => `${v}`;
-    const wrapIterator = (iter) => {
-      const wrapped = {
-        next() {
-          if (!validIterators.has(this)) {
+    const iterInnerMap = new WeakMap();
+    const baseIterProto = Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]()));
+    const uspIteratorProto = Object.create(baseIterProto, {
+      next: {
+        value: function next() {
+          const inner = iterInnerMap.get(this);
+          if (!inner) {
             throw nodeErr('ERR_INVALID_THIS', 'Cannot call next() on a non-Iterator object', TypeError);
           }
-          return iter.next();
+          return inner.next();
         },
-        [Symbol.iterator]() { return this; },
-        [Symbol.toStringTag]: 'URLSearchParams Iterator',
-      };
+        writable: true, enumerable: false, configurable: true,
+      },
+      [Symbol.iterator]: {
+        value: function() { return this; },
+        writable: true, enumerable: false, configurable: true,
+      },
+      [Symbol.toStringTag]: {
+        value: 'URLSearchParams Iterator',
+        writable: false, enumerable: false, configurable: true,
+      },
+    });
+    const wrapIterator = (iter) => {
+      const wrapped = Object.create(uspIteratorProto);
+      iterInnerMap.set(wrapped, iter);
       validIterators.add(wrapped);
       return wrapped;
     };
@@ -14132,6 +14184,44 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
     }
     uspProto[Symbol.iterator] = uspProto.entries;
+  }
+  if (typeof globalThis.URL === 'function') {
+    const URLCtor = globalThis.URL;
+    const urlProto = URLCtor.prototype;
+    for (const m of ['toString', 'toJSON']) {
+      const origM = urlProto[m];
+      if (typeof origM === 'function') {
+        urlProto[m] = function() {
+          if (!(this instanceof URLCtor)) {
+            throw nodeErr('ERR_INVALID_THIS', `Can only call URL.${m} on instances of URL`, TypeError);
+          }
+          return origM.call(this);
+        };
+      }
+    }
+    for (const prop of ['href', 'search', 'protocol', 'username', 'password', 'host', 'hostname', 'port', 'pathname', 'hash', 'origin', 'searchParams']) {
+      const desc = Object.getOwnPropertyDescriptor(urlProto, prop);
+      if (desc && desc.configurable) {
+        const origGet = desc.get;
+        const origSet = desc.set;
+        Object.defineProperty(urlProto, prop, {
+          configurable: true,
+          enumerable: desc.enumerable,
+          get: origGet ? function() {
+            if (!(this instanceof URLCtor)) {
+              throw nodeErr('ERR_INVALID_THIS', `URL.${prop} can only be used on instances of URL`, TypeError);
+            }
+            return origGet.call(this);
+          } : undefined,
+          set: origSet ? function(v) {
+            if (!(this instanceof URLCtor)) {
+              throw nodeErr('ERR_INVALID_THIS', `URL.${prop} can only be used on instances of URL`, TypeError);
+            }
+            return origSet.call(this, v);
+          } : undefined,
+        });
+      }
+    }
   }
 
   // 27b. node:fs access/link/fsync/fdatasync/fchmod/lchmod/promises.appendFile validation & APIs

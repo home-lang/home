@@ -4467,6 +4467,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       const origDisp = globalThis.EventTarget.prototype.dispatchEvent;
       globalThis.EventTarget.prototype.addEventListener = function addEventListener(type, listener, options) {
         const ret = origAdd.call(this, type, listener, options);
+        const optSig = (options && typeof options === 'object') ? options.signal : undefined;
+        if (optSig && optSig.aborted) return ret;
         if (listener && (typeof listener === 'function' || typeof listener === 'object')) {
           const k = String(type);
           const cap = Boolean(typeof options === 'boolean' ? options : (options && options.capture));
@@ -4479,6 +4481,21 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           let set = map.get(listener);
           if (!set) { set = new Map(); map.set(listener, set); }
           if (!set.has(key)) set.set(key, once);
+          if (optSig && typeof optSig.addEventListener === 'function') {
+            const selfTarget = this;
+            optSig.addEventListener('abort', () => {
+              const bt = etListeners.get(selfTarget);
+              if (!bt) return;
+              const m = bt.get(k);
+              if (!m) return;
+              const s = m.get(listener);
+              if (s) {
+                s.delete(key);
+                if (s.size === 0) m.delete(listener);
+              }
+              if (m.size === 0) bt.delete(k);
+            }, { once: true });
+          }
         }
         return ret;
       };
