@@ -6620,6 +6620,351 @@ pub export fn __home_rt_path_is_absolute(p_opt: ?*const SimpleStr) callconv(.c) 
     return if (raw.len > 0 and raw[0] == '/') 1 else 0;
 }
 
+fn stripTrailingSlashNorm(s: []const u8) ?*SimpleStr {
+    if (s.len > 1 and s[s.len - 1] == '/') return strCopyNursery(s[0 .. s.len - 1]);
+    return strCopyNursery(s);
+}
+
+fn resolveOnePath(raw: []const u8) ?*SimpleStr {
+    if (raw.len > 0 and raw[0] == '/') {
+        const norm = normalizePosixSlice(raw) orelse return null;
+        return stripTrailingSlashNorm(norm.slice());
+    }
+    var cwd_buf: [4096]u8 = undefined;
+    const cwd = if (std.c.getcwd(&cwd_buf, cwd_buf.len)) |p| std.mem.sliceTo(p[0..cwd_buf.len], 0) else "/";
+    var combined = std.ArrayList(u8).empty;
+    defer combined.deinit(std.heap.c_allocator);
+    combined.appendSlice(std.heap.c_allocator, cwd) catch return null;
+    if (raw.len > 0) {
+        combined.append(std.heap.c_allocator, '/') catch return null;
+        combined.appendSlice(std.heap.c_allocator, raw) catch return null;
+    }
+    const norm = normalizePosixSlice(combined.items) orelse return null;
+    return stripTrailingSlashNorm(norm.slice());
+}
+
+pub export fn __home_rt_path_resolve(arr_opt: ?*const PackedArray) callconv(.c) ?*SimpleStr {
+    var acc = std.ArrayList(u8).empty;
+    defer acc.deinit(std.heap.c_allocator);
+    var is_abs = false;
+    if (arr_opt) |arr| {
+        const n: usize = @intCast(arr.len);
+        if (arr.data) |items| {
+            var i: usize = n;
+            while (i > 0 and !is_abs) {
+                i -= 1;
+                const pu = items[i];
+                if (pu == 0) continue;
+                const s: *const SimpleStr = @ptrFromInt(pu);
+                const sl = s.slice();
+                if (sl.len == 0) continue;
+                if (acc.items.len == 0) {
+                    acc.appendSlice(std.heap.c_allocator, sl) catch return null;
+                } else {
+                    var next = std.ArrayList(u8).empty;
+                    next.appendSlice(std.heap.c_allocator, sl) catch {
+                        next.deinit(std.heap.c_allocator);
+                        return null;
+                    };
+                    next.append(std.heap.c_allocator, '/') catch {
+                        next.deinit(std.heap.c_allocator);
+                        return null;
+                    };
+                    next.appendSlice(std.heap.c_allocator, acc.items) catch {
+                        next.deinit(std.heap.c_allocator);
+                        return null;
+                    };
+                    acc.deinit(std.heap.c_allocator);
+                    acc = next;
+                }
+                if (sl[0] == '/') is_abs = true;
+            }
+        }
+    }
+    if (!is_abs) {
+        return resolveOnePath(acc.items);
+    }
+    const norm = normalizePosixSlice(acc.items) orelse return null;
+    return stripTrailingSlashNorm(norm.slice());
+}
+
+pub export fn __home_rt_path_relative(from_opt: ?*const SimpleStr, to_opt: ?*const SimpleStr) callconv(.c) ?*SimpleStr {
+    const f_raw = if (from_opt) |p| p.slice() else "";
+    const t_raw = if (to_opt) |p| p.slice() else "";
+    const f_abs = (resolveOnePath(f_raw) orelse return __home_rt_str_from_lit("", 0)).slice();
+    const t_abs = (resolveOnePath(t_raw) orelse return __home_rt_str_from_lit("", 0)).slice();
+    if (std.mem.eql(u8, f_abs, t_abs)) return __home_rt_str_from_lit("", 0);
+
+    var f_segs = std.ArrayList([]const u8).empty;
+    defer f_segs.deinit(std.heap.c_allocator);
+    var t_segs = std.ArrayList([]const u8).empty;
+    defer t_segs.deinit(std.heap.c_allocator);
+    var fit = std.mem.splitScalar(u8, f_abs, '/');
+    while (fit.next()) |s| {
+        if (s.len > 0) f_segs.append(std.heap.c_allocator, s) catch return null;
+    }
+    var tit = std.mem.splitScalar(u8, t_abs, '/');
+    while (tit.next()) |s| {
+        if (s.len > 0) t_segs.append(std.heap.c_allocator, s) catch return null;
+    }
+    var common: usize = 0;
+    while (common < f_segs.items.len and common < t_segs.items.len and std.mem.eql(u8, f_segs.items[common], t_segs.items[common])) : (common += 1) {}
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(std.heap.c_allocator);
+    for (common..f_segs.items.len) |_| {
+        if (out.items.len > 0) out.append(std.heap.c_allocator, '/') catch return null;
+        out.appendSlice(std.heap.c_allocator, "..") catch return null;
+    }
+    for (common..t_segs.items.len) |ti| {
+        if (out.items.len > 0) out.append(std.heap.c_allocator, '/') catch return null;
+        out.appendSlice(std.heap.c_allocator, t_segs.items[ti]) catch return null;
+    }
+    return strCopyNursery(out.items);
+}
+
+pub export fn __home_rt_buf_read_f64(buf_opt: ?*const PackedArray, off_raw: i64, kind: i64) callconv(.c) f64 {
+    const buf = buf_opt orelse return 0.0;
+    if (off_raw < 0) return 0.0;
+    const off: usize = @intCast(off_raw);
+    const n: usize = @intCast(buf.len);
+    const is64 = (kind == 2 or kind == 3);
+    const is_le = (kind == 1 or kind == 3);
+    const width: usize = if (is64) 8 else 4;
+    if (off + width > n) return 0.0;
+    const d = buf.data orelse return 0.0;
+    if (!is64) {
+        var b: [4]u8 = undefined;
+        for (0..4) |i| b[i] = @truncate(d[off + i]);
+        const bits = std.mem.readInt(u32, &b, if (is_le) .little else .big);
+        return @floatCast(@as(f32, @bitCast(bits)));
+    }
+    var b: [8]u8 = undefined;
+    for (0..8) |i| b[i] = @truncate(d[off + i]);
+    const bits = std.mem.readInt(u64, &b, if (is_le) .little else .big);
+    return @bitCast(bits);
+}
+
+pub export fn __home_rt_buf_write_f64(buf_opt: ?*PackedArray, val: f64, off_raw: i64, kind: i64) callconv(.c) i64 {
+    const buf = buf_opt orelse return off_raw;
+    if (off_raw < 0) return off_raw;
+    const off: usize = @intCast(off_raw);
+    const n: usize = @intCast(buf.len);
+    const is64 = (kind == 2 or kind == 3);
+    const is_le = (kind == 1 or kind == 3);
+    const width: usize = if (is64) 8 else 4;
+    if (off + width > n) return off_raw;
+    const d = buf.data orelse return off_raw;
+    if (!is64) {
+        var b: [4]u8 = undefined;
+        const f32v: f32 = @floatCast(val);
+        std.mem.writeInt(u32, &b, @bitCast(f32v), if (is_le) .little else .big);
+        for (0..4) |i| d[off + i] = b[i];
+        return off_raw + 4;
+    }
+    var b: [8]u8 = undefined;
+    std.mem.writeInt(u64, &b, @bitCast(val), if (is_le) .little else .big);
+    for (0..8) |i| d[off + i] = b[i];
+    return off_raw + 8;
+}
+
+pub export fn __home_rt_buf_read_i64(buf_opt: ?*const PackedArray, off_raw: i64, is_le_i: i64) callconv(.c) i64 {
+    const buf = buf_opt orelse return 0;
+    if (off_raw < 0) return 0;
+    const off: usize = @intCast(off_raw);
+    if (off + 8 > @as(usize, @intCast(buf.len))) return 0;
+    const d = buf.data orelse return 0;
+    var b: [8]u8 = undefined;
+    for (0..8) |i| b[i] = @truncate(d[off + i]);
+    return @bitCast(std.mem.readInt(u64, &b, if (is_le_i != 0) .little else .big));
+}
+
+pub export fn __home_rt_buf_write_i64(buf_opt: ?*PackedArray, val: i64, off_raw: i64, is_le_i: i64) callconv(.c) i64 {
+    const buf = buf_opt orelse return off_raw;
+    if (off_raw < 0) return off_raw;
+    const off: usize = @intCast(off_raw);
+    if (off + 8 > @as(usize, @intCast(buf.len))) return off_raw;
+    const d = buf.data orelse return off_raw;
+    var b: [8]u8 = undefined;
+    std.mem.writeInt(u64, &b, @bitCast(val), if (is_le_i != 0) .little else .big);
+    for (0..8) |i| d[off + i] = b[i];
+    return off_raw + 8;
+}
+
+extern "c" fn gethostname(name: [*]u8, len: usize) c_int;
+extern "c" fn sysconf(name: c_int) c_long;
+
+pub export fn __home_rt_os_homedir() callconv(.c) ?*SimpleStr {
+    const raw = std.c.getenv("HOME") orelse return __home_rt_str_from_lit("", 0);
+    return strCopyNursery(std.mem.span(raw));
+}
+
+pub export fn __home_rt_os_tmpdir() callconv(.c) ?*SimpleStr {
+    if (std.c.getenv("TMPDIR")) |raw| {
+        const sl = std.mem.span(raw);
+        if (sl.len > 0) return stripTrailingSlashNorm(sl);
+    }
+    return strCopyNursery("/tmp");
+}
+
+pub export fn __home_rt_os_hostname() callconv(.c) ?*SimpleStr {
+    var buf: [256]u8 = @splat(0);
+    if (gethostname(&buf, buf.len - 1) != 0) return __home_rt_str_from_lit("", 0);
+    return strCopyNursery(std.mem.sliceTo(&buf, 0));
+}
+
+pub export fn __home_rt_os_parallelism() callconv(.c) i64 {
+    const builtin = @import("builtin");
+    const sc_nprocs: c_int = if (builtin.os.tag == .macos) 58 else 84; // _SC_NPROCESSORS_ONLN
+    const n = sysconf(sc_nprocs);
+    return if (n > 0) @intCast(n) else 1;
+}
+
+fn pathToZ(p_opt: ?*const SimpleStr, zbuf: *[4096]u8) ?[*:0]const u8 {
+    const sl = (p_opt orelse return null).slice();
+    if (sl.len == 0 or sl.len >= zbuf.len) return null;
+    @memcpy(zbuf[0..sl.len], sl);
+    zbuf[sl.len] = 0;
+    return @ptrCast(zbuf);
+}
+
+pub export fn __home_rt_fs_exists(p_opt: ?*const SimpleStr) callconv(.c) i64 {
+    var zbuf: [4096]u8 = undefined;
+    const zp = pathToZ(p_opt, &zbuf) orelse return 0;
+    return if (std.c.access(zp, 0) == 0) 1 else 0;
+}
+
+fn fsWriteRawBytes(p_opt: ?*const SimpleStr, bytes: []const u8, append_i: i64) void {
+    var zbuf: [4096]u8 = undefined;
+    const zp = pathToZ(p_opt, &zbuf) orelse return;
+    const flags: std.c.O = if (append_i != 0)
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }
+    else
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true };
+    const fd = std.c.open(zp, flags, @as(std.c.mode_t, 0o644));
+    if (fd < 0) return;
+    defer _ = std.c.close(fd);
+    var off: usize = 0;
+    while (off < bytes.len) {
+        const nw = std.c.write(fd, bytes[off..].ptr, bytes.len - off);
+        if (nw <= 0) break;
+        off += @intCast(nw);
+    }
+}
+
+pub export fn __home_rt_fs_write_str(p_opt: ?*const SimpleStr, s_opt: ?*const SimpleStr, append_i: i64) callconv(.c) void {
+    const bytes = if (s_opt) |s| s.slice() else "";
+    fsWriteRawBytes(p_opt, bytes, append_i);
+}
+
+pub export fn __home_rt_fs_write_buf(p_opt: ?*const SimpleStr, arr_opt: ?*const PackedArray, append_i: i64) callconv(.c) void {
+    const arr = arr_opt orelse {
+        fsWriteRawBytes(p_opt, "", append_i);
+        return;
+    };
+    const n: usize = @intCast(arr.len);
+    if (n == 0) {
+        fsWriteRawBytes(p_opt, "", append_i);
+        return;
+    }
+    const d = arr.data orelse return;
+    const tmp = std.heap.c_allocator.alloc(u8, n) catch return;
+    defer std.heap.c_allocator.free(tmp);
+    for (0..n) |i| tmp[i] = @truncate(d[i]);
+    fsWriteRawBytes(p_opt, tmp, append_i);
+}
+
+fn fsReadAllAlloc(p_opt: ?*const SimpleStr) ?[]u8 {
+    var zbuf: [4096]u8 = undefined;
+    const zp = pathToZ(p_opt, &zbuf) orelse return null;
+    const fd = std.c.open(zp, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    if (fd < 0) return null;
+    defer _ = std.c.close(fd);
+    var out = std.ArrayList(u8).empty;
+    var chunk: [4096]u8 = undefined;
+    while (true) {
+        const nr = std.c.read(fd, &chunk, chunk.len);
+        if (nr <= 0) break;
+        out.appendSlice(std.heap.c_allocator, chunk[0..@intCast(nr)]) catch {
+            out.deinit(std.heap.c_allocator);
+            return null;
+        };
+    }
+    return out.toOwnedSlice(std.heap.c_allocator) catch {
+        out.deinit(std.heap.c_allocator);
+        return null;
+    };
+}
+
+pub export fn __home_rt_fs_read_str(p_opt: ?*const SimpleStr) callconv(.c) ?*SimpleStr {
+    const bytes = fsReadAllAlloc(p_opt) orelse return __home_rt_str_from_lit("", 0);
+    defer std.heap.c_allocator.free(bytes);
+    return strCopyNursery(bytes);
+}
+
+pub export fn __home_rt_fs_read_buf(p_opt: ?*const SimpleStr) callconv(.c) ?*PackedArray {
+    const bytes = fsReadAllAlloc(p_opt) orelse return __home_rt_packed_arr_new(0);
+    defer std.heap.c_allocator.free(bytes);
+    const arr = __home_rt_packed_arr_new(@intCast(@max(bytes.len, 1))) orelse return null;
+    for (bytes) |b| _ = __home_rt_packed_arr_push(arr, b);
+    return arr;
+}
+
+pub export fn __home_rt_fs_mkdir(p_opt: ?*const SimpleStr, recursive_i: i64) callconv(.c) void {
+    const sl = (p_opt orelse return).slice();
+    if (sl.len == 0 or sl.len >= 4096) return;
+    var zbuf: [4096]u8 = undefined;
+    if (recursive_i != 0) {
+        for (sl, 0..) |c, i| {
+            zbuf[i] = c;
+            if (c == '/' and i > 0) {
+                zbuf[i] = 0;
+                _ = std.c.mkdir(@ptrCast(&zbuf), 0o755);
+                zbuf[i] = '/';
+            }
+        }
+    } else {
+        @memcpy(zbuf[0..sl.len], sl);
+    }
+    zbuf[sl.len] = 0;
+    _ = std.c.mkdir(@ptrCast(&zbuf), 0o755);
+}
+
+pub export fn __home_rt_fs_unlink(p_opt: ?*const SimpleStr) callconv(.c) void {
+    var zbuf: [4096]u8 = undefined;
+    const zp = pathToZ(p_opt, &zbuf) orelse return;
+    _ = std.c.unlink(zp);
+}
+
+pub export fn __home_rt_fs_rename(old_opt: ?*const SimpleStr, new_opt: ?*const SimpleStr) callconv(.c) void {
+    var z1: [4096]u8 = undefined;
+    var z2: [4096]u8 = undefined;
+    const zp1 = pathToZ(old_opt, &z1) orelse return;
+    const zp2 = pathToZ(new_opt, &z2) orelse return;
+    _ = std.c.rename(zp1, zp2);
+}
+
+pub export fn __home_rt_fs_copy_file(src_opt: ?*const SimpleStr, dst_opt: ?*const SimpleStr) callconv(.c) void {
+    const bytes = fsReadAllAlloc(src_opt) orelse return;
+    defer std.heap.c_allocator.free(bytes);
+    fsWriteRawBytes(dst_opt, bytes, 0);
+}
+
+pub export fn __home_rt_fs_readdir(p_opt: ?*const SimpleStr) callconv(.c) ?*PackedArray {
+    var zbuf: [4096]u8 = undefined;
+    const zp = pathToZ(p_opt, &zbuf) orelse return __home_rt_packed_arr_new(0);
+    const dir = std.c.opendir(zp) orelse return __home_rt_packed_arr_new(0);
+    defer _ = std.c.closedir(dir);
+    const out = __home_rt_packed_arr_new(8) orelse return null;
+    while (std.c.readdir(dir)) |ent| {
+        const name = std.mem.sliceTo(&ent.name, 0);
+        if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+        if (strCopyNursery(name)) |ss| {
+            _ = __home_rt_packed_arr_push(out, @intFromPtr(ss));
+        }
+    }
+    return out;
+}
+
 // ---- 29 Feature-Gated Modular Builtin Shim Entrypoints (#109, `feature_mask.BUILTIN_SHIMS`) ----
 
 fn shimGate(rt: ?*AotRuntime, feat: fm.Feature) i64 {
@@ -6832,4 +7177,34 @@ test "AOT runtime multi-alg crypto hash/hmac, randomInt, timingSafeEqual, Uint8A
     try testing.expectEqualStrings("", __home_rt_path_extname(__home_rt_str_from_lit(".index", 6)).?.slice());
     try testing.expectEqual(@as(i64, 1), __home_rt_path_is_absolute(__home_rt_str_from_lit("/usr/bin", 8)));
     try testing.expectEqual(@as(i64, 0), __home_rt_path_is_absolute(__home_rt_str_from_lit("rel/path", 8)));
+    // path.resolve / path.relative, Buffer float/double/BigInt64, os.*, and fs sync I/O
+    const r_segs = __home_rt_packed_arr_new(4).?;
+    _ = __home_rt_packed_arr_push(r_segs, @intFromPtr(__home_rt_str_from_lit("/a/b", 4)));
+    _ = __home_rt_packed_arr_push(r_segs, @intFromPtr(__home_rt_str_from_lit("c", 1)));
+    _ = __home_rt_packed_arr_push(r_segs, @intFromPtr(__home_rt_str_from_lit("../d", 4)));
+    try testing.expectEqualStrings("/a/b/d", __home_rt_path_resolve(r_segs).?.slice());
+    try testing.expectEqualStrings(
+        "../../impl/bbb",
+        __home_rt_path_relative(
+            __home_rt_str_from_lit("/data/orandea/test/aaa", 22),
+            __home_rt_str_from_lit("/data/orandea/impl/bbb", 22),
+        ).?.slice(),
+    );
+    const fbuf = __home_rt_buf_alloc(20, 0).?;
+    try testing.expectEqual(@as(i64, 4), __home_rt_buf_write_f64(fbuf, 1.5, 0, 0));
+    try testing.expectEqual(@as(i64, 12), __home_rt_buf_write_f64(fbuf, 3.25, 4, 3));
+    try testing.expectEqual(@as(i64, 20), __home_rt_buf_write_i64(fbuf, -1234567890123, 12, 0));
+    try testing.expectEqual(@as(f64, 1.5), __home_rt_buf_read_f64(fbuf, 0, 0));
+    try testing.expectEqual(@as(f64, 3.25), __home_rt_buf_read_f64(fbuf, 4, 3));
+    try testing.expectEqual(@as(i64, -1234567890123), __home_rt_buf_read_i64(fbuf, 12, 0));
+    try testing.expect(__home_rt_os_parallelism() >= 1);
+    try testing.expect(__home_rt_os_tmpdir().?.len > 0);
+    try testing.expect(__home_rt_os_hostname().?.len > 0);
+    const fp = __home_rt_str_from_lit("/tmp/home_aot_rt_fs_unit_test.txt", 33);
+    __home_rt_fs_write_str(fp, __home_rt_str_from_lit("hello", 5), 0);
+    __home_rt_fs_write_str(fp, __home_rt_str_from_lit(" world", 6), 1);
+    try testing.expectEqual(@as(i64, 1), __home_rt_fs_exists(fp));
+    try testing.expectEqualStrings("hello world", __home_rt_fs_read_str(fp).?.slice());
+    __home_rt_fs_unlink(fp);
+    try testing.expectEqual(@as(i64, 0), __home_rt_fs_exists(fp));
 }
