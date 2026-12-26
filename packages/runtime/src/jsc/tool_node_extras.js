@@ -3957,6 +3957,49 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     }
     const etMaxListeners = new WeakMap();
     const etListeners = new WeakMap();
+    const internalAbortListeners = new WeakMap();
+    function fireInternalAbortListeners(target, ev) {
+      const list = internalAbortListeners.get(target);
+      if (!list || list.size === 0) return;
+      const snap = Array.from(list);
+      list.clear();
+      const eventObj = ev || (() => {
+        const e = typeof globalThis.Event === 'function' ? new globalThis.Event('abort') : { type: 'abort' };
+        try { Object.defineProperty(e, 'target', { value: target, configurable: true }); } catch (_) {}
+        return e;
+      })();
+      for (const fn of snap) {
+        try { fn.call(target, eventObj); } catch (err) { queueMicrotask(() => { throw err; }); }
+      }
+    }
+    if (typeof globalThis.AbortController === 'function' && !globalThis.AbortController.prototype.__home_abort_hooked) {
+      const origAbort = globalThis.AbortController.prototype.abort;
+      if (typeof origAbort === 'function') {
+        globalThis.AbortController.prototype.abort = function abort(reason) {
+          const sig = this && this.signal;
+          const wasAborted = sig && sig.aborted;
+          const ret = arguments.length > 0 ? origAbort.call(this, reason) : origAbort.call(this);
+          if (sig && !wasAborted) {
+            const byType = etListeners.get(sig);
+            if (byType) {
+              const map = byType.get('abort');
+              if (map) {
+                for (const [listener, set] of map) {
+                  for (const [capKey, isOnce] of set) {
+                    if (isOnce) set.delete(capKey);
+                  }
+                  if (set.size === 0) map.delete(listener);
+                }
+                if (map.size === 0) byType.delete('abort');
+              }
+            }
+            fireInternalAbortListeners(sig, null);
+          }
+          return ret;
+        };
+        Object.defineProperty(globalThis.AbortController.prototype, '__home_abort_hooked', { value: true });
+      }
+    }
     if (globalThis.__home_tool_test_mode === true && typeof globalThis.EventTarget === 'function' && !globalThis.EventTarget.prototype.__home_et_tracked) {
       const origAdd = globalThis.EventTarget.prototype.addEventListener;
       const origRem = globalThis.EventTarget.prototype.removeEventListener;
@@ -4011,6 +4054,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
               if (map.size === 0) byType.delete(String(ev.type));
             }
           }
+          if (ev && String(ev.type) === 'abort') {
+            fireInternalAbortListeners(this, ev);
+          }
           return ret;
         };
       }
@@ -4062,19 +4108,29 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       };
     }
     if (typeof builtins.events.on !== 'function') {
+      const makeOnAbortError = (sig) => {
+        const err = new Error('The operation was aborted');
+        err.name = 'AbortError';
+        err.code = 'ABORT_ERR';
+        if (sig && sig.reason !== undefined) err.cause = sig.reason;
+        return err;
+      };
       builtins.events.on = function on(emitter, event, options) {
         if (!emitter || (typeof emitter.on !== 'function' && typeof emitter.addEventListener !== 'function')) {
           argError('ERR_INVALID_ARG_TYPE', 'The "emitter" argument must be an instance of EventEmitter or EventTarget');
         }
+        if (options !== undefined && (options === null || typeof options !== 'object')) {
+          argError('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.');
+        }
         const signal = options && options.signal;
+        if (signal !== undefined && (typeof signal !== 'object' || signal === null || typeof signal.addEventListener !== 'function' || typeof signal.aborted !== 'boolean')) {
+          argError('ERR_INVALID_ARG_TYPE', 'The "options.signal" property must be an instance of AbortSignal.');
+        }
+        if (options && options.close !== undefined && !Array.isArray(options.close)) {
+          argError('ERR_INVALID_ARG_TYPE', 'The "options.close" property must be an instance of Array.');
+        }
         if (signal && signal.aborted) {
-          const err = signal.reason || Object.assign(new Error('The operation was aborted'), { name: 'AbortError', code: 'ABORT_ERR' });
-          return {
-            next() { return Promise.reject(err); },
-            return() { return Promise.resolve({ value: undefined, done: true }); },
-            throw(e) { return Promise.reject(e); },
-            [Symbol.asyncIterator]() { return this; },
-          };
+          throw makeOnAbortError(signal);
         }
         const unconsumedEvents = [];
         const unconsumedPromises = [];
@@ -4088,16 +4144,23 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           }
         };
         const onError = err => {
-          error = err;
+          finished = true;
           cleanup();
-          while (unconsumedPromises.length > 0) unconsumedPromises.shift().reject(err);
+          if (unconsumedPromises.length > 0) {
+            unconsumedPromises.shift().reject(err);
+            while (unconsumedPromises.length > 0) {
+              unconsumedPromises.shift().resolve({ value: undefined, done: true });
+            }
+          } else {
+            error = err;
+          }
         };
         const onClose = () => {
           finished = true;
           cleanup();
           while (unconsumedPromises.length > 0) unconsumedPromises.shift().resolve({ value: undefined, done: true });
         };
-        const onAbort = () => onError(signal.reason || Object.assign(new Error('The operation was aborted'), { name: 'AbortError', code: 'ABORT_ERR' }));
+        const onAbort = () => onError(makeOnAbortError(signal));
         const closeEvents = Array.isArray(options && options.close) ? options.close : [];
         const cleanup = () => {
           if (typeof emitter.removeListener === 'function') {
@@ -4131,9 +4194,10 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
             return Promise.resolve({ value: undefined, done: true });
           },
           throw(err) {
-            finished = true;
-            cleanup();
-            return Promise.reject(err);
+            if (!err || !(err instanceof Error)) {
+              argError('ERR_INVALID_ARG_TYPE', 'The "EventEmitter.AsyncIterator" property must be an instance of Error.');
+            }
+            onError(err);
           },
           [Symbol.asyncIterator]() { return this; },
         };
@@ -4141,14 +4205,37 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     }
     if (typeof builtins.events.addAbortListener !== 'function') {
       builtins.events.addAbortListener = function addAbortListener(signal, listener) {
-        if (!signal || typeof signal.addEventListener !== 'function') argError('ERR_INVALID_ARG_TYPE', 'signal must be an AbortSignal');
-        if (typeof listener !== 'function') argError('ERR_INVALID_ARG_TYPE', 'listener must be a function');
+        if (!signal || typeof signal !== 'object' || typeof signal.addEventListener !== 'function' || typeof signal.aborted !== 'boolean') {
+          argError('ERR_INVALID_ARG_TYPE', 'The "signal" argument must be an instance of AbortSignal.');
+        }
+        if (typeof listener !== 'function') {
+          argError('ERR_INVALID_ARG_TYPE', 'The "listener" argument must be of type function.');
+        }
         if (signal.aborted) {
-          queueMicrotask(() => listener());
+          queueMicrotask(() => {
+            const ev = typeof globalThis.Event === 'function' ? new globalThis.Event('abort') : { type: 'abort' };
+            try { Object.defineProperty(ev, 'target', { value: signal, configurable: true }); } catch (_) {}
+            listener.call(signal, ev);
+          });
           return { [Symbol.dispose]() {} };
         }
-        signal.addEventListener('abort', listener, { once: true });
-        return { [Symbol.dispose]() { signal.removeEventListener('abort', listener); } };
+        let set = internalAbortListeners.get(signal);
+        if (!set) { set = new Set(); internalAbortListeners.set(signal, set); }
+        set.add(listener);
+        const onAbort = (ev) => {
+          const cur = internalAbortListeners.get(signal);
+          if (cur && cur.delete(listener)) {
+            listener.call(signal, ev);
+          }
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        return {
+          [Symbol.dispose]() {
+            const cur = internalAbortListeners.get(signal);
+            if (cur) cur.delete(listener);
+            signal.removeEventListener('abort', onAbort);
+          },
+        };
       };
     }
     const EE = builtins.events.EventEmitter || builtins.events;
@@ -4160,12 +4247,24 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       }
       if (typeof EE.listenerCount !== 'function') {
         EE.listenerCount = function listenerCount(emitter, type) {
-          if (typeof emitter.listenerCount === 'function') return emitter.listenerCount(type);
+          if (emitter && typeof emitter.listenerCount === 'function') return emitter.listenerCount(type);
+          if (emitter && typeof emitter.addEventListener === 'function' && typeof builtins.events.getEventListeners === 'function') {
+            return builtins.events.getEventListeners(emitter, type).length;
+          }
           return EE.prototype.listenerCount.call(emitter, type);
         };
       }
       if (typeof builtins.events.init !== 'function') builtins.events.init = EE.init;
       if (typeof builtins.events.listenerCount !== 'function') builtins.events.listenerCount = EE.listenerCount;
+      if (typeof EE.once !== 'function') EE.once = builtins.events.once;
+      if (typeof EE.on !== 'function') EE.on = builtins.events.on;
+      if (typeof EE.getEventListeners !== 'function') EE.getEventListeners = builtins.events.getEventListeners;
+      if (typeof EE.setMaxListeners !== 'function') EE.setMaxListeners = builtins.events.setMaxListeners;
+      if (typeof EE.getMaxListeners !== 'function') EE.getMaxListeners = builtins.events.getMaxListeners;
+      if (typeof EE.addAbortListener !== 'function') EE.addAbortListener = builtins.events.addAbortListener;
+      if (EE.captureRejectionSymbol && !builtins.events.captureRejectionSymbol) {
+        builtins.events.captureRejectionSymbol = EE.captureRejectionSymbol;
+      }
       if (!('usingDomains' in builtins.events)) builtins.events.usingDomains = false;
       if (typeof builtins.events.EventEmitterAsyncResource !== 'function') {
         const kAsyncResource = Symbol('kAsyncResource');

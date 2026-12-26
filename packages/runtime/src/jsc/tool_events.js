@@ -132,6 +132,36 @@
   EventEmitter.prototype.prependOnceListener = function prependOnceListener(type, listener) {
     return addOnce(this, type, listener, true);
   };
+  function addCaptureCatch(emitter, ret, type, args) {
+    if (!ret || (typeof ret !== 'object' && typeof ret !== 'function')) return;
+    let then;
+    try {
+      then = ret.then;
+    } catch (err) {
+      if (emitter._capturingRejection) return;
+      process.nextTick(() => emitCaptureError(emitter, err, type, args));
+      return;
+    }
+    if (typeof then !== 'function') return;
+    then.call(ret, undefined, (err) => {
+      if (emitter._capturingRejection) return;
+      process.nextTick(() => emitCaptureError(emitter, err, type, args));
+    });
+  }
+  function emitCaptureError(emitter, err, type, args) {
+    if (emitter._capturingRejection) return;
+    emitter._capturingRejection = true;
+    try {
+      const handler = emitter[captureRejectionSymbol];
+      if (typeof handler === 'function') {
+        handler.call(emitter, err, type, ...args);
+      } else {
+        emitter.emit('error', err);
+      }
+    } finally {
+      emitter._capturingRejection = false;
+    }
+  }
   EventEmitter.prototype.emit = function emit(type, a1, a2) {
     const argc = arguments.length;
     const events = this._events;
@@ -196,17 +226,10 @@
         for (let i = 1; i < argc; i++) rest[i - 1] = arguments[i];
         ret = listener.apply(this, rest);
       }
-      if (shouldCapture && ret && typeof ret.then === 'function') {
-        const self = this;
+      if (shouldCapture && ret != null) {
         const capArgs = new Array(argc - 1);
         for (let i = 1; i < argc; i++) capArgs[i - 1] = arguments[i];
-        ret.then(undefined, (err) => {
-          if (typeof self[captureRejectionSymbol] === 'function') {
-            self[captureRejectionSymbol](err, type, ...capArgs);
-          } else {
-            self.emit('error', err);
-          }
-        });
+        addCaptureCatch(this, ret, type, capArgs);
       }
       return true;
     }
@@ -215,15 +238,8 @@
     for (let i = 1; i < argc; i++) rest[i - 1] = arguments[i];
     for (let i = 0; i < snap.length; i++) {
       const ret = snap[i].apply(this, rest);
-      if (shouldCapture && ret && typeof ret.then === 'function') {
-        const self = this;
-        ret.then(undefined, (err) => {
-          if (typeof self[captureRejectionSymbol] === 'function') {
-            self[captureRejectionSymbol](err, type, ...rest);
-          } else {
-            self.emit('error', err);
-          }
-        });
+      if (shouldCapture && ret != null) {
+        addCaptureCatch(this, ret, type, rest);
       }
     }
     return true;
@@ -310,7 +326,13 @@
       return isTestMode ? captureRejections : false;
     },
     set: function(value) {
-      if (typeof value !== 'boolean') argumentError('captureRejections must be boolean');
+      if (typeof value !== 'boolean') {
+        argumentError(
+          isTestMode
+            ? `The "EventEmitter.captureRejections" property must be of type boolean. Received ${formatReceived(value)}`
+            : 'captureRejections must be boolean'
+        );
+      }
       if (!isTestMode) {
         if (value) unsupported('Home EventEmitter captureRejections is not implemented');
         return;
