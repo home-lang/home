@@ -885,3 +885,66 @@ console.log("w10_all", w10Run(42, 3, 3.0, 7.0, 5.0));
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('home compile AOT matches Node.js on TextEncoder/Decoder, Math.f16round, RegExp.escape, Date UTC setters, entries/keys/values loops, and select/bitwise/SBFX/CINC/CNEG/CINV optimizations', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'home-compile-std-codegen-'))
+  try {
+    const src = `function stdBuiltinsAndCodegen(x: number, y: number): string {
+  const enc = new TextEncoder();
+  const dec = new TextDecoder();
+  const bytes = enc.encode("Hi!€");
+  const roundTrip = dec.decode(bytes);
+  const f16 = Math.f16round(1.337);
+  const rxEsc = RegExp.escape("a.b+c? (1)");
+  const wf = "ok€".isWellFormed() ? 1 : 0;
+  const wfStr = "ok€".toWellFormed();
+  const codes = [72, 101, 108, 108, 111];
+  const fromSpread = String.fromCharCode(...codes) + ":" + String.fromCodePoint(...[72, 105, 33]);
+  const d = new Date(Date.UTC(2026, 6, 4, 12, 34, 56, 789));
+  d.setUTCFullYear(2030);
+  d.setUTCMonth(0);
+  d.setUTCDate(15);
+  d.setUTCHours(9);
+  d.setUTCMinutes(30);
+  d.setUTCSeconds(45);
+  d.setUTCMilliseconds(123);
+  let entOut = "";
+  for (const [idx, val] of ["a", "b", "c"].entries()) entOut += \`\${idx}=\${val};\`;
+  let keySum = 0;
+  for (const k of [10, 20, 30].keys()) keySum += k;
+  let valSum = 0;
+  for (const v of [10, 20, 30].values()) valSum += v;
+  const mp = new Map<string, number>([["p", 7], ["q", 8]]);
+  let mpOut = "";
+  for (const [mk, mv] of mp.entries()) mpOut += \`\${mk}:\${mv};\`;
+  const selDist = ((y > 0 ? 10 : 20) === 10 ? 1 : 0) + ((y > 0 ? 10 : 20) + 5);
+  const bitFac = ((x & 0x0F) | (x & 0xF0)) + (-(x - y));
+  const condAlu = (y > 0 ? y + 1 : y) + (y > 0 ? -y : y) + (y < 0 ? y : ~y) + (~(y << 2));
+  return [
+    \`\${enc instanceof TextEncoder ? 1 : 0}\${dec instanceof TextDecoder ? 1 : 0}\`,
+    \`\${bytes.length}:\${roundTrip}\`,
+    String(f16),
+    rxEsc,
+    \`\${wf}:\${wfStr}\`,
+    fromSpread,
+    d.toISOString(),
+    \`\${entOut}\${keySum}/\${valSum}/\${mpOut}\`,
+    \`\${selDist}/\${bitFac}/\${condAlu}\`,
+  ].join("|");
+}
+console.log("std_builtins_codegen", stdBuiltinsAndCodegen(0x12A, 5));
+`
+    const tsFile = join(dir, 'std_codegen.ts')
+    const outBin = join(dir, 'std_codegen_aot')
+    writeFileSync(tsFile, src)
+
+    const nodeOut = runCmd(process.execPath, [tsFile], dir)
+    assert.equal(nodeOut.status, 0, nodeOut.stderr)
+
+    const { run } = compileAndRunAot(tsFile, outBin, ['--no-eval'])
+    assert.equal(run.stdout, nodeOut.stdout, 'AOT output must match Node.js byte-for-byte')
+  }
+  finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

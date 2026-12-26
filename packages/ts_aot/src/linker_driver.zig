@@ -64,6 +64,8 @@ pub const LinkOptions = struct {
     strip: bool = true,
     gc_sections: bool = true,
     windows_gui: bool = false,
+    /// Additional cache-key discriminator (e.g. trim/eval/keep policies & ABI flags).
+    cache_salt: []const u8 = "",
 };
 
 pub const CachedObjectResult = struct {
@@ -78,11 +80,23 @@ pub const CachedObjectResult = struct {
 
 /// Compute deterministic SHA-256 cache key for a module or multi-file program object.
 pub fn computeModuleHash(target: TargetTriple, level: opt_mod.OptLevel, source_bytes: []const u8) [64]u8 {
+    return computeModuleHashWithSalt(target, level, "", source_bytes);
+}
+
+/// Compute deterministic SHA-256 cache key incorporating trim/eval/keep policy salt.
+pub fn computeModuleHashWithSalt(
+    target: TargetTriple,
+    level: opt_mod.OptLevel,
+    cache_salt: []const u8,
+    source_bytes: []const u8,
+) [64]u8 {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    hasher.update("home-aot-v13\x00");
+    hasher.update("home-aot-v14\x00");
     hasher.update(target.zigTriple());
     hasher.update("\x00");
     hasher.update(@tagName(level));
+    hasher.update("\x00");
+    hasher.update(cache_salt);
     hasher.update("\x00");
     hasher.update(source_bytes);
     var digest: [32]u8 = undefined;
@@ -105,11 +119,12 @@ pub fn emitCachedObject(
     source_file: []const u8,
     opts: LinkOptions,
 ) !CachedObjectResult {
-    const hash = computeModuleHash(opts.target, opts.opt_level, source_bytes);
+    const hash = computeModuleHashWithSalt(opts.target, opts.opt_level, opts.cache_salt, source_bytes);
     Io.Dir.cwd().createDirPath(io, opts.cache_dir) catch {};
+    // Use 32 hex chars (128 bits) of SHA-256 to eliminate birthday-collision risk in large caches.
     const obj_path = try std.fmt.allocPrint(allocator, "{s}/mod_{s}.{s}", .{
         opts.cache_dir,
-        hash[0..16],
+        hash[0..32],
         opts.target.objExt(),
     });
     errdefer allocator.free(obj_path);
@@ -118,7 +133,7 @@ pub fn emitCachedObject(
         return .{ .obj_path = obj_path, .content_hash = hash, .cache_hit = true };
     } else |_| {}
 
-    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp.{s}", .{ obj_path, hash[16..24] });
+    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp.{s}", .{ obj_path, hash[32..40] });
     defer allocator.free(tmp_path);
     errdefer Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
 
@@ -169,16 +184,38 @@ pub fn emitCachedObject(
     return .{ .obj_path = obj_path, .content_hash = hash, .cache_hit = false };
 }
 
-/// Link one or more module `.o` files with `libhome-aot-rt.a` into a standalone executable.
-pub fn linkExecutable(
+/// Inspect Mach-O 64-bit load commands in-process to check if `LC_CODE_SIGNATURE` (`0x1D`)
+/// is already present (modern Apple `ld64` automatically ad-hoc signs arm64 binaries, letting
+/// us skip spawning `codesign`).
+pub fn hasMachoCodeSignature(bytes: []const u8) bool {
+    if (bytes.len < 32) return false;
+    const magic = std.mem.readInt(u32, bytes[0..4], .little);
+    if (magic != 0xfeedfacf) return false;
+    const ncmds = std.mem.readInt(u32, bytes[16..20], .little);
+    const sizeofcmds = std.mem.readInt(u32, bytes[20..24], .little);
+    if (32 + @as(usize, sizeofcmds) > bytes.len) return false;
+    var off: usize = 32;
+    const end: usize = 32 + @as(usize, sizeofcmds);
+    var i: u32 = 0;
+    while (i < ncmds and off + 8 <= end) : (i += 1) {
+        const cmd = std.mem.readInt(u32, bytes[off..][0..4], .little);
+        const cmdsize = std.mem.readInt(u32, bytes[off + 4 ..][0..4], .little);
+        if (cmd == 0x1d) return true; // LC_CODE_SIGNATURE
+        if (cmdsize < 8) break;
+        off += cmdsize;
+    }
+    return false;
+}
+
+/// Build the linker driver command-line arguments for `opts.target`.
+pub fn buildLinkArgv(
     allocator: std.mem.Allocator,
-    io: Io,
     obj_paths: []const []const u8,
     out_exe: []const u8,
     opts: LinkOptions,
-) !void {
+) !std.ArrayListUnmanaged([]const u8) {
     var argv: std.ArrayListUnmanaged([]const u8) = .empty;
-    defer argv.deinit(allocator);
+    errdefer argv.deinit(allocator);
 
     // Prefer host `cc` for native target (fast macOS/Linux link) or `zig cc` for cross-targets.
     const is_host = (opts.target == TargetTriple.host());
@@ -194,25 +231,50 @@ pub fn linkExecutable(
     for (obj_paths) |p| try argv.append(allocator, p);
     if (opts.runtime_archive) |rt_a| try argv.append(allocator, rt_a);
 
+    const is_windows = (opts.target == .x86_64_windows or opts.target == .aarch64_windows);
+    const is_macos = (opts.target == .aarch64_macos or opts.target == .x86_64_macos);
+    const is_linux = (opts.target == .aarch64_linux or opts.target == .x86_64_linux);
+
     if (opts.gc_sections) {
-        if (opts.target == .aarch64_macos or opts.target == .x86_64_macos) {
+        if (is_macos) {
             try argv.append(allocator, "-Wl,-dead_strip");
             try argv.append(allocator, "-Wl,-dead_strip_dylibs");
-        } else if (opts.target == .aarch64_linux or opts.target == .x86_64_linux) {
+        } else if (is_linux) {
             try argv.append(allocator, "-Wl,--gc-sections");
+        } else if (is_windows) {
+            try argv.append(allocator, "-Wl,/OPT:REF");
+            try argv.append(allocator, "-Wl,/OPT:ICF");
         }
     }
     if (opts.strip) {
-        if (opts.target == .aarch64_linux or opts.target == .x86_64_linux) {
+        if (is_linux) {
             try argv.append(allocator, "-s");
-        } else if (opts.target == .aarch64_macos or opts.target == .x86_64_macos) {
+        } else if (is_macos) {
             try argv.append(allocator, "-Wl,-S");
             try argv.append(allocator, "-Wl,-x");
+        } else if (is_windows) {
+            try argv.append(allocator, "-Wl,/DEBUG:NONE");
         }
+    }
+    if (opts.windows_gui and is_windows) {
+        try argv.append(allocator, "-Wl,/SUBSYSTEM:WINDOWS");
     }
 
     try argv.append(allocator, "-o");
     try argv.append(allocator, out_exe);
+    return argv;
+}
+
+/// Link one or more module `.o` files with `libhome-aot-rt.a` into a standalone executable.
+pub fn linkExecutable(
+    allocator: std.mem.Allocator,
+    io: Io,
+    obj_paths: []const []const u8,
+    out_exe: []const u8,
+    opts: LinkOptions,
+) !void {
+    var argv = try buildLinkArgv(allocator, obj_paths, out_exe, opts);
+    defer argv.deinit(allocator);
 
     const res = try std.process.run(allocator, io, .{ .argv = argv.items });
     defer allocator.free(res.stdout);
@@ -223,11 +285,22 @@ pub fn linkExecutable(
     }
 
     if (opts.target == .aarch64_macos and builtin.os.tag == .macos) {
-        const sign = try std.process.run(allocator, io, .{
-            .argv = &.{ "codesign", "--sign", "-", "--force", out_exe },
-        });
-        defer allocator.free(sign.stdout);
-        defer allocator.free(sign.stderr);
+        // Modern Apple ld64 automatically emits an ad-hoc LC_CODE_SIGNATURE on arm64;
+        // inspect the header first and only invoke `codesign` if the signature is absent.
+        const already_signed = blk: {
+            const f = Io.Dir.cwd().openFile(io, out_exe, .{}) catch break :blk false;
+            defer f.close(io);
+            var hdr_buf: [16384]u8 = undefined;
+            const n = f.readPositionalAll(io, &hdr_buf, 0) catch break :blk false;
+            break :blk hasMachoCodeSignature(hdr_buf[0..n]);
+        };
+        if (!already_signed) {
+            const sign = try std.process.run(allocator, io, .{
+                .argv = &.{ "codesign", "--sign", "-", "--force", out_exe },
+            });
+            defer allocator.free(sign.stdout);
+            defer allocator.free(sign.stderr);
+        }
     }
 
     if (opts.windows_gui and (opts.target == .x86_64_windows or opts.target == .aarch64_windows)) {
@@ -920,6 +993,54 @@ test "end-to-end AOT pipeline differential parity vs Node.js across fusion, NaN,
         \\  ].join("|");
         \\}
         \\console.log("w10_all", w10Run(42, 3, 3.0, 7.0, 5.0));
+        \\
+        \\// TextEncoder/TextDecoder UTF-8, Math.f16round, RegExp.escape, isWellFormed/toWellFormed,
+        \\// Date UTC setters, fromCharCode/fromCodePoint spread, zero-alloc entries/keys/values loops,
+        \\// select distribution, bitwise factoring, and SBFX/CINC/CNEG/CINV/MVN-shifted codegen!
+        \\function stdBuiltinsAndCodegen(x: number, y: number): string {
+        \\  const enc = new TextEncoder();
+        \\  const dec = new TextDecoder();
+        \\  const bytes = enc.encode("Hi!€");
+        \\  const roundTrip = dec.decode(bytes);
+        \\  const f16 = Math.f16round(1.337);
+        \\  const rxEsc = RegExp.escape("a.b+c? (1)");
+        \\  const wf = "ok€".isWellFormed() ? 1 : 0;
+        \\  const wfStr = "ok€".toWellFormed();
+        \\  const codes = [72, 101, 108, 108, 111];
+        \\  const fromSpread = String.fromCharCode(...codes) + ":" + String.fromCodePoint(...[72, 105, 33]);
+        \\  const d = new Date(Date.UTC(2026, 6, 4, 12, 34, 56, 789));
+        \\  d.setUTCFullYear(2030);
+        \\  d.setUTCMonth(0);
+        \\  d.setUTCDate(15);
+        \\  d.setUTCHours(9);
+        \\  d.setUTCMinutes(30);
+        \\  d.setUTCSeconds(45);
+        \\  d.setUTCMilliseconds(123);
+        \\  let entOut = "";
+        \\  for (const [idx, val] of ["a", "b", "c"].entries()) entOut += `${idx}=${val};`;
+        \\  let keySum = 0;
+        \\  for (const k of [10, 20, 30].keys()) keySum += k;
+        \\  let valSum = 0;
+        \\  for (const v of [10, 20, 30].values()) valSum += v;
+        \\  const mp = new Map<string, number>([["p", 7], ["q", 8]]);
+        \\  let mpOut = "";
+        \\  for (const [mk, mv] of mp.entries()) mpOut += `${mk}:${mv};`;
+        \\  const selDist = ((y > 0 ? 10 : 20) === 10 ? 1 : 0) + ((y > 0 ? 10 : 20) + 5);
+        \\  const bitFac = ((x & 0x0F) | (x & 0xF0)) + (-(x - y));
+        \\  const condAlu = (y > 0 ? y + 1 : y) + (y > 0 ? -y : y) + (y < 0 ? y : ~y) + (~(y << 2));
+        \\  return [
+        \\    `${enc instanceof TextEncoder ? 1 : 0}${dec instanceof TextDecoder ? 1 : 0}`,
+        \\    `${bytes.length}:${roundTrip}`,
+        \\    String(f16),
+        \\    rxEsc,
+        \\    `${wf}:${wfStr}`,
+        \\    fromSpread,
+        \\    d.toISOString(),
+        \\    `${entOut}${keySum}/${valSum}/${mpOut}`,
+        \\    `${selDist}/${bitFac}/${condAlu}`,
+        \\  ].join("|");
+        \\}
+        \\console.log("std_builtins_codegen", stdBuiltinsAndCodegen(0x12A, 5));
     ;
 
     const helper_path = dir ++ "/helper.ts";
@@ -1141,4 +1262,43 @@ test "AOT Wave 10 parity: mutable closure cells, try/finally, float div, 32-bit 
         \\
     ;
     try testing.expectEqualStrings(expected, aot_run.stdout);
+}
+
+test "linker_driver Wave 12A: cache_salt invalidation, Windows /OPT:REF /SUBSYSTEM:WINDOWS, and Mach-O LC_CODE_SIGNATURE detection" {
+    const testing = std.testing;
+    const h1 = computeModuleHashWithSalt(.aarch64_macos, .O2, "t=0;e=0;", "console.log(1);");
+    const h2 = computeModuleHashWithSalt(.aarch64_macos, .O2, "t=1;e=0;", "console.log(1);");
+    try testing.expect(!std.mem.eql(u8, &h1, &h2));
+
+    // Verify Windows linker flags include /OPT:REF, /OPT:ICF, /DEBUG:NONE, and /SUBSYSTEM:WINDOWS.
+    var argv = try buildLinkArgv(testing.allocator, &.{"a.obj"}, "app.exe", .{
+        .target = .x86_64_windows,
+        .gc_sections = true,
+        .strip = true,
+        .windows_gui = true,
+    });
+    defer argv.deinit(testing.allocator);
+    var has_opt_ref = false;
+    var has_opt_icf = false;
+    var has_debug_none = false;
+    var has_subsys_win = false;
+    for (argv.items) |arg| {
+        if (std.mem.eql(u8, arg, "-Wl,/OPT:REF")) has_opt_ref = true;
+        if (std.mem.eql(u8, arg, "-Wl,/OPT:ICF")) has_opt_icf = true;
+        if (std.mem.eql(u8, arg, "-Wl,/DEBUG:NONE")) has_debug_none = true;
+        if (std.mem.eql(u8, arg, "-Wl,/SUBSYSTEM:WINDOWS")) has_subsys_win = true;
+    }
+    try testing.expect(has_opt_ref and has_opt_icf and has_debug_none and has_subsys_win);
+
+    // Verify in-process Mach-O LC_CODE_SIGNATURE detection.
+    var fake_macho: [64]u8 = @splat(0);
+    std.mem.writeInt(u32, fake_macho[0..4], 0xfeedfacf, .little);
+    std.mem.writeInt(u32, fake_macho[16..20], 1, .little); // ncmds = 1
+    std.mem.writeInt(u32, fake_macho[20..24], 16, .little); // sizeofcmds = 16
+    std.mem.writeInt(u32, fake_macho[32..36], 0x1d, .little); // LC_CODE_SIGNATURE
+    std.mem.writeInt(u32, fake_macho[36..40], 16, .little);
+    try testing.expect(hasMachoCodeSignature(&fake_macho));
+
+    std.mem.writeInt(u32, fake_macho[32..36], 0x19, .little); // LC_SEGMENT_64 only
+    try testing.expect(!hasMachoCodeSignature(&fake_macho));
 }
