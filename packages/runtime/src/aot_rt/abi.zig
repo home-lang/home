@@ -7154,6 +7154,220 @@ pub export fn __home_rt_crypto_random_bytes(size_raw: i64) callconv(.c) ?*Packed
     return arr;
 }
 
+pub export fn __home_rt_buf_swap(buf_opt: ?*PackedArray, width_raw: i64) callconv(.c) ?*PackedArray {
+    const buf = buf_opt orelse return null;
+    if (width_raw != 2 and width_raw != 4 and width_raw != 8) return buf;
+    const w: usize = @intCast(width_raw);
+    const n: usize = @intCast(buf.len);
+    const d = buf.data orelse return buf;
+    var i: usize = 0;
+    while (i + w <= n) : (i += w) {
+        var lo: usize = 0;
+        var hi: usize = w - 1;
+        while (lo < hi) {
+            const tmp = d[i + lo];
+            d[i + lo] = d[i + hi];
+            d[i + hi] = tmp;
+            lo += 1;
+            hi -= 1;
+        }
+    }
+    return buf;
+}
+
+pub export fn __home_rt_buf_copy(
+    src_opt: ?*const PackedArray,
+    dst_opt: ?*PackedArray,
+    dst_start_raw: i64,
+    src_start_raw: i64,
+    src_end_raw: i64,
+) callconv(.c) i64 {
+    const src = src_opt orelse return 0;
+    const dst = dst_opt orelse return 0;
+    const src_len: i64 = @intCast(src.len);
+    const dst_len: i64 = @intCast(dst.len);
+    const ds: i64 = if (dst_start_raw < 0) 0 else dst_start_raw;
+    const ss: i64 = if (src_start_raw < 0) 0 else src_start_raw;
+    const se: i64 = if (src_end_raw < 0 or src_end_raw > src_len) src_len else src_end_raw;
+    if (ds >= dst_len or ss >= se) return 0;
+    const count_i = @min(se - ss, dst_len - ds);
+    if (count_i <= 0) return 0;
+    const sd = src.data orelse return 0;
+    const dd = dst.data orelse return 0;
+    const cnt: usize = @intCast(count_i);
+    const d0: usize = @intCast(ds);
+    const s0: usize = @intCast(ss);
+    if (sd == dd and d0 > s0 and d0 < s0 + cnt) {
+        var k: usize = cnt;
+        while (k > 0) {
+            k -= 1;
+            dd[d0 + k] = sd[s0 + k];
+        }
+    } else {
+        for (0..cnt) |k| dd[d0 + k] = sd[s0 + k];
+    }
+    return count_i;
+}
+
+pub export fn __home_rt_buf_write_str(buf_opt: ?*PackedArray, s_opt: ?*const SimpleStr, off_raw: i64) callconv(.c) i64 {
+    const buf = buf_opt orelse return 0;
+    const sl = if (s_opt) |s| s.slice() else return 0;
+    const n: i64 = @intCast(buf.len);
+    if (off_raw < 0 or off_raw >= n) return 0;
+    const off: usize = @intCast(off_raw);
+    const avail: usize = @as(usize, @intCast(n)) - off;
+    const cnt = @min(sl.len, avail);
+    const d = buf.data orelse return 0;
+    for (0..cnt) |i| d[off + i] = sl[i];
+    return @intCast(cnt);
+}
+
+fn normBufFrom(len_i: i64, from_raw: i64) usize {
+    if (from_raw < 0) {
+        const adj = len_i + from_raw;
+        return if (adj < 0) 0 else @intCast(adj);
+    }
+    return if (from_raw > len_i) @intCast(len_i) else @intCast(from_raw);
+}
+
+pub export fn __home_rt_buf_index_of_byte(buf_opt: ?*const PackedArray, byte_val: i64, from_raw: i64) callconv(.c) i64 {
+    const buf = buf_opt orelse return -1;
+    const n: usize = @intCast(buf.len);
+    const d = buf.data orelse return -1;
+    const target: u8 = @truncate(@as(u64, @bitCast(byte_val)));
+    var i = normBufFrom(@intCast(n), from_raw);
+    while (i < n) : (i += 1) {
+        if (@as(u8, @truncate(d[i])) == target) return @intCast(i);
+    }
+    return -1;
+}
+
+pub export fn __home_rt_buf_index_of_str(buf_opt: ?*const PackedArray, s_opt: ?*const SimpleStr, from_raw: i64) callconv(.c) i64 {
+    const buf = buf_opt orelse return -1;
+    const sl = if (s_opt) |s| s.slice() else return -1;
+    const n: usize = @intCast(buf.len);
+    const start = normBufFrom(@intCast(n), from_raw);
+    if (sl.len == 0) return @intCast(start);
+    if (start + sl.len > n) return -1;
+    const d = buf.data orelse return -1;
+    var i = start;
+    while (i + sl.len <= n) : (i += 1) {
+        var ok = true;
+        for (sl, 0..) |b, j| {
+            if (@as(u8, @truncate(d[i + j])) != b) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) return @intCast(i);
+    }
+    return -1;
+}
+
+pub export fn __home_rt_buf_index_of_buf(buf_opt: ?*const PackedArray, needle_opt: ?*const PackedArray, from_raw: i64) callconv(.c) i64 {
+    const buf = buf_opt orelse return -1;
+    const needle = needle_opt orelse return -1;
+    const n: usize = @intCast(buf.len);
+    const m: usize = @intCast(needle.len);
+    const start = normBufFrom(@intCast(n), from_raw);
+    if (m == 0) return @intCast(start);
+    if (start + m > n) return -1;
+    const d = buf.data orelse return -1;
+    const nd = needle.data orelse return -1;
+    var i = start;
+    while (i + m <= n) : (i += 1) {
+        var ok = true;
+        for (0..m) |j| {
+            if (@as(u8, @truncate(d[i + j])) != @as(u8, @truncate(nd[j]))) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) return @intCast(i);
+    }
+    return -1;
+}
+
+extern "c" fn symlink(target: [*:0]const u8, linkpath: [*:0]const u8) c_int;
+extern "c" fn readlink(path: [*:0]const u8, buf: [*]u8, bufsiz: usize) isize;
+extern "c" fn chmod(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+extern "c" fn truncate(path: [*:0]const u8, length: i64) c_int;
+extern "c" fn getpid() c_int;
+extern "c" fn getppid() c_int;
+extern "c" fn sysctlbyname(name: [*:0]const u8, oldp: ?*anyopaque, oldlenp: ?*usize, newp: ?*const anyopaque, newlen: usize) c_int;
+
+pub export fn __home_rt_fs_symlink(target_opt: ?*const SimpleStr, link_opt: ?*const SimpleStr) callconv(.c) void {
+    var z1: [4096]u8 = undefined;
+    var z2: [4096]u8 = undefined;
+    const zp1 = pathToZ(target_opt, &z1) orelse return;
+    const zp2 = pathToZ(link_opt, &z2) orelse return;
+    _ = symlink(zp1, zp2);
+}
+
+pub export fn __home_rt_fs_readlink(p_opt: ?*const SimpleStr) callconv(.c) ?*SimpleStr {
+    var zbuf: [4096]u8 = undefined;
+    const zp = pathToZ(p_opt, &zbuf) orelse return __home_rt_str_from_lit("", 0);
+    var out_buf: [4096]u8 = undefined;
+    const n = readlink(zp, &out_buf, out_buf.len);
+    if (n <= 0) return __home_rt_str_from_lit("", 0);
+    return strCopyNursery(out_buf[0..@intCast(n)]);
+}
+
+pub export fn __home_rt_fs_chmod(p_opt: ?*const SimpleStr, mode_raw: i64) callconv(.c) void {
+    var zbuf: [4096]u8 = undefined;
+    const zp = pathToZ(p_opt, &zbuf) orelse return;
+    _ = chmod(zp, @truncate(@as(u64, @bitCast(mode_raw))));
+}
+
+pub export fn __home_rt_fs_truncate(p_opt: ?*const SimpleStr, len_raw: i64) callconv(.c) void {
+    var zbuf: [4096]u8 = undefined;
+    const zp = pathToZ(p_opt, &zbuf) orelse return;
+    _ = truncate(zp, if (len_raw < 0) 0 else len_raw);
+}
+
+pub export fn __home_rt_os_endianness() callconv(.c) ?*SimpleStr {
+    const builtin = @import("builtin");
+    return if (builtin.cpu.arch.endian() == .little)
+        __home_rt_str_from_lit("LE", 2)
+    else
+        __home_rt_str_from_lit("BE", 2);
+}
+
+pub export fn __home_rt_os_type() callconv(.c) ?*SimpleStr {
+    const builtin = @import("builtin");
+    const s: []const u8 = switch (builtin.os.tag) {
+        .macos => "Darwin",
+        .linux => "Linux",
+        .windows => "Windows_NT",
+        else => "Unix",
+    };
+    return __home_rt_str_from_lit(s.ptr, s.len);
+}
+
+pub export fn __home_rt_os_totalmem() callconv(.c) i64 {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .macos) {
+        var mem: u64 = 0;
+        var sz: usize = @sizeOf(u64);
+        if (sysctlbyname("hw.memsize", &mem, &sz, null, 0) == 0) {
+            return @intCast(@min(mem, @as(u64, std.math.maxInt(i64))));
+        }
+        return 0;
+    }
+    const pages = sysconf(85); // _SC_PHYS_PAGES on Linux
+    const pgsz = sysconf(30); // _SC_PAGESIZE on Linux
+    if (pages > 0 and pgsz > 0) return @as(i64, @intCast(pages)) * @as(i64, @intCast(pgsz));
+    return 0;
+}
+
+pub export fn __home_rt_process_pid() callconv(.c) i64 {
+    return @intCast(getpid());
+}
+
+pub export fn __home_rt_process_ppid() callconv(.c) i64 {
+    return @intCast(getppid());
+}
+
 // ---- 29 Feature-Gated Modular Builtin Shim Entrypoints (#109, `feature_mask.BUILTIN_SHIMS`) ----
 
 fn shimGate(rt: ?*AotRuntime, feat: fm.Feature) i64 {
@@ -7435,4 +7649,26 @@ test "AOT runtime multi-alg crypto hash/hmac, randomInt, timingSafeEqual, Uint8A
     try testing.expectEqual(@as(u64, 77), w_out.data.?[2]);
     const rbytes = __home_rt_crypto_random_bytes(16).?;
     try testing.expectEqual(@as(u64, 16), rbytes.len);
+    // Buffer swap/copy/write/indexOf, fs symlink/readlink/truncate, os.endianness/type/totalmem, process.pid/ppid
+    const sw = __home_rt_u8_from_hex(__home_rt_str_from_lit("01020304", 8)).?;
+    _ = __home_rt_buf_swap(sw, 2);
+    try testing.expectEqualStrings("02010403", __home_rt_u8_to_hex(sw).?.slice());
+    _ = __home_rt_buf_swap(sw, 4);
+    try testing.expectEqualStrings("03040102", __home_rt_u8_to_hex(sw).?.slice());
+    const cp_dst = __home_rt_buf_alloc(6, '.').?;
+    const cp_src = __home_rt_utf8_encode(__home_rt_str_from_lit("abcdef", 6)).?;
+    try testing.expectEqual(@as(i64, 3), __home_rt_buf_copy(cp_src, cp_dst, 1, 2, 5));
+    try testing.expectEqualStrings(".cde..", __home_rt_utf8_decode(cp_dst).?.slice());
+    const wr_b = __home_rt_buf_alloc(6, '_').?;
+    try testing.expectEqual(@as(i64, 3), __home_rt_buf_write_str(wr_b, __home_rt_str_from_lit("Hi!", 3), 2));
+    try testing.expectEqualStrings("__Hi!_", __home_rt_utf8_decode(wr_b).?.slice());
+    const hay = __home_rt_utf8_encode(__home_rt_str_from_lit("hello world hello", 17)).?;
+    try testing.expectEqual(@as(i64, 6), __home_rt_buf_index_of_str(hay, __home_rt_str_from_lit("world", 5), 0));
+    try testing.expectEqual(@as(i64, 12), __home_rt_buf_index_of_str(hay, __home_rt_str_from_lit("hello", 5), -5));
+    try testing.expectEqual(@as(i64, 4), __home_rt_buf_index_of_byte(hay, 'o', 0));
+    try testing.expectEqualStrings("LE", __home_rt_os_endianness().?.slice());
+    try testing.expect(__home_rt_os_type().?.len > 0);
+    try testing.expect(__home_rt_os_totalmem() > 0);
+    try testing.expect(__home_rt_process_pid() > 0);
+    try testing.expect(__home_rt_process_ppid() > 0);
 }
