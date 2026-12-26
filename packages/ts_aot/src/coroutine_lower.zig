@@ -103,10 +103,19 @@ pub fn lowerCoroutine(allocator: std.mem.Allocator, src: *const ir.FunctionIr) !
         try layout.live_slot_types.append(allocator, pt);
     }
 
-    // 2. Identify every SSA value live across a `coro_suspend` boundary and assign state slots.
+    // 2. Identify every SSA value live across a `coro_suspend` boundary (including cross-block
+    //    or loop-carried values whenever a function suspends!) and assign state slots.
     const slot_of = try allocator.alloc(?u16, n_insts);
     defer allocator.free(slot_of);
     @memset(slot_of, null);
+
+    const def_block = try allocator.alloc(ir.BlockId, n_insts);
+    defer allocator.free(def_block);
+    @memset(def_block, 0);
+    for (src.blocks.items, 0..) |blk, bi| {
+        if (blk.is_dead) continue;
+        for (blk.insts.items) |iid| def_block[iid] = @intCast(bi);
+    }
 
     // Map `.param` instructions directly to their parameter slots (3 + param_idx).
     for (src.insts.items) |ins| {
@@ -124,34 +133,39 @@ pub fn lowerCoroutine(allocator: std.mem.Allocator, src: *const ir.FunctionIr) !
             alloc: std.mem.Allocator,
             src_fn: *const ir.FunctionIr,
             i_seg: []const u32,
+            d_blk: []const ir.BlockId,
             slots: []?u16,
             lay: *CoroutineStateLayout,
             use_seg: u32,
+            use_blk: ir.BlockId,
             operand: ir.ValueId,
         ) !void {
             if (operand == ir.NONE_VAL or operand >= src_fn.insts.items.len) return;
             if (slots[operand] != null) return;
             const def_ins = src_fn.insts.items[operand];
             if (def_ins.dead or def_ins.op == .param) return;
-            if (i_seg[operand] != use_seg) {
+            // Spill whenever an SSA value crosses either a suspend segment OR a CFG block boundary
+            // so per-block reloads always satisfy SSA dominance (including loops & branches)!
+            if (i_seg[operand] != use_seg or d_blk[operand] != use_blk) {
                 slots[operand] = @intCast(lay.live_slot_types.items.len);
                 try lay.live_slot_types.append(alloc, def_ins.ty);
             }
         }
     }.check;
 
-    for (src.blocks.items) |blk| {
+    for (src.blocks.items, 0..) |blk, bi| {
         if (blk.is_dead) continue;
+        const use_blk: ir.BlockId = @intCast(bi);
         for (blk.insts.items) |iid| {
             const ins = src.insts.items[iid];
             if (ins.dead) continue;
             // `coro_suspend` reads its awaited operand in the segment BEFORE suspending (`inst_seg[iid] - 1`).
             const use_seg: u32 = if (ins.op == .coro_suspend and inst_seg[iid] > 0) inst_seg[iid] - 1 else inst_seg[iid];
-            try markCrossLive(allocator, src, inst_seg, slot_of, &layout, use_seg, ins.a);
-            try markCrossLive(allocator, src, inst_seg, slot_of, &layout, use_seg, ins.b);
-            try markCrossLive(allocator, src, inst_seg, slot_of, &layout, use_seg, ins.c);
+            try markCrossLive(allocator, src, inst_seg, def_block, slot_of, &layout, use_seg, use_blk, ins.a);
+            try markCrossLive(allocator, src, inst_seg, def_block, slot_of, &layout, use_seg, use_blk, ins.b);
+            try markCrossLive(allocator, src, inst_seg, def_block, slot_of, &layout, use_seg, use_blk, ins.c);
             for (src.argSlice(ins)) |arg_v| {
-                try markCrossLive(allocator, src, inst_seg, slot_of, &layout, use_seg, arg_v);
+                try markCrossLive(allocator, src, inst_seg, def_block, slot_of, &layout, use_seg, use_blk, arg_v);
             }
         }
     }
@@ -304,6 +318,12 @@ pub fn lowerCoroutine(allocator: std.mem.Allocator, src: *const ir.FunctionIr) !
     for (src.blocks.items, 0..) |blk, bi| {
         if (blk.is_dead) continue;
         var cur_bb = src_block_to_rf[bi] orelse state_blocks[cur_emit_seg];
+        // Reset per-block SSA value map at every CFG block boundary so `load_field` values
+        // emitted in one branch are never reused in a sibling block it does not dominate!
+        @memset(val_map, ir.NONE_VAL);
+        if (cur_emit_seg > 0 and cur_bb == state_blocks[cur_emit_seg]) {
+            val_map[suspend_insts.items[cur_emit_seg - 1]] = val_p;
+        }
 
         for (blk.insts.items) |iid| {
             const ins = src.insts.items[iid];
@@ -449,8 +469,62 @@ pub fn lowerCoroutine(allocator: std.mem.Allocator, src: *const ir.FunctionIr) !
     };
 }
 
+/// Build the async/generator caller entry trampoline that replaces the original `FunctionIr`:
+/// allocates the coroutine state frame + result promise, initializes `state_id = 0`, promise,
+/// `resume_fn`, and incoming parameters, invokes `<fn>__resume(0, state, undef, false)`, and returns the promise.
+fn buildCoroutineEntryTrampoline(
+    allocator: std.mem.Allocator,
+    orig: *const ir.FunctionIr,
+    layout: *const CoroutineStateLayout,
+    resume_sym_name: []const u8,
+) !ir.FunctionIr {
+    var entry_fn = try ir.FunctionIr.init(allocator, orig.name, .raw_ptr_t);
+    errdefer entry_fn.deinit();
+    entry_fn.is_async = false;
+    entry_fn.is_generator = false;
+    try entry_fn.param_types.appendSlice(allocator, orig.param_types.items);
+
+    const bb = try entry_fn.addBlock();
+    var param_vals = try allocator.alloc(ir.ValueId, orig.param_types.items.len);
+    defer allocator.free(param_vals);
+    for (orig.param_types.items, 0..) |pt, pi| {
+        param_vals[pi] = try entry_fn.emit(bb, .{ .id = 0, .op = .param, .ty = pt, .imm_i64 = @intCast(pi) });
+    }
+
+    const state_p = try entry_fn.emit(bb, .{ .id = 0, .op = .alloc_aot_obj, .ty = .raw_ptr_t, .imm_i64 = @intCast(layout.live_slot_types.items.len) });
+    const prom_sym = try entry_fn.internSymbol("__home_rt_promise_new_simple");
+    const prom_p = try entry_fn.emit(bb, .{ .id = 0, .op = .call_static, .ty = .raw_ptr_t, .symbol = prom_sym });
+    const zero_v = try entry_fn.emit(bb, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+    const resume_sym = try entry_fn.internSymbol(resume_sym_name);
+    const resume_fn_clo = try entry_fn.emit(bb, .{ .id = 0, .op = .alloc_closure, .ty = .raw_ptr_t, .symbol = resume_sym });
+    const resume_fn_ptr = try entry_fn.emit(bb, .{ .id = 0, .op = .load_field, .ty = .raw_ptr_t, .a = resume_fn_clo, .slot_index = 0 });
+
+    _ = try entry_fn.emit(bb, .{ .id = 0, .op = .store_field, .ty = .void_t, .a = state_p, .b = zero_v, .slot_index = 0 });
+    _ = try entry_fn.emit(bb, .{ .id = 0, .op = .store_field, .ty = .void_t, .a = state_p, .b = prom_p, .slot_index = 1 });
+    _ = try entry_fn.emit(bb, .{ .id = 0, .op = .store_field, .ty = .void_t, .a = state_p, .b = resume_fn_ptr, .slot_index = 2 });
+    for (param_vals, 0..) |pv, pi| {
+        _ = try entry_fn.emit(bb, .{ .id = 0, .op = .store_field, .ty = .void_t, .a = state_p, .b = pv, .slot_index = @intCast(3 + pi) });
+    }
+
+    const undef_v = try entry_fn.emit(bb, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t });
+    const false_v = try entry_fn.emit(bb, .{ .id = 0, .op = .const_bool, .ty = .bool_t, .imm_i64 = 0 });
+    const call_args = try entry_fn.emitCallArgs(&.{ zero_v, state_p, undef_v, false_v });
+    _ = try entry_fn.emit(bb, .{
+        .id = 0,
+        .op = .call_static,
+        .ty = .void_t,
+        .symbol = resume_sym,
+        .args_start = call_args.start,
+        .args_len = call_args.len,
+    });
+    _ = try entry_fn.emit(bb, .{ .id = 0, .op = .ret, .ty = .void_t, .a = prom_p });
+    try ir.verifyFunction(&entry_fn);
+    return entry_fn;
+}
+
 /// Scan `mod` for functions containing `coro_suspend` points, lower each to a stackless
-/// `<fn>__resume` state machine, and append the generated resume functions to `mod.functions`.
+/// `<fn>__resume` state machine, rewrite the original entry function into a coroutine trampoline
+/// (eliminating all raw `.coro_suspend` ops), and append `<fn>__resume` to `mod.functions`.
 pub fn lowerModuleCoroutines(allocator: std.mem.Allocator, mod: *ir.ModuleIr) !usize {
     const orig_len = mod.functions.items.len;
     var lowered: usize = 0;
@@ -465,8 +539,12 @@ pub fn lowerModuleCoroutines(allocator: std.mem.Allocator, mod: *ir.ModuleIr) !u
         }
         if (!has_suspend) continue;
         var res = try lowerCoroutine(allocator, f);
-        res.state_layout.deinit(allocator);
+        defer res.state_layout.deinit(allocator);
         errdefer res.resume_fn.deinit();
+        var trampoline = try buildCoroutineEntryTrampoline(allocator, f, &res.state_layout, res.resume_fn.name);
+        errdefer trampoline.deinit();
+        f.deinit();
+        mod.functions.items[fi] = trampoline;
         try mod.functions.append(allocator, res.resume_fn);
         lowered += 1;
     }
@@ -566,4 +644,31 @@ test "lowerCoroutine Wave 12B: preserves real body arithmetic and spills/reloads
     try testing.expect(saw_spill_slot4 and saw_reload_slot4);
     try testing.expect(saw_spill_slot5 and saw_reload_slot5);
     try ir.verifyFunction(&res.resume_fn);
+}
+
+test "lowerModuleCoroutines Wave 13A: rewrites entry function into trampoline with zero remaining coro_suspend ops" {
+    const testing = std.testing;
+    var mod = ir.ModuleIr.init(testing.allocator);
+    defer mod.deinit();
+
+    var f = try ir.FunctionIr.init(testing.allocator, "fetchVal", .i64_t);
+    f.is_async = true;
+    try f.param_types.append(testing.allocator, .i64_t);
+    const bb0 = try f.addBlock();
+    const p0 = try f.emit(bb0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 0 });
+    const a1 = try f.emit(bb0, .{ .id = 0, .op = .coro_suspend, .ty = .i64_t, .a = p0 });
+    _ = try f.emit(bb0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = a1 });
+    try mod.functions.append(testing.allocator, f);
+
+    const lowered = try lowerModuleCoroutines(testing.allocator, &mod);
+    try testing.expectEqual(@as(usize, 1), lowered);
+    try testing.expectEqual(@as(usize, 2), mod.functions.items.len);
+    try testing.expectEqualStrings("fetchVal", mod.functions.items[0].name);
+    try testing.expectEqualStrings("fetchVal__resume", mod.functions.items[1].name);
+    for (mod.functions.items) |*mf| {
+        for (mf.insts.items) |ins| {
+            try testing.expect(ins.dead or ins.op != .coro_suspend);
+        }
+    }
+    try mod.verify();
 }

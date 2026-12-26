@@ -297,6 +297,8 @@ pub const Arm64SsaBackend = struct {
             .call_static,
             .call_closure,
             .call_rt,
+            .get_prop_ic,
+            .set_prop_ic,
             .print_i64,
             .print_f64,
             .print_str,
@@ -760,13 +762,13 @@ pub const Arm64SsaBackend = struct {
                             (f.insts.items[prev.b].op == .const_i64 or f.insts.items[prev.b].op == .const_bool) and
                             f.insts.items[prev.b].imm_i64 == 0 and
                             (prev.op == .cmp_eq or prev.op == .cmp_ne or
-                                (n <= 256 and (prev.op == .cmp_lt or prev.op == .cmp_ge) and f.insts.items[prev.a].ty == .i64_t)))
+                                (n <= 64 and (prev.op == .cmp_lt or prev.op == .cmp_ge) and f.insts.items[prev.a].ty == .i64_t)))
                         {
                             fused_cbz[pid] = true;
                             if (prev.a < n and def_pos[iid] > last_use_pos[prev.a]) last_use_pos[prev.a] = def_pos[iid];
                             // Further fuse single-use `bit_and(x, 1 << k)` + `cmp_eq/ne(..., 0)` + `br_if` -> single `tbz`/`tbnz`!
-                            // Bound function size so intra-function delta fits in TBZ's signed 14-bit (±32 KB) range.
-                            if (n <= 256 and (prev.op == .cmp_eq or prev.op == .cmp_ne) and prev.a < n and use_count[prev.a] == 1 and !crosses_block[prev.a] and def_block[prev.a] == bid) {
+                            // Conservative 64-inst cap guarantees expanded code stays well within TBZ's ±32 KB range.
+                            if (n <= 64 and (prev.op == .cmp_eq or prev.op == .cmp_ne) and prev.a < n and use_count[prev.a] == 1 and !crosses_block[prev.a] and def_block[prev.a] == bid) {
                                 const cand = f.insts.items[prev.a];
                                 if (cand.op == .bit_and and cand.a != ir.NONE_VAL and cand.a < n and !fused_shift[cand.a] and cand.b != ir.NONE_VAL and
                                     f.insts.items[cand.b].op == .const_i64 and f.insts.items[cand.b].imm_i64 > 0)
@@ -1861,6 +1863,10 @@ pub const Arm64SsaBackend = struct {
                 while (rem > 0) {
                     const chunk: u12 = @intCast(@min(rem, 4080));
                     try self.asm_buf.subRegImm(.sp, .sp, chunk);
+                    // Windows ARM64 requires touching each 4 KB guard page as SP grows downward.
+                    if (self.format == .coff) {
+                        try self.emitRaw32(0xF94003FF); // ldr xzr, [sp]
+                    }
                     rem -= chunk;
                 }
             }
@@ -3954,24 +3960,96 @@ pub const Arm64SsaBackend = struct {
                 }
 
                 const cond: arm64.Assembler.Cond = cmpCondFor(f, f.insts.items[inst.a]);
+                const relax_long = f.insts.items.len > 2048;
                 if (next_bid != null and next_bid.? == inst.target_block) {
                     const inv = invertCond(cond);
-                    const e_pos = self.asm_buf.getPosition();
-                    try branches.append(self.allocator, .{ .pos = e_pos, .target_bb = inst.else_block, .kind = .cond, .cond = inv });
-                    try self.asm_buf.bcond(inv, 0);
+                    if (relax_long) {
+                        // Invert & skip 1 insn (+8B) over unconditional `b target` (±128 MB range).
+                        try self.asm_buf.bcond(cond, 8);
+                        const e_pos = self.asm_buf.getPosition();
+                        try branches.append(self.allocator, .{ .pos = e_pos, .target_bb = inst.else_block, .kind = .uncond });
+                        try self.asm_buf.b(0);
+                    } else {
+                        const e_pos = self.asm_buf.getPosition();
+                        try branches.append(self.allocator, .{ .pos = e_pos, .target_bb = inst.else_block, .kind = .cond, .cond = inv });
+                        try self.asm_buf.bcond(inv, 0);
+                    }
                 } else if (next_bid != null and next_bid.? == inst.else_block) {
-                    const t_pos = self.asm_buf.getPosition();
-                    try branches.append(self.allocator, .{ .pos = t_pos, .target_bb = inst.target_block, .kind = .cond, .cond = cond });
-                    try self.asm_buf.bcond(cond, 0);
+                    if (relax_long) {
+                        try self.asm_buf.bcond(invertCond(cond), 8);
+                        const t_pos = self.asm_buf.getPosition();
+                        try branches.append(self.allocator, .{ .pos = t_pos, .target_bb = inst.target_block, .kind = .uncond });
+                        try self.asm_buf.b(0);
+                    } else {
+                        const t_pos = self.asm_buf.getPosition();
+                        try branches.append(self.allocator, .{ .pos = t_pos, .target_bb = inst.target_block, .kind = .cond, .cond = cond });
+                        try self.asm_buf.bcond(cond, 0);
+                    }
                 } else {
-                    const t_pos = self.asm_buf.getPosition();
-                    try branches.append(self.allocator, .{ .pos = t_pos, .target_bb = inst.target_block, .kind = .cond, .cond = cond });
-                    try self.asm_buf.bcond(cond, 0);
+                    if (relax_long) {
+                        try self.asm_buf.bcond(invertCond(cond), 8);
+                        const t_pos = self.asm_buf.getPosition();
+                        try branches.append(self.allocator, .{ .pos = t_pos, .target_bb = inst.target_block, .kind = .uncond });
+                        try self.asm_buf.b(0);
+                    } else {
+                        const t_pos = self.asm_buf.getPosition();
+                        try branches.append(self.allocator, .{ .pos = t_pos, .target_bb = inst.target_block, .kind = .cond, .cond = cond });
+                        try self.asm_buf.bcond(cond, 0);
+                    }
                     const e_pos = self.asm_buf.getPosition();
                     try branches.append(self.allocator, .{ .pos = e_pos, .target_bb = inst.else_block, .kind = .uncond });
                     try self.asm_buf.b(0);
                 }
             },
+            .get_prop_ic => {
+                const sidx: usize = if (inst.imm_i64 >= 0) @intCast(inst.imm_i64) else 0;
+                const slen: i64 = if (sidx < mod.strings.items.len) @intCast(mod.strings.items[sidx].len) else 0;
+                const ro = try self.loadValToReg(plan, inst.a, .x0);
+                if (ro != .x0) try self.asm_buf.movRegReg(.x0, ro);
+                const adr_pos = self.asm_buf.getPosition();
+                try self.pending_adrs.append(self.allocator, .{
+                    .pos = adr_pos,
+                    .reg = .x1,
+                    .kind = .string_lit,
+                    .str_idx = sidx,
+                });
+                try self.emitRaw32(0x10000001); // adr x1, <patched>
+                try self.asm_buf.movRegImm64(.x2, slen);
+                try self.emitCallSymbol("__home_rt_get_prop_dyn");
+                if (inst.ty != .void_t and plan.locs[inst.id] != .none) {
+                    try self.storeRegToVal(plan, inst.id, .x0);
+                }
+            },
+            .set_prop_ic => {
+                const sidx: usize = if (inst.imm_i64 >= 0) @intCast(inst.imm_i64) else 0;
+                const slen: i64 = if (sidx < mod.strings.items.len) @intCast(mod.strings.items[sidx].len) else 0;
+                const ro = try self.loadValToReg(plan, inst.a, .x16);
+                const rv = try self.loadValToReg(plan, inst.b, .x17);
+                if (ro != .x0) try self.asm_buf.movRegReg(.x0, ro);
+                if (rv != .x3) try self.asm_buf.movRegReg(.x3, rv);
+                const adr_pos = self.asm_buf.getPosition();
+                try self.pending_adrs.append(self.allocator, .{
+                    .pos = adr_pos,
+                    .reg = .x1,
+                    .kind = .string_lit,
+                    .str_idx = sidx,
+                });
+                try self.emitRaw32(0x10000001); // adr x1, <patched>
+                try self.asm_buf.movRegImm64(.x2, slen);
+                try self.emitCallSymbol("__home_rt_set_prop_dyn");
+            },
+            .call_rt => {
+                try self.emitCallArgsArm64(f, plan, f.argSlice(inst));
+                try self.emitCallSymbol(inst.symbol orelse "__home_rt_noop");
+                if (inst.ty != .void_t and plan.locs[inst.id] != .none) {
+                    if (inst.ty == .f64_t) {
+                        try self.storeFpRegToVal(plan, inst.id, 0);
+                    } else {
+                        try self.storeRegToVal(plan, inst.id, .x0);
+                    }
+                }
+            },
+            .coro_suspend => return error.UnloweredCoroutineSuspend,
             .ret => {
                 if (plan.tail_ret[inst.id]) return;
                 if (inst.a != ir.NONE_VAL) {

@@ -3818,6 +3818,15 @@ fn isCsePure(op: ir.Opcode) bool {
     };
 }
 
+fn isLicmAllocatingOrThrowing(op: ir.Opcode) bool {
+    return switch (op) {
+        .str_repeat, .str_slice, .str_substring, .str_trim, .str_to_upper, .str_to_lower,
+        .str_to_f64, .i64_to_str, .f64_to_str, .bool_to_str,
+        => true,
+        else => false,
+    };
+}
+
 fn eliminateCommonSubexprsAndGuards(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptStats) !void {
     const n = f.insts.items.len;
     if (n == 0 or f.blocks.items.len == 0) return;
@@ -4203,10 +4212,13 @@ fn hoistLoopInvariants(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *
                 const is_safe_div = (ins.op == .div_i64 or ins.op == .mod_i64) and
                     ins.b != ir.NONE_VAL and f.insts.items[ins.b].op == .const_i64 and
                     f.insts.items[ins.b].imm_i64 != 0 and f.insts.items[ins.b].imm_i64 != -1;
-                const is_non_trapping_pure = isCsePure(ins.op) and !ins.op.mayTrap() and ins.op != .f64_to_i64;
+                // Never speculatively hoist heap-allocating/throwing string ops (e.g. `str_repeat(s, 1e9)`)
+                // out of untaken conditional branches or potentially 0-trip loops!
+                const is_non_trapping_pure = isCsePure(ins.op) and !ins.op.mayTrap() and ins.op != .f64_to_i64 and !isLicmAllocatingOrThrowing(ins.op);
+                const is_safe_str_hoist = isLicmAllocatingOrThrowing(ins.op) and ins.op != .str_repeat and always_executes and (pre_uncond or can_split_edge);
                 const is_mem_hoistable = always_executes and (pre_uncond or can_split_edge) and
                     (ins.op == .str_len or (!has_array_mut and ins.op == .array_len) or (!has_field_stores and ins.op == .load_field));
-                const can_hoist = !ins.dead and (is_non_trapping_pure or is_safe_div or ins.op == .const_f64 or is_inv_local or is_mem_hoistable);
+                const can_hoist = !ins.dead and (is_non_trapping_pure or is_safe_str_hoist or is_safe_div or ins.op == .const_f64 or is_inv_local or is_mem_hoistable);
                 if (can_hoist) {
                     const a_ok = (ins.a == ir.NONE_VAL or (ins.a < n_insts and (def_block[ins.a] >= nl.in_loop.len or !nl.in_loop[def_block[ins.a]]) and dom.dominates(def_block[ins.a], pre_bid)));
                     const b_ok = (ins.b == ir.NONE_VAL or (ins.b < n_insts and (def_block[ins.b] >= nl.in_loop.len or !nl.in_loop[def_block[ins.b]]) and dom.dominates(def_block[ins.b], pre_bid)));
