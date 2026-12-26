@@ -28958,6 +28958,49 @@ pub const Checker = struct {
             self.sourceDirectiveValueMentions("target", "es2016");
     }
 
+    fn sourceDisallowsTopLevelAwait(self: *Checker) bool {
+        if (self.sourceTargetDisallowsTopLevelAwait()) return true;
+        const module_is_known = self.module_kind.len != 0 or self.sourceHasDirective("module");
+        return module_is_known and !self.sourceModuleSupportsTopLevelForAwait();
+    }
+
+    /// TypeScript first parses a top-level `await (x)` or `await [x]` as a use
+    /// of the name `await`, and re-parses that statement once it knows the file
+    /// is a module. No `await` in a re-parsed statement gets the top-level
+    /// await grammar errors.
+    fn topLevelAwaitIsReparsed(self: *Checker, node: NodeId) bool {
+        const src = self.source orelse return false;
+        const root = self.rootBlockFor(node);
+        var statement = node;
+        while (self.hir.parentOf(statement) != root) {
+            statement = self.hir.parentOf(statement);
+            if (statement == hir_mod.none_node_id) return false;
+        }
+        const span = self.hir.spanOf(statement);
+        var candidate: NodeId = 1;
+        while (candidate < self.hir.nodeCount()) : (candidate += 1) {
+            if (self.hir.kindOf(candidate) != .await_expr) continue;
+            const await_span = self.hir.spanOf(candidate);
+            if (await_span.start < span.start or await_span.end > span.end) continue;
+            if (self.nodeIsInsideFunctionLike(candidate)) continue;
+            if (awaitOperandIsAmbiguous(src, await_span.start)) return true;
+        }
+        return false;
+    }
+
+    /// The operand of an unambiguous `await` starts on the same line with a
+    /// name, keyword, number or string.
+    fn awaitOperandIsAmbiguous(src: []const u8, await_start: usize) bool {
+        var i = await_start + "await".len;
+        while (i < src.len and (src[i] == ' ' or src[i] == '\t')) i += 1;
+        if (i >= src.len) return true;
+        return switch (src[i]) {
+            'a'...'z', 'A'...'Z', '0'...'9', '_', '$', '\\', '"', '\'', 0x80...0xff => false,
+            '.' => i + 1 >= src.len or !std.ascii.isDigit(src[i + 1]),
+            else => true,
+        };
+    }
+
     fn sourceDisallowsTopLevelForAwait(self: *Checker) bool {
         return self.sourceTargetDisallowsTopLevelAwait() or !self.sourceModuleSupportsTopLevelForAwait();
     }
@@ -134645,17 +134688,8 @@ pub const Checker = struct {
                     // upstream `checkGrammarAwaitOrAwaitUsing`
                     // (grammarchecks.go ~L1715) where the
                     // ImpliedNodeFormat == CommonJS arm reports this and
-                    // `break`s before the target/module fallbacks. Emit
-                    // once per file like the sibling top-level-await
-                    // diagnostics.
-                    var already_reported = false;
-                    for (self.diagnostics.items) |d| {
-                        if (d.code == TsCodes.top_level_await_commonjs) {
-                            already_reported = true;
-                            break;
-                        }
-                    }
-                    if (!already_reported) {
+                    // `break`s before the target/module fallbacks.
+                    if (!self.topLevelAwaitIsReparsed(node)) {
                         try self.diagnostics.append(self.gpa, .{
                             .node = node,
                             .code = TsCodes.top_level_await_commonjs,
@@ -134666,26 +134700,10 @@ pub const Checker = struct {
                 } else if (!await_has_context_error and !self.has_parse_diagnostics and
                     !found_enclosing_fn and
                     !self.nodeIsInsideFunctionLike(node) and
-                    self.sourceTargetDisallowsTopLevelAwait())
+                    self.sourceDisallowsTopLevelAwait())
                 {
                     await_has_context_error = true;
-                    // Upstream tsc emits TS1378 only on the FIRST
-                    // top-level await per source file (the message is a
-                    // module-level configuration hint, not a per-await
-                    // problem). Mirror that here so fixtures with many
-                    // top-level awaits ÃÂ¢ÃÂÃÂ `topLevelAwait.1`, etc. ÃÂ¢ÃÂÃÂ match
-                    // the baseline exactly.
-                    const in_decorator = self.nodeHasAncestorKind(node, .decorator);
-                    var already_reported = false;
-                    for (self.diagnostics.items) |d| {
-                        if (d.code == TsCodes.top_level_await_target_module and
-                            self.nodeHasAncestorKind(d.node, .decorator) == in_decorator)
-                        {
-                            already_reported = true;
-                            break;
-                        }
-                    }
-                    if (!already_reported) {
+                    if (!self.sourceFileIsModule() or !self.topLevelAwaitIsReparsed(node)) {
                         try self.report(node, TsCodes.top_level_await_target_module, "Top-level 'await' expressions are only allowed when the 'module' option is set to 'es2022', 'esnext', 'system', 'node16', 'node18', 'node20', 'nodenext', or 'preserve', and the 'target' option is set to 'es2017' or higher.");
                     }
                 } else if (!await_has_context_error and !self.has_parse_diagnostics and
@@ -287504,7 +287522,7 @@ test "checker: TS1309 for top-level await in a CommonJS-format module under modu
     try T.expectEqual(@as(u32, 1), count);
 }
 
-test "checker: TS1309 is reported once per file" {
+test "checker: TS1309 is reported on each await that is not re-parsed" {
     const s = try newSetup(
         \\// @module: node16
         \\// @target: esnext
@@ -287512,7 +287530,10 @@ test "checker: TS1309 is reported once per file" {
         \\export {};
         \\declare const x: Promise<number>;
         \\await x;
+        \\await (x);
+        \\const pair = [await x, await (x)];
         \\await x;
+        \\for await (const y of [x]) {}
     );
     defer destroySetup(s);
     try s.checker.checkSourceFile(s.root);
@@ -287520,7 +287541,7 @@ test "checker: TS1309 is reported once per file" {
     for (s.checker.diagnostics.items) |d| {
         if (d.code == TsCodes.top_level_await_commonjs) count += 1;
     }
-    try T.expectEqual(@as(u32, 1), count);
+    try T.expectEqual(@as(u32, 3), count);
 }
 
 test "checker: TS1309 does not fire for an ESM-format (.mts) module" {
