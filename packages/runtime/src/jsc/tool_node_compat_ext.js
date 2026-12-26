@@ -8226,8 +8226,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       };
     }
 
-    // 21b2. Native Darwin kqueue-backed fs.watch / FSWatcher (#433)
-    const nativeWatchOpen = globalThis.__home_tool_watch_open;
+    // 21b2. fs.watch / FSWatcher: kqueue on Darwin (#433), stat polling on
+    // Linux and Windows, where the native watch hooks are unsupported.
+    const watchPlatform = globalThis.process ? globalThis.process.platform : '';
+    const nativeWatchOpen = watchPlatform === 'darwin' ? globalThis.__home_tool_watch_open : undefined;
     const nativeWatchPoll = globalThis.__home_tool_watch_poll;
     const nativeWatchClose = globalThis.__home_tool_watch_close;
     const EventEmitterBase = (builtins.events && builtins.events.EventEmitter) || class {
@@ -8246,8 +8248,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this._closed = false;
         this._handle = 0;
         this._timer = null;
-        const baseName = targetPath.split('/').pop() || targetPath;
+        const baseName = targetPath.split(watchPlatform === 'win32' ? /[\\/]/ : '/').pop() || targetPath;
         this._baseName = baseName;
+        // A directory watcher names the entry that appeared or went away, so
+        // it needs the previous listing to compare with.
+        this._entries = this._readEntries();
         if (typeof nativeWatchOpen === 'function') {
           const res = nativeWatchOpen(targetPath);
           if (!res || res.error) {
@@ -8264,12 +8269,35 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             const mask = nativeWatchPoll(this._handle);
             if (mask < 0) { this.close(); return; }
             if (mask === 0) return;
-            const filename = this._encoding === 'buffer' ? Buffer.from(this._baseName) : this._baseName;
-            if ((mask & 1) !== 0) this.emit('change', 'rename', filename);
-            if ((mask & 2) !== 0) this.emit('change', 'change', filename);
+            if ((mask & 1) !== 0) this._report('rename', this._baseName);
+            if ((mask & 2) !== 0 && !this._reportEntries()) this._report('change', this._baseName);
           }, 15);
-          if (!this._persistent && this._timer && typeof this._timer.unref === 'function') this._timer.unref();
+        } else {
+          let last = this._stat();
+          if (!last) {
+            const err = new Error(`ENOENT: no such file or directory, watch '${targetPath}'`);
+            err.code = 'ENOENT';
+            err.syscall = 'watch';
+            err.path = targetPath;
+            throw err;
+          }
+          const interval = Math.max(50, Number(opts && opts.interval) || 250);
+          this._timer = setInterval(() => {
+            if (this._closed) return;
+            const now = this._stat();
+            if (!now) {
+              this._report('rename', this._baseName);
+              this.close();
+              return;
+            }
+            const changed = now.mtimeMs !== last.mtimeMs || now.size !== last.size;
+            last = now;
+            // Listings are compared every time: two changes within one
+            // timestamp tick leave the directory's mtime as it was.
+            if (!this._reportEntries() && changed) this._report('change', this._baseName);
+          }, interval);
         }
+        if (!this._persistent && this._timer && typeof this._timer.unref === 'function') this._timer.unref();
         if (opts && opts.signal) {
           if (opts.signal.aborted) {
             this.close();
@@ -8277,6 +8305,30 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             opts.signal.addEventListener('abort', () => this.close(), { once: true });
           }
         }
+      }
+      _stat() {
+        try { return fsMod.statSync(this._path); } catch { return null; }
+      }
+      _readEntries() {
+        const st = this._stat();
+        if (!st || !st.isDirectory()) return null;
+        try { return new Set(fsMod.readdirSync(this._path)); } catch { return null; }
+      }
+      _report(eventType, name) {
+        if (this._closed) return;
+        this.emit('change', eventType, this._encoding === 'buffer' ? Buffer.from(name) : name);
+      }
+      // Reports each entry added or removed since the last listing. True when
+      // the target is a directory, whose own name is never the changed file.
+      _reportEntries() {
+        const before = this._entries;
+        if (!before) return false;
+        const after = this._readEntries();
+        if (!after) return true;
+        this._entries = after;
+        for (const name of after) if (!before.has(name)) this._report('rename', name);
+        for (const name of before) if (!after.has(name)) this._report('rename', name);
+        return true;
       }
       ref() {
         this._persistent = true;

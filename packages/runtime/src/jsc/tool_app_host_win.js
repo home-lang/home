@@ -1,4 +1,4 @@
-// Home Standalone Application Runtime — Native Windows Host Bootstrap (`home-app`).
+// Home Standalone Application Runtime — Native Windows Host Bootstrap (`home.exe`).
 // Wires Win32 filesystem, Winsock2 HTTP/1.1 server, std.http.Client TLS fetch,
 // CreateProcessW + anonymous pipes, timers, native O(N) Buffer codecs, SQLite,
 // crypto, and zlib into `Bun.*`, `Home.*`, and `node:*` built-in modules.
@@ -52,6 +52,7 @@
   const winBufFromString = globalThis.__win_buf_from_string;
   const winGc = globalThis.__win_gc;
   const winSetEventTick = globalThis.__win_set_event_tick;
+  const winSetExitHooks = globalThis.__win_set_exit_hooks;
   const rawArgvJson = globalThis.__win_argv_json || '[]';
   const rawEnvJson = globalThis.__win_env_json || '[]';
 
@@ -80,7 +81,7 @@
     '__win_fs_copy', '__win_fs_realpath', '__win_fs_statfs', '__win_fs_open', '__win_fs_pread',
     '__win_fs_pwrite', '__win_fs_close', '__win_spawn', '__win_proc_poll', '__win_pipe_read',
     '__win_pipe_write', '__win_buf_index_of', '__win_buf_to_string', '__win_buf_from_string',
-    '__win_gc', '__win_set_event_tick', '__win_argv_json', '__win_env_json',
+    '__win_gc', '__win_set_event_tick', '__win_set_exit_hooks', '__win_argv_json', '__win_env_json',
     '__home_tool_random_bytes', '__home_tool_sha256', '__home_tool_crypto_hash',
     '__home_tool_crypto_hmac', '__home_tool_crypto_pbkdf2', '__home_tool_crypto_hkdf',
     '__home_tool_crypto_timing_safe_equal', '__home_tool_crypto_aes_gcm', '__home_tool_crypto_ed25519',
@@ -423,12 +424,28 @@
   // -------------------------------------------------------------------------
   const startTimeMs = winNowMs();
   const osInfoBoot = winOsInfo() || {};
-  const parsedArgv = (() => { try { return JSON.parse(rawArgvJson); } catch { return ['home-app.exe']; } })();
-  const envObj = Object.create(null);
+  const parsedArgv = (() => { try { return JSON.parse(rawArgvJson); } catch { return ['home.exe']; } })();
+  const envValues = Object.create(null);
   try {
     const pairs = JSON.parse(rawEnvJson);
-    for (let i = 0; i < pairs.length; i++) envObj[pairs[i][0]] = pairs[i][1];
+    for (let i = 0; i < pairs.length; i++) envValues[pairs[i][0]] = pairs[i][1];
   } catch {}
+  // Windows variable names ignore case: the shell sets `Path`, scripts read `PATH`.
+  function envKey(target, key) {
+    if (typeof key !== 'string' || key in target) return key;
+    const upper = key.toUpperCase();
+    const found = Object.keys(target).find(name => name.toUpperCase() === upper);
+    return found === undefined ? key : found;
+  }
+  const envObj = new Proxy(envValues, {
+    get(target, key) { return target[envKey(target, key)]; },
+    has(target, key) { return envKey(target, key) in target; },
+    set(target, key, value) { target[envKey(target, key)] = String(value); return true; },
+    deleteProperty(target, key) { delete target[envKey(target, key)]; return true; },
+    getOwnPropertyDescriptor(target, key) {
+      return Object.getOwnPropertyDescriptor(target, envKey(target, key));
+    },
+  });
 
   function formatArg(a) {
     if (typeof a === 'string') return a;
@@ -458,17 +475,17 @@
   const processEmitter = new EventEmitter();
   const procObj = Object.assign(processEmitter, {
     argv: parsedArgv,
-    argv0: parsedArgv[0] || 'home-app.exe',
+    argv0: parsedArgv[0] || 'home.exe',
     execArgv: [],
-    execPath: osInfoBoot.execPath || parsedArgv[0] || 'home-app.exe',
+    execPath: osInfoBoot.execPath || parsedArgv[0] || 'home.exe',
     pid: osInfoBoot.pid || 1,
     ppid: 1,
     platform: 'win32',
-    arch: 'x64',
+    arch: osInfoBoot.arch || 'x64',
     version: 'v22.0.0',
     versions: { node: '22.0.0', home: '0.2.0', v8: '0.0.0' },
     env: envObj,
-    exitCode: 0,
+    exitCode: undefined,
     cwd() { return winCwd(); },
     chdir(dir) {
       if (!winChdir(String(dir))) throw makeErrnoError('ENOENT', 'chdir', String(dir));
@@ -1061,7 +1078,9 @@
     forEach(cb, thisArg) { for (const [k, v] of this._entries) cb.call(thisArg, v, k, this); }
     [Symbol.iterator]() { return this.entries(); }
   }
-  if (typeof globalThis.FormData !== 'function') globalThis.FormData = HomeFormData;
+  // The engine's own FormData only accepts its own Blob and File, and would turn
+  // the ones above into strings, so the three always come from here together.
+  globalThis.FormData = HomeFormData;
 
   function serializeFormDataWin(fd) {
     const boundary = '----HomeFormBoundary' + Math.random().toString(36).slice(2) + Date.now().toString(36);
@@ -1308,7 +1327,7 @@
       if (p.length === 0) return '.';
       let end = p.length;
       while (end > 1 && isSep(p[end - 1])) end--;
-      if (isWin && end === 2 && /[a-zA-Z]/.test(p[0]) && p[1] === ':') return p.slice(0, 2);
+      if (isWin && end === 2 && /[a-zA-Z]/.test(p[0]) && p[1] === ':') return p.slice(0, 3);
       let idx = end - 1;
       while (idx >= 0 && !isSep(p[idx])) idx--;
       if (idx < 0) return '.';
@@ -1381,6 +1400,29 @@
   posixPath.posix = posixPath;
   posixPath.win32 = win32Path;
   const pathMod = win32Path;
+  const globPatterns = new Map();
+  function globPattern(glob) {
+    let regex = globPatterns.get(glob);
+    if (regex) return regex;
+    let source = '';
+    for (let i = 0; i < glob.length; i++) {
+      const ch = glob[i];
+      if (ch === '*' && glob[i + 1] === '*') {
+        i++;
+        if (glob[i + 1] === '/') { i++; source += '(?:[^/]+/)*'; }
+        else source += '.*';
+      }
+      else if (ch === '*') source += '[^/]*';
+      else if (ch === '?') source += '[^/]';
+      else source += ch.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+    }
+    regex = new RegExp(`^${source}$`);
+    globPatterns.set(glob, regex);
+    return regex;
+  }
+  posixPath.matchesGlob = (file, glob) => globPattern(String(glob)).test(String(file));
+  win32Path.matchesGlob = (file, glob) =>
+    globPattern(String(glob).replace(/\\/g, '/')).test(String(file).replace(/\\/g, '/'));
 
   // -------------------------------------------------------------------------
   // node:fs & node:fs/promises
@@ -1459,6 +1501,62 @@
     const withTypes = Boolean(opts && typeof opts === 'object' && opts.withFileTypes);
     if (withTypes) return entries.map(([name, kind]) => makeDirent(name, kind, fp));
     return entries.map(([name]) => name);
+  }
+
+  // fs.watch by polling: directories report `rename` with the entry's name,
+  // files report `change`, as on the other platforms.
+  class FSWatcher extends EventEmitter {
+    constructor(target, opts) {
+      super();
+      this._path = target;
+      this._last = statSync(target);
+      this._entries = this._list();
+      this._timer = setInterval(() => this._poll(), Math.max(50, Number(opts.interval) || 250));
+      if (opts.persistent === false) this._timer.unref();
+      if (opts.signal) {
+        if (opts.signal.aborted) this.close();
+        else opts.signal.addEventListener('abort', () => this.close(), { once: true });
+      }
+    }
+    _list() {
+      if (!this._last.isDirectory()) return null;
+      try { return new Set(readdirSync(this._path)); } catch { return null; }
+    }
+    _poll() {
+      let now;
+      try { now = statSync(this._path); }
+      catch {
+        this.emit('change', 'rename', pathMod.basename(this._path));
+        this.close();
+        return;
+      }
+      const changed = now.mtimeMs !== this._last.mtimeMs || now.size !== this._last.size;
+      this._last = now;
+      if (!this._entries) {
+        if (changed) this.emit('change', 'change', pathMod.basename(this._path));
+        return;
+      }
+      const before = this._entries;
+      const after = this._list();
+      if (!after) return;
+      this._entries = after;
+      for (const name of after) if (!before.has(name)) this.emit('change', 'rename', name);
+      for (const name of before) if (!after.has(name)) this.emit('change', 'rename', name);
+    }
+    ref() { if (this._timer) this._timer.ref(); return this; }
+    unref() { if (this._timer) this._timer.unref(); return this; }
+    close() {
+      if (!this._timer) return;
+      clearInterval(this._timer);
+      this._timer = null;
+      this.emit('close');
+    }
+  }
+  function watch(p, opts, listener) {
+    const callback = typeof opts === 'function' ? opts : listener;
+    const watcher = new FSWatcher(coerceFsPath(p), opts && typeof opts === 'object' ? opts : {});
+    if (typeof callback === 'function') watcher.on('change', callback);
+    return watcher;
   }
 
   function opendirSync(p) {
@@ -1767,6 +1865,8 @@
     lstatSync: statSync,
     readdirSync,
     opendirSync,
+    watch,
+    FSWatcher,
     readFileSync,
     writeFileSync,
     appendFileSync,
@@ -2672,7 +2772,7 @@
     : { Database: class MissingSqlite { constructor() { throw new Error('bun:sqlite unavailable'); } } };
 
   const ffiMod = {
-    dlopen() { throw new Error('bun:ffi is not supported on Windows home-app'); },
+    dlopen() { throw new Error('bun:ffi is not supported on Windows'); },
     FFIType: {},
     ptr() { return 0; },
     CString: class CString { toString() { return ''; } },
@@ -2689,7 +2789,7 @@
 
   const BunObj = {
     version: '1.3.0-home',
-    revision: 'home-app-0.3.5',
+    revision: 'home',
     env: envObj,
     argv: parsedArgv,
     main: parsedArgv[1] || parsedArgv[0] || '',
@@ -3017,9 +3117,9 @@
     },
     isIPv4(input) { return netStub.isIP(input) === 4; },
     isIPv6(input) { return netStub.isIP(input) === 6; },
-    createConnection() { throw new Error('node:net.createConnection is not supported on Windows slim home-app'); },
+    createConnection() { throw new Error('node:net.createConnection is not supported on Windows'); },
     connect() { return netStub.createConnection(); },
-    createServer() { throw new Error('node:net.createServer is not supported on Windows slim home-app'); },
+    createServer() { throw new Error('node:net.createServer is not supported on Windows'); },
   };
   const dnsLookup = async (host, opts) => {
     const all = Boolean(opts && typeof opts === 'object' && opts.all);
@@ -3096,18 +3196,25 @@
     };
   }
   BunObj.RedisClient = class RedisClient {
-    constructor() { throw new Error('RedisClient is not available in slim home-app runtime'); }
+    constructor() { throw new Error('RedisClient is not available in the Windows runtime'); }
   };
   const httpStub = { STATUS_CODES: { 200: 'OK', 201: 'Created', 204: 'No Content', 302: 'Found', 400: 'Bad Request', 401: 'Unauthorized', 403: 'Forbidden', 404: 'Not Found', 500: 'Internal Server Error' } };
-  const tlsStub = { TLSSocket: class TLSSocket {}, connect() { throw new Error('node:tls unavailable in slim home-app'); }, createSecureContext() { return {}; }, rootCertificates: [] };
+  const tlsStub = { TLSSocket: class TLSSocket {}, connect() { throw new Error('node:tls is not available on Windows'); }, createSecureContext() { return {}; }, rootCertificates: [] };
   const streamPromisesMod = { async pipeline(...streams) { return streams[streams.length - 1]; }, async finished() {} };
   const ttyMod = { isatty() { return false; }, ReadStream: class {}, WriteStream: class {} };
   const rlMod = { createInterface() { return { question(_q, cb) { if (cb) cb(''); }, close() {}, on() { return this; }, once() { return this; } }; } };
   const perfHooksMod = { performance: { now: () => winNowMs(), timeOrigin: Date.now() } };
   const v8Mod = { serialize: (v) => Buffer.from(JSON.stringify(v)), deserialize: (b) => JSON.parse(Buffer.from(b).toString('utf8')), getHeapStatistics() { return { total_heap_size: 0, used_heap_size: 0, heap_size_limit: 0 }; } };
-  const workerThreadsMod = { isMainThread: true, threadId: 0, parentPort: null, workerData: null, Worker: class { constructor() { throw new Error('node:worker_threads unavailable in slim home-app'); } } };
-  const moduleMod = { createRequire() { return homeRequire; }, builtinModules: [] };
-  const dgramStub = { createSocket() { throw new Error('node:dgram unavailable in slim home-app'); } };
+  const workerThreadsMod = { isMainThread: true, threadId: 0, parentPort: null, workerData: null, Worker: class { constructor() { throw new Error('node:worker_threads is not available on Windows'); } } };
+  const moduleMod = {
+    createRequire(referrer) {
+      const file = coerceFsPath(typeof referrer === 'string' && /^file:/i.test(referrer) ? new URL(referrer) : referrer);
+      // The module loader replaces Home.createRequire once it is installed.
+      return pathMod.isAbsolute(file) ? globalThis.Home.createRequire(file) : homeRequire;
+    },
+    builtinModules: [],
+  };
+  const dgramStub = { createSocket() { throw new Error('node:dgram is not available on Windows'); } };
   const clusterStub = { isPrimary: true, isMaster: true, isWorker: false, workers: {} };
   const vmStub = { runInNewContext: () => undefined, runInThisContext: () => undefined, createContext: (x) => x || {} };
   const inspectorStub = { url: () => undefined, open() {}, close() {}, Session: class {} };
@@ -3120,6 +3227,7 @@
     'node:fs': fsMod, fs: fsMod,
     'node:fs/promises': fsPromises, 'fs/promises': fsPromises,
     'node:path': pathMod, path: pathMod, 'node:path/win32': win32Path, 'node:path/posix': posixPath,
+    'path/win32': win32Path, 'path/posix': posixPath,
     'node:os': osMod, os: osMod,
     'node:child_process': cpMod, child_process: cpMod,
     'node:crypto': cryptoMod, crypto: cryptoMod,
@@ -3174,6 +3282,24 @@
   // Event Loop Tick Driver (timers, fetches, child pipes)
   // Returns: -2 if work ran this tick, >=0 ms until next wake, -1 if idle
   // -------------------------------------------------------------------------
+  winSetExitHooks(function uncaught(reason, origin, promise) {
+    if (origin === 'unhandledRejection' && procObj.listenerCount('unhandledRejection') > 0) {
+      procObj.emit('unhandledRejection', reason, promise);
+      return;
+    }
+    if (procObj.listenerCount('uncaughtException') > 0) {
+      procObj.emit('uncaughtException', reason, origin);
+      return;
+    }
+    winWriteStd(2, `Uncaught ${formatArg(reason)}\n`);
+    procObj.exitCode = 1;
+    procObj.exit(1);
+  }, function naturalExit() {
+    const code = () => Number(procObj.exitCode) || 0;
+    procObj.emit('exit', code());
+    return code();
+  });
+
   winSetEventTick(function eventTick() {
     let didWork = false;
     drainMicroQueue();

@@ -96,7 +96,7 @@ pub const EnvMap = struct {
     }
 
     pub fn loadProcess(self: *EnvMap) !void {
-        if (comptime builtin.os.tag == .windows) return;
+        if (comptime builtin.os.tag == .windows) return self.loadWindowsProcess();
         var i: usize = 0;
         while (std.c.environ[i]) |raw_entry| : (i += 1) {
             const pair = std.mem.span(raw_entry);
@@ -108,6 +108,26 @@ pub const EnvMap = struct {
             } else if (pair.len > 0) {
                 try self.putOwned(pair, "");
             }
+        }
+    }
+
+    /// Variables that are already set must win over `.env` files here too.
+    fn loadWindowsProcess(self: *EnvMap) !void {
+        const k32 = struct {
+            extern "kernel32" fn GetEnvironmentStringsW() callconv(.winapi) ?[*:0]u16;
+            extern "kernel32" fn FreeEnvironmentStringsW(block: [*:0]u16) callconv(.winapi) c_int;
+        };
+        const block = k32.GetEnvironmentStringsW() orelse return;
+        defer _ = k32.FreeEnvironmentStringsW(block);
+        var rest: [*:0]const u16 = block;
+        while (rest[0] != 0) {
+            const entry = std.mem.span(rest);
+            rest += entry.len + 1;
+            const pair = try std.unicode.wtf16LeToWtf8Alloc(self.allocator, entry);
+            defer self.allocator.free(pair);
+            // Names such as `=C:` hold per-drive directories, not variables.
+            const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
+            if (eq > 0) try self.putOwned(pair[0..eq], pair[eq + 1 ..]);
         }
     }
 

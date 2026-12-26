@@ -29,7 +29,14 @@
   }
   const moduleParents = new WeakMap();
   const moduleApi = builtins['node:module'];
-  const pathApi = builtins['path/posix'];
+  const isWindows = process.platform === 'win32';
+  const pathApi = builtins[isWindows ? 'path/win32' : 'path/posix'];
+  function lastSeparator(path) {
+    return isWindows ? Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\')) : path.lastIndexOf('/');
+  }
+  function isPathRequest(request) {
+    return request.startsWith('/') || request.startsWith('./') || request.startsWith('../') || (isWindows && pathApi.isAbsolute(request));
+  }
   // Node's Module instances and prototype hook own the same real loader and
   // cache used by module-scope require() and createRequire(), not a facade.
   // https://nodejs.org/api/module.html#class-module
@@ -93,12 +100,11 @@
   Module._cache = Object.create(null);
   Module._nodeModulePaths = function(from) {
     const resolved = pathApi.resolve(from || '.');
-    if (resolved === '/') return ['/node_modules'];
     const paths = [];
     let current = resolved;
     while (true) {
       if (pathApi.basename(current) !== 'node_modules') {
-        paths.push(current === '/' ? '/node_modules' : `${current}/node_modules`);
+        paths.push(pathApi.join(current, 'node_modules'));
       }
       const parent = pathApi.dirname(current);
       if (parent === current) break;
@@ -120,14 +126,14 @@
     const paths = Module._nodeModulePaths(baseDir);
     const nodePathEnv = typeof process !== 'undefined' && process.env && process.env.NODE_PATH;
     if (typeof nodePathEnv === 'string' && nodePathEnv.length > 0) {
-      nodePathEnv.split(':').forEach(function(entry) {
+      nodePathEnv.split(isWindows ? ';' : ':').forEach(function(entry) {
         if (entry && paths.indexOf(entry) === -1) paths.push(entry);
       });
     }
-    const homeDir = typeof process !== 'undefined' && process.env && process.env.HOME;
+    const homeDir = typeof process !== 'undefined' && process.env && (process.env.HOME || (isWindows && process.env.USERPROFILE));
     if (typeof homeDir === 'string' && homeDir.length > 0) {
-      const userMods = `${homeDir}/.node_modules`;
-      const userLibs = `${homeDir}/.node_libraries`;
+      const userMods = pathApi.join(homeDir, '.node_modules');
+      const userLibs = pathApi.join(homeDir, '.node_libraries');
       if (paths.indexOf(userMods) === -1) paths.push(userMods);
       if (paths.indexOf(userLibs) === -1) paths.push(userLibs);
     }
@@ -187,6 +193,14 @@
     return namespace;
   };
   function fileURL(path) {
+    if (isWindows) {
+      // `C:\dir\a.ts` is `file:///C:/dir/a.ts`; `\\host\share` is `file://host/share`.
+      const parts = path.replace(/\\/g, '/').split('/');
+      const encoded = parts.map(function(part, index) {
+        return index === 0 && /^[A-Za-z]:$/.test(part) ? part : encodeURIComponent(part);
+      }).join('/');
+      return encoded.startsWith('//') ? `file:${encoded}` : `file:///${encoded}`;
+    }
     return `file://${path.split('/').map(encodeURIComponent).join('/')}`;
   }
   function makeRequire(module) {
@@ -290,7 +304,7 @@
     record.module = module;
     Module._cache[record.cacheKey || payload.path] = module;
     if (asMain) mainModule = module;
-    const slash = payload.path.lastIndexOf('/');
+    const slash = lastSeparator(payload.path);
     const directory = slash < 0 ? '.' : payload.path.slice(0, slash);
     const localRequire = makeRequire(module);
     const metadata = Object.create(null);
@@ -335,7 +349,7 @@
         } else {
           request = decodeURIComponent(request.slice(7));
         }
-      } else if ((request.startsWith('/') || request.startsWith('./') || request.startsWith('../')) && (request.includes('?') || request.includes('#'))) {
+      } else if (isPathRequest(request) && (request.includes('?') || request.includes('#'))) {
         const qIdx = request.indexOf('?');
         const hIdx = request.indexOf('#');
         const cut = qIdx === -1 ? hIdx : (hIdx === -1 ? qIdx : Math.min(qIdx, hIdx));
@@ -408,7 +422,7 @@
             request = builtins['node:url'].fileURLToPath(request);
           }
         }
-        else if ((request.startsWith('/') || request.startsWith('./') || request.startsWith('../')) && (request.includes('?') || request.includes('#'))) {
+        else if (isPathRequest(request) && (request.includes('?') || request.includes('#'))) {
           if (!compatMode) throw moduleError('ERR_HOME_UNSUPPORTED_IMPORT', 'Dynamic import URL queries and fragments are not implemented');
           const qIdx = request.indexOf('?');
           const hIdx = request.indexOf('#');
@@ -1070,7 +1084,7 @@
       if (fsMod && typeof fsMod.statSync === 'function') {
         try { isDir = fsMod.statSync(r).isDirectory(); } catch {}
       }
-      parent = isDir || r.endsWith('/') ? pathApi.join(r, '__home_resolve__.js') : r;
+      parent = isDir || lastSeparator(r) === r.length - 1 ? pathApi.join(r, '__home_resolve__.js') : r;
     } else if (typeof process !== 'undefined' && typeof process.cwd === 'function') {
       parent = pathApi.join(process.cwd(), '__home_resolve__.js');
     }
@@ -1132,8 +1146,8 @@
     };
   };
   Home.createRequire = function(parentPath) {
-    if (typeof parentPath !== 'string' || parentPath.charAt(0) !== '/' || parentPath.indexOf('\0') !== -1) throw new TypeError('Home require referrer must be an absolute POSIX filename');
-    if (parentPath.charAt(parentPath.length - 1) === '/') parentPath += '__home_require__.js';
+    if (typeof parentPath !== 'string' || !pathApi.isAbsolute(parentPath) || parentPath.indexOf('\0') !== -1) throw new TypeError('Home require referrer must be an absolute filename');
+    if (lastSeparator(parentPath) === parentPath.length - 1) parentPath += '__home_require__.js';
     const module = new Module(parentPath);
     module.filename = parentPath;
     return makeRequire(module);

@@ -33,6 +33,8 @@ extern fn home_tsc_free_bytes(ptr: ?[*]u8, len: usize) callconv(.c) void;
 
 const g_io = std.Io.Threaded.global_single_threaded.io();
 
+const is_windows = @import("builtin").os.tag == .windows;
+
 const STANDALONE_TRAILER_MAGIC = "HOMESTA1";
 const STANDALONE_TRAILER_SIZE: usize = 24; // payload_len(u64) + flags(u64) + magic(8)
 const STANDALONE_FLAG_BYTECODE: u64 = 1;
@@ -70,12 +72,20 @@ fn decompressGzipBundle(allocator: std.mem.Allocator, compressed: []const u8) ![
     };
 }
 
-/// On macOS `.app` bundles (`Contents/MacOS/<AppName>`), the Mach-O binary
-/// stays unmodified so strict codesign & notarization pass, and the bundled
-/// app script lives at `../Resources/launcher.bundle.js.zst` (or raw `.js`).
-fn tryLoadMacosSidecarBundle(allocator: std.mem.Allocator, exe_path: []const u8) !?[]u8 {
+/// Packaged apps keep the signed executable unmodified (strict codesign,
+/// notarization and Authenticode all depend on it) and carry the app script
+/// next to it: `../Resources/launcher.bundle.js.zst` in a macOS `.app`,
+/// `resources/launcher.bundle.js.zst` on Windows and Linux (or raw `.js`).
+fn tryLoadSidecarBundle(allocator: std.mem.Allocator, exe_path: []const u8) !?[]u8 {
     const exe_dir = std.fs.path.dirname(exe_path) orelse return null;
-    const zst_path = try std.fs.path.resolve(allocator, &.{ exe_dir, "..", "Resources", "launcher.bundle.js.zst" });
+    const resources: []const []const u8 = if (@import("builtin").os.tag == .macos) &.{ "..", "Resources" } else &.{"resources"};
+    const resource_dir = blk: {
+        const relative = try std.fs.path.join(allocator, resources);
+        defer allocator.free(relative);
+        break :blk try std.fs.path.resolve(allocator, &.{ exe_dir, relative });
+    };
+    defer allocator.free(resource_dir);
+    const zst_path = try std.fs.path.join(allocator, &.{ resource_dir, "launcher.bundle.js.zst" });
     defer allocator.free(zst_path);
     if (std.Io.Dir.openFileAbsolute(g_io, zst_path, .{})) |sidecar| {
         defer sidecar.close(g_io);
@@ -88,7 +98,7 @@ fn tryLoadMacosSidecarBundle(allocator: std.mem.Allocator, exe_path: []const u8)
         return try decompressZstdBundle(allocator, compressed);
     } else |_| {}
 
-    const raw_path = try std.fs.path.resolve(allocator, &.{ exe_dir, "..", "Resources", "launcher.bundle.js" });
+    const raw_path = try std.fs.path.join(allocator, &.{ resource_dir, "launcher.bundle.js" });
     defer allocator.free(raw_path);
     if (std.Io.Dir.openFileAbsolute(g_io, raw_path, .{})) |sidecar| {
         defer sidecar.close(g_io);
@@ -184,7 +194,8 @@ fn executeStandaloneJs(
 
     var argv: std.ArrayListUnmanaged([]const u8) = .empty;
     defer argv.deinit(allocator);
-    var arg_it = std.process.Args.Iterator.init(init.minimal.args);
+    var arg_it = try std.process.Args.Iterator.initAllocator(init.minimal.args, allocator);
+    defer arg_it.deinit();
     const prog0 = arg_it.next() orelse exe_path;
     try argv.append(allocator, prog0);
     try argv.append(allocator, "home:standalone");
@@ -207,8 +218,8 @@ pub fn tryRunEmbeddedStandalone(
     const exe_len = std.process.executablePath(g_io, &exe_buf) catch return false;
     const exe_path = exe_buf[0..exe_len];
 
-    // 1. macOS `.app` bundle sidecar (`../Resources/launcher.bundle.js.zst` or `.js`)
-    if (try tryLoadMacosSidecarBundle(allocator, exe_path)) |sidecar_js| {
+    // 1. Packaged app script beside the executable
+    if (try tryLoadSidecarBundle(allocator, exe_path)) |sidecar_js| {
         defer allocator.free(sidecar_js);
         return try executeStandaloneJs(allocator, init, exe_path, sidecar_js, false);
     }
@@ -789,7 +800,7 @@ fn emitTypeScript(allocator: std.mem.Allocator, source: []const u8, is_tsx: bool
 }
 
 fn configureScriptCache(ctx: *tool_runtime.opaques.JSContextRef) void {
-    if (comptime !build_options.use_zig_js) return;
+    if (comptime !build_options.use_zig_js or is_windows) return;
     if (std.c.getenv("HOME_DISABLE_SCRIPT_CACHE")) |v| {
         const s = std.mem.span(v);
         if (s.len > 0 and !std.mem.eql(u8, s, "0")) return;
@@ -896,6 +907,7 @@ fn runSourceImpl(
     test_mode: bool,
     is_app: bool,
 ) !u8 {
+    if (comptime is_windows) return runSourceWindows(allocator, source, source_url, argv, print_result, module_completion, conditions, is_app);
     var engine = try tool_runtime.Engine.init(allocator);
     defer engine.deinit();
 
@@ -1042,10 +1054,95 @@ fn runSourceImpl(
     return natural_exit.exit_code;
 }
 
+/// The Win32 counterpart of `runSourceImpl`: same engine, module loader and
+/// exit rules, on the host in `tool_app_host_win.zig`.
+fn runSourceWindows(
+    allocator: std.mem.Allocator,
+    source: []const u8,
+    source_url: []const u8,
+    argv: []const []const u8,
+    print_result: bool,
+    module_completion: bool,
+    conditions: []const []const u8,
+    is_app: bool,
+) !u8 {
+    var engine = try tool_runtime.Engine.initGarbageCollected(allocator, false);
+    defer engine.deinit();
+    const ctx = engine.currentContext();
+    const global = engine.currentGlobalObject();
+
+    tool_runtime.crypto.install(ctx, global);
+    tool_runtime.gzip.install(ctx, global);
+    tool_runtime.glob.install(ctx, global);
+    tool_runtime.markdown.install(ctx, global);
+    tool_runtime.yaml.install(allocator, ctx, global);
+    tool_runtime.util_types.install(ctx, global);
+    var databases = tool_runtime.sqlite.Host.init(allocator, ctx);
+    defer databases.deinit();
+    databases.install(global);
+    const sqlite_factory = try tool_runtime.evaluate.evaluateUtf8Detailed(allocator, ctx, tool_runtime.sqlite_js_source, "home:tool-sqlite-factory", 1);
+    sqlite_factory.deinit(allocator);
+
+    var host = tool_runtime.win_host.Host.init(allocator, ctx);
+    defer host.deinit();
+    host.install(global, argv);
+    const uncaught_handler = host.uncaught_handler orelse return error.MissingUncaughtHandler;
+
+    var effective_conditions: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer effective_conditions.deinit(allocator);
+    try effective_conditions.appendSlice(allocator, conditions);
+    if (!is_app) try effective_conditions.append(allocator, "bun");
+    tool_runtime.modules.installWithOptions(allocator, ctx, global, effective_conditions.items, g_tsconfig_override);
+
+    const evaluation = try tool_runtime.evaluate.evaluateUtf8Detailed(allocator, ctx, source, source_url, 1);
+    defer evaluation.deinit(allocator);
+    if (evaluation.exception != null) {
+        std.debug.print("home: {s}\n", .{evaluation.exception_message orelse "uncaught exception"});
+        return 1;
+    }
+    if (evaluation.value) |value| tool_runtime.extern_fns.JSValueProtect(ctx, value);
+    defer if (evaluation.value) |value| tool_runtime.extern_fns.JSValueUnprotect(ctx, value);
+
+    if (try host.runEventLoop()) |diagnostic| {
+        defer allocator.free(diagnostic);
+        std.debug.print("home: {s}\n", .{diagnostic});
+        return 1;
+    }
+    if (module_completion) {
+        const completion = evaluation.value orelse return error.MissingModuleCompletion;
+        const function = tool_runtime.extern_fns.JSValueToObject(ctx, completion, null) orelse return error.InvalidModuleCompletion;
+        if (!tool_runtime.extern_fns.JSObjectIsFunction(ctx, function)) return error.InvalidModuleCompletion;
+        var exception: ?*tool_runtime.opaques.JSValue = null;
+        _ = tool_runtime.extern_fns.JSObjectCallAsFunction(ctx, function, null, 0, null, &exception);
+        if (exception) |thrown| {
+            const message = try tool_runtime.evaluate.valueToUtf8(allocator, ctx, thrown);
+            defer allocator.free(message);
+            std.debug.print("home: {s}\n", .{message});
+            return 1;
+        }
+    }
+    if (try tool_runtime.rejections.checkpoint(allocator, ctx, uncaught_handler)) |diagnostic| {
+        defer allocator.free(diagnostic);
+        std.debug.print("home: {s}\n", .{diagnostic});
+        return 1;
+    }
+    if (print_result) {
+        if (evaluation.value) |value| {
+            const rendered = try tool_runtime.evaluate.valueToUtf8(allocator, ctx, value);
+            defer allocator.free(rendered);
+            const stdout = std.Io.File.stdout();
+            try stdout.writeStreamingAll(g_io, rendered);
+            try stdout.writeStreamingAll(g_io, "\n");
+        }
+    }
+    return host.naturalExit();
+}
+
 pub fn runUnifiedCli(init: std.process.Init) !void {
     const allocator = std.heap.smp_allocator;
     if (try tryRunEmbeddedStandalone(allocator, init)) return;
-    var iterator = std.process.Args.Iterator.init(init.minimal.args);
+    var iterator = try std.process.Args.Iterator.initAllocator(init.minimal.args, allocator);
+    defer iterator.deinit();
     const argv0 = iterator.next() orelse "home";
     const prog_base = std.fs.path.basename(argv0);
     const invoked_as_bunx = std.mem.eql(u8, prog_base, "bunx") or std.mem.eql(u8, prog_base, "bunx.exe") or
@@ -1562,7 +1659,7 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
                 \\    ordered.push(pkg);
                 \\  };
                 \\  for (const pkg of selected) visit(pkg);
-                \\  const shQuote = (s) => "'" + String(s).replace(/'/g, "'\\''") + "'";
+                \\  const shQuote = (s) => process.platform === 'win32' ? '"' + String(s).replace(/"/g, '\\"') + '"' : "'" + String(s).replace(/'/g, "'\\''") + "'";
                 \\  const argSuffix = extraArgs.length > 0 ? ' ' + extraArgs.map(shQuote).join(' ') : '';
                 \\  const rootBin = path.join(rootCwd, 'node_modules', '.bin');
                 \\  for (const pkg of ordered) {
@@ -1573,12 +1670,14 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
                 \\      return;
                 \\    }
                 \\    const env = Object.assign({}, process.env);
-                \\    env.PATH = `${path.join(pkg.dir, 'node_modules', '.bin')}:${rootBin}:${env.PATH || ''}`;
+                \\    const win = process.platform === 'win32';
+                \\    const pathKey = win ? Object.keys(env).find(k => k.toUpperCase() === 'PATH') || 'Path' : 'PATH';
+                \\    env[pathKey] = [path.join(pkg.dir, 'node_modules', '.bin'), rootBin, env[pathKey] || ''].join(path.delimiter);
                 \\    const phases = [`pre${scriptName}`, scriptName, `post${scriptName}`];
                 \\    for (const ph of phases) {
                 \\      if (!Object.prototype.hasOwnProperty.call(pkg.scripts, ph)) continue;
                 \\      const cmd = pkg.scripts[ph] + (ph === scriptName ? argSuffix : '');
-                \\      const r = cp.spawnSync('/bin/sh', ['-c', cmd], { cwd: pkg.dir, env, stdio: 'inherit' });
+                \\      const r = cp.spawnSync(win ? 'cmd.exe' : '/bin/sh', win ? ['/d', '/s', '/c', cmd] : ['-c', cmd], { cwd: pkg.dir, env, stdio: 'inherit' });
                 \\      if (r.status !== 0) {
                 \\        process.exitCode = r.status === null ? 1 : r.status;
                 \\        return;
@@ -1731,6 +1830,10 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
     }
 
     if (std.mem.eql(u8, command, "test") or std.mem.eql(u8, command, "t")) {
+        if (comptime is_windows) {
+            std.debug.print("error: 'home test' does not run on Windows yet; 'home run', 'home eval' and packaged apps do\n", .{});
+            std.process.exit(2);
+        }
         const cwd = try std.process.currentPathAlloc(g_io, allocator);
         defer allocator.free(cwd);
         var test_files: std.ArrayListUnmanaged([]const u8) = .empty;

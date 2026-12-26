@@ -20,6 +20,8 @@ var g_zstd_loaded: bool = false;
 var g_zstd_fns: ?ZstdFns = null;
 
 fn loadLibZstd() ?ZstdFns {
+    // std.DynLib has no Windows support, and Windows ships no libzstd: use the built-in codec.
+    if (comptime builtin.os.tag == .windows) return null;
     if (g_zstd_loaded) return g_zstd_fns;
     g_zstd_loaded = true;
     const candidates: []const []const u8 = switch (builtin.os.tag) {
@@ -35,7 +37,6 @@ fn loadLibZstd() ?ZstdFns {
             "/usr/lib/x86_64-linux-gnu/libzstd.so.1",
             "/usr/lib/aarch64-linux-gnu/libzstd.so.1",
         },
-        .windows => &.{ "libzstd.dll", "zstd.dll" },
         else => &.{},
     };
     for (candidates) |path| {

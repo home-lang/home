@@ -132,6 +132,27 @@ describe('Phase 1 native zig-js runtime: Stats Temporal (#894), Dir (#878), FSWa
     }
   });
 
+  test('fs.watch on a directory names the entry that was created and removed', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'home-watch-dir-'));
+    const events: string[] = [];
+    try {
+      const watcher = fs.watch(dir, (eventType: string, filename: string) => {
+        events.push(`${eventType}:${filename}`);
+      });
+      const waitFor = async (count: number) => {
+        for (let i = 0; i < 100 && events.length < count; i++) await new Promise((r) => setTimeout(r, 20));
+      };
+      fs.writeFileSync(path.join(dir, 'probe.txt'), 'ok');
+      await waitFor(1);
+      fs.rmSync(path.join(dir, 'probe.txt'));
+      await waitFor(2);
+      watcher.close();
+      expect(events).toEqual(['rename:probe.txt', 'rename:probe.txt']);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test('#503: Real POSIX PTY Bun.Terminal + Bun.spawn({ terminal }) interactive I/O and resize', async () => {
     let output = '';
     const proc = Bun.spawn(['/bin/sh', '-c', 'if [ -t 1 ]; then echo PTY_IS_TTY; else echo NOT_TTY; fi; stty size'], {

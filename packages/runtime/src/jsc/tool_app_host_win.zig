@@ -1,4 +1,4 @@
-//! Native Windows application-runtime host primitives for `home-app.exe`.
+//! Native Windows runtime host primitives for `home.exe`.
 //!
 //! Uses only the public-C JSC ABI (`extern_fns.zig` / `callback.zig`) plus
 //! Win32 (`kernel32` + `ws2_32`) and Zig's cross-platform `std.Io` /
@@ -11,6 +11,7 @@ const api = @import("extern_fns.zig");
 const types = @import("opaques.zig");
 const callback = @import("callback.zig");
 const evaluate = @import("evaluate.zig");
+const rejections = @import("tool_rejections.zig");
 
 const JSValue = types.JSValue;
 const JSContextRef = types.JSContextRef;
@@ -845,6 +846,9 @@ const WinHost = struct {
     conns: [MAX_HTTP_CONNS]HttpConn = @splat(.{}),
     next_req_id: u64 = 1,
     event_tick_fn: ?*JSObject = null,
+    /// Protected `(reason, origin, promise)` dispatcher from the bootstrap.
+    uncaught_handler: ?*JSValue = null,
+    natural_exit_fn: ?*JSObject = null,
     handles: [MAX_HANDLES]HANDLE = @splat(null),
     gc_work_ops: u32 = 0,
     gc_requested: bool = false,
@@ -902,6 +906,14 @@ const WinHost = struct {
         if (self.event_tick_fn) |fn_obj| {
             api.JSValueUnprotect(self.ctx, @ptrCast(fn_obj));
             self.event_tick_fn = null;
+        }
+        if (self.uncaught_handler) |handler| {
+            api.JSValueUnprotect(self.ctx, handler);
+            self.uncaught_handler = null;
+        }
+        if (self.natural_exit_fn) |fn_obj| {
+            api.JSValueUnprotect(self.ctx, @ptrCast(fn_obj));
+            self.natural_exit_fn = null;
         }
         if (active == self) active = self.previous;
     }
@@ -1021,6 +1033,7 @@ const WinHost = struct {
         callback.registerCallback(self.ctx, global, "__win_buf_from_string", bufFromStringNative);
         callback.registerCallback(self.ctx, global, "__win_gc", gcRequestNative);
         callback.registerCallback(self.ctx, global, "__win_set_event_tick", setEventTickNative);
+        callback.registerCallback(self.ctx, global, "__win_set_exit_hooks", setExitHooksNative);
 
         const res = evaluate.evaluateUtf8Detailed(
             self.allocator,
@@ -1031,7 +1044,7 @@ const WinHost = struct {
         ) catch return;
         defer res.deinit(self.allocator);
         if (res.exception != null) {
-            std.debug.print("home-app-win init error: {s}\n", .{res.exception_message orelse "unknown"});
+            std.debug.print("home: Windows host failed to start: {s}\n", .{res.exception_message orelse "unknown"});
         }
     }
 
@@ -1181,7 +1194,7 @@ const WinHost = struct {
         if (exc) |thrown| {
             const msg = evaluate.valueToUtf8(self.allocator, self.ctx, thrown) catch null;
             defer if (msg) |m| self.allocator.free(m);
-            std.debug.print("home-app-win http error: {s}\n", .{msg orelse "exception"});
+            std.debug.print("home: uncaught error in server handler: {s}\n", .{msg orelse "exception"});
             if (conn.state == .waiting_js and conn.sock != INVALID_SOCKET) {
                 _ = sendAllSock(conn.sock, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 21\r\nConnection: close\r\n\r\nInternal Server Error");
                 conn.reset(self.allocator);
@@ -1189,7 +1202,9 @@ const WinHost = struct {
         }
     }
 
-    pub fn runEventLoop(self: *WinHost) !u8 {
+    /// Runs until nothing keeps the process alive. Returns an owned diagnostic
+    /// when an error could not be handed to the script's own handlers.
+    pub fn runEventLoop(self: *WinHost) !?[]u8 {
         while (!self.exit_requested) {
             var did_work = false;
             if (self.acceptConnections()) did_work = true;
@@ -1201,10 +1216,12 @@ const WinHost = struct {
                 var exc: ?*JSValue = null;
                 const ret = api.JSObjectCallAsFunction(self.ctx, tick_fn, null, 0, null, &exc);
                 if (exc) |thrown| {
-                    const msg = evaluate.valueToUtf8(self.allocator, self.ctx, thrown) catch null;
-                    defer if (msg) |m| self.allocator.free(m);
-                    std.debug.print("home-app-win uncaught: {s}\n", .{msg orelse "exception"});
-                    return 1;
+                    if (try self.dispatchUncaught(thrown)) |diagnostic| return diagnostic;
+                    continue;
+                }
+                // Promise reactions have run by now, as in Node's rejection check.
+                if (self.uncaught_handler) |handler| {
+                    if (try rejections.checkpoint(self.allocator, self.ctx, handler)) |diagnostic| return diagnostic;
                 }
                 if (ret) |r| {
                     const v: i32 = @intFromFloat(api.JSValueToNumber(self.ctx, r, null));
@@ -1218,7 +1235,7 @@ const WinHost = struct {
                 }
             }
 
-            if (self.exit_requested) return self.exit_code;
+            if (self.exit_requested) return null;
 
             if (did_work) {
                 self.gc_work_ops +|= 1;
@@ -1237,7 +1254,7 @@ const WinHost = struct {
             }
 
             if (!self.hasActiveServer() and !tick_active and !hasActiveFetches()) {
-                return self.exit_code;
+                return null;
             }
 
             var pfds: [1 + MAX_HTTP_CONNS]WSAPollFd = undefined;
@@ -1260,7 +1277,33 @@ const WinHost = struct {
                 k32.Sleep(@intCast(sleep_ms));
             }
         }
-        return self.exit_code;
+        return null;
+    }
+
+    /// `process.on('uncaughtException')` if there is one, otherwise the handler
+    /// prints the error and exits with 1.
+    fn dispatchUncaught(self: *WinHost, thrown: *JSValue) !?[]u8 {
+        api.JSValueProtect(self.ctx, thrown);
+        defer api.JSValueUnprotect(self.ctx, thrown);
+        const handler = self.uncaught_handler orelse return try evaluate.valueToUtf8(self.allocator, self.ctx, thrown);
+        const function = api.JSValueToObject(self.ctx, handler, null) orelse return error.InvalidUncaughtHandler;
+        var exc: ?*JSValue = null;
+        const args = [_]?*JSValue{ thrown, makeJsString(self.ctx, "uncaughtException") };
+        _ = api.JSObjectCallAsFunction(self.ctx, function, null, args.len, &args, &exc);
+        if (exc) |nested| return try evaluate.valueToUtf8(self.allocator, self.ctx, nested);
+        return null;
+    }
+
+    /// Emits `exit` and returns `process.exitCode`.
+    pub fn naturalExit(self: *WinHost) u8 {
+        if (self.exit_requested) return self.exit_code;
+        const function = self.natural_exit_fn orelse return self.exit_code;
+        var exc: ?*JSValue = null;
+        const code = api.JSObjectCallAsFunction(self.ctx, function, null, 0, null, &exc);
+        if (exc != null) return 1;
+        const number = api.JSValueToNumber(self.ctx, code orelse return self.exit_code, null);
+        if (!std.math.isFinite(number)) return 1;
+        return @intCast(@as(i64, @intFromFloat(@rem(number, 256))) & 0xff);
     }
 };
 
@@ -1332,6 +1375,7 @@ fn osInfoNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, _: usize, _: 
     setObjProp(cx, obj, "totalmem", api.JSValueMakeNumber(cx, @floatFromInt(mem.ullTotalPhys)));
     setObjProp(cx, obj, "freemem", api.JSValueMakeNumber(cx, @floatFromInt(mem.ullAvailPhys)));
     setObjProp(cx, obj, "uptime", api.JSValueMakeNumber(cx, @as(f64, @floatFromInt(k32.GetTickCount64())) / 1000.0));
+    setObjProp(cx, obj, "arch", makeJsString(cx, if (@import("builtin").cpu.arch == .aarch64) "arm64" else "x64"));
     setObjProp(cx, obj, "pid", api.JSValueMakeNumber(cx, @floatFromInt(k32.GetCurrentProcessId())));
     setObjProp(cx, obj, "cpus", api.JSValueMakeNumber(cx, @floatFromInt(std.Thread.getCpuCount() catch 4)));
 
@@ -1350,8 +1394,8 @@ fn osInfoNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, _: usize, _: 
         if (utf16ToUtf8(allocator, ebuf[0..elen])) |ep| {
             defer allocator.free(ep);
             setObjProp(cx, obj, "execPath", makeJsString(cx, ep));
-        } else |_| setObjProp(cx, obj, "execPath", makeJsString(cx, "home-app.exe"));
-    } else setObjProp(cx, obj, "execPath", makeJsString(cx, "home-app.exe"));
+        } else |_| setObjProp(cx, obj, "execPath", makeJsString(cx, "home.exe"));
+    } else setObjProp(cx, obj, "execPath", makeJsString(cx, "home.exe"));
 
     return @ptrCast(obj);
 }
@@ -2391,3 +2435,17 @@ fn setEventTickNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: u
 }
 
 pub const Host = WinHost;
+
+fn setExitHooksNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    const host = currentHost(cx) orelse return api.JSValueMakeUndefined(cx);
+    if (argc < 2) return api.JSValueMakeUndefined(cx);
+    const handler = argv[0] orelse return api.JSValueMakeUndefined(cx);
+    const exit_value = argv[1] orelse return api.JSValueMakeUndefined(cx);
+    const exit_fn = api.JSValueToObject(cx, exit_value, null) orelse return api.JSValueMakeUndefined(cx);
+    api.JSValueProtect(cx, handler);
+    api.JSValueProtect(cx, exit_value);
+    host.uncaught_handler = handler;
+    host.natural_exit_fn = exit_fn;
+    return api.JSValueMakeUndefined(cx);
+}
