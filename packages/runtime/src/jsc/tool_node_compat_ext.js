@@ -470,41 +470,150 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     if (typeof p.getgid !== 'function') p.getgid = () => getUser().gid ?? 20;
     if (typeof p.getegid !== 'function') p.getegid = () => getUser().gid ?? 20;
     if (typeof p.getgroups !== 'function') p.getgroups = () => [getUser().gid ?? 20];
+    const fmtProcVal = (val) => {
+      if (val === null) return ' Received null';
+      if (val === undefined) return ' Received undefined';
+      if (typeof val === 'string') return ` Received type string ('${val}')`;
+      if (typeof val === 'number') return ` Received type number (${val})`;
+      if (typeof val === 'boolean') return ` Received type boolean (${val})`;
+      if (typeof val === 'bigint') return ` Received type bigint (${val}n)`;
+      if (typeof val === 'symbol') return ` Received type symbol (${String(val)})`;
+      if (typeof val === 'function') return ` Received function ${val.name}`;
+      if (Array.isArray(val)) return ' Received an instance of Array';
+      return ` Received an instance of ${(val.constructor && val.constructor.name) || 'Object'}`;
+    };
     let currentUmask = 0o022;
-    if (typeof p.umask !== 'function') {
+    {
+      const origUmask = typeof p.umask === 'function' ? p.umask.bind(p) : null;
       p.umask = function umask(mask) {
-        const prev = currentUmask;
-        if (mask !== undefined) {
-          const n = typeof mask === 'string' ? parseInt(mask, 8) : Number(mask);
-          if (!Number.isInteger(n) || n < 0 || n > 0o777) {
-            throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "mask" is out of range.', RangeError);
-          }
-          currentUmask = n;
+        if (mask === undefined) {
+          return origUmask ? origUmask() : currentUmask;
         }
+        let n;
+        if (typeof mask === 'string') {
+          if (!/^[0-7]+$/.test(mask)) {
+            throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'mask' is invalid. Received '${mask}'`, TypeError);
+          }
+          n = parseInt(mask, 8);
+        } else if (typeof mask === 'number') {
+          if (!Number.isInteger(mask) || mask < 0 || mask > 0xffffffff) {
+            throw nodeErr('ERR_OUT_OF_RANGE', `The value of "mask" is out of range. Received ${mask}`, RangeError);
+          }
+          n = mask;
+        } else {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "mask" argument must be of type number or string.${fmtProcVal(mask)}`, TypeError);
+        }
+        const masked = n & 0o777;
+        if (origUmask) {
+          return origUmask(masked);
+        }
+        const prev = currentUmask;
+        currentUmask = masked;
         return prev;
       };
     }
-    if (typeof p.hrtime !== 'function') {
+    {
+      const origHrtime = typeof p.hrtime === 'function' ? p.hrtime.bind(p) : null;
+      const origBigint = p.hrtime && typeof p.hrtime.bigint === 'function' ? p.hrtime.bigint.bind(p.hrtime) : null;
       const hrtime = function hrtime(prev) {
+        if (prev !== undefined) {
+          if (!Array.isArray(prev)) {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "time" argument must be of type Array.${fmtProcVal(prev)}`, TypeError);
+          }
+          if (prev.length !== 2) {
+            throw nodeErr('ERR_OUT_OF_RANGE', `The value of "time" is out of range. It must be 2. Received ${prev.length}`, RangeError);
+          }
+        }
+        if (origHrtime) {
+          return prev === undefined ? origHrtime() : origHrtime(prev);
+        }
         const ms = typeof performance !== 'undefined' ? performance.now() : Date.now();
         let sec = Math.floor(ms / 1000);
         let ns = Math.floor((ms % 1000) * 1e6);
-        if (Array.isArray(prev)) {
+        if (prev !== undefined) {
           sec -= prev[0];
           ns -= prev[1];
           if (ns < 0) { sec -= 1; ns += 1e9; }
         }
         return [sec, ns];
       };
-      hrtime.bigint = function bigint() {
+      hrtime.bigint = origBigint || function bigint() {
         const [s, ns] = hrtime();
         return BigInt(s) * 1000000000n + BigInt(ns);
       };
       p.hrtime = hrtime;
-    } else if (typeof p.hrtime.bigint !== 'function') {
-      p.hrtime.bigint = function bigint() {
-        const [s, ns] = p.hrtime();
-        return BigInt(s) * 1000000000n + BigInt(ns);
+    }
+    {
+      const origKill = typeof p.kill === 'function' ? p.kill.bind(p) : null;
+      if (typeof p._kill !== 'function') {
+        p._kill = function _kill(pid, sig) {
+          if (origKill) return origKill(pid, sig);
+          return 0;
+        };
+      }
+      const sigConsts = (builtins.os && builtins.os.constants && builtins.os.constants.signals) || {
+        SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGILL: 4, SIGTRAP: 5, SIGABRT: 6, SIGIOT: 6,
+        SIGBUS: 10, SIGFPE: 8, SIGKILL: 9, SIGUSR1: 30, SIGSEGV: 11, SIGUSR2: 31,
+        SIGPIPE: 13, SIGALRM: 14, SIGTERM: 15, SIGCHLD: 20, SIGCONT: 19, SIGSTOP: 17,
+        SIGTSTP: 18, SIGTTIN: 21, SIGTTOU: 22, SIGURG: 16, SIGXCPU: 24, SIGXFSZ: 25,
+        SIGVTALRM: 26, SIGPROF: 27, SIGWINCH: 28, SIGIO: 23, SIGINFO: 29, SIGSYS: 12,
+      };
+      const validSigNums = new Set(Object.values(sigConsts));
+      p.kill = function kill(pid, signal) {
+        let numPid;
+        if (typeof pid === 'number') {
+          if (!Number.isFinite(pid)) {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "pid" argument must be of type number.${fmtProcVal(pid)}`, TypeError);
+          }
+          numPid = pid;
+        } else if (typeof pid === 'string' && /^[+-]?\d+$/.test(pid)) {
+          numPid = Number(pid);
+        } else {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "pid" argument must be of type number.${fmtProcVal(pid)}`, TypeError);
+        }
+        let sigNum;
+        if (signal === undefined) {
+          sigNum = sigConsts.SIGTERM || 15;
+        } else if (typeof signal === 'number') {
+          if (!Number.isInteger(signal) || signal < 0 || (signal !== 0 && !validSigNums.has(signal))) {
+            const err = new Error('kill() failed: EINVAL: Invalid argument');
+            err.name = 'SystemError';
+            err.code = 'EINVAL';
+            throw err;
+          }
+          sigNum = signal;
+        } else if (typeof signal === 'string') {
+          if (/^\d+$/.test(signal)) {
+            const n = Number(signal);
+            if (n !== 0 && !validSigNums.has(n)) {
+              const err = new Error('kill() failed: EINVAL: Invalid argument');
+              err.name = 'SystemError';
+              err.code = 'EINVAL';
+              throw err;
+            }
+            sigNum = n;
+          } else if (Object.prototype.hasOwnProperty.call(sigConsts, signal)) {
+            sigNum = sigConsts[signal];
+          } else {
+            throw nodeErr('ERR_UNKNOWN_SIGNAL', `Unknown signal: ${signal}`, TypeError);
+          }
+        } else {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "signal" argument must be of type number or string.${fmtProcVal(signal)}`, TypeError);
+        }
+        const r = p._kill(numPid, sigNum);
+        if (typeof r === 'number' && r < 0) {
+          const code = r === -3 ? 'ESRCH' : (r === -1 ? 'EPERM' : 'EINVAL');
+          const msg = code === 'EINVAL'
+            ? 'kill() failed: EINVAL: Invalid argument'
+            : `kill ${code}`;
+          const err = new Error(msg);
+          if (code === 'EINVAL') err.name = 'SystemError';
+          err.code = code;
+          err.errno = r;
+          err.syscall = 'kill';
+          throw err;
+        }
+        return true;
       };
     }
     if (typeof p.cpuUsage !== 'function') {
@@ -12668,7 +12777,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const origExitSet = exitDesc && typeof exitDesc.set === 'function' ? exitDesc.set : null;
         try {
           Object.defineProperty(proc, 'exitCode', {
-            configurable: true,
+            configurable: false,
             enumerable: true,
             get() { return origExitSet && exitDesc.get ? exitDesc.get.call(proc) : curExitCode; },
             set(code) {
@@ -24319,41 +24428,107 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   // process POSIX identity setters (setuid, setgid, seteuid, setegid, setgroups, initgroups)
   if (typeof globalThis.process === 'object' && globalThis.process && globalThis.process.platform !== 'win32') {
     const proc = globalThis.process;
-    const validatePosixId = (id, name) => {
+    const fmtIdRecv = (val) => {
+      if (val === null) return ' Received null';
+      if (val === undefined) return ' Received undefined';
+      if (typeof val === 'string') return ` Received type string ('${val}')`;
+      if (typeof val === 'number') return ` Received type number (${val})`;
+      if (typeof val === 'boolean') return ` Received type boolean (${val})`;
+      if (typeof val === 'bigint') return ` Received type bigint (${val}n)`;
+      if (typeof val === 'symbol') return ` Received type symbol (${String(val)})`;
+      if (typeof val === 'function') return ` Received function ${val.name}`;
+      if (Array.isArray(val)) return ' Received an instance of Array';
+      return ` Received an instance of ${(val.constructor && val.constructor.name) || 'Object'}`;
+    };
+    let passwdUsers = null;
+    let groupNames = null;
+    const loadEtcNames = (file) => {
+      const s = new Set();
+      try {
+        const text = builtins.fs.readFileSync(file, 'utf8');
+        for (const line of text.split('\n')) {
+          if (!line || line[0] === '#') continue;
+          const idx = line.indexOf(':');
+          if (idx > 0) s.add(line.slice(0, idx));
+        }
+      } catch {}
+      return s;
+    };
+    const userExists = (name) => {
+      if (!passwdUsers) {
+        passwdUsers = loadEtcNames('/etc/passwd');
+        passwdUsers.add('root');
+        passwdUsers.add('nobody');
+        try { const u = builtins.os.userInfo().username; if (u) passwdUsers.add(u); } catch {}
+      }
+      return passwdUsers.has(name);
+    };
+    const groupExists = (name) => {
+      if (!groupNames) {
+        groupNames = loadEtcNames('/etc/group');
+        groupNames.add('root');
+        groupNames.add('wheel');
+        groupNames.add('staff');
+        groupNames.add('nobody');
+        groupNames.add('nogroup');
+      }
+      return groupNames.has(name);
+    };
+    const validatePosixId = (id, name, isGroup) => {
       if (typeof id !== 'number' && typeof id !== 'string') {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "${name}" argument must be of type number or string.`, TypeError);
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "${name}" argument must be of type number or string.${fmtIdRecv(id)}`, TypeError);
       }
       if (typeof id === 'number' && (!Number.isInteger(id) || id < 0 || id > 0xffffffff)) {
-        throw nodeErr('ERR_OUT_OF_RANGE', `The value of "${name}" is out of range.`, RangeError);
+        throw nodeErr('ERR_OUT_OF_RANGE', `The value of "${name}" is out of range. Received ${id}`, RangeError);
+      }
+      if (typeof id === 'string') {
+        const ok = isGroup ? groupExists(id) : userExists(id);
+        if (!ok) {
+          throw nodeErr('ERR_UNKNOWN_CREDENTIAL', `${isGroup ? 'Group' : 'User'} identifier does not exist: ${id}`);
+        }
       }
     };
-    const makeIdSetter = (getterName, argName) => function(id) {
-      validatePosixId(id, argName);
+    const makeIdSetter = (origFn, getterName, argName, isGroup) => function(id) {
+      validatePosixId(id, argName, isGroup);
+      if (origFn) {
+        try {
+          return origFn.call(proc, id);
+        } catch (err) {
+          if (err && typeof err.message === 'string' && /^EPERM,\s*/.test(err.message)) {
+            err.message = err.message.replace(/^EPERM,\s*/, 'EPERM: ');
+          }
+          throw err;
+        }
+      }
       const cur = typeof proc[getterName] === 'function' ? proc[getterName]() : undefined;
       if (typeof id === 'number' && cur !== undefined && id === cur) return;
       const err = new Error(`EPERM: operation not permitted, ${argName}`);
       err.code = 'EPERM';
       throw err;
     };
-    if (typeof proc.setuid !== 'function') proc.setuid = makeIdSetter('getuid', 'id');
-    if (typeof proc.setgid !== 'function') proc.setgid = makeIdSetter('getgid', 'id');
-    if (typeof proc.seteuid !== 'function') proc.seteuid = makeIdSetter('geteuid', 'id');
-    if (typeof proc.setegid !== 'function') proc.setegid = makeIdSetter('getegid', 'id');
-    if (typeof proc.setgroups !== 'function') {
+    proc.setuid = makeIdSetter(typeof proc.setuid === 'function' ? proc.setuid : null, 'getuid', 'id', false);
+    proc.setgid = makeIdSetter(typeof proc.setgid === 'function' ? proc.setgid : null, 'getgid', 'id', true);
+    proc.seteuid = makeIdSetter(typeof proc.seteuid === 'function' ? proc.seteuid : null, 'geteuid', 'id', false);
+    proc.setegid = makeIdSetter(typeof proc.setegid === 'function' ? proc.setegid : null, 'getegid', 'id', true);
+    {
+      const origSetgroups = typeof proc.setgroups === 'function' ? proc.setgroups : null;
       proc.setgroups = function setgroups(groups) {
         if (!Array.isArray(groups)) {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "groups" argument must be an instance of Array.', TypeError);
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "groups" argument must be of type Array.${fmtIdRecv(groups)}`, TypeError);
         }
-        for (let i = 0; i < groups.length; i++) validatePosixId(groups[i], `groups[${i}]`);
+        for (let i = 0; i < groups.length; i++) validatePosixId(groups[i], `groups[${i}]`, true);
+        if (origSetgroups) return origSetgroups.call(proc, groups);
         const err = new Error('EPERM: operation not permitted, setgroups');
         err.code = 'EPERM';
         throw err;
       };
     }
-    if (typeof proc.initgroups !== 'function') {
+    {
+      const origInitgroups = typeof proc.initgroups === 'function' ? proc.initgroups : null;
       proc.initgroups = function initgroups(user, extraGroup) {
-        validatePosixId(user, 'user');
-        validatePosixId(extraGroup, 'extraGroup');
+        validatePosixId(user, 'user', false);
+        validatePosixId(extraGroup, 'extraGroup', true);
+        if (origInitgroups) return origInitgroups.call(proc, user, extraGroup);
         const err = new Error('EPERM: operation not permitted, initgroups');
         err.code = 'EPERM';
         throw err;
