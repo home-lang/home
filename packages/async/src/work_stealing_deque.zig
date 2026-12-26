@@ -140,10 +140,9 @@ pub fn WorkStealingDeque(comptime T: type) type {
             const b = self.bottom.load(.monotonic) - 1;
             const buf = self.buffer.load(.monotonic).?;
 
-            self.bottom.store(b, .monotonic);
+            self.bottom.store(b, .seq_cst);
 
-            // Ensure bottom is written before we read top
-            // (fence removed in Zig 0.16, using seq_cst load instead)
+            // Ensure bottom is written before we read top (Chase-Lev Store-Load barrier)
             const t = self.top.load(.seq_cst);
 
             var result: ?T = null;
@@ -180,10 +179,9 @@ pub fn WorkStealingDeque(comptime T: type) type {
         /// Returns null if the deque is empty or if we lose the race
         /// with another thief or the owner.
         pub fn steal(self: *Self) ?T {
-            const t = self.top.load(.acquire);
+            const t = self.top.load(.seq_cst);
 
-            // Ensure we read top before bottom
-            // (fence removed in Zig 0.16, using seq_cst load instead)
+            // Ensure we read top before bottom in the seq_cst total order
             const b = self.bottom.load(.seq_cst);
 
             if (t >= b) {

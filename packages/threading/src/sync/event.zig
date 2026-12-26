@@ -34,21 +34,29 @@ pub const ManualResetEvent = struct {
         }
     }
 
-    /// Wait with timeout (nanoseconds) - counter-based approximation
+    /// Wait with real monotonic wall-clock timeout (nanoseconds)
     pub fn waitTimeout(self: *ManualResetEvent, timeout_ns: u64) bool {
         if (self.signaled.load(.acquire)) {
             return true;
         }
+        if (timeout_ns == 0) return false;
 
-        const max_iterations = timeout_ns / 50;
-        var iterations: u64 = 0;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const start = std.Io.Clock.awake.now(io);
+        const timeout_i96: i96 = @intCast(timeout_ns);
+        var spins: u32 = 0;
 
         while (!self.signaled.load(.acquire)) {
-            iterations += 1;
-            if (iterations >= max_iterations) {
+            const elapsed = start.durationTo(std.Io.Clock.awake.now(io)).nanoseconds;
+            if (elapsed >= timeout_i96) {
                 return false;
             }
-            std.atomic.spinLoopHint();
+            if (spins < 64) {
+                spins += 1;
+                std.atomic.spinLoopHint();
+            } else {
+                std.Thread.yield() catch std.atomic.spinLoopHint();
+            }
         }
 
         return true;
@@ -88,20 +96,32 @@ pub const AutoResetEvent = struct {
         }
     }
 
-    /// Wait with timeout (nanoseconds) - counter-based approximation
+    /// Wait with real monotonic wall-clock timeout (nanoseconds)
     pub fn waitTimeout(self: *AutoResetEvent, timeout_ns: u64) bool {
-        const max_iterations = timeout_ns / 50;
-        var iterations: u64 = 0;
+        if (self.signaled.cmpxchgWeak(true, false, .acquire, .monotonic) == null) {
+            return true;
+        }
+        if (timeout_ns == 0) return false;
+
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const start = std.Io.Clock.awake.now(io);
+        const timeout_i96: i96 = @intCast(timeout_ns);
+        var spins: u32 = 0;
 
         while (true) {
             if (self.signaled.cmpxchgWeak(true, false, .acquire, .monotonic) == null) {
                 return true;
             }
-            iterations += 1;
-            if (iterations >= max_iterations) {
+            const elapsed = start.durationTo(std.Io.Clock.awake.now(io)).nanoseconds;
+            if (elapsed >= timeout_i96) {
                 return false;
             }
-            std.atomic.spinLoopHint();
+            if (spins < 64) {
+                spins += 1;
+                std.atomic.spinLoopHint();
+            } else {
+                std.Thread.yield() catch std.atomic.spinLoopHint();
+            }
         }
     }
 };

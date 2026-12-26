@@ -32,14 +32,21 @@ pub fn ConcurrentQueue(comptime T: type) type {
         allocator: std.mem.Allocator,
         head: std.atomic.Value(?*Node),
         tail: std.atomic.Value(?*Node),
-        /// Nodes removed from the head remain allocated until deinit. A
-        /// concurrent consumer may still have loaded the old head before the
-        /// winning CAS, so immediate destruction is a use-after-free.
+        /// Nodes removed from the head remain allocated until a verified
+        /// quiescent point or deinit.
         retired_head: std.atomic.Value(?*Node),
-        /// Retired nodes are safe to reclaim whenever this reaches zero: no
-        /// producer or consumer can still hold a pointer loaded before a head
-        /// or tail transition.
+        /// Nodes detached from `retired_head` while another operation overlapped;
+        /// safe to free on the next quiescent point (`active_operations == 0`).
+        deferred_head: ?*Node,
+        /// Retired nodes are safe to reclaim whenever this reaches zero with no
+        /// intervening `enterOperation` calls.
         active_operations: std.atomic.Value(usize),
+        /// Monotonic counter incremented on every `enterOperation` so
+        /// `reclaimRetired` can detect operations that entered and exited
+        /// during list detachment.
+        enter_seq: std.atomic.Value(usize),
+        /// Try-lock serializing reclamation of `deferred_head` and `retired_head`.
+        reclaim_lock: std.atomic.Value(bool),
         /// Approximate size (for statistics)
         len: std.atomic.Value(usize),
 
@@ -52,7 +59,10 @@ pub fn ConcurrentQueue(comptime T: type) type {
                 .head = std.atomic.Value(?*Node).init(dummy),
                 .tail = std.atomic.Value(?*Node).init(dummy),
                 .retired_head = std.atomic.Value(?*Node).init(null),
+                .deferred_head = null,
                 .active_operations = std.atomic.Value(usize).init(0),
+                .enter_seq = std.atomic.Value(usize).init(0),
+                .reclaim_lock = std.atomic.Value(bool).init(false),
                 .len = std.atomic.Value(usize).init(0),
             };
         }
@@ -66,7 +76,13 @@ pub fn ConcurrentQueue(comptime T: type) type {
                 current = next;
             }
 
-            current = self.retired_head.load(.acquire);
+            self.freeRetiredList(self.retired_head.load(.acquire));
+            self.freeRetiredList(self.deferred_head);
+            self.deferred_head = null;
+        }
+
+        fn freeRetiredList(self: *Self, head: ?*Node) void {
+            var current = head;
             while (current) |node| {
                 const next = node.retired_next;
                 self.allocator.destroy(node);
@@ -88,24 +104,60 @@ pub fn ConcurrentQueue(comptime T: type) type {
         }
 
         fn enterOperation(self: *Self) void {
-            _ = self.active_operations.fetchAdd(1, .acquire);
+            _ = self.active_operations.fetchAdd(1, .seq_cst);
+            _ = self.enter_seq.fetchAdd(1, .seq_cst);
         }
 
         fn leaveOperation(self: *Self) void {
-            if (self.active_operations.fetchSub(1, .acq_rel) == 1) {
+            if (self.active_operations.fetchSub(1, .seq_cst) == 1) {
                 self.reclaimRetired();
             }
         }
 
-        /// Atomically detach the retired list at a quiescent point. Operations
-        /// that begin while this loop runs can only reach the current head and
-        /// tail; nodes on the detached list are no longer queue-reachable.
+        /// Reclaim retired nodes only across a verified quiescent point.
+        /// Any batch detached while another operation overlapped is parked in
+        /// `deferred_head` and freed on the next quiescent point (when every
+        /// operation that could have observed those unlinked nodes has exited).
         fn reclaimRetired(self: *Self) void {
-            var current = self.retired_head.swap(null, .acquire);
-            while (current) |node| {
-                const next = node.retired_next;
-                self.allocator.destroy(node);
-                current = next;
+            while (true) {
+                if (self.reclaim_lock.swap(true, .seq_cst)) return;
+
+                while (self.active_operations.load(.seq_cst) == 0) {
+                    // Every node in deferred_head was unlinked before a previous
+                    // detachment, and active_operations is now 0, so no thread holds it.
+                    if (self.deferred_head) |deferred| {
+                        self.deferred_head = null;
+                        self.freeRetiredList(deferred);
+                    }
+
+                    const seq_before = self.enter_seq.load(.seq_cst);
+                    if (self.active_operations.load(.seq_cst) != 0) break;
+
+                    const batch = self.retired_head.swap(null, .seq_cst) orelse break;
+
+                    // If no operation was active or entered during detachment, batch
+                    // is immediately safe to free; otherwise defer until next quiescence.
+                    if (self.active_operations.load(.seq_cst) == 0 and
+                        self.enter_seq.load(.seq_cst) == seq_before)
+                    {
+                        self.freeRetiredList(batch);
+                    } else {
+                        self.deferred_head = batch;
+                        break;
+                    }
+                }
+
+                const has_deferred = self.deferred_head != null;
+                self.reclaim_lock.store(false, .seq_cst);
+
+                // If another thread reached quiescence while we held reclaim_lock
+                // and returned early, loop once more to drain its retired nodes.
+                if (self.active_operations.load(.seq_cst) == 0 and
+                    (has_deferred or self.retired_head.load(.seq_cst) != null))
+                {
+                    continue;
+                }
+                return;
             }
         }
 

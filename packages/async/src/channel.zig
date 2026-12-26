@@ -32,14 +32,14 @@ pub fn Channel(comptime T: type) type {
         };
 
         allocator: std.mem.Allocator,
-        /// Queue of values
-        head: std.atomic.Value(?*Node),
-        tail: std.atomic.Value(?*Node),
-        /// List of waiting senders
-        send_waiters: std.ArrayList(*Waker),
-        /// List of waiting receivers
-        recv_waiters: std.ArrayList(*Waker),
-        /// Protects waiter lists
+        /// Queue of values (protected by `mutex`)
+        head: ?*Node,
+        tail: ?*Node,
+        /// List of waiting senders (owned cloned Wakers, protected by `mutex`)
+        send_waiters: std.ArrayList(Waker),
+        /// List of waiting receivers (owned cloned Wakers, protected by `mutex`)
+        recv_waiters: std.ArrayList(Waker),
+        /// Protects queue pointers, waiter lists, and closed state
         mutex: std.Thread.Mutex,
         /// Is the channel closed?
         closed: std.atomic.Value(bool),
@@ -47,10 +47,10 @@ pub fn Channel(comptime T: type) type {
         pub fn init(allocator: std.mem.Allocator) !Self {
             return Self{
                 .allocator = allocator,
-                .head = std.atomic.Value(?*Node).init(null),
-                .tail = std.atomic.Value(?*Node).init(null),
-                .send_waiters = std.ArrayList(*Waker).init(allocator),
-                .recv_waiters = std.ArrayList(*Waker).init(allocator),
+                .head = null,
+                .tail = null,
+                .send_waiters = std.ArrayList(Waker).init(allocator),
+                .recv_waiters = std.ArrayList(Waker).init(allocator),
                 .mutex = .{},
                 .closed = std.atomic.Value(bool).init(false),
             };
@@ -58,12 +58,14 @@ pub fn Channel(comptime T: type) type {
 
         pub fn deinit(self: *Self) void {
             // Free remaining nodes
-            var current = self.head.load(.acquire);
+            var current = self.head;
             while (current) |node| {
                 const next = node.next;
                 self.allocator.destroy(node);
                 current = next;
             }
+            self.head = null;
+            self.tail = null;
 
             // Free waiters
             for (self.send_waiters.items) |waker| {
@@ -96,68 +98,67 @@ pub fn Channel(comptime T: type) type {
 
         /// Try to send immediately without waiting
         pub fn trySend(self: *Self, value: T) !void {
-            if (self.closed.load(.acquire)) {
-                return SendError.Closed;
-            }
-
             const node = try self.allocator.create(Node);
             node.* = .{ .value = value, .next = null };
 
-            // Add to queue
-            const old_tail = self.tail.swap(node, .acq_rel);
+            var waker_to_wake: ?Waker = null;
+            {
+                self.mutex.lock();
+                defer self.mutex.unlock();
 
-            if (old_tail) |tail| {
-                tail.next = node;
-            } else {
-                self.head.store(node, .release);
+                if (self.closed.load(.acquire)) {
+                    self.allocator.destroy(node);
+                    return SendError.Closed;
+                }
+
+                if (self.tail) |tail| {
+                    tail.next = node;
+                    self.tail = node;
+                } else {
+                    self.head = node;
+                    self.tail = node;
+                }
+
+                if (self.recv_waiters.items.len > 0) {
+                    waker_to_wake = self.recv_waiters.orderedRemove(0);
+                }
             }
 
-            // Wake a receiver
-            self.mutex.lock();
-            defer self.mutex.unlock();
-
-            if (self.recv_waiters.items.len > 0) {
-                const waker = self.recv_waiters.orderedRemove(0);
+            if (waker_to_wake) |waker| {
                 waker.wake();
             }
         }
 
         /// Try to receive immediately without waiting
         pub fn tryRecv(self: *Self) !T {
-            const head = self.head.load(.acquire) orelse {
-                if (self.closed.load(.acquire)) {
-                    return RecvError.Closed;
+            var waker_to_wake: ?Waker = null;
+            const value = blk: {
+                self.mutex.lock();
+                defer self.mutex.unlock();
+
+                const head = self.head orelse {
+                    if (self.closed.load(.acquire)) {
+                        return RecvError.Closed;
+                    }
+                    return error.Empty;
+                };
+
+                const next = head.next;
+                self.head = next;
+                if (next == null) {
+                    self.tail = null;
                 }
-                return error.Empty;
+
+                const val = head.value;
+                self.allocator.destroy(head);
+
+                if (self.send_waiters.items.len > 0) {
+                    waker_to_wake = self.send_waiters.orderedRemove(0);
+                }
+                break :blk val;
             };
 
-            // Try to atomically advance head from `head` to `next`.
-            // cmpxchgStrong returns null on success, or the actual value on failure.
-            const next = head.next;
-            if (self.head.cmpxchgStrong(
-                head,
-                next,
-                .acq_rel,
-                .acquire,
-            ) != null) {
-                // CAS failed — another thread already advanced the head.
-                return error.Empty;
-            }
-
-            const value = head.value;
-            self.allocator.destroy(head);
-
-            if (next == null) {
-                // Queue is now empty — try to reset the tail pointer.
-                _ = self.tail.cmpxchgStrong(head, null, .release, .acquire);
-            }
-
-            // Wake a sender
-            self.mutex.lock();
-            defer self.mutex.unlock();
-
-            if (self.send_waiters.items.len > 0) {
-                const waker = self.send_waiters.orderedRemove(0);
+            if (waker_to_wake) |waker| {
                 waker.wake();
             }
 
@@ -166,22 +167,23 @@ pub fn Channel(comptime T: type) type {
 
         /// Close the channel
         pub fn close(self: *Self) void {
+            self.mutex.lock();
             self.closed.store(true, .release);
 
-            // Wake all waiters
-            self.mutex.lock();
-            defer self.mutex.unlock();
+            // Detach waiters under lock, then wake outside lock to avoid deadlock.
+            const senders = self.send_waiters.toOwnedSlice() catch &[_]Waker{};
+            const receivers = self.recv_waiters.toOwnedSlice() catch &[_]Waker{};
+            self.mutex.unlock();
 
-            for (self.send_waiters.items) |waker| {
+            for (senders) |waker| {
                 waker.wake();
             }
+            if (senders.len > 0) self.allocator.free(senders);
 
-            for (self.recv_waiters.items) |waker| {
+            for (receivers) |waker| {
                 waker.wake();
             }
-
-            self.send_waiters.clearRetainingCapacity();
-            self.recv_waiters.clearRetainingCapacity();
+            if (receivers.len > 0) self.allocator.free(receivers);
         }
     };
 }
@@ -205,9 +207,11 @@ fn SendFuture(comptime T: type) type {
                         self.channel.mutex.lock();
                         defer self.channel.mutex.unlock();
 
-                        self.channel.send_waiters.append(
-                            &ctx.waker.*,
-                        ) catch return .{ .Ready = {} };
+                        const cloned = ctx.waker.clone();
+                        self.channel.send_waiters.append(cloned) catch {
+                            cloned.drop();
+                            return .{ .Ready = {} };
+                        };
 
                         self.registered = true;
                     }
@@ -245,9 +249,11 @@ fn RecvFuture(comptime T: type) type {
                         self.channel.mutex.lock();
                         defer self.channel.mutex.unlock();
 
-                        self.channel.recv_waiters.append(
-                            &ctx.waker.*,
-                        ) catch return .Pending;
+                        const cloned = ctx.waker.clone();
+                        self.channel.recv_waiters.append(cloned) catch {
+                            cloned.drop();
+                            return .Pending;
+                        };
 
                         self.registered = true;
                     }

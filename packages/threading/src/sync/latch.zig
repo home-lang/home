@@ -18,33 +18,54 @@ pub const Latch = struct {
         _ = self;
     }
 
-    /// Decrement count by 1
+    /// Decrement count by 1 (saturating at 0 so extra calls never underflow)
     pub fn countDown(self: *Latch) void {
-        _ = self.count.fetchSub(1, .release);
+        var current = self.count.load(.acquire);
+        while (current > 0) {
+            if (self.count.cmpxchgWeak(current, current - 1, .acq_rel, .acquire)) |actual| {
+                current = actual;
+            } else {
+                return;
+            }
+        }
     }
 
     /// Wait until count reaches zero
     pub fn wait(self: *Latch) void {
+        var spins: u32 = 0;
         while (self.count.load(.acquire) > 0) {
-            std.atomic.spinLoopHint();
+            if (spins < 64) {
+                spins += 1;
+                std.atomic.spinLoopHint();
+            } else {
+                std.Thread.yield() catch std.atomic.spinLoopHint();
+            }
         }
     }
 
-    /// Try to wait with timeout (nanoseconds) - counter-based approximation
+    /// Try to wait with real monotonic wall-clock timeout (nanoseconds)
     pub fn waitTimeout(self: *Latch, timeout_ns: u64) bool {
         if (self.count.load(.acquire) == 0) {
             return true;
         }
+        if (timeout_ns == 0) return false;
 
-        const max_iterations = timeout_ns / 50;
-        var iterations: u64 = 0;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const start = std.Io.Clock.awake.now(io);
+        const timeout_i96: i96 = @intCast(timeout_ns);
+        var spins: u32 = 0;
 
         while (self.count.load(.acquire) > 0) {
-            iterations += 1;
-            if (iterations >= max_iterations) {
+            const elapsed = start.durationTo(std.Io.Clock.awake.now(io)).nanoseconds;
+            if (elapsed >= timeout_i96) {
                 return false;
             }
-            std.atomic.spinLoopHint();
+            if (spins < 64) {
+                spins += 1;
+                std.atomic.spinLoopHint();
+            } else {
+                std.Thread.yield() catch std.atomic.spinLoopHint();
+            }
         }
 
         return true;

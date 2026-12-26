@@ -5,6 +5,7 @@ const async_runtime = @import("async_runtime.zig");
 pub const Executor = struct {
     allocator: std.mem.Allocator,
     worker_threads: []std.Thread,
+    workers_started: usize,
     task_queues: []TaskQueue,
     global_queue: TaskQueue,
     num_workers: usize,
@@ -22,15 +23,23 @@ pub const Executor = struct {
         const task_queues = try allocator.alloc(TaskQueue, actual_workers);
         errdefer allocator.free(task_queues);
 
-        for (task_queues) |*queue| {
-            queue.* = TaskQueue.init(allocator);
+        var initialized_queues: usize = 0;
+        errdefer {
+            for (task_queues[0..initialized_queues]) |*q| q.deinit();
         }
+        for (task_queues) |*queue| {
+            queue.* = try TaskQueue.init(allocator);
+            initialized_queues += 1;
+        }
+
+        const global_queue = try TaskQueue.init(allocator);
 
         return .{
             .allocator = allocator,
             .worker_threads = worker_threads,
+            .workers_started = 0,
             .task_queues = task_queues,
-            .global_queue = TaskQueue.init(allocator),
+            .global_queue = global_queue,
             .num_workers = actual_workers,
             .running = std.atomic.Value(bool).init(false),
             .parker = Parker.init(),
@@ -39,11 +48,13 @@ pub const Executor = struct {
 
     pub fn deinit(self: *Executor) void {
         self.running.store(false, .release);
+        self.parker.shutdown();
 
-        // Wait for all workers to finish
-        for (self.worker_threads) |thread| {
+        // Wait only for worker threads that were actually spawned
+        for (self.worker_threads[0..self.workers_started]) |thread| {
             thread.join();
         }
+        self.workers_started = 0;
 
         self.allocator.free(self.worker_threads);
 
@@ -75,10 +86,16 @@ pub const Executor = struct {
     pub fn run(self: *Executor) !void {
         self.running.store(true, .release);
 
-        // Spawn worker threads
+        // Spawn worker threads, tracking count so deinit never joins undefined threads
+        self.workers_started = 0;
         for (self.worker_threads, 0..) |*thread, i| {
             const worker_id = i;
-            thread.* = try std.Thread.spawn(.{}, workerLoop, .{ self, worker_id });
+            thread.* = std.Thread.spawn(.{}, workerLoop, .{ self, worker_id }) catch |err| {
+                self.running.store(false, .release);
+                self.parker.shutdown();
+                return err;
+            };
+            self.workers_started += 1;
         }
 
         // Main thread also participates in work
@@ -154,27 +171,28 @@ pub const Executor = struct {
 
 var task_id_counter: u64 = 0;
 
-/// Lock-free task queue using Chase-Lev deque
+/// Thread-safe work-stealing task deque (mutex-synchronized to prevent
+/// MPMC races on global_queue and UAF between concurrent steal and grow).
 pub const TaskQueue = struct {
     allocator: std.mem.Allocator,
     buffer: []?*async_runtime.Task,
     capacity: usize,
-    top: std.atomic.Value(usize),
-    bottom: std.atomic.Value(usize),
+    top: usize,
+    bottom: usize,
     mutex: std.Thread.Mutex,
 
     const INITIAL_CAPACITY = 256;
 
-    pub fn init(allocator: std.mem.Allocator) TaskQueue {
-        const buffer = allocator.alloc(?*async_runtime.Task, INITIAL_CAPACITY) catch return error.OutOfMemory;
+    pub fn init(allocator: std.mem.Allocator) !TaskQueue {
+        const buffer = try allocator.alloc(?*async_runtime.Task, INITIAL_CAPACITY);
         @memset(buffer, null);
 
         return .{
             .allocator = allocator,
             .buffer = buffer,
             .capacity = INITIAL_CAPACITY,
-            .top = std.atomic.Value(usize).init(0),
-            .bottom = std.atomic.Value(usize).init(0),
+            .top = 0,
+            .bottom = 0,
             .mutex = std.Thread.Mutex{},
         };
     }
@@ -183,86 +201,54 @@ pub const TaskQueue = struct {
         self.allocator.free(self.buffer);
     }
 
-    /// Push task to bottom (owner thread only)
+    /// Push task to bottom
     pub fn push(self: *TaskQueue, task: *async_runtime.Task) !void {
-        const b = self.bottom.load(.monotonic);
-        const t = self.top.load(.acquire);
+        self.mutex.lock();
+        defer self.mutex.unlock();
 
-        if (b - t >= self.capacity) {
-            try self.grow();
+        if (self.bottom - self.top >= self.capacity) {
+            try self.growLocked();
         }
 
-        const idx = b % self.capacity;
+        const idx = self.bottom % self.capacity;
         self.buffer[idx] = task;
-        self.bottom.store(b + 1, .release);
+        self.bottom += 1;
     }
 
-    /// Pop task from bottom (owner thread only)
+    /// Pop task from bottom
     pub fn pop(self: *TaskQueue) ?*async_runtime.Task {
-        var b = self.bottom.load(.monotonic);
-        if (b == 0) return null;
+        self.mutex.lock();
+        defer self.mutex.unlock();
 
-        b -= 1;
-        self.bottom.store(b, .monotonic);
-        @atomicFence(.seq_cst);
+        if (self.bottom <= self.top) return null;
 
-        const t = self.top.load(.monotonic);
-        const idx = b % self.capacity;
+        self.bottom -= 1;
+        const idx = self.bottom % self.capacity;
         const task = self.buffer[idx];
-
-        if (t > b) {
-            // Queue is empty
-            self.bottom.store(t, .monotonic);
-            return null;
-        }
-
-        if (t == b) {
-            // Last element, race with steal
-            if (self.top.cmpxchgStrong(t, t + 1, .seq_cst, .monotonic)) |_| {
-                // Lost race
-                self.bottom.store(t + 1, .monotonic);
-                return null;
-            }
-        }
-
+        self.buffer[idx] = null;
         return task;
     }
 
     /// Steal task from top (thief threads)
     pub fn steal(self: *TaskQueue) ?*async_runtime.Task {
-        while (true) {
-            const t = self.top.load(.acquire);
-            @atomicFence(.seq_cst);
-            const b = self.bottom.load(.acquire);
-
-            if (t >= b) {
-                return null; // Empty
-            }
-
-            const idx = t % self.capacity;
-            const task = self.buffer[idx];
-
-            if (self.top.cmpxchgWeak(t, t + 1, .seq_cst, .monotonic)) |_| {
-                // CAS failed, retry
-                continue;
-            }
-
-            return task;
-        }
-    }
-
-    fn grow(self: *TaskQueue) !void {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        const new_capacity = self.capacity * 2;
+        if (self.top >= self.bottom) return null;
+
+        const idx = self.top % self.capacity;
+        const task = self.buffer[idx];
+        self.buffer[idx] = null;
+        self.top += 1;
+        return task;
+    }
+
+    fn growLocked(self: *TaskQueue) !void {
+        const new_capacity = std.math.mul(usize, self.capacity, 2) catch return error.OutOfMemory;
         const new_buffer = try self.allocator.alloc(?*async_runtime.Task, new_capacity);
         @memset(new_buffer, null);
 
-        const b = self.bottom.load(.monotonic);
-        const t = self.top.load(.monotonic);
-
-        for (t..b) |i| {
+        for (self.top..self.bottom) |i| {
             const old_idx = i % self.capacity;
             const new_idx = i % new_capacity;
             new_buffer[new_idx] = self.buffer[old_idx];
@@ -279,12 +265,16 @@ pub const Parker = struct {
     mutex: std.Thread.Mutex,
     condvar: std.Thread.Condition,
     parked_count: std.atomic.Value(usize),
+    pending_unparks: usize,
+    closed: bool,
 
     pub fn init() Parker {
         return .{
             .mutex = std.Thread.Mutex{},
             .condvar = std.Thread.Condition{},
             .parked_count = std.atomic.Value(usize).init(0),
+            .pending_unparks = 0,
+            .closed = false,
         };
     }
 
@@ -295,6 +285,12 @@ pub const Parker = struct {
     pub fn park(self: *Parker) void {
         self.mutex.lock();
         defer self.mutex.unlock();
+
+        if (self.closed) return;
+        if (self.pending_unparks > 0) {
+            self.pending_unparks -= 1;
+            return;
+        }
 
         _ = self.parked_count.fetchAdd(1, .monotonic);
         self.condvar.wait(&self.mutex);
@@ -307,6 +303,8 @@ pub const Parker = struct {
 
         if (self.parked_count.load(.monotonic) > 0) {
             self.condvar.signal();
+        } else {
+            self.pending_unparks +|= 1;
         }
     }
 
@@ -314,9 +312,15 @@ pub const Parker = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        if (self.parked_count.load(.monotonic) > 0) {
-            self.condvar.broadcast();
-        }
+        self.condvar.broadcast();
+    }
+
+    pub fn shutdown(self: *Parker) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        self.closed = true;
+        self.condvar.broadcast();
     }
 };
 

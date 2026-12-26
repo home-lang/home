@@ -15,7 +15,7 @@ const Semaphore = @import("semaphore.zig").Semaphore;
 const sync = @import("sync.zig");
 const ThreadError = @import("errors.zig").ThreadError;
 
-const c_allocator = std.heap.page_allocator;
+const c_allocator = std.heap.smp_allocator;
 
 fn errorToCode(err: ThreadError) i32 {
     return switch (err) {
@@ -665,6 +665,11 @@ pub export fn channel_recv(handle: usize, out_value: *i64) callconv(.c) i32 {
     if (ch.head == ch.queue.items.len) {
         ch.queue.clearRetainingCapacity();
         ch.head = 0;
+    } else if (ch.head >= 64 and ch.head * 2 >= ch.queue.items.len) {
+        const remaining = ch.queue.items.len - ch.head;
+        std.mem.copyForwards(i64, ch.queue.items[0..remaining], ch.queue.items[ch.head..]);
+        ch.queue.items.len = remaining;
+        ch.head = 0;
     }
     ch.not_full.signal() catch {};
     return 0;
@@ -775,6 +780,11 @@ const Executor = struct {
             self.head += 1;
             if (self.head == self.queue.items.len) {
                 self.queue.clearRetainingCapacity();
+                self.head = 0;
+            } else if (self.head >= 64 and self.head * 2 >= self.queue.items.len) {
+                const remaining = self.queue.items.len - self.head;
+                std.mem.copyForwards(*ExecutorTask, self.queue.items[0..remaining], self.queue.items[self.head..]);
+                self.queue.items.len = remaining;
                 self.head = 0;
             }
             self.mutex.unlock() catch {};
