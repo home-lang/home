@@ -718,7 +718,7 @@ pub const X64SsaBackend = struct {
                 {
                     const and_i = f.insts.items[inst.a];
                     if (and_i.op == .bit_and and and_i.a != ir.NONE_VAL and and_i.a < n and and_i.b != ir.NONE_VAL and and_i.b < n and
-                        f.insts.items[and_i.b].op == .const_i64 and fitsI32(f.insts.items[and_i.b].imm_i64))
+                        (f.insts.items[and_i.b].op != .const_i64 or fitsI32(f.insts.items[and_i.b].imm_i64)))
                     {
                         var clean_t = true;
                         var kt = bi;
@@ -735,6 +735,7 @@ pub const X64SsaBackend = struct {
                         if (clean_t) {
                             fused_tst[inst.a] = true;
                             if (def_pos[iid] > last_use_pos[and_i.a]) last_use_pos[and_i.a] = def_pos[iid];
+                            if (def_pos[iid] > last_use_pos[and_i.b]) last_use_pos[and_i.b] = def_pos[iid];
                         }
                     }
                 }
@@ -2229,13 +2230,18 @@ pub const X64SsaBackend = struct {
                     return;
                 }
                 if ((inst.op == .cmp_eq or inst.op == .cmp_ne) and inst.a != ir.NONE_VAL and plan.fused_tst[inst.a]) {
-                    // Direct `TEST r64, imm32` (REX.W + F7 /0 id) for `(x & imm32) == 0` / `!= 0`!
+                    // Direct `TEST r64, imm32` (REX.W + F7 /0 id) OR 3-byte `TEST r64, r64` (REX.W + 85 /r)!
                     const and_i = f.insts.items[inst.a];
                     const rx = try self.loadValToReg(plan, and_i.a, .rax);
-                    const rex: u8 = if (rx.needsRexPrefix()) 0x49 else 0x48;
-                    var imm_bytes: [4]u8 = undefined;
-                    std.mem.writeInt(i32, &imm_bytes, @intCast(f.insts.items[and_i.b].imm_i64), .little);
-                    try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ rex, 0xF7, 0xC0 | rx.encodeModRM(), imm_bytes[0], imm_bytes[1], imm_bytes[2], imm_bytes[3] });
+                    if (and_i.b != ir.NONE_VAL and plan.locs[and_i.b] == .inline_const and fitsI32(plan.locs[and_i.b].inline_const)) {
+                        const rex: u8 = if (rx.needsRexPrefix()) 0x49 else 0x48;
+                        var imm_bytes: [4]u8 = undefined;
+                        std.mem.writeInt(i32, &imm_bytes, @intCast(plan.locs[and_i.b].inline_const), .little);
+                        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ rex, 0xF7, 0xC0 | rx.encodeModRM(), imm_bytes[0], imm_bytes[1], imm_bytes[2], imm_bytes[3] });
+                    } else {
+                        const ry = try self.loadValToReg(plan, and_i.b, .r10);
+                        try self.asm_buf.testRegReg(rx, ry);
+                    }
                 } else {
                     const ra = try self.loadValToReg(plan, inst.a, .rax);
                     const rb_loc = if (inst.b != ir.NONE_VAL and inst.b < plan.locs.len) plan.locs[inst.b] else ValLoc.none;
@@ -2260,8 +2266,7 @@ pub const X64SsaBackend = struct {
                 }
                 if (plan.fused_cmp[inst.id] or plan.locs[inst.id] == .none) return;
                 try self.asm_buf.xorRegReg(.rax, .rax);
-                if (plan.fused_shift[inst.id] or plan.fused_tst[inst.id] or plan.fused_ror[inst.id] or plan.fused_sext[inst.id]) return;
-        switch (inst.op) {
+                switch (inst.op) {
                     .cmp_eq => try self.asm_buf.seteReg(.rax),
                     .cmp_ne => try self.asm_buf.setneReg(.rax),
                     .cmp_lt => try self.asm_buf.setlReg(.rax),
@@ -2275,6 +2280,25 @@ pub const X64SsaBackend = struct {
             .select => {
                 if (plan.locs[inst.id] == .none) return;
                 if (inst.a != ir.NONE_VAL and plan.fused_cmp[inst.a]) {
+                    const b_imm: ?i64 = if (inst.b != ir.NONE_VAL and plan.locs[inst.b] == .inline_const) plan.locs[inst.b].inline_const else null;
+                    const c_imm: ?i64 = if (inst.c != ir.NONE_VAL and plan.locs[inst.c] == .inline_const) plan.locs[inst.c].inline_const else null;
+                    // Compact 6-byte `setCC al; movzx eax, al` for `cmp ? 1 : 0` or `cmp ? 0 : 1` (zero scratch regs, EFLAGS preserved!)
+                    if (b_imm != null and c_imm != null and ((b_imm.? == 1 and c_imm.? == 0) or (b_imm.? == 0 and c_imm.? == 1))) {
+                        const inv = (b_imm.? == 0);
+                        const cmp_op = f.insts.items[inst.a].op;
+                        const setcc_op: u8 = switch (cmp_op) {
+                            .cmp_eq => if (inv) 0x95 else 0x94,
+                            .cmp_ne => if (inv) 0x94 else 0x95,
+                            .cmp_lt => if (inv) 0x9D else 0x9C,
+                            .cmp_le => if (inv) 0x9F else 0x9E,
+                            .cmp_gt => if (inv) 0x9E else 0x9F,
+                            .cmp_ge => if (inv) 0x9C else 0x9D,
+                            else => if (inv) 0x94 else 0x95,
+                        };
+                        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, setcc_op, 0xC0, 0x0F, 0xB6, 0xC0 });
+                        try self.storeRegToVal(plan, inst.id, .rax);
+                        return;
+                    }
                     // Fused `cmp` + `select` -> direct `cmovCC rax, r10` without clobbering EFLAGS!
                     const rc = try self.loadValToRegPreserveFlags(plan, inst.c, .rax);
                     if (rc != .rax) try self.asm_buf.movRegReg(.rax, rc);
@@ -3448,9 +3472,14 @@ test "X64SsaBackend emits fused ROR, MOVSXD/MOVSX sign-extension, and 3-byte SHR
     const k32m = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0xFFFF_FFFF });
     const zext8 = try f.emit(b0, .{ .id = 0, .op = .bit_and, .ty = .i64_t, .a = y, .b = kff }); // MOVZX r64, r8 (0x0F 0xB6)!
     const zext32 = try f.emit(b0, .{ .id = 0, .op = .bit_and, .ty = .i64_t, .a = x, .b = k32m }); // 32-bit zero-extending MOV (0x89)!
+    const k0 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+    const mask_xy = try f.emit(b0, .{ .id = 0, .op = .bit_and, .ty = .i64_t, .a = x, .b = y });
+    const tst_xy = try f.emit(b0, .{ .id = 0, .op = .cmp_ne, .ty = .bool_t, .a = mask_xy, .b = k0 }); // reg-reg TEST (0x85)!
+    const sel_01 = try f.emit(b0, .{ .id = 0, .op = .select, .ty = .i64_t, .a = tst_xy, .b = k1, .c = k0 }); // setne al; movzx eax, al!
     const s1 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = ror_v, .b = half });
     const s2 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s1, .b = zext8 });
-    const tot = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s2, .b = zext32 });
+    const s3 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s2, .b = zext32 });
+    const tot = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s3, .b = sel_01 });
     _ = try f.emit(b0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = tot });
     try mod.functions.append(testing.allocator, f);
     try mod.verify();
@@ -3464,4 +3493,6 @@ test "X64SsaBackend emits fused ROR, MOVSXD/MOVSX sign-extension, and 3-byte SHR
     try testing.expect(std.mem.indexOfScalar(u8, code, 0xD1) != null); // shr r64, 1
     try testing.expect(std.mem.indexOf(u8, code, &.{ 0x0F, 0xB6 }) != null); // movzbq
     try testing.expect(std.mem.indexOfScalar(u8, code, 0x89) != null); // movl zero-extend 32->64
+    try testing.expect(std.mem.indexOfScalar(u8, code, 0x85) != null); // reg-reg test r64, r64
+    try testing.expect(std.mem.indexOf(u8, code, &.{ 0x0F, 0x95, 0xC0, 0x0F, 0xB6, 0xC0 }) != null); // setne al; movzx eax, al
 }

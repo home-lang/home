@@ -250,6 +250,7 @@ pub const Arm64SsaBackend = struct {
         fused_sbfx: []bool,
         fused_ror: []bool,
         fused_csel_op: []bool,
+        fused_cmn: []bool,
         tail_call: []bool,
         tail_ret: []bool,
         stack_obj_offsets: []i32,
@@ -276,6 +277,7 @@ pub const Arm64SsaBackend = struct {
             allocator.free(self.fused_sbfx);
             allocator.free(self.fused_ror);
             allocator.free(self.fused_csel_op);
+            allocator.free(self.fused_cmn);
             allocator.free(self.tail_call);
             allocator.free(self.tail_ret);
             allocator.free(self.stack_obj_offsets);
@@ -542,6 +544,10 @@ pub const Arm64SsaBackend = struct {
         const fused_csel_op = try self.allocator.alloc(bool, n);
         errdefer self.allocator.free(fused_csel_op);
         @memset(fused_csel_op, false);
+
+        const fused_cmn = try self.allocator.alloc(bool, n);
+        errdefer self.allocator.free(fused_cmn);
+        @memset(fused_cmn, false);
 
         const tail_call = try self.allocator.alloc(bool, n);
         errdefer self.allocator.free(tail_call);
@@ -1047,6 +1053,40 @@ pub const Arm64SsaBackend = struct {
                         }
                     }
                 }
+                // Fuse `a == -b` / `a != -b` (or `-a == b`) into single-instruction `CMN ra, rb` (`ADDS XZR, ra, rb`)!
+                // Exact for ALL 64-bit integers (including INT64_MIN) because Z-flag tests `(a +% b) == 0`.
+                if ((inst.op == .cmp_eq or inst.op == .cmp_ne) and !isFpCmp(f, inst) and
+                    inst.a != ir.NONE_VAL and inst.a < n and inst.b != ir.NONE_VAL and inst.b < n and
+                    !fused_tst[inst.a] and !fused_shift[inst.b])
+                {
+                    const cmn_cands = [_]ir.ValueId{ inst.b, inst.a };
+                    for (cmn_cands) |neg_id| {
+                        if (use_count[neg_id] == 1 and !crosses_block[neg_id] and def_block[neg_id] == bid) {
+                            const neg_i = f.insts.items[neg_id];
+                            if (neg_i.op == .neg_i64 and neg_i.a != ir.NONE_VAL and neg_i.a < n and
+                                !fused_mul[neg_i.a] and !fused_shift[neg_i.a])
+                            {
+                                var clean_cmn = true;
+                                var kc = bi;
+                                while (kc > 0) {
+                                    kc -= 1;
+                                    const mid = blk.insts.items[kc];
+                                    if (mid == neg_id) break;
+                                    const mi = f.insts.items[mid];
+                                    if (!mi.dead and (mi.op == .store_local or isInstCallLike(mi))) {
+                                        clean_cmn = false;
+                                        break;
+                                    }
+                                }
+                                if (clean_cmn) {
+                                    fused_cmn[neg_id] = true;
+                                    if (def_pos[iid] > last_use_pos[neg_i.a]) last_use_pos[neg_i.a] = def_pos[iid];
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
                 prev_live = iid;
             }
         }
@@ -1056,6 +1096,12 @@ pub const Arm64SsaBackend = struct {
             if (inst.dead or !fused_cbz[inst.id]) continue;
             if (inst.a != ir.NONE_VAL and inst.a < n and fused_tst[inst.a]) {
                 fused_tst[inst.a] = false;
+            }
+            if (inst.a != ir.NONE_VAL and inst.a < n and fused_cmn[inst.a]) {
+                fused_cmn[inst.a] = false;
+            }
+            if (inst.b != ir.NONE_VAL and inst.b < n and fused_cmn[inst.b]) {
+                fused_cmn[inst.b] = false;
             }
         }
 
@@ -1360,7 +1406,7 @@ pub const Arm64SsaBackend = struct {
             while (idx < blk.insts.items.len) : (idx += 1) {
                 const iid = blk.insts.items[idx];
                 const inst = f.insts.items[iid];
-                if (inst.dead or inst.ty == .void_t or fused_cmp[iid] or fused_tbz[iid] or fused_tst[iid] or fused_bitnot[iid] or fused_shift[iid] or fused_mul[iid] or fused_ubfiz[iid] or fused_sbfx[iid] or fused_ror[iid] or fused_csel_op[iid]) continue;
+                if (inst.dead or inst.ty == .void_t or fused_cmp[iid] or fused_tbz[iid] or fused_tst[iid] or fused_bitnot[iid] or fused_shift[iid] or fused_mul[iid] or fused_ubfiz[iid] or fused_sbfx[iid] or fused_ror[iid] or fused_csel_op[iid] or fused_cmn[iid]) continue;
                 if (locs[iid] != .none or crosses_block[iid]) continue;
 
                 // Skip zero-instruction coalesced `load_local`s when finding next real emitted instruction!
@@ -1412,7 +1458,7 @@ pub const Arm64SsaBackend = struct {
             const blk = &f.blocks.items[bid];
             for (blk.insts.items) |iid| {
                 const inst = f.insts.items[iid];
-                if (inst.dead or inst.ty == .void_t or fused_cmp[iid] or fused_tbz[iid] or fused_tst[iid] or fused_bitnot[iid] or fused_shift[iid] or fused_mul[iid] or fused_ubfiz[iid] or fused_sbfx[iid] or fused_ror[iid] or fused_csel_op[iid]) continue;
+                if (inst.dead or inst.ty == .void_t or fused_cmp[iid] or fused_tbz[iid] or fused_tst[iid] or fused_bitnot[iid] or fused_shift[iid] or fused_mul[iid] or fused_ubfiz[iid] or fused_sbfx[iid] or fused_ror[iid] or fused_csel_op[iid] or fused_cmn[iid]) continue;
                 if (locs[iid] != .none or use_count[iid] == 0) continue;
 
                 var crosses_call = false;
@@ -1494,7 +1540,7 @@ pub const Arm64SsaBackend = struct {
 
             for (blk.insts.items) |iid| {
                 const inst = f.insts.items[iid];
-                if (inst.dead or inst.ty == .void_t or fused_cmp[iid] or fused_tbz[iid] or fused_tst[iid] or fused_bitnot[iid] or fused_shift[iid] or fused_mul[iid] or fused_ubfiz[iid] or fused_sbfx[iid] or fused_ror[iid] or fused_csel_op[iid]) continue;
+                if (inst.dead or inst.ty == .void_t or fused_cmp[iid] or fused_tbz[iid] or fused_tst[iid] or fused_bitnot[iid] or fused_shift[iid] or fused_mul[iid] or fused_ubfiz[iid] or fused_sbfx[iid] or fused_ror[iid] or fused_csel_op[iid] or fused_cmn[iid]) continue;
                 if (locs[iid] != .none or use_count[iid] == 0) continue;
 
                 if (inst.ty == .f64_t) {
@@ -1580,6 +1626,7 @@ pub const Arm64SsaBackend = struct {
             .fused_sbfx = fused_sbfx,
             .fused_ror = fused_ror,
             .fused_csel_op = fused_csel_op,
+            .fused_cmn = fused_cmn,
             .tail_call = tail_call,
             .tail_ret = tail_ret,
             .stack_obj_offsets = stack_obj_offsets,
@@ -2307,7 +2354,7 @@ pub const Arm64SsaBackend = struct {
         next_bid: ?ir.BlockId,
         branches: *std.ArrayListUnmanaged(PendingBranch),
     ) !void {
-        if (plan.fused_shift[inst.id] or plan.fused_mul[inst.id] or plan.fused_tbz[inst.id] or plan.fused_tst[inst.id] or plan.fused_bitnot[inst.id] or plan.fused_ubfiz[inst.id] or plan.fused_sbfx[inst.id] or plan.fused_ror[inst.id] or plan.fused_csel_op[inst.id]) return;
+        if (plan.fused_shift[inst.id] or plan.fused_mul[inst.id] or plan.fused_tbz[inst.id] or plan.fused_tst[inst.id] or plan.fused_bitnot[inst.id] or plan.fused_ubfiz[inst.id] or plan.fused_sbfx[inst.id] or plan.fused_ror[inst.id] or plan.fused_csel_op[inst.id] or plan.fused_cmn[inst.id]) return;
 
         switch (inst.op) {
             .param => {
@@ -2721,6 +2768,17 @@ pub const Arm64SsaBackend = struct {
                                 return;
                             }
                         }
+                        // `x * (1 - 2^s)` (-3, -7, -15, -31, -63, ...) -> 1-instruction `SUB dst, ra, ra, LSL #s`!
+                        if (neg_u >= 3 and neg_u < std.math.maxInt(u64) and ((neg_u + 1) & neg_u) == 0) {
+                            const s: u32 = @ctz(neg_u + 1);
+                            if (s >= 2 and s <= 63) {
+                                const ra = try self.loadValToReg(plan, inst.a, .x16);
+                                const ra_enc: u32 = @intFromEnum(ra);
+                                try self.emitRaw32(0xCB000000 | (ra_enc << 16) | (s << 10) | (ra_enc << 5) | @as(u32, @intFromEnum(dst)));
+                                try self.storeRegToVal(plan, inst.id, dst);
+                                return;
+                            }
+                        }
                     }
                 }
 
@@ -3034,11 +3092,20 @@ pub const Arm64SsaBackend = struct {
                         try self.emitRaw32(0xDA9F03E0 | (inv_bits << 12) | @as(u32, @intFromEnum(dst))); // csetm dst, cond
                     } else if (b_imm != null and c_imm != null and b_imm.? == 0 and c_imm.? == -1) {
                         try self.emitRaw32(0xDA9F03E0 | (c_bits << 12) | @as(u32, @intFromEnum(dst))); // csetm dst, inv(cond)
-                    } else if (b_imm != null and c_imm != null and ((b_imm.? == 1 and c_imm.? == -1) or (b_imm.? == -1 and c_imm.? == 1))) {
-                        try self.asm_buf.movRegImm64(.x16, 1);
-                        const sel_c = if (b_imm.? == 1) c_bits else inv_bits;
-                        // csneg dst, x16, x16, sel_c: if (sel_c) +1 else -1 (2 insns instead of 3!)
-                        try self.emitRaw32(0xDA800400 | (@as(u32, @intFromEnum(arm64.Assembler.Register.x16)) << 16) | (sel_c << 12) | (@as(u32, @intFromEnum(arm64.Assembler.Register.x16)) << 5) | @as(u32, @intFromEnum(dst)));
+                    } else if (b_imm != null and c_imm != null and ((c_imm.? == b_imm.? +% 1 and b_imm.? >= -65536 and b_imm.? <= 65535) or (b_imm.? == c_imm.? +% 1 and c_imm.? >= -65536 and c_imm.? <= 65535))) {
+                        // Adjacent constant pair `(k, k+1)` or `(k+1, k)` -> `mov x16, #k; csinc dst, x16, x16, cond` (2 insns instead of 3!)
+                        const base_k = if (c_imm.? == b_imm.? +% 1) b_imm.? else c_imm.?;
+                        const sel_c = if (c_imm.? == b_imm.? +% 1) c_bits else inv_bits;
+                        try self.asm_buf.movRegImm64(.x16, base_k);
+                        try self.emitRaw32(0x9A800400 | (@as(u32, @intFromEnum(arm64.Assembler.Register.x16)) << 16) | (sel_c << 12) | (@as(u32, @intFromEnum(arm64.Assembler.Register.x16)) << 5) | @as(u32, @intFromEnum(dst)));
+                    } else if (b_imm != null and c_imm != null and c_imm.? == -%b_imm.? and b_imm.? >= -65536 and b_imm.? <= 65535) {
+                        // Negated constant pair `(k, -k)` (including `(1, -1)`) -> `mov x16, #k; csneg dst, x16, x16, cond` (2 insns instead of 3!)
+                        try self.asm_buf.movRegImm64(.x16, b_imm.?);
+                        try self.emitRaw32(0xDA800400 | (@as(u32, @intFromEnum(arm64.Assembler.Register.x16)) << 16) | (c_bits << 12) | (@as(u32, @intFromEnum(arm64.Assembler.Register.x16)) << 5) | @as(u32, @intFromEnum(dst)));
+                    } else if (b_imm != null and c_imm != null and c_imm.? == ~b_imm.? and b_imm.? >= -65536 and b_imm.? <= 65535) {
+                        // Bitwise-inverted constant pair `(k, ~k)` -> `mov x16, #k; csinv dst, x16, x16, cond` (2 insns instead of 3!)
+                        try self.asm_buf.movRegImm64(.x16, b_imm.?);
+                        try self.emitRaw32(0xDA800000 | (@as(u32, @intFromEnum(arm64.Assembler.Register.x16)) << 16) | (c_bits << 12) | (@as(u32, @intFromEnum(arm64.Assembler.Register.x16)) << 5) | @as(u32, @intFromEnum(dst)));
                     } else if (c_imm != null and c_imm.? == 0) {
                         const rb = try self.loadValToReg(plan, inst.b, .x16);
                         try self.emitRaw32(0x9A9F0000 | (c_bits << 12) | (@as(u32, @intFromEnum(rb)) << 5) | @as(u32, @intFromEnum(dst))); // csel dst, rb, xzr, cond
@@ -3093,6 +3160,16 @@ pub const Arm64SsaBackend = struct {
                         const rm = try self.loadValToReg(plan, and_i.b, .x17);
                         try self.emitRaw32(0xEA00001F | (@as(u32, @intFromEnum(rm)) << 16) | (@as(u32, @intFromEnum(rn)) << 5));
                     }
+                } else if ((inst.op == .cmp_eq or inst.op == .cmp_ne) and
+                    ((inst.b != ir.NONE_VAL and plan.fused_cmn[inst.b]) or (inst.a != ir.NONE_VAL and plan.fused_cmn[inst.a])))
+                {
+                    // Single-instruction `cmn rn, rm` (`adds xzr, rn, rm`) for `a == -b` / `a != -b`!
+                    const b_is_neg = (inst.b != ir.NONE_VAL and plan.fused_cmn[inst.b]);
+                    const neg_i = f.insts.items[if (b_is_neg) inst.b else inst.a];
+                    const other_id = if (b_is_neg) inst.a else inst.b;
+                    const rn = try self.loadValToReg(plan, other_id, .x16);
+                    const rm = try self.loadValToReg(plan, neg_i.a, .x17);
+                    try self.emitRaw32(0xAB00001F | (@as(u32, @intFromEnum(rm)) << 16) | (@as(u32, @intFromEnum(rn)) << 5));
                 } else {
                     const ra = try self.loadValToReg(plan, inst.a, .x16);
                     if (inst.b != ir.NONE_VAL) {
@@ -4817,19 +4894,38 @@ test "Arm64SsaBackend executes fused SBFX/SXTW/SXTB, MVN-shifted, and CINC/CNEG/
         const lt0b = try f.emit(bb0, .{ .id = 0, .op = .cmp_lt, .ty = .bool_t, .a = y, .b = k0 });
         const csneg2 = try f.emit(bb0, .{ .id = 0, .op = .select, .ty = .i64_t, .a = lt0b, .b = nx_2, .c = y }); // y (5)
 
+        // 7. 1-cycle negative-Mersenne mul (`y * -3`, `y * -7`), `CMN` (`x == -y`), and const-pair CSINC/CSNEG!
+        const km3 = try f.emit(bb0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = -3 });
+        const km7 = try f.emit(bb0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = -7 });
+        const mul_m3 = try f.emit(bb0, .{ .id = 0, .op = .mul_i64, .ty = .i64_t, .a = y, .b = km3 }); // 5 * -3 = -15
+        const mul_m7 = try f.emit(bb0, .{ .id = 0, .op = .mul_i64, .ty = .i64_t, .a = y, .b = km7 }); // 5 * -7 = -35
+        const neg_y_cmn = try f.emit(bb0, .{ .id = 0, .op = .neg_i64, .ty = .i64_t, .a = y });
+        const cmn_eq = try f.emit(bb0, .{ .id = 0, .op = .cmp_eq, .ty = .bool_t, .a = x, .b = neg_y_cmn }); // 510 == -5 -> 0
+        const k10 = try f.emit(bb0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 10 });
+        const k11 = try f.emit(bb0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 11 });
+        const sel_adj = try f.emit(bb0, .{ .id = 0, .op = .select, .ty = .i64_t, .a = cmn_eq, .b = k10, .c = k11 }); // 11
+        const gt0d = try f.emit(bb0, .{ .id = 0, .op = .cmp_gt, .ty = .bool_t, .a = y, .b = k0 });
+        const k42 = try f.emit(bb0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 42 });
+        const km42 = try f.emit(bb0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = -42 });
+        const sel_negp = try f.emit(bb0, .{ .id = 0, .op = .select, .ty = .i64_t, .a = gt0d, .b = k42, .c = km42 }); // 42
+
         const s1 = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = sxtb_v, .b = mvn_s });
         const s2 = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s1, .b = cinc_v });
         const s3 = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s2, .b = cneg_v });
         const s4 = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s3, .b = cinv_v });
         const s5 = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s4, .b = csinc2 });
-        const tot = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s5, .b = csneg2 });
+        const s6 = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s5, .b = csneg2 });
+        const s7 = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s6, .b = mul_m3 });
+        const s8 = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s7, .b = mul_m7 });
+        const s9 = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s8, .b = sel_adj });
+        const tot = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s9, .b = sel_negp });
         _ = try f.emit(bb0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = tot });
         try mod.functions.append(testing.allocator, f);
     }
 
     // x = 0x1FE (510) -> sxtb(0xFE) = -2
     // y = 5 -> ~(5 << 2) = -21; cinc = 6; cneg = -5; cinv = ~5 = -6; csinc2 = 510; csneg2 = 5
-    // total = -28 + 510 + 5 = 487!
+    // mul_m3 = -15; mul_m7 = -35; sel_adj = 11; sel_negp = 42 -> delta = +3 -> total = 490!
     {
         var f = try ir.FunctionIr.init(testing.allocator, "main", .i64_t);
         const bb0 = try f.addBlock();
@@ -4837,7 +4933,7 @@ test "Arm64SsaBackend executes fused SBFX/SXTW/SXTB, MVN-shifted, and CINC/CNEG/
         const cy = try f.emit(bb0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 5 });
         const args = try f.emitCallArgs(&.{ cx, cy });
         const res = try f.emit(bb0, .{ .id = 0, .op = .call_static, .ty = .i64_t, .symbol = try f.internSymbol("signExtAndCondAlu"), .args_start = args.start, .args_len = args.len });
-        const exp = try f.emit(bb0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 487 });
+        const exp = try f.emit(bb0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 490 });
         const diff = try f.emit(bb0, .{ .id = 0, .op = .sub_i64, .ty = .i64_t, .a = res, .b = exp });
         _ = try f.emit(bb0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = diff });
         try mod.functions.append(testing.allocator, f);
