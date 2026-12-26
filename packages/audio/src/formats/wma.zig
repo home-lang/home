@@ -305,13 +305,13 @@ pub const WmaReader = struct {
 
         // Parse header sub-objects
         for (0..num_objects) |_| {
-            if (self.pos + 24 > self.data.len) break;
+            if (self.data.len - self.pos < 24) break;
 
             const obj = try AsfObjectHeader.parse(self.data[self.pos..]);
+            if (obj.size < 24 or obj.size > self.data.len - self.pos) break;
+            const obj_size: usize = @intCast(obj.size);
             const obj_data_start = self.pos + 24;
-            const obj_data_end = self.pos + @as(usize, @intCast(obj.size));
-
-            if (obj_data_end > self.data.len) break;
+            const obj_data_end = self.pos + obj_size;
 
             const obj_data = self.data[obj_data_start..obj_data_end];
 
@@ -329,10 +329,11 @@ pub const WmaReader = struct {
         }
 
         // Find data object
-        while (self.pos + 24 <= self.data.len) {
+        while (self.data.len - self.pos >= 24) {
             const obj = try AsfObjectHeader.parse(self.data[self.pos..]);
+            if (obj.size < 24 or obj.size > self.data.len - self.pos) break;
             if (obj.isData()) {
-                self.data_offset = self.pos + 50; // Data object header + packet info
+                self.data_offset = @min(self.pos + 50, self.data.len); // Data object header + packet info
                 break;
             }
             self.pos += @intCast(obj.size);
@@ -350,9 +351,9 @@ pub const WmaReader = struct {
 
         // Type-specific data offset
         const type_specific_len = std.mem.readInt(u32, data[40..44], .little);
-        if (data.len < 54 + type_specific_len) return;
+        if (type_specific_len > data.len - 54) return;
 
-        const format_data = data[54..][0..@min(type_specific_len, data.len - 54)];
+        const format_data = data[54..][0..type_specific_len];
         self.audio_format = WmaAudioFormat.parse(format_data) catch null;
     }
 

@@ -368,6 +368,7 @@ pub const OggReader = struct {
             .allocator = allocator,
         };
 
+        errdefer reader.deinit();
         try reader.parseHeaders();
         return reader;
     }
@@ -487,12 +488,49 @@ pub const OggPageWriter = struct {
         self.buffer.deinit(self.allocator);
     }
 
-    /// Write a page with given data
+    /// Write one or more OGG pages for `data` (automatically splitting payloads
+    /// larger than the 255 * 255 byte single-page lacing limit).
     pub fn writePage(
         self: *Self,
         data: []const u8,
         granule_position: i64,
         flags: PageFlags,
+    ) !void {
+        // Max bytes per Ogg page with room for a terminating 0 segment if needed
+        const max_page_payload: usize = 254 * 255;
+
+        if (data.len == 0) {
+            try self.writeSinglePage(&.{}, granule_position, flags, true);
+            return;
+        }
+
+        var offset: usize = 0;
+        var page_idx: usize = 0;
+        while (offset < data.len) : (page_idx += 1) {
+            const remaining = data.len - offset;
+            const is_last_chunk = remaining <= max_page_payload;
+            const chunk_len = if (is_last_chunk) remaining else max_page_payload;
+
+            var page_flags = flags;
+            if (page_idx > 0) {
+                page_flags.continuation = true;
+                page_flags.bos = false;
+            }
+            if (!is_last_chunk) {
+                page_flags.eos = false;
+            }
+            const page_granule: i64 = if (is_last_chunk) granule_position else -1;
+            try self.writeSinglePage(data[offset..][0..chunk_len], page_granule, page_flags, is_last_chunk);
+            offset += chunk_len;
+        }
+    }
+
+    fn writeSinglePage(
+        self: *Self,
+        data: []const u8,
+        granule_position: i64,
+        flags: PageFlags,
+        terminate_packet: bool,
     ) !void {
         // Create segment table
         var segments: std.ArrayList(u8) = .empty;
@@ -500,10 +538,10 @@ pub const OggPageWriter = struct {
 
         var remaining = data.len;
         while (remaining > 0) {
-            const seg_size: u8 = @min(255, @as(u8, @intCast(remaining)));
+            const seg_size: u8 = @intCast(@min(remaining, 255));
             try segments.append(self.allocator, seg_size);
             remaining -= seg_size;
-            if (seg_size == 255 and remaining == 0) {
+            if (terminate_packet and seg_size == 255 and remaining == 0) {
                 try segments.append(self.allocator, 0); // Terminating zero for exact multiple
             }
         }

@@ -362,6 +362,7 @@ pub const FlacReader = struct {
             .audio_data_start = 0,
             .allocator = allocator,
         };
+        errdefer reader.deinit();
 
         try reader.parseMetadata();
         return reader;
@@ -374,6 +375,7 @@ pub const FlacReader = struct {
             const header = self.data[self.pos];
             const is_last = (header & 0x80) != 0;
             const block_type: MetadataBlockType = @enumFromInt(header & 0x7F);
+            if (block_type == .invalid) return AudioError.InvalidHeader;
             self.pos += 1;
 
             const block_size = std.mem.readInt(u24, self.data[self.pos..][0..3], .big);
@@ -391,7 +393,11 @@ pub const FlacReader = struct {
                     found_streaminfo = true;
                 },
                 .vorbis_comment => {
-                    self.vorbis_comment = try VorbisComment.parse(self.allocator, block_data);
+                    const new_vc = try VorbisComment.parse(self.allocator, block_data);
+                    if (self.vorbis_comment) |*old_vc| {
+                        old_vc.deinit();
+                    }
+                    self.vorbis_comment = new_vc;
                 },
                 else => {},
             }
@@ -466,6 +472,10 @@ pub const FlacWriter = struct {
         sample_rate: u32,
         bits_per_sample: u8,
     ) !Self {
+        if (channels < 1 or channels > 8) return AudioError.UnsupportedChannelCount;
+        if (bits_per_sample < 4 or bits_per_sample > 32) return AudioError.UnsupportedBitDepth;
+        if (sample_rate == 0 or sample_rate > 0xFFFFF) return AudioError.UnsupportedSampleRate;
+
         var writer = Self{
             .buffer = .empty,
             .channels = channels,

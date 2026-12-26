@@ -89,7 +89,8 @@ pub const Mixer = struct {
         errdefer allocator.free(channel_solos);
         @memset(channel_solos, false);
 
-        const mix_buffer = try allocator.alloc(f32, buffer_size * output_channels);
+        const mix_len = std.math.mul(usize, buffer_size, output_channels) catch return error.OutOfMemory;
+        const mix_buffer = try allocator.alloc(f32, mix_len);
         errdefer allocator.free(mix_buffer);
         @memset(mix_buffer, 0);
 
@@ -158,6 +159,7 @@ pub const Mixer = struct {
 
     /// Check if track should play (considering mute/solo)
     fn shouldPlay(self: *const Self, track: usize) bool {
+        if (track >= MAX_TRACKS) return false;
         if (self.channel_mutes[track]) return false;
         if (self.hasAnySolo() and !self.channel_solos[track]) return false;
         return true;
@@ -170,7 +172,7 @@ pub const Mixer = struct {
 
     /// Add mono audio to mix
     pub fn addMono(self: *Self, track: usize, input: []const f32, pan_law: PanLaw) void {
-        if (!self.shouldPlay(track)) return;
+        if (track >= MAX_TRACKS or !self.shouldPlay(track)) return;
 
         const volume = self.channel_volumes[track];
         const gains = pan_law.getGains(self.channel_pans[track]);
@@ -192,7 +194,7 @@ pub const Mixer = struct {
 
     /// Add stereo audio to mix
     pub fn addStereo(self: *Self, track: usize, input: []const f32, pan_law: PanLaw) void {
-        if (!self.shouldPlay(track)) return;
+        if (track >= MAX_TRACKS or !self.shouldPlay(track)) return;
 
         const volume = self.channel_volumes[track];
         const gains = pan_law.getGains(self.channel_pans[track]);
@@ -280,7 +282,8 @@ pub fn mixWithClipping(a: []const f32, b: []const f32, output: []f32, volume_a: 
 
 /// Convert mono to stereo
 pub fn monoToStereo(allocator: Allocator, mono: []const f32) ![]f32 {
-    const stereo = try allocator.alloc(f32, mono.len * 2);
+    const stereo_len = std.math.mul(usize, mono.len, 2) catch return error.OutOfMemory;
+    const stereo = try allocator.alloc(f32, stereo_len);
     for (0..mono.len) |i| {
         stereo[i * 2] = mono[i];
         stereo[i * 2 + 1] = mono[i];

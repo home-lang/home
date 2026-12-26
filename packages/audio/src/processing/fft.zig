@@ -59,6 +59,10 @@ pub const WindowType = enum {
 /// Generate window function
 pub fn generateWindow(allocator: Allocator, size: usize, window_type: WindowType) ![]f32 {
     const window = try allocator.alloc(f32, size);
+    if (size <= 1) {
+        if (size == 1) window[0] = 1.0;
+        return window;
+    }
 
     const n = @as(f32, @floatFromInt(size));
 
@@ -85,10 +89,13 @@ pub fn generateWindow(allocator: Allocator, size: usize, window_type: WindowType
 }
 
 fn kaiserWindow(n: f32, size: f32, beta: f32) f32 {
-    const alpha = (size - 1) / 2.0;
+    if (size <= 1.0) return 1.0;
+    const alpha = (size - 1.0) / 2.0;
     const x = (n - alpha) / alpha;
-    const arg = beta * @sqrt(1.0 - x * x);
-    return bessel_i0(arg) / bessel_i0(beta);
+    const arg = beta * @sqrt(@max(@as(f32, 0.0), 1.0 - x * x));
+    const denom = bessel_i0(beta);
+    if (denom == 0.0) return 1.0;
+    return bessel_i0(arg) / denom;
 }
 
 fn bessel_i0(x: f32) f32 {
@@ -130,23 +137,35 @@ pub const SpectrumAnalyzer = struct {
 
     /// Create spectrum analyzer with power-of-2 FFT size
     pub fn init(allocator: Allocator, fft_size: usize, sample_rate: u32, window_type: WindowType) !Self {
-        // Verify power of 2
-        if (@popCount(fft_size) != 1) {
+        // Verify power of 2 and >= 2
+        if (fft_size < 2 or @popCount(fft_size) != 1) {
             return error.InvalidFftSize;
+        }
+        if (sample_rate == 0) {
+            return error.InvalidSampleRate;
         }
 
         const log2_size: u6 = @intCast(@ctz(fft_size));
+
+        const twiddle = try allocator.alloc(Complex, fft_size / 2);
+        errdefer allocator.free(twiddle);
+        const bit_rev = try allocator.alloc(usize, fft_size);
+        errdefer allocator.free(bit_rev);
+        const window = try generateWindow(allocator, fft_size, window_type);
+        errdefer allocator.free(window);
+        const buffer = try allocator.alloc(Complex, fft_size);
+        errdefer allocator.free(buffer);
 
         var self = Self{
             .allocator = allocator,
             .fft_size = fft_size,
             .log2_size = log2_size,
             .sample_rate = sample_rate,
-            .twiddle = try allocator.alloc(Complex, fft_size / 2),
-            .bit_rev = try allocator.alloc(usize, fft_size),
-            .window = try generateWindow(allocator, fft_size, window_type),
+            .twiddle = twiddle,
+            .bit_rev = bit_rev,
+            .window = window,
             .window_type = window_type,
-            .buffer = try allocator.alloc(Complex, fft_size),
+            .buffer = buffer,
         };
 
         // Pre-compute twiddle factors
@@ -256,7 +275,9 @@ pub const SpectrumAnalyzer = struct {
 
     /// Get bin index for frequency
     pub fn frequencyToBin(self: *const Self, freq: f32) usize {
+        if (self.sample_rate == 0 or !math.isFinite(freq)) return 0;
         const bin = freq * @as(f32, @floatFromInt(self.fft_size)) / @as(f32, @floatFromInt(self.sample_rate));
+        if (!math.isFinite(bin)) return 0;
         return @intFromFloat(@max(0, @min(bin, @as(f32, @floatFromInt(self.fft_size / 2 - 1)))));
     }
 
@@ -278,6 +299,8 @@ fn bitReverse(n: usize, bits: u6) usize {
 
 /// Find peak frequency in spectrum
 pub fn findPeakFrequency(spectrum: []const f32, sample_rate: u32, fft_size: usize) f32 {
+    if (spectrum.len == 0 or fft_size == 0) return 0.0;
+
     var max_bin: usize = 0;
     var max_val: f32 = spectrum[0];
 
@@ -294,10 +317,13 @@ pub fn findPeakFrequency(spectrum: []const f32, sample_rate: u32, fft_size: usiz
         const y1 = spectrum[max_bin];
         const y2 = spectrum[max_bin + 1];
 
-        const d = (y0 - y2) / (2.0 * (y0 - 2.0 * y1 + y2));
-        const refined_bin = @as(f32, @floatFromInt(max_bin)) + d;
+        const denom = 2.0 * (y0 - 2.0 * y1 + y2);
+        if (@abs(denom) > 1e-12) {
+            const d = (y0 - y2) / denom;
+            const refined_bin = @as(f32, @floatFromInt(max_bin)) + d;
 
-        return refined_bin * @as(f32, @floatFromInt(sample_rate)) / @as(f32, @floatFromInt(fft_size));
+            return refined_bin * @as(f32, @floatFromInt(sample_rate)) / @as(f32, @floatFromInt(fft_size));
+        }
     }
 
     return @as(f32, @floatFromInt(max_bin)) * @as(f32, @floatFromInt(sample_rate)) / @as(f32, @floatFromInt(fft_size));

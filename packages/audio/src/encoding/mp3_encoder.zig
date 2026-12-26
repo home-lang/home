@@ -122,7 +122,23 @@ pub const Mp3Encoder = struct {
     pub const GRANULE_SIZE = 576;
 
     pub fn init(allocator: Allocator, sample_rate: u32, channels: u8, quality: Mp3Quality) !Self {
+        if (channels != 1 and channels != 2) return error.InvalidChannelCount;
+        if (sample_rate != 44100 and sample_rate != 48000 and sample_rate != 32000) {
+            return error.UnsupportedSampleRate;
+        }
         const bitrate = quality.getBitrate();
+
+        const mdct_buffer = try allocator.alloc(f32, GRANULE_SIZE * 2);
+        errdefer allocator.free(mdct_buffer);
+        @memset(mdct_buffer, 0);
+
+        const prev_block = try allocator.alloc(f32, GRANULE_SIZE);
+        errdefer allocator.free(prev_block);
+        @memset(prev_block, 0);
+
+        const energy_history = try allocator.alloc(f32, 32);
+        errdefer allocator.free(energy_history);
+        @memset(energy_history, 0);
 
         return Self{
             .allocator = allocator,
@@ -131,9 +147,9 @@ pub const Mp3Encoder = struct {
             .bitrate = bitrate,
             .quality = quality,
             .output = .empty,
-            .mdct_buffer = try allocator.alloc(f32, GRANULE_SIZE * 2),
-            .prev_block = try allocator.alloc(f32, GRANULE_SIZE),
-            .energy_history = try allocator.alloc(f32, 32),
+            .mdct_buffer = mdct_buffer,
+            .prev_block = prev_block,
+            .energy_history = energy_history,
             .frame_count = 0,
             .bit_reservoir = 0,
         };
@@ -159,14 +175,16 @@ pub const Mp3Encoder = struct {
 
     /// Encode a single MP3 frame
     fn encodeFrame(self: *Self, samples: []const f32) !void {
+        // Calculate frame size and validate room for 4-byte header + side info
+        const side_info_size: usize = if (self.channels == 1) 17 else 32;
+        const frame_size = self.calculateFrameSize();
+        if (frame_size < 4 + side_info_size) return error.InvalidFrameSize;
+        const data_size = frame_size - 4; // Subtract header
+
         // Create frame header
         const header = self.createFrameHeader();
         const header_bytes = header.encode();
         try self.output.appendSlice(self.allocator, &header_bytes);
-
-        // Calculate frame size (excluding header)
-        const frame_size = self.calculateFrameSize();
-        const data_size = frame_size - 4; // Subtract header
 
         // Simplified encoding: store quantized samples
         // Real MP3 encoding involves:
@@ -250,10 +268,9 @@ pub const Mp3Encoder = struct {
         // Real MP3 uses Huffman coding with multiple tables
 
         const side_info_size: usize = if (self.channels == 1) 17 else 32;
+        if (data.len <= side_info_size) return;
         const audio_start = side_info_size;
         const audio_size = data.len - side_info_size;
-
-        if (audio_size == 0) return;
 
         // Mix to mono if needed for simplified encoding
         var mono_samples: [SAMPLES_PER_FRAME]f32 = undefined;
@@ -361,6 +378,7 @@ pub const Id3v2Writer = struct {
     fn addTextFrame(self: *Self, id: []const u8, text: []const u8) !void {
         // Text encoding byte (0 = ISO-8859-1) + text
         var data = try self.allocator.alloc(u8, 1 + text.len);
+        errdefer self.allocator.free(data);
         data[0] = 0; // ISO-8859-1 encoding
         @memcpy(data[1..], text);
 

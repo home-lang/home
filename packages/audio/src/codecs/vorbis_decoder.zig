@@ -236,6 +236,10 @@ pub const VorbisDecoder = struct {
     const Self = @This();
 
     pub fn init(allocator: Allocator, channels: u8, sample_rate: u32, blocksize_short: u16, blocksize_long: u16) !Self {
+        if (channels == 0 or sample_rate == 0 or blocksize_short < 64 or blocksize_short > blocksize_long) {
+            return error.InvalidVorbisSetup;
+        }
+
         const setup = VorbisSetup{
             .allocator = allocator,
             .channels = channels,
@@ -253,11 +257,15 @@ pub const VorbisDecoder = struct {
             .modes = &[_]Mode{},
         };
 
-        const previous_window = try allocator.alloc(f32, blocksize_long * channels);
+        const prev_len = std.math.mul(usize, blocksize_long, channels) catch return error.OutOfMemory;
+        const previous_window = try allocator.alloc(f32, prev_len);
+        errdefer allocator.free(previous_window);
         @memset(previous_window, 0);
 
         const mdct_window_short = try allocator.alloc(f32, blocksize_short);
+        errdefer allocator.free(mdct_window_short);
         const mdct_window_long = try allocator.alloc(f32, blocksize_long);
+        errdefer allocator.free(mdct_window_long);
 
         // Initialize Vorbis windows
         for (0..blocksize_short) |i| {

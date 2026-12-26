@@ -288,18 +288,26 @@ pub const OpusDecoder = struct {
 
     /// Decode one Opus packet
     pub fn decode(self: *Self, packet: []const u8, output: []f32, frame_size: usize) !usize {
+        if (frame_size > output.len) return error.BufferTooSmall;
         if (packet.len == 0) {
             // Packet loss - apply concealment
             return self.concealLoss(output, frame_size);
         }
 
-        // Parse TOC (Table of Contents) byte
+        // Parse RFC 6716 TOC (Table of Contents) byte:
+        // bits 7..3 = config (0..31):
+        //   0..11  => SILK-only (NB/MB/WB)
+        //   12..15 => Hybrid (SWB/FB)
+        //   16..31 => CELT-only (NB/WB/SWB/FB)
         const toc = packet[0];
-        const mode: OpusMode = @enumFromInt((toc >> 6) & 0x03);
-        const bandwidth: OpusBandwidth = @enumFromInt((toc >> 3) & 0x07);
+        const config: u5 = @truncate(toc >> 3);
+        const mode: OpusMode = if (config < 12)
+            .silk_only
+        else if (config < 16)
+            .hybrid
+        else
+            .celt_only;
         const frame_count = (toc & 0x03);
-
-        _ = bandwidth;
         _ = frame_count;
 
         // Decode based on mode
@@ -334,11 +342,13 @@ pub const OpusDecoder = struct {
         // Decode SILK (low frequencies)
         const silk_output = try self.allocator.alloc(f32, frame_size);
         defer self.allocator.free(silk_output);
+        @memset(silk_output, 0);
         try self.silk.decode(packet, silk_output, frame_size);
 
         // Decode CELT (high frequencies)
         const celt_output = try self.allocator.alloc(f32, frame_size);
         defer self.allocator.free(celt_output);
+        @memset(celt_output, 0);
         try self.celt.decode(packet, celt_output, frame_size);
 
         // Combine outputs (simplified - real implementation uses QMF filterbank)

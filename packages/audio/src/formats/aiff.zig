@@ -263,6 +263,8 @@ pub const AiffReader = struct {
             const chunk_size = std.mem.readInt(u32, self.data[self.pos + 4 ..][0..4], .big);
             self.pos += 8;
 
+            if (chunk_size > self.data.len - self.pos) return AudioError.TruncatedData;
+
             if (std.mem.eql(u8, chunk_id, &COMM_CHUNK)) {
                 try self.parseCommChunk(chunk_size);
                 found_comm = true;
@@ -273,7 +275,7 @@ pub const AiffReader = struct {
                 // Skip unknown chunks
                 self.pos += chunk_size;
                 // Align to word boundary
-                if (chunk_size % 2 != 0) self.pos += 1;
+                if (chunk_size % 2 != 0 and self.pos < self.data.len) self.pos += 1;
             }
         }
 
@@ -283,52 +285,70 @@ pub const AiffReader = struct {
 
     fn parseCommChunk(self: *Self, size: u32) !void {
         const min_size: u32 = if (self.header.is_aifc) 22 else 18;
-        if (size < min_size) return AudioError.InvalidHeader;
+        if (size < min_size or size > self.data.len - self.pos) return AudioError.InvalidHeader;
 
         self.header.channels = std.mem.readInt(i16, self.data[self.pos..][0..2], .big);
         self.header.num_frames = std.mem.readInt(u32, self.data[self.pos + 2 ..][0..4], .big);
         self.header.bits_per_sample = std.mem.readInt(i16, self.data[self.pos + 6 ..][0..2], .big);
 
+        if (self.header.channels < 1 or self.header.channels > 255) return AudioError.InvalidHeader;
+
         // Sample rate is 80-bit extended precision
         self.header.sample_rate = extendedToDouble(self.data[self.pos + 8 ..][0..10].*);
+        if (!std.math.isFinite(self.header.sample_rate) or self.header.sample_rate <= 0 or self.header.sample_rate > 10_000_000.0) {
+            return AudioError.InvalidHeader;
+        }
 
         if (self.header.is_aifc and size >= 22) {
             self.header.compression_type = self.data[self.pos + 18 ..][0..4].*;
         }
 
         self.pos += size;
-        if (size % 2 != 0) self.pos += 1;
+        if (size % 2 != 0 and self.pos < self.data.len) self.pos += 1;
     }
 
     fn parseSsndChunk(self: *Self, size: u32) !void {
-        if (size < 8) return AudioError.InvalidHeader;
+        if (size < 8 or size > self.data.len - self.pos) return AudioError.InvalidHeader;
 
         self.header.block_offset = std.mem.readInt(u32, self.data[self.pos..][0..4], .big);
         self.header.block_size = std.mem.readInt(u32, self.data[self.pos + 4 ..][0..4], .big);
 
         self.pos += 8;
-        self.header.data_offset = self.pos + self.header.block_offset;
-        self.header.data_size = size - 8;
+        const payload_size = size - 8;
+        if (self.header.block_offset > payload_size) return AudioError.InvalidHeader;
 
-        self.pos += size - 8;
-        if ((size - 8) % 2 != 0) self.pos += 1;
+        self.header.data_offset = self.pos + self.header.block_offset;
+        self.header.data_size = payload_size - self.header.block_offset;
+
+        self.pos += payload_size;
+        if (payload_size % 2 != 0 and self.pos < self.data.len) self.pos += 1;
     }
 
     /// Read audio frames
     pub fn readFrames(self: *Self, max_samples: u64) !?AudioFrame {
         const sample_format = self.header.getSampleFormat() orelse return AudioError.UnsupportedFormat;
         const bytes_per_sample = sample_format.bytesPerSample();
+        if (self.header.channels < 1 or self.header.channels > 255) return AudioError.InvalidHeader;
+        if (!std.math.isFinite(self.header.sample_rate) or self.header.sample_rate <= 0 or self.header.sample_rate > 10_000_000.0) {
+            return AudioError.InvalidHeader;
+        }
         const channels: u8 = @intCast(self.header.channels);
+        const sample_rate: u32 = @intFromFloat(self.header.sample_rate);
 
         if (self.samples_read >= self.header.num_frames) return null;
 
         const remaining = self.header.num_frames - @as(u32, @intCast(self.samples_read));
         const samples_to_read: u64 = @min(max_samples, remaining);
 
-        const data_start: usize = @intCast(self.header.data_offset + self.samples_read * channels * bytes_per_sample);
-        const data_len: usize = @intCast(samples_to_read * channels * bytes_per_sample);
+        const frame_bytes: u64 = @as(u64, channels) * bytes_per_sample;
+        const sample_byte_offset = std.math.mul(u64, self.samples_read, frame_bytes) catch return AudioError.TruncatedData;
+        const data_start_u64 = std.math.add(u64, self.header.data_offset, sample_byte_offset) catch return AudioError.TruncatedData;
+        const data_len_u64 = std.math.mul(u64, samples_to_read, frame_bytes) catch return AudioError.TruncatedData;
 
-        if (data_start + data_len > self.data.len) {
+        const data_start = std.math.cast(usize, data_start_u64) orelse return AudioError.TruncatedData;
+        const data_len = std.math.cast(usize, data_len_u64) orelse return AudioError.TruncatedData;
+
+        if (data_start > self.data.len or data_len > self.data.len - data_start) {
             return AudioError.TruncatedData;
         }
 
@@ -341,10 +361,10 @@ pub const AiffReader = struct {
             samples_to_read,
             sample_format,
             channels,
-            @intFromFloat(self.header.sample_rate),
+            sample_rate,
         );
 
-        audio_frame.pts = Timestamp.fromSamples(self.samples_read, @intFromFloat(self.header.sample_rate));
+        audio_frame.pts = Timestamp.fromSamples(self.samples_read, sample_rate);
         self.samples_read += samples_to_read;
 
         return audio_frame;

@@ -64,6 +64,15 @@ pub const ParametricBand = struct {
 
     /// Compute biquad coefficients for given sample rate
     pub fn computeCoefficients(self: *Self, sample_rate: u32) void {
+        if (sample_rate == 0 or
+            !math.isFinite(self.frequency) or self.frequency <= 0 or
+            !math.isFinite(self.q) or self.q <= 0 or
+            !math.isFinite(self.gain_db))
+        {
+            self.coeffs = .{ .b0 = 1, .b1 = 0, .b2 = 0, .a1 = 0, .a2 = 0 };
+            return;
+        }
+
         const w0 = 2.0 * math.pi * @as(f64, self.frequency) / @as(f64, @floatFromInt(sample_rate));
         const cos_w0 = @cos(w0);
         const sin_w0 = @sin(w0);
@@ -147,6 +156,11 @@ pub const ParametricBand = struct {
         }
 
         // Normalize coefficients
+        if (!math.isFinite(a0) or @abs(a0) < 1e-12) {
+            self.coeffs = .{ .b0 = 1, .b1 = 0, .b2 = 0, .a1 = 0, .a2 = 0 };
+            return;
+        }
+
         self.coeffs = .{
             .b0 = b0 / a0,
             .b1 = b1 / a0,
@@ -193,6 +207,7 @@ pub const ParametricEQ = struct {
     sample_rate: u32,
     channels: u8,
     bands: []ParametricBand,
+    bands_capacity: usize,
     output_gain: f32,
 
     const Self = @This();
@@ -200,17 +215,21 @@ pub const ParametricEQ = struct {
     pub const MAX_BANDS = 8;
 
     pub fn init(allocator: Allocator, sample_rate: u32, channels: u8) !Self {
+        if (sample_rate == 0 or channels == 0) return error.InvalidParameter;
         return Self{
             .allocator = allocator,
             .sample_rate = sample_rate,
             .channels = channels,
-            .bands = try allocator.alloc(ParametricBand, 0),
+            .bands = &.{},
+            .bands_capacity = 0,
             .output_gain = 1.0,
         };
     }
 
     pub fn deinit(self: *Self) void {
-        self.allocator.free(self.bands);
+        if (self.bands_capacity > 0) {
+            self.allocator.free(self.bands.ptr[0..self.bands_capacity]);
+        }
     }
 
     /// Add a new band
@@ -224,8 +243,11 @@ pub const ParametricEQ = struct {
         band.computeCoefficients(self.sample_rate);
         new_bands[self.bands.len] = band;
 
-        self.allocator.free(self.bands);
+        if (self.bands_capacity > 0) {
+            self.allocator.free(self.bands.ptr[0..self.bands_capacity]);
+        }
         self.bands = new_bands;
+        self.bands_capacity = new_bands.len;
     }
 
     /// Remove a band
@@ -235,7 +257,21 @@ pub const ParametricEQ = struct {
         for (index..self.bands.len - 1) |i| {
             self.bands[i] = self.bands[i + 1];
         }
-        self.bands = self.allocator.realloc(self.bands, self.bands.len - 1) catch self.bands;
+        const new_len = self.bands.len - 1;
+        if (new_len == 0) {
+            if (self.bands_capacity > 0) {
+                self.allocator.free(self.bands.ptr[0..self.bands_capacity]);
+            }
+            self.bands = &.{};
+            self.bands_capacity = 0;
+            return;
+        }
+        if (self.allocator.realloc(self.bands.ptr[0..self.bands_capacity], new_len)) |shrunk| {
+            self.bands = shrunk;
+            self.bands_capacity = shrunk.len;
+        } else |_| {
+            self.bands = self.bands[0..new_len];
+        }
     }
 
     /// Update band parameters
@@ -250,6 +286,7 @@ pub const ParametricEQ = struct {
 
     /// Process audio buffer
     pub fn process(self: *Self, buffer: []f32) void {
+        if (self.channels == 0) return;
         const frame_count = buffer.len / self.channels;
 
         for (0..frame_count) |frame| {
@@ -282,8 +319,11 @@ pub const ParametricEQ = struct {
     /// Create common presets
     pub fn preset(self: *Self, name: PresetType) !void {
         // Clear existing bands
-        self.allocator.free(self.bands);
-        self.bands = try self.allocator.alloc(ParametricBand, 0);
+        if (self.bands_capacity > 0) {
+            self.allocator.free(self.bands.ptr[0..self.bands_capacity]);
+        }
+        self.bands = &.{};
+        self.bands_capacity = 0;
 
         switch (name) {
             .flat => {},
@@ -356,6 +396,7 @@ pub const GraphicEQ = struct {
     }
 
     fn initWithFreqs(allocator: Allocator, sample_rate: u32, channels: u8, freqs: []const f32) !Self {
+        if (sample_rate == 0 or channels == 0) return error.InvalidParameter;
         var bands = try allocator.alloc(ParametricBand, freqs.len);
 
         for (freqs, 0..) |freq, i| {
@@ -405,6 +446,7 @@ pub const GraphicEQ = struct {
 
     /// Process audio buffer
     pub fn process(self: *Self, buffer: []f32) void {
+        if (self.channels == 0) return;
         const frame_count = buffer.len / self.channels;
 
         for (0..frame_count) |frame| {

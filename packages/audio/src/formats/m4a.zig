@@ -131,6 +131,7 @@ pub const M4aReader = struct {
             .mdat_size = 0,
         };
 
+        errdefer self.deinit();
         try self.parseTopLevel();
         return self;
     }
@@ -166,9 +167,18 @@ pub const M4aReader = struct {
 
     /// Skip bytes
     fn skip(self: *Self, count: u64) bool {
-        if (self.pos + count > self.data.len) return false;
+        if (count > self.data.len - self.pos) return false;
         self.pos += @intCast(count);
         return true;
+    }
+
+    /// Compute validated end offset of a box within `limit`, guaranteeing forward progress.
+    fn computeBoxEnd(start_pos: usize, header: BoxHeader, limit: usize) ?usize {
+        if (header.size < header.header_size) return null;
+        const size_usize = std.math.cast(usize, header.size) orelse return limit;
+        const end = if (size_usize > limit - start_pos) limit else start_pos + size_usize;
+        if (end <= start_pos) return null;
+        return end;
     }
 
     /// Read box header
@@ -180,20 +190,23 @@ pub const M4aReader = struct {
             // Extended size (64-bit)
             const ext_high = self.readU32() orelse return null;
             const ext_low = self.readU32() orelse return null;
+            const ext_size = (@as(u64, ext_high) << 32) | ext_low;
+            if (ext_size < 16) return null;
             return .{
-                .size = (@as(u64, ext_high) << 32) | ext_low,
+                .size = ext_size,
                 .box_type = box_type.*,
                 .header_size = 16,
             };
         } else if (size32 == 0) {
             // Size extends to end of file
             return .{
-                .size = self.data.len - self.pos + 8,
+                .size = (self.data.len - self.pos) + 8,
                 .box_type = box_type.*,
                 .header_size = 8,
             };
         }
 
+        if (size32 < 8) return null;
         return .{
             .size = size32,
             .box_type = box_type.*,
@@ -206,38 +219,39 @@ pub const M4aReader = struct {
         while (self.pos < self.data.len) {
             const start_pos = self.pos;
             const header = self.readBoxHeader() orelse break;
-            const content_size = header.size -| header.header_size;
+            const box_end = computeBoxEnd(start_pos, header, self.data.len) orelse break;
+            const content_size = box_end - self.pos;
 
             if (std.mem.eql(u8, &header.box_type, &BOX_MOOV)) {
-                const end_pos = start_pos + header.size;
-                try self.parseMoov(end_pos);
-                self.pos = @intCast(end_pos);
+                try self.parseMoov(box_end);
+                self.pos = box_end;
             } else if (std.mem.eql(u8, &header.box_type, &BOX_MDAT)) {
                 self.mdat_offset = self.pos;
                 self.mdat_size = content_size;
-                if (!self.skip(content_size)) break;
+                self.pos = box_end;
             } else {
-                if (!self.skip(content_size)) break;
+                self.pos = box_end;
             }
         }
     }
 
     /// Parse moov atom (movie container)
-    fn parseMoov(self: *Self, end_pos: u64) !void {
-        while (self.pos < end_pos) {
+    fn parseMoov(self: *Self, end_pos: usize) !void {
+        const limit = @min(end_pos, self.data.len);
+        while (self.pos < limit) {
             const start_pos = self.pos;
             const header = self.readBoxHeader() orelse break;
-            const box_end = start_pos + header.size;
+            const box_end = computeBoxEnd(start_pos, header, limit) orelse break;
 
             if (std.mem.eql(u8, &header.box_type, &BOX_MVHD)) {
-                try self.parseMvhd(header.size -| header.header_size);
+                try self.parseMvhd(box_end - self.pos);
             } else if (std.mem.eql(u8, &header.box_type, &BOX_TRAK)) {
                 try self.parseTrak(box_end);
             } else if (std.mem.eql(u8, &header.box_type, &BOX_UDTA)) {
                 try self.parseUdta(box_end);
             }
 
-            self.pos = @intCast(box_end);
+            self.pos = box_end;
         }
     }
 
@@ -255,7 +269,8 @@ pub const M4aReader = struct {
             const duration32 = self.readU32() orelse return;
 
             if (self.time_scale > 0) {
-                self.duration_ns = @as(u64, duration32) * 1_000_000_000 / self.time_scale;
+                const ns128 = (@as(u128, duration32) * 1_000_000_000) / self.time_scale;
+                self.duration_ns = @intCast(@min(ns128, std.math.maxInt(u64)));
             }
         } else {
             // 64-bit times
@@ -266,37 +281,40 @@ pub const M4aReader = struct {
             const duration64 = (@as(u64, dur_high) << 32) | dur_low;
 
             if (self.time_scale > 0) {
-                self.duration_ns = duration64 * 1_000_000_000 / self.time_scale;
+                const ns128 = (@as(u128, duration64) * 1_000_000_000) / self.time_scale;
+                self.duration_ns = @intCast(@min(ns128, std.math.maxInt(u64)));
             }
         }
     }
 
     /// Parse trak atom (track container)
-    fn parseTrak(self: *Self, end_pos: u64) !void {
-        while (self.pos < end_pos) {
+    fn parseTrak(self: *Self, end_pos: usize) !void {
+        const limit = @min(end_pos, self.data.len);
+        while (self.pos < limit) {
             const start_pos = self.pos;
             const header = self.readBoxHeader() orelse break;
-            const box_end = start_pos + header.size;
+            const box_end = computeBoxEnd(start_pos, header, limit) orelse break;
 
             if (std.mem.eql(u8, &header.box_type, &BOX_MDIA)) {
                 try self.parseMdia(box_end);
             }
 
-            self.pos = @intCast(box_end);
+            self.pos = box_end;
         }
     }
 
     /// Parse mdia atom (media container)
-    fn parseMdia(self: *Self, end_pos: u64) !void {
+    fn parseMdia(self: *Self, end_pos: usize) !void {
+        const limit = @min(end_pos, self.data.len);
         var is_audio = false;
 
-        while (self.pos < end_pos) {
+        while (self.pos < limit) {
             const start_pos = self.pos;
             const header = self.readBoxHeader() orelse break;
-            const box_end = start_pos + header.size;
+            const box_end = computeBoxEnd(start_pos, header, limit) orelse break;
 
             if (std.mem.eql(u8, &header.box_type, &BOX_MDHD)) {
-                try self.parseMdhd(header.size -| header.header_size);
+                try self.parseMdhd(box_end - self.pos);
             } else if (std.mem.eql(u8, &header.box_type, &BOX_HDLR)) {
                 is_audio = self.parseHdlr();
             } else if (std.mem.eql(u8, &header.box_type, &BOX_MINF)) {
@@ -305,7 +323,7 @@ pub const M4aReader = struct {
                 }
             }
 
-            self.pos = @intCast(box_end);
+            self.pos = box_end;
         }
     }
 
@@ -346,26 +364,28 @@ pub const M4aReader = struct {
     }
 
     /// Parse minf atom (media info)
-    fn parseMinf(self: *Self, end_pos: u64) !void {
-        while (self.pos < end_pos) {
+    fn parseMinf(self: *Self, end_pos: usize) !void {
+        const limit = @min(end_pos, self.data.len);
+        while (self.pos < limit) {
             const start_pos = self.pos;
             const header = self.readBoxHeader() orelse break;
-            const box_end = start_pos + header.size;
+            const box_end = computeBoxEnd(start_pos, header, limit) orelse break;
 
             if (std.mem.eql(u8, &header.box_type, &BOX_STBL)) {
                 try self.parseStbl(box_end);
             }
 
-            self.pos = @intCast(box_end);
+            self.pos = box_end;
         }
     }
 
     /// Parse stbl atom (sample table)
-    fn parseStbl(self: *Self, end_pos: u64) !void {
-        while (self.pos < end_pos) {
+    fn parseStbl(self: *Self, end_pos: usize) !void {
+        const limit = @min(end_pos, self.data.len);
+        while (self.pos < limit) {
             const start_pos = self.pos;
             const header = self.readBoxHeader() orelse break;
-            const box_end = start_pos + header.size;
+            const box_end = computeBoxEnd(start_pos, header, limit) orelse break;
 
             if (std.mem.eql(u8, &header.box_type, &BOX_STSD)) {
                 try self.parseStsd(box_end);
@@ -373,21 +393,22 @@ pub const M4aReader = struct {
                 self.parseStsz();
             }
 
-            self.pos = @intCast(box_end);
+            self.pos = box_end;
         }
     }
 
     /// Parse stsd atom (sample description)
-    fn parseStsd(self: *Self, end_pos: u64) !void {
-        _ = self.readBytes(4); // version/flags
+    fn parseStsd(self: *Self, end_pos: usize) !void {
+        const limit = @min(end_pos, self.data.len);
+        _ = self.readBytes(4) orelse return; // version/flags
         const entry_count = self.readU32() orelse return;
 
         for (0..entry_count) |_| {
-            if (self.pos >= end_pos) break;
+            if (self.pos >= limit) break;
 
             const start_pos = self.pos;
             const header = self.readBoxHeader() orelse break;
-            const entry_end = start_pos + header.size;
+            const entry_end = computeBoxEnd(start_pos, header, limit) orelse break;
 
             if (std.mem.eql(u8, &header.box_type, &SAMPLE_MP4A)) {
                 try self.parseMp4aEntry(entry_end);
@@ -404,27 +425,30 @@ pub const M4aReader = struct {
                 self.codec = .flac;
             }
 
-            self.pos = @intCast(entry_end);
+            self.pos = entry_end;
         }
     }
 
     /// Parse mp4a audio sample entry
-    fn parseMp4aEntry(self: *Self, end_pos: u64) !void {
+    fn parseMp4aEntry(self: *Self, end_pos: usize) !void {
+        const limit = @min(end_pos, self.data.len);
         // Skip reserved (6) + data_ref_index (2) + reserved (8) = 16
         if (!self.skip(16)) return;
 
-        self.channels = @intCast(self.readU16() orelse return);
-        self.bits_per_sample = @intCast(self.readU16() orelse return);
+        const ch = self.readU16() orelse return;
+        const bps = self.readU16() orelse return;
+        self.channels = @intCast(@min(ch, 255));
+        self.bits_per_sample = @intCast(@min(bps, 255));
 
         if (!self.skip(4)) return; // reserved
         const sample_rate_fixed = self.readU32() orelse return;
         self.sample_rate = sample_rate_fixed >> 16; // Fixed point 16.16
 
         // Parse child boxes (esds for AAC codec info)
-        while (self.pos < end_pos) {
+        while (self.pos < limit) {
             const start_pos = self.pos;
             const header = self.readBoxHeader() orelse break;
-            const box_end = start_pos + header.size;
+            const box_end = computeBoxEnd(start_pos, header, limit) orelse break;
 
             if (std.mem.eql(u8, &header.box_type, &BOX_ESDS)) {
                 self.parseEsds();
@@ -433,7 +457,7 @@ pub const M4aReader = struct {
                 self.parseAlacBox();
             }
 
-            self.pos = @intCast(box_end);
+            self.pos = box_end;
         }
     }
 
@@ -508,12 +532,14 @@ pub const M4aReader = struct {
     }
 
     /// Parse ALAC sample entry
-    fn parseAlacEntry(self: *Self, end_pos: u64) !void {
+    fn parseAlacEntry(self: *Self, end_pos: usize) !void {
         // Skip reserved (6) + data_ref_index (2) + reserved (8) = 16
         if (!self.skip(16)) return;
 
-        self.channels = @intCast(self.readU16() orelse return);
-        self.bits_per_sample = @intCast(self.readU16() orelse return);
+        const ch = self.readU16() orelse return;
+        const bps = self.readU16() orelse return;
+        self.channels = @intCast(@min(ch, 255));
+        self.bits_per_sample = @intCast(@min(bps, 255));
 
         if (!self.skip(4)) return; // reserved
         const sample_rate_fixed = self.readU32() orelse return;
@@ -523,13 +549,15 @@ pub const M4aReader = struct {
         while (self.pos < end_pos) {
             const start_pos = self.pos;
             const header = self.readBoxHeader() orelse break;
-            const box_end = start_pos + header.size;
+            const raw_end = if (header.size == 0) end_pos else std.math.add(u64, start_pos, header.size) catch end_pos;
+            const box_end: usize = @intCast(@min(raw_end, @as(u64, end_pos)));
+            if (box_end <= start_pos) break;
 
             if (std.mem.eql(u8, &header.box_type, &BOX_ALAC)) {
                 self.parseAlacBox();
             }
 
-            self.pos = @intCast(box_end);
+            self.pos = box_end;
         }
     }
 

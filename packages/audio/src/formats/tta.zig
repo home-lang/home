@@ -120,8 +120,9 @@ pub const TtaReader = struct {
         // CRC32 of header
         self.crc32 = self.readU32Le() orelse return AudioError.TruncatedData;
 
-        // Calculate number of frames
-        self.num_frames = (self.data_length + SAMPLES_PER_FRAME - 1) / SAMPLES_PER_FRAME;
+        // Calculate number of frames (use u64 to prevent u32 overflow on large data_length)
+        const frames_u64 = (@as(u64, self.data_length) + SAMPLES_PER_FRAME - 1) / SAMPLES_PER_FRAME;
+        self.num_frames = std.math.cast(u32, frames_u64) orelse return AudioError.InvalidHeader;
 
         // Seek table starts after header
         self.seek_table_offset = self.pos;
@@ -140,7 +141,7 @@ pub const TtaReader = struct {
 
     /// Get channel layout
     pub fn getChannelLayout(self: *const Self) ChannelLayout {
-        return ChannelLayout.fromChannelCount(@intCast(self.channels));
+        return ChannelLayout.fromChannelCount(@intCast(@min(self.channels, 255)));
     }
 
     /// Get duration
@@ -157,7 +158,7 @@ pub const TtaReader = struct {
 
     /// Get channel count
     pub fn getChannels(self: *const Self) u8 {
-        return @intCast(self.channels);
+        return @intCast(@min(self.channels, 255));
     }
 
     /// Get bits per sample

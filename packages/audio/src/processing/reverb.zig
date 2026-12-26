@@ -205,8 +205,15 @@ pub const Reverb = struct {
     const STEREO_SPREAD = 23;
 
     pub fn init(allocator: Allocator, sample_rate: u32) !Self {
+        if (sample_rate < 1000) return error.InvalidSampleRate;
+
         const scale = @as(f32, @floatFromInt(sample_rate)) / 44100.0;
-        const max_predelay = @as(usize, @intFromFloat(0.1 * @as(f32, @floatFromInt(sample_rate)))); // 100ms max
+        const max_predelay = @max(@as(usize, 1), @as(usize, @intFromFloat(0.1 * @as(f32, @floatFromInt(sample_rate))))); // 100ms max
+
+        const predelay_l = try allocator.alloc(f32, max_predelay);
+        errdefer allocator.free(predelay_l);
+        const predelay_r = try allocator.alloc(f32, max_predelay);
+        errdefer allocator.free(predelay_r);
 
         var self = Self{
             .allocator = allocator,
@@ -215,8 +222,8 @@ pub const Reverb = struct {
             .comb_r = undefined,
             .allpass_l = undefined,
             .allpass_r = undefined,
-            .predelay_l = try allocator.alloc(f32, max_predelay),
-            .predelay_r = try allocator.alloc(f32, max_predelay),
+            .predelay_l = predelay_l,
+            .predelay_r = predelay_r,
             .predelay_index = 0,
             .predelay_samples = 0,
             .params = ReverbParams{},
@@ -226,20 +233,35 @@ pub const Reverb = struct {
         @memset(self.predelay_l, 0);
         @memset(self.predelay_r, 0);
 
+        var comb_l_init: usize = 0;
+        var comb_r_init: usize = 0;
+        var allpass_l_init: usize = 0;
+        var allpass_r_init: usize = 0;
+        errdefer {
+            for (self.comb_l[0..comb_l_init]) |*c| c.deinit(allocator);
+            for (self.comb_r[0..comb_r_init]) |*c| c.deinit(allocator);
+            for (self.allpass_l[0..allpass_l_init]) |*a| a.deinit(allocator);
+            for (self.allpass_r[0..allpass_r_init]) |*a| a.deinit(allocator);
+        }
+
         // Initialize comb filters
         for (0..4) |i| {
-            const size_l = @as(usize, @intFromFloat(@as(f32, @floatFromInt(COMB_TUNINGS[i])) * scale));
-            const size_r = @as(usize, @intFromFloat(@as(f32, @floatFromInt(COMB_TUNINGS[i] + STEREO_SPREAD)) * scale));
+            const size_l = @max(@as(usize, 1), @as(usize, @intFromFloat(@as(f32, @floatFromInt(COMB_TUNINGS[i])) * scale)));
+            const size_r = @max(@as(usize, 1), @as(usize, @intFromFloat(@as(f32, @floatFromInt(COMB_TUNINGS[i] + STEREO_SPREAD)) * scale)));
             self.comb_l[i] = try CombFilter.init(allocator, size_l);
+            comb_l_init += 1;
             self.comb_r[i] = try CombFilter.init(allocator, size_r);
+            comb_r_init += 1;
         }
 
         // Initialize allpass filters
         for (0..2) |i| {
-            const size_l = @as(usize, @intFromFloat(@as(f32, @floatFromInt(ALLPASS_TUNINGS[i])) * scale));
-            const size_r = @as(usize, @intFromFloat(@as(f32, @floatFromInt(ALLPASS_TUNINGS[i] + STEREO_SPREAD)) * scale));
+            const size_l = @max(@as(usize, 1), @as(usize, @intFromFloat(@as(f32, @floatFromInt(ALLPASS_TUNINGS[i])) * scale)));
+            const size_r = @max(@as(usize, 1), @as(usize, @intFromFloat(@as(f32, @floatFromInt(ALLPASS_TUNINGS[i] + STEREO_SPREAD)) * scale)));
             self.allpass_l[i] = try AllpassFilter.init(allocator, size_l);
+            allpass_l_init += 1;
             self.allpass_r[i] = try AllpassFilter.init(allocator, size_r);
+            allpass_r_init += 1;
         }
 
         return self;

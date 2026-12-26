@@ -102,6 +102,7 @@ pub const CafReader = struct {
             .album = null,
         };
 
+        errdefer self.deinit();
         try self.parseHeader();
         return self;
     }
@@ -153,21 +154,33 @@ pub const CafReader = struct {
         // Parse chunks
         while (self.pos < self.data.len) {
             const chunk_type = self.readBytes(4) orelse break;
-            const chunk_size = self.readU64Be() orelse break;
+            const raw_chunk_size = self.readU64Be() orelse break;
             const chunk_start = self.pos;
+            const remaining = self.data.len - chunk_start;
+
+            // CAF uses -1 (maxInt(u64)) for a data chunk extending to EOF.
+            const effective_size: usize = if (raw_chunk_size == std.math.maxInt(u64))
+                remaining
+            else if (raw_chunk_size > remaining)
+                remaining
+            else
+                @intCast(raw_chunk_size);
+            const next_pos = chunk_start + effective_size;
 
             if (std.mem.eql(u8, chunk_type, &CHUNK_DESC)) {
                 try self.parseDescChunk();
             } else if (std.mem.eql(u8, chunk_type, &CHUNK_DATA)) {
-                _ = self.readU32Be(); // edit count
-                self.data_offset = self.pos;
-                self.data_size = chunk_size - 4;
+                if (effective_size >= 4) {
+                    _ = self.readU32Be(); // edit count
+                    self.data_offset = self.pos;
+                    self.data_size = effective_size - 4;
+                }
             } else if (std.mem.eql(u8, chunk_type, &CHUNK_INFO)) {
-                try self.parseInfoChunk(chunk_size);
+                try self.parseInfoChunk(next_pos);
             }
 
             // Move to next chunk
-            self.pos = chunk_start + @as(usize, @intCast(chunk_size));
+            self.pos = next_pos;
         }
     }
 
@@ -181,36 +194,44 @@ pub const CafReader = struct {
         self.bits_per_channel = self.readU32Be() orelse return;
     }
 
-    fn parseInfoChunk(self: *Self, size: u64) !void {
-        const end_pos = self.pos + @as(usize, @intCast(size));
+    fn parseInfoChunk(self: *Self, end_pos: usize) !void {
+        const clamped_end = @min(end_pos, self.data.len);
         const num_entries = self.readU32Be() orelse return;
 
         for (0..num_entries) |_| {
-            if (self.pos >= end_pos) break;
+            if (self.pos >= clamped_end) break;
 
             // Read null-terminated key
             const key_start = self.pos;
-            while (self.pos < end_pos and self.data[self.pos] != 0) {
+            while (self.pos < clamped_end and self.data[self.pos] != 0) {
                 self.pos += 1;
             }
             const key = self.data[key_start..self.pos];
-            self.pos += 1; // Skip null
+            if (self.pos < clamped_end) self.pos += 1; // Skip null
+
+            if (self.pos >= clamped_end) break;
 
             // Read null-terminated value
             const val_start = self.pos;
-            while (self.pos < end_pos and self.data[self.pos] != 0) {
+            while (self.pos < clamped_end and self.data[self.pos] != 0) {
                 self.pos += 1;
             }
             const value = self.data[val_start..self.pos];
-            self.pos += 1; // Skip null
+            if (self.pos < clamped_end) self.pos += 1; // Skip null
 
-            // Store known keys
+            // Store known keys (free any previous tag value before overwriting)
             if (std.mem.eql(u8, key, "title")) {
-                self.title = try self.allocator.dupe(u8, value);
+                const dup = try self.allocator.dupe(u8, value);
+                if (self.title) |old| self.allocator.free(old);
+                self.title = dup;
             } else if (std.mem.eql(u8, key, "artist")) {
-                self.artist = try self.allocator.dupe(u8, value);
+                const dup = try self.allocator.dupe(u8, value);
+                if (self.artist) |old| self.allocator.free(old);
+                self.artist = dup;
             } else if (std.mem.eql(u8, key, "album")) {
-                self.album = try self.allocator.dupe(u8, value);
+                const dup = try self.allocator.dupe(u8, value);
+                if (self.album) |old| self.allocator.free(old);
+                self.album = dup;
             }
         }
     }
@@ -239,35 +260,44 @@ pub const CafReader = struct {
 
     /// Get channel layout
     pub fn getChannelLayout(self: *const Self) ChannelLayout {
-        return ChannelLayout.fromChannelCount(@intCast(self.channels_per_frame));
+        return ChannelLayout.fromChannelCount(self.getChannels());
     }
 
     /// Get duration
     pub fn getDuration(self: *const Self) Duration {
-        if (self.sample_rate == 0 or self.bytes_per_packet == 0) return Duration.ZERO;
+        if (!std.math.isFinite(self.sample_rate) or self.sample_rate <= 0) return Duration.ZERO;
 
-        const total_frames = if (self.frames_per_packet > 0)
-            (self.data_size / self.bytes_per_packet) * self.frames_per_packet
-        else
-            self.data_size / (self.channels_per_frame * self.bits_per_channel / 8);
+        const total_frames: u64 = if (self.frames_per_packet > 0 and self.bytes_per_packet > 0)
+            (self.data_size / self.bytes_per_packet) *| self.frames_per_packet
+        else blk: {
+            const bytes_per_frame: u64 = (@as(u64, self.channels_per_frame) * @as(u64, self.bits_per_channel)) / 8;
+            if (bytes_per_frame == 0) return Duration.ZERO;
+            break :blk self.data_size / bytes_per_frame;
+        };
 
-        const us = @as(u64, @intFromFloat(@as(f64, @floatFromInt(total_frames)) / self.sample_rate * 1_000_000));
+        const us_f = @as(f64, @floatFromInt(total_frames)) / self.sample_rate * 1_000_000.0;
+        if (!std.math.isFinite(us_f) or us_f <= 0) return Duration.ZERO;
+        const max_u64_f: f64 = @floatFromInt(std.math.maxInt(u64));
+        const us: u64 = if (us_f >= max_u64_f) std.math.maxInt(u64) else @intFromFloat(us_f);
         return Duration.fromMicroseconds(us);
     }
 
     /// Get sample rate
     pub fn getSampleRate(self: *const Self) u32 {
+        if (!std.math.isFinite(self.sample_rate) or self.sample_rate <= 0) return 0;
+        const max_u32_f: f64 = @floatFromInt(std.math.maxInt(u32));
+        if (self.sample_rate >= max_u32_f) return std.math.maxInt(u32);
         return @intFromFloat(self.sample_rate);
     }
 
     /// Get channel count
     pub fn getChannels(self: *const Self) u8 {
-        return @intCast(self.channels_per_frame);
+        return @intCast(@min(self.channels_per_frame, 255));
     }
 
     /// Get format name
     pub fn getFormatName(self: *const Self) []const u8 {
-        const format_code: CafFormatCode = @enumFromInt(self.format_id);
+        const format_code = std.enums.fromInt(CafFormatCode, self.format_id) orelse return "Unknown";
         return format_code.toString();
     }
 };
