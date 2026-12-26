@@ -5,7 +5,7 @@ description: Live per-category pass counts across the complete upstream TypeScri
 
 # Compatibility & 100% Coverage Roadmap
 
-_Generated on 2026-12-26 00:51 UTC against commit `3f6465ec9` (`zig-js@0.2.4`) directly from the real upstream **TypeScript**, **Node.js**, **Bun**, and **Web Platform** test suites vendored in this repository._
+_Generated on 2026-12-26 01:07 UTC against commit `77a78b67e` (`zig-js@0.2.4`) directly from the real upstream **TypeScript**, **Node.js**, **Bun**, and **Web Platform** test suites vendored in this repository._
 
 > **100% honest accounting:** Every upstream test suite required for true 100% compatibility is included in the denominator — including suites we have not wired yet (such as TypeScript `fourslash/`, Bun `napi/`, or Node.js `http2`/`tls`/`dgram`/`cluster`). Platform or environment skips (`1..0 # Skipped:`, Windows/Linux-only guards, or Bun `*.test.*` files with `0 pass`) are reported strictly under **Skipped** and are **never** counted as passing.
 

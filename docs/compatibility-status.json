@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-26 00:51 UTC",
-  "git_sha": "3f6465ec9",
+  "generated_at": "2026-12-26 01:07 UTC",
+  "git_sha": "77a78b67e",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 6567,
@@ -10,9 +10,9 @@
   "node_api_surface": {
     "node_version": "v26.13.1",
     "modules_checked": 53,
-    "covered_exports": 1219,
+    "covered_exports": 1243,
     "total_exports": 1243,
-    "surface_pct": 98.1,
+    "surface_pct": 100,
     "per_module": {
       "node:assert": {
         "covered": 21,
@@ -55,9 +55,9 @@
         "pct": 100
       },
       "node:crypto": {
-        "covered": 70,
+        "covered": 73,
         "total": 73,
-        "pct": 95.9
+        "pct": 100
       },
       "node:dgram": {
         "covered": 2,
@@ -90,9 +90,9 @@
         "pct": 100
       },
       "node:fs": {
-        "covered": 103,
+        "covered": 104,
         "total": 104,
-        "pct": 99
+        "pct": 100
       },
       "node:fs/promises": {
         "covered": 33,
@@ -110,14 +110,14 @@
         "pct": 100
       },
       "node:http2": {
-        "covered": 10,
+        "covered": 11,
         "total": 11,
-        "pct": 90.9
+        "pct": 100
       },
       "node:inspector": {
-        "covered": 6,
+        "covered": 9,
         "total": 9,
-        "pct": 66.7
+        "pct": 100
       },
       "node:module": {
         "covered": 19,
@@ -125,9 +125,9 @@
         "pct": 100
       },
       "node:net": {
-        "covered": 15,
+        "covered": 16,
         "total": 16,
-        "pct": 93.8
+        "pct": 100
       },
       "node:os": {
         "covered": 23,
@@ -155,9 +155,9 @@
         "pct": 100
       },
       "node:process": {
-        "covered": 61,
+        "covered": 68,
         "total": 68,
-        "pct": 89.7
+        "pct": 100
       },
       "node:punycode": {
         "covered": 6,
@@ -275,9 +275,9 @@
         "pct": 100
       },
       "node:zlib": {
-        "covered": 47,
+        "covered": 55,
         "total": 55,
-        "pct": 85.5
+        "pct": 100
       }
     }
   },
