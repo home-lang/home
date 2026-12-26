@@ -340,8 +340,31 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     };
     builtins['timers/promises'] = timersPromisesMod;
     builtins['node:timers/promises'] = timersPromisesMod;
+    const kPromisifyCustom = Symbol.for('nodejs.util.promisify.custom');
+    try {
+      Object.defineProperty(globalThis.setTimeout, kPromisifyCustom, { value: timersPromisesMod.setTimeout, configurable: true, writable: true, enumerable: false });
+      Object.defineProperty(globalThis.setImmediate, kPromisifyCustom, { value: timersPromisesMod.setImmediate, configurable: true, writable: true, enumerable: false });
+    } catch {}
+    if (!builtins.timers) {
+      builtins.timers = {
+        setTimeout: globalThis.setTimeout,
+        clearTimeout: globalThis.clearTimeout,
+        setInterval: globalThis.setInterval,
+        clearInterval: globalThis.clearInterval,
+        setImmediate: globalThis.setImmediate,
+        clearImmediate: globalThis.clearImmediate,
+        promises: timersPromisesMod,
+      };
+      builtins['node:timers'] = builtins.timers;
+    }
     if (builtins.timers) {
       builtins.timers.promises = timersPromisesMod;
+      if (builtins.timers.setTimeout) {
+        try { Object.defineProperty(builtins.timers.setTimeout, kPromisifyCustom, { value: timersPromisesMod.setTimeout, configurable: true, writable: true, enumerable: false }); } catch {}
+      }
+      if (builtins.timers.setImmediate) {
+        try { Object.defineProperty(builtins.timers.setImmediate, kPromisifyCustom, { value: timersPromisesMod.setImmediate, configurable: true, writable: true, enumerable: false }); } catch {}
+      }
       const kIdleTimer = Symbol('kIdleTimer');
       const kIdleTimeout = Symbol('kIdleTimeout');
       if (typeof builtins.timers.enroll !== 'function') {

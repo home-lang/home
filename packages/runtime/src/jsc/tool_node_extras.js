@@ -17,9 +17,23 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     nativeAesGcm, nativeAesKw, nativeEd25519, nativeCipher, nativeX25519, nativeEcdsa, nativeScrypt,
   } = deps;
 
+  const nodeErrProtos = new WeakMap();
   function argError(code, message, isRange) {
-    const err = isRange ? new RangeError(message) : new TypeError(message);
+    const Ctor = isRange ? RangeError : TypeError;
+    const err = new Ctor(message);
     err.code = code;
+    if (typeof code === 'string' && code.startsWith('ERR_')) {
+      let proto = nodeErrProtos.get(Ctor);
+      if (!proto) {
+        proto = Object.create(Ctor.prototype);
+        Object.defineProperty(proto, 'toString', {
+          value: function toString() { return `${this.name} [${this.code}]: ${this.message}`; },
+          writable: true, enumerable: false, configurable: true,
+        });
+        nodeErrProtos.set(Ctor, proto);
+      }
+      Object.setPrototypeOf(err, proto);
+    }
     throw err;
   }
 
@@ -228,12 +242,18 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         }),
       );
     }
-    Object.setPrototypeOf(callbackified, Object.getPrototypeOf(original));
+    const AsyncFnProto = Object.getPrototypeOf(async function() {});
+    const origProto = Object.getPrototypeOf(original);
+    if (origProto !== AsyncFnProto) {
+      Object.setPrototypeOf(callbackified, origProto);
+    }
     const descs = Object.getOwnPropertyDescriptors(original);
     if (descs.length && typeof descs.length.value === 'number') {
       descs.length.value = descs.length.value + 1;
+    } else if (descs.length) {
+      descs.length = { value: 0, writable: false, enumerable: false, configurable: true };
     } else {
-      descs.length = { value: original.length + 1, writable: false, enumerable: false, configurable: true };
+      descs.length = { value: (typeof original.length === 'number' ? original.length : 0) + 1, writable: false, enumerable: false, configurable: true };
     }
     if (descs.name && typeof descs.name.value === 'string') {
       descs.name.value = descs.name.value + 'Callbackified';
@@ -241,6 +261,33 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     Object.defineProperties(callbackified, descs);
     return callbackified;
   }
+
+  function formatInvalidTypeVal(val) {
+    if (val === null) return 'null';
+    if (val === undefined) return 'undefined';
+    if (typeof val === 'function') return `function ${val.name}`;
+    if (typeof val === 'object') return `an instance of ${(val.constructor && val.constructor.name) || 'Object'}`;
+    return `type ${typeof val} (${String(val)})`;
+  }
+  function inherits(ctor, superCtor) {
+    if (ctor === undefined || ctor === null) {
+      argError('ERR_INVALID_ARG_TYPE', `The "ctor" argument must be of type function. Received ${formatInvalidTypeVal(ctor)}`);
+    }
+    if (superCtor === undefined || superCtor === null) {
+      argError('ERR_INVALID_ARG_TYPE', `The "superCtor" argument must be of type function. Received ${formatInvalidTypeVal(superCtor)}`);
+    }
+    if (superCtor.prototype === undefined) {
+      argError('ERR_INVALID_ARG_TYPE', `The "superCtor.prototype" property must be of type object. Received ${formatInvalidTypeVal(superCtor.prototype)}`);
+    }
+    Object.defineProperty(ctor, 'super_', {
+      value: superCtor,
+      writable: true,
+      configurable: true,
+      enumerable: false,
+    });
+    Object.setPrototypeOf(ctor.prototype, superCtor.prototype);
+  }
+  if (typeof utilApi.inherits !== 'function') utilApi.inherits = inherits;
 
   utilApi.isDeepStrictEqual = isDeepStrictEqual;
   utilApi.inspect = inspectMod ? inspectMod.utilInspect : function(val, opts) { return inspectValue(val, opts, 0, null); };

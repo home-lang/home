@@ -1431,12 +1431,39 @@ globalThis.__home_tool_inspect_factory = function(deps) {
       });
 
       const pairs = [];
+      const seenKeyNames = new Set(ownNames);
       for (let i = 0; i < ownNames.length; i++) {
         const k = ownNames[i];
         const desc = ObjectGetOwnPropertyDescriptor(val, k);
         const keyBase = isValidIdentifierKey(k) ? k : formatUtilString(k, maxStringLength);
         const keyStr = desc && !desc.enumerable ? `[${keyBase}]` : keyBase;
         pairs.push(`${keyStr}: ${formatUtilDescriptorValue(val, desc, opts, depth + 1, seen, circSet, circIds)}`);
+      }
+      if (showHidden && proto && proto !== ObjectPrototype) {
+        let curProto = proto;
+        const protoAccessors = [];
+        while (curProto && curProto !== ObjectPrototype) {
+          const pNames = ObjectGetOwnPropertyNames(curProto);
+          for (let i = 0; i < pNames.length; i++) {
+            const pk = pNames[i];
+            if (pk === 'constructor' || pk === '__proto__' || seenKeyNames.has(pk)) continue;
+            const pdesc = ObjectGetOwnPropertyDescriptor(curProto, pk);
+            if (pdesc && (pdesc.get || pdesc.set)) {
+              seenKeyNames.add(pk);
+              protoAccessors.push([pk, pdesc]);
+            }
+          }
+          curProto = ObjectGetPrototypeOf(curProto);
+        }
+        if (sorted) {
+          protoAccessors.sort((a, b) => (typeof sorted === 'function' ? sorted(a[0], b[0]) : (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)));
+        }
+        for (let i = 0; i < protoAccessors.length; i++) {
+          const [pk, pdesc] = protoAccessors[i];
+          const keyBase = isValidIdentifierKey(pk) ? pk : formatUtilString(pk, maxStringLength);
+          const keyStr = pdesc.enumerable ? keyBase : `[${keyBase}]`;
+          pairs.push(`${keyStr}: ${formatUtilDescriptorValue(val, pdesc, opts, depth + 1, seen, circSet, circIds)}`);
+        }
       }
       for (let i = 0; i < ownSyms.length; i++) {
         const sym = ownSyms[i];
@@ -1468,7 +1495,11 @@ globalThis.__home_tool_inspect_factory = function(deps) {
         try {
           const v = desc.get.call(obj);
           const tag = desc.set ? 'Getter/Setter' : 'Getter';
-          return `[${tag}: ${utilInspectInternal(v, opts, depth, seen, circSet, circIds)}]`;
+          const formatted = utilInspectInternal(v, opts, depth, seen, circSet, circIds);
+          if (v !== null && (typeof v === 'object' || typeof v === 'function')) {
+            return `${utilStylize(`[${tag}]`, 'special', opts)} ${formatted}`;
+          }
+          return `[${tag}: ${formatted}]`;
         } catch {}
       }
       if (desc.get && desc.set) return utilStylize('[Getter/Setter]', 'special', opts);
