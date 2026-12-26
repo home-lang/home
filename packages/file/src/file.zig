@@ -2,6 +2,7 @@
 // Provides comprehensive file operations, directory management, and path utilities
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
@@ -14,6 +15,7 @@ pub const File = struct {
     allocator: Allocator,
     io: Io,
     position: u64 = 0,
+    append_mode: bool = false,
 
     /// Open a file for reading
     pub fn open(allocator: Allocator, path: []const u8, io: Io) !File {
@@ -43,11 +45,18 @@ pub const File = struct {
         };
     }
 
-    /// Open file for appending
+    /// Open file for atomic appending (sets O_APPEND on POSIX so concurrent appenders never race)
     pub fn openForAppend(allocator: Allocator, path: []const u8, io: Io) !File {
         const cwd = Io.Dir.cwd();
-        const handle = try cwd.openFile(io, path, .{ .mode = .write_only });
+        const handle = try cwd.createFile(io, path, .{ .truncate = false });
         errdefer handle.close(io);
+        if (comptime builtin.os.tag != .windows) {
+            const cur_flags = std.c.fcntl(handle.handle, std.c.F.GETFL, @as(c_int, 0));
+            if (cur_flags >= 0) {
+                const o_append: c_int = @bitCast(std.c.O{ .APPEND = true });
+                _ = std.c.fcntl(handle.handle, std.c.F.SETFL, cur_flags | o_append);
+            }
+        }
         const stat = try handle.stat(io);
         const owned_path = try allocator.dupe(u8, path);
         return File{
@@ -56,6 +65,7 @@ pub const File = struct {
             .allocator = allocator,
             .io = io,
             .position = stat.size,
+            .append_mode = true,
         };
     }
 
@@ -115,8 +125,13 @@ pub const File = struct {
         return count;
     }
 
-    /// Write bytes to file
+    /// Write bytes to file (uses atomic streaming write under O_APPEND when opened for append)
     pub fn write(self: *File, bytes: []const u8) !void {
+        if (self.append_mode) {
+            try self.handle.writeStreamingAll(self.io, bytes);
+            self.position += bytes.len;
+            return;
+        }
         var written: usize = 0;
         while (written < bytes.len) {
             const count = try self.handle.writePositional(self.io, &.{bytes[written..]}, self.position);

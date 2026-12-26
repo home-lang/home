@@ -46,32 +46,41 @@ pub const TmpfsInodeData = struct {
 
         if (self.data) |old_data| {
             if (new_size <= self.capacity) {
-                return; // Current capacity sufficient
+                // Zero truncated tail so later re-growth cannot expose old data
+                if (new_size < old_data.len) {
+                    @memset(old_data[new_size..], 0);
+                }
+                return;
             }
 
             const new_data = try self.allocator.alloc(u8, new_size);
             @memcpy(new_data[0..old_data.len], old_data);
+            // Zero-initialize newly grown bytes to prevent kernel heap disclosure
+            @memset(new_data[old_data.len..], 0);
             self.allocator.free(old_data);
             self.data = new_data;
             self.capacity = new_size;
         } else {
-            self.data = try self.allocator.alloc(u8, new_size);
+            const new_data = try self.allocator.alloc(u8, new_size);
+            @memset(new_data, 0);
+            self.data = new_data;
             self.capacity = new_size;
         }
     }
 
-    pub fn read(self: *TmpfsInodeData, offset: u64, buffer: []u8) !usize {
+    pub fn read(self: *TmpfsInodeData, offset: u64, file_size: u64, buffer: []u8) !usize {
         self.lock.acquireRead();
         defer self.lock.releaseRead();
 
         const data = self.data orelse return 0;
+        const effective_len = Basics.math.min(@as(u64, data.len), file_size);
 
-        if (offset >= data.len) return 0;
+        if (offset >= effective_len) return 0;
 
-        const available = data.len - offset;
+        const available: usize = @intCast(effective_len - offset);
         const to_read = Basics.math.min(buffer.len, available);
 
-        @memcpy(buffer[0..to_read], data[offset..][0..to_read]);
+        @memcpy(buffer[0..to_read], data[@intCast(offset)..][0..to_read]);
         return to_read;
     }
 
@@ -80,7 +89,7 @@ pub const TmpfsInodeData = struct {
         defer self.lock.releaseWrite();
 
         // Guard against u64 overflow when computing end position.
-        if (offset > std.math.maxInt(u64) - data.len) return error.SizeOverflow;
+        if (offset > Basics.math.maxInt(u64) - data.len) return error.SizeOverflow;
         const end_pos = offset + data.len;
 
         // Resize if needed — call the unlocked variant since we already hold
@@ -109,16 +118,22 @@ pub const TmpfsInodeData = struct {
 
         if (self.data) |old_data| {
             if (new_size <= self.capacity) {
+                if (new_size < old_data.len) {
+                    @memset(old_data[new_size..], 0);
+                }
                 return;
             }
 
             const new_data = try self.allocator.alloc(u8, new_size);
             @memcpy(new_data[0..old_data.len], old_data);
+            @memset(new_data[old_data.len..], 0);
             self.allocator.free(old_data);
             self.data = new_data;
             self.capacity = new_size;
         } else {
-            self.data = try self.allocator.alloc(u8, new_size);
+            const new_data = try self.allocator.alloc(u8, new_size);
+            @memset(new_data, 0);
+            self.data = new_data;
             self.capacity = new_size;
         }
     }
@@ -340,13 +355,19 @@ fn tmpfsTruncate(inode: *vfs.Inode, new_size: u64) !void {
 }
 
 fn tmpfsDestroyInode(inode: *vfs.Inode) void {
+    const fs_data = inode.fs_data orelse return;
     if (inode.isDirectory()) {
-        const dir: *TmpfsDir = @ptrCast(@alignCast(inode.fs_data.?));
+        const dir: *TmpfsDir = @ptrCast(@alignCast(fs_data));
+        const alloc = dir.allocator;
         dir.deinit();
+        alloc.destroy(dir);
     } else {
-        const data: *TmpfsInodeData = @ptrCast(@alignCast(inode.fs_data.?));
+        const data: *TmpfsInodeData = @ptrCast(@alignCast(fs_data));
+        const alloc = data.allocator;
         data.deinit();
+        alloc.destroy(data);
     }
+    inode.fs_data = null;
 }
 
 // ============================================================================
@@ -364,7 +385,7 @@ const tmpfs_file_ops = vfs.FileOps{
 
 fn tmpfsFileRead(file: *vfs.File, buffer: []u8, offset: u64) !usize {
     const data: *TmpfsInodeData = @ptrCast(@alignCast(file.inode.fs_data.?));
-    return data.read(offset, buffer);
+    return data.read(offset, file.inode.size, buffer);
 }
 
 fn tmpfsFileWrite(file: *vfs.File, data_to_write: []const u8, offset: u64) !usize {

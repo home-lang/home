@@ -55,9 +55,16 @@ pub const LocalDriver = struct {
         };
     }
 
+    fn isUnderRoot(root: []const u8, candidate: []const u8) bool {
+        if (std.mem.eql(u8, candidate, root)) return true;
+        if (!std.mem.startsWith(u8, candidate, root)) return false;
+        if (root.len == 0) return false;
+        if (std.fs.path.isSep(root[root.len - 1])) return true;
+        return candidate.len > root.len and std.fs.path.isSep(candidate[root.len]);
+    }
+
     fn fullPath(self: *Self, path: []const u8) ![]const u8 {
-        // This confines lexical paths. Symlink-safe confinement needs
-        // handle-relative traversal and is not provided by absolute opens.
+        if (std.mem.indexOfScalar(u8, path, 0) != null) return error.PathOutsideRoot;
         if (std.fs.path.isAbsolute(path)) return error.PathOutsideRoot;
         var components = std.mem.tokenizeAny(u8, path, if (builtin.os.tag == .windows) "/\\" else "/");
         while (components.next()) |component| {
@@ -65,12 +72,21 @@ pub const LocalDriver = struct {
         }
         const full = try std.fs.path.resolveAlloc(self.allocator, &.{ self.root, path });
         errdefer self.allocator.free(full);
-        if (std.mem.eql(u8, full, self.root)) return full;
-        if (!std.mem.startsWith(u8, full, self.root)) return error.PathOutsideRoot;
-        if (!std.fs.path.isSep(self.root[self.root.len - 1]) and
-            (full.len <= self.root.len or !std.fs.path.isSep(full[self.root.len])))
-        {
-            return error.PathOutsideRoot;
+        if (!isUnderRoot(self.root, full)) return error.PathOutsideRoot;
+
+        // Symlink confinement: resolve realpath of root and of existing target or closest existing ancestor
+        const canonical_root = Io.Dir.cwd().realPathFileAlloc(self.io, self.root, self.allocator) catch return full;
+        defer self.allocator.free(canonical_root);
+
+        var check_path: []const u8 = full;
+        while (check_path.len >= self.root.len) {
+            if (Io.Dir.cwd().realPathFileAlloc(self.io, check_path, self.allocator)) |real_p| {
+                defer self.allocator.free(real_p);
+                if (!isUnderRoot(canonical_root, real_p)) return error.PathOutsideRoot;
+                break;
+            } else |_| {
+                check_path = std.fs.path.dirname(check_path) orelse break;
+            }
         }
         return full;
     }
@@ -89,13 +105,27 @@ pub const LocalDriver = struct {
             try makeDirectoryRecursive(io, dir_path, permissions(self.permissions_dir, .default_dir));
         }
 
-        const file = try Io.Dir.createFileAbsolute(io, full, .{
-            .truncate = true,
-            .permissions = permissions(self.permissions_file, .default_file),
-        });
-        defer file.close(io);
+        // Write to sibling temp file then atomically rename into place (prevents truncated reads on crash)
+        var nonce: [8]u8 = undefined;
+        io.random(&nonce);
+        const nonce_hex = std.fmt.bytesToHex(nonce, .lower);
+        const tmp_path = try std.fmt.allocPrint(self.allocator, "{s}.tmp.{s}", .{ full, nonce_hex });
+        defer self.allocator.free(tmp_path);
 
-        try file.writeStreamingAll(io, contents);
+        {
+            const file = try Io.Dir.createFileAbsolute(io, tmp_path, .{
+                .truncate = true,
+                .permissions = permissions(self.permissions_file, .default_file),
+            });
+            errdefer Io.Dir.deleteFileAbsolute(io, tmp_path) catch {};
+            defer file.close(io);
+            try file.writeStreamingAll(io, contents);
+        }
+
+        Io.Dir.renameAbsolute(tmp_path, full, io) catch |err| {
+            Io.Dir.deleteFileAbsolute(io, tmp_path) catch {};
+            return err;
+        };
     }
 
     fn get(ptr: *anyopaque, path: []const u8) anyerror!?[]const u8 {
@@ -211,15 +241,15 @@ pub const LocalDriver = struct {
     fn url(ptr: *anyopaque, path: []const u8) anyerror![]const u8 {
         const self: *Self = @ptrCast(@alignCast(ptr));
 
+        // Always validate path confinement even when url_base is configured
+        const full = try self.fullPath(path);
+        defer self.allocator.free(full);
+
         if (self.url_base) |base| {
             return storage.Path.join(self.allocator, &[_][]const u8{ base, path });
         }
 
-        // Return file:// URL
-        const full = try self.fullPath(path);
-        defer self.allocator.free(full);
-
-        // Build URL manually
+        // Build file:// URL
         const prefix = "file://";
         const result = try self.allocator.alloc(u8, prefix.len + full.len);
         @memcpy(result[0..prefix.len], prefix);

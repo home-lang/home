@@ -100,39 +100,20 @@ pub const S3Driver = struct {
         const self: *Self = @ptrCast(@alignCast(ptr));
         const key = try self.fullKey(path);
         defer self.allocator.free(key);
-
-        // In a real implementation, this would:
-        // 1. Build the request with AWS Signature V4
-        // 2. Send PUT request to S3
-        // For now, we'll store in a mock manner (log only)
         _ = contents;
-
-        // Log the operation
-        std.log.debug("S3: PUT s3://{s}/{s}", .{ self.bucket, key });
+        return error.NotImplemented;
     }
 
     fn get(ptr: *anyopaque, path: []const u8) anyerror!?[]const u8 {
         const self: *Self = @ptrCast(@alignCast(ptr));
         const key = try self.fullKey(path);
         defer self.allocator.free(key);
-
-        // In a real implementation, this would:
-        // 1. Build the request with AWS Signature V4
-        // 2. Send GET request to S3
-        // 3. Return the response body
-        std.log.debug("S3: GET s3://{s}/{s}", .{ self.bucket, key });
-
-        return null; // Would return actual contents
+        return error.NotImplemented;
     }
 
     fn exists(ptr: *anyopaque, path: []const u8) bool {
-        const self: *Self = @ptrCast(@alignCast(ptr));
-        const key = self.fullKey(path) catch return false;
-        defer self.allocator.free(key);
-
-        // In a real implementation, this would do a HEAD request
-        std.log.debug("S3: HEAD s3://{s}/{s}", .{ self.bucket, key });
-
+        _ = ptr;
+        _ = path;
         return false;
     }
 
@@ -140,21 +121,16 @@ pub const S3Driver = struct {
         const self: *Self = @ptrCast(@alignCast(ptr));
         const key = try self.fullKey(path);
         defer self.allocator.free(key);
-
-        std.log.debug("S3: DELETE s3://{s}/{s}", .{ self.bucket, key });
-
-        return true;
+        return error.NotImplemented;
     }
 
     fn copy(ptr: *anyopaque, source: []const u8, dest: []const u8) anyerror!void {
         const self: *Self = @ptrCast(@alignCast(ptr));
         const source_key = try self.fullKey(source);
         defer self.allocator.free(source_key);
-
         const dest_key = try self.fullKey(dest);
         defer self.allocator.free(dest_key);
-
-        std.log.debug("S3: COPY s3://{s}/{s} -> s3://{s}/{s}", .{ self.bucket, source_key, self.bucket, dest_key });
+        return error.NotImplemented;
     }
 
     fn move(ptr: *anyopaque, source: []const u8, dest: []const u8) anyerror!void {
@@ -166,41 +142,21 @@ pub const S3Driver = struct {
         const self: *Self = @ptrCast(@alignCast(ptr));
         const key = try self.fullKey(path);
         defer self.allocator.free(key);
-
-        std.log.debug("S3: HEAD (size) s3://{s}/{s}", .{ self.bucket, key });
-
-        return 0; // Would return actual size
+        return error.NotImplemented;
     }
 
     fn lastModified(ptr: *anyopaque, path: []const u8) anyerror!i64 {
         const self: *Self = @ptrCast(@alignCast(ptr));
         const key = try self.fullKey(path);
         defer self.allocator.free(key);
-
-        std.log.debug("S3: HEAD (lastModified) s3://{s}/{s}", .{ self.bucket, key });
-
-        return getTimestamp();
+        return error.NotImplemented;
     }
 
     fn metadata(ptr: *anyopaque, path: []const u8) anyerror!storage.FileMetadata {
         const self: *Self = @ptrCast(@alignCast(ptr));
         const key = try self.fullKey(path);
         defer self.allocator.free(key);
-
-        std.log.debug("S3: HEAD (metadata) s3://{s}/{s}", .{ self.bucket, key });
-
-        const mime = if (storage.Path.extension(path)) |ext|
-            storage.MimeType.fromExtension(ext)
-        else
-            "application/octet-stream";
-
-        return storage.FileMetadata{
-            .path = try self.allocator.dupe(u8, path),
-            .size = 0,
-            .last_modified = getTimestamp(),
-            .mime_type = try self.allocator.dupe(u8, mime),
-            .allocator = self.allocator,
-        };
+        return error.NotImplemented;
     }
 
     fn url(ptr: *anyopaque, path: []const u8) anyerror![]const u8 {
@@ -222,6 +178,48 @@ pub const S3Driver = struct {
         return try std.fmt.allocPrint(self.allocator, "https://{s}/{s}", .{ host, key });
     }
 
+    fn hmacSha256(key: []const u8, msg: []const u8) [32]u8 {
+        var out: [32]u8 = undefined;
+        std.crypto.auth.hmac.sha2.HmacSha256.create(&out, msg, key);
+        return out;
+    }
+
+    fn formatAmzDate(ts: i64, amz_date_buf: *[16]u8, date_stamp_buf: *[8]u8) void {
+        const secs: u64 = if (ts >= 0) @intCast(ts) else 0;
+        const epoch_secs = std.time.epoch.EpochSeconds{ .secs = secs };
+        const epoch_day = epoch_secs.getEpochDay();
+        const day_secs = epoch_secs.getDaySeconds();
+        const year_day = epoch_day.calculateYearDay();
+        const month_day = year_day.calculateMonthDay();
+        const year: u32 = year_day.year;
+        const month: u32 = month_day.month.numeric();
+        const day: u32 = @as(u32, month_day.day_index) + 1;
+        _ = std.fmt.bufPrint(date_stamp_buf, "{d:0>4}{d:0>2}{d:0>2}", .{ year, month, day }) catch unreachable;
+        _ = std.fmt.bufPrint(amz_date_buf, "{s}T{d:0>2}{d:0>2}{d:0>2}Z", .{
+            date_stamp_buf,
+            day_secs.getHoursIntoDay(),
+            day_secs.getMinutesIntoHour(),
+            day_secs.getSecondsIntoMinute(),
+        }) catch unreachable;
+    }
+
+    fn uriEncodePath(allocator: std.mem.Allocator, input: []const u8, encode_slash: bool) ![]u8 {
+        const hex = "0123456789ABCDEF";
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        for (input) |c| {
+            const unreserved = std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.' or c == '~';
+            if (unreserved or (!encode_slash and c == '/')) {
+                try out.append(allocator, c);
+            } else {
+                try out.append(allocator, '%');
+                try out.append(allocator, hex[c >> 4]);
+                try out.append(allocator, hex[c & 0x0F]);
+            }
+        }
+        return out.toOwnedSlice(allocator);
+    }
+
     fn temporaryUrl(ptr: *anyopaque, path: []const u8, expiration: i64) anyerror![]const u8 {
         const self: *Self = @ptrCast(@alignCast(ptr));
         const key = try self.fullKey(path);
@@ -230,21 +228,67 @@ pub const S3Driver = struct {
         const host = try self.getHost();
         defer self.allocator.free(host);
 
-        // In a real implementation, this would generate a presigned URL with AWS Signature V4
-        // For now, return a mock presigned URL
-        const base_url = if (self.use_path_style)
-            try std.fmt.allocPrint(self.allocator, "https://{s}/{s}/{s}", .{ host, self.bucket, key })
-        else
-            try std.fmt.allocPrint(self.allocator, "https://{s}/{s}", .{ host, key });
-        defer self.allocator.free(base_url);
-
-        // Add query params (simplified)
         const now = getTimestamp();
-        const remaining: u64 = if (expiration > now) @intCast(expiration - now) else 0;
+        if (expiration <= now) return error.InvalidExpiration;
+        const remaining: u64 = @min(@as(u64, @intCast(expiration - now)), 604800); // AWS SigV4 max 7 days
+
+        var amz_date: [16]u8 = undefined;
+        var date_stamp: [8]u8 = undefined;
+        formatAmzDate(now, &amz_date, &date_stamp);
+
+        const encoded_key = try uriEncodePath(self.allocator, key, false);
+        defer self.allocator.free(encoded_key);
+        const canonical_uri = if (self.use_path_style)
+            try std.fmt.allocPrint(self.allocator, "/{s}/{s}", .{ self.bucket, encoded_key })
+        else
+            try std.fmt.allocPrint(self.allocator, "/{s}", .{encoded_key});
+        defer self.allocator.free(canonical_uri);
+
+        const cred_scope = try std.fmt.allocPrint(self.allocator, "{s}/{s}/s3/aws4_request", .{ date_stamp, self.region });
+        defer self.allocator.free(cred_scope);
+        const credential_raw = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ self.access_key, cred_scope });
+        defer self.allocator.free(credential_raw);
+        const credential_enc = try uriEncodePath(self.allocator, credential_raw, true);
+        defer self.allocator.free(credential_enc);
+
+        const canonical_query = try std.fmt.allocPrint(
+            self.allocator,
+            "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential={s}&X-Amz-Date={s}&X-Amz-Expires={d}&X-Amz-SignedHeaders=host",
+            .{ credential_enc, amz_date, remaining },
+        );
+        defer self.allocator.free(canonical_query);
+
+        const canonical_request = try std.fmt.allocPrint(
+            self.allocator,
+            "GET\n{s}\n{s}\nhost:{s}\n\nhost\nUNSIGNED-PAYLOAD",
+            .{ canonical_uri, canonical_query, host },
+        );
+        defer self.allocator.free(canonical_request);
+
+        var canonical_hash: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(canonical_request, &canonical_hash, .{});
+        const canonical_hash_hex = std.fmt.bytesToHex(canonical_hash, .lower);
+
+        const string_to_sign = try std.fmt.allocPrint(
+            self.allocator,
+            "AWS4-HMAC-SHA256\n{s}\n{s}\n{s}",
+            .{ amz_date, cred_scope, canonical_hash_hex },
+        );
+        defer self.allocator.free(string_to_sign);
+
+        const k_secret = try std.fmt.allocPrint(self.allocator, "AWS4{s}", .{self.secret_key});
+        defer self.allocator.free(k_secret);
+        const k_date = hmacSha256(k_secret, &date_stamp);
+        const k_region = hmacSha256(&k_date, self.region);
+        const k_service = hmacSha256(&k_region, "s3");
+        const k_signing = hmacSha256(&k_service, "aws4_request");
+        const signature = hmacSha256(&k_signing, string_to_sign);
+        const signature_hex = std.fmt.bytesToHex(signature, .lower);
+
         return try std.fmt.allocPrint(
             self.allocator,
-            "{s}?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Expires={d}",
-            .{ base_url, remaining },
+            "https://{s}{s}?{s}&X-Amz-Signature={s}",
+            .{ host, canonical_uri, canonical_query, signature_hex },
         );
     }
 
@@ -252,13 +296,8 @@ pub const S3Driver = struct {
         const self: *Self = @ptrCast(@alignCast(ptr));
         const key = try self.fullKey(path);
         defer self.allocator.free(key);
-
-        const acl = switch (visibility) {
-            .public => "public-read",
-            .private => "private",
-        };
-
-        std.log.debug("S3: PUT ACL s3://{s}/{s} -> {s}", .{ self.bucket, key, acl });
+        _ = visibility;
+        return error.NotImplemented;
     }
 
     fn getVisibility(ptr: *anyopaque, path: []const u8) anyerror!storage.Visibility {
@@ -387,6 +426,9 @@ test "s3 driver temporary url" {
     const temp_url = try d.temporaryUrl("private/doc.pdf", expiration);
     defer allocator.free(temp_url);
 
-    try std.testing.expect(std.mem.indexOf(u8, temp_url, "X-Amz-Algorithm") != null);
-    try std.testing.expect(std.mem.indexOf(u8, temp_url, "X-Amz-Expires") != null);
+    try std.testing.expect(std.mem.indexOf(u8, temp_url, "X-Amz-Algorithm=AWS4-HMAC-SHA256") != null);
+    try std.testing.expect(std.mem.indexOf(u8, temp_url, "X-Amz-Credential=") != null);
+    try std.testing.expect(std.mem.indexOf(u8, temp_url, "X-Amz-Date=") != null);
+    try std.testing.expect(std.mem.indexOf(u8, temp_url, "X-Amz-Expires=") != null);
+    try std.testing.expect(std.mem.indexOf(u8, temp_url, "X-Amz-Signature=") != null);
 }

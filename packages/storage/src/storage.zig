@@ -234,6 +234,10 @@ pub const Storage = struct {
             else => return error.UnsupportedDiskType,
         };
 
+        errdefer driver.deinit();
+        if (self.disks.fetchRemove(name)) |old| {
+            old.value.deinit();
+        }
         try self.disks.put(name, driver);
     }
 

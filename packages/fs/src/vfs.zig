@@ -214,11 +214,14 @@ pub const PathResolutionFlags = struct {
 
 /// Resolve a path to an inode, respecting symlink security
 pub fn resolvePath(start: *Inode, path: []const u8, flags: PathResolutionFlags) !*Inode {
+    var depth: u32 = 0;
+    return resolvePathInternal(start, path, flags, &depth);
+}
+
+fn resolvePathInternal(start: *Inode, path: []const u8, flags: PathResolutionFlags, symlink_depth: *u32) !*Inode {
     // Validate and sanitize path
     const sanitized = try sanitizePath(path);
 
-    // Track symlink depth to prevent infinite loops
-    var symlink_depth: u32 = 0;
     var current = start;
     current.acquire();
 
@@ -254,19 +257,24 @@ pub fn resolvePath(start: *Inode, path: []const u8, flags: PathResolutionFlags) 
             if (next.isSymlink()) {
                 // Check if we should follow symlinks
                 if (flags.no_follow or (is_final and flags.no_follow_final)) {
+                    next.release(next.allocator);
                     current.release(current.allocator);
                     return error.SymlinkNotAllowed;
                 }
 
-                // Check symlink depth limit
-                if (symlink_depth >= flags.max_symlink_depth) {
+                // Check shared symlink depth limit across all recursive calls
+                if (symlink_depth.* >= flags.max_symlink_depth) {
                     next.release(next.allocator);
                     current.release(current.allocator);
                     return error.TooManySymlinks;
                 }
 
                 // Security: Check symlink safety
-                try checkSymlinkSafety(next, current);
+                checkSymlinkSafety(next, current) catch |err| {
+                    next.release(next.allocator);
+                    current.release(current.allocator);
+                    return err;
+                };
 
                 // Read symlink target
                 var target_buf: [4096]u8 = undefined;
@@ -287,11 +295,11 @@ pub fn resolvePath(start: *Inode, path: []const u8, flags: PathResolutionFlags) 
                 // Release the symlink inode
                 next.release(next.allocator);
 
-                // Increment symlink depth
-                symlink_depth += 1;
+                // Increment shared symlink depth before recursing
+                symlink_depth.* += 1;
 
-                // Recursively resolve the symlink target
-                const resolved = resolvePath(current, target, flags) catch |err| {
+                // Recursively resolve the symlink target sharing symlink_depth
+                const resolved = resolvePathInternal(current, target, flags, symlink_depth) catch |err| {
                     current.release(current.allocator);
                     return err;
                 };
@@ -520,9 +528,11 @@ pub const File = struct {
     }
 
     pub fn deinit(self: *File) void {
-        self.inode.release(self.dentry.allocator);
+        // Save allocator BEFORE releasing dentry (release() may free self.dentry!)
+        const alloc = self.dentry.allocator;
+        self.inode.release(alloc);
         self.dentry.release();
-        self.dentry.allocator.destroy(self);
+        alloc.destroy(self);
     }
 
     pub fn read(self: *File, buffer: []u8) !usize {
@@ -847,7 +857,7 @@ pub const RefTracker = if (debug_refcount) struct {
 // Path Resolution
 // ============================================================================
 
-pub fn resolvePath(
+pub fn resolveDentryPath(
     allocator: Basics.Allocator,
     root: *Dentry,
     path: []const u8,

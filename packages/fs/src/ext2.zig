@@ -173,6 +173,7 @@ pub const Ext2Filesystem = struct {
     superblock: Ext2Superblock,
     block_size: u32,
     block_groups: []Ext2BlockGroupDescriptor,
+    bgd_raw_buffer: []u8,
     allocator: Basics.Allocator,
 
     pub fn init(allocator: Basics.Allocator, device: *block.BlockDevice) !*Ext2Filesystem {
@@ -188,7 +189,7 @@ pub const Ext2Filesystem = struct {
 
         const superblock = @as(*const Ext2Superblock, @ptrCast(@alignCast(&sb_buffer))).*;
 
-        if (!superblock.isValid()) {
+        if (!superblock.isValid() or superblock.s_log_block_size > 2 or superblock.s_blocks_per_group == 0 or superblock.s_inodes_per_group == 0) {
             return error.InvalidMagic;
         }
 
@@ -210,6 +211,7 @@ pub const Ext2Filesystem = struct {
             .superblock = superblock,
             .block_size = block_size,
             .block_groups = bgd_array,
+            .bgd_raw_buffer = bgd_buffer,
             .allocator = allocator,
         };
 
@@ -217,7 +219,7 @@ pub const Ext2Filesystem = struct {
     }
 
     pub fn deinit(self: *Ext2Filesystem) void {
-        self.allocator.free(@as([*]u8, @ptrCast(self.block_groups.ptr))[0 .. self.block_groups.len * @sizeOf(Ext2BlockGroupDescriptor)]);
+        self.allocator.free(self.bgd_raw_buffer);
         self.allocator.destroy(self);
     }
 
@@ -228,19 +230,21 @@ pub const Ext2Filesystem = struct {
 
         // Calculate inode location
         const group = (inode_num - 1) / self.superblock.s_inodes_per_group;
+        if (group >= self.block_groups.len) return error.InvalidInode;
         const index = (inode_num - 1) % self.superblock.s_inodes_per_group;
         const inode_size = self.superblock.getInodeSize();
+        if (inode_size < @sizeOf(Ext2Inode) or self.block_size > 4096) return error.InvalidSuperblock;
 
         const bgd = &self.block_groups[group];
         const inode_table_block = bgd.bg_inode_table;
         const inode_offset = index * inode_size;
         const block_offset = inode_offset / self.block_size;
         const offset_in_block = inode_offset % self.block_size;
+        if (offset_in_block + @sizeOf(Ext2Inode) > self.block_size) return error.InvalidInode;
 
-        // Read inode
-        var buffer: [512]u8 = undefined;
-        const lba = (inode_table_block + block_offset) * (self.block_size / 512);
-        _ = try self.block_device.read(lba, &buffer);
+        // Read full filesystem block (up to 4096B) instead of 512B stack buffer
+        var buffer: [4096]u8 = undefined;
+        try self.readBlock(inode_table_block + block_offset, &buffer);
 
         const inode = @as(*const Ext2Inode, @ptrCast(@alignCast(buffer[offset_in_block..].ptr))).*;
         return inode;
@@ -339,32 +343,48 @@ pub const Ext2Filesystem = struct {
         const dir_data = try allocator.alloc(u8, @intCast(dir_size));
         defer allocator.free(dir_data);
 
-        _ = try self.readInodeData(inode, 0, dir_data);
+        const read_len = try self.readInodeData(inode, 0, dir_data);
 
         var entries = Basics.ArrayList(Ext2DirEntry).init(allocator);
+        errdefer entries.deinit();
         var offset: usize = 0;
 
-        while (offset < dir_size) {
+        while (offset + @sizeOf(Ext2DirEntry) <= read_len) {
             const entry = @as(*const Ext2DirEntry, @ptrCast(@alignCast(dir_data[offset..].ptr))).*;
-            if (entry.inode != 0) {
+            if (entry.rec_len < @sizeOf(Ext2DirEntry) or offset + entry.rec_len > read_len) break;
+            if (entry.inode != 0 and @sizeOf(Ext2DirEntry) + entry.name_len <= entry.rec_len) {
                 try entries.append(entry);
             }
 
             offset += entry.rec_len;
-            if (entry.rec_len == 0) break; // Safety check
         }
 
         return entries.toOwnedSlice();
     }
 
     pub fn findInDirectory(self: *Ext2Filesystem, dir_inode: *const Ext2Inode, name: []const u8) !u32 {
-        const entries = try self.readDirectory(dir_inode, self.allocator);
-        defer self.allocator.free(entries);
+        if (!dir_inode.isDirectory()) {
+            return error.NotADirectory;
+        }
 
-        for (entries) |entry| {
-            if (Basics.mem.eql(u8, entry.getName(), name)) {
-                return entry.inode;
+        // Scan raw directory bytes directly so entry names are read inside live dir_data
+        const dir_size = dir_inode.getSize();
+        const dir_data = try self.allocator.alloc(u8, @intCast(dir_size));
+        defer self.allocator.free(dir_data);
+
+        const read_len = try self.readInodeData(dir_inode, 0, dir_data);
+        var offset: usize = 0;
+
+        while (offset + @sizeOf(Ext2DirEntry) <= read_len) {
+            const entry = @as(*const Ext2DirEntry, @ptrCast(@alignCast(dir_data[offset..].ptr))).*;
+            if (entry.rec_len < @sizeOf(Ext2DirEntry) or offset + entry.rec_len > read_len) break;
+            if (entry.inode != 0 and @sizeOf(Ext2DirEntry) + entry.name_len <= entry.rec_len) {
+                const entry_name = dir_data[offset + @sizeOf(Ext2DirEntry) ..][0..entry.name_len];
+                if (Basics.mem.eql(u8, entry_name, name)) {
+                    return entry.inode;
+                }
             }
+            offset += entry.rec_len;
         }
 
         return error.NotFound;
@@ -642,7 +662,7 @@ pub const Ext2Filesystem = struct {
             if (inode.i_block[13] == 0) {
                 inode.i_block[13] = try self.allocateBlock();
                 // Zero out the new indirect block
-                var zero_buf: [4096]u8 = [_]u8{0} ** 4096;
+                var zero_buf: [4096]u8 = @splat(0);
                 try self.writeBlock(inode.i_block[13], &zero_buf);
             }
 
@@ -658,7 +678,7 @@ pub const Ext2Filesystem = struct {
             if (l1_table[l1_index] == 0) {
                 l1_table[l1_index] = try self.allocateBlock();
                 try self.writeBlock(inode.i_block[13], &l1_buffer);
-                var zero_buf: [4096]u8 = [_]u8{0} ** 4096;
+                var zero_buf: [4096]u8 = @splat(0);
                 try self.writeBlock(l1_table[l1_index], &zero_buf);
             }
 
@@ -676,7 +696,7 @@ pub const Ext2Filesystem = struct {
         if (block_index < triple_indirect_max) {
             if (inode.i_block[14] == 0) {
                 inode.i_block[14] = try self.allocateBlock();
-                var zero_buf: [4096]u8 = [_]u8{0} ** 4096;
+                var zero_buf: [4096]u8 = @splat(0);
                 try self.writeBlock(inode.i_block[14], &zero_buf);
             }
 
@@ -693,7 +713,7 @@ pub const Ext2Filesystem = struct {
             if (l1_table[l1_index] == 0) {
                 l1_table[l1_index] = try self.allocateBlock();
                 try self.writeBlock(inode.i_block[14], &l1_buffer);
-                var zero_buf: [4096]u8 = [_]u8{0} ** 4096;
+                var zero_buf: [4096]u8 = @splat(0);
                 try self.writeBlock(l1_table[l1_index], &zero_buf);
             }
 
@@ -705,7 +725,7 @@ pub const Ext2Filesystem = struct {
             if (l2_table[l2_index] == 0) {
                 l2_table[l2_index] = try self.allocateBlock();
                 try self.writeBlock(l1_table[l1_index], &l2_buffer);
-                var zero_buf: [4096]u8 = [_]u8{0} ** 4096;
+                var zero_buf: [4096]u8 = @splat(0);
                 try self.writeBlock(l2_table[l2_index], &zero_buf);
             }
 
@@ -723,8 +743,10 @@ pub const Ext2Filesystem = struct {
 
     /// Write superblock to disk
     fn writeSuperblock(self: *Ext2Filesystem) !void {
-        var sb_buffer: [1024]u8 = undefined;
-        @memcpy(&sb_buffer, Basics.mem.asBytes(&self.superblock));
+        var sb_buffer: [1024]u8 = @splat(0);
+        const sb_bytes = Basics.mem.asBytes(&self.superblock);
+        const copy_len = Basics.math.min(sb_buffer.len, sb_bytes.len);
+        @memcpy(sb_buffer[0..copy_len], sb_bytes[0..copy_len]);
 
         const lba = 2; // Superblock is at offset 1024 (LBA 2 for 512-byte sectors)
         _ = try self.block_device.write(lba, &sb_buffer);

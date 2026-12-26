@@ -52,14 +52,23 @@ pub const RNDGETENTCNT = 0x80045200; // Get entropy count
 pub const RNDADDTOENTCNT = 0x40045201; // Add to entropy count
 pub const RNDADDENTROPY = 0x40085203; // Add entropy
 
+/// Validate that a userspace pointer argument lies in canonical user address space
+/// and is properly aligned for `T` before dereferencing in kernel space.
+fn validateUserPtr(comptime T: type, arg: usize) !*T {
+    const user_max: usize = if (@sizeOf(usize) == 8) 0x0000_7FFF_FFFF_FFFF else 0xBFFF_FFFF;
+    if (arg == 0) return error.InvalidAddress;
+    if (arg % @alignOf(T) != 0) return error.InvalidAddress;
+    if (arg > user_max or @sizeOf(T) > user_max - arg + 1) return error.InvalidAddress;
+    return @ptrFromInt(arg);
+}
+
 /// ioctl handler for /dev/random and /dev/urandom
 pub fn ioctlRandom(cmd: u32, arg: usize) !usize {
     return switch (cmd) {
         RNDGETENTCNT => blk: {
-            // Return current entropy count (in bits)
-            // For now, we always report high entropy (256 bits)
+            // Return current entropy count (in bits) to validated userspace pointer
             const entropy_bits: u32 = 256;
-            const ptr: *u32 = @ptrFromInt(arg);
+            const ptr = try validateUserPtr(u32, arg);
             ptr.* = entropy_bits;
             break :blk 0;
         },
@@ -72,7 +81,6 @@ pub fn ioctlRandom(cmd: u32, arg: usize) !usize {
             // Add entropy to pool (privileged operation)
             // Format: struct { entropy_count: u32, buf_size: u32, buf: [*]u8 }
             // For now, no-op
-            _ = arg;
             break :blk 0;
         },
         else => error.InvalidIoctl,

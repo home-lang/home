@@ -279,15 +279,15 @@ pub const Fat32Fs = struct {
     /// Free a cluster chain starting from given cluster
     pub fn freeClusterChain(self: *Fat32Fs, start_cluster: u32) !void {
         var cluster = start_cluster;
+        const max_clusters = self.boot_sector.getTotalSectors() / self.sectors_per_cluster;
+        var steps: u32 = 0;
 
-        while (!isEndOfChain(cluster)) {
+        while (cluster >= 2 and !isEndOfChain(cluster) and steps < max_clusters) : (steps += 1) {
             const next_cluster = try self.readFatEntry(cluster);
             try self.writeFatEntry(cluster, 0); // Mark as free
+            if (next_cluster == cluster) break; // Guard against cyclic FAT
             cluster = next_cluster;
         }
-
-        // Free the last cluster in chain
-        try self.writeFatEntry(cluster, 0);
     }
 
     /// Link two clusters in the FAT
@@ -361,7 +361,7 @@ pub const Fat32Fs = struct {
 
                 if (entry.name[0] == 0x00 or entry.name[0] == 0xE5) {
                     // Found free entry, create new one
-                    var short_name: [11]u8 = [_]u8{' '} ** 11;
+                    var short_name: [11]u8 = @splat(' ');
                     const copy_len = Basics.math.min(name.len, 11);
                     @memcpy(short_name[0..copy_len], name[0..copy_len]);
 
@@ -408,8 +408,8 @@ pub const Fat32Fs = struct {
                 if (entry.name[0] == 0x00) break; // End of directory
 
                 if (entry.name[0] != 0xE5) {
-                    const entry_name = entry.getShortName();
-                    if (Basics.mem.startsWith(u8, entry_name, name)) {
+                    const entry_name = Basics.mem.trimRight(u8, entry.getShortName(), " \x00");
+                    if (Basics.mem.eql(u8, entry_name, name)) {
                         // Mark as deleted
                         entry.name[0] = 0xE5;
 
@@ -438,35 +438,38 @@ pub const Fat32Fs = struct {
 // FAT32 VFS Integration
 // ============================================================================
 
+const fat32_inode_ops = vfs.InodeOps{
+    .lookup = null,
+    .create = null,
+    .mkdir = null,
+    .rmdir = null,
+    .unlink = null,
+    .symlink = null,
+    .rename = null,
+    .readlink = null,
+    .truncate = null,
+    .destroy = null,
+};
+
+const fat32_sb_ops = vfs.SuperblockOps{
+    .alloc_inode = undefined,
+    .destroy_inode = undefined,
+    .write_inode = null,
+    .sync_fs = null,
+    .statfs = null,
+};
+
 pub fn mount(allocator: Basics.Allocator, device: *block.BlockDevice) !*vfs.Superblock {
     const fs = try Fat32Fs.init(allocator, device);
+    errdefer fs.deinit();
 
-    // Create root inode from root cluster
+    // Create root inode from root cluster using static-lifetime vtables (never stack locals!)
     const root_inode = try allocator.create(vfs.Inode);
-    const inode_ops = vfs.InodeOps{
-        .lookup = null,
-        .create = null,
-        .mkdir = null,
-        .rmdir = null,
-        .unlink = null,
-        .symlink = null,
-        .rename = null,
-        .readlink = null,
-        .truncate = null,
-        .destroy = null,
-    };
-    root_inode.* = vfs.Inode.init(fs.boot_sector.root_cluster, .Directory, &inode_ops);
-
-    const sb_ops = vfs.SuperblockOps{
-        .alloc_inode = undefined,
-        .destroy_inode = undefined,
-        .write_inode = null,
-        .sync_fs = null,
-        .statfs = null,
-    };
+    errdefer allocator.destroy(root_inode);
+    root_inode.* = vfs.Inode.init(fs.boot_sector.root_cluster, .Directory, &fat32_inode_ops);
 
     const sb = try allocator.create(vfs.Superblock);
-    sb.* = vfs.Superblock.init("fat32", fs.bytes_per_cluster, root_inode, &sb_ops);
+    sb.* = vfs.Superblock.init("fat32", fs.bytes_per_cluster, root_inode, &fat32_sb_ops);
     sb.fs_data = fs;
 
     return sb;

@@ -116,6 +116,9 @@ pub const MemoryDriver = struct {
     fn deleteFn(ptr: *anyopaque, path: []const u8) anyerror!bool {
         const self: *Self = @ptrCast(@alignCast(ptr));
 
+        if (self.visibility_map.fetchRemove(path)) |vis_removed| {
+            self.allocator.free(vis_removed.key);
+        }
         if (self.files.fetchRemove(path)) |removed| {
             self.allocator.free(removed.key);
             self.allocator.free(removed.value.contents);
@@ -130,9 +133,13 @@ pub const MemoryDriver = struct {
         const entry = self.files.get(source) orelse return error.FileNotFound;
         try put(ptr, dest, entry.contents);
 
-        // Copy visibility if set
+        // Copy visibility if set (remove old visibility key first to prevent leak)
         if (self.visibility_map.get(source)) |vis| {
+            if (self.visibility_map.fetchRemove(dest)) |old| {
+                self.allocator.free(old.key);
+            }
             const dest_copy = try self.allocator.dupe(u8, dest);
+            errdefer self.allocator.free(dest_copy);
             try self.visibility_map.put(dest_copy, vis);
         }
     }
@@ -269,9 +276,11 @@ pub const MemoryDriver = struct {
     fn listContents(ptr: *anyopaque, path: []const u8, recursive: bool) anyerror![]storage.DirectoryEntry {
         const self: *Self = @ptrCast(@alignCast(ptr));
 
-        // Use fixed buffer
-        var entries_buf: [1024]storage.DirectoryEntry = undefined;
-        var entries_count: usize = 0;
+        var entries: std.ArrayList(storage.DirectoryEntry) = .empty;
+        errdefer {
+            for (entries.items) |e| self.allocator.free(e.path);
+            entries.deinit(self.allocator);
+        }
 
         const prefix = if (path.len > 0 and !std.mem.endsWith(u8, path, "/"))
             try std.fmt.allocPrint(self.allocator, "{s}/", .{path})
@@ -279,57 +288,44 @@ pub const MemoryDriver = struct {
             try self.allocator.dupe(u8, path);
         defer self.allocator.free(prefix);
 
-        // Add files
+        // Add files (no 1024-entry truncation)
         var file_it = self.files.iterator();
         while (file_it.next()) |entry| {
-            if (entries_count >= entries_buf.len) break;
-
             const key = entry.key_ptr.*;
             if (!std.mem.startsWith(u8, key, prefix)) continue;
 
             const relative = key[prefix.len..];
+            if (!recursive and std.mem.indexOf(u8, relative, "/") != null) continue;
 
-            // Check if it's a direct child or nested
-            if (!recursive) {
-                if (std.mem.indexOf(u8, relative, "/") != null) continue;
-            }
-
-            entries_buf[entries_count] = .{
-                .path = try self.allocator.dupe(u8, key),
+            const path_copy = try self.allocator.dupe(u8, key);
+            errdefer self.allocator.free(path_copy);
+            try entries.append(self.allocator, .{
+                .path = path_copy,
                 .is_directory = false,
                 .size = entry.value_ptr.contents.len,
                 .last_modified = entry.value_ptr.modified_at,
-            };
-            entries_count += 1;
+            });
         }
 
         // Add directories
         var dir_it = self.directories.keyIterator();
         while (dir_it.next()) |key| {
-            if (entries_count >= entries_buf.len) break;
-
             if (!std.mem.startsWith(u8, key.*, prefix)) continue;
 
             const relative = key.*[prefix.len..];
+            if (!recursive and std.mem.indexOf(u8, relative, "/") != null) continue;
 
-            if (!recursive) {
-                if (std.mem.indexOf(u8, relative, "/") != null) continue;
-            }
-
-            entries_buf[entries_count] = .{
-                .path = try self.allocator.dupe(u8, key.*),
+            const path_copy = try self.allocator.dupe(u8, key.*);
+            errdefer self.allocator.free(path_copy);
+            try entries.append(self.allocator, .{
+                .path = path_copy,
                 .is_directory = true,
                 .size = 0,
                 .last_modified = 0,
-            };
-            entries_count += 1;
+            });
         }
 
-        // Copy to heap
-        const result = try self.allocator.alloc(storage.DirectoryEntry, entries_count);
-        @memcpy(result, entries_buf[0..entries_count]);
-
-        return result;
+        return entries.toOwnedSlice(self.allocator);
     }
 
     fn deinitFn(ptr: *anyopaque) void {
