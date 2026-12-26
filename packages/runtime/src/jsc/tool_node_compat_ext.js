@@ -2069,13 +2069,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (t === 'function') return ` Received function ${val.name || ''}`.trimEnd();
       return ` Received an instance of ${(val.constructor && val.constructor.name) || 'Object'}`;
     };
-    const toPath = (p, allowInvalid = false) => {
+    const toPath = (p, allowInvalid = false, argName = 'path') => {
       let resolved;
       if (typeof p === 'string') {
         resolved = p;
       } else if (p && typeof p === 'object' && p.protocol === 'file:' && typeof p.href === 'string') {
         if (/%00|\0/.test(p.pathname || p.href)) {
-          throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'path' must be a string, Uint8Array, or URL without null bytes.`, TypeError);
+          throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument '${argName}' must be a string, Uint8Array, or URL without null bytes.`, TypeError);
         }
         resolved = builtins.url.fileURLToPath(p.href);
       } else if (Buffer && Buffer.isBuffer(p)) {
@@ -2084,10 +2084,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         resolved = Buffer.from(p).toString('utf8');
       } else {
         if (allowInvalid) return p;
-        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "path" argument must be of type string or an instance of Buffer or URL.${fsRecv(p)}`, TypeError);
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "${argName}" argument must be of type string or an instance of Buffer or URL.${fsRecv(p)}`, TypeError);
       }
       if (resolved.includes('\0')) {
-        throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'path' must be a string, Uint8Array, or URL without null bytes.`, TypeError);
+        throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument '${argName}' must be a string, Uint8Array, or URL without null bytes.`, TypeError);
       }
       return resolved;
     };
@@ -2199,7 +2199,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       return { enc: null, signal: null, flag: undefined, rest: opts };
     };
-    const cleanWriteArgs = (data, opts) => {
+    const cleanWriteArgs = (data, opts, allowIterable = false) => {
       let enc = null;
       let signal = null;
       let cleaned = opts;
@@ -2215,7 +2215,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (cleaned.flag !== undefined) cleaned.flag = numericFlagToString(cleaned.flag);
         if (enc && !isUtf8Enc(enc)) delete cleaned.encoding;
       }
-      data = collectIterableWriteData(data, enc);
+      if (allowIterable) {
+        data = collectIterableWriteData(data, enc);
+      }
+      if (typeof data !== 'string' && !ArrayBuffer.isView(data)) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "data" argument must be of type string or an instance of Buffer, TypedArray, or DataView.${fsRecv(data)}`, TypeError);
+      }
       if (typeof data === 'string' && enc && !isUtf8Enc(enc) && enc !== 'buffer') {
         data = Buffer.from(data, enc);
       }
@@ -2231,6 +2236,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof v === 'number' && Number.isFinite(v)) bi[k] = BigInt(Math.trunc(v));
         else bi[k] = v;
       }
+      const modeNum = Number(bi.mode || 0);
+      const S_IFMT = 0o170000;
+      bi.isFile = () => (modeNum & S_IFMT) === 0o100000;
+      bi.isDirectory = () => (modeNum & S_IFMT) === 0o040000;
+      bi.isBlockDevice = () => (modeNum & S_IFMT) === 0o060000;
+      bi.isCharacterDevice = () => (modeNum & S_IFMT) === 0o020000;
+      bi.isSymbolicLink = () => (modeNum & S_IFMT) === 0o120000;
+      bi.isFIFO = () => (modeNum & S_IFMT) === 0o010000;
+      bi.isSocket = () => (modeNum & S_IFMT) === 0o140000;
       const exact = st[STAT_NANOS_SYM];
       if (exact) {
         bi.atimeNs = exact.atimeNs;
@@ -2446,13 +2460,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             const enc = typeof opts === 'string' ? validateEnc(opts) : (opts && typeof opts === 'object' ? validateEnc(opts.encoding) : null);
             const resolvedData = await collectAsyncIterableWriteData(data, enc);
             if (signal && signal.aborted) throw makeFsAbortError(signal);
-            const w = cleanWriteArgs(resolvedData, opts);
+            const w = cleanWriteArgs(resolvedData, opts, true);
+            if (signal) {
+              await new Promise((r) => (typeof setImmediate === 'function' ? setImmediate(r) : setTimeout(r, 0)));
+              if (signal.aborted) throw makeFsAbortError(signal);
+            }
             if (typeof p === 'number') {
               writeAllToFdSync(p, w.data);
               return;
             }
             if (p && typeof p === 'object' && typeof p.fd === 'number' && typeof p.writeFile === 'function') {
-              return p.writeFile(w.data, w.opts);
+              return p.writeFile(w.data, opts);
             }
             return orig.call(this, toPath(p), w.data, w.opts);
           };
@@ -2766,10 +2784,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return mode & 1; // COPYFILE_FICLONE (2) falls back to regular copy per Node.js spec
     };
     const validateCopyPaths = (src, dest) => {
-      const s = toPath(src);
-      const d = toPath(dest);
-      if (typeof s !== 'string') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "src" argument must be of type string or an instance of Buffer or URL.', TypeError);
-      if (typeof d !== 'string') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "dest" argument must be of type string or an instance of Buffer or URL.', TypeError);
+      const s = toPath(src, false, 'src');
+      const d = toPath(dest, false, 'dest');
       return [s, d];
     };
     if (typeof fs.copyFileSync === 'function') {
@@ -2867,10 +2883,70 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }, orig);
       }
     }
+    const validateSymlinkType = (type) => {
+      if (type === undefined || type === null) return undefined;
+      if (type === 'file' || type === 'dir' || type === 'junction') return type;
+      throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'type' must be one of 'dir', 'file', 'junction'.${fsRecv(type)}`, TypeError);
+    };
+    const validateTruncateLen = (len) => {
+      if (len === undefined) return 0;
+      if (typeof len !== 'number') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "len" argument must be of type number.${fsRecv(len)}`, TypeError);
+      }
+      if (!Number.isInteger(len)) {
+        throw nodeErr('ERR_OUT_OF_RANGE', `The value of "len" is out of range. It must be an integer. Received ${len}`, RangeError);
+      }
+      return len < 0 ? 0 : len;
+    };
+    if (typeof fs.fstatSync === 'function') {
+      const origFstatSync = fs.fstatSync;
+      fs.fstatSync = preserveProps(function fstatSync(fd, opts) {
+        const wantBig = Boolean(opts && typeof opts === 'object' && opts.bigint);
+        const clean = wantBig ? Object.assign({}, opts, { bigint: false }) : opts;
+        const res = origFstatSync.call(this, fd, clean);
+        return wantBig ? toBigIntStats(res) : res;
+      }, origFstatSync);
+    }
+    if (typeof fs.ftruncateSync === 'function') {
+      const origFtruncSync = fs.ftruncateSync;
+      fs.ftruncateSync = preserveProps(function ftruncateSync(fd, len) {
+        if (typeof fd !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "fd" argument must be of type number.${fsRecv(fd)}`, TypeError);
+        if (!Number.isInteger(fd)) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "fd" is out of range. It must be an integer. Received ${fd}`, RangeError);
+        if (fd < 0 || fd > 2147483647) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "fd" is out of range. It must be >= 0 and <= 2147483647. Received ${fd}`, RangeError);
+        return origFtruncSync.call(this, fd, validateTruncateLen(len));
+      }, origFtruncSync);
+    }
+    if (typeof fs.truncateSync === 'function') {
+      const origTruncSync0 = fs.truncateSync;
+      fs.truncateSync = preserveProps(function truncateSync(p, len) {
+        if (typeof p === 'number') return fs.ftruncateSync(p, len);
+        const resolved = toPath(p);
+        try {
+          return origTruncSync0.call(this, resolved, validateTruncateLen(len));
+        } catch (err) {
+          if (err && typeof err === 'object' && err.syscall === 'open') {
+            err.syscall = 'truncate';
+            if (typeof err.message === 'string') err.message = err.message.replace(', open ', ', truncate ');
+            if (!err.path) err.path = resolved;
+          }
+          throw err;
+        }
+      }, origTruncSync0);
+    }
     for (const name of ['renameSync', 'symlinkSync', 'linkSync', 'cpSync', 'rename', 'symlink', 'link']) {
       if (typeof fs[name] === 'function') {
         const orig = fs[name];
         fs[name] = preserveProps(function(a, b, ...rest) {
+          if (name === 'symlinkSync') {
+            if (rest.length > 0) validateSymlinkType(rest[0]);
+            return orig.call(this, toPath(a, false, 'target'), toPath(b, false, 'path'), ...rest);
+          }
+          if (name === 'symlink') {
+            let typeArg;
+            if (rest.length >= 2) typeArg = rest[0];
+            if (typeArg !== undefined) validateSymlinkType(typeArg);
+            return orig.call(this, toPath(a, false, 'target'), toPath(b, false, 'path'), ...rest);
+          }
           return orig.call(this, toPath(a), toPath(b), ...rest);
         }, orig);
       }
@@ -2880,6 +2956,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof fs.promises[name] === 'function') {
           const orig = fs.promises[name];
           fs.promises[name] = async function(p, ...rest) {
+            if (name === 'truncate') return orig.call(this, toPath(p), validateTruncateLen(rest[0]));
             return orig.call(this, toPath(p), ...rest);
           };
         }
@@ -2888,6 +2965,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof fs.promises[name] === 'function') {
           const orig = fs.promises[name];
           fs.promises[name] = async function(a, b, ...rest) {
+            if (name === 'symlink') {
+              if (rest.length > 0) validateSymlinkType(rest[0]);
+              return orig.call(this, toPath(a, false, 'target'), toPath(b, false, 'path'), ...rest);
+            }
             return orig.call(this, toPath(a), toPath(b), ...rest);
           };
         }
@@ -2960,7 +3041,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             const rec = cb === undefined ? 'undefined' : (cb === null ? 'null' : `type ${typeof cb} (${String(cb)})`);
             throw nodeErr('ERR_INVALID_ARG_TYPE', `The "callback" argument must be of type function. Received ${rec}`, TypeError);
           }
-          const resolved = toPath(p);
+          const resolved = (asyncName === 'truncate' && typeof p === 'number') ? p : toPath(p);
+          if (asyncName === 'truncate') {
+            validateTruncateLen(opts);
+          }
           if (asyncName === 'readdir' || asyncName === 'readlink' || asyncName === 'mkdtemp') stripNonUtf8Opt(opts);
           queueMicrotask(() => {
             try {
@@ -2975,13 +3059,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (typeof fs[asyncName] !== 'function' && typeof fs[syncName] === 'function') {
         fs[asyncName] = function(a, b, optsOrCb, maybeCb) {
           const cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
+          const third = typeof optsOrCb === 'function' ? undefined : optsOrCb;
           if (typeof cb !== 'function') {
             const rec = cb === undefined ? 'undefined' : (cb === null ? 'null' : `type ${typeof cb} (${String(cb)})`);
             throw nodeErr('ERR_INVALID_ARG_TYPE', `The "callback" argument must be of type function. Received ${rec}`, TypeError);
           }
-          const pa = toPath(a);
-          const pb = toPath(b);
-          queueMicrotask(() => { try { fs[syncName](pa, pb); cb(null); } catch (e) { cb(e); } });
+          const pa = toPath(a, false, asyncName === 'symlink' ? 'target' : 'path');
+          const pb = toPath(b, false, 'path');
+          if (asyncName === 'symlink' && third !== undefined) validateSymlinkType(third);
+          queueMicrotask(() => { try { fs[syncName](pa, pb, third); cb(null); } catch (e) { cb(e); } });
         };
       }
     }
@@ -4606,6 +4692,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         async write(buffer, offset, length, position) {
           this._checkOpen('write');
+          if (typeof buffer !== 'string' && !ArrayBuffer.isView(buffer)) {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "buffer" argument must be an instance of Buffer, TypedArray, or DataView.', TypeError);
+          }
           this._activeOps++;
           try {
             if (typeof buffer === 'string') {
@@ -4621,12 +4710,28 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         async readFile(opts) {
           this._checkOpen('read');
+          const signal = opts && typeof opts === 'object' ? opts.signal : null;
+          const checkAbort = () => {
+            if (signal && signal.aborted) {
+              const err = new Error('The operation was aborted');
+              err.name = 'AbortError';
+              err.code = 'ABORT_ERR';
+              if (signal.reason !== undefined) err.cause = signal.reason;
+              throw err;
+            }
+          };
+          checkAbort();
           this._activeOps++;
           try {
+            if (signal) {
+              await new Promise((r) => (typeof setImmediate === 'function' ? setImmediate(r) : setTimeout(r, 0)));
+              checkAbort();
+            }
             const chunks = [];
             let pos = 0;
             const buf = Buffer.alloc(16384);
             while (true) {
+              checkAbort();
               const n = fs.readSync(this._ioFd(), buf, 0, buf.length, pos);
               if (n <= 0) break;
               chunks.push(Buffer.from(buf.subarray(0, n)));
@@ -4641,11 +4746,51 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         async writeFile(data, opts) {
           this._checkOpen('write');
+          const signal = opts && typeof opts === 'object' ? opts.signal : null;
+          const checkAbort = () => {
+            if (signal && signal.aborted) {
+              const err = new Error('The operation was aborted');
+              err.name = 'AbortError';
+              err.code = 'ABORT_ERR';
+              if (signal.reason !== undefined) err.cause = signal.reason;
+              throw err;
+            }
+          };
+          checkAbort();
           this._activeOps++;
           try {
             const enc = typeof opts === 'string' ? opts : (opts && opts.encoding) || 'utf8';
-            const buf = typeof data === 'string' ? Buffer.from(data, enc) : Buffer.from(data);
-            fs.writeSync(this._ioFd(), buf, 0, buf.length, 0);
+            const writeBuf = async (chunk) => {
+              checkAbort();
+              const b = typeof chunk === 'string'
+                ? Buffer.from(chunk, enc)
+                : (Buffer.isBuffer(chunk) ? chunk : (ArrayBuffer.isView(chunk) ? Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength) : null));
+              if (!b) throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "data" argument must be of type string or an instance of Buffer, TypedArray, or DataView.', TypeError);
+              let written = 0;
+              while (written < b.byteLength) {
+                checkAbort();
+                const chunkLen = signal ? Math.min(65536, b.byteLength - written) : (b.byteLength - written);
+                const n = fs.writeSync(this._ioFd(), b, written, chunkLen, null);
+                if (!n || n <= 0) break;
+                written += n;
+                if (signal && written < b.byteLength) {
+                  await new Promise((r) => (typeof setImmediate === 'function' ? setImmediate(r) : setTimeout(r, 0)));
+                }
+              }
+            };
+            if (signal) {
+              await new Promise((r) => (typeof setImmediate === 'function' ? setImmediate(r) : setTimeout(r, 0)));
+              checkAbort();
+            }
+            if (typeof data === 'string' || ArrayBuffer.isView(data)) {
+              await writeBuf(data);
+            } else if (data && typeof data[Symbol.asyncIterator] === 'function') {
+              for await (const part of data) await writeBuf(part);
+            } else if (data && typeof data[Symbol.iterator] === 'function') {
+              for (const part of data) await writeBuf(part);
+            } else {
+              throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "data" argument must be of type string or an instance of Buffer, TypedArray, or DataView.', TypeError);
+            }
           } finally {
             this._activeOps--;
           }
@@ -4690,8 +4835,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       FileHandleCtor = FileHandle;
       fs.promises.open = async function open(path, flags = 'r', mode = 0o666) {
-        const p = (path && typeof path === 'object' && path.protocol === 'file:') ? builtins.url.fileURLToPath(path.href) : String(path);
-        const fd = fs.openSync(p, flags, mode);
+        const fd = fs.openSync(path, flags, mode);
+        const p = (path && typeof path === 'object' && path.protocol === 'file:' && builtins.url && builtins.url.fileURLToPath)
+          ? builtins.url.fileURLToPath(path.href)
+          : (Buffer.isBuffer(path) || path instanceof Uint8Array ? Buffer.from(path).toString('utf8') : String(path));
         return new FileHandle(fd, p);
       };
     }
@@ -4973,7 +5120,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           ? builtins.url.fileURLToPath(filePath)
           : (Buffer.isBuffer(filePath) || filePath instanceof Uint8Array ? Buffer.from(filePath).toString('utf8') : String(filePath));
         const st = fs.lstatSync(p);
-        if (!st.isSymbolicLink || !st.isSymbolicLink()) fs.chmodSync(p, mode);
+        if (!st.isSymbolicLink || !st.isSymbolicLink()) {
+          fs.chmodSync(p, mode);
+        } else if (globalThis.process && globalThis.process.platform === 'darwin') {
+          const m = typeof mode === 'string' ? parseInt(mode, 8) : Number(mode);
+          const cp = builtins.child_process || (typeof require === 'function' ? require('child_process') : null);
+          if (cp && typeof cp.execFileSync === 'function' && Number.isInteger(m)) {
+            cp.execFileSync('/bin/chmod', ['-h', (m & 0o7777).toString(8), p]);
+          }
+        }
       };
       fs.lchmod = function lchmod(filePath, mode, cb) {
         if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
@@ -5129,22 +5284,34 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             throw nodeErr('ERR_OUT_OF_RANGE', `The value of "flags" is out of range. It must be >= -2147483648 and <= 2147483647. Received ${flags}`, RangeError);
           }
         }
+        if (mode === undefined || mode === null) return undefined;
         let m = mode;
-        if (typeof m === 'string' && /^[0-7]+$/.test(m)) {
+        if (typeof m === 'string') {
+          if (!/^[0-7]+$/.test(m)) {
+            throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'mode' is invalid. Received '${m}'`, TypeError);
+          }
           m = parseInt(m, 8);
-        }
-        if (typeof m === 'number') {
-          if (!Number.isInteger(m) || m < 0 || m > 0xffffffff) {
+          if (m < 0 || m > 0xffffffff) {
             throw nodeErr('ERR_OUT_OF_RANGE', `The value of "mode" is out of range. It must be >= 0 and <= 4294967295. Received ${m}`, RangeError);
           }
+          return m;
         }
-        return m;
+        if (typeof m === 'number') {
+          if (!Number.isInteger(m)) {
+            throw nodeErr('ERR_OUT_OF_RANGE', `The value of "mode" is out of range. It must be an integer. Received ${m}`, RangeError);
+          }
+          if (m < 0 || m > 0xffffffff) {
+            throw nodeErr('ERR_OUT_OF_RANGE', `The value of "mode" is out of range. It must be >= 0 and <= 4294967295. Received ${m}`, RangeError);
+          }
+          return m;
+        }
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "mode" argument must be of type number or string.', TypeError);
       };
       fs.openSync = function openSync(p, flags, mode) {
         const resolved = checkOpenPath(p);
         const m = validateOpenFlagsAndMode(flags, mode);
         return arguments.length <= 1 ? origOpenSync.call(this, resolved)
-          : (arguments.length === 2 ? origOpenSync.call(this, resolved, flags) : origOpenSync.call(this, resolved, flags, m));
+          : (arguments.length === 2 || m === undefined ? origOpenSync.call(this, resolved, flags) : origOpenSync.call(this, resolved, flags, m));
       };
       fs.open = function open(p, flags, mode, cb) {
         if (typeof flags === 'function') { cb = flags; flags = 'r'; mode = 0o666; }
@@ -5152,7 +5319,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
         const resolved = checkOpenPath(p);
         const m = validateOpenFlagsAndMode(flags, mode);
-        queueMicrotask(() => { try { cb(null, fs.openSync(resolved, flags, m)); } catch (e) { cb(e); } });
+        queueMicrotask(() => { try { cb(null, m === undefined ? fs.openSync(resolved, flags) : fs.openSync(resolved, flags, m)); } catch (e) { cb(e); } });
       };
     }
     if (typeof fs.closeSync === 'function') {
@@ -5182,6 +5349,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         queueMicrotask(() => { try { fs.closeSync(fd); if (typeof cb === 'function') cb(null); } catch (e) { if (typeof cb === 'function') cb(e); } });
       };
     }
+    if (typeof fs.readSync === 'function') {
+      const origReadSync0 = fs.readSync;
+      fs.readSync = function readSync(fd, buffer, offset, length, position) {
+        if (ArrayBuffer.isView(buffer) && buffer.byteLength === 0) {
+          const effLen = (offset && typeof offset === 'object') ? offset.length : length;
+          if (typeof effLen === 'number' && effLen > 0) {
+            throw nodeErr('ERR_INVALID_ARG_VALUE', "The argument 'buffer' is empty and cannot be written.", TypeError);
+          }
+          return 0;
+        }
+        return origReadSync0.apply(this, arguments);
+      };
+    }
     if (typeof fs.read !== 'function' && typeof fs.readSync === 'function') {
       fs.read = function read(fd, buffer, offset, length, position, cb) {
         if (typeof buffer === 'function') { cb = buffer; buffer = Buffer.alloc(16384); offset = 0; length = 16384; position = null; }
@@ -5194,7 +5374,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           position = o.position ?? null;
         }
         if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
-        queueMicrotask(() => { try { const n = fs.readSync(fd, buffer, offset, length, position); cb(null, n, buffer); } catch (e) { cb(e); } });
+        if (ArrayBuffer.isView(buffer) && buffer.byteLength === 0 && typeof length === 'number' && length > 0) {
+          throw nodeErr('ERR_INVALID_ARG_VALUE', "The argument 'buffer' is empty and cannot be written.", TypeError);
+        }
+        const sched = typeof setImmediate === 'function' ? setImmediate : (fn) => setTimeout(fn, 0);
+        sched(() => { try { const n = fs.readSync(fd, buffer, offset, length, position); cb(null, n, buffer); } catch (e) { cb(e); } });
       };
     }
     if (typeof fs.write !== 'function' && typeof fs.writeSync === 'function') {
@@ -5220,6 +5404,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       fs.ftruncate = function ftruncate(fd, lenOrCb, maybeCb) {
         const cb = typeof lenOrCb === 'function' ? lenOrCb : maybeCb;
         const len = typeof lenOrCb === 'function' ? 0 : lenOrCb;
+        if (typeof fd !== 'number') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "fd" argument must be of type number.${fd === null ? ' Received null' : (fd === undefined ? ' Received undefined' : (typeof fd === 'string' ? ` Received type string ('${fd}')` : (typeof fd === 'boolean' ? ` Received type boolean (${fd})` : (Array.isArray(fd) ? ' Received an instance of Array' : ` Received an instance of ${(fd.constructor && fd.constructor.name) || 'Object'}`))))}`, TypeError);
+        }
+        if (!Number.isInteger(fd)) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "fd" is out of range. It must be an integer. Received ${fd}`, RangeError);
+        if (fd < 0 || fd > 2147483647) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "fd" is out of range. It must be >= 0 and <= 2147483647. Received ${fd}`, RangeError);
+        if (len !== undefined) {
+          if (typeof len !== 'number') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "len" argument must be of type number.${len === null ? ' Received null' : (typeof len === 'string' ? ` Received type string ('${len}')` : (typeof len === 'boolean' ? ` Received type boolean (${len})` : (Array.isArray(len) ? ' Received an instance of Array' : ` Received an instance of ${(len.constructor && len.constructor.name) || 'Object'}`)))}`, TypeError);
+          }
+          if (!Number.isInteger(len)) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "len" is out of range. It must be an integer. Received ${len}`, RangeError);
+        }
         queueMicrotask(() => { try { fs.ftruncateSync(fd, len); if (typeof cb === 'function') cb(null); } catch (e) { if (typeof cb === 'function') cb(e); } });
       };
     }
@@ -10037,7 +10232,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "end" is out of range. It must be >= 0 and <= 9007199254740991.', RangeError);
         }
         if (start !== undefined && start > end) {
-          throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "start" is out of range. It must be <= "end".', RangeError);
+          throw nodeErr('ERR_OUT_OF_RANGE', `The value of "start" is out of range. It must be <= "end" (here: ${end}). Received ${start}`, RangeError);
         }
       }
     }
@@ -10137,7 +10332,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (this.destroyed) return;
       let toRead = Math.min(this.readableHighWaterMark || 65536, n || 65536);
       if (this.end !== Infinity) {
-        const curPos = this.pos === undefined ? 0 : this.pos;
+        const curPos = this.pos === undefined ? this.bytesRead : this.pos;
         toRead = Math.min(this.end - curPos + 1, toRead);
       }
       if (toRead <= 0) {
@@ -10150,7 +10345,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const posArg = this.pos === undefined ? null : this.pos;
       readFn(this.fd, buf, 0, toRead, posArg, (err, bytesRead, outBuf) => {
         if (err) {
-          this.destroy(err);
+          if (this.autoClose) this.destroy(err);
+          else this.emit('error', err);
           return;
         }
         if (bytesRead > 0) {
@@ -10454,11 +10650,27 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             }
             handle.readFile = async function readFile(options) {
               assertOpenHandle('read');
+              const signal = options && typeof options === 'object' ? options.signal : null;
+              const checkAbort = () => {
+                if (signal && signal.aborted) {
+                  const err = new Error('The operation was aborted');
+                  err.name = 'AbortError';
+                  err.code = 'ABORT_ERR';
+                  if (signal.reason !== undefined) err.cause = signal.reason;
+                  throw err;
+                }
+              };
+              checkAbort();
+              if (signal) {
+                await new Promise((r) => (typeof setImmediate === 'function' ? setImmediate(r) : setTimeout(r, 0)));
+                checkAbort();
+              }
               const enc = typeof options === 'string' ? options : (options && typeof options === 'object' ? options.encoding : null);
               const chunks = [];
               let total = 0;
               const bufSize = 16384;
               while (true) {
+                checkAbort();
                 const chunk = Buffer.alloc(bufSize);
                 const n = fsMod.readSync(handle.fd, chunk, 0, bufSize, null);
                 if (!n || n <= 0) break;
@@ -14594,7 +14806,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (typeof fd !== 'number') {
         throw nodeErr('ERR_INVALID_ARG_TYPE', `The "fd" argument must be of type number.${fmtFsRecv(fd)}`, TypeError);
       }
-      if (!Number.isInteger(fd) || fd < 0 || fd > 2147483647) {
+      if (!Number.isInteger(fd)) {
+        throw nodeErr('ERR_OUT_OF_RANGE', `The value of "fd" is out of range. It must be an integer. Received ${fd}`, RangeError);
+      }
+      if (fd < 0 || fd > 2147483647) {
         throw nodeErr('ERR_OUT_OF_RANGE', `The value of "fd" is out of range. It must be >= 0 and <= 2147483647. Received ${fd}`, RangeError);
       }
     };
@@ -14602,18 +14817,27 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (typeof val !== 'number') {
         throw nodeErr('ERR_INVALID_ARG_TYPE', `The "${name}" argument must be of type number.${fmtFsRecv(val)}`, TypeError);
       }
-      if (!Number.isInteger(val) || val < -1 || val > 0xffffffff) {
+      if (!Number.isInteger(val)) {
+        throw nodeErr('ERR_OUT_OF_RANGE', `The value of "${name}" is out of range. It must be an integer. Received ${val}`, RangeError);
+      }
+      if (val < -1 || val > 0xffffffff) {
         throw nodeErr('ERR_OUT_OF_RANGE', `The value of "${name}" is out of range. It must be >= -1 and <= 4294967295. Received ${val}`, RangeError);
       }
     };
     const parseModeArg = (mode) => {
       if (typeof mode === 'number') {
-        if (!Number.isInteger(mode) || mode < 0 || mode > 0xffffffff) {
-          throw nodeErr('ERR_OUT_OF_RANGE', `The value of "mode" is out of range. Received ${mode}`, RangeError);
+        if (!Number.isInteger(mode)) {
+          throw nodeErr('ERR_OUT_OF_RANGE', `The value of "mode" is out of range. It must be an integer. Received ${mode}`, RangeError);
+        }
+        if (mode < 0 || mode > 0xffffffff) {
+          throw nodeErr('ERR_OUT_OF_RANGE', `The value of "mode" is out of range. It must be >= 0 and <= 4294967295. Received ${mode}`, RangeError);
         }
         return mode & 0o7777;
       }
       if (typeof mode === 'string') {
+        if (!/^[0-7]+$/.test(mode)) {
+          throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'mode' is invalid. Received '${mode}'`, TypeError);
+        }
         const parsed = parseInt(mode, 8);
         if (Number.isNaN(parsed) || parsed < 0 || parsed > 0xffffffff) {
           throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'mode' is invalid. Received '${mode}'`, TypeError);
@@ -15571,27 +15795,41 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
     // fchmodSync / fchmod (backed by chmodSync via tracked fd path when native fchmodSync is absent)
     if (typeof fs27.fchmodSync !== 'function' && typeof fs27.chmodSync === 'function') {
-      fs27.fchmodSync = function fchmodSync(fd, mode) {
-        checkFd27(fd);
-        let m;
+      const checkFchmodFd = (fd) => {
+        if (typeof fd !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "fd" argument must be of type number.', TypeError);
+        if (!Number.isInteger(fd)) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "fd" is out of range. It must be an integer. Received ${fd}`, RangeError);
+        if (fd < 0 || fd > 2147483647) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "fd" is out of range. It must be >= 0 and <= 2147483647. Received ${fd}`, RangeError);
+      };
+      const checkFchmodMode = (mode) => {
         if (typeof mode === 'number') {
-          if (!Number.isInteger(mode) || mode < 0 || mode > 0xffffffff) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "mode" is out of range. Received ${mode}`, RangeError);
-          m = mode & 0o7777;
-        } else if (typeof mode === 'string') {
+          if (!Number.isInteger(mode)) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "mode" is out of range. It must be an integer. Received ${mode}`, RangeError);
+          if (mode < 0 || mode > 0xffffffff) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "mode" is out of range. It must be >= 0 and <= 4294967295. Received ${mode}`, RangeError);
+          return mode & 0o7777;
+        }
+        if (typeof mode === 'string') {
+          if (!/^[0-7]+$/.test(mode)) throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'mode' is invalid. Received '${mode}'`, TypeError);
           const parsed = parseInt(mode, 8);
           if (Number.isNaN(parsed) || parsed < 0 || parsed > 0xffffffff) throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'mode' is invalid. Received '${mode}'`, TypeError);
-          m = parsed & 0o7777;
-        } else {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "mode" argument must be of type number or string.', TypeError);
+          return parsed & 0o7777;
         }
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "mode" argument must be of type number or string.', TypeError);
+      };
+      fs27.fchmodSync = function fchmodSync(fd, mode) {
+        checkFchmodFd(fd);
+        const m = checkFchmodMode(mode);
         const p = fdPathMap.get(fd);
         if (p !== undefined) return fs27.chmodSync(p, m);
       };
       fs27.fchmod = function fchmod(fd, mode, cb) {
-        checkFd27(fd);
+        checkFchmodFd(fd);
         if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+        const m = checkFchmodMode(mode);
         queueMicrotask(() => {
-          try { fs27.fchmodSync(fd, mode); cb(null); } catch (e) { cb(e); }
+          try {
+            const p = fdPathMap.get(fd);
+            if (p !== undefined) fs27.chmodSync(p, m);
+            cb(null);
+          } catch (e) { cb(e); }
         });
       };
     }
