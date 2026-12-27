@@ -26605,8 +26605,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             if (!this.destroyed) {
               this.destroy(sessErr);
             }
-          } else if (this._streams.size === 0 && this._rawSocket && !this._rawSocket.destroyed && !this._rawSocket.writableEnded) {
-            this._rawSocket.end();
           }
           return;
         }

@@ -803,7 +803,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         const res = parseJson(native.ipcConnect(opts.path));
         if (!res || res.errno !== undefined) {
           const err = makeSysError(res ? res.code : 'ENOENT', 'connect', { address: opts.path });
-          queueMicrotask(() => this.destroy(err));
+          queueMicrotask(() => { if (!this._destroyed) this.destroy(err); });
           return this;
         }
         this.connecting = Boolean(res.connecting);
@@ -869,11 +869,37 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       if (opts.lookup !== undefined && typeof opts.lookup !== 'function') {
         throw makeNodeError('ERR_INVALID_ARG_TYPE', 'The "options.lookup" property must be of type function.', TypeError);
       }
+      const connBlockList = opts.blockList || this._blockList || null;
 
       const doTcpConnect = (targetHost, targetFamily, remainingTargets, errors) => {
         if (this._destroyed || this._aborted) return;
         const attemptLabel = `${targetHost}:${port}`;
         if (remainingTargets) this.autoSelectFamilyAttemptedAddresses.push(attemptLabel);
+        if (connBlockList && typeof connBlockList.check === 'function') {
+          const ipVer = checkIsIP(String(targetHost));
+          if (ipVer === 4 || ipVer === 6) {
+            const famType = ipVer === 6 ? 'ipv6' : 'ipv4';
+            if (connBlockList.check(String(targetHost), famType)) {
+              const blkErr = makeNodeError('ERR_IP_BLOCKED', `IP address ${targetHost} is blocked by blockList`);
+              blkErr.address = String(targetHost);
+              if (remainingTargets && remainingTargets.length > 0) {
+                errors.push(blkErr);
+                const next = remainingTargets.shift();
+                queueMicrotask(() => doTcpConnect(next.address, next.family || family, remainingTargets, errors));
+                return;
+              }
+              if (errors && errors.length > 0) {
+                errors.push(blkErr);
+                const agg = typeof AggregateError === 'function' ? new AggregateError(errors, '') : blkErr;
+                agg.code = blkErr.code;
+                queueMicrotask(() => { if (!this._destroyed) this.destroy(agg); });
+                return;
+              }
+              queueMicrotask(() => { if (!this._destroyed) this.destroy(blkErr); });
+              return;
+            }
+          }
+        }
         const res = parseJson(native.tcpConnect(String(targetHost), port, targetFamily, String(localAddr), localPort));
         if (!res || res.errno !== undefined) {
           const err = makeSysError(res ? res.code : 'ECONNREFUSED', 'connect', { address: String(targetHost), port });
@@ -887,10 +913,10 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
             errors.push(err);
             const agg = typeof AggregateError === 'function' ? new AggregateError(errors, '') : err;
             agg.code = err.code;
-            queueMicrotask(() => this.destroy(agg));
+            queueMicrotask(() => { if (!this._destroyed) this.destroy(agg); });
             return;
           }
-          queueMicrotask(() => this.destroy(err));
+          queueMicrotask(() => { if (!this._destroyed) this.destroy(err); });
           return;
         }
 
@@ -927,6 +953,18 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       };
 
       const useAutoSelect = opts.autoSelectFamily !== undefined ? opts.autoSelectFamily : (family === 0 && defaultAutoSelectFamily);
+      const validateLookupEntry = (addr, fam) => {
+        if (typeof addr !== 'string' || checkIsIP(addr) === 0) {
+          return makeNodeError('ERR_INVALID_IP_ADDRESS', `Invalid IP address: ${addr}`, TypeError);
+        }
+        if (fam !== undefined && fam !== null && fam !== 0 && fam !== 4 && fam !== 6) {
+          const famErr = makeNodeError('ERR_INVALID_ADDRESS_FAMILY', `Invalid address family: ${fam} ${host}:${port}`, RangeError);
+          famErr.host = String(host);
+          famErr.port = port;
+          return famErr;
+        }
+        return null;
+      };
       if (typeof opts.lookup === 'function') {
         this.connecting = true;
         const lookupOpts = { family: rawFamily, hints: opts.hints || 0 };
@@ -941,15 +979,30 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
           }
           if (Array.isArray(address) && address.length > 0) {
             const list = address.slice();
+            for (let i = 0; i < list.length; i++) {
+              const item = list[i] || {};
+              const vErr = validateLookupEntry(item.address, item.family);
+              if (vErr) {
+                this.connecting = false;
+                this.destroy(vErr);
+                return;
+              }
+            }
             const first = list.shift();
             this.emit('lookup', null, first.address, first.family || family, String(host));
             doTcpConnect(first.address, first.family || family, list, []);
             return;
           }
           const addr = Array.isArray(address) ? (address[0] && address[0].address) : address;
-          const fam = Array.isArray(address) ? (address[0] && address[0].family) : (resolvedFamily || family);
+          const fam = Array.isArray(address) ? (address[0] && address[0].family) : (resolvedFamily !== undefined ? resolvedFamily : family);
+          const vErr = validateLookupEntry(addr, fam);
+          if (vErr) {
+            this.connecting = false;
+            this.destroy(vErr);
+            return;
+          }
           this.emit('lookup', null, addr, fam, String(host));
-          doTcpConnect(addr || host, fam || family, null, null);
+          doTcpConnect(addr, fam, null, null);
         });
         return this;
       }

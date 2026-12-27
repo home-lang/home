@@ -3673,13 +3673,14 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (emitErr && !this.errored) this.errored = emitErr;
       if (this.socket) {
         const sock = this.socket;
+        const savingConnectingForKeepAlive = Boolean(!err && this._agent && this._agent.keepAlive && this._agentKey && !sock.destroyed && sock.connecting && !this._responseEmitted);
         if (this._sockOnClose) { sock.removeListener('close', this._sockOnClose); this._sockOnClose = null; }
-        if (this._sockOnErr && (!this.aborted || err)) { sock.removeListener('error', this._sockOnErr); this._sockOnErr = null; }
+        if (this._sockOnErr && (!this.aborted || err || savingConnectingForKeepAlive)) { sock.removeListener('error', this._sockOnErr); this._sockOnErr = null; }
         if (this._sockOnData) { sock.removeListener('data', this._sockOnData); this._sockOnData = null; }
         if (this._sockOnEnd) { sock.removeListener('end', this._sockOnEnd); this._sockOnEnd = null; }
         if (this._onSockTimeout && this._sockTimeoutAttached) { sock.removeListener('timeout', this._onSockTimeout); this._sockTimeoutAttached = false; }
         if (sock._httpMessage === this) sock._httpMessage = null;
-        if (!err && this._agent && this._agent.keepAlive && this._agentKey && !sock.destroyed && sock.connecting && !this._responseEmitted) {
+        if (savingConnectingForKeepAlive) {
           const agent = this._agent;
           const key = this._agentKey;
           const connOpts = this._connOpts;
