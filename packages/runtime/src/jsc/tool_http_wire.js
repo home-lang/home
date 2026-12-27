@@ -1954,7 +1954,8 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             this.emit('connect', req, socket, head);
             return;
           }
-          if (req.headers.upgrade && this.listenerCount('upgrade') > 0) {
+          const hasUpgradeConn = /(\b|^)upgrade(\b|$)/i.test(String(req.headers.connection || ''));
+          if (req.headers.upgrade && hasUpgradeConn && this.listenerCount('upgrade') > 0) {
             req.upgrade = true;
             detached = true;
             const head = rawBuf;
@@ -3260,7 +3261,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             queueMicrotask(() => this._emitCloseOnce());
             return;
           }
-          if (statusCode === 101 && this.listenerCount('upgrade') > 0) {
+          if (statusCode === 101) {
             this._responseEmitted = true;
             detached = true;
             if (this._sockOnData) { sock.removeListener('data', this._sockOnData); this._sockOnData = null; }
@@ -3268,14 +3269,19 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             if (this._sockOnErr) { sock.removeListener('error', this._sockOnErr); this._sockOnErr = null; }
             if (this._sockOnClose) { sock.removeListener('close', this._sockOnClose); this._sockOnClose = null; }
             if (this._agent && this._agentKey) this._agent.removeSocket(sock, this._connOpts);
-            const res = new IncomingMessage(sock);
-            res.httpVersionMajor = major; res.httpVersionMinor = minor; res.httpVersion = `${major}.${minor}`;
-            res.statusCode = statusCode; res.statusMessage = statusMessage;
-            res.headers = parsed.headers; res.headersDistinct = parsed.headersDistinct; res.rawHeaders = parsed.rawHeaders;
-            res.upgrade = true;
-            const head = rawBuf;
-            rawBuf = Buffer.alloc(0);
-            this.emit('upgrade', res, sock, head);
+            if (this.listenerCount('upgrade') > 0) {
+              const res = new IncomingMessage(sock);
+              res.httpVersionMajor = major; res.httpVersionMinor = minor; res.httpVersion = `${major}.${minor}`;
+              res.statusCode = statusCode; res.statusMessage = statusMessage;
+              res.headers = parsed.headers; res.headersDistinct = parsed.headersDistinct; res.rawHeaders = parsed.rawHeaders;
+              res.upgrade = true;
+              const head = rawBuf;
+              rawBuf = Buffer.alloc(0);
+              this.emit('upgrade', res, sock, head);
+            } else {
+              rawBuf = Buffer.alloc(0);
+              sock.destroy();
+            }
             queueMicrotask(() => this._emitCloseOnce());
             return;
           }

@@ -2336,17 +2336,19 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     try {
       parsed = new URLCtor(parseInput);
     } catch {
-      const qIdx = urlStr.indexOf('?');
-      const hIdx = urlStr.indexOf('#');
-      const endPath = qIdx >= 0 ? qIdx : (hIdx >= 0 ? hIdx : urlStr.length);
-      const pathname = urlStr.slice(0, endPath) || null;
-      const hash = hIdx >= 0 ? urlStr.slice(hIdx) : null;
-      const search = qIdx >= 0 ? urlStr.slice(qIdx, hIdx >= 0 ? hIdx : urlStr.length) : null;
+      const escaped = escapeLegacyUrlPart(urlStr);
+      const qIdx = escaped.indexOf('?');
+      const hIdx = escaped.indexOf('#');
+      const endPath = qIdx >= 0 ? qIdx : (hIdx >= 0 ? hIdx : escaped.length);
+      const pathname = escaped.slice(0, endPath) || null;
+      const hash = hIdx >= 0 ? escaped.slice(hIdx) : null;
+      const search = qIdx >= 0 ? escaped.slice(qIdx, hIdx >= 0 ? hIdx : escaped.length) : null;
       const queryRaw = search ? search.slice(1) : null;
+      const pathOut = pathname === null && search === null ? null : (pathname || '') + (search || '');
       return wrapUrlObj({
         protocol: null, slashes: null, auth: null, host: null, port: null, hostname: null,
         hash, search, query: parseQueryString ? qsParse(queryRaw || '') : queryRaw,
-        pathname, path: (pathname || '') + (search || ''), href: urlStr,
+        pathname, path: pathOut, href: escaped,
       });
     }
     const rawBeforeHash = parseInput.split('#')[0];
@@ -2372,13 +2374,14 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       const fmtAuth = encodeURIComponent(auth).replace(/%3A/i, ':');
       hrefOut = hrefOut.replace(`${rawAuth}@`, `${fmtAuth}@`);
     }
+    const hasSlashes = parseInput.includes('://');
     return wrapUrlObj({
       protocol: parsed.protocol,
-      slashes: parseInput.includes('://'),
+      slashes: hasSlashes,
       auth,
-      host: clearOversizedHost ? '' : (parsed.host || null),
+      host: clearOversizedHost ? '' : (parsed.host || (hasSlashes ? '' : null)),
       port: clearOversizedHost ? null : (parsed.port || null),
-      hostname: clearOversizedHost ? '' : (parsed.hostname || null),
+      hostname: clearOversizedHost ? '' : (parsed.hostname || (hasSlashes ? '' : null)),
       hash: parsed.hash || null,
       search: searchOut,
       query: parseQueryString ? qsParse(queryRaw || '') : queryRaw,
@@ -2437,7 +2440,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     }
     const proto = urlObj.protocol ? (urlObj.protocol.endsWith(':') ? urlObj.protocol : urlObj.protocol + ':') : '';
     const isSlashProto = /^(?:http|https|ws|wss|ftp|gopher|file):$/i.test(proto);
-    const slashes = urlObj.slashes || (isSlashProto && (urlObj.host !== undefined && urlObj.host !== null || urlObj.hostname !== undefined && urlObj.hostname !== null)) ? '//' : '';
+    const slashes = urlObj.slashes || (isSlashProto && (proto.toLowerCase() === 'file:' || (urlObj.host !== undefined && urlObj.host !== null) || (urlObj.hostname !== undefined && urlObj.hostname !== null))) ? '//' : '';
     const auth = urlObj.auth ? encodeURIComponent(String(urlObj.auth)).replace(/%3A/i, ':') + '@' : '';
     let fmtHostname = urlObj.hostname || '';
     if (fmtHostname.includes(':') && !fmtHostname.startsWith('[')) fmtHostname = `[${fmtHostname}]`;
@@ -6086,11 +6089,43 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       if (sep < 10 || sep >= em.length) throw new Error('Decryption failed: missing padding separator');
       return Buffer.from(em.subarray(sep + 1));
     };
+    const VALID_OAEP_HASHES = new Set([
+      'sha1', 'sha224', 'sha256', 'sha384', 'sha512', 'md5',
+      'rmd160', 'ripemd160', 'sha512224', 'sha512256',
+      'sha3224', 'sha3256', 'sha3384', 'sha3512',
+    ]);
+    const validateRsaOaepOpts = (keyOrOpts) => {
+      let oaepHash = 'sha1';
+      let oaepLabel = undefined;
+      if (keyOrOpts && typeof keyOrOpts === 'object') {
+        if (keyOrOpts.oaepHash !== undefined) {
+          if (typeof keyOrOpts.oaepHash !== 'string') {
+            argError('ERR_INVALID_ARG_TYPE', `The "options.oaepHash" property must be of type string.${cryptoRecv(keyOrOpts.oaepHash)}`);
+          }
+          oaepHash = keyOrOpts.oaepHash;
+          const norm = oaepHash.toLowerCase().replace(/-/g, '');
+          if (!VALID_OAEP_HASHES.has(norm)) {
+            const err = new Error(`Invalid digest: ${oaepHash}`);
+            err.code = 'ERR_OSSL_EVP_INVALID_DIGEST';
+            throw err;
+          }
+        }
+        if (keyOrOpts.oaepLabel !== undefined) {
+          const lbl = keyOrOpts.oaepLabel;
+          if (!ArrayBuffer.isView(lbl) && !(lbl instanceof ArrayBuffer) && !(typeof SharedArrayBuffer === 'function' && lbl instanceof SharedArrayBuffer)) {
+            argError('ERR_INVALID_ARG_TYPE', `The "options.oaepLabel" property must be an instance of ArrayBuffer, Buffer, TypedArray, or DataView.${cryptoRecv(lbl)}`);
+          }
+          oaepLabel = toRsaPayloadBuf(lbl, 'utf8');
+        }
+      }
+      return { oaepHash, oaepLabel };
+    };
     cryptoApi.publicEncrypt = function publicEncrypt(keyOrOpts, buffer) {
       const kObj = (keyOrOpts && keyOrOpts._rsa) ? keyOrOpts : cryptoApi.createPublicKey(keyOrOpts);
       const enc = (keyOrOpts && typeof keyOrOpts === 'object' && typeof keyOrOpts.encoding === 'string') ? keyOrOpts.encoding : 'utf8';
       const data = toRsaPayloadBuf(buffer, enc);
       const padding = (keyOrOpts && typeof keyOrOpts === 'object' && keyOrOpts.padding !== undefined) ? keyOrOpts.padding : 4;
+      const { oaepHash, oaepLabel } = validateRsaOaepOpts(keyOrOpts);
       if (padding === 1) return rsaPkcs1v15Encrypt(kObj._rsa, data);
       if (padding === 3) {
         const n = BigInt('0x' + kObj._rsa.n);
@@ -6099,8 +6134,6 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         if (data.length !== k) throw new Error('Data length must equal modulus size for RSA_NO_PADDING');
         return bigIntToBuffer(modPowBig(bytesToBigInt(data), e, n), k);
       }
-      const oaepHash = (keyOrOpts && typeof keyOrOpts === 'object' && keyOrOpts.oaepHash) ? keyOrOpts.oaepHash : 'sha1';
-      const oaepLabel = (keyOrOpts && typeof keyOrOpts === 'object' && keyOrOpts.oaepLabel) ? toRsaPayloadBuf(keyOrOpts.oaepLabel, 'utf8') : undefined;
       return rsaOaepEncrypt(kObj._rsa, data, oaepHash, oaepLabel);
     };
 
@@ -6109,7 +6142,10 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       const enc = (keyOrOpts && typeof keyOrOpts === 'object' && typeof keyOrOpts.encoding === 'string') ? keyOrOpts.encoding : 'utf8';
       const data = toRsaPayloadBuf(buffer, enc);
       const padding = (keyOrOpts && typeof keyOrOpts === 'object' && keyOrOpts.padding !== undefined) ? keyOrOpts.padding : 4;
-      if (padding === 1) return rsaPkcs1v15Decrypt(kObj._rsa, data);
+      if (padding === 1) {
+        argError('ERR_INVALID_ARG_VALUE', 'RSA_PKCS1_PADDING is no longer supported for private decryption');
+      }
+      const { oaepHash, oaepLabel } = validateRsaOaepOpts(keyOrOpts);
       if (padding === 3) {
         const n = BigInt('0x' + kObj._rsa.n);
         const d = BigInt('0x' + kObj._rsa.d);
@@ -6117,8 +6153,6 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         if (data.length !== k) throw new Error('Data length must equal modulus size for RSA_NO_PADDING');
         return bigIntToBuffer(modPowBig(bytesToBigInt(data), d, n), k);
       }
-      const oaepHash = (keyOrOpts && typeof keyOrOpts === 'object' && keyOrOpts.oaepHash) ? keyOrOpts.oaepHash : 'sha1';
-      const oaepLabel = (keyOrOpts && typeof keyOrOpts === 'object' && keyOrOpts.oaepLabel) ? toRsaPayloadBuf(keyOrOpts.oaepLabel, 'utf8') : undefined;
       return rsaOaepDecrypt(kObj._rsa, data, oaepHash, oaepLabel);
     };
   }

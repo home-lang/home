@@ -25501,11 +25501,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this.destroyed = true;
         const wasClosed = this.closed;
         this.closed = true;
-        if (!wasClosed && err && this.rstCode === HTTP2_CONSTANTS.NGHTTP2_NO_ERROR) {
-          this.rstCode = HTTP2_CONSTANTS.NGHTTP2_INTERNAL_ERROR;
+        if (!wasClosed) {
+          if (err && this.rstCode === HTTP2_CONSTANTS.NGHTTP2_NO_ERROR) {
+            this.rstCode = HTTP2_CONSTANTS.NGHTTP2_INTERNAL_ERROR;
+          }
           if (this.session && !this.session.destroyed && this.id !== undefined) {
             const payload = Buffer.alloc(4);
-            payload.writeUInt32BE(this.rstCode, 0);
+            payload.writeUInt32BE(this.rstCode >>> 0, 0);
             this.session._sendFrame(FRAME_RST_STREAM, 0, this.id, payload);
           }
         }
