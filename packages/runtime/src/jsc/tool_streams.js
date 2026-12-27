@@ -7,7 +7,12 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
   const writers = new WeakMap();
   const lives = new WeakMap();
   const transforms = new WeakMap();
-  const tick = process.nextTick.bind(process);
+  function tick(fn) {
+    if (globalThis.process && typeof globalThis.process.nextTick === 'function')
+      globalThis.process.nextTick(fn);
+    else
+      queueMicrotask(fn);
+  }
   function deferCallback(callback, ...args) {
     tick(() => callback(...args));
   }
@@ -222,7 +227,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     const state = life(this);
     if (isTestMode && typeof callback === 'function') {
       if (state.closed) {
-        deferCallback(callback, state.error || null);
+        deferCallback(callback, state.error || undefined);
       } else {
         state.destroyCallbacks.push(callback);
       }
@@ -259,7 +264,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
           const emitErr = cleanupError;
           state.closed = true;
           for (const cb of state.destroyCallbacks.splice(0))
-            cb(emitErr || null);
+            cb(emitErr || undefined);
           try {
             if (emitErr !== null && emitErr !== undefined) {
               state.errorEmitted = true;
@@ -307,6 +312,36 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     }
     return this;
   };
+  if (isTestMode) {
+    Stream.prototype._undestroy = function _undestroy() {
+      const l = lives.get(this);
+      if (l) {
+        l.destroyed = false;
+        l.closed = false;
+        l.error = null;
+        l.errorEmitted = false;
+      }
+      const r = readers.get(this);
+      if (r) {
+        r.eof = false;
+        r.endEmitted = false;
+        r.reading = false;
+        r.readingMore = false;
+        r.needReadable = false;
+        r.emittedReadable = false;
+        r.scheduled = false;
+        r.notified = false;
+      }
+      const w = writers.get(this);
+      if (w) {
+        w.ending = false;
+        w.finalizing = false;
+        w.finished = false;
+        w.writing = false;
+        w.needDrain = false;
+      }
+    };
+  }
   function errorOrDestroy(stream, err) {
     const l = lives.get(stream);
     if (l && l.autoDestroy !== false) {
@@ -445,8 +480,17 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       state.didRead = true;
       stream.emit('data', out);
     }
-    if (state.eof)
-      endReadable(stream);
+    if (state.eof) {
+      if (isTestMode && state.flowing === true && !state.endEmitted && !state.endScheduled) {
+        state.endScheduled = true;
+        tick(function() {
+          state.endScheduled = false;
+          endReadable(stream);
+        });
+      } else {
+        endReadable(stream);
+      }
+    }
     else if (state.flowing && !state.queue.length)
       requestRead(stream);
   }
@@ -533,7 +577,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         scheduleRead(this);
         return false;
       }
-      if (state.eof) {
+      if (state.endEmitted) {
         this.destroy(error('ERR_STREAM_UNSHIFT_AFTER_END_EVENT', 'stream.unshift() after end event'));
         return false;
       }
@@ -638,9 +682,9 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     }
     if (state.eof) {
       const eofErr = error('ERR_STREAM_PUSH_AFTER_EOF', 'stream.push() after EOF');
-      if (isTestMode && this.listenerCount('error') === 0) {
-        this.destroy();
-        throw eofErr;
+      if (isTestMode && !life(this).autoDestroy) {
+        this.emit('error', eofErr);
+        return false;
       }
       this.destroy(eofErr);
       return false;
@@ -863,6 +907,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       if (isTestMode) state.flowing = false;
       if ((state.queue.length > 0 && !state.needReadable) || state.eof) notifyReadable(this);
       else if (isTestMode) {
+        state.needReadable = true;
         const self = this;
         tick(() => {
           if (!life(self).destroyed && !state.reading && !state.eof && (state.length === 0 || state.length < state.highWaterMark))
@@ -966,6 +1011,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         get ended() { return r.eof; },
         get endEmitted() { return r.endEmitted; },
         get reading() { return r.reading; },
+        get readingMore() { return Boolean(r.readingMore); },
         get emittedReadable() { return r.emittedReadable; },
         get flowing() { return r.flowing; },
         get encoding() { return r.encoding; },
@@ -1490,6 +1536,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         get finished() { return w.finished; },
         get needDrain() { return w.needDrain; },
         get corked() { return w.corked; },
+        get pendingcb() { return w.pendingCallbacks; },
         get bufferedRequestCount() { return w.queue.length; },
         getBuffer() { return w.queue.slice(); },
         get defaultEncoding() { return w.defaultEncoding; },

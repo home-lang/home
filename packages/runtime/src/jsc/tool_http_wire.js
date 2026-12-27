@@ -503,10 +503,14 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (!this.complete) this.aborted = true;
       this._abortSignal();
       const isActiveServerReq = Boolean(this._serverRes && !this._serverRes.writableEnded);
-      if (err && (!isActiveServerReq || this.listenerCount('error') > 0)) {
-        queueMicrotask(() => this.emit('error', err));
+      if (err) {
+        queueMicrotask(() => {
+          if (!isActiveServerReq || this.listenerCount('error') > 0) {
+            this.emit('error', err);
+          }
+        });
       }
-      if (this.socket && !this.socket.destroyed && (!this.complete || isActiveServerReq)) {
+      if (!this._serverRes && this.socket && !this.socket.destroyed && !this.complete) {
         this.socket.destroy();
       }
       queueMicrotask(() => {
@@ -514,6 +518,9 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           this._closeEmitted = true;
           this.closed = true;
           this.emit('close');
+        }
+        if (this._serverRes && !this._serverRes.headersSent && !this._serverRes.writableEnded && this.socket && !this.socket.destroyed) {
+          this.socket.destroy();
         }
       });
       return this;
