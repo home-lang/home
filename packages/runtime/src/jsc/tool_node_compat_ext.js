@@ -11504,9 +11504,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         let ended = Boolean(readable.readableEnded);
         let closed = Boolean(readable.closed);
         let err = readable.errored || null;
-        let wake = null;
+        let prematureThrown = false;
+        const waiters = [];
         let cleaned = false;
-        const notify = () => { if (wake) { const w = wake; wake = null; w(); } };
+        const notify = () => { while (waiters.length > 0) waiters.shift()(); };
         const onReadable = () => notify();
         const onEnd = () => { ended = true; notify(); };
         const onError = (e) => { if (err === null) err = e; closed = true; notify(); };
@@ -11549,11 +11550,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                 cleanup();
                 throw e;
               }
-              if (ended || closed || readable.readableEnded || readable.closed) {
+              if (ended || readable.readableEnded) {
                 cleanup();
                 return { value: undefined, done: true };
               }
-              await new Promise((r) => { wake = r; });
+              if (closed || readable.closed || readable.destroyed) {
+                cleanup();
+                if (!prematureThrown) {
+                  prematureThrown = true;
+                  throw nodeErr('ERR_STREAM_PREMATURE_CLOSE', 'Premature close');
+                }
+                return { value: undefined, done: true };
+              }
+              await new Promise((r) => { waiters.push(r); });
             }
           },
           async return(value) {
@@ -11583,9 +11592,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       let ended = Boolean(readable.readableEnded);
       let closed = Boolean(readable.closed);
       let err = readable.errored || null;
-      let wake = null;
+      let prematureThrown = false;
+      const waiters = [];
       let cleaned = false;
-      const notify = () => { if (wake) { const w = wake; wake = null; w(); } };
+      const notify = () => { while (waiters.length > 0) waiters.shift()(); };
       const onData = (chunk) => {
         chunks.push(chunk);
         if (chunks.length >= 16 && typeof readable.pause === 'function') readable.pause();
@@ -11630,11 +11640,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               cleanup();
               throw e;
             }
-            if (ended || closed) {
+            if (ended || readable.readableEnded) {
               cleanup();
               return { value: undefined, done: true };
             }
-            await new Promise((r) => { wake = r; });
+            if (closed || readable.closed || readable.destroyed) {
+              cleanup();
+              if (!prematureThrown) {
+                prematureThrown = true;
+                throw nodeErr('ERR_STREAM_PREMATURE_CLOSE', 'Premature close');
+              }
+              return { value: undefined, done: true };
+            }
+            await new Promise((r) => { waiters.push(r); });
           }
         },
         async return(value) {
@@ -12954,11 +12972,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
 
     function isWebStreamLike(s) {
-      return Boolean(s && typeof s === 'object' && (
+      if (!s || typeof s !== 'object') return false;
+      if (typeof s.on === 'function' && (typeof s.pipe === 'function' || typeof s.write === 'function')) return false;
+      return Boolean(
         typeof s.getReader === 'function' ||
         typeof s.getWriter === 'function' ||
         (s.readable && typeof s.readable.getReader === 'function' && s.writable && typeof s.writable.getWriter === 'function')
-      ));
+      );
     }
 
     function isValidFinishedStream(s) {
@@ -13236,8 +13256,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
       };
 
+      const isStdioDest = (st) => Boolean(globalThis.process && (st === globalThis.process.stdout || st === globalThis.process.stderr));
+
       for (let i = 0; i < converted.length - 1; i++) {
-        const endOpt = (i === converted.length - 2 && opts.end === false) ? { end: false } : undefined;
+        const endOpt = (i === converted.length - 2 && (opts.end === false || isStdioDest(converted[i + 1]))) ? { end: false } : undefined;
         converted[i].pipe(converted[i + 1], endOpt);
       }
 
@@ -13262,11 +13284,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
       }
 
-      const waiters = converted.map((s, idx) => enhancedFinishedPromise(s, {
-        readable: idx < converted.length - 1,
-        writable: idx > 0 && !(idx === converted.length - 1 && opts.end === false),
-        signal,
-      }));
+      const waiters = converted.map((s, idx) => {
+        const wantR = idx < converted.length - 1;
+        const wantW = idx > 0 && !(idx === converted.length - 1 && (opts.end === false || isStdioDest(s)));
+        if (!wantR && !wantW) return Promise.resolve();
+        return enhancedFinishedPromise(s, {
+          readable: wantR,
+          writable: wantW,
+          signal,
+        });
+      });
       try {
         await Promise.all(waiters);
       } catch (err) {
@@ -13282,6 +13309,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
       }
       let seq = Array.isArray(args[0]) ? args[0].slice() : args.slice();
+      if (seq.length < 2) {
+        throw nodeErr('ERR_MISSING_ARGS', 'The "streams" argument must be specified', TypeError);
+      }
       const lastIdx = seq.length - 1;
       const lastStage = lastIdx >= 0 ? seq[lastIdx] : null;
       if (typeof lastStage === 'function' && lastStage.constructor && (lastStage.constructor.name === 'AsyncGeneratorFunction' || lastStage.constructor.name === 'GeneratorFunction')) {

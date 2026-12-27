@@ -1512,6 +1512,7 @@
     ee._encoding = null;
     ee._decoder = null;
     ee._ended = false;
+    ee.readableEnded = false;
     ee._paused = false;
     ee._queue = [];
     ee._waiters = [];
@@ -1542,6 +1543,7 @@
       }
       if (ee._ended && ee._queue.length === 0 && !ee._endEmitted) {
         ee._endEmitted = true;
+        ee.readableEnded = true;
         if (ee._decoder && ee.listenerCount('data') > 0) {
           const tail = ee._decoder.decode();
           if (tail) ee.emit('data', tail);
@@ -1615,9 +1617,11 @@
       ee.destroy();
       return Promise.resolve();
     };
-    ee.pipe = function (dest) {
+    ee.pipe = function (dest, opts) {
+      const isStdio = globalThis.process && (dest === globalThis.process.stdout || dest === globalThis.process.stderr);
+      const shouldEnd = (!opts || opts.end !== false) && !isStdio;
       ee.on('data', chunk => { if (dest && typeof dest.write === 'function') dest.write(chunk); });
-      ee.on('end', () => { if (dest && typeof dest.end === 'function') dest.end(); });
+      ee.on('end', () => { if (shouldEnd && dest && typeof dest.end === 'function') dest.end(); });
       return dest;
     };
     ee.getReader = function () {
@@ -1664,6 +1668,7 @@
       }
       if (!ee._endEmitted && (ee._queue.length === 0 || ee.listenerCount('readable') === 0)) {
         ee._endEmitted = true;
+        ee.readableEnded = true;
         if (ee._decoder && ee.listenerCount('data') > 0) {
           const tail = ee._decoder.decode();
           if (tail) ee.emit('data', tail);

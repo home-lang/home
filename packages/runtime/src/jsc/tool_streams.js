@@ -1901,6 +1901,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     }
     return new Promise((resolve, reject) => {
       let settled = false;
+      let closed = state.closed;
       function onAbort() {
         const abortErr = new Error('The operation was aborted');
         abortErr.name = 'AbortError';
@@ -1910,7 +1911,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       function cleanup() {
         stream.removeListener('end', check);
         stream.removeListener('finish', check);
-        stream.removeListener('close', check);
+        stream.removeListener('close', onclose);
         stream.removeListener('error', onerror);
         if (signal && typeof signal.removeEventListener === 'function')
           signal.removeEventListener('abort', onAbort);
@@ -1929,6 +1930,21 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         if (options.error === false) return;
         settle(failure || error('ERR_STREAM_DESTROYED', 'Stream failed'));
       }
+      function onclose() {
+        closed = true;
+        if (state.error !== null && options.error !== false) {
+          settle(state.error);
+          return;
+        }
+        const complete = terminal(stream, readable, writable);
+        if (complete) {
+          settle();
+          return;
+        }
+        if (state.closed || (isTestMode && ((readable && !reader.endEmitted && !reader.eof) || (writable && !writer.finished && !writer.ending)))) {
+          settle(options.error === false ? undefined : error('ERR_STREAM_PREMATURE_CLOSE', 'Premature stream close'));
+        }
+      }
       function check() {
         if (state.error !== null && options.error !== false) {
           settle(state.error);
@@ -1937,7 +1953,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         const complete = terminal(stream, readable, writable);
         if (state.closed && !complete)
           settle(options.error === false ? undefined : error('ERR_STREAM_PREMATURE_CLOSE', 'Premature stream close'));
-        else if (complete && (state.closed || !state.autoDestroy || !state.emitClose || (readable && !writable && writer) || (writable && !readable && reader)))
+        else if (complete && (closed || state.closed || !state.autoDestroy || !state.emitClose || (readable && !writable && writer) || (writable && !readable && reader)))
           settle();
       }
       if (signal && typeof signal.addEventListener === 'function')
@@ -1945,7 +1961,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       stream.on('error', onerror);
       stream.on('end', check);
       stream.on('finish', check);
-      stream.on('close', check);
+      stream.on('close', onclose);
       tick(check);
     });
   }
@@ -2000,6 +2016,16 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       stream.on('error', abort);
       return finishedPromise(stream, {
         readable: index !== streams.length - 1, writable: index !== 0, cleanup: true, signal
+      }).then(() => {
+        if (isTestMode && index === streams.length - 1 && !failed) {
+          for (let j = 0; j < streams.length - 1; j++) {
+            const st = streams[j];
+            const stReader = readers.get(st);
+            if (!terminal(st, true, j !== 0) && (!stReader || !stReader.eof) && !life(st).destroyed) {
+              st.destroy();
+            }
+          }
+        }
       }).catch(abort);
     });
     for (let index = 0; index < streams.length - 1; index++)
