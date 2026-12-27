@@ -350,14 +350,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           signal.addEventListener('abort', onAbort, { once: true });
         }
         try {
-          while (!aborted) {
+          while (notYielded > 0 || !aborted) {
             if (notYielded > 0) {
               notYielded--;
               yield value;
             } else {
               await new Promise((res, rej) => { waitingResolve = res; waitingReject = rej; });
-              if (aborted) throw abortError;
-              yield value;
+              if (aborted && notYielded === 0) throw abortError;
+              if (notYielded > 0) {
+                notYielded--;
+                yield value;
+              } else {
+                yield value;
+              }
             }
           }
           throw abortError;
@@ -16473,16 +16478,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "servers[${i}]" argument must be of type string.`, TypeError);
         }
         const trimmed = s.trim();
-        if (!trimmed) throw nodeErr('ERR_INVALID_IP_ADDRESS', `Invalid IP address: ${s}`);
+        if (!trimmed) throw nodeErr('ERR_INVALID_IP_ADDRESS', `Invalid IP address: ${s}`, TypeError);
         if (trimmed.startsWith('[')) {
           const closeIdx = trimmed.indexOf(']');
-          if (closeIdx <= 1) throw nodeErr('ERR_INVALID_IP_ADDRESS', `Invalid IP address: ${s}`);
+          if (closeIdx <= 1) throw nodeErr('ERR_INVALID_IP_ADDRESS', `Invalid IP address: ${s}`, TypeError);
           const host = trimmed.slice(1, closeIdx);
-          if (!isIPv6Fn(host)) throw nodeErr('ERR_INVALID_IP_ADDRESS', `Invalid IP address: ${s}`);
+          if (!isIPv6Fn(host)) throw nodeErr('ERR_INVALID_IP_ADDRESS', `Invalid IP address: ${s}`, TypeError);
           const rest = trimmed.slice(closeIdx + 1);
           if (rest) {
             if (!rest.startsWith(':') || validateServerPort(rest.slice(1)) < 0) {
-              throw nodeErr('ERR_INVALID_IP_ADDRESS', `Invalid IP address: ${s}`);
+              throw nodeErr('ERR_INVALID_IP_ADDRESS', `Invalid IP address: ${s}`, TypeError);
             }
           }
         } else if (isIPv4Fn(trimmed) || isIPv6Fn(trimmed)) {
@@ -16495,10 +16500,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             if (isIPv4Fn(host) && validateServerPort(portPart) >= 0) {
               // Valid IPv4:port
             } else {
-              throw nodeErr('ERR_INVALID_IP_ADDRESS', `Invalid IP address: ${s}`);
+              throw nodeErr('ERR_INVALID_IP_ADDRESS', `Invalid IP address: ${s}`, TypeError);
             }
           } else {
-            throw nodeErr('ERR_INVALID_IP_ADDRESS', `Invalid IP address: ${s}`);
+            throw nodeErr('ERR_INVALID_IP_ADDRESS', `Invalid IP address: ${s}`, TypeError);
           }
         }
         out.push(trimmed);
@@ -22697,12 +22702,50 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (ch && ch.hasSubscribers) ch.publish(message);
     }
 
+    const kRawH2Headers = Symbol('kRawH2Headers');
+    function buildRawH2Pairs(headers) {
+      if (headers && Array.isArray(headers[kRawH2Headers])) return headers[kRawH2Headers].slice();
+      const raw = [];
+      if (headers && typeof headers === 'object') {
+        for (const k of Object.keys(headers)) {
+          const v = headers[k];
+          if (v === undefined) continue;
+          const lk = k.toLowerCase();
+          if (Array.isArray(v)) {
+            for (const item of v) raw.push(lk, String(item));
+          } else {
+            raw.push(lk, String(v));
+          }
+        }
+      }
+      return raw;
+    }
+
     function normalizeH2InputHeaders(headers) {
       const out = Object.create(null);
       if (Array.isArray(headers)) {
+        const rawPairs = [];
+        const sent = Object.create(null);
         for (let i = 0; i + 1 < headers.length; i += 2) {
-          out[String(headers[i])] = headers[i + 1];
+          const origKey = String(headers[i]);
+          const valStr = String(headers[i + 1]);
+          rawPairs.push(origKey.toLowerCase(), valStr);
+          if (Object.prototype.hasOwnProperty.call(sent, origKey)) {
+            if (Array.isArray(sent[origKey])) sent[origKey].push(valStr);
+            else sent[origKey] = [sent[origKey], valStr];
+          } else {
+            sent[origKey] = valStr;
+          }
+          const lk = origKey.toLowerCase();
+          if (Object.prototype.hasOwnProperty.call(out, lk)) {
+            if (Array.isArray(out[lk])) out[lk].push(valStr);
+            else out[lk] = [out[lk], valStr];
+          } else {
+            out[lk] = valStr;
+          }
         }
+        out[kRawH2Headers] = rawPairs;
+        out._sentHeadersPreserveCase = sent;
       } else if (headers && typeof headers === 'object') {
         for (const k of Object.keys(headers)) {
           if (headers[k] !== undefined) out[k] = headers[k];
@@ -22714,7 +22757,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return out;
     }
 
-    function encodeHeaderBlock(headers) {
+    function encodeHeaderBlock(headers, rawPairs) {
       const sensSet = new Set();
       if (headers && Array.isArray(headers[sensitiveHeaders])) {
         for (const name of headers[sensitiveHeaders]) sensSet.add(String(name).toLowerCase());
@@ -22722,12 +22765,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (headers && typeof headers.cookie === 'string' && headers.cookie.length < 20) {
         sensSet.add('cookie');
       }
-      if (sensSet.size > 0) {
-        const ordered = [];
-        for (const k of Object.keys(headers)) {
-          if (sensSet.has(k.toLowerCase())) ordered.push(k.toLowerCase());
+      const effRaw = Array.isArray(rawPairs) ? rawPairs : (headers && Array.isArray(headers[kRawH2Headers]) ? headers[kRawH2Headers] : null);
+      if (sensSet.size > 0 || effRaw) {
+        const wire = Object.assign({}, headers);
+        if (sensSet.size > 0) {
+          const ordered = [];
+          for (const k of Object.keys(headers)) {
+            if (sensSet.has(k.toLowerCase())) ordered.push(k.toLowerCase());
+          }
+          wire.__h2_sensitive = ordered;
         }
-        const wire = Object.assign({}, headers, { __h2_sensitive: ordered });
+        if (effRaw) wire.__h2_raw = effRaw;
         return Buffer.from(JSON.stringify(wire), 'utf8');
       }
       return Buffer.from(JSON.stringify(headers), 'utf8');
@@ -22735,9 +22783,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     function decodeHeaderBlock(buf) {
       const parsed = JSON.parse(buf.toString('utf8'));
       const sens = Array.isArray(parsed.__h2_sensitive) ? parsed.__h2_sensitive : [];
+      const raw = Array.isArray(parsed.__h2_raw) ? parsed.__h2_raw : null;
       delete parsed.__h2_sensitive;
+      delete parsed.__h2_raw;
       const out = Object.assign(Object.create(null), parsed);
       out[sensitiveHeaders] = sens;
+      if (raw) out[kRawH2Headers] = raw;
       return out;
     }
 
@@ -22924,20 +22975,34 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       respond(headers = {}, opts = {}) {
         if (this.headersSent) throw nodeErr('ERR_HTTP2_HEADERS_SENT', 'Response has already been initiated.');
-        const merged = Object.assign({ ':status': 200 }, headers);
+        const isRawArr = Array.isArray(headers);
+        const normIn = normalizeH2InputHeaders(headers);
+        const preservedSent = normIn._sentHeadersPreserveCase || null;
+        const rawPairs = normIn[kRawH2Headers] || null;
+        delete normIn._sentHeadersPreserveCase;
+        const merged = Object.assign({ ':status': 200 }, normIn);
         if (headers && Array.isArray(headers[sensitiveHeaders])) merged[sensitiveHeaders] = headers[sensitiveHeaders];
         const validated = validateH2Headers(merged, true);
-        if (validated.date === undefined) validated.date = new Date().toUTCString();
+        if (!isRawArr && validated.date === undefined) validated.date = new Date().toUTCString();
         const statusCode = Number(validated[':status']);
         const reqMethod = this._requestHeaders && this._requestHeaders[':method'];
         const noBody = reqMethod === 'HEAD' || statusCode === 204 || statusCode === 205 || statusCode === 304;
         this.headersSent = true;
-        this.sentHeaders = validated;
+        if (preservedSent) {
+          if (preservedSent[':status'] === undefined) preservedSent[':status'] = String(statusCode);
+          this.sentHeaders = preservedSent;
+        } else {
+          this.sentHeaders = validated;
+        }
+        let wireRaw = rawPairs;
+        if (wireRaw && !wireRaw.includes(':status')) {
+          wireRaw = [':status', String(statusCode)].concat(wireRaw);
+        }
         if (opts && opts.waitForTrailers) this._waitForTrailers = true;
         const endStream = (Boolean(opts.endStream) || noBody) && !this._waitForTrailers;
         const flags = FLAG_END_HEADERS | (endStream ? FLAG_END_STREAM : 0);
         publishH2Dc('http2.server.stream.finish', { stream: this, headers: Object.assign(Object.create(null), validated), flags });
-        this.session._sendFrame(FRAME_HEADERS, flags, this.id, encodeHeaderBlock(validated));
+        this.session._sendFrame(FRAME_HEADERS, flags, this.id, encodeHeaderBlock(validated, wireRaw));
         if (endStream) {
           this._endRequested = true;
           this._sentEndData = true;
@@ -23503,10 +23568,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             return;
           }
           const endStream = Boolean(flags & FLAG_END_STREAM);
+          const rawHeaders = buildRawH2Pairs(headers);
           if (this.type === HTTP2_CONSTANTS.NGHTTP2_SESSION_SERVER) {
             const existing = this._streams.get(streamId);
             if (existing) {
-              existing.emit('trailers', headers, flags);
+              existing.emit('trailers', headers, flags, rawHeaders);
               if (endStream) {
                 existing._remoteEnded = true;
                 queueMicrotask(() => { existing.emit('end'); existing._maybeClose(); });
@@ -23520,7 +23586,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             this._streams.set(streamId, stream);
             publishH2Dc('http2.server.stream.created', { stream, headers });
             publishH2Dc('http2.server.stream.start', { stream, headers });
-            this.emit('stream', stream, headers, flags);
+            this.emit('stream', stream, headers, flags, rawHeaders);
             if (endStream) {
               stream._remoteEnded = true;
               queueMicrotask(() => { stream.emit('end'); stream._maybeClose(); });
@@ -23530,7 +23596,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             if (stream) {
               stream._firstHeaderTime = globalThis.performance ? globalThis.performance.now() : 0;
               if (stream._responseReceived) {
-                stream.emit('trailers', headers, flags);
+                stream.emit('trailers', headers, flags, rawHeaders);
                 if (endStream) {
                   stream._remoteEnded = true;
                   stream.emit('end');
@@ -23541,13 +23607,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               const stCode = Number(headers[':status']);
               if (stCode >= 100 && stCode < 200) {
                 if (stCode === 100) stream.emit('continue');
-                stream.emit('headers', headers, flags);
+                stream.emit('headers', headers, flags, rawHeaders);
                 return;
               }
               stream._responseReceived = true;
               stream.endAfterHeaders = endStream;
               publishH2Dc('http2.client.stream.finish', { stream, headers, flags });
-              stream.emit(stream._isPush ? 'push' : 'response', headers, flags);
+              stream.emit(stream._isPush ? 'push' : 'response', headers, flags, rawHeaders);
               if (endStream) {
                 stream._remoteEnded = true;
                 stream.emit('end');
@@ -23669,6 +23735,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           return deadStream;
         }
         const inputHeaders = normalizeH2InputHeaders(headers);
+        const preservedSent = inputHeaders._sentHeadersPreserveCase || null;
+        const inputRawPairs = inputHeaders[kRawH2Headers] || null;
+        delete inputHeaders._sentHeadersPreserveCase;
         const defaults = Object.create(null);
         defaults[':method'] = 'GET';
         defaults[':path'] = '/';
@@ -23696,14 +23765,25 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const id = this._nextStreamId;
         this._nextStreamId += 2;
         const stream = new ClientHttp2Stream(this, id);
-        stream.sentHeaders = validated;
+        let wireRaw = inputRawPairs ? inputRawPairs.slice() : null;
+        if (preservedSent) {
+          for (const dk of [':method', ':path', ':scheme', ':authority']) {
+            if (defaults[dk] !== undefined && preservedSent[dk] === undefined && !(dk === ':authority' && inputHeaders.host !== undefined)) {
+              preservedSent[dk] = defaults[dk];
+              if (wireRaw) wireRaw.unshift(dk, defaults[dk]);
+            }
+          }
+          stream.sentHeaders = preservedSent;
+        } else {
+          stream.sentHeaders = validated;
+        }
         if (o.waitForTrailers) stream._waitForTrailers = true;
         this._streams.set(id, stream);
         publishH2Dc('http2.client.stream.created', { stream, headers: mergedRaw });
         publishH2Dc('http2.client.stream.start', { stream, headers: mergedRaw });
         const endStream = (o.endStream !== undefined ? Boolean(o.endStream) : (validated[':method'] === 'GET' || validated[':method'] === 'HEAD')) && !stream._waitForTrailers;
         const flags = FLAG_END_HEADERS | (endStream ? FLAG_END_STREAM : 0);
-        this._sendFrame(FRAME_HEADERS, flags, id, encodeHeaderBlock(validated));
+        this._sendFrame(FRAME_HEADERS, flags, id, encodeHeaderBlock(validated, wireRaw));
         if (endStream) {
           stream._endRequested = true;
           stream._sentEndData = true;
@@ -23755,7 +23835,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "windowSize" argument must be of type number.${h2FmtReceived(windowSize)}`, TypeError);
         }
         if (!Number.isInteger(windowSize) || windowSize < 0 || windowSize > 0x7fffffff) {
-          throw nodeErr('ERR_OUT_OF_RANGE', `The value of "windowSize" is out of range. It must be >= 0 and <= 2147483647. Received ${windowSize}`, RangeError);
+          throw nodeErr('ERR_OUT_OF_RANGE', `The value of "windowSize" is out of range. It must be >= 0 && <= 2147483647. Received ${windowSize}`, RangeError);
         }
         this._effectiveLocalWindowSize = windowSize;
         const delta = windowSize - this.localWindowSize;
@@ -23793,7 +23873,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const altBuf = Buffer.from(alt, 'ascii');
         if (typeof originOrStream === 'number') {
           if (!Number.isInteger(originOrStream) || originOrStream <= 0 || originOrStream >= 4294967296) {
-            throw nodeErr('ERR_OUT_OF_RANGE', `The value of "originOrStream" is out of range. It must be > 0 and < 4294967296. Received ${originOrStream}`, RangeError);
+            throw nodeErr('ERR_OUT_OF_RANGE', `The value of "originOrStream" is out of range. It must be > 0 && < 4294967296. Received ${originOrStream}`, RangeError);
           }
           if (!this._streams.has(originOrStream)) return;
           if (altBuf.length > 16382) {
@@ -24001,8 +24081,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                 this.emit('error', err);
               }
             });
-            session.on('stream', (stream, headers, flags) => {
-              this.emit('stream', stream, headers, flags);
+            session.on('stream', (stream, headers, flags, rawHeaders) => {
+              this.emit('stream', stream, headers, flags, rawHeaders);
               const hasCompatListeners = this.listenerCount('request') > 0 || this.listenerCount('checkContinue') > 0 || this.listenerCount('checkExpectation') > 0;
               if (hasCompatListeners) {
                 const req = new this._Http2ServerRequest(stream, headers);
