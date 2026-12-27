@@ -865,7 +865,6 @@ pub const Engine = struct {
 
     fn computeIdentity(self: *Engine, a: TypeId, b: TypeId) anyerror!bool {
         if (a == b) return true;
-        if (Primitive.isAnyLike(a) and Primitive.isAnyLike(b)) return true;
         const fa = self.pool().flagsOf(a);
         const fb = self.pool().flagsOf(b);
         // Different "kind" implies non-identical.
@@ -2207,12 +2206,18 @@ pub const Engine = struct {
         // AND structural compatibility of member types.
         const members = try self.gpa.dupe(types.ObjectMember, self.interner.objectMembers(target));
         defer self.gpa.free(members);
+        // A target with only optional members still needs one in common.
+        var related = members.len == 0;
         for (members) |member| {
-            if (member.is_optional) continue;
+            if (member.is_optional) {
+                related = related or self.primitiveApparentHasMember(member.name, is_string, is_number, is_symbol);
+                continue;
+            }
+            related = true;
             if (!self.primitiveApparentHasMember(member.name, is_string, is_number, is_symbol)) return false;
             if (!try self.primitiveApparentMemberTypeCompatible(member, is_string, is_number, is_boolean, is_symbol, is_bigint)) return false;
         }
-        return true;
+        return related;
     }
 
     fn primitiveApparentMemberTypeCompatible(
