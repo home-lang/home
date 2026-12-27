@@ -24046,6 +24046,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this.connecting = false;
         this.alpnProtocol = socket.alpnProtocol || 'h2';
         this.localSettings = Object.assign(getDefaultSettings(), opts.settings || {});
+        this._explicitSettings = opts.settings && typeof opts.settings === 'object' ? opts.settings : null;
+        this._maxSettings = typeof opts.maxSettings === 'number' && opts.maxSettings >= 0 ? opts.maxSettings : 32;
+        this._maxSendHeaderBlockLength = typeof opts.maxSendHeaderBlockLength === 'number' && opts.maxSendHeaderBlockLength >= 0 ? opts.maxSendHeaderBlockLength : Infinity;
         this.remoteSettings = getDefaultSettings();
         this.localWindowSize = this.localSettings.initialWindowSize;
         this._effectiveLocalWindowSize = this.localSettings.initialWindowSize;
@@ -24065,11 +24068,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this._windowUpdatesSent = 0;
         activeH2Sessions.add(this);
 
+        const initSettingsPayload = this._explicitSettings
+          ? getPackedSettings(this._explicitSettings)
+          : getPackedSettings(this.localSettings);
         if (type === HTTP2_CONSTANTS.NGHTTP2_SESSION_CLIENT) {
           this._rawWrite(HTTP2_PREFACE);
-          this._sendFrame(FRAME_SETTINGS, 0, 0, getPackedSettings(this.localSettings));
+          this._sendFrame(FRAME_SETTINGS, 0, 0, initSettingsPayload);
         } else {
-          this._sendFrame(FRAME_SETTINGS, 0, 0, getPackedSettings(this.localSettings));
+          this._sendFrame(FRAME_SETTINGS, 0, 0, initSettingsPayload);
         }
 
         socket.on('data', (chunk) => this._onSocketData(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
@@ -24141,6 +24147,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           }
           if (payload.length % 6 !== 0) {
             this.goaway(HTTP2_CONSTANTS.NGHTTP2_FRAME_SIZE_ERROR);
+            return;
+          }
+          if (payload.length / 6 > this._maxSettings) {
+            this.goaway(HTTP2_CONSTANTS.NGHTTP2_ENHANCE_YOUR_CALM);
+            this.destroy(nodeErr('ERR_HTTP2_ERROR', 'Too many settings'));
             return;
           }
           const prevInitWin = this.remoteSettings.initialWindowSize;
@@ -24225,6 +24236,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               }
               return;
             }
+            const maxConc = this.localSettings && typeof this.localSettings.maxConcurrentStreams === 'number'
+              ? this.localSettings.maxConcurrentStreams
+              : 0xffffffff;
+            if (this._streams.size >= maxConc) {
+              const rstPayload = Buffer.alloc(4);
+              rstPayload.writeUInt32BE(HTTP2_CONSTANTS.NGHTTP2_REFUSED_STREAM, 0);
+              this._sendFrame(FRAME_RST_STREAM, 0, streamId, rstPayload);
+              return;
+            }
             const stream = new ServerHttp2Stream(this, streamId);
             stream.endAfterHeaders = endStream;
             stream._requestHeaders = headers;
@@ -24305,8 +24325,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                 stream._remoteEnded = true;
                 stream.emit('end');
               }
-            } else if (stream.listenerCount('error') > 0) {
-              stream.emit('error', nodeErr('ERR_HTTP2_STREAM_ERROR', `Stream closed with error code ${nghttp2ErrorName(code)}`));
+            } else {
+              stream.emit('aborted');
+              if (stream.listenerCount('error') > 0) {
+                stream.emit('error', nodeErr('ERR_HTTP2_STREAM_ERROR', `Stream closed with error code ${nghttp2ErrorName(code)}`));
+              }
             }
             stream.emit('close');
           }
@@ -24317,6 +24340,22 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           const errorCode = payload.length >= 8 ? payload.readUInt32BE(4) : 0;
           const opaqueData = payload.length > 8 ? payload.subarray(8) : Buffer.alloc(0);
           this.emit('goaway', errorCode, lastStreamId, opaqueData);
+          if (errorCode !== HTTP2_CONSTANTS.NGHTTP2_NO_ERROR) {
+            const sessErr = nodeErr('ERR_HTTP2_SESSION_ERROR', `Session closed with error code ${errorCode}`);
+            for (const s of Array.from(this._streams.values())) {
+              if (!s.closed && !s.destroyed) {
+                s.rstCode = errorCode;
+                s.closed = true;
+                s.destroyed = true;
+                this._streams.delete(s.id);
+                if (s.listenerCount('error') > 0) s.emit('error', sessErr);
+                s.emit('close');
+              }
+            }
+            if (!this.destroyed) {
+              this.destroy(sessErr);
+            }
+          }
           return;
         }
         if (type === 0x0a) {
@@ -24436,7 +24475,21 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         publishH2Dc('http2.client.stream.start', { stream, headers: dcHeaders });
         const endStream = (o.endStream !== undefined ? Boolean(o.endStream) : (validated[':method'] === 'GET' || validated[':method'] === 'HEAD')) && !stream._waitForTrailers;
         const flags = FLAG_END_HEADERS | (endStream ? FLAG_END_STREAM : 0);
-        this._sendFrame(FRAME_HEADERS, flags, id, encodeHeaderBlock(validated, wireRaw));
+        const hdrBlock = encodeHeaderBlock(validated, wireRaw);
+        if (hdrBlock.length > this._maxSendHeaderBlockLength) {
+          this._streams.delete(id);
+          stream.rstCode = HTTP2_CONSTANTS.NGHTTP2_REFUSED_STREAM;
+          stream.closed = true;
+          stream.destroyed = true;
+          const err = nodeErr('ERR_HTTP2_STREAM_ERROR', 'Stream closed with error code NGHTTP2_REFUSED_STREAM');
+          queueMicrotask(() => {
+            stream.emit('frameError', FRAME_HEADERS, HTTP2_CONSTANTS.NGHTTP2_FRAME_SIZE_ERROR, id);
+            if (stream.listenerCount('error') > 0) stream.emit('error', err);
+            stream.emit('close');
+          });
+          return stream;
+        }
+        this._sendFrame(FRAME_HEADERS, flags, id, hdrBlock);
         if (endStream) {
           stream._endRequested = true;
           stream._sentEndData = true;
