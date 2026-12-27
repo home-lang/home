@@ -1667,5 +1667,15 @@ describe('Node.js compatibility wave 3', () => {
     tr.enable();
     expect(traceEvents.getEnabledCategories()).toContain('node.perf');
     tr.disable();
+
+    // Wave F137: fs.StatFs, stream.pipeline single-stage return value, DiffieHellmanGroup
+    const stfs = fs.statfsSync(__dirname);
+    expect(stfs instanceof (fs as any).StatFs).toBe(true);
+    expect(() => fs.statfsSync(__dirname, { bigint: 'yes' as any })).toThrow();
+    const pipeVal = await require('node:stream/promises').pipeline(async () => 42);
+    expect(pipeVal).toBe(42);
+    const dhg = crypto.getDiffieHellman('modp14');
+    expect('setPublicKey' in dhg).toBe(false);
+    expect('setPrivateKey' in dhg).toBe(false);
   });
 });
