@@ -569,6 +569,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       this._pendingNoDelay !== undefined && native.setOpt(fd, 'noDelay', this._pendingNoDelay ? 1 : 0);
       if (this._pendingKeepAlive !== undefined) native.setOpt(fd, 'keepAlive', this._pendingKeepAlive ? 1 : 0);
       activeNetSockets.add(this);
+      builtins._activeNetSockets = activeNetSockets;
       if (this.localPort > 0 && this.remotePort > 0) {
         const pKey = `${this.localPort}:${this.remotePort}`;
         const exp = pendingPeerResets.get(pKey);

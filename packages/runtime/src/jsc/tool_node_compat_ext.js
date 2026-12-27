@@ -24932,6 +24932,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           }
         }
         if (socket && typeof socket.on === 'function') {
+          socket._isTlsWrapped = true;
           const trackTlsClientPort = () => {
             if (!this._isServer && socket && typeof socket.localPort === 'number' && socket.localPort > 0) {
               const lp = socket.localPort;
@@ -25237,7 +25238,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             });
           } else if (!clientMeta) {
             let settled = false;
-            const isKnownTlsClient = () => Boolean(rawSock.remotePort && tlsClientLocalPorts.has(rawSock.remotePort));
+            const isKnownPlainNetClient = () => {
+              if (!rawSock.remotePort) return false;
+              if (tlsClientLocalPorts.has(rawSock.remotePort)) return false;
+              const activeSocks = builtins._activeNetSockets;
+              if (!activeSocks) return false;
+              for (const s of activeSocks) {
+                if (s && s !== rawSock && s.localPort === rawSock.remotePort) {
+                  return !s._isTlsWrapped;
+                }
+              }
+              return false;
+            };
             const explicitHandshakeTimeout = (typeof this._tlsOptions.handshakeTimeout === 'number' && this._tlsOptions.handshakeTimeout > 0)
               ? this._tlsOptions.handshakeTimeout
               : 0;
@@ -25266,7 +25278,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             };
             const finishSecure = () => {
               if (settled) return;
-              if (explicitHandshakeTimeout > 0 && !isKnownTlsClient()) {
+              if (explicitHandshakeTimeout > 0 && isKnownPlainNetClient()) {
                 const timeoutErr = new Error('TLS handshake timeout');
                 timeoutErr.code = 'ERR_TLS_HANDSHAKE_TIMEOUT';
                 emitClientErrorAndClose(timeoutErr);
@@ -25287,7 +25299,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             };
             const onFirstData = (chunk) => {
               const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-              if (!isKnownTlsClient() && buf.length > 0 && buf[0] !== 0x16 && buf[0] !== 0x80) {
+              if (isKnownPlainNetClient() && buf.length > 0 && buf[0] !== 0x16 && buf[0] !== 0x80) {
                 const protoErr = new Error('wrong version number');
                 protoErr.code = 'ERR_SSL_WRONG_VERSION_NUMBER';
                 emitClientErrorAndClose(protoErr);
@@ -25842,6 +25854,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
       }
 
+      sock._isTlsWrapped = true;
       sock.encrypted = true;
       sock._closed = false;
       sock.on('close', () => { sock._closed = true; });
@@ -26399,7 +26412,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof srv.prependListener === 'function') {
           srv.prependListener('connection', (sock) => {
             if (sock && typeof sock === 'object') {
-              sock.encrypted = true;
+              sock._isTlsWrapped = true;
+      sock.encrypted = true;
               sock._secureEstablished = true;
             }
           });
@@ -29196,7 +29210,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             : undefined;
         }
         this._clientInitiatedDestroy = true;
-        if (code !== HTTP2_CONSTANTS.NGHTTP2_NO_ERROR) this.goaway(code);
+        if (code !== HTTP2_CONSTANTS.NGHTTP2_NO_ERROR && !this.closed) {
+          try { this.goaway(code); } catch {}
+        }
         this.destroyed = true;
         const openStreams = Array.from(this._streams.values());
         this._streams.clear();
@@ -29364,7 +29380,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this.on('connection', (sock) => {
           const tlsClientMeta = isSecure ? (this._pendingTlsClients.shift() || null) : null;
           if (isSecure) {
-            sock.encrypted = true;
+            sock._isTlsWrapped = true;
+      sock.encrypted = true;
             sock.servername = (tlsClientMeta && tlsClientMeta.servername) || 'localhost';
             if (tlsClientMeta && tlsClientMeta.negotiatedAlpn !== undefined) {
               sock.alpnProtocol = tlsClientMeta.negotiatedAlpn;

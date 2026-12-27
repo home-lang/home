@@ -926,14 +926,15 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     if (isTestMode && name === 'readable' && this.listenerCount('readable') === 0) {
       const state = readers.get(this);
       if (state && state.flowing === false) {
-        if (this.listenerCount('data') > 0 && state.awaitDrain.size === 0) {
-          const self = this;
-          tick(() => {
-            if (!life(self).destroyed && self.listenerCount('readable') === 0 && self.listenerCount('data') > 0 && state.awaitDrain.size === 0 && state.flowing === false) {
-              self.resume();
-            }
-          });
-        }
+        const self = this;
+        tick(() => {
+          if (life(self).destroyed || self.listenerCount('readable') > 0 || state.flowing !== false) return;
+          if (self.listenerCount('data') > 0 && state.awaitDrain.size === 0) {
+            self.resume();
+          } else {
+            state.flowing = null;
+          }
+        });
       }
     }
     return this;
